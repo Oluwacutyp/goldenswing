@@ -589,14 +589,32 @@ class CalibrationBook:
         if data is None:
             self.data = clean
             return
-        seen_raw = stored_list(data.get("seen")) or []
-        clean["seen"] = [
-            s for s in seen_raw
-            if type(s) is str
-            and len(s) <= 40
-            and s.count("|") == 1
-            and all(part.lstrip("-").isdigit()
-                    for part in s.split("|"))][-4000:]
+        # Canonical identity only (round10): the writer
+        # stores ``<bar_ns>|<registered horizon>`` in a
+        # list.  A respelled entry (``0<ns>|24``, ``<ns>|024``)
+        # never matched the replay check it claimed to
+        # guard, and an impossible one (unregistered
+        # horizon, negative bar) is not identity at all.
+        # Set/tuple containers state the same entries.
+        seen_value = data.get("seen")
+        seen_raw = stored_list(seen_value)
+        if seen_raw is None and isinstance(
+                seen_value, (set, frozenset)):
+            seen_raw = list(seen_value)
+        canonical_seen = []
+        for s in seen_raw or []:
+            if type(s) is not str or s.count("|") != 1:
+                continue
+            bar_s, horizon_s = s.split("|")
+            if not bar_s.isdigit() or not horizon_s.isdigit():
+                continue
+            bar_ns, horizon = int(bar_s), int(horizon_s)
+            if horizon not in HORIZONS or bar_ns <= 0:
+                continue
+            entry = f"{bar_ns}|{horizon}"
+            if entry not in canonical_seen:
+                canonical_seen.append(entry)
+        clean["seen"] = canonical_seen[-4000:]
         band_span = {name: (lo, min(hi, 100.0))
                      for lo, hi, name in RANK_BANDS}
 
@@ -780,16 +798,32 @@ class CalibrationBook:
         # (a respelled clock is the same bar).  Records
         # without a parseable stamp keep the legacy shape.
         bar_ns = None
-        plain_bar = stored_str(record.get("bar_time"))
-        if plain_bar is not None:
+        raw_bar = record.get("bar_time")
+        if raw_bar is not None:
+            # Rotating encodings are one bar (round10): a
+            # Timestamp/datetime64 stamp replayed past the
+            # string-only guard and minted counts.  A stamp
+            # present but unreadable (epoch int, junk) is
+            # ambiguous identity — fold nothing.  Absent/
+            # None keeps the legacy shape.
+            import datetime as _dt
+
+            plain_bar = stored_str(raw_bar)
+            if plain_bar is None and type(raw_bar) not in (
+                    _dt.datetime, _dt.date, pd.Timestamp,
+                    np.datetime64):
+                return 0
             try:
-                stamp = pd.Timestamp(plain_bar)
-                if not pd.isna(stamp):
-                    aware = stamp if stamp.tzinfo is not None \
-                        else stamp.tz_localize("UTC")
-                    bar_ns = int(aware.tz_convert("UTC").value)
-            except Exception:  # noqa: BLE001 — legacy shape
-                bar_ns = None
+                stamp = pd.Timestamp(
+                    plain_bar if plain_bar is not None
+                    else raw_bar)
+                if pd.isna(stamp):
+                    return 0
+                aware = stamp if stamp.tzinfo is not None \
+                    else stamp.tz_localize("UTC")
+                bar_ns = int(aware.tz_convert("UTC").value)
+            except Exception:  # noqa: BLE001 — ambiguous bar
+                return 0
         seen: set[int] = set()
         for key, outcome in resolution.items():
             if stored_str(key) == "void":
@@ -1009,16 +1043,35 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # buried in an unknown/sample/pending sub-dict rode
         # into the next save exactly as a top-level one did.
         # Credential-shaped strings are redacted, never
-        # persisted verbatim (round9).
+        # persisted verbatim (round9).  Compound secret
+        # keys, secret-shaped keys, and split fragments
+        # joining to a credential statement are the same
+        # dress (round10).
         if depth > 20:
             return None
         if isinstance(value, dict):
-            return {k: ("<redacted>"
-                        if _secret_shaped(v) else
-                        _strip_value(v, depth + 1))
-                    for k, v in value.items()
-                    if not _self_certifying(k)}
+            out = {}
+            for k, v in value.items():
+                if _self_certifying(k) or _secret_shaped(k):
+                    continue
+                key_norm = metric_norm(k) or ""
+                if _secret_shaped(v) or (
+                        isinstance(v, str) and any(
+                            word in key_norm for word in (
+                                "apikey", "secret", "password",
+                                "passwd", "pwd", "token",
+                                "credential", "session",
+                                "cookie", "authorization",
+                                "bearer", "private"))):
+                    out[k] = "<redacted>"
+                else:
+                    out[k] = _strip_value(v, depth + 1)
+            return out
         if isinstance(value, list):
+            if value and all(
+                    isinstance(v, str) for v in value) \
+                    and _secret_shaped("".join(value)):
+                return ["<redacted>"]
             return [_strip_value(v, depth + 1) for v in value]
         return "<redacted>" if _secret_shaped(value) else value
 
@@ -1027,9 +1080,21 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
 
     def _identity(value):
         if isinstance(value, dict):
-            return tuple(sorted(
-                (str(k), _identity(v))
-                for k, v in value.items()))
+            items = []
+            for k, v in value.items():
+                if k == "bar_time" and isinstance(v, str):
+                    # Respelled clock, same bar (round10):
+                    # string identity made one sample two
+                    # contradictory statements and dropped
+                    # both; canonical identity dedupes it.
+                    stamp = _stamp_ok(v)
+                    if stamp is not None:
+                        items.append(
+                            (str(k), ("instant",
+                                      int(stamp.value))))
+                        continue
+                items.append((str(k), _identity(v)))
+            return tuple(sorted(items))
         if isinstance(value, list):
             return tuple(_identity(v) for v in value)
         return (type(value).__name__, repr(value))
@@ -1219,8 +1284,12 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     # variant) is not state, it is a claim, and it does not
     # ride into the next save as if the system stated it.
     for key, value in loaded.items():
-        if key not in state and not _self_certifying(key):
-            state[key] = _strip_value(value)
+        if key not in state and not _self_certifying(key) \
+                and not _secret_shaped(key):
+            # Strip with the key in context (round10): a
+            # compound secret key's plain value is the
+            # credential, however plain it reads alone.
+            state[key] = _strip_value({key: value})[key]
     return state, False
 
 

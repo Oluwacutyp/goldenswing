@@ -147,6 +147,22 @@ class HorizonScores:
             # bars the scorer never scored (round7).
             raise ValueError(
                 "HorizonScores series lengths disagree")
+        # Rank ordering must not reverse prob ordering: a
+        # lower prob cited top-1% while a higher prob cited
+        # bottom is incoherent (round10). Constant probs with
+        # reference-distribution ranks (fixture-blessed) and
+        # single bars state no ordering and pass.
+        for _p, _r in (("prob_up", "rank_up"),
+                       ("prob_dn", "rank_dn")):
+            _pv, _rv = getattr(self, _p), getattr(self, _r)
+            _ok = np.isfinite(_pv) & np.isfinite(_rv)
+            if _ok.sum() >= 2:
+                _order = np.argsort(_pv[_ok], kind="stable")
+                _ps, _rs = _pv[_ok][_order], _rv[_ok][_order]
+                _jump = np.diff(_ps) > 1e-9
+                if (_jump & (np.diff(_rs) < -1e-9)).any():
+                    raise ValueError(
+                        "HorizonScores rank reverses prob order")
 
     def rank(self, direction: int, t: int) -> float:
         if not _exact_int(direction) \
@@ -174,15 +190,19 @@ class ForecastTable:
         # as @1d) is dropped, never relabelled (round7).
         snap = stored_dict(self.scores) \
             if isinstance(self.scores, dict) else None
-        self.scores = {
-            h: HorizonScores(
-                horizon=hs.horizon, tag=hs.tag,
-                prob_up=hs.prob_up, prob_dn=hs.prob_dn,
-                rank_up=hs.rank_up, rank_dn=hs.rank_dn)
-            for h, hs in (snap or {}).items()
-            if isinstance(hs, HorizonScores)
-            and _exact_int(h) and _exact_int(hs.horizon)
-            and int(h) == int(hs.horizon)}
+        self.scores = {}
+        for h, hs in (snap or {}).items():
+            if not (isinstance(hs, HorizonScores)
+                    and _exact_int(h) and _exact_int(hs.horizon)
+                    and int(h) == int(hs.horizon)):
+                continue
+            try:
+                self.scores[h] = HorizonScores(
+                    horizon=hs.horizon, tag=hs.tag,
+                    prob_up=hs.prob_up, prob_dn=hs.prob_dn,
+                    rank_up=hs.rank_up, rank_dn=hs.rank_dn)
+            except ValueError:
+                continue  # mutated into incoherence: absent
 
     @property
     def horizons(self) -> tuple[int, ...]:
@@ -286,6 +306,24 @@ class MultiHorizonScorer:
         # model aliased across horizons cited @1d/@3d/@1w from a
         # single read (round8). First horizon wins, rest absent.
         bundle_model_ids: set[int] = set()
+        # Snapshot every horizon/direction member list and
+        # classes_ before any predict callback: a model
+        # flipping a sibling's classes_ (or removing it from
+        # the bundle) mid-scoring reversed/dropped its read
+        # (round10 TOCTOU).
+        _snap_members: dict[tuple[int, str], list] = {}
+        for _h, _entry in entries.items():
+            for _d in ("up", "dn"):
+                _models = _entry.get("models")
+                _models = next(
+                    (v for k, v in _models.items()
+                     if type(k) is str and k == _d), None) \
+                    if type(_models) is dict else None
+                _snap_members[(_h, _d)] = [
+                    (m, class_labels(
+                        getattr(m, "classes_", [0, 1])))
+                    for m in list(_models.values())] \
+                    if type(_models) is dict else []
         for h, entry in sorted(entries.items()):
             probs: dict[str, np.ndarray] = {}
             horizon_model_ids = bundle_model_ids
@@ -300,7 +338,7 @@ class MultiHorizonScorer:
                 ps = []
                 if type(models) is dict:
                     seen_models: set[int] = set()
-                    for m in models.values():
+                    for m, classes in _snap_members[(h, dname)]:
                         if id(m) in seen_models \
                                 or id(m) in horizon_model_ids:
                             # Aliased object weights once and
@@ -322,12 +360,6 @@ class MultiHorizonScorer:
                         if raw.dtype.kind not in "fiu":
                             continue  # bool/string proba: absent
                         proba = raw.astype(float)
-                        # Stored labels: float-fitted models
-                        # carry classes_ [0., 1.] and are the
-                        # honest ensemble; bool/str/lying
-                        # labels normalize to None (absent).
-                        classes = class_labels(getattr(
-                            m, "classes_", [0, 1]))
                         if classes is None:
                             continue  # lying class labels
                         if len(proba) == len(Xv) and proba_ok(

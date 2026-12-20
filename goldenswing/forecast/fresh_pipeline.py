@@ -127,6 +127,14 @@ def _key_norms(key) -> set:
         "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
         "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
         "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+        # Small-caps dress (round10): ᴘᴀꜱꜱ / ᴜᴘ / ʟɪᴠᴇ are
+        # PASS / UP / LIVE in a second alphabet.
+        "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+        "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+        "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+        "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+        "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+        "ˣ": "x",
     }
     leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
@@ -151,6 +159,29 @@ def _respelled_key(key, known) -> bool:
     for name in known:
         known_norms |= _key_norms(name)
     return bool(_key_norms(key) & known_norms)
+
+
+# Compound/synonym verdict vocabulary (round10): a second
+# statement of the live/pass/shadow claim beside the fields
+# the guards read ("is_live", "go_live", "approved",
+# "shadow_mode", small-caps PASS) is ambiguous evidence,
+# never decoration.  Exact producer keys are exempt at the
+# call site; only extras carrying these identities refuse.
+_SYNONYM_NORMS = {
+    "islive", "golive", "live", "approved", "cleared",
+    "shadowmode", "shadowoff", "gatepassed", "gatepass",
+    "pass", "passed", "verdict", "graduated", "withinband",
+    "passverdict", "promoted", "promotion",
+}
+
+
+def _synonym_extra(block, known=()) -> bool:
+    if type(block) is not dict:
+        return False
+    return any(
+        not (type(k) is str and k in known)
+        and bool(_key_norms(k) & _SYNONYM_NORMS)
+        for k in block)
 
 # ------------------------------------------------------------ regimes
 
@@ -220,6 +251,16 @@ def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
     median = atr_pct.rolling(500, min_periods=50).median()
     vol = np.where(np.isfinite(atr_pct) & np.isfinite(median),
                    np.where(atr_pct > median, 1, 0), -1)
+    if isinstance(index, pd.DatetimeIndex) and len(index):
+        # Future tape (round10): bars that have not happened
+        # state no regime, however clean their EMA dressing.
+        _aware = index if index.tz is not None \
+            else index.tz_localize("UTC")
+        _future = np.asarray(
+            _aware > pd.Timestamp.now(tz="UTC")
+            + pd.Timedelta(days=1))
+        trend = np.where(_future, 0, trend)
+        vol = np.where(_future, -1, vol)
     return pd.DataFrame(
         {"trend": pd.Series(trend, index=index),
          "vol": pd.Series(vol, index=index)})
@@ -879,7 +920,21 @@ def select_live(variants: dict) -> str | None:
         entry = variants.get(spec["name"])
         if type(entry) is not dict:
             continue
+        # Synonym verdict dress beside the stated verdict
+        # (round10) is a second live claim: refuse the
+        # variant rather than pick a winner.
+        if _synonym_extra(entry, {
+                "n_scored", "abstained", "fit_failures",
+                "auc_up", "auc_dn", "ece_up", "ece_dn",
+                "fired", "fired_up", "fired_dn", "hit_rate",
+                "base_up", "base_dn", "verdict"}):
+            continue
         verdict = entry.get("verdict") or {}
+        if type(verdict) is dict and _synonym_extra(
+                verdict, {"live_allowed", "status",
+                          "blockers", "gates",
+                          "gate_set_version", "system"}):
+            continue
         if type(verdict) is dict \
                 and verdict.get("live_allowed") is True \
                 and type(verdict.get("status")) is str \
@@ -1049,7 +1104,10 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
     # have not happened — a 2035 tape graded live on
     # perfect stated labels.  One block of clock/synthetic
     # headroom, never years.
-    _cap = pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=7)
+    # One day of clock headroom (round10, tightened from
+    # seven): a block whose label window ends six days out
+    # graded live on outcomes that have not happened.
+    _cap = pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1)
     _times_aware = times if times.tz is not None \
         else times.tz_localize("UTC")
     known &= np.asarray(

@@ -71,10 +71,15 @@ def detector_opinions(states: list[MarketState],
                       ) -> pd.DataFrame:
     """The detector's raw per-bar opinion: score (0 when it emits
     nothing at the bar), direction (+1/-1/0), sweep-reversal flag."""
-    if not isinstance(states, (list, tuple)):
-        raise ValueError(  # noqa: TRY004 — guard channel
+    if isinstance(states, (set, frozenset, str, bytes, dict)) \
+            or states is None:
+        raise ValueError(  # guard channel
             "detector_opinions: states not a list")
-    states = list(states)  # snapshot: flipping list TOCTOU
+    try:
+        states = list(states)  # snapshot once; generator ok
+    except TypeError:
+        raise ValueError(  # guard channel
+            "detector_opinions: states not a list") from None
     if len({id(s) for s in states if s is not None}) \
             != sum(1 for s in states if s is not None):
         # One state aliased as several bars minted independent
@@ -225,10 +230,18 @@ def build_feature_frame(states: list[MarketState],
     look-ahead guard) — a feature row built from a later state
     must not score as if it were the decision instant.
     """
-    if not isinstance(states, (list, tuple)):
-        raise ValueError(  # noqa: TRY004 — guard channel
+    if isinstance(states, (set, frozenset, str, bytes, dict)) \
+            or states is None:
+        # A set has no bar order (and crashed unhashable);
+        # a generator materializes once (round10).
+        raise ValueError(  # guard channel
             "build_feature_frame: states carry a corrupt entry")
-    states = list(states)  # snapshot once (round6 TOCTOU)
+    try:
+        states = list(states)  # snapshot once (round6 TOCTOU)
+    except TypeError:
+        raise ValueError(  # guard channel
+            "build_feature_frame: states carry a corrupt entry"
+        ) from None
     if len({id(s) for s in states}) != len(states):
         # One state object aliased as several bars (no index /
         # stamp to catch it) minted independent rows (round8).

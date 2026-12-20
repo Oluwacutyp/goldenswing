@@ -227,6 +227,10 @@ def fin(value: Any) -> float | None:
             # Masked is absent (round7): the hidden stored
             # value under the mask is not a measurement.
             return None
+        if value.dtype == np.longdouble and np.longdouble(
+                float(np.asarray(value).item())) \
+                != np.asarray(value).item():
+            return None
         out = float(np.asarray(value).item())
     elif isinstance(value, float):
         out = float.__float__(value)
@@ -236,6 +240,14 @@ def fin(value: Any) -> float | None:
         except OverflowError:
             return None
     elif isinstance(value, (np.floating, np.integer)):
+        # Foreign precision (round10): a longdouble a hair
+        # under a gate rounded up to it in float64.  A
+        # value float64 cannot state exactly is absent,
+        # never rounded across a threshold.
+        if isinstance(value, np.longdouble) and \
+                np.longdouble(float(np.asarray(value).item())) \
+                != value:
+            return None
         out = float(np.asarray(value).item())
     elif type(value) in (Decimal, Fraction):
         try:

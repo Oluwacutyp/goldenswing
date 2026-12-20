@@ -68,7 +68,7 @@ import pandas as pd
 
 from ._guard import count as _count_g
 from ._guard import fin as _fin2
-from ._guard import frame_arrays, label01
+from ._guard import frame_arrays, label01, stored_dict
 from ._guard import rank100 as _rank100_g
 from ._guard import unit as _unit_g
 from .calibration import band_for_rank
@@ -161,9 +161,14 @@ def _canonical_map(mapping: Any) -> dict[int, Any]:
     whole — one clock must not fake a split/agreement."""
     out: dict[int, Any] = {}
     ambiguous: set[int] = set()
-    if not isinstance(mapping, dict):
+    # Stored items only: a lying dict subclass whose items()
+    # forges horizons over an empty stored map rendered calls
+    # nothing stated (round10).
+    snap = stored_dict(mapping) if isinstance(
+        mapping, dict) else None
+    if snap is None:
         return out
-    for key, value in list(mapping.items()):
+    for key, value in snap.items():
         h = _canon_horizon(key)
         if h is None or h not in HORIZONS:
             continue
@@ -173,6 +178,80 @@ def _canonical_map(mapping: Any) -> dict[int, Any]:
             out[h] = value
     for h in ambiguous:
         del out[h]
+    return out
+
+
+_SMALLCAPS = str.maketrans(
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡʏᴢ",
+    "ABCDEFGHIJKLMNOPQRSTUVWYZ")
+
+
+def _respelled_horizons(mapping: Any) -> set[int]:
+    """Registered horizons stated under a synonym/compound key
+    ("72h", "3d", "1day", "h24") — present but respelled must
+    surface as unavailable, never silently drop the dissenting
+    clock (round10)."""
+    import re as _re
+    import unicodedata as _ud
+    snap = stored_dict(mapping) if isinstance(
+        mapping, dict) else None
+    if not snap:
+        return set()
+    out: set[int] = set()
+    for key in snap:
+        if _canon_horizon(key) is not None or type(key) is not str:
+            continue
+        norm = _ud.normalize("NFKC", key).translate(_SMALLCAPS)
+        norm = "".join(c for c in norm.lower() if c.isalnum())
+        h = None
+        m = _re.fullmatch(r"(\d+)(h|hr|hrs|hour|hours|b|bar|bars)",
+                          norm)
+        if m:
+            h = int(m.group(1))
+        elif _re.fullmatch(r"h\d+", norm):
+            h = int(norm[1:])
+        else:
+            m = _re.fullmatch(r"(\d+)(d|day|days)", norm)
+            if m:
+                h = int(m.group(1)) * 24
+            elif norm in ("day", "oneday"):
+                h = 24
+            elif norm in ("week", "oneweek"):
+                h = 168
+        if h in HORIZONS:
+            out.add(h)
+    return out
+
+
+def _snapshot_samples(samples: Any) -> list[dict]:
+    """Materialize the sample container ONCE, stored items only.
+
+    A generator was exhausted by the band pool, leaving the
+    prior pool empty and inflating calibrated probabilities;
+    build_outlook dropped generator samples whole. A lying
+    sample dict flipped its return between estimation and
+    probabilities. Set/frozenset of dicts is unhashable junk;
+    dict/str containers state no samples."""
+    if samples is None or isinstance(samples, (dict, str, bytes)):
+        return []
+    try:
+        items = list(samples)
+    except TypeError:
+        return []
+    out = []
+    _seen: dict[int, dict] = {}
+    for s in items:
+        if not isinstance(s, dict):
+            continue
+        if id(s) in _seen:
+            # Same object aliased N times stays ONE snapshot
+            # object, so _dedupe_pool still counts it once.
+            out.append(_seen[id(s)])
+            continue
+        snap = stored_dict(s)
+        if snap is not None:
+            _seen[id(s)] = snap
+            out.append(snap)
     return out
 
 
@@ -198,14 +277,28 @@ def _clean_text(value, limit=80) -> str:
     # "TAKE LONG NOW api_key=..." onto the forecast card,
     # which is explicitly not a trade signal.
     import re as _re
+    import unicodedata as _ud
+    # Small-caps / NBSP / compound dress (round10): normalize
+    # before checking, render the cleaned stored text.
+    first = _ud.normalize("NFKC", first).translate(_SMALLCAPS)
+    first = first.replace("\u00a0", " ")
     dress = _re.search(
-        r"(?i)\b(take|buy|sell)\s+(long|short|now)\b"
-        r"|\bguaranteed\s+(profit|win)\b", first)
+        r"(?i)\b(take|buy|sell|go|enter|open|place)"
+        r"[\s\-_/]+(long|short|now)\b"
+        r"|\b(long|short)[\s\-_/]+now\b"
+        r"|\bguaranteed[\s\-_/]+(profit|win)\b", first)
     if dress:
-        first = first[:dress.start()].rstrip(" ·-")
+        first = first[:dress.start()].rstrip(" \u00b7-")
     first = _re.sub(
-        r"(?i)\b(api[_-]?key|secret|token|password|passwd"
-        r"|authorization|bearer)\b\s*[:=]?\s*\S+",
+        r"(?i)\bbasic\s+[A-Za-z0-9+/=_-]{8,}",
+        "[redacted]", first)
+    first = _re.sub(
+        r"(?i)\b(api[\s\-_]?key|access[\s\-_]?token"
+        r"|auth[\s\-_]?token|client[\s\-_]?secret"
+        r"|private[\s\-_]?key|secret[\s\-_]?key|secret|token"
+        r"|password|passwd|pwd|authorization|bearer|cookie"
+        r"|session(?:id|[\s\-_]?(?:id|key|token))?)"
+        r"\b\s*(?:is|:|=)?\s*\S+",
         "[redacted]", first)
     first = _re.sub(
         r"\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}"
@@ -253,6 +346,15 @@ def forward_outcomes(h1: pd.DataFrame, horizon: int) -> dict:
             return empty
     horizon = h
     arrays, sound = frame_arrays(h1)
+    if arrays is not None:
+        _closes = arrays["close"]
+        _finite = _closes[np.isfinite(_closes)]
+        _med = float(np.median(_finite)) if len(_finite) else 0.0
+        if not len(_finite) or _med <= 0 or not (
+                0.5 <= float(_finite[-1]) / _med <= 2.0):
+            # Spliced foreign-scale tail on a gold tape minted
+            # -99% forward returns (round10).
+            return empty
     if arrays is None:
         return empty
     close, high, low = arrays["close"], arrays["high"], arrays["low"]
@@ -316,9 +418,8 @@ def _dedupe_pool(pool: list[dict]) -> list[dict]:
 def _horizon_pool(samples: list, horizon: int) -> list[dict]:
     """Every resolved sample at this horizon, any band — the
     unconditional base rate the shrunk probabilities pull toward."""
-    return _dedupe_pool([s for s in samples or []
-                         if isinstance(s, dict)
-                         and _sample_horizon(s, horizon)])
+    return _dedupe_pool([s for s in _snapshot_samples(samples)
+                         if _sample_horizon(s, horizon)])
 
 
 def _band_pool(samples: list, horizon: int, dom_dir: str,
@@ -328,9 +429,8 @@ def _band_pool(samples: list, horizon: int, dom_dir: str,
     sample.  A sample's own dominant side is recomputed from its
     journaled ranks, so the conditioning is exactly the state's."""
     pool: list[dict] = []
-    for s in samples or []:
-        if not isinstance(s, dict) \
-                or not _sample_horizon(s, horizon):
+    for s in _snapshot_samples(samples):
+        if not _sample_horizon(s, horizon):
             continue
         d, r = _dominant(s.get("up"), s.get("dn"))
         if d == dom_dir and r is not None \
@@ -369,6 +469,20 @@ def _disagreement(model_probs: Any, horizon: int) -> float | None:
     if type(entry) is not dict:
         return None
     ups, dns = entry.get("up"), entry.get("dn")
+    # Generator containers materialize once; a set loses the
+    # up/dn pairing and states no disagreement (round10).
+    if not isinstance(ups, (list, tuple, set, frozenset, str,
+                            bytes, dict)) and ups is not None:
+        try:
+            ups = list(ups)
+        except TypeError:
+            ups = None
+    if not isinstance(dns, (list, tuple, set, frozenset, str,
+                            bytes, dict)) and dns is not None:
+        try:
+            dns = list(dns)
+        except TypeError:
+            dns = None
     if type(ups) not in (list, tuple) \
             or type(dns) not in (list, tuple) \
             or ups is dns \
@@ -406,7 +520,9 @@ def _probs_ok(probs: Any) -> bool:
         return False
     vals = [_unit(probs.get(k)) for k in ("up", "dn", "neutral")]
     if any(v is None for v in vals) \
-            or abs(sum(vals) - 1.0) > 0.01:
+            or abs(sum(vals) - 1.0) > 0.002:
+        # 0.6+0.3+0.109 passed the old 0.01 slack and printed
+        # 60+30+11=101% (round10); producers round to 4dp.
         return False
     # Half a large-move pair is a producer shape (one race
     # thin); rendering guards the pair before printing.
@@ -416,7 +532,7 @@ def _probs_ok(probs: Any) -> bool:
             return False
     lu, ld = probs.get("large_up"), probs.get("large_dn")
     if lu is not None and ld is not None \
-            and _unit(lu) + _unit(ld) > 1.01:
+            and _unit(lu) + _unit(ld) > 1.002:
         return False  # mutually exclusive races, sum > 1
     # Calibrated on zero/thin evidence is a claim, not a
     # measurement: the trust floor applies to the stated n too.
@@ -521,7 +637,7 @@ def _shadow_ok(shadow: Any) -> bool:
         return False
     vals = [_unit(shadow.get(k)) for k in ("up", "dn", "neutral")]
     if any(v is None for v in vals) \
-            or abs(sum(vals) - 1.0) > 0.01:
+            or abs(sum(vals) - 1.0) > 0.002:
         return False
     for k in ("large_up", "large_dn"):
         v = shadow.get(k)
@@ -558,6 +674,45 @@ def _graduation_ok(entry: dict) -> bool:
                 or ece is None or max_ece is None
                 or not 0.0 <= ece <= 1.0
                 or not 0.0 < max_ece <= 1.0 or ece > max_ece)
+
+
+def _clean_stamp(v):
+    """A version/stamp the writer can produce: short identifier
+    charset or a parseable timestamp; secret dress is absent
+    from the stored record, not just the card (round10)."""
+    if type(v) is not str or not v or len(v) > 64:
+        return None
+    import re as _re
+    if _re.match(r"(?i)(sk-|ghp_|github_pat_|akia|xox[baprs]-"
+                 r"|eyj|api[_-]?key|secret|token|password)", v):
+        return None
+    if _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+\-]*", v) \
+            and (any(c in v for c in "._-") or len(v) <= 12):
+        return v
+    try:
+        ts = pd.Timestamp(v)
+    except Exception:  # noqa: BLE001
+        return None
+    return v if not pd.isna(ts) else None
+
+
+def _sanitize_record(value, depth=0):
+    """Deep-copy evidence for the journal with every string
+    cleaned: a secret nested in graduation/battery evidence
+    rode the stored record whole (round10)."""
+    if depth > 6:
+        return None
+    if type(value) is dict:
+        return {k: _sanitize_record(v, depth + 1)
+                for k, v in value.items()
+                if type(k) is str}
+    if type(value) in (list, tuple):
+        return [_sanitize_record(v, depth + 1) for v in value]
+    if type(value) is str:
+        return _clean_text(value, 200)
+    if type(value) in (int, float, bool) or value is None:
+        return value
+    return None
 
 
 def _apply_trained(out: dict, entry: dict | None,
@@ -614,12 +769,11 @@ def _apply_trained(out: dict, entry: dict | None,
                     _is(_bar.get("side"), "dn")
                     and not _bf < close_v - 0.05 < _ba - 0.1):
                 effective = False
-    def _meta_text(v):
-        return v if type(v) is str else None
     out["trained"] = {
-        "version": _meta_text(meta.get("version")),
-        "trained_at": _meta_text(meta.get("trained_at")),
-        "trained_through": _meta_text(meta.get("trained_through")),
+        "version": _clean_stamp(meta.get("version")),
+        "trained_at": _clean_stamp(meta.get("trained_at")),
+        "trained_through": _clean_stamp(
+            meta.get("trained_through")),
         "graduated": effective,
         # Completion-04: the graduation EVIDENCE rides the record
         # — the live book's numbers behind the verdict (n / ECE /
@@ -628,8 +782,8 @@ def _apply_trained(out: dict, entry: dict | None,
         # standing (a firm outside_band block names itself here).
         # A record that says "graduated" (or not) without its
         # evidence is a claim; with it, it is a measurement.
-        "graduation": copy.deepcopy(entry.get("graduation")),
-        "battery": copy.deepcopy(entry.get("battery")),
+        "graduation": _sanitize_record(entry.get("graduation")),
+        "battery": _sanitize_record(entry.get("battery")),
     }
     if entry.get("graduated") is True and not effective:
         out["trained"]["rejected_reason"] = (
@@ -640,6 +794,11 @@ def _apply_trained(out: dict, entry: dict | None,
         # not rewrite the validated outlook (aliasing, round6).
         for key, value in copy.deepcopy(fields).items():
             out[key] = value
+        if type(out.get("scenario")) is str:
+            out["scenario"] = _clean_text(out["scenario"], 200)
+        for _stamp in ("trained_at", "train_window"):
+            if _stamp in out:
+                out[_stamp] = _clean_stamp(out[_stamp])
         out["disagreement"] = disagreement
     elif _shadow_ok(entry.get("shadow")):
         out["trained_shadow"] = copy.deepcopy(entry["shadow"])
@@ -656,7 +815,8 @@ def horizon_outlook(*, horizon: int, up_rank: float | None,
     runner supplies one."""
     out = _horizon_outlook_f1(
         horizon=horizon, up_rank=up_rank, dn_rank=dn_rank,
-        close=close, atr=atr, samples=samples, h1=h1,
+        close=close, atr=atr,
+        samples=_snapshot_samples(samples), h1=h1,
         disagreement=disagreement)
     _apply_trained(out, trained_entry, close=close)
     return out
@@ -983,13 +1143,14 @@ def build_outlook(*, ranks: dict, close: float | None,
     expiry: dict[str, Any] = {}
     # Snapshot mutable inputs once: a flipping dict/list must
     # not state one thing at validation and another at use.
-    ranks = dict(ranks) if isinstance(ranks, dict) else {}
-    samples = list(samples) if isinstance(
-        samples, (list, tuple)) else []
-    if type(model_version) is not str:
-        model_version = None
-    if type(feature_set) is not str:
-        feature_set = None
+    ranks = stored_dict(ranks) if isinstance(
+        ranks, dict) else None
+    ranks = ranks or {}
+    # Generator samples materialize once (round10); stored
+    # sample items only.
+    samples = _snapshot_samples(samples)
+    model_version = _clean_stamp(model_version)
+    feature_set = _clean_stamp(feature_set)
     created_invalid = created not in (None, "") \
         and type(created) is not str
     if type(created) is not str:
@@ -1126,11 +1287,28 @@ def build_outlook(*, ranks: dict, close: float | None,
     if enforce is not None and data_cutoff in (None, ""):
         cutoff = None  # expiry keys on the explicit cutoff
     rank_map = _canonical_map(ranks)
-    for h in sorted(rank_map):
-        pair = rank_map[h]
+    _respelled = _respelled_horizons(ranks) | _respelled_horizons(
+        (trained or {}).get("horizons")
+        if type(trained) is dict else None)
+    for h in sorted(set(rank_map) | _respelled):
+        pair = rank_map.get(h)
         pair = pair if type(pair) is dict else {}
         entry = trained_horizons.get(h)
-        if cutoff_invalid:
+        if h in _respelled:
+            # Synonym/compound horizon key: the clock is
+            # present but respelled — unavailable naming it,
+            # never silently dropped (round10).
+            ho = horizon_outlook(
+                horizon=h, up_rank=None, dn_rank=None,
+                close=close, atr=None, samples=[], h1=None,
+                disagreement=None)
+            ho["unavailable_reason"] = (
+                "respelled horizon key — estimation refused")
+            ho["probabilities"] = {
+                "state": "uncalibrated",
+                "reason": "respelled horizon key"}
+            horizons[str(h)] = ho
+        elif cutoff_invalid:
             ho = horizon_outlook(
                 horizon=h, up_rank=None, dn_rank=None, close=close,
                 atr=None, samples=[], h1=None, disagreement=None)
@@ -1153,8 +1331,9 @@ def build_outlook(*, ranks: dict, close: float | None,
                  if _is(ho.get("method"), TRAINED_METHOD)]
     block: dict[str, Any] = {
         "method": TRAINED_METHOD if graduated else OUTLOOK_METHOD,
-        "created": created,
-        "data_cutoff": data_cutoff,
+        "created": _clean_stamp(created),
+        "data_cutoff": _clean_stamp(data_cutoff)
+        if type(data_cutoff) is str else None,
         "model_version": model_version,
         "feature_set": feature_set,
         "interval_coverage": INTERVAL_COVERAGE,
@@ -1167,13 +1346,10 @@ def build_outlook(*, ranks: dict, close: float | None,
     }
     if type(trained) is dict and trained:
         block["trained"] = {
-            "version": trained.get("version")
-            if type(trained.get("version")) is str else None,
-            "trained_at": trained.get("trained_at")
-            if type(trained.get("trained_at")) is str else None,
-            "trained_through": trained.get("trained_through")
-            if type(trained.get("trained_through")) is str
-            else None,
+            "version": _clean_stamp(trained.get("version")),
+            "trained_at": _clean_stamp(trained.get("trained_at")),
+            "trained_through": _clean_stamp(
+                trained.get("trained_through")),
             "graduated_horizons": graduated,
         }
     return block
@@ -1273,12 +1449,20 @@ def horizon_line(tag: str, ho: dict,
     probs = ho.get("probabilities") if type(
         ho.get("probabilities")) is dict else {}
     if _is(probs.get("state"), "calibrated") and _probs_ok(probs):
-        line += (f" · P up {probs['up']:.0%} · dn {probs['dn']:.0%} "
-                 f"· flat {probs['neutral']:.0%}")
+        def _pct(v):
+            # 0.995 printed "100%" certainty, 0.003 printed
+            # "0%" impossibility (round10): a non-extreme
+            # probability never prints as either extreme.
+            n = round(float(v) * 100)
+            return max(1, min(99, n)) if 0.0 < float(v) < 1.0 \
+                else n
+        line += (f" · P up {_pct(probs['up'])}% "
+                 f"· dn {_pct(probs['dn'])}% "
+                 f"· flat {_pct(probs['neutral'])}%")
         if probs.get("large_up") is not None \
                 and probs.get("large_dn") is not None:
-            line += (f" · large-up {probs['large_up']:.0%} / "
-                     f"large-dn {probs['large_dn']:.0%}")
+            line += (f" · large-up {_pct(probs['large_up'])}% / "
+                     f"large-dn {_pct(probs['large_dn'])}%")
         line += f" (n={probs['n']})"
     # D5: ensemble disagreement — the spread across the models,
     # or its honest absence when only aggregate ranks exist.
@@ -1302,12 +1486,19 @@ def horizon_line(tag: str, ho: dict,
     if type(scenario) is str and scenario:
         line += f" · {_clean_text(scenario, 200)}"
         inv = _f(ho.get("invalidation"))
+        _spot = _f(close)
         if inv is not None and inv > 0 and (
+                0.5 * _nums[0] <= inv <= 2.0 * _nums[0]) and (
                 (_is(ho.get("direction"), "UP")
-                 and inv < _nums[0])
+                 and inv < _nums[0]
+                 and (_spot is None or inv < _spot))
                 or (_is(ho.get("direction"), "DOWN")
-                    and inv > _nums[0])
+                    and inv > _nums[0]
+                    and (_spot is None or inv > _spot))
                 or _is(ho.get("direction"), "NEUTRAL")):
+            # Foreign-scale (1.08) or already-crossed
+            # invalidation is not a level on this instrument
+            # (round10).
             line += f" · invalidates at {inv:,.1f}"
     return line
 
@@ -1559,11 +1750,11 @@ def _record_line(outlook: dict) -> str | None:
                 f"{tag_for(h)} {_clean_text(value)}")
     if exp_parts:
         parts.append("expires " + " · ".join(exp_parts))
-    ver = outlook.get("model_version")
-    feat = outlook.get("feature_set")
+    ver = _clean_stamp(outlook.get("model_version"))
+    feat = _clean_stamp(outlook.get("feature_set"))
     if ver or feat:
-        parts.append("model " + (_clean_text(ver) if ver else "?")
-                     + (f" ({_clean_text(feat)})" if feat else ""))
+        parts.append("model " + (ver if ver else "?")
+                     + (f" ({feat})" if feat else ""))
     if not parts:
         return None
     return "record: " + " · ".join(parts)
@@ -1583,6 +1774,8 @@ def render_card(*, close: float | None, bar_time: Any,
     the footer."""
     lines = ["🔮 FORECAST — not a trade signal, not an order"]
     close_v = _f(close)
+    if close_v is not None and close_v < 100.0:
+        close_v = None  # foreign-scale quote is not XAUUSD
     head = f"XAUUSD {close_v:,.1f} @ {_clean_text(bar_time)}" \
         if close_v is not None and close_v > 0 \
         else f"XAUUSD @ {_clean_text(bar_time)}"
@@ -1605,7 +1798,13 @@ def render_card(*, close: float | None, bar_time: Any,
                  f"@{tag_for(head_h)}")
     lines.append(head)
     any_uncalibrated = False
-    for h in sorted(cmap):
+    for h in sorted(set(cmap) | _respelled_horizons(horizons)):
+        if h not in cmap:
+            lines.append(
+                f"{tag_for(h)} outlook unavailable — "
+                "respelled horizon key")
+            any_uncalibrated = True
+            continue
         ho = cmap[h] if type(cmap[h]) is dict else {}
         lines.append(horizon_line(tag_for(h), ho, close=close_v))
         probs = ho.get("probabilities") if type(
@@ -1664,7 +1863,12 @@ def render_status_lines(outlook: dict) -> list[str]:
     horizons = outlook.get("horizons") if type(outlook) is dict \
         else {}
     cmap = _canonical_map(horizons)
-    for h in sorted(cmap):
+    for h in sorted(set(cmap) | _respelled_horizons(horizons)):
+        if h not in cmap:
+            lines.append(
+                f"    {tag_for(h)} outlook unavailable — "
+                "respelled horizon key")
+            continue
         lines.append("    " + horizon_line(tag_for(h), cmap[h]))
     split = contradiction_line(horizons)
     if split:

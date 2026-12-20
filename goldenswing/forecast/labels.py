@@ -139,6 +139,15 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
         if median < 3300.0 or median > 4 * 3600.0 \
                 or float(np.mean(gaps < 3300.0)) > 0.02:
             return out
+    if not isinstance(index, pd.DatetimeIndex) \
+            and not (pd.api.types.is_numeric_dtype(
+                index.dtype)
+                and not pd.api.types.is_bool_dtype(
+                    index.dtype)):
+        # String/period/timedelta indexes (round10) state
+        # no verifiable H1 chronology: reversed string
+        # stamps labelled from the past.
+        return out
     if pd.api.types.is_numeric_dtype(index.dtype) \
             and not pd.api.types.is_bool_dtype(index.dtype) \
             and len(index) > 1:
@@ -162,9 +171,23 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
     high, low, close = arrays["high"], arrays["low"], arrays["close"]
     # Prefix count of corrupt bars: window (t, t+h] sound iff 0.
     corrupt = np.concatenate([[0], np.cumsum(~sound)])
+    _future_cap = None
+    if isinstance(index, pd.DatetimeIndex) and len(index):
+        import datetime as _dt
+        _future_cap = pd.Timestamp(
+            _dt.datetime.now(_dt.timezone.utc)) \
+            + pd.Timedelta(days=1)
     for t in range(n):
         if t + h > n - 1:
             break                      # no full window ahead: unknown
+        if _future_cap is not None:
+            _end = index[t + h]
+            _end = _end if _end.tzinfo is not None \
+                else _end.tz_localize("UTC")
+            if _end > _future_cap:
+                # Future tape (round10): the outcome window
+                # has not happened; label unknown.
+                continue
         a = atr_arr[t]
         if not np.isfinite(a) or a <= 0 or not sound[t]:
             continue

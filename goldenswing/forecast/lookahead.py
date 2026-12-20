@@ -62,12 +62,12 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     if isinstance(as_of, (bool, int, float, np.integer,
                           np.floating, np.bool_)):
         raise ValueError(  # noqa: TRY004 — guard channel
-            f"look-ahead guard: as_of {as_of!r} is not a "
+            "look-ahead guard: as_of is not a "
             f"timestamp for {what} — an epoch number admits "
             "nothing")
     if not _exact_stamp(as_of):
         raise ValueError(
-            f"look-ahead guard: as_of {as_of!r} is not a "
+            "look-ahead guard: as_of is not a "
             f"timestamp for {what}")
     plain_as_of = stored_str(as_of)
     try:
@@ -75,7 +75,7 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
             plain_as_of if plain_as_of is not None else as_of)
     except Exception as exc:
         raise ValueError(
-            f"look-ahead guard: unparseable as_of {as_of!r} "
+            "look-ahead guard: unparseable as_of "
             f"for {what}") from exc
     if pd.isna(cutoff):
         raise ValueError(
@@ -130,7 +130,7 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
                            np.floating, np.bool_)) \
                 or not _exact_stamp(ts):
             raise ValueError(
-                f"look-ahead guard: timestamp {ts!r} in {what} "
+                f"look-ahead guard: timestamp in {what} "
                 "is not a timestamp")
         plain_ts = stored_str(ts)
         try:
@@ -138,8 +138,8 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
                 plain_ts if plain_ts is not None else ts)
         except Exception as exc:
             raise ValueError(
-                f"look-ahead guard: unparseable timestamp "
-                f"{ts!r} in {what}") from exc
+                "look-ahead guard: unparseable timestamp "
+                f"in {what}") from exc
         if pd.isna(stamp):
             raise ValueError(
                 f"look-ahead guard: NaT timestamp in {what} — "

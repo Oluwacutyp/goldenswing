@@ -175,6 +175,14 @@ def _key_norms(key) -> set:
         "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
         "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
         "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+        # Small-caps dress (round10): ᴘᴀꜱꜱ / ᴜᴘ / ʟɪᴠᴇ are
+        # PASS / UP / LIVE in a second alphabet.
+        "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+        "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+        "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+        "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+        "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+        "ˣ": "x",
     }
     leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
@@ -199,6 +207,29 @@ def _respelled_key(key, known) -> bool:
     for name in known:
         known_norms |= _key_norms(name)
     return bool(_key_norms(key) & known_norms)
+
+# Compound/synonym verdict vocabulary (round10): a second
+# statement of the live/pass/shadow claim beside the fields
+# the guards read ("is_live", "go_live", "approved",
+# "shadow_mode", small-caps PASS) is ambiguous evidence,
+# never decoration.  Exact producer keys are exempt at the
+# call site; only extras carrying these identities refuse.
+_SYNONYM_NORMS = {
+    "islive", "golive", "live", "approved", "cleared",
+    "shadowmode", "shadowoff", "gatepassed", "gatepass",
+    "pass", "passed", "verdict", "graduated", "withinband",
+    "passverdict", "promoted", "promotion",
+}
+
+
+def _synonym_extra(block, known=()) -> bool:
+    if type(block) is not dict:
+        return False
+    return any(
+        not (type(k) is str and k in known)
+        and bool(_key_norms(k) & _SYNONYM_NORMS)
+        for k in block)
+
 
 def pd_isna(value) -> bool:
     import pandas as _pd
@@ -458,7 +489,8 @@ def _respelled_in(block: dict, known: set) -> bool:
     block (round7): "DIRECTION" beside direction, "STATE"
     beside state — a second statement the scorer never
     read.  The block is ambiguous evidence."""
-    return any(_respelled_key(k, known) for k in block)
+    return any(_respelled_key(k, known) for k in block) \
+        or _synonym_extra(block, known)
 
 
 def _triple_ok(block: dict) -> bool:
@@ -492,16 +524,11 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
     shape honestly (forecasts seen, without outlook, bars never
     reconciled, horizons not yet resolved), in S4's
     pairs/pending spirit: pending is reported, never scored."""
+    # Stored sequence only (round10): a generator/set that
+    # truncates or reorders hid the failing records behind
+    # the scored prefix; the journal of record is a list.
     snap = stored_list(records)
-    if snap is not None:
-        records = snap
-    elif records is None or isinstance(records, (str, bytes, dict)):
-        records = []
-    else:
-        try:
-            records = list(records)
-        except TypeError:
-            records = []
+    records = snap if snap is not None else []
     # Stored snapshots throughout: dict/list/str hooks claim
     # a forecast/calibrated/UP statement over stored evidence
     # that says otherwise; the stored text is the record.
@@ -671,8 +698,11 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                     else _bar_ts.tz_localize("UTC")
                 _now = _pd2.Timestamp(
                     _dt2.datetime.now(_dt2.timezone.utc))
+                # One hour of clock skew (round10), not a
+                # day: an outcome window that has not
+                # elapsed is from the future.
                 if _bar_aware + _pd2.Timedelta(hours=horizon) \
-                        > _now + _pd2.Timedelta(days=1):
+                        > _now + _pd2.Timedelta(hours=1):
                     n_unresolved += 1
                     continue
             except Exception:  # noqa: BLE001
@@ -1339,6 +1369,26 @@ def _head_to_head(cells: dict[str, dict]) -> dict[str, Any]:
     return out
 
 
+def _producer_note() -> str:
+    return (
+        "Measurement only — this battery promotes nothing "
+        "and no order, sizing or risk path reads it. Since "
+        "completion-04 the graduation path reads its summary "
+        "for exactly one purpose: a FIRM outside_band "
+        "verdict for the trained method holds that horizon's "
+        "graduation in shadow until a later battery clears "
+        "it (the battery can withhold, never grant). "
+        "Probabilities are scored only where "
+        "they were stated as calibrated at the time; the "
+        "trained shadow series is measured separately and "
+        "never enters a verdict. The holdout (final "
+        f"{int(HOLDOUT_FRAC * 100)}% of scored bars) was "
+        "scored once with the same stated bands; every "
+        "band is a constant fixed in code, and volatility "
+        "split edges were fixed on the evaluation segment "
+        "only.")
+
+
 def validate(records: list[dict], *,
              malformed: int = 0,
              journal_records: int | None = None) -> dict[str, Any]:
@@ -1351,16 +1401,11 @@ def validate(records: list[dict], *,
     reporting the real journal size.  Defaults to ``len(records)``
     when the caller really did pass the whole journal.
     """
+    # Stored sequence only (round10): a generator/set that
+    # truncates or reorders hid the failing records behind
+    # the scored prefix; the journal of record is a list.
     snap = stored_list(records)
-    if snap is not None:
-        records = snap
-    elif records is None or isinstance(records, (str, bytes, dict)):
-        records = []
-    else:
-        try:
-            records = list(records)
-        except TypeError:
-            records = []
+    records = snap if snap is not None else []
     rows, coverage = build_scored_rows(records)
     segments, boundary = _split_segments(rows)
     edges = _vol_edges(segments["eval"])
@@ -1416,23 +1461,7 @@ def validate(records: list[dict], *,
             "point_skill_max": POINT_SKILL_MAX,
             "large_call_p": LARGE_CALL_P,
         },
-        "note": (
-            "Measurement only — this battery promotes nothing "
-            "and no order, sizing or risk path reads it. Since "
-            "completion-04 the graduation path reads its summary "
-            "for exactly one purpose: a FIRM outside_band "
-            "verdict for the trained method holds that horizon's "
-            "graduation in shadow until a later battery clears "
-            "it (the battery can withhold, never grant). "
-            "Probabilities are scored only where "
-            "they were stated as calibrated at the time; the "
-            "trained shadow series is measured separately and "
-            "never enters a verdict. The holdout (final "
-            f"{int(HOLDOUT_FRAC * 100)}% of scored bars) was "
-            "scored once with the same stated bands; every "
-            "band is a constant fixed in code, and volatility "
-            "split edges were fixed on the evaluation segment "
-            "only."),
+        "note": _producer_note(),
     }
 
 
@@ -1457,7 +1486,11 @@ def _verdict_slice(verdict) -> dict | None:
     (empty exactly when within_band). A forged within_band on
     n=0 with fails riding along wins nothing."""
     verdict = stored_dict(verdict)
-    if verdict is None:
+    if verdict is None or _synonym_extra(verdict, {
+            "state", "firm", "segment", "n", "fails",
+            "unmeasured"}):
+        # Synonym verdict dress (round10) beside the slice
+        # is a second claim: it crowns nobody.
         return None
     state = stored_str(verdict.get("state"))
     firm = verdict.get("firm")
@@ -1706,17 +1739,22 @@ def _usd(value: Any) -> str:
 
 
 def _pct(value: Any) -> str:
-    # One decimal (round9): 50.5% dressed as 51% crossed
-    # the chance line in print while failing it in fact.
+    # Truncated, never rounded up (round10): 49.96% printed
+    # 50.0% crossed the chance line in print only.
     v = _safe_num(value, 0.0, 1.0)
-    return "—" if v is None else f"{v * 100:.1f}%"
+    if v is None:
+        return "—"
+    return f"{math.floor(v * 1000) / 10:.1f}%"
 
 
 def _num(value: Any, nd: int = 3) -> str:
-    # Three decimals (round9): coverage 0.795 / ECE 0.1049
-    # dressed as 0.80 / 0.10 at two decimals.
+    # Truncated toward zero (round10): ECE 0.1049 printed
+    # 0.105 / coverage dressed past its band in print only.
     v = _safe_num(value, -1e12, 1e12)
-    return "—" if v is None else f"{v:.{nd}f}"
+    if v is None:
+        return "—"
+    scale = 10 ** nd
+    return f"{math.trunc(v * scale) / scale:.{nd}f}"
 
 
 def _verdict_line(cell: dict) -> str:
@@ -1868,7 +1906,7 @@ def _render_shape_ok(result) -> bool:
         "dn-dominant", "up", "dn", "neutral", "ece",
         "point_skill"}
 
-    def walk(value, depth):
+    def walk(value, depth, key=None):
         if depth > 12:
             return False
         if type(value) is dict:
@@ -1879,18 +1917,27 @@ def _render_shape_ok(result) -> bool:
                             r"(12|24|72|168|360)"
                             r"(\|(f1-empirical|f2-trained))?", k)):
                     return False
-                if not walk(v, depth + 1):
+                if not walk(v, depth + 1, k):
                     return False
             return True
         if type(value) in (list, tuple):
-            return all(walk(v, depth + 1) for v in value)
+            return all(walk(v, depth + 1, key)
+                       for v in value)
         if type(value) is str:
+            # Note/date dress (round10): a secret appended
+            # to the producer note or behind a date prefix
+            # rendered verbatim.  The note is the producer's
+            # exact sentence; a date string is a strict
+            # stamp in the boundary slot only.
+            if key == "note" and depth == 1:
+                return value == _producer_note()
+            if key == "holdout_boundary":
+                return bool(_re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}"
+                    r"(:\d{2}(\.\d+)?)?"
+                    r"(\+00:00|Z)?)?", value))
             return value in vocab or bool(_re.fullmatch(
-                r"\d\.\d-\d\.\d", value)) or bool(
-                _re.fullmatch(
-                    r"\d{4}-\d{2}-\d{2}.*", value)
-                and len(value) <= 64) or value.startswith(
-                "Measurement only")
+                r"\d\.\d-\d\.\d", value))
         if type(value) is bool or value is None:
             return True
         if type(value) in (int, float):

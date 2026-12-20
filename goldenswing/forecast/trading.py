@@ -113,6 +113,16 @@ def gate_test(df: pd.DataFrame, signals: list[GoldenSignal],
     the full-window book uses ``full_years``; the OOF-restricted books
     use ``oof_years`` (their own span) — returns/DD are unaffected."""
     outcomes = []
+    # Snapshot the signal container once; a generator/set
+    # must not truncate the book mid-test (round10).
+    if isinstance(signals, (str, bytes, dict)) \
+            or signals is None:
+        signals = []
+    else:
+        try:
+            signals = list(signals)
+        except TypeError:
+            signals = []
     for sig in signals:
         o = simulate_signal_v2(df, sig)
         if o is not None:
@@ -252,7 +262,11 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
         d = 1 if pu > pdn else -1
         a = atr_arr[t]
         if not sound[t] or not np.isfinite(a) or a <= 0 \
-                or not np.isfinite(close[t]) or close[t] <= 0:
+                or not np.isfinite(close[t]) or close[t] <= 0 \
+                or close[t] < 100.0 \
+                or not 0.5 <= close[t] / _med <= 2.0:
+            # Spliced foreign-scale bar on a gold tape minted
+            # an alert at EURUSD levels (round10).
             continue
         with np.errstate(over="ignore", invalid="ignore"):
             invalidation = close[t] - d * adv_mult * a

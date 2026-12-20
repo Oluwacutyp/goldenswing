@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 
@@ -73,7 +75,16 @@ class GateSet:
         # only — a lying __float__ cannot claim a floor it
         # does not store.
         def _rate(name, floor, ceiling):
-            v = _fin(getattr(self, name))
+            raw = getattr(self, name)
+            v = _fin(raw)
+            # Exact numerics compare exact (round10): a
+            # Decimal a hair under the floor rounded to the
+            # floor in float and loosened the contract.
+            if type(raw) in (Decimal, Fraction) and not (
+                    Fraction(Decimal(str(floor)))
+                    <= Fraction(raw)
+                    <= Fraction(Decimal(str(ceiling)))):
+                v = None
             if v is None or not floor <= v <= ceiling:
                 raise ValueError(
                     f"GateSet.{name} loosened outside "
@@ -124,8 +135,11 @@ _SECRET_RE = re.compile(
     r"|\bxox[baprs]-[A-Za-z0-9-]{8,}|\bAKIA[0-9A-Z]{16}\b"
     r"|\bAIza[0-9A-Za-z_-]{20,}|\bBearer\s+\S+"
     r"|-----BEGIN|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\."
-    r"|\b(?:api[-_ ]?key|secret|password|passwd|token|"
-    r"credential)\s*[:=]\s*\S+|\b[0-9a-fA-F]{48,}\b)")
+    r"|\b[\w-]*(?:api[-_]?key|secret|password|passwd|pwd|"
+    r"token|credential|session|cookie|auth)[\w-]*\s*[:=]\s*\S+"
+    r"|\b(?:password|passwd|pwd|secret|api[-_ ]?key)\s+is\s+\S+"
+    r"|\b(?:Basic|Bearer)\s+[A-Za-z0-9+/=_-]{4,}"
+    r"|\b[0-9a-fA-F]{48,}\b)")
 
 
 def _secret_shaped(value) -> bool:
@@ -133,8 +147,46 @@ def _secret_shaped(value) -> bool:
     journaled/rendered; a secret that rode in as a chunk
     note, system name, or detail value must not ride out
     verbatim (round9)."""
-    return type(value) is str and _SECRET_RE.search(value) \
-        is not None
+    if type(value) is not str:
+        return False
+    if _SECRET_RE.search(value) is not None:
+        return True
+    # Encoded dress (round10): a base64/hex token that
+    # decodes to a credential statement is that statement.
+    import base64
+
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{12,}", value):
+        candidates = []
+        try:
+            candidates.append(base64.b64decode(
+                token + "=" * (-len(token) % 4),
+                altchars=b"-_", validate=False))
+        except Exception:  # noqa: BLE001,S110 — not encoded
+            pass
+        if len(token) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", token):
+            try:
+                candidates.append(bytes.fromhex(token))
+            except Exception:  # noqa: BLE001,S110 — not encoded
+                pass
+        for raw in candidates:
+            try:
+                plain = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112 — not text
+                continue
+            if plain.isprintable() and _SECRET_RE.search(plain):
+                return True
+    return False
+
+
+def _fmt(value: float) -> str:
+    """Gate detail at honest precision (round10): a metric
+    a hair under the gate printed ``0.550`` beside the word
+    below — boundary dressing.  Three decimals when exact
+    there, more when the value needs them."""
+    text = f"{value:.6f}".rstrip("0")
+    whole, _, frac = text.partition(".")
+    return f"{whole}.{frac.ljust(3, '0')}"
 
 
 def _system_ok(system) -> bool:
@@ -366,6 +418,27 @@ def _unit(value) -> bool:
     return _unit_val(value) is not None
 
 
+def _exact_below(raw, value, threshold) -> bool:
+    """value < threshold, exact for Decimal/Fraction
+    (round10): float conversion rounded a hair-under AUC
+    up to the floor and minted live."""
+    if value is None:
+        return True
+    if type(raw) in (Decimal, Fraction):
+        return Fraction(raw) < Fraction(
+            Decimal(str(threshold)))
+    return value < threshold
+
+
+def _exact_above(raw, value, threshold) -> bool:
+    if value is None:
+        return True
+    if type(raw) in (Decimal, Fraction):
+        return Fraction(raw) > Fraction(
+            Decimal(str(threshold)))
+    return value > threshold
+
+
 def _exact_count(value) -> int | None:
     # Exact int counts only: 50.5 rows is not a measurement,
     # and neither is 50.0 — a count that arrived as a float
@@ -390,6 +463,12 @@ _HOMOGLYPH = str.maketrans({
     "ν": "v", "ο": "o", "ρ": "p", "σ": "s", "ς": "s",
     "τ": "t", "υ": "u", "χ": "x", "ı": "i", "ℓ": "l",
     "ſ": "s", "ɑ": "a", "օ": "o", "ո": "n",
+    # Small caps (round10): NFKC does not fold these.
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
 })
 # Leet digit/symbol substitutions for metric letters.
 _LEET = {"0": "o", "1": "il", "2": "z", "3": "e", "4": "a",
@@ -456,10 +535,91 @@ def _key_candidates(key: str) -> set:
     return out
 
 
+_TOKEN_SYNONYM = {
+    "down": "dn", "downward": "dn", "downwards": "dn",
+    "upward": "up", "upwards": "up", "long": "up",
+    "short": "dn", "refusal": "refused", "return": "ret",
+    "timestamp": "time", "voided": "void", "sample": "n",
+}
+_TOKEN_FILLER = {
+    "value", "rank", "score", "metric", "measured",
+    "measurement", "total", "overall", "gate", "stability",
+    "calibration", "friction", "label", "outcome",
+}
+_PHRASE_SYNONYM = {
+    "expectedcalibrationerror": "ece",
+    "calibrationerror": "ece",
+}
+
+
+def _singular(token: str) -> str:
+    if len(token) > 3 and token.endswith("s") \
+            and not token.endswith(("ss", "us")):
+        return token[:-1]
+    return token
+
+
+def _key_tokens(key: str) -> list:
+    """A key's vocabulary tokens (round10): camel/separator
+    split, homoglyph/small-caps folded, synonym-mapped,
+    singularized, filler dropped — ``auc_down``,
+    ``down_auc``, ``aucs_dn`` and ``auc_dn_value`` are one
+    statement of ``auc_dn``."""
+    folded = key.translate(_HOMOGLYPH)
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", folded)
+    tokens = []
+    for token in re.split(r"[^A-Za-z0-9]+", spaced.lower()):
+        if not token or token.isdigit():
+            continue
+        token = _singular(token)
+        token = _TOKEN_SYNONYM.get(token, token)
+        if token not in _TOKEN_FILLER:
+            tokens.append(token)
+    return tokens
+
+
+def _norm_variants(norm: str) -> set:
+    out = {norm, _singular(norm)}
+    # Internal plural: ``aucsdn`` deletes one ``s``.
+    out |= {norm[:i] + norm[i + 1:]
+            for i, ch in enumerate(norm) if ch == "s"}
+    return out
+
+
+def _norm_synonym(norm: str) -> str:
+    for word, plain in (("downward", "dn"), ("down", "dn"),
+                        ("upward", "up"),
+                        ("refusal", "refused")):
+        norm = norm.replace(word, plain)
+    return norm
+
+
 def _key_matches(key: str, known_norm: set) -> bool:
+    known_variants = set()
+    for known in known_norm:
+        known_variants |= _norm_variants(_norm_synonym(known))
+    tokens = _key_tokens(key)
+    joined = "".join(tokens)
+    cand_norms = set()
     for cand in _key_candidates(key):
-        if cand in known_norm:
+        cand_norms.add(_PHRASE_SYNONYM.get(cand, cand))
+    cand_norms |= {joined, "".join(reversed(tokens))}
+    for cand in cand_norms:
+        if not cand:
+            continue
+        if _norm_variants(cand) & known_variants:
             return True
+        if cand[::-1] in known_variants:
+            return True
+        # Compound dress: a known metric inside a longer
+        # compound (``calibration_ece``), or a compound
+        # fragment that is the metric's head (``auc``
+        # beside ``pooled_auc``), is the same statement.
+        for known in known_variants:
+            if len(known) >= 3 and known in cand:
+                return True
+            if len(cand) >= 3 and cand in known:
+                return True
         # Leet: same length, every differing char a digit
         # standing for the metric's letter (``3c3`` = ece,
         # ``p00ledauc`` = pooledauc).
@@ -468,7 +628,14 @@ def _key_matches(key: str, known_norm: set) -> bool:
                     c == k or k in _LEET.get(c, "")
                     for c, k in zip(cand, known)):
                 return True
-    return False
+    # Short known vocabulary as a whole token (``n_bins``
+    # beside ``n``, ``gate_status`` beside ``status``), and
+    # a bare direction beside a direction metric.
+    if any(known in tokens for known in known_norm):
+        return True
+    return len(tokens) == 1 and tokens[0] in ("up", "dn") \
+        and any(known.endswith(tokens[0])
+                for known in known_norm)
 
 
 def _respelled(measured_in: dict, known: set) -> str | None:
@@ -544,14 +711,16 @@ def _oos_gate(oos_in) -> dict:
     if auc_up is None or auc_dn is None:
         return _gate("out_of_sample", FAIL,
                      "one direction has no valid AUC", measured)
-    if auc_up < GATES.oos_min_auc or auc_dn < GATES.oos_min_auc:
+    if _exact_below(oos.get("auc_up"), auc_up,
+                    GATES.oos_min_auc) or _exact_below(
+            oos.get("auc_dn"), auc_dn, GATES.oos_min_auc):
         return _gate(
             "out_of_sample", FAIL,
-            f"AUC up {auc_up:.3f} / down {auc_dn:.3f} "
+            f"AUC up {_fmt(auc_up)} / down {_fmt(auc_dn)} "
             f"below {GATES.oos_min_auc}", measured)
-    if "auc" in measured and (
-            measured["auc"] is None
-            or measured["auc"] < GATES.oos_min_auc):
+    if "auc" in measured and _exact_below(
+            oos.get("auc"), measured["auc"],
+            GATES.oos_min_auc):
         # A stated pooled AUC below the floor beside passing
         # directions is a failing sibling, not decoration
         # (round7).
@@ -575,7 +744,7 @@ def _oos_gate(oos_in) -> dict:
                      "stated direction count exceeds the "
                      "holdout", measured)
     return _gate("out_of_sample", PASS,
-                 f"AUC up {auc_up:.3f} / down {auc_dn:.3f} "
+                 f"AUC up {_fmt(auc_up)} / down {_fmt(auc_dn)} "
                  f"on n={n}", measured)
 
 
@@ -604,18 +773,20 @@ def _calibration_gate(calibration_in) -> dict:
     if ece is None:
         return _gate("calibration", FAIL,
                      "no valid ECE measured", measured)
-    if ece > GATES.cal_max_ece:
+    if _exact_above(calibration.get("ece"), ece,
+                    GATES.cal_max_ece):
         return _gate("calibration", FAIL,
-                     f"ECE {ece:.3f} > {GATES.cal_max_ece}", measured)
-    if "ece_dn" in calibration and (
-            measured["ece_dn"] is None
-            or measured["ece_dn"] > GATES.cal_max_ece):
+                     f"ECE {_fmt(ece)} > {GATES.cal_max_ece}",
+                     measured)
+    if "ece_dn" in calibration and _exact_above(
+            calibration.get("ece_dn"), measured["ece_dn"],
+            GATES.cal_max_ece):
         return _gate("calibration", FAIL,
                      "down-direction ECE is not within the "
                      "calibration ceiling", measured)
-    if "ece_up" in calibration and (
-            measured["ece_up"] is None
-            or measured["ece_up"] > GATES.cal_max_ece):
+    if "ece_up" in calibration and _exact_above(
+            calibration.get("ece_up"), measured["ece_up"],
+            GATES.cal_max_ece):
         # The producer states ece_up beside ece (round7):
         # a failing up-direction ECE cannot hide behind a
         # passing headline.
@@ -632,7 +803,7 @@ def _calibration_gate(calibration_in) -> dict:
                      "stated ECE does not agree with the "
                      "up-direction ECE", measured)
     return _gate("calibration", PASS,
-                 f"ECE {ece:.3f} on n={n}", measured)
+                 f"ECE {_fmt(ece)} on n={n}", measured)
 
 
 def _friction_gate(friction_in) -> dict:
@@ -700,16 +871,17 @@ def _friction_gate(friction_in) -> dict:
                      "signals", measured)
     if ratio > GATES.friction_max_ratio:
         return _gate("friction", FAIL,
-                     f"refused ratio {ratio:.3f} > "
+                     f"refused ratio {_fmt(ratio)} > "
                      f"{GATES.friction_max_ratio}", measured)
     if hit_rate is None:
         return _gate("friction", FAIL,
                      "no valid hit rate on the surviving set",
                      measured)
-    if hit_rate <= 0.50:
+    if not _exact_above(friction.get("hit_rate"), hit_rate,
+                        0.50):
         return _gate("friction", FAIL,
-                     f"surviving-set hit rate {hit_rate:.3f} <= 0.50",
-                     measured)
+                     f"surviving-set hit rate {_fmt(hit_rate)} "
+                     "<= 0.50", measured)
     # The hit rate is a count over the surviving set, stated
     # at some precision: 0.51 over 19 survivors is 9.69 hits —
     # no count rounds to it at 2dp (nearest 10/19 = 0.526).
@@ -750,8 +922,8 @@ def _friction_gate(friction_in) -> dict:
                          "stated hit count does not agree with "
                          "the surviving-set hit rate", measured)
     return _gate("friction", PASS,
-                 f"refused ratio {ratio:.3f}, surviving hit rate "
-                 f"{hit_rate:.3f} on n={n_c}", measured)
+                 f"refused ratio {_fmt(ratio)}, surviving hit "
+                 f"rate {_fmt(hit_rate)} on n={n_c}", measured)
 
 
 def _sanitize_chunk(chunk) -> dict:
@@ -782,9 +954,12 @@ def _sanitize_chunk(chunk) -> dict:
         elif type(value) is str and len(value) <= 64 \
                 and not _secret_shaped(value) \
                 and not any(word in (_metric_norm(key) or "")
-                            for word in ("apikey", "secret",
-                                         "password", "token",
-                                         "credential")):
+                            for word in (
+                                "apikey", "secret", "password",
+                                "passwd", "pwd", "token",
+                                "credential", "session",
+                                "cookie", "authorization",
+                                "bearer", "private")):
             # A credential-shaped chunk extra journaled
             # verbatim inside an issued verdict (round9).
             out[key] = value
@@ -831,14 +1006,15 @@ def _stability_gate(stability_in) -> dict:
         return _gate("stability", FAIL,
                      "pooled AUC missing or not a valid AUC",
                      measured)
-    if pooled < GATES.stability_min_auc:
+    if _exact_below(stability.get("pooled_auc"), pooled,
+                    GATES.stability_min_auc):
         return _gate("stability", FAIL,
-                     f"pooled AUC {pooled:.3f} < "
+                     f"pooled AUC {_fmt(pooled)} < "
                      f"{GATES.stability_min_auc}", measured)
     for side in ("pooled_auc_up", "pooled_auc_dn"):
-        if side in measured and (
-                measured[side] is None
-                or measured[side] < GATES.stability_min_auc):
+        if side in measured and _exact_below(
+                stability.get(side), measured[side],
+                GATES.stability_min_auc):
             return _gate("stability", FAIL,
                          f"stated {side} is not within the "
                          "stability floor", measured)
@@ -854,8 +1030,10 @@ def _stability_gate(stability_in) -> dict:
                          f"chunk {i}: n "
                          f"{_shown(snap.get('n'))} < "
                          f"{GATES.stability_min_chunk_n}", measured)
-        if auc is None or auc < GATES.stability_min_auc:
-            shown = f"{auc:.3f}" if auc is not None else "invalid"
+        raw_auc = (_stored_dict(chunks[i]) or {}).get("auc")
+        if _exact_below(raw_auc, auc,
+                        GATES.stability_min_auc):
+            shown = _fmt(auc) if auc is not None else "invalid"
             return _gate("stability", FAIL,
                          f"chunk {i}: AUC {shown} < "
                          f"{GATES.stability_min_auc}", measured)
@@ -891,25 +1069,56 @@ def _gates_intact() -> bool:
     mutated past its floors wore the predeclared version
     over a loosened gate (round9).  Tightening (a stricter
     GateSet) stays intact."""
+    # Verdict vocabulary is part of the contract (round10):
+    # a flipped FAIL constant stamped PASS over a failing
+    # gate and minted live.
+    if globals().get("PASS") != "PASS" \
+            or globals().get("FAIL") != "FAIL" \
+            or globals().get("UNMEASURED") != "UNMEASURED" \
+            or globals().get("GATE_SET_VERSION") \
+            != "p5-gates-v1":
+        return False
     gates = globals().get("GATES")
     if type(gates) is not GateSet:
         return False
     try:
-        rates = [(gates.oos_min_auc, 0.55, 1.0),
-                 (gates.cal_max_ece, 0.0, 0.10),
-                 (gates.friction_max_ratio, 0.0, 0.10),
-                 (gates.stability_min_auc, 0.55, 1.0)]
-        counts = [(gates.oos_min_holdout_n, 50),
-                  (gates.cal_min_n, 60),
-                  (gates.friction_min_n, 10),
-                  (gates.stability_min_chunk_n, 20)]
+        # Stored fields only (round10): a property pinned
+        # on the GateSet class stated the floor to this
+        # check and 0.0 to the gate (TOCTOU).  The writer
+        # always stores every field in the instance dict.
+        stored = object.__getattribute__(gates, "__dict__")
+        if type(stored) is not dict:
+            return False
+        fields = ("oos_min_auc", "oos_min_holdout_n",
+                  "oos_horizon", "cal_max_ece", "cal_min_n",
+                  "friction_max_ratio", "friction_min_n",
+                  "stability_chunks", "stability_min_auc",
+                  "stability_min_chunk_n")
+        if any(name not in stored for name in fields):
+            return False
+        # A data descriptor pinned on the class wins over
+        # the instance dict on every gate read; the writer's
+        # class attributes are plain dataclass defaults.
+        if any(type(GateSet.__dict__.get(name))
+               not in (int, float) for name in fields):
+            return False
+        rates = [(stored["oos_min_auc"], 0.55, 1.0),
+                 (stored["cal_max_ece"], 0.0, 0.10),
+                 (stored["friction_max_ratio"], 0.0, 0.10),
+                 (stored["stability_min_auc"], 0.55, 1.0)]
+        counts = [(stored["oos_min_holdout_n"], 50),
+                  (stored["cal_min_n"], 60),
+                  (stored["friction_min_n"], 10),
+                  (stored["stability_min_chunk_n"], 20)]
         return all(
             _fin(v) is not None and lo <= _fin(v) <= hi
+            and not _exact_below(v, _fin(v), lo)
+            and not _exact_above(v, _fin(v), hi)
             for v, lo, hi in rates) and all(
             _pos_int(v) is not None and _pos_int(v) >= floor
             for v, floor in counts) \
-            and _pos_int(gates.oos_horizon) == 24 \
-            and _pos_int(gates.stability_chunks) == 3
+            and _pos_int(stored["oos_horizon"]) == 24 \
+            and _pos_int(stored["stability_chunks"]) == 3
     except Exception:  # noqa: BLE001 — forged gate set
         return False
 
@@ -929,11 +1138,13 @@ def evaluate_gates(*, system: str, oos=None, calibration=None,
     state — a blocked forecast is fixed until it passes, never
     parked in shadow.
     """
-    if not _gates_intact():
+    def _forged():
         # Forged provenance: no gate verdict is stated under
         # a gate set that is not the predeclared contract.
+        # Literal verdicts: the constants themselves may be
+        # the forgery (round10).
         gates = {
-            name: _gate(name, FAIL,
+            name: _gate(name, "FAIL",
                         "gate set is not the predeclared "
                         "contract")
             for name in ("out_of_sample", "calibration",
@@ -946,6 +1157,8 @@ def evaluate_gates(*, system: str, oos=None, calibration=None,
             "status": "blocked",
             "blockers": ["gate_set"],
         }
+    if not _gates_intact():
+        return _forged()
     gates = {
         "out_of_sample": _oos_gate(oos),
         "calibration": _calibration_gate(calibration),
@@ -1012,6 +1225,11 @@ def evaluate_gates(*, system: str, oos=None, calibration=None,
     # reading live_allowed directly saw True on system=""/None.
     if not _system_ok(system):
         blockers.append("system")
+    if not _gates_intact():
+        # A callback flipped the contract mid-evaluation
+        # (round10 TOCTOU): the stamps above were stated
+        # under a gate set that no longer checks out.
+        return _forged()
     live = not blockers
     return {
         "system": system if _system_ok(system) else None,
@@ -1043,7 +1261,14 @@ def live_use_decision(verdict: dict) -> str:
     # Stored snapshots: a dict subclass whose .get claims a
     # live verdict over stored blocked evidence read live.
     verdict = _stored_dict(verdict)
+    # Exact writer shape (round10): an extra top-level note
+    # or gate field is a restore shape evaluate_gates
+    # cannot produce, and a secret-shaped detail journaled
+    # verbatim under a live stamp.
     if verdict is None \
+            or set(verdict) != {"system", "gate_set_version",
+                                "gates", "live_allowed",
+                                "status", "blockers"} \
             or verdict.get("live_allowed") is not True \
             or type(verdict.get("status")) is not str \
             or verdict.get("status") != "live" \
@@ -1066,8 +1291,13 @@ def live_use_decision(verdict: dict) -> str:
     for name, gate_in in gates.items():
         gate = _stored_dict(gate_in)
         if gate is None \
+                or set(gate) != {"verdict", "detail",
+                                 "measured"} \
                 or type(gate.get("verdict")) is not str \
                 or gate.get("verdict") != "PASS" \
+                or type(gate.get("detail")) is not str \
+                or len(gate["detail"]) > 512 \
+                or _secret_shaped(gate["detail"]) \
                 or _stored_dict(gate.get("measured")) is None:
             return "blocked"
         measured[name] = _stored_dict(gate["measured"])

@@ -52,7 +52,13 @@ def _index_instants_unique(index) -> bool:
                 else stamp.tz_localize("UTC")
             key = ("instant", int(aware.tz_convert("UTC").value))
         else:
-            key = ("label", type(label).__name__, repr(label))
+            try:
+                shown = repr(label)
+            except Exception:  # noqa: BLE001 — forged label
+                # A raising __repr__ crashed the table
+                # instead of stating no bars (round10).
+                return False
+            key = ("label", type(label).__name__, shown)
         if key in seen:
             return False
         seen.add(key)
@@ -80,12 +86,30 @@ def _frames_ok(probs, labels) -> bool:
     # expands its label onto every alias row).  Exact frames
     # only (round9): a subclass whose index/columns flip
     # between the shape check and the read is a claim.
-    return type(probs) is pd.DataFrame \
-        and type(labels) is pd.DataFrame \
-        and _columns_unique(probs.columns) \
-        and _columns_unique(labels.columns) \
-        and _index_instants_unique(probs.index) \
-        and _index_instants_unique(labels.index)
+    if type(probs) is not pd.DataFrame \
+            or type(labels) is not pd.DataFrame \
+            or not _columns_unique(probs.columns) \
+            or not _columns_unique(labels.columns) \
+            or not _index_instants_unique(probs.index) \
+            or not _index_instants_unique(labels.index):
+        return False
+    # A synonym of a column the table reads (``ens_down``
+    # for ``ens_dn``, ``y_down`` for ``y_dn``) is a second
+    # statement in dress the read never takes (round10):
+    # the direction silently vanished from the table.
+    read_probs = {f"{m}_{d}" for m in
+                  ("gbm", "logreg", "extratrees", "ens")
+                  for d in ("up", "dn")}
+    for column in probs.columns:
+        if column not in read_probs and _key_matches(
+                column, {metric_norm(k) for k in read_probs}):
+            return False
+    for column in labels.columns:
+        if column not in ("y_up", "y_dn") and _key_matches(
+                column, {metric_norm(k)
+                         for k in ("y_up", "y_dn")}):
+            return False
+    return True
 
 
 def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
@@ -157,10 +181,18 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
     except Exception:  # noqa: BLE001 — unhashable junk column
         cols_ok = False
     snap = stored_list(thresholds)
-    if snap is None and not isinstance(thresholds, (str, bytes)):
+    if snap is None and isinstance(thresholds, (set, frozenset)):
+        snap = sorted(thresholds, key=repr)
+    elif snap is None and not isinstance(
+            thresholds, (str, bytes, dict)):
+        # A generator states its thresholds by yielding
+        # them; one that raises mid-statement (or a dict
+        # whose keys pose as thresholds) states nothing —
+        # never a crash, never truncated dissent (round10).
+        # KeyboardInterrupt still propagates.
         try:
             snap = list(thresholds)
-        except TypeError:
+        except Exception:  # noqa: BLE001 — absent statement
             snap = None
     if not _frames_ok(probs, labels) or not cols_ok \
             or snap is None:

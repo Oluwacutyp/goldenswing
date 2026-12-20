@@ -167,6 +167,18 @@ def agreement_directions(
     if probs_by_horizon is None:
         return {}
     th = _unit(threshold)
+    # Generator/set horizon containers materialize once
+    # (round10): rejecting them truncated the dissenting
+    # clock to no-agreement instead of reading it.
+    if isinstance(horizons, (set, frozenset)):
+        horizons = tuple(horizons)
+    elif not isinstance(horizons, (list, tuple)) \
+            and horizons is not None \
+            and not isinstance(horizons, (str, bytes, dict)):
+        try:
+            horizons = tuple(horizons)
+        except TypeError:
+            horizons = ()
     # Threshold 0 admits a 0.1/0.0 lean as agreement; horizons
     # must be distinct registered clocks, not ()/duplicates.
     if th is None or th <= 0 or not isinstance(

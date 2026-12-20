@@ -114,6 +114,14 @@ def _key_norms(key) -> set:
         "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
         "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
         "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+        # Small-caps dress (round10): ᴘᴀꜱꜱ / ᴜᴘ / ʟɪᴠᴇ are
+        # PASS / UP / LIVE in a second alphabet.
+        "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+        "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+        "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+        "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+        "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+        "ˣ": "x",
     }
     leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
@@ -228,8 +236,12 @@ def _check_cadence(df, tf, name):
         # Dense-copy dressing (round9): a 31-minute H1 tape
         # and an alternating tape whose median dresses as
         # the named TF both grade a different clock.
-        if not 0.9 * expected <= median <= 1.1 * expected \
-                or float(np.mean(gaps < 0.9 * expected)) > 0.02:
+        # 55-65min per H1 bar (round10): a 54/66-minute
+        # tape dressed as H1 inside the old 10% tolerance.
+        if not expected * 55 / 60 <= median \
+                <= expected * 65 / 60 \
+                or float(np.mean(
+                    gaps < expected * 55 / 60)) > 0.02:
             raise ValueError(
                 f"{name}: bar cadence {median:g}min is "
                 f"not {tf}")
@@ -405,6 +417,12 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
             or any(type(c) is not str for c in X.columns) \
             or any(X[c].dtype.kind not in "fiu"
                    for c in X.columns):
+        raise ValueError("measure: X is not a clean numeric frame")
+    _synonym_cols = {
+        "islive", "golive", "live", "approved", "cleared",
+        "shadowmode", "gatepassed", "pass", "verdict",
+        "graduated", "promoted"}
+    if any(_key_norms(c) & _synonym_cols for c in X.columns):
         raise ValueError("measure: X is not a clean numeric frame")
     _col_norms = [_key_norms(c) for c in X.columns]
     if any(not norms for norms in _col_norms) or any(
@@ -616,7 +634,10 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
         "verdict": verdict,
     }
     def _fmt(v):
-        return f"{v:.3f}" if v is not None else "unmeasured"
+        # Truncated (round10): AUC 0.5996 printed 0.600
+        # dressed a failing gate as passing in print.
+        return f"{int(v * 1000) / 1000:.3f}" \
+            if v is not None else "unmeasured"
     print(f"[{label}] n={out['n_holdout']} AUC up "
           f"{_fmt(out['auc_up'])} dn {_fmt(out['auc_dn'])} ECE "
           f"{_fmt(out['ece_up'])} fired {out['fired']} "
@@ -837,13 +858,14 @@ def _parse_args(parser, argv):
     SystemExit(2) without echoing the offending token
     (round9 — argparse printed an encoded/secret flag to
     stderr verbatim)."""
-    if argv is None:
-        return parser.parse_args(None), None
+    # CLI path too (round10): argv=None let argparse echo
+    # a secret-shaped flag to stderr verbatim.
     import contextlib
     import io
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            return parser.parse_args(list(argv)), None
+            return parser.parse_args(
+                None if argv is None else list(argv)), None
     except SystemExit as exc:
         raise SystemExit(int(exc.code or 0)) from None
 

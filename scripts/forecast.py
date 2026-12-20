@@ -73,13 +73,14 @@ def _parse_args(parser, argv):
     SystemExit(2) without echoing the offending token
     (round9 — argparse printed an encoded/secret flag to
     stderr verbatim)."""
-    if argv is None:
-        return parser.parse_args(None), None
+    # CLI path too (round10): argv=None let argparse echo
+    # a secret-shaped flag to stderr verbatim.
     import contextlib
     import io
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            return parser.parse_args(list(argv)), None
+            return parser.parse_args(
+                None if argv is None else list(argv)), None
     except SystemExit as exc:
         raise SystemExit(int(exc.code or 0)) from None
 

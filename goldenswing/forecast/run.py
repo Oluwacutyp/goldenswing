@@ -261,7 +261,9 @@ def build_report(r: ForecastRun) -> str:
             f"| {_txt(row.get('direction'), ('up', 'dn'))} | "
             f"{_txt(row.get('model'), ('gbm', 'logreg', 'extratrees', 'ensemble',
              'detector_score'))} | "
-            f"{auc_v:.4f} | "
+            # Truncated (round10): AUC 0.99996 printed
+            # 1.0000 dressed perfection in print only.
+            f"{int(auc_v * 10000) / 10000:.4f} | "
                  f"{n_v} |")
     L += ["", "## Alert quality (ensemble, out-of-fold)", "",
           "### Big move UP", "",

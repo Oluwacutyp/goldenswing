@@ -112,6 +112,20 @@ _TF_LEET = {"MS": "M5", "HI": "H1", "HL": "H1", "DI": "D1",
             "1W": "W1", "3M": "M3", "1M": "M1"}
 
 
+_TF_SYNONYMS = {
+    "HOURLY": "H1", "DAILY": "D1", "WEEKLY": "W1",
+    "QUARTERHOUR": "M15", "FOURHOUR": "H4", "ONEHOUR": "H1",
+    "ONEDAY": "D1", "ONEWEEK": "W1", "HALFHOUR": "M30",
+    "5MIN": "M5", "15MIN": "M15", "30MIN": "M30",
+    "60MIN": "H1", "240MIN": "H4", "1440MIN": "D1",
+    "240M": "H4", "60M": "H1", "1HOUR": "H1", "4HOUR": "H4",
+    "1DAY": "D1", "7DAY": "W1",
+}
+_TF_SMALLCAPS = str.maketrans(
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡʏᴢ",
+    "ABCDEFGHIJKLMNOPQRSTUVWYZ")
+
+
 def _respelled_tf(key) -> bool:
     """A key that normalizes to a known timeframe but is not
     spelled exactly ("h4", "H4 ", fullwidth) — present but
@@ -125,9 +139,19 @@ def _respelled_tf(key) -> bool:
     norm = unicodedata.normalize("NFKC", key)
     norm = "".join(c for c in norm
                    if not unicodedata.category(c).startswith("C"))
-    norm = norm.strip().upper()
+    norm = norm.strip().upper().translate(_TF_SMALLCAPS)
     norm = "".join(_TF_CONFUSABLES.get(c, c) for c in norm)
-    return (norm in TF_MINUTES or norm in _TF_LEET) \
+    # Compound/synonym dress (round10): "4-hour", "H-4",
+    # "tf_h4", "H4 frame", "hourly", "240min" silently
+    # dropped the dissenting TF exactly as "h4" did.
+    compact = "".join(c for c in norm if c.isalnum())
+    compact = compact.removeprefix("TF")
+    for suffix in ("FRAME", "BARS", "BAR", "TF"):
+        if compact.endswith(suffix) and len(compact) > len(suffix):
+            compact = compact[:-len(suffix)]
+    return (norm in TF_MINUTES or norm in _TF_LEET
+            or compact in TF_MINUTES or compact in _TF_LEET
+            or compact in _TF_SYNONYMS) \
         and key not in TF_MINUTES
 
 
@@ -680,12 +704,18 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     models = fitted.get("models")
     models = models.get(dname) if type(models) is dict else None
     seen_models: set[int] = set()
-    for m in models.values() if type(models) is dict else []:
+    # Snapshot (model, classes) before any callback: a model
+    # flipping a sibling's classes_ mid-ensemble reversed the
+    # sibling's read (round10 TOCTOU).
+    _members = []
+    for m in list(models.values()) if type(models) is dict else []:
         if id(m) in seen_models:
             continue  # one object aliased N times weights once
         seen_models.add(id(m))
-        if not model_ok(m):
-            continue
+        if model_ok(m):
+            _members.append(
+                (m, class_labels(getattr(m, "classes_", [0, 1]))))
+    for m, classes in _members:
         try:
             # Copy per member: a model mutating the shared
             # rows poisoned later members and the caller's
@@ -706,9 +736,6 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         if raw.dtype.kind not in "fiu":
             continue
         proba = raw.astype(float)
-        # Stored labels normalized (float-fitted [0., 1.] is
-        # the honest ensemble; bool/str/lying is absent).
-        classes = class_labels(getattr(m, "classes_", [0, 1]))
         if classes is None:
             continue
         if proba.shape[0] == n and proba_ok(proba, classes):
@@ -887,8 +914,11 @@ def _rank_from_quantiles(score: float, quantiles) -> float:
             or (q < 0).any() or (q > 1).any() \
             or (np.diff(q) < -1e-9).any():
         return float("nan")
-    if q[0] == q[-1] and float(score) == float(q[0]):
-        return 50.0  # constant reference, equal score: middle
+    if q[-1] - q[0] <= 1e-7 and q[0] - 1e-7 <= float(score) \
+            <= q[-1] + 1e-7:
+        # Epsilon hair above a constant reference minted
+        # rank 100 / top-1% (round10; rank_series rule).
+        return 50.0
     return float(100.0 * (q <= score).mean())
 
 
@@ -1277,7 +1307,12 @@ def score_last_row(frames: dict, bundle: dict,
             # is a hard TypeError on NumPy >= 2 — see _scalar).
             ps = []
             seen_models = set()
-            for m in entry["models"][dname].values():
+            # Snapshot members+classes before callbacks
+            # (round10 TOCTOU, as calibrated_probs).
+            _members = [
+                (m, class_labels(getattr(m, "classes_", [0, 1])))
+                for m in list(entry["models"][dname].values())]
+            for m, classes in _members:
                 if id(m) in seen_models:
                     continue  # aliased object weights once
                 seen_models.add(id(m))
@@ -1296,8 +1331,6 @@ def score_last_row(frames: dict, bundle: dict,
                 if raw.dtype.kind not in "fiu":
                     continue  # bool/string proba is not a probability
                 proba = raw.astype(float)
-                classes = class_labels(
-                    getattr(m, "classes_", [0, 1]))
                 if classes is None:
                     continue
                 if proba.ndim == 2 and proba.shape[0] != 1 \

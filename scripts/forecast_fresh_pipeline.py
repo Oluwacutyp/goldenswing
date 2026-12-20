@@ -121,8 +121,12 @@ def _check_cadence(df, tf, name):
         # Dense-copy dressing (round9): a 31-minute H1 tape
         # and an alternating tape whose median dresses as
         # the named TF both grade a different clock.
-        if not 0.9 * expected <= median <= 1.1 * expected \
-                or float(np.mean(gaps < 0.9 * expected)) > 0.02:
+        # 55-65min per H1 bar (round10): a 54/66-minute
+        # tape dressed as H1 inside the old 10% tolerance.
+        if not expected * 55 / 60 <= median \
+                <= expected * 65 / 60 \
+                or float(np.mean(
+                    gaps < expected * 55 / 60)) > 0.02:
             raise ValueError(
                 f"{name}: bar cadence {median:g}min is "
                 f"not {tf}")
@@ -404,13 +408,14 @@ def _parse_args(parser, argv):
     SystemExit(2) without echoing the offending token
     (round9 — argparse printed an encoded/secret flag to
     stderr verbatim)."""
-    if argv is None:
-        return parser.parse_args(None), None
+    # CLI path too (round10): argv=None let argparse echo
+    # a secret-shaped flag to stderr verbatim.
     import contextlib
     import io
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            return parser.parse_args(list(argv)), None
+            return parser.parse_args(
+                None if argv is None else list(argv)), None
     except SystemExit as exc:
         raise SystemExit(int(exc.code or 0)) from None
 

@@ -308,6 +308,12 @@ def build_structure_features(h1: pd.DataFrame, *, as_of=None
         raise ValueError("H1 frame lacks numeric OHLC")
     _med = float(np.nanmedian(arrays["close"])) \
         if len(arrays["close"]) else float("nan")
+    _finite = arrays["close"][np.isfinite(arrays["close"])]
+    if len(_finite) and np.isfinite(_med) and _med > 0 and not (
+            0.5 <= float(_finite[-1]) / _med <= 2.0):
+        # Spliced foreign-scale tail minted swing position
+        # for another instrument (round10).
+        raise ValueError("H1 frame tail is not gold scale")
     if not np.isfinite(_med) or _med < 100.0:
         # Foreign-scale (EURUSD) frame: ratio features are
         # scale-invariant, so it minted gold structure context

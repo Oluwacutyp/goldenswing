@@ -81,6 +81,7 @@ no order path reads any of this — forecasts stay research.
 """
 from __future__ import annotations
 
+import copy
 import datetime
 import math
 import os
@@ -218,6 +219,14 @@ def _key_norms(key) -> set:
         "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
         "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
         "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+        # Small-caps dress (round10): ᴘᴀꜱꜱ / ᴜᴘ / ʟɪᴠᴇ are
+        # PASS / UP / LIVE in a second alphabet.
+        "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+        "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+        "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+        "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+        "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+        "ˣ": "x",
     }
     leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
@@ -242,6 +251,28 @@ def _respelled_key(key, known) -> bool:
     for name in known:
         known_norms |= _key_norms(name)
     return bool(_key_norms(key) & known_norms)
+
+# Compound/synonym verdict vocabulary (round10): a second
+# statement of the live/pass/shadow claim beside the fields
+# the guards read ("is_live", "go_live", "approved",
+# "shadow_mode", small-caps PASS) is ambiguous evidence,
+# never decoration.  Exact producer keys are exempt at the
+# call site; only extras carrying these identities refuse.
+_SYNONYM_NORMS = {
+    "islive", "golive", "live", "approved", "cleared",
+    "shadowmode", "shadowoff", "gatepassed", "gatepass",
+    "pass", "passed", "verdict", "graduated", "withinband",
+    "passverdict", "promoted", "promotion",
+}
+
+
+def _synonym_extra(block, known=()) -> bool:
+    if type(block) is not dict:
+        return False
+    return any(
+        not (type(k) is str and k in known)
+        and bool(_key_norms(k) & _SYNONYM_NORMS)
+        for k in block)
 
 def _f(value: Any) -> float | None:
     # Exact scalars only (intel6c): a float/int subclass whose
@@ -974,6 +1005,17 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
                     cal.get("dir_calibrated")
                     != (cal.get("status") == "calibrated")):
                 return False, f"artifact horizon {h} cal junk"
+            if cal.get("status") == "calibrated":
+                # Calibrated over absent isotonic fits is a
+                # claim the writer cannot produce (round10):
+                # status derives from every calibrator
+                # being present.
+                _cals = entry.get("dir_calibrators")
+                if type(_cals) is not dict or any(
+                        _cals.get(name) is None
+                        for name in CLASSES):
+                    return False, \
+                        f"artifact horizon {h} cal junk"
             if "oof_n" in cal and entry.get("oof_n") is not None \
                     and _exact_count(cal.get("oof_n")) \
                     != _exact_count(entry.get("oof_n")):
@@ -1360,7 +1402,10 @@ class ProbabilityBook:
                         and item not in seen:
                     seen.append(item)
             if seen:
-                clean["seen"] = seen[-4000:]
+                # Never truncated (round10): evicting the
+                # oldest provenance resurrects that
+                # resolution for a second fold.
+                clean["seen"] = seen
         self.data = clean
 
     @staticmethod
@@ -1438,8 +1483,17 @@ class ProbabilityBook:
             _now_ns = int(pd.Timestamp(
                 datetime.datetime.now(
                     datetime.timezone.utc)).value)
+            # One hour of clock skew (round10), not a day:
+            # a window that has not elapsed has not resolved.
             if _instant_ns + h * 3600 * 1_000_000_000 \
-                    > _now_ns + 86400 * 1_000_000_000:
+                    > _now_ns + 3600 * 1_000_000_000:
+                return False
+            if prov_key not in self.data.get("seen", []) \
+                    and len(self.data.get("seen", [])) >= 4000:
+                # Cap refusal (round10): evicting provenance
+                # to make room re-admits the evicted
+                # resolution; a full book folds no new
+                # provenanced statement instead.
                 return False
             for _seen in self.data.get("seen", []):
                 _parts = _seen.split("|")
@@ -1466,7 +1520,6 @@ class ProbabilityBook:
         if prov_key is not None:
             seen = self.data.setdefault("seen", [])
             seen.append(prov_key)
-            del seen[:-4000]
         return True
 
     def _source_view(self, slot: dict) -> dict:
@@ -1574,7 +1627,8 @@ def stated_probabilities(outlook: dict | None) -> dict:
         # registrar never read: ambiguous.
         if type(block) is not dict:
             return False
-        return any(_respelled_key(k, known) for k in block)
+        return any(_respelled_key(k, known) for k in block) \
+            or _synonym_extra(block, known)
 
     _prob_keys = {"state", "n", "up", "dn", "neutral",
                   "large_up", "large_dn", "deadband_pct",
@@ -1955,7 +2009,30 @@ class TrainedOutlook:
                 if key in horizons else horizons.get(h)
             if type(entry) is not dict:
                 continue
+            # Snapshot before model callbacks (round10): a
+            # model flipping artifact/entry fields mid-score
+            # stated secret provenance / a new deadband
+            # under the validated artifact's name.
+            _snap = (
+                artifact.get("trained_at"),
+                artifact.get("trained_through"),
+                artifact.get("train_start"),
+                artifact.get("train_rows"),
+                entry.get("deadband_pct"),
+                entry.get("oof_n"), entry.get("n_train"),
+                copy.deepcopy(entry.get("calibration")))
             got = self._calibrated_probs(entry, row)
+            if _snap != (
+                    artifact.get("trained_at"),
+                    artifact.get("trained_through"),
+                    artifact.get("train_start"),
+                    artifact.get("train_rows"),
+                    entry.get("deadband_pct"),
+                    entry.get("oof_n"),
+                    entry.get("n_train"),
+                    entry.get("calibration")) \
+                    or not _validate_artifact(artifact)[0]:
+                continue
             if got[0] is None:
                 probs, shadow, large = None, None, {}
             else:
@@ -2012,6 +2089,16 @@ class TrainedOutlook:
                     exc_models[side].predict(row)[0])
                     for side in ("up", "dn")}
             except Exception:  # noqa: BLE001, S112 — horizon absent
+                continue
+            if _snap != (
+                    artifact.get("trained_at"),
+                    artifact.get("trained_through"),
+                    artifact.get("train_start"),
+                    artifact.get("train_rows"),
+                    entry.get("deadband_pct"),
+                    entry.get("oof_n"),
+                    entry.get("n_train"),
+                    entry.get("calibration")):
                 continue
             if any(q is None for q in qs_raw) or any(
                     v is None for v in exc_raw.values()):

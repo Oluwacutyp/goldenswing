@@ -174,6 +174,12 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     accounting (``n_fired``, ``n_dropped_no_coverage``) so a
     coverage hole can never again masquerade as few signals.
     """
+    # The friction limit is predeclared and pinned before
+    # any label parsing callback can run (round10 TOCTOU):
+    # a replaced/loosened GATES object cannot widen it.
+    _ratio = fin(getattr(GATES, "friction_max_ratio", None))
+    max_ratio = _ratio if _ratio is not None \
+        and 0.0 <= _ratio <= 0.10 else 0.10
     p_up = prob_array(_unmasked(p_up))
     p_dn = prob_array(_unmasked(p_dn))
     y_up = label_array(_unmasked(y_up))
@@ -233,11 +239,6 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
                 spread_map[ns] = None  # ambiguous hour
         else:
             spread_map[ns] = spread_f
-    # The friction limit is predeclared: a replaced/loosened
-    # GATES object cannot widen it here (round9).
-    _ratio = fin(getattr(GATES, "friction_max_ratio", None))
-    max_ratio = _ratio if _ratio is not None \
-        and 0.0 <= _ratio <= 0.10 else 0.10
     n = len(p_up)
     if th is None or times is None or not (
             len(p_dn) == len(y_up) == len(y_dn)

@@ -23,6 +23,7 @@ distribution, never probabilities, and every alert says so.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import threading
 from dataclasses import dataclass, field
@@ -106,6 +107,14 @@ def _key_norms(key) -> set:
         "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
         "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
         "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+        # Small-caps dress (round10): ᴘᴀꜱꜱ / ᴜᴘ / ʟɪᴠᴇ are
+        # PASS / UP / LIVE in a second alphabet.
+        "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+        "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+        "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+        "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+        "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+        "ˣ": "x",
     }
     leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
@@ -130,6 +139,24 @@ def _respelled_key(key, known) -> bool:
     for name in known:
         known_norms |= _key_norms(name)
     return bool(_key_norms(key) & known_norms)
+
+
+_SYNONYM_NORMS = {
+    "islive", "golive", "live", "approved", "cleared",
+    "shadowmode", "shadowoff", "gatepassed", "gatepass",
+    "pass", "passed", "verdict", "graduated", "withinband",
+    "passverdict", "promoted", "promotion", "long", "short",
+    "uprank", "dnrank", "downrank",
+}
+
+
+def _synonym_extra(block, known=()) -> bool:
+    if type(block) is not dict:
+        return False
+    return any(
+        not (type(k) is str and k in known)
+        and bool(_key_norms(k) & _SYNONYM_NORMS)
+        for k in block)
 
 def _exact_num(value):
     """Exact stored scalar (intel6c): lying float/int
@@ -215,12 +242,16 @@ class ForecastRanks:
                      if _respelled_key(k, {str(horizon)})]
         if len(claims) != 1 or respelled:
             return float("nan")
+        if _synonym_extra(self.ranks):
+            return float("nan")
         pair = self.ranks.get(claims[0])
         if type(pair) is not dict:
             return float("nan")
         for k in pair:
             if _respelled_key(k, {"up", "dn"}):
                 return float("nan")
+        if _synonym_extra(pair, {"up", "dn"}):
+            return float("nan")
         v = _exact_rank(pair.get(direction))
         return v if v is not None else float("nan")
 
@@ -282,8 +313,12 @@ def format_forecast_alert(ranks: ForecastRanks,
         for d in ("up", "dn"):
             snap[(h, d)] = _exact_rank(ranks.rank(h, d))
         up, dn = snap[(h, "up")], snap[(h, "dn")]
-        up_s = f"{up:.0f}" if up is not None else "—"
-        dn_s = f"{dn:.0f}" if dn is not None else "—"
+        # Truncated (round10): rank 79.6 printed "80"
+        # dressed a non-crossing as the threshold.
+        up_s = f"{int(up * 10) / 10:.1f}" \
+            if up is not None else "—"
+        dn_s = f"{int(dn * 10) / 10:.1f}" \
+            if dn is not None else "—"
         parts.append(f"{_horizon_label(h)} up {up_s} / dn {dn_s}")
     for h in ALERT_HORIZONS:
         for d in ("up", "dn"):
@@ -320,7 +355,8 @@ def format_forecast_alert(ranks: ForecastRanks,
                     best = (d, h, float(r))
         top = best
     headline_txt = (
-        f"big-move rank {top[2]:.0f} {top[0].upper()} "
+        f"big-move rank {int(top[2] * 10) / 10:.1f} "
+        f"{top[0].upper()} "
         f"@{_horizon_label(top[1])}" if top else "no gating rank above threshold"
     )
     close_v = _exact_num(ranks.close)
@@ -555,6 +591,12 @@ class MT5Forecaster:
         threshold = _exact_rank(self.threshold)
         if threshold is None or threshold <= 0:
             return None, "invalid alert threshold — no alert"
+        # Snapshot stamp/close/horizons BEFORE rank reads
+        # (round10): a ranks object flipping them inside
+        # rank() announced a different bar than it crossed.
+        _bar_time = getattr(ranks, "bar_time", None)
+        _close = getattr(ranks, "close", None)
+        _horizons_attr = getattr(ranks, "horizons", None)
         crossed: list[tuple[str, int, float]] = []
         snapshot: dict[int, dict[str, float]] = {}
         for h in ALERT_HORIZONS:
@@ -586,9 +628,9 @@ class MT5Forecaster:
         # the crossing that fired.  Display horizons beyond
         # the gating pair are read once into the same
         # snapshot; the headline comes from the decision.
-        horizons = ranks.horizons if type(
-            getattr(ranks, "horizons", None)) in (
-                tuple, list) else ALERT_HORIZONS
+        horizons = _horizons_attr if type(
+            _horizons_attr) in (tuple, list) \
+            else ALERT_HORIZONS
         for h in horizons:
             if type(h) is int and h in HORIZONS \
                     and h not in snapshot:
@@ -598,8 +640,8 @@ class MT5Forecaster:
                     d: pair[d] for d in ("up", "dn")
                     if pair[d] is not None}
         frozen = ForecastRanks(
-            bar_time=getattr(ranks, "bar_time", None),
-            close=getattr(ranks, "close", None),
+            bar_time=_bar_time,
+            close=_close,
             ranks=snapshot,
             horizons=tuple(
                 h for h in horizons
@@ -665,8 +707,10 @@ class MT5Forecaster:
             # /status reads _last_error, and a raise bypassing it is
             # how the 2026-11-04 scalar failure stayed invisible
             # there while the journal filled with alert-loop notes.
+            # Type only (round10): the exception text can
+            # carry a secret compound into /status/journal.
             self._last_error = (
-                f"scoring raised {type(exc).__name__}: {exc}")
+                f"scoring raised {type(exc).__name__}")
             raise
         if self._last_error is not None \
                 or self._last_evaluation is None:
@@ -734,7 +778,18 @@ class MT5Forecaster:
         return {
             "ready": ready,
             "reason": note,
-            "bundle_path": str(self.bundle_path),
+            # Path dress (round10): a secret compound in
+            # the configured path rendered verbatim on
+            # /status; only a plain path shape states.
+            "bundle_path": (
+                str(self.bundle_path)
+                if (type(self.bundle_path) is str
+                    or type(self.bundle_path).__module__
+                    == "pathlib")
+                and re.fullmatch(
+                    r"[A-Za-z0-9_./-]+",
+                    str(self.bundle_path))
+                else None),
             "model_loaded": ready,
             "version": _clean_meta(
                 meta.get("version"), (BUNDLE_VERSION,)),
@@ -767,13 +822,34 @@ class MT5Forecaster:
                     ("auc", "ece")) else 0 <= v <= 10 ** 9)}
             if type(meta.get("validation")) is dict else None,
             "last_evaluation": last_eval,
+            # Closed producer sentences only (round10): a
+            # printable secret compound is not an error.
             "last_error": (self._last_error
                            if type(self._last_error) is str
-                           and len(self._last_error) <= 256
-                           and self._last_error.isprintable()
+                           and re.fullmatch(
+                               r"(no forecaster bundle.*|"
+                               r"forecaster bundle.*|"
+                               r"bundle (cached|loaded|invalid|"
+                               r"unloadable: [A-Za-z]+)|"
+                               r"scoring raised [A-Za-z]+|"
+                               r"invalid alert threshold.*|"
+                               r"no new threshold crossing|"
+                               r"forecast alert)",
+                               self._last_error)
                            else None),
             "training_running": self._training,
-            "last_train_result": self._train_result,
+            "last_train_result": (
+                self._train_result
+                if type(self._train_result) is tuple
+                and len(self._train_result) == 2
+                and type(self._train_result[0]) is bool
+                and type(self._train_result[1]) is str
+                and re.fullmatch(
+                    r"(trained through [0-9T:+-]+|"
+                    r"training failed( to start)?: "
+                    r"[A-Za-z]+)",
+                    self._train_result[1])
+                else None),
             "alerts_enabled": ready,
             "threshold": _exact_rank(self.threshold),
         }
