@@ -20,6 +20,7 @@ Exact blueprint §6 names:
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from .data import TF_MINUTES, plain_str, plain_tf, safe_text
@@ -29,6 +30,11 @@ from .data import TF_MINUTES, plain_str, plain_tf, safe_text
 # scalp, 30-120 min", "multi-day") stay as declared.
 _PURE_HORIZON_RE = re.compile(
     r"^(-?[0-9]+(?:\.[0-9]+)?)\s*"
+    r"(s|sec|secs|second|seconds|m|min|mins|minute|minutes|"
+    r"h|hr|hrs|hour|hours|d|day|days)$", re.IGNORECASE)
+_RANGE_HORIZON_RE = re.compile(
+    r"^(-?[0-9]+(?:\.[0-9]+)?)\s*(?:-|–|—|to)\s*"
+    r"(-?[0-9]+(?:\.[0-9]+)?)\s*"
     r"(s|sec|secs|second|seconds|m|min|mins|minute|minutes|"
     r"h|hr|hrs|hour|hours|d|day|days)$", re.IGNORECASE)
 _HORIZON_UNIT_MINUTES = {
@@ -101,6 +107,25 @@ class TimeframeRoleMap:
         # shorter than the entry clock, beyond a year) is
         # refused, never stored as a thesis horizon.
         horizon = " ".join(horizon.split())
+        # Unicode decimal digits are the same duration in
+        # another script: "٣٠m" is 30m, and "٠m" is the
+        # impossible zero, not a free-text thesis (reader11c).
+        horizon = "".join(
+            str(unicodedata.decimal(c)) if c.isdecimal() else c
+            for c in horizon)
+        ranged = _RANGE_HORIZON_RE.match(horizon)
+        if ranged:
+            unit = _HORIZON_UNIT_MINUTES[ranged.group(3).lower()]
+            lo = float(ranged.group(1)) * unit
+            hi = float(ranged.group(2)) * unit
+            if not TF_MINUTES[clocks["entry_tf"]] <= lo < hi \
+                    <= 366 * 1440:
+                raise ValueError(
+                    f"role map expected_horizon {horizon!r} "
+                    "impossible for its entry clock")
+            # One identity: "30 - 120 min" / "0.5-2h" and
+            # "30-120 min" are the same horizon.
+            horizon = f"{lo:g}-{hi:g} min"
         pure = _PURE_HORIZON_RE.match(horizon)
         if pure:
             minutes = float(pure.group(1)) \

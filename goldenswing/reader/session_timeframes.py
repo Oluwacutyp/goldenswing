@@ -587,7 +587,8 @@ def _clean_clock_value(value):
 
         _ISO_CLOCK_RE = re.compile(
             r"^[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}"
-            r"([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,9})?)?"
+            r"(?:[T ]([0-9]{2}):([0-9]{2})"
+            r"(?::([0-9]{2})(?:\.[0-9]{1,9})?)?"
             r"\s*(Z|z|[+-][0-9]{2}:?[0-9]{2})?)?$")
     if value is None or value is pd.NaT:
         return None
@@ -596,7 +597,24 @@ def _clean_clock_value(value):
         if text is None:
             return None
         text = text.strip()
-        return text if _ISO_CLOCK_RE.match(text) else None
+        match = _ISO_CLOCK_RE.match(text)
+        if match is None:
+            return None
+        hour, minute, second, offset = match.groups()
+        if hour is not None and (int(hour) > 23
+                                 or int(minute) > 59
+                                 or (second is not None
+                                     and int(second) > 60)):
+            return None
+        if offset and offset not in ("Z", "z"):
+            # "+00:60" / "+23:59" overflow-normalized in
+            # pd.to_datetime into a fabricated shifted clock;
+            # real UTC offsets end at 14:00.
+            digits = offset[1:].replace(":", "")
+            off_min = int(digits[:2]) * 60 + int(digits[2:])
+            if int(digits[2:]) > 59 or off_min > 14 * 60:
+                return None
+        return text
     if isinstance(value, np.datetime64):
         return None if np.isnat(value) else value
     if isinstance(value, pd.Timestamp):
@@ -789,9 +807,16 @@ def _secret_shaped(text: str) -> bool:
         import re
 
         _SECRET_RE = re.compile(
-            r"(?i)(sk[-_]|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_"
-            r"|akia[0-9a-z]{16}|xox[baprs]-|bearer\s"
-            r"|token\s*[:=]|api[_-]?key|secret|password|passwd"
+            r"(?i)(sk[-_]|sk\s+(live|test)|rk[-_]|whsec_"
+            r"|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-"
+            r"|hf_|npm_|pypi-|dop_v1_|xai-|gsk_|aiza"
+            r"|eyj[a-z0-9_-]{8,}"
+            r"|akia[0-9a-z]{16}|xox[baprs]-|bearer[\s\-_:=]"
+            r"|(api|access|refresh|auth|client|private|secret)"
+            r"[\s_-]*(key|token|secret)\b"
+            r"|(token|credential|credentials|passwd|password"
+            r"|authorization)[\s\-_:=]"
+            r"|api[_-]?key|secret|password|passwd"
             r"|authorization|private[_-]?key)")
     if _SECRET_RE.search(text):
         return True
@@ -822,6 +847,13 @@ def _clean_label(value, known=()):
     if text.lower() in known:
         return text.lower()
     if _secret_shaped(text):
+        return None
+    # A direction word is not a phase/playbook label: it
+    # minted "playbook:long" / "amd:buy" context the mapping
+    # itself refuses to claim (no direction field, ever).
+    words = text.lower().replace("_", " ").replace("-", " ").split()
+    if words and words[0] in ("long", "short", "buy", "sell",
+                              "take", "entry") and len(words) <= 3:
         return None
     return text if _LABEL_RE.match(text) else None
 
@@ -874,6 +906,17 @@ def _reserved_tag(text: str) -> bool:
     leet = text.strip().lower().translate(
         str.maketrans("013457", "oieast"))
     if _RESERVED_TAG_RE.match(leet):
+        return True
+    # Direction claims in plain words ("long", "go long",
+    # "buy now", "take profit") are reserved context too.
+    import re as _re
+
+    words = _re.split(r"[^a-z]+", leet)
+    words = [w for w in words if w]
+    if len(words) <= 3 and any(
+            w in ("long", "short", "buy", "sell") for w in words):
+        return True
+    if words and words[0] == "take" and len(words) <= 3:
         return True
     squashed = "".join(c for c in leet if c.isalnum())
     return squashed in ("manipulationinkillzone",) or \
@@ -1055,6 +1098,124 @@ def compose(ts, *, amd_phase: str | None = None,
                        playbook=playbook).as_dict()
 
 
+def _shadow_context_key(name: str) -> bool:
+    """Shadow/credential context key under case/space/leet/
+    separator respelling ("sessi0n", "token_id", "auth-token")
+    — it must not ride beside the real session entry, at any
+    nesting depth, into a journal."""
+    squashed = "".join(
+        c for c in name.lower().translate(
+            str.maketrans("013457", "oieast"))
+        if c.isalnum())
+    if squashed in (
+            "session", "killzone", "direction", "side",
+            "bias", "entryclock", "inkillzone", "bearer",
+            "apikey", "token", "secret", "password",
+            "passwd", "authorization", "privatekey",
+            "credential", "credentials"):
+        return True
+    if squashed.startswith((
+            "apikey", "secret", "password", "passwd", "token",
+            "credential", "bearer", "authorization",
+            "privatekey", "accesstoken", "refreshtoken",
+            "authtoken", "authkey", "clientsecret")):
+        return True
+    return _secret_shaped(name)
+
+
+def _scrub_context_value(value, depth, path_ids, budget):
+    """(kept, plain copy) for one live_context value.
+
+    Nested containers are copied and scrubbed recursively:
+    a secret/shadow key one level down, a cyclic dict, or a
+    caller-aliased nested dict must not ride into the journal
+    or rewrite the attached context after the fact.  Only
+    plain JSON-shaped values survive; bytes, non-finite
+    floats and arbitrary objects are absent."""
+    if budget[0] <= 0:
+        return False, None
+    budget[0] -= 1
+    if value is None or type(value) is bool:
+        return True, value
+    if isinstance(value, str):
+        text = _stored_str(value)
+        if text is None or len(text) > 4096 \
+                or _secret_shaped(text):
+            return False, None
+        return True, text
+    if isinstance(value, bool):
+        return False, None
+    import numbers
+
+    if isinstance(value, numbers.Integral):
+        try:
+            iv = int.__int__(value) if isinstance(value, int) \
+                else int(value)
+        except Exception:  # noqa: BLE001
+            return False, None
+        return (True, iv) if abs(iv) < 2 ** 63 else (False, None)
+    if isinstance(value, numbers.Real):
+        try:
+            fv = float.__float__(value) \
+                if isinstance(value, float) else float(value)
+        except Exception:  # noqa: BLE001
+            return False, None
+        import math
+
+        return (True, fv) if math.isfinite(fv) else (False, None)
+    if depth >= 6:
+        return False, None
+    if isinstance(value, dict):
+        if id(value) in path_ids:
+            return False, None  # cycle: absent, never a crash
+        out = {}
+        seen_names = set()
+        try:
+            items = list(dict.items(value))[:256]
+        except Exception:  # noqa: BLE001
+            return False, None
+        for key, val in items:
+            if len(out) >= 64:
+                break
+            plain = _stored_str(key)
+            if plain is None:
+                continue
+            name = plain.strip()
+            if not name or len(name) > 128 or any(
+                    ord(c) < 32 or ord(c) == 127 for c in name):
+                continue
+            folded = name.lower()
+            if folded in seen_names \
+                    or _shadow_context_key(name):
+                continue
+            kept, cleaned = _scrub_context_value(
+                val, depth + 1, path_ids | {id(value)}, budget)
+            if kept:
+                seen_names.add(folded)
+                out[name] = cleaned
+        return True, out
+    if isinstance(value, (list, tuple)):
+        if id(value) in path_ids:
+            return False, None
+        try:
+            seq = list.__iter__(value) \
+                if isinstance(value, list) \
+                else tuple.__iter__(value)
+            items = list(seq)[:256]
+        except Exception:  # noqa: BLE001
+            return False, None
+        out = []
+        for val in items:
+            if len(out) >= 64:
+                break
+            kept, cleaned = _scrub_context_value(
+                val, depth + 1, path_ids | {id(value)}, budget)
+            if kept:
+                out.append(cleaned)
+        return True, out if isinstance(value, list) else tuple(out)
+    return False, None
+
+
 def attach_session_context(signal, ts, *, amd_phase: str | None = None,
                            playbook: str | None = None):
     """Attach the session mapping to a signal's ``live_context``.
@@ -1075,35 +1236,10 @@ def attach_session_context(signal, ts, *, amd_phase: str | None = None,
     ctx = {}
     if isinstance(existing, dict):
         try:
-            for _n, (key, val) in enumerate(dict.items(existing)):
-                if _n >= 256 or len(ctx) >= 64:
-                    break
-                plain = _stored_str(key)
-                if plain is None:
-                    continue  # non-text keys never journal
-                name = plain.strip()
-                # Shadow keys under case/space/leet/separator
-                # respelling ("sessi0n", "killzone", "direction")
-                # and credential keys/values must not ride
-                # beside the real session entry into a journal.
-                squashed = "".join(
-                    c for c in name.lower().translate(
-                        str.maketrans("013457", "oieast"))
-                    if c.isalnum())
-                if squashed in (
-                        "session", "killzone", "direction", "side",
-                        "bias", "entryclock", "inkillzone",
-                        "apikey", "token", "secret", "password",
-                        "passwd", "authorization", "privatekey",
-                        "credential", "credentials") or \
-                        squashed.startswith(
-                            ("apikey", "secret", "password")):
-                    continue
-                if isinstance(val, str) and _secret_shaped(
-                        _stored_str(val) or ""):
-                    continue
-                if name not in ctx:
-                    ctx[name] = val
+            kept, cleaned = _scrub_context_value(
+                existing, 0, frozenset(), [512])
+            ctx = cleaned if kept and isinstance(cleaned, dict) \
+                else {}
         except Exception:  # noqa: BLE001
             ctx = {}
     ctx["session"] = compose(ts, amd_phase=amd_phase, playbook=playbook)

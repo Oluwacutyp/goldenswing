@@ -261,7 +261,10 @@ def _clean_record_value(value, depth=0, budget=None):
                         "password",
                         "passwd", "credential", "authorization",
                         "privatekey", "bearer", "cookie",
-                        "session", "jwt")):
+                        "session", "jwt", "signingkey",
+                        "encryptionkey", "masterkey",
+                        "seedphrase", "mnemonic", "passphrase",
+                        "csrf", "xsrf")):
                 # Respelled shadow keys and credential keys
                 # (any stem, leet/homoglyph-folded: "t0ken",
                 # "client_secret", "session_id") are a

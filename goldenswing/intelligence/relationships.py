@@ -227,12 +227,28 @@ def _coherent(hi, lo) -> bool:
     own clock.  A 2020 H4 beside a 2026 M5, an EURUSD H4
     beside an XAUUSD M5, or a stale last close dressed ok
     claims nothing."""
-    return (plain_str(hi.symbol) == plain_str(lo.symbol)
+    if not (plain_str(hi.symbol) == plain_str(lo.symbol)
             and to_utc(hi.as_of) == to_utc(lo.as_of)
             and not is_stale(hi.last_close_ts, hi.timeframe,
                              hi.as_of)
             and not is_stale(lo.last_close_ts, lo.timeframe,
-                             lo.as_of))
+                             lo.as_of)):
+        return False
+    # Same instrument, same instant: prices a third of the
+    # instrument apart (3900 vs 2500), or ATRs orders of
+    # magnitude apart, are two different tapes filed as one
+    # market — no alignment is minted from them (reader11c).
+    # Bounds are generous: a real H4/M5 pair sits far inside.
+    hi_p, lo_p = finite_number(hi.last_close), \
+        finite_number(lo.last_close)
+    hi_a, lo_a = finite_number(hi.atr), finite_number(lo.atr)
+    if hi_p is not None and lo_p is not None:
+        bound = max(0.05 * min(hi_p, lo_p),
+                    20 * max(hi_a or 0.0, lo_a or 0.0))
+        if abs(hi_p - lo_p) > bound:
+            return False
+    return not (hi_a and lo_a
+                and max(hi_a, lo_a) / min(hi_a, lo_a) > 50)
 
 
 def _absent_pair(hi_tf, lo_tf, as_of, why):
@@ -352,23 +368,59 @@ def explain_relationships(
             valid[seen_ids[id(raw)]] = None
         elif st is not None:
             seen_ids[id(raw)] = tf
-    # An identical non-empty swing list filed under two
-    # clocks is one sample copied, not two independent reads
-    # agreeing (intel9b): genuine clocks' pivot lists differ.
-    seen_swings = {}
-    for tf, st in list(valid.items()):
-        if st is None or not (st.swings or st.levels):
-            continue
-        # Epsilon-respelled prices are the same copied voice
-        # (reader10c), and a copied level list likewise.
-        sig = tuple(sorted(
-            (item["kind"], item["ts"], round(item["price"], 6))
-            for item in (*st.swings, *st.levels)))
-        if sig in seen_swings:
-            valid[tf] = None
-            valid[seen_swings[sig]] = None
-        else:
-            seen_swings[sig] = tf
+    # A copied swing/level list filed under two clocks is
+    # one sample, not two independent reads agreeing
+    # (intel9b).  The copy may be epsilon-respelled past the
+    # old 1e-6 rounding, time-shifted by the lower clock's
+    # step, a subset of the higher clock's pivots, or hidden
+    # beside an extra level — each escape minted alignment
+    # (reader11c).  Swings and levels are compared as their
+    # own lists; an exact copy of any size, or an approximate
+    # subset of two or more, is one voice.
+    def _approx_subset(small, big, tol):
+        used_idx = set()
+        for item in small:
+            hit = None
+            for j, other in enumerate(big):
+                if j in used_idx or other["kind"] != item["kind"]:
+                    continue
+                if abs(other["price"] - item["price"]) <= 0.05 \
+                        and abs((other["ts"] - item["ts"])
+                                .total_seconds()) <= tol:
+                    hit = j
+                    break
+            if hit is None:
+                return False
+            used_idx.add(hit)
+        return True
+
+    def _copied(a_tf, a, b_tf, b):
+        tol = min(TF_MINUTES[a_tf], TF_MINUTES[b_tf]) * 60
+        for name in ("swings", "levels"):
+            left = list(getattr(a, name))
+            right = list(getattr(b, name))
+            if not left or not right:
+                continue
+            exact = sorted(
+                (i["kind"], i["ts"], round(i["price"], 6))
+                for i in left) == sorted(
+                (i["kind"], i["ts"], round(i["price"], 6))
+                for i in right)
+            if exact:
+                return True
+            if min(len(left), len(right)) >= 2 and (
+                    _approx_subset(left, right, tol)
+                    or _approx_subset(right, left, tol)):
+                return True
+        return False
+
+    present = [(tf, st) for tf, st in valid.items()
+               if st is not None]
+    for i, (tf_a, st_a) in enumerate(present):
+        for tf_b, st_b in present[i + 1:]:
+            if _copied(tf_a, st_a, tf_b, st_b):
+                valid[tf_a] = None
+                valid[tf_b] = None
     used = [st for st in valid.values() if st is not None]
     # Per-pair timestamps (intel7b): an unrelated valid/forged
     # state at a far-future as_of must not poison every

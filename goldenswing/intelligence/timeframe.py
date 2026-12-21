@@ -323,10 +323,14 @@ def state_claim_ok(clean) -> bool:
                    if item["kind"] == "low"),
                   key=lambda item: item["ts"], reverse=True)
     if len(highs) >= 2 and len(lows) >= 2:
-        hh = highs[0]["price"] > highs[1]["price"]
-        hl = lows[0]["price"] > lows[1]["price"]
-        lh = highs[0]["price"] < highs[1]["price"]
-        ll = lows[0]["price"] < lows[1]["price"]
+        # Epsilon pivot progress is noise, not structure:
+        # the same materiality _structure mints with.
+        def _beyond(a, b):
+            return a - b > max(0.01, abs(b) * 1e-6)
+        hh = _beyond(highs[0]["price"], highs[1]["price"])
+        hl = _beyond(lows[0]["price"], lows[1]["price"])
+        lh = _beyond(highs[1]["price"], highs[0]["price"])
+        ll = _beyond(lows[1]["price"], lows[0]["price"])
         expected = ("uptrend" if hh and hl else
                     "downtrend" if lh and ll else "range")
         if clean.structure != expected:
@@ -492,10 +496,14 @@ def _structure(frame: pd.DataFrame, swings: list[dict],
     highs = [s for s in clean if s["kind"] == "high"]
     lows = [s for s in clean if s["kind"] == "low"]
     if len(highs) >= 2 and len(lows) >= 2:
-        hh = highs[0]["price"] > highs[1]["price"]
-        hl = lows[0]["price"] > lows[1]["price"]
-        lh = highs[0]["price"] < highs[1]["price"]
-        ll = lows[0]["price"] < lows[1]["price"]
+        # Epsilon pivot progress is noise, not structure:
+        # the same materiality _structure mints with.
+        def _beyond(a, b):
+            return a - b > max(0.01, abs(b) * 1e-6)
+        hh = _beyond(highs[0]["price"], highs[1]["price"])
+        hl = _beyond(lows[0]["price"], lows[1]["price"])
+        lh = _beyond(highs[1]["price"], highs[0]["price"])
+        ll = _beyond(lows[1]["price"], lows[0]["price"])
         if hh and hl:
             return "uptrend"
         if lh and ll:
@@ -641,9 +649,12 @@ def get_timeframe_snapshot(
     # (M5 at :03, 1-minute bars filed as M5): a gap read,
     # never ok.
     defects = grid_defects(frame, timeframe)
-    _closes = sorted(frame["close"].tolist())
-    foreign = not symbol_scale_ok(
-        symbol, _closes[len(_closes) // 2])
+    _closes = frame["close"].tolist()
+    # Any foreign-scale close (an FX tail on a gold frame)
+    # poisons the read; the median alone dressed it ok
+    # while last_close printed 1.08 (reader11c).
+    foreign = any(not symbol_scale_ok(symbol, c)
+                  for c in _closes)
     gap = corrupt_recent > 0 or defects > 0 or foreign
     provenance = (f"atr14, pivot-window 3, structure from own swings; "
                   f"bars {len(frame)}, source {SOURCE_BY_TF[timeframe]}"

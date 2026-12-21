@@ -145,13 +145,27 @@ def _unit(v, lo, hi, neutral):
 
 
 def _signed(v):
+    # ATR-normalised ratios: finite-but-astronomical (1e308)
+    # overflowed downstream scoring to inf — absent, never a
+    # minted displacement/momentum voice.
     fv = _plain_float(v)
-    return fv if fv is not None else 0.0
+    return fv if fv is not None and abs(fv) <= 1e6 else 0.0
 
 
 def _magnitude(v):
     fv = _plain_float(v)
-    return fv if fv is not None and fv >= 0 else 0.0
+    return fv if fv is not None and 0 <= fv <= 1e6 else 0.0
+
+
+def _near_close(price, close) -> bool:
+    """Reader scale band (reader10a): evidence beside an
+    honest close must live within 5x of it — a 37000 pool /
+    swing / zone beside a 2000 close is foreign-scale, absent.
+    An absent close cannot judge scale, so it does not nuke
+    evidence on its own."""
+    if close is None or not _exact_price(close):
+        return True
+    return close / 5.0 <= price <= close * 5.0
 
 
 def _plain_bool(v) -> bool:
@@ -753,18 +767,22 @@ _EVIDENCE_SPEC = {
 }
 
 
-def _evidence_list(items, kind, index):
+def _evidence_list(items, kind, index, close=None, seen=None):
     """Active, known-at-``index``, deduplicated evidence.
 
     Future stamps (lookahead), mitigated/inactive zones,
-    wrong-kind swings, junk entries and duplicate voices
-    (the same swing repeated minting agreement) are absent.
-    Scan is capped; the tail past the cap is absent."""
+    wrong-kind swings, junk entries, foreign-scale prices
+    beside the close and duplicate voices (the same swing
+    repeated, epsilon-dressed copies, contradictory
+    direction twins, one pool in both partitions minting
+    agreement) are absent.  Scan is capped; the tail past
+    the cap is absent."""
     cls, want_kind = _EVIDENCE_SPEC[kind]
     if not isinstance(items, list) or index < 0:
         return []
     out = []
-    seen = set()
+    if seen is None:
+        seen = set()
     for raw in items[:512]:
         item = _plain_evidence(raw, cls)
         if item is None:
@@ -772,35 +790,50 @@ def _evidence_list(items, kind, index):
         if kind.startswith("swing"):
             ok = item.kind == want_kind \
                 and 0 <= item.index <= item.confirmed_at <= index \
-                and not _math.isnan(item.price)
-            key = (item.index, item.kind, item.price)
+                and not _math.isnan(item.price) \
+                and _near_close(item.price, close)
+            # One swing per bar+kind: the same index dressed
+            # with another price is one voice, not two.
+            key = (kind, item.index)
         elif kind == "pool":
             ok = item.side in ("bsl", "ssl") \
-                and item.strength >= 1 \
+                and 1 <= item.strength <= min(1_000_000, index + 1) \
                 and 0 <= item.created_at <= index \
                 and item.swept_at is None \
                 and item.cleared_at is None \
-                and not _math.isnan(item.price)
-            key = (item.price, item.side, item.created_at)
+                and not _math.isnan(item.price) \
+                and _near_close(item.price, close)
+            key = (kind, round(item.price, 6)
+                   if not _math.isnan(item.price) else None,
+                   item.side, item.created_at)
         elif kind in ("fvg", "ob"):
             ok = item.direction in (1, -1) \
                 and 0 <= item.created_at <= index \
                 and item.mitigated_at is None \
                 and not _math.isnan(item.top) \
-                and not _math.isnan(item.bottom)
+                and not _math.isnan(item.bottom) \
+                and _near_close(item.top, close) \
+                and _near_close(item.bottom, close)
             if kind == "ob":
                 # candle metadata is not read by consumers
                 # (synthetic OBs carry a fixed candle stamp);
                 # created_at is the causal stamp.
                 ok = ok and item.candle_index >= 0
-            key = (item.top, item.bottom, item.direction,
+            key = (kind,
+                   round(item.top, 6)
+                   if not _math.isnan(item.top) else None,
+                   round(item.bottom, 6)
+                   if not _math.isnan(item.bottom) else None,
                    item.created_at)
         else:  # flip
             ok = item.active is True \
                 and item.direction in (1, -1) \
                 and 0 <= item.swing_index <= item.broken_at \
-                <= index and not _math.isnan(item.price)
-            key = (item.price, item.direction, item.broken_at)
+                <= index and not _math.isnan(item.price) \
+                and _near_close(item.price, close)
+            key = (kind, round(item.price, 6)
+                   if not _math.isnan(item.price) else None,
+                   item.broken_at)
         if not ok or key in seen:
             continue
         seen.add(key)
@@ -808,21 +841,25 @@ def _evidence_list(items, kind, index):
     return out
 
 
-def _clean_event(item, cls, index):
+def _clean_event(item, cls, index, close=None):
     """(event, age) known at ``index`` or (None, None): a
-    future/junk event is absent and its age is re-derived
-    from the event stamp, never a fresher claim."""
+    future/junk/foreign-scale event is absent and its age
+    is re-derived from the event stamp, never a fresher
+    claim."""
     plain = _plain_evidence(item, cls)
     if plain is None or index < 0:
         return None, None
     if cls is StructureEvent:
         ok = plain.kind in ("BOS", "CHOCH") \
             and plain.direction in (1, -1) \
-            and not _math.isnan(plain.level)
+            and not _math.isnan(plain.level) \
+            and _near_close(plain.level, close)
     else:
         ok = plain.direction in (1, -1) \
             and not _math.isnan(plain.level) \
-            and not _math.isnan(plain.extreme)
+            and not _math.isnan(plain.extreme) \
+            and _near_close(plain.level, close) \
+            and _near_close(plain.extreme, close)
     if not ok or not 0 <= plain.index <= index:
         return None, None
     return plain, index - plain.index
@@ -959,6 +996,8 @@ class MarketState:
                                  and _math.isnan(self.close))) \
                         and type(self.atr) is float \
                         and 0 <= self.atr <= 1e12 \
+                        and (not _exact_price(self.close)
+                             or self.atr <= 5.0 * self.close) \
                         and type(self.trend) is str \
                         and self.trend in ("up", "down", "range") \
                         and type(self.bias) is int \
@@ -997,15 +1036,13 @@ class MarketState:
                         and not (self.killzone and self.session
                                  in ("off", "newyork")) \
                         and type(self.momentum) is float \
-                        and _math.isfinite(self.momentum) \
+                        and abs(self.momentum) <= 1e6 \
                         and type(self.body_ratio) is float \
-                        and _math.isfinite(self.body_ratio) \
+                        and abs(self.body_ratio) <= 1e6 \
                         and type(self.bull_disp_3) is float \
-                        and _math.isfinite(self.bull_disp_3) \
-                        and self.bull_disp_3 >= 0 \
+                        and 0 <= self.bull_disp_3 <= 1e6 \
                         and type(self.bear_disp_3) is float \
-                        and _math.isfinite(self.bear_disp_3) \
-                        and self.bear_disp_3 >= 0:
+                        and 0 <= self.bear_disp_3 <= 1e6:
                     _ages_ok = True
                     for _v in (self.structure_event_age,
                                self.sweep_age, self.bull_disp_age,
@@ -1025,7 +1062,9 @@ class MarketState:
                                  self.session_low)):
                             if not ((_exact_price(_hi)
                                      and _exact_price(_lo)
-                                     and _hi >= _lo)
+                                     and _hi >= _lo
+                                     and _near_close(_hi, self.close)
+                                     and _near_close(_lo, self.close))
                                     or (type(_hi) is float
                                         and type(_lo) is float
                                         and _math.isnan(_hi)
@@ -1039,10 +1078,14 @@ class MarketState:
                             (_dh is None and _dl is None)
                             or (_exact_price(_dh)
                                 and _exact_price(_dl)
-                                and _dh >= _dl)
-                            or (_dh is None and _exact_price(_dl))
+                                and _dh >= _dl
+                                and _near_close(_dh, self.close)
+                                and _near_close(_dl, self.close))
+                            or (_dh is None and _exact_price(_dl)
+                                and _near_close(_dl, self.close))
                             or (_dl is None
-                                and _exact_price(_dh)))
+                                and _exact_price(_dh)
+                                and _near_close(_dh, self.close)))
                     if _pairs_ok:
                         _lists = (self.recent_swing_highs,
                                   self.recent_swing_lows,
@@ -1052,6 +1095,7 @@ class MarketState:
                                   self.active_obs,
                                   self.active_flips)
                         if all(type(_v) is list for _v in _lists):
+                            _pool_seen = set()
                             for _name, _v, _kind in zip(
                                     ("recent_swing_highs",
                                      "recent_swing_lows",
@@ -1064,16 +1108,21 @@ class MarketState:
                                 object.__setattr__(
                                     self, _name,
                                     _evidence_list(
-                                        list(_v), _kind, t))
+                                        list(_v), _kind, t,
+                                        self.close,
+                                        _pool_seen
+                                        if _kind == "pool"
+                                        else None))
                             _ev, _ev_age = _clean_event(
                                 self.last_structure_event,
-                                StructureEvent, t)
+                                StructureEvent, t, self.close)
                             object.__setattr__(
                                 self, "last_structure_event", _ev)
                             object.__setattr__(
                                 self, "structure_event_age", _ev_age)
                             _sw, _sage = _clean_event(
-                                self.last_sweep, SweepEvent, t)
+                                self.last_sweep, SweepEvent, t,
+                                self.close)
                             object.__setattr__(
                                 self, "last_sweep", _sw)
                             object.__setattr__(
@@ -1096,9 +1145,11 @@ class MarketState:
         if index < 0:
             index = -1
         put("index", index)
-        put("close", _price(get("close")))
+        close = _price(get("close"))
+        put("close", close)
         atr = _plain_float(get("atr"))
         put("atr", atr if atr is not None and 0 <= atr <= 1e12
+            and (not _exact_price(close) or atr <= 5.0 * close)
             else float("nan"))
         # Incoherent trend/bias: both neutral, never derived
         # from each other — deriving would mint direction.
@@ -1119,6 +1170,7 @@ class MarketState:
         put("daily_trend", daily_trend)
         put("daily_bias", daily_bias)
         put("ema_stack", _bias(get("ema_stack")))
+        _pool_seen = set()
         for name, kind in (
                 ("recent_swing_highs", "swing_high"),
                 ("recent_swing_lows", "swing_low"),
@@ -1126,13 +1178,14 @@ class MarketState:
                 ("active_fvgs", "fvg"), ("active_obs", "ob"),
                 ("active_flips", "flip")):
             put(name, _evidence_list(
-                _copy_list(get(name)), kind, index))
+                _copy_list(get(name)), kind, index, close,
+                _pool_seen if kind == "pool" else None))
         _ev, _ev_age = _clean_event(get("last_structure_event"),
-                                 StructureEvent, index)
+                                 StructureEvent, index, close)
         put("last_structure_event", _ev)
         put("structure_event_age", _ev_age)
         _sw, _sage = _clean_event(get("last_sweep"),
-                                  SweepEvent, index)
+                                  SweepEvent, index, close)
         put("last_sweep", _sw)
         put("sweep_age", _sage)
         put("timestamp", _clean_timestamp(get("timestamp")))
@@ -1143,15 +1196,20 @@ class MarketState:
         for hi_name, lo_name in (("range_high", "range_low"),
                                  ("session_high", "session_low")):
             hi, lo = _price(get(hi_name)), _price(get(lo_name))
-            if _math.isnan(hi) or _math.isnan(lo) or hi < lo:
+            if _math.isnan(hi) or _math.isnan(lo) or hi < lo \
+                    or not _near_close(hi, close) \
+                    or not _near_close(lo, close):
                 hi = lo = float("nan")
             put(hi_name, hi)
             put(lo_name, lo)
         d_hi, d_lo = get("daily_swing_high"), get("daily_swing_low")
         d_hi = None if d_hi is None else _price(d_hi)
         d_lo = None if d_lo is None else _price(d_lo)
-        if (d_hi is not None and _math.isnan(d_hi)) \
-                or (d_lo is not None and _math.isnan(d_lo)) \
+        if (d_hi is not None and (_math.isnan(d_hi)
+                                  or not _near_close(d_hi, close))) \
+                or (d_lo is not None
+                    and (_math.isnan(d_lo)
+                         or not _near_close(d_lo, close))) \
                 or (d_hi is not None and d_lo is not None
                     and d_hi < d_lo):
             d_hi = d_lo = None
@@ -1254,6 +1312,8 @@ class MarketState:
                 continue
             if d != direction or mitigated is not None \
                     or top is None or bottom is None or top < bottom \
+                    or not _near_close(top, close) \
+                    or not _near_close(bottom, close) \
                     or created is None or not 0 <= created <= index:
                 continue
             if kind == "fvg" and top <= bottom:

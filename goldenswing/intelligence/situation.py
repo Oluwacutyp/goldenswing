@@ -23,6 +23,7 @@ read is an honest None, never another timeframe's value.
 """
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 from .data import (
@@ -78,6 +79,23 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
             for other_tf, other in seen_content:
                 try:
                     same = raw_frame.equals(other)
+                    if not same and len(raw_frame) == len(other) \
+                            and raw_frame.index.equals(
+                                other.index):
+                        # Epsilon-perturbed copy: the same
+                        # bars wearing 1e-9 of noise are one
+                        # sample, never corroboration
+                        # (reader11c).
+                        cols = ["open", "high", "low", "close"]
+                        if all(c in raw_frame.columns
+                               and c in other.columns
+                               for c in cols):
+                            same = bool(np.allclose(
+                                raw_frame[cols].to_numpy(
+                                    dtype=float),
+                                other[cols].to_numpy(dtype=float),
+                                rtol=0, atol=1e-6,
+                                equal_nan=False))
                 except Exception:  # noqa: BLE001 - junk absent
                     same = False
                 if same:

@@ -261,7 +261,7 @@ def _scrub_claims(clean: str) -> str:
         if re.match(r"(?i)(?:gh[pousr]_|github_pat_|"
                     r"sk-(?:ant-)?|xox[baprs]-|"
                     r"(?:sk|rk)_(?:live|test)_|whsec_|hf_|npm_|"
-                    r"xai-|gsk_|dop_v1_)"
+                    r"xai-|gsk_|dop_v1_|GOCSPX-|xapp-)"
                     r"[A-Za-z0-9_-]{4,}$", core) or re.match(
                     r"[0-9]{6,}:[A-Za-z0-9_-]{15,}$", core) \
                 or re.match(r"AKIA[0-9A-Z]{12,}$", core):
@@ -379,6 +379,15 @@ def _scrub_claims(clean: str) -> str:
                     else 2
             else:
                 i += 1
+            continue
+        # URL-embedded credential / glued dressed separator
+        # ("token-><v>", "token,<v>") in a label (reader11c).
+        if ("://" in core and "@" in core and ":" in
+                core.split("://", 1)[1].split("@", 1)[0]) or \
+                re.match(r"(?i)(?:token|password|secret)"
+                         r"\s*(?:->|[,/\\(])\S{4,}$", core):
+            out.append("[redacted]")
+            i += 1
             continue
         # Glued bearer/secret prefix ("Bearer<value>" after a
         # zero-width joiner is stripped above).

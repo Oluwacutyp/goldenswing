@@ -26,36 +26,64 @@ _CONFUSABLES = str.maketrans({
     "\u03c7": "x", "\u03c5": "u", "\u03c9": "w", "\u0585": "o",
     "\u0561": "a", "\u0565": "e", "\u056b": "i", "\u00f8": "o",
     "\u0142": "l", "\u0111": "d", "\u0131": "i", "\u017f": "s",
-    "\u0251": "a", "\u00e6": "ae"})
-_SYMBOL_LEET = {"$": "s", "@": "a", "!": "i", "+": "t"}
+    "\u0251": "a", "\u00e6": "ae",
+    # Small-cap / IPA / modifier-letter dress (reader-11a):
+    # \u1d04\u029f\u1d0f\ua731\u1d07 read as "close" to a human.
+    "\u1d04": "c", "\u029f": "l", "\u1d0f": "o",
+    "\ua731": "s", "\u1d07": "e", "\u029c": "h",
+    "\u026a": "i", "\u0262": "g", "\u0261": "g",
+    "\ua700": "c", "\u0188": "c", "\u02b0": "h",
+    "\u02e1": "l", "\u1d18": "p", "\u0274": "n",
+    "\u207f": "n", "\u1d52": "o", "\u02e2": "s",
+    "\u1d49": "e", "\u1da9": "c", "\u0259": "e",
+    "\u0275": "o", "\u014b": "n", "\u01a5": "p",
+    "\u03f1": "p", "\u0269": "i", "\u0196": "i"})
+_SYMBOL_LEET = {"$": "s", "@": "a", "!": "i", "+": "t",
+                "\u00a2": "c", "\u20ac": "e", "|": "li"}
 _LEET = {"0": "o", "1": "li", "3": "e", "4": "a", "5": "s",
-         "7": "t", "8": "b"}
+         "6": "g", "7": "t", "8": "b", "9": "g"}
 _OHLC = ("open", "high", "low", "close")
-_PCT_ENC = _re.compile(r"%([0-9a-fA-F]{2})")
-_ENT_ENC = _re.compile(r"&#(x[0-9a-fA-F]+|\d+);")
-_BS_ENC = _re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
+_PCT_ENC = _re.compile(r"(?:%[0-9a-fA-F]{2})+")
+_PCT_U_ENC = _re.compile(r"%u([0-9a-fA-F]{4})")
+_BS_ENC = _re.compile(
+    r"\\(?:U([0-9a-fA-F]{8})|u\{([0-9a-fA-F]+)\}"
+    r"|x\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})"
+    r"|x([0-9a-fA-F]{2})|([0-7]{3}))")
 
 
 def _decode_label(s: str) -> str:
     """Percent/entity/backslash encoded spellings decode
-    (repeatedly, for double encoding) before folding."""
+    (repeatedly, for double encoding) before folding.
+    Entities go through html.unescape (named, uppercase-X
+    and missing-semicolon forms); percent runs decode as
+    UTF-8 bytes (clos%C3%A9 is clos\u00e9); backslash forms
+    cover \\U00000063, \\u{63}, \\x{63} and octal \\143."""
+    import html as _html
+
     for _ in range(3):
-        def _chr(m, base=16):
+        def _pct(m):
+            raw = bytes.fromhex(m.group(0).replace("%", ""))
             try:
-                return chr(int(m.group(1), base))
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return "".join(chr(b) for b in raw)
+
+        def _bs(m):
+            groups = m.groups()
+            if groups[5] is not None:
+                return chr(int(groups[5], 8))
+            code = next(g for g in groups if g is not None)
+            try:
+                return chr(int(code, 16))
             except (ValueError, OverflowError):
                 return m.group(0)
-        out = _PCT_ENC.sub(lambda m: _chr(m), s)
-        def _ent(m):
-            g = m.group(1)
-            try:
-                return chr(int(g[1:], 16) if g[0] == "x"
-                           else int(g, 10))
-            except (ValueError, OverflowError):
-                return m.group(0)
-        out = _ENT_ENC.sub(_ent, out)
-        out = _BS_ENC.sub(
-            lambda m: chr(int(m.group(1) or m.group(2), 16)), out)
+
+        out = _PCT_U_ENC.sub(
+            lambda m: chr(int(m.group(1), 16)), s)
+        out = _PCT_ENC.sub(_pct, out)
+        if "&" in out:
+            out = _html.unescape(out)
+        out = _BS_ENC.sub(_bs, out)
         if out == s:
             break
         s = out
@@ -68,6 +96,7 @@ def _fold_variants(name: str):
         c for c in folded
         if _unicodedata.category(c) not in ("Cf", "Cs", "Mn", "Me"))
     folded = folded.strip().casefold().translate(_CONFUSABLES)
+    folded = folded.replace("()", "o")  # cl()se dress
     folded = "".join(c for c in folded
                      if c.isalnum() or c in _SYMBOL_LEET)
     if len(folded) not in (3, 4, 5, 6):
@@ -77,7 +106,7 @@ def _fold_variants(name: str):
         if c in _SYMBOL_LEET:
             # Leet letter or punctuation dressing: "h!gh"
             # and "close!" are both respellings.
-            opts = (_SYMBOL_LEET[c], "")
+            opts = tuple(_SYMBOL_LEET[c]) + ("",)
         else:
             opts = _LEET.get(c, c)
         variants = [v + o for v in variants for o in opts][:128]
@@ -435,6 +464,22 @@ def _column(df, name: str) -> pd.Series:
         return pd.Series(np.nan, dtype=float)
 
 
+def _present(df, name: str) -> bool:
+    """Exact stored label present (partial-frame contract:
+    body_ratio on an open/close frame still reads, reader-10a;
+    geometry judges only columns the frame actually carries)."""
+    if isinstance(df, pd.DataFrame):
+        df = _plain_frame(df)
+    if not isinstance(df, pd.DataFrame):
+        return False
+    try:
+        return sum(1 for label in list(_plain_index(df.columns))
+                   if isinstance(label, str)
+                   and str.__str__(label) == name) == 1
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _period(period, default: int) -> int:
     # Stored value wins; a string / fractional period is
     # degenerate (default), never parsed/truncated into a window.
@@ -480,6 +525,7 @@ def _period(period, default: int) -> int:
 
 def true_range(df: pd.DataFrame) -> pd.Series:
     df = _snapshot_frame(df)
+    open_ = _column(df, "open")
     high, low, close = _column(df, "high"), _column(df, "low"), _column(df, "close")
     prev_close = close.shift(1)
     tr = pd.concat(
@@ -496,10 +542,21 @@ def true_range(df: pd.DataFrame) -> pd.Series:
     # Absolute price guard too: 1e308/1e-308 bars are unit
     # corruption — their true range overflowed to inf evidence.
     prev_high, prev_low = high.shift(1), low.shift(1)
+    prev_open = open_.shift(1)
+    _open_present = _present(df, "open")
     sound = (
-        np.isfinite(high) & np.isfinite(low) & np.isfinite(close)
+        np.isfinite(high)
+        & np.isfinite(low) & np.isfinite(close)
         & (high <= 1e12) & (low >= 1e-12) & (close >= 1e-12)
         & (close <= 1e12) & (high >= low)
+        # Full-bar geometry (reader-11a): an open outside
+        # [low, high] is a corrupt bar, as reader.read()
+        # judges it — its range must not mint from the
+        # surviving columns.  (No open column: partial-frame
+        # contract, range math needs no open.)
+        & ((not _open_present)
+           | (np.isfinite(open_) & (open_ >= low)
+              & (open_ <= high)))
         # Geometry: a close outside [low, high] is a corrupt bar
         # (it minted a ~2373 range on honest 3.0 bars); the same
         # for the previous close this bar's range is measured
@@ -509,7 +566,11 @@ def true_range(df: pd.DataFrame) -> pd.Series:
                                 & (prev_close >= 1e-12)
                                 & (prev_close <= 1e12)
                                 & (prev_close >= prev_low)
-                                & (prev_close <= prev_high)))
+                                & (prev_close <= prev_high)
+                                & ((not _open_present)
+                                   | (np.isfinite(prev_open)
+                                      & (prev_open >= prev_low)
+                                      & (prev_open <= prev_high)))))
     )
     return tr.where(sound)
 
@@ -531,6 +592,7 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
         return col.where(np.isfinite(col) & (col >= 1e-12)
                          & (col <= 1e12))
 
+    open_ = _guarded("open")
     high, low, close = _guarded("high"), _guarded("low"), \
         _guarded("close")
     # Incoherent geometry (inverted, or close outside
@@ -538,7 +600,9 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     # canonical recursion skips it (and the next bar, whose
     # previous close is now absent) instead of minting a giant
     # ATR from a close the bar never contained.
-    sound = (high >= low) & (close >= low) & (close <= high)
+    sound = (high >= low) & (close >= low) & (close <= high) \
+        & ((not _present(df, "open"))
+           | ((open_ >= low) & (open_ <= high)))
     return pd.Series(
         _canonical_atr_series(high.where(sound), low.where(sound),
                               close.where(sound), _period(period, 14)),
@@ -556,7 +620,10 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
     acc = None
     for i in range(n):
         v = values[i]
-        if not np.isfinite(v):
+        # Price-scale guard, as every sibling indicator: a
+        # foreign-scale / non-positive print is absent (the
+        # EMA carries), never a 1e308 "average price".
+        if not np.isfinite(v) or not 1e-12 <= v <= 1e12:
             out[i] = acc if acc is not None else np.nan
             continue
         acc = v if acc is None else alpha * v + (1.0 - alpha) * acc
@@ -624,6 +691,8 @@ def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
     df = _snapshot_frame(df)
     close = _column(df, "close").to_numpy(dtype=float)
     open_ = _column(df, "open").to_numpy(dtype=float)
+    high = _column(df, "high").to_numpy(dtype=float)
+    low = _column(df, "low").to_numpy(dtype=float)
     # Price-scale guard, as in true_range/atr: foreign-scale or
     # non-positive prices are unit corruption — 1e308/1e308
     # minted a clean 1.0 body ratio, negative prices a 50x one.
@@ -632,6 +701,15 @@ def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
                         & (v <= 1e12), v, np.nan)
 
     body = _sound_price(close) - _sound_price(open_)
+    # Full-bar geometry: open/close outside [low, high] (or
+    # missing high/low) is a corrupt bar — its body minted
+    # -2855 ATRs from an open the bar never contained.
+    if _present(df, "high") and _present(df, "low"):
+        _geom = (np.isfinite(high) & np.isfinite(low)
+                 & (high <= 1e12) & (low >= 1e-12) & (high >= low)
+                 & (open_ >= low) & (open_ <= high)
+                 & (close >= low) & (close <= high))
+        body = np.where(_geom, body, np.nan)
     a = _float_array(atr_s)
     if len(a) != len(body):
         return np.full(len(body), np.nan)

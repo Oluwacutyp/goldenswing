@@ -77,6 +77,7 @@ from .data import (
     plain_tf,
     safe_text,
     sound_bars,
+    symbol_scale_ok,
     to_utc,
 )
 from .roles import TimeframeRoleMap
@@ -213,6 +214,16 @@ def _frame_health(raw, closed, tf, as_of) -> str | None:
     if is_stale(closed.index[-1], tf, as_of):
         return (f"stale frame: last closed {tf} bar "
                 f"{closed.index[-1]} vs as_of {as_of}")
+    # Foreign-scale bars (an FX frame filed as gold) were
+    # scanned and reported no_signal: the playbook never
+    # scanned a gold clock, so that is an error, never an
+    # honest absence of candidates (reader11c).
+    closes = closed["close"].tolist()
+    median = sorted(closes)[len(closes) // 2]
+    if not symbol_scale_ok("XAUUSD", median) or \
+            not symbol_scale_ok("XAUUSD", closes[-1]):
+        return (f"foreign-scale {tf} bars for XAUUSD "
+                f"(median close {median}) — not gold tape")
     defects = grid_defects(closed, tf)
     if defects:
         return (f"off-grid/overlapping {tf} bars ({defects} "

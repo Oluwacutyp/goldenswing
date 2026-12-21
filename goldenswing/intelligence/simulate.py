@@ -405,9 +405,20 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
         # Foreign-scale replay bars (FX bars for a gold setup,
         # an epsilon setup on gold bars) mint a fabricated
         # fill/stop R, never an outcome (reader10c).
-        lo = float(frame["low"].min())
-        hi = float(frame["high"].max())
-        if hi < entry / 5 or lo > entry * 5:
+        window = frame[(frame.index >= formed)
+                       & (frame.index <= horizon_end)]
+        lo = float(window["low"].min()) if len(window) \
+            else float(frame["low"].min())
+        hi = float(window["high"].max()) if len(window) \
+            else float(frame["high"].max())
+        # Per-bar, not just whole-frame extremes: one FX bar
+        # inside a gold replay filled and stopped the setup
+        # at -389R while the frame extremes looked gold
+        # (reader11c).
+        mixed = len(window) and bool(
+            ((window["close"] < entry / 5)
+             | (window["close"] > entry * 5)).any())
+        if mixed or hi < entry / 5 or lo > entry * 5:
             raise ValueError(
                 "replay bars are at a foreign scale vs the "
                 "setup entry — outcome cannot be recorded "

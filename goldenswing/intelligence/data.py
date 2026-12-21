@@ -197,11 +197,13 @@ _SECRET_KEYS = (
     "private key", "session key", "authorization", "credentials",
     "credential", "passphrase", "passcode", "password", "passwd",
     "secret", "token", "cookie", "session", "bearer", "jwt",
-    "auth")
-_SECRET_SEP = (r"(?:\s*[:=;|>]\s*|\uff1a\s*|%3[da]|%253[da]|%25253[da]"
-               r"|&#(?:61|58);|&#x3[da];|&equals;"
+    "auth", "signing key", "encryption key", "master key",
+    "seed phrase", "mnemonic", "private seed", "ssh key")
+_SECRET_SEP = (r"(?:\s*[:=;|>]\s*|\uff1a\s*"
+               r"|%(?:25)*3[da]"
+               r"|&#0*(?:61|58);|&#x0*3[da];|&equals;|&colon;"
                r"|\t+|\s*\n\s*|\s+(?:is|was)\s+"
-               r"|\s+[-\u2013\u2014]\s+)")
+               r"|\s+[-\u2013\u2014]\s+|\s*->\s*)")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
     r"([\"']?(?:"
@@ -232,7 +234,21 @@ _SECRET_TEXT_RE = re.compile(
     r"|\bwhsec_[A-Za-z0-9]{16,}\b"
     r"|\b(?:hf|npm)_[A-Za-z0-9]{20,}\b"
     r"|\b(?:xai-|gsk_)[A-Za-z0-9]{20,}\b"
-    r"|\bdop_v1_[a-f0-9]{32,}\b")
+    r"|\bdop_v1_[a-f0-9]{32,}\b"
+    # Dressed separators with a credential-length value:
+    # "token, <v>", "token(<v>)", "token/<v>", "token_<v>"
+    # leak exactly as "token=<v>" did (reader11c).  The value
+    # floor keeps honest prose ("token, count rose") intact.
+    r"|(?<![A-Za-z0-9_])([\"']?(?:"
+    + "|".join(_flex_key(k) for k in _SECRET_KEYS)
+    + r")[\"']?\s*[,/\\(_]\s*)[^\s\"',}]{8,}"
+    # URL-embedded credentials and webhook URLs carry the
+    # secret in the address itself (reader11c).
+    r"|\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s]+"
+    r"|\bhooks\.slack\.com/services/[^\s]+"
+    r"|\bdiscord(?:app)?\.com/api/webhooks/[^\s]+"
+    r"|\bGOCSPX-[A-Za-z0-9_-]{16,}\b"
+    r"|\bxapp-[A-Za-z0-9-]{10,}\b")
 # Markdown link/image (inline or reference-style, with its link
 # definition) or raw HTML: inert in escaped HTML, live in any
 # markdown/HTML consumer of the record (intel8b/9b).
@@ -464,6 +480,10 @@ def canonical_symbol(v) -> str | None:
     if folded in _CLAIM_SYMBOLS or compact in _CLAIM_SYMBOLS:
         return None
     clean = text.replace("/", "").replace("_", "")
+    if clean.endswith(".") or clean.count(".") > 1:
+        # "XAUUSD." / "XAUUSD..m" is a respelled identity,
+        # not the broker-suffixed symbol (reader11c).
+        return None
     if not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean):
         return None
@@ -482,15 +502,26 @@ def symbol_scale_ok(symbol, price) -> bool:
     absent prices are not judged here (reader10c)."""
     if not isinstance(symbol, str) or price is None:
         return True
-    up = re.sub(r"[^A-Z0-9]", "", symbol.upper())
+    price = finite_number(price)
+    if price is None:
+        return False
+    up = re.sub(r"[^A-Z0-9]", "", plain_str(symbol).upper())
     if up.startswith(("XAU", "GOLD", "GC")):
         return 200.0 <= price <= 30000.0
     if up.startswith(_MAJOR_FX):
         return 0.1 <= price <= 10.0
-    if up.startswith("USDJPY"):
+    if up.startswith("USDJPY") or up.endswith("JPY"):
         return 20.0 <= price <= 500.0
     if up.startswith("XAG"):
         return 2.0 <= price <= 500.0
+    # Gold-scale prices under a BTC/JPY/oil/index symbol are
+    # another series dressed as that instrument (reader11c).
+    if up.startswith(("BTC", "XBT")):
+        return 10000.0 <= price <= 500000.0
+    if up.startswith(("USOIL", "XTI", "WTI", "BRENT", "UKOIL")):
+        return 5.0 <= price <= 300.0
+    if up.startswith(("US30", "DJ30", "NAS100", "USTEC")):
+        return 5000.0 <= price <= 200000.0
     return True
 
 
@@ -669,6 +700,14 @@ def grid_defects(frame, tf) -> int:
         # time as adjacency.  The MEDIAN gap names it — a real
         # frame's median gap is one bar (weekend/daily-break
         # gaps are the tail, never the median).
+        tail = diffs[-12:]
+        if len(tail) >= 8 and float(np.median(tail)) > step:
+            # Recent-sparse clock: dense history cannot dress
+            # an hourly tail filed as M5 — the read is made
+            # from the recent bars (reader11c).  One daily-
+            # break/weekend gap in the tail keeps the median
+            # at one bar and stays clean.
+            defects += int((tail > step).sum())
         if len(diffs) >= 3 and float(np.median(diffs)) > step:
             # Median gap beyond one bar: bars of a coarser
             # clock filed as this one (hourly as M30 passed
@@ -721,7 +760,9 @@ def dropped_closed(raw, frame, timeframe, as_of):
         as_of = to_utc(as_of)
         index = raw.index.tz_convert("UTC")
     except Exception:  # noqa: BLE001
-        return empty, 0
+        # An unreadable decision instant poisons the read;
+        # reporting zero dropped dressed it clean (reader11c).
+        return empty, 1
     closed_idx = index[index + pd.Timedelta(
         minutes=TF_MINUTES[timeframe]) <= as_of]
     if not len(closed_idx):
@@ -1324,6 +1365,17 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
                         continue  # internal hole beyond the one
                         # missing bar of the daily break:
                         # clusters, not coverage
+                # Edge truncation: 18 morning H1 bars are not
+                # a D1 whose close is the 17:00 print, and 18
+                # late bars are not a D1 missing its open.
+                # The daily break / Friday close eats at most
+                # an eighth of the window at either edge
+                # (reader11c).
+                edge = max(1, int(expected // 8)) * step
+                if epoch[lo_i] > ts.value + edge or \
+                        epoch[hi_i - 1] < ts.value \
+                        + mins * 60 * 10**9 - edge - step:
+                    continue
                 span = (epoch[hi_i - 1] - epoch[lo_i]) / 1e9
                 if span * 2 < mins * 60 - step / 1e9:
                     continue

@@ -27,12 +27,27 @@ from fractions import Fraction
 from operator import attrgetter
 
 _POOL_PRICE = attrgetter("price")
-_DATE_ONLY = _re.compile(
-    r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})$")
-# Slash numeric date-times are MDY/DMY ambiguous (01/12/2026
-# read as Jan 12, not Dec 1) — a guessed clock, absent.
-_SLASH_CLOCK = _re.compile(r"^\d{1,4}/\d{1,2}/\d{1,4}([ T].*)?$")
-_OFFSET_CLOCK = _re.compile(r"(Z|[+-]\d{2}:?\d{2})$")
+# String clocks must spell a full date AND time (reader-11a):
+# bare dates mint a midnight session, time-only strings mint
+# today's date, month-year / year+time mint the 1st / Jan 1,
+# and slash or dot DMY/MDY orders are ambiguous — all guessed
+# clocks, absent.  Whitelist: ISO / dot-YMD / compact /
+# month-name / RFC shapes, each with an explicit clock time.
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
+_TZ_SUFFIX = r"(?:\s*(?:Z|UTC|GMT|[+-]\d{2}:?\d{2}))?"
+_TIME = r"\d{1,2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?"
+_STRING_CLOCK = _re.compile(
+    r"^(?:\d{4}-\d{1,2}-\d{1,2}[T ]" + _TIME
+    + r"|\d{4}\.\d{1,2}\.\d{1,2}[T ]" + _TIME
+    + r"|\d{8}T\d{6}(?:\.\d{1,9})?"
+    + r"|\d{8} \d{6}"
+    + r"|\d{1,2}[ -]" + _MONTH + r"[ -]\d{4}[, ]+" + _TIME
+    + r"|" + _MONTH + r" \d{1,2},? \d{4}[, ]+" + _TIME
+    + r"|[A-Za-z]{3,9}, \d{1,2} " + _MONTH
+    + r" \d{4} \d{1,2}:\d{2}:\d{2})" + _TZ_SUFFIX + r"$",
+    _re.IGNORECASE)
+_OFFSET_CLOCK = _re.compile(
+    r"(Z|UTC|GMT|[+-]\d{2}:?\d{2})$", _re.IGNORECASE)
 # No real frame holds ten million bars; a forged astronomical
 # t made future structures "sound" by comparison alone.
 _MAX_T = 10_000_000
@@ -478,7 +493,13 @@ def _latest_active(items, n, t=None, kind=None, ref=None):
                         continue
                 else:
                     if top <= bottom or not _near_ref(top, ref) \
-                            or not _near_ref(bottom, ref):
+                            or not _near_ref(bottom, ref) \
+                            or (created == t and ref is not None
+                                and math.isfinite(ref) and (
+                                    (direction == 1 and top
+                                     > ref * (1.0 + 1e-12))
+                                    or (direction == -1 and bottom
+                                        < ref * (1.0 - 1e-12)))):
                         continue
                     _key = created
                     if _key not in _seen:
@@ -516,7 +537,13 @@ def _latest_active(items, n, t=None, kind=None, ref=None):
                                       created, candle))
         else:
             if top_f <= bottom_f or not _near_ref(top_f, ref) \
-                    or not _near_ref(bottom_f, ref):
+                    or not _near_ref(bottom_f, ref) \
+                    or (created == t and ref is not None
+                        and math.isfinite(ref) and (
+                            (direction == 1 and top_f
+                             > ref * (1.0 + 1e-12))
+                            or (direction == -1 and bottom_f
+                                < ref * (1.0 - 1e-12)))):
                 continue  # a gap has width; OB may be flat
             _key = created
             if _key not in _seen:
@@ -542,6 +569,17 @@ def _age(v, t):
         and 0 <= v <= t else None
 
 
+def _fresh_beyond(idx, direction, level, t, ref) -> bool:
+    """Age-0 structure coherence (reader-11a): a BOS/CHOCH,
+    sweep or flip minted THIS bar closed beyond its level —
+    bullish level below the close, bearish above.  Older
+    structures legitimately sit across the close on a retest,
+    so only the fresh stamp is judged.  No ref, no verdict."""
+    if idx != t or ref is None or not math.isfinite(ref):
+        return True
+    return level <= ref if direction == 1 else level >= ref
+
+
 def _sound_event(ev, kinds, t, ref=None):
     """Validated plain StructureEvent/SweepEvent or None."""
     t = _canon_t(t)
@@ -557,6 +595,8 @@ def _sound_event(ev, kinds, t, ref=None):
             if direction not in (1, -1) or not 0 <= idx <= t \
                     or not _ABS_PRICE_MIN <= level <= _ABS_PRICE_MAX \
                     or not _near_ref(level, ref) \
+                    or not _fresh_beyond(idx, direction, level,
+                                         t, ref) \
                     or kind not in kinds:
                 return None
             return StructureEvent(idx, kind, direction, level)
@@ -569,6 +609,8 @@ def _sound_event(ev, kinds, t, ref=None):
             if direction not in (1, -1) or not 0 <= idx <= t \
                     or not _ABS_PRICE_MIN <= level <= _ABS_PRICE_MAX \
                     or not _near_ref(level, ref) \
+                    or not _fresh_beyond(idx, direction, level,
+                                         t, ref) \
                     or not _near_ref(extreme, ref) \
                     or not _ABS_PRICE_MIN <= extreme \
                     <= _ABS_PRICE_MAX \
@@ -588,7 +630,8 @@ def _sound_event(ev, kinds, t, ref=None):
     level_f = _price_fin(level)
     if direction not in (1, -1) or idx is None \
             or not 0 <= idx <= t or level_f is None \
-            or not _near_ref(level_f, ref):
+            or not _near_ref(level_f, ref) \
+            or not _fresh_beyond(idx, direction, level_f, t, ref):
         return None
     if kinds is not None:
         kind = _canon_str(kind)
@@ -674,8 +717,10 @@ def _sound_flips(items, t, ref=None):
     if t is None:
         return []
 
-    def _coherent(price, direction):
-        return _near_ref(price, ref)
+    def _coherent(price, direction, broken=None):
+        return _near_ref(price, ref) and (
+            broken is None
+            or _fresh_beyond(broken, direction, price, t, ref))
 
     out = []
     _seen = set()
@@ -692,7 +737,7 @@ def _sound_flips(items, t, ref=None):
                 if fl.active is True and broken not in _seen \
                         and _ABS_PRICE_MIN <= price <= _ABS_PRICE_MAX \
                         and direction in (1, -1) \
-                        and _coherent(price, direction) \
+                        and _coherent(price, direction, broken) \
                         and 0 <= swing_idx <= broken <= t:
                     _seen.add(broken)
                     out.append(FlipLevel(price, broken, direction,
@@ -712,7 +757,7 @@ def _sound_flips(items, t, ref=None):
         if price_f is None or direction not in (1, -1) \
                 or broken is None or broken in _seen \
                 or swing_idx is None \
-                or not _coherent(price_f, direction) \
+                or not _coherent(price_f, direction, broken) \
                 or not 0 <= swing_idx <= broken <= t:
             continue
         _seen.add(broken)
@@ -965,16 +1010,19 @@ class MarketReader:
                              else index.tz_localize("UTC"))
             except Exception:  # noqa: BLE001
                 return []
-        elif index.dtype == object:
-            # Object index of datetimes / timestamp strings (e.g.
-            # CSV round-trip) is a clock; ints/floats read as
-            # epoch-ns invented a 1970 clock, and bare dates have
-            # no intraday instant — both absent, never fabricated.
+        elif index.dtype.kind == "O" \
+                and not isinstance(index, pd.MultiIndex):
+            # Object / string / categorical index of datetimes
+            # or timestamp strings (CSV round-trip shapes).
+            # Ints/floats read as epoch-ns invented a 1970
+            # clock, and bare dates have no intraday instant —
+            # both absent, never fabricated.
             _aware_seen = _naive_seen = False
             _canon = []
             for v in index:
                 if v is pd.NaT or isinstance(
-                        v, (numbers.Number, bytes, bytearray)) \
+                        v, (numbers.Number, bytes, bytearray,
+                            tuple, list)) \
                         or (isinstance(v, _datetime.date)
                             and not isinstance(v, _datetime.datetime)):
                     return []
@@ -1008,12 +1056,11 @@ class MarketReader:
                     _canon.append(_plain)
                 elif isinstance(v, str):
                     _s = str.__str__(v).strip()
-                    # Bare-date / non-ASCII respelled clocks mint
-                    # a midnight session — absent, like date
-                    # objects above.  Timestamp strings still read.
-                    # Slash date-times are MDY/DMY ambiguous.
-                    if not _s.isascii() or _DATE_ONLY.match(_s) \
-                            or _SLASH_CLOCK.match(_s):
+                    # Only a full date+time spelling is a clock
+                    # (whitelist above); anything dateutil would
+                    # complete by guessing a component is absent.
+                    if not _s.isascii() \
+                            or not _STRING_CLOCK.match(_s):
                         return []
                     _aware = bool(_OFFSET_CLOCK.search(_s))
                     _aware_seen = _aware_seen or _aware
@@ -1408,7 +1455,11 @@ class MarketReader:
                 flips[:] = [f for f in flips if f.active]
 
             # -- 5. fair value gap creation (candles t-2, t-1, t) -----------
-            if t >= 2:
+            # All three candles must be sound: a corrupt middle
+            # bar minted a gap (and displacement-FVG age) across
+            # a candle that never printed (reader-11a).
+            if t >= 2 and ok_list[t] and ok_list[t - 1] \
+                    and ok_list[t - 2]:
                 if low_t > high_list[t - 2] * (1.0 + 1e-12):
                     fvgs.append(FairValueGap(top=low_t,
                                              bottom=high_list[t - 2],
@@ -1732,7 +1783,11 @@ class MarketReader:
                             or p.cleared_at is not None \
                             or p_side != side \
                             or not _ABS_PRICE_MIN <= p_price \
-                            <= _ABS_PRICE_MAX or p_strength < 1:
+                            <= _ABS_PRICE_MAX or p_strength < 1 \
+                            or type(p.created_at) is not int \
+                            or not 0 <= p.created_at <= t:
+                        # A future-stamped pool is absent: it
+                        # must not absorb the honest mint.
                         continue
                     if abs(p_price - price_f) <= tol:
                         try:
@@ -1748,12 +1803,16 @@ class MarketReader:
                 if p.swept_at is not None or p.cleared_at is not None:
                     continue
                 p_side, p_price, p_strength = p.side, p.price, p.strength
+                p_created = p.created_at
             except Exception:  # noqa: BLE001, S112
                 continue
             p_price_f = _price_fin(p_price)
             p_strength_i = _canon_int(p_strength)
+            p_created_i = _canon_int(p_created)
             if _canon_str(p_side) != side or p_price_f is None \
-                    or p_strength_i is None or p_strength_i < 1:
+                    or p_strength_i is None or p_strength_i < 1 \
+                    or p_created_i is None \
+                    or not 0 <= p_created_i <= t:
                 continue
             if abs(p_price_f - price_f) <= tol:
                 try:
@@ -1882,8 +1941,18 @@ class MarketReader:
         m, best = None, float(disp_min)
         for k in range(max(0, t - ob_search), t + 1):
             # An inf body ratio is absent evidence, not the
-            # strongest displacement leg on the frame.
-            if math.isfinite(br[k]) and d * br[k] >= best:
+            # strongest displacement leg on the frame; neither
+            # is a forged body ratio on a corrupt candle
+            # (NaN/inverted/outside-geometry displacement bar).
+            if math.isfinite(br[k]) and d * br[k] >= best \
+                    and math.isfinite(open_[k]) \
+                    and math.isfinite(high[k]) \
+                    and math.isfinite(low[k]) \
+                    and math.isfinite(close[k]) \
+                    and _ABS_PRICE_MIN <= low[k] \
+                    and high[k] <= _ABS_PRICE_MAX \
+                    and low[k] <= min(open_[k], close[k]) \
+                    and max(open_[k], close[k]) <= high[k]:
                 m, best = k, d * br[k]
         if m is None:
             return None
@@ -2247,8 +2316,14 @@ class MarketReader:
                 r_hi, r_lo = _hi_f, _lo_f
         if r_hi is None:
             w = slice(max(0, t - 50), t + 1)
-            hw = _price_array(high)[w]
-            lw = _price_array(low)[w]
+            _hw_all, _lw_all = _price_array(high), _price_array(low)
+            # Arrays that do not reach bar t cannot speak for
+            # its range: a 1-bar 9999 array minted a dealing
+            # range beside a 3700 close at t=50 (reader-11a).
+            if len(_hw_all) <= t or len(_lw_all) <= t:
+                _hw_all = _lw_all = np.full(0, np.nan)
+            hw = _hw_all[w]
+            lw = _lw_all[w]
             # Absent close: the window's own bars are still
             # evidence, bounded by the absolute price guard —
             # an empty band nuked an honest range to NaN
@@ -2392,8 +2467,10 @@ class MarketReader:
                 or type(flips) is not list \
                 or type(high) is not np.ndarray \
                 or high.ndim != 1 or high.dtype != np.float64 \
+                or len(high) <= t \
                 or type(low) is not np.ndarray \
                 or low.ndim != 1 or low.dtype != np.float64 \
+                or len(low) <= t \
                 or not (_range is None
                         or (type(_range) is tuple
                             and len(_range) == 2
@@ -2431,6 +2508,8 @@ class MarketReader:
                     or not _ABS_PRICE_MIN <= ev.level \
                     <= _ABS_PRICE_MAX \
                     or not _near_ref(ev.level, close) \
+                    or not _fresh_beyond(ev.index, ev.direction,
+                                         ev.level, t, close) \
                     or ev.kind not in ("BOS", "CHOCH"):
                 ev = None
         sw = last_sweep
@@ -2446,6 +2525,8 @@ class MarketReader:
                     or not _ABS_PRICE_MIN <= sw.level \
                     <= _ABS_PRICE_MAX \
                     or not _near_ref(sw.level, close) \
+                    or not _fresh_beyond(sw.index, sw.direction,
+                                         sw.level, t, close) \
                     or not _near_ref(sw.extreme, close) \
                     or not _ABS_PRICE_MIN <= sw.extreme \
                     <= _ABS_PRICE_MAX \
@@ -2526,6 +2607,12 @@ class MarketReader:
                     or _g.created_at in _seen_created \
                     or not _near_ref(_g.top, close) \
                     or not _near_ref(_g.bottom, close) \
+                    or (_g.created_at == t
+                        and math.isfinite(close) and (
+                            (_g.direction == 1 and _g.top
+                             > close * (1.0 + 1e-12))
+                            or (_g.direction == -1 and _g.bottom
+                                < close * (1.0 - 1e-12)))) \
                     or not 0 <= _g.created_at <= t \
                     or _g.mitigated_at is not None:
                 return _orig()
@@ -2564,6 +2651,9 @@ class MarketReader:
                     or type(_f.swing_index) is not int \
                     or _f.broken_at in _seen_broken \
                     or not _near_ref(_f.price, close) \
+                    or not _fresh_beyond(_f.broken_at,
+                                         _f.direction, _f.price,
+                                         t, close) \
                     or not 0 <= _f.swing_index <= _f.broken_at <= t \
                     or _f.active is not True:
                 return _orig()
