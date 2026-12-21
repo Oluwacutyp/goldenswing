@@ -346,6 +346,13 @@ _log = logging.getLogger(__name__)
 # a layer the tick manager is banking and a pending cannot be
 # cancelled twice (second del raised KeyError).
 _LOCK_CREATE_GUARD = threading.Lock()
+# Order11b: in-flight dispatch registry, thread-local — a
+# callback swapping the runner's _order_send_lock attribute
+# for a fresh lock mid-send reentered dispatch and sent a
+# duplicate inside the first send.  Attribute flips cannot
+# clear thread-local state; the send lock still serialises
+# across threads.
+_SEND_INFLIGHT_LOCAL = threading.local()
 
 
 class _CommandRWLock:
@@ -32683,10 +32690,29 @@ class MT5Runner:
                     message="reentrant dispatch inside a broker "
                             "send — refused, one send in flight",
                     reason_code="order.duplicate_inflight")
+            # Order11b: the lock itself is a plain attribute —
+            # a callback swapping in a fresh lock mid-send
+            # acquired the new lock and duplicated the send.
+            # The thread-local registry is not reachable by
+            # attribute assignment on the runner.
+            _inflight = getattr(
+                _SEND_INFLIGHT_LOCAL, "runner_ids", None)
+            if _inflight is None:
+                _inflight = set()
+                _SEND_INFLIGHT_LOCAL.runner_ids = _inflight
+            if id(self) in _inflight:
+                _send_lock.release()
+                return OrderResult(
+                    False,
+                    message="reentrant dispatch inside a broker "
+                            "send — refused, one send in flight",
+                    reason_code="order.duplicate_inflight")
+            _inflight.add(id(self))
             try:
                 return self._place_order_gated_locked(
                     executor, request, is_layer, _refusal)
             finally:
+                _inflight.discard(id(self))
                 _send_lock.release()
 
     def _place_order_gated_locked(self, executor, request,
@@ -32853,20 +32879,26 @@ class MT5Runner:
         # Order9a: a definitive refusal carrying fill facts
         # (price + volume) may hold a live fill — booked clean
         # NOT TAKEN it re-armed a duplicate against it.
-        _fill_facts = _strict_price(
-            getattr(res, "price", None)) is not None \
-            and _strict_volume(
-                getattr(res, "volume", None)) is not None
+        # Order11b: a volume-only fact is the same possible
+        # partial fill (honest refusals strip volume; a
+        # price-only echo stays clean), and too-many-requests
+        # / reject-cancel do not prove nothing rests — the
+        # pending whose activation was rejected may still
+        # be live.  Both book unknown, never re-arm.
+        _fill_facts = _strict_volume(
+            getattr(res, "volume", None)) is not None
         if not force and not _fill_facts and _code not in (
                 "order.unknown_broker", "order.send_unknown",
                 "order.result_unreadable", "native.killed",
                 "order.timeout", "order.no_connection",
                 "order.broker_error", "order.order_changed",
-                "order.locked", "order.frozen") \
+                "order.locked", "order.frozen",
+                "order.too_many_requests",
+                "order.reject_cancel") \
                 and _ticket is None \
                 and _rc not in (10008, 10009, 10010, 10011,
-                                10012, 10023, 10028, 10029,
-                                10031) \
+                                10012, 10023, 10024, 10028,
+                                10029, 10031, 10041) \
                 and not (_code is None and _rc is None):
             return False
 

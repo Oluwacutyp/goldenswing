@@ -5,25 +5,225 @@ uses SQLite transactions and a UNIQUE setup_id; in-memory caches are never the
 source of truth. A claimed trigger is not automatically released on timeout:
 callers must reconcile broker state first, or a crash after order submission
 could cause a duplicate order.
+
+Order11c: every write and every restored row is validated
+fail-closed.  Identity/direction/timestamps are exact (never
+str()/int() coerced), encoded duplicate identities refuse,
+incoherent geometry/times refuse, secret dress is redacted
+before it persists, a divergent re-arm or event replay under a
+used id is named corruption (never an idempotent no-op), and a
+restored synonym-status / corrupt-payload row raises instead
+of hiding from ``active()``.
 """
 from __future__ import annotations
 
 import json
+import math
+import os
+import re
 import sqlite3
-import time
+import stat
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from ..state_io import loads_state_json
+from .preflight import _canon, _key_canon, _redact, _respelled_keys
 
 
 class SetupStoreError(RuntimeError):
     """Setup state cannot be safely read or changed."""
 
 
+_STATUSES = frozenset({
+    "armed", "touched", "claimed", "invalidated", "blocked",
+    "order_reconciled"})
+_CORE_KEYS = ("setup_id", "symbol", "strategy", "direction",
+              "formation_ts", "armed_ts", "expires_at", "level",
+              "zone_low", "zone_high", "stop", "structure_ts",
+              "context_direction", "atr_m5", "description",
+              "parent_setup_id", "zone", "cost_viability",
+              "target_hierarchy", "updated_at")
+_SECRET_KEY_PARTS = (
+    "password", "passwd", "apikey", "accesstoken", "authtoken",
+    "bottoken", "privatekey", "authorization", "credential",
+    "secret", "token", "cookie", "sessionid", "chatid",
+    "ownerid", "mirrorid", "accountid")
+
+
+def _identity_canon(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", _canon(value))
+
+
+def _clean_identity(value, what="setup_id") -> str:
+    if type(value) is not str or not value \
+            or value != value.strip() or len(value) > 128 \
+            or any(unicodedata.category(c) in ("Cc", "Cf")
+                   for c in value) \
+            or _redact(value) != value:
+        raise ValueError(f"{what} is not an identity")
+    return value
+
+
+def _clean_name(value, what) -> str:
+    if type(value) is not str or not value \
+            or value != value.strip() or len(value) > 64 \
+            or any(unicodedata.category(c) in ("Cc", "Cf")
+                   for c in value) \
+            or _redact(value) != value:
+        raise ValueError(f"{what} is not a name")
+    return value
+
+
+def _parse_ts(value, what="timestamp") -> datetime:
+    if hasattr(value, "to_pydatetime"):
+        try:
+            value = value.to_pydatetime()
+        except Exception as exc:  # corrupt time
+            raise ValueError(f"{what} is corrupt") from exc
+    if isinstance(value, datetime):
+        dt = value
+    elif type(value) is str and value.strip() \
+            and _redact(value) == value:
+        try:
+            dt = datetime.fromisoformat(
+                value.strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"{what} is corrupt") from exc
+    else:
+        raise ValueError(f"{what} is corrupt")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _scrub(value, depth=0, budget=None):
+    """Plain-data copy with secret dress redacted (order11c).
+
+    Non-finite/huge/deep/hostile payloads refuse; secret keys
+    and secret-shaped string values never persist verbatim."""
+    if budget is None:
+        budget = [10000]
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 12:
+        raise ValueError("payload is too deep or too large")
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, int) and type(value) is not bool:
+        # Plain int stored: numpy/Decimal-dress scalars from
+        # the live builders convert once, here, never via
+        # default=str into a string fact (order11c).
+        value = int(value)
+        if abs(value) > 10 ** 15:
+            raise ValueError("payload integer is foreign-scale")
+        return value
+    if isinstance(value, float):
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError("payload number is not finite")
+        return value
+    if type(value) is str:
+        if len(value) > 10000:
+            raise ValueError("payload string is oversized")
+        return _redact(value)
+    if isinstance(value, datetime):
+        return _parse_ts(value).isoformat()
+    if type(value) in (list, tuple):
+        if len(value) > 1000:
+            raise ValueError("payload list is oversized")
+        return [_scrub(v, depth + 1, budget) for v in value]
+    if type(value) is dict:
+        if len(value) > 1000:
+            raise ValueError("payload mapping is oversized")
+        out = {}
+        seen = set()
+        for key, item in value.items():
+            if type(key) is not str or not key or len(key) > 128:
+                raise ValueError("payload key is corrupt")
+            canon = _key_canon(key)
+            if canon in seen:
+                raise ValueError(
+                    "payload has respelled duplicate keys")
+            seen.add(canon)
+            if any(part in canon for part in _SECRET_KEY_PARTS):
+                out[key] = "<redacted>"
+            else:
+                out[key] = _scrub(item, depth + 1, budget)
+        return out
+    raise ValueError(
+        f"payload value is not plain data: {type(value).__name__}")
+
+
+def _price(value, what) -> float:
+    if type(value) not in (int, float) \
+            or not math.isfinite(float(value)) \
+            or not 1e-4 <= float(value) <= 1e7:
+        raise ValueError(f"{what} is not a price")
+    return float(value)
+
+
+def _validate_geometry(setup: dict, direction: int) -> None:
+    level = stop = None
+    if setup.get("level") is not None:
+        level = _price(setup["level"], "level")
+    if setup.get("stop") is not None:
+        stop = _price(setup["stop"], "stop")
+    zlo = zhi = None
+    if setup.get("zone_low") is not None:
+        zlo = _price(setup["zone_low"], "zone_low")
+    if setup.get("zone_high") is not None:
+        zhi = _price(setup["zone_high"], "zone_high")
+    if (zlo is None) != (zhi is None) or (
+            zlo is not None and zlo > zhi):
+        raise ValueError("setup zone is incoherent")
+    if level is not None and zlo is not None and not (
+            zlo - 1e-9 <= level <= zhi + 1e-9):
+        raise ValueError("setup level is outside its zone")
+    if level is not None and stop is not None and (
+            (level - stop) * direction <= 0
+            or not 0.2 <= stop / level <= 5.0):
+        raise ValueError(
+            "setup stop is wrong-side or foreign-scale")
+    if setup.get("atr_m5") is not None:
+        atr = setup["atr_m5"]
+        if type(atr) not in (int, float) \
+                or not math.isfinite(float(atr)) \
+                or not 0 <= float(atr) <= 1e7:
+            raise ValueError("setup atr_m5 is corrupt")
+    if setup.get("context_direction") is not None and (
+            type(setup["context_direction"]) is not int
+            or setup["context_direction"] not in (1, -1)):
+        raise ValueError("setup context_direction is corrupt")
+    zone = setup.get("zone")
+    if zone is not None:
+        if type(zone) is not dict:
+            raise ValueError("setup zone object is corrupt")
+        for key in ("low", "high", "level"):
+            if zone.get(key) is not None:
+                _price(zone[key], f"zone.{key}")
+        if zone.get("low") is not None \
+                and zone.get("high") is not None \
+                and float(zone["low"]) > float(zone["high"]):
+            raise ValueError("setup zone object is incoherent")
+
+
 class SetupStore:
     def __init__(self, path: str | Path, *, timeout_s: float = 10.0):
+        if not isinstance(path, (str, Path)) \
+                or not str(path).strip():
+            raise SetupStoreError("setup store path is corrupt")
         self.path = Path(path)
+        if type(timeout_s) not in (int, float) \
+                or not math.isfinite(float(timeout_s)) \
+                or not 0 < float(timeout_s) <= 3600:
+            raise SetupStoreError("setup store timeout is corrupt")
         self.timeout_s = max(0.1, float(timeout_s))
+        if os.path.lexists(self.path):
+            info = self.path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise SetupStoreError(
+                    "setup store path is not a regular file")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with self._connect() as con:
@@ -71,49 +271,149 @@ class SetupStore:
     def _now_text(now: Any = None) -> str:
         if now is None:
             return datetime.now(timezone.utc).isoformat()
-        # Normalize pandas/Python timestamps and common ISO strings to the
-        # same UTC ISO representation before lexical expiry comparisons.
+        return _parse_ts(now, "now").isoformat()
+
+    # -- restored-row validation ----------------------------------
+    def _validate_row(self, item: dict) -> dict:
         try:
-            if hasattr(now, "to_pydatetime"):
-                now = now.to_pydatetime()
-            if isinstance(now, datetime):
-                dt = now
-            else:
-                raw = str(now).strip()
-                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc).isoformat()
-        except (TypeError, ValueError, OverflowError):
-            # Non-time diagnostic strings are not silently parsed as valid
-            # timestamps; callers should only pass real timestamps here.
-            return str(now)
+            _clean_identity(item.get("setup_id"))
+            _clean_name(item.get("symbol"), "symbol")
+            _clean_name(item.get("strategy"), "strategy")
+            if type(item.get("direction")) is not int \
+                    or item["direction"] not in (1, -1):
+                raise ValueError("direction is corrupt")
+            if item.get("status") not in _STATUSES:
+                raise ValueError(
+                    f"status is unknown: {item.get('status')!r}")
+            if type(item.get("version")) is not int \
+                    or item["version"] < 1 \
+                    or type(item.get("fencing_token")) is not int \
+                    or item["fencing_token"] < 0:
+                raise ValueError("version/fencing is corrupt")
+            formed = _parse_ts(item.get("formed_at"), "formed_at")
+            armed = _parse_ts(item.get("armed_at"), "armed_at")
+            expires = _parse_ts(item.get("expires_at"), "expires_at")
+            _parse_ts(item.get("updated_at"), "updated_at")
+            if formed > armed or formed > expires:
+                raise ValueError("setup times are incoherent")
+            for key in ("touched_at", "triggered_at",
+                        "invalidated_at"):
+                if item.get(key) is not None:
+                    _parse_ts(item[key], key)
+            if item["status"] == "claimed" and (
+                    not item.get("claimed_by")
+                    or item["fencing_token"] < 1):
+                raise ValueError("claimed row has no claimant/token")
+            payload = loads_state_json(item.pop("payload_json"))
+            if type(payload) is not dict:
+                raise ValueError("payload is not an object")
+            payload = _scrub(payload)
+            for key, column in (
+                    ("setup_id", item["setup_id"]),
+                    ("symbol", item["symbol"]),
+                    ("strategy", item["strategy"]),
+                    ("direction", item["direction"])):
+                if payload.get(key) != column or (
+                        key == "direction"
+                        and type(payload.get(key)) is not int):
+                    raise ValueError(
+                        f"payload {key} disagrees with its row")
+            _validate_geometry(payload, item["direction"])
+        except (ValueError, TypeError) as exc:
+            raise SetupStoreError(
+                f"restored setup row is corrupt: {exc}") from exc
+        item["payload"] = payload
+        for key in ("claimed_by", "terminal_reason"):
+            if type(item.get(key)) is str:
+                item[key] = _redact(item[key])[:2000]
+        return item
 
     def arm(self, setup: dict) -> dict:
+        if type(setup) is not dict:
+            raise ValueError("setup is not a mapping")
         required = ("setup_id", "symbol", "strategy", "direction",
                     "formation_ts", "armed_ts", "expires_at")
         if any(k not in setup for k in required):
             raise ValueError(f"setup missing required fields: {required}")
-        payload = json.dumps(setup, sort_keys=True, separators=(",", ":"),
-                             default=str)
-        now = self._now_text(setup.get("updated_at") or setup.get("armed_ts"))
+        if _respelled_keys(setup, _CORE_KEYS):
+            raise ValueError("setup has respelled duplicate fields")
+        setup_id = _clean_identity(setup["setup_id"])
+        symbol = _clean_name(setup["symbol"], "symbol")
+        strategy = _clean_name(setup["strategy"], "strategy")
+        if type(setup["direction"]) is not int \
+                or setup["direction"] not in (1, -1):
+            raise ValueError("setup direction is not +1/-1")
+        direction = setup["direction"]
+        formed = _parse_ts(setup["formation_ts"], "formation_ts")
+        armed = _parse_ts(setup["armed_ts"], "armed_ts")
+        expires = _parse_ts(setup["expires_at"], "expires_at")
+        if formed > armed or formed > expires:
+            raise ValueError("setup times are incoherent")
+        _validate_geometry(setup, direction)
+        payload = _scrub(setup)
+        payload.update({
+            "setup_id": setup_id, "symbol": symbol,
+            "strategy": strategy, "direction": direction,
+            "formation_ts": formed.isoformat(),
+            "armed_ts": armed.isoformat(),
+            "expires_at": expires.isoformat()})
+        payload_json = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"),
+            allow_nan=False)
+        now = self._now_text(setup.get("updated_at") or armed)
         try:
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
-                cur = con.execute("""INSERT OR IGNORE INTO hot_scalp_setups
-                    (setup_id, symbol, strategy, direction, status, version,
-                     formed_at, armed_at, expires_at, updated_at, payload_json)
+                rows = con.execute(
+                    "SELECT setup_id FROM hot_scalp_setups"
+                ).fetchall()
+                canon = _identity_canon(setup_id)
+                for row in rows:
+                    other = row["setup_id"]
+                    if other != setup_id and type(other) is str \
+                            and _identity_canon(other) == canon:
+                        raise SetupStoreError(
+                            "setup_id is an encoded duplicate of "
+                            "an existing setup")
+                existing = con.execute(
+                    "SELECT * FROM hot_scalp_setups "
+                    "WHERE setup_id=?", (setup_id,)).fetchone()
+                if existing is not None:
+                    item = self._validate_row(dict(existing))
+                    old = item["payload"]
+                    core_old = (
+                        item["symbol"], item["strategy"],
+                        item["direction"], item["formed_at"],
+                        item["expires_at"])
+                    core_new = (
+                        symbol, strategy, direction,
+                        formed.isoformat(), expires.isoformat())
+                    geometry_diverges = any(
+                        key in old and key in payload
+                        and old[key] != payload[key]
+                        for key in ("level", "stop", "zone_low",
+                                    "zone_high"))
+                    if core_old != core_new or geometry_diverges:
+                        raise SetupStoreError(
+                            "setup_id already armed for a "
+                            "different setup")
+                    con.execute("COMMIT")
+                    return {"inserted": False,
+                            "status": item["status"],
+                            "version": item["version"]}
+                con.execute("""INSERT INTO hot_scalp_setups
+                    (setup_id, symbol, strategy, direction, status,
+                     version, formed_at, armed_at, expires_at,
+                     updated_at, payload_json)
                     VALUES (?, ?, ?, ?, 'armed', 1, ?, ?, ?, ?, ?)""",
-                    (str(setup["setup_id"]), str(setup["symbol"]),
-                     str(setup["strategy"]), int(setup["direction"]),
-                     str(setup["formation_ts"]), str(setup["armed_ts"]),
-                     str(setup["expires_at"]), now, payload))
-                row = con.execute("SELECT status, version FROM hot_scalp_setups WHERE setup_id=?",
-                                   (str(setup["setup_id"]),)).fetchone()
+                    (setup_id, symbol, strategy, direction,
+                     formed.isoformat(), armed.isoformat(),
+                     expires.isoformat(), now, payload_json))
                 con.execute("COMMIT")
-            return {"inserted": cur.rowcount == 1,
-                    "status": str(row["status"]),
-                    "version": int(row["version"])}
+            return {"inserted": True, "status": "armed",
+                    "version": 1}
+        except SetupStoreError:
+            raise
         except sqlite3.Error as exc:
             raise SetupStoreError(f"could not arm setup: {exc}") from exc
 
@@ -123,24 +423,32 @@ class SetupStore:
                 rows = con.execute("""SELECT setup_id, symbol, strategy,
                     direction, status, version, fencing_token, claimed_by,
                     formed_at, armed_at, touched_at, triggered_at,
-                    invalidated_at, expires_at, updated_at, payload_json
-                    FROM hot_scalp_setups WHERE status IN ('armed','touched')
+                    invalidated_at, expires_at, updated_at, payload_json,
+                    terminal_reason
+                    FROM hot_scalp_setups
+                    WHERE status IN ('armed','touched')
+                       OR status NOT IN ('armed','touched','claimed',
+                           'invalidated','blocked','order_reconciled')
                     ORDER BY formed_at, setup_id""").fetchall()
             out = []
+            seen = set()
             for row in rows:
-                item = dict(row)
-                item["payload"] = json.loads(item.pop("payload_json"))
-                out.append(item)
+                item = self._validate_row(dict(row))
+                canon = _identity_canon(item["setup_id"])
+                if canon in seen:
+                    raise SetupStoreError(
+                        "active setups carry encoded duplicate ids")
+                seen.add(canon)
+                if item["status"] in ("armed", "touched"):
+                    out.append(item)
             return out
+        except SetupStoreError:
+            raise
         except (sqlite3.Error, ValueError) as exc:
             raise SetupStoreError(f"could not read active setups: {exc}") from exc
 
     def get(self, setup_id: str) -> dict | None:
-        """One setup row by id, ANY status (``active()`` covers
-        only armed/touched; promotion-time revalidation must see
-        claimed and terminal rows too — a claimed setup can be
-        invalidated by a later scan before its promotion runs).
-        Same row shape as ``active()`` (payload parsed)."""
+        setup_id = _clean_identity(setup_id)
         try:
             with self._connect() as con:
                 row = con.execute("""SELECT setup_id, symbol, strategy,
@@ -149,24 +457,37 @@ class SetupStore:
                     invalidated_at, expires_at, updated_at, terminal_reason,
                     payload_json
                     FROM hot_scalp_setups WHERE setup_id=?""",
-                    (str(setup_id),)).fetchone()
+                    (setup_id,)).fetchone()
             if row is None:
                 return None
-            item = dict(row)
-            item["payload"] = json.loads(item.pop("payload_json"))
-            return item
+            return self._validate_row(dict(row))
+        except SetupStoreError:
+            raise
         except (sqlite3.Error, ValueError) as exc:
             raise SetupStoreError(f"could not read setup: {exc}") from exc
 
+    def _row_or_none(self, con, setup_id):
+        row = con.execute(
+            "SELECT * FROM hot_scalp_setups WHERE setup_id=?",
+            (setup_id,)).fetchone()
+        return None if row is None else self._validate_row(dict(row))
+
     def mark_touched(self, setup_id: str, now: Any) -> bool:
+        setup_id = _clean_identity(setup_id)
+        now_text = self._now_text(now)
         try:
             with self._connect() as con:
+                con.execute("BEGIN IMMEDIATE")
+                self._row_or_none(con, setup_id)
                 cur = con.execute("""UPDATE hot_scalp_setups
                     SET status='touched', touched_at=COALESCE(touched_at, ?),
                         updated_at=?, version=version+1
                     WHERE setup_id=? AND status='armed'""",
-                    (self._now_text(now), self._now_text(now), str(setup_id)))
+                    (now_text, now_text, setup_id))
+                con.execute("COMMIT")
             return cur.rowcount == 1
+        except SetupStoreError:
+            raise
         except sqlite3.Error as exc:
             raise SetupStoreError(f"could not mark setup touched: {exc}") from exc
 
@@ -179,15 +500,25 @@ class SetupStore:
         allowed = {"invalidated", "blocked", "order_reconciled"}
         if status not in allowed:
             raise ValueError(f"invalid terminal status: {status}")
+        setup_id = _clean_identity(setup_id)
+        if type(reason) is not str or len(reason) > 2000:
+            raise ValueError("terminal reason is corrupt")
+        reason = _redact(reason)
+        now_text = self._now_text(now)
         try:
             with self._connect() as con:
+                con.execute("BEGIN IMMEDIATE")
+                self._row_or_none(con, setup_id)
                 cur = con.execute("""UPDATE hot_scalp_setups
                     SET status=?, terminal_reason=?, updated_at=?, version=version+1,
                         invalidated_at=CASE WHEN ?='invalidated' THEN ? ELSE invalidated_at END
                     WHERE setup_id=? AND status IN ('armed','touched','claimed')""",
-                    (status, str(reason), self._now_text(now), status,
-                     self._now_text(now), str(setup_id)))
+                    (status, reason, now_text, status,
+                     now_text, setup_id))
+                con.execute("COMMIT")
             return cur.rowcount == 1
+        except SetupStoreError:
+            raise
         except sqlite3.Error as exc:
             raise SetupStoreError(f"could not terminate setup: {exc}") from exc
 
@@ -198,43 +529,83 @@ class SetupStore:
         (survey finding 1.6): a level lives until price invalidates
         it, so a setup past its nominal horizon still claims.
         """
+        setup_id = _clean_identity(setup_id)
+        claimant = _clean_name(claimant, "claimant")
+        now_text = self._now_text(now)
         try:
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
-                row = con.execute("SELECT status, version, fencing_token, expires_at FROM hot_scalp_setups WHERE setup_id=?",
-                                  (str(setup_id),)).fetchone()
-                if row is None or row["status"] != "touched":
+                item = self._row_or_none(con, setup_id)
+                if item is None or item["status"] != "touched":
                     con.execute("ROLLBACK")
                     return None
-                now_text = self._now_text(now)
-                token = int(row["fencing_token"]) + 1
+                token = item["fencing_token"] + 1
+                if token > 10 ** 9:
+                    raise SetupStoreError("fencing token exhausted")
                 cur = con.execute("""UPDATE hot_scalp_setups
                     SET status='claimed', claimed_by=?, fencing_token=?,
                         triggered_at=?, updated_at=?, version=version+1
                     WHERE setup_id=? AND status='touched' AND version=?""",
-                    (str(claimant), token, now_text, now_text,
-                     str(setup_id), int(row["version"])))
+                    (claimant, token, now_text, now_text,
+                     setup_id, item["version"]))
                 if cur.rowcount != 1:
                     con.execute("ROLLBACK")
                     return None
                 con.execute("COMMIT")
-            return {"setup_id": str(setup_id), "claimant": str(claimant),
+            return {"setup_id": setup_id, "claimant": claimant,
                     "fencing_token": token}
+        except SetupStoreError:
+            raise
         except sqlite3.Error as exc:
             raise SetupStoreError(f"could not claim trigger: {exc}") from exc
 
     def write_event_once(self, *, event_id: str, setup_id: str,
                          event_type: str, now: Any, payload: dict) -> bool:
+        event_id = _clean_identity(event_id, "event_id")
+        setup_id = _clean_identity(setup_id)
+        event_type = _clean_name(event_type, "event_type")
+        if type(payload) is not dict:
+            raise ValueError("event payload is not a mapping")
+        payload_json = json.dumps(
+            _scrub(payload), sort_keys=True,
+            separators=(",", ":"), allow_nan=False)
+        now_text = self._now_text(now)
         try:
             with self._connect() as con:
-                cur = con.execute("""INSERT OR IGNORE INTO hot_scalp_events
+                con.execute("BEGIN IMMEDIATE")
+                existing = con.execute(
+                    "SELECT setup_id, event_type, payload_json "
+                    "FROM hot_scalp_events WHERE event_id=?",
+                    (event_id,)).fetchone()
+                if existing is not None:
+                    try:
+                        old_payload = loads_state_json(
+                            existing["payload_json"])
+                    except ValueError as exc:
+                        raise SetupStoreError(
+                            "restored event payload is corrupt"
+                        ) from exc
+                    if existing["setup_id"] != setup_id \
+                            or existing["event_type"] != event_type \
+                            or json.dumps(
+                                _scrub(old_payload),
+                                sort_keys=True,
+                                separators=(",", ":"),
+                                allow_nan=False) != payload_json:
+                        raise SetupStoreError(
+                            "event_id already recorded for a "
+                            "different event")
+                    con.execute("COMMIT")
+                    return False
+                con.execute("""INSERT INTO hot_scalp_events
                     (event_id, setup_id, event_type, created_at, payload_json)
                     VALUES (?, ?, ?, ?, ?)""",
-                    (str(event_id), str(setup_id), str(event_type),
-                     self._now_text(now), json.dumps(payload, sort_keys=True,
-                                                      separators=(",", ":"),
-                                                      default=str)))
-            return cur.rowcount == 1
+                    (event_id, setup_id, event_type, now_text,
+                     payload_json))
+                con.execute("COMMIT")
+            return True
+        except SetupStoreError:
+            raise
         except sqlite3.Error as exc:
             raise SetupStoreError(f"could not persist event: {exc}") from exc
 
@@ -248,18 +619,27 @@ class SetupStore:
         positively found no matching order, not that the lookup failed.
         Ambiguous/unknown results are deliberately rejected.
         """
-        if not isinstance(broker_order_exists, bool):
+        if type(broker_order_exists) is not bool:
             raise ValueError("broker_order_exists must be an authoritative bool")
+        setup_id = _clean_identity(setup_id)
+        if type(fencing_token) is not int or fencing_token < 1:
+            raise ValueError("fencing_token is not a token")
+        now_text = self._now_text(now)
         target = "order_reconciled" if broker_order_exists else "touched"
         try:
             with self._connect() as con:
+                con.execute("BEGIN IMMEDIATE")
+                self._row_or_none(con, setup_id)
                 cur = con.execute("""UPDATE hot_scalp_setups
                     SET status=?, claimed_by=NULL, updated_at=?, version=version+1,
                         terminal_reason=CASE WHEN ?='order_reconciled'
                             THEN 'broker_confirmed_order_exists' ELSE NULL END
                     WHERE setup_id=? AND status='claimed' AND fencing_token=?""",
-                    (target, self._now_text(now), target, str(setup_id),
-                     int(fencing_token)))
+                    (target, now_text, target, setup_id,
+                     fencing_token))
+                con.execute("COMMIT")
             return cur.rowcount == 1
+        except SetupStoreError:
+            raise
         except sqlite3.Error as exc:
             raise SetupStoreError(f"could not resolve claim: {exc}") from exc

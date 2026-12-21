@@ -54,11 +54,14 @@ trigger handoff; runner flag ``h1_trigger_handoff_enabled``):
 from __future__ import annotations
 
 import copy
+import html
 import math
 import os
 import re
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from urllib.parse import unquote
 
 from ..state_io import (
     atomic_write_json,
@@ -121,6 +124,68 @@ _ALL_STAGES = frozenset({
     STAGE_DETECTED, STAGE_ARMED, STAGE_TRIGGER_FIRED,
     STAGE_EVALUATED, STAGE_SUBMITTED, STAGE_FILLED,
     STAGE_REJECTED, STAGE_EXPIRED, STAGE_INVALIDATED})
+
+
+_SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|api[_-]?key|access[_-]?token|"
+    r"auth[_-]?token|bot[_-]?token|private[_-]?key|"
+    r"authorization|credentials?|secret|token|bearer|cookie|"
+    r"session(?:[_-]?id)?|chat[_-]?id|owner[_-]?id|"
+    r"account[_-]?id)\b\s*(?:[:=]|\s+is\s+|\s+)\s*\S+")
+_SECRET_KEY_PARTS = (
+    "password", "passwd", "apikey", "accesstoken", "authtoken",
+    "bottoken", "privatekey", "authorization", "credential",
+    "secret", "token", "cookie", "session", "chatid",
+    "ownerid", "accountid")
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03bf": "o", "\u03c1": "p",
+    "\u03c4": "t", "\u03c7": "x"})
+
+
+def _identity_canon(value) -> str:
+    if type(value) is not str:
+        return ""
+    text = value
+    for _ in range(3):
+        decoded = html.unescape(unquote(text))
+        if decoded == text:
+            break
+        text = decoded
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text
+                   if not unicodedata.category(c).startswith("M")
+                   and unicodedata.category(c) != "Cf")
+    return re.sub(r"[^a-z0-9]", "",
+                  text.translate(_HOMOGLYPHS).casefold())
+
+
+def _redact_text(value: str) -> str:
+    return _SECRET_RE.sub(r"\1=<redacted>", value)
+
+
+def _is_secret_key(key: str) -> bool:
+    canon = re.sub(r"[^a-z0-9]", "", key.lower())
+    return any(part in canon for part in _SECRET_KEY_PARTS)
+
+
+def _scrub_secrets(value, depth=0):
+    if depth > 12:
+        raise ValueError("setup context is too deep")
+    if type(value) is str:
+        return _redact_text(value)[:10000]
+    if type(value) in (list, tuple):
+        return [_scrub_secrets(v, depth + 1) for v in value]
+    if type(value) is dict:
+        return {k: ("<redacted>" if type(k) is str
+                    and _is_secret_key(k)
+                    else _scrub_secrets(v, depth + 1))
+                for k, v in value.items()}
+    return value
 
 
 def _exact_int(value) -> int | None:
@@ -221,7 +286,10 @@ class TrackedSetup:
         for name in ("setup_id", "parent_setup_id", "playbook",
                      "route"):
             value = getattr(self, name)
-            if not isinstance(value, str) or not value.strip():
+            if type(value) is not str or not value.strip() \
+                    or value != value.strip() or len(value) > 512 \
+                    or any(unicodedata.category(c) in ("Cc", "Cf")
+                           for c in value):
                 raise ValueError(f"setup {name} is not a name")
         if _exact_int(self.direction) not in (1, -1):
             raise ValueError("setup direction is not +1/-1")
@@ -233,6 +301,13 @@ class TrackedSetup:
                 not isinstance(h, dict) for h in self.history):
             raise ValueError("setup history is not a list of "
                              "events")
+        for event in self.history:
+            if event.get("stage") not in _ALL_STAGES \
+                    or type(event.get("ts")) is not str \
+                    or not event["ts"].strip() \
+                    or ("detail" in event
+                        and type(event["detail"]) is not str):
+                raise ValueError("setup history event is corrupt")
         if self.ticket is not None:
             ticket = _exact_int(self.ticket)
             if ticket is None or ticket <= 0:
@@ -286,7 +361,7 @@ class TrackedSetup:
                     # sentinel, not an inverted zone.
                     (float(self.entry_zone[0]) == 0.0
                      and float(self.entry_zone[1]) == 0.0)
-                    or 0 < float(self.entry_zone[0])
+                    or 1e-4 <= float(self.entry_zone[0])
                     <= float(self.entry_zone[1]))):
             raise ValueError("setup entry_zone is corrupt")
         _targets = (self.targets.values()
@@ -300,14 +375,16 @@ class TrackedSetup:
             except (TypeError, ValueError, OverflowError) as exc:
                 raise TypeError(
                     "setup targets are corrupt") from exc
-            if not math.isfinite(target) or target <= 0:
+            if not math.isfinite(target) or target < 1e-4:
                 raise ValueError("setup targets are corrupt")
         if any(not isinstance(f, str) for f in self.factors):
             raise TypeError("setup factors are corrupt")
         if not isinstance(self.kind, str):
             raise TypeError("setup kind is corrupt")
         if self.atr < 0 or self.entry_ref < 0 \
-                or self.invalidation < 0:
+                or self.invalidation < 0 \
+                or 0 < self.entry_ref < 1e-4 \
+                or 0 < self.invalidation < 1e-4:
             raise ValueError("setup geometry is corrupt")
         # Exec5: wrong-side geometry / huge score / target
         # flood persisted active and routed later.
@@ -331,8 +408,9 @@ class TrackedSetup:
             if value is not None and not isinstance(value, str):
                 raise TypeError(f"setup {name} is corrupt")
         if self.thesis_id is not None and (
-                not isinstance(self.thesis_id, str)
-                or not self.thesis_id.strip()):
+                type(self.thesis_id) is not str
+                or not self.thesis_id.strip()
+                or self.thesis_id != self.thesis_id.strip()):
             raise ValueError("setup thesis_id is corrupt")
         if self.thesis_version is not None:
             version = _exact_int(self.thesis_version)
@@ -345,8 +423,9 @@ class TrackedSetup:
                 raise ValueError("setup sweep_index is corrupt")
             self.sweep_index = sweep
         if self.alert_id is not None and (
-                not isinstance(self.alert_id, str)
-                or not self.alert_id.strip()):
+                type(self.alert_id) is not str
+                or not self.alert_id.strip()
+                or self.alert_id != self.alert_id.strip()):
             raise ValueError("setup alert_id is corrupt")
         if not 0.0 <= self.conviction_prior <= 1.0:
             raise ValueError("setup conviction_prior is corrupt")
@@ -387,6 +466,10 @@ class TrackedSetup:
                      "live_context", "management", "history"):
             setattr(self, name,
                     copy.deepcopy(getattr(self, name)))
+        # Secret dress never persists with the setup (order11c).
+        self.live_context = _scrub_secrets(self.live_context)
+        self.management = _scrub_secrets(self.management)
+        self.history = _scrub_secrets(self.history)
         # The trigger kind always names the setup's own trigger
         # clock — never a hardcoded H1 default.  An explicit
         # kind (from the registry spec) is kept; an empty one
@@ -411,11 +494,22 @@ class TrackedSetup:
 
     @classmethod
     def from_dict(cls, d: dict) -> "TrackedSetup":
-        if not isinstance(d, dict):
+        if type(d) is not dict:
             raise TypeError("setup record is not an object")
         known = {f for f in cls.__dataclass_fields__}
-        return cls(**copy.deepcopy(
-            {k: v for k, v in d.items() if k in known}))
+        unknown = [k for k in d if k not in known]
+        if unknown:
+            # A respelled stage key dropped here resurrected a
+            # filled setup as detected (order11c); unknown keys
+            # are corrupt state, never silently dropped.
+            raise TypeError(
+                f"setup record has unknown fields: {unknown!r}")
+        setup = cls(**copy.deepcopy(d))
+        if setup.history and \
+                setup.history[-1].get("stage") != setup.stage:
+            raise ValueError(
+                "setup history disagrees with its stage")
+        return setup
 
 
 def sanitize_context(ctx) -> tuple[dict, int]:
@@ -436,8 +530,14 @@ def sanitize_context(ctx) -> tuple[dict, int]:
         budget[0] -= 1
         if budget[0] < 0:
             return False, None
-        if v is None or isinstance(v, (bool, int, str)):
+        if v is None or type(v) is bool:
             return True, v
+        if type(v) is int:
+            return (abs(v) <= 10 ** 15, v)
+        if type(v) is str:
+            if len(v) > 10000:
+                return False, None
+            return True, _redact_text(v)
         if isinstance(v, float):
             return (math.isfinite(v), v if math.isfinite(v)
                     else None)
@@ -460,6 +560,8 @@ def sanitize_context(ctx) -> tuple[dict, int]:
                     ks = str(k)
                 except Exception:  # noqa: BLE001 hostile key
                     return False, None
+                if _is_secret_key(ks):
+                    return False, None
                 ok, cv = clean(item, depth + 1, seen)
                 if not ok or ks in out:
                     return False, None
@@ -477,6 +579,9 @@ def sanitize_context(ctx) -> tuple[dict, int]:
         try:
             ks = str(k)
         except Exception:  # noqa: BLE001 hostile key
+            dropped += 1
+            continue
+        if _is_secret_key(ks):
             dropped += 1
             continue
         ok, cv = clean(v, 0, set())
@@ -514,12 +619,23 @@ class SetupLifecycleStore:
                     raise TypeError(
                         "setup record is not an object")
                 s = TrackedSetup.from_dict(d)
-                if s.setup_id in self._setups:
-                    # Duplicate ids: last-wins would silently
-                    # drop a live setup.  Corrupt state raises.
+                if s.setup_id in self._setups or any(
+                        _identity_canon(o.setup_id)
+                        == _identity_canon(s.setup_id)
+                        for o in self._setups.values()):
+                    # Duplicate (or encoded-duplicate) ids:
+                    # last-wins would silently drop a live
+                    # setup.  Corrupt state raises (order11c).
                     raise ValueError(
                         f"duplicate setup id in state: "
                         f"{s.setup_id!r}")
+                if s.active and s.alert_id and any(
+                        o.active and o.alert_id
+                        and _identity_canon(o.alert_id)
+                        == _identity_canon(s.alert_id)
+                        for o in self._setups.values()):
+                    raise ValueError(
+                        "duplicate active alert id in state")
                 if s.active and s.ticket is not None and any(
                         o.active and o.ticket == s.ticket
                         for o in self._setups.values()):
@@ -551,6 +667,8 @@ class SetupLifecycleStore:
         re-detection on the scan record itself)."""
         if not isinstance(setup, TrackedSetup):
             raise TypeError("register expects a TrackedSetup")
+        if type(ts) is not str or not ts.strip() or len(ts) > 128:
+            return False
         if setup.stage in TERMINAL_STAGES:
             # A terminal record never resurrects as a fresh
             # detection under register().
@@ -564,7 +682,16 @@ class SetupLifecycleStore:
                 s.active and s.ticket == setup.ticket
                 for s in self._setups.values()):
             return False
-        if setup.setup_id in self._setups:
+        if setup.setup_id in self._setups or any(
+                _identity_canon(o.setup_id)
+                == _identity_canon(setup.setup_id)
+                for o in self._setups.values()):
+            return False
+        if setup.alert_id and any(
+                o.active and o.alert_id
+                and _identity_canon(o.alert_id)
+                == _identity_canon(setup.alert_id)
+                for o in self._setups.values()):
             return False
         # Order4c: the store owns a COPY — later mutation of the
         # caller's object (targets, context, stage) must not
@@ -594,11 +721,13 @@ class SetupLifecycleStore:
         for the runner to journal (None when the setup is unknown
         or already terminal — a terminal setup never moves
         again)."""
-        if not isinstance(setup_id, str) \
-                or not isinstance(stage, str) \
-                or not isinstance(ts, str) \
-                or not isinstance(detail, str):
+        if type(setup_id) is not str \
+                or type(stage) is not str \
+                or type(ts) is not str or not ts.strip() \
+                or len(ts) > 128 \
+                or type(detail) is not str or len(detail) > 10000:
             return None
+        detail = _redact_text(detail)[:2000]
         s = self._setups.get(setup_id)
         if s is None or s.stage in TERMINAL_STAGES:
             return None
@@ -626,8 +755,15 @@ class SetupLifecycleStore:
             if clean_ticket is None or clean_ticket <= 0:
                 return None
         if alert_id is not None and (
-                not isinstance(alert_id, str)
-                or not alert_id.strip()):
+                type(alert_id) is not str
+                or not alert_id.strip()
+                or alert_id != alert_id.strip()):
+            return None
+        if alert_id is not None and any(
+                o is not s and o.active and o.alert_id
+                and _identity_canon(o.alert_id)
+                == _identity_canon(alert_id)
+                for o in self._setups.values()):
             return None
         prior = (s.stage, s.alert_id, s.ticket)
         s.stage = stage
@@ -659,8 +795,9 @@ class SetupLifecycleStore:
         s = self._setups.get(setup_id)
         if s is None or s.stage in TERMINAL_STAGES:
             return False  # terminal records are audit, frozen
-        if not isinstance(thesis_id, str) \
-                or not thesis_id.strip():
+        if type(thesis_id) is not str \
+                or not thesis_id.strip() \
+                or thesis_id != thesis_id.strip():
             return False
         version = None
         if thesis_version is not None:

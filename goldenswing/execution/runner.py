@@ -916,7 +916,21 @@ def _dispatch_ok(result) -> bool:
                 "awaitingconfirmation", "awaiting",
                 "willplace", "placing", "deferred",
                 "postponed", "insufficient", "disconnected",
-                "offline", "paused", "killswitch")):
+                "offline", "paused", "killswitch",
+                # Order11b: the next synonym family counted
+                # as placed — void/invalid/requote and the
+                # broker refusal vocabulary (trade disabled,
+                # off quotes, price changed, too many
+                # requests, order changed, frozen, locked,
+                # no money, autotrading disabled), plus
+                # will-execute / not-opened / never-filled.
+                "void", "invalid", "requote", "tradedisabled",
+                "offquotes", "pricechanged", "priceoff",
+                "toomanyrequests", "orderchanged", "frozen",
+                "locked", "willexecute", "notopened",
+                "neverfilled", "nomoney",
+                "autotradingdisabled", "clientdisabled",
+                "unexecuted")):
         return False
     # Order10a: placed facts must be broker-possible — a
     # ticket "?", ticket 0, 0.00 lots @ 0.0, negative or

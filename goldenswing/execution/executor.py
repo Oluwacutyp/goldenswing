@@ -99,6 +99,64 @@ def _num(value) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def _exact(value):
+    """Stored value as an exact Fraction, else None (order11a):
+    Decimal/Fraction/longdouble hairs rounded across the
+    volume/price/geometry boundaries in float64 — a volume a
+    hair under the 0.001 floor read as exactly the floor and
+    sent.  Same acceptance as _num, no float64 rounding."""
+    from fractions import Fraction
+    if isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        if isinstance(value, float):
+            num, den = float.as_integer_ratio(value)
+            return Fraction(num, den)
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        from decimal import Decimal
+        if isinstance(value, Decimal):
+            if not Decimal.is_finite(value):
+                return None
+            num, den = Decimal.as_integer_ratio(value)
+            return Fraction(num, den)
+        if isinstance(value, Fraction):
+            num, den = Fraction.as_integer_ratio(value)
+            return Fraction(num, den)
+        import numpy as np
+        if isinstance(value, np.bool_):
+            return None
+        if isinstance(value, np.integer):
+            return Fraction(int(np.integer.__int__(value)))
+        if isinstance(value, np.floating):
+            raw = np.floating.tobytes(value)
+            if len(raw) > 8:
+                # x86 80-bit longdouble in 16 bytes; a foreign
+                # layout is unreadable, never float64-rounded.
+                if len(raw) != 16:
+                    return None
+                mantissa = int.from_bytes(raw[:8], "little")
+                sign_exp = int.from_bytes(raw[8:10], "little")
+                exponent = sign_exp & 0x7FFF
+                if exponent == 0x7FFF:
+                    return None
+                if exponent == 0:
+                    out = Fraction(mantissa, 1 << 63) \
+                        * Fraction(2) ** -16382
+                else:
+                    if not mantissa >> 63:
+                        return None
+                    out = Fraction(mantissa, 1 << 63) \
+                        * Fraction(2) ** (exponent - 16383)
+                return -out if sign_exp >> 15 else out
+            num, den = float.as_integer_ratio(
+                np.floating.__float__(value))
+            return Fraction(num, den)
+    except Exception:  # noqa: BLE001 - unreadable number
+        return None
+    return None
+
+
 def _stored_str(value) -> str | None:
     """Exact stored text of a str (subclass hooks lie: order6a
     an EvilStr stored "EURUSD"/5000 chars while __len__/__iter__/
@@ -152,7 +210,26 @@ _CONFUSE = {
     "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
     "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
     "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
-    "\u1d22": "z", "\u0131": "i", "\u017f": "s"}
+    "\u1d22": "z", "\u0131": "i", "\u017f": "s",
+    # Order11a: Greek / Coptic / modifier-letter respellings
+    # (tau-ticket, epsilon in ticket/retcode, Coptic ti) folded
+    # onto nothing and booked clean beside the canonical.
+    "\u03b2": "b", "\u03b5": "e",
+    "\u03b7": "n", "\u03b9": "i", "\u03ba": "k",
+    "\u03bc": "m", "\u00b5": "m", "\u03bd": "v",
+    "\u03c0": "n", "\u03c1": "p",
+    "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    "\u03c9": "w", "\u03f2": "c", "\u03f3": "j",
+    "\u2c81": "a", "\u2c83": "b", "\u2c89": "e",
+    "\u2c8b": "h", "\u2c8d": "i", "\u2c8f": "k",
+    "\u2c91": "m", "\u2c93": "n", "\u2c95": "o",
+    "\u2c97": "p", "\u2c99": "r", "\u2c9b": "n",
+    "\u2c9a": "n", "\u2ca6": "t", "\u2ca7": "t",
+    "\u2ca4": "s", "\u2ca5": "s", "\u2c9d": "u",
+    "\u2cbb": "w", "\u1d57": "t", "\u1d4f": "k",
+    "\u1d50": "m", "\u1d3a": "n", "\u1d3c": "o",
+    "\u1d3e": "p", "\u1d3f": "r", "\u1d58": "u",
+    "\u1d65": "v", "\u02b3": "r", "\u02e3": "x"}
 
 
 def _fold_field_name(text) -> str:
@@ -248,14 +325,52 @@ def _twin_field(obj, canonical) -> str | None:
            if klass is not object):
         _leet = {"a": "4", "e": "3", "i": "1", "o": "0",
                  "s": "5", "t": "7", "l": "1", "b": "8"}
+        _small = {"a": "\u1d00", "e": "\u1d07",
+                  "o": "\u1d0f", "s": "\ua731",
+                  "t": "\u1d1b", "l": "\u029f"}
+        # Order11b: the probe asked only single-leet / case
+        # respellings — a dynamic provider answering the
+        # double-leet (t1ck3t), underscore-dressed (_ticket /
+        # ticket_), homoglyph or fullwidth spelling carried
+        # the dissent past it.  Bounded extra spellings.
+        _homo = {"a": "\u0430", "e": "\u0435", "o": "\u043e",
+                 "p": "\u0440", "c": "\u0441", "x": "\u0445",
+                 "i": "\u0456", "t": "\u0442"}
         _known = {k for k in keys if type(k) is str}
         for name in canonical:
             variants = {name.capitalize(), name.upper(),
-                        name.swapcase()}
+                        name.swapcase(),
+                        "".join(_leet.get(c, c) for c in name),
+                        "".join(_small.get(c, c) for c in name),
+                        "_" + name, name + "_",
+                        "".join(chr(ord(c) + 0xFEE0)
+                                if "a" <= c <= "z" else c
+                                for c in name)}
             for i, ch in enumerate(name):
                 if ch in _leet:
                     variants.add(
                         name[:i] + _leet[ch] + name[i + 1:])
+                if ch in _small:
+                    variants.add(
+                        name[:i] + _small[ch] + name[i + 1:])
+                if ch in _homo:
+                    variants.add(
+                        name[:i] + _homo[ch] + name[i + 1:])
+                if "a" <= ch <= "z":
+                    variants.add(
+                        name[:i] + chr(ord(ch) + 0xFEE0)
+                        + name[i + 1:])
+            # Leet subsets (t1ck3t: some letters dressed,
+            # some plain) — bounded by the leet positions.
+            _positions = [i for i, c in enumerate(name)
+                          if c in _leet]
+            if len(_positions) <= 6:
+                for _mask in range(1, 1 << len(_positions)):
+                    _chars = list(name)
+                    for _bit, _pos in enumerate(_positions):
+                        if _mask >> _bit & 1:
+                            _chars[_pos] = _leet[name[_pos]]
+                    variants.add("".join(_chars))
             for variant in variants:
                 if variant in exact or variant in _known:
                     continue
@@ -270,17 +385,50 @@ def _twin_field(obj, canonical) -> str | None:
 
 
 
-_SYNONYM_FIELDS = {
-    "state", "status", "orderstate", "dealstate", "executed",
-    "filled", "success", "succeeded", "rejected", "cancelled",
-    "canceled", "failed", "expired"}
+# Order11b: the dissent scan read only state/status-shaped
+# fields — the same claim under outcome/result/verdict/
+# disposition/fill_status/order_status/execution, a bool
+# is_filled/was_rejected/done, or a deal ticket beside a
+# refusal booked clean either way.  Word fields judge word /
+# retcode / ORDER_STATE values; bool fields judge exact
+# bools; fact fields (deal/fill price) are positive only
+# when a real fact stands (0/None abstains — a placed
+# pending honestly carries deal=0).
+_SYNONYM_WORD_FIELDS = {
+    "state", "status", "orderstate", "dealstate",
+    "orderstatus", "fillstatus", "fillstate", "execution",
+    "executionstatus", "outcome", "result", "verdict",
+    "disposition", "states", "statuses",
+    "executionstate", "dealstatus", "tradestate",
+    "tradestatus"}
+_SYNONYM_POS_BOOL = {
+    "executed", "filled", "success", "succeeded", "isfilled",
+    "hasfilled", "wasfilled", "filledflag", "done", "isdone", "isexecuted"}
+_SYNONYM_NEG_BOOL = {
+    "rejected", "cancelled", "canceled", "failed", "expired",
+    "isrejected", "wasrejected", "iscancelled", "iscanceled",
+    "hasfailed", "isfailed", "rejection", "cancellation"}
+_SYNONYM_FACT_FIELDS = {
+    "deal", "dealticket", "orderticket", "fillprice",
+    "filledprice", "executedprice"}
+_SYNONYM_FIELDS = (_SYNONYM_WORD_FIELDS | _SYNONYM_POS_BOOL
+                   | _SYNONYM_NEG_BOOL | _SYNONYM_FACT_FIELDS)
 _SYNONYM_NEG_WORDS = {
     "rejected", "cancelled", "canceled", "failed", "failure",
     "error", "expired", "denied", "refused", "unfilled",
-    "notfilled", "requote", "timeout", "closedby"}
+    "notfilled", "requote", "timeout", "closedby", "void",
+    "invalid", "offquotes", "pricechanged", "priceoff",
+    "toomanyrequests", "tradedisabled", "marketclosed",
+    "autotradingdisabled", "nomoney", "nofill",
+    "neverfilled", "notopened", "unexecuted", "orderchanged",
+    "locked", "frozen", "noconnection", "notplaced",
+    "neverplaced"}
 _SYNONYM_POS_WORDS = {
     "filled", "executed", "done", "placed", "success",
-    "successful", "completed", "partial", "partiallyfilled"}
+    "successful", "completed", "partial", "partiallyfilled",
+    "fullyfilled", "complete", "donedeal",
+    "successfullyexecuted", "ok", "accepted", "opened",
+    "pending"}
 
 
 def _synonym_claims(obj):
@@ -316,36 +464,87 @@ def _synonym_claims(obj):
             if isinstance(k, (str, bytes)) \
                     and _fold_field_name(k) not in seen:
                 items.append((k, v))
+    # Dynamic dissent provider (order11b): a __getattr__
+    # answering state/outcome/is_filled left no dict/class
+    # key to scan — the DONE claim booked clean.  Bounded
+    # probe of the synonym names (exact/upper/leet-all) on
+    # hook-defining objects only; AttributeError abstains.
+    if any("__getattr__" in vars(klass)
+           or "__getattribute__" in vars(klass)
+           for klass in type(obj).__mro__
+           if klass is not object):
+        _leet = {"a": "4", "e": "3", "i": "1", "o": "0",
+                 "s": "5", "t": "7", "l": "1", "b": "8"}
+        _probe_names = (
+            "state", "status", "outcome", "result", "verdict",
+            "disposition", "fill_status", "order_status",
+            "execution", "executed", "filled", "success",
+            "rejected", "cancelled", "failed", "expired",
+            "is_filled", "was_rejected", "done", "deal",
+            "deal_ticket", "fill_price")
+        for _pname in _probe_names:
+            if _fold_field_name(_pname) in seen:
+                continue
+            for _variant in {_pname, _pname.upper(),
+                             "".join(_leet.get(c, c)
+                                     for c in _pname)}:
+                try:
+                    _value = getattr(obj, _variant)
+                except AttributeError:
+                    continue
+                except Exception:  # noqa: BLE001 - unreadable
+                    junk = True
+                    break
+                items.append((_variant, _value))
+                break
     for key, value in items:
         if not isinstance(key, (str, bytes)):
             continue
         name = _fold_field_name(key)
         if name not in _SYNONYM_FIELDS:
             continue
-        if name in ("executed", "filled", "success",
-                    "succeeded"):
+        if name in _SYNONYM_POS_BOOL:
             if value is True:
                 positive = True
             elif value is False:
                 negative = True
             else:
                 junk = True
-        elif name in ("rejected", "cancelled", "canceled",
-                      "failed", "expired"):
+        elif name in _SYNONYM_NEG_BOOL:
             if value is True:
                 negative = True
             elif value is not False:
                 junk = True
-        elif type(value) is int:
-            # ORDER_STATE_*: 1 placed, 3 partial, 4 filled are
-            # execution claims; 2 canceled, 5 rejected,
-            # 6 expired, 9 request-cancel are refusals; 0/7/8
-            # (started/request-add/request-modify) beside a
-            # terminal answer is ambiguous.
-            if value in (1, 3, 4):
+        elif name in _SYNONYM_FACT_FIELDS:
+            _fact = _num(value)
+            if value is None or _fact == 0:
+                continue
+            if _fact is not None and _fact > 0:
                 positive = True
-            elif value in (2, 5, 6, 9):
-                negative = True
+            else:
+                junk = True
+        elif type(value) is int:
+            if value >= 10000:
+                # A retcode riding an outcome/result field:
+                # DONE family executes, the rest refuse.
+                if value in (10008, 10009, 10010):
+                    positive = True
+                elif 10004 <= value <= 10046:
+                    negative = True
+                else:
+                    junk = True
+            elif name in ("state", "status", "orderstate",
+                          "dealstate", "orderstatus"):
+                # ORDER_STATE_*: 1 placed, 3 partial, 4 filled
+                # are execution claims; 2 canceled, 5 rejected,
+                # 6 expired, 9 request-cancel are refusals;
+                # 0/7/8 beside a terminal answer is ambiguous.
+                if value in (1, 3, 4):
+                    positive = True
+                elif value in (2, 5, 6, 9):
+                    negative = True
+                else:
+                    junk = True
             else:
                 junk = True
         elif isinstance(value, str):
@@ -364,6 +563,7 @@ def _synonym_claims(obj):
 _SECRET_RE = None
 _SECRET_RE2 = None
 _SECRET_RE3 = None
+_SECRET_RE4 = None
 
 
 def _redact_message(text: str) -> str:
@@ -391,44 +591,51 @@ def _redact_message(text: str) -> str:
     and ``Authorization: Bearer ...`` — all rode verbatim.
     Respelled keys redact only beside an assignment separator
     (never the bare-space leg), so ordinary wording stands."""
-    global _SECRET_RE, _SECRET_RE2, _SECRET_RE3
+    global _SECRET_RE, _SECRET_RE2, _SECRET_RE3, _SECRET_RE4
     if _SECRET_RE is None:
         import re as _re
         _SECRET_RE = _re.compile(
             r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|"
-            r"auth)\b(\s*[:=]\s*|\s+)([^\s,;]+)"
+            r"auth)\b(\s*[:=]\s*)([^\s,;]+)"
+            # Order11a: the bare-space leg ate ordinary wording
+            # ("password check failed" -> "password <redacted>
+            # failed"); a bare value redacts only when secret-
+            # shaped (digit-bearing or long), assignments stay
+            # aggressive.
+            r"|\b(password|passwd|pwd|token|secret|api[_-]?key|"
+            r"auth)\b(\s+)([^\s,;]*\d[^\s,;]*|[A-Za-z]{10,})"
             r"|\b(login|account)\b(\s*[:=]\s*)([^\s,;]+)"
             r"|\b(login|account)\b(\s+)([^\s,;]*\d[^\s,;]*)"
             r"|\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
         # Letter classes carrying each letter's respellings:
         # leet, homoglyph and fullwidth forms.
         _variants = {
-            "a": "aA@4\u0430\u03b1\uff41\uff21",
-            "b": "bB8\u0432\uff42\uff22",
-            "c": "cC\u0441\uff43\uff23",
-            "d": "dD\uff44\uff24",
-            "e": "eE3\u0435\u0454\uff45\uff25",
-            "f": "fF\uff46\uff26",
-            "g": "gG\uff47\uff27",
-            "h": "hH\u043d\uff48\uff28",
-            "i": "iI1!\u0456\uff49\uff29",
-            "j": "jJ\u0458\uff4a\uff2a",
-            "k": "kK\u043a\uff4b\uff2b",
-            "l": "lL\uff4c\uff2c",
-            "m": "mM\u043c\uff4d\uff2d",
-            "n": "nN\uff4e\uff2e",
-            "o": "oO0\u043e\u03bf\uff4f\uff2f",
-            "p": "pP\u0440\uff50\uff30",
-            "q": "qQ\uff51\uff31",
-            "r": "rR\uff52\uff32",
-            "s": "sS$5\u0455\uff53\uff33",
-            "t": "tT7\u0442\uff54\uff34",
-            "u": "uU\uff55\uff35",
-            "v": "vV\uff56\uff36",
-            "w": "wW\uff57\uff37",
+            "a": "aA@4\u0430\u03b1\uff41\uff21\u1d00",
+            "b": "bB8\u0432\uff42\uff22\u0299",
+            "c": "cC\u0441\uff43\uff23\u1d04",
+            "d": "dD\uff44\uff24\u1d05",
+            "e": "eE3\u0435\u0454\uff45\uff25\u1d07",
+            "f": "fF\uff46\uff26\ua730",
+            "g": "gG\uff47\uff27\u0262",
+            "h": "hH\u043d\uff48\uff28\u029c",
+            "i": "iI1!\u0456\uff49\uff29\u0131\u026a",
+            "j": "jJ\u0458\uff4a\uff2a\u1d0a",
+            "k": "kK\u043a\uff4b\uff2b\u1d0b",
+            "l": "lL\uff4c\uff2c\u029f",
+            "m": "mM\u043c\uff4d\uff2d\u1d0d",
+            "n": "nN\uff4e\uff2e\u0274",
+            "o": "oO0\u043e\u03bf\uff4f\uff2f\u1d0f",
+            "p": "pP\u0440\uff50\uff30\u1d18",
+            "q": "qQ\uff51\uff31\ua7af",
+            "r": "rR\uff52\uff32\u0280",
+            "s": "sS$5\u0455\uff53\uff33\ua731",
+            "t": "tT7\u0442\uff54\uff34\u1d1b",
+            "u": "uU\uff55\uff35\u1d1c",
+            "v": "vV\uff56\uff36\u1d20",
+            "w": "wW\uff57\uff37\u1d21",
             "x": "xX\u0445\uff58\uff38",
-            "y": "yY\u0443\uff59\uff39",
-            "z": "zZ\uff5a\uff3a",
+            "y": "yY\u0443\uff59\uff39\u028f",
+            "z": "zZ\uff5a\uff3a\u1d22",
         }
         _gap = "[\\s._\\-\u200b-\u200d\ufeff]*"
 
@@ -465,17 +672,57 @@ def _redact_message(text: str) -> str:
         _SECRET_RE3 = _re.compile(
             r"(?i)(?P<prefix>"
             r"\b(?:password|passwd|pwd|token|secret|auth|"
-            r"api[_ -]?key)\s+is\s*[:=]?\s+"
+            r"api[_ -]?key)\s+(?:is|was|were)\s*[:=]?\s+"
+            # Order11a: arrow / pipe / parenthesised key dress
+            # ("password -> X", "password|X", "(password) X").
+            r"|\b(?:password|passwd|pwd|token|secret|auth|"
+            r"api[_ -]?key)\s*(?:->|\|)\s*"
+            r"|\(\s*(?:password|passwd|pwd|token|secret|auth)"
+            r"\s*\)\s+"
             r"|\b(?:login|account)\s+(?:number|no\.?|id)"
             r"\s*[:#]?\s*"
             r"|\b(?:login|account)[_-]"
             r"|\bauthorization\s*[:=]\s*basic\s+"
             r"|\bbasic\s+(?=[^\s,;]{8,})"
             r"|\b(?:session|cookie|sessionid)\s*[:=]\s*)"
-            r"(?P<value>[^\s,;]*\d[^\s,;]*|[A-Za-z]{8,})")
+            r"(?P<value>[^\s,;]*\d[^\s,;]*"
+            r"|[A-Za-z][A-Za-z0-9_-]{7,})")
+        # URL credentials, a private-key block, OTP/PIN/
+        # verification codes, seed/mnemonic and phrase keys
+        # ("pass word is", "credentials are", "secret key
+        # is" — the old leg ate "key" and left the value),
+        # arrow separators ("token -> X" ate the arrow),
+        # separator-joined key values (token_X), a login
+        # number glued to its label, and a Digest response.
+        # Phrase values redact only when secret-shaped
+        # (digit-bearing or long), ordinary wording stands.
+        _secret_value = (r"(?:[^\s,;]*\d[^\s,;]*"
+                         r"|[A-Za-z0-9_-]{12,})")
+        _SECRET_RE4 = _re.compile(
+            r"(?i)(?P<prefix>(?:"
+            r"\b(?:seed\s+phrase\s+|mnemonic\s+"
+            r"|pass\s+word\s+is\s+"
+            r"|credentials?\s+(?:are|is)\s+"
+            r"|(?:secret|access|private)\s+key"
+            r"(?:\s+is)?\s+"
+            r"|(?:password|passwd|pwd|token|secret|auth)"
+            r"\s*(?:->|=>)\s*"
+            r"|(?:password|token|secret|auth)[_-]"
+            r"|response\s*=\s*)"
+            r"|-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY-----\s*))"
+            r"(?P<value>" + _secret_value + r")"
+            r"|(?P<otp>\b(?:otp|pin|verification\s+code"
+            r"|one[- ]time\s+code)\b\s*(?:is\s*)?[:=]?\s*)"
+            r"(?P<otpvalue>\d{4,8})\b"
+            r"|(?P<jwt>\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+            r"\.[A-Za-z0-9_-]+\b)"
+            r"|(?P<url>(?:[a-z][a-z0-9+.-]*://)"
+            r"[^/\s:@]+:)(?P<urlvalue>[^/\s@]+)(?P<urlat>@)"
+            r"|(?P<login>\b(?:login|account))(?P<loginnum>"
+            r"\d{6,})\b")
 
     def _sub(m):
-        for key, sep in ((1, 2), (4, 5), (7, 8)):
+        for key, sep in ((1, 2), (4, 5), (7, 8), (10, 11)):
             if m.group(key):
                 return f"{m.group(key)}{m.group(sep)}<redacted>"
         return "<redacted>"
@@ -508,11 +755,64 @@ def _redact_message(text: str) -> str:
         r"\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}"
         r"|&#(?:[0-9]+|x[0-9a-fA-F]+);",
         _decode_escape, text)
+    # Order11a: percent-encoded key letters / separators
+    # (p%61ssword=..., password%25253D...) decoded before
+    # judging, repeatedly for layered encoding.
+    from urllib.parse import unquote as _unquote
+    for _ in range(3):
+        decoded = _unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    # Spaced login/account digits ("login: 1234 5678") are one
+    # identifier; the first group alone redacting left the rest.
+    text = _re.sub(
+        r"(?i)\b(login|account)(\s*[:=]\s*|\s+)"
+        r"(\d(?:[ ]?\d){5,})",
+        r"\1\2<redacted>", text)
+    # Bare credential shapes with no key word: JWT and PEM.
+    text = _re.sub(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+        r"\.[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
+    text = _re.sub(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*"
+        r"(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+        "<redacted>", text, flags=_re.DOTALL)
+    # Placeholder-protect RE4 replacements: its prefixes
+    # ("secret key is", "token ->") re-trigger the older
+    # legs, which ate the next prefix word and mangled the
+    # refusal reason.  Restored after every leg has run.
+    _held: list = []
+    text = text.replace("\x00", " ")
+
+    def _sub4(m):
+        if m.group("prefix"):
+            out = m.group("prefix") + "<redacted>"
+        elif m.group("otp"):
+            out = m.group("otp") + "<redacted>"
+        elif m.group("jwt"):
+            out = "<redacted>"
+        elif m.group("url"):
+            out = m.group("url") + "<redacted>" \
+                + m.group("urlat")
+        else:
+            out = m.group("login") + "<redacted>"
+        _held.append(out)
+        return f"\x00{len(_held) - 1}\x00"
+
+    text = _SECRET_RE4.sub(_sub4, text)
     text = _SECRET_RE3.sub(
         lambda m: m.group("prefix") + "<redacted>", text)
     text = _re.sub(r"(?i)(\bbearer\s+)[^\s,;]+",
                    r"\1<redacted>", text)
-    return _SECRET_RE2.sub(_sub2, _SECRET_RE.sub(_sub, text))
+    text = _SECRET_RE2.sub(_sub2, _SECRET_RE.sub(_sub, text))
+    if _held:
+        text = _re.sub(
+            r"\x00(\d+)\x00",
+            lambda m: _held[int(m.group(1))]
+            if int(m.group(1)) < len(_held) else m.group(0),
+            text)
+    return text
 
 
 def _finite_positive(value) -> bool:
@@ -628,6 +928,44 @@ def _validate_order_request(request) -> OrderResult | None:
         return OrderResult(
             False, message=f"bad direction {_safe_repr(_raw['direction'])}",
             reason_code="order.invalid_request")
+    # Exact hairs (order11a): Decimal/Fraction/longdouble
+    # values a hair across a boundary rounded onto it in
+    # float64 and passed every float comparison below.
+    from fractions import Fraction as _Frac
+    _exact_fields = {}
+    for _name in ("volume", "stop_loss", "take_profit",
+                  "entry_ref", "order_price", "atr",
+                  "risk_money"):
+        if _raw[_name] is not None:
+            _exact_fields[_name] = _exact(_raw[_name])
+    _vol_x = _exact_fields.get("volume")
+    if _vol_x is not None and not (
+            _Frac(1, 1000) <= _vol_x <= 100):
+        return OrderResult(
+            False, message="volume outside sane lot envelope "
+                           "[0.001, 100] (exact reading)",
+            reason_code="order.invalid_volume")
+    for _name, _cap in (("stop_loss", 10 ** 7),
+                        ("take_profit", 10 ** 7),
+                        ("entry_ref", 10 ** 7),
+                        ("order_price", 10 ** 7),
+                        ("atr", 10 ** 7),
+                        ("risk_money", 10 ** 12)):
+        _vx = _exact_fields.get(_name)
+        if _vx is not None and _vx > _cap:
+            return OrderResult(
+                False, message=f"{_name} beyond sane magnitude "
+                               f"{_cap:g} (exact reading)",
+                reason_code="order.invalid_price"
+                if _name != "risk_money"
+                else "order.invalid_request")
+    for _name in ("stop_loss", "take_profit"):
+        _vx = _exact_fields.get(_name)
+        if _vx is not None and _vx < _Frac(1, 10000):
+            return OrderResult(
+                False, message=f"{_name} is not a finite "
+                               f"positive price (exact reading)",
+                reason_code="order.invalid_stops")
     volume = _num(_raw["volume"])
     if volume is None or not _VOLUME_MIN <= volume <= _VOLUME_MAX:
         return OrderResult(
@@ -760,6 +1098,16 @@ def _validate_order_request(request) -> OrderResult | None:
     # planned.  Strictly direction-monotonic, spacing beyond
     # the same relative epsilon floor as stop/TP geometry.
     _tvals = [_num(x) for x in targets]
+    _tvals_x = [_exact(x) for x in targets]
+    for _i in range(len(_tvals_x) - 1):
+        _ax, _bx = _tvals_x[_i], _tvals_x[_i + 1]
+        if _ax is not None and _bx is not None and (
+                (_bx - _ax) * direction
+                <= max(_ax, _bx) / 100000):
+            return OrderResult(
+                False, message="targets not a strictly ordered "
+                               "ladder (exact reading)",
+                reason_code="order.invalid_stops")
     for _i in range(len(_tvals) - 1):
         _a, _b = _tvals[_i], _tvals[_i + 1]
         if (_b - _a) * direction <= max(_a, _b) * 1e-5:
@@ -783,10 +1131,24 @@ def _validate_order_request(request) -> OrderResult | None:
                 # homoglyph respelling is a second identity the
                 # duplicate guard and comment hash cannot tell
                 # from the first setup.
-                text_field == "alert_id" and not v.isascii()):
+                text_field == "alert_id" and not v.isascii()) or (
+                # Secret dress in identity text (order11a): a
+                # comment/alert_id carrying password=... rode
+                # into journals and the broker comment hash.
+                _redact_message(v) != v):
             return OrderResult(
                 False, message=f"{text_field} is not a short string "
                                f"(len {len(v) if v else '-'})",
+                reason_code="order.invalid_request")
+        # Secret dress in identity text (order11b): a comment
+        # or alert_id carrying password=/token/login-number/
+        # URL-credential shapes rode into journals, alerts and
+        # the broker-comment hash verbatim.  Identity is a
+        # minted label, never a credential carrier.
+        if _redact_message(v) != v:
+            return OrderResult(
+                False, message=f"{text_field} carries a "
+                               "secret-shaped value — refused",
                 reason_code="order.invalid_request")
     bar_index = _integral(_raw["bar_index"])
     if bar_index is None or isinstance(_raw["bar_index"], float) \
@@ -830,13 +1192,36 @@ def _validate_order_request(request) -> OrderResult | None:
         # (below spread, far below any real scalp stop) and
         # scales to FX/index prices without an absolute guess.
         _floor = _eff * 1e-5
-        if (_eff - _sl) * direction <= _floor:
+        # Exact geometry (order11a): a Decimal stop a hair
+        # inside the epsilon floor rounded onto the boundary
+        # in float64; judged exact when every leg is exact.
+        _eff_x = _exact_fields.get(
+            "order_price" if _kind in ("limit", "stop")
+            and _op else "entry_ref")
+        _sl_x = _exact_fields.get("stop_loss")
+        _tp_x = _exact_fields.get("take_profit")
+        _exact_geo = _eff_x is not None and _sl_x is not None
+        if _exact_geo:
+            _floor_x = _eff_x / 100000
+            _ahead_x = ([_tp_x] if _tp_x is not None else []) \
+                + [_exact(x) for x in targets]
+            if (_eff_x - _sl_x) * direction <= _floor_x or any(
+                    _tx is not None
+                    and (_tx - _eff_x) * direction <= _floor_x
+                    for _tx in _ahead_x):
+                return OrderResult(
+                    False, message="stop/target wrong side of / "
+                                   "epsilon-close to entry "
+                                   "(exact reading)",
+                    reason_code="order.invalid_stops")
+        if not _exact_geo and (_eff - _sl) * direction <= _floor:
             return OrderResult(
                 False, message=f"stop_loss {_sl} wrong side of / "
                                f"epsilon-close to entry {_eff} "
                                f"for direction {direction}",
                 reason_code="order.invalid_stops")
-        if _tp is not None and (_tp - _eff) * direction <= _floor:
+        if not _exact_geo and _tp is not None \
+                and (_tp - _eff) * direction <= _floor:
             return OrderResult(
                 False, message=f"take_profit {_tp} wrong side of / "
                                f"epsilon-close to entry {_eff} "
@@ -847,13 +1232,43 @@ def _validate_order_request(request) -> OrderResult | None:
         # it) passed the shared guard into management/exit
         # arithmetic that assumes pools ahead.
         for _tv in _target_vals:
-            if (_tv - _eff) * direction <= _floor:
+            if not _exact_geo \
+                    and (_tv - _eff) * direction <= _floor:
                 return OrderResult(
                     False, message=f"target {_tv} wrong side of / "
                                    f"epsilon-close to entry "
                                    f"{_eff} for direction "
                                    f"{direction}",
                     reason_code="order.invalid_stops")
+        # Foreign-scale geometry (order11b): side/epsilon
+        # checks alone passed a stop at an FX scale (20
+        # against a 2000 entry), a target half the entry
+        # price away, and a pending price a factor-100 from
+        # entry_ref — ratio arithmetic on another
+        # instrument's scale (the geo envelope: a leg beyond
+        # half the entry price is corrupt, not protection).
+        _legs = [("stop_loss", _sl)] + (
+            [("take_profit", _tp)] if _tp is not None else []) \
+            + [("target", _tv) for _tv in _target_vals]
+        for _leg_name, _leg in _legs:
+            if abs(_leg - _eff) > 0.5 * _eff:
+                return OrderResult(
+                    False, message=f"{_leg_name} {_leg} is "
+                                   f"foreign-scale vs entry "
+                                   f"{_eff} — refused",
+                    reason_code="order.invalid_stops")
+        if _op and _er and not 0.5 * _er <= _op <= 2.0 * _er:
+            return OrderResult(
+                False, message=f"order_price {_op} is "
+                               f"foreign-scale vs entry_ref "
+                               f"{_er} — refused",
+                reason_code="order.invalid_price")
+        _atr = _num(_raw["atr"])
+        if _atr and (_atr > 0.5 * _eff or _atr < _floor):
+            return OrderResult(
+                False, message=f"atr {_atr} is foreign-scale "
+                               f"vs entry {_eff} — refused",
+                reason_code="order.invalid_request")
     else:
         # No entry reference (order4a): side checks stayed with
         # the executor, but the stop/TP/target RELATIONSHIP is
@@ -989,14 +1404,41 @@ class OrderResult:
         # reject retcode WITH ticket+price+volume kept its
         # clean refusal code — a possible fill booked NOT
         # TAKEN.  Ticket alone (cancel/modify) stands.
-        if not self.ok and self.retcode is not None \
-                and self.retcode not in (10008, 10009, 10010) \
-                and self.ticket is not None and self.price > 0 \
-                and self.volume > 0:
+        # Order11b: volume beside ticket OR price (or all
+        # three with no retcode at all) is the same possible
+        # partial fill — volume is the fact honest refusal
+        # producers strip; the ticket+price echo of a
+        # rejected order stays clean (pinned exec11a).
+        if not self.ok and self.volume > 0 \
+                and (self.ticket is not None or self.price > 0):
             self.message = (
                 f"contradictory result: refusal retcode "
                 f"{self.retcode} with fill facts "
                 f"— outcome unknown, reconcile "
+                f"({self.message})")[:10_000]
+            self.reason_code = "order.unknown_broker"
+        # Message dissent (order11a): ok=True riding "order
+        # rejected by broker" / "not filled" booked a clean
+        # TAKE, and a refusal riding "filled successfully"
+        # booked clean NOT TAKEN.  The broker's own words are
+        # a second claim; disagreement is outcome-unknown.
+        import re as _re2
+        _msg = self.message.lower()
+        _neg_msg = _re2.search(
+            r"\b(rejected|cancelled|canceled|denied|refused|"
+            r"expired|unfilled|not filled|no fill|not done|"
+            r"execution failed|failed to fill)\b", _msg)
+        _pos_msg = _re2.search(
+            r"\b(filled successfully|order filled|"
+            r"order executed|executed successfully|"
+            r"partially filled|done)\b", _msg)
+        if (self.ok and _neg_msg) or (
+                not self.ok and _pos_msg and not _neg_msg
+                and self.reason_code != "order.unknown_broker"):
+            self.ok = False
+            self.message = (
+                "contradictory result: message dissents from "
+                f"the ok claim — outcome unknown, reconcile "
                 f"({self.message})")[:10_000]
             self.reason_code = "order.unknown_broker"
 
@@ -1344,8 +1786,12 @@ class AccountState:
             self.margin_mode = -1
         for _name in ("server", "company", "name"):
             _v = _stored_str(getattr(self, _name))
-            setattr(self, _name, _v[:128] if _v is not None
-                    and _v.strip() and all(
+            # Secret dress (order11a): server/name/company
+            # carrying password=... journaled verbatim; the
+            # redacted form is the identity, never the secret.
+            setattr(self, _name,
+                    _redact_message(_v[:128])
+                    if _v is not None and _v.strip() and all(
                         _ud.category(c) not in
                         ("Cc", "Cf", "Cs", "Zl", "Zp")
                         for c in _v) else None)
