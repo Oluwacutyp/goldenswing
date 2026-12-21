@@ -768,6 +768,19 @@ func censusReads(census map[string]any) ([]read, oj) {
 	}
 	if status, _ := get(census, "status").(string); status != "recorded" {
 		reason, _ := get(census, "reason").(string)
+		// Secret-synonym dress (census11b): a passphrase/
+		// token riding the reason never renders.
+		lower := strings.ToLower(reason)
+		for _, label := range []string{
+			"passphrase", "passcode", "authcode",
+			"password", "secret", "token", "api_key",
+			"apikey", "credential", "nekot"} {
+			if strings.Contains(lower, label+"=") ||
+				strings.Contains(lower, label+":") {
+				reason = ""
+				break
+			}
+		}
 		if reason == "" {
 			reason = "census unavailable"
 		}
@@ -776,6 +789,43 @@ func censusReads(census map[string]any) ([]read, oj) {
 			{"reason", reason},
 			{"voted", []any{}},
 			{"recorded_only", recordedOnly},
+		}
+	}
+	// Extra vote/plural/synonym twin keys (census11b):
+	// a second identity claiming the snapshot is not a
+	// recorded census (census_reads.py allowlist).
+	for key := range census {
+		switch key {
+		case "status", "frame", "bar_ts", "basis", "reason",
+			"chart_patterns", "premium_discount",
+			"breaker_blocks", "mitigation_blocks",
+			"relative_strength", "candles":
+		default:
+			return nil, oj{
+				{"status", "not_recorded"},
+				{"reason", "census snapshot incomplete — family sections missing or unreadable"},
+				{"voted", []any{}},
+				{"recorded_only", recordedOnly},
+			}
+		}
+	}
+	// Foreign-scale premium/discount prices (census11b):
+	// cents / x1000 / /1000 outside the gold envelope
+	// 50..100000 is not a recorded read.
+	if pd, ok := get(census, "premium_discount").(map[string]any); ok {
+		if st, _ := get(pd, "status").(string); st == "recorded" {
+			for _, key := range []string{
+				"eq", "range_high", "range_low"} {
+				if v, ok := get(pd, key).(float64); ok &&
+					(v < 50.0 || v > 100000.0) {
+					return nil, oj{
+						{"status", "not_recorded"},
+						{"reason", "census snapshot incomplete — family sections missing or unreadable"},
+						{"voted", []any{}},
+						{"recorded_only", recordedOnly},
+					}
+				}
+			}
 		}
 	}
 	// A bare {"status": "recorded"} is a forged census: a

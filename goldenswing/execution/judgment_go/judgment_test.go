@@ -298,6 +298,39 @@ func TestCensusReads2115RecordedOnly(t *testing.T) {
 	}
 }
 
+func TestCensusReadsForeignScaleAndTwinKeys(t *testing.T) {
+	// Census11b: foreign-scale prices and extra vote/twin
+	// keys are not a recorded census on either rung.
+	for _, mutate := range []func(map[string]any){
+		func(c map[string]any) {
+			c["premium_discount"].(map[string]any)["eq"] = 3718500.0
+		},
+		func(c map[string]any) { c["votes"] = []any{1.0} },
+		func(c map[string]any) {
+			c["chart_pattern"] = map[string]any{"status": "recorded"}
+		},
+	} {
+		c := census2115()
+		mutate(c)
+		reads, block := censusReads(c)
+		if len(reads) != 0 {
+			t.Errorf("forged census: %d reads, want 0", len(reads))
+		}
+		if !strings.Contains(string(ojBytes(block)),
+			`"status":"not_recorded"`) {
+			t.Errorf("forged census block = %s, want not_recorded",
+				ojBytes(block))
+		}
+	}
+	_, block := censusReads(map[string]any{
+		"status": "not_recorded",
+		"reason": "passphrase=QWERTYUIOPASDFGHJKLZ",
+	})
+	if strings.Contains(string(ojBytes(block)), "QWERTY") {
+		t.Errorf("secret reason rode block: %s", ojBytes(block))
+	}
+}
+
 func TestCensusReadsAbsentAndComplements(t *testing.T) {
 	reads, block := censusReads(nil)
 	if len(reads) != 0 {

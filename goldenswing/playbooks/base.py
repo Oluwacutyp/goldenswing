@@ -633,6 +633,150 @@ def _forecast_changed_restore(original, snapshot) -> bool:
         return True
 
 
+#: MarketState gate facts a callback may never rewrite
+#: (census11a): the states list was shallow-copied into
+#: every seam, so a scan/check body mutating a shared
+#: MarketState in place (trend/bias flipped, nested pool
+#: price rewritten) poisoned every later playbook while
+#: the list identity and contents read clean — and the
+#: check verdict approved on facts it rewrote itself.
+#: Snapshot the gate-read scalars plus the capped
+#: structure lists (contents and item facts); a non-
+#: MarketState producer object snapshots whole.
+_STATE_GATE_FIELDS = (
+    "index", "close", "atr", "trend", "bias", "zone",
+    "vol_regime", "eq_position", "range_high",
+    "range_low", "daily_trend", "daily_bias",
+    "structure_event_age", "sweep_age", "atr_percentile",
+    "momentum", "last_sweep", "last_structure_event")
+_STATE_LIST_FIELDS = (
+    "recent_swing_highs", "recent_swing_lows",
+    "pools_above", "pools_below", "active_fvgs",
+    "active_obs", "pools")
+
+
+def _same_fact(a, b) -> bool:
+    if a is b:
+        return True
+    if type(a) is float and type(b) is float \
+            and math.isnan(a) and math.isnan(b):
+        return True
+    try:
+        return type(a) is type(b) and bool(a == b)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable differs
+        return False
+
+
+def _states_snapshot(states):
+    """(state, {attr: fact}, [(container, items, item
+    facts)]) for the shared states, or None unreadable."""
+    if type(states) is not list:
+        return None
+    snap = []
+    try:
+        for state in states:
+            if type(state) is MarketState:
+                attrs = [f for f in
+                         (*_STATE_GATE_FIELDS,
+                          *_STATE_LIST_FIELDS)
+                         if hasattr(state, f)]
+            elif hasattr(state, "__dict__"):
+                attrs = list(vars(state))
+            else:
+                snap.append((state, None, ()))
+                continue
+            facts, containers = {}, []
+            for attr in attrs:
+                value = getattr(state, attr)
+                if type(value) is list:
+                    items = list(value)
+                    item_facts = [
+                        (item, dict(vars(item)))
+                        for item in items
+                        if hasattr(item, "__dict__")]
+                    containers.append(
+                        (value, items, item_facts))
+                    facts[attr] = value
+                elif hasattr(value, "__dict__"):
+                    containers.append(
+                        (value, None,
+                         [(value, dict(vars(value)))]))
+                    facts[attr] = value
+                else:
+                    facts[attr] = value
+            snap.append((state, facts, containers))
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable states
+        return None
+    return snap
+
+
+def _states_changed_restore(snap) -> bool:
+    """True when a callback rewrote shared state facts;
+    the snapshot facts are restored in place either way."""
+    if snap is None:
+        return False
+    changed = False
+    for state, facts, containers in snap:
+        if facts is None:
+            continue
+        for container, items, item_facts in containers:
+            if items is not None and (
+                    len(container) != len(items)
+                    or any(a is not b for a, b in
+                           zip(container, items))):
+                changed = True
+                try:
+                    container[:] = items
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+            for item, want in item_facts:
+                try:
+                    current = vars(item)
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001
+                    changed = True
+                    continue
+                if set(current) != set(want) or any(
+                        not _same_fact(current[k], want[k])
+                        for k in want):
+                    changed = True
+                    try:
+                        current.clear()
+                        current.update(want)
+                    except (KeyboardInterrupt,
+                            GeneratorExit):
+                        raise
+                    except BaseException:  # noqa: BLE001,S110
+                        pass
+        for attr, want in facts.items():
+            try:
+                current = getattr(state, attr, _PIN_MISSING)
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
+                current = _PIN_MISSING
+            same = current is want or (
+                type(want) is not list
+                and not hasattr(want, "__dict__")
+                and _same_fact(current, want))
+            if not same:
+                changed = True
+                try:
+                    setattr(state, attr, want)
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+    return changed
+
+
 def _config_snapshot(pb) -> dict:
     snap = {}
     try:
@@ -1679,6 +1823,8 @@ def _wrap_candidates(fn):
         config_snap = _config_snapshot(self)
         states_before = list(ctx_obj.states) \
             if type(ctx_obj.states) is list else None
+        states_snap = _states_snapshot(ctx_obj.states)
+        states_changed = False
         try:
             if type(df_before) is pd.DataFrame:
                 ctx_obj.df = df_before.copy(deep=True)
@@ -1701,6 +1847,10 @@ def _wrap_candidates(fn):
                     # rewrite of every later playbook's chart
                     # state (round10); contents restore.
                     ctx_obj.states[:] = states_before
+                # In-place MarketState rewrites restore too
+                # (census11a); the emission drops below.
+                states_changed = \
+                    _states_changed_restore(states_snap)
         except (TypeError, ValueError):
             # Caller errors (unknown exit_mode, degenerate
             # cost/reference) raise by contract — swallowing
@@ -1717,6 +1867,10 @@ def _wrap_candidates(fn):
         if _config_changed_restore(self, config_snap):
             self.last_error = \
                 "playbook config changed in scan"
+            return []
+        if states_changed:
+            self.last_error = \
+                "playbook states changed in scan"
             return []
         if type(out) is not list:
             # A list subclass can lie per iteration (yield the
@@ -1856,21 +2010,38 @@ def _wrap_live_signal(fn):
             bound.arguments["df"] = df.copy(deep=True)
         name_before = getattr(self, "name", None)
         config_snap = _config_snapshot(self)
+        # The judged bar's shared state facts restore after
+        # the body (census11a): rewriting states[t] in place
+        # poisoned the next bar/playbook reading it.
+        judged = bound.arguments["states"]
+        t_idx = bound.arguments.get("t")
+        states_snap = _states_snapshot(
+            [judged[t_idx]]
+            if type(t_idx) is int
+            and 0 <= t_idx < len(judged) else [])
         try:
             out = fn(*bound.args, **bound.kwargs)
         except (TypeError, ValueError):
+            _states_changed_restore(states_snap)
             _config_changed_restore(self, config_snap)
             raise
         except (KeyboardInterrupt, GeneratorExit):
+            _states_changed_restore(states_snap)
             _config_changed_restore(self, config_snap)
             raise
         except BaseException as exc:  # noqa: BLE001 - fail closed
+            _states_changed_restore(states_snap)
             _config_changed_restore(self, config_snap)
             self.last_error = safe_error_text(exc)
             return []
+        states_changed = _states_changed_restore(states_snap)
         if _config_changed_restore(self, config_snap):
             self.last_error = \
                 "playbook config changed in scan"
+            return []
+        if states_changed:
+            self.last_error = \
+                "playbook states changed in scan"
             return []
         if type(out) is not list:
             self.last_error = "live_signal() returned no plain list"
@@ -2310,6 +2481,8 @@ def _wrap_check(fn):
                     if fields[6] is not None else None
                 states_copy = list(states) \
                     if states is not None else fields[4]
+                states_snap = _states_snapshot(
+                    states if states is not None else [])
                 value.df = df_copy
                 value.trap_features = trap_copy
                 value.forecast_table = forecast_copy
@@ -2351,7 +2524,10 @@ def _wrap_check(fn):
                     if states is not None \
                             and type(fields[4]) is list:
                         fields[4][:] = states
-                    return changed
+                    # In-place MarketState rewrites (census11a)
+                    # restore and refuse the verdict.
+                    return _states_changed_restore(
+                        states_snap) or changed
                 restorations.append(restore_ctx)
             elif isinstance(value, dict):
                 watch_dict(value)

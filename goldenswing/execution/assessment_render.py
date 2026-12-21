@@ -34,6 +34,7 @@ Honesty contract (test-pinned):
 from __future__ import annotations
 
 import base64 as _base64
+import codecs as _codecs
 import math as _math
 import re as _re
 import time as _time
@@ -326,8 +327,33 @@ def _squashed(text: str) -> str:
     return _re.sub(r"\s+", "", decoded)
 
 
+def _encoded_secret(text: str) -> bool:
+    """Encoded dress (census11c): rot13 and base64/hex
+    tokens decode to the secret shape (escapes, invisible
+    and combining dress already fold in the skeleton)."""
+    variants = [_codecs.encode(text, "rot_13")]
+    for tok in _re.findall(r"[A-Za-z0-9+/=_-]{16,}", text):
+        raw = tok.rstrip("=")
+        if len(raw) % 4 != 1:
+            try:
+                variants.append(_base64.b64decode(
+                    raw + "=" * (-len(raw) % 4)).decode(
+                    "ascii"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if len(tok) % 2 == 0 and _re.fullmatch(
+                r"[0-9a-fA-F]+", tok):
+            try:
+                variants.append(
+                    bytes.fromhex(tok).decode("ascii"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+    return any(_SECRET_SHAPE.search(v) for v in variants
+               if v.isprintable())
+
+
 def _is_secret_text(text: str) -> bool:
-    if _dressed_forged(text):
+    if _dressed_forged(text) or _encoded_secret(text):
         return True
     compact = _re.sub(r"[^a-z0-9]", "", _fold(text))
     if any(word in compact for word in _SECRET_WORDS):

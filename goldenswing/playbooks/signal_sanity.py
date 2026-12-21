@@ -210,6 +210,13 @@ _SECRET_KEYS = frozenset({
     "accesskey", "authkey", "signingkey", "sessionid",
     "cookie", "authorization", "bearer", "mnemonic",
     "seedphrase",
+    # Compound dress (census11a): pin_code / otp_code /
+    # session_cookie / private_key_value / seed_phrase_value
+    # / mnemonic_phrase carried credentials through state
+    # import/export while token/password keys reset whole.
+    "pin", "pincode", "otp", "otpcode", "totp",
+    "sessioncookie", "cookievalue", "privatekeyvalue",
+    "seedphrasevalue", "mnemonicphrase",
 })
 _SECRET_RE = re.compile(
     # JSON/quoted/arrow/spaced-compound dress (play11a):
@@ -221,12 +228,40 @@ _SECRET_RE = re.compile(
     r"passwords?|passphrase|passcode|passwd|pwd|"
     r"auth(?:[_ -]?token)?|credentials?|"
     r"private[_ -]?key|access[_ -]?(?:key|token)|"
-    r"session[_ -]?(?:token|id)|bearer(?:[_ -]?token)?|"
-    r"authorization|cookie|mnemonic|seed[_ -]?phrase|"
-    r"client[_ -]?secret|otp|webhook[_ -]?secret)"
-    r"(?:[_ -](?:value|key|token))?[\"\']?"
+    r"session[_ -]?(?:token|id|cookie)|"
+    r"bearer(?:[_ -]?token)?|"
+    r"authorization|cookie|mnemonic(?:[_ -]?phrase)?|"
+    r"seed[_ -]?phrase|"
+    r"client[_ -]?secret|otp(?:[_ -]?code)?|totp|"
+    r"pin(?:[_ -]?code)?|one[_ -]?time[_ -]?password|"
+    r"webhook[_ -]?secret)"
+    r"(?:[_ -]?(?:value|key|token))?[\"\']?"
     r"\s*(?:=>|->|[:=;|>]|\s+(?:is|was)\s+)\s*[\"\']?"
     r"(?:bearer\s+|basic\s+)?[^\s\"\',}]{4,}"
+    # Space-separated compound dress (census11a): "login
+    # credentials X", "private key X", "seed phrase X",
+    # "session cookie X", "pin code X" — honest prose
+    # ("pin bar", "cookie cutter") carries no digit value.
+    r"|(?<![a-z0-9])(?:(?:login|access|auth|refresh|api|"
+    r"client|user|account)[_ -])?(?:credentials?|"
+    r"private[_ -]?key|seed[_ -]?phrase|"
+    r"mnemonic(?:[_ -]?phrase)?|"
+    r"session[_ -]?cookie|pin[_ -]?code|otp[_ -]?code|"
+    r"one[_ -]?time[_ -]?password)"
+    r"\s+(?=[^\s]*\d)[a-z0-9._~+/=-]{6,}"
+    # Split-token dress (census11a): to-ken= / tok_en= /
+    # t o k e n = / pass-word= / secret-phrase= are the
+    # credential assignment they split.
+    r"|(?<![a-z0-9])(?:t[ _-]?o[ _-]?k[ _-]?e[ _-]?n|"
+    r"p[ _-]?a[ _-]?s[ _-]?s[ _-]?w[ _-]?o[ _-]?r[ _-]?d|"
+    r"s[ _-]?e[ _-]?c[ _-]?r[ _-]?e[ _-]?t)"
+    r"(?:[_ -]?(?:value|key|token|phrase))?"
+    r"\s*[:=]\s*[^\s\"\',}]{4,}"
+    # Bare key with a long mixed value is a credential,
+    # not a key level ("key level swept" stays honest).
+    r"|(?<![a-z0-9])key\s*[:=]\s*"
+    r"(?=[a-z0-9._~+/=-]*\d)(?=[a-z0-9._~+/=-]*[a-z])"
+    r"[a-z0-9._~+/=-]{12,}"
     # Reversed key dress (census10a): nekot=... is token=...
     r"|(?<![a-z0-9])(?:nekot|drowssap|terces|esaphssap)"
     r"\s*[:=]\s*[^\s\"\',}]{4,}"
@@ -357,9 +392,15 @@ def _secret_fact_key_uncached(key) -> bool:
             norm.endswith(("token", "tokens", "secret",
                            "secrets", "password",
                            "passphrase", "credential",
-                           "credentials"))
+                           "credentials", "cookie",
+                           "privatekey", "seedphrase",
+                           "mnemonic", "pincode",
+                           "otpcode"))
             or norm.startswith(("token", "secret",
-                                "password", "passphrase"))):
+                                "password", "passphrase",
+                                "privatekey", "seedphrase",
+                                "mnemonic", "sessioncookie",
+                                "pincode", "otpcode"))):
         return True
     # Reversed / rot13 / encoded key dress.
     plain = str.__str__(key) if isinstance(key, str) else ""

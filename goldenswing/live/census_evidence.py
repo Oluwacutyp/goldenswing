@@ -158,6 +158,19 @@ def _exact_int(v, allowed=None):
     return out
 
 
+#: Secret-synonym dress (census11b): a passphrase/token
+#: riding a detector detail/reason rode the record.
+_SECRET_DRESS_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(passphrase|passcode|authcode"
+    r"|session[-_ ]?id|seed[-_ ]?(?:phrase|words)"
+    r"|wallet[-_ ]?seed|passwords?|passwd|secrets?"
+    r"|tokens?|api[-_ ]?key|apikey|credentials?"
+    r"|private[-_ ]?key|bearer|cookie|mnemonic"
+    r"|nekot|terces|drowssap)"
+    r"((?:[-_][a-z]+)*\s*(?:[:=])\s*\S+"
+    r"|\s+(?:is\s+)?[A-Za-z0-9_+/\-]{8,})")
+
+
 def _str_or_none(v):
     """Clean one-line text or None: control characters,
     surrogates and unbounded strings never ride the record
@@ -168,7 +181,7 @@ def _str_or_none(v):
             ch.isprintable()
             and unicodedata.category(ch) != "Cf"
             and ch not in "\u034f\u115f\u1160\uffa0"
-            for ch in v):
+            for ch in v) or _SECRET_DRESS_RE.search(v):
         return None
     return v
 
@@ -249,9 +262,12 @@ def _sound_frame_inner(frame):
     # Scale sanity: epsilon-priced bars and a 1e12/1e-9
     # high/low span are forged scale, not a gold/DXY bar; the
     # relative tolerance below would wave them through.
+    # Foreign-scale envelope (census11b): gold and its
+    # DXY peer live in 10..100000; cents / x1000 / /1000
+    # bars recorded a census at a scale no producer emits.
     sound = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
-             & np.isfinite(c) & (o > 0) & (h > 0) & (l >= 1e-4)
-             & (c > 0) & (h >= l) & (h <= 1e12)
+             & np.isfinite(c) & (o > 0) & (h > 0) & (l >= 10.0)
+             & (c > 0) & (h >= l) & (h <= 100000.0)
              & (h <= 10.0 * l)
              & (o >= l - tol) & (o <= h + tol)
              & (c >= l - tol) & (c <= h + tol))
@@ -668,7 +684,10 @@ def _taxonomy(frame):
     out, seen = [], set()
     for hit in hits:
         if not _plain_dict(hit):
-            continue
+            # A claimed taxonomy row in junk dress is a
+            # corrupt detector read (census11b), never a
+            # recorded "no patterns" dropping dissent.
+            return None
         name = _str_or_none(hit.get("name"))
         direction = _exact_int(hit.get("direction"),
                                allowed=(-1, 0, 1))
@@ -688,7 +707,10 @@ def _taxonomy(frame):
                 or bars_ago is None \
                 or bars_ago != len(frame) - 1 - bar_index \
                 or not 0 <= bars_ago < _TAXONOMY_WINDOW:
-            continue
+            # Plural/synonym name, wrong direction or a
+            # forged age (census11b): unavailable, never
+            # silently skipped into "none in window".
+            return None
         key = (name, bar_index)
         if key in seen:
             continue

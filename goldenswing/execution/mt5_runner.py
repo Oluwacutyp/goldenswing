@@ -8926,7 +8926,18 @@ class MT5Runner:
                 f"decision point ({type(exc).__name__}: {exc}) — "
                 "fail closed: no core record, no order")
         judgment = bundle["judgment"]
-        if judgment.get("decision") == "take":
+        # Stored exact take, no dissent beside it
+        # (census11b): an abstain/veto flag riding a take
+        # verdict governed as a clean take before.
+        _dissent = isinstance(judgment, dict) and any(
+            _stored_get(judgment, k) is True
+            for k in ("abstain", "abstained", "veto",
+                      "blocked", "refused"))
+        if isinstance(judgment, dict) and not _dissent \
+                and type(_stored_get(
+                    judgment, "decision")) is str \
+                and _stored_get(judgment, "decision") \
+                == "take":
             return bundle, None
         return bundle, (
             "judgment core abstained (active authority): "
@@ -10723,16 +10734,25 @@ class MT5Runner:
           sender, no new poller.  Never raises into the tick
           loop (same contract as _send_alert's callers)."""
         try:
-            if not record:
+            if not isinstance(record, dict) or not record:
                 return
-            if record.get("evaluation_source") not in (
+            # Stored exact identity (census11b): a lying
+            # dict/str subclass claimed a live signal over
+            # a stored warmup/rejected record.
+            _source = _stored_get(
+                record, "evaluation_source")
+            if type(_source) is not str or _source not in (
                     _lifecycle.SOURCE_LIVE_CLOSE,
                     _lifecycle.SOURCE_TRIGGER_PATH):
                 return
             if _is_judgment_record(record):
                 return
-            assessment = record.get("assessment") or {}
-            if assessment.get("verdict") not in ("signal", "watch"):
+            assessment = _stored_get(record, "assessment")
+            assessment = assessment if isinstance(
+                assessment, dict) else {}
+            _verdict = _stored_get(assessment, "verdict")
+            if type(_verdict) is not str \
+                    or _verdict not in ("signal", "watch"):
                 # A TAKE the owner already saw as an alert, whose
                 # order died inside the order path, renders
                 # verdict "rejected" — and was never announced.
@@ -10740,19 +10760,50 @@ class MT5Runner:
                 # already received, so announce it with the gate
                 # named on the record; anything else rejected /
                 # expired / no-setup stays journal-only.
-                _dec = record.get("decision") or {}
-                if "accepted" not in (_dec.get("result"),
-                        _dec.get("analytical_result")) or \
-                        _dec.get("order_result") not in (
-                        "refused_in_order_path", "rejected",
-                        "layer_no_order"):
+                _dec = _stored_get(record, "decision")
+                _dec = _dec if isinstance(_dec, dict) else {}
+                if "accepted" not in (
+                        _stored_get(_dec, "result"),
+                        _stored_get(
+                            _dec, "analytical_result")) or \
+                        _stored_get(_dec, "order_result") \
+                        not in ("refused_in_order_path",
+                                "rejected", "layer_no_order"):
                     return
-            text = record.get("assessment_text")
-            if not text:
+            else:
+                # Verdict/decision agreement (census11b):
+                # a signal verdict over a refused or
+                # dissent-contradicted decision (abstain
+                # beside a fill) is forged, never announced
+                # as a signal; a watch over a refusal too.
+                _dec = _stored_get(record, "decision")
+                if isinstance(_dec, dict) and _dec:
+                    _bucket = _decision_bucket(_dec)
+                    if _verdict == "signal" \
+                            and _bucket != "ordered":
+                        return
+                    if _verdict == "watch" and _bucket in (
+                            "refused", "ineligible"):
+                        return
+            text = _stored_get(record, "assessment_text")
+            if not isinstance(text, str) or not text:
                 text = _render_assessment(
                     record,
                     symbol=getattr(self.cfg, "symbol", None))
-            if text:
+            if isinstance(text, str) and text:
+                # Stored plain text, secret dress redacted,
+                # and no forged TAKE headline mirroring to
+                # recipients over a non-ordered record
+                # (census11b).
+                text = _redact_text(
+                    _redact_secret_dress(str.__str__(text)))
+                from ..alerts.telegram import mirror_worthy
+                _dec = _stored_get(record, "decision")
+                if mirror_worthy(text) and not (
+                        isinstance(_dec, dict)
+                        and _decision_bucket(_dec)
+                        == "ordered"):
+                    return
                 self._send_alert(text)
         except Exception as exc:
             self._swallow_note(
@@ -40116,6 +40167,67 @@ class MT5Runner:
         def _gate_delta(key):
             return _delta(key, _stored_get(gates0, key, 0))
 
+        # Synonym/plural/compound/reversed/nested counters
+        # (census11b): a refusal counter in synonym dress
+        # ("gate_solvency", "gates_friction",
+        # "friction_gate", nested counters.gate_friction)
+        # read unclassified, and a taken counter in synonym
+        # dress ("fills", "detucexe", nested
+        # counters.executed) read unclassified instead of
+        # corrupt — synonym taken evidence never mints a
+        # TAKE, synonym refusal evidence names its code.
+        _syn_refusal_codes = {
+            _fold_field_name(k): code for k, code in (
+                ("gate_solvency", "gate.solvency"),
+                ("solvency_gate", "gate.solvency"),
+                ("gates_friction", "risk.friction"),
+                ("gate_frictions", "risk.friction"),
+                ("friction_gate", "risk.friction"),
+                ("sizing_declines", "gate.solvency"),
+                ("sizing_decline", "gate.solvency"),
+                ("broker_refusals", "order.broker_rejected"),
+                ("broker_refusal", "order.broker_rejected"),
+                ("duplicate_orders",
+                 "order.duplicate_working"),
+                ("duplicate_order",
+                 "order.duplicate_working"),
+                ("invalidations", "order.invalid_geometry"),
+                ("invalidation", "order.invalid_geometry"),
+                ("gate_friction", "risk.friction"))}
+        _syn_taken = {_fold_field_name(k) for k in (
+            "fills", "filled", "executions", "execution",
+            "order_filled", "orders_filled", "layer_fill",
+            "layers_filled", "layer_filled", "executed",
+            "layer_fills")}
+        _syn_refusals = []
+        _syn_entries = list(_stored_items(stats))
+        for _nest_key in ("counters", "counter", "counts"):
+            _nested = _stored_get(stats, _nest_key)
+            if isinstance(_nested, dict):
+                _syn_entries.extend(_stored_items(_nested))
+        for _key, _value in _syn_entries:
+            if not isinstance(_key, (str, bytes)):
+                continue
+            if type(_key) is str and _key in (
+                    "executed", "layer_fills",
+                    "gate_friction", "counters", "counter",
+                    "counts") and _key in dict.keys(stats) \
+                    and _value is _stored_get(stats, _key):
+                continue  # exact top-level counter, above
+            _folded = _fold_field_name(_key)
+            _count = _counter_value(_value)
+            if _count is None or _count <= 0:
+                continue
+            if _folded in _syn_taken \
+                    or _folded[::-1] in _syn_taken:
+                _invalid = True
+            elif _folded in _syn_refusal_codes:
+                _syn_refusals.append(
+                    _syn_refusal_codes[_folded])
+            elif _folded == _fold_field_name(
+                    "gate_noitcirf"):
+                _syn_refusals.append("risk.friction")
+
         # Taken evidence first (see docstring).
         if _delta("layer_fills", layers0) > 0:
             return "layer_filled", None
@@ -40160,6 +40272,8 @@ class MT5Runner:
                 return "refused_in_order_path", (
                     _reason_code(key.split("::", 1)[1])
                     or "order.ineligible")
+        if _syn_refusals:
+            return "refused_in_order_path", _syn_refusals[0]
         if _delta("invalidated", invalidated0) > 0:
             return "rejected", "order.invalid_geometry"
         # Ruling-6 friction refusal is checked before the generic
@@ -40231,6 +40345,13 @@ class MT5Runner:
                 return "refused_in_order_path", "order.unclassified"
         legs = getattr(self, "_blocked_leg_counts", None)
         legs = legs if isinstance(legs, dict) else {}
+        for leg in ("risk_guards", "margins",
+                    "margin_shields"):
+            _syn_leg = _counter_value(
+                _stored_get(legs, leg, 0))
+            if _syn_leg is not None and _syn_leg > 0:
+                return "refused_in_order_path", \
+                    "gate.solvency"
         for leg in ("risk_guard", "margin", "margin_shield"):
             cur = _counter_value(_stored_get(legs, leg, 0))
             base = _counter_value(_stored_get(legs0, leg, 0))
@@ -45041,6 +45162,13 @@ class MT5Runner:
         # Alert recipients mirror signals + trade lifecycle only
         # (owner order 2026-12-12): warnings, recaps, status and
         # command replies stay owner-only.
+        # Stored plain text (census11b): a str subclass
+        # whose __str__ claimed a TAKE over stored
+        # owner-only text dispatched the claim, while
+        # mirror classification read the stored value.
+        if not isinstance(text, str):
+            return
+        text = str.__str__(text)
         from ..alerts.telegram import mirror_worthy
         _mirror = mirror_worthy(
             text, has_chart=bool(chart_png or chart_pngs))

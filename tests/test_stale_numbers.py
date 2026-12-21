@@ -23,6 +23,7 @@ proves the guard catches it; the honest tree passes.
 from __future__ import annotations
 
 import ast
+import functools
 import html
 import importlib.util
 import re
@@ -82,7 +83,10 @@ _GAP_ADJ = (
 # Count/noun separators (census10c): underscore, slash, pipe
 # and en/em dashes glue a claim exactly like a space/hyphen.
 _SEP = r"[\s\-_/|\u2013\u2014]+"
-_GAP = r"(?:(?:" + _GAP_ADJ + r")(?:-[a-z]+)?" + _SEP + r")"
+# Nested dress (census11c): "31 (live) playbooks" hides the
+# claim behind a parenthesised adjective exactly like a bare one.
+_GAP = (r"(?:[\(\[]?(?:" + _GAP_ADJ + r")(?:-[a-z]+)?"
+        r"[\)\]]?" + _SEP + r")")
 
 
 def _spelled_value(words: str):
@@ -201,15 +205,29 @@ def _digit_claim(raw: str):
     if mixed:
         return (int(mixed.group(1))
                 + _ONES[mixed.group(2).lower()]), True
+    # Arithmetic dress (census11c): "31+108 / 139-108 /
+    # 31*1 playbooks" is a count computed in costume.
+    arith = re.fullmatch(
+        r"([0-9]+)([+\-*xX])([0-9]+)", cleaned)
+    if arith:
+        a, b = int(arith.group(1)), int(arith.group(3))
+        op = arith.group(2)
+        value = a + b if op == "+" else a - b \
+            if op == "-" else a * b
+        return value, True
     # Base64-encoded count (census10c): "MzE= playbooks" is
     # 31 in a costume; only a token decoding to plain digits
     # counts, so ordinary words ending in "=" stay prose.
-    if re.fullmatch(r"[A-Za-z0-9+/]{2,}={1,2}", cleaned):
+    # Unpadded dress (census11c): "MzE" decodes the same.
+    if re.fullmatch(r"[A-Za-z0-9+/]{2,}={0,2}", cleaned) \
+            and len(cleaned.rstrip("=")) % 4 != 1:
         import base64
 
         try:
+            padded = cleaned.rstrip("=")
+            padded += "=" * (-len(padded) % 4)
             decoded = base64.b64decode(
-                cleaned, validate=True).decode("ascii")
+                padded, validate=True).decode("ascii")
         except Exception:  # noqa: BLE001
             decoded = ""
         if re.fullmatch(r"[0-9]+", decoded):
@@ -257,21 +275,41 @@ _SMALL_CAPS = str.maketrans({
     "\u1d22": "z"})
 
 
+@functools.lru_cache(maxsize=64)
 def _normalized(text: str):
     # HTML entities, fullwidth and invisible characters fold
     # to the claim a reader (or renderer) sees (census9c);
     # percent-encoding, literal \\u/\\x escapes and small
     # caps are the same dressing (census10c).
     text = html.unescape(text)
+    # Double-encoded dress (census11c): "%2531" is "%31" is
+    # "31"; percent decoding iterates to the reader's text.
+    for _ in range(3):
+        decoded = re.sub(
+            r"%u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
     text = re.sub(
-        r"%([0-9a-fA-F]{2})",
-        lambda m: chr(int(m.group(1), 16)), text)
+        r"\\U([0-9a-fA-F]{8})",
+        lambda m: chr(int(m.group(1), 16))
+        if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
+        text)
     text = re.sub(
         r"\\u([0-9a-fA-F]{4})",
         lambda m: chr(int(m.group(1), 16)), text)
     text = re.sub(
         r"\\x([0-9a-fA-F]{2})",
         lambda m: chr(int(m.group(1), 16)), text)
+    # Spaced-letter noun (census11c): "p l a y b o o k s"
+    # is the noun with a space between every letter.
+    text = re.sub(
+        r"\b(?:[A-Za-z] ){4,}[A-Za-z]\b",
+        lambda m: m.group(0).replace(" ", ""), text)
     return unicodedata.normalize(
         "NFKC", text.translate(_INVISIBLE)).translate(
         _SMALL_CAPS)
@@ -464,6 +502,47 @@ def _claim_errors(text, noun, expected, label):
     return errors
 
 
+_SYNONYM_NOUNS = (
+    "strategies", "setups", "systems", "entries",
+    "roster entries", "algorithms", "models", "detectors",
+    "modules", "components", "variants", "patterns",
+    "rules", "signals", "bots", "traders", "methods")
+
+
+def _registry_size_claims(text):
+    """Registry-size claims with no playbook noun (census11c):
+    "registry size: 31", "registry carries thirty-one",
+    "playbook roster: 31" name the roster count directly."""
+    claims = []
+    value_pat = (r"((?:(?:" + _NUM_WORD + r")[\s-]+)+"
+                 r"|[^\s.,;]+)")
+    for variant in (text, _normalized(text)):
+        # Bare-colon form only when the value ends the
+        # claim: "Registry: 3 strategies measured" is a
+        # subset count, not the registry size.
+        patterns = (
+            r"\b(?:playbook\s+)?(?:registry|roster)"
+            r"(?:\s+(?:size|count|total)"
+            r"\s*(?:is\s+)?[:=]?\s*"
+            r"|\s+(?:carries|numbers|holds|contains)\s+)"
+            + value_pat,
+            r"\b(?:playbook\s+)?(?:registry|roster)"
+            r"\s*[:=]\s*" + value_pat
+            + r"(?=\s*(?:[.,;)\]]|$))")
+        for pat in patterns:
+            for m in re.finditer(
+                    pat, variant, re.IGNORECASE):
+                raw = m.group(1).strip()
+                digit = _digit_claim(raw)
+                if digit is not None:
+                    claims.append((digit[0], raw, digit[1]))
+                    continue
+                value = _spelled_value(raw)
+                if value is not None:
+                    claims.append((value, raw, False))
+    return _merge_claims(claims)
+
+
 def _readme_registry_errors(text, names):
     names = list(names)
     errors = _claim_errors(text, "playbooks", len(names),
@@ -473,8 +552,12 @@ def _readme_registry_errors(text, names):
     # registry claim renamed.  Roster-scale or banned
     # values only — a subset ("3 strategies measured")
     # stays legal, as do setup counts in other surfaces.
-    for noun in ("strategies", "setups", "systems",
-                 "entries", "roster entries"):
+    # Census11c synonyms: algorithms/models/detectors and
+    # friends rename the same roster claim in the README.
+    _lowered = _normalized(text).casefold()
+    for noun in _SYNONYM_NOUNS:
+        if noun.split()[0] not in _lowered:
+            continue
         for value, raw, respelled in _all_claims(text, noun):
             if respelled or value in (31, 33, 34, 36) or (
                     value >= 20 and value != len(names)):
@@ -482,6 +565,11 @@ def _readme_registry_errors(text, names):
                     f"registry: claim {raw!r} ({value}) "
                     f"before {noun!r}, tree carries "
                     f"{len(names)}")
+    for value, raw, respelled in _registry_size_claims(text):
+        if respelled or value != len(names):
+            errors.append(
+                f"registry: size claim {raw!r} ({value}), "
+                f"tree carries {len(names)}")
     # The two count claims that do not precede the noun:
     # "registered playbooks (139, below)" and the layout line
     # "`playbook_registry.py` — the 139."
@@ -546,6 +634,7 @@ def _count_test_functions(root):
             modules.setdefault(p.stem, []).append(p)
 
     _ns_cache = {}
+    _extra_methods = {}
 
     def _resolve_module(name, near):
         cands = modules.get(name) or []
@@ -554,7 +643,8 @@ def _count_test_functions(root):
                 return cand
         return cands[0] if cands else None
 
-    def _classify(value, ns, path):
+    def _classify(value, ns, path, _depth=0,
+                  _name=""):
         if isinstance(value, ast.Name):
             return ns.get(value.id, ("other",))
         if isinstance(value, ast.Attribute):
@@ -593,6 +683,27 @@ def _count_test_functions(root):
                     elif isinstance(base, ast.Attribute):
                         bases.append(_classify(base, ns, path))
             return ("dynclass", methods, flag, bases)
+        if isinstance(value, ast.Call) and isinstance(
+                value.func, ast.Name) and _depth < 4 \
+                and _name.startswith("Test"):
+            # Factory return (census11c): TestB = make()
+            # where make returns a nested Test class
+            # collects its methods; the counter saw a call.
+            entry = ns.get(value.func.id)
+            if entry and entry[0] == "func" \
+                    and len(entry) > 3:
+                inner = {}
+                _walk(entry[2].body, inner, entry[3])
+                for stmt in ast.walk(entry[2]):
+                    if isinstance(stmt, ast.Return) \
+                            and stmt.value is not None:
+                        got = _classify(
+                            stmt.value, {**ns, **inner},
+                            path, _depth + 1)
+                        if got[0] in ("class", "dynclass",
+                                      "imported_class"):
+                            return got
+            return ("func", True)
         if isinstance(value, (ast.Lambda, ast.Call)):
             return ("func", True)
         if isinstance(value, ast.IfExp):
@@ -603,7 +714,7 @@ def _count_test_functions(root):
         for node in stmts:
             if isinstance(node, (ast.FunctionDef,
                                  ast.AsyncFunctionDef)):
-                ns[node.name] = ("func", True)
+                ns[node.name] = ("func", True, node, path)
             elif isinstance(node, ast.ClassDef):
                 ns[node.name] = ("class", node, path)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -615,7 +726,8 @@ def _count_test_functions(root):
                     continue
                 for t in targets:
                     if isinstance(t, ast.Name):
-                        ns[t.id] = _classify(value, ns, path)
+                        ns[t.id] = _classify(
+                            value, ns, path, _name=t.id)
                     elif isinstance(t, ast.Attribute) \
                             and t.attr == "__test__" \
                             and isinstance(t.value, ast.Name) \
@@ -632,10 +744,58 @@ def _count_test_functions(root):
                             ns[t.value.id] = (
                                 "dynclass", entry[1],
                                 value.value, entry[3])
+                    elif isinstance(t, ast.Subscript) \
+                            and isinstance(
+                                t.slice, ast.Constant) \
+                            and isinstance(t.slice.value, str) \
+                            and isinstance(t.value, ast.Call) \
+                            and isinstance(
+                                t.value.func, ast.Name) \
+                            and t.value.func.id in (
+                                "globals", "locals", "vars"):
+                        # globals()['test_x'] = ... collects
+                        # exactly like a def (census11c).
+                        ns[t.slice.value] = _classify(
+                            value, ns, path)
                     elif isinstance(t, (ast.Tuple, ast.List)):
                         for elt in t.elts:
                             if isinstance(elt, ast.Name):
                                 ns[elt.id] = ("other",)
+            elif isinstance(node, ast.Expr) and isinstance(
+                    node.value, ast.Call) and isinstance(
+                        node.value.func, ast.Name):
+                call = node.value
+                if call.func.id in ("exec", "eval") \
+                        and call.args and isinstance(
+                            call.args[0], ast.Constant) \
+                        and isinstance(call.args[0].value, str):
+                    # exec('def test_x(): ...') collects
+                    # (census11c); walk the literal source.
+                    try:
+                        _walk(ast.parse(
+                            call.args[0].value).body, ns, path)
+                    except (SyntaxError, RecursionError):
+                        pass
+                elif call.func.id == "setattr" \
+                        and len(call.args) >= 3 \
+                        and isinstance(
+                            call.args[1], ast.Constant) \
+                        and isinstance(call.args[1].value, str):
+                    # setattr(module, 'test_x', ...) collects
+                    # like a def; setattr(TestA, 'test_x',
+                    # ...) injects a collected method.
+                    name = call.args[1].value
+                    target = call.args[0]
+                    if isinstance(target, ast.Name) \
+                            and name.startswith("test_") \
+                            and ns.get(target.id, (None,))[0] \
+                            == "class":
+                        _extra_methods.setdefault(
+                            id(ns[target.id][1]),
+                            set()).add(name)
+                    elif name.startswith(("test_", "Test")):
+                        ns[name] = _classify(
+                            call.args[2], ns, path)
             elif isinstance(node, ast.Delete):
                 for t in node.targets:
                     if isinstance(t, ast.Name):
@@ -742,6 +902,7 @@ def _count_test_functions(root):
         methods = {name for name, entry in ns.items()
                    if name.startswith("test_")
                    and entry[0] == "func" and entry[1]}
+        methods |= _extra_methods.get(id(node), set())
         nested = [(name, entry) for name, entry in ns.items()
                   if entry[0] in ("class", "imported_class",
                                   "dynclass")]
@@ -863,7 +1024,11 @@ def _readme_test_count_errors(text, funcs, files):
     # test-cases" or "test count: 99" is the suite claim
     # renamed; roster-scale values only.
     for noun in ("specs", "cases", "checks", "test-cases",
-                 "test cases"):
+                 "test cases", "assertions", "scenarios",
+                 "examples", "units", "suites"):
+        if noun.split()[0] not in _normalized(
+                text).casefold():
+            continue
         for value, raw, respelled in _all_claims(text, noun):
             if respelled or (value >= 20 and value != funcs):
                 errors.append(
@@ -890,9 +1055,16 @@ def _readme_census_errors(text, recorded, voting):
     # "99 families recorded" drops the adjective and the
     # claim with it (census9c); the honest evidence-families
     # claim reads through the gap adjective as the same 8.
+    # Vote-count phrases (census11c) are none-votes claims,
+    # not family totals: "0 families vote" / "voting
+    # families: 0" must not read as a total of zero.
+    fam_text = re.sub(
+        r"\b(?:voting\s+families|families\s+vot\w*)"
+        r"\s*:\s*\S+|\b\d+\s+families\s+vot\w*",
+        "", text, flags=re.IGNORECASE)
     for value, raw, respelled in (
-            _claims_before(text, "families")
-            + _claims_after(text, "families")):
+            _claims_before(fam_text, "families")
+            + _claims_after(fam_text, "families")):
         if respelled or value != total:
             errors.append(
                 f"census: claim {raw!r} ({value}) families, "
@@ -912,8 +1084,16 @@ def _readme_census_errors(text, recorded, voting):
         r"\b(?:none|no\s+(?:family|families|one)|zero|"
         r"not\s+one)\b[^.\n]{0,30}?\bvot(?:e|es|ing)\b"
         r"|\bfamil(?:y|ies)\s+(?:do|does)\s+not\s+vote\b"
-        r"|\bvoting\s*:\s*none\b"
-        r"|\bno\s+family\s+casts?\b[^.\n]{0,20}?\bvot",
+        r"|\bvoting\s*:\s*(?:none|zero|0)\b"
+        r"|\bno\s+family\s+casts?\b[^.\n]{0,20}?\bvot"
+        # Synonym dress (census11c): no votes are cast,
+        # voting families: 0, families vote: none, and a
+        # blanket recorded-only claim are the same inverse.
+        r"|\bno\s+votes?\s+(?:are|is)\s+cast\b"
+        r"|\bvoting\s+families\s*:\s*(?:none|zero|0)\b"
+        r"|\bfamilies\s+vot\w*\s*:\s*(?:none|zero|0)\b"
+        r"|\bfamilies\s+are\s+recorded[- ]only\b"
+        r"|\b0\s+families\s+vot\w*\b",
         text, re.IGNORECASE))
     if voting and none_votes:
         errors.append(
@@ -1028,6 +1208,38 @@ def _stale_count_hits(surfaces, root, expected=None):
                 hits.append(
                     f"{p.relative_to(root)}: stale count "
                     f"{m.group(1)!r} playbook")
+        # Synonym nouns in surfaces (census11c): banned
+        # values only — "67 signals" / "38 methods" are
+        # legit non-roster counts in code and docs.
+        lowered = text.casefold()
+        for noun in _SYNONYM_NOUNS:
+            # Banned values only: no banned count near the
+            # noun, no claim to read (keeps the surface
+            # scan cheap on large code files).
+            if not re.search(
+                    r"(?:\b(?:31|33|34|36)\b|thirty[- ]"
+                    r"(?:one|three|four|six))"
+                    r"[^.\n]{0,60}" + re.escape(
+                        noun.split()[0])
+                    + r"|" + re.escape(noun.split()[0])
+                    + r"[^.\n]{0,60}"
+                    r"(?:\b(?:31|33|34|36)\b|thirty[- ]"
+                    r"(?:one|three|four|six))",
+                    lowered):
+                continue
+            for value, raw, _r in (
+                    _claims_before(text, noun)
+                    + _claims_after(text, noun)):
+                if value in banned:
+                    hits.append(
+                        f"{p.relative_to(root)}: stale count "
+                        f"{raw!r} {noun}")
+        for value, raw, _r in _registry_size_claims(text):
+            if value in banned or (
+                    value >= 20 and value != expected):
+                hits.append(
+                    f"{p.relative_to(root)}: stale registry "
+                    f"size {raw!r}")
         norm = " ".join(unicodedata.normalize(
             "NFKC", text.translate(_INVISIBLE)).split())
         for m in re.finditer(r"\ball\s+(\d[\d,]*)\s+playbooks\b",

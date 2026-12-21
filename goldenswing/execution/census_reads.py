@@ -64,6 +64,7 @@ ports this function byte-for-byte
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
@@ -204,7 +205,7 @@ def _canon_key(key: str) -> str:
     return folded.strip().casefold()
 
 
-def _plain_dict(v, known_keys) -> bool:
+def _plain_dict(v, known_keys, exact=False) -> bool:
     """An exact dict with exact-string keys and no respelled
     duplicate of a known key.  A dict subclass can claim values
     it does not store; an evil key can claim a slot it does not
@@ -215,11 +216,24 @@ def _plain_dict(v, known_keys) -> bool:
     for key in v:
         if type(key) is not str:
             return False
+        # Allowlist (census11b): an extra vote / plural /
+        # synonym / nested twin key beside the recorded
+        # sections is a second identity claiming the
+        # snapshot — "votes", "chart_pattern",
+        # "candles" inside candles, "api_token" all rode
+        # a recorded census before.
+        if key not in known_keys:
+            return False
         canon = _canon_key(key)
         if canon in seen:
             return False
         seen.add(canon)
         if canon in known_keys and key not in known_keys:
+            return False
+        # Restored-snapshot whitelist (census11c): an extra
+        # "voted"/secret key beside the producer shape is a
+        # second identity claiming the census decided.
+        if exact and key not in known_keys:
             return False
     return True
 
@@ -242,6 +256,19 @@ def _exact_int(v):
     return v
 
 
+#: Secret-synonym dress (census11b): a passphrase/token
+#: riding a census reason/detail rendered downstream.
+_SECRET_DRESS_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(passphrase|passcode|authcode"
+    r"|session[-_ ]?id|seed[-_ ]?(?:phrase|words)"
+    r"|wallet[-_ ]?seed|passwords?|passwd|secrets?"
+    r"|tokens?|api[-_ ]?key|apikey|credentials?"
+    r"|private[-_ ]?key|bearer|cookie|mnemonic"
+    r"|nekot|terces|drowssap)"
+    r"((?:[-_][a-z]+)*\s*(?:[:=])\s*\S+"
+    r"|\s+(?:is\s+)?[A-Za-z0-9_+/\-]{8,})")
+
+
 def _clean_str(v, cap=200):
     # Format chars (Cf: bidi controls, word joiner, grapheme
     # joiner) are printable to isprintable yet invisible in
@@ -251,7 +278,8 @@ def _clean_str(v, cap=200):
             or not all(ch.isprintable()
                        and unicodedata.category(ch) != "Cf"
                        and ch not in "\u034f\u115f\u1160\uffa0"
-                       for ch in v):
+                       for ch in v) \
+            or _SECRET_DRESS_RE.search(v):
         return None
     return v
 
@@ -297,6 +325,14 @@ def _row_ts_ok(v, bar_ts) -> bool:
         and parsed[0] <= bar_ts[0]
 
 
+def _instant(v):
+    """Canonical instant for row identity (census11c): the
+    same bar respelled "2026-12-17 09:45:00" beside
+    "2026-12-17T09:45:00" is one row, not two."""
+    parsed = _parse_ts(v) if v is not None else None
+    return parsed[0].isoformat() if parsed else v
+
+
 def _stored_rows(v):
     """Exact list/tuple rows, snapshotted once (census8b):
     a list subclass claiming __len__ 0 while iterating
@@ -329,8 +365,13 @@ def _age_ok(v, bar_ts, frame, bars) -> bool:
 
 
 def _price(v):
+    # Gold price envelope (census11b, the assessment
+    # renderer's 50..100000): a cents / x1000 / /1000
+    # foreign-scale range recorded as a premium read —
+    # ratio checks alone wave any scale through.
     f = _num(v)
-    return f if f is not None and f > 0 else None
+    return f if f is not None and 50.0 <= f <= 100000.0 \
+        else None
 
 
 def _ratio_ok(hi, lo) -> bool:
@@ -342,7 +383,7 @@ def _ratio_ok(hi, lo) -> bool:
 
 
 def _chart_row_ok(row, bar_ts, frame=None) -> bool:
-    if not _plain_dict(row, _ROW_KEYS):
+    if not _plain_dict(row, _ROW_KEYS, exact=True):
         return False
     kind = dict.get(row, "kind")
     if type(kind) is not str \
@@ -367,7 +408,7 @@ def _chart_row_ok(row, bar_ts, frame=None) -> bool:
 
 
 def _block_row_ok(key, row, bar_ts, frame=None) -> bool:
-    if not _plain_dict(row, _ROW_KEYS):
+    if not _plain_dict(row, _ROW_KEYS, exact=True):
         return False
     kind = dict.get(row, "kind")
     direction = _exact_int(dict.get(row, "direction"))
@@ -390,7 +431,7 @@ def _block_row_ok(key, row, bar_ts, frame=None) -> bool:
 
 
 def _peer_ok(peer, *, available) -> bool:
-    if not _plain_dict(peer, _ROW_KEYS) \
+    if not _plain_dict(peer, _ROW_KEYS, exact=True) \
             or dict.get(peer, "available") is not available:
         return False
     if not available:
@@ -417,7 +458,7 @@ def _section_ok(key, sec, bar_ts, frame=None) -> bool:
     nothing was — and so did bare/forged ROWS inside a sound
     section, duplicate rows double-counted, and a forged
     available peer.  Counts/fields that lie are not recorded."""
-    if not _plain_dict(sec, _SECTION_KEYS[key]):
+    if not _plain_dict(sec, _SECTION_KEYS[key], exact=True):
         return False
     status = dict.get(sec, "status")
     if type(status) is not str:
@@ -459,11 +500,31 @@ def _section_ok(key, sec, bar_ts, frame=None) -> bool:
         identities = [
             (dict.get(r, "kind"), dict.get(r, "direction"),
              dict.get(r, "status"),
-             dict.get(r, "formed_bar_ts")
+             _instant(dict.get(r, "formed_bar_ts"))
              or (dict.get(r, "neckline"),
                  dict.get(r, "extreme"),
                  dict.get(r, "target"))) for r in active]
-        return len(set(identities)) == len(identities)
+        if len(set(identities)) != len(identities):
+            return False
+        if event is not None:
+            # The event is the pattern completing on this
+            # bar: duplicating an active row, or the same
+            # kind formed on the same bar with the opposite
+            # status, is one pattern counted twice / a
+            # contradiction (census11c).
+            ev = (dict.get(event, "kind"),
+                  dict.get(event, "direction"),
+                  dict.get(event, "status"),
+                  _instant(dict.get(event, "formed_bar_ts"))
+                  or (dict.get(event, "neckline"),
+                      dict.get(event, "extreme"),
+                      dict.get(event, "target")))
+            if ev in identities:
+                return False
+            if any(i[0] == ev[0] and i[3] == ev[3]
+                   and i[2] != ev[2] for i in identities):
+                return False
+        return True
     if key == "premium_discount":
         eq = _price(dict.get(sec, "eq"))
         hi = _price(dict.get(sec, "range_high"))
@@ -522,8 +583,19 @@ def _section_ok(key, sec, bar_ts, frame=None) -> bool:
         identities = [
             (dict.get(r, "kind"), _price(dict.get(r, "top")),
              _price(dict.get(r, "bottom")),
-             dict.get(r, "bar_ts")) for r in freshest]
-        return len(set(identities)) == len(identities)
+             _instant(dict.get(r, "bar_ts")))
+            for r in freshest]
+        if len(set(identities)) != len(identities):
+            return False
+        # Band jitter within a tick on the same bar is the
+        # same block respelled (census11c).
+        for i, a in enumerate(identities):
+            for b in identities[i + 1:]:
+                if a[0] == b[0] and a[3] == b[3] \
+                        and abs(a[1] - b[1]) <= 0.05 \
+                        and abs(a[2] - b[2]) <= 0.05:
+                    return False
+        return True
     if key == "relative_strength":
         # Producer contract: recorded only when the dollar peer
         # actually read; silver has no live feed and is never
@@ -548,7 +620,8 @@ def _section_ok(key, sec, bar_ts, frame=None) -> bool:
     if key == "candles":
         engulfing = dict.get(sec, "engulfing")
         taxonomy = _stored_rows(dict.get(sec, "taxonomy"))
-        if not _plain_dict(engulfing, _ROW_KEYS) \
+        if not _plain_dict(engulfing, _ROW_KEYS,
+                           exact=True) \
                 or _exact_int(dict.get(engulfing, "direction")) \
                 not in (-1, 0, 1) \
                 or taxonomy is None \
@@ -561,7 +634,7 @@ def _section_ok(key, sec, bar_ts, frame=None) -> bool:
                 return False
         identities = set()
         for row in taxonomy:
-            if not _plain_dict(row, _ROW_KEYS):
+            if not _plain_dict(row, _ROW_KEYS, exact=True):
                 return False
             name = dict.get(row, "name")
             bars_ago = _exact_int(dict.get(row, "bars_ago"))
@@ -590,6 +663,18 @@ def _section_ok(key, sec, bar_ts, frame=None) -> bool:
             if identity in identities:  # counted twice
                 return False
             identities.add(identity)
+        # Engulfing reconciliation (census11c): a taxonomy
+        # engulfing completing on the census bar and the
+        # engulfing direction are one fact stated twice;
+        # disagreement (or a claimed none) is forged.
+        eng_dir = _exact_int(dict.get(engulfing, "direction"))
+        for row in taxonomy:
+            if dict.get(row, "bars_ago") == 0 and dict.get(
+                    row, "name") in ("bullish_engulfing",
+                                     "bearish_engulfing") \
+                    and eng_dir != _exact_int(
+                        dict.get(row, "direction")):
+                return False
         return True
     return False
 
@@ -625,7 +710,7 @@ def _census_reads(census) -> tuple[list, dict]:
             "voted": [],
             "recorded_only": dict(RECORDED_ONLY_REASONS),
         }
-    if not _plain_dict(census, _TOP_KEYS) \
+    if not _plain_dict(census, _TOP_KEYS, exact=True) \
             or type(dict.get(census, "status")) is not str \
             or dict.get(census, "status") != "recorded":
         return [], {
@@ -645,6 +730,32 @@ def _census_reads(census) -> tuple[list, dict]:
             or dict.get(census, "frame") not in (
             "M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1",
             "MN1", "unknown"):
+        return [], {
+            "status": "not_recorded",
+            "reason": "census snapshot incomplete — family "
+                      "sections missing or unreadable",
+            "voted": [],
+            "recorded_only": dict(RECORDED_ONLY_REASONS),
+        }
+    # Basis/reason identity (census11c): the producer basis
+    # states no family votes; a restored snapshot claiming
+    # a voting basis, a junk basis, or a reason beside
+    # "recorded" is a forged decision claim.  Absent basis
+    # is the older card shape and stays recorded.
+    basis = dict.get(census, "basis")
+    if basis is not None and basis != (
+            "detector reads on the frame as held at emit "
+            "time; recorded evidence only — no census "
+            "family carries decision weight "
+            "(execution/census_reads.py, measured)"):
+        return [], {
+            "status": "not_recorded",
+            "reason": "census snapshot incomplete — family "
+                      "sections missing or unreadable",
+            "voted": [],
+            "recorded_only": dict(RECORDED_ONLY_REASONS),
+        }
+    if dict.get(census, "reason") is not None:
         return [], {
             "status": "not_recorded",
             "reason": "census snapshot incomplete — family "

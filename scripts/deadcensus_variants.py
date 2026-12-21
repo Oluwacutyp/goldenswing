@@ -383,7 +383,16 @@ def _row_time_key(t):
     # The same instant respelled (space/T separator, Z vs
     # +00:00, fractional zeros, a shifted UTC offset) is
     # the same setup (census9c/10c).
-    text = str(t).strip().replace(" ", "T", 1)
+    # Epoch / slash / minute-precision dress (census11c)
+    # names the same instant as the ISO spelling.
+    if type(t) in (int, float) and _fin(t) is not None \
+            and 0 < t < 4102444800:
+        from datetime import datetime, timezone
+
+        return datetime.fromtimestamp(
+            t, timezone.utc).isoformat()
+    text = str(t).strip().replace("/", "-")
+    text = text.replace(" ", "T", 1)
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
@@ -565,6 +574,23 @@ def _report_errors(out):
                 errors.append(
                     f"{shape}/{variant}: total {total!r} != "
                     f"exp*n ({exp!r}*{n})")
+            # Producer precision (census11c): summ()
+            # rounds exp/halves 4dp, total/pf 2dp.
+            def _precise(v, places):
+                return v is None or (
+                    type(v) in (int, float)
+                    and abs(v - round(v, places)) <= 1e-9)
+            if not (_precise(exp, 4) and _precise(total, 2)
+                    and _precise(row.get("h1"), 4)
+                    and _precise(row.get("h2"), 4)
+                    and _precise(pf, 2)):
+                errors.append(
+                    f"{shape}/{variant}: non-producer "
+                    "precision")
+            if n == 1 and pf not in (None, 0, 0.0):
+                errors.append(
+                    f"{shape}/{variant}: single-trade pf "
+                    f"{pf!r}")
             if pf is not None and not (_ok(pf) and pf >= 0):
                 errors.append(
                     f"{shape}/{variant}: pf not sound ({pf!r})")

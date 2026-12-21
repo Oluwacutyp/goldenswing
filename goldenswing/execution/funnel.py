@@ -335,10 +335,16 @@ _SECRET_RE = re.compile(
     # "aws_secret_access_key=X", "t0ken=X" and the encoded
     # separator "token%3DX" leaked verbatim beside a fill.
     r"(?i)(?<![a-z0-9])(bot[-_ ]?token|api[-_ ]?key|apikey"
-    r"|password|passwd|secret|token|auth|cookie|credential"
-    r"|private[-_ ]?key|client[-_ ]?secret"
+    r"|passphrase|passcode|authcode|session[-_ ]?id"
+    r"|seed[-_ ]?words|wallet[-_ ]?seed"
+    r"|passwords?|passwd|secrets?|tokens?|auth|cookie"
+    r"|credentials?|private[-_ ]?key|client[-_ ]?secret"
     r"|refresh[-_ ]?token|access[-_ ]?token|bearer"
-    r"|seed[-_ ]?phrase|mnemonic|t0ken|ｔｏｋｅｎ)"
+    r"|seed[-_ ]?phrase|mnemonic|t0ken|ｔｏｋｅｎ"
+    # Synonym/plural/reversed labels (census11b):
+    # "passphrase=X", "tokens=X", "nekot=X" and
+    # "seed words X" leaked verbatim beside a fill.
+    r"|nekot|terces|drowssap)"
     # Assigned dress redacts any value; space dress only a
     # secret-shaped one ("token expired" is prose, not a leak).
     r"((?:[-_][a-z]+)*\s*(?:[:=]|%3d|&#61;|\\u003d)\s*\S+"
@@ -423,8 +429,11 @@ def _sanitize_sizing(value, depth=0):
             elif isinstance(out[key], str):
                 out[key] = _redact_secrets(out[key])
                 if _fold_key(key) in (
-                        "token", "secret", "password",
-                        "apikey", "bot_token"):
+                        "token", "tokens", "secret", "secrets",
+                        "password", "passwords", "passphrase",
+                        "passcode", "authcode", "sessionid",
+                        "apikey", "bottoken", "credential",
+                        "credentials", "nekot"):
                     out[key] = "<redacted>"
     elif isinstance(value, (list, tuple)) \
             and isinstance(out, list):
@@ -695,7 +704,12 @@ def _norm_label(v):
 _REFUSAL_TOKENS = frozenset(
     _fold_label(word) for word in (
         "refused", "refusal", "rejected", "rejection",
-        "declined", "denied", "vetoed", "veto", "blocked"))
+        "declined", "denied", "vetoed", "veto", "blocked",
+        # Abstain / unqualified are terminal refusals too
+        # (census11b): a governing abstain or an
+        # unqualified verdict beside a fill minted ordered.
+        "abstain", "abstained", "unqualified",
+        "disqualified"))
 
 
 def _is_refusal_label(v) -> bool:
@@ -716,6 +730,11 @@ def _is_refusal_uncached(v) -> bool:
         return False
     for cand in (folded, folded[::-1]):
         tokens = cand.split(".")
+        # "not taken" / "nottaken" is the NOT TAKEN card
+        # label (census11b), a refusal wherever it rides.
+        if tokens[:2] == ["not", "taken"] \
+                or cand.replace(".", "") == "nottaken":
+            return True
         for i, tok in enumerate(tokens):
             if any(t in ("not", "no", "never", "non")
                    for t in tokens[:i]):
@@ -802,57 +821,193 @@ def terminal_decision(decision: dict | None) -> dict | None:
             out.pop("reason_category", None)
     elif _is_refusal_label(dec.get("result")):
         out["result"] = "refused"
+    elif _plain(dec.get("order_result")) \
+            in ORDERED_RESULTS \
+            and _refusal_beside_fill(dec):
+        # Dissent beside a fill (census11b): the terminal
+        # record must not keep a clean accepted/filled pair
+        # over a nested/synonym refusal — neither label
+        # survives, the bucket is unresolved (the twin
+        # shape above), never a minted order.
+        out["result"] = None
+        out["order_result"] = None
     return out
+
+
+#: Dissent key classes (census11b): synonym / plural /
+#: compound / reversed keys naming eligibility, a veto or a
+#: verdict label, wherever nested — a nested twin of the
+#: verdict blocks (execution.execution, verdict.verdict,
+#: judgment.judgment) hid the refusal one level down and
+#: minted ordered beside the fill.
+def _dissent_keys(*names):
+    return frozenset(_fold_key(name) for name in names)
+
+
+_DISSENT_FALSE_KEYS = _dissent_keys(
+    "eligible", "eligibility", "execution_eligible",
+    "qualified", "take", "taken", "ordered", "filled")
+_DISSENT_TRUE_KEYS = _dissent_keys(
+    "veto", "vetoes", "blocked", "blocked_by", "denied",
+    "declined", "rejected", "ineligible", "not_eligible",
+    "abstain", "abstained", "no_order", "not_taken",
+    "refusal", "refusals", "dissent", "contradictory",
+    "contradictions")
+_DISSENT_LABEL_KEYS = _dissent_keys(
+    "verdict", "verdicts", "outcome", "outcomes",
+    "status", "statuses", "decision", "decisions",
+    "result", "results", "order_result", "floor_result",
+    "gate", "gates", "state", "states")
+_DISSENT_CODE_KEYS = _dissent_keys(
+    "reason_code", "refusal_code", "reason_codes",
+    "refusal_codes")
+#: Prose fields are not verdicts: rejected alternatives and
+#: the reason sentence name refusals they discuss, on honest
+#: filled records too.
+_DISSENT_PROSE_KEYS = _dissent_keys(
+    "reason", "selected_action", "rejected_alternatives",
+    "line", "detail", "note", "explanation",
+    "competing_scenarios", "scenario")
+
+
+def _dissent_key(key):
+    # "reasons" (a code list) folds onto "reason" (prose);
+    # the raw spelling is the distinction (census11b).
+    if isinstance(key, str) and str.__str__(key).strip(
+            ).casefold() in ("reasons", "refusal_reasons"):
+        return "code"
+    folded = _fold_key(key)
+    if not folded:
+        return None
+    for cand in (folded, folded[::-1]):
+        if cand in _DISSENT_FALSE_KEYS:
+            return "false"
+        if cand in _DISSENT_TRUE_KEYS:
+            return "true"
+        if cand in _DISSENT_LABEL_KEYS:
+            return "label"
+        if cand in _DISSENT_CODE_KEYS:
+            return "code"
+        if cand in _DISSENT_PROSE_KEYS:
+            return "prose"
+    return None
+
+
+def _dissent_scalar(value):
+    """(is_false_dress, is_true_dress) for a scalar value:
+    type dress (0 / "false" / Decimal(0) / 1 / "yes") is
+    the boolean it dresses (census11b)."""
+    if value is False:
+        return True, False
+    if value is True:
+        return False, True
+    if isinstance(value, bool):
+        return False, False
+    num = None
+    if isinstance(value, (int, float)):
+        num = _num(value)
+    elif type(value).__name__ in ("Decimal", "Fraction") \
+            and type(value).__module__ in (
+                "decimal", "fractions"):
+        try:
+            num = float(value)
+        except (ValueError, OverflowError):
+            num = None
+        if num is not None and not math.isfinite(num):
+            num = None
+    if num is not None:
+        return num == 0, num != 0
+    folded = _fold_label(value)
+    if folded is not None:
+        word = folded.replace(".", "")
+        if word in ("false", "faise", "no", "none", "0",
+                    "eslaf", "esiaf"):
+            return True, False
+        if word in ("true", "yes", "1"):
+            return False, True
+    return False, False
+
+
+def _is_dissent_label(value) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(_is_dissent_label(item)
+                   for item in _rows(value))
+    if isinstance(value, dict):
+        return any(_is_dissent_label(item)
+                   for item in _snap(value).values())
+    if _is_refusal_label(value):
+        return True
+    folded = _fold_label(value)
+    if not folded:
+        return False
+    word = folded.replace(".", "")
+    canon = {(_fold_label(name) or "").replace(".", "")
+             for name in ("notqualified", "ineligible",
+                          "noteligible", "noorder",
+                          "unqualified", "disqualified")}
+    return word in canon or any(
+        name in word for name in canon
+        if len(name) >= 11)
 
 
 def _refusal_beside_fill(dec: dict) -> bool:
     """Refusal vocabulary riding beside an exact fill
-    (census10b): the two-layer verdict blocks and synonym
-    fields saying refused/ineligible while order_result
-    says filled is a contradiction, never an order.  The
-    honest filled shape (qualified / eligible / filled /
-    no code) does not trip it."""
-    execution = _snap(dec.get("execution"))
-    if execution and (
-            execution.get("eligible") is False
-            or _is_refusal_label(execution.get("outcome"))
-            or (execution.get("reason_code") not in (None, "")
-                and _CODE_TO_CATEGORY.get(
-                    _code(execution.get("reason_code")))
-                != CATEGORY_ACCEPTED)):
-        return True
-    analytical = _snap(dec.get("analytical_verdict"))
-    if analytical and (
-            _fold_label(analytical.get("verdict")) in (
-                _fold_label("not_qualified"),
-                _fold_label("notqualified"))
-            or _is_refusal_label(analytical.get("verdict"))
-            or (analytical.get("reason_code") not in (None, "")
-                and _CODE_TO_CATEGORY.get(
-                    _code(analytical.get("reason_code")))
-                != CATEGORY_ACCEPTED)):
-        return True
-    floor = _snap(dec.get("floor_verdict"))
-    if floor and _is_refusal_label(floor.get("verdict")):
-        return True
-    for key in ("veto", "blocked", "refusal", "dissent",
-                "contradictory"):
-        value = dec.get(key)
-        if value is True or _is_refusal_label(value) or (
-                isinstance(value, (list, tuple)) and value) \
-                or (key in ("refusal", "dissent")
-                    and isinstance(value, str) and value):
-            return True
-    if dec.get("eligible") is False:
-        return True
-    for key in ("floor_result", "verdict", "status",
-                "outcome"):
-        value = dec.get(key)
-        if _is_refusal_label(value) or _is_refusal_label(
-                _snap(value).get("verdict")):
-            return True
-    return False
+    (census10b, nested/synonym/type dress census11b): the
+    two-layer verdict blocks and synonym fields saying
+    refused/ineligible/abstain while order_result says
+    filled is a contradiction, never an order — at any
+    nesting depth, under synonym/plural/compound/reversed
+    keys, in type dress.  The honest filled shape
+    (qualified / eligible / filled / no code, rejected
+    alternatives discussed in prose) does not trip it."""
+    budget = [2000]
 
+    def scan(node, depth):
+        if depth > 8 or budget[0] <= 0:
+            return True  # unreadable dissent flood
+        budget[0] -= 1
+        if isinstance(node, dict):
+            for key, value in _snap(node).items():
+                kind = _dissent_key(key)
+                if kind == "prose":
+                    continue
+                if kind == "false" \
+                        and _dissent_scalar(value)[0]:
+                    return True
+                if kind == "true":
+                    is_false, is_true = _dissent_scalar(
+                        value)
+                    if is_true or (
+                            not is_false and (
+                                (isinstance(value, str)
+                                 and value.strip())
+                                or (isinstance(
+                                    value, (list, tuple,
+                                            dict))
+                                    and len(value) > 0))):
+                        return True
+                if kind == "label" \
+                        and _is_dissent_label(value):
+                    return True
+                if kind == "code":
+                    codes = value if isinstance(
+                        value, (list, tuple)) else [value]
+                    for code in codes:
+                        if code not in (None, "") and (
+                                _CODE_TO_CATEGORY.get(
+                                    _code(code))
+                                != CATEGORY_ACCEPTED):
+                            return True
+                if isinstance(value, (dict, list, tuple)) \
+                        and scan(value, depth + 1):
+                    return True
+            return False
+        if isinstance(node, (list, tuple)):
+            return any(scan(item, depth + 1)
+                       for item in _rows(node))
+        return False
+
+    return scan(dec, 0)
 
 def decision_bucket(decision: dict | None) -> str:
     """The ONE terminal bucket a candidate's decision falls in.
@@ -1087,6 +1242,22 @@ _MARKER_TFS = frozenset({"M1", "M5", "M15", "M30", "H1", "H4",
                          "D1", "W1", "MN1", "unknown"})
 
 
+def _marker_int(v, lo, hi):
+    """Exact plain int (census11b): a float/Decimal count
+    or direction is type dress, never a recorded read —
+    census_reads already refuses it, markers must agree."""
+    return v if type(v) is int and lo <= v <= hi else None
+
+
+def _marker_price(v):
+    """Gold price envelope (census11b, the assessment
+    renderer's 50..100000): cents / x1000 / /1000 foreign
+    scale recorded as a premium read before."""
+    f = _num(v)
+    return f if f is not None and 50.0 <= f <= 100000.0 \
+        else None
+
+
 def _is_roster(v) -> bool:
     return isinstance(v, (list, tuple)) or (
         hasattr(v, "__next__") and hasattr(v, "__iter__"))
@@ -1168,9 +1339,9 @@ def _census_markers(census: dict) -> dict:
         for hit in _rows(candles.get("taxonomy")):
             hit = _snap(hit)
             name = _plain(hit.get("name"))
-            age = _exact_int(hit.get("bars_ago"), 0, 9)
+            age = _marker_int(hit.get("bars_ago"), 0, 9)
             if name not in _MARKER_TAXONOMY or age is None \
-                    or _MARKER_TAXONOMY[name] != _exact_int(
+                    or _MARKER_TAXONOMY[name] != _marker_int(
                         hit.get("direction"), -1, 1):
                 sound = False
                 break
@@ -1209,7 +1380,7 @@ def _census_markers(census: dict) -> dict:
                 "; recorded only, no decision weight (failed "
                 "confirmation on the full inversion population)")
         eng = _snap(candles.get("engulfing"))
-        direction = _exact_int(eng.get("direction"), -1, 1)
+        direction = _marker_int(eng.get("direction"), -1, 1)
         if direction is None:
             out["engulfing"] = (
                 "recorded as unavailable — engulfing "
@@ -1223,11 +1394,11 @@ def _census_markers(census: dict) -> dict:
     pd_read, pd_why = _census_section(
         census, "premium_discount")
     zone = _plain(pd_read.get("zone")) if pd_read else None
-    eq = _num(pd_read.get("eq")) if pd_read else None
-    hi = _num(pd_read.get("range_high")) if pd_read else None
-    lo = _num(pd_read.get("range_low")) if pd_read else None
-    allowed = _exact_int(pd_read.get("allowed_direction"),
-                         -1, 1) if pd_read else None
+    eq = _marker_price(pd_read.get("eq")) if pd_read else None
+    hi = _marker_price(pd_read.get("range_high")) if pd_read else None
+    lo = _marker_price(pd_read.get("range_low")) if pd_read else None
+    allowed = _marker_int(pd_read.get("allowed_direction"),
+                          -1, 1) if pd_read else None
     if pd_read is not None and eq is not None \
             and hi is not None and lo is not None \
             and 0 < lo <= eq <= hi <= 10.0 * lo \
@@ -1247,7 +1418,7 @@ def _census_markers(census: dict) -> dict:
     counts = {}
     for key in ("breaker_blocks", "mitigation_blocks"):
         sec, _why = _census_section(census, key)
-        count = _exact_int(sec.get("count"), 0, 60) \
+        count = _marker_int(sec.get("count"), 0, 60) \
             if sec is not None else None
         freshest = sec.get("freshest") if sec else None
         rows = _rows(freshest)
@@ -1260,13 +1431,13 @@ def _census_markers(census: dict) -> dict:
             for row in rows:
                 row = _snap(row)
                 kind = _plain(row.get("kind"))
-                direction = _exact_int(
+                direction = _marker_int(
                     row.get("direction"), -1, 1)
-                top = _num(row.get("top"))
-                bottom = _num(row.get("bottom"))
+                top = _marker_price(row.get("top"))
+                bottom = _marker_price(row.get("bottom"))
                 level = row.get("level")
-                level = _num(level) if level is not None \
-                    else None
+                level = _marker_price(level) \
+                    if level is not None else None
                 # Duplicate freshest rows inflate the count
                 # claim's evidence (census8b).
                 identity = (kind, top, bottom,
@@ -1316,7 +1487,7 @@ def _census_markers(census: dict) -> dict:
             ev_pat = _snap(event)
             ev_kind = _plain(ev_pat.get("kind"))
             if ev_kind not in _MARKER_CHART \
-                    or _MARKER_CHART[ev_kind] != _exact_int(
+                    or _MARKER_CHART[ev_kind] != _marker_int(
                         ev_pat.get("direction"), -1, 1) \
                     or _plain(ev_pat.get("status")) not in (
                         "active", "broken"):
@@ -1326,9 +1497,14 @@ def _census_markers(census: dict) -> dict:
             kind = _plain(pat.get("kind"))
             status = _plain(pat.get("status"))
             if kind not in _MARKER_CHART \
-                    or _MARKER_CHART[kind] != _exact_int(
+                    or _MARKER_CHART[kind] != _marker_int(
                         pat.get("direction"), -1, 1) \
-                    or status not in ("active", "broken"):
+                    or status not in ("active", "broken") \
+                    or any(pat.get(k) is not None
+                           and _marker_price(pat.get(k))
+                           is None
+                           for k in ("neckline", "extreme",
+                                     "target")):
                 sound = False
                 break
             if (kind, status) in seen:
@@ -1348,7 +1524,7 @@ def _census_markers(census: dict) -> dict:
     rs, rs_why = _census_section(census, "relative_strength")
     dollar = _snap(rs.get("dollar")) if rs else {}
     silver = _snap(rs.get("silver")) if rs else {}
-    trend = _exact_int(dollar.get("trend"), -1, 1)
+    trend = _marker_int(dollar.get("trend"), -1, 1)
     pct = _num(dollar.get("percentile"))
     ratio = dollar.get("ratio")
     score = rs.get("score") if rs else None
@@ -1515,9 +1691,31 @@ def assessment_block(*, outcome: str,
                 folded[::-1],
                 folded[::-1].replace(".", "")}
 
+    def _flat_texts(value, depth=0):
+        # String / dict-item / nested-list evidence dress
+        # (census11b): a bare-string dissent, an
+        # {"item": ...} row and a nested list were dropped
+        # whole, erasing the contradiction.
+        if depth > 3:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, dict):
+            snap = _snap(value)
+            for key in ("item", "text", "name", "label"):
+                if isinstance(snap.get(key), str):
+                    return [snap[key]]
+            return []
+        out = []
+        for item in _rows(value):
+            out.extend(_flat_texts(item, depth + 1))
+            if len(out) > 10000:
+                break
+        return out
+
     def _texts(value):
         out, seen = [], set()
-        for text in _rows(value):
+        for text in _flat_texts(value):
             text = _clean_text(text, 1000)
             if text is None or _ident(text) & seen:
                 continue
@@ -1528,14 +1726,37 @@ def assessment_block(*, outcome: str,
         return out
 
     # Dissent under a synonym key is still dissent
-    # (census10b): "against"/"opposing"/"counter_evidence"
-    # beside supporting hid the contradiction entirely.
-    contra_raw = []
-    for key in ("contradictory", "contradictions",
-                "against", "dissent", "opposing",
-                "opposition", "contra", "refuting",
-                "counter_evidence", "contrary"):
-        contra_raw.extend(_rows(ev.get(key))[:10000])
+    # (census10b, hyphen/plural/nested census11b):
+    # "counter-evidence" / "opposing_evidence" /
+    # "contradicting" and a nested evidence block beside
+    # supporting hid the contradiction entirely.
+    _contra_keys = {_fold_key(k) for k in (
+        "contradictory", "contradictions", "against",
+        "dissent", "opposing", "opposition", "contra",
+        "refuting", "counter_evidence", "counter-evidence",
+        "contrary", "opposing_evidence", "contradicting",
+        "against_evidence", "counterevidence")}
+    _support_keys = {_fold_key(k) for k in (
+        "supporting", "supportings", "support",
+        "supporting_evidence", "supports", "for")}
+    contra_raw, support_raw = [], []
+
+    def _collect(block, depth=0):
+        if depth > 3 or not isinstance(block, dict):
+            return
+        for key, value in _snap(block).items():
+            folded = _fold_key(key)
+            if folded in _contra_keys:
+                contra_raw.extend(
+                    _flat_texts(value)[:10000])
+            elif folded in _support_keys:
+                support_raw.extend(
+                    _flat_texts(value)[:10000])
+            elif folded == _fold_key("evidence") \
+                    and isinstance(value, dict):
+                _collect(value, depth + 1)
+
+    _collect(ev)
     contradictory = _texts(contra_raw)
     # Truncation never hides dissent (census10b): the
     # rendered list caps at 100, but the dissent identity
@@ -1546,7 +1767,7 @@ def assessment_block(*, outcome: str,
         text = _clean_text(text, 1000)
         if text is not None:
             contra_folds |= _ident(text)
-    supporting = [t for t in _texts(ev.get("supporting"))
+    supporting = [t for t in _texts(support_raw)
                   if not _ident(t) & contra_folds]
     present = set()
     for t in supporting + contradictory:
@@ -1555,7 +1776,7 @@ def assessment_block(*, outcome: str,
     for gname, items in _snap(ev.get("evidence_groups")).items():
         if _token(gname) is None:
             continue
-        for text in _rows(items):
+        for text in _flat_texts(items):
             text = _clean_text(text, 1000)
             if text is not None \
                     and _ident(text) & present:
@@ -1817,28 +2038,52 @@ def classify_reason(reason: str) -> str:
                 return True
         return False
 
+    # Synonym prose (census11b): plain-English refusal
+    # phrases classified gate.location — a solvency /
+    # friction / floor death named as a location fact.
+    if hit("judgment abstain", "judgment abstained",
+           "abstain", "abstained"):
+        return "judgment.abstain"
+    if hit("ineligible", "not eligible"):
+        return "path.warmup_ineligible"
+    if hit("broker rejected", "order rejected",
+           "broker rejection"):
+        return "order.broker_rejected"
     if hit("geometry floor", "risk.geometry",
-           "invalid geometry") \
-            or (hit("invalidation") and hit("noise")):
+           "invalid geometry", "geometry too tight") \
+            or (hit("invalidation", "stop")
+                and hit("noise")):
         return "risk.geometry"
     if hit("asymmetry_floor", "min_score"):
         return "floor.total"
     if hit("cost_gate", "friction", "spread_blowout",
            "cost_blowout", "spread blowout",
-           "cost blowout"):
+           "cost blowout", "spread too wide",
+           "spread excessive", "cost too high"):
         return "gate.friction"
     if hit("margin_shield", "margin", "risk_guard",
            "sizing_decline", "insufficient funds",
            "insufficient_funds", "no money", "no_money",
-           "insolvency"):
+           "insolvency", "no funds", "funds insufficient",
+           "solvency failed", "account empty",
+           "drawdown halt", "position limit",
+           "max positions"):
         return "gate.solvency"
-    if hit("kill_switch", "kill switch", "killswitch"):
+    if hit("kill_switch", "kill switch", "killswitch",
+           "trading halted"):
         return "path.kill_switch"
     if hit("below_floor", "below floor", "floor_failure",
            "floor failure", "score_too_low",
-           "score too low"):
+           "score too low", "score below minimum",
+           "below the floor", "floor not met",
+           "not qualified", "unqualified"):
         return "floor.total"
-    if hit("session_scope", "session scope"):
+    if hit("cooldown"):
+        return "path.cooldown"
+    if hit("news blackout"):
+        return "regime.news"
+    if hit("session_scope", "session scope",
+           "session closed"):
         return "regime.session"
     if hit("tripwire"):
         return "gate.instrument"
@@ -1858,9 +2103,11 @@ def classify_reason(reason: str) -> str:
     if hit("paused"):
         return "path.paused"
     if hit("market_closed", "market closed",
-           "closed_market", "closed market"):
+           "closed_market", "closed market",
+           "market shut"):
         return "path.market_closed"
-    if hit("feed stale", "feed degraded"):
+    if hit("feed stale", "feed degraded", "stale feed",
+           "feed dead"):
         return "feed.stale"
     if hit("playbook_error", "exception"):
         return "path.exception"

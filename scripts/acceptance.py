@@ -16,6 +16,8 @@ acceptance_verdict.json).  Exits 0 on PASS, 1 on FAIL.
 from __future__ import annotations
 
 import argparse
+import base64
+import codecs
 import html
 import json
 import math
@@ -94,13 +96,44 @@ def _dressed_secret(text: str) -> bool:
     decoded = re.sub(
         r"%([0-9a-fA-F]{2})",
         lambda m: chr(int(m.group(1), 16)), decoded)
+    # Encoded dress (census11c): unicode escapes,
+    # zero-width/combining marks, rot13 and base64/hex
+    # tokens decode to the secret a reader reconstructs.
+    decoded = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(
+        r"\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = unicodedata.normalize("NFKD", decoded)
+    decoded = "".join(
+        c for c in decoded
+        if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     decoded = unicodedata.normalize(
         "NFKC", decoded).translate(_HOMOGLYPHS).translate(
         _SMALL_CAPS)
     squashed = re.sub(r"\s+", "", decoded)
+    variants = [decoded, squashed, squashed[::-1],
+                codecs.encode(decoded, "rot_13")]
+    for tok in re.findall(r"[A-Za-z0-9+/=_-]{16,}", text):
+        raw = tok.rstrip("=")
+        if len(raw) % 4 != 1:
+            try:
+                variants.append(base64.b64decode(
+                    raw + "=" * (-len(raw) % 4)).decode(
+                    "ascii"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if len(tok) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", tok):
+            try:
+                variants.append(
+                    bytes.fromhex(tok).decode("ascii"))
+            except Exception:  # noqa: BLE001, S110
+                pass
     return any(_SECRET_VALUE_RE.search(variant)
-               for variant in (decoded, squashed,
-                               squashed[::-1]))
+               for variant in variants
+               if variant.isprintable())
 
 
 def _redact_secret_values(text: str) -> str:
@@ -214,8 +247,14 @@ def _redact(value, depth=0):
             if norm in _CANONICAL_KEYS \
                     and stored_k != _CANONICAL_KEYS[norm]:
                 continue  # respelled canonical key: dropped
-            out[stored_k] = ("[redacted]" if _secret_key(k)
-                           else _redact(v, depth + 1))
+            # Split dress (census11c): {"sk-": "proj-..."}
+            # joins across the pair to the whole secret.
+            split = type(v) is str and (
+                _SECRET_VALUE_RE.search(stored_k + v)
+                or _dressed_secret(stored_k + v))
+            out[stored_k] = ("[redacted]"
+                             if _secret_key(k) or split
+                             else _redact(v, depth + 1))
         return out
     if type(value) in (list, tuple):
         return [_redact(v, depth + 1) for v in value]
@@ -285,7 +324,10 @@ def _derive_verdict(verdict) -> tuple[str, dict]:
             return False
         if stamp.tzinfo is None:
             stamp = stamp.replace(tzinfo=timezone.utc)
-        return stamp <= datetime.now(timezone.utc) \
+        # Ancient dress (census11c): a 2000 stamp is not
+        # provenance for this system's acceptance run.
+        return datetime(2020, 1, 1, tzinfo=timezone.utc) \
+            <= stamp <= datetime.now(timezone.utc) \
             + timedelta(days=1)
 
     provenance = (
@@ -294,12 +336,29 @@ def _derive_verdict(verdict) -> tuple[str, dict]:
         and verdict["commit"].strip().casefold() != "unknown"
         and type(verdict.get("dirty_tree")) is bool
         and _real_as_of(verdict.get("as_of")))
-    all_ok = all(type(c) is dict and not _has_dup_keys(c)
-                 and c.get("ok") is True
-                 and type(c.get("detail")) is str
-                 and bool(c["detail"].strip())
-                 for c in checks.values()) \
-        and all(name in checks for name in REQUIRED_CHECKS)
+    # Restore identity (census11c): exactly the required
+    # checks, each exactly {ok, detail}; an extra check or
+    # a secret-bearing extra field is a second identity.
+    # Synonym/nested verdict keys (commit_sha, a nested
+    # verdict) beside the canonical ones likewise.
+    synonym_keys = {"commitsha", "sha", "gitcommit",
+                    "runid2", "verdict2", "nested"}
+    identity_ok = (
+        set(checks) == set(REQUIRED_CHECKS)
+        and not any(_norm_key(k) in synonym_keys
+                    or (type(v) is dict
+                        and "verdict" in v)
+                    for k, v in verdict.items()
+                    if k not in ("checks", "runner"))
+        and all(type(c) is dict
+                and set(c) <= {"ok", "detail"}
+                for c in checks.values()))
+    all_ok = identity_ok and all(
+        type(c) is dict and not _has_dup_keys(c)
+        and c.get("ok") is True
+        and type(c.get("detail")) is str
+        and bool(c["detail"].strip())
+        for c in checks.values())
     claimed = verdict.get("verdict")
     return ("PASS" if type(claimed) is str
             and claimed == "PASS" and all_ok and provenance

@@ -3,6 +3,8 @@
 Usage: python scripts/breadth_replay.py [--out PATH]
 """
 import argparse
+import base64
+import codecs
 import html
 import json
 import math
@@ -54,6 +56,12 @@ def _json_safe(obj, _seen=None, _depth=0):
         _seen.add(id(obj))
         out = {}
         for k, v in obj.items():
+            # Split dress (census11c): {"sk-": "proj-..."}
+            # joins to the secret across the pair.
+            if type(k) is str and type(v) is str \
+                    and _secret_shaped(k + v):
+                out["[redacted]"] = "[redacted]"
+                continue
             key = k if type(k) is str else (
                 str(k) if type(k) is int else None)
             if key is not None and _secret_shaped(key):
@@ -71,6 +79,12 @@ def _json_safe(obj, _seen=None, _depth=0):
             return None
         _seen.add(id(obj))
         out = [_json_safe(v, _seen, _depth + 1) for v in obj]
+        # Split dress across neighbouring strings.
+        for i in range(len(obj) - 1):
+            if type(obj[i]) is str \
+                    and type(obj[i + 1]) is str \
+                    and _secret_shaped(obj[i] + obj[i + 1]):
+                out[i] = out[i + 1] = "[redacted]"
         _seen.discard(id(obj))
         return out
     return None
@@ -111,19 +125,65 @@ _SMALL_CAPS = str.maketrans({
     "\u1d22": "z"})
 
 
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0443": "y",
+    "\u0445": "x", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t"})
+
+
+def _decoded_tokens(text):
+    """Base64/hex token readings (census11c): an encoded
+    secret decodes to the secret; only printable ASCII
+    decodings are readings, never a false shape."""
+    out = []
+    for tok in re.findall(r"[A-Za-z0-9+/=_-]{16,}", text):
+        raw = tok.rstrip("=")
+        if len(raw) % 4 != 1:
+            try:
+                out.append(base64.b64decode(
+                    raw + "=" * (-len(raw) % 4),
+                    validate=False).decode("ascii"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if len(tok) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", tok):
+            try:
+                out.append(bytes.fromhex(tok).decode("ascii"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+    return [t for t in out if t.isprintable()]
+
+
 def _secret_fold(text):
     """Decoded/squashed readings (census10c): entity,
     percent, small-caps and spaced dress fold to the
     secret a reader reconstructs; the reversed reading
-    catches a secret written backwards."""
+    catches a secret written backwards.  Census11c:
+    unicode-escape, zero-width/combining, homoglyph,
+    rot13 and base64/hex dress fold the same way."""
     decoded = html.unescape(text)
     decoded = re.sub(
         r"%([0-9a-fA-F]{2})",
         lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(
+        r"\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = unicodedata.normalize("NFKD", decoded)
+    decoded = "".join(
+        c for c in decoded
+        if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     decoded = unicodedata.normalize(
-        "NFKC", decoded).translate(_SMALL_CAPS)
+        "NFKC", decoded).translate(_SMALL_CAPS).translate(
+        _HOMOGLYPHS)
     squashed = re.sub(r"\s+", "", decoded)
-    return decoded, squashed, squashed[::-1]
+    return (decoded, squashed, squashed[::-1],
+            codecs.encode(decoded, "rot_13"),
+            *_decoded_tokens(text))
 
 
 def _secret_shaped(text):
@@ -197,8 +257,22 @@ def _row_sound(s):
         # (census9c): stats() leaves it None.
         if not half_n and v is not None:
             return False
+    # Producer precision (census11c): stats() rounds
+    # exp/halves 3dp, total 1dp, pf 2dp; a restored row
+    # carrying more digits was not measured here.
+    def _precise(v, places):
+        return v is None or abs(v - round(v, places)) <= 1e-9
+    if not (_precise(exp, 3) and _precise(total, 1)
+            and _precise(s.get("h1"), 3)
+            and _precise(s.get("h2"), 3)
+            and _precise(s.get("pf"), 2)):
+        return False
     pf = s.get("pf")
     if pf is not None and not (fin(pf, 1e6) and pf >= 0):
+        return False
+    # Single-trade pf (census11c): a finite pf above zero
+    # needs a win AND a loss; one trade cannot carry both.
+    if n == 1 and pf not in (None, 0, 0.0):
         return False
     # pf agrees with the total's sign (census8c/9c): pf is
     # wins/losses, None only when there were no losses, and
@@ -259,15 +333,43 @@ def _label_ident(name, label):
     # "flag-pattern", "flag pattern" and "flags" are the
     # same earner row as "flag", not independent earners.
     ident = re.sub(r"[^a-z0-9]+", "", ident)
-    for suffix in ("pattern", "playbook", "strategy",
-                   "setup"):
-        if ident.endswith(suffix) and len(ident) > len(suffix):
-            ident = ident[:-len(suffix)]
+    # Encoded dress (census11c): a base64 label decodes to
+    # the earner name it duplicates.
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw.strip()) \
+            and len(raw.strip().rstrip("=")) % 4 != 1:
+        try:
+            word = base64.b64decode(
+                raw.strip().rstrip("=")
+                + "=" * (-len(raw.strip().rstrip("=")) % 4)
+            ).decode("ascii")
+            if word.isalpha():
+                ident = word.casefold()
+        except Exception:  # noqa: BLE001, S110
+            pass
+    # Synonym dress (census11c): pattern_flag / the flag /
+    # flag copy / flag_v2 / flagged / flag-patterns are
+    # the flag row renamed, not independent earners.
+    for prefix in ("pattern", "the"):
+        if ident.startswith(prefix) \
+                and len(ident) > len(prefix):
+            ident = ident[len(prefix):]
             break
     if len(ident) > 3 and ident.endswith("s") \
             and not ident.endswith("ss"):
         ident = ident[:-1]
-    return ident
+    for suffix in ("pattern", "playbook", "strategy",
+                   "setup", "copy"):
+        if ident.endswith(suffix) and len(ident) > len(suffix):
+            ident = ident[:-len(suffix)]
+            break
+    ident = re.sub(r"v[0-9]+$", "", ident) or ident
+    if ident.endswith("ged") and len(ident) > 4:
+        ident = ident[:-3]
+    # Reversed / rot13 dress is the same identity read in
+    # costume; canonicalising to the least reading merges
+    # the twins fail-closed (leet precedent, census9c).
+    return min(ident, ident[::-1],
+               codecs.encode(ident, "rot_13"))
 
 
 def show(title, rows):

@@ -40,6 +40,7 @@ nothing is re-measured or invented here.
 from __future__ import annotations
 
 import base64
+import codecs
 import html
 import re
 import unicodedata
@@ -368,6 +369,7 @@ _CONFUSABLES = str.maketrans({
     "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P",
     "С": "C", "Т": "T", "Х": "X", "α": "a", "ο": "o",
     "ρ": "p", "τ": "t", "ν": "v", "ι": "i", "κ": "k",
+    "ѕ": "s", "һ": "h", "ј": "j",
 })
 
 
@@ -719,6 +721,36 @@ def _squashed(text: str) -> str:
     return re.sub(r"\s+", "", decoded)
 
 
+def _encoded_secret(text: str) -> bool:
+    """Encoded dress (census11c): unicode-escape, rot13
+    and base64/hex tokens decode to the secret shape."""
+    decoded = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    decoded = re.sub(
+        r"\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    variants = [decoded, codecs.encode(decoded, "rot_13")]
+    for tok in re.findall(r"[A-Za-z0-9+/=_-]{16,}", text):
+        raw = tok.rstrip("=")
+        if len(raw) % 4 != 1:
+            try:
+                variants.append(base64.b64decode(
+                    raw + "=" * (-len(raw) % 4)).decode(
+                    "ascii"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if len(tok) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", tok):
+            try:
+                variants.append(
+                    bytes.fromhex(tok).decode("ascii"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+    return any(_SECRET_TEXT.search(v) for v in variants
+               if v.isprintable())
+
+
 def _text(value) -> str:
     # Only real text renders: numbers/bool/objects stringified
     # ("nan", "inf", a 5000-digit int crash) are absent data.
@@ -740,6 +772,7 @@ def _text(value) -> str:
                     lambda m: m.group(0).replace(" ", ""),
                     folded)
     if _dressed_forged(clean) \
+            or _encoded_secret(clean) \
             or _SECRET_TEXT.search(clean) \
             or _SECRET_TEXT.search(folded) \
             or _SECRET_TEXT.search(_squashed(clean)) \

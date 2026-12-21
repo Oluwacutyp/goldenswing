@@ -429,8 +429,65 @@ _SMALL_CAPS = str.maketrans({
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 _SYNONYM_TOKENS = {
     "scalping": "scalp", "scalper": "scalp",
-    "area": "zone", "region": "zone",
-    "order": "limit", "orders": "limit"}
+    "area": "zone", "region": "zone", "band": "zone",
+    "order": "limit", "orders": "limit",
+    # Plain-English expansions/synonyms (census11a):
+    # quasimodo_m5 / fair_value_gap_midline / hourly /
+    # down / hierarchy / volatility / support-long /
+    # turn / rebound / centre / boundary / new / twin /
+    # pending / warm / list / form / fakeout spellings
+    # declared as second census entries and killed
+    # nothing under the kill switch.
+    "quasimodo": "qm", "fairvaluegap": "fvg",
+    "orderblock": "ob", "heikinashi": "ha",
+    "changeofcharacter": "choch",
+    "breakofstructure": "bos", "marketmaker": "mm",
+    "hierarchy": "hier", "volatility": "vol",
+    "down": "dn", "support": "sup", "long": "buy",
+    "turn": "reversal", "flip": "reversal",
+    "rebound": "bounce", "centre": "midpoint",
+    "center": "midpoint", "middle": "midpoint",
+    "centerline": "midline", "centreline": "midline",
+    "boundary": "edge", "new": "fresh",
+    "twin": "double", "two": "double",
+    "treble": "triple", "three": "triple",
+    "hourly": "h1", "daily": "d1",
+    "pending": "resting", "standing": "resting",
+    "entry": "arrival", "warm": "hot", "heated": "hot",
+    "list": "roster", "form": "shape",
+    "fakeout": "trap", "break": "breakout",
+    "version1": "v1",
+    "5m": "m5", "15m": "m15", "1m": "m1", "3m": "m3",
+    "30m": "m30", "1h": "h1", "2h": "h2", "4h": "h4",
+    "1d": "d1", "5min": "m5", "15min": "m15",
+    "60min": "h1", "240min": "h4", "1440min": "d1"}
+#: Multi-token plain-English expansions, folded on the raw
+#: tokens before single-token synonyms (order_block is ob,
+#: not limit_block).
+_SEQUENCE_TOKENS = {
+    ("fair", "value", "gap"): "fvg",
+    ("exponential", "moving", "average"): "ema",
+    ("order", "block"): "ob",
+    ("heikin", "ashi"): "ha",
+    ("change", "of", "character"): "choch",
+    ("break", "of", "structure"): "bos",
+    ("market", "maker"): "mm",
+    ("inverted", "fvg"): "ifvg",
+    ("inverse", "fvg"): "ifvg",
+    ("five", "minute"): "m5",
+    ("fifteen", "minute"): "m15",
+    ("one", "hour"): "h1",
+    ("four", "hour"): "h4",
+    ("one", "day"): "d1",
+    ("version", "1"): "v1",
+    ("v", "1"): "v1"}
+#: Generic wrappers (census11a): qm_m5_playbook /
+#: the_qm_m5 / strategy_sweep_reversal is the playbook it
+#: wraps, not a variant — a wrapper token distinguishes
+#: nothing in the census or the kill switch.
+_WRAPPER_TOKENS = frozenset({
+    "the", "a", "an", "playbook", "strategy", "setup",
+    "system", "method"})
 
 
 def _stem_token(token: str) -> str:
@@ -446,13 +503,33 @@ def _stem_token(token: str) -> str:
             and (len(token) > 3
                  or any(ch.isdigit() for ch in token)):
         token = token[:-1]
-    return token
+    # Plural/stem dress of a synonym (hierarchies,
+    # supports, boundaries) folds to the same identity.
+    return _SYNONYM_TOKENS.get(token, token)
+
+
+def _canonical_tokens(raw: list) -> list:
+    folded, i = [], 0
+    while i < len(raw):
+        for width in (3, 2):
+            seq = tuple(raw[i:i + width])
+            if seq in _SEQUENCE_TOKENS:
+                folded.append(_SEQUENCE_TOKENS[seq])
+                i += width
+                break
+        else:
+            folded.append(raw[i])
+            i += 1
+    return [t for t in (_stem_token(t) for t in folded)
+            if t not in _WRAPPER_TOKENS]
 
 
 def _vocabulary_keys(name) -> frozenset:
     """Canonical identities a name claims, respellings
     folded (compound / plural / reversed-token / synonym /
-    stem / small-caps / rot13 / reversed-string)."""
+    stem / small-caps / rot13 / reversed-string, plus
+    census11a plain-English expansions and generic
+    wrappers).  A wrapper-only name claims no identity."""
     if type(name) is not str:
         return frozenset()
     folded = re.sub(
@@ -461,13 +538,22 @@ def _vocabulary_keys(name) -> frozenset:
     if not folded:
         return frozenset()
     raw = [t for t in folded.split("_") if t]
-    tokens = [_stem_token(t) for t in raw]
+    tokens = _canonical_tokens(raw)
+    if not tokens:
+        return frozenset()
+    # Both readings claim identity: order_block is ob
+    # (sequence) and limit_block (order synonym) — folding
+    # only the sequence erased the older twin.
+    plain = [t for t in (_stem_token(t) for t in raw)
+             if t not in _WRAPPER_TOKENS]
     return frozenset({
         folded,
         "".join(raw),
         "".join(tokens),
+        "".join(plain),
         "_".join(sorted(raw)),
         "_".join(sorted(tokens)),
+        "_".join(sorted(plain)),
         codecs.encode(folded, "rot_13"),
         folded[::-1],
     })
@@ -880,6 +966,7 @@ class PlaybookSpec:
                 f"playbook name must be bounded snake_case text "
                 f"outside the route namespace: {_junk(self.name)}")
         if self.name in RESERVED_PLAYBOOK_NAMES \
+                or not _vocabulary_keys(self.name) \
                 or _vocabulary_keys(self.name) & _RESERVED_VOCAB \
                 or any(v in _RESERVED_SQUASH
                        or v.endswith("_native")
