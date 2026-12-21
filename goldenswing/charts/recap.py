@@ -23,6 +23,7 @@ same stats dict renders byte-identical output.
 """
 from __future__ import annotations
 
+import functools
 import io
 import re
 
@@ -58,20 +59,51 @@ _SMALL_CAPS = str.maketrans({
     "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e",
+                       "4": "a", "5": "s", "7": "t",
+                       "@": "a", "$": "s"})
+
+
+def _squash(text: str) -> str:
+    return _squash_cached(str.__str__(text))
+
+
+@functools.lru_cache(maxsize=8192)
+def _squash_cached(text: str) -> str:
+    from ..live.preflight import _canon
+    return re.sub(r"[^a-z0-9]", "",
+                  _canon(text).translate(_LEET)
+                  .replace("l", "1").replace("i", "1"))
+
+
+# perf20a: recap known-field squash set is constant; it
+# was rebuilt (with a fresh leet table) on every sanitize.
+_RECAP_KNOWN_SQ = frozenset(_squash(k) for k in _RECAP_KEYS)
+_RECAP_KEY_SET = frozenset(_RECAP_KEYS)
+
 
 def _vocab(value) -> set:
     """Vocabulary identity (jrnl10b): compound / synonym /
     plural / reversed / small-caps dress — "detlah",
     "losses_count", "review_needed" beside honest fields
     are the halt/loss claim they name."""
-    from ..live.preflight import _canon
     if not isinstance(value, str):
         return set()
-    _leet = str.maketrans({"0": "o", "1": "l", "3": "e",
-                           "4": "a", "5": "s", "7": "t",
-                           "@": "a", "$": "s"})
-    text = _canon(str.__str__(value).translate(
-        _SMALL_CAPS)).translate(_leet)
+    stored = str.__str__(value)
+    if len(stored) <= 128:
+        return set(_vocab_cached(stored))
+    return set(_vocab_uncached(stored))
+
+
+@functools.lru_cache(maxsize=8192)
+def _vocab_cached(stored: str) -> frozenset:
+    return frozenset(_vocab_uncached(stored))
+
+
+def _vocab_uncached(stored: str) -> set:
+    from ..live.preflight import _canon
+    text = _canon(stored.translate(
+        _SMALL_CAPS)).translate(_LEET)
     out = set()
     for variant in (text, text.replace("l", "i"),
                     text.replace("i", "l")):
@@ -119,20 +151,9 @@ def _sanitize_recap_stats(stats):
     respelled = _respelled_keys(plain, _RECAP_KEYS)
     # Leet-dressed halt keys (jrnl8b: "h4lted"=True /
     # "need5_review" beside halted=False wore green).
-    _leet = str.maketrans({"0": "o", "1": "l", "3": "e",
-                           "4": "a", "5": "s", "7": "t",
-                           "@": "a", "$": "s"})
-
-    def _squash(text):
-        from ..live.preflight import _canon
-        return re.sub(r"[^a-z0-9]", "",
-                      _canon(text).translate(_leet)
-                      .replace("l", "1").replace("i", "1"))
-
-    _known_sq = {_squash(k) for k in _RECAP_KEYS}
     if any(isinstance(k, str) and str.__str__(k)
-           not in _RECAP_KEYS
-           and _squash(str.__str__(k)) in _known_sq
+           not in _RECAP_KEY_SET
+           and _squash(str.__str__(k)) in _RECAP_KNOWN_SQ
            for k in _all_keys):
         respelled = list(respelled) + ["leet-respelled"]
     if _respelled_keys(

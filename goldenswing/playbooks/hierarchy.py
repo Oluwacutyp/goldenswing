@@ -362,6 +362,9 @@ _PREP_CACHE_BUDGETS = {
     # per distinct content key; 32 covers several closes of
     # every registry earner without evicting frame preps.
     "registry": 32,
+    # perf20b: per-frame spacing verdicts (median of up to
+    # 30k diffs, re-run by every earner every close).
+    "spacing": 64,
 }
 
 
@@ -2039,9 +2042,22 @@ class _HierarchyBase(Playbook):
         # a fake clock in the declared context satisfied the
         # presence gate and, for registry shapes, was threaded
         # into the base playbook as a vote.
-        bad_tf = [tf for tf in fr
-                  if not _spacing_ok(
-                      tf, fr[tf].df, end_ns=fr[tf].end_ns)]
+        # perf20b: spacing verdict cached by the prep
+        # content key (frames just prepped above, same trust
+        # as the BOS/ATR key rides); unhashable computes
+        # direct.  Identical verdict, median paid once.
+        bad_tf = []
+        for tf, frame in fr.items():
+            if frame._key is not None:
+                ok_tf = _cached(
+                    ("spacing", tf, frame._key),
+                    lambda tf=tf, frame=frame: _spacing_ok(
+                        tf, frame.df, end_ns=frame.end_ns))
+            else:
+                ok_tf = _spacing_ok(
+                    tf, frame.df, end_ns=frame.end_ns)
+            if not ok_tf:
+                bad_tf.append(tf)
         if bad_tf:
             self.last_error = (f"mislabelled frame spacing: "
                                f"{bad_tf}")

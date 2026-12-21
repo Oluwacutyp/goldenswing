@@ -388,6 +388,62 @@ def _roster_inner_cached(key, build):
     return inner
 
 
+
+# -- roster bias prep cache (perf20b) --------------------------
+# _RosterHierBase._bias rebuilt spacing/sound scans and the
+# prefix EMA200 for every inner candidate (QM inner lists run
+# to hundreds).  Frame-only facts are prepped once per exact
+# frame content and shared across candidates/earners/closes;
+# mutation changes the content key and misses.  Bounded LRU.
+_BIAS_CACHE: dict = {}
+_BIAS_CACHE_MAX = 16
+_NO_BIAS_PREP = object()
+
+
+def _bias_prep(tf, frame_df):
+    """(aware, end_ns, close, ema200, first_nonfinite) for a
+    sound, correctly-spaced HTF frame, or None (no vote).
+    Every guard the per-candidate _bias ran on the frame
+    alone, once."""
+    if type(tf) is not str or tf not in _TF_MIN \
+            or type(frame_df) is not pd.DataFrame \
+            or len(frame_df) == 0:
+        return None
+    key = frame_content_key(frame_df)
+    cache_key = (tf, key) if key is not None else None
+    if cache_key is not None:
+        hit = _BIAS_CACHE.get(cache_key)
+        if hit is not None:
+            _BIAS_CACHE[cache_key] = _BIAS_CACHE.pop(cache_key)
+            return None if hit is _NO_BIAS_PREP else hit
+    if not _spacing_ok(tf, frame_df) \
+            or not sound_ohlc_frame(frame_df):
+        prep = None
+    else:
+        times = pd.DatetimeIndex(frame_df["time"])
+        offset = _TF_MIN[tf] * 60_000_000_000
+        asi8 = times.asi8
+        if len(asi8) and int(asi8[-1]) \
+                > np.iinfo(np.int64).max - offset:
+            return None  # end-clock overflow: no prep, no vote
+        close = frame_df["close"].to_numpy(float, copy=True)
+        finite = np.isfinite(close)
+        first_bad = int(np.argmax(~finite)) \
+            if not finite.all() else len(close)
+        prep = (times.tz is not None, asi8 + offset, close,
+                pd.Series(close).ewm(
+                    span=200, adjust=False).mean().to_numpy(),
+                first_bad)
+    if cache_key is not None:
+        while len(_BIAS_CACHE) >= _BIAS_CACHE_MAX:
+            _BIAS_CACHE.pop(next(iter(_BIAS_CACHE)))
+        # None verdicts cache as a sentinel tuple shape the
+        # caller distinguishes by identity check below.
+        _BIAS_CACHE[cache_key] = prep if prep is not None \
+            else _NO_BIAS_PREP
+    return prep
+
+
 class _EarnerBase(Playbook):
     live = True
     live_threshold = 0.0
@@ -1410,7 +1466,8 @@ class _RosterHierBase(_EarnerBase):
     def _triggers(self, frame):  # pragma: no cover - overridden path
         return []
 
-    def _bias(self, frame_df, when, direction, tf=None) -> bool:
+    def _bias(self, frame_df, when, direction, tf=None,
+              _prep=_NO_BIAS_PREP) -> bool:
         """EMA200 bias of the last HTF bar CLOSED by ``when``.
 
         Round8: sign.asof(when) on bar-OPEN times read the
@@ -1418,33 +1475,39 @@ class _RosterHierBase(_EarnerBase):
         forever after a dead feed, and voted before EMA200
         warmup.  Closed, fresh (TF + long weekend), warmed
         (>= 200 bars), spacing actually ``tf``, same clock
-        awareness — or no vote."""
+        awareness — or no vote.
+
+        perf20b: frame-only facts (spacing/sound verdicts,
+        bar-end clock, closes, EMA200 series) come from a
+        content-keyed prep — the per-candidate form rebuilt
+        the prefix EMA and re-ran spacing/sound scans for
+        every inner candidate.  EMA200 adjust=False is a
+        causal recursion, so the full-series value at i is
+        bit-identical to the prefix computation's last
+        value; freshness is the same bound in integer ns.
+        """
         d = _exact_direction(direction)
         if d == 0 or type(tf) is not str or tf not in _TF_MIN \
-                or type(frame_df) is not pd.DataFrame \
-                or len(frame_df) == 0 \
                 or type(when) is not pd.Timestamp \
-                or pd.isna(when) \
-                or not _spacing_ok(tf, frame_df) \
-                or not sound_ohlc_frame(frame_df):
+                or pd.isna(when):
             return False
-        times = pd.DatetimeIndex(frame_df["time"])
-        if (times.tz is None) != (when.tzinfo is None):
+        prep = _bias_prep(tf, frame_df) \
+            if _prep is _NO_BIAS_PREP else _prep
+        if prep is None:
             return False
-        end = times + pd.Timedelta(minutes=_TF_MIN[tf])
-        i = int(end.searchsorted(when, side="right")) - 1
-        if i < 200:
+        aware, end_ns, close, ema, first_bad = prep
+        if aware == (when.tzinfo is None):
             return False
-        age_min = (when - end[i]).total_seconds() / 60
-        if not 0 <= age_min <= _TF_MIN[tf] + 96 * 60:
+        i = int(np.searchsorted(
+            end_ns, when.value, side="right")) - 1
+        if i < 200 or i >= first_bad:
             return False
-        close = frame_df["close"].to_numpy(float)
-        if not np.isfinite(close[:i + 1]).all():
+        age_ns = when.value - int(end_ns[i])
+        if not 0 <= age_ns <= (_TF_MIN[tf] + 96 * 60) \
+                * 60_000_000_000:
             return False
-        ema = pd.Series(close[:i + 1]).ewm(
-            span=200, adjust=False).mean().iloc[-1]
-        return bool(np.isfinite(ema)
-                    and (close[i] - ema) * d > 0)
+        return bool(np.isfinite(ema[i])
+                    and (close[i] - ema[i]) * d > 0)
 
     def _thread_inner(self, pb) -> None:
         """Family producers need their formation frame threaded
@@ -1512,6 +1575,10 @@ class _RosterHierBase(_EarnerBase):
             self.last_error = "roster producer returned no list"
             return []
         seen_cand = set()
+        # perf20b: bias frame facts prepped once per scan
+        # (content-keyed across scans), not per candidate.
+        bias_d1 = _bias_prep("D1", self._d1) if inner else None
+        bias_h4 = _bias_prep("H4", self._h4) if inner else None
         for cand in inner:
             # The inner candidate must be the roster playbook's
             # own: a forged inner name composed under this
@@ -1527,8 +1594,10 @@ class _RosterHierBase(_EarnerBase):
             if d == 0:
                 continue
             when = times[i]
-            if not (self._bias(self._d1, when, d, tf="D1")
-                    and self._bias(self._h4, when, d, tf="H4")):
+            if not (self._bias(self._d1, when, d, tf="D1",
+                               _prep=bias_d1)
+                    and self._bias(self._h4, when, d, tf="H4",
+                                   _prep=bias_h4)):
                 continue
             sig = cand.outcome.signal
             entry = _finite_number(getattr(sig, "entry_ref", None))

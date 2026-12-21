@@ -630,6 +630,87 @@ class OrderBlock:
             and _stored(self, OrderBlock, "mitigated_at") is None
 
 
+def _exact_evidence(item, cls) -> bool:
+    """The class __post_init__ exact-plain gate, read
+    directly (perf20b): when it holds, reconstruction is
+    the identity and _plain_evidence returns the item, so
+    the rebuild is pure repeat — every snapshot re-judged
+    every live pool/zone/swing through it.  Conditions
+    mirror each post_init gate verbatim; anything else
+    falls through to reconstruction whole."""
+    try:
+        if cls is SwingPoint:
+            return _exact_price(item.price) \
+                and type(item.index) is int \
+                and 0 <= item.index <= 10**12 \
+                and _exact_bar(item.confirmed_at) \
+                and type(item.kind) is str \
+                and item.kind in ("high", "low")
+        if cls is FlipLevel:
+            return _exact_price(item.price) \
+                and type(item.direction) is int \
+                and item.direction in (1, -1) \
+                and type(item.broken_at) is int \
+                and type(item.swing_index) is int \
+                and 0 <= item.swing_index \
+                <= item.broken_at <= 10**12 \
+                and type(item.active) is bool
+        if cls is LiquidityPool:
+            return _exact_price(item.price) \
+                and type(item.side) is str \
+                and item.side in ("bsl", "ssl") \
+                and type(item.strength) is int \
+                and 1 <= item.strength <= 10**12 \
+                and type(item.created_at) is int \
+                and 0 <= item.created_at <= 10**12 \
+                and _exact_stamp(item.swept_at) \
+                and _exact_stamp(item.cleared_at)
+        if cls is SweepEvent:
+            return type(item.index) is int \
+                and 0 <= item.index <= 10**12 \
+                and _exact_price(item.level) \
+                and _exact_price(item.extreme) \
+                and type(item.direction) is int \
+                and ((item.direction == 1
+                      and item.extreme < item.level)
+                     or (item.direction == -1
+                         and item.extreme > item.level))
+        if cls is StructureEvent:
+            return type(item.index) is int \
+                and 0 <= item.index <= 10**12 \
+                and type(item.kind) is str \
+                and item.kind in ("BOS", "CHOCH") \
+                and type(item.direction) is int \
+                and item.direction in (1, -1) \
+                and _exact_price(item.level)
+        if cls is FairValueGap:
+            return _exact_price(item.top) \
+                and _exact_price(item.bottom) \
+                and item.top > item.bottom \
+                and type(item.direction) is int \
+                and item.direction in (1, -1) \
+                and type(item.created_at) is int \
+                and 0 <= item.created_at <= 10**12 \
+                and _exact_stamp(item.mitigated_at)
+        if cls is OrderBlock:
+            return _exact_price(item.top) \
+                and _exact_price(item.bottom) \
+                and item.top >= item.bottom \
+                and type(item.direction) is int \
+                and item.direction in (1, -1) \
+                and type(item.created_at) is int \
+                and 0 <= item.created_at <= 10**12 \
+                and type(item.candle_index) is int \
+                and 0 <= item.candle_index <= 10**12 \
+                and _exact_stamp(item.mitigated_at)
+    except AttributeError:
+        return False
+    return False
+
+
+_FIELD_NAMES: dict = {}
+
+
 def _plain_evidence(item, cls):
     """Validated plain copy of a stored evidence object, or
     the item itself when exact with plain canonical fields;
@@ -637,13 +718,19 @@ def _plain_evidence(item, cls):
     properties; reconstruction re-canonicalizes mutated
     fields (a mutated price="junk" must read absent, never
     crash a comparison)."""
+    if type(item) is cls and _exact_evidence(item, cls):
+        return item
     if not isinstance(item, cls):
         return None
-    from dataclasses import fields
+    names = _FIELD_NAMES.get(cls)
+    if names is None:
+        from dataclasses import fields
 
+        names = tuple(f.name for f in fields(cls))
+        _FIELD_NAMES[cls] = names
     try:
-        stored = {f.name: _stored(item, cls, f.name)
-                  for f in fields(cls)}
+        stored = {name: _stored(item, cls, name)
+                  for name in names}
         candidate = cls(**stored)
     except Exception:  # noqa: BLE001
         return None
@@ -655,6 +742,17 @@ def _plain_evidence(item, cls):
     return candidate
 
 
+#: perf20b: built once, not per snapshot list (7 per state).
+_EVIDENCE_SPEC = {
+    "swing_high": (SwingPoint, "high"),
+    "swing_low": (SwingPoint, "low"),
+    "pool": (LiquidityPool, None),
+    "fvg": (FairValueGap, None),
+    "ob": (OrderBlock, None),
+    "flip": (FlipLevel, None),
+}
+
+
 def _evidence_list(items, kind, index):
     """Active, known-at-``index``, deduplicated evidence.
 
@@ -662,15 +760,7 @@ def _evidence_list(items, kind, index):
     wrong-kind swings, junk entries and duplicate voices
     (the same swing repeated minting agreement) are absent.
     Scan is capped; the tail past the cap is absent."""
-    spec = {
-        "swing_high": (SwingPoint, "high"),
-        "swing_low": (SwingPoint, "low"),
-        "pool": (LiquidityPool, None),
-        "fvg": (FairValueGap, None),
-        "ob": (OrderBlock, None),
-        "flip": (FlipLevel, None),
-    }[kind]
-    cls, want_kind = spec
+    cls, want_kind = _EVIDENCE_SPEC[kind]
     if not isinstance(items, list) or index < 0:
         return []
     out = []

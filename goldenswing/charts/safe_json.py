@@ -114,9 +114,12 @@ _EXTRA_FOLD = str.maketrans({
 def _strip_marks(text: str) -> str:
     """NFKD with combining marks dropped: an accented or
     combining-mark respelling is the same word."""
-    return "".join(
-        ch for ch in unicodedata.normalize("NFKD", text)
-        if unicodedata.category(ch) != "Mn")
+    folded = unicodedata.normalize("NFKD", text)
+    # Distinct-char delete table (perf20c): same chars drop,
+    # one C translate instead of a per-char category genexpr.
+    marks = {ord(ch): None for ch in set(folded)
+             if unicodedata.category(ch) == "Mn"}
+    return folded.translate(marks) if marks else folded
 
 
 def _fold_key(key) -> str:
@@ -217,6 +220,19 @@ def _is_secret_folded(folded: str) -> bool:
             "key", "token", "value", "id", "hash", "code"))
 
 
+@functools.lru_cache(maxsize=2048)
+def _key_info(key: str):
+    """(is_secret, clean_key, folded, measure_secret) for an
+    exact str key (perf20c): bar/model keys repeat per dict
+    and each paid secret-check + sanitize + fold + measure
+    scans.  Pure function of the key."""
+    folded = _fold_key_str(sanitize(key[:512])[:512])
+    return (_is_secret_key_str(key),
+            sanitize(key[:512])[:512], folded,
+            bool(folded.endswith(_MEASURE_SUFFIXES)
+                 and _MEASURE_SECRET_RE.search(folded)))
+
+
 #: Credential-shaped text inside a VALUE, matched on a FOLDED
 #: copy (chart8a): homoglyph/leet/diacritic respellings, an
 #: underscored prefix (client_secret= / my_token= -- the old
@@ -307,19 +323,31 @@ _SECRET_VALUE_RE = re.compile(
     r"|\baiza[a-z0-9_-]{20,}\b")
 
 
+@functools.lru_cache(maxsize=4096)
+def _fold_piece(ch: str) -> str:
+    return _strip_marks(unicodedata.normalize(
+        "NFKC", ch).casefold().translate(
+            _HOMOGLYPHS).translate(_EXTRA_FOLD)).translate(_LEET)
+
+
 def _fold_for_redact(text: str):
     """(folded, index_map): each original char folded to its
     plain spelling (NFKC, casefold, homoglyphs, diacritic
     strip, leet), remembering which original index each folded
     char came from so a match redacts the ORIGINAL span and
     honest text around it is byte-identical."""
+    # perf20c: exact ASCII folds in two C passes — NFKC/NFKD
+    # identity, no Mn marks, homoglyph/extra keys all
+    # non-ASCII, casefold is lower; only leet still applies,
+    # and every char maps to itself.  This ran per char per
+    # string in every chart payload (2000 bar labels).
+    if text.isascii():
+        return text.lower().translate(_LEET), \
+            list(range(len(text)))
     folded_chars = []
     index_map = []
     for i, ch in enumerate(text):
-        piece = _strip_marks(unicodedata.normalize(
-            "NFKC", ch).casefold().translate(
-                _HOMOGLYPHS).translate(_EXTRA_FOLD)).translate(
-                    _LEET)
+        piece = _fold_piece(ch)
         for folded_ch in piece:
             folded_chars.append(folded_ch)
             index_map.append(i)
@@ -336,10 +364,17 @@ def _redact_once(text: str) -> str:
     # folded pattern would need (chart9a).
     if "://" in text:
         text = _URL_USERINFO_RE.sub(r"\1[redacted]", text)
-    folded, index_map = _fold_for_redact(text)
+    # perf20c: index map only when a trigger actually hits.
+    if text.isascii():
+        folded = text.lower().translate(_LEET)
+        index_map = None
+    else:
+        folded, index_map = _fold_for_redact(text)
     if not any(trigger in folded
                for trigger in _REDACT_TRIGGERS):
         return text
+    if index_map is None:
+        index_map = list(range(len(text)))
     out = []
     pos = 0
     for m in _SECRET_VALUE_RE.finditer(folded):
@@ -362,7 +397,26 @@ def _redact_once(text: str) -> str:
     return "".join(out)
 
 
+_REDACT_CACHE: dict = {}
+
+
 def redact_secret_text(text: str) -> str:
+    # perf20c memo: bar/model string values repeat per bar
+    # (labels, notes, statuses); short exact strings cache
+    # in a bounded dict, longer/non-str go straight through.
+    if type(text) is str and len(text) <= 128:
+        hit = _REDACT_CACHE.get(text)
+        if hit is not None:
+            return hit
+        result = _redact_secret_text_uncached(text)
+        if len(_REDACT_CACHE) >= 8192:
+            _REDACT_CACHE.clear()
+        _REDACT_CACHE[text] = result
+        return result
+    return _redact_secret_text_uncached(text)
+
+
+def _redact_secret_text_uncached(text: str) -> str:
     """Redact, including double-encoded keys/separators
     (web10c: p%2540ssword / api%255Fkey / password&#38;#61;
     decode to the plain assignment one layer down and rode
@@ -463,7 +517,13 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
         try:
             items = _plain_items(obj, 100_000)
             for k, v in items:
-                if isinstance(k, str):
+                _measure = None
+                if type(k) is str and len(k) <= 512:
+                    _secret, key, _folded, _measure = \
+                        _key_info(k)
+                    if _secret:
+                        continue
+                elif isinstance(k, str):
                     if is_secret_key(k):
                         continue
                     key = sanitize(str.__str__(k)[:512])[:512]
@@ -485,14 +545,16 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
                 # case / leet twins of a key already present):
                 # first wins, never a silent overwrite or a second
                 # spelling a downstream reader might pick instead.
-                folded = _fold_key(key)
+                folded = _folded if _measure is not None \
+                    else _fold_key(key)
                 if folded and folded in folded_seen:
                     continue
                 # A count OF tokens is a measurement only as a
                 # number: a string under token_count is a secret
                 # wearing a measure's name.
-                if folded.endswith(_MEASURE_SUFFIXES) and \
-                        _MEASURE_SECRET_RE.search(folded) \
+                if (_measure if _measure is not None else
+                        folded.endswith(_MEASURE_SUFFIXES)
+                        and _MEASURE_SECRET_RE.search(folded)) \
                         and not (
                         isinstance(v, (int, float))
                         and not isinstance(v, bool)):

@@ -8,6 +8,7 @@ only as fresh as the journal it was generated from.
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
 import re
@@ -69,13 +70,35 @@ def _leet_canon(value) -> str:
 
 
 def _leet_squash(text: str) -> str:
+    return _leet_squash_cached(str.__str__(text))
+
+
+@functools.lru_cache(maxsize=8192)
+def _leet_squash_cached(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", _leet_canon(text))
 
 
+_KNOWN_SQ_CACHE: dict = {}
+
+
 def _leet_respelled(row: dict, known) -> bool:
-    known_sq = {_leet_squash(k) for k in known}
+    # perf20a: known squash set was rebuilt per row.
+    if type(known) is tuple and all(type(k) is str
+                                     for k in known):
+        cached = _KNOWN_SQ_CACHE.get(known)
+        if cached is None:
+            if len(_KNOWN_SQ_CACHE) >= 512:
+                _KNOWN_SQ_CACHE.clear()
+            cached = (frozenset(_leet_squash(k)
+                                 for k in known),
+                      frozenset(known))
+            _KNOWN_SQ_CACHE[known] = cached
+        known_sq, known_set = cached
+    else:
+        known_sq = {_leet_squash(k) for k in known}
+        known_set = known
     return any(isinstance(k, str)
-               and str.__str__(k) not in known
+               and str.__str__(k) not in known_set
                and _leet_squash(str.__str__(k)) in known_sq
                for k in row)
 
@@ -95,7 +118,19 @@ def _vocab(value) -> set:
     never a new field beside the honest economics."""
     if not isinstance(value, str):
         return set()
-    text = _canon(str.__str__(value).translate(
+    stored = str.__str__(value)
+    if len(stored) <= 128:
+        return set(_vocab_cached(stored))
+    return set(_vocab_uncached(stored))
+
+
+@functools.lru_cache(maxsize=8192)
+def _vocab_cached(stored: str) -> frozenset:
+    return frozenset(_vocab_uncached(stored))
+
+
+def _vocab_uncached(stored: str) -> set:
+    text = _canon(stored.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
     for variant in (text, text.replace("l", "i"),
@@ -243,6 +278,16 @@ def _canon_label(value) -> str:
         raw = "?"  # evil __str__ (risk10c); KI propagates
     text = _canon(raw.translate(_EXTRA_HOMOGLYPHS))
     return " ".join(text.split())
+
+
+# perf20a: constant vocabularies canonicalised once.
+_UNBOOKED_CANONS = frozenset(_leet_canon(v) for v in (
+    "unknown", "open", "pending", "unbooked", "void",
+    "cancelled", "canceled"))
+_WIN_CANONS = frozenset(
+    _leet_canon(v) for v in ("win", "won", "profit"))
+_LOSS_CANONS = frozenset(
+    _leet_canon(v) for v in ("loss", "lost", "lose"))
 
 
 def _finite(value) -> float | None:
@@ -452,9 +497,7 @@ def _unbooked_row(row: dict) -> bool:
     outcome = row.get("outcome")
     if isinstance(outcome, str):
         canon = _leet_canon(outcome)
-        if canon in {_leet_canon(v) for v in (
-                "unknown", "open", "pending", "unbooked",
-                "void", "cancelled", "canceled")}:
+        if canon in _UNBOOKED_CANONS:
             return True
         _otokens = set(_key_tokens(str.__str__(outcome)))
         if _otokens & {"unknown", "open", "pending",
@@ -468,11 +511,9 @@ def _unbooked_row(row: dict) -> bool:
                 or _otokens & {"loss", "lost", "lose"}
                 and r_value >= 0
                 or 
-                canon in {_leet_canon(v) for v in
-                          ("win", "won", "profit")}
+                canon in _WIN_CANONS
                 and r_value <= 0
-                or canon in {_leet_canon(v) for v in
-                             ("loss", "lost", "lose")}
+                or canon in _LOSS_CANONS
                 and r_value >= 0):
             return True
     return False

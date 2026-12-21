@@ -55,6 +55,7 @@ error, never a silent gap.
 """
 from __future__ import annotations
 
+import functools
 import math
 import re
 import unicodedata
@@ -106,16 +107,52 @@ def _leet_canon(text: str) -> str:
         .replace("l", "1").replace("i", "1")
 
 
+#: perf20a: constant vocabularies canonicalised once, not
+#: rebuilt as set comprehensions on every record.
+_ANALYTICAL_CANON = frozenset(
+    _leet_canon(s) for s in ANALYTICAL_SOURCES)
+_CANDIDATE_EMITTED_CANON = _leet_canon("candidate_emitted")
+
+
+def _leet_squash(text: str) -> str:
+    return _leet_squash_cached(str.__str__(text))
+
+
+@functools.lru_cache(maxsize=8192)
+def _leet_squash_cached(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", _leet_canon(text))
+
+
+#: perf20a: the known-field leet squash set was rebuilt from
+#: 21 fields on EVERY record (battery63 index build), and
+#: every unknown key was re-canonicalised per record though
+#: field names repeat.  Both are pure functions of fixed
+#: strings, so the bounded memos are exact.
+_KNOWN_SQ_CACHE: dict = {}
+
+
+def _known_sq(known):
+    """(leet-squash set, exact-spelling set) for known."""
+    if type(known) is tuple and all(type(k) is str
+                                     for k in known):
+        cached = _KNOWN_SQ_CACHE.get(known)
+        if cached is None:
+            if len(_KNOWN_SQ_CACHE) >= 512:
+                _KNOWN_SQ_CACHE.clear()
+            cached = (frozenset(_leet_squash(k) for k in known),
+                      frozenset(known))
+            _KNOWN_SQ_CACHE[known] = cached
+        return cached
+    return (frozenset(_leet_squash(k) for k in known), known)
+
+
 def _leet_respelled_keys(rec: dict, known) -> bool:
     """A key whose leet-squashed spelling is a known field
     ("r_n3t" beside r_net) is a respelled twin."""
-    known_sq = {re.sub(r"[^a-z0-9]", "", _leet_canon(k))
-                for k in known}
+    known_sq, known_set = _known_sq(known)
     return any(isinstance(k, str)
-               and str.__str__(k) not in known
-               and re.sub(r"[^a-z0-9]", "",
-                          _leet_canon(str.__str__(k)))
-               in known_sq
+               and str.__str__(k) not in known_set
+               and _leet_squash(str.__str__(k)) in known_sq
                for k in rec)
 
 
@@ -135,8 +172,20 @@ def _vocab(value) -> set:
     beside the honest fields."""
     if not isinstance(value, str):
         return set()
-    text = _canon(str.__str__(value).translate(
-        _SMALL_CAPS)).translate(_LEET)
+    stored = str.__str__(value)
+    if len(stored) <= 128:
+        # Keys/labels repeat per record; vocab is pure.
+        return set(_vocab_cached(stored))
+    return set(_vocab_uncached(stored))
+
+
+@functools.lru_cache(maxsize=8192)
+def _vocab_cached(stored: str) -> frozenset:
+    return frozenset(_vocab_uncached(stored))
+
+
+def _vocab_uncached(stored: str) -> set:
+    text = _canon(stored.translate(_SMALL_CAPS)).translate(_LEET)
     out = set()
     for variant in (text, text.replace("l", "i"),
                     text.replace("i", "l")):
@@ -221,7 +270,7 @@ def source_class(record: dict) -> str:
     # never minted live.
     canon = _leet_canon(src).strip().replace("-", "_") \
         .replace(" ", "_")
-    if canon in {_leet_canon(s) for s in ANALYTICAL_SOURCES}:
+    if canon in _ANALYTICAL_CANON:
         return "analytical"
     # Analytical synonyms (jrnl10b): "backtest"/"historical"/
     # "warmups" ordered beside the broker hid the isolation
@@ -275,6 +324,7 @@ def _terminal_total(row: dict) -> int:
 
 
 _FORMAT_CHARS = "\u200b\u200c\u200d\ufeff\u00ad\u2060\ufe0f"
+_ZERO_DRESS_RE = re.compile(r"([a-z])0+([0-9])")
 
 
 def _integral_dress(value):
@@ -303,6 +353,15 @@ def _identity(value):
     """An alert/ticket identity: non-empty str or exact int,
     normalized to str.  Bool/float/list identities collided
     with real ones under str() ("True", "1.0")."""
+    if type(value) is str and value.isascii() \
+            and value.isalnum():
+        # perf20a: plain ASCII alnum identity — NFKC/format/
+        # separator/canon folds are identity-or-lower here;
+        # only the numeric and zero-dress rules below bite.
+        if value.isdigit():
+            return str(int(value)) if len(value) <= 19 \
+                else value
+        return _ZERO_DRESS_RE.sub(r"\1\2", value.lower())
     if isinstance(value, str) and value:
         # " a1<zw>" / "A1" / homoglyph / "+001" is the same
         # alert respelled, not a second identity that orphans
@@ -347,6 +406,12 @@ def _ticket(value):
             and float.__float__(value).is_integer() \
             and 0 < value <= 10 ** 18:
         return int(float.__float__(value))
+    if type(value) is str and value.isascii() \
+            and value.isdigit():
+        if len(value) > 19:
+            return None
+        number = int(value)
+        return number if number > 0 else None
     if isinstance(value, str):
         # "+9" / fullwidth / "9.0" / "9<zw>" / "+ 9" / "9."
         # are ticket 9 respelled (jrnl9b format-char dress
@@ -387,8 +452,21 @@ def _count(value) -> int:
 def _label(value, cap=128) -> str:
     if not isinstance(value, str) or not value.strip():
         return "?"
+    stored = str.__str__(value)
+    if len(stored) <= 256:
+        # Playbook/route labels repeat per record; pure.
+        return _label_cached(stored, cap)
+    return _label_uncached(stored, cap)
+
+
+@functools.lru_cache(maxsize=4096)
+def _label_cached(stored: str, cap: int) -> str:
+    return _label_uncached(stored, cap)
+
+
+def _label_uncached(stored: str, cap: int) -> str:
     text = "".join(ch if ch.isprintable() else " "
-                   for ch in str.__str__(value))
+                   for ch in stored)
     return _redact_label(" ".join(text.split()))[:cap] or "?"
 
 
@@ -451,6 +529,10 @@ def _redact_label(text: str) -> str:
     return " ".join(out)
 
 
+_PLAIN_SCALAR_SET = frozenset(
+    (str, int, float, bool, type(None)))
+
+
 def _plain_snapshot(value, depth=0):
     """Stored-items snapshot: a dict subclass whose get lies
     (stored open, get claims close +5R) folds as stored;
@@ -458,6 +540,14 @@ def _plain_snapshot(value, depth=0):
     if isinstance(value, dict):
         if depth > 4:
             return {}
+        # perf20a: exact str keys + exact scalar values are
+        # already plain — a stored-items copy is the whole
+        # snapshot (nested containers/subclasses take the
+        # recursive path below, unchanged).
+        if set(map(type, dict.keys(value))) <= {str} \
+                and set(map(type, dict.values(value))) \
+                <= _PLAIN_SCALAR_SET:
+            return dict(dict.items(value))
         return {(str.__str__(k) if isinstance(k, str) else k):
                 _plain_snapshot(v, depth + 1)
                 for k, v in dict.items(value)}
@@ -491,6 +581,9 @@ _KNOWN_FIELDS = (
     "stall", "validity_expired", "structure_break", "preserve")
 _KNOWN_TYPES = ("evaluation", "open", "management_verdict",
                 "close", "trade")
+_KNOWN_TYPE_CANONS = frozenset(
+    _leet_canon(t) for t in _KNOWN_TYPES)
+_TYPE_VOCAB = frozenset().union(*_TYPE_FAMILIES)
 
 
 def _fingerprint(rec: dict):
@@ -588,14 +681,13 @@ class LedgerFold:
         rtype = rec.get("type")
         if isinstance(rtype, str) and rtype not in _KNOWN_TYPES \
                 and _leet_canon(rtype).strip().replace("-", "_") \
-                .replace(" ", "_") in {
-                    _leet_canon(t) for t in _KNOWN_TYPES}:
+                .replace(" ", "_") in _KNOWN_TYPE_CANONS:
             # Respelled type ("Close") hid the loss entirely
             # behind reconciles=yes (jrnl7b).
             self._corrupt_records += 1
             return
         if rtype not in _KNOWN_TYPES and (
-                _vocab(rtype) & set().union(*_TYPE_FAMILIES)
+                _vocab(rtype) & _TYPE_VOCAB
                 # Economics under an unknown/absent type is a
                 # close claim in other dress, never a note
                 # that hides its loss (jrnl10b).  Honest
@@ -654,7 +746,7 @@ class LedgerFold:
             if isinstance(outcome, str) and (
                     _leet_canon(outcome).strip()
                     .replace("-", "_").replace(" ", "_")
-                    == _leet_canon("candidate_emitted")
+                    == _CANDIDATE_EMITTED_CANON
                     # Plural/reversed compound (jrnl10b):
                     # "candidates_emitted" hid the candidate
                     # and its isolation breach.

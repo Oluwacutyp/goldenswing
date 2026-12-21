@@ -50,6 +50,11 @@ _EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
                np.uint8, np.uint16, np.uint32, np.uint64)
 _INAT = np.iinfo(np.int64).min  # NaT in asi8 units
 
+#: C0/DEL control text except newline/tab (perf20b: the
+#: per-char genexpr ran over every fact string at emission;
+#: this search is the identical verdict).
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
 
 def _plain_copy(value, _seen=frozenset()):
     """A plain, unaliased copy of fact data: dict/list/tuple/set
@@ -1021,8 +1026,7 @@ def _bounded_facts(value, _depth=0, _budget=None) -> bool:
         # owner_shape candidate at emission (battery59).
         return len(value) <= 10000 \
             and not secret_shaped(value) \
-            and all(ch in "\n\t" or (ord(ch) >= 32
-                    and ord(ch) != 127) for ch in value)
+            and not _CONTROL_RE.search(value)
     if type(value) in _EXACT_NUMBERS:
         return _finite_number(value) is not None
     if type(value) in (datetime.datetime, datetime.date,
@@ -2667,9 +2671,7 @@ def _bounded_plain(value, _budget=None, _depth=0):
         plain = str.__str__(value)
         return (len(plain) <= 1000
                 and not secret_shaped(plain)
-                and all(ch in "\n\t" or (ord(ch) >= 32
-                        and ord(ch) != 127)
-                        for ch in plain)), plain
+                and not _CONTROL_RE.search(plain)), plain
     if isinstance(value, bool):
         return True, bool(value)
     if isinstance(value, int):

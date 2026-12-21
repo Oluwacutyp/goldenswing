@@ -176,6 +176,13 @@ def _exact_bytes(value) -> bytes | None:
     return None
 
 
+# The separator class _redact_forms threads between token
+# chars (perf20c prefilter below).
+_REDACT_SEP_RE = re.compile(
+    r"[\s.\-_/\\|·•\u00ad\u034f\u061c\u180e\u200b-\u200f"
+    r"\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]+")
+
+
 def _redact(text, token=None) -> str:
     """Bot token never rides in a detail/journal line, whether it
     arrived via an exception URL or an API description echo.
@@ -207,10 +214,30 @@ def _redact(text, token=None) -> str:
         # perf18: patterns/blobs are a pure function of the
         # exact token, rebuilt on every redact before.
         pattern, pct, blobs = _redact_forms(exact_token)
-        out = re.sub(pattern, "<redacted>", out)
-        out = re.sub(pct, "<redacted>", out)
+        # perf20c prefilters, exact necessary conditions:
+        # a threaded match, separator-stripped, is the
+        # separator-stripped token as a contiguous substring
+        # of the separator-stripped text.  A percent match
+        # likewise survives strip -> unquote -> strip except
+        # a stray "%" before it can eat its first two
+        # stripped chars, so the check is on threaded[2:].
+        # A "%" inside the token itself voids the second
+        # argument, so that shape always runs the pattern.
+        threaded = _REDACT_SEP_RE.sub("", exact_token)
+        stripped = _REDACT_SEP_RE.sub("", out)
+        if threaded in stripped:
+            new = re.sub(pattern, "<redacted>", out)
+            if new != out:
+                out = new
+                stripped = _REDACT_SEP_RE.sub("", out)
+        if "%" in exact_token or threaded[2:] in \
+                _REDACT_SEP_RE.sub(
+                    "", urllib.parse.unquote(stripped)):
+            out = re.sub(pct, "<redacted>", out)
         for _text in blobs:
-            out = out.replace(_text, "<redacted>")
+            # A blob longer than the text cannot occur in it.
+            if len(_text) <= len(out):
+                out = out.replace(_text, "<redacted>")
     # config10b: generic secret dress (smtp_password=,
     # refresh_token=, session=/cookie/Basic blobs, leet
     # labels) rode error detail verbatim — this redactor
@@ -343,6 +370,14 @@ def _secret_variants_exact(secret: str) -> tuple:
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
         "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")))
     return tuple(v for v in variants if len(v) >= 4)
+
+
+@functools.lru_cache(maxsize=8)
+def _secret_variant_bytes(secret: str) -> tuple:
+    """Variant spellings as bytes (perf20c): re-encoded on
+    every photo/document scan before."""
+    return tuple(v.encode()
+                 for v in _secret_variants_exact(secret))
 
 
 @functools.lru_cache(maxsize=8)
@@ -482,7 +517,7 @@ _ESCAPE_RE = re.compile(
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
 
 
-def _decoded_blob_texts(text: str):
+def _decoded_blob_texts(text: str, _dedupe: bool = False):
     """One decoding layer over encoded blobs in ``text``
     (tg9b): base64/hex/base32 candidates decoded to text.
     Bounded candidates and sizes; junk decodes to junk."""
@@ -500,6 +535,13 @@ def _decoded_blob_texts(text: str):
             if len(blob) - trim >= 12:
                 blobs.append(blob[trim:])
                 blobs.append(blob[:-trim])
+    # perf20c: trimmed candidates repeat (a blob and its
+    # neighbour's trim); decoding one twice yields the same
+    # texts.  Only callers that dedupe decoded texts anyway
+    # pass _dedupe — _content_skeleton joins them raw, where
+    # a duplicate is part of the skeleton it scans.
+    if _dedupe:
+        blobs = list(dict.fromkeys(blobs))
     for blob in blobs:
         candidates = []
         if len(blob) % 2 == 0 and re.fullmatch(
@@ -509,8 +551,14 @@ def _decoded_blob_texts(text: str):
             except ValueError:
                 pass
         padded = blob + "=" * (-len(blob) % 4)
-        for decoder in (base64.b64decode,
-                        base64.urlsafe_b64decode):
+        # urlsafe differs from standard only on "-_": with
+        # neither present it is the identical decode (a
+        # duplicate text, dropped only for _dedupe callers).
+        decoders = (base64.b64decode,
+                    base64.urlsafe_b64decode) \
+            if not _dedupe or "-" in blob or "_" in blob \
+            else (base64.b64decode,)
+        for decoder in decoders:
             try:
                 candidates.append(decoder(padded))
             except Exception:  # noqa: BLE001,S110 — junk blob
@@ -574,7 +622,7 @@ def _contains_secret(text, token, _depth: int = 0) -> bool:
     # prune below the _secret_gate bound when no blob in
     # the text is long enough to decode into evidence.
     seen = set()
-    for decoded in _decoded_blob_texts(exact):
+    for decoded in _decoded_blob_texts(exact, _dedupe=True):
         if decoded in seen:
             continue
         seen.add(decoded)
@@ -604,11 +652,10 @@ def _bytes_contain_secret(content, token) -> bool:
     raw = _exact_bytes(content)
     if raw is None:
         return False
-    if any(v.encode() in raw for v in _secret_variants(secret)):
+    if any(v in raw for v in _secret_variant_bytes(secret)):
         return True
     skeleton = raw.translate(None, delete=_NON_ALNUM_BYTES).lower()
-    secret_skeleton = re.sub(
-        r"[^a-z0-9]", "", secret.casefold()).encode()
+    secret_skeleton = _secret_skeletons(secret)[0].encode()
     if secret_skeleton and secret_skeleton in skeleton:
         return True
     # tg9b: the text layers over the printable runs — a
@@ -1412,7 +1459,7 @@ def _encoded_sensitive_blocked(text: str, _depth: int = 0) -> bool:
     if not _BLOB_RE.search(text):
         return False
     seen = set()
-    for decoded in _decoded_blob_texts(text):
+    for decoded in _decoded_blob_texts(text, _dedupe=True):
         if decoded in seen:
             continue
         seen.add(decoded)

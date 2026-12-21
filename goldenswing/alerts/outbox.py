@@ -445,7 +445,34 @@ _SECRET_SHAPE_RE = re.compile(
     r"\s*(?:[:=]|\bis\b)\s*\S+", re.IGNORECASE)
 
 
+# perf20c trigger prefilter: every _SECRET_SHAPE_RE
+# alternative implies one of these substrings in the lowered
+# text (strong/weak labels incl. leet dress, bearer/basic/
+# digest, provider prefixes, the key compound) or a 5+-digit
+# colon run.  The shape regex backtracks its compound-label
+# prefix at every word — ~1ms on a 200-char honest detail —
+# while the trigger scans are plain substring searches.
+# IGNORECASE also folds ſ/ı/İ into label letters a lowered
+# substring check would miss (K lowers to k, caught), so
+# those three chars void the prefilter.
+_SECRET_SHAPE_TRIGGERS = (
+    "tok", "t0k", "api", "secr", "s3cr", "private", "sess",
+    "s3ss", "phrase", "uth", "pass", "ssw", "credential",
+    "kie", "otp", "totp", "iban", "cvv", "sid", "jwt",
+    "pwd", "bearer", "basic", "digest", "ghp_", "gho_",
+    "ghu_", "ghs_", "ghr_", "github_pat_", "sk-", "xox",
+    "akia", "key")
+_DIGIT_COLON_RE = re.compile(r"\d{5,}:")
+
+
 def _redact_secret_shapes(text: str) -> str:
+    if "\u017f" not in text and "\u0131" not in text \
+            and "\u0130" not in text:
+        lowered = text.lower()
+        if not any(trigger in lowered
+                   for trigger in _SECRET_SHAPE_TRIGGERS) \
+                and not _DIGIT_COLON_RE.search(text):
+            return text
     return _SECRET_SHAPE_RE.sub("<redacted>", text)
 
 

@@ -22,6 +22,9 @@ from corrupt reads is worse than no preflight at all.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import functools
 import html
 import math
 import re
@@ -29,6 +32,7 @@ import types
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote as _unquote
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 
@@ -146,6 +150,14 @@ _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
 _LONG_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})")
 _OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+_B64_STRIP_RE = re.compile(r"[^A-Za-z0-9+/=]")
+_B64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+_PLAIN_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _-]*")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_ROT13 = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
 
 
 def _decode_text(text: str) -> str:
@@ -155,10 +167,16 @@ def _decode_text(text: str) -> str:
     "\\150alted") are the halt word wearing an encoding,
     never a new field.  Bounded rounds; a bare "%" in
     "14.96%" is untouched."""
-    from urllib.parse import unquote
+    # perf20a canonical fast path: with no %, & or backslash
+    # there is no percent/entity/escape dress to decode, so
+    # every round below is the identity.  Exact str only — a
+    # subclass could lie about its contents via overrides.
+    if type(text) is str and "%" not in text \
+            and "&" not in text and "\\" not in text:
+        return text
     out = text
     for _ in range(3):
-        decoded = html.unescape(unquote(out))
+        decoded = html.unescape(_unquote(out))
         decoded = _LONG_ESCAPE_RE.sub(
             lambda m: chr(int(m.group(1), 16))
             if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
@@ -182,36 +200,34 @@ def _encoded_variants(text: str) -> list:
     plain letters/spaces count — a random identifier that
     happens to be base64-shaped decodes to junk bytes and
     is ignored, never a false halt."""
-    import base64
-    import binascii
-    import codecs
     out = []
     token = text.strip()
-    squashed = re.sub(r"[^A-Za-z0-9+/=]", "", token)
+    squashed = _B64_STRIP_RE.sub("", token)
     if len(squashed) >= 4 and squashed == token.replace(
-            " ", "") and re.fullmatch(
-            r"[A-Za-z0-9+/]+={0,2}", squashed):
+            " ", "") and _B64_RE.fullmatch(squashed):
         try:
             raw = base64.b64decode(
                 squashed + "=" * (-len(squashed) % 4),
                 validate=False)
             decoded = raw.decode("ascii")
-            if len(decoded) >= 3 and re.fullmatch(
-                    r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded):
+            if len(decoded) >= 3 and _PLAIN_WORD_RE.fullmatch(
+                    decoded):
                 out.append(decoded)
         except (ValueError, UnicodeDecodeError,
                 binascii.Error):
             pass
     if len(token) >= 6 and len(token) % 2 == 0 \
-            and re.fullmatch(r"[0-9a-fA-F]+", token):
+            and _HEX_RE.fullmatch(token):
         try:
             decoded = bytes.fromhex(token).decode("ascii")
-            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded):
+            if _PLAIN_WORD_RE.fullmatch(decoded):
                 out.append(decoded)
         except (ValueError, UnicodeDecodeError):
             pass
-    if re.search(r"[A-Za-z]", token):
-        out.append(codecs.decode(token, "rot_13"))
+    if _ASCII_LETTER_RE.search(token):
+        # rot_13 touches only ASCII letters; the table is
+        # its exact equivalent without the codec dispatch.
+        out.append(token.translate(_ROT13))
     return out
 
 
@@ -239,6 +255,13 @@ def _canon(text: str) -> str:
     combining marks and invisible characters dropped
     ("dea\u0301d" / "de\u00adad" are "dead", modes6c),
     homoglyphs folded, case folded."""
+    # perf20a: plain ASCII with no encoding dress is already
+    # NFKD-stable, carries no combining/invisible/homoglyph
+    # characters (all non-ASCII), and casefolds to lower().
+    if type(text) is str and text.isascii() \
+            and "%" not in text and "&" not in text \
+            and "\\" not in text:
+        return text.lower()
     folded = unicodedata.normalize("NFKD", _decode_text(text))
     folded = "".join(
         ch for ch in folded
@@ -253,10 +276,34 @@ def _key_canon(text: str) -> str:
     beside halted=False read PASS, as did capital-I/digit-1
     for l ("haIted", "ha1ted") and a str-subclass key carrying
     the respelling.  Squash to alphanumerics after folding."""
+    # perf20a: one translate pass is the exact composition
+    # of the replaces + leet + canon + squash below for
+    # plain ASCII with no encoding dress (see _canon).
+    if type(text) is str and text.isascii() \
+            and "%" not in text and "&" not in text \
+            and "\\" not in text:
+        return text.translate(_KEY_CANON_TABLE)
     folded = _decode_text(text).replace("I", "l") \
         .replace("1", "l").replace("|", "l").replace("!", "l") \
         .replace("0", "o").translate(_LEET)
     return re.sub(r"[^a-z0-9]", "", _canon(folded))
+
+
+def _build_key_canon_table() -> dict:
+    table = {code: None for code in range(128)}
+    for ch in "abcdefghijklmnopqrstuvwxyz0123456789":
+        table[ord(ch)] = ch
+    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        table[ord(ch)] = ch.lower()
+    for src, dst in (("I", "l"), ("1", "l"), ("|", "l"),
+                     ("!", "l"), ("0", "o"), ("4", "a"),
+                     ("3", "e"), ("5", "s"), ("7", "t"),
+                     ("@", "a"), ("$", "s"), ("+", "t")):
+        table[ord(src)] = dst
+    return table
+
+
+_KEY_CANON_TABLE = _build_key_canon_table()
 
 
 def _key_canons(text: str) -> set:
@@ -265,6 +312,28 @@ def _key_canons(text: str) -> set:
     1=l — both readings, so neither respelling slips past.
     Encoded readings join too (risk10c: base64/hex/rot13
     "halted" is the halted field, not a new one)."""
+    # perf20a: field names repeat on every journal record
+    # (battery63: respelled-key canon was ~13s of a 20k-record
+    # index build vs 1.11s bare parse).  The canon set of a
+    # fixed string never changes, so memoising it (bounded,
+    # short strings only) is exact.  Callers only intersect
+    # the result, so the cached frozenset is shared safely.
+    if type(text) is str and len(text) <= 128:
+        cached = _KEY_CANONS_CACHE.get(text)
+        if cached is not None:
+            return cached
+        result = frozenset(_key_canons_uncached(text))
+        if len(_KEY_CANONS_CACHE) >= 8192:
+            _KEY_CANONS_CACHE.clear()
+        _KEY_CANONS_CACHE[text] = result
+        return result
+    return _key_canons_uncached(text)
+
+
+_KEY_CANONS_CACHE: dict = {}
+
+
+def _key_canons_uncached(text: str) -> set:
     decoded = _decode_text(text)
     out = {_key_canon(decoded),
            _key_canon(decoded.replace("1", "i")
@@ -292,10 +361,29 @@ def _known_canon(known) -> set:
         if cached is None:
             if len(_KNOWN_CANON_CACHE) >= 512:
                 _KNOWN_CANON_CACHE.clear()
+                _KNOWN_SET_CACHE.clear()
             cached = frozenset(_key_canon(k) for k in known)
             _KNOWN_CANON_CACHE[known] = cached
         return cached
     return {_key_canon(k) for k in known}
+
+
+_KNOWN_SET_CACHE: dict = {}
+
+
+def _known_set(known):
+    """Exact-spelling membership set for a known tuple —
+    ``stored not in known`` scanned the tuple per key."""
+    if type(known) is tuple and all(type(k) is str
+                                     for k in known):
+        cached = _KNOWN_SET_CACHE.get(known)
+        if cached is None:
+            if len(_KNOWN_SET_CACHE) >= 512:
+                _KNOWN_SET_CACHE.clear()
+            cached = frozenset(known)
+            _KNOWN_SET_CACHE[known] = cached
+        return cached
+    return known
 
 
 def _respelled_keys(section, known) -> list:
@@ -306,12 +394,13 @@ def _respelled_keys(section, known) -> list:
     if type(section) is not dict:
         return []
     known_canon = _known_canon(known)
+    known_set = _known_set(known)
     out = []
     for k in section:
         if not isinstance(k, str):
             continue
         stored = str.__str__(k)
-        if stored not in known \
+        if stored not in known_set \
                 and _key_canons(stored) & known_canon:
             out.append(stored)
     return out
@@ -384,14 +473,76 @@ _HALT_TEXT_RE = re.compile(
     r"drawdown breach\w*|circuit breaker)\b")
 
 
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
 def _key_tokens(text: str) -> list:
     """Field-name words (risk10c): "trading_halted" /
     "haltLatchActive" are compound halt claims — the exact
     squashed-name sets never saw them beside halted=False."""
+    stored = str.__str__(text) if isinstance(text, str) \
+        else text
+    if type(stored) is str and len(stored) <= 128:
+        return list(_key_tokens_cached(stored))
+    return list(_key_tokens_uncached(text))
+
+
+@functools.lru_cache(maxsize=8192)
+def _key_tokens_cached(stored: str) -> tuple:
+    return tuple(_key_tokens_uncached(stored))
+
+
+def _key_tokens_uncached(text: str) -> list:
     decoded = _decode_text(text)
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", decoded)
+    spaced = _CAMEL_SPLIT_RE.sub(" ", decoded)
     return [_key_canon(tok) for tok in
-            re.split(r"[^A-Za-z0-9]+", spaced) if tok]
+            _TOKEN_SPLIT_RE.split(spaced) if tok]
+
+
+_STAMP_TOKENS = frozenset({
+    "halt", "halted", "since", "at", "timestamp",
+    "timestamps", "stamp", "history", "log"})
+_STAMP_MARK_TOKENS = frozenset({
+    "since", "at", "timestamp", "timestamps", "stamp",
+    "history", "log"})
+_STATE_TOKENS = frozenset({
+    "status", "state", "mode", "settlement"})
+_STATE_BAD_TOKENS = frozenset({
+    "halt", "halted", "paused", "stopped", "degraded",
+    "blocked", "tripped", "frozen", "locked", "suspended",
+    "disabled", "unknown", "pending", "unbooked", "void",
+    "cancelled", "canceled"})
+_REASON_KEYS = frozenset({"haltreason", "haltcauses", "error"})
+
+
+@functools.lru_cache(maxsize=8192)
+def _contra_key_verdict(key: str):
+    """Per-key contradiction classification (perf20a): a
+    pure function of the key spelling, repeated for every
+    field of every journal record in summary/recap scans.
+    (names, tokens, flag, state, enable, stamp_history,
+    text_key, stamp_key, reason_key)"""
+    names = _key_canons(key)
+    tokens = frozenset(_key_tokens(key))
+    squashed = _key_canon(key)
+    stamp_history = bool(tokens) \
+        and tokens <= _STAMP_TOKENS \
+        and bool(tokens & _STAMP_MARK_TOKENS)
+    flag = bool(names & _CONTRA_FLAG_KEYS) or bool(
+        tokens & _CONTRA_FLAG_TOKENS) or any(
+        sub in squashed for sub in _CONTRA_FLAG_SUBSTRINGS)
+    state = bool(names & _CONTRA_STATE_KEYS) or bool(
+        tokens & _STATE_TOKENS)
+    enable = bool(names & _CONTRA_ENABLE_KEYS) or (
+        bool(tokens & {"enabled", "allowed"})
+        and bool(tokens & {"entries", "trading", "risk",
+                           "new", "entry"}))
+    return (names, tokens, flag, state, enable,
+            stamp_history,
+            bool(tokens & _CONTRA_TEXT_KEYS),
+            bool(names & _CONTRA_STAMP_KEYS),
+            bool(names & _REASON_KEYS))
 
 
 def _contradiction_fields(section, _depth: int = 0) -> list:
@@ -463,30 +614,39 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
             key = str.__str__(k)
             if depth == 0 and key == "halted":
                 continue  # exact field; its own seam judges it
-            names = _key_canons(key)
-            tokens = set(_key_tokens(key))
-            squashed = _key_canon(key)
+            if len(key) <= 128:
+                (names, tokens, flag, state, enable,
+                 _stamp_history, _text_key, _stamp_key,
+                 _reason_key) = _contra_key_verdict(key)
+            else:
+                names = _key_canons(key)
+                tokens = frozenset(_key_tokens(key))
+                _squashed = _key_canon(key)
+                _stamp_history = bool(tokens) \
+                    and tokens <= _STAMP_TOKENS \
+                    and bool(tokens & _STAMP_MARK_TOKENS)
+                flag = bool(names & _CONTRA_FLAG_KEYS) or bool(
+                    tokens & _CONTRA_FLAG_TOKENS) or any(
+                    sub in _squashed
+                    for sub in _CONTRA_FLAG_SUBSTRINGS)
+                state = bool(names & _CONTRA_STATE_KEYS) \
+                    or bool(tokens & _STATE_TOKENS)
+                enable = bool(names & _CONTRA_ENABLE_KEYS) or (
+                    bool(tokens & {"enabled", "allowed"})
+                    and bool(tokens & {"entries", "trading",
+                                       "risk", "new",
+                                       "entry"}))
+                _text_key = bool(tokens & _CONTRA_TEXT_KEYS)
+                _stamp_key = bool(names & _CONTRA_STAMP_KEYS)
+                _reason_key = bool(names & _REASON_KEYS)
             # Halt history stamps are records, not a live
             # latch (recovery legitimately carries old
             # halt_timestamps beside nominal; recency is
             # judged by its own seam).
-            if tokens and tokens <= {"halt", "halted", "since",
-                                     "at", "timestamp",
-                                     "timestamps", "stamp",
-                                     "history", "log"} and tokens & {
-                    "since", "at", "timestamp", "timestamps",
-                    "stamp", "history", "log"}:
-                if names & _CONTRA_STAMP_KEYS and \
-                        _truthy_evidence(v):
+            if _stamp_history:
+                if _stamp_key and _truthy_evidence(v):
                     out.append(label)
                 continue
-            flag = bool(names & _CONTRA_FLAG_KEYS) or bool(
-                tokens & _CONTRA_FLAG_TOKENS) or any(
-                sub in squashed
-                for sub in _CONTRA_FLAG_SUBSTRINGS)
-            state = bool(names & _CONTRA_STATE_KEYS) or bool(
-                tokens & {"status", "state", "mode",
-                          "settlement"})
             state_bad = False
             if state and isinstance(v, str):
                 value = str.__str__(v)
@@ -494,21 +654,11 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                 vsquash = _key_canon(value)
                 state_bad = bool(
                     _key_canons(value) & _CONTRA_STATE_VALUES
-                    or vtokens & {
-                        "halt", "halted", "paused", "stopped",
-                        "degraded", "blocked", "tripped",
-                        "frozen", "locked", "suspended",
-                        "disabled", "unknown", "pending",
-                        "unbooked", "void", "cancelled",
-                        "canceled"}
+                    or vtokens & _STATE_BAD_TOKENS
                     or any(sub in vsquash for sub in
                            _CONTRA_FLAG_SUBSTRINGS))
-            enable = bool(names & _CONTRA_ENABLE_KEYS) or (
-                bool(tokens & {"enabled", "allowed"})
-                and bool(tokens & {"entries", "trading",
-                                   "risk", "new", "entry"}))
             text_bad = False
-            if tokens & _CONTRA_TEXT_KEYS and \
+            if _text_key and \
                     isinstance(v, str):
                 canon = _canon(str.__str__(v))
                 canon = re.sub(
@@ -526,12 +676,10 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
             # itself (risk8c: recovery.json nominal +
             # halt_reason loaded at full risk).
             if flag and _truthy_evidence(v) or state_bad \
-                    or names & _CONTRA_STAMP_KEYS \
-                    and _truthy_evidence(v) \
+                    or _stamp_key and _truthy_evidence(v) \
                     or enable and v is not True \
-                    or names & {"haltreason", "haltcauses",
-                                "error"} \
-                    and _truthy_evidence(v) or text_bad:
+                    or _reason_key and _truthy_evidence(v) \
+                    or text_bad:
                 out.append(label)
             elif tokens & {"multiplier", "mult"} \
                     and v is not None:
@@ -616,9 +764,16 @@ def _redact(text: str) -> str:
     dress all fold before the scan (risk10c: "token X",
     "t0k3n=X", "%74oken=X", "t.o.k.e.n=X" and a spaced
     bot token all rode verbatim)."""
-    folded = unicodedata.normalize(
-        "NFKC", _decode_text(text)).translate(_HOMOGLYPHS)
-    folded = _INVISIBLE.sub("", folded)
+    if type(text) is str and text.isascii() \
+            and "%" not in text and "&" not in text \
+            and "\\" not in text:
+        # NFKC/homoglyph/invisible folds are all identity
+        # on plain ASCII with no encoding dress.
+        folded = text
+    else:
+        folded = unicodedata.normalize(
+            "NFKC", _decode_text(text)).translate(_HOMOGLYPHS)
+        folded = _INVISIBLE.sub("", folded)
     folded = _BOT_TOKEN_RE.sub("<redacted>", folded)
     folded = _AUTH_SCHEME_RE.sub(r"\1=<redacted>", folded)
     folded = _SECRET_VALUE_RE.sub(r"\1=<redacted>", folded)

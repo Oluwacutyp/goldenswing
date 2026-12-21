@@ -72,6 +72,7 @@ row, never a copied engine.
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -439,12 +440,28 @@ class _Touch:
 # Evidence names map onto the organ's default weights; age enters
 # with value and weight exactly 0.0 forever.
 
+_VALIDITY_MOD = None
+
+
 def _validity():
-    from ..execution.validity import Evidence, EvidenceWeights, ValidityState, rejudge
-    return Evidence, EvidenceWeights, ValidityState, rejudge
+    # perf20b: the import ran per setup per bar (evidence
+    # builders + rejudge).  Cache the MODULE and read its
+    # attributes each call, so a patched validity.rejudge
+    # is still the judge QM calls.
+    global _VALIDITY_MOD
+    if _VALIDITY_MOD is None:
+        from ..execution import validity
+        _VALIDITY_MOD = validity
+    mod = _VALIDITY_MOD
+    return (mod.Evidence, mod.EvidenceWeights,
+            mod.ValidityState, mod.rejudge)
 
 
 def _clamp(x: float) -> float:
+    # Exact-float fast path: clamp_finite(x, -1, 1, 0) on a
+    # finite float is this clamp, bit for bit.
+    if type(x) is float and math.isfinite(x):
+        return max(-1.0, min(1.0, x))
     from ..finite import clamp_finite
     return clamp_finite(x, -1.0, 1.0, 0.0)
 
@@ -601,7 +618,11 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
     hold_state = ValidityState(prior=0.62)
     hold_weights = EvidenceWeights()
     for k in range(touch.touch_index + 1, last + 1):
-        if not np.isfinite([o[k], h[k], l[k], c[k]]).all() \
+        # perf20b: scalar finite checks, identical verdict
+        # to the list-built np.isfinite(...).all().
+        if not (math.isfinite(o[k]) and math.isfinite(h[k])
+                and math.isfinite(l[k])
+                and math.isfinite(c[k])) \
                 or min(o[k], h[k], l[k], c[k]) <= 0:
             return None  # corrupt bar in the walk: unmeasured
         if d == 1:

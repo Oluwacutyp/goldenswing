@@ -138,22 +138,51 @@ def _stored_env(env=None) -> dict:
     return {}
 
 
-def _env_lookup(snapshot: dict, name: str):
-    """(value, ambiguous): Windows case-insensitive name;
-    conflicting case variants are ambiguous, never a pick."""
-    values = [v for k, v in snapshot.items()
-              if type(k) is str and k.upper() == name]
+def _build_env_index(snapshot):
+    """(upper_groups, rows, twin_holder) over a stored
+    snapshot, built once (perf20c, battery61 shape):
+    _env_lookup rescanned and re-decoded every environ key
+    per name — the .env loader paid it per line against the
+    whole preset, PATH/journal expansion per variable, and
+    a bulk environ thrashed the 4096-entry decoded-stems
+    cache on every lookup.  Groups and twin rows preserve
+    snapshot order, so verdicts read the exact lists the
+    rescan built; twin groups build lazily on the first
+    GS_/MT5_ lookup (a HOME-only read never decoded)."""
+    groups: dict = {}
+    items = list(snapshot.items())
+    for key, val in items:
+        if type(key) is str:
+            groups.setdefault(key.upper(), []).append(val)
+    return groups, items, [None]
+
+
+def _env_lookup_index(index, name: str):
+    """(value, ambiguous) for name in a built env index:
+    Windows case-insensitive name; conflicting case
+    variants are ambiguous, never a pick."""
+    groups, items, twin_holder = index
+    values = groups.get(name, [])
     if name.startswith(("GS_", "MT5_")):
+        if twin_holder[0] is None:
+            twin_groups: dict = {}
+            for key, val in items:
+                if type(key) is str and len(key) <= 160 \
+                        and not (type(val) is str
+                                 and not val.strip()):
+                    stems = _decoded_stems(key)
+                    upper = key.upper()
+                    for stem in stems | \
+                            _authority_stems_of(stems):
+                        twin_groups.setdefault(
+                            stem, []).append((upper, val))
+            twin_holder[0] = twin_groups
         # Encoded/respelled twin (config9c): conflict
         # evidence only; alone it grants nothing.
         stem = _env_stem(name)
-        twins = [v for k, v in snapshot.items()
-                 if type(k) is str and len(k) <= 160
-                 and k.upper() != name
-                 and (stem in _decoded_stems(k)
-                      or stem in
-                      _decoded_authority_stems(k))
-                 and not (type(v) is str and not v.strip())]
+        twins = [v for upper, v in
+                 twin_holder[0].get(stem, [])
+                 if upper != name]
         if twins and (not values or any(
                 type(v) is not str or v != values[0]
                 for v in twins)):
@@ -165,12 +194,21 @@ def _env_lookup(snapshot: dict, name: str):
     return values[0], False
 
 
+def _env_lookup(snapshot: dict, name: str):
+    """One-off _env_lookup_index over a fresh index; callers
+    reading several vars build the index once."""
+    return _env_lookup_index(
+        _build_env_index(snapshot), name)
+
+
 def _env_text(name: str, snapshot: dict | None = None,
-              *, strip: bool = True):
+              *, strip: bool = True, _index=None):
     """Clean env text or None: exact str, no control/bidi/
     format chars; ambiguous case variants = None."""
-    raw, ambiguous = _env_lookup(
-        _stored_env() if snapshot is None else snapshot, name)
+    raw, ambiguous = _env_lookup_index(_index, name) \
+        if _index is not None else _env_lookup(
+            _stored_env() if snapshot is None else snapshot,
+            name)
     if ambiguous or type(raw) is not str:
         return None
     text = raw.strip() if strip else raw
@@ -181,7 +219,8 @@ def _env_text(name: str, snapshot: dict | None = None,
         return None
     return text
 
-def _resolve_symbol(args_symbol: str | None, environ) -> tuple[str, bool]:
+def _resolve_symbol(args_symbol: str | None, environ,
+                    _index=None) -> tuple[str, bool]:
     """CLI/env -> (symbol, explicit).
 
     Explicit = passed on the command line OR set via GS_SYMBOL.
@@ -197,7 +236,9 @@ def _resolve_symbol(args_symbol: str | None, environ) -> tuple[str, bool]:
     # suffix shapes (XAUUSDm, XAUUSD.r, XAUUSD#) stay explicit.
     cli = (_unquote_env_value(args_symbol)
            if isinstance(args_symbol, str) else "")
-    env_raw, _amb = _env_lookup(_stored_env(environ), "GS_SYMBOL")
+    env_raw, _amb = _env_lookup_index(_index, "GS_SYMBOL") \
+        if _index is not None else _env_lookup(
+            _stored_env(environ), "GS_SYMBOL")
     if _amb:
         env_raw = None
     env = (_unquote_env_value(env_raw)
@@ -305,6 +346,10 @@ _SMALLCAPS = str.maketrans({
 def _dotenv_canonical(text: str) -> str:
     """Respelling-insensitive form (fullwidth folds, invisible
     chars dropped, homoglyphs folded) for near-miss naming."""
+    # perf20c ASCII: NFKC identity, small-caps/invisible/
+    # confusable keys all non-ASCII.
+    if text.isascii():
+        return text.strip().upper()
     return unicodedata.normalize("NFKC", text).translate(
         _SMALLCAPS).translate(_DOTENV_INVISIBLE).translate(
             _DOTENV_CONFUSABLES).strip().upper()
@@ -313,6 +358,20 @@ def _dotenv_canonical(text: str) -> str:
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e",
                        "4": "a", "5": "s", "7": "t",
                        "@": "a", "$": "s"})
+_LEET_I = str.maketrans(
+    {"1": "i", "0": "o", "3": "e",
+     "4": "a", "7": "t", "@": "a", "$": "s"})
+_LEET_L = str.maketrans(
+    {"1": "l", "0": "o", "3": "e",
+     "4": "a", "7": "t", "@": "a", "$": "s"})
+_B64_URLSAFE = str.maketrans("-_", "+/")
+_STEM_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u04bb": "h", "\u03b1": "a", "\u03bf": "o",
+    "\u03c1": "p", "\u03b5": "e", "\u0455": "s"})
+_NON_STEM_RE = re.compile(r"[^a-z0-9]+")
 _ROT13 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
     "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
@@ -324,21 +383,19 @@ def _env_stem(text) -> str:
     standalone)."""
     if type(text) is not str:
         return ""
+    # perf20c ASCII fast path (mirror of autostart_lib).
+    if text.isascii():
+        return _NON_STEM_RE.sub(
+            "", text.translate(_LEET).lower())
     folded = unicodedata.normalize("NFKD", text)
     folded = folded.translate(_SMALLCAPS)
     folded = folded.translate(
-        str.maketrans({"\u0430": "a", "\u0435": "e",
-                       "\u043e": "o", "\u0440": "p",
-                       "\u0441": "c", "\u0445": "x",
-                       "\u0443": "y", "\u0456": "i",
-                       "\u0458": "j", "\u04bb": "h",
-                       "\u03b1": "a", "\u03bf": "o",
-                       "\u03c1": "p", "\u03b5": "e",
-                       "\u0455": "s"})).translate(_LEET)
-    folded = "".join(
-        ch for ch in folded
-        if unicodedata.category(ch) not in ("Cf", "Mn"))
-    return re.sub(r"[^a-z0-9]+", "", folded.casefold())
+        _STEM_CONFUSABLES).translate(_LEET)
+    marks = {ord(ch): None for ch in set(folded)
+             if unicodedata.category(ch) in ("Cf", "Mn")}
+    if marks:
+        folded = folded.translate(marks)
+    return _NON_STEM_RE.sub("", folded.casefold())
 
 
 def _decoded_texts(text) -> set:
@@ -356,14 +413,8 @@ def _decoded_texts(text) -> set:
             cands = [cur.translate(_ROT13), cur[::-1],
                      # Leet dress: 1 reads as i or l
                      # (ALL0W_L1VE vs a11ow-1ive).
-                     cur.translate(str.maketrans(
-                         {"1": "i", "0": "o", "3": "e",
-                          "4": "a", "7": "t", "@": "a",
-                          "$": "s"})),
-                     cur.translate(str.maketrans(
-                         {"1": "l", "0": "o", "3": "e",
-                          "4": "a", "7": "t", "@": "a",
-                          "$": "s"}))]
+                     cur.translate(_LEET_I),
+                     cur.translate(_LEET_L)]
             if "%" in cur:
                 cands.append(re.sub(
                     r"%([0-9A-Fa-f]{2})",
@@ -381,8 +432,7 @@ def _decoded_texts(text) -> set:
                         r"[A-Za-z0-9+/=_-]+", _b64):
                     try:
                         dec = base64.b64decode(
-                            _b64.translate(
-                                str.maketrans("-_", "+/"))
+                            _b64.translate(_B64_URLSAFE)
                             + "=" * (-len(_b64) % 4),
                             validate=False).decode("ascii")
                         if dec.isprintable():
@@ -479,6 +529,25 @@ _AUTHORITY_SYNONYMS = {
     )}
 
 
+# perf20c: compound-alias candidates bucketed by first/last
+# char (this ran per decoded stem per environ key); the
+# winner is still the first match in _AUTHORITY_STEM_TO_NAME
+# order.  Name stems are precomputed once.
+_AUTHORITY_BY_FIRST: dict = {}
+_AUTHORITY_BY_LAST: dict = {}
+for _pos, (_auth_stem, _auth_name) in enumerate(
+        _AUTHORITY_STEM_TO_NAME.items()):
+    _AUTHORITY_BY_FIRST.setdefault(
+        _auth_stem[0], []).append(
+            (_pos, _auth_stem, _auth_name))
+    _AUTHORITY_BY_LAST.setdefault(
+        _auth_stem[-1], []).append(
+            (_pos, _auth_stem, _auth_name))
+_AUTHORITY_NAME_STEM = {
+    name: _env_stem(name)
+    for name in _AUTHORITY_STEM_TO_NAME.values()}
+
+
 def _authority_name_for_stem(stem: str):
     """Canonical authority name for an exact/synonym/plural/
     compound stem, else None."""
@@ -486,23 +555,41 @@ def _authority_name_for_stem(stem: str):
         return _AUTHORITY_STEM_TO_NAME[stem]
     if stem in _AUTHORITY_SYNONYMS:
         return _AUTHORITY_SYNONYMS[stem]
-    for auth_stem, name in _AUTHORITY_STEM_TO_NAME.items():
-        if len(stem) > len(auth_stem) and (
-                stem.startswith(auth_stem)
-                or stem.endswith(auth_stem)):
-            return name
-    return None
+    if not stem:
+        return None
+    best = None
+    for pos, auth_stem, name in \
+            _AUTHORITY_BY_FIRST.get(stem[0], ()):
+        if len(stem) > len(auth_stem) \
+                and stem.startswith(auth_stem) \
+                and (best is None or pos < best[0]):
+            best = (pos, name)
+    for pos, auth_stem, name in \
+            _AUTHORITY_BY_LAST.get(stem[-1], ()):
+        if len(stem) > len(auth_stem) \
+                and stem.endswith(auth_stem) \
+                and (best is None or pos < best[0]):
+            best = (pos, name)
+    return best[1] if best else None
+
+
+def _authority_names_of(stems) -> set:
+    return {name for name in (
+        _authority_name_for_stem(stem)
+        for stem in stems) if name}
+
+
+def _authority_stems_of(stems) -> set:
+    return {_AUTHORITY_NAME_STEM[n]
+            for n in _authority_names_of(stems)}
 
 
 def _decoded_authority_names(text) -> set:
-    return {name for name in (
-        _authority_name_for_stem(stem)
-        for stem in _decoded_stems(text)) if name}
+    return _authority_names_of(_decoded_stems(text))
 
 
 def _decoded_authority_stems(text) -> set:
-    return {_env_stem(n)
-            for n in _decoded_authority_names(text)}
+    return _authority_stems_of(_decoded_stems(text))
 
 
 def _is_authority_alias_key(key) -> bool:
@@ -610,6 +697,15 @@ def _load_dotenv() -> int:
     # blocks the .env copy beside it; a lying get() cannot
     # invent/shadow a preset between check and load.
     _preset = _stored_env()
+    # perf20c: preset index built once, lazily — per-line
+    # _env_lookup rescanned/re-decoded the whole preset for
+    # every .env line (battery61 rescan residual).
+    _preset_index = [None]
+
+    def _preset_lookup(key):
+        if _preset_index[0] is None:
+            _preset_index[0] = _build_env_index(_preset)
+        return _env_lookup_index(_preset_index[0], key)
     _loaded_values: dict[str, str] = {}
     # Diagnostic budget (config8c): a degenerate .env with tens
     # of thousands of malformed lines printed one startup line
@@ -664,7 +760,7 @@ def _load_dotenv() -> int:
         # (config10c): safest beats the preset even when no
         # exact .env line ever loads.
         if safest in ("0", "1") and key in _countermanded:
-            _pv, _pamb = _env_lookup(_preset, key)
+            _pv, _pamb = _preset_lookup(key)
             if _pamb or (type(_pv) is str and _pv.strip()
                          and not _value_is_safest(_pv, safest)):
                 _say(f"MT5 startup: .env {key} {why} "
@@ -1013,7 +1109,7 @@ def _load_dotenv() -> int:
         # a stale $env:GS_X="" must not shadow the .env.  A key
         # this load already set may be overwritten by a later
         # duplicate line (last wins, the usual dotenv rule).
-        _preset_val, _preset_amb = _env_lookup(_preset, key)
+        _preset_val, _preset_amb = _preset_lookup(key)
         _peek = val.strip().split(" #", 1)[0].strip(
             "\"'").strip()
         _bool_safest = _DOTENV_AUTHORITY_SAFEST.get(key)
@@ -1238,12 +1334,12 @@ def _load_dotenv() -> int:
 
 def _missing_telegram_vars(environ=None) -> list[str]:
     """Which Telegram vars are absent from the process environment."""
-    snapshot = _stored_env(environ)
+    _index = _build_env_index(_stored_env(environ))
     # Whitespace/non-str/bidi is missing (config7b): a lying
     # get() or an int chat id read "configured" while no sender
     # could ever authenticate.  Chat id is a signed integer.
-    token = _env_text("GS_TELEGRAM_BOT_TOKEN", snapshot)
-    chat = _env_text("GS_TELEGRAM_CHAT_ID", snapshot)
+    token = _env_text("GS_TELEGRAM_BOT_TOKEN", _index=_index)
+    chat = _env_text("GS_TELEGRAM_CHAT_ID", _index=_index)
     missing = []
     if not token or any(c.isspace() for c in token):
         missing.append("GS_TELEGRAM_BOT_TOKEN")
@@ -1588,6 +1684,8 @@ def _sanitize_spawn_env(env) -> dict:
             continue
         canon = _dotenv_canonical(key)
         _stems = _decoded_stems(key)
+        _key_stem = _env_stem(key)
+        _alias_name = _authority_name_for_stem(_key_stem)
         if canon in _CODE_INJECTION_ENV \
                 or _stems & _CODE_INJECTION_STEMS \
                 or any(st.startswith(
@@ -1596,10 +1694,11 @@ def _sanitize_spawn_env(env) -> dict:
                      "bashfunc")) for st in _stems) \
                 or canon.startswith(
                     ("LD_", "DYLD_", "PIP_", "UV_")) \
-                or _is_authority_alias_key(key) \
+                or (_alias_name is not None
+                    and key.upper() != _alias_name) \
                 or not _profile_root_ok(key, val) \
-                or _env_stem(key) in _conflicts \
-                or _decoded_authority_stems(key) & _conflicts:
+                or _key_stem in _conflicts \
+                or _authority_stems_of(_stems) & _conflicts:
             continue
         # Respelled GS_/MT5_ keys join the group for CONFLICT
         # detection (modes9a): dropping a respelled
@@ -1647,10 +1746,13 @@ def _sanitize_spawn_env(env) -> dict:
                 or os.name == "nt" \
                 or re.match(r"^[A-Za-z]:", val) else ":"
 
-            def _expand(text):
+            _rows_index = _build_env_index(rows)
+
+            def _expand(text, _rows_index=_rows_index):
                 def sub(m):
                     name = m.group(1) or m.group(2) or m.group(3)
-                    found, amb = _env_lookup(rows, name.upper())
+                    found, amb = _env_lookup_index(
+                        _rows_index, name.upper())
                     return found if not amb and type(
                         found) is str else m.group(0)
                 return re.sub(
@@ -1863,11 +1965,11 @@ def _validated_journal_value(value) -> str | None:
     # value is never re-expanded (%CHAIN% holding "$HOME/x"
     # chained into another dir), and case-variant-conflicting
     # vars stay literal = junk below.
-    _snapshot = _stored_env()
+    _index = _build_env_index(_stored_env())
 
     def _sub(m):
         name = m.group(1) or m.group(2) or m.group(3)
-        val, amb = _env_lookup(_snapshot, name.upper())
+        val, amb = _env_lookup_index(_index, name.upper())
         return val if not amb and type(val) is str else m.group(0)
 
     text = re.sub(
@@ -2447,9 +2549,9 @@ def _send_supervisor_alert(text: str) -> None:
     Best-effort: no token/chat configured = silent no-op;
     any failure is swallowed — the alert must never kill the
     supervisor."""
-    _snapshot = _stored_env()
-    token = _env_text("GS_TELEGRAM_BOT_TOKEN", _snapshot)
-    chat_id = _env_text("GS_TELEGRAM_CHAT_ID", _snapshot)
+    _index = _build_env_index(_stored_env())
+    token = _env_text("GS_TELEGRAM_BOT_TOKEN", _index=_index)
+    chat_id = _env_text("GS_TELEGRAM_CHAT_ID", _index=_index)
     if not token or any(c.isspace() or c in "/?#" for c in token) \
             or not chat_id or not re.fullmatch(
                 r"-?[0-9]{1,20}", chat_id):
@@ -3252,9 +3354,9 @@ def _system_binary(name: str) -> str:
     relative = _SYSTEM_BINARIES.get(stem)
     if relative is None:
         return name
-    snapshot = _stored_env()
+    _index = _build_env_index(_stored_env())
     for var in ("SYSTEMROOT", "WINDIR"):
-        value, amb = _env_lookup(snapshot, var)
+        value, amb = _env_lookup_index(_index, var)
         if amb or type(value) is not str:
             continue
         root = value.strip().strip('"').rstrip("\\/")
@@ -5876,10 +5978,12 @@ def _run_engine(argv: list[str]) -> int:
     # (config7b): non-str/control/bidi values are unset, never
     # a crash or a path/server/chat the terminal reinterprets.
     _env_snapshot = _stored_env()
+    _env_index = _build_env_index(_env_snapshot)
     # Config lane: a non-numeric GS_MT5_LOGIN must not crash the
     # engine child into a restart loop — attach to the logged-in
     # terminal (login=None) and say so.
-    _login_raw = _env_text("GS_MT5_LOGIN", _env_snapshot) or ""
+    _login_raw = _env_text(
+        "GS_MT5_LOGIN", _index=_env_index) or ""
     login = _parse_mt5_login(_login_raw)
     if _login_raw and login is None:
         # Login value redacted (config10c): account ids do
@@ -5890,14 +5994,14 @@ def _run_engine(argv: list[str]) -> int:
     # Explicit symbol = passed on the command line OR set via GS_SYMBOL.
     # Only a non-explicit (default) symbol gets auto-detect fallback.
     symbol, symbol_explicit = _resolve_symbol(
-        args.symbol, _env_snapshot)
+        args.symbol, _env_snapshot, _index=_env_index)
     # Blank/whitespace env is unset, never a path/server/
     # password made of spaces (initialize(path="   ") fails
     # where bare initialize() would attach).  A non-blank
     # password is passed EXACTLY — its spaces may be real.
     terminal_path = ((args.terminal_path or "").strip()
                      or _env_text("MT5_TERMINAL_PATH",
-                                  _env_snapshot))
+                                  _index=_env_index))
     _password = os.environ.get("GS_MT5_PASSWORD")
     feed_cfg = MT5FeedConfig(
         symbol=symbol,
@@ -5905,7 +6009,8 @@ def _run_engine(argv: list[str]) -> int:
         login=login,
         password=(_password if _password and _password.strip()
                   else None),
-        server=_env_text("GS_MT5_SERVER", _env_snapshot),
+        server=_env_text("GS_MT5_SERVER",
+                         _index=_env_index),
         terminal_path=terminal_path,
         tick_interval=args.tick_interval)
     cfg = MT5RunnerConfig.from_env(
@@ -5926,7 +6031,7 @@ def _run_engine(argv: list[str]) -> int:
     feed_cfg.tick_interval = cfg.tick_interval
 
     senders = []
-    if _env_text("GS_TELEGRAM_CHAT_ID", _env_snapshot):
+    if _env_text("GS_TELEGRAM_CHAT_ID", _index=_env_index):
         from goldenswing.alerts.telegram import TelegramSender
         senders = [TelegramSender.from_env()]
     if not senders:

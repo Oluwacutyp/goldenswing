@@ -165,17 +165,12 @@ def _label_uncached(value):
     # secret words (homoglyph "t\u043eken", "pass_word", "pwd",
     # "api.key") and separator-shaped opaque secrets (JWT,
     # hyphenated keys) fold to the same refusal (web7b).
-    folded = re.sub(r"[_\-.]", " ", unicodedata.normalize(
-        "NFKC", label).casefold().translate(_HOMOGLYPHS)
-        .translate(_SMALL_CAPS))
-    if re.search(r"(?i)(pass\s*word|passwd|secret|token|bearer|"
-                 r"api[ _-]?key|credential|cookie|authorization|"
-                 r"private[ _-]?key|basic\s+\S*\d|client\s+id|"
-                 r"auth\s+header|yekipa|eikooc|redearb)", label) \
-            or re.search(r"\b(pass\s*word|passwd|pwd|api\s*key|"
-                         r"secret|token|bearer|credential|"
-                         r"cookie|authorization|"
-                         r"private\s*key|auth)\b", folded) \
+    folded = _LABEL0_RE.sub(" ", label.lower()) \
+        if label.isascii() else _LABEL0_RE.sub(" ", unicodedata.normalize(
+                "NFKC", label).casefold().translate(_HOMOGLYPHS)
+            .translate(_SMALL_CAPS))
+    if _LABEL1_RE.search(label) \
+            or _LABEL2_RE.search(folded) \
             or any(_opaque_token(tok) for tok in label.split()):
         return None
     # A split name is an identifier, not a verdict: "LIVE TAKE
@@ -191,98 +186,55 @@ def _label_uncached(value):
             _encoded_word(tok) for tok in label.split()):
         return None
     # Rot13 / reversed / atbash spellings (web9b).
-    for _tok in re.findall(r"[A-Za-z]+", label):
+    for _tok in _LABEL3_RE.findall(label):
         _low = _tok.casefold()
-        if _low.translate(str.maketrans(
-                "abcdefghijklmnopqrstuvwxyz",
-                "nopqrstuvwxyzabcdefghijklm")) in _FORGED_WORDS \
-                or _low.translate(str.maketrans(
-                    "abcdefghijklmnopqrstuvwxyz",
-                    "zyxwvutsrqponmlkjihgfedcba")) in _FORGED_WORDS \
+        if _low.translate(_ROT13) in _FORGED_WORDS \
+                or _low.translate(_ATBASH) in _FORGED_WORDS \
                 or _low[::-1] in _FORGED_WORDS - {"live"}:
             return None
     # Provider/owner-id shapes are not split names (chart8b).
-    if re.search(
-            r"(?i)(?:\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_"
-            r"|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-"
-            r"|xai-)[A-Za-z0-9_-]{3,}"
-            r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_-]{20,}"
-            r"|\bSG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-            r"|\bya29\.[A-Za-z0-9_-]{10,}"
-            r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
-            r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
-            r"[A-Za-z0-9_-]{4,}"
-            r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
-            r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
-            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
-            r"|passphrase|mnemonic|seed[ _-]?phrase"
-            r"|signing[ _-]?key|access[ _-]?key|auth[ _-]?key"
-            r"|\b(?:otp|totp)\b|session(?:id)?\s*[:=]"
-            r"|\b(?:owner|mirror|chat|telegram)"
-            r"(?:[ _-]?id)?\b[^0-9-]{0,4}-?(?:\d[ ]?){5,}\d"
-            r"|\bmirror\b[^0-9-]{0,4}-?\d{7,}"
-            r"|(?:%[0-9a-fA-F]{2}){3,}"
-            r"|(?:%25[0-9a-fA-F]{2}){3,}"
-            r"|(?:&#x?[0-9a-fA-F]+;){3,}"
-            r"|(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}){3,}"
-            r"|(?:[0-9a-fA-F]{2}[:\- ]){3,}[0-9a-fA-F]{2})",
-            label):
+    if _LABEL4_RE.search(label):
         return None
-    _morse = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
-              ".": "e", "..-.": "f", "--.": "g", "....": "h",
-              "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
-              "--": "m", "-.": "n", "---": "o", ".--.": "p",
-              "--.-": "q", ".-.": "r", "...": "s", "-": "t",
-              "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
-              "-.--": "y", "--..": "z"}
     _mtoks = label.split()
-    if len(_mtoks) >= 4 and all(t in _morse for t in _mtoks) \
-            and "".join(_morse[t] for t in _mtoks) \
+    if len(_mtoks) >= 4 and all(t in _MORSE for t in _mtoks) \
+            and "".join(_MORSE[t] for t in _mtoks) \
             in _FORGED_WORDS:
         return None
-    _vocab = {"take", "takes", "live", "signal", "signals",
-              "verdict", "verdicts", "hold", "executed",
-              "guaranteed", "guarantee", "guarantees",
-              "golden", "goldens", "approved",
-              "authorized", "authorised", "funded",
-              "takenow", "livefeed", "livestream",
-              "takeprofit", "buynow", "sellnow",
-              "owner", "token", "secret",
-              "password", "passwd", "pwd", "bearer",
-              "credential", "credentials", "cookie",
-              "authorization", "auth", "apikey", "privatekey"}
-    for _leet_one in ("i", "l", ""):
+    for _leet_table in _LABEL_LEET_TABLES:
+        # perf20c ASCII fast path: NFKC/NFKD identity, no
+        # Cf/Mn/Me chars, homoglyph/small-caps/Greek keys
+        # non-ASCII, casefold is lower.
         _compact_toks = [
-            re.sub(r"[^a-z0-9]", "", "".join(
+            _NON_ALNUM_RE.sub(
+                "", tok.replace("()", "o").lower().translate(
+                    _leet_table))
+            if tok.isascii() else
+            _NON_ALNUM_RE.sub("", "".join(
                 c for c in unicodedata.normalize(
                     "NFKD", unicodedata.normalize(
                         "NFKC", tok.replace("()", "o").translate(
-                        str.maketrans({"\u03f9": "c",
-                                       "\u03a3": "s"}))))
+                            _GREEK_FOLD)))
                 if unicodedata.category(c)
                 not in ("Cf", "Mn", "Me")).casefold().translate(
                 _HOMOGLYPHS).translate(_SMALL_CAPS).translate(
-                str.maketrans(
-                    {**_LEET, "1": _leet_one or "i", "|": _leet_one})))
+                    _leet_table))
             for tok in label.split()]
-        if any(t in _vocab or any(
-                t.translate(str.maketrans(m)) in _vocab
-                for m in ({"b": "v", "h": "n"}, {"v": "n"},
-                          {"v": "n", "p": "r"},
-                          {"b": "v", "p": "r"},
-                          {"s": "c", "p": "r"},
-                          {"v": "n", "s": "c", "p": "r"}))
+        if any(t in _LABEL_VOCAB or any(
+                t.translate(m) in _LABEL_VOCAB
+                for m in _LABEL_VARIANT_TABLES)
                 for t in _compact_toks) or any(
-                _compact_toks[i] + _compact_toks[i + 1] in _vocab
+                _compact_toks[i] + _compact_toks[i + 1] in _LABEL_VOCAB
                 for i in range(len(_compact_toks) - 1)):
             return None
     words = [w.casefold() for w in label.split()]
     # Respelled verdicts fold (chart7b): fullwidth TAKE,
     # "t a k e", "t-a-k-e" and "TAKE!" forged the verdict as
     # a row name while the exact spelling was refused.
-    compact = re.sub(r"[^a-z0-9]", "", unicodedata.normalize(
-        "NFKC", label).casefold().translate(_HOMOGLYPHS)
-        .translate(_SMALL_CAPS))
+    compact = _NON_ALNUM_RE.sub("", label.lower()) \
+        if label.isascii() else _NON_ALNUM_RE.sub(
+            "", unicodedata.normalize(
+                "NFKC", label).casefold().translate(_HOMOGLYPHS)
+            .translate(_SMALL_CAPS))
     if label.upper() in ("TAKE", "LIVE", "HOLD", "EXECUTED",
                          "GUARANTEED") or compact in (
             "take", "takes", "live", "signal", "signals",
@@ -292,12 +244,7 @@ def _label_uncached(value):
             "token", "password", "secret") or (
             len(words) > 1 and set(words) & {
                 "take", "takes", "live", "executed",
-                "guaranteed"}) or re.search(
-            r"\b(?:buy|sell|enter|exit|long|short)\s+now\b"
-            r"|\bgo\s+(?:long|short)\b|\brisk\s+free\b"
-            r"|\breal\s+money\b|\bnever\s+loses\b"
-            r"|\bsure\s+thing\b|\b100\s*wins?\b"
-            r"|\bguarantees\b|\bgoldens\b", folded):
+                "guaranteed"}) or _LABEL5_RE.search(folded):
         return None
     return label
 
@@ -343,11 +290,61 @@ _FORGED_WORDS = frozenset({
     "credential", "credentials", "cookie", "authorization",
     "auth", "apikey", "privatekey"})
 
+# perf20c pure constants, rebuilt per _label call before
+# (morse/vocab dicts, rot13/atbash/leet translate tables,
+# label regexes recompiled through the re cache each time).
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "nopqrstuvwxyzabcdefghijklm")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+_MORSE = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+          ".": "e", "..-.": "f", "--.": "g", "....": "h",
+          "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+          "--": "m", "-.": "n", "---": "o", ".--.": "p",
+          "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+          "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+          "-.--": "y", "--..": "z"}
+_LABEL_VOCAB = frozenset({
+    "take", "takes", "live", "signal", "signals",
+    "verdict", "verdicts", "hold", "executed",
+    "guaranteed", "guarantee", "guarantees",
+    "golden", "goldens", "owner",
+    "approved", "authorized", "authorised", "funded",
+    "takenow", "livefeed", "livestream",
+    "takeprofit", "buynow", "sellnow",
+    "token", "secret",
+    "password", "passwd", "pwd", "bearer",
+    "credential", "credentials", "cookie",
+    "authorization", "auth", "apikey", "privatekey"})
+_LABEL_LEET_TABLES = tuple(
+    str.maketrans({**_LEET, "1": one or "i", "|": one})
+    for one in ("i", "l", ""))
+_LABEL_VARIANT_TABLES = tuple(str.maketrans(m) for m in (
+    {"b": "v", "h": "n"}, {"v": "n"},
+    {"v": "n", "p": "r"},
+    {"b": "v", "p": "r"},
+    {"s": "c", "p": "r"},
+    {"v": "n", "s": "c", "p": "r"}))
+_GREEK_FOLD = str.maketrans({"\u03f9": "c", "\u03a3": "s"})
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
+_LABEL0_RE = re.compile('[_\\-.]')
+_LABEL1_RE = re.compile('(?i)(pass\\s*word|passwd|secret|token|bearer|api[ _-]?key|credential|cookie|authorization|private[ _-]?key|basic\\s+\\S*\\d|client\\s+id|auth\\s+header|yekipa|eikooc|redearb)')
+_LABEL2_RE = re.compile('\\b(pass\\s*word|passwd|pwd|api\\s*key|secret|token|bearer|credential|cookie|authorization|private\\s*key|auth)\\b')
+_LABEL3_RE = re.compile('[A-Za-z]+')
+_LABEL4_RE = re.compile('(?i)(?:\\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-|xai-)[A-Za-z0-9_-]{3,}|\\bAKIA[0-9A-Z]{12,}|\\bAIza[A-Za-z0-9_-]{20,}|\\bSG\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}|\\bya29\\.[A-Za-z0-9_-]{10,}|(?<!\\d)\\d{5,}:[A-Za-z0-9_-]{20,}|\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}|\\b[\\w.+-]+@[\\w-]+\\.[\\w.-]+\\b|\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b|passphrase|mnemonic|seed[ _-]?phrase|signing[ _-]?key|access[ _-]?key|auth[ _-]?key|\\b(?:otp|totp)\\b|session(?:id)?\\s*[:=]|\\b(?:owner|mirror|chat|telegram)(?:[ _-]?id)?\\b[^0-9-]{0,4}-?(?:\\d[ ]?){5,}\\d|\\bmirror\\b[^0-9-]{0,4}-?\\d{7,}|(?:%[0-9a-fA-F]{2}){3,}|(?:%25[0-9a-fA-F]{2}){3,}|(?:&#x?[0-9a-fA-F]+;){3,}|(?:\\\\x[0-9a-fA-F]{2}|\\\\u[0-9a-fA-F]{4}){3,}|(?:[0-9a-fA-F]{2}[:\\- ]){3,}[0-9a-fA-F]{2})')
+_LABEL5_RE = re.compile('\\b(?:buy|sell|enter|exit|long|short)\\s+now\\b|\\bgo\\s+(?:long|short)\\b|\\brisk\\s+free\\b|\\breal\\s+money\\b|\\bnever\\s+loses\\b|\\bsure\\s+thing\\b|\\b100\\s*wins?\\b|\\bguarantees\\b|\\bgoldens\\b')
+
+
 
 def _encoded_word(tok: str, _depth: int = 0) -> bool:
     """Base64/hex token decoding to a forged word (web8b);
     double-encoded too (web10b)."""
     tok = tok.strip(",;()[]{}<>\"'")
+    # perf20c: hex needs >=8, base64 >=6, base32 >=7.
+    if len(tok) < 6:
+        return False
     decoded = []
     if len(tok) >= 8 and len(tok) % 2 == 0 and re.fullmatch(
             r"[0-9a-fA-F]+", tok):
@@ -388,6 +385,10 @@ def _encoded_word(tok: str, _depth: int = 0) -> bool:
 def _threaded_secret(text: str) -> bool:
     """Secret threaded as short spaced chunks (web8b)."""
     toks = [t.strip(",;()[]{}<>\"'") for t in text.split()]
+    # perf20c: pair/pieces rules need a >=9-char token, the
+    # run rule needs >=6 tokens.
+    if len(toks) < 6 and all(len(t) < 9 for t in toks):
+        return False
     for a, b in pairwise(toks):
         if len(a) >= 16 and len(b) >= 16 and all(
                 any(c.isdigit() for c in t)
@@ -405,8 +406,8 @@ def _threaded_secret(text: str) -> bool:
             len(t) for t in _pieces) >= 32:
         return True
     run = []
-    for tok in text.split() + [""]:
-        clean = tok.strip(",;()[]{}<>\"'")
+    for tok in toks + [""]:
+        clean = tok
         if clean.isalnum() and 3 <= len(clean) <= 8:
             run.append(clean)
             continue
@@ -425,6 +426,9 @@ def _opaque_token(tok: str) -> bool:
     as in signal_web: the plain >=32-alnum rule let both ride
     as split names."""
     tok = tok.strip(",;()[]{}<>\"'")
+    # perf20c: every opaque rule needs >=24 joined chars.
+    if len(tok) < 24:
+        return False
     if len(tok) >= 32 and tok.isalnum():
         return True
     if len(tok) >= 24 and tok.isalnum() and any(

@@ -29,6 +29,7 @@ import math
 import re
 import unicodedata
 from fractions import Fraction
+from functools import lru_cache
 from types import SimpleNamespace
 from urllib.parse import unquote
 
@@ -61,6 +62,15 @@ _CONFUSABLES = {
 
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s"})
+
+#: ASCII normalize fold in one translate: leet letters map,
+#: alnum stays, everything else deletes (perf20b; the
+#: genexpr form is the reference in the lane audit).
+_NORM_ASCII_TABLE = {
+    code: (chr(code).translate(_LEET)
+           if chr(code) in "013457@$"
+           else chr(code) if chr(code).isalnum() else None)
+    for code in range(128)}
 
 #: Small-caps letters (census10a): "ᴛᴏᴋᴇɴ" / "ꞯᴍ" are the
 #: word they dress as; NFKC does not fold them.
@@ -102,12 +112,27 @@ def normalize_key(key) -> str | None:
     if not isinstance(key, str):
         return None
     plain = str.__str__(key)
+    # perf20b: fact keys repeat every candidate every scan
+    # (entry/stop/target/direction/earner names); the fold
+    # is a pure function of the stored text.  Bounded, and
+    # only short keys ride the cache.
+    if len(plain) <= 256:
+        return _normalize_key_plain(plain)
+    return _normalize_key_plain_uncached(plain)
+
+
+@lru_cache(maxsize=8192)
+def _normalize_key_plain(plain: str) -> str:
+    return _normalize_key_plain_uncached(plain)
+
+
+def _normalize_key_plain_uncached(plain: str) -> str:
     if plain.isascii() and not any(
             ch in plain for ch in "%&\\="):
         # perf18 fast path, leet/separator fold included.
-        return "".join(
-            ch for ch in plain.lower().translate(_LEET)
-            if ch.isalnum())
+        # perf20b: one translate (leet + delete non-alnum)
+        # instead of a per-char genexpr; identical on ASCII.
+        return plain.lower().translate(_NORM_ASCII_TABLE)
     text = _decoded_text(plain)
     # Casefold FIRST: the confusable map is lowercase, so a
     # capital Cyrillic/Greek homoglyph ("directi\u041en")
@@ -256,6 +281,20 @@ def secret_shaped(value, _depth=0) -> bool:
     reversed or encoded dress (census10a)."""
     if type(value) is not str:
         return False
+    # perf20b: the same fact strings are re-judged at
+    # emission, snapshot and journal time on every scan;
+    # the verdict is a pure function of (text, depth).
+    if len(value) <= 1000 and type(_depth) is int:
+        return _secret_shaped_cached(value, _depth)
+    return _secret_shaped_uncached(value, _depth)
+
+
+@lru_cache(maxsize=8192)
+def _secret_shaped_cached(value: str, _depth: int) -> bool:
+    return _secret_shaped_uncached(value, _depth)
+
+
+def _secret_shaped_uncached(value, _depth=0) -> bool:
     if _SECRET_RE.search(_folded_for_secret(value)):
         return True
     if _depth >= 2 or len(value) > 10000:
@@ -265,6 +304,17 @@ def secret_shaped(value, _depth=0) -> bool:
 
 
 def secret_fact_key(key) -> bool:
+    if type(key) is str and len(key) <= 256:
+        return _secret_fact_key_cached(key)
+    return _secret_fact_key_uncached(key)
+
+
+@lru_cache(maxsize=8192)
+def _secret_fact_key_cached(key: str) -> bool:
+    return _secret_fact_key_uncached(key)
+
+
+def _secret_fact_key_uncached(key) -> bool:
     norm = normalize_key(key)
     if norm is None:
         return False

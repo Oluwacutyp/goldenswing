@@ -105,21 +105,38 @@ _SMALLCAPS = str.maketrans({
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
+_NON_STEM_RE = re.compile(r"[^a-z0-9]+")
+
+
 def _fold_stem(text) -> str:
     """Alphanumeric stem with confusable/leet/fullwidth
     respellings folded: 'GS-MT5-ALLOW-LIVE', 'GS_MT5_ALL0W_LIVE'
     and the exact spelling share one stem."""
     if type(text) is not str:
         return ""
+    # perf20c ASCII fast path: NFKD identity, small-caps /
+    # confusable keys non-ASCII, no Cf/Mn chars, casefold
+    # is lower; only leet still applies.
+    if text.isascii():
+        return _NON_STEM_RE.sub(
+            "", text.translate(_LEET).lower())
     folded = unicodedata.normalize("NFKD", text)
     folded = folded.translate(_SMALLCAPS).translate(
         _CONFUSABLES).translate(_LEET)
-    folded = "".join(
-        ch for ch in folded
-        if unicodedata.category(ch) not in ("Cf", "Mn"))
-    return re.sub(r"[^a-z0-9]+", "", folded.casefold())
+    marks = {ord(ch): None for ch in set(folded)
+             if unicodedata.category(ch) in ("Cf", "Mn")}
+    if marks:
+        folded = folded.translate(marks)
+    return _NON_STEM_RE.sub("", folded.casefold())
 
 
+_LEET_I = str.maketrans(
+    {"1": "i", "0": "o", "3": "e",
+     "4": "a", "7": "t", "@": "a", "$": "s"})
+_LEET_L = str.maketrans(
+    {"1": "l", "0": "o", "3": "e",
+     "4": "a", "7": "t", "@": "a", "$": "s"})
+_B64_URLSAFE = str.maketrans("-_", "+/")
 _ROT13 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
     "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
@@ -142,14 +159,8 @@ def _decoded_texts(text) -> set:
             cands = [cur.translate(_ROT13), cur[::-1],
                      # Leet dress: 1 reads as i or l
                      # (ALL0W_L1VE vs a11ow-1ive).
-                     cur.translate(str.maketrans(
-                         {"1": "i", "0": "o", "3": "e",
-                          "4": "a", "7": "t", "@": "a",
-                          "$": "s"})),
-                     cur.translate(str.maketrans(
-                         {"1": "l", "0": "o", "3": "e",
-                          "4": "a", "7": "t", "@": "a",
-                          "$": "s"}))]
+                     cur.translate(_LEET_I),
+                     cur.translate(_LEET_L)]
             if "%" in cur:
                 cands.append(re.sub(
                     r"%([0-9A-Fa-f]{2})",
@@ -170,8 +181,7 @@ def _decoded_texts(text) -> set:
                         r"[A-Za-z0-9+/=_-]+", _b64):
                     try:
                         dec = base64.b64decode(
-                            _b64.translate(
-                                str.maketrans("-_", "+/"))
+                            _b64.translate(_B64_URLSAFE)
                             + "=" * (-len(_b64) % 4),
                             validate=False).decode("ascii")
                         if dec.isprintable():
@@ -290,6 +300,19 @@ _AUTHORITY_SYNONYMS = {
     )}
 
 
+# perf20c: compound-alias candidates bucketed by first/last
+# char; the winner is still the first match in the original
+# _AUTHORITY_ENV_STEMS iteration order.
+_AUTHORITY_ORDER = tuple(_AUTHORITY_ENV_STEMS)
+_AUTHORITY_BY_FIRST: dict = {}
+_AUTHORITY_BY_LAST: dict = {}
+for _pos, _auth in enumerate(_AUTHORITY_ORDER):
+    _AUTHORITY_BY_FIRST.setdefault(
+        _auth[0], []).append((_pos, _auth))
+    _AUTHORITY_BY_LAST.setdefault(
+        _auth[-1], []).append((_pos, _auth))
+
+
 def _authority_alias_stem(stem: str):
     """Canonical authority stem for a synonym/plural/compound
     stem, the stem itself when exact, else None."""
@@ -297,21 +320,34 @@ def _authority_alias_stem(stem: str):
         return stem
     if stem in _AUTHORITY_SYNONYMS:
         return _AUTHORITY_SYNONYMS[stem]
-    for auth in _AUTHORITY_ENV_STEMS:
-        if len(stem) > len(auth) and (
-                stem.startswith(auth) or stem.endswith(auth)):
-            return auth
-    return None
+    if not stem:
+        return None
+    best = None
+    for pos, auth in _AUTHORITY_BY_FIRST.get(stem[0], ()):
+        if len(stem) > len(auth) \
+                and stem.startswith(auth) \
+                and (best is None or pos < best[0]):
+            best = (pos, auth)
+    for pos, auth in _AUTHORITY_BY_LAST.get(stem[-1], ()):
+        if len(stem) > len(auth) \
+                and stem.endswith(auth) \
+                and (best is None or pos < best[0]):
+            best = (pos, auth)
+    return best[1] if best else None
 
 
-def _decoded_authority_stems(text) -> set:
-    """Canonical authority stems a key names in any dress."""
+def _authority_stems_of(stems) -> set:
     out = set()
-    for stem in _decoded_stems(text):
+    for stem in stems:
         canon = _authority_alias_stem(stem)
         if canon:
             out.add(canon)
     return out
+
+
+def _decoded_authority_stems(text) -> set:
+    """Canonical authority stems a key names in any dress."""
+    return _authority_stems_of(_decoded_stems(text))
 
 
 def _is_authority_alias_key(key) -> bool:
@@ -371,14 +407,15 @@ def _bulk_prefilter(rows: dict) -> dict:
     return merged
 
 
-def _is_code_env_key(key) -> bool:
+def _is_code_env_key(key, stems=None) -> bool:
     """Code-injection var in any dress (exact/leet/encoded)."""
     if type(key) is not str:
         return False
     canon = _norm_env_key(key) or ""
     if canon.startswith(("ld_", "dyld_")):
         return True
-    stems = _decoded_stems(key)
+    if stems is None:
+        stems = _decoded_stems(key)
     return bool(stems & _CODE_ENV_STEMS) or any(
         s.startswith(("python", "gitconfig", "dotnet",
                       "coreclr", "complus", "npmconfig",
@@ -435,33 +472,73 @@ def _norm_env_key(key) -> str | None:
     key already folded them)."""
     if type(key) is not str:
         return None
-    return "".join(
-        ch for ch in unicodedata.normalize(
-            "NFKC", key).translate(_SMALLCAPS).strip().casefold()
-        if unicodedata.category(ch) != "Cf")
+    # perf20c ASCII: NFKC identity, small-caps non-ASCII,
+    # no Cf chars, casefold is lower.
+    if key.isascii():
+        return key.strip().lower()
+    folded = unicodedata.normalize(
+        "NFKC", key).translate(_SMALLCAPS).strip().casefold()
+    marks = {ord(ch): None for ch in set(folded)
+             if unicodedata.category(ch) == "Cf"}
+    return folded.translate(marks) if marks else folded
 
 
-def _env_lookup(snapshot, name: str):
-    """(value, ambiguous): Windows case-insensitive name;
-    conflicting respellings are ambiguous, never a pick, and
-    a non-str value is ambiguous, never eq-compared (a lying
-    __eq__ raised through the lookup)."""
+def _build_env_index(snapshot):
+    """(norm_groups, twin_groups) over a stored snapshot,
+    built once (perf20c, battery61 shape): _env_lookup
+    rescanned and re-decoded every environ key per name —
+    _expand_env/_system_root paid it per variable, and a
+    bulk environ thrashed the 4096-entry decoded-stems
+    cache on every lookup.  norm_groups: folded name ->
+    values in snapshot order; twin_groups: decoded stem ->
+    [(folded name, value)] for twin-eligible rows, also in
+    snapshot order, so every verdict below reads the exact
+    lists the rescan built."""
     if type(snapshot) is not dict:
+        return None
+    groups: dict = {}
+    items = list(snapshot.items())
+    for key, val in items:
+        groups.setdefault(
+            _norm_env_key(key), []).append(val)
+    # Twin groups build lazily on the first GS_/MT5_ lookup:
+    # a HOME/USERNAME-only read never decoded a key before
+    # and still does not.  Rows are the build-time snapshot.
+    return groups, items, [None]
+
+
+def _env_lookup_index(index, name: str):
+    """(value, ambiguous) for name in a built env index:
+    Windows case-insensitive name; conflicting respellings
+    are ambiguous, never a pick, and a non-str value is
+    ambiguous, never eq-compared (a lying __eq__ raised
+    through the lookup)."""
+    if index is None:
         return None, True
-    values = [v for k, v in snapshot.items()
-              if _norm_env_key(k) == name.casefold()]
+    groups, items, twin_holder = index
+    folded_name = name.casefold()
+    values = groups.get(folded_name, [])
     if name.upper().startswith(("GS_", "MT5_")):
+        if twin_holder[0] is None:
+            twin_groups: dict = {}
+            for key, val in items:
+                if type(key) is str and len(key) <= 160 \
+                        and not (type(val) is str
+                                 and not val.strip()):
+                    stems = _decoded_stems(key)
+                    norm = _norm_env_key(key)
+                    for stem in stems | \
+                            _authority_stems_of(stems):
+                        twin_groups.setdefault(
+                            stem, []).append((norm, val))
+            twin_holder[0] = twin_groups
+        twin_groups = twin_holder[0]
         # Encoded/respelled twin (config9c): conflict
         # evidence only — alone it grants nothing, beside a
         # differing exact value the lookup is ambiguous.
         stem = _fold_stem(name)
-        twins = [v for k, v in snapshot.items()
-                 if type(k) is str and len(k) <= 160
-                 and _norm_env_key(k) != name.casefold()
-                 and (stem in _decoded_stems(k)
-                      or stem in
-                      _decoded_authority_stems(k))
-                 and not (type(v) is str and not v.strip())]
+        twins = [v for norm, v in twin_groups.get(stem, [])
+                 if norm != folded_name]
         if twins and (not values or any(
                 type(v) is not str or v != values[0]
                 for v in twins)):
@@ -473,6 +550,13 @@ def _env_lookup(snapshot, name: str):
     if any(v != values[0] for v in values[1:]):
         return None, True
     return values[0], False
+
+
+def _env_lookup(snapshot, name: str):
+    """One-off _env_lookup_index over a fresh index; callers
+    reading several vars build the index once."""
+    return _env_lookup_index(
+        _build_env_index(snapshot), name)
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
@@ -579,16 +663,18 @@ def _expand_env(text: str) -> str:
     # checks then refuse, fail-closed).  A leading ~/ expands
     # from the stored HOME/USERPROFILE only.
     snapshot = _stored_env() or {}
+    index = _build_env_index(snapshot)
     if text == "~" or text.startswith(("~/", "~\\")):
-        home, amb = _env_lookup(snapshot, "HOME")
+        home, amb = _env_lookup_index(index, "HOME")
         if amb or type(home) is not str or not home.strip():
-            home, amb = _env_lookup(snapshot, "USERPROFILE")
+            home, amb = _env_lookup_index(
+                index, "USERPROFILE")
         if not amb and type(home) is str and home.strip():
             text = home.rstrip("/\\") + text[1:]
 
     def sub(m):
         name = m.group(1) or m.group(2) or m.group(3)
-        val, amb = _env_lookup(snapshot, name.upper())
+        val, amb = _env_lookup_index(index, name.upper())
         if amb or type(val) is not str or len(val) > 4096:
             # A huge value repeated per %VAR% expanded into
             # hundreds of MB before any path check ran.
@@ -937,9 +1023,9 @@ def _system_root() -> str | None:
     """Validated %SystemRoot% (or %windir%), or None: an
     absolute drive path with no junk spelling.  Conflicting
     case-variant duplicates are ambiguous, never a pick."""
-    snapshot = _stored_env()
+    index = _build_env_index(_stored_env())
     for name in ("SystemRoot", "windir"):
-        value, amb = _env_lookup(snapshot, name)
+        value, amb = _env_lookup_index(index, name)
         if amb or type(value) is not str:
             continue
         text = value.strip().strip('"').rstrip("\\/")
@@ -988,12 +1074,14 @@ def _ps_env() -> dict:
         # PSModulePath was stripped; PYTHONPATH/GIT_CONFIG_*/
         # GS_MT5_ALLOW_LIVE rode verbatim), and an encoded
         # countermand drops the exact row it contradicts.
-        if _is_code_env_key(key) or _decoded_authority_stems(
-                key) & _AUTHORITY_ENV_STEMS \
+        stems = _decoded_stems(key)
+        authority = _authority_stems_of(stems)
+        if _is_code_env_key(key, stems) \
+                or authority & _AUTHORITY_ENV_STEMS \
                 or _is_authority_alias_key(key) \
                 or not _profile_root_ok(key, val) \
                 or _fold_stem(key) in conflicts \
-                or _decoded_authority_stems(key) & conflicts:
+                or authority & conflicts:
             continue
         groups.setdefault(key.casefold(), []).append((key, val))
     env = {}
@@ -1875,6 +1963,7 @@ def opted_out(env: dict | None = None) -> bool:
     # respelling that reads opted-out wins over an exact ON.
     values = []
     respelled = []
+    _target_stem = _fold_stem("GS_AUTOSTART_SELF_INSTALL")
     try:
         keys = list(env.keys()) if hasattr(env, "keys") else []
     except Exception:  # noqa: BLE001 - unreadable env
@@ -1899,7 +1988,7 @@ def opted_out(env: dict | None = None) -> bool:
                 values.append(env.get(key, ""))
             except Exception:  # noqa: BLE001 - fail closed
                 return True
-        elif _fold_stem("GS_AUTOSTART_SELF_INSTALL") in \
+        elif _target_stem in \
                 _decoded_authority_stems(key_text):
             # Leet/separator/homoglyph/encoded respelling
             # (modes9b, config9c):

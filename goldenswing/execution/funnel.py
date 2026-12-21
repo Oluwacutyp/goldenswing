@@ -55,6 +55,7 @@ the funnel on and off over the same drive).
 from __future__ import annotations
 
 import base64 as _base64
+import functools
 import html as _html
 import math
 import re
@@ -103,6 +104,9 @@ def _decode_dress(p):
     """Percent/HTML-entity/literal-escape dress decoded
     (bounded, census9b): "gate%2esolvency", "gate&#46;…"
     and r"gate\u002e…" are the code they encode."""
+    if type(p) is str and "%" not in p and "&" not in p \
+            and "\\" not in p:
+        return p
     for _ in range(3):
         q = _html.unescape(p)
         q = _re_escape.sub(
@@ -197,6 +201,18 @@ def _fold_label(v):
     p = _plain(v)
     if p is None:
         return None
+    if len(p) <= 128:
+        # Labels/codes repeat per record; the fold is pure.
+        return _fold_label_cached(p)
+    return _fold_label_uncached(p)
+
+
+@functools.lru_cache(maxsize=8192)
+def _fold_label_cached(p: str):
+    return _fold_label_uncached(p)
+
+
+def _fold_label_uncached(p: str):
     p = _decode_encoded_word(_decode_dress(p[:8192]))
     p = unicodedata.normalize("NFKD", p).translate(
         _HOMOGLYPHS).translate(_SMALLCAPS)
@@ -233,6 +249,10 @@ def _snap(v) -> dict:
     as _AMBIGUOUS; identical plain scalars stay themselves."""
     if not isinstance(v, dict):
         return {}
+    # perf20a: exact str keys cannot duplicate their plain
+    # spelling, so a stored-items copy is the snapshot.
+    if set(map(type, dict.keys(v))) <= {str}:
+        return dict(dict.items(v))
     out = {}
     for k, val in dict.items(v):
         if not isinstance(k, str):
@@ -276,16 +296,26 @@ def _rows(v) -> list:
     return []
 
 
+@functools.lru_cache(maxsize=8192)
+def _token_ok(p: str) -> bool:
+    return bool(p) and len(p) <= 80 and bool(
+        _TOKEN_RE.match(p))
+
+
+@functools.lru_cache(maxsize=8192)
+def _code_ok(p: str) -> bool:
+    return bool(p) and len(p) <= 80 and bool(
+        _CODE_RE.match(p))
+
+
 def _token(v, fallback=None):
     p = _plain(v)
-    return p if p and len(p) <= 80 and _TOKEN_RE.match(p) \
-        else fallback
+    return p if p is not None and _token_ok(p) else fallback
 
 
 def _code(v):
     p = _plain(v)
-    return p if p and len(p) <= 80 and _CODE_RE.match(p) \
-        else None
+    return p if p is not None and _code_ok(p) else None
 
 
 def _clean_text(v, cap=500):
@@ -365,11 +395,15 @@ def _twin_keys(snap):
         if key in _VERDICT_KEYS or key in _SIZING_RANGES:
             continue
         folded = _fold_key(key)
-        if folded and any(
-                folded == _fold_key(k)
-                for k in _VERDICT_KEYS | set(_SIZING_RANGES)):
+        if folded and folded in _TWIN_FOLDS:
             twins.append(key)
     return twins
+
+
+#: perf20a: verdict/sizing folded keys are constant; the
+#: any() above re-folded all 16 for every unknown key.
+_TWIN_FOLDS = frozenset(
+    _fold_key(k) for k in _VERDICT_KEYS | set(_SIZING_RANGES))
 
 
 def _sanitize_sizing(value, depth=0):
@@ -665,6 +699,18 @@ _REFUSAL_TOKENS = frozenset(
 
 
 def _is_refusal_label(v) -> bool:
+    p = _plain(v)
+    if p is not None and len(p) <= 128:
+        return _is_refusal_cached(p)
+    return _is_refusal_uncached(v)
+
+
+@functools.lru_cache(maxsize=8192)
+def _is_refusal_cached(p: str) -> bool:
+    return _is_refusal_uncached(p)
+
+
+def _is_refusal_uncached(v) -> bool:
     folded = _fold_label(v)
     if not folded:
         return False
@@ -1853,6 +1899,26 @@ def _count_map(value, *, key_ok) -> dict | None:
     when any entry is junk (the map is then untrusted)."""
     if not isinstance(value, dict):
         return None
+    # perf20a: stored-items single pass.  Exact str keys
+    # cannot duplicate (the _snap ambiguity case needs a
+    # str subclass key, which takes the original path);
+    # non-str keys are dropped by _snap, so skipped here.
+    out = {}
+    for key, n in dict.items(value):
+        if type(key) is not str:
+            if isinstance(key, str):
+                break
+            continue
+        if type(n) is int:
+            count = n if 0 <= n <= 10 ** 12 else None
+        else:
+            count = _exact_int(n, 0, 10 ** 12)
+        if count is None or not key_ok(key):
+            return None
+        if count:
+            out[key] = out.get(key, 0) + count
+    else:
+        return out
     out = {}
     for key, n in _snap(value).items():
         count = _exact_int(n, 0, 10 ** 12)
@@ -1953,6 +2019,10 @@ def _repair_slot(slot) -> dict:
             "terminal": terminal}
 
 
+#: Last route-key tuple proven clean by funnel_fold_record.
+_VALIDATED_ROUTE_KEYS: list = [()]
+
+
 def funnel_fold_record(by_playbook: dict, state: dict,
                        rec: dict) -> None:
     """Fold ONE evaluation record into ``by_playbook`` + ``state``
@@ -1988,10 +2058,26 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     # Drop respelled/junk/duplicate-stored playbook keys
     # already in the fold: only the exact-string slot counts,
     # an evil twin slot's forged counts never total.
-    for key in list(dict.keys(by_playbook)):
-        if type(key) is not str or (
-                _plain(key) != "?" and _token(key) is None):
-            dict.__delitem__(by_playbook, key)
+    # perf20a: the route-key verdict is a pure function of
+    # the key tuple; with ~143 routes folded per record the
+    # token scan dominated.  An identical tuple (same keys,
+    # same order) was already proven clean; any insertion /
+    # replacement / respelling changes the tuple and takes
+    # the full scan below.
+    _keys = tuple(dict.keys(by_playbook))
+    _validated = _VALIDATED_ROUTE_KEYS[0]
+    # Identity-safe compare: an evil str subclass key whose
+    # __eq__ claims equality must never ride the cache.
+    if len(_keys) != len(_validated) or any(
+            type(k) is not str or k != v
+            for k, v in zip(_keys, _validated)):
+        for key in _keys:
+            if type(key) is not str or (
+                    _plain(key) != "?"
+                    and _token(key) is None):
+                dict.__delitem__(by_playbook, key)
+        _VALIDATED_ROUTE_KEYS[0] = tuple(
+            dict.keys(by_playbook))
     rec = _snap(rec)
     if _plain(rec.get("type")) != "evaluation":
         return

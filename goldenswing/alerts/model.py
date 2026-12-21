@@ -334,12 +334,40 @@ def _skeleton_word_uncached(word: str) -> str:
         return _NON_ALNUM_RE.sub(
             "", word.lower().translate(_ASCII_FOLD))
     folded = unicodedata.normalize("NFKD", word).casefold()
-    folded = "".join(
-        ch for ch in folded
-        if not unicodedata.category(ch).startswith("M"))
+    marks = {ord(ch): None for ch in set(folded)
+             if unicodedata.category(ch).startswith("M")}
+    if marks:
+        folded = folded.translate(marks)
     folded = folded.translate(_VERDICT_CONFUSABLES)
     folded = folded.translate(_VERDICT_LEET)
     return _NON_ALNUM_RE.sub("", folded)
+
+
+# perf20c trigger prefilter for _SECRET_PROVIDER_RE: every
+# alternative implies one of these lowered substrings or a
+# 5+-digit colon run.  The regex is case-sensitive, so a
+# lowered trigger is a necessary condition in any dress.
+_PROVIDER_TRIGGERS = (
+    "sk_live_", "sk_test_", "rk_live_", "rk_test_",
+    "whsec_", "sk-proj-", "sk-", "ghp_", "gho_", "ghu_",
+    "ghs_", "ghr_", "github_pat_", "glpat-", "xai-",
+    "hf_", "npm_", "pypi-", "dop_v1_", "xox", "sg.",
+    "akia", "asia", "aiza", "ya29.", "eyj", "://",
+    "private")
+_DIGIT_COLON_RE = re.compile(r"\d{5,}:")
+# ASCII-fold as a bytes table: _ASCII_FOLD's char map plus
+# deletion of every non-alnum byte, in one C translate.
+_COMPACT_TABLE = bytes(
+    _ASCII_FOLD.get(code, code) if isinstance(
+        _ASCII_FOLD.get(code, code), int)
+    else ord(_ASCII_FOLD[code]) for code in range(256))
+_COMPACT_DELETE = bytes(
+    code for code in range(256)
+    if not (48 <= code <= 57 or 97 <= code <= 122
+            or 65 <= code <= 90)
+    and code not in _ASCII_FOLD)
+_LABEL_BYTES = tuple(
+    label.encode() for label in _SECRET_LABELS)
 
 
 def redact_alert_secrets(text: str) -> str:
@@ -353,7 +381,28 @@ def redact_alert_secrets(text: str) -> str:
     text = exact_str(text)
     if text is None:
         return ""
-    text = _SECRET_PROVIDER_RE.sub("<redacted>", text)
+    lowered = text.lower()
+    if any(trigger in lowered
+           for trigger in _PROVIDER_TRIGGERS) \
+            or _DIGIT_COLON_RE.search(text):
+        text = _SECRET_PROVIDER_RE.sub("<redacted>", text)
+    # perf20c label-compact prefilter: the word loop below can
+    # only redact beside a word (or labelled/encoded prefix)
+    # whose skeleton IS a secret label.  When every non-ASCII
+    # char folds to an empty skeleton (emoji, marks), the
+    # ASCII-folded alnum compact of the whole text is exactly
+    # the concatenation of the word skeletons, so a label
+    # skeleton would ride in it as a substring.  No label in
+    # the compact = the loop provably redacts nothing.
+    if len(text) > 128 and (text.isascii() or all(
+            _skeleton_word(ch) == ""
+            for ch in set(text) if not ch.isascii())):
+        compact = text.encode(
+            "ascii", "ignore").lower().translate(
+                _COMPACT_TABLE, delete=_COMPACT_DELETE)
+        if not any(label in compact
+                   for label in _LABEL_BYTES):
+            return text
     words = list(re.finditer(r"\S+", text))
     if not words:
         return text
@@ -415,19 +464,33 @@ def neutralise_verdict_line(text: str) -> str:
     outcome card's word, never a data field's."""
     # Encoded dress decodes for detection (tg10c:
     # "%54%41%4b%45" / "&#84;AKE" opened a verdict line).
-    decoded = text
-    for _ in range(3):
-        nxt = _unquote(_html.unescape(decoded))
-        if nxt == decoded:
-            break
-        decoded = nxt
+    # perf20c: no "%"/"&" = decode identity; ASCII folds by
+    # lower alone (NFKD identity, no M-category chars).
+    if "%" not in text and "&" not in text:
+        decoded = text
+        if text.isascii():
+            tokens = re.findall(
+                r"[a-z0-9]+",
+                text.lower().translate(_VERDICT_CONFUSABLES))
+            return _neutralise_verdict_tokens(text, tokens)
+    else:
+        decoded = text
+        for _ in range(3):
+            nxt = _unquote(_html.unescape(decoded))
+            if nxt == decoded:
+                break
+            decoded = nxt
     folded = unicodedata.normalize("NFKD", decoded).casefold()
-    folded = "".join(
-        ch for ch in folded
-        if not unicodedata.category(ch).startswith("M"))
+    marks = {ord(ch): None for ch in set(folded)
+             if unicodedata.category(ch).startswith("M")}
+    if marks:
+        folded = folded.translate(marks)
     tokens = re.findall(r"[a-z0-9]+",
                         folded.translate(_VERDICT_CONFUSABLES))
+    return _neutralise_verdict_tokens(text, tokens)
 
+
+def _neutralise_verdict_tokens(text, tokens) -> str:
     def _variants(token):
         folded_leet = token.translate(_VERDICT_LEET)
         return {token, folded_leet,

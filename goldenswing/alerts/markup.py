@@ -162,17 +162,28 @@ def _claim_tokens(text: str) -> list[str]:
     """Skeleton tokens past fullwidth/homoglyph/leet dress."""
     # Encoded/small-caps dress decodes for detection
     # (tg10c: "%54%41%4b%45" / "ᴛᴀᴋᴇ" wore header bold).
-    decoded = text
-    for _ in range(3):
-        nxt = _unquote(html.unescape(decoded))
-        if nxt == decoded:
-            break
-        decoded = nxt
+    # perf20c exact fast paths: unescape needs "&", unquote
+    # needs "%" — without either the decode loop is identity;
+    # ASCII then folds by lower alone (NFKD identity, no
+    # M-category chars, small-caps keys non-ASCII).
+    if "%" not in text and "&" not in text:
+        if text.isascii():
+            return [tok.translate(_LEET_FOLD) for tok in
+                    re.findall(r"[a-z0-9@$|]+", text.lower())]
+        decoded = text
+    else:
+        decoded = text
+        for _ in range(3):
+            nxt = _unquote(html.unescape(decoded))
+            if nxt == decoded:
+                break
+            decoded = nxt
     folded = unicodedata.normalize(
         "NFKD", decoded).casefold().translate(_SMALLCAPS_FOLD)
-    folded = "".join(
-        ch for ch in folded
-        if not unicodedata.category(ch).startswith("M"))
+    marks = {ord(ch): None for ch in set(folded)
+             if unicodedata.category(ch).startswith("M")}
+    if marks:
+        folded = folded.translate(marks)
     return [tok.translate(_LEET_FOLD)
             for tok in re.findall(r"[a-z0-9@$|]+", folded)]
 
@@ -193,6 +204,22 @@ _CLAIM_PAIRS = frozenset({
     ("now", "long"), ("now", "short"), ("went", "long"),
     ("went", "short"), ("trade", "refused"),
     ("trade", "skipped"), ("trade", "blocked")})
+# perf20c: leet-folded vocabularies are pure constants; they
+# were rebuilt (4 set comprehensions of translates) on every
+# _is_claim_line call — every header/detail line rendered.
+_CLAIM_HEADS_FOLDED = frozenset(
+    head.translate(_LEET_FOLD) for head in _CLAIM_HEADS)
+_CLAIM_COMPLEMENTS_FOLDED = frozenset(
+    c.translate(_LEET_FOLD) for c in _CLAIM_COMPLEMENTS)
+_CLAIM_PAIRS_FOLDED = frozenset(
+    (a.translate(_LEET_FOLD), b.translate(_LEET_FOLD))
+    for a, b in _CLAIM_PAIRS)
+_STRONG_CLAIM_HEADS_FOLDED = frozenset(
+    h.translate(_LEET_FOLD) for h in _STRONG_CLAIM_HEADS)
+_NOT_TAKEN_FOLDED = ["not", "taken".translate(_LEET_FOLD)]
+_CLAIM_COMPOUNDS_FOLDED = frozenset(
+    head + comp for head in _CLAIM_HEADS_FOLDED
+    for comp in _CLAIM_COMPLEMENTS_FOLDED)
 
 
 def _is_claim_line(text: str) -> bool:
@@ -209,27 +236,23 @@ def _is_claim_line(text: str) -> bool:
     tokens = _claim_tokens(text)
     if not tokens:
         return False
-    heads = {head.translate(_LEET_FOLD) for head in _CLAIM_HEADS}
-    complements = {c.translate(_LEET_FOLD)
-                   for c in _CLAIM_COMPLEMENTS}
+    heads = _CLAIM_HEADS_FOLDED
+    complements = _CLAIM_COMPLEMENTS_FOLDED
     # Synonym pairs / compound / reversed dress (tg10c:
     # ORDER FILLED, POSITION OPEN, TAKELONG, EKAT beside a
     # complement).
-    pairs = {(a.translate(_LEET_FOLD), b.translate(_LEET_FOLD))
-             for a, b in _CLAIM_PAIRS}
+    pairs = _CLAIM_PAIRS_FOLDED
     if len(tokens) > 1 and (
             tuple(tokens[:2]) in pairs
             or (tokens[0][::-1] in heads
                 and tokens[1] in complements)
-            or any(tokens[0] == head + comp
-                   for head in heads for comp in complements)):
+            or tokens[0] in _CLAIM_COMPOUNDS_FOLDED):
         return True
-    if tokens[:2] == ["not", "taken".translate(_LEET_FOLD)]:
+    if tokens[:2] == _NOT_TAKEN_FOLDED:
         return True
     if tokens[0] not in heads:
         return False
-    strong = {h.translate(_LEET_FOLD)
-              for h in _STRONG_CLAIM_HEADS}
+    strong = _STRONG_CLAIM_HEADS_FOLDED
     if tokens[0] in strong or len(tokens) == 1:
         return True
     if tokens[1] in complements:
@@ -274,6 +297,45 @@ def _clean_text(text) -> str:
     return _clean_text_uncached(text)
 
 
+# perf20c: exact char classes of _JOINER_INVISIBLE_RE /
+# _UNCLEAN_RE as sets — a distinct-char intersection on a
+# long status text is far cheaper than two regex scans
+# that must fail at every position.
+_JOINER_CHARS = frozenset(
+    "\u200c\u200d"
+    + "".join(chr(c) for c in range(0xFE00, 0xFE10))
+    + "".join(chr(c) for c in range(0xFFF0, 0xFFF9))
+    + "".join(chr(c) for c in range(0x1BCA0, 0x1BCA4))
+    + "".join(chr(c) for c in range(0xE0100, 0xE01F0)))
+_UNCLEAN_CHARS = frozenset(
+    "".join(chr(c) for c in range(0x09))
+    + "\x0b\x0c"
+    + "".join(chr(c) for c in range(0x0E, 0x20))
+    + "".join(chr(c) for c in range(0x7F, 0xA0))
+    + "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5"
+    + "\u180e\u200b\u200e\u200f"
+    + "".join(chr(c) for c in range(0x202A, 0x202F))
+    + "".join(chr(c) for c in range(0x2060, 0x2070))
+    + "\u2800\u3164\ufeff\uffa0"
+    + "".join(chr(c) for c in range(0xFFF9, 0xFFFC))
+    + "".join(chr(c) for c in range(0xD800, 0xE000))
+    + "".join(chr(c) for c in range(0xE0000, 0xE0080)))
+# perf20c trigger prefilter for _SECRET_BOUNDARY_RE: every
+# alternative implies one of these lowered substrings or a
+# 5+-digit colon run.  IGNORECASE also folds ſ/ı/İ into
+# label letters a lowered check would miss, so those three
+# chars void the prefilter and the regex runs as before.
+_BOUNDARY_TRIGGERS = (
+    "token", "api", "secret", "private", "password",
+    "passwd", "authorization", "bearer", "cookie",
+    "session", "chat", "owner", "mirror", "account",
+    "sk_live_", "sk_test_", "sk-proj-", "sk-", "ghp_",
+    "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    "glpat-", "xai-", "hf_", "npm_", "pypi-", "dop_v1_",
+    "xox", "sg.", "akia", "asia", "aiza", "eyj", "://")
+_DIGIT_COLON_RE = re.compile(r"\d{5,}:")
+
+
 def _clean_text_uncached(text) -> str:
     """Coerce to sendable text: non-str is absent (never a crash
     at the Telegram boundary), and characters Telegram/JSON
@@ -299,9 +361,18 @@ def _clean_text_uncached(text) -> str:
     if "\u2028" in text or "\u2029" in text:
         text = text.replace("\u2028", " ").replace(
             "\u2029", " ")
-    if _JOINER_INVISIBLE_RE.search(text) is not None:
+    _chars = set(text) if len(text) > 256 else None
+    if (_chars is not None
+            and not _chars & _JOINER_CHARS) or \
+            (_chars is None
+             and _JOINER_INVISIBLE_RE.search(text) is None):
+        pass
+    else:
         text = _JOINER_INVISIBLE_RE.sub(" ", text)
-    if _UNCLEAN_RE.search(text) is not None:
+    if (_chars is not None
+            and _chars & _UNCLEAN_CHARS) or \
+            (_chars is None
+             and _UNCLEAN_RE.search(text) is not None):
         # An invisible BETWEEN span markers must not join them
         # into a span the source never showed (tg7c:
         # "*\\u200b*TAKE*\\u200b*" rendered bold TAKE, a forged
@@ -312,7 +383,13 @@ def _clean_text_uncached(text) -> str:
         text = _MARKER_UNCLEAN_RE.sub(" ", text)
         text = _UNCLEAN_JOINER_RE.sub(" ", text)
         text = _UNCLEAN_RE.sub("", text)
-    if _SECRET_BOUNDARY_RE.search(text) is not None:
+    _lowered = text.lower()
+    if ("\u017f" in text or "\u0131" in text
+            or "\u0130" in text
+            or any(trigger in _lowered
+                   for trigger in _BOUNDARY_TRIGGERS)
+            or _DIGIT_COLON_RE.search(text)) \
+            and _SECRET_BOUNDARY_RE.search(text) is not None:
         text = _SECRET_BOUNDARY_RE.sub("<redacted>", text)
     # tg10c dress the boundary regex cannot spell: space /
     # encoded separators, leet/fullwidth/small-caps labels,

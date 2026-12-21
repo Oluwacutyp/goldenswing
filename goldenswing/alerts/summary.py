@@ -8,6 +8,7 @@ numbers are the audited ones, not a side counter's.
 """
 from __future__ import annotations
 
+import functools
 import math
 import re
 import unicodedata
@@ -53,6 +54,34 @@ def _leet_canon(text: str) -> str:
         .replace("l", "1").replace("i", "1")
 
 
+def _leet_squash(text: str) -> str:
+    return _leet_squash_cached(str.__str__(text))
+
+
+@functools.lru_cache(maxsize=8192)
+def _leet_squash_cached(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", _leet_canon(text))
+
+
+# perf20a: constant vocabularies canonicalised once, not
+# rebuilt as set comprehensions per record/close.
+_UNBOOKED_CANONS = frozenset(_leet_canon(v) for v in (
+    "open", "pending", "unknown", "unbooked", "void",
+    "cancelled", "canceled"))
+_WIN_CANONS = frozenset(
+    _leet_canon(v) for v in ("win", "won", "profit"))
+_LOSS_CANONS = frozenset(
+    _leet_canon(v) for v in ("loss", "lost", "lose"))
+_TRADE_TYPE_CANONS = frozenset(
+    _leet_canon(v) for v in ("open", "close", "skip"))
+_SECRET_VOCAB = frozenset({
+    "token", "secret", "password", "passwd", "apikey",
+    "accesstoken", "bottoken", "authtoken", "auth",
+    "bearer", "cookie", "session", "sessionid", "chatid",
+    "accountid", "ownerid", "mirrorid", "credential",
+    "privatekey", "authorization"})
+
+
 _SMALL_CAPS = str.maketrans({
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
@@ -67,7 +96,19 @@ def _vocab(value) -> set:
     "still_open", "loser", "esolc" are the claim they name."""
     if not isinstance(value, str):
         return set()
-    text = _canon(str.__str__(value).translate(
+    stored = str.__str__(value)
+    if len(stored) <= 128:
+        return set(_vocab_cached(stored))
+    return set(_vocab_uncached(stored))
+
+
+@functools.lru_cache(maxsize=8192)
+def _vocab_cached(stored: str) -> frozenset:
+    return frozenset(_vocab_uncached(stored))
+
+
+def _vocab_uncached(stored: str) -> set:
+    text = _canon(stored.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
     for variant in (text, text.replace("l", "i"),
@@ -96,12 +137,7 @@ def _redact_secrets(text: str) -> str:
     text = _redact(text)
     # Plural/reversed/em-dash dress (jrnl10b).
     words = text.split()
-    _secret_vocab = {
-        "token", "secret", "password", "passwd", "apikey",
-        "accesstoken", "bottoken", "authtoken", "auth",
-        "bearer", "cookie", "session", "sessionid", "chatid",
-        "accountid", "ownerid", "mirrorid", "credential",
-        "privatekey", "authorization"}
+    _secret_vocab = _SECRET_VOCAB
     out, i = [], 0
     while i < len(words):
         squash = re.sub(r"[^a-z0-9]", "",
@@ -277,9 +313,7 @@ def _unbooked_close(rec: dict) -> bool:
             return True
         value = exact_str(rec.get(key))
         if value is not None and _leet_canon(
-                value.strip()) in {_leet_canon(v) for v in (
-                    "open", "pending", "unknown", "unbooked",
-                    "void", "cancelled", "canceled")}:
+                value.strip()) in _UNBOOKED_CANONS:
             return True
     for key in ("booked", "settled", "confirmed"):
         if key in rec and rec.get(key) is not True \
@@ -370,11 +404,9 @@ def _unbooked_close(rec: dict) -> bool:
                 return True
     if outcome is not None and pnl is not None:
         canon = _leet_canon(outcome.strip())
-        if canon in {_leet_canon(v) for v in
-                     ("win", "won", "profit")} and pnl <= 0:
+        if canon in _WIN_CANONS and pnl <= 0:
             return True
-        if canon in {_leet_canon(v) for v in
-                     ("loss", "lost", "lose")} and pnl >= 0:
+        if canon in _LOSS_CANONS and pnl >= 0:
             return True
     return False
 
@@ -494,14 +526,16 @@ def build_daily_summary(*, day: str | None = None,
               "status", "state", "outcome", "booked",
               "settled", "confirmed", "unbooked", "pending",
               "void", "cancelled", "canceled")
+    # perf20a: known leet-squash set built once — it was
+    # rebuilt inside the any() for every unknown key of
+    # every record.
+    _known_sq = frozenset(_leet_squash(k) for k in _known)
+    _known_set = frozenset(_known)
     if records_known and any(
             _respelled_keys(r, _known) or any(
                 isinstance(k, str)
-                and str.__str__(k) not in _known
-                and re.sub(r"[^a-z0-9]", "",
-                           _leet_canon(str.__str__(k)))
-                in {re.sub(r"[^a-z0-9]", "", _leet_canon(k))
-                    for k in _known}
+                and str.__str__(k) not in _known_set
+                and _leet_squash(str.__str__(k)) in _known_sq
                 for k in r)
             for r in record_list if type(r) is dict):
         # A respelled duplicate field ("tуpe"="open" beside
@@ -657,8 +691,7 @@ def build_daily_summary(*, day: str | None = None,
         # Synonym/plural/reversed type (jrnl10b):
         # "closed"/"closes"/"esolc" hid its loss behind
         # today's green net.
-        if (canon in {_leet_canon(v) for v in
-                      ("open", "close", "skip")} and (
+        if (canon in _TRADE_TYPE_CANONS and (
                 (rtype not in ("open", "close", "skip")
                  and _day_of(r) in (day, None))
                 or (rtype in ("open", "close", "skip")

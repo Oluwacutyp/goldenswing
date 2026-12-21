@@ -301,6 +301,12 @@ def _text(value, cap=128):
     # Cap before scanning: a 60MB free-text field was joined
     # char by char whole before its 512-char cap applied.
     raw = str.__str__(value)[:cap * 4 + 1024]
+    if raw.isascii():
+        # perf20c: ASCII non-printables (controls, DEL;
+        # space itself is not isprintable but maps to
+        # itself) all become a space in one C translate.
+        text = raw.translate(_ASCII_TEXT_TABLE).strip()[:cap]
+        return text or None
     text = "".join(
         ch if ch.isprintable() else
         "" if ord(ch) in (0x200b, 0x200c, 0x200d, 0xfeff,
@@ -362,6 +368,52 @@ _FORGED_WORDS = frozenset({
     "credential", "credentials", "cookie", "authorization",
     "auth", "apikey", "privatekey"})
 
+# perf20c pure constants, rebuilt per call before.
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "nopqrstuvwxyzabcdefghijklm")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+_MORSE = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+          ".": "e", "..-.": "f", "--.": "g", "....": "h",
+          "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+          "--": "m", "-.": "n", "---": "o", ".--.": "p",
+          "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+          "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+          "-.--": "y", "--..": "z"}
+_GREEK_FOLD = str.maketrans({"\u03f9": "c", "\u03a3": "s"})
+_FOLD_LEET_TABLES = {
+    one: str.maketrans({**_LEET, "1": one or "i", "|": one})
+    for one in ("i", "l", "")}
+_VARIANT_TABLES = tuple(str.maketrans(m) for m in (
+    {"b": "v", "h": "n"}, {"v": "n"},
+    {"v": "n", "p": "r"},
+    {"b": "v", "p": "r"},
+    {"s": "c", "p": "r"},
+    {"v": "n", "s": "c", "p": "r"}))
+_SEP_FOLD_RE = re.compile(r"[_\-.*+]")
+_SAFE0_RE = re.compile('(?i)(?:\\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-|xai-)[A-Za-z0-9_-]{3,}|\\bAKIA[0-9A-Z]{12,}|\\bAIza[A-Za-z0-9_-]{20,}|\\bSG\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}|\\bya29\\.[A-Za-z0-9_-]{10,}|(?<!\\d)\\d{5,}:[A-Za-z0-9_-]{20,}|\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}|\\b[\\w.+-]+@[\\w-]+\\.[\\w.-]+\\b|\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b|\\b(?:owner|mirror|chat|telegram)(?:[ _-]?id)?\\b[^0-9-]{0,4}-?(?:\\d[ ]?){5,}\\d|\\bmirror\\b[^0-9-]{0,4}-?\\d{7,}|\\bs[1i]gnal\\b|\\bv3rd[1i]ct\\b|(?:%[0-9a-fA-F]{2}){3,}|(?:%25[0-9a-fA-F]{2}){3,})')
+_SAFE1_RE = re.compile('\\b(?:\\w )+(\\w)\\b')
+_SAFE2_RE = re.compile('\\b(take|live|signal|verdict|token|secret|password)\\b')
+_SAFE3_RE = re.compile('\\b(pass\\s*word|passwd|pwd|api\\s*key|secret|token|bearer|credential|cookie|authorization|private\\s*key|auth|passphrase|mnemonic|seed\\s*phrase|otp|totp|signing\\s*key|access\\s*key|auth\\s*key|session)\\b')
+_SAFE4_RE = re.compile('\\b(take|takes|live|signal|signals|verdict|verdicts|executed|guaranteed|guarantee|guarantees|golden|goldens|owner|approved|authorized|authorised|funded)\\b')
+_SAFE5_RE = re.compile('\\b(?:buy|sell|enter|exit|long|short)\\s+now\\b|\\bgo\\s+(?:long|short)\\b|\\brisk\\s+free\\b|\\breal\\s+money\\b|\\bnever\\s+loses\\b|\\bsure\\s+thing\\b|\\b(?:100|ioo|loo)\\s*wins?\\b|\\b(?:takenow|livefeed|livestream|takeprofit|buynow|sellnow)\\b')
+_SAFE6_RE = re.compile('[a-z0-9]+')
+_SAFE7_RE = re.compile('[A-Za-z]+')
+_SAFE8_RE = re.compile('\\b\\d{2,3}\\b')
+_SAFE9_RE = re.compile('(?:&#x?[0-9a-fA-F]+;){3,}')
+_SAFE10_RE = re.compile('&#x?[0-9a-fA-F]+;')
+_SAFE11_RE = re.compile('(?:\\\\x[0-9a-fA-F]{2}|\\\\u[0-9a-fA-F]{4}){3,}')
+_SAFE12_RE = re.compile('\\\\x[0-9a-fA-F]{2}|\\\\u[0-9a-fA-F]{4}')
+_SAFE13_RE = re.compile('(?:[0-9a-fA-F]{2}[:\\- ]){3,}[0-9a-fA-F]{2}')
+_SAFE14_RE = re.compile('[^0-9a-fA-F]')
+_SAFE15_RE = re.compile('[^a-z0-9]')
+
+_ASCII_TEXT_TABLE = {
+    code: " " for code in range(128)
+    if not chr(code).isprintable()}
+
 
 def _fold_text(text: str, leet_one: str = "i") -> str:
     """One spelling for a check: NFKC, homoglyphs, small caps,
@@ -370,25 +422,35 @@ def _fold_text(text: str, leet_one: str = "i") -> str:
     "TA-KE" and "TA\ufe0fKE" cannot respell past the secret
     and status vocabularies (web8b). Leet "1" reads as both
     i (L1VE) and l (11ve), so callers check both folds."""
+    _leet_table = _FOLD_LEET_TABLES.get(leet_one)
+    if _leet_table is None:
+        _leet_table = str.maketrans(
+            {**_LEET, "1": leet_one or "i", "|": leet_one})
+    # perf20c ASCII fast path: no regional indicators,
+    # Greek/homoglyph/small-caps keys non-ASCII, NFKC/NFKD
+    # identity, no Cf/Mn/Me chars, casefold is lower.
+    if text.isascii():
+        folded = text.lower().translate(_leet_table)
+        return _SEP_FOLD_RE.sub(
+            " ", folded.replace("()", "o"))
     # Regional indicators spell letters as flags (web9b).
     text = "".join(
         chr(ord("a") + ord(ch) - 0x1F1E6)
         if "\U0001f1e6" <= ch <= "\U0001f1ff" else ch
         for ch in text)
-    text = text.translate(str.maketrans({
-        "\u03f9": "c", "\u03a3": "s"}))
+    text = text.translate(_GREEK_FOLD)
     folded = unicodedata.normalize(
         "NFKD", unicodedata.normalize("NFKC", text))
-    folded = "".join(
-        ch for ch in folded
-        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    marks = {ord(ch): None for ch in set(folded)
+             if unicodedata.category(ch)
+             in ("Cf", "Mn", "Me")}
+    if marks:
+        folded = folded.translate(marks)
     folded = folded.casefold().translate(_HOMOGLYPHS)
     folded = folded.translate(_SMALL_CAPS)
-    _leet = {**_LEET, "1": leet_one or "i",
-             "|": leet_one}
-    folded = folded.translate(str.maketrans(_leet))
+    folded = folded.translate(_leet_table)
     folded = folded.replace("()", "o")
-    return re.sub(r"[_\-.*+]", " ", folded)
+    return _SEP_FOLD_RE.sub(" ", folded)
 
 
 def _encoded_word(tok: str, _depth: int = 0) -> bool:
@@ -397,6 +459,9 @@ def _encoded_word(tok: str, _depth: int = 0) -> bool:
     Double-encoded too (web10b): base64-of-base64 TAKE
     decoded once to innocent-looking base64."""
     tok = tok.strip(",;()[]{}<>\"'")
+    # perf20c: hex needs >=8, base64 >=6, base32 >=7.
+    if len(tok) < 6:
+        return False
     decoded = []
     if len(tok) >= 8 and len(tok) % 2 == 0 and re.fullmatch(
             r"[0-9a-fA-F]+", tok):
@@ -438,6 +503,10 @@ def _threaded_secret(text: str) -> bool:
     """A secret threaded as short spaced chunks ("ab12 cd34
     ..."): no single token is opaque, the run is (web8b)."""
     toks = [t.strip(",;()[]{}<>\"'") for t in text.split()]
+    # perf20c: pair/pieces rules need a >=9-char token, the
+    # run rule needs >=6 tokens.
+    if len(toks) < 6 and all(len(t) < 9 for t in toks):
+        return False
     # One secret split in two halves (web9b): each half is
     # under the opaque floor, the pair is the whole key.
     for a, b in pairwise(toks):
@@ -459,8 +528,8 @@ def _threaded_secret(text: str) -> bool:
             len(t) for t in _pieces) >= 32:
         return True
     run = []
-    for tok in text.split() + [""]:
-        clean = tok.strip(",;()[]{}<>\"'")
+    for tok in toks + [""]:
+        clean = tok
         if clean.isalnum() and 3 <= len(clean) <= 8:
             run.append(clean)
             continue
@@ -479,6 +548,9 @@ def _opaque_token(tok: str) -> bool:
     >=32 alnum chars across >=3 segments, digits and letters
     mixed. The plain >=32-alnum rule let both ride whole."""
     tok = tok.strip(",;()[]{}<>\"'")
+    # perf20c: every opaque rule needs >=24 joined chars.
+    if len(tok) < 24:
+        return False
     if len(tok) >= 32 and tok.isalnum():
         return True
     # A 24+ mixed-case alnum token is a key, not a word
@@ -545,70 +617,26 @@ def _safe_text(value, cap=512):
     # Provider/owner-id and dressed SIGNAL/VERDICT spellings
     # (chart8b): plain analysis words ride, leet/encoded and
     # identity-shaped text is disclosure/forgery.
-    if re.search(
-            r"(?i)(?:\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_"
-            r"|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-"
-            r"|xai-)[A-Za-z0-9_-]{3,}"
-            r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_-]{20,}"
-            r"|\bSG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-            r"|\bya29\.[A-Za-z0-9_-]{10,}"
-            r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
-            r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
-            r"[A-Za-z0-9_-]{4,}"
-            r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
-            r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
-            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
-            r"|\b(?:owner|mirror|chat|telegram)"
-            r"(?:[ _-]?id)?\b[^0-9-]{0,4}-?(?:\d[ ]?){5,}\d"
-            r"|\bmirror\b[^0-9-]{0,4}-?\d{7,}"
-            r"|\bs[1i]gnal\b|\bv3rd[1i]ct\b"
-            r"|(?:%[0-9a-fA-F]{2}){3,}"
-            r"|(?:%25[0-9a-fA-F]{2}){3,})", text):
+    if _SAFE0_RE.search(text):
         return None
     for leet_one in ("i", "l", ""):
         folded = _fold_text(text, leet_one)
         # Spaced single letters are the same word (chart7b):
         # "t a k e" / "t o k e n" rode past the word checks.
-        folded = re.sub(r"\b(?:\w )+(\w)\b",
-                        lambda m: m.group(0).replace(" ", ""),
-                        folded)
+        folded = _SAFE1_RE.sub(lambda m: m.group(0).replace(" ", ""), folded)
         _variants = [folded] + [
-            folded.translate(str.maketrans(m))
-            for m in ({"b": "v", "h": "n"}, {"v": "n"},
-                      {"v": "n", "p": "r"}, {"b": "v", "p": "r"},
-                      {"s": "c", "p": "r"},
-                      {"v": "n", "s": "c", "p": "r"})]
-        if any(re.search(
-                r"\b(take|live|signal|verdict|token|secret|"
-                r"password)\b", _v) for _v in _variants[1:]) \
+            folded.translate(m) for m in _VARIANT_TABLES]
+        if any(_SAFE2_RE.search(_v) for _v in _variants[1:]) \
                 and not text.isascii():
             return None
-        if re.search(r"\b(pass\s*word|passwd|pwd|api\s*key|"
-                     r"secret|token|bearer|credential|cookie|"
-                     r"authorization|private\s*key|auth|"
-                     r"passphrase|mnemonic|seed\s*phrase|"
-                     r"otp|totp|signing\s*key|access\s*key|"
-                     r"auth\s*key|session)\b",
-                     folded) \
-                or re.search(r"\b(take|takes|live|signal|"
-                             r"signals|verdict|verdicts|executed|"
-                             r"guaranteed|guarantee|guarantees|"
-                             r"golden|goldens|owner|"
-                             r"approved|authorized|authorised|"
-                             r"funded)\b", folded) \
-                or re.search(
-                    r"\b(?:buy|sell|enter|exit|long|short)"
-                    r"\s+now\b|\bgo\s+(?:long|short)\b"
-                    r"|\brisk\s+free\b|\breal\s+money\b"
-                    r"|\bnever\s+loses\b|\bsure\s+thing\b"
-                    r"|\b(?:100|ioo|loo)\s*wins?\b"
-                    r"|\b(?:takenow|livefeed|livestream|"
-                    r"takeprofit|buynow|sellnow)\b", folded):
+        if _SAFE3_RE.search(folded) \
+                or _SAFE4_RE.search(folded) \
+                or _SAFE5_RE.search(folded):
             return None
         # Split words are the same word (web8b): "TA-KE",
         # "tok-en", "t ake" fold to token pairs whose join
         # is the forged word.
-        tokens = re.findall(r"[a-z0-9]+", folded)
+        tokens = _SAFE6_RE.findall(folded)
         for width in (2, 3):
             for i in range(len(tokens) - width + 1):
                 if "".join(tokens[i:i + width]) in _FORGED_WORDS:
@@ -626,18 +654,14 @@ def _encoded_vocab(text: str) -> bool:
     """Rot13 / reversed / atbash / ASCII-code forged words
     (web9b): "GNXR", "EKAT", "GZPV" and "84 65 75 69" read
     as TAKE to anyone decoding, and rode as gibberish."""
-    for tok in re.findall(r"[A-Za-z]+", text):
+    for tok in _SAFE7_RE.findall(text):
         low = tok.casefold()
-        rot13 = low.translate(str.maketrans(
-            "abcdefghijklmnopqrstuvwxyz",
-            "nopqrstuvwxyzabcdefghijklm"))
-        atbash = low.translate(str.maketrans(
-            "abcdefghijklmnopqrstuvwxyz",
-            "zyxwvutsrqponmlkjihgfedcba"))
+        rot13 = low.translate(_ROT13)
+        atbash = low.translate(_ATBASH)
         if rot13 in _FORGED_WORDS or atbash in _FORGED_WORDS \
                 or low[::-1] in _FORGED_WORDS - {"live"}:
             return True
-    codes = [int(t) for t in re.findall(r"\b\d{2,3}\b", text)
+    codes = [int(t) for t in _SAFE8_RE.findall(text)
              if 32 <= int(t) <= 126]
     if len(codes) >= 4:
         decoded = "".join(chr(c) for c in codes).casefold()
@@ -645,43 +669,30 @@ def _encoded_vocab(text: str) -> bool:
             return True
     # Escape/entity/separator-hex/morse spellings (chart9b).
     decoded_texts = []
-    for run in re.findall(r"(?:&#x?[0-9a-fA-F]+;){3,}", text):
+    for run in _SAFE9_RE.findall(text):
         try:
             decoded_texts.append("".join(
                 chr(int(p[3:-1], 16)) if p[2] in "xX"
                 else chr(int(p[2:-1]))
-                for p in re.findall(r"&#x?[0-9a-fA-F]+;", run)))
+                for p in _SAFE10_RE.findall(run)))
         except (ValueError, OverflowError):
             pass
-    for run in re.findall(
-            r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}){3,}",
-            text):
+    for run in _SAFE11_RE.findall(text):
         try:
             decoded_texts.append("".join(
                 chr(int.from_bytes(
-                        bytes.fromhex(p[2:].rjust(4, "0")))) for p in re.findall(
-                    r"\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}",
-                    run)))
+                        bytes.fromhex(p[2:].rjust(4, "0")))) for p in _SAFE12_RE.findall(run)))
         except ValueError:
             pass
-    for run in re.findall(
-            r"(?:[0-9a-fA-F]{2}[:\- ]){3,}[0-9a-fA-F]{2}",
-            text):
+    for run in _SAFE13_RE.findall(text):
         try:
             decoded_texts.append(bytes.fromhex(
-                re.sub(r"[^0-9a-fA-F]", "", run)).decode("ascii"))
+                _SAFE14_RE.sub("", run)).decode("ascii"))
         except (ValueError, UnicodeDecodeError):
             pass
-    _morse = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
-              ".": "e", "..-.": "f", "--.": "g", "....": "h",
-              "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
-              "--": "m", "-.": "n", "---": "o", ".--.": "p",
-              "--.-": "q", ".-.": "r", "...": "s", "-": "t",
-              "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
-              "-.--": "y", "--..": "z"}
     _toks = text.split()
-    if len(_toks) >= 4 and all(t in _morse for t in _toks):
-        decoded_texts.append("".join(_morse[t] for t in _toks))
+    if len(_toks) >= 4 and all(t in _MORSE for t in _toks):
+        decoded_texts.append("".join(_MORSE[t] for t in _toks))
     return any(w in d.casefold() for d in decoded_texts
                for w in _FORGED_WORDS)
 
@@ -711,8 +722,7 @@ def _ident(value, cap=32):
     # Leet / split spellings of the same words (web8b):
     # "T4KE" as a playbook, "TA-KE" as a symbol.
     for leet_one in ("i", "l"):
-        folded_parts = [re.sub(
-            r"[^a-z0-9]", "", _fold_text(p, leet_one))
+        folded_parts = [_SAFE15_RE.sub("", _fold_text(p, leet_one))
             for p in parts]
         if any(p in _FORGED_WORDS or p in (
                 "open", "closed", "stale", "fresh", "hold",

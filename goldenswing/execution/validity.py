@@ -673,9 +673,60 @@ _SECRET_RE = re.compile(
     r"|-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[^-]*")
 
 
+#: Substrings every _SECRET_RE alternative needs (perf20b):
+#: keyword/basic/prefix/JWT/BEGIN alternatives each contain
+#: one of these (case-insensitively); the base64-padding
+#: alternative needs "="; the 32+ hex alternative needs a
+#: whitespace token at least 32 long.  A detail with none
+#: of those cannot match the regex — the search itself was
+#: ~17us of every Evidence construction in a QM scan
+#: (4 details per setup per bar).  Anything not proven
+#: free here still runs the full regex.
+_SECRET_TRIGGERS = (
+    "api", "password", "passwd", "secret", "token",
+    "bearer", "session", "cookie", "auth", "basic",
+    "sk-", "ghp_", "github_pat_", "akia", "xox", "eyj",
+    "begin")
+
+
+def _secret_free(detail: str) -> bool:
+    """Sufficient condition for ``not _SECRET_RE.search``:
+    exact, never a guess — a False here only means the
+    caller runs the real regex."""
+    if "=" in detail:
+        return False
+    lower = detail.lower()
+    for trigger in _SECRET_TRIGGERS:
+        if trigger in lower:
+            return False
+    if len(detail) >= 32:
+        for token in detail.split():
+            if len(token) >= 32:
+                return False
+    return True
+
+
+def _clean_identity(v: str) -> bool:
+    """``_clean_text(v) is v`` verdict: no lone surrogates
+    (ASCII fast, else a strict utf-8 encode proves it —
+    lone surrogates are the only str content it refuses)."""
+    if v.isascii():
+        return True
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _detail(v) -> str:
     if type(v) is not str:
         return ""
+    # perf20b: already-clean, secret-free detail is its own
+    # redaction (identical string out).
+    if len(v) <= _MAX_DETAIL and _secret_free(v) \
+            and _clean_identity(v):
+        return v
     # Secret-shaped detail never journals (geo9c: an
     # api_key in evidence detail printed in the kill line).
     return _clean_text(
@@ -841,6 +892,24 @@ def _logit(p: float) -> float:
     return math.log(p / (1.0 - p))
 
 
+def _evidence_fields_sound(name, value, detail, force) -> bool:
+    """Sufficient exact-sound verdict (perf20b): a name in
+    _SOUND_NAMES is its own canonical/clean form by
+    construction, and a secret-free clean detail needs no
+    regex search.  False only means the caller runs the
+    original full check — never a different verdict."""
+    return (type(name) is str and name in _SOUND_NAMES
+            and type(detail) is str
+            and len(detail) <= _MAX_DETAIL
+            and _secret_free(detail)
+            and _clean_identity(detail)
+            and type(value) is float
+            and -1.0 <= value <= 1.0
+            and type(force) is float
+            and -_FORCE_MAX <= force <= _FORCE_MAX
+            and not (name == "age" and (value or force)))
+
+
 @dataclass(frozen=True)
 class Evidence:
     """One signed reading of the current context.
@@ -859,6 +928,11 @@ class Evidence:
     force: float = 0.0
 
     def __post_init__(self) -> None:
+        # perf20b sufficient-sound fast path (see
+        # _evidence_fields_sound); fallthrough is original.
+        if _evidence_fields_sound(self.name, self.value,
+                                  self.detail, self.force):
+            return
         # Fast path: already-sound reading (the live shape) —
         # identical outcome to the validation below.
         if (type(self.name) is str
@@ -918,6 +992,9 @@ def _sound_evidence(ev) -> Evidence:
     properties.  A sound reading passes through identical
     (identity preserved); anything else is rebuilt from its
     stored fields through the validating constructor."""
+    if type(ev) is Evidence and _evidence_fields_sound(
+            ev.name, ev.value, ev.detail, ev.force):
+        return ev
     if type(ev) is Evidence \
             and type(ev.name) is str \
             and ev.name == _canonical_name(ev.name) \
@@ -962,6 +1039,18 @@ DEFAULT_WEIGHTS: dict[str, float] = {
 _DEFAULT_WEIGHTS = MappingProxyType(
     dict(DEFAULT_WEIGHTS))  # geo9c: mutating the private
 # defaults re-weighted every fresh judge
+
+#: Producer names that are already their own canonical and
+#: clean form (perf20b): membership is the whole name check
+#: on the evidence hot path.  Built once from the known
+#: vocabulary + default weights through the real
+#: canonicalizer, so a respelling that folds elsewhere
+#: (age_bars -> age) is simply absent and keeps the
+#: original path.
+_SOUND_NAMES = frozenset(
+    name for name in _KNOWN_NAMES | DEFAULT_WEIGHTS.keys()
+    if _canonical_name(name) == name
+    and _clean_text(name) == name)
 
 
 @dataclass
@@ -1230,6 +1319,38 @@ class ValidityState:
     history: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        # perf20b exact-plain fast path: the QM engine mints
+        # a fresh state per setup per bar (prior/log_odds/
+        # bars only, empty journals).  Every field outcome
+        # below is the original sanitizer's, spelled out for
+        # exact float/int/empty-list inputs; anything else
+        # falls through whole.
+        if type(self) is ValidityState \
+                and type(self.prior) is float \
+                and (type(self.log_odds) is float
+                     or self.log_odds is None) \
+                and type(self.bars_judged) is int \
+                and type(self.last_evidence) is list \
+                and not self.last_evidence \
+                and type(self.last_movers) is list \
+                and not self.last_movers \
+                and type(self.history) is list \
+                and not self.history:
+            prior = self.prior
+            self.prior = (min(0.95, max(0.05, prior))
+                          if math.isfinite(prior)
+                          and 0.0 < prior < 1.0 else 0.6)
+            lo = self.log_odds
+            self.log_odds = (
+                max(-_LOG_ODDS_MAX, min(_LOG_ODDS_MAX, lo))
+                if lo is not None and math.isfinite(lo)
+                else math.log(self.prior / (1.0 - self.prior)))
+            if not 0 <= self.bars_judged <= 10 ** 9:
+                self.bars_judged = 0
+            self.last_evidence = []
+            self.last_movers = []
+            self.history = []
+            return
         self.prior = _prior(self.prior)
         lo = _fin(self.log_odds)
         self.log_odds = (
@@ -1614,10 +1735,265 @@ class Verdict:
                 + (f" — {m['detail']}" if m["detail"] else ""))
 
 
+def _copy_plain_exact(v):
+    """_copy_plain for a flat plain history entry, or the
+    _NOT_PLAIN sentinel (caller keeps the original path)."""
+    if type(v) is not dict or len(v) > 64:
+        return _NOT_PLAIN
+    out = {}
+    for k, val in v.items():
+        if type(k) is not str:
+            return _NOT_PLAIN
+        tv = type(val)
+        if val is None or tv is bool or tv is int:
+            out[k] = val
+        elif tv is float:
+            out[k] = val if math.isfinite(val) else None
+        elif tv is str and _clean_identity(val):
+            out[k] = val
+        else:
+            return _NOT_PLAIN
+    return out
+
+
+_NOT_PLAIN = object()
+
+
+def _evidence_copy(name, value, detail, force) -> Evidence:
+    """Fresh Evidence with already-sound fields: the
+    validating constructor is identity on them, so mint
+    directly (distinct object, identical fields/hash)."""
+    ev = object.__new__(Evidence)
+    object.__setattr__(ev, "name", name)
+    object.__setattr__(ev, "value", value)
+    object.__setattr__(ev, "detail", detail)
+    object.__setattr__(ev, "force", force)
+    return ev
+
+
+def _rejudge_exact(state, evidence, weights):
+    """rejudge for the exact-plain live shape (perf20b), or
+    None to run the original whole.  The QM scan re-judges
+    every alive setup every bar (~1ms/call through the
+    forged-input defenses: weights snapshot rebuild, frozen
+    constants, evidence copies, per-name weight dict scans,
+    mover re-sounding).  Here every input is gated exact —
+    plain state/weights/evidence/history, sound names,
+    secret-free details — so no user code can run mid-judge
+    and each defense's outcome is spelled out directly:
+    identical arithmetic order, state mutation, movers,
+    history entry and verdict detail.  Any gate miss
+    returns None BEFORE any mutation."""
+    if type(state) is not ValidityState \
+            or type(weights) is not EvidenceWeights \
+            or type(evidence) is not list \
+            or len(evidence) > _MAX_EVIDENCE:
+        return None
+    sfields = state.__dict__
+    wfields = weights.__dict__
+    if type(sfields) is not dict or type(wfields) is not dict:
+        return None
+    try:
+        prior_raw = sfields["prior"]
+        lo_raw = sfields["log_odds"]
+        bars_raw = sfields["bars_judged"]
+        history = sfields["history"]
+        stored_w = wfields["weights"]
+    except KeyError:
+        return None
+    if type(prior_raw) is not float \
+            or not (type(lo_raw) is float or lo_raw is None) \
+            or type(bars_raw) is not int \
+            or type(history) is not list \
+            or type(stored_w) is not dict:
+        return None
+    # Weight lookup the snapshot+weight() pair would give:
+    # canonical unique keys (sound names), exact finite
+    # floats clamped to the learning bounds, age voiceless,
+    # absent producer at plain voice 1.0.
+    wmap = {}
+    for k, v in stored_w.items():
+        if type(k) is not str or k not in _SOUND_NAMES \
+                or type(v) is not float \
+                or not math.isfinite(v):
+            return None
+        if k != "age":
+            wmap[k] = max(_WEIGHT_MIN, min(_WEIGHT_MAX, v))
+    # Group sound readings by name (first-occurrence order,
+    # the original by_name insertion order).
+    by_name: dict[str, list] = {}
+    for item in evidence:
+        if type(item) is not Evidence:
+            return None
+        fields = item.__dict__
+        if type(fields) is not dict:
+            return None
+        try:
+            name, value = fields["name"], fields["value"]
+            detail, force = fields["detail"], fields["force"]
+        except KeyError:
+            return None
+        if not _evidence_fields_sound(name, value, detail,
+                                      force):
+            return None
+        by_name.setdefault(name, []).append(
+            (value, detail, force))
+    # History tail copy prepared pre-mutation (the >199
+    # branch copies plain entries; flat exact entries copy
+    # identically, anything else keeps the original).
+    if len(history) > 199:
+        new_history = []
+        for entry in history[-199:]:
+            if type(entry) is dict:
+                copied = _copy_plain_exact(entry)
+                if copied is _NOT_PLAIN:
+                    return None
+                new_history.append(copied)
+            else:
+                new_history.append(entry)
+    else:
+        new_history = history
+    prior0 = (min(0.95, max(0.05, prior_raw))
+              if math.isfinite(prior_raw)
+              and 0.0 < prior_raw < 1.0 else 0.6)
+    pre_lo = (max(-_LOG_ODDS_MAX, min(_LOG_ODDS_MAX, lo_raw))
+              if lo_raw is not None
+              and math.isfinite(lo_raw)
+              else math.log(prior0 / (1.0 - prior0)))
+    bars0 = bars_raw if 0 <= bars_raw <= 10 ** 9 else None
+    merged = []  # (name, value, detail, force), one voice each
+    for name, evs in by_name.items():
+        if len(evs) == 1:
+            value, detail, force = evs[0]
+        else:
+            value = sum(e[0] for e in evs) / len(evs)
+            detail = next((e[1] for e in evs if e[1]), "")
+            force = evs[0][2]
+            best = (abs(force), -force)
+            for e in evs[1:]:
+                key = (abs(e[2]), -e[2])
+                if key > best:
+                    best, force = key, e[2]
+            # The merged Evidence constructor on sound
+            # fields: age zeroed, value clamped, detail and
+            # force already sound.
+            if name == "age":
+                value, force = 0.0, 0.0
+            else:
+                value = max(-1.0, min(1.0, value))
+        merged.append((name, value, detail, force))
+    total_w = 0.0
+    weighted = 0.0
+    force_pos = 0.0
+    force_neg = 0.0
+    movers = []
+    for name, value, detail, force in merged:
+        w = 0.0 if name == "age" else wmap.get(name, 1.0)
+        contrib = w * float(value)
+        total_w += w
+        weighted += contrib
+        f = float(force)
+        if f > 0:
+            force_pos += f
+        else:
+            force_neg += f
+        movers.append({
+            "name": name, "value": round(float(value), 3),
+            "weight": round(w, 3),
+            "contribution": round(contrib + f, 4),
+            "detail": detail})
+    accum = (weighted / math.sqrt(total_w)
+             if total_w > 0 else 0.0)
+    move = _GAIN * accum
+    pos_move = min(_POS_MOVE_MAX, max(move, 0.0) + force_pos)
+    neg_move = min(move, 0.0) + force_neg
+    new_lo = max(-_LOG_ODDS_MAX, min(_LOG_ODDS_MAX, (
+        _DECAY * pre_lo + pos_move + neg_move)))
+    # _sigmoid(pre_lo) on a capped finite log-odds.
+    if pre_lo >= 0:
+        pre_conv = 1.0 / (1.0 + math.exp(-pre_lo))
+    else:
+        e = math.exp(pre_lo)
+        pre_conv = e / (1.0 + e)
+    if pre_conv < _KILL_CONVICTION:
+        new_lo = min(new_lo, pre_lo)  # dead is terminal
+    if new_lo >= 0:
+        conv = 1.0 / (1.0 + math.exp(-new_lo))
+    else:
+        e = math.exp(new_lo)
+        conv = e / (1.0 + e)
+    alive = conv >= _KILL_CONVICTION
+    movers.sort(key=lambda m: -abs(m["contribution"]))
+    # Verdict movers are the _sound_movers transform of the
+    # sorted movers (identity clamps on these exact fields,
+    # age zeroed); state keeps pre-sound dict copies.
+    verdict_movers = []
+    for m in movers:
+        if m["name"] == "age":
+            verdict_movers.append({
+                "name": "age", "value": 0.0, "weight": 0.0,
+                "contribution": 0.0, "detail": m["detail"]})
+        else:
+            verdict_movers.append({
+                "name": m["name"],
+                "value": max(-1.0, min(1.0, m["value"])),
+                "weight": max(0.0, min(4.0, m["weight"])),
+                "contribution": max(
+                    -44.0, min(44.0, m["contribution"])),
+                "detail": m["detail"]})
+    if alive:
+        pos = [m for m in verdict_movers
+               if m["contribution"] > 0]
+        pos.sort(key=lambda m: -m["contribution"])
+        bits = "; ".join(
+            f"{m['name']} {m['value']:+.2f}" for m in pos[:3])
+        detail_text = (f"conviction {conv:.2f} holds"
+                       + (f" on {bits}" if bits
+                          else " (neutral context)"))
+    else:
+        neg = [m for m in verdict_movers
+               if m["contribution"] < 0]
+        neg.sort(key=lambda m: m["contribution"])
+        bits = "; ".join(
+            f"{m['name']} {m['value']:+.2f} "
+            f"(w{m['weight']:.2f})"
+            + (f" — {m['detail']}" if m["detail"] else "")
+            for m in neg[:4])
+        detail_text = (
+            f"conviction collapsed to {conv:.2f} "
+            f"(< {_KILL_CONVICTION}): "
+            f"{bits or 'no single mover — sustained drift'}")
+    new_bars = min(10 ** 9, (bars0 or 0) + 1)
+    object.__setattr__(state, "prior", prior0)
+    object.__setattr__(state, "log_odds", new_lo)
+    object.__setattr__(state, "bars_judged", new_bars)
+    object.__setattr__(
+        state, "last_evidence",
+        [_evidence_copy(*row) for row in merged])
+    object.__setattr__(
+        state, "last_movers", [dict(m) for m in movers])
+    object.__setattr__(state, "history", new_history)
+    new_history.append({
+        "bars_judged": new_bars,
+        "conviction": round(conv, 4),
+        "alive": alive,
+        "top_mover": movers[0]["name"] if movers else None})
+    verdict = object.__new__(Verdict)
+    verdict.conviction = conv
+    verdict.alive = alive
+    verdict.movers = verdict_movers
+    verdict.evidence = [_evidence_copy(*row) for row in merged]
+    verdict.detail = detail_text
+    return verdict
+
+
 def rejudge(state: ValidityState, evidence: list,
             weights: EvidenceWeights) -> Verdict:
     """One bar's re-judgment.  Pure arithmetic, no branches on
     condition names: every reading argues through its weight."""
+    exact = _rejudge_exact(state, evidence, weights)
+    if exact is not None:
+        return exact
     # One producer, one voice: duplicate readings of the same
     # name (producer + caller extra, double gather) average
     # into a single reading instead of amplifying.
