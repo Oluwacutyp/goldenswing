@@ -468,15 +468,36 @@ def _secret_shaped(text) -> bool:
     if plain is None:
         return True
     import base64
+    import codecs
+    import html
     import unicodedata
     import urllib.parse
     norm = unicodedata.normalize("NFKC", plain)
     norm = "".join(c for c in norm
                    if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
-    norm = urllib.parse.unquote(norm)
+    # Encoded spellings are the same token (bt11b): html
+    # entities, literal unicode escapes, repeated percent
+    # encoding, spaced-out, reversed and rot13 labels decode
+    # before the check, or the encoding is the leak.
+    norm = html.unescape(norm)
+    if "\\u" in norm or "\\x" in norm:
+        try:
+            norm = codecs.decode(norm, "unicode_escape")
+        except Exception:  # noqa: BLE001, S110 - undecodable
+            pass
+    for _ in range(3):
+        unq = urllib.parse.unquote(norm)
+        if unq == norm:
+            break
+        norm = unq
     if _SECRET_RE.search(norm) or _LONG_TOKEN_RE.search(norm):
         return True
-    for tok in re.findall(r"[A-Za-z0-9+/=_-]{16,}", norm):
+    squashed = re.sub(r"\s+", "", norm)
+    if _SECRET_RE.search(squashed) \
+            or _SECRET_RE.search(norm[::-1]) \
+            or _SECRET_RE.search(codecs.encode(norm, "rot_13")):
+        return True
+    for tok in re.findall(r"[A-Za-z0-9+/=_-]{16,}", squashed):
         try:
             decoded = base64.b64decode(
                 tok + "=" * (-len(tok) % 4), validate=False)
@@ -507,10 +528,20 @@ def _trade_identity(t: dict, value: float):
     dressed one bare trade as many samples.  The conflict
     signature lets callers drop a duplicated identity whose
     copies disagree instead of cherry-picking by list order."""
+    # Slice facts are part of the conflict signature (bt11b):
+    # copies disagreeing on direction/session/reason/feasible
+    # were resolved first-copy-wins into different slices.
+    facts = tuple(
+        (k, _plain_str(t.get(k)) if isinstance(t.get(k), str)
+         else _fin(t.get(k)) if not isinstance(t.get(k), bool)
+         else t.get(k))
+        for k in ("direction", "session", "killzone", "regime",
+                  "amd_phase", "exit_reason",
+                  "oanda_1unit_feasible") if k in t)
     present = [k for k in ("signal_index", "entry_index",
                            "exit_index") if k in t]
     if not present:
-        return (("bare", value), None, (value, None))
+        return (("bare", value), None, (value, None, facts))
     sig_i = _index_key(t.get("signal_index"))
     ent_i = _index_key(t.get("entry_index"))
     exit_i = _index_key(t.get("exit_index")) \
@@ -521,7 +552,7 @@ def _trade_identity(t: dict, value: float):
                 or exit_i - sig_i > 1_000_000)):
         return None
     order = exit_i if exit_i is not None else ent_i
-    return (("id", sig_i, ent_i), order, (value, exit_i))
+    return (("id", sig_i, ent_i), order, (value, exit_i, facts))
 
 
 def _index_key(value) -> int | None:
@@ -1019,7 +1050,10 @@ def _check_summary(s, risk_money=None) -> dict:
     elif math.isinf(pf):
         # Wins beside zero-R trades only: without zero_r
         # accounting the non-wins could be hidden losses.
-        if total <= 0 or dd > tol or zero_r != n - wins:
+        # Each win > epsilon (bt11b): an epsilon total is
+        # zero-R dressing, not a winning slice.
+        if total <= wins * _EPS_R or dd > tol \
+                or zero_r != n - wins:
             raise ValueError("report summary pf inf with losses")
     else:
         if pf == 0.0 or (pf < 1.0 and total >= 0) \
@@ -1037,6 +1071,8 @@ def _check_summary(s, risk_money=None) -> dict:
             # a DD below that is geometry no sequence produces
             # (bt10b: PF2/+5R/5 losses beside DD 0 printed).
             if gross_win > wins * MAX_R + tol \
+                    or gross_win <= wins * _EPS_R \
+                    or gross_loss <= _EPS_R \
                     or gross_loss > neg_cap * MAX_R + tol \
                     or dd > gross_loss + tol \
                     or (neg_cap > 0
@@ -1075,6 +1111,25 @@ def _check_subset(summary: dict, sub: dict, label: str) -> None:
             or summary["wins"] - sub["wins"] > rest \
             or abs(summary["total_R"] - sub["total_R"]) \
             > rest * MAX_R + 1e-6 * max(1.0, abs(summary["total_R"])):
+        raise ValueError(f"report {label} is not a subset of ALL")
+    # Gross bounds (bt11b): a subset cannot carry more than
+    # the book's gross win, nor less than its gross loss —
+    # MAX_R remainder capacity alone let a +100R feasible
+    # slice sit inside a +2R/PF2 book (gross win 4R).
+    pf = summary.get("profit_factor")
+    total = summary["total_R"]
+    if pf == float("inf"):
+        gross_win, gross_loss = total, 0.0
+    elif pf == 0.0:
+        gross_win, gross_loss = 0.0, -total
+    elif pf is not None and pf != 1.0:
+        gross_loss = abs(total) / abs(pf - 1.0)
+        gross_win = pf * gross_loss
+    else:
+        return              # PF 1: gross magnitude free
+    tol = 1e-6 * max(1.0, gross_win, gross_loss)
+    if sub["total_R"] > gross_win + tol \
+            or sub["total_R"] < -gross_loss - tol:
         raise ValueError(f"report {label} is not a subset of ALL")
 def _row(label: str, s: dict) -> str:
     s = _check_summary(s)

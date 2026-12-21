@@ -1245,6 +1245,15 @@ def _plain_geometry(p: dict) -> bool:
     if p["has_reason"] and p["reason"] not in (
             "target", "stop", "timeout", "trail", "partial"):
         return False  # forged/respelled exit vocabulary
+    # Exit-reason/R geometry (bt11b, family parity): a stop exit
+    # at +5R / target exit at -5R is no simulator outcome here;
+    # banked-leg slack mirrors summarize_family (stop <= +0.5R
+    # after a partial, target/partial >= -1R after costs).
+    if p["r"] is not None and (
+            (p["reason"] == "stop" and p["r"] > 0.5)
+            or (p["reason"] in ("target", "partial")
+                and p["r"] < -1.0)):
+        return False
     for value in p["flags"].values():
         if value is not _MISSING and not isinstance(value, bool):
             return False
@@ -1316,7 +1325,9 @@ def _plain_sig(p: dict):
     on outcome facts are unmeasured, never cherry-picked by
     list order (bt10b)."""
     return (p["exit"], p["r"], p["score"], p["direction"],
-            p["reason"])
+            p["reason"], p["kind"],
+            tuple(p["flags"][k] for k in sorted(p["flags"])),
+            _pos(p["tp1_price"]), _pos(p["tp2_price"]))
 
 
 def _outcome_key(o):
@@ -1647,15 +1658,95 @@ def _pf_coherent(n: int, win_rate: float, avg_r: float, pf) -> bool:
             or (pf_f < 1.0 and avg_r < -tol)
             or (pf_f == 1.0 and abs(avg_r) <= tol)):
         return False
-    if pf_f in (0.0, 1.0):
-        return pf_f == 1.0 or avg_r < 0
+    wins_i = round(wins)
+    if pf_f == 1.0:
+        # Gross win == gross loss, each win > epsilon (bt11b).
+        return wins_i > 0 and n - wins_i > 0
+    if pf_f == 0.0:
+        return avg_r < 0
     # Gross geometry (bt9b): PF a hair above 1 on a huge avg R
-    # implies gross wins beyond wins x MAX_ABS_R.
+    # implies gross wins beyond wins x MAX_ABS_R.  Epsilon gross
+    # (bt11b): PF 1e12 on +5R implies a gross loss of 5e-12R —
+    # no loss trade exists, PF would be inf; each win > _EPS_R
+    # and at least one loss < -_EPS_R.
     total = avg_r * n
     gross_loss = abs(total) / abs(pf_f - 1.0)
-    wins_i = round(wins)
     return pf_f * gross_loss <= wins_i * MAX_ABS_R * (1 + 1e-6) \
-        and gross_loss <= (n - wins_i) * MAX_ABS_R * (1 + 1e-6)
+        and gross_loss <= (n - wins_i) * MAX_ABS_R * (1 + 1e-6) \
+        and pf_f * gross_loss > wins_i * _EPS_R \
+        and gross_loss > _EPS_R
+
+
+def _book_geometry_ok(count, win_rate, pf, avg_r, return_pct,
+                      max_dd_pct, sharpe) -> bool:
+    """DD/return/Sharpe bounds implied by PF/win/avg (bt11b).
+
+    Present fields only (None = absent, partial books stay
+    measurable): gross win/loss follow from PF and total R.
+    Drawdown is at least the largest implied loss's equity drop
+    and at most the whole gross loss concentrated in one trade;
+    return is at least the concentrated-extremes product (log
+    concavity: one big win, one big loss, rest epsilon/zero);
+    Sharpe is bounded by the minimum std the win/loss groups
+    imply and by book_metrics' std floor, at the maximum
+    trades-per-year its years floor allows.  PF 1 leaves gross
+    magnitude free, so only the Sharpe floor bound applies."""
+    if not count or count < 1:
+        return True
+    pf_inf = pf == float("inf")
+    pf_f = None if pf_inf else _fin(pf)
+    if sharpe is not None and avg_r is not None and sharpe != 0.0:
+        floor = 1e-6 * max(1.0, abs(avg_r))
+        if abs(sharpe) > abs(avg_r) / floor \
+                * math.sqrt(366.0 * count) * (1 + 1e-6):
+            return False    # epsilon avg minting Sharpe
+    if win_rate is None or avg_r is None or pf is None \
+            or (not pf_inf and pf_f is None):
+        return True
+    wins = round(win_rate * count / 100.0)
+    neg = count - wins
+    total = avg_r * count
+    if pf_inf:
+        gross_win, gross_loss = total, 0.0
+    elif pf_f == 0.0:
+        gross_win, gross_loss = 0.0, -total
+    elif pf_f == 1.0:
+        return True         # gross magnitude unconstrained
+    else:
+        gross_loss = abs(total) / abs(pf_f - 1.0)
+        gross_win = pf_f * gross_loss
+    tol = 1e-6
+    if max_dd_pct is not None and neg > 0 and gross_loss > 0:
+        dd_lo = min(100.0, gross_loss / neg)
+        dd_hi = min(100.0, gross_loss)
+        if max_dd_pct < dd_lo * (1 - tol) - tol \
+                or max_dd_pct > dd_hi * (1 + tol) + tol:
+            return False
+    if return_pct is not None:
+        # Concentrated extremes minimize the equity product.
+        win_conc = max(0.0, gross_win - max(0, wins - 1) * _EPS_R) \
+            if wins else 0.0
+        loss_conc = max(0.0, gross_loss
+                        - max(0, neg - 1) * _EPS_R) if neg else 0.0
+        factor = (1.0 + RISK_PCT * win_conc) \
+            * max(0.0, 1.0 - RISK_PCT * loss_conc)
+        ret_lo = (factor - 1.0) * 100.0
+        if return_pct < ret_lo - tol * max(1.0, abs(ret_lo)):
+            return False
+        if pf_f == 0.0 and max_dd_pct is not None and abs(
+                max_dd_pct + return_pct) > tol * max(
+                    1.0, abs(return_pct)):
+            return False    # no wins: DD is exactly -return
+    if sharpe is not None and sharpe != 0.0 and count >= 2:
+        a = gross_win / wins if wins else 0.0
+        b = gross_loss / neg if neg else 0.0
+        pop_var = (wins * (a - avg_r) ** 2
+                   + neg * (b + avg_r) ** 2) / count
+        std_min = math.sqrt(pop_var * count / (count - 1))
+        if std_min > 0 and abs(sharpe) > abs(avg_r) / std_min \
+                * math.sqrt(366.0 * count) * (1 + tol):
+            return False
+    return True
 
 
 def _check_book_dict(b, cap: int, hold_cap: float = MAX_HOLD_BARS) -> dict:
@@ -1709,6 +1800,15 @@ def _check_book_dict(b, cap: int, hold_cap: float = MAX_HOLD_BARS) -> dict:
                     and vals["max_dd_pct"] == 0.0) \
                 or (vals["avg_r"] < -_EPS_R
                     and vals["max_dd_pct"] == 0.0):
+            raise ValueError("backtest report book forged")
+        if not _book_geometry_ok(
+                trades, vals["win_rate"], plain["pf"],
+                vals["avg_r"], vals["return_pct"],
+                vals["max_dd_pct"], vals["sharpe"]):
+            raise ValueError("backtest report book forged")
+        # avg_hold is a mean of integer holds (bt11b).
+        if abs(vals["avg_hold"] * trades
+               - round(vals["avg_hold"] * trades)) > 1e-6:
             raise ValueError("backtest report book forged")
         mean_factor = 1.0 + RISK_PCT * vals["avg_r"]
         if mean_factor > 0:
@@ -2128,6 +2228,24 @@ def _check_result2(r) -> BacktestResult2:
             or shadow["cont_gte60"]["n"] \
             > shadow["continuation"]["n"]:
         raise ValueError("backtest report2 gte60 slices forged")
+    # Bands partition the same shadow book (bt11b): weighted
+    # band avg R must recompose shadow-all, and a gte60 subset
+    # cannot be richer than its whole beyond the remainder's
+    # MAX_ABS_R capacity (wins likewise).
+    _weighted(common["bands"], _all["n"], _all["avg_r"], "bands")
+    for _whole, _sub in (("sweep_reversal", "sweep_gte60"),
+                         ("continuation", "cont_gte60")):
+        whole, sub = shadow[_whole], shadow[_sub]
+        rest = whole["n"] - sub["n"]
+        whole_wins = round(whole["win_rate"] * whole["n"] / 100.0)
+        sub_wins = round(sub["win_rate"] * sub["n"] / 100.0)
+        if sub_wins > whole_wins \
+                or whole_wins - sub_wins > rest \
+                or abs(whole["n"] * whole["avg_r"]
+                       - sub["n"] * sub["avg_r"]) \
+                > rest * MAX_ABS_R + 1e-6 * max(
+                    1.0, abs(whole["n"] * whole["avg_r"])):
+            raise ValueError("backtest report2 gte60 slices forged")
     _primary_book = common["books"][common["primary_threshold"]]
     _weighted([book_slices[k] for k in ("long", "short")],
               primary_trades, _primary_book["avg_r"], "book")
@@ -2149,6 +2267,8 @@ def _check_result2(r) -> BacktestResult2:
             raise ValueError("backtest report2 exit behaviour forged")
         exit_mix[k] = value
     if sum(exit_mix.values()) > 100.0 + 1e-6 \
+            or (primary_trades > 0
+                and abs(sum(exit_mix.values()) - 100.0) > 1e-6) \
             or (primary_trades == 0
                 and (any(exit_mix.values()) or partial != 0.0)):
         raise ValueError("backtest report2 exit behaviour forged")

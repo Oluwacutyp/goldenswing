@@ -54,7 +54,7 @@ _GRAN_MINUTES = {"S5": 5 / 60, "S10": 10 / 60, "S15": 0.25,
 #: Interior gap above this is a data hole, not calendar
 #: (native loader's HOLE_DAYS doctrine).
 _HOLE = pd.Timedelta(days=14)
-#: Plausible median-close scale per instrument family (the
+#: Plausible per-bar price scale per instrument family (the
 #: modes bands, widened for gold): EUR-scale XAU_USD or
 #: gold-scale EUR_USD is a foreign instrument served under
 #: this identity (data10a).  Unknown families unjudged.
@@ -75,8 +75,12 @@ def _scale_ok(df: pd.DataFrame, instrument: str) -> bool:
         if compact.startswith(prefix):
             if not len(df) or "close" not in df.columns:
                 return False
-            return band[0] <= float(
-                df["close"].median()) <= band[1]
+            # Every close, not the median: a bimodal foreign
+            # splice has a gold median and is still foreign
+            # tape under this identity (data11a).
+            values = df["close"].to_numpy(dtype=float)
+            return bool(((values >= band[0])
+                         & (values <= band[1])).all())
     return True
 
 
@@ -261,6 +265,19 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
             minutes=_GRAN_MINUTES[granularity]) <= end_ts]
     if start_ts is not None:
         out = out[out.index >= start_ts]
+    # Interior hole beyond calendar: two clusters split by
+    # a 90-day gap are not the claimed range's tape, however
+    # clean their median spacing is (data11a; the cache path
+    # already refused holed caches).  The bound scales with
+    # the granularity so MN1/W1 calendars stay honest.
+    if len(out) > 1:
+        hole = max(_HOLE, pd.Timedelta(
+            minutes=2.5 * _GRAN_MINUTES[granularity]))
+        gaps = out.index[1:] - out.index[:-1]
+        if bool(len(gaps) and gaps.max() > hole):
+            raise ValueError(
+                f"OANDA returned holed bars for {instrument} "
+                f"{granularity} — interior gap refused")
     if not _spacing_proves(out, granularity):
         raise ValueError(
             f"OANDA returned bars whose spacing does not prove "

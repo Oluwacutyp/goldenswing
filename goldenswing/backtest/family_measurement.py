@@ -259,7 +259,14 @@ def summarize_family(rows) -> dict:
     two.  Empty input aggregates to zeros, never a guess."""
     import math
 
-    from .harness import _fin, _int_ok, _plain_dict, _plain_items
+    from .harness import (
+        _fin,
+        _int_ok,
+        _plain_dict,
+        _plain_items,
+        _vocab_key,
+    )
+    from .mtf12 import _secret_shaped
     items = _plain_items(rows)
     if items is None:
         items = []  # forged/lying container: stored rows only
@@ -272,8 +279,11 @@ def summarize_family(rows) -> dict:
             continue
         seen_ids.add(id(r))
         r = _plain_dict(r)  # stored snapshot, no flipping get()
-        if r is None:
-            continue
+        if r is None or len({_vocab_key(k) for k in r}) != len(r):
+            continue       # respelled twin key: ambiguous row
+        if isinstance(r.get("playbook"), str) \
+                and _secret_shaped(r["playbook"]):
+            continue       # secret label is not a family name
         # Identity is required, exact and consistent: a row with
         # no playbook/signal/entry identity (or a respelled
         # "1" signal, entry not signal+1, exit before entry,
@@ -306,7 +316,7 @@ def summarize_family(rows) -> dict:
                 or not isinstance(r.get("tp1_reached"), bool) \
                 or not isinstance(r.get("tp2_reached"), bool) \
                 or (r["tp2_reached"] and not r["tp1_reached"]) \
-                or (r["tp1_reached"] and vals["mfe_r"] <= 1e-9) \
+                or (r["tp1_reached"] and vals["mfe_r"] <= 1e-6) \
                 or (r["exit_reason"] in ("target", "partial")
                     and (vals["mfe_r"] <= 1e-9
                          or vals["realized_r"] < -1.0)) \

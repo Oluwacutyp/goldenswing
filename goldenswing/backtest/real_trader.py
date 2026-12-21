@@ -66,8 +66,10 @@ from .harness import (
     _risk_ok,
 )
 from .mtf12 import (
+    _EPS_R,
     MAX_R,
     TF_MINUTES,
+    _check_subset,
     _closed_pos,
     _frame_duration,
     _secret_shaped,
@@ -1060,7 +1062,8 @@ def _report_slice(s) -> dict:
         if pf != 0.0 or total > tol or abs(dd + total) > tol:
             raise ValueError("report no-win geometry forged")
     elif math.isinf(pf):
-        if total <= 0 or dd > tol or zero_r != n - wins:
+        if total <= wins * _EPS_R or dd > tol \
+                or zero_r != n - wins:
             raise ValueError("report PF inf with losses")
     else:
         if pf == 0.0 or (pf < 1.0 and total >= 0) \
@@ -1073,7 +1076,9 @@ def _report_slice(s) -> dict:
                 raise ValueError("report drawdown forged")
         else:
             gross_loss = abs(total) / abs(pf - 1.0)
-            if pf * gross_loss > wins * MAX_R + tol \
+            if pf * gross_loss <= wins * _EPS_R \
+                    or gross_loss <= _EPS_R \
+                    or pf * gross_loss > wins * MAX_R + tol \
                     or gross_loss > neg_cap * MAX_R + tol \
                     or dd > gross_loss + tol \
                     or (neg_cap > 0
@@ -1188,18 +1193,23 @@ def format_report(result: dict) -> str:
                 > 1e-6 * max(1.0, abs(summary["dollar_pnl"])):
             raise ValueError(
                 f"report {_group} does not partition ALL")
-    if result["feasible_1unit"]["total_trades"] \
-            > summary["total_trades"]:
-        raise ValueError("feasible slice exceeds ALL")
+    # A feasible subset richer than the book (bt11b): counts,
+    # wins, remainder capacity and gross win/loss bounds.
+    _check_subset(summary, result["feasible_1unit"], "feasible")
     if "blocked_summary" in result \
             and "blocked_by_direction" in result:
         blocked = result["blocked_summary"]
         grp = result["blocked_by_direction"]
         if sum(v["total_trades"] for v in grp.values()) \
-                != blocked["total_trades"] or abs(
+                != blocked["total_trades"] \
+                or sum(v["wins"] for v in grp.values()) \
+                != blocked["wins"] or abs(
                 sum(v["total_R"] for v in grp.values())
                 - blocked["total_R"]) \
-                > 1e-6 * max(1.0, abs(blocked["total_R"])):
+                > 1e-6 * max(1.0, abs(blocked["total_R"])) or abs(
+                sum(v["dollar_pnl"] for v in grp.values())
+                - blocked["dollar_pnl"]) \
+                > 1e-6 * max(1.0, abs(blocked["dollar_pnl"])):
             raise ValueError("blocked slices do not partition")
     # Veto/count coherence (bt8c): a report claiming 999 vetoed
     # setups beside empty rejects, blocked trades beyond the

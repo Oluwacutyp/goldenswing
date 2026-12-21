@@ -120,9 +120,33 @@ def frame_content_key(frame, columns=None) -> str | None:
     or None when the frame cannot be hashed — the caller then
     computes fresh and caches nothing."""
     try:
-        if frame is None or not isinstance(frame, pd.DataFrame):
+        # Exact types only (data11a): a DataFrame/Index
+        # subclass whose getters claim honest content over
+        # stored junk (or flip between check and read) must
+        # not mint the honest frame's cache key — no key,
+        # compute fresh.  Lying column labels likewise.
+        if type(frame) is not pd.DataFrame \
+                or type(frame.columns) is not pd.Index \
+                or type(frame.index) not in (
+                    pd.Index, pd.DatetimeIndex, pd.RangeIndex,
+                    pd.MultiIndex):
             return None
-        wanted = None if columns is None else set(columns)
+        if any(type(c) not in (str, int)
+               for c in frame.columns):
+            return None
+        if frame.index.name is not None \
+                and type(frame.index.name) not in (str, int):
+            return None
+        if frame.columns.name is not None \
+                and type(frame.columns.name) not in (str, int):
+            return None
+        if columns is None:
+            wanted = None
+        else:
+            cols = list(columns)
+            if any(type(c) not in (str, int) for c in cols):
+                return None
+            wanted = set(cols)
         h = hashlib.blake2b(digest_size=16)
         _update(h, "shape", repr(frame.shape).encode("utf-8"))
         index = frame.index
@@ -132,6 +156,10 @@ def frame_content_key(frame, columns=None) -> str | None:
         # Resolution: asi8 is in resolution units — a 2023
         # second-resolution frame collided with a 1970 ns one.
         _update(h, "index-dtype", str(index.dtype).encode("utf-8"))
+        _update(h, "index-name",
+                repr(index.name).encode("utf-8"))
+        _update(h, "columns-name",
+                repr(frame.columns.name).encode("utf-8"))
         _update(h, "index", _index_bytes(index))
         seen = set()
         # perf17b: iloc[:, pos] per column was a dominant
@@ -162,10 +190,13 @@ def frames_content_key(frames: dict) -> str | None:
     and empty frames are distinct markers; any present frame
     that cannot be hashed voids the key (None = do not cache)."""
     try:
-        if not isinstance(frames, dict):
+        # Exact dict, exact plain timeframe keys (data11a):
+        # dict/lying-key dress is claimed identity, no key.
+        if type(frames) is not dict \
+                or any(type(tf) is not str for tf in frames):
             return None
         h = hashlib.blake2b(digest_size=16)
-        for tf in sorted(frames, key=str):
+        for tf in sorted(frames):
             frame = frames[tf]
             if frame is None:
                 _update(h, f"tf:{tf!r}", b"none")
@@ -185,7 +216,16 @@ def arrays_content_key(*arrays) -> str | None:
     try:
         h = hashlib.blake2b(digest_size=16)
         for i, arr in enumerate(arrays):
+            # Plain numeric arrays/lists only (data11a):
+            # numeric strings and lying float subclasses in
+            # an object array are claimed measurements —
+            # float() read them at their claimed value and
+            # minted the honest array's key.
+            if type(arr) not in (list, tuple, np.ndarray):
+                return None
             raw = np.asarray(arr)
+            if raw.dtype.kind not in "fiub":
+                return None
             if np.iscomplexobj(raw):
                 return None  # float() silently dropped imag
             a = np.asarray(arr, dtype=float)

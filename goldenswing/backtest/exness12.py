@@ -290,9 +290,12 @@ def _summarize_dollar(trades: list[dict]) -> dict:
             "avg_win": float(math.fsum(wins) / len(wins)) if wins else 0.0,
             "avg_loss": float(math.fsum(losses) / len(losses)) if losses else 0.0,
             "profit_factor": float(pf), "max_drawdown_dollar": float(max_dd),
+            # A losing "target" exit caught no move (bt11b).
             "moves_caught": int(sum(
                 1 for plain, _v in rows
-                if _plain_str(plain.get("exit_reason")) == "target"))}
+                if _v > _EPS_R
+                and _plain_str(plain.get("exit_reason"))
+                == "target"))}
 
 
 def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConfig, *,
@@ -1071,7 +1074,7 @@ def _check_dollar_summary(s) -> dict:
     pf_raw = plain["profit_factor"]
     pf = float("inf") if pf_raw == float("inf") else _fin(pf_raw)
     if n is None or n < 0 or wins is None or not 0 <= wins <= n \
-            or moves is None or not 0 <= moves <= n \
+            or moves is None or not 0 <= moves <= wins \
             or any(v is None for v in vals.values()) \
             or pf is None or pf < 0 \
             or not 0.0 <= vals["win_rate"] <= 100.0 \
@@ -1121,13 +1124,18 @@ def _check_dollar_summary(s) -> dict:
         # inf is all-win (or wins beside zero-PnL trades).
         total = vals["total_pnl"]
         if pf == float("inf"):
-            coherent = wins > 0 and total > 0
+            # No negative trade beyond epsilon (bt11b).
+            coherent = wins > 0 and total > 0 \
+                and vals["avg_loss"] >= -_EPS_R
         elif wins == 0:
             coherent = pf == 0.0 and total <= 0
         elif losses and vals["avg_loss"] < 0:
             expect = (wins * vals["avg_win"]
                       / abs(losses * vals["avg_loss"]))
-            coherent = abs(pf - expect) <= 1e-6 * max(1.0, expect)
+            # Gross loss beyond epsilon (bt11b): PF 5e9 beside
+            # avg_loss -2e-10 has no loss trade in it.
+            coherent = abs(pf - expect) <= 1e-6 * max(1.0, expect) \
+                and losses * abs(vals["avg_loss"]) > _EPS_R
         else:
             coherent = False
         if not coherent:

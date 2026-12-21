@@ -455,7 +455,7 @@ def test_research_compute_drawdown_follows_outcome_order():
 def test_harness_report2_weighted_slices_and_exit_counts():
     from goldenswing.backtest.harness import BacktestResult2, build_report2
     book = {"trades": 2, "win_rate": 50.0, "pf": 2.0,
-            "return_pct": 1.0, "max_dd_pct": 0.5, "sharpe": 0.5,
+            "return_pct": 1.0, "max_dd_pct": 1.0, "sharpe": 0.5,
             "avg_r": 0.5, "avg_hold": 5.0}
     sl = {"n": 2, "win_rate": 50.0, "avg_r": 0.5, "pf": 2.0}
     one = {"n": 1, "win_rate": 100.0, "avg_r": 1.0,

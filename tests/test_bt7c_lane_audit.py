@@ -101,8 +101,9 @@ def _suite(**over):
     results = {}
     for name, _ in CONFIGS:
         results[name] = ValResult(
-            name=name, n_signals=20, book60=_book(), book50=_book(),
-            shadow60={"n": 20, "avg_r": 0.1, "win_rate": 50.0,
+            name=name, n_signals=20, book60=_book(trades=10),
+            book50=_book(trades=10),
+            shadow60={"n": 10, "avg_r": 0.1, "win_rate": 50.0,
                       "pf": 1.5},
             bands=[dict(b) for b in bands], window=window_key(df))
     suite = SuiteResult(

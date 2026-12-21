@@ -205,10 +205,14 @@ def check_data_health(latest_h4_close: datetime | None,
                 "data health unknown: now unreadable",
                 h4_gap_bars=0, d1_stale=True)
         now = parsed_now
+    # A close stamp more than the grid skew in the future
+    # is a forming bar stamped at its future close, not a
+    # closed bar (data11c: +25m off-grid and on-grid future
+    # closes read fresh over a missing close).
     latest_h4_close = _close_or_none(
-        latest_h4_close, now, timedelta(minutes=30))
+        latest_h4_close, now, timedelta(minutes=5))
     latest_d1_close = _close_or_none(
-        latest_d1_close, now, timedelta(minutes=30))
+        latest_d1_close, now, timedelta(minutes=5))
     # A close stamp must sit on a real grid (data10c): a
     # forming bar stamped a minute ago, or a midday stamp
     # dressed as the D1 close, is not a closed bar — it read
@@ -220,16 +224,15 @@ def check_data_health(latest_h4_close: datetime | None,
         pos = (ts.timestamp() - anchor_s) % step_s
         return min(pos, step_s - pos) <= 300
     # A future stamp inside the skew tolerance is a clock
-    # ahead of ours, not a forming bar; a past off-grid
-    # stamp is the forged shape.
-    if latest_h4_close is not None \
-            and latest_h4_close <= now and not (
+    # ahead of ours only when it sits on the grid within
+    # that skew; an off-grid stamp either side of now is
+    # the forged/forming shape (data11c).
+    if latest_h4_close is not None and not (
             _skew(latest_h4_close, H4_SECONDS,
                   _floor_4h(latest_h4_close).timestamp())
             or _skew(latest_h4_close, H4_SECONDS, 0)):
         latest_h4_close = None
-    if latest_d1_close is not None \
-            and latest_d1_close <= now:
+    if latest_d1_close is not None:
         _ny = latest_d1_close.astimezone(
             ZoneInfo("America/New_York"))
         _et_close = _ny.replace(hour=17, minute=0, second=0,
@@ -421,12 +424,12 @@ _SECRET_RE = re.compile(
     r"recovery[._\- ]?phrase|access[._\- ]?code|"
     r"backup[._\- ]?code|verification[._\- ]?code|"
     r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
-    r"hmac|passcode|private|signature|pin|"
+    r"hmac|passcode|private|signature|pin|auth|seed|"
     r"authorization|bearer|credential)[\"']?"
     r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)\S+")
 _SECRET_SPACE_RE = re.compile(
     r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp|"
-    r"hmac|passcode|private|signature)"
+    r"hmac|passcode|private|signature|auth|seed)"
     r"\s+(\S+)")
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s",
@@ -435,7 +438,7 @@ _SECRET_WORDS = {"token", "secret", "password", "passwd",
                  "passphrase", "credential", "authorization",
                  "bearer", "key", "pwd", "otp", "jwt", "mnemonic",
                  "hmac", "passcode", "private", "signature",
-                 "pin"}
+                 "pin", "auth", "seed"}
 _SECRET_SHAPE_RE = re.compile(
     r"(?i:-----BEGIN [A-Z ]*PRIVATE KEY-----)\s*\S+"
     r"|(?:sk-live-|sk-proj-)[A-Za-z0-9_-]{6,}"
@@ -477,9 +480,12 @@ def _fold_leet_tokens(text: str) -> str:
 
 
 
-def _encoded_secret_token(token: str) -> bool:
-    """A base64/hex token decoding to a secret shape is that
-    secret (data10c), never an innocent reason word."""
+def _encoded_secret_token(token: str, depth: int = 0) -> bool:
+    """A base64/hex token decoding (possibly twice, data11c)
+    to a secret shape is that secret, never an innocent
+    reason word."""
+    if depth > 3:
+        return False
     candidates = []
     if re.fullmatch(r"[0-9A-Fa-f]+", token) \
             and len(token) % 2 == 0 and len(token) >= 24:
@@ -503,7 +509,9 @@ def _encoded_secret_token(token: str) -> bool:
                 _SECRET_SHAPE_RE.search(decoded)
                 or re.search(
                     r"(?i)(?:token|secret|password|api[_-]?key|"
-                    r"hmac|passcode)\s*[:=]", decoded)):
+                    r"hmac|passcode|auth|seed)\s*[:=]", decoded)
+                or _encoded_secret_token(
+                    decoded.strip(), depth + 1)):
             return True
     return False
 
@@ -562,6 +570,13 @@ def _clean_reason(value) -> str:
         if unicodedata.category(c) not in ("Cf", "Cs")
         and not unicodedata.category(c).startswith("M"))
     text = _fold_leet_tokens(text.translate(_HOMOGLYPHS))
+    # Spaced-letter secret key (data11c): "t o k e n = ..."
+    # is the same assignment wearing spaces.
+    text = re.sub(
+        r"(?i)\b(?:t\s+o\s+k\s+e\s+n|s\s+e\s+c\s+r\s+e\s+t|"
+        r"p\s+a\s+s\s+s\s+w\s+o\s+r\s+d|a\s+u\s+t\s+h|"
+        r"s\s+e\s+e\s+d)(\s*[:=])",
+        lambda m: m.group(0).replace(" ", ""), text)
     # Encoded/split secret parity with the export modules
     # (data10c): a base64/hex secret shape or "sk live ..."
     # rode the gap reason into the alert and log verbatim.

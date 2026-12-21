@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import zipfile
@@ -56,7 +58,7 @@ from ..alerts.commands import (CommandContext, CommandResult,
                                _atomic_zip_write,
                                _is_hardlinked, _md,
                                _normalize_command_name, _num,
-                               _prepare_out_dir)
+                               _open_dir_fd, _prepare_out_dir)
 from ..alerts.callbacks import _exact_text, _redact_text
 from ..alerts.markup import _clean_text
 from .mt5_config import (EXECUTE_PLAYBOOK_NAMES,
@@ -2119,23 +2121,192 @@ def _plain_dt(dt):
                     tzinfo=dt.tzinfo)
 
 
-def _csv_data_rows(path: Path) -> int:
-    with path.open("rb") as fh:
-        return max(0, sum(1 for _ in fh) - 1)
+def _csv_data_rows(path: Path, dir_fd=None) -> int:
+    """Strict CSV data-row count (data11c): every row must
+    carry the header's field count, the header must not
+    respell a column, no blank/truncated/unterminated row
+    rides — a line count alone accepted a truncated final
+    row and an extra-field row as manifest truth.  Raises
+    ExportAllError on any degenerate shape."""
+    import csv
+    import io
+    if dir_fd is not None:
+        fd = os.open(Path(path).name, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0),
+                     dir_fd=dir_fd)
+        try:
+            chunks = []
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+    else:
+        raw = Path(path).read_bytes()
+    if not raw or not raw.endswith(b"\n") or b"\x00" in raw:
+        raise ExportAllError(
+            f"export CSV {path.name} is empty, unterminated, "
+            "or carries NUL; refusing")
+    try:
+        text = raw.decode("utf-8")
+        rows = list(csv.reader(io.StringIO(text), strict=True))
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise ExportAllError(
+            f"export CSV {path.name} is not strict CSV; "
+            "refusing") from exc
+    if not rows or len(rows[0]) < 2 \
+            or any(not field.strip() for field in rows[0]):
+        raise ExportAllError(
+            f"export CSV {path.name} has no honest header; "
+            "refusing")
+    header = [field.strip().casefold() for field in rows[0]]
+    if len(set(header)) != len(header):
+        raise ExportAllError(
+            f"export CSV {path.name} respells a header "
+            "column; refusing")
+    for row in rows[1:]:
+        if len(row) != len(header):
+            raise ExportAllError(
+                f"export CSV {path.name} carries a truncated "
+                "or extra-field row; refusing")
+    return len(rows) - 1
 
 
-def _verify_manifest_counts(csvs: dict, details) -> None:
+def _verify_manifest_counts(csvs: dict, details,
+                            dir_fd=None) -> None:
     """Manifest counts must match the members actually
     packed: recount every CSV before the ZIP is built."""
     for detail in details:
         if not detail or not detail.get("file"):
             continue
         path = csvs.get(detail["file"])
-        if path is None or _csv_data_rows(path) \
+        if path is None or _csv_data_rows(path, dir_fd) \
                 != detail["count"]:
             raise ExportAllError(
                 f"export manifest count for {detail['file']} "
                 "does not match the packed rows; refusing")
+
+
+def _export_work_dir(out_dir: Path, prefix: str):
+    """(work_path, out_fd, work_fd): private work dir inside
+    the fd-pinned out dir (data11c).  A pre-planted symlinked
+    name is never followed, and an ancestor swapped during
+    the fetch cannot redirect CSV writes, the ZIP pack, or
+    the cleanup into a victim tree.  Non-POSIX keeps the
+    mkdtemp shape with path checks."""
+    if os.name != "posix":
+        return Path(tempfile.mkdtemp(
+            dir=str(out_dir), prefix=prefix)), None, None
+    out_fd = _open_dir_fd(out_dir)
+    try:
+        for _attempt in range(100):
+            name = f"{prefix}{os.urandom(8).hex()}"
+            try:
+                os.mkdir(name, 0o700, dir_fd=out_fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise ExportAllError(
+                "export cannot create a private work dir")
+        work_fd = os.open(
+            name, os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0), dir_fd=out_fd)
+    except BaseException:
+        os.close(out_fd)
+        raise
+    return out_dir / name, out_fd, work_fd
+
+
+def _export_cleanup_work(work: Path, out_fd, work_fd) -> None:
+    """Remove the work dir through its pinned fds only."""
+    if work_fd is None:
+        shutil.rmtree(work, ignore_errors=True)
+        return
+    try:
+        os.lseek(work_fd, 0, os.SEEK_SET)
+        for name in os.listdir(work_fd):
+            try:
+                os.unlink(name, dir_fd=work_fd)
+            except OSError:
+                pass
+    finally:
+        os.close(work_fd)
+        try:
+            os.rmdir(work.name, dir_fd=out_fd)
+        except OSError:
+            pass
+        os.close(out_fd)
+
+
+def _work_open_write(work_fd, name: str, first: bool):
+    """CSV target opened inside the pinned work dir: a
+    symlink/FIFO/hardlink planted at its name refuses."""
+    fd = os.open(
+        name, os.O_WRONLY | os.O_CREAT
+        | (os.O_TRUNC if first else os.O_APPEND)
+        | getattr(os, "O_NOFOLLOW", 0),
+        0o600, dir_fd=work_fd)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+        os.close(fd)
+        raise ExportAllError(
+            f"export CSV target {name} is a "
+            "symlink/hardlink/not a regular file; refusing")
+    return os.fdopen(fd, "w", newline="", encoding="utf-8")
+
+
+def _pack_export_csvs(tmp_path: Path, csvs: dict,
+                      work_fd) -> None:
+    """ZIP the work CSVs, reading each through the pinned
+    work fd when present (data11c)."""
+    with zipfile.ZipFile(tmp_path, "w",
+                         zipfile.ZIP_DEFLATED,
+                         compresslevel=6) as zf:
+        for arc, path in csvs.items():
+            import contextlib
+            with contextlib.ExitStack() as stack:
+                if work_fd is not None:
+                    fd = os.open(
+                        Path(path).name, os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=work_fd)
+                    src = stack.enter_context(
+                        os.fdopen(fd, "rb"))
+                else:
+                    src = stack.enter_context(
+                        Path(path).open("rb"))
+                dst = stack.enter_context(zf.open(arc, "w"))
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+            zf.fp.flush()
+            if tmp_path.stat().st_size \
+                    > EXPORT_ALL_HARD_CAP_BYTES:
+                raise ExportAllError(
+                    "export too large: the built ZIP exceeds "
+                    f"the {EXPORT_ALL_HARD_CAP_BYTES / 1e6:.0f}MB "
+                    "Telegram document cap — narrow the "
+                    "range or fewer months/pairs")
+
+
+def _write_work_manifest(work: Path, work_fd,
+                         manifest: dict) -> Path:
+    path = work / "manifest.json"
+    text = json.dumps(manifest, indent=1, allow_nan=False)
+    if work_fd is not None:
+        with _work_open_write(work_fd, "manifest.json",
+                              True) as fh:
+            fh.write(text)
+    else:
+        path.write_text(text, encoding="utf-8")
+    return path
 
 
 def _export_all_estimate_bytes(from_dt: datetime, to_dt: datetime,
@@ -2169,7 +2340,8 @@ def _export_all_month_chunks(start: datetime, end: datetime):
     return chunks
 
 
-def _export_all_write_bars(frame, csv_path: Path, *, first: bool) -> None:
+def _export_all_write_bars(frame, csv_path: Path, *, first: bool,
+                           work_fd=None) -> None:
     """Append one validated chunk of bars to a TF CSV.
 
     ``frame`` is the plain snapshot the validator built from
@@ -2182,16 +2354,21 @@ def _export_all_write_bars(frame, csv_path: Path, *, first: bool) -> None:
     as 0, the feed's convention for "not reported"."""
     import pandas as pd
     csv_path = Path(csv_path)
-    if csv_path.is_symlink() or _is_hardlinked(csv_path) \
-            or (csv_path.exists() and not csv_path.is_file()):
-        raise ExportAllError(
-            f"export CSV target {csv_path.name} is a "
-            "symlink/hardlink/not a regular file; refusing")
     data = {"time": frame.index}
     for col in D1_COLUMNS[1:]:
         data[col] = frame[col].to_numpy(dtype=float) \
             if col in frame.columns else 0
     out = pd.DataFrame(data)
+    if work_fd is not None:
+        with _work_open_write(work_fd, csv_path.name,
+                              first) as fh:
+            out.to_csv(fh, header=first, index=False)
+        return
+    if csv_path.is_symlink() or _is_hardlinked(csv_path) \
+            or (csv_path.exists() and not csv_path.is_file()):
+        raise ExportAllError(
+            f"export CSV target {csv_path.name} is a "
+            "symlink/hardlink/not a regular file; refusing")
     out.to_csv(csv_path, mode="w" if first else "a",
                header=first, index=False)
 
@@ -2297,14 +2474,9 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
     stamp = now.strftime("%Y%m%d-%H%M%S")
     tag = (f"{from_dt.strftime('%Y%m%d')}-"
            f"{(to_dt - timedelta(days=1)).strftime('%Y%m%d')}")
-    # mkdtemp work dir: a pre-planted symlinked name is never
-    # followed (CSVs were written through it, then left behind).
-    work = Path(tempfile.mkdtemp(
-        dir=str(out_dir), prefix=".export_all_work_"))
     zip_path = out_dir / f"mt5-export-{tag}-{stamp}.zip"
     if zip_path.is_symlink() or (zip_path.exists()
                                  and not zip_path.is_file()):
-        shutil.rmtree(work, ignore_errors=True)
         raise ExportAllError(
             f"export target {zip_path.name} is a symlink or not "
             "a regular file; refusing to write through it")
@@ -2316,11 +2488,13 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
             or not _EXPORT_FX_BROKER_RE.match(symbol) \
             or ".." in symbol \
             or symbol.upper() not in ("XAUUSD", "XAUUSDM"):
-        shutil.rmtree(work, ignore_errors=True)
         raise ExportAllError(
             f"export_all symbol {symbol!r} is not the gold "
             "broker symbol; refusing to export a foreign "
             "symbol as the gold export")
+    # Fd-pinned private work dir (data11c).
+    work, out_fd, work_fd = _export_work_dir(
+        out_dir, ".export_all_work_")
     manifest: dict = {
         "kind": "export_all", "symbol": symbol,
         "from": from_dt.date().isoformat(),
@@ -2369,7 +2543,8 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                         frame, "export_all", tf, cs, ce,
                         last_seen)
                 _export_all_write_bars(
-                    snapshot, csv_path, first=first)
+                    snapshot, csv_path, first=first,
+                    work_fd=work_fd)
                 first = False
                 total += len(snapshot)
                 if first_bar is None:
@@ -2393,7 +2568,8 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                                 derived_seen[derived_tf])
                         _export_all_write_bars(
                             dsnap, derived_csv[derived_tf],
-                            first=derived_first[derived_tf])
+                            first=derived_first[derived_tf],
+                            work_fd=work_fd)
                         derived_first[derived_tf] = False
                         derived_total[derived_tf] += len(dsnap)
                         detail = derived_detail[derived_tf]
@@ -2486,10 +2662,12 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                 if "bid" in norm.columns else None
             _ask = norm["ask"].to_numpy(dtype=float) \
                 if "ask" in norm.columns else None
+            _tick_lo, _tick_hi = _export_scale_band("export_all")
             if _bid is None or _ask is None \
                     or not _np.all(_np.isfinite(_bid)) \
                     or not _np.all(_np.isfinite(_ask)) \
-                    or _np.any(_bid < 1e-4) \
+                    or _np.any(_bid < _tick_lo) \
+                    or _np.any(_ask > _tick_hi) \
                     or _np.any(_ask < _bid) \
                     or not stamps.is_monotonic_increasing:
                 raise ExportAllError(
@@ -2507,16 +2685,23 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                 continue
             out = pd.DataFrame(
                 [r for r, _ts in rows], columns=norm.columns)
-            if tick_csv.is_symlink() \
-                    or _is_hardlinked(tick_csv) or (
-                        tick_csv.exists()
-                        and not tick_csv.is_file()):
-                raise ExportAllError(
-                    "tick CSV target is a symlink/hardlink; "
-                    "refusing")
-            out.to_csv(tick_csv,
-                       mode="w" if tick_first else "a",
-                       header=tick_first, index=False)
+            if work_fd is not None:
+                with _work_open_write(
+                        work_fd, tick_csv.name,
+                        tick_first) as fh:
+                    out.to_csv(fh, header=tick_first,
+                               index=False)
+            else:
+                if tick_csv.is_symlink() \
+                        or _is_hardlinked(tick_csv) or (
+                            tick_csv.exists()
+                            and not tick_csv.is_file()):
+                    raise ExportAllError(
+                        "tick CSV target is a symlink/hardlink; "
+                        "refusing")
+                out.to_csv(tick_csv,
+                           mode="w" if tick_first else "a",
+                           header=tick_first, index=False)
             tick_first = False
             tick_total += len(out)
             if tick_first_ts is None:
@@ -2535,42 +2720,29 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
         csvs[tick_csv.name] = tick_csv
         _verify_manifest_counts(
             csvs, [*manifest["bar_detail"].values(),
-                   manifest["tick_detail"]])
-        manifest_path = work / "manifest.json"
-        manifest_path.write_text(
-            json.dumps(manifest, indent=1, allow_nan=False),
-            encoding="utf-8")
+                   manifest["tick_detail"]], dir_fd=work_fd)
+        manifest_path = _write_work_manifest(
+            work, work_fd, manifest)
         csvs["manifest.json"] = manifest_path
         # ZIP from disk (streaming) via mkstemp + replace: a
         # symlinked target is never written through and a failed
         # build never truncates a prior export at the same name.
         def _build(tmp_path: Path) -> None:
-            with zipfile.ZipFile(tmp_path, "w",
-                                 zipfile.ZIP_DEFLATED,
-                                 compresslevel=6) as zf:
-                for arc, path in csvs.items():
-                    zf.write(path, arc)
-                    zf.fp.flush()
-                    if tmp_path.stat().st_size \
-                            > EXPORT_ALL_HARD_CAP_BYTES:
-                        raise ExportAllError(
-                            "export too large: the built ZIP "
-                            "exceeds the "
-                            f"{EXPORT_ALL_HARD_CAP_BYTES / 1e6:.0f}MB "
-                            "Telegram document cap — narrow "
-                            "the range or reduce tick_days")
+            _pack_export_csvs(tmp_path, csvs, work_fd)
 
         try:
             size = _atomic_zip_write(
                 out_dir, zip_path, _build,
-                max_bytes=EXPORT_ALL_HARD_CAP_BYTES)
+                max_bytes=EXPORT_ALL_HARD_CAP_BYTES,
+                _pinned_fds=(out_fd, out_fd)
+                if out_fd is not None else None)
         except ValueError as exc:
             raise ExportAllError(str(exc)) from exc
         manifest["zip_bytes"] = size
         return zip_path, manifest
     finally:
         # The ZIP is the deliverable; the per-TF CSVs are removed.
-        shutil.rmtree(work, ignore_errors=True)
+        _export_cleanup_work(work, out_fd, work_fd)
 
 
 @mt5_command("/export_all", "export every timeframe + ticks as one ZIP from the live MT5 feed (default Dec 2025 to today)")
@@ -2783,6 +2955,24 @@ def _export_fx_validate_point_digits(broker, point, digits):
     return point_f, digits
 
 
+def _export_scale_band(broker) -> tuple[float, float]:
+    """Honest price scale for the labelled instrument
+    (data11c): FX-scale rows exported as gold, gold-scale
+    rows as EURUSD, and JPY-scale rows under either label
+    all passed the generic positive band.  Bands are wide
+    historical envelopes, not market claims."""
+    symbol = broker if isinstance(broker, str) else ""
+    if len(symbol) == 7 and symbol.endswith("m"):
+        symbol = symbol[:6]
+    if symbol in ("export_all", "d1", "XAUUSD"):
+        return 50.0, 50000.0
+    if symbol == "XAGUSD":
+        return 1.0, 1000.0
+    if symbol.endswith("JPY"):
+        return 10.0, 1000.0
+    return 0.001, 100.0
+
+
 def _export_validate_frame_snapshot(
         frame, broker, tf, chunk_start, chunk_end, last_seen,
         point=None):
@@ -2915,10 +3105,15 @@ def _export_validate_frame_snapshot(
             raise ExportAllError(
                 f"{broker} {tf}: {col} is not finite")
         vals[col] = arr
+    _scale_lo, _scale_hi = _export_scale_band(broker)
     for col in ("open", "high", "low", "close"):
-        if np.any(vals[col] < 1e-4) or np.any(vals[col] > 1e7):
+        if np.any(vals[col] < _scale_lo) \
+                or np.any(vals[col] > _scale_hi):
             raise ExportAllError(
-                f"{broker} {tf}: {col} is not positive/in band")
+                f"{broker} {tf}: {col} is outside the "
+                f"labelled instrument's price scale "
+                f"[{_scale_lo:g}, {_scale_hi:g}] — "
+                "foreign-scale rows are not this export")
     if np.any(vals["high"] < np.maximum(vals["open"],
                                         vals["close"])) \
             or np.any(vals["low"] > np.minimum(vals["open"],
@@ -3016,10 +3211,9 @@ def build_export_fx(feed, out_dir, *, months: int,
         "estimate_bytes": estimate, "zip_bytes": None,
         "zip_name": zip_path.name,
     }
-    # mkdtemp work dir: a pre-planted symlinked name is never
-    # followed and never left as our residue.
-    work = Path(tempfile.mkdtemp(
-        dir=str(out_dir), prefix=".export_fx_work_"))
+    # Fd-pinned private work dir (data11c).
+    work, out_fd, work_fd = _export_work_dir(
+        out_dir, ".export_fx_work_")
     try:
         csvs: dict[str, Path] = {}
         for canonical in symbols:
@@ -3057,7 +3251,8 @@ def build_export_fx(feed, out_dir, *, months: int,
                             frame, broker, tf, cs, ce,
                             last_seen, point=point)
                     _export_all_write_bars(
-                        snapshot, csv_path, first=first)
+                        snapshot, csv_path, first=first,
+                        work_fd=work_fd)
                     first = False
                     total += len(snapshot)
                     chunk_first = snapshot.index[0]
@@ -3087,39 +3282,27 @@ def build_export_fx(feed, out_dir, *, months: int,
                 "in range — nothing to export")
         _verify_manifest_counts(csvs, [
             detail for entry in manifest["symbols"].values()
-            for detail in entry["bars"].values()])
-        manifest_path = work / "manifest.json"
-        manifest_path.write_text(
-            json.dumps(manifest, indent=1, allow_nan=False),
-            encoding="utf-8")
+            for detail in entry["bars"].values()],
+            dir_fd=work_fd)
+        manifest_path = _write_work_manifest(
+            work, work_fd, manifest)
         csvs["manifest.json"] = manifest_path
 
         def _build(tmp_path: Path) -> None:
-            with zipfile.ZipFile(tmp_path, "w",
-                                 zipfile.ZIP_DEFLATED,
-                                 compresslevel=6) as zf:
-                for arc, path in csvs.items():
-                    zf.write(path, arc)
-                    zf.fp.flush()
-                    if tmp_path.stat().st_size \
-                            > EXPORT_ALL_HARD_CAP_BYTES:
-                        raise ExportAllError(
-                            "export too large: the built ZIP "
-                            "exceeds the "
-                            f"{EXPORT_ALL_HARD_CAP_BYTES / 1e6:.0f}MB "
-                            "Telegram document cap — fewer "
-                            "months or fewer pairs")
+            _pack_export_csvs(tmp_path, csvs, work_fd)
 
         try:
             size = _atomic_zip_write(
                 out_dir, zip_path, _build,
-                max_bytes=EXPORT_ALL_HARD_CAP_BYTES)
+                max_bytes=EXPORT_ALL_HARD_CAP_BYTES,
+                _pinned_fds=(out_fd, out_fd)
+                if out_fd is not None else None)
         except ValueError as exc:
             raise ExportAllError(str(exc)) from exc
         manifest["zip_bytes"] = size
         return zip_path, manifest
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        _export_cleanup_work(work, out_fd, work_fd)
 
 
 @mt5_command("/export_fx", "export FX majors + crosses + gold M5/M15/H1/H4 as one ZIP from the live MT5 feed (default 24 months)")

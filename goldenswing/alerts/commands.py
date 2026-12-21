@@ -34,6 +34,8 @@ elsewhere.  ``/help`` picks it up automatically.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
 import math
 import stat
@@ -2171,12 +2173,14 @@ def _gzip_journal(src: Path, out_path: Path,
     50MB cap. Level 9's extra squeeze is not worth the wait
     on a command path.
 
-    Atomic via mkstemp + replace: a pre-planted symlink at
-    the predictable ``.gz`` name is replaced itself, never
+    Atomic via temp + replace: a pre-planted symlink at the
+    predictable ``.gz`` name is replaced itself, never
     written through (it truncated the link target before);
     a FIFO/directory target refuses; a hardlink victim keeps
-    its inode; and ``max_bytes`` aborts the copy instead of
-    filling the disk with an over-cap gzip."""
+    its inode; ``max_bytes`` aborts the copy instead of
+    filling the disk with an over-cap gzip; a secret-named
+    journal/parent/target refuses (data11c); POSIX publish
+    is fd-pinned against ancestor swaps."""
     import gzip
     src, out_path = Path(src), Path(out_path)
     if max_bytes is not None:
@@ -2184,13 +2188,102 @@ def _gzip_journal(src: Path, out_path: Path,
                 or not isinstance(max_bytes, int):
             raise ValueError("gzip max_bytes must be an exact int")
         max_bytes = int.__int__(max_bytes)
+    if _secret_path(src) or _secret_path(out_path):
+        raise ValueError(
+            "journal or gzip target is secret-named; "
+            "gzip refused")
     _src_abs = src if src.is_absolute() else Path.cwd() / src
     if src.is_symlink() or not src.is_file() \
             or _is_hardlinked(src) \
             or any(a.is_symlink() for a in _src_abs.parents):
         raise ValueError(
-            f"journal {src.name} is a symlink/hardlink/not a "
-            "regular file; gzip refused")
+            f"journal {_safe_name(src.name)} is a "
+            "symlink/hardlink/not a regular file; "
+            "gzip refused")
+    if os.name == "posix":
+        try:
+            src_dir_fd = _open_dir_fd(src.parent)
+            try:
+                out_dir_fd = _open_dir_fd(
+                    out_path.parent, create=True)
+            except BaseException:
+                os.close(src_dir_fd)
+                raise
+        except OSError as exc:
+            raise ValueError(
+                "gzip path is under a symlink; refusing"
+            ) from exc
+        tmp_fd = None
+        tmp_name = None
+        try:
+            try:
+                _tst = os.stat(out_path.name,
+                               dir_fd=out_dir_fd,
+                               follow_symlinks=False)
+                _bad_target = not (
+                    stat.S_ISREG(_tst.st_mode)
+                    or stat.S_ISLNK(_tst.st_mode))
+            except FileNotFoundError:
+                _bad_target = False
+            if _bad_target:
+                raise ValueError(
+                    f"gzip target {out_path.name} is not a "
+                    "regular file; refusing to write "
+                    "through it")
+            src_fd = os.open(
+                src.name, os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=src_dir_fd)
+            try:
+                st = os.fstat(src_fd)
+                if not stat.S_ISREG(st.st_mode) \
+                        or st.st_nlink > 1:
+                    raise ValueError(
+                        "journal is not a regular file; "
+                        "gzip refused")
+                tmp_fd, tmp_name = _tmp_fd(
+                    out_dir_fd, f".{out_path.name}.")
+                with os.fdopen(os.dup(src_fd), "rb") as f_in, \
+                        gzip.GzipFile(
+                            fileobj=os.fdopen(
+                                os.dup(tmp_fd), "wb"),
+                            mode="wb",
+                            compresslevel=6) as f_out:
+                    while True:
+                        chunk = f_in.read(1 << 20)
+                        if not chunk:
+                            break
+                        f_out.write(chunk)
+                        if max_bytes is not None:
+                            f_out.flush()
+                            if os.fstat(tmp_fd).st_size \
+                                    > max_bytes:
+                                raise ValueError(
+                                    "gzip exceeds the "
+                                    "document cap")
+            finally:
+                os.close(src_fd)
+            # Replace swaps the directory entry inside the
+            # pinned dir: a symlink/hardlink at the target
+            # name is unlinked, its victim never truncated.
+            os.replace(tmp_name, out_path.name,
+                       src_dir_fd=out_dir_fd,
+                       dst_dir_fd=out_dir_fd)
+            tmp_name = None
+            return out_path
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=out_dir_fd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if tmp_fd is not None:
+                os.close(tmp_fd)
+            os.close(src_dir_fd)
+            os.close(out_dir_fd)
     absolute = out_path if out_path.is_absolute() \
         else Path.cwd() / out_path
     if any(p.is_symlink() for p in absolute.parents) \
@@ -2211,7 +2304,6 @@ def _gzip_journal(src: Path, out_path: Path,
         prefix=f".{out_path.name}.", suffix=".tmp")
     os.close(fd)
     try:
-        written = 0
         with src.open("rb") as f_in, gzip.open(
                 tmp_name, "wb", compresslevel=6) as f_out:
             while True:
@@ -2221,8 +2313,7 @@ def _gzip_journal(src: Path, out_path: Path,
                 f_out.write(chunk)
                 if max_bytes is not None:
                     f_out.flush()
-                    written = os.path.getsize(tmp_name)
-                    if written > max_bytes:
+                    if os.path.getsize(tmp_name) > max_bytes:
                         raise ValueError(
                             "gzip exceeds the document cap")
         if out_path.exists() and not out_path.is_symlink() \
@@ -2230,9 +2321,6 @@ def _gzip_journal(src: Path, out_path: Path,
             raise ValueError(
                 f"gzip target {out_path.name} became a "
                 "non-regular file; refusing")
-        # os.replace swaps the directory entry: a symlink or
-        # hardlink at the target name is unlinked, its victim
-        # inode is never truncated.
         os.replace(tmp_name, out_path)
     except BaseException:
         try:
@@ -2262,13 +2350,16 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
     if path.is_symlink() or not path.is_file() \
             or _is_hardlinked(path) \
             or any(a.is_symlink() for a in _abs.parents) \
-            or _SECRET_MEMBER_RE.search(path.name):
+            or _secret_path(path):
         # A symlinked journal name (or ancestor) packs/sends
         # whatever the link points at; a directory/FIFO is not
-        # a journal document (the sender would block on it).
+        # a journal document (the sender would block on it);
+        # a secret-named journal/parent is never sent (data11c).
         return CommandResult(
-            text=(f"📓 journal export refused: {path.name} is "
-                  "a symlink, hardlink, or not a regular file"),
+            text=(f"📓 journal export refused: "
+                  f"{_safe_name(path.name)} is a symlink, "
+                  "hardlink, secret-named, or not a regular "
+                  "file"),
             reply_markup=reply_markup)
     size = path.stat().st_size
     if size == 0:
@@ -2490,13 +2581,22 @@ def _member_is_symlinked(path: Path, base: Path | None) -> bool:
     return _symlink_in_path(path.parent)
 
 
+def _safe_name(value) -> str:
+    """A name safe to echo in an error: redacted + bounded
+    (data11c: a secret-shaped arcname/key rode the refusal
+    verbatim into the reply)."""
+    if not isinstance(value, str):
+        return type(value).__name__
+    return _export_redact(str.__str__(value))[:80]
+
+
 def _validate_zip_prefix(zip_prefix) -> str:
     if not isinstance(zip_prefix, str) \
             or not _ZIP_PREFIX_RE.match(zip_prefix) \
             or ".." in zip_prefix:
         raise ValueError(
-            f"bundle zip prefix {zip_prefix!r} is not a plain "
-            "filename prefix")
+            f"bundle zip prefix {_safe_name(zip_prefix)!r} is "
+            "not a plain filename prefix")
     return zip_prefix
 
 
@@ -2509,36 +2609,268 @@ def _validate_arcname(arc) -> str:
     plan time, not discovered by the contract manifest after
     the zip is written."""
     if not isinstance(arc, str) or not arc or len(arc) > 512:
-        raise ValueError(f"bundle arcname {arc!r} is not safe")
+        raise ValueError(
+            f"bundle arcname {_safe_name(arc)!r} is not safe")
     try:
         return _validate_member_name(arc)
     except (TypeError, ValueError) as exc:
         raise ValueError(
-            f"bundle arcname {arc!r} is not safe: {exc}"
+            f"bundle arcname {_safe_name(arc)!r} is not safe: "
+            f"{_export_redact(str(exc))[:120]}"
         ) from exc
 
 
+#: Homoglyph/leet folds for canonical identity (data11c): a
+#: Cyrillic-а twin member packed beside ``a.txt``; a leet
+#: ``t0ken`` manifest key carried a secret past the name scan.
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+    "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X",
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
+    "ρ": "p", "τ": "t", "χ": "x",
+})
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s",
+                       "!": "i"})
+
+
+def _fold_text(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf")
+    return folded.translate(_HOMOGLYPHS)
+
+
 def _arc_key(arc: str) -> str:
-    """Canonical member identity: NFC + casefold, so ``A.txt``
-    and ``a.txt`` (and NFC/NFD twins) are one member, never
-    two that collide on the extracting filesystem."""
-    return unicodedata.normalize("NFC", arc).casefold()
+    """Canonical member identity: folded + casefold, so
+    ``A.txt``/``a.txt``, NFC/NFD, fullwidth and homoglyph
+    twins are one member, never two that collide on the
+    extracting filesystem (data11c)."""
+    return _fold_text(str.__str__(arc)).casefold()
 
 
+#: Secret vocabulary judged on the compact canonical key
+#: (data11c): synonyms (passphrase/hmac/otp/mnemonic/seed/
+#: auth/jwt/...), separator spellings (api-key/api.key/api
+#: key) and encoded spellings all name the same secret.
 _SECRET_KEY_RE = re.compile(
-    r"token|secret|password|passwd|api_?key|private_?key|"
-    r"credential|authorization|bearer|session|cookie", re.IGNORECASE)
+    r"token|secret|password|passwd|passphrase|passcode|"
+    r"apikey|private|credential|authorization|bearer|session|"
+    r"cookie|mnemonic|signature|keystore|masterkey|"
+    r"accesscode|backupcode|verificationcode|recoveryphrase|"
+    r"wallet|key$")
+#: Short secret words judged as whole key tokens only, so an
+#: honest ``config_fingerprint`` / ``author`` never refuses.
+_SECRET_KEY_TOKENS = {
+    "hmac", "otp", "totp", "mfa", "2fa", "seed", "pin",
+    "auth", "pwd", "jwt", "ssh",
+}
 _SECRET_MEMBER_RE = re.compile(
     r"(^|/)(\.env(\..*)?|id_(rsa|ed25519|ecdsa)(\.pub)?|"
     r"credentials?(\..*)?|.*\.(pem|key|p12|pfx)|"
     r".*(token|secret|password|api[_-]?key).*)", re.IGNORECASE)
+_SECRET_SHAPE_RE = re.compile(
+    r"(?:sk-live-|sk-proj-)[A-Za-z0-9_-]{6,}"
+    r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}"
+    r"|AKIA[0-9A-Z]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b")
+_EXPORT_SECRET_KV_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(hmac|seed|passphrase|auth|jwt|mnemonic|otp|totp|"
+    r"private|signature|keystore|master[_\- ]?key|"
+    r"access[_\- ]?code)"
+    r"(\s*(?:[:=]|\bis\b)\s*)[^\s\"',}]+")
+_SECRET_SEGMENTS = {
+    "private", "keys", "key", "secrets", "secret", "vault",
+    "passwd", "shadow", "authorizedkeys", "sshconfig",
+    "envrc", "netrc", "npmrc", "pypirc", "gitcredentials",
+    "aws", "ssh", "gnupg",
+}
+
+
+def _decode_alias(text: str) -> str | None:
+    """Whole-key encoded alias (data11c): percent/entity/
+    unicode-escape/quoted-printable/base64/hex spellings of a
+    key or filename segment are that key/segment."""
+    token = text.strip()
+    candidates = []
+    decoded = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16))
+        if not 0xD800 <= int(m.group(1), 16) <= 0xDFFF
+        else m.group(0), token)
+    decoded = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(r"%([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(r"&#x([0-9a-fA-F]+);",
+                     lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(r"&#([0-9]+);",
+                     lambda m: chr(int(m.group(1))), decoded)
+    if decoded != token:
+        candidates.append(decoded)
+    if "=" in token and re.search(r"=[0-9A-Fa-f]{2}", token):
+        candidates.append(re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), token))
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0 and len(token) >= 4:
+        try:
+            candidates.append(
+                bytes.fromhex(token).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]+", token) \
+            and len(token) >= 4:
+        padded = token.rstrip("=")
+        padded += "=" * (-len(padded) % 4)
+        try:
+            candidates.append(base64.b64decode(
+                padded, altchars=b"-_", validate=False,
+            ).decode("utf-8"))
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            pass
+    for cand in candidates:
+        if cand and cand != token and cand.isprintable() \
+                and re.fullmatch(r"[A-Za-z0-9_ .\-/]+", cand):
+            return cand
+    return None
 
 
 def _canon_key(key: str) -> str:
-    text = unicodedata.normalize("NFKC", str.__str__(key))
-    text = "".join(ch for ch in text
-                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
-    return " ".join(text.split()).casefold()
+    """Compact canonical key identity (data11c): encoded,
+    leet, homoglyph, diacritic and separator respellings of
+    one key are one key (``a_b``/``a-b``/``a b``/``ab``)."""
+    alias = _decode_alias(str.__str__(key))
+    if alias is not None:
+        return _canon_key(alias)
+    folded = _fold_text(str.__str__(key)).casefold()
+    folded = folded.translate(_LEET)
+    return re.sub(r"[^a-z0-9]", "", folded)
+
+
+def _encoded_secret_token(token: str, depth: int = 0) -> bool:
+    """A base64/hex token decoding (possibly twice) to a
+    secret shape is that secret (data11c)."""
+    if depth > 3:
+        return False
+    candidates = []
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0 and len(token) >= 24:
+        try:
+            candidates.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    padded = token.rstrip("=")
+    padded += "=" * (-len(padded) % 4)
+    try:
+        candidates.append(base64.b64decode(
+            padded, altchars=b"-_", validate=False))
+    except (binascii.Error, ValueError):
+        pass
+    for raw in candidates:
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if not decoded.isprintable():
+            continue
+        if _SECRET_SHAPE_RE.search(decoded) or re.search(
+                r"(?i)(?:token|secret|password|api[_-]?key|"
+                r"hmac|passcode|auth|seed)\s*[:=]", decoded):
+            return True
+        if _encoded_secret_token(decoded.strip(), depth + 1):
+            return True
+    return False
+
+
+def _export_redact(text: str) -> str:
+    """Export-surface redaction: the reply redactor plus the
+    synonym vocabulary and encoded secret shapes a manifest
+    value / RESULTS line can carry (data11c)."""
+    text = _redact_text(str.__str__(text))
+    text = _EXPORT_SECRET_KV_RE.sub(r"\1\2<redacted>", text)
+    text = _SECRET_SHAPE_RE.sub("<redacted>", text)
+    return re.sub(
+        r"[A-Za-z0-9+/=_-]{12,}",
+        lambda m: "<redacted>"
+        if _encoded_secret_token(m.group(0)) else m.group(0),
+        text)
+
+
+def _secret_member_name(name) -> bool:
+    """True when a member name / filename / parent-dir name
+    is secret-named in any spelling (data11c): vocabulary
+    synonyms, encoded/leet/homoglyph respellings, secret
+    directory segments, or a secret-shaped name itself."""
+    if not isinstance(name, str) or not name:
+        return False
+    text = str.__str__(name)
+    if _SECRET_MEMBER_RE.search(text) \
+            or _SECRET_SHAPE_RE.search(text) \
+            or _redact_text(text) != text:
+        return True
+    for segment in text.replace("\\", "/").split("/"):
+        if not segment or segment in (".", ".."):
+            continue
+        if _encoded_secret_token(segment):
+            return True
+        canon = _canon_key(segment)
+        stem = _canon_key(segment.rsplit(".", 1)[0]) \
+            if "." in segment else canon
+        if canon in _SECRET_SEGMENTS \
+                or stem in _SECRET_SEGMENTS \
+                or _secret_key_name(segment) \
+                or _secret_key_name(segment.rsplit(".", 1)[0]):
+            return True
+    return False
+
+
+def _secret_key_name(key: str) -> bool:
+    """A key/segment naming a secret in any spelling."""
+    canon = _canon_key(key)
+    if _SECRET_KEY_RE.search(canon):
+        return True
+    alias = _decode_alias(str.__str__(key))
+    folded = _fold_text(alias or str.__str__(key)).casefold()
+    tokens = {t.translate(_LEET)
+              for t in re.split(r"[^a-z0-9]+", folded) if t}
+    return bool(tokens & _SECRET_KEY_TOKENS) \
+        or canon in _SECRET_KEY_TOKENS
+
+
+def _secret_parent_name(name) -> bool:
+    """A parent directory that names itself a secret store
+    (``hmac_vault``/``private``/``.ssh``/``keys``), judged
+    tighter than a filename so an honest ancestor merely
+    mentioning a secret word in a longer name is not a
+    secret store (data11c)."""
+    if not isinstance(name, str) or not name:
+        return False
+    if _canon_key(name) in _SECRET_SEGMENTS:
+        return True
+    folded = _fold_text(str.__str__(name)).casefold()
+    tokens = [t.translate(_LEET)
+              for t in re.split(r"[^a-z0-9]+", folded) if t]
+    if not tokens or len(tokens) > 3:
+        return False
+    return _secret_key_name(name) or tokens[0] in (
+        _SECRET_KEY_TOKENS | {"token", "secret", "password",
+                              "private", "credential"})
+
+
+def _secret_path(path) -> bool:
+    """Secret-named file or immediate parent directory."""
+    p = Path(path)
+    return _secret_member_name(p.name) \
+        or _secret_parent_name(p.parent.name)
 
 
 def _plain_manifest(value, depth: int = 0, _seen=None):
@@ -2551,7 +2883,7 @@ def _plain_manifest(value, depth: int = 0, _seen=None):
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, str):
-        return _redact_text(str.__str__(value))
+        return _export_redact(str.__str__(value))
     if isinstance(value, float):
         plain = float.__float__(value)
         if not math.isfinite(plain):
@@ -2572,18 +2904,23 @@ def _plain_manifest(value, depth: int = 0, _seen=None):
             for k, sub in dict.copy(value).items():
                 if not isinstance(k, str):
                     raise ValueError(  # noqa: TRY004
-                        f"bundle manifest key {k!r} is not str")
+                        "bundle manifest key is not str")
                 key = str.__str__(k)
                 canon = _canon_key(key)
                 if canon in canon_seen:
                     raise ValueError(
-                        f"bundle manifest key {key!r} respells "
-                        "another key")
+                        "bundle manifest key respells another "
+                        "key; refusing to pack it")
                 canon_seen.add(canon)
-                if _SECRET_KEY_RE.search(canon):
+                # The key itself may BE the credential
+                # (data11c); neither shape is echoed.
+                if _secret_key_name(key) \
+                        or _SECRET_SHAPE_RE.search(key) \
+                        or _redact_text(key) != key \
+                        or _encoded_secret_token(key):
                     raise ValueError(
-                        f"bundle manifest carries secret-named "
-                        f"key {key!r}; refusing to pack it")
+                        "bundle manifest carries a secret-named "
+                        "key; refusing to pack it")
                 out[key] = _plain_manifest(sub, depth + 1, seen)
             return out
         finally:
@@ -2611,9 +2948,89 @@ def _pin_member(path: Path):
     return (st.st_dev, st.st_ino, st.st_size)
 
 
+def _open_dir_fd(path, create: bool = False) -> int:
+    """Directory pinned by fd, every component O_NOFOLLOW
+    (data11c): an ancestor swapped for a symlink after the
+    checks cannot redirect a write where the link points.
+    POSIX only; callers keep the path checks elsewhere.
+    Relative paths walk from the pinned cwd, so a symlinked
+    cwd ancestor is not re-judged."""
+    path = Path(path)
+    if path.is_absolute():
+        dir_fd = os.open("/", os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0))
+        parts = path.parts[1:]
+    else:
+        dir_fd = os.open(".", os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0))
+        parts = tuple(part for part in path.parts
+                      if part not in ("", "."))
+    try:
+        for part in parts:
+            try:
+                nxt = os.open(
+                    part, os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=dir_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=dir_fd)
+                nxt = os.open(
+                    part, os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+def _tmp_fd(dir_fd: int, prefix: str):
+    """(fd, name) unique temp created inside the pinned dir."""
+    for _attempt in range(100):
+        name = f"{prefix}{os.urandom(8).hex()}.tmp"
+        try:
+            fd = os.open(
+                name, os.O_RDWR | os.O_CREAT | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600, dir_fd=dir_fd)
+            return fd, name
+        except FileExistsError:
+            continue
+    raise OSError("cannot create bundle temp file")
+
+
+def _target_refused(dir_fd: int, name: str) -> bool:
+    """Existing target is a symlink / non-regular file."""
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return not stat.S_ISREG(st.st_mode)
+
+
 def _prepare_out_dir(out_dir: Path) -> Path:
-    """Create ``out_dir`` refusing symlinked dir/ancestors."""
+    """Create ``out_dir`` refusing symlinked dir/ancestors
+    and secret-named out/parent dirs (data11c)."""
     out_dir = Path(out_dir)
+    if _secret_parent_name(out_dir.name) \
+            or _secret_parent_name(out_dir.parent.name):
+        raise ValueError(
+            "bundle out_dir is secret-named; refusing")
+    if os.name == "posix":
+        try:
+            os.close(_open_dir_fd(out_dir, create=True))
+        except OSError as exc:
+            raise ValueError(
+                f"bundle out_dir {_safe_name(str(out_dir))} "
+                "is under a symlink or not a directory; "
+                "refusing to follow it") from exc
+        return out_dir
     if _symlink_in_path(out_dir):
         raise ValueError(
             f"bundle out_dir {out_dir} is under a symlink; "
@@ -2625,59 +3042,170 @@ def _prepare_out_dir(out_dir: Path) -> Path:
 
 
 def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn,
-                      max_bytes: int | None = None) -> int:
-    """Build the zip via mkstemp in ``out_dir`` + os.replace.
+                      max_bytes: int | None = None,
+                      _pinned_fds=None) -> int:
+    """Build the zip via a temp in ``out_dir`` + replace.
     A symlinked/non-regular final target is refused (never
     written through); any failure removes the temp and leaves
     no partial zip at the final path.  ``max_bytes`` refuses
-    an over-cap build before it replaces anything.  Returns
-    final size."""
+    an over-cap build before it replaces anything.  On POSIX
+    the out/target directories are fd-pinned (data11c): an
+    ancestor swapped mid-write cannot redirect the temp, the
+    publish, or the cleanup into a victim tree.  Callers that
+    pinned the dirs before a long build pass ``_pinned_fds``
+    (out_fd, zip_parent_fd); they stay the caller's to close.
+    Returns final size."""
     out_dir, zip_path = Path(out_dir), Path(zip_path)
-    if _symlink_in_path(out_dir) \
-            or _symlink_in_path(zip_path.parent):
-        raise ValueError(
-            f"bundle out_dir {out_dir} is under a symlink; "
-            "refusing to follow it")
-    if zip_path.is_symlink() or (zip_path.exists()
-                                 and not zip_path.is_file()):
-        raise ValueError(
-            f"bundle target {zip_path.name} is a symlink or not "
-            "a regular file; refusing to write through it")
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(out_dir), prefix=f".{zip_path.name}.",
-        suffix=".tmp")
-    os.close(fd)
+    if os.name != "posix":
+        if _symlink_in_path(out_dir) \
+                or _symlink_in_path(zip_path.parent):
+            raise ValueError(
+                f"bundle out_dir {out_dir} is under a symlink; "
+                "refusing to follow it")
+        if zip_path.is_symlink() or (zip_path.exists()
+                                     and not zip_path.is_file()):
+            raise ValueError(
+                f"bundle target {zip_path.name} is a symlink "
+                "or not a regular file; refusing to write "
+                "through it")
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(out_dir), prefix=f".{zip_path.name}.",
+            suffix=".tmp")
+        os.close(fd)
+        try:
+            write_fn(Path(tmp_name))
+            if max_bytes is not None \
+                    and os.path.getsize(tmp_name) > max_bytes:
+                raise ValueError(
+                    f"bundle {zip_path.name} exceeds the "
+                    f"{max_bytes}-byte cap; refusing the build")
+            if zip_path.is_symlink():
+                raise ValueError(
+                    f"bundle target {zip_path.name} became a "
+                    "symlink; refusing to write through it")
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, zip_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return zip_path.stat().st_size
+    own_fds = _pinned_fds is None
+    if own_fds:
+        try:
+            out_fd = _open_dir_fd(out_dir)
+            try:
+                zip_fd = _open_dir_fd(zip_path.parent)
+            except BaseException:
+                os.close(out_fd)
+                raise
+        except OSError as exc:
+            raise ValueError(
+                f"bundle out_dir {_safe_name(str(out_dir))} "
+                "is under a symlink; refusing to follow it"
+            ) from exc
+    else:
+        out_fd, zip_fd = (os.dup(_pinned_fds[0]),
+                          os.dup(_pinned_fds[1]))
+    tmp_fd = None
+    tmp_name = None
     try:
-        write_fn(Path(tmp_name))
-        if max_bytes is not None \
-                and os.path.getsize(tmp_name) > max_bytes:
+        if _target_refused(zip_fd, zip_path.name):
+            raise ValueError(
+                f"bundle target {zip_path.name} is a symlink "
+                "or not a regular file; refusing to write "
+                "through it")
+        tmp_fd, tmp_name = _tmp_fd(out_fd, f".{zip_path.name}.")
+        # The writer opens the temp by its fd path: the inode
+        # is the pinned one whatever the ancestors now claim.
+        tmp_path = Path(f"/proc/self/fd/{tmp_fd}") \
+            if os.path.exists("/proc/self/fd") \
+            else out_dir / tmp_name
+        write_fn(tmp_path)
+        size = os.fstat(tmp_fd).st_size
+        if max_bytes is not None and size > max_bytes:
             raise ValueError(
                 f"bundle {zip_path.name} exceeds the "
                 f"{max_bytes}-byte cap; refusing the build")
-        if zip_path.is_symlink():
+        if _target_refused(zip_fd, zip_path.name):
             raise ValueError(
-                f"bundle target {zip_path.name} became a symlink; "
-                "refusing to write through it")
-        os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, zip_path)
+                f"bundle target {zip_path.name} became a "
+                "symlink; refusing to write through it")
+        os.fchmod(tmp_fd, 0o644)
+        os.replace(tmp_name, zip_path.name,
+                   src_dir_fd=out_fd, dst_dir_fd=zip_fd)
+        tmp_name = None
+        return os.fstat(tmp_fd).st_size
     except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=out_fd)
+            except OSError:
+                pass
         raise
-    return zip_path.stat().st_size
+    finally:
+        if tmp_fd is not None:
+            os.close(tmp_fd)
+        os.close(out_fd)
+        os.close(zip_fd)
 
 
 def _atomic_text_write(path: Path, text: str) -> Path:
     """Write a generated document atomically, never through a
     symlink/FIFO/hardlink victim: symlinked ancestors and a
-    symlinked/non-regular target refuse; the mkstemp+replace
+    symlinked/non-regular target refuse; the temp+replace
     shape means a hardlinked target name gets a fresh inode
-    and the other link keeps its bytes."""
+    and the other link keeps its bytes.  POSIX publish is
+    fd-pinned (data11c)."""
     if not isinstance(text, str):
         raise TypeError("document text must be str")
     path = Path(path)
+    if _secret_path(path):
+        raise ValueError(
+            "document path is secret-named; refusing")
+    if os.name == "posix":
+        try:
+            parent_fd = _open_dir_fd(path.parent, create=True)
+        except OSError as exc:
+            raise ValueError(
+                f"document path {_safe_name(str(path))} is "
+                "under a symlink; refusing to write through "
+                "it") from exc
+        tmp_fd = None
+        tmp_name = None
+        try:
+            if _target_refused(parent_fd, path.name):
+                raise ValueError(
+                    f"document path {path.name} is a symlink/"
+                    "not a regular file; refusing")
+            tmp_fd, tmp_name = _tmp_fd(parent_fd, f".{path.name}.")
+            with os.fdopen(os.dup(tmp_fd), "w",
+                           encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if _target_refused(parent_fd, path.name):
+                raise ValueError(
+                    f"document path {path.name} became a "
+                    "symlink; refusing")
+            os.replace(tmp_name, path.name,
+                       src_dir_fd=parent_fd,
+                       dst_dir_fd=parent_fd)
+            tmp_name = None
+            return path
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if tmp_fd is not None:
+                os.close(tmp_fd)
+            os.close(parent_fd)
     absolute = path if path.is_absolute() else Path.cwd() / path
     if any(p.is_symlink() for p in absolute.parents) \
             or path.is_symlink() \
@@ -2730,9 +3258,20 @@ def _strict_json_loads(text: str):
         return v
     def _pairs(pairs):
         out = {}
+        canon_seen = set()
         for key, value in pairs:
-            if key in out:
-                raise ValueError(f"duplicate JSON key {key[:64]!r}")
+            # Respelled duplicates are duplicates (data11c):
+            # case/space/encoded/homoglyph twins of one field
+            # are a second voice, never last-wins.  Separators
+            # stay distinct here (``a_b`` beside ``a-b`` in a
+            # journal record is two fields, not a respelling).
+            alias = _decode_alias(key)
+            canons = {" ".join(
+                _fold_text(form).casefold().split())
+                for form in (key, alias) if form}
+            if key in out or canons & canon_seen:
+                raise ValueError("duplicate JSON key")
+            canon_seen.update(canons)
             out[key] = value
         return out
     return json.loads(text, parse_constant=_bad, parse_float=_float,
@@ -2740,9 +3279,11 @@ def _strict_json_loads(text: str):
 
 
 def _md(value, limit: int = 200) -> str:
-    """One markdown-safe line for RESULTS/STATE documents: a
-    journal string can never forge a heading or extra lines."""
-    return _single_line(value, limit)
+    """One markdown-safe, secret-free line for RESULTS/STATE
+    documents: a journal string can never forge a heading,
+    extra lines, or carry a credential into the bundle
+    (data11c)."""
+    return _export_redact(_single_line(value, limit))
 
 
 def _num(value, fmt: str = "{:+.2f}") -> str:
@@ -2830,7 +3371,7 @@ def write_journal_slice(src: Path, out_path: Path,
         return None
     if _symlink_in_path(out_path) or _symlink_in_path(src) \
             or not src.is_file() or _is_hardlinked(src) \
-            or _SECRET_MEMBER_RE.search(src.name):
+            or _secret_path(src) or _secret_path(out_path):
         return None
     try:
         size = src.stat().st_size
@@ -2923,25 +3464,57 @@ def write_journal_slice(src: Path, out_path: Path,
     payload = b"\n".join(chosen) + b"\n"
     assert len(payload) <= max_bytes
     try:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        if _symlink_in_path(out_path):
-            return None
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(out_path.parent),
-            prefix=f".{out_path.name}.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(payload)
-            if out_path.is_symlink():
-                os.unlink(tmp_name)
-                return None
-            os.replace(tmp_name, out_path)
-        except BaseException:
+        if os.name == "posix":
+            # Fd-pinned publish (data11c): an ancestor swap
+            # cannot redirect the slice or its cleanup.
+            parent_fd = _open_dir_fd(out_path.parent,
+                                     create=True)
+            tmp_fd = None
+            tmp_name = None
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+                if _target_refused(parent_fd, out_path.name):
+                    return None
+                tmp_fd, tmp_name = _tmp_fd(
+                    parent_fd, f".{out_path.name}.")
+                with os.fdopen(os.dup(tmp_fd), "wb") as fh:
+                    fh.write(payload)
+                if _target_refused(parent_fd, out_path.name):
+                    return None
+                os.replace(tmp_name, out_path.name,
+                           src_dir_fd=parent_fd,
+                           dst_dir_fd=parent_fd)
+                tmp_name = None
+            except BaseException:
+                if tmp_name is not None:
+                    try:
+                        os.unlink(tmp_name, dir_fd=parent_fd)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                if tmp_fd is not None:
+                    os.close(tmp_fd)
+                os.close(parent_fd)
+        else:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if _symlink_in_path(out_path):
+                return None
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(out_path.parent),
+                prefix=f".{out_path.name}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload)
+                if out_path.is_symlink():
+                    os.unlink(tmp_name)
+                    return None
+                os.replace(tmp_name, out_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
     except OSError:
         return None
     return {"records": len(chosen), "bytes": len(payload),
@@ -3221,22 +3794,34 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
             key = _arc_key(arc)
             if key in seen:
                 raise ValueError(
-                    f"bundle arcname {arc!r} duplicates another "
-                    "member or a generated file")
+                    f"bundle arcname {_safe_name(arc)!r} "
+                    "duplicates another member or a "
+                    "generated file")
             ancestors = ["/".join(key.split("/")[:i])
                          for i in range(1, len(key.split("/")))]
             if any(a in file_keys for a in ancestors) \
                     or key in prefix_keys:
                 raise ValueError(
-                    f"bundle arcname {arc!r} conflicts with "
-                    "another member as file/directory")
+                    f"bundle arcname {_safe_name(arc)!r} "
+                    "conflicts with another member as "
+                    "file/directory")
             seen.add(key)
             file_keys.add(key)
             prefix_keys.update(ancestors)
         raw_bytes = 0
         for p, arc in planned:
-            if _SECRET_MEMBER_RE.search(arc) \
-                    or _SECRET_MEMBER_RE.search(p.name):
+            # Secret-named arc/file/parent dir never packs
+            # (data11c): a clean arcname over a file living
+            # in a secret store is still that store's file.
+            # The data dir and its ancestors are the named
+            # tree, not a secret parent claim.
+            _parent_secret = _secret_parent_name(p.parent.name) \
+                and p.parent != data_dir \
+                and data_dir not in p.parent.parents \
+                and p.parent not in data_dir.parents
+            if _secret_member_name(arc) \
+                    or _secret_member_name(p.name) \
+                    or _parent_secret:
                 skipped.append({
                     "arcname": arc,
                     "reason": "secret-named file; never packed"})
@@ -3708,8 +4293,13 @@ def build_state_bundle(ctx: CommandContext, *,
         raise StateBundleError("no journal file to export")
     if journal_path.is_symlink() or _is_hardlinked(journal_path):
         raise StateBundleError(
-            f"journal {journal_path.name} is a symlink/hardlink; "
-            "export refused rather than follow it")
+            f"journal {_safe_name(journal_path.name)} is a "
+            "symlink/hardlink; export refused rather than "
+            "follow it")
+    if _secret_path(journal_path):
+        raise StateBundleError(
+            "journal or its parent directory is secret-named; "
+            "export refused")
     data_dir = journal_path.parent
 
     # ---- verify BEFORE packing: any damage refuses the export.
@@ -3798,7 +4388,21 @@ def build_state_bundle(ctx: CommandContext, *,
                 "reason": "symlinked/hardlinked file or "
                           "ancestor; not followed"})
             continue
+        if p != journal_path and (
+                _secret_member_name(arc)
+                or _secret_member_name(p.name)
+                or (_secret_parent_name(p.parent.name)
+                    and p.parent != data_dir)):
+            skipped.append({
+                "arcname": arc,
+                "reason": "secret-named file or parent; "
+                          "never packed"})
+            continue
         files.append(p)
+    # Pin member identity at verification time (data11c):
+    # a file swapped between verify and pack is a different,
+    # unverified member, never the verified one.
+    pins = {p: _pin_member(p) for p in files}
     # Arcname validation + duplicate refusal BEFORE opening.
     arcs: list[str] = []
     seen_arcs: set[str] = {_arc_key(n) for n in (
@@ -3811,8 +4415,8 @@ def build_state_bundle(ctx: CommandContext, *,
             raise StateBundleError(str(exc)) from exc
         if _arc_key(arc) in seen_arcs:
             raise StateBundleError(
-                f"state bundle arcname {arc!r} duplicates another "
-                "member — export refused")
+                f"state bundle arcname {_safe_name(arc)!r} "
+                "duplicates another member — export refused")
         seen_arcs.add(_arc_key(arc))
         arcs.append(arc)
     for p in files:
@@ -3880,13 +4484,14 @@ def build_state_bundle(ctx: CommandContext, *,
             for p, arc in zip(files, arcs):
                 if _member_is_symlinked(p, data_dir) \
                         or _is_hardlinked(p) \
-                        or _SECRET_MEMBER_RE.search(arc):
+                        or _secret_member_name(arc):
                     raise StateBundleError(
-                        f"state member {arc!r} became a "
-                        "symlink/hardlink; export refused")
+                        f"state member {_safe_name(arc)!r} "
+                        "became a symlink/hardlink; export "
+                        "refused")
                 digest = hashlib.sha256()
                 written = 0
-                pin = _pin_member(p)
+                pin = pins[p]
                 with p.open("rb") as src, \
                         zf.open(arc, "w") as dst:
                     fst = os.fstat(src.fileno())
@@ -3914,7 +4519,7 @@ def build_state_bundle(ctx: CommandContext, *,
                 "bundle": "goldenswing state export",
                 "exported_utc": datetime.now(
                     timezone.utc).isoformat(),
-                "journal": str(journal_path),
+                "journal": _export_redact(str(journal_path)),
                 "journal_records": records,
                 "deterministic_frames": det_frames,
                 "deterministic_head_chain": det_chain,

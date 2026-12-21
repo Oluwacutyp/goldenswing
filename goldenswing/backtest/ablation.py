@@ -38,6 +38,7 @@ from .data import (
     load_peers,
 )
 from .harness import (
+    _book_geometry_ok,
     _check_run_frame,
     _fin,
     _int_ok,
@@ -358,6 +359,13 @@ def book_consistent(book, count_key: str = "trades") -> bool:
     count = _int_ok(book.get(count_key))
     if count is not None and count < 0:
         return False
+    # Synonym/secret twin keys beside the honest vocabulary are
+    # dissent in a second language (bt11b), never metadata.
+    if not set(book) <= {count_key, "trades", "n", "lo", "hi",
+                         "win_rate", "pf", "return_pct",
+                         "max_dd_pct", "sharpe", "avg_r",
+                         "avg_hold"}:
+        return False
     pf_raw = book.get("pf")
     pf = _fin(pf_raw)
     pf_inf = pf_raw == float("inf") and not isinstance(pf_raw, bool)
@@ -425,6 +433,9 @@ def book_consistent(book, count_key: str = "trades") -> bool:
         return False
     if hold is not None and count and hold < 1.0:
         return False        # identified trades hold >= 1 bar
+    if hold is not None and count and abs(
+            hold * count - round(hold * count)) > 1e-6:
+        return False        # mean of integer holds (bt11b)
     if sharpe is not None and abs(sharpe) > 1e6:
         return False
     if dd is not None and dd == 0 and count and win is not None \
@@ -438,6 +449,10 @@ def book_consistent(book, count_key: str = "trades") -> bool:
                 1e15)
             if ret > bound + 1e-6 * max(1.0, abs(bound)):
                 return False    # beyond Jensen bound (bt10b)
+    if not _book_geometry_ok(
+            count, win, pf_raw if pf_inf or pf is not None else None,
+            avg, ret, dd, sharpe):
+        return False    # DD/return/Sharpe geometry (bt11b)
     if ret is not None:
         if avg is not None and ((avg < 0 and ret >= 0)
                                 or (avg == 0 and ret > 0)):
@@ -591,6 +606,13 @@ def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
             getattr(res, "window", None)
         if not window_ok(wa) or not window_ok(wb) or wa != wb:
             return "UNMEASURED"  # absent/different data: no comparison
+        if _int_ok(books[2].get("n")) is not None \
+                and _int_ok(books[0].get("trades")) is not None \
+                and books[2]["n"] < books[0]["trades"] \
+                or _int_ok(books[3].get("n")) is not None \
+                and _int_ok(books[1].get("trades")) is not None \
+                and books[3]["n"] < books[1]["trades"]:
+            return "UNMEASURED"  # book not subset of promoted
         if not (count_measured(books[0], "trades")
                 and count_measured(books[1], "trades")
                 and count_measured(books[2], "n")
@@ -680,7 +702,9 @@ def check_report_row(res) -> None:
             or _fin(books[2].get("avg_r")) is None \
             or _fin(books[1].get("return_pct")) is None \
             or not book_consistent(books[0]) \
-            or not book_consistent(books[2], "n"):
+            or not book_consistent(books[1]) \
+            or not book_consistent(books[2], "n") \
+            or books[2]["n"] < books[0]["trades"]:
         raise ValueError("report row numbers are forged/inconsistent")
 
 

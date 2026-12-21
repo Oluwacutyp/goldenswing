@@ -394,6 +394,10 @@ def _check_suite(s: SuiteResult):
                         peers_note)) \
             or not label.strip() or not instrument.strip():
         raise ValueError("suite result is not a measured suite")
+    from .mtf12 import _secret_shaped
+    if any(_secret_shaped(x) for x in
+           (label, instrument, peers_note)):
+        raise ValueError("suite label carries secret-shaped text")
     peers_avail = check_peers_available(peers_raw)
     if set(results_raw) != {name for name, _ in CONFIGS}:
         raise ValueError(
@@ -467,7 +471,20 @@ def _check_suite(s: SuiteResult):
                 or not book_consistent(books["book60"]) \
                 or not book_consistent(books["book50"]) \
                 or not book_consistent(books["shadow60"], "n") \
-                or band_n > n_signals:
+                or band_n != n_signals \
+                or books["shadow60"]["n"] \
+                != bands[2]["n"] + bands[3]["n"] \
+                or abs(bands[2]["n"] * bands[2]["avg_r"]
+                       + bands[3]["n"] * bands[3]["avg_r"]
+                       - books["shadow60"]["n"]
+                       * books["shadow60"]["avg_r"]) \
+                > 1e-6 * max(1.0, abs(
+                    books["shadow60"]["n"]
+                    * books["shadow60"]["avg_r"])) \
+                or books["book60"]["trades"] \
+                > books["shadow60"]["n"] \
+                or books["book50"]["trades"] \
+                > bands[1]["n"] + bands[2]["n"] + bands[3]["n"]:
             raise ValueError(f"suite config {name!r} is forged")
         plain_results[name] = plain_r
     plain = SuiteResult(

@@ -26,6 +26,7 @@ from urllib.parse import unquote as _unquote
 import pandas as pd
 
 from ..backtest.data import (
+    _BAR_SYNONYMS,
     PEER_SYMBOLS,
     REPO_ROOT,
     _read_cache_csv,
@@ -164,6 +165,15 @@ _CONFUSABLES = str.maketrans({
     "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
     "\u0131": "i", "\u00f8": "o", "\u0142": "l",
     "\u0585": "o", "\u0251": "a", "\u0261": "g",
+    # Small-capital twins ("ᴏᴘᴇɴ", data11a).
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
 })
 
 
@@ -221,7 +231,11 @@ def _numeric_ohlcv(df: pd.DataFrame) -> bool:
              for c in df.columns]
     if len(set(names)) != len(names):
         return False
-    folded = [_fold_header(c) for c in df.columns]
+    # Synonym/plural/mangled twins are one identity too
+    # (data11a, backtest.data._BAR_SYNONYMS).
+    folded = [_BAR_SYNONYMS.get(_fold_header(c),
+                                _fold_header(c))
+              for c in df.columns]
     if len(set(folded)) != len(folded):
         return False
     cols = {str.__str__(c).lower(): c for c in df.columns

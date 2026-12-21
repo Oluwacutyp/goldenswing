@@ -198,7 +198,12 @@ _SECRET_KEYS = (
     "credential", "passphrase", "passcode", "password", "passwd",
     "secret", "token", "cookie", "session", "bearer", "jwt",
     "auth", "signing key", "encryption key", "master key",
-    "seed phrase", "mnemonic", "private seed", "ssh key")
+    "seed phrase", "mnemonic", "private seed", "ssh key",
+    # Synonym credential keys (data11a): Azure connection-string
+    # keys, AWS secret-access-key and pwd/otp leaked plainly.
+    "account key", "shared access key", "secret access key",
+    "api token", "session token", "connection string",
+    "pwd", "otp")
 _SECRET_SEP = (r"(?:\s*[:=;|>]\s*|\uff1a\s*"
                r"|%(?:25)*3[da]"
                r"|&#0*(?:61|58);|&#x0*3[da];|&equals;|&colon;"
@@ -208,7 +213,7 @@ _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
     r"([\"']?(?:"
     + "|".join(_flex_key(k) for k in _SECRET_KEYS)
-    + r")[\"']?" + _SECRET_SEP
+    + r")s?[\"']?" + _SECRET_SEP
     + r"(?:basic|bearer|token)?\s*)"
     + r"(?:\"[^\"]*\"|'[^']*'|[\"']?[^\s\"',}]+)"
     r"|(?<![A-Za-z0-9_])(" + _flex_key("bearer")
@@ -241,7 +246,7 @@ _SECRET_TEXT_RE = re.compile(
     # floor keeps honest prose ("token, count rose") intact.
     r"|(?<![A-Za-z0-9_])([\"']?(?:"
     + "|".join(_flex_key(k) for k in _SECRET_KEYS)
-    + r")[\"']?\s*[,/\\(_]\s*)[^\s\"',}]{8,}"
+    + r")s?[\"']?\s*[,/\\(_]\s*)[^\s\"',}]{8,}"
     # URL-embedded credentials and webhook URLs carry the
     # secret in the address itself (reader11c).
     r"|\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s]+"
@@ -260,6 +265,20 @@ _MARKUP_RE = re.compile(
     re.IGNORECASE | re.MULTILINE)
 
 
+# Small-capital letters render as the plain letter and
+# compare as another ("ᴛᴏᴋᴇɴ=", "ᴏᴘᴇɴ" column) — NFKC does
+# not fold them (data11a).
+_SMALL_CAPS = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
+
+
 def redact_secrets(text: str) -> str:
     """Credential-shaped values in plain text, redacted: a
     thesis/reason/record carrying api_key=... must not ride
@@ -268,14 +287,20 @@ def redact_secrets(text: str) -> str:
         prefix = next((g for g in m.groups() if g), "")
         return prefix + "[redacted]"
     out = _SECRET_TEXT_RE.sub(_sub, text)
-    if out == text:
-        # Fullwidth/math-bold key dressing ("ｔｏｋｅｎ=",
-        # "𝐭𝐨𝐤𝐞𝐧=") is the same credential key wearing
-        # NFKC respelling (data10a); honest respelled text
-        # with no secret in it keeps its original bytes.
-        folded = unicodedata.normalize("NFKC", text)
-        if folded != text and _SECRET_TEXT_RE.search(folded):
-            return _SECRET_TEXT_RE.sub(_sub, folded)
+    # Respelled key dressing is the same credential key:
+    # fullwidth/math-bold (data10a), small-caps, and
+    # zero-width/combining marks inside the key (data11a).
+    # The fold runs even when a plain secret already matched —
+    # one redaction must not shield a second dressed secret.
+    # Honest respelled text with no secret in it keeps its
+    # original bytes.
+    folded = unicodedata.normalize("NFKD", out)
+    folded = folded.translate(_SMALL_CAPS)
+    folded = "".join(
+        c for c in folded
+        if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    if folded != out and _SECRET_TEXT_RE.search(folded):
+        return _SECRET_TEXT_RE.sub(_sub, folded)
     return out
 
 
@@ -330,7 +355,8 @@ def fold_key(name) -> str:
                      if unicodedata.category(c)
                      not in ("Cf", "Cc", "Cs", "Mn", "Me")
                      and not unicodedata.combining(c))
-    folded = folded.strip().casefold().translate(_CONFUSABLES)
+    folded = folded.strip().casefold().translate(
+        _CONFUSABLES).translate(_SMALL_CAPS)
     # Leet respellings are one identity too: "c0nfidence" /
     # "conf1dence" beside "confidence" is a shadow duplicate,
     # and "t0ken" is a credential key (intel9b).
@@ -810,7 +836,8 @@ def sound_bars(frame) -> pd.DataFrame:
     # price is ambiguous — the whole read is absent, never
     # first-wins (data9a; clean_bars already refused these,
     # the shared gate did not).
-    folded = [fold_key(c).replace("i", "l") for c in plain_cols]
+    folded = [_bar_key(fold_key(c).replace("i", "l"))
+              for c in plain_cols]
     if len(set(folded)) != len(folded):
         return pd.DataFrame(columns=cols + ["volume"])
     # Bool/str/object/complex OHLCV is corrupt, not a price:
@@ -1020,6 +1047,44 @@ _LEET = str.maketrans({
 })
 
 
+# Synonym/plural/pandas-mangled spellings of one bar column
+# are one identity (data11a): "o"/"open_price"/"opens"/
+# "open.1" beside "open" is ambiguous tape, never a dropped
+# extra.  Keys are in the folded alphabet (i folded to l).
+# Distinct measurements (spread, tick_volume, real_volume,
+# bid, ask) are NOT synonyms and keep serving.
+_BAR_SYNONYMS = {
+    "o": "open", "open": "open", "opens": "open",
+    "openl": "open", "open2": "open", "openprlce": "open",
+    "openlng": "open", "openlngprlce": "open",
+    "bldopen": "open", "askopen": "open", "mldopen": "open",
+    "h": "high", "hlgh": "high", "hlghs": "high",
+    "hlghl": "high", "hlgh2": "high", "hlghprlce": "high",
+    "hlghest": "high", "hlghestprlce": "high",
+    "l": "low", "low": "low", "lows": "low", "lowl": "low",
+    "low2": "low", "lowprlce": "low", "lowest": "low",
+    "lowestprlce": "low",
+    "c": "close", "close": "close", "closes": "close",
+    "closel": "close", "close2": "close",
+    "closeprlce": "close", "closlng": "close",
+    "closlngprlce": "close", "adjclose": "close",
+    "adjustedclose": "close", "last": "close",
+    "lastprlce": "close", "prlce": "close",
+    "bldclose": "close", "askclose": "close",
+    "mldclose": "close",
+    "v": "volume", "vol": "volume", "volume": "volume",
+    "volumes": "volume", "volumel": "volume",
+    "volume2": "volume",
+    "ts": "timestamp", "tlmestamp": "timestamp",
+    "tlme": "timestamp", "date": "timestamp",
+    "datetlme": "timestamp", "epoch": "timestamp",
+}
+
+
+def _bar_key(folded: str) -> str:
+    return _BAR_SYNONYMS.get(folded, folded)
+
+
 def _fold_header(name) -> str:
     plain = plain_str(name) if isinstance(name, str) else ""
     folded = unicodedata.normalize(
@@ -1029,12 +1094,13 @@ def _fold_header(name) -> str:
                      not in ("Cf", "Cc", "Cs", "Mn", "Me")
                      and not unicodedata.combining(c))
     folded = folded.strip().casefold().translate(
-        _CONFUSABLES).translate(_LEET).replace("i", "l")
-    # Separator/quote/bracket dressing is one identity:
-    # "o.p.e.n", "'open'" and "[open]" beside "open" were
-    # dropped-then-served by the csv loader while fold_key
-    # already refused them in frames (data10a).
-    return re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", folded)
+        _CONFUSABLES).translate(_SMALL_CAPS).translate(
+        _LEET).replace("i", "l")
+    # Separator/quote/bracket dressing is one identity
+    # (data10a), as are synonym/plural/mangled spellings of a
+    # bar column (data11a, _bar_key above).
+    folded = re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", folded)
+    return _bar_key(folded)
 
 
 def _check_csv_headers(df, need, path) -> None:
@@ -1045,8 +1111,9 @@ def _check_csv_headers(df, need, path) -> None:
     if len(headers) > MAX_CSV_COLUMNS:
         raise ValueError(f"{_label(path)}: too many csv columns")
     folded = [_fold_header(h) for h in headers]
+    folded_need = {_fold_header(n) for n in need}
     if len(set(folded)) != len(folded) or any(
-            f in need and h not in need
+            f in folded_need and h not in need
             for h, f in zip(headers, folded, strict=True)):
         raise ValueError(f"{_label(path)}: respelled duplicate columns")
     missing = [c for c in need if c not in headers]
@@ -1080,35 +1147,79 @@ def _label(path) -> str:
 
 
 def _gold_scale_ok(frame: pd.DataFrame) -> bool:
-    """Median close at gold scale (the modes GC=F band):
+    """Every close at gold scale (the modes GC=F band):
     EURUSD/silver-scale bars in a gold file are a foreign
-    instrument served as XAUUSD (data10a)."""
+    instrument served as XAUUSD (data10a) — and a bimodal
+    splice whose median close is gold is still foreign tape
+    spliced into gold history (data11a; modes already judged
+    every bar)."""
     if not len(frame) or "close" not in frame.columns:
         return False
-    median = float(frame["close"].median())
-    return 50.0 <= median <= 1_000_000.0
+    values = frame["close"].to_numpy(dtype=float)
+    return bool(((values >= 50.0)
+                 & (values <= 1_000_000.0)).all())
+
+
+def _hole_ok(frame: pd.DataFrame) -> bool:
+    """No interior hole beyond calendar (>14d): two clusters
+    split by a 90-day gap are not the claimed tape, however
+    clean their median spacing is (data11a; the backtest/MTF
+    loaders already refused this shape)."""
+    if len(frame) < 2:
+        return True
+    gaps = frame.index[1:] - frame.index[:-1]
+    return bool(len(gaps) and gaps.max() <= pd.Timedelta(days=14))
+
+
+# Filename granularity claim tokens (data11a): the claim is
+# judged wherever it sits in the name and however it is
+# spelled ("x_M5.csv", "x_m5_2026", "M5_x", "x_5min_2026"),
+# not only as "_M5_" — and two conflicting claims prove
+# neither timeframe.
+_FILENAME_TF_TOKENS = {
+    "m1": "M1", "m3": "M3", "m5": "M5", "m15": "M15",
+    "m30": "M30", "h1": "H1", "h2": "H2", "h4": "H4",
+    "d1": "D1", "1min": "M1", "3min": "M3", "5min": "M5",
+    "15min": "M15", "30min": "M30", "60min": "H1",
+    "1h": "H1", "2h": "H2", "4h": "H4", "24h": "D1",
+    "1hour": "H1", "4hour": "H4", "1day": "D1",
+}
+
+
+def _filename_tf_claims(name: str) -> set:
+    tokens = re.split(r"[^a-z0-9]+", name.casefold())
+    return {_FILENAME_TF_TOKENS[t] for t in tokens
+            if t in _FILENAME_TF_TOKENS}
 
 
 def _filename_granularity_ok(frame: pd.DataFrame, name: str,
                              default_tf: str | None = None) -> bool:
     """A filename claiming a timeframe must prove it: H1 bars
     in the M5-named file (median step/grid) are a granularity
-    mismatch served as requested (data10a).  Too few bars to
-    judge, or no claim in the name, is not judged here."""
-    m = re.search(r"_(M1|M3|M5|M15|M30|H1|H2|H4|D1)_", name)
-    tf = m.group(1) if m else default_tf
-    if tf is None or len(frame) < 10:
+    mismatch served as requested (data10a).  No claim in the
+    name is not judged here; conflicting claims refuse."""
+    claims = _filename_tf_claims(name)
+    if len(claims) > 1:
+        return False
+    tf = claims.pop() if claims else default_tf
+    if tf is None or len(frame) < 2:
         return True
     minutes = TF_MINUTES[tf]
     diffs = frame.index.to_series().diff().dropna() \
         .dt.total_seconds() / 60.0
     if not len(diffs) or (diffs < 0.9 * minutes).any():
         return False
-    if not 0.98 * minutes <= diffs.median() <= 1.02 * minutes:
+    if minutes <= 60 and bool(
+            (frame.index.asi8
+             % int(minutes * 60 * 1_000_000_000) != 0).any()):
         return False
-    return not (minutes <= 60 and bool(
-        (frame.index.asi8
-         % int(minutes * 60 * 1_000_000_000) != 0).any()))
+    if len(frame) < 10:
+        # Too few bars for a median: at least one adjacent
+        # pair must sit at the claimed step (a uniformly
+        # coarser tape proves a different granularity).
+        return bool(diffs.min() <= 1.02 * minutes)
+    return bool(0.98 * minutes <= diffs.median()
+                <= 1.02 * minutes)
 
 
 def _load_oanda(path: Path) -> pd.DataFrame:
@@ -1154,6 +1265,20 @@ def _load_oanda(path: Path) -> pd.DataFrame:
     df = _dedupe_divergent(
         df[["open", "high", "low", "close", "volume"]])
     out = sound_bars(df)
+    # Closed bars only: a future bar cannot exist yet and the
+    # still-forming bar of the filename's timeframe is not a
+    # final print — serving either as file history is
+    # lookahead the closed-bar consumers had to re-filter
+    # (data11a).  No filename claim: future opens still drop.
+    claims = _filename_tf_claims(path.name)
+    now = pd.Timestamp.now(tz="UTC")
+    if not len(out):
+        pass
+    elif len(claims) == 1:
+        step = pd.Timedelta(minutes=TF_MINUTES[claims.pop()])
+        out = out[out.index + step <= now]
+    else:
+        out = out[out.index <= now]
     if len(out) and not _gold_scale_ok(out):
         raise ValueError(
             f"{_label(path)}: foreign-scale bars in gold file")
@@ -1161,6 +1286,9 @@ def _load_oanda(path: Path) -> pd.DataFrame:
         raise ValueError(
             f"{_label(path)}: bars do not prove the filename "
             "granularity")
+    if not _hole_ok(out):
+        raise ValueError(
+            f"{_label(path)}: interior hole in gold file")
     return out
 
 
@@ -1202,6 +1330,16 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
                                          utc=True, errors="coerce")
                 d = d[d["ts"].notna()]
                 d = d.set_index("ts").sort_index()
+                # The month filename is the identity: another
+                # month's bars in this file are not this
+                # month's M1 tape, even when the requested
+                # window matches the bars (data11a).
+                month_end = month + pd.DateOffset(months=1)
+                if len(d) and (d.index.min() < month
+                               or d.index.max() >= month_end):
+                    raise ValueError(
+                        f"{_label(path)}: bars outside the "
+                        "filename month")
                 if len(d):
                     frames.append(d[["open", "high", "low", "close"]])
         month += pd.DateOffset(months=1)
@@ -1216,11 +1354,18 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
     out["volume"] = 0  # Dukascopy bid file carries no volume
     out = _dedupe_divergent(out)
     out = sound_bars(out[["open", "high", "low", "close", "volume"]])
+    # Closed M1 bars only: the forming current minute (and
+    # any future bar) is not a final print (data11a).
+    if len(out):
+        out = out[out.index + pd.Timedelta(minutes=1)
+                  <= pd.Timestamp.now(tz="UTC")]
     if len(out) and not _gold_scale_ok(out):
         raise ValueError("foreign-scale bars in gold M1 file")
     if not _filename_granularity_ok(out, "", default_tf="M1"):
         raise ValueError(
             "M1 file bars do not prove the M1 granularity")
+    if not _hole_ok(out):
+        raise ValueError("interior hole in gold M1 file")
     return out
 
 

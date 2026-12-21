@@ -2124,6 +2124,91 @@ def normalize_tick_frame(df, symbol: str = ""):
     return out[list(TICK_CSV_COLUMNS)]
 
 
+_SECRET_EXPORT_RE = re.compile(
+    r"token|secret|password|passwd|passphrase|passcode|"
+    r"apikey|private|credential|hmac|mnemonic|keystore|"
+    r"signature|wallet|envrc|netrc|npmrc|pypirc|shadow|"
+    r"authorizedkeys|sshconfig")
+_SECRET_EXPORT_TOKENS = {
+    "hmac", "otp", "totp", "mfa", "seed", "pin", "auth",
+    "pwd", "jwt", "ssh", "keys", "key", "vault",
+}
+
+
+def _secret_export_path(path: Path) -> bool:
+    """Secret-named export file or parent store (data11c):
+    a tick CSV named for, or living in, a secret store is
+    never the export destination."""
+    def _named(name: str) -> bool:
+        if _SECRET_EXPORT_RE.search(_norm_name(name)):
+            return True
+        tokens = {_norm_name(t) for t in
+                  re.split(r"[^A-Za-z0-9]+", name) if t}
+        return bool(tokens & _SECRET_EXPORT_TOKENS)
+
+    if _named(path.name):
+        return True
+    parent = path.parent.name
+    if _norm_name(parent) in (
+            "private", "keys", "key", "secrets", "secret",
+            "vault", "ssh", "aws", "gnupg"):
+        return True
+    tokens = [t for t in re.split(r"[^A-Za-z0-9]+", parent) if t]
+    return len(tokens) <= 3 and _named(parent)
+
+
+def _tick_scale_band(symbol: str):
+    """Honest price scale for the labelled instrument
+    (data11c), mirroring the bar export bands."""
+    label = _clean_symbol(symbol).upper()
+    if len(label) == 7 and label.endswith("M"):
+        label = label[:6]
+    if label == "XAUUSD":
+        return 50.0, 50000.0
+    if label == "XAGUSD":
+        return 1.0, 1000.0
+    if label.endswith("JPY") and len(label) == 6:
+        return 10.0, 1000.0
+    if re.fullmatch(r"[A-Z]{6}", label):
+        return 0.001, 100.0
+    return None
+
+
+def _open_export_dir_fd(path: Path, create: bool = False) -> int:
+    """Parent dir pinned by fd, O_NOFOLLOW per component
+    (data11c): an ancestor swapped mid-export cannot
+    redirect the publish or cleanup into a victim tree."""
+    if path.is_absolute():
+        dir_fd = os.open("/", os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0))
+        parts = path.parts[1:]
+    else:
+        dir_fd = os.open(".", os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0))
+        parts = tuple(p for p in path.parts if p not in ("", "."))
+    try:
+        for part in parts:
+            try:
+                nxt = os.open(
+                    part, os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | _O_NOFOLLOW, dir_fd=dir_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=dir_fd)
+                nxt = os.open(
+                    part, os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | _O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
 def export_tick_history(feed, start: datetime, end: datetime,
                         out_path: str | Path) -> tuple[Path, int]:
     """Pull terminal tick history into one CSV. Returns (path, rows).
@@ -2165,6 +2250,10 @@ def export_tick_history(feed, start: datetime, end: datetime,
         raise ValueError(
             f"export_tick_history out_path is a directory: "
             f"{out_path}")
+    if _secret_export_path(out_path):
+        raise ValueError(
+            "export_tick_history out_path is secret-named; "
+            "refusing")
     absolute = out_path if out_path.is_absolute() \
         else Path.cwd() / out_path
     if out_path.is_symlink() or any(
@@ -2219,6 +2308,17 @@ def export_tick_history(feed, start: datetime, end: datetime,
                                 errors="coerce")
         norm = norm[(stamps >= pd.Timestamp(start_utc))
                     & (stamps < pd.Timestamp(end_utc))]
+    if len(norm):
+        _band = _tick_scale_band(
+            str(norm["symbol"].iloc[0])
+            if "symbol" in norm.columns else "")
+        if _band is not None and (
+                bool((norm["bid"] < _band[0]).any())
+                or bool((norm["ask"] > _band[1]).any())):
+            raise ValueError(
+                "export_tick_history ticks are outside the "
+                "labelled instrument's price scale — "
+                "foreign-scale rows are not this export")
     if not len(norm):
         if out_path.exists() and out_path.stat().st_size > 0:
             return out_path, 0  # prior preserved, never wiped
@@ -2237,6 +2337,77 @@ def export_tick_history(feed, start: datetime, end: datetime,
         raise ValueError(
             f"export_tick_history path {out_path} parent was "
             "swapped; refusing to write through it")
+    if os.name == "posix":
+        # Fd-pinned temp/publish/cleanup (data11c): a swap
+        # during the write cannot redirect any of them into
+        # a victim tree; the swapped-parent refusal above
+        # still governs whether anything publishes.
+        try:
+            parent_fd = _open_export_dir_fd(out_path.parent)
+        except OSError as exc:
+            raise ValueError(
+                f"export_tick_history path {out_path} parent "
+                "was swapped; refusing to write through it"
+            ) from exc
+        tmp_fd = None
+        tmp_name = None
+        try:
+            for _attempt in range(100):
+                tmp_name = (f"{out_path.name}."
+                            f"{os.urandom(8).hex()}.tmp")
+                try:
+                    tmp_fd = os.open(
+                        tmp_name, os.O_RDWR | os.O_CREAT
+                        | os.O_EXCL | _O_NOFOLLOW,
+                        0o600, dir_fd=parent_fd)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise ValueError(
+                    "export_tick_history cannot create temp")
+            with os.fdopen(os.dup(tmp_fd), "w", newline="",
+                           encoding="utf-8") as fh:
+                norm.to_csv(fh, index=False)
+                fh.flush()
+            # CSV recount before publish (data11c): field
+            # count and row count must match the frame.
+            os.lseek(tmp_fd, 0, os.SEEK_SET)
+            raw = b""
+            while True:
+                chunk = os.read(tmp_fd, 1 << 20)
+                if not chunk:
+                    break
+                raw += chunk
+            rows = list(csv.reader(
+                io.StringIO(raw.decode("utf-8")), strict=True))
+            if not raw.endswith(b"\n") or len(rows) - 1 != len(norm) \
+                    or any(len(r) != len(rows[0])
+                           for r in rows):
+                raise ValueError(
+                    "export_tick_history CSV recount failed; "
+                    "refusing to publish a truncated export")
+            if out_path.is_symlink() or not _parent_intact():
+                raise ValueError(
+                    f"export_tick_history path {out_path} "
+                    "became a symlink; refusing to write "
+                    "through it")
+            os.replace(tmp_name, out_path.name,
+                       src_dir_fd=parent_fd,
+                       dst_dir_fd=parent_fd)
+            tmp_name = None
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if tmp_fd is not None:
+                os.close(tmp_fd)
+            os.close(parent_fd)
+        return out_path, len(norm)
     import tempfile
     fd, tmp_name = tempfile.mkstemp(
         dir=str(out_path.parent), prefix=out_path.name + ".",

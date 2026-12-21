@@ -44,6 +44,7 @@ import re
 from collections import deque
 from datetime import date as _date
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -76,6 +77,10 @@ MARKET_FLAG_TTL_SEC = 180.0
 #: a replay/test clock, judged on the tick clock (the
 #: acceptance cycle drives historical ticks by design).
 LIVE_ERA_WINDOW_SEC = 48 * 3600.0
+#: A tick stamped further than this ahead of the wall is
+#: clock poison, not skew (data11c: +119s read live with
+#: age clamped to 0 for two minutes of silence).
+FUTURE_SKEW_SEC = 30.0
 
 
 def _num(value) -> float | None:
@@ -155,9 +160,23 @@ def _parse_stamp(value) -> datetime | None:
         ts = pd.Timestamp(value)
         if pd.isna(ts):
             return None
-        parsed = _aware(ts.to_pydatetime())
+        raw = ts.to_pydatetime()
     except Exception:  # noqa: BLE001 — degenerate stamp = absent
         return None
+    # Only exact timezone/ZoneInfo is trusted (data11c,
+    # mirroring data_health): a lying tzinfo subclass claims
+    # a fresh instant over ancient stored fields, and its
+    # offset can flip between reads.  Canonicalize to a
+    # plain UTC datetime from the stored fields.
+    tz = datetime.tzinfo.__get__(raw)
+    if tz is not None and type(tz) not in (timezone, ZoneInfo):
+        return None
+    fields = {name: getattr(datetime, name).__get__(raw)
+              for name in ("year", "month", "day", "hour",
+                           "minute", "second", "microsecond",
+                           "fold")}
+    parsed = datetime(**fields, tzinfo=tz or timezone.utc) \
+        .astimezone(timezone.utc)
     return parsed if parsed.year >= 2000 else None
 
 
@@ -277,7 +296,7 @@ class HealthMonitor:
         # poison so the state reads stale, not no_ticks/live —
         # silently dropping it hid the clock failure.
         wall = datetime.now(timezone.utc)
-        if (parsed - wall).total_seconds() > self.tick_stale_sec:
+        if (parsed - wall).total_seconds() > FUTURE_SKEW_SEC:
             future = self._stamp("_future_tick")
             if future is None or parsed > future:
                 self._future_tick = parsed
@@ -369,7 +388,7 @@ class HealthMonitor:
         if last is None:
             return None
         now = _now_or_wall(now)
-        if (last - now).total_seconds() > self.tick_stale_sec:
+        if (last - now).total_seconds() > FUTURE_SKEW_SEC:
             # A tick far ahead of the reading clock has no age:
             # clamping to 0.0 claimed a fresh tick (age 0) for
             # clock poison / a reading before the tick.
@@ -426,7 +445,7 @@ class HealthMonitor:
         for stamp in (self._stamp("_last_tick"),
                       self._stamp("_future_tick")):
             if stamp is not None and (stamp - now) \
-                    .total_seconds() > self.tick_stale_sec:
+                    .total_seconds() > FUTURE_SKEW_SEC:
                 return "stale"
         # Broker known-closed only while its flag is fresh
         # (feed4c: unrefreshed vs an open calendar it expired
@@ -514,7 +533,7 @@ class HealthMonitor:
         state = self.tick_state(now)
         future = self._stamp("_future_tick")
         poisoned = future is not None and (
-            future - now).total_seconds() > self.tick_stale_sec
+            future - now).total_seconds() > FUTURE_SKEW_SEC
         if state == "closed_expected":
             tick = (f"tick {age:.0f}s ago — market closed, quote "
                     f"pause expected (not a feed failure)"

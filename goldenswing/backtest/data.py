@@ -97,6 +97,16 @@ _HOMOGLYPHS = str.maketrans({
     # the real column and served beside it (data10a).
     "\u0131": "i", "\u00f8": "o", "\u0142": "l",
     "\u0585": "o", "\u0251": "a", "\u0261": "g",
+    # Small-capital twins ("ᴏᴘᴇɴ") render as the plain
+    # letter; NFKD does not fold them (data11a).
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
 })
 
 
@@ -149,8 +159,37 @@ def _norm_name(name) -> str:
     return re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", s)
 
 
+# Synonym/plural/pandas-mangled spellings of one bar column
+# are one identity (data11a, intelligence.data._BAR_SYNONYMS):
+# "o"/"open_price"/"opens"/"open.1" beside "open" is
+# ambiguous tape.  Distinct measurements (spread,
+# tick_volume, real_volume, bid, ask) are not synonyms.
+_BAR_SYNONYMS = {
+    "o": "open", "opens": "open", "openl": "open",
+    "open2": "open", "openprlce": "open", "openlng": "open",
+    "openlngprlce": "open", "bldopen": "open",
+    "askopen": "open", "mldopen": "open",
+    "h": "high", "hlgh": "high", "hlghs": "high",
+    "hlghl": "high", "hlgh2": "high", "hlghprlce": "high",
+    "hlghest": "high", "hlghestprlce": "high",
+    "l": "low", "lows": "low", "lowl": "low", "low2": "low",
+    "lowprlce": "low", "lowest": "low",
+    "lowestprlce": "low",
+    "c": "close", "closes": "close", "closel": "close",
+    "close2": "close", "closeprlce": "close",
+    "closlng": "close", "closlngprlce": "close",
+    "adjclose": "close", "adjustedclose": "close",
+    "last": "close", "lastprlce": "close", "prlce": "close",
+    "bldclose": "close", "askclose": "close",
+    "mldclose": "close",
+    "v": "volume", "vol": "volume", "volumes": "volume",
+    "volumel": "volume", "volume2": "volume",
+}
+
+
 def _respelled_dup(columns) -> bool:
-    keys = [_norm_name(c) for c in columns
+    keys = [_BAR_SYNONYMS.get(_norm_name(c), _norm_name(c))
+            for c in columns
             if isinstance(c, (str, bytes, tuple))]
     return len(set(keys)) != len(keys)
 
@@ -176,7 +215,7 @@ def _label(path) -> str:
     return redact_secrets(str(path))
 
 
-#: Plausible median-close scale per known symbol (the modes
+#: Plausible per-bar price scale per known symbol (the modes
 #: bands): EURUSD/silver-scale bars under GC=F, or gold-scale
 #: bars under SI=F, are a foreign instrument served under
 #: this identity however clean their clock is (data10a).
@@ -194,7 +233,13 @@ def _scale_ok(df: pd.DataFrame, symbol: str) -> bool:
         return True
     if not len(df) or "close" not in df.columns:
         return False
-    return band[0] <= float(df["close"].median()) <= band[1]
+    # Every close, not the median: a bimodal splice (half
+    # EUR-scale, half gold) has a gold median and is still a
+    # foreign instrument spliced into this identity (data11a;
+    # modes already judged every bar).
+    values = df["close"].to_numpy(dtype=float)
+    return bool(((values >= band[0])
+                 & (values <= band[1])).all())
 
 
 def _hole_ok(df: pd.DataFrame) -> bool:
@@ -695,7 +740,11 @@ def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
     # before touching columns/index (data8a); non-str/lying
     # labels are a named refusal, never a rename crash (bt8a).
     df = _clean_fetch(raw)
-    if not len(df) or not _h1_spacing(df) \
+    # Truncated fetch is not 2y history: the cache gate
+    # already demands >1000 bars, so a shorter fetch must
+    # refuse rather than serve/cache as the claimed window
+    # (data11a).
+    if len(df) <= 1000 or not _h1_spacing(df) \
             or not _scale_ok(df, "GC=F") or not _hole_ok(df):
         raise RuntimeError(
             "yfinance returned no sound H1-spaced GC=F bars")
@@ -776,7 +825,9 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
         raw = yf.download(symbol, period="2y", interval="1h",
                           auto_adjust=False, progress=False, threads=False)
         df = _clean_fetch(raw)
-        if len(df) == 0 or not _h1_spacing(df) \
+        # Truncated peer fetch likewise: the peer cache gate
+        # demands >100 bars (data11a).
+        if len(df) <= 100 or not _h1_spacing(df) \
                 or not _scale_ok(df, symbol) or not _hole_ok(df):
             return None
         _write_cache(df, Path(cache_path))

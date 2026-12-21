@@ -164,9 +164,10 @@ def test_exit_config_sanitized_and_mutation_refused():
     assert simulate_signal_v2(CLEAN, sig(), exits="junk") is None
 
 
-def _oc(score=70.0, r=1.0, idx=0, exit_idx=5, hold=5):
+def _oc(score=70.0, r=1.0, idx=0, exit_idx=5, hold=5,
+        reason="target"):
     return Outcome(signal=sig(index=idx, score=score), entry_index=idx + 1,
-                   exit_index=exit_idx, exit_reason="target", r_net=r,
+                   exit_index=exit_idx, exit_reason=reason, r_net=r,
                    hold_bars=hold)
 
 
@@ -176,7 +177,8 @@ def test_book_and_metrics_degenerates():
     assert build_book([_oc()], "60") == []
     assert len(build_book([_oc(idx=10, exit_idx=3),
                            _oc(idx=4, exit_idx=9)], 60.0)) == 1
-    m = book_metrics([_oc(r=-150.0), _oc(r=1.0, idx=9)], 1.0)
+    m = book_metrics([_oc(r=-150.0, reason="stop"),
+                      _oc(r=1.0, idx=9)], 1.0)
     assert m["return_pct"] == -100.0 and m["max_dd_pct"] == 100.0
     assert book_metrics([NS(r_net="x", hold_bars=1)], 1.0)["trades"] == 0
     assert book_metrics([_oc()], "2")["sharpe"] == 0.0
