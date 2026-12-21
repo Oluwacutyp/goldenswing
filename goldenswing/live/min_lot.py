@@ -48,6 +48,7 @@ import binascii
 import html
 import math
 import re
+import sys
 import unicodedata
 from decimal import Decimal
 from fractions import Fraction
@@ -67,19 +68,44 @@ UNREALISTIC_TARGET_PCT = 0.50
 FAST_GROWTH_MODES = frozenset({"FAST_GROWTH", "FIXED_LOTS"})
 
 
+_NUMPY_NUMERIC = ("float16", "float32", "float64",
+                  "int8", "int16", "int32", "int64",
+                  "uint8", "uint16", "uint32", "uint64")
+
+
 def _numpy_base(v):
-    """The numpy scalar class in v's MRO, or None: a subclass
-    defined elsewhere with a lying item() reads stored."""
+    """The numpy numeric scalar class in v's MRO, or None.
+
+    Identity against the loaded numpy module (size11a,
+    mirroring sizing._numpy_plain size9a): a module-NAME
+    check let any class spoof ``__module__ = "numpy"`` and
+    run a user callback from item() as free margin/equity.
+    Numeric scalar types only: datetime64/timedelta64/str_/
+    object_ are not money."""
+    module = sys.modules.get("numpy")
+    if module is None:
+        return None
     for cls in type(v).__mro__:
-        if cls.__module__ == "numpy" and cls.__name__ != "bool_":
+        if cls.__name__ in _NUMPY_NUMERIC \
+                and getattr(module, cls.__name__, None) is cls:
             return cls
     return None
 
 
 _SECRET_RE = re.compile(
-    r"(?i)(bearer\s+\S+|sk-[A-Za-z0-9_\-]{8,}"
+    r"(?i)(bearer\s+\S+|basic\s+[A-Za-z0-9+/=]{8,}"
+    r"|authorization\s*[:=]\s*\S+(?:\s+\S+)?"
+    r"|sk-[A-Za-z0-9_\-]{8,}"
+    r"|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}"
+    r"|xox[baprs]-[A-Za-z0-9\-]{8,}"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}"
+    r"|AIza[A-Za-z0-9_\-]{10,}"
+    r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
+    r"\.[A-Za-z0-9_\-]{4,}"
+    r"|://[^\s/:@]+:[^\s/@]+@"
     r"|(?:api[_\- ]?key|token|password|passwd|secret)"
-    r"\s*[:=]\s*\S+)")
+    r"\s*[:=]\s*\S+"
+    r"|(?:api[_\- ]?key|token|password|secret)\s+\S{8,})")
 
 
 def _redact(text: str) -> str:
@@ -446,18 +472,63 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     _known = {"decision", "lots", "min_risk", "min_risk_pct",
               "target_risk", "mode", "guards", "warnings",
               "exceeds_halt_allowance", "log"}
+    # Synonym twins (size11a): verdict="skip" / volume=50 /
+    # quantity beside decision/lots is a second decision
+    # another reader trusts; dissenting, the dict renders n/a.
+    _synonyms = {"verdict": "decision", "status": "decision",
+                 "outcome": "decision", "volume": "lots",
+                 "quantity": "lots", "lot": "lots",
+                 "risk": "min_risk",
+                 "minimum_risk": "min_risk",
+                 "target": "target_risk",
+                 "sizing_mode": "mode",
+                 "exceeds_halt": "exceeds_halt_allowance",
+                 "halt_exceeded": "exceeds_halt_allowance",
+                 "guard": "guards", "warning": "warnings",
+                 "message": "log"}
+    def _key_canon(text):
+        return "".join(
+            ch for ch in unicodedata.normalize(
+                "NFKD", text).casefold()
+            if ch.isalnum()
+            and unicodedata.category(ch)
+            not in ("Cf", "Mn", "Me"))
+    _canon_known = {_key_canon(k): k for k in _known}
+    _canon_known.update(
+        {_key_canon(k + "s"): k for k in _known})
+    _canon_syn = {_key_canon(k): v for k, v in _synonyms.items()}
+    _canon_syn.update(
+        {_key_canon(k + "s"): v for k, v in _synonyms.items()})
     for _k in dict.keys(decision):
-        if isinstance(_k, str) and len(str.__str__(_k)) > 128:
+        if not isinstance(_k, str) \
+                or len(str.__str__(_k)) > 128:
             return "Risk: min lot n/a"
-        if isinstance(_k, str) and _k not in _known:
-            _canon = "".join(
-                ch for ch in unicodedata.normalize(
-                    "NFKC", str.__str__(_k)).casefold()
-                if ch.isalnum()
-                and unicodedata.category(ch)
-                not in ("Cf", "Mn", "Me"))
-            if _canon in {k.replace("_", "") for k in _known}:
-                return "Risk: min lot n/a"
+        if str.__str__(_k) in _known:
+            continue
+        _canon = _key_canon(str.__str__(_k))
+        _field = _canon_known.get(_canon) \
+            or _canon_syn.get(_canon)
+        if _field is None:
+            continue
+        _twin = dict.__getitem__(decision, _k)
+        _exact = dict.__getitem__(decision, _field) \
+            if dict.__contains__(decision, _field) else None
+        if isinstance(_exact, str) or isinstance(_twin, str):
+            _agree = isinstance(_exact, str) \
+                and isinstance(_twin, str) \
+                and _key_canon(str.__str__(_exact)) \
+                == _key_canon(str.__str__(_twin))
+        elif isinstance(_exact, bool) \
+                or isinstance(_twin, bool):
+            _agree = type(_exact) is bool \
+                and type(_twin) is bool and _exact == _twin
+        elif _exact is None or _twin is None:
+            _agree = _exact is None and _twin is None
+        else:
+            _a, _b = _plain(_exact), _plain(_twin)
+            _agree = _a is not None and _a == _b
+        if not _agree:
+            return "Risk: min lot n/a"
     def _get(key):
         try:
             return dict.__getitem__(decision, key)
@@ -497,12 +568,14 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
         log = _get("log")
         # One status line (size8a): a forged log carried
         # newlines + a megabyte of text into /status.
+        # Redact before truncating (size11a): a secret split
+        # by the 200-char cut leaked its kept prefix.
         log_text = "".join(
             ch if ch.isprintable() else " "
-            for ch in str.__str__(log)[:200]) \
+            for ch in _redact(str.__str__(log)[:5000])[:200]) \
             if isinstance(log, str) else "skipped"
         return (f"SKIP: min lot risk "
-                f"{_money_text(min_risk)} — {_redact(log_text)}")
+                f"{_money_text(min_risk)} — {log_text}")
     pct_raw = _get("min_risk_pct")
     pct_plain = _plain(pct_raw)
     if pct_plain is None and isinstance(pct_raw, float) \
