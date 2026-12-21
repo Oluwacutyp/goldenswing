@@ -31,7 +31,16 @@ def _notes(runner):
 def _fresh(tmp_path):
     runner = _runner(tmp_path)
     _base_position(runner)
-    runner._last_tick = {"mid": 2010.0, "bid": 2009.8,
+    # Pin the tick clock midweek (battery75): the fake feed
+    # carries no market_open claim, so since exec11b the
+    # legacy calendar leg judges market-open on the
+    # evaluation clock — with no tick time that is the wall
+    # clock, and a run inside the daily break / weekly close
+    # refused every layer as market_closed before the seam
+    # under test (gate_geometry never counted).  Same pin
+    # as test_gs_execution_isolation.
+    runner._last_tick = {"time": "2026-10-14T12:00:00+00:00",
+                         "mid": 2010.0, "bid": 2009.8,
                          "ask": 2010.2}
     return runner
 

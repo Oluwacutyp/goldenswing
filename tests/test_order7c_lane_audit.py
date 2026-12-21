@@ -315,6 +315,25 @@ def test_numpy_int_never_crashes_layer_seams(tmp_path):
                       _layer_sig(atr=np.int64(10)), stats)
     assert stats.get("layers", 0) == 0
     assert stats.get("gate_geometry") == 1
+    assert runner.executor.orders == []
+    # Battery75: that counter only stands on a market-open
+    # clock — _fresh pins the tick midweek.  On a closed
+    # clock the exec11b calendar leg refuses FIRST, named
+    # market_closed in the journal, still no layer/order:
+    # fail-closed either way, never a crash or a send.
+    runner._last_tick = {"time": "2026-10-17T12:00:00+00:00",
+                         "mid": 2010.0, "bid": 2009.8,
+                         "ask": 2010.2}
+    stats = {}
+    runner._try_layer(SimpleNamespace(name="fvg"),
+                      _layer_sig(atr=np.int64(10)), stats)
+    assert stats.get("layers", 0) == 0
+    assert runner.executor.orders == []
+    notes = "\n".join(r.get("text", "")
+                      for r in runner.journal.records()
+                      if r.get("type") == "note")
+    assert "market closed" in notes
+    assert "weekly close" in notes
 
 
 def test_gate_spec_flip_never_mints_proposed_risk(tmp_path):

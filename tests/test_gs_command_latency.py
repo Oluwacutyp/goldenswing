@@ -763,3 +763,61 @@ def test_statebundle_refuses_oversize_before_packing(
     assert elapsed < 5.0, f"refusal took {elapsed:.1f}s"
     assert "45MB" in str(excinfo.value) or "send cap" in str(
         excinfo.value), str(excinfo.value)
+
+
+def test_statebundle_oversize_refusal_precedes_integrity_walk(
+        tmp_path, monkeypatch):
+    """battery75: the oversize pre-flight runs BEFORE the
+    whole-journal integrity walk, not after it.  Proving it
+    deterministically (no timing): the journal is DAMAGED, so
+    any integrity walk would refuse naming the damage — with
+    the estimator stubbed over-cap, the refusal must name the
+    send cap instead, meaning the walk never ran.  On base the
+    walk ran first (seconds at 20k records, minutes at the
+    live ~2GB) and this refusal named the damage.  A bundle
+    that fits is still verified before packing — that path is
+    pinned by the statebundle integrity tests."""
+    from types import SimpleNamespace
+
+    import goldenswing.alerts.commands as ac
+
+    journal = tmp_path / "mt5_journal.jsonl"
+    journal.write_text('{"type": "note"}\nNOT JSON\n')
+    monkeypatch.setattr(ac, "_estimate_deflated_bytes",
+                        lambda path, samples=3: 10 ** 9)
+    ctx = SimpleNamespace(journal_path=journal,
+                          reports_dir=tmp_path / "reports",
+                          journal=None)
+    with pytest.raises(ac.StateBundleError) as excinfo:
+        ac.build_state_bundle(ctx)
+    assert "45MB" in str(excinfo.value), str(excinfo.value)
+    assert "integrity" not in str(excinfo.value), str(excinfo.value)
+
+
+def test_strict_json_key_canon_cache_parity():
+    """battery75 pin: _strict_json_loads memoizes each key's
+    canonical forms (journal keys repeat millions of times).
+    The memo is a pure function of the key, so verdicts must be
+    identical warm or cold: honest documents parse the same on
+    every repeat, and exact / respelled / encoded duplicate
+    keys still refuse after the honest keys are cached."""
+    import goldenswing.alerts.commands as ac
+
+    honest = ('{"type": "open", "playbook": "qm_m5", '
+              '"decision": {"result": "ordered", "reason_code": "ok"}, '
+              '"halted": false}')
+    expected = {"type": "open", "playbook": "qm_m5",
+                "decision": {"result": "ordered",
+                             "reason_code": "ok"},
+                "halted": False}
+    for _ in range(50):
+        assert ac._strict_json_loads(honest) == expected
+    for text in ('{"halted": true, "halted": false}',
+                 '{"halted": true, "HALTED": false}',
+                 '{"halted": true, "halted ": false}',
+                 '{"open": 1, "b3Blbg==": 2}',
+                 '{"type": "a", "type": "b"}'):
+        with pytest.raises(ValueError):
+            ac._strict_json_loads(text)
+    # And the honest document still parses after the refusals.
+    assert ac._strict_json_loads(honest) == expected

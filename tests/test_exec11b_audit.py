@@ -179,7 +179,12 @@ def test_friction_lying_tick_dict_stored_spread_governs(tmp_path):
                     "mid": 2000.0}.get(k, d)
 
     r = _live_runner(tmp_path, lambda req, out: out)
-    r._last_tick = LyingTick(mid=2000.0, bid=1990.0, ask=2010.0)
+    # Battery75 same shape: overwriting the tick dropped
+    # _live_runner's clock pin, so inside the daily break /
+    # weekly close market_closed refused before friction.
+    r._last_tick = LyingTick(
+        time="2026-10-14T12:00:00+00:00",
+        mid=2000.0, bid=1990.0, ask=2010.0)
     stats = {}
     r._place_live_order(PB, _live_sig(), stats)
     assert r.executor.orders == []
@@ -188,7 +193,8 @@ def test_friction_lying_tick_dict_stored_spread_governs(tmp_path):
 
 def test_friction_string_spread_is_unmeasurable(tmp_path):
     r = _live_runner(tmp_path, lambda req, out: out)
-    r._last_tick = {"mid": 2000.0, "spread": "0.10"}
+    r._last_tick = {"time": "2026-10-14T12:00:00+00:00",
+                    "mid": 2000.0, "spread": "0.10"}
     stats = {}
     r._place_live_order(PB, _live_sig(), stats)
     assert r.executor.orders == []
@@ -196,7 +202,8 @@ def test_friction_string_spread_is_unmeasurable(tmp_path):
 
 def test_tick_mid_outside_bid_ask_never_steers(tmp_path):
     r = _live_runner(tmp_path, lambda req, out: out)
-    r._last_tick = {"mid": 3000.0, "bid": 1999.85,
+    r._last_tick = {"time": "2026-10-14T12:00:00+00:00",
+                    "mid": 3000.0, "bid": 1999.85,
                     "ask": 2000.15}
     stats = {}
     r._place_live_order(PB, _live_sig(), stats)

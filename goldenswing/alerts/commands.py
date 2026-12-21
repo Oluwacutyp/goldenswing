@@ -43,6 +43,7 @@ import unicodedata
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -3242,6 +3243,24 @@ def _atomic_text_write(path: Path, text: str) -> Path:
     return path
 
 
+@lru_cache(maxsize=4096)
+def _strict_key_canons(key: str) -> frozenset:
+    """Canonical forms of one JSON object key (itself + encoded
+    alias, folded) for duplicate detection.  A pure function of
+    the key, memoized (battery75): journal records repeat the
+    same handful of keys millions of times, and recomputing the
+    alias decode + unicode fold per key made the strict parse
+    ~15x plain json.loads — the statebundle health walk over
+    20k records took seconds before its oversize refusal could
+    even be reached.  Bounded: a key stream with more than
+    4096 distinct keys evicts, never grows without limit, and
+    eviction only costs a recompute — results are identical."""
+    alias = _decode_alias(key)
+    return frozenset(
+        {" ".join(_fold_text(form).casefold().split())
+         for form in (key, alias) if form})
+
+
 def _strict_json_loads(text: str):
     """json.loads that refuses NaN/Infinity literals and
     overflow-magnitude numbers (1e999 -> inf): non-finite state
@@ -3265,10 +3284,7 @@ def _strict_json_loads(text: str):
             # are a second voice, never last-wins.  Separators
             # stay distinct here (``a_b`` beside ``a-b`` in a
             # journal record is two fields, not a respelling).
-            alias = _decode_alias(key)
-            canons = {" ".join(
-                _fold_text(form).casefold().split())
-                for form in (key, alias) if form}
+            canons = _strict_key_canons(key)
             if key in out or canons & canon_seen:
                 raise ValueError("duplicate JSON key")
             canon_seen.update(canons)
@@ -4302,6 +4318,63 @@ def build_state_bundle(ctx: CommandContext, *,
             "export refused")
     data_dir = journal_path.parent
 
+    # Member selection: symlinked members/ancestors are skipped
+    # and recorded (never followed into the zip); the journal
+    # itself was already refused above if symlinked.
+    candidates = _state_bundle_files(ctx, data_dir, journal_path)
+    files: list[Path] = []
+    skipped: list[dict] = []
+    for p in candidates:
+        arc = _state_arcname(p, data_dir)
+        if p != journal_path and (
+                _member_is_symlinked(p, data_dir)
+                or _is_hardlinked(p)):
+            skipped.append({
+                "arcname": arc,
+                "reason": "symlinked/hardlinked file or "
+                          "ancestor; not followed"})
+            continue
+        if p != journal_path and (
+                _secret_member_name(arc)
+                or _secret_member_name(p.name)
+                or (_secret_parent_name(p.parent.name)
+                    and p.parent != data_dir)):
+            skipped.append({
+                "arcname": arc,
+                "reason": "secret-named file or parent; "
+                          "never packed"})
+            continue
+        files.append(p)
+    # ---- pre-flight FIRST, before the integrity walk: a bundle
+    # over the 45MB send cap is refused whole.  The refusal used
+    # to come only AFTER zipping the whole journal (a 2GB journal
+    # deflates to ~140MB, over the cap, after minutes of CPU) —
+    # and, until battery75, after the whole-journal strict-JSON
+    # health walk too, so a doomed bundle burned minutes of
+    # parsing before its fast refusal.  Member selection above
+    # is stat-only; estimate the packed size here (sample-ratio
+    # for the journal, raw sizes for the small state files — a
+    # safe overestimate) and refuse in sample time when it
+    # cannot fit.  The estimate is rough, so it only refuses the
+    # clearly-doomed case; a bundle the estimate says fits is
+    # still fully verified below, still packed, and still
+    # checked against the cap after packing.
+    packed_estimate = 0.0
+    for p in files:
+        if p == journal_path:
+            est = _estimate_deflated_bytes(p)
+            packed_estimate += (est if est is not None
+                                else float(p.stat().st_size))
+        else:
+            packed_estimate += float(p.stat().st_size)
+    if packed_estimate > HARVEST_MAX_ZIP_BYTES:
+        raise StateBundleError(
+            f"state bundle refused before packing: journal "
+            f"{journal_path.name} is {journal_path.stat().st_size} "
+            f"bytes — packed it is estimated "
+            f"{packed_estimate:.0f} bytes, over the 45MB send cap; "
+            f"a state bundle is whole or refused, never sliced")
+
     # ---- verify BEFORE packing: any damage refuses the export.
     # Counts come from the file itself, never the index cache.
     records, bad = _trade_journal_health(ctx, journal_path)
@@ -4372,33 +4445,6 @@ def build_state_bundle(ctx: CommandContext, *,
                     if _records else 0)
         anchor_through = _through if isinstance(_through, int) \
             and not isinstance(_through, bool) else 0
-    # Member selection: symlinked members/ancestors are skipped
-    # and recorded (never followed into the zip); the journal
-    # itself was already refused above if symlinked.
-    candidates = _state_bundle_files(ctx, data_dir, journal_path)
-    files: list[Path] = []
-    skipped: list[dict] = []
-    for p in candidates:
-        arc = _state_arcname(p, data_dir)
-        if p != journal_path and (
-                _member_is_symlinked(p, data_dir)
-                or _is_hardlinked(p)):
-            skipped.append({
-                "arcname": arc,
-                "reason": "symlinked/hardlinked file or "
-                          "ancestor; not followed"})
-            continue
-        if p != journal_path and (
-                _secret_member_name(arc)
-                or _secret_member_name(p.name)
-                or (_secret_parent_name(p.parent.name)
-                    and p.parent != data_dir)):
-            skipped.append({
-                "arcname": arc,
-                "reason": "secret-named file or parent; "
-                          "never packed"})
-            continue
-        files.append(p)
     # Pin member identity at verification time (data11c):
     # a file swapped between verify and pack is a different,
     # unverified member, never the verified one.
@@ -4437,31 +4483,6 @@ def build_state_bundle(ctx: CommandContext, *,
                 raise StateBundleError(
                     f"state file {p.name} is not readable strict "
                     f"JSON: {_safe_exc(exc)}") from exc
-
-    # ---- pre-flight: a bundle over the 45MB send cap is refused
-    # whole — but the refusal used to come only AFTER zipping the
-    # whole journal (a 2GB journal deflates to ~140MB, over the
-    # cap, after minutes of CPU). Estimate the packed size first
-    # (sample-ratio for the journal, raw sizes for the small state
-    # files — a safe overestimate) and refuse fast when it cannot
-    # fit. The estimate is rough, so it only refuses the
-    # clearly-doomed case; a bundle the estimate says fits is
-    # still packed and still checked against the cap below.
-    packed_estimate = 0.0
-    for p in files:
-        if p == journal_path:
-            est = _estimate_deflated_bytes(p)
-            packed_estimate += (est if est is not None
-                                else float(p.stat().st_size))
-        else:
-            packed_estimate += float(p.stat().st_size)
-    if packed_estimate > HARVEST_MAX_ZIP_BYTES:
-        raise StateBundleError(
-            f"state bundle refused before packing: journal "
-            f"{journal_path.name} is {journal_path.stat().st_size} "
-            f"bytes ({records} records) — packed it is estimated "
-            f"{packed_estimate:.0f} bytes, over the 45MB send cap; "
-            f"a state bundle is whole or refused, never sliced")
 
     # ---- pack: journal + state, then STATE.md, then the family
     # manifest, then the contract manifest LAST.  Built in a
