@@ -204,6 +204,101 @@ def _bias(value):
     return d if d else None
 
 
+#: Stated-field dress (judge11a): a measurement stated as
+#: Decimal / Fraction / numeric string / word / epsilon /
+#: numpy scalar is still stated.  Dress never mints (the
+#: exact parsers above stay the minting gate — judge9a),
+#: but it must be read where it can only block: a stated
+#: 0.2 ATR behind "strong", a stated "down" bias behind an
+#: htf_bias support read, and a Decimal dissent direction
+#: all erased themselves and the verdict took.
+_NUMERIC_STR_RE = re.compile(
+    r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_DIRECTION_WORDS = {
+    "long": 1, "buy": 1, "bullish": 1, "up": 1,
+    "positive": 1, "short": -1, "sell": -1,
+    "bearish": -1, "down": -1, "negative": -1,
+}
+
+
+def _stated_f(value):
+    """The number a stated field carries in any dress, or
+    None when it carries none.  Blocking checks only."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return _exact_f(value)
+    if isinstance(value, str):
+        text = str.__str__(value).strip()
+        if _NUMERIC_STR_RE.match(text):
+            try:
+                out = float(text)
+            except ValueError:
+                return None
+            return out if math.isfinite(out) else None
+        return None
+    # Decimal / Fraction register as numbers.Number; numpy
+    # scalars carry their module.  float() on those exact
+    # types is their stored value, never a forged callback
+    # (a forged class spoofing the module name is not a
+    # numbers.Number and its type name is not a scalar).
+    import numbers as _numbers
+    cls = type(value)
+    if isinstance(value, _numbers.Number) \
+            and not isinstance(value, complex) \
+            or (cls.__module__ == "numpy" and cls.__name__ in (
+                "int8", "int16", "int32", "int64", "uint8",
+                "uint16", "uint32", "uint64", "float16",
+                "float32", "float64", "longdouble")):
+        try:
+            out = float(value)
+        except (OverflowError, ValueError, TypeError):
+            return None
+        return out if math.isfinite(out) else None
+    return None
+
+
+def _stated_direction(value) -> int:
+    """A direction stated in any dress: word, numeric
+    string, Decimal/Fraction/numpy ±1, or an epsilon hair
+    either side of ±1.  Blocking / dissent checks only."""
+    if isinstance(value, str):
+        word = _DIRECTION_WORDS.get(
+            str.__str__(value).strip().casefold())
+        if word:
+            return word
+    f = _stated_f(value)
+    if f is not None and abs(abs(f) - 1.0) <= 1e-6:
+        return 1 if f > 0 else -1
+    return 0
+
+
+def _bias_journal(value):
+    """The bias as stated, for the record: dress ±1
+    journals as the bias it states, neutral/junk absent."""
+    _present, stated = _stated_bias(value)
+    return stated if stated in (1, -1) else None
+
+
+def _stated_bias(value):
+    """(present, value) for a stated bias field: value is
+    ±1 / 0, or None when present-but-unreadable (junk
+    dress is a stated field that cannot agree)."""
+    if value is None:
+        return (False, None)
+    d = _stated_direction(value)
+    if d:
+        return (True, d)
+    f = _stated_f(value)
+    if f == 0.0:
+        return (True, 0)
+    if isinstance(value, str) and str.__str__(
+            value).strip().casefold() in (
+            "flat", "neutral", "none", "mixed"):
+        return (True, 0)
+    return (True, None)
+
+
 _DROP_KEY = object()
 
 
@@ -412,7 +507,10 @@ def _decoded_char(code: int, raw: str) -> str:
 
 
 def _decode_encoded(text: str) -> str:
-    for _ in range(3):
+    # Bounded, but deep enough for quadruple encoding
+    # (judge11a: "api_key%2525253D..." journaled verbatim
+    # after three passes left "%3D" undecoded).
+    for _ in range(8):
         prev = text
         text = _PERCENT_RE.sub(
             lambda m: _decoded_char(
@@ -437,23 +535,43 @@ def _decode_encoded(text: str) -> str:
 #: camel, leet, homoglyph and encoded keys, quoted / "is"
 #: values, bearer/basic, known token formats, and base64/hex
 #: blobs decoding to a secret all rode the record verbatim.
+_SECRET_SEP = r"[_\-\s.+/]*"
 _SECRET_KEY = (
-    r"(?:[a4]p[i1][_\-\s.+]*k[e3]y"
-    r"|[a4]cc[e3][s5][s5][_\-\s.+]*t[o0]k[e3]n"
-    r"|r[e3]fr[e3][s5]h[_\-\s.+]*t[o0]k[e3]n"
-    r"|[a4]uth(?:[_\-\s.+]*t[o0]k[e3]n)?"
+    r"(?:[a4]p[i1]" + _SECRET_SEP + r"k[e3]y"
+    r"|[a4]\s*p\s*[i1]\s*[_\-\s]*k\s*[e3]\s*y"
+    r"|[a4]cc[e3][s5][s5]" + _SECRET_SEP
+    + r"(?:t[o0]k[e3]n|k[e3]y)"
+    r"|r[e3]fr[e3][s5]h" + _SECRET_SEP + r"t[o0]k[e3]n"
+    r"|[a4]uth(?:[_\-\s.+/]*t[o0]k[e3]n)?"
     r"|p[a4][s5][s5](?:w[o0]rd|wd|phr[a4][s5][e3])?"
-    r"|[s5][e3]cr[e3]t(?:[_\-\s.+]*k[e3]y)?"
-    r"|pr[i1]v[a4]t[e3][_\-\s.+]*k[e3]y"
-    r"|cl[i1][e3]nt[_\-\s.+]*[s5][e3]cr[e3]t"
+    r"|p\s*a\s*s\s*s\s*w\s*o\s*r\s*d"
+    r"|pwd|passwd"
+    r"|[s5][e3]cr[e3]t(?:[_\-\s.+/]*k[e3]y)?"
+    r"|pr[i1]v[a4]t[e3]" + _SECRET_SEP + r"k[e3]y"
+    r"|cl[i1][e3]nt" + _SECRET_SEP + r"[s5][e3]cr[e3]t"
+    r"|(?:[s5][e3][s5][s5][i1][o0]n|b[e3][a4]r[e3]r|"
+    r"c[s5]rf|jwt)" + _SECRET_SEP + r"t[o0]k[e3]n"
     r"|t[o0]k[e3]n"
     r"|[a4]uth[o0]r[i1]z[a4]t[i1][o0]n"
-    r"|cr[e3]d[e3]nt[i1][a4]l[s5]?)")
+    r"|cr[e3]d[e3]nt[i1][a4]l[s5]?"
+    # judge11a dress: session/cookie/jwt/signature keys, a
+    # bare or compound *_key (aws_secret_access_key,
+    # encryption_key), and reversed key spellings.
+    r"|[s5][e3][s5][s5][i1][o0]n(?:[_\-\s.+/]*"
+    r"(?:id|t[o0]k[e3]n|k[e3]y|c[o0][o0]k[i1][e3]))?"
+    r"|(?:[s5][e3]t[_\-\s.+/]*)?c[o0][o0]k[i1][e3][s5]?"
+    r"|jwt|[s5][i1]gn[a4]tur[e3]|k[e3]y"
+    r"|y[e3]k[_\-\s.+]*[i1]p[a4]|drow[s5][s5][a4]p"
+    r"|n[e3]k[o0]t|t[e3]rc[e3][s5])")
 _SECRET_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"',;]+)"""
 _SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(" + _SECRET_KEY + r")(?![A-Za-z0-9])"
-    r"(?:\s*[\"']?\s*(?:[:=]|\bis\b)\s*"
-    r"(?:(?:bearer|basic)\s+)?|\s+)"
+    r"(?i)(?<![A-Za-z0-9])(" + _SECRET_KEY + r")"
+    # Plural and compound tails are the same key a reader
+    # sees (judge11a: api_keys=, password_hash=,
+    # api_key_id=, token_value= all journaled verbatim).
+    r"(?:e?[s5])?(?:[_\-\s.+]+[a-z0-9]+)*?"
+    r"(?:\s*[\"']?\s*(?:[:=]|[_\-\s]*(?<![A-Za-z])is(?![A-Za-z])[_\-\s]*)"
+    r"\s*(?:(?:bearer|basic)\s+)?|\s+)"
     + _SECRET_VALUE
     + r"|(?<![A-Za-z0-9])(bearer|basic)"
     r"(?:\s*[:=]\s*|\s+)" + _SECRET_VALUE
@@ -467,7 +585,7 @@ _PEM_RE = re.compile(
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
 
 
-def _blob_is_secret(token: str) -> bool:
+def _blob_is_secret(token: str, _depth=0) -> bool:
     import base64 as _b64
     raws = []
     if len(token) % 2 == 0 and all(
@@ -490,6 +608,13 @@ def _blob_is_secret(token: str) -> bool:
         if text and all(32 <= ord(c) < 127 for c in text) \
                 and _SECRET_RE.search(
                     _decode_encoded(text)):
+            return True
+        # Double-encoded blob (judge11a): base64 of a
+        # base64 secret is the same secret a reader
+        # decodes twice.
+        if _depth < 2 and text and _BLOB_RE.fullmatch(
+                text.strip()) and _blob_is_secret(
+                text.strip(), _depth + 1):
             return True
     return False
 
@@ -570,6 +695,27 @@ _KNOWN_READ_NAMES = frozenset((
 #: canonical spelling -> the read's one true name.
 _KNOWN_READ_BY_CANON = {_canon_label(n): n
                         for n in _KNOWN_READ_NAMES}
+# Plain-English variants are the same read a reader sees
+# (judge11a): plural ("displacements", "htf_biases"),
+# reversed ("tnemecalpsid"), compound ("displacement_read",
+# "the_displacement") and morphological / synonym
+# spellings dropped dissent out of the vote and minted
+# confidence from the smaller denominator.
+for _name in _KNOWN_READ_NAMES:
+    _canon = _canon_label(_name)
+    for _variant in (_canon + "s", _canon + "es",
+                     _canon[::-1], "the" + _canon,
+                     _canon + "read", _canon + "reads"):
+        _KNOWN_READ_BY_CANON.setdefault(_variant, _name)
+for _variant, _name in (
+        ("displaced", "displacement"),
+        ("displacing", "displacement"),
+        ("accepting", "acceptance"),
+        ("highertimeframebias", "htf_bias"),
+        ("timeframeagreement", "tf_agreement"),
+        ("confluent", "confluence")):
+    _KNOWN_READ_BY_CANON.setdefault(_variant, _name)
+del _name, _canon, _variant
 
 
 def _bounded_f(value, lo: float, hi: float):
@@ -590,13 +736,16 @@ def _note_text(value, default: str) -> str:
     return default
 
 
-def _clean_reads(reads) -> list:
+def _clean_reads(reads, against=0) -> list:
     """Well-formed (name, ±1, note) reads only, one per
     canonical known name: malformed/unknown/duplicate-variant
     reads are no evidence, never a crash, never a 2nd vote.
-    A name stated in BOTH directions contradicts itself and
-    votes neither way — first-voice-wins dropped the dissent
-    duplicate and a tie took (judge8a).  Leet spellings are
+    A name stated in BOTH directions contradicts itself
+    and votes neither way — first-voice-wins dropped the
+    dissent duplicate and a tie took (judge8a).  A
+    direction stated in
+    dress (Decimal / word / epsilon) counts only as that
+    dissent voice, never as support.  Leet spellings are
     the read a reader sees ("fo11ow_through" dissent dropped
     out of the vote).  An oversized aggregate is forged
     outright (the known names bound a real read list to a
@@ -606,7 +755,7 @@ def _clean_reads(reads) -> list:
     if rows is None:
         return []
     out = {}
-    contradicted = set()
+    contradicted = {}
     for r in rows:
         parts = _seq_items(r, 3)
         if parts is None or len(parts) != 3:
@@ -616,19 +765,26 @@ def _clean_reads(reads) -> list:
             continue
         name = _KNOWN_READ_BY_CANON.get(
             _canon_label(name).translate(_LEET))
-        if name is None or name in contradicted:
+        if name is None:
             continue
-        d = _direction(d)
+        exact = _direction(d)
+        d = exact or (_stated_direction(d)
+                      if against
+                      and _stated_direction(d) == against
+                      else 0)
         if not d:
+            continue
+        note = _exact_str(note)
+        note = _redact_secrets(note)[:512] \
+            if note is not None else ""
+        if name in contradicted:
             continue
         if name in out:
             if out[name][1] != d:
                 del out[name]
-                contradicted.add(name)
+                contradicted[name] = note
             continue
-        note = _exact_str(note)
-        out[name] = (name, d, _redact_secrets(note)[:512]
-                     if note is not None else "")
+        out[name] = (name, d, note)
     return list(out.values())
 
 
@@ -687,7 +843,89 @@ def _deep(value, _depth=0, _seen=None):
             rows = [tuple.__getitem__(value, i) for i in
                     range(min(tuple.__len__(value), 1000))]
         return [_deep(v, _depth + 1, _seen) for v in rows]
+    if isinstance(value, (set, frozenset)):
+        # A stated set is stated evidence (judge11a):
+        # journaling it as absent let a confluence score
+        # vote through the against-set it carried.
+        if id(value) in _seen or len(value) > 1000:
+            return []
+        _seen = _seen | {id(value)}
+        rows = [_deep(v, _depth + 1, _seen) for v in value]
+        return sorted(rows, key=repr)
     return None
+
+
+#: Plain-English / reversed / plural clock spellings are
+#: the same TF a reader sees (judge11a: a "daily" or "1D"
+#: chart dissent dropped out of the TF aggregate check,
+#: and "D1s" in an agree list was no clock at all).
+_TF_ALIASES = {
+    "D1": "D1", "1D": "D1", "DAILY": "D1", "DAY": "D1",
+    "D1S": "D1", "DAYS": "D1",
+    "H4": "H4", "4H": "H4", "240M": "H4", "H4S": "H4",
+    "H2": "H2", "2H": "H2", "120M": "H2", "H2S": "H2",
+    "H1": "H1", "1H": "H1", "60M": "H1", "HOURLY": "H1",
+    "H1S": "H1",
+    "M30": "M30", "30M": "M30", "M30S": "M30",
+    "M15": "M15", "15M": "M15", "M15S": "M15",
+    "M5": "M5", "5M": "M5", "M5S": "M5",
+    "M3": "M3", "3M": "M3", "M3S": "M3",
+    "M1": "M1", "1M": "M1", "M1S": "M1",
+}
+
+
+def _canon_tf(value) -> str:
+    canon = _canon_label(value).upper()
+    return _TF_ALIASES.get(canon, canon)
+
+
+def _snapshot_chart_read(read):
+    """One chart read frozen before any callback runs: a
+    plain dict snapshot, or a bare clone carrying a plain
+    snapshot of the object's stored fields — a sibling
+    read's to_dict (or the entry frame's tail) mutating
+    this read mid-scan flipped its dissent to support
+    (judge11a TOCTOU)."""
+    if isinstance(read, dict):
+        snap = _snapshot_plain(read)
+        if isinstance(snap, dict):
+            _raw_bias = _dict(read).get("bias")
+            if _raw_bias is not None \
+                    and snap.get("bias") is None:
+                # Dress bias the plain snapshot erased:
+                # keep its stated value as a marker so a
+                # duplicate contradiction still reads.
+                _present, _value = _stated_bias(_raw_bias)
+                snap["bias"] = str(_value) \
+                    if _value is not None else "unreadable"
+        return snap
+    if hasattr(read, "to_dict"):
+        try:
+            fields = vars(read)
+        except TypeError:
+            return read
+        if isinstance(fields, dict):
+            try:
+                clone = object.__new__(type(read))
+                clone.__dict__.update(
+                    {k: _snapshot_plain(v)
+                     for k, v in dict.items(fields)
+                     if isinstance(k, str)})
+                _raw_bias = _dict(fields).get("bias")
+                if _raw_bias is not None \
+                        and clone.__dict__.get("bias") is None:
+                    _present, _value = _stated_bias(_raw_bias)
+                    clone.__dict__["bias"] = str(_value) \
+                        if _value is not None else "unreadable"
+                return clone
+            except Exception:  # noqa: BLE001 - keep original
+                return read
+    return read
+
+
+def _snapshot_chart_container(chart_reads) -> dict:
+    return {tf: _snapshot_chart_read(read)
+            for tf, read in _dict(chart_reads).items()}
 
 
 def _clean_chart_reads(chart_reads) -> dict:
@@ -701,10 +939,14 @@ def _clean_chart_reads(chart_reads) -> dict:
         # (judge9a container truncation).
         return {}
     out = {}
-    # Snapshot the entries before any to_dict callback:
-    # a forged read mutating the container mid-scan must
-    # not rewrite which reads journal (judge7a).
-    entries = list(_islice(_dict(chart_reads).items(), 64))
+    stated_bias = {}
+    # Snapshot every read before any to_dict callback: a
+    # forged read mutating the container — or a sibling
+    # read's stored bias — mid-scan must not rewrite which
+    # reads journal (judge7a/11a).
+    entries = [(tf, _snapshot_chart_read(read))
+               for tf, read in _islice(
+                   _dict(chart_reads).items(), 64)]
     for tf, read in entries:
         tf = _exact_str(tf)
         if tf is None or not tf.strip():
@@ -718,30 +960,37 @@ def _clean_chart_reads(chart_reads) -> dict:
             # KeyboardInterrupt still propagates.
             continue
         if isinstance(plain, dict):
-            # One identity per clock: " d1 " / "D1" / a
-            # truncation twin are the same TF — first voice
-            # wins, never a silent overwrite (judge5a).
-            canon = _canon_label(tf).upper()
+            # One identity per clock: " d1 " / "D1" / "daily"
+            # / a truncation twin are the same TF — first
+            # voice wins, never a silent overwrite (judge5a).
+            canon = _canon_tf(tf)
             key = canon if canon in _ALL_TFS \
                 else _redact_secrets(tf.strip())[:16]
+            # The bias as stated, before _deep dress-strips
+            # it: a duplicate Decimal(-1) beside +1 read as
+            # absent and the dissent dropped (judge11a).
+            plain_d = _dict(plain)
+            new_stated = _stated_bias(plain_d.get("bias")) \
+                if "bias" in plain_d else (False, None)
             if key not in out:
                 out[key] = _deep(plain)
+                stated_bias[key] = new_stated
             elif canon in _ALL_TFS:
                 # A duplicate TF contradicting itself is
                 # dissent, not first-voice-wins (judge10a:
                 # D1 bias +1 beside encoded D1 bias -1 took
                 # on the aggregate the dissent denied).
-                _old = out[key] if isinstance(
-                    out[key], dict) else {}
-                _new = _deep(plain)
-                _old_bias = _old.get("bias")
-                _new_bias = _new.get("bias") \
-                    if isinstance(_new, dict) else None
-                if _old_bias is None and _new_bias is not None:
-                    out[key] = _new
-                elif _new_bias is not None \
-                        and _new_bias != _old_bias:
+                old_stated = stated_bias.get(
+                    key, (False, None))
+                if not old_stated[0] and new_stated[0]:
+                    out[key] = _deep(plain)
+                    stated_bias[key] = new_stated
+                elif new_stated[0] and (
+                        not old_stated[0]
+                        or new_stated[1] != old_stated[1]
+                        or new_stated[1] is None):
                     out[key] = {"bias": None}
+                    stated_bias[key] = (True, None)
     return out
 
 
@@ -755,10 +1004,14 @@ _FT = ("absent", "held", "failed", "returned")
 def _enum(value, allowed, default):
     # Encoded/respelled enum is the state a reader sees
     # (judge10a): "%73trong" displacement read as absent
-    # while its read voted.
+    # while its read voted.  Plural and reversed spellings
+    # are the same state too (judge11a: "faileds" erased a
+    # follow-through dissent read).
     canon = _canon_label(value)
     for state in allowed:
-        if _canon_label(state) == canon:
+        state_canon = _canon_label(state)
+        if canon in (state_canon, state_canon + "s",
+                     state_canon + "es", state_canon[::-1]):
             return state
     return default
 
@@ -812,7 +1065,7 @@ def _tf_chart_consistent(agg, direction, cleaned,
             vals = _seq_items(vals, 64)
         if vals is None:
             return False
-        sides[key] = {_canon_label(v).upper()
+        sides[key] = {_canon_tf(v)
                       for v in vals if isinstance(v, str)}
     for tf, bias in biases.items():
         if bias is None:
@@ -922,7 +1175,7 @@ def _tf_agreement_votes(tf_agreement, majority: int,
                 return None
         out = set()
         for v in vals:
-            tf = _canon_label(v).upper() \
+            tf = _canon_tf(v) \
                 if isinstance(v, str) else ""
             if tf not in _ALL_TFS:
                 return None
@@ -956,11 +1209,31 @@ def _confluence_votes(confluence, direction: int) -> int:
     if not conf_dir:
         return 0
     score = _exact_f(conf.get("score"))
-    if score is not None and (score != int(score)
-                              or not 0 <= score <= 100):
-        score = None
-        if conf.get("score") is not None:
-            return 0
+    if conf.get("score") is not None and (
+            score is None or score != int(score)
+            or not 0 <= score <= 100):
+        # A stated score in dress (Decimal(1), "1") was
+        # ignored and the piece count voted in its place
+        # (judge11a): stated evidence unreadable in exact
+        # form never votes.
+        return 0
+    def _piece_canon(a):
+        piece = _canon_label(a).translate(_LEET)
+        # Plural / synonym spellings are the same piece a
+        # reader sees (judge11a: "ob" + "obs", "ob" +
+        # "order_block" counted as two pieces and voted).
+        if piece.endswith("ies") and len(piece) > 3:
+            piece = piece[:-3] + "y"
+        elif piece.endswith(("ses", "xes", "ches", "shes")):
+            piece = piece[:-2]
+        elif piece.endswith("s") and not piece.endswith("ss") \
+                and len(piece) > 2:
+            piece = piece[:-1]
+        return {"orderblock": "ob",
+                "fairvaluegap": "fvg",
+                "breakofstructure": "bos",
+                "changeofcharacter": "choch"}.get(piece, piece)
+
     def _pieces_of(key):
         """Normalised unique piece names, or None when the
         stated aggregate is junk: a bare string / dict / junk
@@ -970,26 +1243,35 @@ def _confluence_votes(confluence, direction: int) -> int:
         raw = conf.get(key)
         if raw is None:
             return set()
-        rows = _seq_items(raw, 256)
+        if isinstance(raw, (set, frozenset)):
+            if len(raw) > 256:
+                return None
+            rows = list(raw)
+        else:
+            rows = _seq_items(raw, 256)
         if rows is None:
             return None
         out = set()
         for a in rows:
-            piece = _canon_label(a).translate(_LEET)
+            piece = _piece_canon(a)
             # A piece identity that still carries non-ASCII
             # letters is an unreadable spelling, not a second
             # piece: stated evidence in a shape we cannot
             # canonicalise never votes (intel6c).
             if not piece or not piece.isascii():
                 return None
-            out.add(piece)
+            # A reversed spelling is the same piece
+            # ("bo" beside "ob"), never a second vote.
+            if piece[::-1] not in out:
+                out.add(piece)
         return out
 
     pieces = _pieces_of("pieces")
     against_set = _pieces_of("against")
     if pieces is None or against_set is None:
         return 0
-    if pieces & against_set:
+    if pieces & against_set or any(
+            a[::-1] in pieces for a in against_set):
         # A piece stated on BOTH sides is a contradictory
         # aggregate (the producers emit disjoint sets by
         # construction): double-counted, it voted through
@@ -1262,6 +1544,14 @@ class DecisionStructure:
         # record contradicted the verdict's evidence
         # (judge7a callback TOCTOU).
         _bars = _clean_bars(self.bars)
+        _entry_level = _price_f(self.entry_level)
+        if _entry_level and _bars and any(
+                not _entry_level / 20 <= bar["c"]
+                <= _entry_level * 20 for bar in _bars):
+            # Foreign-scale bars beside the gold entry are
+            # another instrument's chart (judge11a: 39.0
+            # bars journaled beside a 3900 entry).
+            _bars = []
         _reads = [{"name": r[0], "direction": r[1],
                    "note": r[2]}
                   for r in _clean_reads(self.reads)]
@@ -1318,8 +1608,8 @@ class DecisionStructure:
                 if _enum(self.follow_through, _FT, "absent")
                 != "absent" else None),
             "phase": _enum(self.phase, _PHASES, "unknown"),
-            "bias_d1": _bias(self.bias_d1),
-            "bias_h4": _bias(self.bias_h4),
+            "bias_d1": _bias_journal(self.bias_d1),
+            "bias_h4": _bias_journal(self.bias_h4),
             "asymmetry_total": _bounded_f(self.asymmetry_total, -1e6, 1e6),
             "asymmetry_floor": _bounded_f(self.asymmetry_floor, -1e6, 1e6),
             "asymmetry_flipped": self.asymmetry_flipped is True,
@@ -1384,10 +1674,47 @@ def measure_decision_structure(*, candidate: dict,
     """
     # Plain snapshots before any foreign callback (frame,
     # chart-read to_dict) can mutate the caller's records
-    # mid-measurement (judge7a).  Chart-read objects ride
-    # through by reference — they are journal evidence,
-    # captured in a normalised container first.
-    _chart_reads_raw = _dict(_dict(reader).get("chart_reads"))
+    # mid-measurement (judge7a).  Chart reads are frozen
+    # first (judge11a: the entry frame's tail callback
+    # flipped a chart dissent before it was cleaned), and
+    # stated biases / aggregate container shapes are read
+    # from the originals before the plain snapshot
+    # dress-strips them (a Decimal bias became absent and
+    # the surviving support bias minted the htf read).
+    _chart_reads_raw = _snapshot_chart_container(
+        _dict(reader).get("chart_reads"))
+    _orig_observed = _dict(_dict(evidence).get("observed"))
+    _orig_mc = _dict(_dict(evidence).get("market_context"))
+    _orig_reader = _dict(reader)
+
+    def _agg_unreadable(agg, keys):
+        agg = _dict(agg)
+        return any(
+            agg.get(k) is not None and not isinstance(
+                agg.get(k), (list, tuple, set, frozenset))
+            for k in keys)
+
+    def _score_dress(agg):
+        agg = _dict(agg)
+        return agg.get("score") is not None \
+            and _exact_f(agg.get("score")) is None
+
+    _reader_agg_bad = {
+        "tf_agreement": _agg_unreadable(
+            _orig_reader.get("tf_agreement"),
+            ("agree", "conflict")),
+        "confluence": _agg_unreadable(
+            _orig_reader.get("confluence"),
+            ("pieces", "against"))
+        or _score_dress(_orig_reader.get("confluence"))}
+    _mc_agg_bad = {
+        "tf_agreement": _agg_unreadable(
+            _orig_mc.get("tf_agreement"),
+            ("agree", "conflict")),
+        "confluence": _agg_unreadable(
+            _orig_mc.get("confluence"),
+            ("pieces", "against"))
+        or _score_dress(_orig_mc.get("confluence"))}
     candidate = _snapshot_plain(candidate)
     candidate = candidate if isinstance(candidate, dict) else {}
     evidence = _snapshot_plain(evidence)
@@ -1398,6 +1725,38 @@ def measure_decision_structure(*, candidate: dict,
     reader = _snapshot_plain(reader)
     reader = reader if isinstance(reader, dict) else {}
     reader["chart_reads"] = _chart_reads_raw
+    # An aggregate whose stated lists arrive in an
+    # unreadable container (generator / dict / bare
+    # string) is usable-but-non-voting and still masks
+    # the other source: ignoring the container voted
+    # through the opposition it stated (judge11a).
+    for _agg, _bad, _target in (
+            ("tf_agreement", _reader_agg_bad, reader),
+            ("confluence", _reader_agg_bad, reader)):
+        if _bad[_agg]:
+            _core = _direction(_dict(
+                _orig_reader.get(_agg)).get(
+                    "majority" if _agg == "tf_agreement"
+                    else "direction")) or 1
+            _target[_agg] = (
+                {"majority": _core, "agree": [],
+                 "conflict": []}
+                if _agg == "tf_agreement" else
+                {"direction": _core, "score": 0,
+                 "pieces": [], "against": []})
+    if isinstance(evidence.get("market_context"), dict):
+        for _agg in ("tf_agreement", "confluence"):
+            if _mc_agg_bad[_agg]:
+                _core = _direction(_dict(
+                    _orig_mc.get(_agg)).get(
+                        "majority" if _agg == "tf_agreement"
+                        else "direction")) or 1
+                evidence["market_context"][_agg] = (
+                    {"majority": _core, "agree": [],
+                     "conflict": []}
+                    if _agg == "tf_agreement" else
+                    {"direction": _core, "score": 0,
+                     "pieces": [], "against": []})
     observed = _dict(evidence.get("observed"))
     inferred = _dict(evidence.get("inferred"))
     direction = _direction(candidate.get("direction"))
@@ -1464,19 +1823,34 @@ def measure_decision_structure(*, candidate: dict,
     # the situation knows the bias); observed when the snapshot
     # has none; absent when neither has one.  Absent stays
     # absent, never an assumed bias.
-    bias_d1 = _bias(observed.get("bias_d1"))
-    bias_h4 = _bias(observed.get("bias_h4"))
-    bias_d1_source = "observed" if bias_d1 is not None else "absent"
-    bias_h4_source = "observed" if bias_h4 is not None else "absent"
-    if market_context is not None:
-        mc_d1 = _bias(market_context.get("bias_d1"))
-        if mc_d1 is not None:
-            bias_d1 = mc_d1
-            bias_d1_source = "snapshot"
-        mc_h4 = _bias(market_context.get("bias_h4"))
-        if mc_h4 is not None:
-            bias_h4 = mc_h4
-            bias_h4_source = "snapshot"
+    # Resolved from the originals' stated values (judge11a):
+    # a snapshot bias stated in dress ("down", Decimal(-1),
+    # 0) is still the snapshot's stated bias and overrides
+    # an observed support instead of being ignored beside
+    # it.  Dress never mints the htf read (exactness is
+    # tracked for the mint below); a stated neutral/junk
+    # bias blocks it.
+    def _resolve_bias(key):
+        if market_context is not None \
+                and _orig_mc.get(key) is not None:
+            raw, source = _orig_mc.get(key), "snapshot"
+        elif _orig_observed.get(key) is not None:
+            raw, source = _orig_observed.get(key), "observed"
+        else:
+            return None, "absent", False, False
+        _present, value = _stated_bias(raw)
+        bias = value if value in (1, -1) else None
+        exact = _direction(raw) == bias and bias is not None
+        blocked = value not in (1, -1)
+        return bias, source, exact, blocked
+
+    bias_d1, bias_d1_source, _d1_exact, _d1_blocked = \
+        _resolve_bias("bias_d1")
+    bias_h4, bias_h4_source, _h4_exact, _h4_blocked = \
+        _resolve_bias("bias_h4")
+    _bias_mint_blocked = _d1_blocked or _h4_blocked or (
+        bias_d1 is not None and not _d1_exact) or (
+        bias_h4 is not None and not _h4_exact)
 
     # The D1+H4 anchor (gs-core v0.3 port): the one cross-timeframe
     # rule the data supports, computed from the RESOLVED biases
@@ -1621,7 +1995,8 @@ def measure_decision_structure(*, candidate: dict,
     # follow-through read either way.
     # HTF bias: one read for the pair (D1 + H4 together —
     # correlated evidence counts once).
-    if bias_d1 is not None or bias_h4 is not None:
+    if not _bias_mint_blocked and (
+            bias_d1 is not None or bias_h4 is not None):
         votes = [b for b in (bias_d1, bias_h4)
                  if b is not None]
         if votes and all(v == 1 for v in votes):
@@ -1864,6 +2239,24 @@ def verdict_from_structure(structure: DecisionStructure,
     _chart_oversized = isinstance(
         structure.chart_reads, dict) and \
         dict.__len__(structure.chart_reads) > 64
+    # Aggregate container dress, read before _deep
+    # dress-strips it (judge11a): a generator pieces /
+    # against list stated evidence _deep journaled as
+    # absent, and the score voted through it.
+    def _agg_bad(agg, keys):
+        agg = _dict(agg)
+        return any(
+            agg.get(k) is not None and not isinstance(
+                agg.get(k), (list, tuple, set, frozenset))
+            for k in keys)
+
+    _tf_agg_bad = _agg_bad(structure.tf_agreement,
+                           ("agree", "conflict"))
+    _conf_agg_bad = _agg_bad(structure.confluence,
+                             ("pieces", "against")) or (
+        _dict(structure.confluence).get("score") is not None
+        and _exact_f(
+            _dict(structure.confluence).get("score")) is None)
     structure.tf_agreement = _deep(_dict(structure.tf_agreement))
     structure.confluence = _deep(_dict(structure.confluence))
     if isinstance(structure.situation, dict):
@@ -1877,7 +2270,25 @@ def verdict_from_structure(structure: DecisionStructure,
         structure.anchor = _deep(structure.anchor)
     structure.bars = _clean_bars(structure.bars)
     if isinstance(structure.reads, (list, tuple)):
-        structure.reads = list(structure.reads)
+        # Deep plain snapshot (judge11a): a shallow list
+        # copy shared the inner read rows, and a chart
+        # callback flipped their directions mid-judgment.
+        # Dress directions survive the snapshot only as
+        # words/strings; Decimal rows become absent here,
+        # so capture dress dissent before snapshotting.
+        _raw_reads = _seq_items(structure.reads, 256) or []
+        _dress_dissent = []
+        for _row in _raw_reads:
+            _parts = _seq_items(_row, 3)
+            if _parts is not None and len(_parts) == 3 \
+                    and isinstance(_parts[0], str) \
+                    and not _direction(_parts[1]) \
+                    and direction \
+                    and _stated_direction(_parts[1]) == -direction:
+                _dress_dissent.append(
+                    (_parts[0], -direction, _parts[2]))
+        structure.reads = _snapshot_plain(structure.reads) \
+            + _dress_dissent
     structure.chart_reads = _clean_chart_reads(
         structure.chart_reads)
     # A reversal candidate (PlaybookSpec.reversal, carried on the
@@ -1910,22 +2321,34 @@ def verdict_from_structure(structure: DecisionStructure,
         # journaled fields said the opposite.  Absent fields
         # (None atr/retracement, 0 closes) keep the
         # hand-built-reads contract; stated ones are proof.
-        _atr = _exact_f(structure.displacement_atr)
-        _closes = _exact_f(structure.acceptance_closes)
-        _retr = _exact_f(structure.retracement_frac)
+        # Stated in dress is still stated (judge11a): the
+        # stated parsers read Decimal / string / huge-int
+        # fields the exact parsers erased.
+        _atr = _stated_f(structure.displacement_atr)
+        _atr_stated = structure.displacement_atr is not None
+        _closes = _stated_f(structure.acceptance_closes)
+        _closes_stated = structure.acceptance_closes is not None
+        _retr = _stated_f(structure.retracement_frac)
+        _retr_stated = structure.retracement_frac is not None
         _disp_state = _enum(structure.displacement, _DISP,
                             "absent")
         _disp_dir = _direction(structure.displacement_direction)
         if name == "displacement":
             state = _disp_state
             if state == "absent" and (_disp_dir
-                                      or _atr is not None):
+                                      or _atr_stated
+                                      or _stated_direction(
+                                          structure
+                                          .displacement_direction)):
                 # Absent displacement with a stated leg is
                 # a contradictory read (judge9a).
                 return False
             if state == "none":
                 return False
             if state in ("weak", "strong") and _disp_dir != d:
+                return False
+            if _atr_stated and (_atr is None
+                                or not 0.0 <= _atr <= 1e4):
                 return False
             if state == "strong" and _atr is not None \
                     and _atr < DISP_MIN_ATR - 0.001:
@@ -1937,6 +2360,8 @@ def verdict_from_structure(structure: DecisionStructure,
             state = _enum(structure.acceptance, _ACC, "absent")
             if state == "absent" and (
                     _direction(structure.acceptance_direction)
+                    or _stated_direction(
+                        structure.acceptance_direction)
                     or (_closes is not None and _closes != 0)):
                 return False
             if state in ("accepted", "forming") and _direction(
@@ -1952,18 +2377,32 @@ def verdict_from_structure(structure: DecisionStructure,
             if state in ("accepted", "forming") \
                     and _disp_dir == -d:
                 return False
+            if _closes_stated and _closes is None:
+                return False
             if _closes is not None and _closes != 0:
                 _want = {"accepted": 2.0, "forming": 1.0,
                          "rejected": 0.0}.get(state)
                 if _want is not None and _closes != _want:
                     return False
+            if _closes == 0.0 and state in (
+                    "accepted", "forming") \
+                    and _exact_f(
+                        structure.acceptance_closes) is None:
+                # Closes stated as dress zero is a stated
+                # count, not the absent-field default.
+                return False
         elif name == "follow_through":
             state = _enum(structure.follow_through, _FT,
                           "absent")
             if state == "absent" and (
                     _direction(
                         structure.follow_through_direction)
-                    or _retr is not None):
+                    or _retr_stated
+                    or _stated_direction(
+                        structure.follow_through_direction)):
+                return False
+            if _retr_stated and (_retr is None
+                                 or not 0.0 <= _retr <= 100.0):
                 return False
             if state == "held" and _direction(
                     structure.follow_through_direction) != d:
@@ -1987,12 +2426,18 @@ def verdict_from_structure(structure: DecisionStructure,
                 # 1.0 is "returned", which casts no vote.
                 return False
         elif name == "htf_bias":
-            biases = [b for b in (_bias(structure.bias_d1),
-                                  _bias(structure.bias_h4))
-                      if b is not None]
-            if biases and any(b != d for b in biases):
-                return False
+            # A bias stated in dress / neutral / junk is
+            # still stated (judge11a): it cannot agree
+            # with a support read it contradicts or fails
+            # to state.
+            for _raw_bias in (structure.bias_d1,
+                              structure.bias_h4):
+                _present, _value = _stated_bias(_raw_bias)
+                if _present and _value != d:
+                    return False
         elif name == "tf_agreement":
+            if _tf_agg_bad:
+                return False
             agg = _dict(structure.tf_agreement)
             if agg:
                 majority = _direction(agg.get("majority"))
@@ -2008,20 +2453,62 @@ def verdict_from_structure(structure: DecisionStructure,
                             _chart_oversized):
                     return False
         elif name == "confluence":
+            if _conf_agg_bad:
+                return False
             conf = _dict(structure.confluence)
             if conf and _confluence_votes(
                     conf, direction or d) != d:
                 return False
         return True
 
-    counted_reads = [r for r in _clean_reads(structure.reads)
-                     if _consistent(r)]
+    # Consistency is a support-read proof (judge11a): a
+    # dissent read whose aggregate is junk, oversized or
+    # container-dressed is still dissent — filtering it
+    # flipped conflicts into takes.  A dissent proven
+    # false by its own exact stated field/aggregate is
+    # no evidence, exactly like a forged support
+    # (judge8a failed-on-10% pin).
+    def _dissent_proven_false(read):
+        name, d, _note = read
+        if name in ("displacement", "acceptance",
+                    "follow_through"):
+            return not _consistent(read)
+        if name == "htf_bias":
+            exact = [_bias(structure.bias_d1),
+                     _bias(structure.bias_h4)]
+            return any(b is not None and b != d
+                       for b in exact)
+        if name == "tf_agreement":
+            agg = _dict(structure.tf_agreement)
+            if not agg or _tf_agg_bad:
+                return False
+            majority = _direction(agg.get("majority"))
+            return bool(majority) and (
+                majority != d or not _tf_agreement_votes(
+                    agg, majority, direction or d))
+        if name == "confluence":
+            conf = _dict(structure.confluence)
+            if not conf or _conf_agg_bad:
+                return False
+            conf_dir = _direction(conf.get("direction"))
+            return bool(conf_dir) and _confluence_votes(
+                conf, direction or d) != d
+        return False
+
+    counted_reads = [
+        r for r in _clean_reads(
+            structure.reads,
+            against=-direction if direction else 0)
+        if not direction
+        or (r[1] == direction and _consistent(r))
+        or (r[1] == -direction
+            and not _dissent_proven_false(r))]
     structure.reads = counted_reads
 
     market_state = {
         "structure": _enum(structure.phase, _PHASES, "unknown"),
-        "bias_d1": _bias(structure.bias_d1),
-        "bias_h4": _bias(structure.bias_h4),
+        "bias_d1": _bias_journal(structure.bias_d1),
+        "bias_h4": _bias_journal(structure.bias_h4),
         "displacement": _enum(structure.displacement, _DISP,
                               "absent"),
         "displacement_direction": (

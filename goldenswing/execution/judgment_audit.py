@@ -65,8 +65,14 @@ def _exact_f(value):
     comparison accident); a Decimal is the number it
     states (judge9b type-dress)."""
     from decimal import Decimal
+    from fractions import Fraction
     if type(value) is Decimal:
         return float(value) if value.is_finite() else None
+    if type(value) is Fraction:
+        try:
+            return float(value)
+        except OverflowError:
+            return None
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
@@ -91,7 +97,21 @@ _PRICE_MAX = 1e12
 
 def _exact_count(value):
     # A Decimal/float integral count is the count it
-    # states (judge10b type dress).
+    # states (judge10b type dress); a hair past integral
+    # is not integral, however float rounding dresses it
+    # (judge11c).
+    from decimal import Decimal
+    from fractions import Fraction
+    if type(value) is Decimal:
+        if not value.is_finite() or value != int(value):
+            return None
+        value = int(value)
+        return value if 0 <= value <= 10_000_000 else None
+    if type(value) is Fraction:
+        if value.denominator != 1:
+            return None
+        value = value.numerator
+        return value if 0 <= value <= 10_000_000 else None
     f = _exact_f(value)
     if f is None or f != int(f):
         return None
@@ -115,6 +135,15 @@ _CONFUSABLES = str.maketrans({
     "\u044f": "r", "\u03b1": "a", "\u03bf": "o", "\u03c1": "p",
     "\u03c4": "t", "\u03bd": "v", "\u03b5": "e", "\u03b2": "b",
     "\u03c5": "u", "\u03c7": "x", "\u03ba": "k", "\u03bc": "u",
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z",
 })
 
 
@@ -174,17 +203,46 @@ def _canon_key(value) -> str:
             "NFKC", text).lower() if ch.isalnum())
 
 
+_SLOT_SYNONYMS = {
+    "n": "n", "count": "n", "total": "n",
+    "hits": "hits", "hit": "hits", "wins": "hits",
+    "expectedn": "expected_n", "expectedcount": "expected_n",
+    "sumexpectedr": "sum_expected_r",
+    "sumexpected": "sum_expected_r",
+    "sumrealizedr": "sum_realized_r",
+    "sumrealized": "sum_realized_r",
+}
+
+
+def _slot_fields(slot):
+    """Slot values by canonical field: synonym / plural /
+    small-caps keys are the field they name (judge11c),
+    and two voices for one field void the slot."""
+    fields = {}
+    for key, value in _dict(slot).items():
+        canon = _SLOT_SYNONYMS.get(
+            _canon_key(key) if isinstance(key, str) else "")
+        if canon is None:
+            continue
+        if canon in fields:
+            return None
+        fields[canon] = value
+    return fields
+
+
 def _clean_slot(slot):
     """Exact slot values, or None when impossible."""
     if not _slot_ok(slot):
         return None
-    slot = _dict(slot)
+    fields = _slot_fields(slot) or {}
     return {
-        "n": _exact_count(slot.get("n")),
-        "hits": _exact_count(slot.get("hits")),
-        "expected_n": _exact_count(slot.get("expected_n")),
-        "sum_expected_r": _exact_f(slot.get("sum_expected_r")),
-        "sum_realized_r": _exact_f(slot.get("sum_realized_r")),
+        "n": _exact_count(fields.get("n")),
+        "hits": _exact_count(fields.get("hits")),
+        "expected_n": _exact_count(fields.get("expected_n")),
+        "sum_expected_r": _exact_f(
+            fields.get("sum_expected_r")),
+        "sum_realized_r": _exact_f(
+            fields.get("sum_realized_r")),
     }
 
 
@@ -203,16 +261,29 @@ def degenerate_stop(entry: float, stop: float,
             or entry_f <= 0 or stop_f <= 0 \
             or entry_f > _PRICE_MAX or stop_f > _PRICE_MAX:
         return "invalid_geometry"
-    dist = abs(entry_f - stop_f)
-    if not math.isfinite(dist):
-        return "invalid_geometry"
-    if dist < MIN_STOP_DIST_PRICE_FRAC * entry_f:
+    # Exact arithmetic (judge11c): a Decimal/Fraction stop
+    # a hair inside the floor rounded up to the floor in
+    # float and carried an R it never earned.
+    from fractions import Fraction
+
+    def _exact(value, fallback):
+        from decimal import Decimal
+        if type(value) is Decimal:
+            return Fraction(value)
+        if type(value) is Fraction:
+            return value
+        return Fraction(fallback)
+
+    entry_x = _exact(entry, entry_f)
+    dist_x = abs(entry_x - _exact(stop, stop_f))
+    if dist_x < Fraction(MIN_STOP_DIST_PRICE_FRAC) * entry_x:
         return "price_frac"
     if atr is not None:
         atr_f = _exact_f(atr)
         if atr_f is None or atr_f < 0 or atr_f > _PRICE_MAX:
             return "invalid_geometry"
-        if atr_f > 0 and dist < MIN_STOP_DIST_ATR_FRAC * atr_f:
+        if atr_f > 0 and dist_x < Fraction(
+                MIN_STOP_DIST_ATR_FRAC) * _exact(atr, atr_f):
             return "atr_frac"
     return None
 
@@ -233,6 +304,11 @@ def forward_outcome(direction: int, entry_price: float,
     if not direction_ok or entry_f is None or exit_f is None \
             or entry_f <= 0 or exit_f <= 0 \
             or entry_f > _PRICE_MAX or exit_f > _PRICE_MAX:
+        return {"move": None, "move_atr": None, "hit": None}
+    if not 0.5 <= exit_f / entry_f <= 2.0:
+        # Foreign-scale beside gold (judge11c): a 100x
+        # "exit" is another instrument's price, not a
+        # forward outcome in this geometry.
         return {"move": None, "move_atr": None, "hit": None}
     move = (exit_f - entry_f) * int(_dir_f)
     if not math.isfinite(move):
@@ -258,8 +334,18 @@ def band_for(confidence: float) -> str:
     conf = _exact_f(confidence)
     if conf is None or not 0.0 <= conf <= 1.0:
         return "invalid"
+    # Exact band edge (judge11c): a Decimal a hair below
+    # 0.75 rounded into the certainty band in float.
+    from decimal import Decimal
+    from fractions import Fraction
+    if type(confidence) is Decimal:
+        conf_x = Fraction(confidence)
+    elif type(confidence) is Fraction:
+        conf_x = confidence
+    else:
+        conf_x = Fraction(conf)
     for lo, hi in CONFIDENCE_BANDS:
-        if lo <= conf < hi:
+        if Fraction(lo) <= conf_x < Fraction(hi):
             return f"{lo:.2f}-{hi:.2f}"
     return "invalid"
 
@@ -267,18 +353,20 @@ def band_for(confidence: float) -> str:
 def _slot_ok(slot) -> bool:
     if not isinstance(slot, dict):
         return False
-    slot = _dict(slot)
     # Respelled duplicate voices void the slot (judge8b):
-    # {"n": 1, "N": 100} carried two counts.
-    _canon = [_canon_key(k) if isinstance(k, str) else None
-              for k in slot]
-    if None in _canon or len(_canon) != len(set(_canon)):
+    # {"n": 1, "N": 100} carried two counts; a small-caps
+    # or synonym second voice is the same dissent
+    # (judge11c).
+    if any(not isinstance(k, str) for k in _dict(slot)):
         return False
-    n = _exact_count(slot.get("n"))
-    hits = _exact_count(slot.get("hits"))
-    expected_n = _exact_count(slot.get("expected_n"))
-    sum_exp = _exact_f(slot.get("sum_expected_r"))
-    sum_real = _exact_f(slot.get("sum_realized_r"))
+    fields = _slot_fields(slot)
+    if fields is None:
+        return False
+    n = _exact_count(fields.get("n"))
+    hits = _exact_count(fields.get("hits"))
+    expected_n = _exact_count(fields.get("expected_n"))
+    sum_exp = _exact_f(fields.get("sum_expected_r"))
+    sum_real = _exact_f(fields.get("sum_realized_r"))
     if n is None or hits is None or expected_n is None \
             or hits > n or expected_n > n \
             or sum_exp is None or sum_real is None:
@@ -372,7 +460,8 @@ def calibration_view(buckets: dict) -> dict:
     between what the core expected and what it got.  Corrupt
     or unknown-band slots are skipped, never averaged in."""
     out = {}
-    if not isinstance(buckets, dict):
+    if not isinstance(buckets, dict) \
+            or dict.__len__(buckets) > 1000:
         return out
     known = {f"{lo:.2f}-{hi:.2f}" for lo, hi in CONFIDENCE_BANDS}
     # Duplicate respelled band voices are ambiguous
@@ -402,6 +491,12 @@ def calibration_view(buckets: dict) -> dict:
             "mean_expected_r": (round(slot["sum_expected_r"] / en, 4)
                                 if en else None),
             "mean_realized_r": round(slot["sum_realized_r"] / n, 4),
+            # Exact means beside the rounded display: bars
+            # decide on these, never on 4dp dressing
+            # (judge11c).
+            "mean_expected_r_exact": (
+                slot["sum_expected_r"] / en if en else None),
+            "mean_realized_r_exact": slot["sum_realized_r"] / n,
         }
     return out
 
@@ -427,6 +522,8 @@ def missed_opportunity(*, bar_open: float, bar_close: float,
             or open_f > _PRICE_MAX or close_f > _PRICE_MAX \
             or atr_f > _PRICE_MAX:
         return None
+    if not 0.5 <= close_f / open_f <= 2.0:
+        return None  # foreign-scale bar beside gold
     move = close_f - open_f
     if not math.isfinite(move) \
             or abs(move) < MISSED_MOVE_ATR * atr_f:

@@ -105,10 +105,27 @@ class BookJudgmentConfig:
 
 
 def _exact_f(value):
-    """Exact int/float, never bool/string, finite — else None."""
+    """Exact int/float, never bool/string, finite — else None.
+
+    Decimal/Fraction dress converts ordering-preservingly
+    (judge11b): confidence a hair below the bar rounded
+    UP onto it in float and took; a hair-below value now
+    steps one ulp back, a hair-above bar steps up."""
     from decimal import Decimal
-    if type(value) is Decimal:
-        return float(value) if value.is_finite() else None
+    from fractions import Fraction
+    if type(value) is Decimal or type(value) is Fraction:
+        try:
+            exact = Fraction(value)
+            out = float(exact)
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(out):
+            return None
+        if Fraction(out) > exact:
+            out = math.nextafter(out, -math.inf)
+        elif Fraction(out) < exact:
+            out = math.nextafter(out, math.inf)
+        return out if math.isfinite(out) else None
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
@@ -124,6 +141,26 @@ def _exact_f(value):
 
 def _exact_str(value):
     return str.__str__(value) if isinstance(value, str) else None
+
+
+def _direction_of(value):
+    """Direction as stated: exact +/-1 number (Decimal/
+    Fraction dress included) or plain-English word
+    (judge11b: "long" read directionless)."""
+    f = _exact_f(value)
+    if f in (1.0, -1.0):
+        return f
+    if isinstance(value, str) \
+            and str.__str__(value).strip() in ("-1", "-1.0"):
+        return -1.0
+    word = _canon_word(value) if isinstance(value, str) else ""
+    if word in ("long", "longs", "bullish", "bull", "up",
+                "upward", "rising", "north", "1"):
+        return 1.0
+    if word in ("short", "shorts", "bearish", "bear",
+                "down", "downward", "falling", "south"):
+        return -1.0
+    return None
 
 
 def _dict(value):
@@ -148,12 +185,19 @@ def _seq(value, cap):
         return [tuple.__getitem__(value, i)
                 for i in range(tuple.__len__(value))]
     if isinstance(value, (set, frozenset)):
-        if len(value) > cap:
+        # Underlying storage only (judge11b): a set
+        # subclass overriding __iter__/__len__ hid its
+        # competing pair and both sides lone-took.
+        _iter = set.__iter__ if isinstance(value, set) \
+            else frozenset.__iter__
+        _len = set.__len__ if isinstance(value, set) \
+            else frozenset.__len__
+        if _len(value) > cap:
             return None
-        # A set of endpoints/groups is the same collection
-        # (judge10b); sorted for determinism.
-        return sorted(value, key=lambda v: (
-            str(type(v)), repr(v)))
+        return sorted(_iter(value), key=lambda v: (
+            str(type(v)),
+            str.__str__(v) if isinstance(v, str)
+            else repr(v)))
     return None
 
 
@@ -216,9 +260,11 @@ def _decode_encoded(text: str) -> str:
     return text
 
 
-def _encoded_word(text):
+def _encoded_word(text, _depth=0):
     """A whole base64/base32 token decoding to a plain
-    word is that word (judge10b)."""
+    word is that word (judge10b), double-encoded too
+    (judge11b: b64(b64("1")) replayed a coverage cycle,
+    b64(b64("competing")) hid the pair)."""
     if not isinstance(text, str) or len(text) < 2:
         return ""
     raw = None
@@ -240,7 +286,8 @@ def _encoded_word(text):
                 _w = raw.decode("ascii")
             except UnicodeDecodeError:
                 _w = ""
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+", _w):
+            if not re.fullmatch(
+                    r"[A-Za-z0-9_./+=\-]+", _w):
                 raw = None  # maybe base32 dress instead
     if raw is None and re.fullmatch(r"[A-Z2-7]+={0,6}", text) \
             and len(text.rstrip("=")) % 8 not in (1, 3, 6):
@@ -258,7 +305,13 @@ def _encoded_word(text):
         word = raw.decode("ascii")
     except UnicodeDecodeError:
         return ""
-    return word if re.fullmatch(r"[A-Za-z0-9_.-]+", word) else ""
+    if _depth < 2 and word != text and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", word):
+        inner = _encoded_word(word, _depth + 1)
+        if inner:
+            return inner
+    return word if re.fullmatch(
+        r"[A-Za-z0-9_.-]+", word) else ""
 
 
 def _identity_key(value):
@@ -309,6 +362,32 @@ def _vocab_word(value, known) -> str:
         leet = word.translate(_LEET)
         if leet in known:
             return leet
+        # Plural / compound / synonym dress folds only
+        # into the known set (judge11b: "rivals",
+        # "competing pairs", "versus_pair", "in_conflict"
+        # hid the pair and both sides lone-took).
+        _syn = {
+            "competes": "competing", "compete": "competing",
+            "opposites": "opposite", "rivals": "rival",
+            "counterparties": "counterparty",
+            "eitheror": "either_or",
+            "against_each_other": "against",
+            "in_conflict": "conflict",
+            "conflicts": "conflict",
+            "prepared": "ready", "armed": "ready",
+            "takes": "take", "abstains": "abstain",
+        }
+        if _syn.get(word) in known:
+            return _syn[word]
+        for _cand in (
+                word.removesuffix("s"),
+                word.removesuffix("_pair"),
+                word.removesuffix("_pairs"),
+                word.removeprefix("in_")):
+            if _cand in known:
+                return _cand
+            if _syn.get(_cand) in known:
+                return _syn[_cand]
         # A canonical encoded spelling of a known word is
         # that word (judge9b/10b: unpadded/base32 too).
         raw = _exact_str(value)
@@ -329,7 +408,12 @@ def _canon_tf(value):
              "2H": "H2", "120M": "H2", "4H": "H4",
              "240M": "H4", "1D": "D1", "24H": "D1",
              "15MIN": "M15", "5MIN": "M5", "30MIN": "M30",
-             "3MIN": "M3", "1MIN": "M1"}
+             "3MIN": "M3", "1MIN": "M1",
+             # judge11b plain-English clocks.
+             "HOURLY": "H1", "1HOUR": "H1", "ONEHOUR": "H1",
+             "60MINUTE": "H1", "60MINUTES": "H1",
+             "DAILY": "D1", "1DAY": "D1", "ONEDAY": "D1",
+             "4HOUR": "H4", "FOURHOUR": "H4"}
     word = alias.get(word, word)
     return word if word in _TF_ORDER else None
 
@@ -425,15 +509,25 @@ def _s1_view(scenario: dict) -> dict | None:
         # Underlying text only: a lying str whose __eq__
         # claims "take" while storing "abstain" never takes.
         "decision": decision,
-        "reason": _redact(reason[:512])
+        "reason": _redact(reason[:8192])[:512]
         if reason is not None else None,
     }
 
 
 _SECRET_TEXT = re.compile(
-    r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
-    r"api[_\- ]?key|authorization|bearer|credential)"
-    r"\s*(?:[:=]|%3d|\bis\b)?\s*\S+"
+    # judge11b dress: session/cookie/Basic, camel and
+    # underscore compounds (accessToken, session_id,
+    # private_key), and "password: is X" filler all rode
+    # book records verbatim.
+    r"(?i)(?:(?<![A-Za-z0-9])(?:t[0o]ken|s3cret|"
+    r"p[a4]ssw[o0]rd|passwd|pwd|api[_\- ]?key|"
+    r"authorization|bearer|credential|"
+    r"session(?:[_\- ]?id)?|cookie|"
+    r"csrf(?:[_\- ]?token)?|auth(?:[_\- ]?token)?|"
+    r"(?:access|refresh|client|private|session|csrf)"
+    r"[_\- ]?(?:token|secret|key|id))"
+    r"\s*(?:[:=]\s*)?(?:is\b\s*[:=]?\s*)?\S+"
+    r"|\bbasic\s+[A-Za-z0-9+/=_-]{8,})"
     r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
     r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
@@ -441,6 +535,26 @@ _SECRET_TEXT = re.compile(
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_BLOB_TEXT = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
+
+
+def _blob_is_secret(token, _depth=0):
+    """A base64 blob (double-encoded too) decoding to a
+    secret clause is the secret (judge11b)."""
+    try:
+        raw = base64.b64decode(
+            token.rstrip("=")
+            + "=" * (-len(token.rstrip("=")) % 4),
+            altchars=b"-_")
+        text = raw.decode("ascii")
+    except (binascii.Error, ValueError,
+            UnicodeDecodeError):
+        return False
+    if _SECRET_TEXT.search(_decode_encoded(text)):
+        return True
+    return _depth < 2 and bool(re.fullmatch(
+        r"[A-Za-z0-9+/=_-]{16,}", text.strip())) \
+        and _blob_is_secret(text.strip(), _depth + 1)
 
 
 def _redact(text):
@@ -449,9 +563,14 @@ def _redact(text):
     if _SECRET_TEXT.search(_decode_encoded(text)):
         # Encoded secret keyword (judge10b): redact whole,
         # the token beside it is the secret.
-        return _SECRET_TEXT.sub(
+        text = _SECRET_TEXT.sub(
             "<redacted>", _decode_encoded(text))
-    return _SECRET_TEXT.sub("<redacted>", text)
+    else:
+        text = _SECRET_TEXT.sub("<redacted>", text)
+    return _BLOB_TEXT.sub(
+        lambda m: "<redacted>"
+        if _blob_is_secret(m.group(0)) else m.group(0),
+        text)
 
 
 def _text_or_none(value, cap=128):
@@ -460,7 +579,7 @@ def _text_or_none(value, cap=128):
         return None
     # Labels ride into journal records (journal8c): secret
     # shapes redact, format/ANSI bytes cannot forge lines.
-    text = _redact(value[:cap])
+    text = _redact(value[:8192])
     text = "".join(
         ch if ch >= " " and ch != "\x7f"
         and unicodedata.category(ch) != "Cf" else " "
@@ -473,12 +592,12 @@ def _stamp_or_none(value):
     number, else None — an object() ts made the record
     unjournalable."""
     if isinstance(value, str):
-        text = str.__str__(value)[:128]
+        text = str.__str__(value)[:8192]
         # A far-future ISO stamp is corrupt, not a cycle time.
         if len(text) >= 5 and text[:4].isascii() \
                 and text[:4].isdigit() and int(text[:4]) > 2100:
             return None
-        return _redact(text)
+        return _redact(text)[:128]
     if isinstance(value, int) and not isinstance(value, bool):
         value = int.__int__(value)
         return value if abs(value) <= 10 ** 18 else None
@@ -517,7 +636,7 @@ def _side_of(scenario: dict) -> str:
     if named in ("bullish", "bearish", "range", "reversal",
                  "continuation"):
         return named
-    d = _exact_f(scenario.get("direction"))
+    d = _direction_of(scenario.get("direction"))
     return ("bullish" if d == 1.0 else
             "bearish" if d == -1.0 else "range")
 
@@ -543,7 +662,7 @@ def _groups_of(scenario) -> list:
         if key is None or key in seen:
             continue
         seen.add(key)
-        out.append(_redact(g.strip()[:128]))
+        out.append(_redact(g.strip()[:8192])[:128])
     return out
 
 
@@ -611,8 +730,16 @@ def _unjudgeable(scenario) -> str | None:
                              "standing", "scenario_id",
                              "thesis_invalidated"}):
         return "respelled duplicate load-bearing key"
-    if _exact_f(scenario.get("direction")) not in (1.0, -1.0):
+    if _direction_of(scenario.get("direction")) not in (1.0, -1.0):
         return "direction is not exactly +/-1"
+    # A scenario naming a foreign instrument beside the
+    # gold book never takes (judge11b).
+    for _key in ("symbol", "instrument", "ticker", "market"):
+        _sym = scenario.get(_key)
+        if _sym is not None and _canon_word(_sym).replace(
+                "_", "") not in (
+                "xauusd", "xau", "gold", "gc", "xauusdm"):
+            return "scenario names a foreign instrument"
     standing = _standing_of(scenario)
     standing_state = _vocab_word(
         standing.get("state"),
@@ -637,7 +764,7 @@ def _unjudgeable(scenario) -> str | None:
         # live scenario with stop/target on the wrong side
         # of entry took on its S1 numbers alone.  Absent
         # geometry stays absent (older scenarios).
-        direction = _exact_f(scenario.get("direction"))
+        direction = _direction_of(scenario.get("direction"))
         entry = _exact_f(geometry.get("entry"))
         stop = _exact_f(geometry.get("stop"))
         targets = _seq(geometry.get("targets"), 64)
@@ -676,7 +803,7 @@ def _inputs_block(scenario: dict) -> dict:
         version = int.__int__(version)
     else:
         version = None
-    direction = _exact_f(scenario.get("direction"))
+    direction = _direction_of(scenario.get("direction"))
     assessor_p = _exact_f(standing.get("p"))
     return {
         "scenario_id": _sid_of(scenario),
@@ -706,6 +833,18 @@ def _bars_text(cfg: BookJudgmentConfig) -> str:
 
 
 # ------------------------------------------------------------ pairs
+
+def _pair_scale_incoherent(a, b) -> bool:
+    entries = []
+    for sc in (a, b):
+        geometry = _dict(_dict(sc).get("geometry"))
+        entry = _exact_f(geometry.get("entry")) \
+            if geometry else None
+        if entry is not None and entry > 0:
+            entries.append(entry)
+    return len(entries) == 2 \
+        and max(entries) / min(entries) > 5.0
+
 
 def judge_pair(a: dict, b: dict, *, ts, situation_id,
                cfg: BookJudgmentConfig) -> dict:
@@ -782,8 +921,8 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
                     (a_id, _unjudgeable(a)),
                     (b_id, _unjudgeable(b))) if why)
             + " — abstain both")
-    elif _exact_f(a.get("direction")) \
-            == _exact_f(b.get("direction")):
+    elif _direction_of(a.get("direction")) \
+            == _direction_of(b.get("direction")):
         # Competing is opposite directions by the book's own
         # definition; a same-side pair is a forged pairing.
         verdict = "abstain"
@@ -791,6 +930,15 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
         reasons.append(
             "pair sides stand in the same direction — not a "
             "competing pair, abstain both")
+    elif _pair_scale_incoherent(a, b):
+        # Foreign-scale geometry beside gold (judge11b):
+        # a 1.085 EURUSD side competing with a 4000 gold
+        # side is not a pair the book may take from.
+        verdict = "abstain"
+        verdicts = {a_id: "abstain", b_id: "abstain"}
+        reasons.append(
+            "pair geometry price scales are incoherent "
+            "-- abstain both")
     elif va is None or vb is None:
         missing = [sid for sid, v in ((a_id, va), (b_id, vb))
                    if v is None]
@@ -1021,7 +1169,14 @@ def configurations_of(situation: dict) -> list[dict]:
                 or _vocab_word(state.get("readiness"),
                                {"ready"}) != "ready":
             continue
+        # Bias in words is the bias it states (judge11b).
         bias_f = _exact_f(state.get("bias"))
+        if bias_f not in (-1.0, 0.0, 1.0):
+            bias_f = _direction_of(state.get("bias"))
+            if bias_f is None and _canon_word(
+                    state.get("bias")) in (
+                    "flat", "neutral", "range", "0"):
+                bias_f = 0.0
         if bias_f not in (-1.0, 0.0, 1.0):
             continue
         bias = int(bias_f)
@@ -1032,6 +1187,13 @@ def configurations_of(situation: dict) -> list[dict]:
         phase = "_".join(
             _redact(_visible(
                 _decode_encoded(phase))).lower().split())
+        # Phase synonyms are one configuration (judge11b:
+        # "trending"/"trends" split persistence from
+        # "trend" and hid the gap).
+        phase = {"trending": "trend", "trends": "trend",
+                 "ranging": "range", "sideways": "range",
+                 "consolidating": "consolidation"}.get(
+                     phase, phase)
         if not phase or len(phase) > 64:
             continue
         out.append({
@@ -1120,7 +1282,7 @@ def configuration_covered(config: dict, live: list[dict]
         if _vocab_word(scenario.get("state"),
                        set(_LIVE_STATES)) not in _LIVE_STATES:
             continue  # dead/stateless proposes into nothing
-        if _exact_f(scenario.get("direction")) \
+        if _direction_of(scenario.get("direction")) \
                 not in (1.0, -1.0):
             continue  # no direction, no proposal (judge7b)
         if isinstance(scenario.get("clocks"), dict) \
@@ -1135,7 +1297,7 @@ def configuration_covered(config: dict, live: list[dict]
                         _canon_tf(clocks.get("formation_tf")),
                         _canon_tf(clocks.get("trigger_tf"))):
                 continue
-            d = _exact_f(scenario.get("direction"))
+            d = _direction_of(scenario.get("direction"))
             if bias == 0 or int(d) == int(bias):
                 return True
         else:
@@ -1173,9 +1335,10 @@ def _cycle_identity(value):
     if isinstance(value, bool) or value is None:
         return None
     from decimal import Decimal
-    if type(value) is Decimal:
-        return ("num", float(value)) \
-            if value.is_finite() else None
+    from fractions import Fraction
+    if type(value) is Decimal or type(value) is Fraction:
+        _f = _exact_f(value)
+        return ("num", _f) if _f is not None else None
     if isinstance(value, (int, float)):
         num = _exact_f(value)
         return ("num", num) if num is not None else None
@@ -1516,7 +1679,26 @@ def _clean_gap_record(raw):
 
 
 # ------------------------------------------------------------ the cycle
-def _relationship_rows(book):
+def _plain_copy(value, _depth=0):
+    """Deep plain copy from underlying storage (judge11b):
+    copy.deepcopy of a set subclass iterates its lying
+    __iter__ and copies an empty set, erasing the pair /
+    evidence groups it stored."""
+    if _depth > 32:
+        return None
+    if isinstance(value, dict):
+        return {k: _plain_copy(v, _depth + 1)
+                for k, v in dict.items(value)}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        rows = _seq(value, 100000) or []
+        return [_plain_copy(v, _depth + 1) for v in rows]
+    try:
+        return copy.deepcopy(value)
+    except Exception:  # noqa: BLE001 - uncopyable leaf
+        return value
+
+
+def _relationship_rows(book, rels=None, _given=False):
     """Relationship rows as plain dicts, whatever container
     dress they arrive in (judge10b): a generator/set of
     rows, tuple rows, and an inverted {(a, b): kind}
@@ -1524,10 +1706,11 @@ def _relationship_rows(book):
     two lone takes.  Deep-copied at capture so a live
     generator mutating the book mid-yield cannot erase a
     pair already captured."""
-    try:
-        rels = getattr(book, "relationships", None)
-    except Exception:  # noqa: BLE001 - lying book
-        return []
+    if not _given:
+        try:
+            rels = getattr(book, "relationships", None)
+        except Exception:  # noqa: BLE001 - lying book
+            return []
     raw_rows = []
     if isinstance(rels, dict):
         for key, value in list(dict.items(rels))[:10000]:
@@ -1580,10 +1763,7 @@ def _relationship_rows(book):
                     one = {**nested, **{
                         k: v for k, v in one.items()
                         if _canon_word(k) != wrap}}
-            try:
-                one = copy.deepcopy(one)
-            except Exception:  # noqa: BLE001, S110
-                pass  # uncopyable row rides as its plain copy
+            one = _plain_copy(one)
             rows.append(one)
     return rows
 
@@ -1600,6 +1780,21 @@ def evaluate_book(book, *, ts, situation_id=None,
     outcome counts and its strongest gap are part of the
     book's per-H1 account, not a side channel."""
     cfg = _clean_cfg(cfg)
+    # Stored pairings captured BEFORE live() (judge11b):
+    # a live() callback erasing book.relationships fell
+    # through to two lone takes.  Stored fields only --
+    # invoking a relationships property here would let
+    # it rewrite scenarios before their snapshot
+    # (judge8b), so property books keep the old order
+    # and the union below is dissent-preserving.
+    _stored_rows = []
+    try:
+        _vars = vars(book)
+    except Exception:  # noqa: BLE001 - no stored fields
+        _vars = {}
+    if isinstance(_vars, dict) and "relationships" in _vars:
+        _stored_rows = _relationship_rows(
+            book, _vars["relationships"], _given=True)
     try:
         live_raw = book.live()
     except Exception:  # noqa: BLE001 - unreadable book
@@ -1633,10 +1828,7 @@ def evaluate_book(book, *, ts, situation_id=None,
                 # nested s1 before the next yield rewrote
                 # the evidence being judged.
                 if isinstance(sc, dict):
-                    try:
-                        sc = copy.deepcopy(_dict(sc))
-                    except Exception:  # noqa: BLE001
-                        sc = _dict(sc)
+                    sc = _plain_copy(_dict(sc))
                 live_rows.append(sc)
                 if len(live_rows) > 100000:
                     live_rows = []
@@ -1650,10 +1842,7 @@ def evaluate_book(book, *, ts, situation_id=None,
     for sc in live_rows:
         if not isinstance(sc, dict):
             continue
-        try:
-            live.append(copy.deepcopy(_dict(sc)))
-        except Exception:  # noqa: BLE001 - uncopyable shape
-            live.append(_dict(sc))
+        live.append(_plain_copy(_dict(sc)))
     by_id: dict = {}
     dup_ids: set = set()
     for sc in live:
@@ -1674,6 +1863,9 @@ def evaluate_book(book, *, ts, situation_id=None,
     seen_pairs: set = set()
     if _rel_rows is None:
         _rel_rows = _relationship_rows(book)
+    if _stored_rows:
+        _rel_rows = _stored_rows + [
+            r for r in _rel_rows if r not in _stored_rows]
     for rel in _rel_rows:
         # Respelled kinds and endpoint keys are the same
         # pairing (judge7b): "competing_pair" / "conflicting"

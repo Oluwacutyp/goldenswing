@@ -96,8 +96,14 @@ _PRICE_MAX = 1e15
 
 def _fin(v) -> float | None:
     from decimal import Decimal
+    from fractions import Fraction
     if type(v) is Decimal:
         return float(v) if v.is_finite() else None
+    if type(v) is Fraction:
+        try:
+            return float(v)
+        except OverflowError:
+            return None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
@@ -154,6 +160,17 @@ _CONFUSABLES = str.maketrans({
     "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
     "\u03bd": "v", "\u03b5": "e", "\u0280": "r", "\u1d07": "e",
     "\u1d05": "d",
+    # Small-caps letters are the letters they render as
+    # (judge11c: a small-caps hard code / decision / type
+    # was a second, invisible vocabulary).
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\ua730": "f", "\u0262": "g", "\u029c": "h",
+    "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k",
+    "\u029f": "l", "\u1d0d": "m", "\u0274": "n",
+    "\u1d0f": "o", "\u1d18": "p", "\ua7af": "q",
+    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z",
 })
 
 
@@ -287,10 +304,53 @@ def _canon_label(v) -> str:
     return text[:512 - 17] + "~" + digest[:16]
 
 
+def _decision_word(v) -> str | None:
+    """The judgment decision a plain-English word names
+    (judge11c): takes/entering is take, passing/skipping
+    is abstain -- never a third, uncounted decision."""
+    word = "".join(
+        ch for ch in _canon_label(v) if ch.isalnum())
+    if word in ("take", "takes", "taking", "enter",
+                "entering", "entry", "go", "long", "buy"):
+        return "take"
+    if word in ("abstain", "abstains", "abstaining", "pass",
+                "passing", "skip", "skipped", "skipping",
+                "notrade", "hold", "wait", "waiting",
+                "decline", "declined"):
+        return "abstain"
+    return None
+
+
+def _type_word(v) -> str | None:
+    """The record type a respelled word names (judge11c):
+    plural / reversed-compound judgment and reconciliation
+    types join the same candidate, never a second record
+    the joins cannot see."""
+    word = "".join(
+        ch for ch in _canon_label(v) if ch.isalnum())
+    if word in ("judgment", "judgments", "judgmentshadow",
+                "shadowjudgment", "judgmentrecord",
+                "judgmentsrecord"):
+        return "judgment"
+    if word in ("judgmentreconciliation",
+                "judgmentreconciliations", "reconciliation",
+                "reconciliations", "reconciledjudgment"):
+        return "judgment_reconciliation"
+    return None
+
+
+# Secret dress (judge11c): compound keys (auth_token /
+# client_secret / session_id), session/cookie/Basic
+# clauses, "password is ...", reversed keywords and
+# small-caps spellings are the secret clause they name.
 _SECRET_TEXT = re.compile(
-    r"(?i)\b(token|secret|password|passwd|pwd|credential|"
-    r"api[_\- ]?key|authorization|bearer)\s*"
-    r"(?:[:=]|\bis\b)?\s*\S+"
+    r"(?i)(?:[a-z0-9]+[_\-])?"
+    r"(token|secret|password|passwd|pwd|credential|"
+    r"api[_\- ]?key|authorization|bearer|private[_\-]?key|"
+    r"access[_\-]?key|terces|nekot|drowssap)\s*"
+    r"(?:[:=]|\bis\b|[-_])?\s*\S+"
+    r"|\b(?:session(?:[_\-]?id)?|cookie|basic)\s*"
+    r"[:=]?\s*[A-Za-z0-9._~+/=\-]{8,}"
     r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
     r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
@@ -302,8 +362,39 @@ _SECRET_TEXT = re.compile(
 
 def _secret_shaped(text) -> bool:
     text = _exact_str(text)
-    return text is not None and bool(
-        _SECRET_TEXT.search(_decode_encoded(text)))
+    if text is None:
+        return False
+    decoded = _decode_encoded(text).translate(_CONFUSABLES)
+    decoded = "".join(
+        ch for ch in decoded
+        if unicodedata.category(ch) != "Cf")
+    # Raw spelling too: quoted-printable decoding turns
+    # "session=ab..." into a mangled word (judge11c).
+    if _SECRET_TEXT.search(text) or \
+            _SECRET_TEXT.search(decoded):
+        return True
+    # A whole encoded secret clause is secret-shaped, at
+    # any encoding depth a journal could carry (judge11c:
+    # double-base64 rode through single-decode checks).
+    frontier = [decoded]
+    for _ in range(3):
+        nxt = []
+        for chunk in frontier:
+            for token in re.findall(
+                    r"[A-Za-z0-9+/=_\-]{8,}", chunk):
+                _pad = "=" * (-len(token.rstrip("=")) % 4)
+                try:
+                    plain = base64.b64decode(
+                        token.rstrip("=") + _pad,
+                        altchars=b"-_").decode("ascii")
+                except (binascii.Error, ValueError,
+                        UnicodeDecodeError):
+                    continue
+                if _SECRET_TEXT.search(plain):
+                    return True
+                nxt.append(plain)
+        frontier = nxt
+    return False
 
 
 def _display_word(v, limit=64):
@@ -481,6 +572,22 @@ def _category_of(shadow: dict) -> int | None:
         if _decoded and _decoded != text:
             return _category_of(
                 {"gate_reason_code": _decoded})
+        # Double-encoded category (judge11c): the inner
+        # token is itself an encoded word ("OA==" wrapped
+        # in base64 again scored a hard refusal executed).
+        _pad = "=" * (-len(code.strip().rstrip("=")) % 4)
+        try:
+            _inner = base64.b64decode(
+                code.strip().rstrip("=") + _pad,
+                altchars=b"-_").decode("ascii")
+        except (binascii.Error, ValueError,
+                UnicodeDecodeError):
+            _inner = ""
+        if _inner and _inner != code.strip() and all(
+                32 <= ord(ch) < 127 for ch in _inner):
+            _cat = _category_of({"gate_reason_code": _inner})
+            if _cat is not None:
+                return _cat
         _roman = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5,
                   "vi": 6, "vii": 7, "viii": 8, "ix": 9,
                   "x": 10}
@@ -490,6 +597,37 @@ def _category_of(shadow: dict) -> int | None:
         for raw_code, category in _CODE_TO_CATEGORY.items():
             if skeleton == _skeleton(raw_code):
                 return category
+        # Plural / compound / reversed spellings are the
+        # code they name (judge11c): "gate.frictions",
+        # "friction_refusal", "max_positions_reached" and
+        # "noitcirf.etag" beside a fill scored a hard-risk
+        # refusal as an executed decision.
+        _stem = skeleton
+        for _suffix in ("refusals", "refusal", "refused",
+                        "blocked", "rejected", "vetoed",
+                        "veto", "denied", "reached",
+                        "exceeded", "breached", "hit"):
+            if _stem.endswith(_suffix) and len(_stem) > len(
+                    _suffix):
+                _stem = _stem[:-len(_suffix)]
+                break
+        _stems = {_stem}
+        if _stem.endswith("s") and len(_stem) > 1:
+            _stems.add(_stem[:-1])
+        for raw_code, category in _CODE_TO_CATEGORY.items():
+            _raw = _skeleton(raw_code)
+            if _stems.intersection(
+                    {_raw, _raw.rsplit(".", 1)[-1]}) or \
+                    skeleton == _raw[::-1] or \
+                    _raw.rsplit(".", 1)[-1][::-1] in _stems:
+                return category
+        _hard_words = {"friction", "solvency", "maxposition",
+                       "positioncap", "tradecap", "cooldown",
+                       "killswitch", "sizingmode", "veto",
+                       "riskveto", "gateveto", "hardveto"}
+        if _stems.intersection(_hard_words) or \
+                skeleton in _hard_words:
+            return CATEGORY_HARD_RISK
         # A bare suffix word ("friction", "solvency",
         # "max_positions", "sizing_mode") names its code
         # (judge8b); where suffixes span categories, hard
@@ -531,14 +669,25 @@ def gate_class(shadow: dict) -> str:
     # Contradictory record (filled + hard-risk code, a
     # terminal refusal respelled with slashes/punctuation):
     # hard risk wins — never scored as an executed decision.
+    # Plain-English hard refusals (judge11c): a result
+    # naming hard/risk/friction/solvency beside a refusal
+    # word is a hard refusal, never a weighed mistake.
+    _hard_result = any(
+        ("hard" in r or "risk" in r or "friction" in r
+         or "solvency" in r)
+        and any(w in r for w in (
+            "refus", "veto", "reject", "denied", "blocked",
+            "hard", "risk"))
+        for r in results)
     if CATEGORY_HARD_RISK in categories or orders.intersection(
             {_skeleton(v) for v in TERMINAL_ORDER_REFUSALS}) \
-            or results.intersection(
+            or _hard_result or results.intersection(
                 {"refusedhard", "hardrefusal", "hardrisk",
                  "refusedhardrisk", "hardveto"}):
         return GATE_REFUSED_HARD
     refused_result = bool(results.intersection(
-        {"refused", "rejected", "denied", "blocked"}))
+        {"refused", "rejected", "denied", "blocked",
+         "vetoed", "declined", "turneddown", "skipped"}))
     if orders.intersection(
             {_skeleton(v) for v in ORDERED_RESULTS}):
         # Filled beside an execution/invalid/not-evaluated
@@ -563,7 +712,9 @@ def gate_class(shadow: dict) -> str:
     if category is not None:
         return GATE_REFUSED_WEIGHED
     if results.intersection(
-            {"accepted", "promoted", "executed", "filled"}) \
+            {"accepted", "promoted", "executed", "filled",
+             "approved", "opened", "entered", "traded",
+             "placed"}) \
             and not refused_result:
         return GATE_EXECUTED
     if results:
@@ -599,7 +750,7 @@ def build_pairs(records: list[dict],
     outcome_idx: dict[tuple[str, str], int] = {}
     for idx, row in enumerate(records):
         row = _dict(row)
-        if _canon_label(row.get("type")) \
+        if _type_word(row.get("type")) \
                 != "judgment_reconciliation":
             continue
         # Exact horizon: a lying float whose __eq__ claims
@@ -636,14 +787,11 @@ def build_pairs(records: list[dict],
     duplicate_idx: set = set()
     for idx, row in enumerate(records):
         row = _dict(row)
-        if _canon_label(row.get("type")) not in (
-                "judgment", "judgment_shadow"):
+        if _type_word(row.get("type")) != "judgment":
             continue
         key = _identity(row.get("ts"), row.get("playbook"))
         j = _dict(row.get("judgment"))
-        sig = ("".join(
-                   ch for ch in _canon_label(
-                       j.get("decision")) if ch.isalnum()),
+        sig = (_decision_word(j.get("decision")),
                _fin(j.get("expected_r")),
                _fin(j.get("confidence")),
                _canon_label(row.get("gate_result")),
@@ -670,8 +818,7 @@ def build_pairs(records: list[dict],
     pairs: list[dict] = []
     for idx, row in enumerate(records):
         row = _dict(row)
-        if _canon_label(row.get("type")) not in (
-                "judgment", "judgment_shadow"):
+        if _type_word(row.get("type")) != "judgment":
             continue
         if idx in duplicate_idx:
             continue
@@ -738,12 +885,8 @@ def build_pairs(records: list[dict],
             "intended_tf": (
                 _display_word(row.get("intended_tf"), 16)
                 or None),
-            "judgment_decision": (
-                _dec if (_dec := "".join(
-                    ch for ch in _canon_label(
-                        judgment.get("decision"))
-                    if ch.isalnum())) in ("take", "abstain")
-                else None),
+            "judgment_decision": _decision_word(
+                judgment.get("decision")),
             # Geometric expected R is non-negative; a
             # negative stated expected is forged/absent.
             "expected_r": (
@@ -801,7 +944,8 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
     for pair in pairs:
         ident = _identity(pair.get("ts"), pair.get("playbook"))
         if ident is not None:
-            sig = (_canon_label(pair.get("judgment_decision")),
+            sig = (_decision_word(
+                       pair.get("judgment_decision")),
                    _canon_label(pair.get("gate")),
                    _fin(pair.get("realized_r")),
                    _fin(pair.get("expected_r")),
@@ -826,9 +970,7 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
     # nowhere (judge8b: "TAKE"/"EXECUTED" fed calibration
     # but no take/executed cell).
     def _decision(p):
-        return "".join(
-            ch for ch in _canon_label(
-                p.get("judgment_decision")) if ch.isalnum())
+        return _decision_word(p.get("judgment_decision"))
 
     def _gate(p):
         return _canon_label(p.get("gate"))
@@ -963,8 +1105,13 @@ def validate(records: list[dict], *, horizon_h: int = 4,
     ej = evaluation["judgment"]
     hj = holdout["judgment"]
     cells = evaluation["cells"]
+    # Exact means decide the bar (judge11c): a true gap
+    # over the bar dressed as exactly the bar at 4dp.
     cal_gaps = [
-        abs(float(b["mean_expected_r"]) - float(b["mean_realized_r"]))
+        abs(float(b.get("mean_expected_r_exact",
+                        b["mean_expected_r"]))
+            - float(b.get("mean_realized_r_exact",
+                          b["mean_realized_r"])))
         for b in (evaluation["calibration"] or {}).values()
         if isinstance(b, dict)
         and (_fin(b.get("n")) or 0) >= BAR_CALIBRATION_MIN_N
@@ -1087,6 +1234,7 @@ def render_markdown(result: dict[str, Any]) -> str:
                 (ho, ("with_outcome",))):
             assert all(k in src for k in keys)
         assert isinstance(result.get("note"), str)
+        assert not _secret_shaped(result["note"])
         # A forged verdict inconsistent with its own bars /
         # counts renders as insufficient, never as a pass
         # (judge4a: verdict flipped to ready on empty data).
@@ -1198,14 +1346,16 @@ def render_markdown(result: dict[str, Any]) -> str:
             _cal = ev.get("calibration")
             assert isinstance(_cal, dict)
             _gaps = [
-                abs(float(b["mean_expected_r"])
-                    - float(b["mean_realized_r"]))
+                abs(float(b["mean_expected_r_exact"])
+                    - float(b["mean_realized_r_exact"]))
                 for b in _cal.values()
                 if isinstance(b, dict)
                 and (_fin(b.get("n")) or 0)
                 >= BAR_CALIBRATION_MIN_N
-                and _fin(b.get("mean_expected_r")) is not None
-                and _fin(b.get("mean_realized_r")) is not None]
+                and _fin(b.get("mean_expected_r_exact"))
+                is not None
+                and _fin(b.get("mean_realized_r_exact"))
+                is not None]
             assert _gaps and max(_gaps) <= BAR_CALIBRATION_GAP_R
     except (KeyError, TypeError, AssertionError):
         return ("# Judgment Core — S4 acceptance report\n\n"

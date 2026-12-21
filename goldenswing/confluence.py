@@ -38,11 +38,19 @@ def _finite(value, default=None):
     """Finite exact number or ``default``.  Strings/bools are
     corrupt reads, never coerced ("99" is not a rank, True is
     not a score).  Numpy scalars are numbers.Real and pass."""
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+    from decimal import Decimal as _Decimal
+    if type(value) is not _Decimal and (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)):
         return default
     # Stored value only: a lying float subclass __float__
     # minted scores/ranks it never held (judge9c).
+    from decimal import Decimal
+    if type(value) is Decimal:
+        if not value.is_finite():
+            return default
+        out = float(value)
+        return out if math.isfinite(out) else default
     try:
         if isinstance(value, float):
             out = float.__float__(value)
@@ -79,7 +87,8 @@ def _dir(value) -> int:
     if isinstance(value, float) \
             and float.__float__(value) in (1.0, -1.0):
         return int(float.__float__(value))
-    if type(value).__module__.startswith("numpy"):
+    if type(value).__module__.startswith(
+            ("numpy", "decimal", "fractions")):
         v = _finite(value)
         return int(v) if v in (1.0, -1.0) else 0
     return 0
@@ -87,28 +96,95 @@ def _dir(value) -> int:
 
 _SECRET_TEXT = None
 
+_SMALL_CAPS = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z"})
+
+
+def _secret_shaped_text(value: str) -> bool:
+    """Secret dress (judge11c): compound/session/cookie/
+    Basic clauses, encoded and double-encoded clauses,
+    small-caps and reversed keywords are the secret
+    clause they name, never journal text."""
+    global _SECRET_TEXT
+    import base64 as _b64
+    import binascii as _binascii
+    import html as _html
+    import re as _re
+    import unicodedata as _ud
+    if _SECRET_TEXT is None:
+        _SECRET_TEXT = _re.compile(
+            r"(?i)(?:[a-z0-9]+[_\-])?"
+            r"(?:token|secret|password|passwd|pwd|"
+            r"api[_\- ]?key|authorization|bearer|"
+            r"credential|private[_\-]?key|access[_\-]?key|"
+            r"terces|nekot|drowssap)\s*"
+            r"(?:[:=]|\bis\b|[-_])?\s*\S+"
+            r"|\b(?:session(?:[_\-]?id)?|cookie|basic)"
+            r"\s*[:=]?\s*[A-Za-z0-9._~+/=\-]{8,}"
+            r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
+            r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+            r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+            r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
+            r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+            r"[A-Za-z0-9_-]{4,}")
+    text = value
+    for _ in range(3):
+        decoded = _html.unescape(text)
+        decoded = _re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = _re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = _re.sub(
+            r"\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    text = text.translate(_SMALL_CAPS)
+    text = "".join(ch for ch in text
+                   if _ud.category(ch) != "Cf")
+    if _SECRET_TEXT.search(text):
+        return True
+    frontier = [text]
+    for _ in range(3):
+        nxt = []
+        for chunk in frontier:
+            for token in _re.findall(
+                    r"[A-Za-z0-9+/=_\-]{8,}", chunk):
+                _pad = "=" * (-len(token.rstrip("=")) % 4)
+                try:
+                    plain = _b64.b64decode(
+                        token.rstrip("=") + _pad,
+                        altchars=b"-_").decode("ascii")
+                except (_binascii.Error, ValueError,
+                        UnicodeDecodeError):
+                    continue
+                if _SECRET_TEXT.search(plain):
+                    return True
+                nxt.append(plain)
+        frontier = nxt
+    return False
+
 
 def _clean_text(value, cap=256) -> str:
     """Bounded journal text, secret shapes redacted: thesis /
     bonus / exit-reason strings rode into the journal
     verbatim (judge9c)."""
-    global _SECRET_TEXT
     if type(value) is not str:
         return ""
-    if _SECRET_TEXT is None:
-        import re as _re
-        _SECRET_TEXT = _re.compile(
-            r"(?i)\b(?:token|secret|password|passwd|pwd|"
-            r"api[_\- ]?key|authorization|bearer|credential)"
-            r"\s*(?:[:=]|\s)\s*\S+"
-            r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
-            r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
-            r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
-            r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
-            r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
-            r"[A-Za-z0-9_-]{4,}")
-    text = _SECRET_TEXT.sub("<redacted>", value[:cap])
-    return " ".join(text.split())[:cap]
+    if _secret_shaped_text(value):
+        return "<redacted>"
+    return " ".join(value[:cap].split())[:cap]
 
 
 _CONFUSABLES = {
@@ -128,9 +204,20 @@ def _canon_word(value) -> str:
     dim, level, tag or playbook (judge10c)."""
     if type(value) is not str:
         return ""
+    import html as _html
+    import re as _re
     import unicodedata
+    raw = str.__str__(value)
+    for _ in range(3):
+        decoded = _html.unescape(raw)
+        decoded = _re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == raw:
+            break
+        raw = decoded
     text = unicodedata.normalize(
-        "NFKD", str.__str__(value)).casefold()
+        "NFKD", raw).casefold().translate(_SMALL_CAPS)
     text = "".join(
         _CONFUSABLES.get(c, c) for c in text
         if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
@@ -140,6 +227,88 @@ def _canon_word(value) -> str:
     return compact.translate(str.maketrans(
         {"0": "o", "1": "i", "3": "e", "4": "a",
          "5": "s", "7": "t", "l": "i"}))
+
+
+def _folded_map(mapping):
+    return {_canon_word(k): _canon_word(v)
+            for k, v in mapping.items()}
+
+
+def _canon_dim(value) -> str:
+    """Context dimension identity (judge11c): plural /
+    compound dimension words are the dimension they name."""
+    word = _canon_word(value)
+    return _folded_map({
+        "sessions": "session", "trends": "trend",
+        "phases": "phase", "vol_regimes": "vol_regime",
+        "volatility_regime": "vol_regime",
+        "killzones": "killzone"}).get(word, word)
+
+
+def _canon_level(value) -> str:
+    """Context level identity (judge11c): plural /
+    compound / synonym levels are the level they name --
+    "londons" / "london_session" / "ldn" is london, and
+    absence words are absence however spelled."""
+    word = _canon_word(value)
+    if word in {_canon_word(w) for w in (
+            "unknown", "unknowns", "missing",
+            "unavailable", "n/a", "absent", "none",
+            "no-bias", "not_available")}:
+        return "unknown"
+    word = _folded_map({
+        "ldn": "london", "london_session": "london",
+        "newyork_session": "newyork",
+        "asia_session": "asia",
+        "upward": "up", "bullish": "up",
+        "downward": "down", "bearish": "down"}).get(
+            word, word)
+    if word.endswith("s") and len(word) > 3:
+        word = word[:-1]
+    return word
+
+
+def _edge_word(value) -> str:
+    """Hierarchy edge identity (judge11c): lows / low_edge /
+    lower / encoded / small-caps is the low edge."""
+    word = _canon_word(value)
+    return _folded_map({
+        "low": "low", "lows": "low", "lower": "low",
+        "low_edge": "low", "low_edges": "low",
+        "bottom": "low", "high": "high",
+        "highs": "high", "higher": "high",
+        "high_edge": "high", "high_edges": "high",
+        "top": "high"}).get(word, word)
+
+
+def _session_word(value) -> str:
+    word = _canon_level(value)
+    return _folded_map(
+        {"any": "any", "all": "any"}).get(word, word)
+
+
+def _regime_word(value) -> str:
+    word = _canon_word(value)
+    return _folded_map({
+        "trend": "trend", "trending": "trend",
+        "trends": "trend", "range": "range",
+        "ranging": "range", "ranges": "range",
+        "sideways": "range",
+        "breakout_trend": "breakout_trend",
+        "breakout_trending": "breakout_trend",
+        "both": "both", "all": "both"}).get(word, word)
+
+
+def _stored_items(value, cap=100000):
+    """Stored container content only (judge11c): a lying
+    list/set subclass __iter__ must not hide dissent."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(cap)))
+    if isinstance(value, (set, frozenset)):
+        return list(set.__iter__(value))[:cap]
+    return None
 
 
 def _index_ok(index, length) -> bool:
@@ -308,11 +477,11 @@ def _signal_bonuses(signal_index: int, direction: int, signal,
                         or not isinstance(factor, str) or not factor:
                     continue
                 _factors = _get(signal, "factors")
-                _stored_factors = (
-                    list.__getitem__(_factors, slice(256))
-                    if isinstance(_factors, list) else
-                    list(tuple.__getitem__(_factors, slice(256)))
-                    if isinstance(_factors, tuple) else [])
+                # Full stored scan (judge11c): concentration
+                # past the old 256 slice hid the double
+                # count and re-added the AOC bonus.
+                _stored_factors = _stored_items(
+                    _factors, 100000) or []
                 already = any(
                     type(f) is str and "concentration" in f
                     for f in _stored_factors)
@@ -428,21 +597,22 @@ def _map_bonus_total(pb, ctx, signal_index, direction):
     for _dim, _level in list(dict.items(levels)):
         if type(_dim) is str and type(_level) is str:
             canon_levels.setdefault(
-                _canon_word(_dim), _canon_word(_level))
+                _canon_dim(_dim), _canon_level(_level))
     for key, bonus in list(dict.items(bonuses)):
         if not (isinstance(key, tuple) and len(key) == 2):
             continue
         dim, level = key
         if type(dim) is not str or type(level) is not str:
             continue
-        canon_dim, canon_level = _canon_word(dim), \
-            _canon_word(level)
+        canon_dim, canon_level = _canon_dim(dim), \
+            _canon_level(level)
         if not canon_dim or canon_dim in seen_dims:
             continue
         # An unknown / no-bias level is ABSENCE of context,
         # never a proven cell (judge10c: missing data minted
-        # +100 per unknown dimension).
-        if canon_level in ("", "unknown", "nobias", "none"):
+        # +100 per unknown dimension; judge11c absence
+        # synonyms spelled the same absence).
+        if canon_level in ("", "unknown"):
             continue
         bonus = _finite(bonus)
         # A negative "bonus" is contradictory map data: it
@@ -591,8 +761,30 @@ def forecast_agreement(signal_index: int, direction: int, table,
         declared = _get(hs, "horizon")
         tag = _get(hs, "tag")
         # Greek / leet respellings are one forecaster
-        # (judge10c: Cyrillic-only folding let it vote twice).
-        tag_key = _canon_word(tag) or None
+        # (judge10c: Cyrillic-only folding let it vote
+        # twice); plural / reversed-compound / numeric
+        # tags are the same identity too (judge11c).
+        if type(tag) is str:
+            _tokens = sorted(
+                t[:-1] if t.endswith("s") and len(t) > 3
+                else t
+                for t in _canon_word(tag).split()
+                if t) or [_canon_word(tag)]
+            # _canon_word strips separators; re-tokenize
+            # the raw tag for compound identity.
+            import re as _re
+            _raw_tokens = sorted(
+                _canon_word(t)[:-1]
+                if _canon_word(t).endswith("s")
+                and len(_canon_word(t)) > 3
+                else _canon_word(t)
+                for t in _re.split(r"[-_./ ]+", tag)
+                if t)
+            tag_key = tuple(_raw_tokens) or None
+        elif type(tag) is int:
+            tag_key = (_canon_word(str(tag)),)
+        else:
+            tag_key = None
         snapshot.append((h, hs, declared, tag, tag_key))
     for h, hs, declared, tag, tag_key in snapshot:
         if id(hs) in seen_horizons:
@@ -1089,9 +1281,9 @@ class ConfluenceEngine:
                 return False, _clean_text(reason, 500) \
                     if type(reason) is str \
                     else "hierarchy blocked"
-            scope = _get(pb, "regime_scope", "trend")
-            if type(scope) is not str or scope not in (
-                    "trend", "range", "both"):
+            scope = _regime_word(
+                _get(pb, "regime_scope", "trend"))
+            if scope not in ("trend", "range", "both"):
                 return False, (f"regime: playbook regime_scope "
                                f"{scope!r} is unknown — blocked")
             # A verdict that PREDATES the regime field defaults
@@ -1099,12 +1291,15 @@ class ConfluenceEngine:
             # PRESENT but unknown ("TREND"/junk/None/123) is a
             # corrupt read — unknown regime is blocked for every
             # scope, never waved through as "not trend/range".
-            regime = hierarchy_verdict.get("regime", "trend")
-            if type(regime) is not str or regime not in (
-                    "trend", "range", "breakout_trend"):
+            regime = _regime_word(
+                hierarchy_verdict.get("regime", "trend"))
+            if regime not in (
+                    "trend", "range",
+                    _canon_word("breakout_trend")):
                 return False, (f"regime: verdict regime {regime!r} "
                                "is unknown — blocked")
-            effective = "trend" if regime == "breakout_trend" \
+            effective = "trend" if regime == _canon_word(
+                "breakout_trend") \
                 else regime
             if scope != "both" and scope != effective:
                 return False, (
@@ -1114,22 +1309,20 @@ class ConfluenceEngine:
             def _edges(raw):
                 # Oversized edge lists are unreadable, never
                 # truncated: 64 junk edges hid the cooling
-                # edge past the slice (judge10c).
-                if isinstance(raw, list):
-                    stored = list.__getitem__(raw, slice(65))
-                elif isinstance(raw, tuple):
-                    stored = list(tuple.__getitem__(
-                        raw, slice(65)))
-                elif isinstance(raw, (set, frozenset)):
-                    stored = list(raw)
-                else:
+                # edge past the slice (judge10c).  Edge
+                # synonyms are the edge they name, and a
+                # non-string edge is unreadable dissent,
+                # never dropped (judge11c).
+                stored = _stored_items(raw, 65)
+                if stored is None or len(stored) > 64:
                     return None
-                if len(stored) > 64:
+                if any(type(e) is not str for e in stored):
                     return None
-                return [e for e in stored if type(e) is str]
+                return [_edge_word(e) for e in stored]
 
             if _get(pb, "requires_sweep_confirmation") is True:
-                side = "high" if sig_dir < 0 else "low"
+                side = _edge_word(
+                    "high" if sig_dir < 0 else "low")
                 confirmed = _edges(hierarchy_verdict.get(
                     "sweep_confirmed_edges")) or []
                 if side not in confirmed:
@@ -1138,7 +1331,8 @@ class ConfluenceEngine:
                         "reclaim close (M15 BOS + FVG) on the "
                         f"{side} edge")
             if scope == "range":
-                side = "high" if sig_dir < 0 else "low"
+                side = _edge_word(
+                    "high" if sig_dir < 0 else "low")
                 # An absent field is a legacy verdict with
                 # no cooling edges; a present-but-unreadable
                 # one blocks (judge10c truncation).
@@ -1209,35 +1403,72 @@ class ConfluenceEngine:
         # rules it rewrote mid-scan.
         _hg = _get(pb, "hunting_ground")
         _excluded = _get(_hg, "excluded")
-        _excluded_copy = (
-            list(_excluded)
-            if isinstance(_excluded, (list, tuple, set,
-                                      frozenset))
-            else _excluded)
+        _excluded_copy = _stored_items(_excluded)
+        if _excluded_copy is None:
+            _excluded_copy = _excluded
+        _bonuses = _get(_hg, "bonuses")
+        _bonuses_copy = (
+            dict(dict.items(_bonuses))
+            if isinstance(_bonuses, dict) else _bonuses)
         _states = _get(ctx, "states")
+        _stored_states = _stored_items(_states, 1000000)
         _state_obj = (
-            _states[int(idx)]
-            if isinstance(_states, (list, tuple))
-            and _index_ok(idx, len(_states)) else None)
+            _stored_states[int(idx)]
+            if _stored_states is not None
+            and _index_ok(idx, len(_stored_states))
+            else None)
+        # State levels snapshotted whole (judge11c): a
+        # tripwire rewriting trend/vol/phase evaded its
+        # hunting-ground exclusion under levels it forged
+        # mid-scan, beside the session fact judge10c held.
+        _state_fields = ("session", "killzone",
+                         "vol_regime", "trend",
+                         "daily_bias", "close", "atr")
+        _state_facts = tuple(
+            _get(_state_obj, f) for f in _state_fields)
+        _phase_obj = _get(_get(_state_obj, "features"),
+                          "phase")
+        _phase_fact = _get(_phase_obj, "phase")
         _pb_facts = (pb_name, _get(pb, "session_scope"),
                      _get(pb, "check_live_signal"), _hg,
                      _get(_state_obj, "session"))
+        _cfg_obj = self.cfg
         _cfg_values = {name: _get(self.cfg, name)
                        for name in _CFG_RANGES}
 
         def _facts_mutated():
-            excluded_now = _get(_hg, "excluded")
-            excluded_now = (
-                list(excluded_now)
-                if isinstance(excluded_now,
-                              (list, tuple, set, frozenset))
-                else excluded_now)
+            excluded_now = _stored_items(
+                _get(_hg, "excluded"))
+            if excluded_now is None:
+                excluded_now = _get(_hg, "excluded")
+            bonuses_now = _get(_hg, "bonuses")
+            bonuses_now = (
+                dict(dict.items(bonuses_now))
+                if isinstance(bonuses_now, dict)
+                else bonuses_now)
+            states_now = _stored_items(
+                _get(ctx, "states"), 1000000)
             return (
                 (_get(pb, "name"), _get(pb, "session_scope"),
                  _get(pb, "check_live_signal"),
                  _get(pb, "hunting_ground"),
                  _get(_state_obj, "session")) != _pb_facts
                 or excluded_now != _excluded_copy
+                or bonuses_now != _bonuses_copy
+                or tuple(_get(_state_obj, f)
+                         for f in _state_fields)
+                != _state_facts
+                or _get(_phase_obj, "phase") != _phase_fact
+                or (states_now is None) != (
+                    _stored_states is None)
+                or (states_now is not None
+                    and _stored_states is not None
+                    and (len(states_now)
+                         != len(_stored_states)
+                         or any(a is not b for a, b in zip(
+                             states_now,
+                             _stored_states))))
+                or self.cfg is not _cfg_obj
                 or any(_get(self.cfg, name) is not value
                        and _get(self.cfg, name) != value
                        for name, value in _cfg_values.items()))
@@ -1263,11 +1494,39 @@ class ConfluenceEngine:
             except BaseException:  # noqa: BLE001,S110
                 pass
             try:
-                if _state_obj is not None:
-                    _state_obj.session = _pb_facts[4]
+                if _hg is not None:
+                    _hg.bonuses = _bonuses
             except BaseException:  # noqa: BLE001,S110
                 pass
+            try:
+                if _state_obj is not None:
+                    for _f, _v in zip(_state_fields,
+                                      _state_facts):
+                        setattr(_state_obj, _f, _v)
+                if _phase_obj is not None:
+                    _phase_obj.phase = _phase_fact
+                if _states is not None:
+                    ctx.states = _states
+            except BaseException:  # noqa: BLE001,S110
+                pass
+            self.cfg = _cfg_obj
             self._cfg_restore(_cfg_values)
+        def _cost_beside_state():
+            # Foreign-scale entry beside the gold state
+            # (judge11c): a 2.0 entry against a 2000 close
+            # passed every hard line as a trade.
+            _entry = _finite(entry_ref)
+            _close = _finite(_state_facts[5])
+            if _entry is not None and _close is not None \
+                    and _close > 0 and not (
+                        0.25 <= _entry / _close <= 4.0):
+                return False, (
+                    "cost_gate: entry is foreign-scale "
+                    "beside the state close")
+            return cost_gate_ok(
+                signal, entry_ref, self.cfg,
+                playbook=pb_name, spread_px=spread_px)
+
         checks = [
             ("session_scope",
              lambda: self._session_allowed(pb, idx, ctx)),
@@ -1280,9 +1539,7 @@ class ConfluenceEngine:
              lambda: self._check_hunting_ground_signal(
                  pb, signal, ctx)),
             ("cost_gate",
-             lambda: cost_gate_ok(
-                 signal, entry_ref, self.cfg,
-                 playbook=pb_name, spread_px=spread_px)),
+             lambda: _cost_beside_state()),
         ]
         findings: list[dict] = []
         for name, fn in checks:
@@ -1413,11 +1670,12 @@ class ConfluenceEngine:
         """Session scope is first-class: a session-scoped playbook never
         fires outside its session.  "any" fires everywhere.  An
         unknown scope word is corrupt, never "any"."""
-        scope = _get(pb, "session_scope")
-        if type(scope) is str and scope == "any":
+        scope = _session_word(_get(pb, "session_scope"))
+        if scope == "any":
             return True, ""
-        if type(scope) is not str or scope not in (
-                "asia", "london", "overlap", "newyork", "off"):
+        if scope not in {_canon_word(w) for w in (
+                "asia", "london", "overlap", "newyork",
+                "off")}:
             return False, "session_scope is unknown"
         states = getattr(ctx, "states", None)
         if not isinstance(states, (list, tuple)) \
@@ -1425,7 +1683,7 @@ class ConfluenceEngine:
                 or states[int(signal_index)] is None:
             return False, "no chart state for session-scope check"
         sess = _get(states[int(signal_index)], "session")
-        if type(sess) is not str or sess != scope:
+        if _session_word(sess) != scope:
             return False, (
                 f"session_scope={scope}: signal fired in "
                 f"{_clean_text(sess, 64) or 'unknown'} session")
@@ -1445,9 +1703,10 @@ class ConfluenceEngine:
             return False, "hunting-ground exclusions unreadable"
         if len(excluded) > 100000:
             return False, "hunting-ground exclusions oversized"
-        # Snapshot: a lying cell mutating the set mid-scan
-        # crashed / evaded the check (judge9c).
-        excluded = list(excluded)
+        # Snapshot stored content only: a lying list/set
+        # subclass __iter__ hid its own exclusion
+        # (judge11c).
+        excluded = _stored_items(excluded)
         if not excluded:
             return True, ""
         states = getattr(ctx, "states", None)
@@ -1466,7 +1725,7 @@ class ConfluenceEngine:
         if not isinstance(levels, dict):
             return False, "hunting-ground levels unreadable"
         canon_levels = {
-            _canon_word(_d): _canon_word(_l)
+            _canon_dim(_d): _canon_level(_l)
             for _d, _l in list(dict.items(levels))
             if type(_d) is str and type(_l) is str}
         for cell in excluded:
@@ -1478,9 +1737,9 @@ class ConfluenceEngine:
             # Respelled exclusion ("Session"/"London") is
             # the same excluded cell (judge10c: exact match
             # let it fire inside its excluded ground).
-            if canon_levels.get(_canon_word(dim)) \
-                    == _canon_word(level) \
-                    and _canon_word(level):
+            if canon_levels.get(_canon_dim(dim)) \
+                    == _canon_level(level) \
+                    and _canon_level(level):
                 return False, (
                     f"outside hunting ground: {dim}={level} "
                     "is excluded for "

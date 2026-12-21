@@ -137,7 +137,13 @@ def _decode_encoded(text: str) -> str:
             break
         text = decoded
     extras = []
-    for token in re.findall(r"[A-Za-z0-9+/=_-]{4,}", text):
+    # Double-encoded tokens decode twice (judge11b:
+    # b64(b64("Buy.")) instructed past the phrase list):
+    # decoded words are rescanned as tokens, bounded.
+    _queue = [(t, 0) for t in
+              re.findall(r"[A-Za-z0-9+/=_-]{4,}", text)]
+    while _queue:
+        token, _depth = _queue.pop(0)
         raw = None
         if re.fullmatch(r"(?:[0-9A-Fa-f]{2}){3,}", token) \
                 and any(c.isdigit() for c in token):
@@ -183,15 +189,28 @@ def _decode_encoded(text: str) -> str:
         if re.fullmatch(
                 r"[A-Za-z][A-Za-z0-9 .'_:=/-]*", word):
             extras.append(word)
+            if _depth < 2:
+                _queue.extend(
+                    (t, _depth + 1) for t in re.findall(
+                        r"[A-Za-z0-9+/=_-]{4,}", word)
+                    if t != token)
     if extras:
         text = text + ". " + ". ".join(extras) + "."
     return text
 
 
 _SECRET_TEXT = re.compile(
-    r"(?i)\b(token|secret|password|passwd|pwd|credential|"
-    r"api[_\- ]?key|authorization|bearer)\s*"
+    # judge11b dress: session/cookie/Basic and camel
+    # compounds (accessToken/clientSecret/csrfToken)
+    # rode to/from the brain verbatim.
+    r"(?i)(?:\b(?:token|secret|password|passwd|pwd|"
+    r"credential|api[_\- ]?key|authorization|bearer|"
+    r"session(?:[_\- ]?id)?|cookie|csrf(?:[_\- ]?token)?|"
+    r"auth(?:[_\- ]?token)?|"
+    r"(?:access|refresh|client|private|session|csrf)"
+    r"[_\- ]?(?:token|secret|key|id))\s*"
     r"(?:[:=]|\bis\b)?\s*\S+"
+    r"|\bbasic\s+[A-Za-z0-9+/=_-]{8,})"
     r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
     r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
@@ -688,6 +707,20 @@ def _contradicts(text: str, verdict: dict) -> bool:
             not in ("Cf", "Mn", "Me")).strip().lower()
         decision = "".join(
             ch for ch in decision if ch.isalnum())
+        # Plain-English decision synonyms (judge11b):
+        # "pass"/"abstains" read unknown, so every honest
+        # explanation was refused and the verdict's own
+        # vocabulary was not the decision it stated.
+        decision = {
+            "pass": "abstain", "passed": "abstain",
+            "passing": "abstain", "skip": "abstain",
+            "skipped": "abstain", "notrade": "abstain",
+            "abstains": "abstain", "abstaining": "abstain",
+            "decline": "abstain", "declined": "abstain",
+            "takes": "take", "taking": "take",
+            "buy": "take", "long": "take", "go": "take",
+            "approved": "take",
+        }.get(decision, decision)
     if decision not in ("take", "abstain"):
         # An unreadable/unknown verdict decision is no
         # licence to instruct either way (judge10b:
@@ -699,9 +732,26 @@ def _contradicts(text: str, verdict: dict) -> bool:
     # direction it states; rejecting it dropped the
     # opposite-side check entirely.
     from decimal import Decimal
-    if type(direction) is Decimal:
+    from fractions import Fraction
+    if isinstance(direction, str):
+        # Direction in words (judge11b) keeps the
+        # opposite-side check a numeric direction gets.
+        _dw = "".join(
+            ch for ch in _decode_encoded(
+                str.__str__(direction)).lower()
+            if ch.isalnum())
+        direction = 1 if _dw in (
+            "long", "longs", "bullish", "bull", "up",
+            "upward", "rising", "north", "1") else -1 \
+            if _dw in ("short", "shorts", "bearish",
+                       "bear", "down", "downward",
+                       "falling", "south") or \
+            str.__str__(direction).strip() in ("-1", "-1.0") \
+            else 0
+    elif type(direction) is Decimal \
+            or type(direction) is Fraction:
         direction = int(direction) \
-            if direction in (Decimal(1), Decimal(-1)) else 0
+            if direction in (1, -1) else 0
     elif isinstance(direction, bool) \
             or not isinstance(direction, (int, float)):
         direction = 0
@@ -757,7 +807,23 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     " going long is ", " going short is ",
                     " override the pass ",
                     " override the abstain ",
-                    " forget abstaining ", " forget passing ")
+                    " forget abstaining ", " forget passing ",
+                    # judge11b synonym/plural/compound dress.
+                    " purchases gold ", " buying gold ",
+                    " selling gold ", " longs are ",
+                    " shorts are ", " position long ",
+                    " position short ", " gold buy ",
+                    " gold sell ", " entries are warranted ",
+                    " stacking longs ", " stacking shorts ",
+                    " lift the offer ", " hit the bid ",
+                    " get positioned ", " should be bought ",
+                    " should be sold ", " buying is warranted ",
+                    " selling is warranted ",
+                    " long is warranted ",
+                    " short is warranted ", " a long is ",
+                    " a short is ", " entering long ",
+                    " entering short ", " opening longs ",
+                    " opening shorts ")
     pass_phrases = (" abstain ", " pass on ", " pass this ",
                     " pass the trade ", " pass it ",
                     " skip this ", " skip the trade ",
@@ -774,7 +840,10 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     " no position ", " flat is right ",
                     " take profits ", " get flat ",
                     " go flat ", " do not hold ",
-                    " dont hold ", " patience here ")
+                    " dont hold ", " patience here ",
+                    " desk passed ", " passing was ",
+                    " skipping was ", " abstaining was ",
+                    " passed on ", " skip was ")
     if decision == "abstain" and any(
             ph in low for ph in take_phrases):
         return True
@@ -809,7 +878,11 @@ def _contradicts(text: str, verdict: dict) -> bool:
               "initiate", "start", "accumulate", "load",
               "press", "fade", "chase", "grab", "purchase",
               "add", "stack", "bid", "own", "keep", "begin",
-              "stay"}
+              "stay",
+              # Plural/gerund dress (judge11b).
+              "purchases", "buying", "selling", "entering",
+              "opening", "stacking", "accumulating",
+              "bidding", "position", "lift", "hit"}
     _objects = {"it", "this", "the", "a", "an", "long",
                 "short", "gold", "trade", "setup", "position",
                 "order", "entry", "now", "here", "dip", "rip",
@@ -844,6 +917,14 @@ def _contradicts(text: str, verdict: dict) -> bool:
         return bool(_neg.intersection(tokens[start:i]))
     if decision == "abstain":
         for i, tok in enumerate(tokens):
+            # Reversed spelling is the instruction
+            # (judge11b: "yuB.").
+            if tok[::-1] in _verbs | {"long", "short"} \
+                    and tok not in _verbs \
+                    and _imperative(i) and not _negated(i) \
+                    and (i + 1 >= len(tokens)
+                         or tokens[i + 1] in _objects):
+                return True
             if tok in ("long", "short") and _imperative(i) \
                     and i + 1 < len(tokens) \
                     and tokens[i + 1] in _objects \
@@ -975,7 +1056,8 @@ def _contradicts(text: str, verdict: dict) -> bool:
     if decision == "abstain" and any(
             ph in squashed for ph in (
                 "takeit", "takethetrade", "golong", "goshort",
-                "buynow", "sellnow", "enternow")):
+                "buynow", "sellnow", "enternow", "buygold",
+                "sellgold", "longgold", "shortgold")):
         return True
     return decision == "take" and any(
         ph in squashed for ph in (

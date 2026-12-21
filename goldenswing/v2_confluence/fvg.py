@@ -28,16 +28,64 @@ from dataclasses import dataclass, field
 
 
 def _finite(value):
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    from decimal import Decimal
+    if type(value) is Decimal:
+        if not value.is_finite():
+            return None
+        out = float(value)
+        return out if math.isfinite(out) else None
+    if isinstance(value, bool) or not isinstance(
+            value, numbers.Real):
         return None
-    out = float(value)
+    if isinstance(value, float):
+        out = float.__float__(value)
+    elif isinstance(value, int):
+        try:
+            out = float(int.__int__(value))
+        except OverflowError:
+            return None
+    elif type(value).__module__.startswith(
+            ("numpy", "fractions")):
+        try:
+            out = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        return None
     return out if math.isfinite(out) else None
 
 
 def _exact_int(value):
-    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+    from decimal import Decimal
+    from fractions import Fraction
+    if type(value) is Decimal:
+        return int(value) if value.is_finite() \
+            and value == int(value) else None
+    if type(value) is Fraction:
+        return value.numerator if value.denominator == 1 \
+            else None
+    if isinstance(value, bool) or not isinstance(
+            value, numbers.Integral):
         return None
     return int(value)
+
+
+def _stored(value, cap=100000):
+    """Stored container content only (judge11c): a lying
+    list/dict subclass must not invent or hide zones."""
+    if isinstance(value, dict):
+        if dict.__len__(value) > cap:
+            return None
+        return dict(dict.items(value))
+    if isinstance(value, list):
+        if list.__len__(value) > cap:
+            return None
+        return list.__getitem__(value, slice(cap))
+    if isinstance(value, tuple):
+        if tuple.__len__(value) > cap:
+            return None
+        return list(tuple.__getitem__(value, slice(cap)))
+    return None
 
 
 def _sound_zone(z) -> bool:
@@ -63,10 +111,13 @@ def _sound_zone(z) -> bool:
                     and math.isfinite(bottom)
                     and math.isfinite(mid)):
                 return False
-            if not (top > bottom > 0 and formed >= 2
+            if not (top > bottom > 0 and top <= bottom * 2.0
+                    and formed >= 2
                     and anchor == formed - 1
                     and abs(mid - (top + bottom) / 2.0)
                     <= 1e-9 * max(1.0, top)):
+                return False
+            if z.status == "FILLED" and z.suspect:
                 return False
             if z.direction not in (1, -1):
                 return False
@@ -93,10 +144,13 @@ def _sound_zone_slow(z) -> bool:
     if top is None or bottom is None or mid is None \
             or formed is None or anchor is None:
         return False
-    if not (top > bottom > 0 and formed >= 2
+    if not (top > bottom > 0 and top <= bottom * 2.0
+            and formed >= 2
             and anchor == formed - 1
             and abs(mid - (top + bottom) / 2.0)
             <= 1e-9 * max(1.0, top)):
+        return False
+    if z.status == "FILLED" and z.suspect is True:
         return False
     if z.direction not in (1, -1) or isinstance(z.direction, bool):
         return False
@@ -147,6 +201,9 @@ class FVGZone:
         Old dicts predate "suspect" -> default False."""
         if not isinstance(d, dict):
             raise ValueError(f"FVGZone state is not a dict: {d!r}")  # noqa: TRY004 - domain validation
+        d = _stored(d)
+        if d is None:
+            raise ValueError("corrupt FVGZone state")
         required = ("top", "bottom", "mid", "direction",
                     "formed_idx", "anchor_idx")
         missing = [k for k in required if k not in d]
@@ -229,7 +286,7 @@ class FVGTracker:
         if idx_i is None or idx_i < 0:
             raise ValueError(f"bar idx must be an int >= 0, got {idx!r}")
         if high_f is None or low_f is None or low_f <= 0 \
-                or high_f < low_f:
+                or high_f < low_f or high_f > low_f * 2.0:
             raise ValueError(
                 f"bar prices must be finite, positive, high>=low; "
                 f"got high={high!r} low={low!r}")
@@ -339,7 +396,7 @@ class FVGTracker:
         if max_age is None or max_age < 0 or last is None:
             return []
         return [
-            z for z in self.zones
+            z for z in (_stored(self.zones) or [])
             if _sound_zone(z)
             and z.status != "FILLED"
             and not z.suspect
@@ -374,44 +431,81 @@ class FVGTracker:
     def from_dict(cls, d: dict) -> "FVGTracker":
         """Restore persisted tracker state, validated end to
         end; corrupt state raises ValueError, never a
-        half-restored tracker trading forged zones."""
+        half-restored tracker trading forged zones.
+        Restore incoherence (judge11c): future mitigation,
+        two zones on one formation bar, incoherent gaps
+        and bars past the retained window are corrupt."""
         if not isinstance(d, dict):
             raise ValueError(f"FVGTracker state is not a dict: {d!r}")  # noqa: TRY004 - domain validation
+        d = _stored(d)
+        if d is None:
+            raise ValueError("corrupt FVGTracker state")
         t = cls(max_age_bars=d.get("max_age_bars", 100),
                 keep_bars=d.get("keep_bars", 5))
         last = _exact_int(d.get("last_idx", -1))
         if last is None or last < -1:
             raise ValueError(f"corrupt last_idx {d.get('last_idx')!r}")
         t.last_idx = last
-        bars = d.get("bars", [])
-        if not isinstance(bars, (list, tuple)):
-            raise ValueError("corrupt bars in FVGTracker state")  # noqa: TRY004 - domain validation
+        bars = _stored(d.get("bars", []))
+        if bars is None:
+            raise ValueError("corrupt bars in FVGTracker state")
+        if len(bars) > t._bars.maxlen:
+            raise ValueError(
+                "bars past keep_bars in FVGTracker state")
         parsed = []
         prev = -1
         for b in bars:
-            if not isinstance(b, (list, tuple)) or len(b) != 3:
+            b = _stored(b)
+            if b is None or len(b) != 3:
                 raise ValueError(f"corrupt bar in state: {b!r}")
             bi, bh, bl = _exact_int(b[0]), _finite(b[1]), _finite(b[2])
             if bi is None or bh is None or bl is None or bl <= 0 \
-                    or bh < bl or bi <= prev or bi > last:
+                    or bh < bl or bh > bl * 2.0 \
+                    or bi <= prev or bi > last:
                 raise ValueError(f"corrupt bar in state: {b!r}")
             prev = bi
             parsed.append((bi, bh, bl))
+        if parsed and parsed[-1][0] != last:
+            raise ValueError(
+                "bars do not end at last_idx in state")
+        if last >= 0 and not parsed and d.get("bars"):
+            raise ValueError("corrupt bars in FVGTracker state")
         t._bars = deque(parsed, maxlen=t._bars.maxlen)
-        zones = d.get("zones", [])
-        if not isinstance(zones, (list, tuple)):
-            raise ValueError("corrupt zones in FVGTracker state")  # noqa: TRY004 - domain validation
+        zones = _stored(d.get("zones", []), cap=10000)
+        if zones is None:
+            raise ValueError("corrupt zones in FVGTracker state")
         t.zones = [FVGZone.from_dict(z) for z in zones]
         if any(int(z.formed_idx) > last for z in t.zones):
             raise ValueError("zone formed after last_idx in state")
-        gaps = d.get("gaps", [])
-        if not isinstance(gaps, (list, tuple)) or not all(
-                isinstance(g, dict)
-                and _exact_int(g.get("before_idx")) is not None
-                and _exact_int(g.get("after_last_idx")) is not None
-                for g in gaps):
+        if any(z.mitigated_idx is not None
+               and int(z.mitigated_idx) > last
+               for z in t.zones):
+            raise ValueError(
+                "zone mitigated after last_idx in state")
+        formed = [int(z.formed_idx) for z in t.zones]
+        if len(formed) != len(set(formed)):
+            raise ValueError(
+                "duplicate zone formation bar in state")
+        gaps = _stored(d.get("gaps", []), cap=10000)
+        if gaps is None:
             raise ValueError("corrupt gaps in FVGTracker state")
-        t.gaps = [dict(g) for g in gaps]
+        clean_gaps = []
+        for g in gaps:
+            g = _stored(g) if isinstance(g, dict) else None
+            if g is None or set(g) != {
+                    "before_idx", "after_last_idx"}:
+                raise ValueError(
+                    "corrupt gaps in FVGTracker state")
+            before = _exact_int(g.get("before_idx"))
+            after = _exact_int(g.get("after_last_idx"))
+            if before is None or after is None \
+                    or before < 0 or after < -1 \
+                    or after >= before or before > last:
+                raise ValueError(
+                    "corrupt gaps in FVGTracker state")
+            clean_gaps.append({"before_idx": before,
+                               "after_last_idx": after})
+        t.gaps = clean_gaps
         return t
 
 
@@ -424,7 +518,8 @@ def scan_fvgs(high, low, max_age_bars: int = 100) -> list[FVGZone]:
     Length-mismatched series raise instead of silently
     truncating / IndexError-ing mid-scan."""
     def _series(values, name):
-        if isinstance(values, (str, bytes, dict)) or values is None:
+        if isinstance(values, (str, bytes, dict, set,
+                               frozenset)) or values is None:
             raise ValueError(f"{name} series is not a sequence")
         try:
             return list(values)
