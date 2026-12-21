@@ -66,8 +66,12 @@ def _history_frame():
         return [(o + off, h + off, l + off, c + off)
                 for (o, h, l, c) in rows]
     flat = [(500.0, 500.5, 499.5, 500.0)] * 40
-    return _qm_df(BEARISH + flat + shifted(BEARISH, 300.0),
-                  freq="5min")
+    frame = _qm_df(BEARISH + flat + shifted(BEARISH, 300.0),
+                   freq="5min").copy()
+    # Battery70: same +7d trading-day shift as _m5_fixture —
+    # the unshifted frame's tick sat in the New Year closure.
+    frame.index = frame.index + pd.Timedelta(days=7)
+    return frame
 
 
 def _wire(runner, m5):

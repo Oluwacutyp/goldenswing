@@ -271,7 +271,16 @@ def test_except_pass_census_is_the_benign_set_only():
     # re-raise only, every site reason-carrying, asserted
     # below (the exec10 guards gained explicit reasons
     # this lane).
-    assert len(sites) == 60
+    # 59 on 1730429 (battery70, census red on pristine):
+    # -1 since 7511cbe (60), handler-by-handler diff
+    # (+0/-1 gross pass): exec11b converted the risk9b
+    # halt_check wiring guard in _place_order_gated_locked
+    # from except-pass (send anyway, retries ungated) to a
+    # named path.halt OrderResult refusal — uninstallable
+    # retry authority now refuses the send outright, so
+    # the pass site is gone, not renamed.  All 59 sites
+    # reason-carrying, asserted below.
+    assert len(sites) == 59
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

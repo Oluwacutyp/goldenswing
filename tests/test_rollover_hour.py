@@ -14,10 +14,15 @@ is never the proof of dead (the module docstring: only a spread
 >= 2x the session norm is the proof); an unmeasured spread is not
 a normal spread.
 
-These tests pin the hour's live behavior end to end: normal spread
-trades at the doctrine size (times the owner's session multiplier),
-blown spread is the honest dead_window, and no note claims a spread
-measurement that was never taken.
+These tests pin the hour's live behavior end to end: no sizing
+scalar zeroes the hour (the candidate sizes at the doctrine size,
+times the owner's session multiplier, the moment the market is
+open), blown spread is the honest dead_window, and no note claims
+a spread measurement that was never taken.  Battery70: placement
+INSIDE 17:00-18:00 ET is the export-proven daily break — the
+calendar leg refuses it named (path.market_closed), as it already
+did behind a real broker flag before exec11b closed the legacy
+loophole; the sizing doctrine is proven at the 18:00 ET reopen.
 """
 from __future__ import annotations
 
@@ -74,18 +79,26 @@ def test_rollover_blown_spread_is_dead_window():
     assert post.resting_interest_live is True
 
 
-def test_rollover_hour_places_at_doctrine_size(tmp_path):
-    """Control (the survey's core claim, now false): a candidate in
-    the rollover hour with a normal spread PLACES at the doctrine
-    size — the hour trades.  The only scalar on the risk is the
-    owner's session multiplier: 17:30 ET reads session 'off'
-    (NY_CLOSE), 0.7x, so $100 of risk becomes $70 and 0.22 lots
-    become 0.15."""
+def test_rollover_hour_refuses_named_then_places_at_doctrine_size(
+        tmp_path):
+    """Battery70 premise correction: 17:30 ET is inside the
+    export-proven daily break (market_hours: 17:00-18:00 ET), so
+    a candidate there refuses NAMED as market-closed — never
+    silently size-zeroed (survey 4.1's actual defect).  At the
+    18:00 ET reopen (22:30 UTC) the same candidate PLACES at the
+    doctrine size: the only scalar on the risk is the owner's
+    session multiplier, session 'off' (NY_CLOSE) 0.7x, so $100
+    of risk becomes $70 and 0.22 lots become 0.15."""
     runner = _order_runner(tmp_path, tick_time="2026-10-14 21:30:00")
     _place(runner, zone_d=dict(_GREEN_ZONE))
-    assert len(runner.executor.orders) == 1
-    assert runner.executor.orders[0]["volume"] == pytest.approx(0.15)
-    detail = next(iter(runner._sizing_detail.values()))
+    assert runner.executor.orders == []
+    assert runner._blocked_leg_counts.get("market_closed") == 1
+    runner2 = _order_runner(tmp_path / "reopen",
+                            tick_time="2026-10-14 22:30:00")
+    _place(runner2, zone_d=dict(_GREEN_ZONE))
+    assert len(runner2.executor.orders) == 1
+    assert runner2.executor.orders[0]["volume"] == pytest.approx(0.15)
+    detail = next(iter(runner2._sizing_detail.values()))
     assert detail["authorized_risk"] == pytest.approx(70.0)
     assert detail["scalars"]["session_mult"] == pytest.approx(0.7)
     assert detail["scalars"]["posture_mult"] == pytest.approx(1.0)

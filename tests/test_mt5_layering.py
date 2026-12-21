@@ -244,10 +244,14 @@ def test_layer_fills_in_off_session_not_thick_downgraded(tmp_path):
     # off-session (urgency 50 < 70, the shape that exposed
     # the foreign-scale fixture) — the at-level layer must
     # still fill at market, never rest as a thick-level
-    # limit, on any day the battery runs.
+    # limit, on any day the battery runs.  Battery70: 23:30
+    # UTC = 18:30 ET, after the Sunday 18:00 ET open — the
+    # old 22:00 UTC pin (17:00 ET) was pre-open, and
+    # exec11b's calendar leg rightly refused the layer as
+    # market-closed; session is still 'off'.
     runner = _runner(tmp_path)
     _base_position(runner)
-    runner._last_tick = {"time": "2026-12-20T22:00:00+00:00",
+    runner._last_tick = {"time": "2026-12-20T23:30:00+00:00",
                          "mid": 2010.0, "bid": 2009.8,
                          "ask": 2010.2}
     runner._stack = SimpleNamespace(frames={"H1": _layer_frame()})

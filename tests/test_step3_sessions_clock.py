@@ -11,7 +11,9 @@
 - The order guard requires broker-open AGREEMENT: a broker-open
   flag inside the engine's weekly close is a stale flag and
   refuses; broker-closed (a real holiday) stays closed; legacy
-  feeds without market_open() keep their old behaviour.
+  feeds without market_open() owe the same calendar agreement
+  (exec11b) — open on a trading day, named refusal on the
+  weekly close.
 - Tick replay refuses future-dated ticks (the quarantined
   2026-10-27/28 harvest tick files were stamped after harvest).
 """
@@ -161,10 +163,21 @@ def test_market_open_broker_closed_stays_closed(tmp_path):
     assert ok is False
 
 
-def test_market_open_legacy_feed_unchanged(tmp_path):
+def test_market_open_legacy_feed_calendar_agreement(tmp_path):
+    """Exec11b: a legacy feed (no broker claim) is open on a
+    trading day — old behaviour — but the calendar leg still
+    refuses, named, inside the weekly close.  The pre-exec11b
+    pin read the fixture stack's last bar (Sat 2026-01-03) as
+    open; that was the loophole, not the contract."""
     runner = _runner(tmp_path)
     runner.feed = SimpleNamespace()  # no market_open method
+    runner._last_tick = {"time": "2026-01-05 14:00:00+00:00"}
     assert runner._market_open() == (True, "")
+    runner._last_tick = {"time": "2026-01-03 14:00:00+00:00"}
+    ok, reason = runner._market_open()
+    assert ok is False
+    assert "no broker market_open claim" in reason
+    assert "weekly close" in reason
 
 
 # ------------------------------------------------------- replay provenance

@@ -196,18 +196,17 @@ def _bar_key(value) -> str:
 
 
 _CLOSE_REASON_SYNONYMS = {
-    _bar_key(k): v for k, v in {
-        "stop": "stop", "trail": "trail", "timeout": "timeout",
-        "partial": "partial", "manual": "manual",
-        "stop_out_blowup": "stop_out_blowup",
-        "stop_out": "stop_out_blowup",
-        "stopout": "stop_out_blowup",
-        "liquidation": "stop_out_blowup",
-        "liquidated": "stop_out_blowup",
-        "margin_call": "stop_out_blowup",
-        "blowup": "stop_out_blowup",
-        "blown": "stop_out_blowup",
-    }.items()}
+    "stop": "stop", "trail": "trail", "timeout": "timeout",
+    "partial": "partial", "manual": "manual",
+    "stop_out_blowup": "stop_out_blowup",
+    "stop_out": "stop_out_blowup",
+    "stopout": "stop_out_blowup",
+    "liquidation": "stop_out_blowup",
+    "liquidated": "stop_out_blowup",
+    "margin_call": "stop_out_blowup",
+    "blowup": "stop_out_blowup",
+    "blown": "stop_out_blowup",
+}
 
 
 def _close_reason(value) -> str | None:
@@ -216,10 +215,27 @@ def _close_reason(value) -> str | None:
     any separator/case dress) are the same protective close —
     refusing them left the book open and unmanaged.  Unknown
     reasons stay refused; the set is closed, just spelled
-    honestly."""
+    honestly.
+
+    Battery70: the synonym lookup rode _bar_key, whose
+    homoglyph/leet/zero-width folding exists so a respelled
+    bar field cannot evade the protective stop — reused here
+    it let a respelled reason ("st\\u043ep", "st0p") forge a
+    dispatch the exec7c guard refuses.  A close reason is
+    ASCII letters with space/_/- separators only; anything
+    else is unknown and never dispatches."""
     if not isinstance(value, str):
         return None
-    return _CLOSE_REASON_SYNONYMS.get(_bar_key(value))
+    text = str.__str__(value).strip()
+    if not text or len(text) > 32 or any(
+            not (c.isascii() and (c.isalpha() or c in " _-"))
+            for c in text):
+        return None
+    key = "_".join(
+        part for part in
+        text.casefold().replace("-", " ").replace("_", " ")
+        .split() if part)
+    return _CLOSE_REASON_SYNONYMS.get(key)
 
 
 @dataclass

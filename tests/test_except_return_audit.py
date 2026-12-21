@@ -437,7 +437,23 @@ def test_except_return_census():
     # never place on an unproven margin requirement; it
     # gained its reason comment this lane.  Reason/
     # surface assertions below verify every handler.
-    assert len(ending) == 262
+    # 263 on 1730429 (battery70, census red on pristine):
+    # +1 net ending handler since 7511cbe = single
+    # 117 -> 118; multi (120), raise-ending (24),
+    # bare-raise (10) and break (1) unchanged;
+    # 118 + 120 + 24 + 1 = 263.  Handler-by-handler diff
+    # vs 7511cbe: the sole new ending handler is the
+    # exec11b halt_check-install guard in
+    # _place_order_gated_locked — the former except-pass
+    # wiring guard (pass census 60 -> 59) now returns a
+    # named path.halt refusal, never sending without
+    # retry authority; reasoned in place.  The only
+    # other ending-handler changes are rewordings
+    # (_entry_friction_veto multi, _feed_degraded single:
+    # exception text redacted to type name, surfacing /
+    # fail-closed behaviour unchanged).  Reason/surface
+    # assertions below verify every handler.
+    assert len(ending) == 263
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -524,7 +540,11 @@ def test_except_return_census():
     # risk10b margin-at-send guard enumerated in the
     # census note above, fail-closed and reasoned in
     # place (asserted below).
-    assert len(single) == 117
+    # 118 on 1730429 (battery70): +1 net single, the
+    # exec11b halt_check-install named path.halt refusal
+    # enumerated in the census note above, fail-closed
+    # and reasoned in place (asserted below).
+    assert len(single) == 118
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

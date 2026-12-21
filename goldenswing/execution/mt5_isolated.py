@@ -835,31 +835,98 @@ def _frame_from_wire(data) -> pd.DataFrame:
                 "bars unknown")
         if "time" in columns:
             # Time column at odds with the index (exec11c)
-            # stamped bars with a second clock.
+            # stamped bars with a second clock.  Battery70:
+            # a tick frame (bid/ask, no OHLC) carries its
+            # stamps IN the time column over a positional
+            # index — subtracting the aware tick stamp from
+            # the naive positional index crashed every
+            # isolated ticks_range (/export_all ticks) with
+            # a raw TypeError, and a bar frame mixing naive
+            # index / aware time cell crashed the same way
+            # instead of reaching a coherence verdict.
+            # Bars keep the strict time==index rule with both
+            # sides normalised to UTC (naive reads as UTC,
+            # the frame convention); ticks validate the time
+            # column on its own — parseable instant in the
+            # tick year band, never future, chronological —
+            # and junk refuses named, never crashes raw.
+            _tick_frame = {"bid", "ask"} <= set(columns) \
+                and not {"open", "high", "low", "close"} \
+                <= set(columns)
+            _prev_tick = None
             for _cell, _stamp in zip(
                     frame["time"].tolist(), idx):
                 if _cell is None:
+                    if _tick_frame:
+                        raise RuntimeError(
+                            "worker dataframe tick time "
+                            "missing — ticks unknown")
                     continue
+                _stamp_utc = _stamp if _stamp.tzinfo \
+                    else _stamp.tz_localize("UTC")
                 if isinstance(_cell, (int, float)) and not \
                         isinstance(_cell, bool):
-                    # Epoch-seconds server stamp vs UTC index:
-                    # the difference is the broker UTC offset,
-                    # on the half-hour grid within [-12, +14].
-                    _diff = float(_cell) - _stamp.timestamp()
-                    if not (-12 * 3600 <= _diff <= 14 * 3600
-                            and abs(_diff % 1800) < 1.0):
+                    if _tick_frame:
+                        try:
+                            _parsed = pd.Timestamp(
+                                float(_cell), unit="s",
+                                tz="UTC")
+                        except Exception:  # noqa: BLE001
+                            raise RuntimeError(
+                                "worker dataframe tick time "
+                                "corrupt — ticks unknown") \
+                                from None
+                    else:
+                        # Epoch-seconds server stamp vs UTC
+                        # index: the difference is the broker
+                        # UTC offset, on the half-hour grid
+                        # within [-12, +14].
+                        _diff = float(_cell) \
+                            - _stamp_utc.timestamp()
+                        if not (-12 * 3600 <= _diff
+                                <= 14 * 3600
+                                and abs(_diff % 1800) < 1.0):
+                            raise RuntimeError(
+                                "worker dataframe time/index "
+                                "incoherent — bars unknown")
+                        continue
+                else:
+                    if _tick_frame and (
+                            not isinstance(_cell, str)
+                            or ":" not in _cell):
+                        # A date-only tick stamp is not an
+                        # instant — midnight is never guessed
+                        # (tick_log parity).
                         raise RuntimeError(
-                            "worker dataframe time/index "
-                            "incoherent — bars unknown")
-                    continue
-                try:
-                    _parsed = pd.Timestamp(_cell)
-                except Exception:  # noqa: BLE001 - junk stamp
-                    raise RuntimeError(
-                        "worker dataframe time corrupt — bars "
-                        "unknown") from None
-                if pd.isna(_parsed) or abs(
-                        (_parsed - _stamp).total_seconds()) > 1.0:
+                            "worker dataframe tick time "
+                            "corrupt — ticks unknown")
+                    try:
+                        _parsed = pd.Timestamp(_cell)
+                    except Exception:  # noqa: BLE001 - junk
+                        raise RuntimeError(
+                            "worker dataframe time corrupt "
+                            "— bars unknown") from None
+                    if pd.isna(_parsed):
+                        raise RuntimeError(
+                            "worker dataframe time corrupt "
+                            "— bars unknown")
+                    _parsed = _parsed.tz_convert("UTC") \
+                        if _parsed.tzinfo \
+                        else _parsed.tz_localize("UTC")
+                if _tick_frame:
+                    from datetime import timezone as _tz
+                    if not 2000 <= _parsed.year <= 2100 \
+                            or _parsed > pd.Timestamp.now(
+                                tz=_tz.utc) \
+                            + pd.Timedelta(days=2) \
+                            or (_prev_tick is not None
+                                and _parsed < _prev_tick):
+                        raise RuntimeError(
+                            "worker dataframe tick time "
+                            "incoherent — ticks unknown")
+                    _prev_tick = _parsed
+                elif abs((_parsed - _stamp_utc)
+                         .total_seconds()) > 1.0:
                     raise RuntimeError(
                         "worker dataframe time/index incoherent "
                         "— bars unknown")

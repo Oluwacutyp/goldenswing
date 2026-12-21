@@ -59,6 +59,13 @@ def _m5_fixture():
     clock: head 100 -> neckline 89 -> QM level 96 -> break ->
     touch at bar 31.
 
+    Battery70: shifted +7 days off 2026-01-01 — that frame's
+    tick (Jan 1 02:42 UTC = Dec 31 21:42 ET) sits inside the
+    New Year closure, so exec11b's legacy-feed calendar leg
+    rightly refused every order as path.market_closed before
+    the gate under test could speak.  Jan 8 is the same
+    Thursday/session geometry on a real trading day.
+
     Phase 2 revision: the frame is truncated AT the touch bar —
     a live-close evaluation presents the frame as of the touch's
     own close (the streaming machine emits the signal ON the
@@ -66,13 +73,18 @@ def _m5_fixture():
     models a late discovery and is the Phase 2 replay fixture
     (tests/test_phase2_fixes.py): under the candidate-lifecycle
     contract such a candidate is expired and never routes."""
-    return _qm_df(BEARISH, freq="5min").iloc[:32]
+    frame = _qm_df(BEARISH, freq="5min").iloc[:32].copy()
+    frame.index = frame.index + pd.Timedelta(days=7)
+    return frame
 
 
 def _m5_history_fixture():
     """The UNtruncated BEARISH frame: the touch sits 19 bars
-    inside history — the warmup / catch-up / replay shape."""
-    return _qm_df(BEARISH, freq="5min")
+    inside history — the warmup / catch-up / replay shape.
+    Same +7d trading-day shift as _m5_fixture."""
+    frame = _qm_df(BEARISH, freq="5min").copy()
+    frame.index = frame.index + pd.Timedelta(days=7)
+    return frame
 
 
 def _qm_runner(tmp_path, **cfg_kw):
@@ -171,7 +183,7 @@ def test_m5_positive_through_runner_on_m5_clock(tmp_path):
     assert len(out) == 1 and out[0]["direction"] == -1
     # Traversed the shared order path: a real (fake-broker) order.
     assert len(runner.executor.orders) == 1
-    assert runner.executor.orders[0]["alert_id"] == "MT5-qm_m5-2026-01-01 02:35:00+00:00"
+    assert runner.executor.orders[0]["alert_id"] == "MT5-qm_m5-2026-01-08 02:35:00+00:00"
     # The signal record: accepted, sourced from the M5 route.
     sigs = [r for r in _signal_records(runner)
             if r.get("playbook") == "qm_m5"]

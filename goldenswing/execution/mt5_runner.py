@@ -30687,9 +30687,11 @@ class MT5Runner:
     # + counted by leg (see _record_blocked) — never silent.
     def _market_open(self) -> tuple[bool, str]:
         """Broker accepting new orders?  Feeds without market_open()
-        are legacy — treated as open (the real MT5Feed implements
-        it, and a missing method must not change order behaviour
-        for a feed that never claimed the check).
+        are legacy — no broker claim, so the calendar leg alone
+        decides (exec11b): open on a trading day, named refusal
+        inside the weekly close / daily break / holiday.  The
+        real MT5Feed implements market_open(), so live behaviour
+        is the broker+calendar agreement below.
 
         Step 3: broker-open AGREEMENT — the broker flag alone does
         not open the market.  Broker-open while the engine's weekly

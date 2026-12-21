@@ -227,6 +227,23 @@ def test_manager_close_synonyms_close_the_book(reason):
     assert pos.volume == 0.0
 
 
+@pytest.mark.parametrize("reason", [
+    "st\u043ep", "st0p", "stop\u200b", "\uff53top", "s t o p",
+    "liquid\u0430tion", "margin-c\u0430ll",
+])
+def test_manager_respelled_close_reason_never_dispatches(reason):
+    # Battery70: synonym folding rode _bar_key's homoglyph/leet
+    # canonicalisation, so a respelled reason forged the close
+    # exec7c refuses.  ASCII synonyms above still close; any
+    # non-ASCII/leet dress is unknown and never dispatches.
+    stepper = ExitStepper()
+    pos = stepper.open(ticket=1, request=_req(),
+                       fill_price=4000.0, entry_bar=0)
+    ExitStepper.apply(pos, ExitEvent("close", reason, 0.01, 3990.0))
+    assert pos.closed is False
+    assert pos.volume == 0.01
+
+
 def test_manager_tp_only_request_banks_and_scalp_synonym():
     stepper = ExitStepper()
     pos = stepper.open(
@@ -391,6 +408,59 @@ def test_isolated_frame_dress_refused(data):
         "index": ["2026-12-14T10:00:00+00:00"],
         "rows": [[_epoch, 4002.0]]})
     assert len(honest) == 1
+    # Mixed naive index / aware time cell naming the same
+    # instant is coherent (battery70: it crashed raw with a
+    # tz-naive/aware TypeError); a divergent aware cell
+    # refuses named, never crashes.
+    mixed = iso._frame_from_wire({
+        "__dataframe__": True, "columns": ["time", "close"],
+        "index": ["2026-12-14T10:00:00"],
+        "rows": [["2026-12-14T10:00:00+00:00", 4002.0]]})
+    assert len(mixed) == 1
+    with pytest.raises(RuntimeError):
+        iso._frame_from_wire({
+            "__dataframe__": True,
+            "columns": ["time", "close"],
+            "index": ["2026-12-14T10:00:00"],
+            "rows": [["2026-12-14T13:00:00+00:00", 4002.0]]})
+
+
+def test_isolated_tick_frame_time_column_validated():
+    # Battery70: the honest ticks_range wire shape — aware
+    # stamps in the time column over a positional index —
+    # crashed _frame_from_wire (tz-naive index minus aware
+    # cell), killing /export_all ticks through the isolated
+    # feed.  It validates on its own clock now; junk tick
+    # stamps refuse named.
+    honest = iso._frame_from_wire({
+        "__dataframe__": True,
+        "columns": ["time", "bid", "ask", "volume", "flags"],
+        "index": [0, 1],
+        "rows": [["2026-12-14T10:00:00+00:00", 4000.0, 4000.3,
+                  1, 0],
+                 ["2026-12-14T10:00:01+00:00", 4000.1, 4000.4,
+                  1, 0]]})
+    assert len(honest) == 2
+    for rows in (
+            # out of order
+            [["2026-12-14T10:00:01+00:00", 4000.0, 4000.3, 1, 0],
+             ["2026-12-14T10:00:00+00:00", 4000.1, 4000.4, 1, 0]],
+            # date-only is not an instant
+            [["2026-12-14", 4000.0, 4000.3, 1, 0]],
+            # missing stamp
+            [[None, 4000.0, 4000.3, 1, 0]],
+            # millisecond epoch is out of band, never guessed
+            [[1765706400000, 4000.0, 4000.3, 1, 0]],
+            # far future
+            [["2099-12-14T10:00:00+00:00", 4000.0, 4000.3,
+              1, 0]]):
+        with pytest.raises(RuntimeError):
+            iso._frame_from_wire({
+                "__dataframe__": True,
+                "columns": ["time", "bid", "ask", "volume",
+                            "flags"],
+                "index": list(range(len(rows))),
+                "rows": rows})
 
 
 def test_isolated_tick_synonym_dissent_refused():
