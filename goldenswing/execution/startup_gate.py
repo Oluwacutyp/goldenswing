@@ -103,12 +103,58 @@ _SECRET_RE = re.compile(
     r"|\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b")
 
 
+_SMALLCAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+
+
 def _redact(text: str) -> str:
     """Secrets never ride a gate verdict (modes7c): a broker
-    exception carrying token=... reached the headline."""
+    exception carrying token=... reached the headline.
+    Risk11b synonym/plural/compound/reversed/small-caps/
+    encoded labels (passwords:, seed phrase:, drowssap=)
+    leaked; honest identifiers (secret_sauce_v2) stand."""
+    folded = text.translate(_SMALLCAPS)
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), folded)
+        if decoded == folded:
+            break
+        folded = decoded
+
+    def _label11(m):
+        label, sep, value = m.group(1), m.group(2), m.group(3)
+        core = re.sub(r"[^a-z]", "", label.lower())
+        strong = any(word in core for word in (
+            "password", "passwd", "passphrase", "seedphrase",
+            "privatekey", "credential", "drowssap"))
+        shaped = len(value) >= 8 and (
+            any(c.isdigit() for c in value)
+            and any(c.isalpha() for c in value)
+            or len(value) >= 16)
+        if strong and len(value) >= 4 or shaped:
+            return f"{label}{sep}<redacted>"
+        return m.group(0)
+
+    folded = re.sub(
+        r"(?i)(?<![A-Za-z0-9_])"
+        r"((?:[A-Za-z0-9]+[_\-])*(?:passwords?|passwd|"
+        r"passphrase|pass[_ \-]phrase|seed[_ \-]phrase|"
+        r"private[_ \-]key|credentials?|tokens?|secrets?|"
+        r"api[_\-]?key|auth|cookie|session|drowssap|"
+        r"nekot|terces)(?:[_\-][A-Za-z0-9]+)*)"
+        r"(\s*(?:[:=]|\bis\b|\bare\b)\s*['\"]?)(\S+)",
+        _label11, folded)
+    folded = re.sub(
+        r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
+        r"[A-Za-z0-9]{16,}\b", "<redacted>", folded)
     return _SECRET_RE.sub(
         lambda m: (m.group(1) + "<redacted>" + m.group(2))
-        if m.group(1) else "<redacted>", text)
+        if m.group(1) else "<redacted>", folded)
 
 
 @dataclass
@@ -224,7 +270,8 @@ def _norm_token(value) -> str:
     different record.  Leet folds only in word position."""
     if not isinstance(value, str):
         return ""
-    raw = unicodedata.normalize("NFKD", str.__str__(value))
+    raw = unicodedata.normalize(
+        "NFKD", str.__str__(value).translate(_SMALLCAPS))
     # Fixpoint: a fold can put a neighbour in word position
     # ("S1@T1"); the canon must be idempotent or stored
     # identities drift on re-canonicalization.
@@ -252,6 +299,32 @@ def _norm_token(value) -> str:
             continue
         kept.append(c)
     return "".join(kept).casefold()
+
+
+def _twin_match(key, fields) -> bool:
+    """Plural/compound/reversed/small-caps/bytes twin of a
+    known field (risk11b).  l folds to i so s1 twins sl."""
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            key = bytes(key).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return False
+    if not isinstance(key, str):
+        return False
+    folded = _norm_token(key).replace("l", "i")
+    canon = {_norm_token(f).replace("l", "i") for f in fields}
+    if not folded:
+        return False
+    if folded in canon or folded[::-1] in canon:
+        return True
+    for suffix in ("es", "s"):
+        if folded.endswith(suffix) \
+                and folded[:-len(suffix)] in canon:
+            return True
+    return any(len(c) >= 4 and folded != c
+               and (folded.startswith(c)
+                    or folded.endswith(c))
+               for c in canon)
 
 
 def _scan_journal_tail(path: Path,
@@ -774,15 +847,23 @@ def _demo_proof(executor):
                "name", "leverage", "credit", "profit",
                "margin_level", "is_demo", "demo", "live",
                "is_live", "account_type",
-               "trade_allowed", "trade_expert")
-    _canon = {_norm_token(f) for f in _fields}
+               "trade_allowed", "trade_expert",
+               # Risk11b synonyms + honest broker fields.
+               "real", "is_real", "account_mode",
+               "trading_mode", "mode", "can_trade",
+               "trading_allowed", "trade_enabled",
+               "allow_trade", "trading_disabled",
+               "trade_disabled", "online", "is_connected",
+               "disconnected", "offline",
+               "available_margin", "usable_margin",
+               "margin_mode")
     if isinstance(acct, dict):
         stored = dict(dict.items(acct))
         if len(stored) > 10000:
             return "demo proof ambiguous: account row flood", None
         for key in dict.keys(stored):
-            if isinstance(key, str) and key not in _fields \
-                    and _norm_token(key) in _canon:
+            if key not in _fields \
+                    and _twin_match(key, _fields):
                 return ("demo proof ambiguous: respelled "
                         "account field twin"), None
         mode = dict.get(stored, "trade_mode", None)
@@ -801,7 +882,14 @@ def _demo_proof(executor):
         extra = {f: dict.get(stored, f) for f in (
             "server", "company", "name", "leverage", "credit",
             "profit", "margin_level", "is_demo", "demo",
-            "live", "is_live", "account_type") if f in stored}
+            "live", "is_live", "account_type", "real",
+            "is_real", "account_mode", "trading_mode",
+            "mode", "can_trade", "trading_allowed",
+            "trade_enabled", "allow_trade",
+            "trading_disabled", "trade_disabled", "online",
+            "is_connected", "disconnected", "offline",
+            "available_margin", "usable_margin")
+            if f in stored}
     elif acct is not None:
         try:
             attrs = object.__getattribute__(acct, "__dict__")
@@ -813,10 +901,15 @@ def _demo_proof(executor):
             if len(attrs) > 10000:
                 return ("demo proof ambiguous: account "
                         "row flood"), None
-            for key in list(dict.keys(attrs)):
-                if isinstance(key, str) \
-                        and key not in _fields \
-                        and _norm_token(key) in _canon:
+            _keys = list(dict.keys(attrs))
+            for _klass in type(acct).__mro__:
+                try:
+                    _keys.extend(list(vars(_klass)))
+                except Exception:  # noqa: BLE001,S112
+                    continue
+            for key in _keys:
+                if key not in _fields \
+                        and _twin_match(key, _fields):
                     return ("demo proof ambiguous: respelled "
                             "account field twin"), None
         mode = getattr(acct, "trade_mode", None)
@@ -836,7 +929,13 @@ def _demo_proof(executor):
         extra = {f: getattr(acct, f) for f in (
             "server", "company", "name", "leverage", "credit",
             "profit", "margin_level", "is_demo", "demo",
-            "live", "is_live", "account_type")
+            "live", "is_live", "account_type", "real",
+            "is_real", "account_mode", "trading_mode",
+            "mode", "can_trade", "trading_allowed",
+            "trade_enabled", "allow_trade",
+            "trading_disabled", "trade_disabled", "online",
+            "is_connected", "disconnected", "offline",
+            "available_margin", "usable_margin")
             if hasattr(acct, f)}
     else:
         return "demo proof unreadable: account_state is None", None
@@ -870,6 +969,33 @@ def _demo_proof(executor):
         if extra.get(_flag) is True:
             return (f"demo proof failed: account {_flag} "
                     "— entries blocked"), None
+    for _flag in ("can_trade", "trading_allowed",
+                  "trade_enabled", "allow_trade", "online",
+                  "is_connected"):
+        if extra.get(_flag) is not None \
+                and extra[_flag] is not True:
+            return (f"demo proof failed: account {_flag} "
+                    "not proven allowed — entries "
+                    "blocked"), None
+    for _flag in ("real", "is_real", "trading_disabled",
+                  "trade_disabled", "disconnected",
+                  "offline"):
+        if extra.get(_flag) is not None \
+                and extra[_flag] is not False:
+            return (f"demo proof failed: account {_flag} "
+                    "names a live/stopped account — "
+                    "entries blocked"), None
+    for _flag in ("account_mode", "trading_mode", "mode"):
+        _value = extra.get(_flag)
+        if _value is not None and not (
+                isinstance(_value, str)
+                and _value.strip().casefold()
+                in ("demo", "test", "trial")) \
+                and not (type(_value) is int
+                         and _value == 0):
+            return (f"demo proof failed: account {_flag} "
+                    "not proven demo — entries "
+                    "blocked"), None
     _atype = extra.get("account_type")
     if _atype is not None and not (
             isinstance(_atype, str)
@@ -933,11 +1059,12 @@ def _demo_proof(executor):
         return ("demo proof failed: account balance negative "
                 "— blown book, entries blocked"), None
     if has_currency and currency is not None and not (
-            isinstance(currency, str) and len(currency) == 3
-            and currency.isascii() and currency.isalpha()
-            and currency == currency.upper()):
+            isinstance(currency, str)
+            and currency == "USD"):
+        # Foreign-scale money judged as USD (risk11b).
         return ("demo proof failed: account currency "
-                "unreadable — money unproven"), None
+                "not proven USD — foreign-scale money, "
+                "entries blocked"), None
     equity = parsed.get("equity")
     # Risk10b: free twins disagreeing (10000 vs 0) and
     # margin alone above equity PASSed — one account,
@@ -946,6 +1073,18 @@ def _demo_proof(executor):
             and parsed["free_margin"] != parsed["margin_free"]:
         return ("demo proof failed: free-margin twins "
                 "disagree — money unproven"), None
+    for _avail_field in ("available_margin",
+                         "usable_margin"):
+        if extra.get(_avail_field) is not None:
+            _avail = _money_num(extra[_avail_field])
+            _free_known = parsed.get(
+                "free_margin", parsed.get("margin_free"))
+            if _avail is None or (
+                    _free_known is not None
+                    and _avail != _free_known):
+                return ("demo proof failed: available/free "
+                        "margin twins disagree — money "
+                        "unproven"), None
     free = parsed.get("free_margin", parsed.get("margin_free"))
     margin = parsed.get("margin")
     if equity is not None and equity <= 0:
@@ -1132,7 +1271,36 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             # reads with another position's identity.
             _snap = []
             _missing = object()
+
+            def _row_twin(row):
+                # Risk11b respelled row-field twin (s1 beside
+                # sl) is ambiguous broker geometry.
+                _fields = ("ticket", "symbol", "magic",
+                           "volume", "direction",
+                           "entry_price", "price", "sl",
+                           "tp", "kind", "alert_id")
+                try:
+                    _stored = object.__getattribute__(
+                        row, "__dict__")
+                except Exception:  # noqa: BLE001
+                    _stored = {}
+                _keys = list(dict.keys(_stored)) \
+                    if type(_stored) is dict else []
+                for _klass in type(row).__mro__:
+                    try:
+                        _keys.extend(list(vars(_klass)))
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+                return any(k not in _fields
+                           and _twin_match(k, _fields)
+                           for k in _keys)
+
             for p in _all:
+                if _row_twin(p):
+                    raise TypeError(
+                        "broker position carries a respelled "
+                        "field twin — geometry unproven, "
+                        "entries blocked")
                 _m = getattr(p, "magic", None)
                 if type(_m) is not int:
                     # Junk magic filters a position out of the
@@ -1287,6 +1455,12 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         "broker pendings unreadable: "
                         f"{type(_praw).__name__}")
                 for _p in list(_praw):
+                    if _row_twin(_p):
+                        raise TypeError(
+                            "broker pending carries a "
+                            "respelled field twin — "
+                            "geometry unproven, entries "
+                            "blocked")
                     _pm = getattr(_p, "magic", None)
                     if type(_pm) is not int:
                         raise TypeError(
@@ -1615,6 +1789,53 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             _demo2 = ("demo re-proof unreadable "
                       f"({type(exc).__name__})")
             _login2 = None
+        # Risk11b book re-proof: positions landing during
+        # the pending fetch / demo re-proof PASSed over
+        # max_positions on the stale book.  Recount the
+        # whole book, then re-prove demo once more.
+        def _book_recount():
+            tickets = set()
+            for _fn_name in ("positions", "pending_orders"):
+                _fn = getattr(executor, _fn_name, None)
+                if _fn is None:
+                    continue
+                if not callable(_fn):
+                    return None
+                _rows = _fn(None)
+                if type(_rows) not in (list, tuple):
+                    return None
+                for _row in _rows:
+                    _t = _exact_ticket(
+                        getattr(_row, "ticket", None))
+                    if _t is None or _t in tickets:
+                        return None
+                    tickets.add(_t)
+            return tickets
+
+        try:
+            _recount = _book_recount()
+        except Exception:  # noqa: BLE001 — unproven book
+            _recount = None
+        if _recount is None or len(_recount) > 3:
+            reason = ("broker book changed during startup "
+                      "gate — positions+pendings beyond "
+                      "max_positions=3 or unreadable, "
+                      "entries blocked")
+            return GateVerdict(
+                ready=False,
+                headline=(f"Startup gate: BLOCKED — {reason}. "
+                          "New entries blocked; open "
+                          "positions still managed."),
+                lines=[reason], block_reason=reason,
+                report=report)
+        try:
+            _demo3, _login3 = _demo_proof(executor)
+        except Exception as exc:  # noqa: BLE001
+            _demo3 = ("demo re-proof unreadable "
+                      f"({type(exc).__name__})")
+            _login3 = None
+        if _demo2 is None:
+            _demo2, _login2 = _demo3, _login3
         if _demo2 is not None or (
                 _demo_login is not None
                 and _login2 != _demo_login):

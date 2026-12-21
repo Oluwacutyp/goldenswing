@@ -592,8 +592,43 @@ def _is_proven_demo(acct) -> bool:
     # "Trade_Mode": 2}, but the STARTUP gate read the exact
     # row alone and started on an ambiguous account.
     if _respelled_acct_keys(
-            acct, ("trade_mode", "login", "connected")):
+            acct, ("trade_mode", "login", "connected")
+            + _ACCT_SYNONYM_FIELDS):
         return False
+    # Risk11b synonyms bind: is_demo=False / can_trade=False
+    # / online=False / real=True beside trade_mode 0 is not
+    # proven demo at startup either.
+    for _field in ("is_demo", "demo", "can_trade",
+                   "trading_allowed", "trade_enabled",
+                   "allow_trade", "online", "is_connected"):
+        if dict.__contains__(acct, _field):
+            _value = dict.get(acct, _field)
+            if _value is not None and _value is not True:
+                return False
+    for _field in ("live", "is_live", "real", "is_real",
+                   "trading_disabled", "trade_disabled",
+                   "disconnected", "offline"):
+        if dict.__contains__(acct, _field):
+            _value = dict.get(acct, _field)
+            if _value is not None and _value is not False:
+                return False
+    for _field in ("account_type", "account_mode",
+                   "trading_mode", "mode"):
+        if dict.__contains__(acct, _field):
+            _value = dict.get(acct, _field)
+            if _value is not None and not (
+                    isinstance(_value, str)
+                    and str.__str__(_value).strip().casefold()
+                    in ("demo", "test", "trial")) \
+                    and not _mode_proven_demo(_value):
+                return False
+    if dict.__contains__(acct, "currency"):
+        _cur = dict.get(acct, "currency")
+        if _cur is not None and not (
+                isinstance(_cur, str)
+                and str.__str__(_cur).strip().casefold()
+                == "usd"):
+            return False
     # dict.get unbound (config5c): a dict subclass overriding
     # get() reported trade_mode=0 over a stored real account.
     mode = dict.get(acct, "trade_mode")
@@ -831,6 +866,12 @@ def _stored_items(mapping) -> list:
 #: Cyrillic/Greek lookalikes folded for account-key respelling
 #: (risk6b): "balаnce" with a Cyrillic а is the balance row
 #: wearing a costume, never a second harmless field.
+_SMALLCAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 _KEY_CONFUSABLES = {
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
@@ -867,7 +908,8 @@ def _norm_acct_key(value) -> str:
             return ""
     if not isinstance(value, str):
         return ""
-    text = unicodedata.normalize("NFKC", str.__str__(value))
+    text = unicodedata.normalize(
+        "NFKC", str.__str__(value).translate(_SMALLCAPS))
     # Separators stay: this normalizer is shared with slot /
     # gate-counter keys ("next_ts", "gate_news") whose exact
     # spelling is the field name.  Separator folding lives in
@@ -936,6 +978,14 @@ def _respelled_stop_attr(obj, canonical, *, stop_value):
     if type(stored) is not dict:
         return False
     target = _fold_field_name(canonical)
+    # Risk11b plain-English stop synonyms: cfg.stop=True /
+    # guards.halt=True beside paused/halted=False rode
+    # dispatch.  Synonyms count only as literal True, so
+    # honest state (_stopped=False) never trips them.
+    _synonyms = {_fold_field_name(w) for w in (
+        "pause", "paused", "halt", "halted", "stop",
+        "stopped", "kill", "killed", "freeze", "frozen")}
+    _synonyms.discard(target)
     # Risk10b: every stored row — a twin buried past row
     # 512 evaded; a flood is unreadable stop state.
     if len(stored) > 10000:
@@ -946,7 +996,43 @@ def _respelled_stop_attr(obj, canonical, *, stop_value):
         if _fold_field_name(key) == target \
                 and stop_value(value):
             return True
+        if value is True and _twin_fold_match(
+                key, _synonyms):
+            return True
     return False
+
+
+#: Plain-English account synonyms + honest broker fields
+#: (risk11b): present synonyms bind semantically at every
+#: send boundary; honest fields (margin_level, name) are
+#: known rows, never compound twins.
+_ACCT_SYNONYM_FIELDS = (
+    "is_demo", "demo", "live", "is_live", "real", "is_real",
+    "account_type", "account_mode", "trading_mode", "mode",
+    "can_trade", "trading_allowed", "trade_enabled",
+    "allow_trade", "trading_disabled", "trade_disabled",
+    "online", "is_connected", "disconnected", "offline",
+    "available_margin", "usable_margin", "name", "company",
+    "leverage", "margin_level", "margin_mode")
+
+
+def _twin_fold_match(key, canon) -> bool:
+    """Plural/compound/reversed/small-caps twin of a known
+    field (risk11b): trade_modes, account_trade_mode,
+    edom_edart beside the exact row placed."""
+    folded = _fold_field_name(key)
+    if not folded:
+        return False
+    if folded in canon or folded[::-1] in canon:
+        return True
+    for suffix in ("es", "s"):
+        if folded.endswith(suffix) \
+                and folded[:-len(suffix)] in canon:
+            return True
+    return any(len(c) >= 4 and folded != c
+               and (folded.startswith(c)
+                    or folded.endswith(c))
+               for c in canon)
 
 
 def _respelled_acct_keys(acct, known) -> list:
@@ -957,13 +1043,12 @@ def _respelled_acct_keys(acct, known) -> list:
     read is corrupt, never a pass.  Exact stored keys stand."""
     if not isinstance(acct, dict):
         return []
-    _fold = _fold_field_name
-    _known_fold = {_fold(k) for k in known}
+    _known_fold = {_fold_field_name(k) for k in known}
     out = []
     for key in dict.keys(acct):
         if type(key) is str and key in known:
             continue
-        if _fold(key) in _known_fold:
+        if _twin_fold_match(key, _known_fold):
             out.append(key)
     return out
 
@@ -986,7 +1071,7 @@ def _respelled_twin_fields(obj, known) -> list:
         keys.extend(dict.keys(stored))
     for klass in type(obj).__mro__:
         try:
-            keys.extend(dict.keys(vars(klass)))
+            keys.extend(list(vars(klass)))
         except Exception:  # noqa: BLE001,S112 - unreadable class
             continue
     # Exec11b: the 1024-key scan cap hid dissent — a twin
@@ -1000,7 +1085,7 @@ def _respelled_twin_fields(obj, known) -> list:
     for key in keys:
         if type(key) is str and key in known:
             continue
-        if _fold_field_name(key) in folds and key not in out:
+        if _twin_fold_match(key, folds) and key not in out:
             out.append(key)
     return out
 
@@ -1044,6 +1129,46 @@ def _redact_secret_dress(text: str) -> str:
         r"(?i)([?&](?:sig|signature|key|auth|token|secret|"
         r"password|api[_-]?key)=)[^&\s]+",
         r"\1<redacted>", text)
+    # Risk11b synonym/plural/compound/reversed/small-caps/
+    # encoded labels: passwords:, seed phrase:, private
+    # key:, credentials are, secret_key_value=, drowssap=
+    # leaked when the value was not itself a long run.
+    # Honest token_count=3 stands (value not secret-shaped,
+    # label not a strong credential word).
+    _folded = text.translate(_SMALLCAPS)
+    for _ in range(3):
+        _decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), _folded)
+        if _decoded == _folded:
+            break
+        _folded = _decoded
+    if _folded != text:
+        text = _folded
+
+    def _label11(m):
+        label, sep, value = m.group(1), m.group(2), m.group(3)
+        core = re.sub(r"[^a-z]", "", label.lower())
+        strong = any(word in core for word in (
+            "password", "passwd", "passphrase", "seedphrase",
+            "privatekey", "credential", "drowssap"))
+        shaped = len(value) >= 8 and (
+            any(c.isdigit() for c in value)
+            and any(c.isalpha() for c in value)
+            or len(value) >= 16)
+        if strong and len(value) >= 4 or shaped:
+            return f"{label}{sep}<redacted>"
+        return m.group(0)
+
+    text = re.sub(
+        r"(?i)(?<![A-Za-z0-9_])"
+        r"((?:[A-Za-z0-9]+[_\-])*(?:passwords?|passwd|"
+        r"passphrase|pass[_ \-]phrase|seed[_ \-]phrase|"
+        r"private[_ \-]key|credentials?|tokens?|secrets?|"
+        r"api[_\-]?key|auth|cookie|session|drowssap|"
+        r"nekot|terces)(?:[_\-][A-Za-z0-9]+)*)"
+        r"(\s*(?:[:=]|\bis\b|\bare\b)\s*['\"]?)(\S+)",
+        _label11, text)
     text = re.sub(
         r"(?i)\b(otp|pin|seed|mnemonic|passphrase|"
         r"verification\s+code|security\s+code|one[-\s]time\s+"
@@ -1093,7 +1218,23 @@ def _safe_refusal_text(value, cap: int = 300) -> str:
         max(c, " ") for c in text)
     text = " ".join(text.split())
     text = _redact_secret_dress(text)
+    # Battery74/risk11b: honest identifiers (secret_sauce_v2,
+    # token_breakout) are playbook names, not secrets — the
+    # shared redactor ate them.  Shield standalone
+    # identifiers (no assignment) through it.
+    _protected = {}
+
+    def _protect(m):
+        key = f"\x00{len(_protected)}\x00"
+        _protected[key] = m.group(0)
+        return key
+
+    text = re.sub(
+        r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?:=\d{1,6})?\b",
+        _protect, text)
     text = _redact_text(text)
+    for _key, _value in _protected.items():
+        text = text.replace(_key, _value)
     text = _SECRET_RUN_RE.sub(
         lambda m: "<redacted>" if len(m.group(0)) >= 12
         else m.group(0), text)
@@ -1112,9 +1253,11 @@ def _mode_proven_demo(mode) -> bool:
     if isinstance(mode, int):
         return int.__int__(mode) == TRADE_MODE_DEMO
     if isinstance(mode, Decimal):
-        return _layer_num(mode) == 0.0
+        # Exact zero only (risk11b): Decimal("1e-400")
+        # floated to 0.0 and proved demo on hair.
+        return mode.is_finite() and mode == 0
     if isinstance(mode, Fraction):
-        return Fraction.__float__(mode) == 0.0
+        return mode.numerator == 0
     if type(mode).__module__ == "numpy" and \
             type(mode).__name__ in (
                 "int8", "int16", "int32", "int64", "uint8",
@@ -1497,6 +1640,31 @@ def _kill_switch_at_dispatch(path) -> bool:
         targets = {target}
         if _fold_field_name("kill") in target:
             targets.add(_fold_field_name("kill"))
+        # Risk11b plain-English stop synonyms beside the
+        # configured switch; honest neighbours
+        # (stop_loss_notes, halt_history, pause_state,
+        # killzone_map) fold to different stems.
+        targets.update(_fold_field_name(stem) for stem in (
+            "kill", "stop", "halt", "pause", "kills", "llik",
+            "kill_switch", "killswitch", "emergency_stop",
+            "stop_trading", "do_not_trade", "no_trade",
+            "mt5_kill", "mt5_stop", "mt5_halt"))
+        # Targeted probes first: a plain-dress stop buried
+        # past the 8192-entry scan bound (risk10b
+        # residual) still refuses.
+        for _stem in ("KILL", "STOP", "HALT", "PAUSE",
+                      "KILLS", "LLIK", "kill_switch",
+                      "killswitch", "emergency_stop",
+                      "stop_trading", "do_not_trade",
+                      "no_trade", "mt5_KILL", "mt5_STOP",
+                      "mt5_HALT", "kill", "stop", "halt",
+                      "pause"):
+            for _prefix in ("", "."):
+                for _ext in ("", ".txt", ".bak", ".txt.bak"):
+                    _name = _prefix + _stem + _ext
+                    if _name != p.name and os.path.lexists(
+                            parent / _name):
+                        return True
         scanned = 0
         for entry in os.scandir(parent):
             scanned += 1
@@ -1506,7 +1674,10 @@ def _kill_switch_at_dispatch(path) -> bool:
             if name == p.name:
                 continue
             entry_stem = name.lstrip(".").split(".", 1)[0]
-            if _fold_field_name(entry_stem.strip()) in targets:
+            entry_base = name.lstrip(".").rsplit(".", 1)[0]
+            if _fold_field_name(entry_stem.strip()) in targets \
+                    or _fold_field_name(entry_base.strip()) \
+                    in targets:
                 return True
     except Exception:  # noqa: BLE001 - unreadable = present
         return True
@@ -31085,8 +31256,12 @@ class MT5Runner:
         if getattr(decision, "allowed", None) is True:
             return True
         _reason = getattr(decision, "reason", "")
-        _reason = str.__str__(_reason) \
-            if isinstance(_reason, str) else "risk guard refused"
+        # Risk11b: guard reason is untrusted wording — a
+        # secret in synonym dress rode journal/blocked text.
+        _reason = _safe_refusal_text(_reason, 300) \
+            if isinstance(_reason, str) \
+            and str.__str__(_reason) \
+            else "risk guard refused"
         _free = _layer_num(
             _stored_get(acct, "free_margin")) or 0.0
         _nums = (
@@ -31187,8 +31362,9 @@ class MT5Runner:
             if getattr(decision, "allowed", None) is True:
                 return True, ""
             _dreason = getattr(decision, "reason", "")
-            _dreason = str.__str__(_dreason) \
+            _dreason = _safe_refusal_text(_dreason, 300) \
                 if isinstance(_dreason, str) \
+                and str.__str__(_dreason) \
                 else "risk guard refused"
             return False, (
                 f"{_dreason} [decision-stage solvency: "
@@ -31208,9 +31384,9 @@ class MT5Runner:
         except Exception as exc:
             # benign: fail closed: no order, WITH the solvency-check reason
             return False, (
-                f"decision-stage solvency check could not run "
-                f"({type(exc).__name__}: {exc}) — fail closed, "
-                "no order")
+                "decision-stage solvency check could not run "
+                f"({_safe_refusal_text(_safe_exc(exc), 300)}) "
+                "— fail closed, no order")
 
     def _check_margin(self, pb, sig, lots: float, is_layer: bool,
                       acct: dict) -> bool:
@@ -31971,7 +32147,7 @@ class MT5Runner:
                 return OrderResult(
                     False,
                     message="risk check at broker send raised "
-                            f"{_safe_exc(exc)} — "
+                            f"{_safe_refusal_text(_safe_exc(exc), 200)} — "
                             "account/risk state unproven, "
                             "refused",
                     reason_code="path.risk_check")
@@ -32015,8 +32191,7 @@ class MT5Runner:
                 # Order9a: block text is untrusted wording —
                 # redacted, one line, bounded, never a forged
                 # TAKE line or a secret riding the refusal.
-                _why = " ".join(_redact_text(
-                    str.__str__(_gate_block)).split())[:200] \
+                _why = _safe_refusal_text(_gate_block, 200) \
                     if isinstance(_gate_block, str) \
                     and str.__str__(_gate_block) \
                     else "startup gate state unreadable"
@@ -32032,11 +32207,8 @@ class MT5Runner:
                 return OrderResult(
                     False,
                     message="risk outcome unbooked at broker "
-                            "send: " + " ".join(_redact_text(
-                                str.__str__(_unbooked)
-                                if isinstance(_unbooked, str)
-                                else type(_unbooked).__name__
-                            ).split())[:200]
+                            "send: " + _safe_refusal_text(
+                                _unbooked, 200)
                             + " — a close outcome "
                             "never reached RiskGuards, entries "
                             "blocked until restart/reconcile, "
@@ -32075,7 +32247,8 @@ class MT5Runner:
                             "server", "free_margin",
                             "margin_free", "margin",
                             "profit", "credit", "bonus",
-                            "trade_allowed", "trade_expert")):
+                            "trade_allowed", "trade_expert")
+                            + _ACCT_SYNONYM_FIELDS):
                         _demo_unknown = True
                         _money_unknown.append(
                             "respelled account field")
@@ -32091,6 +32264,21 @@ class MT5Runner:
                     _demo_unknown = True
                     return
                 else:
+                    # Risk11b: executor account OBJECT twins
+                    # were never scanned (dict twins were) —
+                    # trade_m0de=2 beside trade_mode=0 sent.
+                    _known = (
+                        "trade_mode", "login", "connected",
+                        "balance", "equity", "currency",
+                        "server", "free_margin", "margin_free",
+                        "margin", "profit", "credit", "bonus",
+                        "trade_allowed", "trade_expert") \
+                        + _ACCT_SYNONYM_FIELDS
+                    if _respelled_twin_fields(state, _known):
+                        _demo_unknown = True
+                        _money_unknown.append(
+                            "respelled account field")
+                        return
                     _get = lambda k: getattr(
                         state, k, _absent)
                 _mode = _get("trade_mode")
@@ -32129,15 +32317,52 @@ class MT5Runner:
                             and _flag_value is not True:
                         _demo_unknown = True
                         _money_unknown.append(_flag)
+                # Risk11b synonyms bind semantically.
+                for _flag in ("is_demo", "demo", "can_trade",
+                              "trading_allowed",
+                              "trade_enabled", "allow_trade",
+                              "online", "is_connected"):
+                    _flag_value = _get(_flag)
+                    if _flag_value is not _absent \
+                            and _flag_value is not None \
+                            and _flag_value is not True:
+                        _demo_unknown = True
+                        _money_unknown.append(_flag)
+                for _flag in ("live", "is_live", "real",
+                              "is_real", "trading_disabled",
+                              "trade_disabled",
+                              "disconnected", "offline"):
+                    _flag_value = _get(_flag)
+                    if _flag_value is not _absent \
+                            and _flag_value is not None \
+                            and _flag_value is not False:
+                        _demo_unknown = True
+                        _money_unknown.append(_flag)
+                for _flag in ("account_type", "account_mode",
+                              "trading_mode", "mode"):
+                    _flag_value = _get(_flag)
+                    if _flag_value is not _absent \
+                            and _flag_value is not None \
+                            and not (
+                                isinstance(_flag_value, str)
+                                and str.__str__(
+                                    _flag_value
+                                ).strip().casefold() in (
+                                    "demo", "test", "trial")) \
+                            and not _mode_proven_demo(
+                                _flag_value):
+                        _demo_unknown = True
+                        _money_unknown.append(_flag)
                 _currency = _get("currency")
-                if _currency is not _absent:
+                if _currency is not _absent \
+                        and _currency is not None:
                     _cur = str.__str__(_currency) \
                         if isinstance(_currency, str) else ""
-                    if len(_cur) == 3 and _cur.isascii() \
-                            and _cur.isalpha():
-                        _note_identity(
-                            "currency", _cur.upper())
+                    if _cur.strip().casefold() == "usd":
+                        _note_identity("currency", "USD")
                     else:
+                        # Foreign-scale money judged as USD
+                        # (risk11b) never sends.
                         _demo_unknown = True
                         _money_unknown.append("currency")
                 _server = _get("server")
@@ -32187,6 +32412,20 @@ class MT5Runner:
                             _layer_num(_alt_free) != \
                             _layer_num(_free_raw):
                         _money_unknown.append("free_margin")
+                for _avail_field in ("available_margin",
+                                     "usable_margin"):
+                    _avail_raw = _get(_avail_field)
+                    if _avail_raw is not _absent \
+                            and _avail_raw is not None:
+                        _avail = _layer_num(_avail_raw)
+                        if _avail is None or (
+                                _free_raw is not _absent
+                                and _avail != _layer_num(
+                                    _free_raw)):
+                            _money_unknown.append(
+                                _avail_field)
+                        elif _free_raw is _absent:
+                            _free_raw = _avail_raw
                 _free = None
                 if _free_raw is not _absent:
                     _free = _layer_num(_free_raw)
@@ -32553,6 +32792,7 @@ class MT5Runner:
                 # unreadable broker book is full, never room.
                 _broker_tickets = None
                 _broker_unknown = False
+                _book_naked = False
                 for _fn_name in ("positions",
                                  "pending_orders"):
                     _fn = getattr(executor, _fn_name, None)
@@ -32581,6 +32821,38 @@ class MT5Runner:
                             _broker_unknown = True
                         else:
                             _broker_tickets.add(_t)
+                        # Risk11b naked book at send: a manual
+                        # position/pending with no stop (or a
+                        # wrong-side stop) is unknowable
+                        # exposure — new entries refuse named
+                        # until it is protected.  Absent attrs
+                        # are the legacy row seam; present
+                        # geometry binds.  Protection modifies
+                        # do not ride this gate and still run.
+                        _missing = object()
+                        _r_dir = getattr(
+                            _row, "direction", _missing)
+                        _r_sl = getattr(_row, "sl", _missing)
+                        _r_px = getattr(
+                            _row, "entry_price", _missing)
+                        if _r_px is _missing:
+                            _r_px = getattr(
+                                _row, "price", _missing)
+                        if (_r_sl is not _missing and (
+                                _layer_num(_r_sl) is None
+                                or _layer_num(_r_sl) <= 0)) or (
+                                _r_dir is not _missing and (
+                                    type(_r_dir) is not int
+                                    or _r_dir not in (1, -1))) or (
+                                _r_dir in (1, -1)
+                                and _layer_num(_r_px)
+                                is not None
+                                and _layer_num(_r_sl)
+                                is not None
+                                and _r_dir * (
+                                    _layer_num(_r_px)
+                                    - _layer_num(_r_sl)) <= 0):
+                            _book_naked = True
                 if _broker_unknown:
                     _slots = 999
                 elif _broker_tickets is not None:
@@ -32625,8 +32897,28 @@ class MT5Runner:
                         and len(_held_tickets) > 0 \
                         and all(type(t) is int
                                 for t in _held_tickets)
+                    # Risk11b: the tracked parent must be
+                    # held in the BROKER book — a parent
+                    # closed at the broker but still tracked
+                    # exempted a layer over a manual-filled
+                    # cap.  No broker read = legacy seam.
+                    if _held_parent \
+                            and _broker_tickets is not None \
+                            and not _broker_unknown:
+                        _held_parent = bool(
+                            set(_held_tickets)
+                            & _broker_tickets)
                 except Exception:  # noqa: BLE001 — no parent
                     _held_parent = False
+                if _book_naked:
+                    return OrderResult(
+                        False,
+                        message="unstopped broker book at "
+                                "broker send: a position/"
+                                "pending carries no valid "
+                                "stop — entries refused until "
+                                "it is protected",
+                        reason_code="path.unstopped_book")
                 if type(_slots) is not int or (
                         _slots >= _cap and not (
                             is_layer is True
@@ -32637,6 +32929,95 @@ class MT5Runner:
                                 f"broker send: {_slots} slots "
                                 f"used of {_cap} — refused",
                         reason_code="path.max_positions")
+            # Risk11b end-of-pass account/book re-judge: a
+            # flip DURING the margin/book callbacks (account
+            # to real, free collapse, cap filling) rode this
+            # single pass — the account leg had already
+            # passed and only stops were re-read.  Book,
+            # then account, then book again, so a persistent
+            # flip in any leg is caught by the next.
+            def _end_book_tickets():
+                tickets = set()
+                for _fn_name in ("positions",
+                                 "pending_orders"):
+                    _fn = getattr(executor, _fn_name, None)
+                    if _fn is None:
+                        continue
+                    if not callable(_fn):
+                        return None
+                    try:
+                        _rows = _fn()
+                    except Exception:  # noqa: BLE001
+                        return None
+                    if type(_rows) not in (list, tuple):
+                        return None
+                    for _row in _rows:
+                        _t = getattr(_row, "ticket", None)
+                        if type(_t) is not int \
+                                or not 0 < _t < 2 ** 63:
+                            return None
+                        tickets.add(_t)
+                return tickets
+
+            _end_tickets = _end_book_tickets()
+            if _end_tickets is None:
+                return OrderResult(
+                    False,
+                    message="broker book unreadable at end "
+                            "of send-gate reads — refused",
+                    reason_code="path.account_state")
+            _modes_before = len(_modes)
+            _money_before = len(_money_unknown)
+            _demo_before = _demo_unknown
+            _pairs_before = len(_money_pairs)
+            _end_feed_fn = getattr(
+                _feed, "account_state", None) \
+                if _feed is not None else None
+            if _end_feed_fn is not None:
+                if not callable(_end_feed_fn):
+                    _demo_unknown = True
+                else:
+                    try:
+                        _read_account(_end_feed_fn(),
+                                      dict_contract=True)
+                    except Exception:  # noqa: BLE001
+                        _demo_unknown = True
+            _end_exec_fn = getattr(
+                executor, "account_state", None)
+            if _end_exec_fn is not None:
+                if not callable(_end_exec_fn):
+                    _demo_unknown = True
+                else:
+                    try:
+                        _read_account(_end_exec_fn(),
+                                      dict_contract=False)
+                    except Exception:  # noqa: BLE001
+                        _demo_unknown = True
+            _end_tickets2 = _end_book_tickets()
+            if _end_tickets2 is None \
+                    or _identity_conflict \
+                    or len(_money_unknown) > _money_before \
+                    or (_demo_unknown and not _demo_before) \
+                    or (not _allow_live and any(
+                        not _mode_proven_demo(m)
+                        for m in _modes[_modes_before:])) \
+                    or any(
+                        pair[2] is not None
+                        and _free_reads
+                        and pair[2] < min(_free_reads) - max(
+                            10.0, 0.01 * min(_free_reads))
+                        for pair in _money_pairs[
+                            _pairs_before:]):
+                return OrderResult(
+                    False,
+                    message="account identity/state changed "
+                            "during the send-gate reads: "
+                            + ("; ".join(_identity_conflict)
+                               or "stale snapshot")
+                            + " — refused",
+                    reason_code="path.account_identity"
+                    if _identity_conflict
+                    else "path.account_state")
             # Risk10b end-of-pass stop re-judge: every leg
             # above is a callback (account/book/margin
             # reads) — a pause/kill/halt landing during

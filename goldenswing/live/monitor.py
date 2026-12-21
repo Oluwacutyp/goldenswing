@@ -26,6 +26,8 @@ validated backtests, never by hand-tuning to match live.
 """
 from __future__ import annotations
 
+import decimal
+import fractions
 import json
 import math
 import os
@@ -52,7 +54,11 @@ def _finite(value, cap: float = 1e6) -> float | None:
     """Exact finite bounded number or None: a float subclass
     lying in __float__, NaN/inf/1e999 and junk are corrupt,
     never a metric the monitor can judge NOMINAL on."""
-    if type(value) not in (int, float):
+    if type(value) not in (int, float, decimal.Decimal,
+                           fractions.Fraction):
+        return None
+    if type(value) is decimal.Decimal \
+            and not value.is_finite():
         return None
     try:
         out = float(value)
@@ -532,6 +538,28 @@ def _snapshot_usable(snap: dict, journal_len: int) -> bool:
         return False
     if snap.get("trades_with_exec_data", 0) > trades:
         return False
+    # Records/counts/exec coherence (risk11c): recent
+    # records contradicting recent_rs, field counts past
+    # the journal, and 999R of execution cost over 2
+    # trades were usable forged counters.
+    if records and recent:
+        tail = records[-len(recent):]
+        if len(tail) == len(recent):
+            for rec, r in zip(tail, recent):
+                rec_r = _finite(rec.get("r_multiple")) \
+                    if "r_multiple" in rec else None
+                if "r_multiple" in rec and (
+                        rec_r is None
+                        or abs(rec_r - r) > 0.011):
+                    return False
+    if any(v > journal_len for v in counts.values()):
+        return False
+    exec_n = snap.get("trades_with_exec_data", 0)
+    exec_cost = _finite(snap.get("total_execution_cost_r", 0.0))
+    if exec_cost is None or (exec_n == 0 and exec_cost != 0) \
+            or (exec_n > 0
+                and abs(exec_cost) > 10.0 * exec_n):
+        return False
     return 0 < sseq <= journal_len
 
 
@@ -703,6 +731,20 @@ class Check:
     def worse(self): return self.live < self.baseline  # only downside matters
 
 
+def _plain_number(value):
+    """Decimal/Fraction evidence at float precision for
+    the frozen copy (risk11c): judged, never a json/log
+    crash and never corrupt-by-type.  Non-finite stays
+    as-is so the corrupt seam still refuses it."""
+    if type(value) in (decimal.Decimal, fractions.Fraction):
+        out = _finite(value, cap=1e18)
+        if out is None:
+            return value
+        return int(out) if out.is_integer() \
+            and abs(out) <= 10_000_000 else out
+    return value
+
+
 _LIVE_CRITICAL = ("trades", "wins", "zones_touched",
                   "zones_respected", "consecutive_violations",
                   "total_r")
@@ -721,7 +763,7 @@ def _snapshot_live(live) -> LiveStats | None:
             second = getattr(live, name)
             if type(first) is not type(second) or first != second:
                 return None
-            fields[name] = first
+            fields[name] = _plain_number(first)
         for name in ("max_consecutive_violations", "gross_win_r",
                      "gross_loss_r", "shadow_fills",
                      "shadow_signals", "total_execution_cost_r",
@@ -733,7 +775,7 @@ def _snapshot_live(live) -> LiveStats | None:
             if type(first) is not type(second) \
                     or first != second:
                 return None
-            fields[name] = first
+            fields[name] = _plain_number(first)
         recent = getattr(live, "recent_rs", [])
         fields["recent_rs"] = list(recent) \
             if type(recent) is list else recent
@@ -763,7 +805,7 @@ def _snapshot_baseline(baseline) -> Baseline | None:
             if type(first) is not type(second) \
                     or first != second:
                 return None
-            fields[name] = first
+            fields[name] = _plain_number(first)
         return Baseline(**fields)
     except (Exception, SystemExit):  # noqa: BLE001
         return None
@@ -806,7 +848,7 @@ def _snapshot_segment_checks(segment_checks):
                 if type(first) is not type(second) \
                         or first != second:
                     return None
-                fields[name] = first
+                fields[name] = _plain_number(first)
             if type(c) is not Check and not isinstance(
                     c, Check):
                 return None
@@ -870,6 +912,38 @@ class DivergenceMonitor:
                 return True
             if _finite(live.total_r) is None:
                 return True
+            # Arithmetic coherence (risk11c): all-wins
+            # beside a negative total, recent_rs that
+            # out-lose the lifetime book, and sign-flipped
+            # gross legs judged NOMINAL/DEGRADED, never
+            # the corrupt-evidence HALT they are.
+            total_r = _finite(live.total_r)
+            if live.trades > 0 and (
+                    (live.wins == live.trades
+                     and total_r <= 0)
+                    or (live.wins == 0 and total_r > 0)):
+                return True
+            gross_win = _finite(
+                getattr(live, "gross_win_r", 0.0))
+            gross_loss = _finite(
+                getattr(live, "gross_loss_r", 0.0))
+            if gross_win is None or gross_loss is None \
+                    or gross_win < 0 or gross_loss > 0 \
+                    or ((gross_win or gross_loss) and abs(
+                        total_r - (gross_win + gross_loss))
+                        > 0.011):
+                return True
+            recent = getattr(live, "recent_rs", [])
+            if type(recent) is list and recent:
+                if len(recent) > live.trades or any(
+                        _finite(r) is None for r in recent):
+                    return True
+                recent_wins = sum(
+                    1 for r in recent if _finite(r) > 0)
+                if recent_wins > live.wins or (
+                        len(recent) - recent_wins
+                        > live.trades - live.wins):
+                    return True
             b = baseline if baseline is not None \
                 else self.baseline
             if _finite(b.zone_respect, 1.0) is None \
@@ -1105,11 +1179,13 @@ class DivergenceMonitor:
                 _finite(baseline, 1.0) is None or not \
                 0.0 <= baseline <= 1.0:
             raise ValueError("segment value/baseline corrupt")
+        value = float(result.value)
+        baseline = float(baseline)
         lo95, hi95 = wilson_interval(
-            round(result.value * result.n), result.n, 1.96)
+            round(value * result.n), result.n, 1.96)
         lo99, hi99 = wilson_interval(
-            round(result.value * result.n), result.n, 2.576)
-        return Check(name, result.value, baseline,
+            round(value * result.n), result.n, 2.576)
+        return Check(name, value, baseline,
                      lo95, hi95, lo99, hi99, result.n,
                      segment_status=result.status)
 
@@ -1179,14 +1255,30 @@ class DivergenceMonitor:
                             not in (True, False):
                         raise ValueError("history check corrupt")
                     _metric = c.get("metric")
+                    _metric_key = (
+                        _canon(_metric).replace("_", "")
+                        .replace("-", "").replace(" ", "")
+                        if type(_metric) is str else None)
                     if type(_metric) is not str or \
-                            _metric in _seen_metrics:
+                            _metric_key in _seen_metrics:
                         # One metric duplicated in a window
                         # is one divergence, never two
                         # (risk10c).
                         raise ValueError(
                             "history check corrupt")
-                    _seen_metrics.add(_metric)
+                    _seen_metrics.add(_metric_key)
+                    if _metric_key in ("winrate",
+                                       "zonerespect") and (
+                            not 0.0 <= c["live"] <= 1.0
+                            or not 0.0 <= c["baseline"] <= 1.0
+                            or not 0.0 <= c["low_95"] <= 1.0
+                            or not 0.0 <= c["high_95"] <= 1.0):
+                        # Foreign-scale rate window
+                        # (risk11c: live=40 baseline=40
+                        # percent dress) is corrupt
+                        # history, never a clean window.
+                        raise ValueError(
+                            "history check corrupt")
                     if c.get("escalation_eligible", True):
                         eligible.append(c)
             except ValueError:

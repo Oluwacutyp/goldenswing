@@ -8,6 +8,9 @@ only as fresh as the journal it was generated from.
 """
 from __future__ import annotations
 
+import collections
+import decimal
+import fractions
 import functools
 import json
 import math
@@ -16,6 +19,7 @@ import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 
 from ..live.preflight import (
     _canon,
@@ -148,9 +152,10 @@ def _vocab_uncached(stored: str) -> set:
 
 
 _WIN_VOCAB = {"win", "won", "winner", "profit", "profitable",
-              "gain", "green"}
+              "gain", "green", "victory", "positive"}
 _LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
-               "red"}
+               "red", "defeat", "defeated", "wiped",
+               "negative", "down"}
 
 
 def _foreign_money(row: dict) -> bool:
@@ -205,9 +210,13 @@ def _redact_secrets(text: str) -> str:
     text = re.sub(
         r"(?i)\b(owner|mirror|admin)(\s+(?:is\s+)?|\s*[:=]\s*)"
         r"\S+", r"\1=<redacted>", text)
+    # _redact first (risk11c): the blunt token[:=] regex
+    # ate the filler word "the" in "token: the value is X"
+    # and left X standing behind a redacted marker.
     text = _SECRET_SPACE_RE.sub(
         r"\1=<redacted>", _redact(
-            _SECRET_TEXT_RE.sub(r"\1=<redacted>", text)))
+            _SECRET_TEXT_RE.sub(
+                r"\1=<redacted>", _redact(text))))
     # Plural/reversed/em-dash dress (jrnl10b): "tokens X" /
     # "nekot X" / "token—X" / "api keys X" rode verbatim.
     words = text.split(" ")
@@ -216,7 +225,9 @@ def _redact_secrets(text: str) -> str:
         "accesstoken", "bottoken", "authtoken", "auth",
         "bearer", "cookie", "session", "sessionid", "chatid",
         "accountid", "ownerid", "mirrorid", "credential",
-        "privatekey", "authorization"}
+        "privatekey", "authorization", "passphrase",
+        "passcode", "accesskey", "secretkey", "seedphrase",
+        "mnemonic", "nekot", "terces", "drowssap"}
     out, i = [], 0
     while i < len(words):
         squash = _leet_squash(words[i].rstrip(":="))
@@ -296,12 +307,17 @@ def _finite(value) -> float | None:
     Stored numerics only: bool is not 1.0, a string is not a
     number a journal ever wrote, and a lying subclass's
     __float__ never dresses a loss as a win."""
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, decimal.Decimal,
+                    fractions.Fraction)):
+        return None
+    if type(value) is decimal.Decimal \
+            and not value.is_finite():
         return None
     try:
         v = float.__float__(value) if isinstance(value, float) \
-            else float(int.__int__(value))
+            else float(int.__int__(value)) \
+            if isinstance(value, int) else float(value)
     except OverflowError:      # 10**400 is absent, never a crash
         return None
     return v if math.isfinite(v) else None
@@ -397,7 +413,13 @@ def _unbooked_row(row: dict) -> bool:
         if not isinstance(_k, str) or _v is None:
             continue
         _voc = _vocab(_k)
-        if _voc & {"halt", "halted", "stopped", "paused"} \
+        if _voc & {"halt", "halted", "stopped", "paused",
+                   "sidelined", "shutdown", "barred",
+                   "banned", "quarantined", "deactivated",
+                   "disputed", "unreconciled"} \
+                or ("review" in _voc and _voc & {
+                    "flag", "pending", "required", "needs",
+                    "manual"}) \
                 and not (isinstance(_v, str)
                          and not str.__str__(_v).strip()) \
                 and _flagged_value(_v):
@@ -445,7 +467,10 @@ def _unbooked_row(row: dict) -> bool:
             return True
         if any(w in _squash for w in (
                 "needsreview", "halted", "killswitch",
-                "manualreview")) and _flagged_value(_v):
+                "manualreview", "sidelined", "shutdown",
+                "quarantined", "flagforreview",
+                "reviewpending", "unreconciled",
+                "disputed")) and _flagged_value(_v):
             return True
         if _tokens >= {"r", "net"} and _k != "r_net" \
                 and _v is not None:
@@ -464,24 +489,47 @@ def _unbooked_row(row: dict) -> bool:
                     and (_twin > 0) != (_pnl_main > 0)):
                 return True
         if _tokens & {"outcome", "settlement", "status",
-                      "state"} and isinstance(_v, str):
-            _vtokens = set(_key_tokens(str.__str__(_v)))
+                      "state"} and isinstance(
+                          _v, (str, bytes, bytearray)):
+            _vtext = (bytes(_v).decode("utf-8", "replace")
+                      if isinstance(_v, (bytes, bytearray))
+                      else str.__str__(_v))
+            _vtokens = set(_key_tokens(_vtext))
             if _vtokens & {"unknown", "unbooked", "void",
                            "cancelled", "canceled",
-                           "pending"}:
+                           "pending", "sidelined",
+                           "shutdown", "barred", "halted",
+                           "halt", "paused", "stopped",
+                           "disputed", "unreconciled"}:
                 return True
     # Nested economics/halt evidence (risk10c):
     # {"detail": {"r_net": -5, "halted": True}} beside a
     # clean top row is a second read of the trade.
     for _k, _v in row.items():
-        if isinstance(_v, (dict, list, tuple)):
+        if isinstance(_v, (bytes, bytearray)):
+            # Bytes economics/halt evidence (risk11c:
+            # detail=b'{"r_net": -5}' graded clean).  Any
+            # embedded r_net claim is a second read.
+            _text = bytes(_v).decode("utf-8", "replace")
+            if "r_net" in _text or _contradiction_fields(
+                    {_k: _text}):
+                return True
+        if isinstance(_v, (dict, list, tuple, set,
+                           frozenset, collections.deque,
+                           MappingProxyType)):
             if _contradiction_fields({_k: _v}):
                 return True
             _stack = [_v]
+            _seen = 0
             while _stack:
+                _seen += 1
+                if _seen > 10000:
+                    return True
                 _cur = _stack.pop()
-                if isinstance(_cur, dict):
-                    for _nk, _nv in dict.items(_cur):
+                if isinstance(_cur, dict) or type(
+                        _cur) is MappingProxyType:
+                    for _nk, _nv in dict.items(
+                            dict(_cur)):
                         if _nk == "r_net" and _nv is not None:
                             _twin = _finite(_nv)
                             if _twin is None or (
@@ -489,10 +537,24 @@ def _unbooked_row(row: dict) -> bool:
                                     and abs(_twin - _r_main)
                                     > 0.011):
                                 return True
-                        if isinstance(_nv, (dict, list,
-                                            tuple)):
+                        if isinstance(_nv, (
+                                dict, list, tuple, set,
+                                frozenset, collections.deque,
+                                MappingProxyType)):
                             _stack.append(_nv)
-                elif isinstance(_cur, (list, tuple)):
+                elif isinstance(_cur, list):
+                    _stack.extend(list.__getitem__(
+                        _cur, slice(None)))
+                elif isinstance(_cur, tuple):
+                    _stack.extend(tuple.__getitem__(
+                        _cur, slice(None)))
+                elif isinstance(_cur, collections.deque):
+                    _stack.extend(
+                        collections.deque.__getitem__(
+                            _cur, i) for i in range(min(
+                                collections.deque.__len__(
+                                    _cur), 1000)))
+                elif isinstance(_cur, (set, frozenset)):
                     _stack.extend(_cur)
     outcome = row.get("outcome")
     if isinstance(outcome, str):
@@ -598,7 +660,8 @@ def _dict_rows(rows) -> list[dict]:
         rows = list(tuple.__getitem__(rows, slice(None)))
     elif rows is None:
         return []
-    elif isinstance(rows, (str, bytes, dict, set, frozenset)):
+    elif isinstance(rows, (str, bytes, dict, set, frozenset,
+                           MappingProxyType)):
         # A single trade dict / unordered set is not an
         # empty book (jrnl10b): named needs-review, never
         # "no closed trades" over a hidden loss.
@@ -1094,7 +1157,9 @@ def _open_state_row(row: dict) -> bool:
                     "working"}
                 or _vocab(value) & {
                     "open", "opened", "pending", "unclosed",
-                    "active", "live", "working"}
+                    "active", "live", "working", "running",
+                    "ongoing", "unfilled", "resting",
+                    "awaiting", "inflight"}
                 or {"in", "progress"} <= _vocab(value)):
             return True
     return False

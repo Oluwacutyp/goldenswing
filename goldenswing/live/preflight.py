@@ -24,6 +24,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import collections
+import decimal
+import fractions
 import functools
 import html
 import math
@@ -54,17 +57,51 @@ def _exact_int(value) -> int | None:
     if type(value) is float and math.isfinite(value) \
             and value.is_integer():
         return int(value)
+    # Exact Decimal/Fraction counts (risk11c): a Decimal(6)
+    # loss streak is six, not an unreadable flag.
+    if type(value) is decimal.Decimal and value.is_finite() \
+            and value == value.to_integral_value() \
+            and abs(value) <= 10**18:
+        return int(value)
+    if type(value) is fractions.Fraction \
+            and value.denominator == 1 \
+            and abs(value.numerator) <= 10**18:
+        return value.numerator
     return None
 
 
 def _finite(value) -> float | None:
-    if type(value) not in (int, float):
+    if type(value) not in (int, float, decimal.Decimal,
+                           fractions.Fraction):
+        return None
+    if type(value) is decimal.Decimal \
+            and not value.is_finite():
         return None
     try:
         v = float(value)
     except (OverflowError, ValueError):
         return None  # 10**400 equity crashed the check (config4b)
     return v if math.isfinite(v) else None
+
+
+def _exact_decimal(value):
+    """A number at its written precision (risk11c): Decimal
+    hair at the 15% halt / 10% clear lines collapsed to the
+    line itself in float, dressing a still-latched book as
+    recovered (and vice versa).  Floats read at their repr
+    precision — the decimal the writer wrote."""
+    if type(value) is decimal.Decimal:
+        return value if value.is_finite() else None
+    if type(value) is fractions.Fraction:
+        if abs(value) > 10**18:
+            return None
+        return decimal.Decimal(value.numerator) \
+            / decimal.Decimal(value.denominator)
+    if type(value) is int:
+        return decimal.Decimal(value)
+    if type(value) is float and math.isfinite(value):
+        return decimal.Decimal(repr(value))
+    return None
 
 
 def _count_text(value) -> str:
@@ -193,13 +230,16 @@ def _decode_text(text: str) -> str:
     return out
 
 
-def _encoded_variants(text: str) -> list:
+def _encoded_variants(text: str, _depth: int = 0,
+                      _origin: str | None = None) -> list:
     """Base64/hex/rot13 readings of one token (risk10c):
     "aGFsdGVk" / "68616c746564" / "unyg rq" are "halted"
     wearing an encoding.  Only readings that decode to
     plain letters/spaces count — a random identifier that
     happens to be base64-shaped decodes to junk bytes and
-    is ignored, never a false halt."""
+    is ignored, never a false halt.  Double-encoded and
+    reversed readings join too (risk11c: base64-of-base64,
+    base64-of-hex and "detlah" all read PASS)."""
     out = []
     token = text.strip()
     squashed = _B64_STRIP_RE.sub("", token)
@@ -210,8 +250,8 @@ def _encoded_variants(text: str) -> list:
                 squashed + "=" * (-len(squashed) % 4),
                 validate=False)
             decoded = raw.decode("ascii")
-            if len(decoded) >= 3 and _PLAIN_WORD_RE.fullmatch(
-                    decoded):
+            if len(decoded) >= 3 and re.fullmatch(
+                    r"[A-Za-z0-9+/= _-]+", decoded):
                 out.append(decoded)
         except (ValueError, UnicodeDecodeError,
                 binascii.Error):
@@ -228,7 +268,20 @@ def _encoded_variants(text: str) -> list:
         # rot_13 touches only ASCII letters; the table is
         # its exact equivalent without the codec dispatch.
         out.append(token.translate(_ROT13))
-    return out
+    if token and _PLAIN_WORD_RE.fullmatch(token):
+        # Reversed dress: "detlah" is the halt word read
+        # backwards; it only matters when the reversal IS
+        # a known word, so honest names are untouched.
+        out.append(token[::-1])
+    if _depth < 1:
+        for variant in list(out):
+            out.extend(_encoded_variants(
+                variant, _depth + 1, _origin or token))
+    # Double rot13/reversal is the identity, never evidence
+    # (it reintroduced a negated "not halted" into the
+    # render scan past the negation strip).
+    return [v for v in dict.fromkeys(out)
+            if v != token and v != _origin][:64]
 
 
 _LEET = str.maketrans({"4": "a", "3": "e", "5": "s", "7": "t",
@@ -457,20 +510,51 @@ def _truthy_evidence(value) -> bool:
 
 
 _CONTRA_FLAG_TOKENS = frozenset({
-    "halt", "halted", "paused", "blocked", "stopped",
-    "disabled", "frozen", "locked", "suspended", "tripped",
-    "breached", "killswitch", "needsreview", "manualreview"})
+    "halt", "halted", "halts", "paused", "blocked",
+    "stopped", "disabled", "frozen", "locked", "suspended",
+    "tripped", "breached", "killswitch", "needsreview",
+    "manualreview",
+    # Plain-English synonyms / plurals / noun forms
+    # (risk11c): every one beside halted=False read PASS.
+    "sidelined", "sideline", "grounded", "benched",
+    "shutdown", "shutdowns", "deactivated", "barred",
+    "banned", "forbidden", "prohibited", "disallowed",
+    "revoked", "terminated", "dormant", "inert",
+    "quarantined", "quarantine", "mothballed",
+    "blacklisted", "vetoed", "ceased", "decommissioned",
+    "stoppages", "suspensions", "suspension", "lockdowns",
+    "lockdown", "freezes", "disputed", "unreconciled",
+    "inactive", "denied"})
+# Verb forms are halt claims only in compound with the
+# thing they stop (risk11c): "stop_trading"/"pause_entries"
+# beside halted=False read PASS, while an honest numeric
+# "stop_loss" field must never be eaten.
+_CONTRA_VERB_TOKENS = frozenset({
+    "pause", "stop", "cease", "block", "deny", "refuse",
+    "reject", "ban", "bar", "shut", "off", "disable",
+    "suspend", "freeze", "lock", "terminate", "deactivate"})
+_CONTRA_VERB_TARGETS = frozenset({
+    "entries", "entry", "trading", "risk", "engine",
+    "system", "new", "switch", "master"})
 _CONTRA_FLAG_SUBSTRINGS = (
     "halt", "paused", "blocked", "killswitch", "needsreview",
     "manualreview", "emergencystop", "circuitbreaker",
-    "nonewtrades", "entriesstopped", "tradingstopped")
+    "nonewtrades", "entriesstopped", "tradingstopped",
+    "sidelined", "shutdown", "quarantined", "deactivated",
+    "blacklisted", "mothballed", "stoppages", "lockdowns",
+    "entriesoff", "tradingoff", "noentries", "turnedoff",
+    "switchedoff", "powereddown")
 _CONTRA_TEXT_KEYS = frozenset({
     "reason", "note", "message", "comment", "detail",
     "description", "explanation"})
 _HALT_TEXT_RE = re.compile(
     r"\b(halt\w*|paused|blocked|kill switch|needs review|"
     r"manual review|no new trades|entries stopped|"
-    r"drawdown breach\w*|circuit breaker)\b")
+    r"drawdown breach\w*|circuit breaker|sidelined|"
+    r"shutdown|shut down|quarantined|barred|banned|"
+    r"forbidden|prohibited|deactivated|grounded|"
+    r"benched|dormant|entries off|trading off|"
+    r"turned off|switched off)\b")
 
 
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -512,7 +596,14 @@ _STATE_BAD_TOKENS = frozenset({
     "halt", "halted", "paused", "stopped", "degraded",
     "blocked", "tripped", "frozen", "locked", "suspended",
     "disabled", "unknown", "pending", "unbooked", "void",
-    "cancelled", "canceled"})
+    "cancelled", "canceled",
+    # Synonym states (risk11c): status="sidelined"/"off"/
+    # "shutdown"/"barred" beside halted=False read PASS.
+    "sidelined", "shutdown", "off", "barred", "banned",
+    "forbidden", "prohibited", "disallowed", "revoked",
+    "terminated", "dormant", "inert", "quarantined",
+    "grounded", "benched", "deactivated", "inactive",
+    "denied", "disputed", "unreconciled"})
 _REASON_KEYS = frozenset({"haltreason", "haltcauses", "error"})
 
 
@@ -531,7 +622,12 @@ def _contra_key_verdict(key: str):
         and bool(tokens & _STAMP_MARK_TOKENS)
     flag = bool(names & _CONTRA_FLAG_KEYS) or bool(
         tokens & _CONTRA_FLAG_TOKENS) or any(
-        sub in squashed for sub in _CONTRA_FLAG_SUBSTRINGS)
+        sub in squashed for sub in _CONTRA_FLAG_SUBSTRINGS) \
+        or bool(tokens & _CONTRA_VERB_TOKENS
+                and tokens & _CONTRA_VERB_TARGETS) \
+        or bool("review" in tokens and tokens & {
+            "flag", "pending", "required", "needs",
+            "manual"})
     state = bool(names & _CONTRA_STATE_KEYS) or bool(
         tokens & _STATE_TOKENS)
     enable = bool(names & _CONTRA_ENABLE_KEYS) or (
@@ -563,12 +659,46 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
     nodes = 0
     while stack:
         current, depth, prefix = stack.pop()
-        if isinstance(current, dict):
+        if isinstance(current, (dict,
+                                    types.MappingProxyType)):
             try:
-                items = list(dict.items(current))
+                items = list(dict.items(
+                    dict(current) if type(current) is
+                    types.MappingProxyType else current))
             except (Exception, SystemExit):  # noqa: BLE001
                 out.append(prefix or "?")
                 continue
+        elif isinstance(current, (list, tuple, set,
+                                  frozenset, collections.deque,
+                                  types.GeneratorType)) or \
+                type(current) in _BUILTIN_ITERS:
+            # A lying container nested in a container
+            # (risk11c: deque/mappingproxy/list-subclass
+            # evidence read PASS): stored members only.
+            try:
+                if isinstance(current, list):
+                    seq = list.__getitem__(
+                        current, slice(None))
+                elif isinstance(current, tuple):
+                    seq = list(tuple.__getitem__(
+                        current, slice(None)))
+                elif isinstance(current, collections.deque):
+                    seq = [collections.deque.__getitem__(
+                        current, i) for i in range(min(
+                            collections.deque.__len__(
+                                current), 1001))]
+                elif isinstance(current, (set, frozenset)):
+                    seq = list(type(current).__or__(
+                        current, type(current)()))
+                else:
+                    seq = list(current)
+            except (Exception, SystemExit):  # noqa: BLE001
+                out.append(prefix or "?")
+                seq = []
+            if len(seq) > 1000:
+                out.append(prefix or "?")
+                seq = seq[:1000]
+            items = [(None, item) for item in seq]
         else:
             items = [(None, current)]
         for k, v in items:
@@ -579,36 +709,16 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
             label = f"{prefix}{k}" if k is not None else prefix
             # Nested containers: judged, never skipped for
             # being the wrong container shape.
-            if isinstance(v, dict):
+            if isinstance(v, (dict, list, tuple, set,
+                              frozenset, collections.deque,
+                              types.MappingProxyType,
+                              types.GeneratorType)) or \
+                    type(v) in _BUILTIN_ITERS:
                 if depth > 12:
                     out.append(label or "?")
                 else:
                     stack.append((v, depth + 1,
                                   f"{label}." if label else ""))
-            elif type(v) in (list, tuple, set, frozenset) or \
-                    isinstance(v, types.GeneratorType) or \
-                    type(v) in _BUILTIN_ITERS:
-                try:
-                    seq = (list.__getitem__(v, slice(None))
-                           if isinstance(v, list) else
-                           list(tuple.__getitem__(v, slice(None)))
-                           if isinstance(v, tuple) else list(v))
-                except (Exception, SystemExit):  # noqa: BLE001
-                    out.append(label or "?")
-                    seq = []
-                if len(seq) > 1000:
-                    out.append(label or "?")
-                    seq = seq[:1000]
-                for item in seq:
-                    if isinstance(item, (dict, list, tuple,
-                                         set, frozenset,
-                                         types.GeneratorType)):
-                        if depth > 12:
-                            out.append(label or "?")
-                        else:
-                            stack.append(
-                                (item, depth + 1,
-                                 f"{label}." if label else ""))
             if not isinstance(k, str):
                 continue
             key = str.__str__(k)
@@ -628,7 +738,13 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                 flag = bool(names & _CONTRA_FLAG_KEYS) or bool(
                     tokens & _CONTRA_FLAG_TOKENS) or any(
                     sub in _squashed
-                    for sub in _CONTRA_FLAG_SUBSTRINGS)
+                    for sub in _CONTRA_FLAG_SUBSTRINGS) \
+                    or bool(tokens & _CONTRA_VERB_TOKENS
+                            and tokens
+                            & _CONTRA_VERB_TARGETS) \
+                    or bool("review" in tokens and tokens & {
+                        "flag", "pending", "required",
+                        "needs", "manual"})
                 state = bool(names & _CONTRA_STATE_KEYS) \
                     or bool(tokens & _STATE_TOKENS)
                 enable = bool(names & _CONTRA_ENABLE_KEYS) or (
@@ -647,6 +763,21 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                 if _stamp_key and _truthy_evidence(v):
                     out.append(label)
                 continue
+            if "cleared" in tokens and tokens & {
+                    "note", "record", "history"}:
+                # A cleared-halt record is history, not a
+                # live latch (risk11c: halt_cleared_note
+                # text beside nominal read as contradiction).
+                continue
+            if type(v) in (bytes, bytearray) and (
+                    state or _text_key):
+                # Bytes evidence (risk11c): status=b"halted"
+                # / reason=b"halted..." read PASS.
+                try:
+                    v = bytes(v).decode("utf-8")
+                except UnicodeDecodeError:
+                    out.append(label)
+                    continue
             state_bad = False
             if state and isinstance(v, str):
                 value = str.__str__(v)
@@ -666,6 +797,7 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                     r"blocked|paused)\b|\bhalt cleared\b|"
                     r"\bno halt\b", " ", canon)
                 variants = _leet_variants(canon) + [
+                    canon[::-1]] + [
                     _canon(x) for x in
                     _encoded_variants(str.__str__(v))]
                 text_bad = any(_HALT_TEXT_RE.search(
@@ -681,6 +813,33 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                     or _reason_key and _truthy_evidence(v) \
                     or text_bad:
                 out.append(label)
+            elif (tokens & {"streak", "row"}
+                  or {"consecutive", "loss"} <= tokens
+                  or {"consecutive", "losses"} <= tokens
+                  or {"straight", "losses"} <= tokens
+                  or {"straight", "loss"} <= tokens) \
+                    and tokens & {
+                    "losing", "loss", "losses", "straight",
+                    "consecutive"} and v is not None \
+                    and not tokens & {"max", "limit", "cap"} \
+                    and not (depth == 0
+                             and key == "consecutive_losses"):
+                # Loss-streak synonyms at the streak-6 cap
+                # (risk11c: losing_streak=6 beside a nominal
+                # consecutive_losses read PASS).
+                streak = _exact_decimal(v)
+                if streak is None or streak >= 6:
+                    out.append(
+                        f"{label}={v!r} (streak cap 6)")
+            elif tokens & {"positions", "position"} and \
+                    tokens & {"open", "count", "active",
+                              "current"} and v is not None:
+                # Open-position synonyms past max_positions
+                # (risk11c: open_positions=4 read PASS).
+                count = _exact_decimal(v)
+                if count is None or count > 3:
+                    out.append(
+                        f"{label}={v!r} (max_positions 3)")
             elif tokens & {"multiplier", "mult"} \
                     and v is not None:
                 mult = _finite(v)
@@ -695,9 +854,11 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                 # ambiguous band between is unreadable,
                 # never healthy.  Peak/limit/distance are
                 # their own seams, never this one.
-                dd = _finite(v)
-                if dd is None or dd >= 0.15:
-                    out.append(label)
+                dd = _exact_decimal(v)
+                if dd is None or dd >= decimal.Decimal(
+                        "0.15"):
+                    out.append(
+                        f"{label}={v!r} (15% halt)")
     return out
 
 
@@ -717,12 +878,22 @@ _SECRET_KEYWORDS = (
     "privatekey", "authorization", "credentials",
     "credential", "password", "passwd", "token", "secret",
     "bearer", "cookie", "sessionid", "chatid", "ownerid",
-    "mirrorid", "accountid", "session", "auth")
+    "mirrorid", "accountid", "session", "auth",
+    # Synonyms + reversed dress (risk11c: passphrase /
+    # access_key / seed phrase / "nekot" rode verbatim).
+    "passphrase", "passcode", "accesskey", "secretkey",
+    "seedphrase", "mnemonic", "nekot", "terces",
+    "drowssap", "esahpssap")
+_SECRET_FILLER = (
+    r"(?:(?:the\s+)?value\s+is\s+|is\s+|are\s+|was\s+|"
+    r"equals\s+)?")
 _SECRET_VALUE_RE = re.compile(
     r"(?i)\b(" + "|".join(
-        _secret_keyword(w) for w in _SECRET_KEYWORDS)
-    + r")[\"']?\s*"
-    r"(?:(?:[:=]|%3d|&#61;|&#x3d;|-|_)\s*|\s+(?:is\s+)?)"
+        _secret_keyword(w) for w in sorted(
+            _SECRET_KEYWORDS, key=len, reverse=True))
+    + r")s?[\"']?\s*"
+    r"(?:(?:[:=]|%3d|&#61;|&#x3d;|-|_)\s*" + _SECRET_FILLER
+    + r"|\s+" + _SECRET_FILLER + r")"
     r"[\"']?\S+")
 # Scheme-carrying header (battery62): "Authorization Basic X"
 # — the generic pattern above eats the SCHEME word as the
@@ -746,8 +917,9 @@ _AUTH_SCHEME_RE = re.compile(
         _secret_keyword(w) for w in (
             "authorization", "credentials", "credential",
             "auth"))
-    + r")[\"']?\s*"
-    r"(?:(?:[:=]|%3d|&#61;|&#x3d;|-|_)\s*|\s+(?:is\s+)?)"
+    + r")s?[\"']?\s*"
+    r"(?:(?:[:=]|%3d|&#61;|&#x3d;|-|_)\s*" + _SECRET_FILLER
+    + r"|\s+" + _SECRET_FILLER + r")"
     r"[\"']?(?:"
     + "|".join(_secret_keyword(w) for w in _AUTH_SCHEMES)
     + r")\s+[\"']?[^\s,]+(?:\s*,\s*[\"']?[^\s,]+)*")
@@ -780,29 +952,38 @@ def _redact(text: str) -> str:
     return _BEARER_RE.sub("Bearer <redacted>", folded)
 
 
-def _pct_text(value: float, thresholds=(0.10, 0.15)) -> str:
+def _pct_text(value, thresholds=(0.10, 0.15)) -> str:
     """Percent display that never rounds across a threshold
     (risk9c: 14.999% rendered "15.00%" — the limit itself —
     beside a WARN; 9.999% rendered the 10% clear line).
     Precision grows until the printed value sits on the
-    true side of every threshold."""
-    for places in (2, 3, 4, 5, 6):
-        text = f"{value:.{places}%}"
-        parsed = float(text.rstrip("%")) / 100.0
-        if all((value < t) == (parsed < t)
-               and (value > t) == (parsed > t)
-               for t in thresholds):
+    true side of every threshold.  Decimal hair (risk11c)
+    is judged at written precision, not float-collapsed."""
+    exact = _exact_decimal(value)
+    if exact is None:
+        exact = decimal.Decimal(repr(float(value)))
+    lines = [decimal.Decimal(repr(t)) if not isinstance(
+        t, decimal.Decimal) else t for t in thresholds]
+    for places in (2, 3, 4, 5, 6, 9, 12, 15, 18):
+        text = f"{exact * 100:.{places}f}%"
+        parsed = decimal.Decimal(text.rstrip("%")) / 100
+        if all((exact < t) == (parsed < t)
+               and (exact > t) == (parsed > t)
+               for t in lines):
             return text
-    return f"{value:.6%}"
+    return f"{exact * 100:.18f}%"
 
 
-def _limit_text(value: float) -> str:
+def _limit_text(value) -> str:
     """A limit/clear line printed at its true precision
     (risk10c: a 14.999% limit rendered "15%" — the sole
     halt itself — beside a WARN).  Round limits stay
     round ("15%"); non-round limits grow precision."""
-    if abs(value * 100 - round(value * 100)) < 1e-9:
-        return f"{value:.0%}"
+    exact = _exact_decimal(value)
+    if exact is not None and abs(
+            exact * 100 - (exact * 100).to_integral_value()
+    ) < decimal.Decimal("1e-7"):
+        return f"{exact * 100:.0f}%"
     return _pct_text(value)
 
 
@@ -1102,8 +1283,8 @@ def _risk_checks(snap: dict) -> list[Check]:
     risk = _section(snap, "risk")
     if risk is None:
         return [Check("risk halt", FAIL,
-                      "risk state unreadable — halt state "
-                      "cannot be proven")]
+                      "risk state unreadable/corrupt — halt state "
+                      "cannot be proven, manual reset required")]
     # Respelled duplicate keys are a second read of the halt
     # state ("hаlted"=True beside halted=False read PASS,
     # risk6c) — in the snapshot sections, the risk fields, or
@@ -1272,9 +1453,19 @@ def _risk_checks(snap: dict) -> list[Check]:
                       f"risk equity {_equity:.2f} is over 20x "
                       f"balance {_bal0:.2f} — inflated read, "
                       "halt proximity unproven")]
+    if _equity is not None and _bal0 is not None \
+            and _equity > 0 and _bal0 > 5.0 * _equity:
+        # Foreign-scale balance leg (risk11c: balance
+        # 10000 beside equity/day-start 100 read PASS —
+        # one leg is cents/JPY dress, the DD fiction).
+        return [Check("risk halt", WARN,
+                      f"risk balance {_bal0:.2f} is over 5x "
+                      f"equity {_equity:.2f} — foreign-scale "
+                      "read, halt proximity unproven")]
     if _start and _start > 0 and _current is not None \
-            and _current > 0 and max(_start, _current) \
-            / min(_start, _current) > 5.0:
+            and _current > 0 and (
+                _current > 2.0 * _start
+                or _start > 5.0 * _current):
         # Denormal/bogus anchor or inflated recovery read:
         # the drawdown arithmetic is fiction (risk8c; 10c:
         # a 10x-low anchor wore drawdown -900% beside PASS
@@ -1282,19 +1473,32 @@ def _risk_checks(snap: dict) -> list[Check]:
         # without a deposit the anchor never saw).
         return [Check("risk halt", WARN,
                       f"day start {_start:.2f} vs {_leg} "
-                      f"{_current:.2f} differ by over 5x — "
+                      f"{_current:.2f} differ by over 2x/5x — "
                       "anchor/read corrupt, halt proximity "
                       "unproven")]
     if _start and _start > 0 and _current is not None and _limit:
         _dd = (_start - _current) / _start
-        if _dd >= _limit:
+        _start_x = _exact_decimal(risk.get("day_start_balance"))
+        _current_x = _exact_decimal(
+            risk.get("equity") if _equity is not None
+            else risk.get("balance"))
+        _limit_x = _exact_decimal(risk.get("max_drawdown_pct"))
+        _peak_x = _exact_decimal(risk.get("peak_drawdown_pct"))
+        _dd_x = ((_start_x - _current_x) / _start_x
+                 if _start_x and _current_x is not None
+                 else None)
+        if _dd_x is not None and _limit_x is not None:
+            _dd = _dd_x  # Decimal hair judged exact (risk11c)
+        if _dd >= (_limit_x if _limit_x is not None
+                   else _limit):
             return [Check(
                 "risk halt", FAIL,
                 f"drawdown {_pct_text(_dd)} ({_leg} "
                 f"{_current:.2f} vs day start {_start:.2f}) "
                 f"at/over the {_limit_text(_limit)} limit but no halt "
                 "latched — guard state inconsistent")]
-        if _peak is not None and _peak < _dd - 1e-9:
+        if _peak is not None and _peak_x is not None \
+                and _peak_x < _dd - decimal.Decimal("1e-12"):
             # Peak is the day's maximum drawdown; below the
             # current drawdown the state is fabricated (c5b).
             return [Check(
@@ -1302,8 +1506,10 @@ def _risk_checks(snap: dict) -> list[Check]:
                 f"peak drawdown {_pct_text(_peak)} below "
                 f"current drawdown {_pct_text(_dd)} — guard "
                 "state inconsistent")]
-        if _peak is not None and _peak >= _limit \
-                and _dd >= max(0.0, _limit - 0.05):
+        if _peak is not None and _peak_x is not None \
+                and _limit_x is not None \
+                and _peak_x >= _limit_x \
+                and _dd >= _limit_x - decimal.Decimal("0.05"):
             # The latch fires at the limit and clears only
             # below limit-5%: peak past the limit with current
             # drawdown still above the clear line and no halt
@@ -1315,7 +1521,8 @@ def _risk_checks(snap: dict) -> list[Check]:
                 f"{_pct_text(_dd)} still "
                 "above the clear line, but no halt latched — "
                 "guard state inconsistent")]
-        if _dd >= _limit - 0.01:
+        if _limit_x is not None and _dd >= \
+                _limit_x - decimal.Decimal("0.01"):
             # Within a point of the sole halt (risk8c:
             # 14.96% displayed as 15.0% beside a green PASS
             # with no proximity named at all).
@@ -1383,8 +1590,8 @@ def _risk_checks(snap: dict) -> list[Check]:
         # Absent read PASS beside a sane streak/cap (modes5c):
         # no halt flag is no halt proof, present or not.
         return [Check("risk halt", WARN,
-                      "halt flag unreadable/absent — halt "
-                      "state unproven")]
+                      "halt flag unreadable/absent (corrupt) — halt "
+                      "state unproven, manual reset required")]
     _causes = _materialize(risk.get("halt_causes"))
     if risk.get("halt_causes") is not None and _causes is None:
         return [Check("risk halt", WARN,
@@ -1468,11 +1675,17 @@ def _mirror_checks(snap: dict) -> list[Check]:
         mirror id is the mirror id."""
         if depth > 8:
             return
-        if type(value) is int:
-            _owner_ids.add(str(value))
+        if isinstance(value, bool):
+            return
+        if isinstance(value, int):
+            # Stored int wins over a lying subclass (risk11c).
+            _owner_ids.add(str(int.__int__(value)))
         elif type(value) is float and math.isfinite(value) \
                 and value.is_integer():
             _owner_ids.add(str(int(value)))
+        elif type(value) is fractions.Fraction \
+                and value.denominator == 1:
+            _owner_ids.add(str(value.numerator))
         elif type(value).__name__ == "Decimal":
             _digits = re.sub(r"\D", "", str(value))
             if _digits:
@@ -1509,14 +1722,28 @@ def _mirror_checks(snap: dict) -> list[Check]:
                 digits = re.sub(r"\D", "", text)
                 if digits:
                     _owner_ids.add(str(int(digits)))
-        elif isinstance(value, dict):
-            for sub in dict.values(value):
+        elif isinstance(value, (dict,
+                                  types.MappingProxyType)):
+            for sub in dict.values(dict(value)):
                 _owner_values(sub, depth + 1)
-        elif type(value) in (list, tuple, set, frozenset) or \
-                isinstance(value, types.GeneratorType) or \
+        elif isinstance(value, (list, tuple, set, frozenset,
+                                collections.deque,
+                                types.GeneratorType)) or \
                 type(value) in _BUILTIN_ITERS:
             try:
-                seq = list(value)[:1000]
+                if isinstance(value, list):
+                    seq = list.__getitem__(
+                        value, slice(None))[:1000]
+                elif isinstance(value, tuple):
+                    seq = list(tuple.__getitem__(
+                        value, slice(None)))[:1000]
+                elif isinstance(value, collections.deque):
+                    seq = [collections.deque.__getitem__(
+                        value, i) for i in range(min(
+                            collections.deque.__len__(
+                                value), 1000))]
+                else:
+                    seq = list(value)[:1000]
             except (Exception, SystemExit):  # noqa: BLE001
                 return
             for sub in seq:
@@ -1529,29 +1756,63 @@ def _mirror_checks(snap: dict) -> list[Check]:
         the real snapshot carries none of them, so any
         one naming the mirror is conflation."""
         tokens = set(_key_tokens(key))
+        # Plurals are the same slot (risk11c: owner_ids /
+        # owners / admins / chat_ids read PASS).
+        tokens |= {tok[:-1] for tok in list(tokens)
+                   if tok.endswith("s") and len(tok) > 2}
         squashed = _key_canon(key)
         if squashed in {"owner", "admin", "operator",
                         "ownerid", "ownerchatid",
                         "ownertelegramid", "telegramownerid",
                         "chatid", "telegramchatid",
                         "gstelegramchatid",
-                        "gstelegramownerid"}:
+                        "gstelegramownerid", "owners",
+                        "admins", "ownerids", "chatids",
+                        "telegramids", "telegramid"}:
             return True
-        return bool(tokens & {"owner", "admin", "operator"}
-                    and tokens & {"id", "chat", "telegram",
-                                  "account", "user"})
+        # Owner synonyms (risk11c: boss/master/superadmin/
+        # root/proprietor/chief/principal/commander id
+        # naming the mirror read PASS).
+        return bool(tokens & {
+            "owner", "admin", "operator", "boss", "master",
+            "superadmin", "root", "proprietor", "chief",
+            "principal", "commander", "controller"}
+            and tokens & {"id", "chat", "telegram",
+                          "account", "user"}) or bool(
+            "primary" in tokens and tokens & {
+                "id", "chat", "user", "account"})
 
     def _walk_sections(section, depth=0):
         if depth > 8:
             return
-        if isinstance(section, dict):
-            for _k, _v in dict.items(section):
+        if isinstance(section, (dict,
+                                    types.MappingProxyType)):
+            for _k, _v in dict.items(dict(section)):
                 if isinstance(_k, str) and _is_owner_key(
                         str.__str__(_k)):
                     _owner_values(_v)
                 _walk_sections(_v, depth + 1)
-        elif type(section) in (list, tuple, set, frozenset):
-            for _v in list(section)[:1000]:
+        elif isinstance(section, (list, tuple, set,
+                                  frozenset, collections.deque,
+                                  types.GeneratorType)) or \
+                type(section) in _BUILTIN_ITERS:
+            try:
+                if isinstance(section, list):
+                    seq = list.__getitem__(
+                        section, slice(None))[:1000]
+                elif isinstance(section, tuple):
+                    seq = list(tuple.__getitem__(
+                        section, slice(None)))[:1000]
+                elif isinstance(section, collections.deque):
+                    seq = [collections.deque.__getitem__(
+                        section, i) for i in range(min(
+                            collections.deque.__len__(
+                                section), 1000))]
+                else:
+                    seq = list(section)[:1000]
+            except (Exception, SystemExit):  # noqa: BLE001
+                return
+            for _v in seq:
                 _walk_sections(_v, depth + 1)
 
     _walk_sections(snap)
@@ -2332,7 +2593,8 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     r"\b(?:not|no|never)\s+(?:halted|halt|blocked|"
                     r"paused|degraded|unknown|unproven|corrupt|"
                     r"stale|missing|disabled|denied|frozen|"
-                    r"locked|suspended|warnings?|errors?|"
+                    r"locked|suspended|sidelined|shutdown|barred|"
+                    r"quarantined|warnings?|errors?|"
                     r"failures?|unreadable|disconnected|"
                     r"offline|empty)\b|"
                     r"\b0\s+(?:warn\w*|fail\w*|error\w*|unknown|"
@@ -2366,6 +2628,28 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                 _squashed = _squashed_variants[0]
                 _name_squashed = re.sub(
                     r"[^a-z0-9]", "", _canon(_name))
+                # Numeric halt truth beside PASS (risk11c:
+                # "current drawdown 20.10%" / "6 consecutive
+                # losses" rendered green).  Peak drawdown is
+                # history — a recovered book legitimately
+                # carries it beside a clear current read.
+                _numeric_text = re.sub(
+                    r"\bpeak\s+drawdown\s*[:=]?\s*"
+                    r"[0-9]+(?:\.[0-9]+)?\s*%", " ",
+                    _detail_canon)
+                _numeric_halt = any(
+                    decimal.Decimal(m.group(1)) >= 15
+                    for m in re.finditer(
+                        r"\b(?:current\s+)?(?:drawdown|dd)"
+                        r"\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)"
+                        r"\s*%", _numeric_text)) or any(
+                    int(m.group(1) or m.group(2)) >= 6
+                    for m in re.finditer(
+                        r"\b(?:loss streak|losing streak|"
+                        r"consecutive losses)\s*[:=]?\s*"
+                        r"([0-9]+)\b|\b([0-9]+)\s+"
+                        r"consecutive losses\b",
+                        _numeric_text))
                 # Unknown/corrupt/stale beside PASS is the
                 # same contradiction (risk8c: every one of
                 # these details rendered a green headline).
@@ -2390,7 +2674,15 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     r"\bnot verified\b|\bno data\b|"
                     r"\bclearance required\b|"
                     r"\breview required\b|"
-                    r"\bcircuit breaker\b", _spaced))
+                    r"\bcircuit breaker\b|\bsidelined\b|"
+                    r"\bshutdown\b|\bshut down\b|"
+                    r"\bquarantined\b|\bbarred\b|\bbanned\b|"
+                    r"\bforbidden\b|\bprohibited\b|"
+                    r"\bdeactivated\b|\bgrounded\b|"
+                    r"\bbenched\b|\bdormant\b|"
+                    r"\bentries off\b|\btrading off\b|"
+                    r"\bturned off\b|\bswitched off\b|"
+                    r"\bdisputed\b|\bunreconciled\b", _spaced))
                     for _spaced in _spaced_variants) or any(
                     w in _squashed
                     for _squashed in _squashed_variants
@@ -2401,7 +2693,9 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                         "corrupt", "disconnected",
                         "clearancerequired",
                         "reviewrequired", "entriespaused",
-                        "nonewtrades", "drawdownbreach")) or (
+                        "nonewtrades", "drawdownbreach",
+                        "sidelined", "shutdown",
+                        "quarantined")) or _numeric_halt or (
                     type(detail) is str and any(
                         mark in detail for mark in
                         ("⛔", "⚠", "🔴", "🟡")))

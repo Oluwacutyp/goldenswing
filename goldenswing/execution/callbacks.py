@@ -170,7 +170,28 @@ def _sizing_result_ok(lots, risk_money, spec,
 _ACCT_FIELDS = ("balance", "equity", "free_margin",
                 "margin_free", "margin", "currency",
                 "trade_mode", "connected", "login",
-                "trade_allowed", "trade_expert")
+                "trade_allowed", "trade_expert",
+                # Risk11b plain-English synonyms + honest
+                # broker fields: present synonyms bind
+                # semantically, honest fields (margin_level,
+                # a "Real Trader" name) are known rows, never
+                # compound twins of margin/name.
+                "is_demo", "demo", "live", "is_live", "real",
+                "is_real", "account_type", "account_mode",
+                "trading_mode", "mode", "can_trade",
+                "trading_allowed", "trade_enabled",
+                "allow_trade", "trading_disabled",
+                "trade_disabled", "online", "is_connected",
+                "disconnected", "offline", "available_margin",
+                "usable_margin", "name", "server", "company",
+                "leverage", "margin_level", "profit",
+                "credit", "bonus", "margin_mode")
+_SMALLCAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 _LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
          "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
          "|": "i", "l": "i"}
@@ -208,13 +229,52 @@ def _fold_name(value) -> str:
         if decoded == text:
             break
         text = decoded
-    text = unicodedata.normalize("NFKC", text)
+    text = unicodedata.normalize(
+        "NFKC", text.translate(_SMALLCAPS))
     text = "".join(
         _CONFUSE.get(c, c) for c in text
         if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     folded = "".join(c for c in text.strip().lower()
                      if c.isalnum() or c in "@$!|")
     return "".join(_LEET.get(c, c) for c in folded)
+
+
+def _twin_fold_match(key, canon) -> bool:
+    """Respelled/plural/compound/reversed twin of a known
+    field (risk11b): trade_modes, account_trade_mode,
+    edom_edart and small-caps dress beside the exact row
+    are the same fact in costume.  Exact known keys are
+    judged by the caller and never reach here."""
+    folded = _fold_name(key)
+    if not folded:
+        return False
+    if folded in canon or folded[::-1] in canon:
+        return True
+    for suffix in ("es", "s"):
+        if folded.endswith(suffix) \
+                and folded[:-len(suffix)] in canon:
+            return True
+    return any(len(c) >= 4 and folded != c
+               and (folded.startswith(c)
+                    or folded.endswith(c))
+               for c in canon)
+
+
+_KILL_STEMS = ("kill", "stop", "halt", "pause", "kills",
+               "llik", "kill_switch", "killswitch",
+               "emergency_stop", "stop_trading",
+               "do_not_trade", "no_trade", "mt5_kill",
+               "mt5_stop", "mt5_halt")
+_KILL_PROBE_NAMES = tuple(
+    prefix + stem + ext
+    for stem in ("KILL", "STOP", "HALT", "PAUSE", "KILLS",
+                 "LLIK", "kill_switch", "killswitch",
+                 "emergency_stop", "stop_trading",
+                 "do_not_trade", "no_trade", "mt5_KILL",
+                 "mt5_STOP", "mt5_HALT", "kill", "stop",
+                 "halt", "pause")
+    for prefix in ("", ".")
+    for ext in ("", ".txt", ".bak", ".txt.bak"))
 
 
 def _kill_sibling_present(path) -> bool:
@@ -237,12 +297,29 @@ def _kill_sibling_present(path) -> bool:
         targets = {target}
         if _fold_name("kill") in target:
             targets.add(_fold_name("kill"))
+        # Risk11b: plain-English stop synonyms beside the
+        # configured switch (STOP/HALT/PAUSE/KILLS/LLIK/
+        # kill_switch/emergency_stop/small-caps) are the
+        # owner's stop; honest neighbours (stop_loss_notes,
+        # halt_history, pause_state, killzone_map) fold to
+        # different stems and never match.
+        targets.update(_fold_name(stem) for stem in _KILL_STEMS)
+        # Targeted probes first: a plain-dress stop buried
+        # past any directory-scan bound still refuses.
+        for name in _KILL_PROBE_NAMES:
+            if name != p.name and os.path.lexists(
+                    p.parent / name):
+                return True
         for entry in os.scandir(p.parent):
             if entry.name == p.name:
                 continue
             entry_stem = entry.name.lstrip(".").split(
                 ".", 1)[0]
-            if _fold_name(entry_stem.strip()) in targets:
+            entry_base = entry.name.lstrip(".").rsplit(
+                ".", 1)[0]
+            if _fold_name(entry_stem.strip()) in targets \
+                    or _fold_name(entry_base.strip()) \
+                    in targets:
                 return True
     except Exception:  # noqa: BLE001 — unreadable = present
         return True
@@ -258,9 +335,12 @@ def _mode_proven_demo(mode) -> bool:
         return False
     if isinstance(mode, int):
         return int.__int__(mode) == 0
-    if type(mode) in (Decimal, Fraction):
-        num = _exact_float(mode)
-        return num == 0.0
+    if type(mode) is Decimal:
+        # Exact zero only (risk11b): Decimal("1e-400")
+        # floated to 0.0 and proved demo on hair.
+        return mode.is_finite() and mode == 0
+    if type(mode) is Fraction:
+        return mode.numerator == 0
     return False
 
 
@@ -284,6 +364,14 @@ def _read_account(acct):
             attrs = {}
         keys = list(dict.keys(attrs)) \
             if type(attrs) is dict else []
+        # Class-attribute twins bind too (risk11b): a
+        # trade_m0de on the class beside a stored
+        # trade_mode=0 is the same ambiguous snapshot.
+        for klass in type(acct).__mro__:
+            try:
+                keys.extend(list(vars(klass)))
+            except Exception:  # noqa: BLE001,S112 — unreadable
+                continue
         get = lambda k: getattr(acct, k, absent)
     else:
         return {}, "account state unreadable"
@@ -291,8 +379,8 @@ def _read_account(acct):
         return {}, "account row flood — state unproven"
     canon = {_fold_name(f) for f in _ACCT_FIELDS}
     for key in keys:
-        if isinstance(key, str) and key not in _ACCT_FIELDS \
-                and _fold_name(key) in canon:
+        if key not in _ACCT_FIELDS \
+                and _twin_fold_match(key, canon):
             return {}, ("respelled account field twin — "
                         "account state ambiguous")
     for field in _ACCT_FIELDS:
@@ -328,6 +416,42 @@ def _execute_account_proof(values):
         if present(field) and values[field] is not True:
             return (f"account {field} not proven allowed "
                     "— order refused")
+    # Risk11b synonyms bind semantically: is_demo=False /
+    # can_trade=False / online=False / real=True beside a
+    # proven trade_mode=0 placed.  Absent/None is the
+    # not-reported seam; present junk never proves.
+    for field in ("is_demo", "demo", "can_trade",
+                  "trading_allowed", "trade_enabled",
+                  "allow_trade", "online", "is_connected"):
+        if present(field) and values[field] is not True:
+            return (f"account {field} not proven allowed "
+                    "— order refused")
+    for field in ("live", "is_live", "real", "is_real",
+                  "trading_disabled", "trade_disabled",
+                  "disconnected", "offline"):
+        if present(field) and values[field] is not False:
+            return (f"account {field} names a live/stopped "
+                    "account — order refused")
+    for field in ("account_type", "account_mode",
+                  "trading_mode", "mode"):
+        if present(field):
+            raw = values[field]
+            word = str.__str__(raw).strip().casefold() \
+                if isinstance(raw, str) else None
+            if word not in ("demo", "test", "trial") \
+                    and not _mode_proven_demo(raw):
+                return (f"account {field} not proven demo "
+                        "— demo-only, order refused")
+    if present("currency"):
+        raw = values["currency"]
+        word = str.__str__(raw).strip().casefold() \
+            if isinstance(raw, str) else ""
+        if word != "usd":
+            # Foreign-scale money judged as USD (risk11b):
+            # JPY/EUR balance, margin and risk budget are
+            # not the USD numbers every guard prices.
+            return ("account currency not proven USD — "
+                    "foreign-scale money, order refused")
     if present("login"):
         login = values["login"]
         if type(login) is not int \
@@ -341,6 +465,13 @@ def _execute_account_proof(values):
         if present("margin_free") else None
     margin = _sizing_float(values.get("margin")) \
         if present("margin") else None
+    avail = None
+    for field in ("available_margin", "usable_margin"):
+        if present(field):
+            avail = _sizing_float(values.get(field))
+            if avail is None:
+                return (f"account {field} unreadable "
+                        "— refused")
     if present("margin_free") and alt_free is None:
         return "account margin_free unreadable — refused"
     if present("margin") and margin is None:
@@ -349,8 +480,12 @@ def _execute_account_proof(values):
             and free != alt_free:
         return ("account free-margin twins disagree — "
                 "money unproven, refused")
+    if avail is not None and free is not None \
+            and avail != free:
+        return ("account available/free margin twins "
+                "disagree — money unproven, refused")
     if free is None:
-        free = alt_free
+        free = alt_free if alt_free is not None else avail
     if margin is not None and margin < 0:
         return "account margin negative — refused"
     if equity is not None:
@@ -376,6 +511,75 @@ def _execute_account_proof(values):
 #: snapshot entirely — claim key and order identity diverged and
 #: a duplicate tap placed twice.
 _SNAPSHOT_TOKEN = object()
+
+_SECRET_LABEL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])"
+    r"((?:[A-Za-z0-9]+[_\-])*(?:passwords?|passwd|"
+    r"passphrase|pass[_ \-]phrase|seed[_ \-]phrase|"
+    r"private[_ \-]key|credentials?|tokens?|secrets?|"
+    r"api[_\-]?key|auth|cookie|session|drowssap|nekot|"
+    r"terces)(?:[_\-][A-Za-z0-9]+)*)"
+    r"(\s*(?:[:=]|\bis\b|\bare\b)\s*['\"]?)(\S+)")
+_HONEST_IDENT_RE = re.compile(
+    r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?:=\d{1,6})?\b")
+
+
+def _redact_secret_dress(text: str) -> str:
+    """Secret dress the shared redactor missed (risk11b):
+    synonym/plural/compound/reversed/small-caps/encoded
+    labels (passwords:, seed phrase:, secret_key_value=,
+    drowssap=, small-caps token=, %74%6f...=) rode the
+    refusal/journal verbatim.  Honest identifiers
+    (token_count=3, secret_sauce_v2, ticket/price facts)
+    stand — battery74: scrubbers must not eat honest
+    names, so a value redacts only when secret-shaped
+    or the label is a strong credential word."""
+    if not isinstance(text, str):
+        return ""
+    text = str.__str__(text)
+    folded = text.translate(_SMALLCAPS)
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), folded)
+        if decoded == folded:
+            break
+        folded = decoded
+
+    def _label_sub(m):
+        label, sep, value = m.group(1), m.group(2), m.group(3)
+        core = re.sub(r"[^a-z]", "", label.lower())
+        strong = any(word in core for word in (
+            "password", "passwd", "passphrase", "seedphrase",
+            "privatekey", "credential", "drowssap"))
+        shaped = len(value) >= 8 and (
+            any(c.isdigit() for c in value)
+            and any(c.isalpha() for c in value)
+            or len(value) >= 16)
+        if strong and len(value) >= 4 or shaped:
+            return f"{label}{sep}<redacted>"
+        return m.group(0)
+
+    redacted = _SECRET_LABEL_RE.sub(_label_sub, folded)
+    # Bare secret-shaped runs / chunked groups.
+    redacted = re.sub(
+        r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
+        r"[A-Za-z0-9]{16,}\b", "<redacted>", redacted)
+    if redacted != folded:
+        return _redact_text(redacted)
+    # Honest identifiers survive the shared redactor.
+    protected = {}
+
+    def _protect(m):
+        key = f"GSIDENT{len(protected)}GS"
+        protected[key] = m.group(0)
+        return key
+
+    shielded = _HONEST_IDENT_RE.sub(_protect, text)
+    out = _redact_text(shielded)
+    for key, value in protected.items():
+        out = out.replace(key, value)
+    return out
 
 
 def _safe_cfg_label(value) -> str:
@@ -1085,6 +1289,94 @@ class ExecutionCallbackHandler:
                     return None
                 tickets = set()
                 slots = 0
+                pos_risk = 0.0
+                pos_unstopped = 0
+
+                def _row_risk(row, price_fields):
+                    """(risk_money, unstopped) for one book
+                    row (risk11b): positions rode free of
+                    unstopped/exposure accounting — a naked,
+                    wrong-side, direction-0 or 5-lot manual
+                    position beside an open_risk lying flat
+                    placed.  A respelled row-field twin is
+                    ambiguous exposure."""
+                    fields = ("ticket", "symbol", "direction",
+                              "volume", "entry_price", "price",
+                              "sl", "tp", "magic", "kind")
+                    canon = {_fold_name(f) for f in fields}
+                    try:
+                        stored = object.__getattribute__(
+                            row, "__dict__")
+                    except Exception:  # noqa: BLE001
+                        stored = {}
+                    keys = list(dict.keys(stored)) \
+                        if type(stored) is dict else []
+                    for klass in type(row).__mro__:
+                        try:
+                            keys.extend(list(vars(klass)))
+                        except Exception:  # noqa: BLE001,S112
+                            continue
+                    if any(k not in fields
+                           and _twin_fold_match(k, canon)
+                           for k in keys):
+                        return 0.0, 1
+                    symbol = getattr(row, "symbol", None)
+                    symbol = str.__str__(symbol) \
+                        if isinstance(symbol, str) else None
+                    if not symbol or len(symbol) > 32 or any(
+                            not (c.isascii() and (
+                                c.isalnum() or c in "._-"))
+                            for c in symbol):
+                        return 0.0, 1
+                    row_spec = spec
+                    if symbol != alert.instrument:
+                        spec_fn = getattr(
+                            executor, "symbol_spec", None)
+                        try:
+                            row_spec = spec_fn(symbol) \
+                                if callable(spec_fn) else None
+                        except Exception:  # noqa: BLE001
+                            row_spec = None
+                    r_dir = _exact_int(
+                        getattr(row, "direction", None))
+                    price = None
+                    for field in price_fields:
+                        price = _sizing_float(
+                            getattr(row, field, None))
+                        if price is not None:
+                            break
+                    volume = _sizing_float(
+                        getattr(row, "volume", None))
+                    sl = _sizing_float(
+                        getattr(row, "sl", None))
+                    if row_spec is None or r_dir not in (1, -1) \
+                            or price is None or price <= 0 \
+                            or volume is None or volume <= 0 \
+                            or volume > 100.0 \
+                            or sl is None or sl <= 0 \
+                            or r_dir * (price - sl) <= 0:
+                        return 0.0, 1
+                    dist = abs(price - sl)
+                    tick_size = _sizing_float(getattr(
+                        row_spec, "tick_size", None))
+                    tick_value = _sizing_float(getattr(
+                        row_spec, "tick_value", None))
+                    if tick_size and tick_value \
+                            and tick_size > 0 \
+                            and tick_value > 0:
+                        money = dist / tick_size \
+                            * tick_value * volume
+                    else:
+                        try:
+                            money = _sizing_float(
+                                row_spec.money_for_move(
+                                    dist, volume))
+                        except Exception:  # noqa: BLE001
+                            money = None
+                    if money is None or money <= 0:
+                        return 0.0, 1
+                    return money, 0
+
                 for row in pos_rows:
                     ticket = getattr(row, "ticket", None)
                     if type(ticket) is int and ticket > 0:
@@ -1092,10 +1384,14 @@ class ExecutionCallbackHandler:
                             continue
                         tickets.add(ticket)
                     slots += 1
+                    _risk, _unstopped = _row_risk(
+                        row, ("entry_price", "price"))
+                    pos_risk += _risk
+                    pos_unstopped += _unstopped
                 pend_fn = getattr(
                     executor, "pending_orders", None)
                 if pend_fn is None:
-                    return slots, 0.0, 0
+                    return slots, 0.0, 0, pos_risk, pos_unstopped
                 if not callable(pend_fn):
                     return None
                 raw_pendings = pend_fn()
@@ -1116,56 +1412,12 @@ class ExecutionCallbackHandler:
                             continue
                         tickets.add(ticket)
                     slots += 1
-                    symbol = getattr(row, "symbol", None)
-                    symbol = str.__str__(symbol) \
-                        if isinstance(symbol, str) else None
-                    row_spec = spec
-                    if symbol != alert.instrument:
-                        spec_fn = getattr(
-                            executor, "symbol_spec", None)
-                        try:
-                            row_spec = spec_fn(symbol) \
-                                if callable(spec_fn) \
-                                and symbol else None
-                        except Exception:  # noqa: BLE001
-                            row_spec = None
-                    p_dir = _exact_int(
-                        getattr(row, "direction", None))
-                    price = _sizing_float(
-                        getattr(row, "price", None))
-                    volume = _sizing_float(
-                        getattr(row, "volume", None))
-                    sl = _sizing_float(
-                        getattr(row, "sl", None))
-                    if row_spec is None or p_dir not in (1, -1) \
-                            or price is None or price <= 0 \
-                            or volume is None or volume <= 0 \
-                            or sl is None or sl <= 0 \
-                            or p_dir * (price - sl) <= 0:
-                        pend_unstopped += 1
-                        continue
-                    dist = abs(price - sl)
-                    tick_size = _sizing_float(getattr(
-                        row_spec, "tick_size", None))
-                    tick_value = _sizing_float(getattr(
-                        row_spec, "tick_value", None))
-                    if tick_size and tick_value \
-                            and tick_size > 0 \
-                            and tick_value > 0:
-                        money = dist / tick_size \
-                            * tick_value * volume
-                    else:
-                        try:
-                            money = _sizing_float(
-                                row_spec.money_for_move(
-                                    dist, volume))
-                        except Exception:  # noqa: BLE001
-                            money = None
-                    if money is None or money <= 0:
-                        pend_unstopped += 1
-                    else:
-                        pend_risk += money
-                return slots, pend_risk, pend_unstopped
+                    _risk, _unstopped = _row_risk(
+                        row, ("price", "entry_price"))
+                    pend_risk += _risk
+                    pend_unstopped += _unstopped
+                return (slots, pend_risk, pend_unstopped,
+                        pos_risk, pos_unstopped)
 
             book = _book_state()
             if open_risk is None or open_risk < 0 \
@@ -1174,13 +1426,20 @@ class ExecutionCallbackHandler:
                 return self._refuse(
                     alert, label,
                     "open book read unreadable — guard refused", journal=journal)
-            open_count, pend_risk, pend_unstopped = book
+            (open_count, pend_risk, pend_unstopped,
+             pos_risk, pos_unstopped) = book
             decision = guards.check_new_trade(
                 balance=balance,
-                open_risk_money=open_risk + pend_risk,
+                # Computed position risk governs when the
+                # executor's open_risk understates it
+                # (risk11b); honest reads agree, so max()
+                # never double-counts.
+                open_risk_money=max(open_risk, pos_risk)
+                + pend_risk,
                 new_risk_money=sizing.risk_money,
                 open_count=open_count,
-                unstopped_positions=unstopped + pend_unstopped,
+                unstopped_positions=unstopped
+                + pend_unstopped + pos_unstopped,
                 equity=equity)
             if getattr(decision, "allowed", None) is not True:
                 return self._refuse(
@@ -1230,11 +1489,58 @@ class ExecutionCallbackHandler:
                         "account money changed during the "
                         "guard check — stale snapshot, "
                         "refused", journal=journal)
-            fresh_book = _book_state()
-            if fresh_book is None \
-                    or fresh_book[0] > open_count \
-                    or fresh_book[1] > pend_risk + 1e-9 \
-                    or fresh_book[2] > pend_unstopped:
+            def _book_changed(fresh):
+                return fresh is None \
+                    or fresh[0] > open_count \
+                    or fresh[1] > pend_risk + 1e-9 \
+                    or fresh[2] > pend_unstopped \
+                    or fresh[3] > pos_risk + 1e-9 \
+                    or fresh[4] > pos_unstopped
+
+            if _book_changed(_book_state()):
+                return self._refuse(
+                    alert, label,
+                    "open book changed during the guard "
+                    "check — stale snapshot, refused",
+                    journal=journal)
+            # Risk11b second round: a flip DURING the fresh
+            # book read (account to real, open-risk
+            # exploding) rode the first re-judge, whose
+            # account leg had already passed.  Re-prove
+            # account + open-risk + book once more.
+            fresh_values, fresh_error = _read_account(
+                executor.account_state())
+            if fresh_error is not None:
+                return self._refuse(alert, label, fresh_error,
+                                    journal=journal)
+            proof_error = _execute_account_proof(fresh_values)
+            if proof_error is not None:
+                return self._refuse(alert, label, proof_error,
+                                    journal=journal)
+            raw_risk = executor.open_risk(spec)
+            if isinstance(raw_risk, tuple):
+                raw_risk = tuple.__getitem__(
+                    raw_risk, slice(None))
+            elif isinstance(raw_risk, list):
+                raw_risk = list.__getitem__(
+                    raw_risk, slice(None))
+            else:
+                raw_risk = ()
+            fresh_risk = _exact_float(raw_risk[0]) \
+                if len(raw_risk) == 2 else None
+            fresh_unstopped = _exact_int(raw_risk[1]) \
+                if len(raw_risk) == 2 else None
+            if fresh_risk is None or fresh_risk < 0 \
+                    or fresh_risk > open_risk + 1e-9 \
+                    or fresh_unstopped is None \
+                    or fresh_unstopped < 0 \
+                    or fresh_unstopped > unstopped:
+                return self._refuse(
+                    alert, label,
+                    "open risk changed during the guard "
+                    "check — stale snapshot, refused",
+                    journal=journal)
+            if _book_changed(_book_state()):
                 return self._refuse(
                     alert, label,
                     "open book changed during the guard "
@@ -1319,7 +1625,7 @@ class ExecutionCallbackHandler:
             text += (f" ⚠️ journal log_open failed "
                      f"({type(exc).__name__}) — order IS placed; "
                      "duplicate tap blocked.")
-        return True, _redact_text(text), True
+        return True, _redact_secret_dress(text), True
 
     def _refuse(self, alert, label: str, reason: str,
                 journal=None):
@@ -1328,8 +1634,8 @@ class ExecutionCallbackHandler:
         Reason is one redacted bounded line (tg6b): an executor
         message carrying a bot-token shape must not ride out."""
         alert = _snapshot_alert(alert)
-        reason = _redact_text(_label(reason, 512)) \
-            or "refused"
+        reason = _redact_secret_dress(
+            _label(reason, 512)) or "refused"
         instrument = alert.instrument if alert else "alert"
         # win7b: the snapshot journal, never a re-read of
         # self.journal (a flipping property crashed the refusal

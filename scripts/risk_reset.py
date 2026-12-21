@@ -172,7 +172,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     reason = _clean(args.reason)
     from goldenswing.charts.safe_json import redact_secret_text
-    if redact_secret_text(reason) != reason:
+    from goldenswing.live.preflight import _redact
+    if redact_secret_text(reason) != reason \
+            or _redact(reason) != reason:
         # A secret-shaped rationale (bare bot-token shape
         # included) must never reach the journal (scripts9c).
         print("--reason is secret-shaped; refusing, "
@@ -327,6 +329,44 @@ def main(argv: list[str] | None = None) -> int:
               f"{raw_state['halted']!r}; refusing to guess")
         return 2
     raw_halted = raw_state.get("halted") is True
+    if not raw_halted:
+        # Halt evidence beside halted=False (risk11c:
+        # sidelined/shutdown/needs_review/status, a 20.1%
+        # drawdown, or a streak at the cap all printed
+        # "halt is not latched / nothing to reset" rc0).
+        # Refuse before constructing RiskGuards — its load
+        # could latch/void/save over the evidence — name
+        # the exact guard and numbers, file untouched.
+        from goldenswing.live.preflight import _contradiction_fields
+        _evidence = _contradiction_fields(raw_state)
+        _cfg = RiskConfig()
+        _start = raw_state.get("day_start_balance")
+        _equity = raw_state.get("last_equity")
+        if type(_start) in (int, float) and _start > 0 \
+                and type(_equity) in (int, float):
+            _dd = (_start - _equity) / _start
+            _limit = getattr(
+                _cfg, "max_drawdown_pct", 0.15)
+            if _dd >= _limit:
+                _evidence.append(
+                    f"drawdown {_dd:.2%} at/over the "
+                    f"{_limit:.0%} limit (last_equity "
+                    f"{_equity:.2f} vs day start "
+                    f"{_start:.2f})")
+        _streak = raw_state.get("consecutive_losses")
+        _cap = getattr(_cfg, "max_consecutive_losses", 6)
+        if type(_streak) is int and _streak >= _cap:
+            _evidence.append(
+                f"consecutive_losses {_streak}/{_cap} "
+                "at/over the cap")
+        if _evidence:
+            print(
+                "halt evidence beside not-halted: "
+                f"{', '.join(_evidence)} — guard state "
+                "inconsistent, refusing to clear or dismiss; "
+                "manual review required, file "
+                "untouched")
+            return 2
     guards = RiskGuards(state_path, RiskConfig())
     st = guards.state
     if not isinstance(st.get("halted"), bool):
@@ -356,8 +396,8 @@ def main(argv: list[str] | None = None) -> int:
             _clean(load_error))[:300]
         print(f"risk state load error: {load_note}")
     print(f"halted: {st.get('halted')}")
-    halt_reason = redact_secret_text(_clean(
-        st.get("halt_reason") or "(none)"))[:300]
+    halt_reason = _redact(redact_secret_text(_clean(
+        st.get("halt_reason") or "(none)")))[:300]
     print(f"halt_reason: {halt_reason}")
     actions: list[str] = []
     if st.get("halted"):
