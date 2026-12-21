@@ -97,9 +97,12 @@ def test_risk_reset_dash_journal_refused(tmp_path, monkeypatch):
         {"halted": True,
          "halt_causes": ["consecutive_losses"],
          "halt_reason": "streak"}))
-    rc = rr.main(["--reason", "operator reviewed",
-                  "--state", str(state), "--journal", "-"])
-    assert rc == 2
+    # feed11c: redacted argparse refusal raises SystemExit(2)
+    # instead of returning 2; dash journal still refused.
+    with pytest.raises(SystemExit) as exc:
+        rr.main(["--reason", "operator reviewed",
+                 "--state", str(state), "--journal", "-"])
+    assert exc.value.code == 2
     assert not (tmp_path / "-").exists()
     assert json.loads(state.read_text())["halted"] is True
 

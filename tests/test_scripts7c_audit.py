@@ -110,9 +110,12 @@ def test_sleeves_duplicate_out_refused_before_load(
 
 def test_risk_reset_duplicate_reason_refused(tmp_path, capsys):
     import risk_reset as mod
-    rc = mod.main(["--reason", "first", "--reason", "second",
-                   "--state", str(tmp_path / "missing.json")])
-    assert rc == 2
+    # feed11c: redacted argparse refusal raises SystemExit(2)
+    # instead of returning 2; duplicate still named, no reset.
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["--reason", "first", "--reason", "second",
+                  "--state", str(tmp_path / "missing.json")])
+    assert exc.value.code == 2
     assert "duplicate" in capsys.readouterr().err
 
 

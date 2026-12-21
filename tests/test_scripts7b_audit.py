@@ -730,11 +730,14 @@ def test_live_runner_propagates_exit_code(monkeypatch):
     import runpy
     import types
     fake = types.ModuleType("goldenswing.execution.runner")
-    fake.main = lambda: 7
+    fake.main = lambda argv=None: 7  # feed11c delegate takes tokens
     monkeypatch.setitem(sys.modules,
                         "goldenswing.execution.runner", fake)
     script = os.path.join(os.path.dirname(__file__), "..", "scripts",
                           "live_runner.py")
+    # feed11c boundary guard refuses unknown argv (pytest's own
+    # flags included); honest invocation carries no arguments.
+    monkeypatch.setattr(sys, "argv", [script])
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(os.path.abspath(script), run_name="__main__")
     assert exc.value.code == 7
