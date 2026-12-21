@@ -258,6 +258,30 @@ def chop_member(direction: str, feature_names):
     return ChopScore(direction, idx)
 
 
+def _splice_present(close, sound) -> bool:
+    """A foreign-scale segment spliced into the tape (round11):
+    gold never jumps 1.5x between adjacent bars; segments
+    other than the longest are another instrument."""
+    ok = sound & np.isfinite(close) & (close > 0)
+    idx = np.flatnonzero(ok)
+    if len(idx) < 3:
+        return False
+    vals = close[idx]
+    ratio = vals[1:] / vals[:-1]
+    jumps = np.flatnonzero((ratio > 1.5) | (ratio < 2.0 / 3.0))
+    if not len(jumps):
+        return False
+    # A splice is a SEGMENT (>=3 bars) of another tape; a 1-2
+    # bar spike is a bad tick / leak-probe poison inside gold
+    # scale (fixture-blessed, stamp-alignment) and the scale
+    # checks above already bound it.
+    bounds = np.concatenate([[0], jumps + 1, [len(idx)]])
+    sizes = np.diff(bounds)
+    home = int(np.argmax(sizes))
+    return bool(any(sizes[i] >= 3 for i in range(len(sizes))
+                    if i != home))
+
+
 def build_structure_features(h1: pd.DataFrame, *, as_of=None
                              ) -> pd.DataFrame:
     """Trailing-only swing-range structure features from the H1
@@ -314,6 +338,11 @@ def build_structure_features(h1: pd.DataFrame, *, as_of=None
         # Spliced foreign-scale tail minted swing position
         # for another instrument (round10).
         raise ValueError("H1 frame tail is not gold scale")
+    if _splice_present(arrays["close"], sound):
+        # Spliced foreign segment in the middle (round11):
+        # median/tail stayed gold while swing windows read
+        # another instrument's range.
+        raise ValueError("H1 frame carries a foreign splice")
     if not np.isfinite(_med) or _med < 100.0:
         # Foreign-scale (EURUSD) frame: ratio features are
         # scale-invariant, so it minted gold structure context

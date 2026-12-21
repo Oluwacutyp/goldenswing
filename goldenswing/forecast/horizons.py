@@ -63,6 +63,10 @@ def _fin(value):
 
 
 def _unit(value):
+    # Longdouble hair past 1 rounds back to 1.0 (round11).
+    if type(value) is np.longdouble \
+            and not 0.0 <= value <= 1.0:
+        return None
     return _unit_g(value) if _exact(value) else None
 
 

@@ -27,7 +27,10 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from goldenswing.forecast.fresh_pipeline import evaluate_frames
+from goldenswing.forecast.fresh_pipeline import (
+    evaluate_frames,
+    fresh_gate_live,
+)
 
 EXPORT = Path("/home/hatch/workspace/gs-mt5-export-20261211")
 
@@ -132,19 +135,55 @@ def _check_cadence(df, tf, name):
                 f"not {tf}")
     return df
 
+
+def _open_no_follow(path):
+    """Descriptor-relative open refusing every symlink
+    component (round11 ancestor-swap race)."""
+    absolute = Path(path).absolute()
+    parts = absolute.parts
+    fd = os.open(parts[0], os.O_RDONLY
+                 | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in parts[1:-1]:
+            nxt = os.open(
+                part,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        leaf = os.open(
+            parts[-1],
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=fd)
+        os.close(fd)
+        return leaf
+    except BaseException:
+        os.close(fd)
+        raise
+
 def load_frames(export: Path) -> dict:
+    if type(export) is str:
+        export = Path(export)
+    if not (isinstance(export, Path)
+            and type(export).__module__ == "pathlib") \
+            or export.is_symlink() or any(
+                a.is_symlink()
+                for a in export.absolute().parents) \
+            or not export.is_dir():
+        raise ValueError("export is not a directory")
     frames = {}
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
         matches = sorted(export.glob(f"mt5-{tf}-*.csv"))
         if not matches:
-            raise ValueError(f"no mt5-{tf}-*.csv in {export}")
+            raise ValueError(f"no mt5-{tf} export file")
         if len(matches) > 1:
             # Lexicographic-last silently measured whichever
             # export/backup sorted last — a stale window read
             # as the fresh one.
-            raise ValueError(
-                f"ambiguous {tf} export in {export}: "
-                f"{[m.name for m in matches]}")
+            raise ValueError(f"ambiguous {tf} export")
         import stat as _stat
         if matches[0].is_symlink() or any(
                 a.is_symlink()
@@ -155,9 +194,7 @@ def load_frames(export: Path) -> dict:
         # Read the opened descriptor (TOCTOU, intel7c):
         # a path swapped after the link check cannot
         # redirect the measurement to another export.
-        _fd = os.open(matches[0], os.O_RDONLY
-                      | getattr(os, "O_NOFOLLOW", 0)
-                      | getattr(os, "O_NONBLOCK", 0))
+        _fd = _open_no_follow(matches[0])
         try:
             import stat as _st2
             _fst = os.fstat(_fd)
@@ -227,6 +264,19 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
     """JSON-safe copy: non-finite floats become None, numpy
     scalars become plain, cycles/depth bombs become None
     instead of a RecursionError at write time."""
+    if _depth == 0:
+        out = _json_safe(obj, _seen, 1, _key)
+        # A fresh PASS manifest must be a payload the deep
+        # gate itself trusts (round11).
+        if type(out) is dict \
+                and out.get("live_allowed") is True \
+                and ("variants" in out
+                     or "live_variant" in out) \
+                and not fresh_gate_live(obj):
+            out["live_allowed"] = False
+            if "status" in out:
+                out["status"] = "blocked"
+        return _downgrade_contradictions(out)
     if _depth > 50:
         return None
     if type(obj) is bool:
@@ -331,7 +381,7 @@ def _out_refused(out: Path, export: Path) -> bool:
     directly, via symlink, or via a hardlink alias whose
     resolved path looks innocent."""
     if out.is_dir() or out.is_symlink() \
-            or any(a.is_symlink() for a in out.parents) \
+            or any(a.is_symlink() for a in out.absolute().parents) \
             or (out.exists() and not out.is_file()):
         return True
     inputs = list(export.glob("mt5-*.csv")) \
@@ -347,6 +397,62 @@ def _out_refused(out: Path, export: Path) -> bool:
 
 
 
+
+
+def _downgrade_contradictions(obj):
+    """A manifest never states a live PASS its own fields
+    contradict (round11): live_allowed beside status=blocked,
+    blockers, a non-PASS gate, or entry metrics below the
+    gate floors is downgraded in the written file."""
+    if type(obj) is dict:
+        for value in obj.values():
+            _downgrade_contradictions(value)
+        if obj.get("live_allowed") is True:
+            blockers = obj.get("blockers")
+            gates = obj.get("gates")
+            bad = (
+                ("status" in obj and obj.get("status") != "live")
+                or (type(blockers) is list and bool(blockers))
+                or (type(gates) is dict and bool(gates) and any(
+                    type(g) is not dict
+                    or g.get("verdict") != "PASS"
+                    for g in gates.values())))
+            if bad:
+                obj["live_allowed"] = False
+                if "status" in obj:
+                    obj["status"] = "blocked"
+        verdict = obj.get("verdict")
+        if type(verdict) is dict \
+                and verdict.get("live_allowed") is True:
+            auc_up, auc_dn = obj.get("auc_up"), obj.get("auc_dn")
+            ece_up, hit = obj.get("ece_up"), obj.get("hit_rate")
+            if (type(auc_up) in (int, float) and auc_up < 0.55) \
+                    or (type(auc_dn) in (int, float)
+                        and auc_dn < 0.55) \
+                    or (type(ece_up) in (int, float)
+                        and ece_up > 0.10) \
+                    or (type(hit) in (int, float)
+                        and hit <= 0.50):
+                verdict["live_allowed"] = False
+                if "status" in verdict:
+                    verdict["status"] = "blocked"
+        variants = obj.get("variants")
+        live_variant = obj.get("live_variant")
+        if obj.get("live_allowed") is True \
+                and type(variants) is dict \
+                and type(live_variant) is str:
+            entry = variants.get(live_variant)
+            entry_verdict = entry.get("verdict") \
+                if type(entry) is dict else None
+            if type(entry_verdict) is not dict \
+                    or entry_verdict.get("live_allowed") is not True:
+                obj["live_allowed"] = False
+                if "status" in obj:
+                    obj["status"] = "blocked"
+    elif type(obj) is list:
+        for value in obj:
+            _downgrade_contradictions(value)
+    return obj
 
 class _OnceAction(argparse.Action):
     """Duplicate flag refusal (scripts7a): argparse last-wins
@@ -421,6 +527,16 @@ def _parse_args(parser, argv):
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Exact argv snapshot (round11): a lying list subclass
+    # answered the duplicate check with one argv and the
+    # parser with another; bytes/str argv crashed/char-split.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return 2
+        argv = list(argv)
     if _duplicate_flag(argv, ('--export', '--out')):
         print('duplicate flag — refusing', file=sys.stderr)
         return 2
@@ -443,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.export.is_symlink() or any(
             a.is_symlink() for a in args.export.absolute().parents) \
             or not args.export.is_dir():
-        print(f"--export {args.export} is not a directory",
+        print("--export is not a directory",
               file=sys.stderr)
         return 2
     if args.out is not None and (
@@ -466,8 +582,8 @@ def main(argv: list[str] | None = None) -> int:
         result = evaluate_frames(
             load_frames(args.export),
             now=pd.Timestamp.now(tz="UTC"))
-    except (OSError, ValueError, KeyError) as exc:
-        print(f"cannot evaluate export: {exc}", file=sys.stderr)
+    except (OSError, ValueError, KeyError):
+        print("cannot evaluate export", file=sys.stderr)
         return 2
     for name, v in result["variants"].items():
         print(f"[{name}] n={v['n_scored']} abstained="
@@ -483,7 +599,17 @@ def main(argv: list[str] | None = None) -> int:
               "nothing was measured.")
         return 3
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
+        if any(a.is_symlink() for a in
+               args.out.absolute().parents):
+            print("--out under a symlinked directory — "
+                  "refusing", file=sys.stderr)
+            return 2
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            print("cannot create report directory",
+                  file=sys.stderr)
+            return 2
         from goldenswing.forecast._guard import atomic_write_text
         try:
             atomic_write_text(
@@ -491,11 +617,10 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(_json_safe(result), indent=2,
                            allow_nan=False),
                 refuse_parent_symlink=True)
-        except (OSError, ValueError) as exc:
-            print(f"cannot write report: {exc}",
-                  file=sys.stderr)
+        except (OSError, ValueError):
+            print("cannot write report", file=sys.stderr)
             return 2
-        print(f"wrote {args.out}")
+        print("wrote report")
     return 0
 
 

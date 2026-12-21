@@ -121,10 +121,18 @@ def _f(value: Any) -> float | None:
 
 
 def _unit(value: Any) -> float | None:
+    # Longdouble hair past 1 rounds back to 1.0 in float64:
+    # the bound is judged in the stated precision (round11).
+    if type(value) is np.longdouble \
+            and not 0.0 <= value <= 1.0:
+        return None
     return _unit_g(value) if _exact_scalar(value) else None
 
 
 def _rank100(value: Any) -> float | None:
+    if type(value) is np.longdouble \
+            and not 0.0 <= value <= 100.0:
+        return None
     return _rank100_g(value) if _exact_scalar(value) else None
 
 
@@ -186,11 +194,51 @@ _SMALLCAPS = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWYZ")
 
 
+_WORD_NUM = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20,
+    "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+    "seventy": 70, "eighty": 80, "ninety": 90, "hundred": 100,
+}
+
+
+def _word_number(norm: str) -> int | None:
+    """English word-number ("seventytwo", "threehundredsixty")
+    as an int, or None. Word clocks dropped the dissenting
+    horizon exactly as "72h" did (round11)."""
+    if not norm or not norm.isalpha():
+        return None
+    total, rest = 0, norm
+    # Greedy longest-word parse; hundreds multiply the lead.
+    words = sorted(_WORD_NUM, key=len, reverse=True)
+    parts = []
+    while rest:
+        for w in words:
+            if rest.startswith(w):
+                parts.append(w)
+                rest = rest[len(w):]
+                break
+        else:
+            return None
+    for i, w in enumerate(parts):
+        if w == "hundred":
+            if i == 0:
+                return None
+            total += _WORD_NUM[parts[i - 1]] * 99
+        else:
+            total += _WORD_NUM[w]
+    return total or None
+
+
 def _respelled_horizons(mapping: Any) -> set[int]:
     """Registered horizons stated under a synonym/compound key
     ("72h", "3d", "1day", "h24") — present but respelled must
     surface as unavailable, never silently drop the dissenting
-    clock (round10)."""
+    clock (round10). Round11: word-number ("three days",
+    "seventy-two"), decimal/scientific/hex/signed/spaced,
+    fullwidth/Arabic-digit, reversed ("d3", "w1", "day3") and
+    week ("1w", "wk") spellings dropped it just as silently."""
     import re as _re
     import unicodedata as _ud
     snap = stored_dict(mapping) if isinstance(
@@ -198,26 +246,86 @@ def _respelled_horizons(mapping: Any) -> set[int]:
     if not snap:
         return set()
     out: set[int] = set()
+    _arabic = str.maketrans(
+        "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
     for key in snap:
         if _canon_horizon(key) is not None or type(key) is not str:
             continue
         norm = _ud.normalize("NFKC", key).translate(_SMALLCAPS)
-        norm = "".join(c for c in norm.lower() if c.isalnum())
+        norm = norm.translate(_arabic)
+        compact = "".join(c for c in norm.lower() if c.isalnum())
         h = None
         m = _re.fullmatch(r"(\d+)(h|hr|hrs|hour|hours|b|bar|bars)",
-                          norm)
+                          compact)
         if m:
             h = int(m.group(1))
-        elif _re.fullmatch(r"h\d+", norm):
-            h = int(norm[1:])
+        elif _re.fullmatch(r"h\d+", compact):
+            h = int(compact[1:])
+        elif _re.fullmatch(r"(\d+)(d|day|days)", compact):
+            h = int(_re.fullmatch(
+                r"(\d+)(?:d|day|days)", compact).group(1)) * 24
+        elif _re.fullmatch(r"(?:d|day)(\d+)", compact):
+            h = int(_re.fullmatch(
+                r"(?:d|day)(\d+)", compact).group(1)) * 24
+        elif _re.fullmatch(r"(\d+)(w|wk|wks|week|weeks)",
+                           compact):
+            h = int(_re.fullmatch(
+                r"(\d+)(?:w|wk|wks|week|weeks)",
+                compact).group(1)) * 168
+        elif _re.fullmatch(r"(?:w|wk|week)(\d+)", compact):
+            h = int(_re.fullmatch(
+                r"(?:w|wk|week)(\d+)", compact).group(1)) * 168
+        elif compact in ("day", "oneday"):
+            h = 24
+        elif compact in ("week", "oneweek", "wk"):
+            h = 168
+        elif _re.fullmatch(r"0x[0-9a-f]+", compact):
+            h = int(compact, 16)
+        elif "." in norm and _re.fullmatch(
+                r"\+?\d+\.\d+", "".join(
+                    c for c in norm.lower()
+                    if c.isalnum() or c in ".+")):
+            _v = float("".join(c for c in norm.lower()
+                               if c.isalnum() or c in ".+"))
+            h = int(_v) if _v == int(_v) else None
+        elif _re.fullmatch(r"\d+", compact):
+            # Signed/spaced/leading-zero/fullwidth digit dress:
+            # canonical keys already returned above, so a bare
+            # digit compact here was respelled ("+72", " 72",
+            # fullwidth, Arabic-Indic).
+            h = int(compact)
         else:
-            m = _re.fullmatch(r"(\d+)(d|day|days)", norm)
+            # Decimal/scientific dress ("72.0", "72e0") and
+            # word numbers, optionally carrying a unit word.
+            raw = "".join(c for c in norm.lower()
+                          if c.isalnum() or c in ".+-")
+            m = _re.fullmatch(
+                r"\+?(\d+(?:\.\d+)?(?:e[+-]?\d+)?)"
+                r"(h|hr|hrs|hour|hours|d|day|days|w|week|weeks)?",
+                raw)
             if m:
-                h = int(m.group(1)) * 24
-            elif norm in ("day", "oneday"):
-                h = 24
-            elif norm in ("week", "oneweek"):
-                h = 168
+                try:
+                    v = float(m.group(1))
+                except ValueError:
+                    v = None
+                if v is not None and v == int(v):
+                    mult = {"d": 24, "day": 24, "days": 24,
+                            "w": 168, "week": 168,
+                            "weeks": 168}.get(m.group(2), 1)
+                    h = int(v) * mult
+            if h is None:
+                for unit, mult in (("hours", 1), ("hour", 1),
+                                   ("days", 24), ("day", 24),
+                                   ("weeks", 168), ("week", 168),
+                                   ("", 1)):
+                    if unit and not compact.endswith(unit):
+                        continue
+                    stem = compact[:-len(unit)] if unit \
+                        else compact
+                    n = _word_number(stem)
+                    if n is not None:
+                        h = n * mult
+                        break
         if h in HORIZONS:
             out.add(h)
     return out
@@ -282,23 +390,56 @@ def _clean_text(value, limit=80) -> str:
     # before checking, render the cleaned stored text.
     first = _ud.normalize("NFKC", first).translate(_SMALLCAPS)
     first = first.replace("\u00a0", " ")
+    # Plural/compound dress (round11): "take longs", "longs
+    # now", "buying now", "short it", "market buy" rendered
+    # the order the card must never state.
     dress = _re.search(
         r"(?i)\b(take|buy|sell|go|enter|open|place)"
-        r"[\s\-_/]+(long|short|now)\b"
-        r"|\b(long|short)[\s\-_/]+now\b"
+        r"[\s\-_/]+(a[\s\-_/]+|the[\s\-_/]+)?"
+        r"(longs?|shorts?|now)\b"
+        r"|\b(longs?|shorts?)[\s\-_/]+(now|it)\b"
+        r"|\b(buying|selling)[\s\-_/]+now\b"
+        r"|\bmarket[\s\-_/]+(buy|sell)\b"
+        r"|\bplace[\s\-_/]+a[\s\-_/]+(long|short)"
+        r"[\s\-_/]+order\b"
         r"|\bguaranteed[\s\-_/]+(profit|win)\b", first)
     if dress:
         first = first[:dress.start()].rstrip(" \u00b7-")
     first = _re.sub(
         r"(?i)\bbasic\s+[A-Za-z0-9+/=_-]{8,}",
         "[redacted]", first)
+    # URL userinfo and PEM armour (round11): the credential
+    # rides inside the authority/header, no keyword beside it.
     first = _re.sub(
-        r"(?i)\b(api[\s\-_]?key|access[\s\-_]?token"
+        r"(?i)(://[^\s:/@]+:)[^\s/@]+(@)", r"\1[redacted]\2",
+        first)
+    first = _re.sub(
+        r"(?i)-{2,}BEGIN [A-Z ]*PRIVATE KEY-{2,}\s*\S*",
+        "[redacted]", first)
+    # Synonym/leet/compound dress (round11): "pass-word",
+    # "p@ssword", "passw0rd", "s3cret", "refresh_token",
+    # "client_secret", "x-api-key", credentials/otp/pin/auth/
+    # jwt and recovery/seed phrases leaked whole. The \b
+    # before token/secret never fired after an underscore.
+    first = _re.sub(
+        r"(?i)(?<![A-Za-z0-9])"
+        r"(?:[A-Za-z]+[\s\-_])?"
+        r"(api[\s\-_]?key|access[\s\-_]?token"
         r"|auth[\s\-_]?token|client[\s\-_]?secret"
-        r"|private[\s\-_]?key|secret[\s\-_]?key|secret|token"
-        r"|password|passwd|pwd|authorization|bearer|cookie"
+        r"|private[\s\-_]?key|secret[\s\-_]?key|secret|s3cret"
+        r"|token|t0ken|password|pass[\s\-_]word|p@ssword"
+        r"|passw0rd|passwd|pwd|authorization|bearer|cookie"
         r"|session(?:id|[\s\-_]?(?:id|key|token))?)"
         r"\b\s*(?:is|:|=)?\s*\S+",
+        "[redacted]", first)
+    first = _re.sub(
+        r"(?i)\b(credentials?|otp|pin|auth|jwt|2fa(?:\s+code)?"
+        r"|verification\s+code|recovery\s+code"
+        r"|seed\s+phrase|mnemonic)"
+        r"\b\s*(?:is|:|=)\s*\S+"
+        r"|\b(seed\s+phrase|mnemonic|recovery\s+code"
+        r"|2fa\s+code|verification\s+code)"
+        r"\b\s+\S+",
         "[redacted]", first)
     first = _re.sub(
         r"\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}"
@@ -314,6 +455,35 @@ def tag_for(horizon: int) -> str:
 
 
 # ── realized forward outcomes over a frame ─────────────────────
+
+def _splice_mask(close: np.ndarray, sound: np.ndarray) -> np.ndarray:
+    """Bars belonging to a foreign-scale splice segment.
+
+    Round10 caught a spliced TAIL (last/median); a splice in
+    the middle of the tape (EURUSD bars between gold bars)
+    minted -99% forward returns and label wins while the
+    median and tail stayed gold (round11). Gold never jumps
+    1.5x between adjacent bars on any forecast clock, so a
+    jump that size splits the tape into segments; every
+    segment but the longest (the home tape) is foreign."""
+    mask = np.zeros(len(close), dtype=bool)
+    ok = sound & np.isfinite(close) & (close > 0)
+    idx = np.flatnonzero(ok)
+    if len(idx) < 3:
+        return mask
+    vals = close[idx]
+    ratio = vals[1:] / vals[:-1]
+    jumps = np.flatnonzero((ratio > 1.5) | (ratio < 2.0 / 3.0))
+    if not len(jumps):
+        return mask
+    bounds = np.concatenate([[0], jumps + 1, [len(idx)]])
+    sizes = np.diff(bounds)
+    home = int(np.argmax(sizes))
+    for seg in range(len(sizes)):
+        if seg != home:
+            mask[idx[bounds[seg]:bounds[seg + 1]]] = True
+    return mask
+
 
 
 def forward_outcomes(h1: pd.DataFrame, horizon: int) -> dict:
@@ -367,11 +537,13 @@ def forward_outcomes(h1: pd.DataFrame, horizon: int) -> dict:
     # never a negative "excursion" dragging the mean down.
     run_up = np.maximum(0.0, rmax[horizon:] - base)
     run_dn = np.maximum(0.0, base - rmin[horizon:])
+    sound = sound & ~_splice_mask(close, sound)
     corrupt = np.concatenate([[0], np.cumsum(~sound)])
     window_sound = (corrupt[horizon + 1:len(h1) + 1]
                     - corrupt[:len(h1) - horizon]) == 0
     ok = np.isfinite(ret) & np.isfinite(run_up) \
-        & np.isfinite(run_dn) & window_sound
+        & np.isfinite(run_dn) & window_sound \
+        & sound[:-horizon]  # a spliced base bar is no base
     return {"ret_pct": ret[ok], "run_up": run_up[ok],
             "run_dn": run_dn[ok]}
 
@@ -684,7 +856,9 @@ def _clean_stamp(v):
         return None
     import re as _re
     if _re.match(r"(?i)(sk-|ghp_|github_pat_|akia|xox[baprs]-"
-                 r"|eyj|api[_-]?key|secret|token|password)", v):
+                 r"|eyj|api[_-]?key|secret|token|password"
+                 r"|credentials?|otp|pin|auth|jwt|bearer|cookie"
+                 r"|session|private|mnemonic|passwd|pwd)", v):
         return None
     if _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+\-]*", v) \
             and (any(c in v for c in "._-") or len(v) <= 12):
@@ -1290,9 +1464,26 @@ def build_outlook(*, ranks: dict, close: float | None,
     _respelled = _respelled_horizons(ranks) | _respelled_horizons(
         (trained or {}).get("horizons")
         if type(trained) is dict else None)
+    if not rank_map and not trained_horizons:
+        # A lone respelled clock states nothing at all
+        # (round6); beside canonical clocks it is a dissent
+        # that must surface unavailable (round10/11).
+        _respelled = set()
+    _rank_synonyms = {
+        "up", "dn", "down", "long", "short", "bull", "bear",
+        "bullish", "bearish", "uprank", "dnrank", "downrank",
+        "rankup", "rankdn", "rankdown", "u", "d"}
     for h in sorted(set(rank_map) | _respelled):
         pair = rank_map.get(h)
         pair = pair if type(pair) is dict else {}
+        if any(type(k) is str and k not in ("up", "dn")
+               and "".join(c for c in k.lower()
+                           if c.isalnum()) in _rank_synonyms
+               for k in pair):
+            # A contradictory synonym twin beside the canonical
+            # pair ("down": 99 beside "dn": 5) was silently
+            # ignored while the pair rendered (round11).
+            _respelled = _respelled | {h}
         entry = trained_horizons.get(h)
         if h in _respelled:
             # Synonym/compound horizon key: the clock is

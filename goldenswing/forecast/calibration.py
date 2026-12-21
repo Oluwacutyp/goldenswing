@@ -1034,8 +1034,16 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # ("live_allowed ", "live.allowed", "liveAllowed")
         # rode into the next save as gate vocabulary.
         # Round9: homoglyph/leet/encoded spellings too.
+        # Gate-vocabulary synonyms (round11): approved /
+        # production / qualified and kin are the same
+        # self-certifying claim as live_allowed.
         known = ("live_allowed", "status", "blockers", "gates",
-                 "verdict", "live", "gate_set_version")
+                 "verdict", "live", "gate_set_version",
+                 "approved", "cleared", "passed", "pass",
+                 "within_band", "production", "deployable",
+                 "authorized", "authorised", "qualified",
+                 "eligible", "sanctioned", "promoted",
+                 "graduated")
         return key in known or _respells_field(key, known)
 
     def _strip_value(value, depth=0):
@@ -1059,6 +1067,7 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                         isinstance(v, str) and any(
                             word in key_norm for word in (
                                 "apikey", "secret", "password",
+                                "passphrase", "accesskey",
                                 "passwd", "pwd", "token",
                                 "credential", "session",
                                 "cookie", "authorization",

@@ -179,9 +179,43 @@ def trust_state(book_view: dict | None, horizon: int,
             or type(horizon) is not int \
             or horizon not in REGISTERED_HORIZONS:
         return state
+    # Closed book shape (round11): extra/twin keys anywhere
+    # in the view ("trusted" beside the bands, an int or
+    # zero-padded horizon twin, a "long" direction twin) are
+    # a second statement beside the measured bands.
+    if set(book_view) - {"horizons"}:
+        return state
     horizons = book_view.get("horizons")
+    if type(horizons) is dict:
+        import unicodedata as _ud
+        for _k in horizons:
+            if type(_k) is not str:
+                return state
+            _norm = _ud.normalize("NFKC", _k).strip()
+            if _norm.lstrip("0") in {
+                    str(h) for h in REGISTERED_HORIZONS} \
+                    and _k not in {
+                        str(h) for h in REGISTERED_HORIZONS}:
+                return state
     entry = horizons.get(str(horizon)) \
         if type(horizons) is dict else None
+    if type(entry) is dict and set(entry) - {
+            "up", "dn", "magnitude"}:
+        return state
+    for _side_name in ("up", "dn", "magnitude"):
+        _side = entry.get(_side_name) \
+            if type(entry) is dict else None
+        if _side is not None and (
+                type(_side) is not dict
+                or set(_side) - {"base_rate", "n", "bands"}):
+            return state
+        _bands = _side.get("bands") \
+            if type(_side) is dict else None
+        if type(_bands) is list and any(
+                type(b) is not dict or set(b) - {
+                    "band", "n", "mean_rank", "rate", "lift"}
+                for b in _bands):
+            return state
     side = entry.get(direction_word) \
         if type(entry) is dict else None
     side = side if type(side) is dict else {}
@@ -388,12 +422,15 @@ def forecast_block(*, ranks: Any, direction: int,
     # must not mint a vote from state that was revoked or
     # forged during the read.
     trust_snapshot = trust_for(book_view, horizon, word)
+    # Stamp snapshot BEFORE rank reads (round11): rank()
+    # flipping bar_time announced a fresh bar for stale
+    # ranks.
+    _bt_raw = getattr(ranks, "bar_time", None)
     try:
         dir_rank = _rank(ranks.rank(horizon, word))
         opp_rank = _rank(ranks.rank(horizon, opp))
     except Exception:  # noqa: BLE001 — absent, stated in block
         return block
-    _bt_raw = getattr(ranks, "bar_time", None)
     _bt = _bt_raw if type(_bt_raw) is str else ""
     # A stamp is a short ISO string; a 100k-char or exploding
     # __str__ bar_time crashed / flooded the journal (judge4b).
@@ -427,10 +464,12 @@ def forecast_block(*, ranks: Any, direction: int,
             and block["trust"] == "trusted" \
             and block["fresh_gate"] == "live":
         block["weighed"] = True
+        # Truncated, never rounded up (round11): rank 99.6
+        # printed "100" dressed a hair below the ceiling.
         block["text"] = (
-            f"forecast {word}@{horizon}h rank {dir_rank:.0f} "
-            f"vs {opp} {opp_rank:.0f} "
-            f"(pressure {block['move_pressure']:.0f}, "
+            f"forecast {word}@{horizon}h rank "
+            f"{int(dir_rank)} vs {opp} {int(opp_rank)} "
+            f"(pressure {int(block['move_pressure'])}, "
             f"trust {block['trust']})")
     return block
 
@@ -454,12 +493,18 @@ def merge_into_evidence(evidence: dict | None,
     or text do not agree with each other — the text merged
     into evidence must be exactly the text forecast_block
     would have written for those ranks."""
-    try:
-        evidence = copy.deepcopy(evidence) \
-            if type(evidence) is dict else {}
-    except Exception:  # noqa: BLE001 - uncopyable evidence
-        evidence = {}
-    if type(block) is not dict \
+    def _evidence_copy():
+        try:
+            return copy.deepcopy(evidence) \
+                if type(evidence) is dict else {}
+        except Exception:  # noqa: BLE001 - uncopyable
+            return {}
+
+    if type(block) is not dict or set(block) - {
+            "group", "horizon", "bar_time", "dir_rank",
+            "opp_rank", "move_pressure", "lean", "stance",
+            "trust", "direction", "weighed", "text", "fresh",
+            "fresh_gate", "fresh_gate_variant"} \
             or type(block.get("group")) is not str \
             or block.get("group") != GROUP \
             or block.get("weighed") is not True \
@@ -481,11 +526,11 @@ def merge_into_evidence(evidence: dict | None,
             or type(block.get("direction")) is not str \
             or block.get("direction") not in ("up", "dn") \
             or type(block.get("text")) is not str:
-        return evidence
+        return _evidence_copy()
     dir_rank, opp_rank = _rank(block.get("dir_rank")), \
         _rank(block.get("opp_rank"))
     if dir_rank is None or opp_rank is None:
-        return evidence
+        return _evidence_copy()
     if block["stance"] == "supporting":
         stance_ok = dir_rank >= STANCE_MIN_RANK \
             and dir_rank - opp_rank >= STANCE_MIN_LEAD
@@ -498,27 +543,28 @@ def merge_into_evidence(evidence: dict | None,
             or (block["stance"] == "supporting") != (dir_rank > opp_rank) \
             or lean is None \
             or abs(lean - round(dir_rank - opp_rank, 2)) > 1e-9:
-        return evidence
+        return _evidence_copy()
     match = _TEXT_RE.fullmatch(block["text"])
     if match is None:
-        return evidence
+        return _evidence_copy()
     word, h_s, dir_s, opp, opp_s, pressure_s = match.groups()
     # The text names the candidate direction first; a
     # supporting block carrying opposite-direction text voted
     # the wrong way in words while claiming support.
     if opp == word or word != block["direction"] \
             or int(h_s) != block["horizon"] \
-            or dir_s != f"{dir_rank:.0f}" \
-            or opp_s != f"{opp_rank:.0f}" \
-            or pressure_s != f"{pressure:.0f}":
-        return evidence
+            or dir_s != f"{int(dir_rank)}" \
+            or opp_s != f"{int(opp_rank)}" \
+            or pressure_s != f"{int(pressure)}":
+        return _evidence_copy()
     text = block["text"]
+    side = "supporting" if block["stance"] == "supporting" \
+        else "contradictory"
+    evidence = _evidence_copy()
     groups_in = evidence.get("evidence_groups")
     groups = dict(groups_in) if type(groups_in) is dict else {}
     groups[GROUP] = [text]
     evidence["evidence_groups"] = groups
-    side = "supporting" if block["stance"] == "supporting" \
-        else "contradictory"
     other = "contradictory" if side == "supporting" \
         else "supporting"
     other_in = evidence.get(other)

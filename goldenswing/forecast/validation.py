@@ -219,6 +219,13 @@ _SYNONYM_NORMS = {
     "shadowmode", "shadowoff", "gatepassed", "gatepass",
     "pass", "passed", "verdict", "graduated", "withinband",
     "passverdict", "promoted", "promotion",
+    # Round11 synonyms/compounds: production-ready dress is
+    # the same live claim beside the fields the guards read.
+    "production", "deployable", "authorized", "authorised",
+    "qualified", "eligible", "sanctioned", "livetrading",
+    "tradingenabled", "approvedforlive", "passedgate",
+    "gateok", "firmpass", "withinbands", "inband",
+    "bandpass", "enabled", "ready",
 }
 
 

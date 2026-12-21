@@ -78,6 +78,16 @@ def _parse_args(parser, argv):
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Exact argv snapshot (round11): a lying list subclass
+    # answered the duplicate check with one argv and the
+    # parser with another; bytes/str argv crashed/char-split.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return 2
+        argv = list(argv)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     if _duplicate_flag(argv, ('--journal', '--out', '--json')):
         print('duplicate flag — refusing',
@@ -148,8 +158,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         records, malformed = read_journal(args.journal)
-    except OSError as exc:
-        print(f"cannot read journal: {exc}", file=sys.stderr)
+    except OSError:
+        print("cannot read journal", file=sys.stderr)
         return 2
     if not records:
         print("journal contains no records — nothing to validate",
@@ -159,9 +169,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         try:
             print(json.dumps(result, indent=1, allow_nan=False))
-        except ValueError as exc:
-            print(f"result is not strict JSON: {exc}",
-                  file=sys.stderr)
+        except ValueError:
+            print("result is not strict JSON", file=sys.stderr)
             return 2
     else:
         report = render_markdown(result)
@@ -171,8 +180,8 @@ def main(argv: list[str] | None = None) -> int:
                 from goldenswing.forecast._guard import atomic_write_text
                 atomic_write_text(Path(args.out), report + "\n",
                                   refuse_parent_symlink=True)
-            except (OSError, ValueError) as exc:
-                print(f"cannot write report: {exc}", file=sys.stderr)
+            except (OSError, ValueError):
+                print("cannot write report", file=sys.stderr)
                 return 2
     return 0
 

@@ -136,8 +136,12 @@ _SECRET_RE = re.compile(
     r"|\bAIza[0-9A-Za-z_-]{20,}|\bBearer\s+\S+"
     r"|-----BEGIN|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\."
     r"|\b[\w-]*(?:api[-_]?key|secret|password|passwd|pwd|"
+    r"passphrase|private[-_ ]?key|access[-_ ]?key|"
     r"token|credential|session|cookie|auth)[\w-]*\s*[:=]\s*\S+"
-    r"|\b(?:password|passwd|pwd|secret|api[-_ ]?key)\s+is\s+\S+"
+    r"|\b(?:password|passwd|pwd|secret|passphrase|"
+    r"pass[-_ ]phrase|private[-_ ]?key|access[-_ ]?key|"
+    r"api[-_ ]?key)\s+is\s+\S+"
+    r"|\b(?:drowssap|esarhpssap|terces|nekot)\s*[:=]\s*\S+"
     r"|\b(?:Basic|Bearer)\s+[A-Za-z0-9+/=_-]{4,}"
     r"|\b[0-9a-fA-F]{48,}\b)")
 
@@ -151,11 +155,54 @@ def _secret_shaped(value) -> bool:
         return False
     if _SECRET_RE.search(value) is not None:
         return True
+    # Dressed credential nouns (round11): percent/HTML
+    # encoding, zero-width format chars inside the noun,
+    # leet substitutions, and separator dress
+    # (``pass-word:``, ``private key is``) are the same
+    # credential statement in a second spelling.
+    import html as _html
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+
+    variants = {value}
+    frontier = {value}
+    for _ in range(2):
+        decoded = set()
+        for text in frontier:
+            decoded.add(_unquote(text))
+            decoded.add(_html.unescape(text))
+            decoded.add("".join(
+                ch for ch in text
+                if _ud.category(ch) != "Cf"))
+        frontier = decoded - variants
+        variants |= decoded
+        if not frontier:
+            break
+    leet = str.maketrans({
+        "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+        "7": "t", "@": "a", "$": "s"})
+    for text in list(variants):
+        variants.add(text.translate(leet))
+    for text in variants:
+        if _SECRET_RE.search(text) is not None:
+            return True
+        compact = re.sub(r"[\s\-_]+", "", text.lower())
+        if re.search(
+                r"(?:password|passphrase|privatekey|"
+                r"accesskey|apikey|clientsecret)"
+                r"(?:is|:|=)\S+", compact):
+            return True
     # Encoded dress (round10): a base64/hex token that
     # decodes to a credential statement is that statement.
+    # Spaced chunks of one encoding are one token (round11).
     import base64
 
-    for token in re.findall(r"[A-Za-z0-9+/=_-]{12,}", value):
+    tokens = re.findall(r"[A-Za-z0-9+/=_-]{12,}", value)
+    compact_value = re.sub(r"\s+", "", value)
+    if len(compact_value) >= 12 and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact_value):
+        tokens.append(compact_value)
+    for token in tokens:
         candidates = []
         try:
             candidates.append(base64.b64decode(
@@ -184,7 +231,9 @@ def _fmt(value: float) -> str:
     a hair under the gate printed ``0.550`` beside the word
     below — boundary dressing.  Three decimals when exact
     there, more when the value needs them."""
-    text = f"{value:.6f}".rstrip("0")
+    # 12dp (round11): 6dp rounded a 7dp hair-under metric
+    # (0.5499999) up to the gate it failed, in print.
+    text = f"{value:.12f}".rstrip("0")
     whole, _, frac = text.partition(".")
     return f"{whole}.{frac.ljust(3, '0')}"
 
@@ -540,15 +589,66 @@ _TOKEN_SYNONYM = {
     "upward": "up", "upwards": "up", "long": "up",
     "short": "dn", "refusal": "refused", "return": "ret",
     "timestamp": "time", "voided": "void", "sample": "n",
+    # Direction dress (round11): bullish/bearish and kin
+    # state the same direction as up/dn.
+    "bullish": "up", "bull": "up", "upside": "up",
+    "buy": "up", "positive": "up",
+    "bearish": "dn", "bear": "dn", "downside": "dn",
+    "sell": "dn", "negative": "dn",
+    "ensemble": "ens", "auroc": "auc",
+    "win": "hit", "success": "hit", "strike": "hit",
+    "rejection": "refused",
 }
 _TOKEN_FILLER = {
     "value", "rank", "score", "metric", "measured",
     "measurement", "total", "overall", "gate", "stability",
     "calibration", "friction", "label", "outcome",
+    "probability", "prob",
 }
 _PHRASE_SYNONYM = {
     "expectedcalibrationerror": "ece",
     "calibrationerror": "ece",
+}
+# Whole-phrase metric synonyms (round11): a second name for
+# a measured quantity is a second statement of it, however
+# the producer spelled the first.  Values are sets: a count
+# phrase states whichever count the gate beside it states.
+_PHRASE_EXPANSIONS = {
+    "areaundercurve": {"auc"},
+    "cstatistic": {"auc"},
+    "concordance": {"auc"},
+    "calibrationgap": {"ece"},
+    "meancalibrationerror": {"ece"},
+    "reliabilityerror": {"ece"},
+    "calerror": {"ece"},
+    "accuracy": {"hitrate"},
+    "hitratio": {"hitrate"},
+    "refusalrate": {"refusedratio"},
+    "rejectionratio": {"refusedratio"},
+    "rejectionrate": {"refusedratio"},
+    "refusedrate": {"refusedratio"},
+    "combinedauc": {"pooledauc"},
+    "aggregateauc": {"pooledauc"},
+    "meanauc": {"pooledauc"},
+    "averageauc": {"pooledauc"},
+    "medianauc": {"pooledauc"},
+    "worstauc": {"pooledauc"},
+    "minauc": {"pooledauc"},
+    "maxauc": {"pooledauc"},
+    "holdoutsize": {"nholdout", "n"},
+    "holdoutcount": {"nholdout", "n"},
+    "holdoutrows": {"nholdout", "n"},
+    "samplesize": {"nholdout", "n", "nsignals"},
+    "nobservations": {"nholdout", "n", "nsignals"},
+    "observationcount": {"nholdout", "n", "nsignals"},
+    "rowcount": {"nholdout", "n", "nsignals"},
+}
+_COUNT_NORMS = {
+    "count", "observations", "observation", "rows", "size",
+}
+_COUNT_KNOWN = {
+    "n", "nholdout", "nsignals", "nrefused", "nfired",
+    "nhits", "nsurviving", "nup", "ndn",
 }
 
 
@@ -604,6 +704,26 @@ def _key_matches(key: str, known_norm: set) -> bool:
     for cand in _key_candidates(key):
         cand_norms.add(_PHRASE_SYNONYM.get(cand, cand))
     cand_norms |= {joined, "".join(reversed(tokens))}
+    expanded = set(cand_norms)
+    for cand in cand_norms:
+        expanded |= _PHRASE_EXPANSIONS.get(cand, set())
+        # Phrase synonyms inside a compound (round11):
+        # ``area_under_curve_dn`` is ``auc_dn``.
+        for phrase, plain in (
+                ("areaundercurve", "auc"),
+                ("cstatistic", "auc"),
+                ("concordance", "auc"),
+                ("auroc", "auc"),
+                ("bullish", "up"), ("bearish", "dn"),
+                ("upside", "up"), ("downside", "dn")):
+            if phrase in cand:
+                expanded.add(cand.replace(phrase, plain))
+    cand_norms = expanded
+    if cand_norms & _COUNT_NORMS \
+            and known_norm & _COUNT_KNOWN:
+        # A bare count word beside a stated count is that
+        # count stated again (round11).
+        return True
     for cand in cand_norms:
         if not cand:
             continue
@@ -956,6 +1076,7 @@ def _sanitize_chunk(chunk) -> dict:
                 and not any(word in (_metric_norm(key) or "")
                             for word in (
                                 "apikey", "secret", "password",
+                                "passphrase", "accesskey",
                                 "passwd", "pwd", "token",
                                 "credential", "session",
                                 "cookie", "authorization",

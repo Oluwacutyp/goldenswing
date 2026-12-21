@@ -73,6 +73,30 @@ TF_MINUTES = {"M1": 1.0, "M3": 3.0, "M5": 5.0, "M15": 15.0,
               "D1": 1440.0, "W1": 10080.0}
 
 
+def _splice_present(close, sound) -> bool:
+    """A foreign-scale segment spliced into the tape (round11):
+    gold never jumps 1.5x between adjacent bars; segments
+    other than the longest are another instrument."""
+    ok = sound & np.isfinite(close) & (close > 0)
+    idx = np.flatnonzero(ok)
+    if len(idx) < 3:
+        return False
+    vals = close[idx]
+    ratio = vals[1:] / vals[:-1]
+    jumps = np.flatnonzero((ratio > 1.5) | (ratio < 2.0 / 3.0))
+    if not len(jumps):
+        return False
+    # A splice is a SEGMENT (>=3 bars) of another tape; a 1-2
+    # bar spike is a bad tick / leak-probe poison inside gold
+    # scale (fixture-blessed, stamp-alignment) and the scale
+    # checks above already bound it.
+    bounds = np.concatenate([[0], jumps + 1, [len(idx)]])
+    sizes = np.diff(bounds)
+    home = int(np.argmax(sizes))
+    return bool(any(sizes[i] >= 3 for i in range(len(sizes))
+                    if i != home))
+
+
 def _exact_scalar(value) -> bool:
     return type(value) in (int, float) or (
         isinstance(value, (np.integer, np.floating))
@@ -149,10 +173,32 @@ def _respelled_tf(key) -> bool:
     for suffix in ("FRAME", "BARS", "BAR", "TF"):
         if compact.endswith(suffix) and len(compact) > len(suffix):
             compact = compact[:-len(suffix)]
-    return (norm in TF_MINUTES or norm in _TF_LEET
+    if key in TF_MINUTES:
+        return False
+    if (norm in TF_MINUTES or norm in _TF_LEET
             or compact in TF_MINUTES or compact in _TF_LEET
-            or compact in _TF_SYNONYMS) \
-        and key not in TF_MINUTES
+            or compact in _TF_SYNONYMS):
+        return True
+    # Round11 aliases that dropped a forecast TF silently:
+    # leading-zero ("H04", "M015"), minutes-as-M ("M60",
+    # "M240", "M1440"), hour-count ("H24", "H1h"), bare
+    # minutes ("60", "240") and compound-embedded tokens
+    # ("gold_h4", "H4x", "xH4"). Honest extra stack TFs
+    # (W1/M30/H12/MN1) are not forecast inputs and stay.
+    import re as _re
+    if _re.fullmatch(r"(M|H|D)0+\d+", compact):
+        return True
+    if compact in ("M60", "M240", "M1440", "H24", "H168",
+                   "60", "240", "1440", "5", "15"):
+        return True
+    if _re.fullmatch(r"(M5|M15|H1|H4|D1)H", compact):
+        return True
+    _known_extra = {"M1", "M2", "M3", "M4", "M6", "M10", "M12",
+                    "M20", "M30", "H2", "H3", "H6", "H8", "H12",
+                    "W1", "MN1"}
+    return compact not in _known_extra and any(
+        tok in compact
+        for tok in ("M15", "M5", "H1", "H4", "D1"))
 
 
 def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
@@ -387,6 +433,15 @@ def build_mtf_frame(frames: dict, *, as_of=None,
                 raise ValueError(
                     f"cannot build MTF frame: {tf} bar spacing "
                     f"{spacing:g}min is not the {tf} clock")
+        if "close" in frame.columns \
+                and frame["close"].dtype.kind in "fiu":
+            _closes = frame["close"].to_numpy(dtype=float)
+            if _splice_present(
+                    _closes, np.isfinite(_closes)):
+                # Foreign segment spliced mid-tape (round11):
+                # median/tail gold, features another instrument.
+                raise ValueError(
+                    f"cannot build MTF frame: {tf} foreign splice")
     base = pd.DataFrame(index=h1.sort_index().index)
     blocks = []
     for tf in MTF_TFS:

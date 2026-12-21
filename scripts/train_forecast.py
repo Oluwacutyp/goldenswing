@@ -149,6 +149,11 @@ def _validate_features(Xv, atr, columns=None) -> None:
                 or any(type(c) is not str
                        or not _re.fullmatch(
                            r"[a-z][a-z0-9_]*", c)
+                       or any(root in c.replace("_", "")
+                              for root in (
+                                  "live", "pass", "shadow",
+                                  "verdict", "approv",
+                                  "promot"))
                        for c in cols):
             raise ValueError("feature columns are duplicated/junk")
     # Lying-float elements claim feature values they do not
@@ -200,6 +205,63 @@ def _save_bundle(bundle: dict, out: Path) -> None:
         # Secret-bearing extras journal with the bundle
         # provenance (round9).
         raise ValueError("bundle has unknown fields")
+    # Metadata dress (round11): a secret in trained_through /
+    # definition / a feature name journals with provenance.
+    import re as _re
+    features = bundle.get("features")
+    if features is not None and (
+            type(features) is not list
+            or len(features) != len(set(features))
+            or any(type(c) is not str
+                   or not _re.fullmatch(r"[a-z][a-z0-9_]*", c)
+                   or any(root in c.replace("_", "")
+                          for root in ("live", "pass", "shadow",
+                                       "verdict", "approv",
+                                       "promot"))
+                   for c in features)):
+        raise ValueError("bundle features are junk")
+    trained = bundle.get("trained_through")
+    if trained is not None and (
+            type(trained) is not str
+            or not _re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}"
+                r"(\.\d+)?([+-]\d{2}:?\d{2}|Z)?", trained)):
+        raise ValueError("bundle trained_through is junk")
+    definition = bundle.get("definition")
+    if definition is not None and (
+            type(definition) is not str
+            or not _re.fullmatch(
+                r"big move = favourable excursion >= [\d.]+x "
+                r"ATR before adverse >= [\d.]+x ATR within "
+                r"\d+ H1 bars", definition)):
+        raise ValueError("bundle definition is junk")
+    base_rates = bundle.get("base_rates")
+    if base_rates is not None and (
+            type(base_rates) is not dict
+            or set(base_rates) - {"up", "dn"}
+            or any(type(v) not in (int, float)
+                   or not 0.0 <= float(v) <= 1.0
+                   for v in base_rates.values())):
+        raise ValueError("bundle base_rates are junk")
+    horizons = bundle.get("horizons")
+    if horizons is not None:
+        if type(horizons) is not dict or any(
+                type(h) is not int or h not in HORIZONS
+                for h in horizons):
+            raise ValueError("bundle horizons are junk")
+        for entry in horizons.values():
+            if type(entry) is not dict or set(entry) - {
+                    "models", "base_rates", "spec",
+                    "labelled_bars", "definition"}:
+                raise ValueError("bundle horizon entry is junk")
+            entry_def = entry.get("definition")
+            if entry_def is not None and (
+                    type(entry_def) is not str
+                    or not _re.fullmatch(
+                        r"big move = favourable excursion >= "
+                        r"[\d.]+x ATR before adverse >= [\d.]+x "
+                        r"ATR within \d+ H1 bars", entry_def)):
+                raise ValueError("bundle definition is junk")
     """Atomic bundle write: dump to a temp file in the same
     directory, then rename over the target.  A crash mid-dump
     used to leave a truncated model where the live bundle was."""
@@ -246,6 +308,16 @@ def _parse_args(parser, argv):
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Exact argv snapshot (round11): a lying list subclass
+    # answered the duplicate check with one argv and the
+    # parser with another; bytes/str argv crashed/char-split.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return 2
+        argv = list(argv)
     # argv used to be ignored: --help started training and
     # overwrote the live bundle.  argparse owns it now.
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -280,8 +352,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         check_output_path(out, refuse_parent_symlink=True)
-    except ValueError as exc:
-        print(f"--out {exc} — refusing", file=sys.stderr)
+    except ValueError:
+        print("--out refused", file=sys.stderr)
         return 2
     df = load_gold_h1()
     try:
@@ -331,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"h={h:>3}: trained on {e['labelled_bars']} labelled "
               f"bars; base rates up {e['base_rates']['up']:.3f} / "
               f"dn {e['base_rates']['dn']:.3f}")
-    print(f"saved -> {out}")
+    print("saved bundle")
     return 0
 
 

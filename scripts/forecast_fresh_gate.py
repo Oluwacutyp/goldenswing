@@ -56,57 +56,64 @@ A_END = pd.Timestamp("2026-10-20", tz="UTC")
 
 
 def _key_norms(key) -> set:
-    """Every identity a key claims (round9, local copy —
-    _guard.metric_norm is read-only this slice): plain,
-    percent/unicode-escape/base64/hex decoded, rot13 and
-    reversed spellings, each NFKC/casefolded with homoglyph
-    and leet substitutions folded, alphanumerics only.  An
-    encoded/leet sibling ("dXA=", "u%70", "1ive_a110wed",
-    a Cyrillic lookalike) is a second statement of the
-    field it encodes, not decoration beside it."""
+    """Every identity a key claims: plain, percent/unicode-
+    escape/HTML-entity/base64/hex decoded, rot13 and reversed
+    spellings, composed iteratively (round11: double-encoded
+    and reversed-encoded siblings decoded only once before),
+    each NFKC/casefolded with homoglyph and leet folded,
+    alphanumerics only."""
     if type(key) is not str or not key or len(key) > 256:
         return set()
     import base64 as _b64
     import codecs as _codecs
+    import html as _html
     import re as _re
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
-    candidates = {key}
-    decoded = key
-    for _ in range(3):
-        nxt = _unquote(decoded)
-        if nxt == decoded:
-            break
-        decoded = nxt
-        candidates.add(decoded)
-    if "\\u" in key or "\\x" in key:
-        try:
-            candidates.add(
-                key.encode("utf-8").decode("unicode_escape"))
-        except (UnicodeDecodeError, ValueError):
-            pass
-    compact = key.strip()
-    if len(compact) >= 4 and _re.fullmatch(
-            r"[A-Za-z0-9+/=_-]+", compact):
-        padded = compact + "=" * (-len(compact) % 4)
-        for decoder in (_b64.b64decode, _b64.urlsafe_b64decode):
+
+    def _decoded(text):
+        out = {_unquote(text), _html.unescape(text),
+               _codecs.decode(text, "rot_13"), text[::-1]}
+        if "\\u" in text or "\\x" in text:
             try:
-                raw = decoder(padded, validate=False)
-                text = raw.decode("utf-8")
-            except Exception:  # noqa: BLE001,S112 — not encoded
-                continue
-            if text.isprintable():
-                candidates.add(text)
-    if len(compact) >= 4 and len(compact) % 2 == 0 \
-            and _re.fullmatch(r"[0-9a-fA-F]+", compact):
-        try:
-            text = bytes.fromhex(compact).decode("utf-8")
-            if text.isprintable():
-                candidates.add(text)
-        except (UnicodeDecodeError, ValueError):
-            pass
-    candidates.add(_codecs.decode(key, "rot_13"))
-    candidates.add(key[::-1])
+                out.add(text.encode("utf-8").decode(
+                    "unicode_escape"))
+            except (UnicodeDecodeError, ValueError):
+                pass
+        compact = text.strip()
+        if len(compact) >= 4 and _re.fullmatch(
+                r"[A-Za-z0-9+/=_-]+", compact):
+            padded = compact + "=" * (-len(compact) % 4)
+            for decoder in (_b64.b64decode,
+                            _b64.urlsafe_b64decode):
+                try:
+                    raw = decoder(padded, validate=False)
+                    plain = raw.decode("utf-8")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if plain.isprintable():
+                    out.add(plain)
+        if len(compact) >= 4 and len(compact) % 2 == 0 \
+                and _re.fullmatch(r"[0-9a-fA-F]+", compact):
+            try:
+                plain = bytes.fromhex(compact).decode("utf-8")
+                if plain.isprintable():
+                    out.add(plain)
+            except (UnicodeDecodeError, ValueError):
+                pass
+        return {t for t in out if t and len(t) <= 256}
+
+    candidates = {key}
+    frontier = {key}
+    for _ in range(3):
+        nxt = set()
+        for text in frontier:
+            nxt |= _decoded(text)
+        nxt -= candidates
+        if not nxt or len(candidates) > 64:
+            break
+        candidates |= nxt
+        frontier = nxt
     confusable = {
         "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
         "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
@@ -114,8 +121,6 @@ def _key_norms(key) -> set:
         "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
         "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
         "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
-        # Small-caps dress (round10): ᴘᴀꜱꜱ / ᴜᴘ / ʟɪᴠᴇ are
-        # PASS / UP / LIVE in a second alphabet.
         "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
         "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
         "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
@@ -135,7 +140,6 @@ def _key_norms(key) -> set:
         if norm:
             out.add(norm)
     return out
-
 
 def _respelled_key(key, known) -> bool:
     """True when ``key`` is not an exact known field but
@@ -247,6 +251,35 @@ def _check_cadence(df, tf, name):
                 f"not {tf}")
     return df
 
+
+def _open_no_follow(path):
+    """Descriptor-relative open refusing every symlink
+    component (round11 ancestor-swap race)."""
+    absolute = Path(path).absolute()
+    parts = absolute.parts
+    fd = os.open(parts[0], os.O_RDONLY
+                 | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in parts[1:-1]:
+            nxt = os.open(
+                part,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        leaf = os.open(
+            parts[-1],
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=fd)
+        os.close(fd)
+        return leaf
+    except BaseException:
+        os.close(fd)
+        raise
+
 def load_frames() -> dict:
     frames = {}
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
@@ -260,9 +293,7 @@ def load_frames() -> dict:
         # Read the opened descriptor (TOCTOU, intel7c):
         # a path swapped after the link check cannot
         # redirect the measurement to another export.
-        _fd = os.open(path, os.O_RDONLY
-                      | getattr(os, "O_NOFOLLOW", 0)
-                      | getattr(os, "O_NONBLOCK", 0))
+        _fd = _open_no_follow(path)
         try:
             import stat as _st2
             _fst = os.fstat(_fd)
@@ -421,8 +452,17 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
     _synonym_cols = {
         "islive", "golive", "live", "approved", "cleared",
         "shadowmode", "gatepassed", "pass", "verdict",
-        "graduated", "promoted"}
-    if any(_key_norms(c) & _synonym_cols for c in X.columns):
+        "graduated", "promoted", "passes", "verdicts",
+        "promotions", "approvals", "gatepasses", "livevotes",
+        "islivenow", "allowedlive", "shadowdisabled",
+        "noshadow", "unblocked", "enabled", "tradable",
+        "bullish", "bearish", "longs", "shorts", "upranks"}
+    _roots = ("live", "pass", "shadow", "verdict", "approv",
+              "promot", "graduat", "tradable", "bullish",
+              "bearish", "unblocked", "enabled")
+    if any(norm in _synonym_cols
+           or any(root in norm for root in _roots)
+           for c in X.columns for norm in _key_norms(c)):
         raise ValueError("measure: X is not a clean numeric frame")
     _col_norms = [_key_norms(c) for c in X.columns]
     if any(not norms for norms in _col_norms) or any(
@@ -697,6 +737,9 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
     """JSON-safe copy: non-finite floats become None, numpy
     scalars become plain, cycles/depth bombs become None
     instead of a RecursionError at write time."""
+    if _depth == 0:
+        return _downgrade_contradictions(
+            _json_safe(obj, _seen, 1, _key))
     if _depth > 50:
         return None
     if type(obj) is bool:
@@ -798,6 +841,62 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
 
 
 
+
+def _downgrade_contradictions(obj):
+    """A manifest never states a live PASS its own fields
+    contradict (round11): live_allowed beside status=blocked,
+    blockers, a non-PASS gate, or entry metrics below the
+    gate floors is downgraded in the written file."""
+    if type(obj) is dict:
+        for value in obj.values():
+            _downgrade_contradictions(value)
+        if obj.get("live_allowed") is True:
+            blockers = obj.get("blockers")
+            gates = obj.get("gates")
+            bad = (
+                ("status" in obj and obj.get("status") != "live")
+                or (type(blockers) is list and bool(blockers))
+                or (type(gates) is dict and bool(gates) and any(
+                    type(g) is not dict
+                    or g.get("verdict") != "PASS"
+                    for g in gates.values())))
+            if bad:
+                obj["live_allowed"] = False
+                if "status" in obj:
+                    obj["status"] = "blocked"
+        verdict = obj.get("verdict")
+        if type(verdict) is dict \
+                and verdict.get("live_allowed") is True:
+            auc_up, auc_dn = obj.get("auc_up"), obj.get("auc_dn")
+            ece_up, hit = obj.get("ece_up"), obj.get("hit_rate")
+            if (type(auc_up) in (int, float) and auc_up < 0.55) \
+                    or (type(auc_dn) in (int, float)
+                        and auc_dn < 0.55) \
+                    or (type(ece_up) in (int, float)
+                        and ece_up > 0.10) \
+                    or (type(hit) in (int, float)
+                        and hit <= 0.50):
+                verdict["live_allowed"] = False
+                if "status" in verdict:
+                    verdict["status"] = "blocked"
+        variants = obj.get("variants")
+        live_variant = obj.get("live_variant")
+        if obj.get("live_allowed") is True \
+                and type(variants) is dict \
+                and type(live_variant) is str:
+            entry = variants.get(live_variant)
+            entry_verdict = entry.get("verdict") \
+                if type(entry) is dict else None
+            if type(entry_verdict) is not dict \
+                    or entry_verdict.get("live_allowed") is not True:
+                obj["live_allowed"] = False
+                if "status" in obj:
+                    obj["status"] = "blocked"
+    elif type(obj) is list:
+        for value in obj:
+            _downgrade_contradictions(value)
+    return obj
+
 class _OnceAction(argparse.Action):
     """Duplicate flag refusal (scripts7a): argparse last-wins
     silently replaced the first stated destination/window, and
@@ -871,6 +970,16 @@ def _parse_args(parser, argv):
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Exact argv snapshot (round11): a lying list subclass
+    # answered the duplicate check with one argv and the
+    # parser with another; bytes/str argv crashed/char-split.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return 2
+        argv = list(argv)
     if _duplicate_flag(argv, ('--out',)):
         print('duplicate flag — refusing', file=sys.stderr)
         return 2
@@ -898,7 +1007,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.out is not None and (args.out.is_symlink()
                                   or any(a.is_symlink() for a in
-                                         args.out.parents)
+                                         args.out.absolute().parents)
                                   or (args.out.exists()
                                       and not args.out.is_file())):
         print("--out is a symlink/FIFO (or under a symlinked "
@@ -906,8 +1015,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         frames = load_frames()
-    except (OSError, ValueError, KeyError) as exc:
-        print(f"cannot load export frames: {exc}", file=sys.stderr)
+    except (OSError, ValueError, KeyError):
+        print("cannot load export frames", file=sys.stderr)
         return 2
     X = build_mtf_frame(frames)  # open-stamped stack convention
     print(f"MTF frame: {len(X)} rows {X.index.min()} .. "
@@ -954,7 +1063,17 @@ def main(argv: list[str] | None = None) -> int:
         X, y_up, y_dn, atr_row, spread_row,
         exp_train, b_mask, "B_expanding")
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
+        if any(a.is_symlink() for a in
+               args.out.absolute().parents):
+            print("--out under a symlinked directory — "
+                  "refusing", file=sys.stderr)
+            return 2
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            print("cannot create report directory",
+                  file=sys.stderr)
+            return 2
         from goldenswing.forecast._guard import atomic_write_text
         try:
             atomic_write_text(
@@ -962,11 +1081,10 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(_json_safe(results), indent=2,
                            allow_nan=False),
                 refuse_parent_symlink=True)
-        except (OSError, ValueError) as exc:
-            print(f"cannot write report: {exc}",
-                  file=sys.stderr)
+        except (OSError, ValueError):
+            print("cannot write report", file=sys.stderr)
             return 2
-        print(f"wrote {args.out}")
+        print("wrote report")
     return 0
 
 

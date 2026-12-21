@@ -86,6 +86,16 @@ def _parse_args(parser, argv):
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Exact argv snapshot (round11): a lying list subclass
+    # answered the duplicate check with one argv and the
+    # parser with another; bytes/str argv crashed/char-split.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return 2
+        argv = list(argv)
     if _duplicate_flag(argv, ('--refresh-data', '--out')):
         print('duplicate flag — refusing', file=sys.stderr)
         return 2
@@ -122,10 +132,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         check_output_path(out, refuse_parent_symlink=True)
-    except ValueError as exc:
+    except ValueError:
         # Symlink/FIFO/non-regular --out silently redirected or
         # blocked the write; there was no --out escape.
-        print(f"--out {exc} — refusing", file=sys.stderr)
+        print("--out refused", file=sys.stderr)
         return 2
     if args.refresh_data:
         from goldenswing.backtest.data import fetch_gold_h1
@@ -136,11 +146,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         atomic_write_text(out, report,
                           refuse_parent_symlink=True)
-    except (OSError, ValueError) as exc:
-        print(f"cannot write report: {exc}", file=sys.stderr)
+    except (OSError, ValueError):
+        print("cannot write report", file=sys.stderr)
         return 2
     print(report)
-    print(f"[written to {out}]")
+    print("[written]")
     return 0
 
 

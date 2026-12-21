@@ -124,6 +124,15 @@ class HorizonScores:
                     if v.dtype.kind in "fiu" else np.full(
                         v.shape, np.nan)
             raw = np.asarray(v)
+            if raw.dtype == np.longdouble and np.isfinite(
+                    raw).any():
+                # Longdouble hair past the bound rounds back
+                # inside it in float64 (round11).
+                _b = 1.0 if name.startswith("prob") else 100.0
+                _f = raw[np.isfinite(raw)]
+                if (_f < 0).any() or (_f > _b).any():
+                    raise ValueError(
+                        "HorizonScores series out of range")
             if raw.dtype.kind not in "fiu":
                 # Bool/string/lying-object cells are absent,
                 # never coerced through __float__ claims.

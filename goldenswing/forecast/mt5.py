@@ -49,57 +49,64 @@ from .mtf import (
 
 
 def _key_norms(key) -> set:
-    """Every identity a key claims (round9, local copy —
-    _guard.metric_norm is read-only this slice): plain,
-    percent/unicode-escape/base64/hex decoded, rot13 and
-    reversed spellings, each NFKC/casefolded with homoglyph
-    and leet substitutions folded, alphanumerics only.  An
-    encoded/leet sibling ("dXA=", "u%70", "1ive_a110wed",
-    a Cyrillic lookalike) is a second statement of the
-    field it encodes, not decoration beside it."""
+    """Every identity a key claims: plain, percent/unicode-
+    escape/HTML-entity/base64/hex decoded, rot13 and reversed
+    spellings, composed iteratively (round11: double-encoded
+    and reversed-encoded siblings decoded only once before),
+    each NFKC/casefolded with homoglyph and leet folded,
+    alphanumerics only."""
     if type(key) is not str or not key or len(key) > 256:
         return set()
     import base64 as _b64
     import codecs as _codecs
+    import html as _html
     import re as _re
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
-    candidates = {key}
-    decoded = key
-    for _ in range(3):
-        nxt = _unquote(decoded)
-        if nxt == decoded:
-            break
-        decoded = nxt
-        candidates.add(decoded)
-    if "\\u" in key or "\\x" in key:
-        try:
-            candidates.add(
-                key.encode("utf-8").decode("unicode_escape"))
-        except (UnicodeDecodeError, ValueError):
-            pass
-    compact = key.strip()
-    if len(compact) >= 4 and _re.fullmatch(
-            r"[A-Za-z0-9+/=_-]+", compact):
-        padded = compact + "=" * (-len(compact) % 4)
-        for decoder in (_b64.b64decode, _b64.urlsafe_b64decode):
+
+    def _decoded(text):
+        out = {_unquote(text), _html.unescape(text),
+               _codecs.decode(text, "rot_13"), text[::-1]}
+        if "\\u" in text or "\\x" in text:
             try:
-                raw = decoder(padded, validate=False)
-                text = raw.decode("utf-8")
-            except Exception:  # noqa: BLE001,S112 — not encoded
-                continue
-            if text.isprintable():
-                candidates.add(text)
-    if len(compact) >= 4 and len(compact) % 2 == 0 \
-            and _re.fullmatch(r"[0-9a-fA-F]+", compact):
-        try:
-            text = bytes.fromhex(compact).decode("utf-8")
-            if text.isprintable():
-                candidates.add(text)
-        except (UnicodeDecodeError, ValueError):
-            pass
-    candidates.add(_codecs.decode(key, "rot_13"))
-    candidates.add(key[::-1])
+                out.add(text.encode("utf-8").decode(
+                    "unicode_escape"))
+            except (UnicodeDecodeError, ValueError):
+                pass
+        compact = text.strip()
+        if len(compact) >= 4 and _re.fullmatch(
+                r"[A-Za-z0-9+/=_-]+", compact):
+            padded = compact + "=" * (-len(compact) % 4)
+            for decoder in (_b64.b64decode,
+                            _b64.urlsafe_b64decode):
+                try:
+                    raw = decoder(padded, validate=False)
+                    plain = raw.decode("utf-8")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if plain.isprintable():
+                    out.add(plain)
+        if len(compact) >= 4 and len(compact) % 2 == 0 \
+                and _re.fullmatch(r"[0-9a-fA-F]+", compact):
+            try:
+                plain = bytes.fromhex(compact).decode("utf-8")
+                if plain.isprintable():
+                    out.add(plain)
+            except (UnicodeDecodeError, ValueError):
+                pass
+        return {t for t in out if t and len(t) <= 256}
+
+    candidates = {key}
+    frontier = {key}
+    for _ in range(3):
+        nxt = set()
+        for text in frontier:
+            nxt |= _decoded(text)
+        nxt -= candidates
+        if not nxt or len(candidates) > 64:
+            break
+        candidates |= nxt
+        frontier = nxt
     confusable = {
         "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
         "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
@@ -107,8 +114,6 @@ def _key_norms(key) -> set:
         "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
         "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
         "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
-        # Small-caps dress (round10): ᴘᴀꜱꜱ / ᴜᴘ / ʟɪᴠᴇ are
-        # PASS / UP / LIVE in a second alphabet.
         "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
         "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
         "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
@@ -129,7 +134,6 @@ def _key_norms(key) -> set:
             out.add(norm)
     return out
 
-
 def _respelled_key(key, known) -> bool:
     """True when ``key`` is not an exact known field but
     claims a known field's identity under any respelling."""
@@ -147,7 +151,28 @@ _SYNONYM_NORMS = {
     "pass", "passed", "verdict", "graduated", "withinband",
     "passverdict", "promoted", "promotion", "long", "short",
     "uprank", "dnrank", "downrank",
+    # Plural / compound / reversed-order dress (round11):
+    "passes", "verdicts", "promotions", "approvals",
+    "gatepasses", "livevotes", "islivenow", "allowedlive",
+    "liveallowed", "shadowdisabled", "noshadow", "unblocked",
+    "enabled", "active", "tradable", "tradeable", "bullish",
+    "bearish", "buy", "sell", "buys", "sells", "longs",
+    "shorts", "upranks", "dnranks", "downranks", "weighed",
+    "weigheds", "trusted", "vote", "votes",
 }
+# Compound roots: a key carrying one anywhere ("is_live_now",
+# "allowed_live", "gate_passes", "shadow_disabled") states
+# the claim in compound dress, not decoration.
+_SYNONYM_ROOTS = (
+    "live", "pass", "shadow", "verdict", "approv", "promot",
+    "cleared", "graduat", "tradable", "tradeable", "bullish",
+    "bearish", "weighed", "unblocked", "enabled")
+
+
+def _synonym_key(key) -> bool:
+    return any(norm in _SYNONYM_NORMS
+               or any(root in norm for root in _SYNONYM_ROOTS)
+               for norm in _key_norms(key))
 
 
 def _synonym_extra(block, known=()) -> bool:
@@ -155,7 +180,7 @@ def _synonym_extra(block, known=()) -> bool:
         return False
     return any(
         not (type(k) is str and k in known)
-        and bool(_key_norms(k) & _SYNONYM_NORMS)
+        and _synonym_key(k)
         for k in block)
 
 def _exact_num(value):
@@ -244,8 +269,15 @@ class ForecastRanks:
             return float("nan")
         if _synonym_extra(self.ranks):
             return float("nan")
+        # Closed ranks shape (round11): an arbitrary extra
+        # key beside the horizons is a second statement.
+        if any(not ((type(k) is int and k in HORIZONS)
+                    or (type(k) is str and k in {
+                        str(h) for h in HORIZONS}))
+               for k in self.ranks):
+            return float("nan")
         pair = self.ranks.get(claims[0])
-        if type(pair) is not dict:
+        if type(pair) is not dict or set(pair) - {"up", "dn"}:
             return float("nan")
         for k in pair:
             if _respelled_key(k, {"up", "dn"}):
@@ -303,8 +335,15 @@ def format_forecast_alert(ranks: ForecastRanks,
     parts = []
     seen_h = set()
     snap: dict[tuple[int, str], float | None] = {}
-    horizons = ranks.horizons if type(ranks.horizons) in (
-        tuple, list) else ()
+    # Snapshot stamp/close/horizons/headline BEFORE rank
+    # reads (round11): a ranks object flipping them inside
+    # rank() announced a different bar than it crossed.
+    _bar_time = getattr(ranks, "bar_time", None)
+    _close = getattr(ranks, "close", None)
+    horizons = tuple(ranks.horizons) if type(
+        ranks.horizons) in (tuple, list) else ()
+    if type(headline) in (tuple, list):
+        headline = tuple(headline)
     for h in horizons:
         if type(h) is not int or h not in HORIZONS \
                 or h in seen_h:
@@ -359,10 +398,10 @@ def format_forecast_alert(ranks: ForecastRanks,
         f"{top[0].upper()} "
         f"@{_horizon_label(top[1])}" if top else "no gating rank above threshold"
     )
-    close_v = _exact_num(ranks.close)
+    close_v = _exact_num(_close)
     if close_v is not None and not 0.01 <= close_v <= 1e6:
         close_v = None
-    stamp = _clean_stamp(ranks.bar_time) or "—"
+    stamp = _clean_stamp(_bar_time) or "—"
     head = (
         f"XAUUSD {close_v:,.1f} @ {stamp}"
         if close_v is not None and close_v > 0
@@ -373,6 +412,35 @@ def format_forecast_alert(ranks: ForecastRanks,
         + " · ".join(parts)
         + "\nRanks, not probabilities: uncalibrated ensemble scores."
     )
+
+
+def _open_no_follow(path: Path) -> int:
+    """Open a regular-file path refusing every symlink
+    component, descriptor-relative (no check/open race)."""
+    absolute = path.absolute()
+    parts = absolute.parts
+    fd = os.open(parts[0], os.O_RDONLY
+                 | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in parts[1:-1]:
+            nxt = os.open(
+                part,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        leaf = os.open(
+            parts[-1],
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=fd)
+        os.close(fd)
+        return leaf
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 @dataclass
@@ -425,20 +493,18 @@ class MT5Forecaster:
                 and type(self.bundle_path).__module__ == "pathlib"):
             return None, "no forecaster bundle configured"
         path = Path(self.bundle_path)
-        # Link/ancestor-link refusal + load from the opened
-        # descriptor (TOCTOU, intel7c): a path swapped
-        # between check and load cannot redirect the
-        # unpickle, and the cache key is the file identity,
-        # not mtime alone.
-        if any(a.is_symlink() for a in path.absolute().parents):
-            return None, "forecaster bundle is a link — refused"
-        if path.is_symlink():
-            return None, "forecaster bundle is a link — refused"
+        # Descriptor-relative traversal (round11): every
+        # ancestor component is opened O_NOFOLLOW from its
+        # parent descriptor, so an ancestor swapped for a
+        # symlink between check and load cannot redirect
+        # the unpickle; the cache key is file identity.
         try:
-            fd = os.open(path,
-                         os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_NONBLOCK", 0))
-        except OSError:
+            fd = _open_no_follow(path)
+        except OSError as exc:
+            import errno as _errno
+            if exc.errno in (_errno.ELOOP, _errno.ENOTDIR):
+                return None, ("forecaster bundle is a link "
+                              "— refused")
             return None, "no forecaster bundle"
         try:
             st = os.fstat(fd)
@@ -508,6 +574,7 @@ class MT5Forecaster:
             if self._training:
                 return None, "training already running"
             self._training = True
+        _bundle_path = self.bundle_path
         handed_off = False
         try:
             h1 = frames.get("H1") \
@@ -528,7 +595,7 @@ class MT5Forecaster:
             # on top of the scoring load.
             bundle, _bundle_note = self._load_bundle()
             need, reason = needs_training(
-                self.bundle_path, h1, bundle=bundle)
+                _bundle_path, h1, bundle=bundle)
             if not need:
                 return None, f"bundle current: {reason}"
             handed_off = True
@@ -543,12 +610,17 @@ class MT5Forecaster:
         # outcome the tick thread has not journaled yet.
         with self._train_lock:
             self._train_result = None
-        frames_copy = dict(frames)
+        # Deep copies: the caller mutating a frame while the
+        # trainer runs trained on a tape that never existed.
+        frames_copy = {
+            k: (v.copy(deep=True)
+                if type(v) is pd.DataFrame else v)
+            for k, v in frames.items()}
 
         def _run() -> None:
             try:
                 summary = train_from_frames(
-                    frames_copy, self.bundle_path)
+                    frames_copy, _bundle_path)
                 stamp = _clean_stamp(
                     summary.get("trained_through"))
                 result = (True, f"trained through {stamp}")
@@ -573,7 +645,8 @@ class MT5Forecaster:
             with self._train_lock:
                 self._training = False
                 self._train_result = (
-                    False, f"training failed to start: {exc}")
+                    False, ("training failed to start: "
+                            f"{type(exc).__name__}"))
             return None, ("training failed to start: "
                           f"{type(exc).__name__}")
         return thread, f"training started: {reason}"
@@ -597,6 +670,11 @@ class MT5Forecaster:
         _bar_time = getattr(ranks, "bar_time", None)
         _close = getattr(ranks, "close", None)
         _horizons_attr = getattr(ranks, "horizons", None)
+        if type(_horizons_attr) in (tuple, list):
+            _horizons_attr = tuple(_horizons_attr)
+        # Crossing state snapshot (round11): rank() flipping
+        # _above mid-read suppressed/fabricated a crossing.
+        _above_snapshot = dict(self._above)
         crossed: list[tuple[str, int, float]] = []
         snapshot: dict[int, dict[str, float]] = {}
         for h in ALERT_HORIZONS:
@@ -615,7 +693,8 @@ class MT5Forecaster:
                 r = pair[direction]
                 r = r if r is not None else float("nan")
                 is_above = bool(np.isfinite(r) and r >= threshold)
-                was_above = self._above.get((direction, h), False)
+                was_above = _above_snapshot.get(
+                    (direction, h), False)
                 self._above[(direction, h)] = is_above
                 if is_above and not was_above:
                     crossed.append((direction, h, float(r)))
@@ -722,8 +801,14 @@ class MT5Forecaster:
         note = f"{note} (scored in {_scored_s:.2f}s)"
         bundle, _bundle_note = self._load_bundle()
         meta = bundle if type(bundle) is dict else {}
-        horizons = ranks.horizons if type(ranks.horizons) in (
-            tuple, list) else ()
+        # Snapshot before rank reads (round11): rank()
+        # flipping close/horizons/meta journaled a different
+        # bar than the one scored.
+        _close = getattr(ranks, "close", None)
+        _meta = {k: meta.get(k) for k in (
+            "version", "feature_set", "trained_through")}
+        horizons = tuple(ranks.horizons) if type(
+            ranks.horizons) in (tuple, list) else ()
         horizon_ranks = {
             str(h): {"up": _exact_rank(ranks.rank(h, "up")),
                      "dn": _exact_rank(ranks.rank(h, "dn"))}
@@ -731,9 +816,9 @@ class MT5Forecaster:
             if type(h) is int and h in HORIZONS}
         record = {
             "bar_time": _clean_stamp(bar_time),
-            "close": (_exact_num(ranks.close)
-                      if _exact_num(ranks.close) is not None
-                      and 0.01 <= _exact_num(ranks.close) <= 1e6
+            "close": (_exact_num(_close)
+                      if _exact_num(_close) is not None
+                      and 0.01 <= _exact_num(_close) <= 1e6
                       else None),
             "horizons": horizon_ranks,
             # E2: the large-move read as its own journaled fact —
@@ -741,11 +826,11 @@ class MT5Forecaster:
             # derived from the same ranks (see calibration.py).
             "magnitude": magnitude_block(horizon_ranks),
             "model_version": _clean_meta(
-                meta.get("version"), (BUNDLE_VERSION,)),
+                _meta.get("version"), (BUNDLE_VERSION,)),
             "feature_set": _clean_meta(
-                meta.get("feature_set"), (FEATURE_SET,)),
+                _meta.get("feature_set"), (FEATURE_SET,)),
             "trained_through": _clean_stamp(
-                meta.get("trained_through")),
+                _meta.get("trained_through")),
             "alert_fired": text is not None,
             "note": note,
         }
@@ -760,6 +845,21 @@ class MT5Forecaster:
         bundle, note = self._load_bundle()
         ready = bundle is not None
         meta = bundle if type(bundle) is dict else {}
+        # Snapshot meta/self state before rank reads
+        # (round11): rank() flipping them mid-status
+        # rendered provenance that was never loaded.
+        meta = dict(meta)
+        if type(meta.get("horizons")) is dict:
+            meta["horizons"] = {
+                k: (dict(v) if type(v) is dict else v)
+                for k, v in meta["horizons"].items()}
+        if type(meta.get("validation")) is dict:
+            meta["validation"] = dict(meta["validation"])
+        _bundle_path = self.bundle_path
+        _last_error = self._last_error
+        _training = self._training
+        _train_result = self._train_result
+        _threshold = self.threshold
         last_eval = None
         if self._last_evaluation is not None:
             bar_time, ranks = self._last_evaluation
@@ -782,13 +882,13 @@ class MT5Forecaster:
             # the configured path rendered verbatim on
             # /status; only a plain path shape states.
             "bundle_path": (
-                str(self.bundle_path)
-                if (type(self.bundle_path) is str
-                    or type(self.bundle_path).__module__
+                str(_bundle_path)
+                if (type(_bundle_path) is str
+                    or type(_bundle_path).__module__
                     == "pathlib")
                 and re.fullmatch(
                     r"[A-Za-z0-9_./-]+",
-                    str(self.bundle_path))
+                    str(_bundle_path))
                 else None),
             "model_loaded": ready,
             "version": _clean_meta(
@@ -824,8 +924,8 @@ class MT5Forecaster:
             "last_evaluation": last_eval,
             # Closed producer sentences only (round10): a
             # printable secret compound is not an error.
-            "last_error": (self._last_error
-                           if type(self._last_error) is str
+            "last_error": (_last_error
+                           if type(_last_error) is str
                            and re.fullmatch(
                                r"(no forecaster bundle.*|"
                                r"forecaster bundle.*|"
@@ -835,21 +935,21 @@ class MT5Forecaster:
                                r"invalid alert threshold.*|"
                                r"no new threshold crossing|"
                                r"forecast alert)",
-                               self._last_error)
+                               _last_error)
                            else None),
-            "training_running": self._training,
+            "training_running": _training,
             "last_train_result": (
-                self._train_result
-                if type(self._train_result) is tuple
-                and len(self._train_result) == 2
-                and type(self._train_result[0]) is bool
-                and type(self._train_result[1]) is str
+                _train_result
+                if type(_train_result) is tuple
+                and len(_train_result) == 2
+                and type(_train_result[0]) is bool
+                and type(_train_result[1]) is str
                 and re.fullmatch(
                     r"(trained through [0-9T:+-]+|"
                     r"training failed( to start)?: "
                     r"[A-Za-z]+)",
-                    self._train_result[1])
+                    _train_result[1])
                 else None),
             "alerts_enabled": ready,
-            "threshold": _exact_rank(self.threshold),
+            "threshold": _exact_rank(_threshold),
         }

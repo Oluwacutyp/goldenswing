@@ -69,57 +69,64 @@ VARIANTS = (
 
 
 def _key_norms(key) -> set:
-    """Every identity a key claims (round9, local copy —
-    _guard.metric_norm is read-only this slice): plain,
-    percent/unicode-escape/base64/hex decoded, rot13 and
-    reversed spellings, each NFKC/casefolded with homoglyph
-    and leet substitutions folded, alphanumerics only.  An
-    encoded/leet sibling ("dXA=", "u%70", "1ive_a110wed",
-    a Cyrillic lookalike) is a second statement of the
-    field it encodes, not decoration beside it."""
+    """Every identity a key claims: plain, percent/unicode-
+    escape/HTML-entity/base64/hex decoded, rot13 and reversed
+    spellings, composed iteratively (round11: double-encoded
+    and reversed-encoded siblings decoded only once before),
+    each NFKC/casefolded with homoglyph and leet folded,
+    alphanumerics only."""
     if type(key) is not str or not key or len(key) > 256:
         return set()
     import base64 as _b64
     import codecs as _codecs
+    import html as _html
     import re as _re
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
-    candidates = {key}
-    decoded = key
-    for _ in range(3):
-        nxt = _unquote(decoded)
-        if nxt == decoded:
-            break
-        decoded = nxt
-        candidates.add(decoded)
-    if "\\u" in key or "\\x" in key:
-        try:
-            candidates.add(
-                key.encode("utf-8").decode("unicode_escape"))
-        except (UnicodeDecodeError, ValueError):
-            pass
-    compact = key.strip()
-    if len(compact) >= 4 and _re.fullmatch(
-            r"[A-Za-z0-9+/=_-]+", compact):
-        padded = compact + "=" * (-len(compact) % 4)
-        for decoder in (_b64.b64decode, _b64.urlsafe_b64decode):
+
+    def _decoded(text):
+        out = {_unquote(text), _html.unescape(text),
+               _codecs.decode(text, "rot_13"), text[::-1]}
+        if "\\u" in text or "\\x" in text:
             try:
-                raw = decoder(padded, validate=False)
-                text = raw.decode("utf-8")
-            except Exception:  # noqa: BLE001,S112 — not encoded
-                continue
-            if text.isprintable():
-                candidates.add(text)
-    if len(compact) >= 4 and len(compact) % 2 == 0 \
-            and _re.fullmatch(r"[0-9a-fA-F]+", compact):
-        try:
-            text = bytes.fromhex(compact).decode("utf-8")
-            if text.isprintable():
-                candidates.add(text)
-        except (UnicodeDecodeError, ValueError):
-            pass
-    candidates.add(_codecs.decode(key, "rot_13"))
-    candidates.add(key[::-1])
+                out.add(text.encode("utf-8").decode(
+                    "unicode_escape"))
+            except (UnicodeDecodeError, ValueError):
+                pass
+        compact = text.strip()
+        if len(compact) >= 4 and _re.fullmatch(
+                r"[A-Za-z0-9+/=_-]+", compact):
+            padded = compact + "=" * (-len(compact) % 4)
+            for decoder in (_b64.b64decode,
+                            _b64.urlsafe_b64decode):
+                try:
+                    raw = decoder(padded, validate=False)
+                    plain = raw.decode("utf-8")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if plain.isprintable():
+                    out.add(plain)
+        if len(compact) >= 4 and len(compact) % 2 == 0 \
+                and _re.fullmatch(r"[0-9a-fA-F]+", compact):
+            try:
+                plain = bytes.fromhex(compact).decode("utf-8")
+                if plain.isprintable():
+                    out.add(plain)
+            except (UnicodeDecodeError, ValueError):
+                pass
+        return {t for t in out if t and len(t) <= 256}
+
+    candidates = {key}
+    frontier = {key}
+    for _ in range(3):
+        nxt = set()
+        for text in frontier:
+            nxt |= _decoded(text)
+        nxt -= candidates
+        if not nxt or len(candidates) > 64:
+            break
+        candidates |= nxt
+        frontier = nxt
     confusable = {
         "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
         "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
@@ -127,8 +134,6 @@ def _key_norms(key) -> set:
         "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
         "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
         "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
-        # Small-caps dress (round10): ᴘᴀꜱꜱ / ᴜᴘ / ʟɪᴠᴇ are
-        # PASS / UP / LIVE in a second alphabet.
         "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
         "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
         "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
@@ -148,7 +153,6 @@ def _key_norms(key) -> set:
         if norm:
             out.add(norm)
     return out
-
 
 def _respelled_key(key, known) -> bool:
     """True when ``key`` is not an exact known field but
@@ -171,8 +175,30 @@ _SYNONYM_NORMS = {
     "islive", "golive", "live", "approved", "cleared",
     "shadowmode", "shadowoff", "gatepassed", "gatepass",
     "pass", "passed", "verdict", "graduated", "withinband",
-    "passverdict", "promoted", "promotion",
+    "passverdict", "promoted", "promotion", "long", "short",
+    "uprank", "dnrank", "downrank",
+    # Plural / compound / reversed-order dress (round11):
+    "passes", "verdicts", "promotions", "approvals",
+    "gatepasses", "livevotes", "islivenow", "allowedlive",
+    "liveallowed", "shadowdisabled", "noshadow", "unblocked",
+    "enabled", "active", "tradable", "tradeable", "bullish",
+    "bearish", "buy", "sell", "buys", "sells", "longs",
+    "shorts", "upranks", "dnranks", "downranks", "weighed",
+    "weigheds", "trusted", "vote", "votes",
 }
+# Compound roots: a key carrying one anywhere ("is_live_now",
+# "allowed_live", "gate_passes", "shadow_disabled") states
+# the claim in compound dress, not decoration.
+_SYNONYM_ROOTS = (
+    "live", "pass", "shadow", "verdict", "approv", "promot",
+    "cleared", "graduat", "tradable", "tradeable", "bullish",
+    "bearish", "weighed", "unblocked", "enabled")
+
+
+def _synonym_key(key) -> bool:
+    return any(norm in _SYNONYM_NORMS
+               or any(root in norm for root in _SYNONYM_ROOTS)
+               for norm in _key_norms(key))
 
 
 def _synonym_extra(block, known=()) -> bool:
@@ -180,7 +206,7 @@ def _synonym_extra(block, known=()) -> bool:
         return False
     return any(
         not (type(k) is str and k in known)
-        and bool(_key_norms(k) & _SYNONYM_NORMS)
+        and _synonym_key(k)
         for k in block)
 
 # ------------------------------------------------------------ regimes
@@ -284,7 +310,7 @@ def _clean_regimes(regimes, index) -> pd.DataFrame:
             or any(type(c) is not str
                    for c in regimes.columns) \
             or regimes.columns.duplicated().any() \
-            or not {"trend", "vol"} <= set(regimes.columns) \
+            or set(regimes.columns) != {"trend", "vol"} \
             or len(regimes) != len(index) \
             or not regimes.index.equals(index):
         return unknown
@@ -491,6 +517,10 @@ def _entry_possible(entry, graded: int) -> bool:
             or counts["fired"] > counts["n_scored"] \
             or counts["fit_failures"] > counts["abstained"]:
         return False
+    if "refused" in entry:
+        refused = _exact_count(entry.get("refused"))
+        if refused is None or refused > counts["fired"]:
+            return False
     for key in ("auc_up", "auc_dn", "ece_up", "ece_dn",
                 "hit_rate", "base_up", "base_dn"):
         if key in entry and entry[key] is not None \
@@ -512,22 +542,6 @@ def _payload_clean(state) -> bool:
     string, and every respelled known key, is forged."""
     import re as _re
 
-    known = {
-        "fresh_start", "block_bars", "blocks_evaluated",
-        "fresh_rows_graded", "trigger_blocks", "variants",
-        "live_variant", "live_allowed", "status",
-        "expanding_all", "trend_matched", "vol_matched",
-        "trend_vol_matched", "n_scored", "abstained",
-        "fit_failures", "auc_up", "auc_dn", "ece_up",
-        "ece_dn", "fired", "fired_up", "fired_dn",
-        "hit_rate", "base_up", "base_dn", "verdict",
-        "blockers", "gates", "gate_set_version", "system",
-        "detail", "measured", "out_of_sample",
-        "calibration", "friction", "stability",
-        "n_holdout", "horizon", "n", "ece", "auc",
-        "n_signals", "n_refused", "refused_ratio",
-        "chunks", "pooled_auc", "pooled_auc_up",
-        "pooled_auc_dn", "label", "refused"}
     vocab = {
         "status": {"live", "blocked"},
         "live_variant": {spec["name"] for spec in VARIANTS},
@@ -583,36 +597,95 @@ def _payload_clean(state) -> bool:
         "block_bars", "blocks_evaluated", "fresh_rows_graded",
         "trigger_blocks", "n_scored", "abstained",
         "fit_failures", "fired", "fired_up", "fired_dn",
-        "n_holdout", "horizon", "n", "n_signals", "n_refused"}
+        "n_holdout", "horizon", "n", "n_signals", "n_refused",
+        "refused"}
     rate_keys = {
         "auc_up", "auc_dn", "ece_up", "ece_dn", "hit_rate",
         "base_up", "base_dn", "ece", "auc", "refused_ratio",
         "pooled_auc", "pooled_auc_up", "pooled_auc_dn"}
 
-    def walk(value, key, depth):
+    # Placement-closed vocabulary (round11): a known key in
+    # the WRONG slot (auc_up at the root, live_allowed=False
+    # inside the live entry, hit_rate inside the OOS measured
+    # dict) is a contradictory twin beside the fields the
+    # deep check reads, not decoration.  Each context admits
+    # only the keys the producer writes there.
+    contexts = {
+        "root": {"fresh_start", "block_bars",
+                 "blocks_evaluated", "fresh_rows_graded",
+                 "trigger_blocks", "variants", "live_variant",
+                 "live_allowed", "status"},
+        "variants": {spec["name"] for spec in VARIANTS},
+        "entry": {"n_scored", "abstained", "fit_failures",
+                  "auc_up", "auc_dn", "ece_up", "ece_dn",
+                  "fired", "fired_up", "fired_dn", "hit_rate",
+                  "base_up", "base_dn", "refused", "verdict"},
+        "verdict": {"live_allowed", "status", "blockers",
+                    "gates", "gate_set_version", "system"},
+        "gates": {"out_of_sample", "calibration", "friction",
+                  "stability"},
+        "gate": {"verdict", "detail", "measured"},
+        "measured_out_of_sample": {"n_holdout", "auc_up",
+                                   "auc_dn", "auc",
+                                   "horizon"},
+        "measured_calibration": {"n", "ece", "ece_dn"},
+        "measured_friction": {"n_signals", "n_refused",
+                              "refused_ratio", "hit_rate"},
+        "measured_stability": {"chunks", "pooled_auc",
+                               "pooled_auc_up",
+                               "pooled_auc_dn"},
+        "chunk": {"n", "auc"},
+    }
+
+    def child_context(context, key):
+        if context == "root" and key == "variants":
+            return "variants"
+        if context == "variants":
+            return "entry"
+        if context == "entry" and key == "verdict":
+            return "verdict"
+        if context == "verdict" and key == "gates":
+            return "gates"
+        if context == "gates":
+            return f"gate:{key}"
+        if context.startswith("gate:") and key == "measured":
+            return f"measured_{context[5:]}"
+        return None
+
+    def walk(value, key, depth, context="root"):
         if depth > 12:
             return False
         if type(value) is dict:
+            allowed = contexts.get(
+                "gate" if context.startswith("gate:")
+                else context)
+            if allowed is None:
+                return False
             for k, v in value.items():
-                # Closed vocabulary (round9): a secret AS a
-                # key, a leet respelling, or any unknown
-                # field journals verbatim beside the vote —
-                # the producer writes only these keys.
-                if type(k) is not str or k not in known:
+                if type(k) is not str or k not in allowed:
                     return False
-                if not walk(v, k, depth + 1):
+                nxt = child_context(context, k)
+                if nxt is not None:
+                    if type(v) is not dict:
+                        return False
+                    if not walk(v, k, depth + 1, nxt):
+                        return False
+                elif not walk(v, k, depth + 1, context):
                     return False
             return True
         if type(value) in (list, tuple):
-            # A list dressed in a scalar slot ([True] under
-            # live_allowed, ["live"] under status) is not
+            # Only blockers/chunks are lists in the producer
+            # shape; a list dressed in a scalar slot is not
             # the stated scalar.
-            if key not in (None, "variants", "blockers",
-                           "gates", "chunks", "measured",
-                           "verdict") and key in known:
-                return False
-            return all(walk(v, key, depth + 1)
-                       for v in value)
+            if key == "blockers":
+                return all(type(v) is str
+                           and v in vocab["blockers"]
+                           for v in value)
+            if key == "chunks":
+                return all(type(v) is dict
+                           and walk(v, key, depth + 1, "chunk")
+                           for v in value)
+            return False
         if type(value) is bool:
             return key == "live_allowed"
         if value is None:
@@ -631,34 +704,29 @@ def _payload_clean(state) -> bool:
                 return 0.0 <= v <= 1.0
             return True
         if type(value) is not str:
-            # Decimal/bytes/objects are not measurements
-            # the producer journaled.
             return False
-        if type(value) is str:
-            if key in vocab:
-                return value in vocab[key]
-            if key == "detail":
-                return any(_re.fullmatch(shape, value)
-                           for shape in detail_shapes)
-            if key == "fresh_start":
-                try:
-                    return pd.Timestamp(value) == FRESH_START
-                except Exception:  # noqa: BLE001
-                    return False
-            if key == "system":
-                return value in {
-                    f"forecast-fresh-{spec['name']}"
-                    for spec in VARIANTS} | {
-                    "forecast-A_gate_window",
-                    "forecast-B_fresh",
-                    "forecast-B_expanding"}
-            if key == "gate_set_version":
-                return value == GATE_SET_VERSION
-            return False
-        return True
+        if key in vocab:
+            return value in vocab[key]
+        if key == "detail":
+            return any(_re.fullmatch(shape, value)
+                       for shape in detail_shapes)
+        if key == "fresh_start":
+            try:
+                return pd.Timestamp(value) == FRESH_START
+            except Exception:  # noqa: BLE001
+                return False
+        if key == "system":
+            return value in {
+                f"forecast-fresh-{spec['name']}"
+                for spec in VARIANTS} | {
+                "forecast-A_gate_window",
+                "forecast-B_fresh",
+                "forecast-B_expanding"}
+        if key == "gate_set_version":
+            return value == GATE_SET_VERSION
+        return False
 
     return walk(state, None, 0)
-
 
 def fresh_gate_live(state) -> bool:
     """Deep consistency check for a persisted fresh-gate
@@ -695,6 +763,14 @@ def fresh_gate_live(state) -> bool:
     blocks = _exact_count(state.get("blocks_evaluated"))
     graded = _exact_count(state.get("fresh_rows_graded"))
     if not blocks or graded != blocks * BLOCK_BARS:
+        return False
+    # Wall-clock bound (round11): weekly blocks that cannot
+    # have accumulated since FRESH_START are future data
+    # minting a fresh PASS, however consistent the payload.
+    _max_blocks = int(
+        (pd.Timestamp.now(tz="UTC") - FRESH_START)
+        / pd.Timedelta(hours=BLOCK_BARS)) + 1
+    if blocks > max(1, _max_blocks):
         return False
     if "block_bars" in state \
             and _exact_count(state.get("block_bars")) != BLOCK_BARS:
@@ -769,6 +845,24 @@ def fresh_gate_live(state) -> bool:
         if any(type(g) is not dict
                or type(g.get("verdict")) is not str
                or g.get("verdict") != "PASS"
+               for g in gates.values()):
+            return False
+        # Detail sentences are part of the verdict (round11):
+        # a PASS gate carrying a FAIL detail ("AUC up 0.100
+        # ... below 0.55") contradicts itself.
+        import re as _re_detail
+        _pass_detail = (
+            r"ok",
+            r"AUC up \d\.\d{3} / down \d\.\d{3} on n=\d+",
+            r"ECE \d\.\d{3} on n=\d+",
+            (r"refused ratio \d\.\d{3}, surviving hit rate "
+             r"\d\.\d{3} on n=\d+"),
+            r"\d+ chunks all >= [\d.]+")
+        if any("detail" in g and (
+                type(g.get("detail")) is not str
+                or not any(_re_detail.fullmatch(shape,
+                                                g["detail"])
+                           for shape in _pass_detail))
                for g in gates.values()):
             return False
         n_scored = _exact_count(entry.get("n_scored"))
@@ -902,9 +996,29 @@ def fresh_gate_live(state) -> bool:
                 or max(chunk_ns) - min(chunk_ns) > 1:
             return False
         pooled = _exact_unit(stab_m.get("pooled_auc"))
-        return pooled is not None \
-            and pooled >= GATES.stability_min_auc \
-            and abs(pooled - min(auc_up, auc_dn)) <= 0.011
+        if pooled is None \
+                or pooled < GATES.stability_min_auc \
+                or abs(pooled - min(auc_up, auc_dn)) > 0.011:
+            return False
+        # Stated twins agree with the measurements they pool
+        # (round11): pooled_auc_up/dn, the OOS pooled auc,
+        # and the entry refused count are second statements,
+        # never decoration beside a PASS.
+        for key, stated in (("pooled_auc_up", auc_up),
+                            ("pooled_auc_dn", auc_dn)):
+            if key in stab_m:
+                twin = _exact_unit(stab_m.get(key))
+                if twin is None \
+                        or twin < GATES.stability_min_auc \
+                        or abs(twin - stated) > 0.011:
+                    return False
+        if "auc" in oos_m:
+            twin = _exact_unit(oos_m.get("auc"))
+            if twin is None or twin < GATES.oos_min_auc \
+                    or abs(twin - min(auc_up, auc_dn)) > 0.05:
+                return False
+        return "refused" not in entry or _exact_count(
+            entry.get("refused")) == n_refused
     return False
 
 
@@ -929,7 +1043,17 @@ def select_live(variants: dict) -> str | None:
                 "fired", "fired_up", "fired_dn", "hit_rate",
                 "base_up", "base_dn", "verdict"}):
             continue
+        if set(entry) - {
+                "n_scored", "abstained", "fit_failures",
+                "auc_up", "auc_dn", "ece_up", "ece_dn",
+                "fired", "fired_up", "fired_dn", "hit_rate",
+                "base_up", "base_dn", "refused", "verdict"}:
+            continue
         verdict = entry.get("verdict") or {}
+        if type(verdict) is dict and set(verdict) - {
+                "live_allowed", "status", "blockers", "gates",
+                "gate_set_version", "system"}:
+            continue
         if type(verdict) is dict and _synonym_extra(
                 verdict, {"live_allowed", "status",
                           "blockers", "gates",
@@ -1062,6 +1186,7 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
             or any(type(c) is not str for c in X.columns) \
             or X.columns.duplicated().any() \
             or _respelled_dupes(X.columns) \
+            or any(_synonym_key(c) for c in X.columns) \
             or any(X[c].dtype.kind not in "fiu" for c in X.columns) \
             or not isinstance(X.index, pd.DatetimeIndex) \
             or X.index.hasnans or X.index.duplicated().any() \
@@ -1357,6 +1482,16 @@ def evaluate_frames(frames: dict, now=None) -> dict:
             or (frame is not None
                 and type(frame) is not pd.DataFrame)
             for tf, frame in frames.items()):
+        raise ValueError(
+            "evaluate_frames: frames is not a TF mapping")
+    from .mtf import TF_MINUTES as _TF_MINUTES
+    _tf_norms = set()
+    for _tf in _TF_MINUTES:
+        _tf_norms |= _key_norms(_tf)
+    if any(tf not in _TF_MINUTES and tf != "MN1"
+           and _key_norms(tf) & _tf_norms for tf in frames):
+        # A respelled TF twin ("h1" beside "H1") is a second
+        # claim on the clock, never a skipped unknown.
         raise ValueError(
             "evaluate_frames: frames is not a TF mapping")
     if now is not None:

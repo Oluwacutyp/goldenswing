@@ -74,6 +74,30 @@ HORIZON_SPECS: dict[int, HorizonSpec] = {
 HORIZONS: tuple[int, ...] = tuple(sorted(HORIZON_SPECS))
 
 
+def _splice_mask(close: np.ndarray, sound: np.ndarray) -> np.ndarray:
+    """Foreign-scale splice segment bars (round11): gold never
+    jumps 1.5x between adjacent H1 bars; a jump that size
+    splits the tape and every segment but the longest is a
+    foreign instrument spliced in, minting label wins."""
+    mask = np.zeros(len(close), dtype=bool)
+    ok = sound & np.isfinite(close) & (close > 0)
+    idx = np.flatnonzero(ok)
+    if len(idx) < 3:
+        return mask
+    vals = close[idx]
+    ratio = vals[1:] / vals[:-1]
+    jumps = np.flatnonzero((ratio > 1.5) | (ratio < 2.0 / 3.0))
+    if not len(jumps):
+        return mask
+    bounds = np.concatenate([[0], jumps + 1, [len(idx)]])
+    sizes = np.diff(bounds)
+    home = int(np.argmax(sizes))
+    for seg in range(len(sizes)):
+        if seg != home:
+            mask[idx[bounds[seg]:bounds[seg + 1]]] = True
+    return mask
+
+
 def spec_for(horizon: int) -> HorizonSpec:
     """The registered spec for ``horizon`` bars (KeyError if the
     horizon was never registered — unregistered horizons have no
@@ -169,6 +193,7 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
     if atr_arr.shape != (n,):
         return out
     high, low, close = arrays["high"], arrays["low"], arrays["close"]
+    sound = sound & ~_splice_mask(close, sound)
     # Prefix count of corrupt bars: window (t, t+h] sound iff 0.
     corrupt = np.concatenate([[0], np.cumsum(~sound)])
     _future_cap = None
