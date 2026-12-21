@@ -262,6 +262,8 @@ def _ref_key(frame, columns=None):
     upd(h, "index-type", type(index).__name__.encode("utf-8"))
     upd(h, "index-tz", str(getattr(index, "tz", None)).encode())
     upd(h, "index-dtype", str(index.dtype).encode("utf-8"))
+    upd(h, "index-name", repr(index.name).encode("utf-8"))
+    upd(h, "columns-name", repr(frame.columns.name).encode("utf-8"))
     if isinstance(index, pd.DatetimeIndex):
         upd(h, "index", index.as_unit("ns").asi8.tobytes())
     else:

@@ -1,7 +1,8 @@
 """perf16 parity pins: faster paths, identical verdicts/values.
 
 - frame_content_key digest is byte-identical to the reference
-  construction (persisted content keys must not invalidate).
+  construction (data11a name fields included: a renamed frame
+  is different content, so its key deliberately differs).
 - Wilder ATR (EWM form) matches the textbook loop reference,
   including NaN/inf corrupt bars carrying the last honest ATR.
 - Reader snapshot materialization: exact plain structures and
@@ -45,6 +46,8 @@ def _ref_key(frame, columns=None):
     upd(h, "index-type", type(index).__name__.encode("utf-8"))
     upd(h, "index-tz", str(getattr(index, "tz", None)).encode("utf-8"))
     upd(h, "index-dtype", str(index.dtype).encode("utf-8"))
+    upd(h, "index-name", repr(index.name).encode("utf-8"))
+    upd(h, "columns-name", repr(frame.columns.name).encode("utf-8"))
     if isinstance(index, pd.DatetimeIndex):
         upd(h, "index", index.as_unit("ns").asi8.tobytes())
     else:

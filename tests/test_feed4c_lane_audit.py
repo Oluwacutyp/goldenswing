@@ -121,9 +121,13 @@ def test_future_close_does_not_mask_missing():
     out = check_data_health(_z("2026-12-15T10:00"),
                             now + timedelta(hours=12), now)
     assert not out.healthy and out.d1_stale, out
-    # Small clock skew on a close is still fresh.
-    ok = check_data_health(now + timedelta(minutes=4),
-                           _z("2026-12-14T22:00"), now)
+    # Small clock skew on a close is still fresh: the stamp
+    # sits minutes past the 10:00Z grid close and minutes
+    # ahead of our clock (an off-grid stamp is a forming bar
+    # since data11c, never skew).
+    ok = check_data_health(_z("2026-12-15T10:04"),
+                           _z("2026-12-14T22:00"),
+                           _z("2026-12-15T10:01"))
     assert ok.healthy, ok
 
 

@@ -40,7 +40,10 @@ def _sig(**kw):
 def _cand(r_net: float, entry_index: int = 11, **sigkw) -> Candidate:
     sig = _sig(**sigkw)
     oc = Outcome(signal=sig, entry_index=entry_index, exit_index=20,
-                 exit_reason="stop", r_net=r_net, hold_bars=9)
+                 # bt11b: a stop exit above +0.5R is no simulator
+                 # outcome; winners exit at target.
+                 exit_reason="target" if r_net > 0 else "stop",
+                 r_net=r_net, hold_bars=9)
     return Candidate(playbook="sweep_reversal", outcome=oc,
                      base_score=70.0, thesis="t")
 
@@ -167,7 +170,8 @@ class TestHarness:
             e = 11 + 10 * i
             sig = _sig(index=e - 1)
             oc = Outcome(signal=sig, entry_index=e, exit_index=e + 5,
-                         exit_reason="stop", r_net=r, hold_bars=6)
+                         exit_reason="target" if r > 0 else "stop",
+                         r_net=r, hold_bars=6)
             cands.append(Candidate(playbook="sweep_reversal", outcome=oc,
                                    base_score=70.0, thesis="t"))
         keep_fn = lambda cand, row: cand.outcome.r_net > 0  # noqa: E731

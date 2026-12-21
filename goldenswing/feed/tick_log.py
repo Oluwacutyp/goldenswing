@@ -2392,6 +2392,20 @@ def export_tick_history(feed, start: datetime, end: datetime,
                     f"export_tick_history path {out_path} "
                     "became a symlink; refusing to write "
                     "through it")
+            # The tmp NAME must still be the inode we wrote
+            # (battery68): swapped post-create for a symlink,
+            # os.replace would publish the link itself as the
+            # export.  Identity, not just existence.
+            _tmp_stat = os.stat(tmp_name, dir_fd=parent_fd,
+                                follow_symlinks=False)
+            _fd_stat = os.fstat(tmp_fd)
+            if not stat.S_ISREG(_tmp_stat.st_mode) \
+                    or _tmp_stat.st_nlink != 1 \
+                    or (_tmp_stat.st_dev, _tmp_stat.st_ino) != \
+                    (_fd_stat.st_dev, _fd_stat.st_ino):
+                raise ValueError(
+                    "export_tick_history temp was swapped; "
+                    "refusing to publish through it")
             os.replace(tmp_name, out_path.name,
                        src_dir_fd=parent_fd,
                        dst_dir_fd=parent_fd)

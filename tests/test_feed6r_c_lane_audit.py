@@ -261,15 +261,40 @@ def test_export_tmp_swap_never_writes_victim(tmp_path,
     victim = tmp_path / "victim.txt"
     victim.write_text("keep\n")
     out_path = tmp_path / "out.csv"
-    real_mkstemp = tempfile.mkstemp
+    if os.name != "posix":
+        # Non-POSIX path still creates via mkstemp and writes
+        # through the held fd; swap the tmp name post-create.
+        real_mkstemp = tempfile.mkstemp
 
-    def swapping_mkstemp(*args, **kwargs):
-        fd, name = real_mkstemp(*args, **kwargs)
-        os.unlink(name)
-        os.symlink(victim, name)  # race: tmp swapped post-create
-        return fd, name
+        def swapping_mkstemp(*args, **kwargs):
+            fd, name = real_mkstemp(*args, **kwargs)
+            os.unlink(name)
+            os.symlink(victim, name)
+            return fd, name
 
-    monkeypatch.setattr(tempfile, "mkstemp", swapping_mkstemp)
+        monkeypatch.setattr(tempfile, "mkstemp",
+                            swapping_mkstemp)
+    else:
+        # POSIX path (data11c) creates the tmp by os.open
+        # O_EXCL under a pinned dir fd — no mkstemp to swap.
+        # Swap the tmp name for a victim symlink right after
+        # creation: publish must refuse, never replace the
+        # link itself into place as the export (battery68).
+        real_open = os.open
+        swapped = []
+
+        def swapping_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if dir_fd is not None and flags & os.O_EXCL \
+                    and str(path).endswith(".tmp") \
+                    and not swapped:
+                swapped.append(path)
+                os.unlink(path, dir_fd=dir_fd)
+                os.symlink(victim, path, dir_fd=dir_fd)
+            return fd
+
+        monkeypatch.setattr(os, "open", swapping_open)
 
     class Feed:
         symbol = "XAUUSD"
