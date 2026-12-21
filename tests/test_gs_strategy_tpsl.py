@@ -351,9 +351,13 @@ def _seed_journal(journal, *, playbook, wins, losses,
             volume=0.01, risk_money=0.50, factors=[],
             intended_entry=3783.4, slippage=0.0)
         r = win_r if i < wins else -loss_r
+        # Producer-shaped close reason: sizing11 Kelly skips rows
+        # whose verdict word contradicts r_net ("tp" over a loss),
+        # so a loss must close as "sl" like the live journal.
         journal.log_close(
             alert_id=aid, ticket=1000 + i, exit_price=3780.0,
-            reason="tp", pnl_money=r * 0.5, r_net=r)
+            reason="tp" if r > 0 else "sl",
+            pnl_money=r * 0.5, r_net=r)
 
 
 def test_dynamic_fraction_cold_starts_on_empty_journal(tmp_path):
