@@ -125,7 +125,12 @@ def _snapshot(obj, depth=0, budget=None):
                 name = int.__int__(key)
             else:
                 continue
-            if name not in out:
+            if name in out:
+                # Duplicate-key twin (str-subclass key dress):
+                # a second contradictory read is unknown,
+                # never first-wins clean (tg11c).
+                out[name] = None
+            else:
                 out[name] = _snapshot(value, depth + 1, budget)
         return out
     if isinstance(obj, (list, tuple)):

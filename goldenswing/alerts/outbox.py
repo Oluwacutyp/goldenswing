@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import numbers
 import os
 import re
 import threading
@@ -33,7 +32,10 @@ from .model import (
     exact_int,
     exact_str,
     finite_number,
+    price_number,
+    redact_alert_secrets,
     safe_filename_component,
+    score_number,
     single_line_text,
     snapshot_bytes,
 )
@@ -531,7 +533,12 @@ def _meta_text(value):
     exact = exact_str(value)
     if exact is not None:
         value = exact[:2000]   # tg7b: never scan megabytes
-    cleaned = single_line_text(value, "", 200)
+    # Secret dress never writes to disk (tg11c: meta/txt
+    # carried labelled secrets verbatim).
+    cleaned = single_line_text(
+        redact_alert_secrets(_redact_secret_shapes(
+            value if isinstance(value, str) else "")),
+        "", 200)
     return cleaned or None
 
 
@@ -561,13 +568,15 @@ def _numeric_list(value, name, *, exact_len=None):
     for item in value:
         if item is None:
             out.append(None)
-        elif isinstance(item, bool) or not isinstance(
-                item, numbers.Real):
-            # Non-finite/huge numerics read as null below; anything
-            # that is not a number at all is structural junk.
+        elif isinstance(item, (bool, str, bytes, bytearray,
+                               dict, list, tuple, set,
+                               frozenset)):
             raise TypeError(f"alert {name} holds a non-numeric value")
         else:
-            out.append(finite_number(item))
+            # Numeric type dress (Decimal/custom Real) reads
+            # unknown-null, never a crash or a claimed price;
+            # prices are sane-magnitude or null (tg11c).
+            out.append(price_number(item))
     return out
 
 
@@ -579,7 +588,8 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
         raise TypeError("alert text is not a string")
     if len(text) > _MAX_TEXT_CHARS:
         raise TypeError("alert text is oversized")
-    text = clean_multiline_text(text)
+    text = redact_alert_secrets(_redact_secret_shapes(
+        clean_multiline_text(text)))
     chart = _safe(alert, "chart_png", b"")
     if chart is None:
         chart = b""
@@ -602,7 +612,8 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
     exact_stamp = exact_datetime(timestamp)
     if exact_str(timestamp) is not None:
         stamp = single_line_text(
-            exact_str(timestamp)[:2000], "", 200) or None
+            redact_alert_secrets(
+                exact_str(timestamp)[:2000]), "", 200) or None
     elif exact_stamp is not None:
         stamp = single_line_text(
             exact_stamp.isoformat(), "", 200) or None
@@ -620,24 +631,31 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
     else:
         number = finite_number(timestamp)
         stamp = number
+    _score = score_number(_safe(alert, "score", None))
     meta = {
         "alert_id": safe_id,
         "instrument": _meta_text(_safe(alert, "instrument", None)),
         "mode": _meta_text(_safe(alert, "mode", None)),
         "direction": direction_value(_safe(alert, "direction", None)),
         "kind": _meta_text(_safe(alert, "kind", None)),
-        "score": _meta_number(_safe(alert, "score", None)),
-        "is_golden": _safe(alert, "is_golden", None) is True,
-        "entry_ref": _meta_number(_safe(alert, "entry_ref", None)),
+        # Golden derives from the score, never a flag that
+        # contradicts it; foreign-scale prices are null
+        # (tg11c: score 10 + is_golden, entry 1e308).
+        "score": _score,
+        "is_golden": _safe(alert, "is_golden", None) is True
+        and _score is not None and _score >= 60.0,
+        "entry_ref": price_number(
+            _safe(alert, "entry_ref", None)),
         "entry_zone": _numeric_list(
             _safe(alert, "entry_zone", None), "entry_zone",
             exact_len=2),
-        "invalidation": _meta_number(
+        "invalidation": price_number(
             _safe(alert, "invalidation", None)),
         "targets": _numeric_list(
             _safe(alert, "targets", None), "targets"),
         "factors": [single_line_text(
-            (exact_str(f) or "")[:2000], "", 500)
+            redact_alert_secrets(_redact_secret_shapes(
+                (exact_str(f) or "")[:2000])), "", 500)
             for f in factors],
         "bar_index": bar_index,
         "timestamp": stamp,
@@ -888,7 +906,14 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
             body = _read_capped(
                 other, len(expected_body) + 512).split(
                     b"\n\n", 1)
-            if len(body) != 2 or body[1] != expected_body:
+            # A twin header claiming LIVE/filled is a second
+            # story even over the same body (tg11c).
+            _header = body[0].decode("utf-8", "replace") \
+                if body else ""
+            if len(body) != 2 or body[1] != expected_body \
+                    or not _header.startswith(
+                        "[OFFLINE OUTBOX — ") \
+                    or "alert NOT sent" not in _header:
                 raise FileExistsError(
                     f"outbox already holds a different alert as "
                     f"{safe_id} ({other.name}); refusing to overwrite")

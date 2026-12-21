@@ -142,7 +142,30 @@ _FORGED_AUTHORITY = (
     "users", "authors", "morf", "tahc", "resu",
     "forwarded", "is_forwarded", "via", "bot", "tapper",
     "clicker", "inline_message_ids", "messages",
-    "callback_queries")
+    "callback_queries",
+    # Synonym second-authorship vocabulary (tg11a):
+    # actor/principal/identity/account/peer naming the mirror
+    # (or the owner, beside a mirror sender), role/authorized/
+    # verified/superuser claims, on-behalf-of/proxy/delegate
+    # shapes and owner_chat_id/owner_user_id twins all
+    # dispatched beside the exact from/chat fields.  Genuine
+    # Bot API fields (sender_boost_count, reply_to_message,
+    # parent_chat, permissions, is_premium) are NOT here.
+    "actor", "actor_id", "actors", "rotca",
+    "principal", "principal_id", "identity", "identity_id",
+    "identities", "account", "account_id", "accounts",
+    "tnuocca", "telegram_id", "tg_id", "uid", "cid",
+    "peer", "peer_id", "originator", "initiator",
+    "requester", "commander", "operator", "operator_id",
+    "moderator", "moderator_id", "role", "roles",
+    "authorized", "is_authorized", "verified", "is_verified",
+    "superuser", "is_superuser", "owner_chat_id",
+    "owner_user_id", "guest", "guest_id", "on_behalf_of",
+    "behalf_of", "impersonator", "proxy", "delegate",
+    "representative", "member", "member_id", "participant",
+    "human", "person", "profile", "profile_id", "login",
+    "login_id", "session", "session_id", "token_owner",
+    "sent_by", "posted_by", "real_sender", "original_sender", "source_user", "source_chat", "sender_user", "author_id", "proxy_user", "written_by", "typed_by")
 
 #: Forged fields inside a from/chat subdict (tg10a): a User/Chat
 #: carries id/is_bot/type plus profile fields, never a second
@@ -152,7 +175,24 @@ _FORGED_SUB = (
     "user_id", "sender_id", "chat_id", "owner_id", "is_bots",
     "bots", "bot", "is_admin", "admin", "is_owner", "owner",
     "types", "is_private", "private", "is_group", "morf",
-    "tahc", "ids", "from", "chat", "sender", "author", "user")
+    "tahc", "ids", "from", "chat", "sender", "author", "user",
+    # tg11a synonyms inside a from/chat subdict; genuine
+    # parent_chat/personal_chat/linked_chat_id/permissions/
+    # pinned_message/is_premium stay dispatchable.
+    "actor", "actor_id", "principal", "principal_id",
+    "identity", "identity_id", "account", "account_id",
+    "telegram_id", "tg_id", "uid", "cid", "peer", "peer_id",
+    "originator", "initiator", "requester", "commander",
+    "operator", "operator_id", "moderator", "moderator_id",
+    "role", "roles", "authorized", "is_authorized",
+    "verified", "is_verified", "superuser", "is_superuser",
+    "owner_chat_id", "owner_user_id", "guest", "guest_id",
+    "on_behalf_of", "behalf_of", "impersonator", "proxy",
+    "delegate", "representative", "member", "member_id",
+    "participant", "human", "person", "profile",
+    "profile_id", "login", "login_id", "session",
+    "session_id", "token_owner",
+    "sent_by", "posted_by", "real_sender", "original_sender", "source_user", "source_chat", "sender_user", "author_id")
 
 #: Forged update-payload vocabulary (tg10a): plural/reversed
 #: payload twins beside the real payload are a second read of
@@ -161,7 +201,16 @@ _FORGED_PAYLOADS = (
     "messages", "edited_messages", "callback_queries",
     "channel_posts", "egassem", "yreuq_kcabllac",
     "message_update", "callback", "callbacks", "update",
-    "updates")
+    "updates", "payload")
+
+#: Payload-inner fields at UPDATE level (tg11a): data/from/chat/
+#: text beside the payload are a second read of the tap or
+#: message Telegram never sends there.  (Inside the payload
+#: they are the genuine fields, judged by their own gates.)
+_FORGED_UPDATE = (
+    "data", "from", "chat", "text", "caption", "id",
+    "inline_message_id", "chat_instance", "game_short_name",
+    "sender_chat")
 
 _log = logging.getLogger(__name__)
 
@@ -344,7 +393,10 @@ def command(name: str, description: str):
         # copied whole to keep 200 chars for /help.
         raise ValueError(
             f"command {normalized} needs a description for /help")
-    desc = _clean_text(exact_desc).strip()[:200]
+    # Redacted like the MT5 registry (tg11a): a description
+    # carrying signingkey=/auth_code= dress rendered whole in
+    # /help, which answers in any asking chat.
+    desc = _redact_text(_clean_text(exact_desc).strip())[:200]
 
     def deco(fn: Callable) -> Callable:
         if not callable(fn):
@@ -505,6 +557,11 @@ class CommandResult:
     reply_markup: dict | None = None     # inline keyboard, if any
 
     def __post_init__(self) -> None:
+        # Caption-only marker (tg11a): the caption converts to
+        # text below, but it is attachment material — dispatch
+        # withholds it outside the owner's DM exactly like a
+        # document/photo caption.
+        self._caption_only = False
         problems: list[str] = []
         if self.text is not None:
             self.text = _exact_text(self.text)
@@ -566,6 +623,7 @@ class CommandResult:
             if self.caption is not None and not problems:
                 # Caption-only: the content still arrives, as text.
                 self.text, self.caption = self.caption, None
+                self._caption_only = True
             elif problems:
                 self.text = ("⚠️ command failed: invalid result ("
                              + "; ".join(problems)
@@ -1054,9 +1112,15 @@ def _msg_and_edited(update) -> tuple[dict, bool]:
     command as a fresh one; respelled duplicate keys are a
     second read of the update.  All refused as no message."""
     if not _shape_ok(update, _UPDATE_PAYLOADS + ("update_id",)
-                     + _FORGED_PAYLOADS):
+                     + _FORGED_PAYLOADS + _FORGED_AUTHORITY
+                     + _FORGED_UPDATE):
         return {}, False
     if any(k in update for k in _FORGED_PAYLOADS):
+        return {}, False
+    if any(k in update for k in _FORGED_AUTHORITY + _FORGED_UPDATE):
+        # A second authorship read at update level (tg11a):
+        # {"actor": mirror} beside the owner's message
+        # dispatched as if it did not exist.
         return {}, False
     present = [k for k in _UPDATE_PAYLOADS if k in update]
     if len(present) != 1 \
@@ -1251,9 +1315,13 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     and the message must sit in the owner chat.
     """
     if not _shape_ok(update, _UPDATE_PAYLOADS + ("update_id",)
-                     + _FORGED_PAYLOADS):
+                     + _FORGED_PAYLOADS + _FORGED_AUTHORITY
+                     + _FORGED_UPDATE):
         return False
     if any(k in update for k in _FORGED_PAYLOADS):
+        return False
+    if any(k in update for k in _FORGED_AUTHORITY + _FORGED_UPDATE):
+        # Second authorship read at update level (tg11a).
         return False
     if [k for k in _UPDATE_PAYLOADS if k in update] \
             != ["callback_query"]:
@@ -1297,6 +1365,39 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     msg_sender_chat = msg.get("sender_chat") if msg_ok else None
     _mjunk, _msender, msg_chat_id, msg_ctype = \
         _authority_snapshot(msg) if msg_ok else (True, None, None, None)
+    if "message" in query:
+        # A PRESENT button home must not contradict the bot's
+        # own button message (tg11a): junk/non-dict message,
+        # sender_chat, a non-bot author, or a junk chat all
+        # passed an explicit-owner tapper as if the home did
+        # not exist.  An absent home (and an empty one, which
+        # contradicts nothing) keeps the settled tg4b shape.
+        if not msg_ok or msg_sender_chat is not None:
+            return False
+        if "from" in msg:
+            author = msg.get("from")
+            if type(author) is not dict \
+                    or not _shape_ok(
+                        author, ("id", "is_bot", "type")
+                        + _FORGED_SUB) \
+                    or any(k in author for k in _FORGED_SUB) \
+                    or author.get("is_bot") is not True \
+                    or _valid_tg_id(author.get("id")) is None:
+                return False
+        if "chat" in msg:
+            home = msg.get("chat")
+            if type(home) is not dict \
+                    or not _shape_ok(
+                        home, ("id", "is_bot", "type")
+                        + _FORGED_SUB) \
+                    or any(k in home for k in _FORGED_SUB) \
+                    or "is_bot" in home \
+                    or _valid_tg_id(home.get("id")) is None \
+                    or ("type" in home and _exact_text(
+                        home.get("type")) not in (
+                            "private", "group", "supergroup",
+                            "channel")):
+                return False
     user = _owner_id(owner_user_id)
     if user is not None and int(user) > 0:
         return from_id == user
@@ -1573,7 +1674,11 @@ class CommandRouter:
             # never reads as silence.  Never raised into dispatch.
             if on_denied is not None:
                 try:
-                    on_denied(chat_id, sender, text)
+                    # Redacted at the source (tg11a): one
+                    # runner journaled the trace verbatim, so a
+                    # gated-out "/pause signingkey=..." leaked
+                    # into the journal whole.
+                    on_denied(chat_id, sender, _redact_text(text))
                 except BaseException:  # noqa: BLE001 — denial hook never
                     _log.debug("denied-command hook failed",
                                exc_info=True)
@@ -1653,6 +1758,11 @@ class CommandRouter:
                 text=f"{name} failed: handler returned "
                      f"{type(result).__name__}, not a CommandResult"), \
                 reply_chat
+        try:
+            caption_only = getattr(
+                result, "_caption_only", False) is True
+        except BaseException:  # noqa: BLE001 — evil getattr
+            caption_only = True
         if type(result) is not CommandResult:
             # Subclass with flipping field properties (tg6b):
             # read each field once into an exact result the
@@ -1668,7 +1778,14 @@ class CommandRouter:
                          f"({_safe_exc(exc)})"), reply_chat
         _chat, _user, _src = effective_owner_gate(
             owner_chat_id, owner_user_id)
-        if reply_chat != _user and (
+        if reply_chat != _user and caption_only:
+            # Caption-only substance (tg11a) is attachment
+            # material wearing text dress — withheld whole
+            # outside the owner's DM.
+            result = CommandResult(text=(
+                "⚠️ attachment withheld outside the owner's DM "
+                "— ask again in DM"))
+        elif reply_chat != _user and (
                 result.document is not None
                 or result.photo is not None
                 or result.caption is not None

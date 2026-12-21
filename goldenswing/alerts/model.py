@@ -237,7 +237,11 @@ _VERDICT_HEADS = frozenset({
     "entering", "closed", "closes", "closing", "long",
     "longs", "short", "shorts", "buy", "buys", "sell",
     "sells", "live", "signal", "signals", "skipped",
-    "blocked", "refused", "rejected", "verdict"})
+    "blocked", "refused", "rejected", "verdict",
+    # tg11c lifecycle dress: bought/sold/longing/untaken
+    # open a verdict line exactly like take/filled.
+    "bought", "sold", "longing", "shorting", "untaken",
+    "breakeven"})
 _VERDICT_PAIRS = frozenset({
     ("not", "taken"), ("no", "trade"), ("order", "filled"),
     ("order", "executed"), ("position", "open"),
@@ -245,11 +249,24 @@ _VERDICT_PAIRS = frozenset({
     ("entry", "taken"), ("entry", "filled"),
     ("now", "long"), ("now", "short"), ("went", "long"),
     ("went", "short"), ("trade", "refused"),
-    ("trade", "skipped"), ("trade", "blocked")})
+    ("trade", "skipped"), ("trade", "blocked"),
+    # tg11c: TP/SL-hit, in-position, go-long and friends.
+    ("tp", "hit"), ("target", "hit"), ("sl", "hit"),
+    ("stop", "loss"), ("stop", "hit"),
+    ("breakeven", "hit"), ("partial", "banked"),
+    ("trail", "locked"), ("in", "position"),
+    ("open", "long"), ("open", "short"),
+    ("position", "live"), ("entry", "live"),
+    ("order", "live"), ("order", "working"),
+    ("pending", "filled"), ("mt5", "open"),
+    ("desk", "filled"), ("go", "long"), ("go", "short"),
+    ("going", "long"), ("going", "short"),
+    ("in", "trade"), ("trade", "on"), ("no", "take")})
 _VERDICT_COMPLEMENTS = frozenset({
     "filled", "taken", "long", "short", "buy", "sell",
     "now", "live", "signal", "trade", "position", "order",
-    "open", "opened", "executed", "closed"})
+    "open", "opened", "executed", "closed", "hit",
+    "banked", "locked", "working", "on"})
 _VERDICT_CONFUSABLES = str.maketrans({
     "\u0442": "t", "\u0430": "a", "\u043a": "k",
     "\u0435": "e", "\u043e": "o", "\u0441": "c",
@@ -275,7 +292,14 @@ _SECRET_LABELS = frozenset({
     "password", "passwd", "pwd", "auth", "authorization",
     "credential", "credentials", "cookie", "session",
     "sessionid", "chatid", "ownerid", "mirrorid",
-    "accountid"})
+    "accountid",
+    # tg11c label dress the boundary missed.
+    "seedphrase", "recoveryphrase", "mnemonic",
+    "passphrase", "passkey", "otp", "totp", "bearer",
+    "refreshtoken", "clientsecret", "apisecret",
+    "privatetoken", "signingkey", "encryptionkey",
+    "masterkey", "accesskey", "authcode",
+    "sessiontoken", "walletseed"})
 _SECRET_PROVIDER_RE = re.compile(
     r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
     r"|\b(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|"
@@ -424,6 +448,12 @@ def redact_alert_secrets(text: str) -> str:
                     _skeleton_word(labelled[0]) in _SECRET_LABELS:
                 redact.add(i)
                 continue
+        # Two-word labels (tg11c: "seed phrase <value>").
+        if _skeleton_word(word) in ("seed", "recovery") \
+                and i + 2 < len(words) and _skeleton_word(
+                    words[i + 1].group(0)) == "phrase":
+            redact.add(i + 2)
+            continue
         if _skeleton_word(word) not in _SECRET_LABELS:
             continue
         explicit = word.rstrip().endswith((":", "="))
@@ -744,6 +774,10 @@ def _timestamp_text(ts) -> str:
 
 
 def _clean_factors(factors) -> list[str]:
+    if factors is not None and exact_sequence(factors) is None:
+        # Generator/set/dict dissent is unreadable evidence,
+        # never "none recorded" (tg11c).
+        return ["factors unknown (unreadable shape)"]
     factors = exact_sequence(factors)
     if factors is None:
         return []
@@ -845,7 +879,8 @@ def build_alert_text(a: Alert) -> str:
         "Stop (invalidation): "
         + (_fmt(stop_v) if stop_v is not None else "unknown"),
     ]
-    targets = exact_sequence(getattr(a, "targets", None)) or []
+    _targets_raw = getattr(a, "targets", None)
+    targets = exact_sequence(_targets_raw) or []
     if targets:
         shown = []
         prev = None
@@ -866,6 +901,9 @@ def build_alert_text(a: Alert) -> str:
         if len(targets) > MAX_TARGETS:
             line += f" · … (+{len(targets) - MAX_TARGETS} more)"
         lines.append(line)
+    elif _targets_raw is not None and \
+            exact_sequence(_targets_raw) is None:
+        lines.append("Targets: unknown (unreadable shape)")
     else:
         lines.append("Targets: unknown (none recorded)")
     atr = bounded_number(getattr(a, "atr", None), MAX_PRICE)

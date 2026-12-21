@@ -125,7 +125,33 @@ _SECRET_KV_RE = re.compile(
     r"|p[a@][s5][s5]w[0o]rd|p[a@][s5][s5]phr[a@][s5][3e])"
     r"|n[3e]k[0o]t|dr[0o]w[s5][s5][a@]p|t[3e]rc[3e][s5]"
     r"|s[3e]cr[3e]t|cr[3e]d[3e]nt[1i][a@]ls?"
-    r"|[a@]uth[0o]r[1i]z[a@]t[1i][0o]n|[a@]uth)"
+    r"|[a@]uth[0o]r[1i]z[a@]t[1i][0o]n|[a@]uth"
+    # Round11 vocabulary (tg11a): glued *key compounds with a
+    # credential prefix (signingkey=/sessionkey=/authkey= —
+    # monkey=/hotkey= still survive, their prefix names no
+    # credential), pass_phrase/pass_code/pass-word, *_code and
+    # *_phrase compounds (auth_code=/recovery_phrase=),
+    # session_id/token_id, cred/creds/pass/pw, passwd_hash,
+    # keystore/passkey and pin/cvv/ssn/iban all rode out.
+    r"|(?:signing|encryption|master|session|auth|wallet"
+    r"|recovery|backup|server|shared|webhook|jwt|app|db"
+    r"|database|smtp|ssh|wifi)k[3e]y"
+    r"|p[a@][s5][s5]" + _SEP
+    + r"(?:phr[a@][s5][3e]|c[0o]d[3e]|w[0o]rd)"
+    r"|(?:[a@]uth|[0o]tp|t[0o]tp|l[0o]g[1i]n|v[3e]r[1i]f[1i]c[a@]t[1i][0o]n"
+    r"|v[3e]r[1i]fy|s[3e]cur[1i]ty|p[1i]n|[0o]n[3e]" + _SEP
+    + r"t[1i]m[3e]|[0o]n[3e]t[1i]m[3e]|2f[a@]|mf[a@]|b[a@]ckup"
+    r"|r[3e]c[0o]v[3e]ry|r[3e]s[3e]t|[a@]cc[3e]ss|s[3e]cr[3e]t"
+    r"|pr[1i]v[a@]t[3e])" + _SEP + r"c[0o]d[3e]"
+    r"|(?:r[3e]c[0o]v[3e]ry|s[3e]cr[3e]t|pr[1i]v[a@]t[3e]"
+    r"|[a@]uth)" + _SEP + r"phr[a@][s5][3e]"
+    r"|s[3e]ss[1i][0o]n" + _SEP + r"[1i]d"
+    r"|t[0o]k[3e]n" + _SEP + r"[1i]d"
+    r"|cr[3e]ds?|p[a@][s5][s5]|pw"
+    r"|(?:p[a@][s5][s5]wd|pwd)" + _SEP
+    + r"(?:v[a@]lu[3e]|h[a@][s5]h)"
+    r"|k[3e]yst[0o]r[3e]|p[a@][s5][s5]k[3e]y"
+    r"|p[1i]n|cvv|ssn|[1i]b[a@]n)"
     r"([\"']?\s*(?::=|=>|->|[:=]|\||%3[da]"
     r"|&#(?:61|58|x3d|x3a);)\s*[\"']?)"
     r"[^\s\"',}]+")
@@ -136,7 +162,10 @@ _SECRET_PLURAL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"((?:[a-z][a-z0-9]{0,20}[_\-.])?"
     r"(?:t[0o]k[3e]ns|s[3e]cr[3e]ts|p[a@][s5][s5]w[0o]rds"
-    r"|p[a@][s5][s5]phr[a@][s5][3e]s|k[3e]ys))"
+    r"|p[a@][s5][s5]phr[a@][s5][3e]s|k[3e]ys"
+    # tg11a plurals: passcodes/mnemonics/otps/pwds/passkeys.
+    r"|p[a@][s5][s5]c[0o]d[3e]s|mn[3e]m[0o]n[1i]cs|t?[0o]tps"
+    r"|pwds|p[a@][s5][s5]wds|p[a@][s5][s5]k[3e]ys))"
     r"([\"']?\s*(?::=|=>|=|%3d|&#(?:61|x3d);)\s*[\"']?)"
     r"[^\s\"',}]+")
 #: CamelCase compounds (tg10a): privateKey=/sessionToken= — the
@@ -149,6 +178,34 @@ _SECRET_CAMEL_RE = re.compile(
     r"[^\s\"',}]+")
 _BEARER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(bearer\s+)[^\s\"',}]+")
+#: Separator dress (tg11a): "token <secret>", "token,<secret>",
+#: "token#<secret>", "token/<secret>", "token_<secret>" rode
+#: out — only :=/=>/->/:/=/| counted as assignment.  A dress
+#: separator redacts only a secret-shaped value (long, or
+#: digit-bearing), so honest prose ("token expired",
+#: "passphrase hint: blue", "token_count=5") survives.
+_SECRET_DRESS_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"((?:[a@]cc[3e]ss" + _SEP + r")?t[0o]k[3e]n"
+    r"|s[3e]cr[3e]t|p[a@][s5][s5]w[0o]rd|p[a@][s5][s5]phr[a@][s5][3e]"
+    r"|p[a@][s5][s5]c[0o]d[3e]|p[a@][s5][s5]wd|pwd|t?[0o]tp"
+    r"|mn[3e]m[0o]n[1i]c|p[a@][s5][s5]k[3e]y|k[3e]yst[0o]r[3e]"
+    r"|[a@]p[1i]" + _SEP + r"k[3e]y"
+    r"|[a@]uth" + _SEP + r"c[0o]d[3e]"
+    r"|s[3e]ss[1i][0o]n" + _SEP + r"[1i]d"
+    r"|(?:signing|encryption|master|session|auth)k[3e]y)"
+    r"(\s+[-,;#@~/\\_.]+\s*|[,;#@~/\\_.\-]+\s*|\s+)"
+    r"(?=[A-Za-z0-9._~+/=-]*\d)"
+    r"[A-Za-z0-9][A-Za-z0-9._~+/=-]{7,}")
+#: A blob that DECODES to a secret assignment is the assignment
+#: wearing dress (tg11a): base64/base32/hex/rot13/reversed
+#: "token=<secret>" rode out whole.  Only a decoded variant
+#: that itself matches a secret shape redacts, so honest
+#: base64/hex identifiers survive.
+_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,1024}")
+_ROT13 = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
 #: Literal \uXXXX escapes in rendered text ("\\u0074oken=")
 #: decode for the detection pass (tg9a).
 _U_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
@@ -203,13 +260,99 @@ def _clean_reply_text(text, limit: int) -> str:
     return cleaned
 
 
+def _blob_variants(token: str) -> list[str]:
+    """Decoded readings of one blob token (tg11a): rot13,
+    reversed, hex, base64 and base32.  Only printable-ASCII
+    decodings count — gibberish bytes name no secret key."""
+    import base64
+    import binascii
+
+    out = [token.translate(_ROT13), token[::-1]]
+    # Every decoding is a reading (tg11a): a base32 blob is
+    # also base64-shaped, and judging only the first decode
+    # let the base32 "outcome unknown" walk past.
+    raws = []
+    if len(token) >= 24 and len(token) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in token):
+        try:
+            raws.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    if len(token) >= 16:
+        padded = token + "=" * (-len(token) % 4)
+        try:
+            raws.append(base64.b64decode(padded, validate=True))
+        except (ValueError, binascii.Error):
+            pass
+        padded = token.upper() + "=" * (-len(token) % 8)
+        try:
+            raws.append(base64.b32decode(padded))
+        except (ValueError, binascii.Error):
+            pass
+    for raw in raws:
+        try:
+            decoded = raw.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if decoded and all(32 <= ord(c) < 127 for c in decoded):
+            out.append(decoded)
+    return out
+
+
+_BLOB_LABEL_STEMS = (
+    "token", "secret", "password", "passphrase", "passcode",
+    "passwd", "pwd", "otp", "mnemonic", "passkey", "keystore",
+    "cred", "auth", "pin", "cvv", "ssn", "iban", "key",
+    "pass", "t0ken", "s3cret", "p@ss")
+
+
+_BLOB_CACHE: dict[str, bool] = {}
+
+
+def _redact_encoded_blobs(text: str) -> str:
+    def _sub(match):
+        token = match.group(0)
+        hit = _BLOB_CACHE.get(token)
+        if hit is not None:
+            return "<redacted>" if hit else token
+        verdict = _blob_is_secret(token)
+        if len(_BLOB_CACHE) >= 4096:
+            _BLOB_CACHE.clear()
+        _BLOB_CACHE[token] = verdict
+        return "<redacted>" if verdict else token
+
+    return _BLOB_RE.sub(_sub, text)
+
+
+def _blob_is_secret(token: str) -> bool:
+    # Prefilter: an encoded assignment blob carries a digit,
+    # an "=" or mixed case; honest long lowercase words never
+    # decode to one and skip the scan whole.
+    if not any(c.isdigit() or c == "=" for c in token) \
+            and not (any(c.isupper() for c in token)
+                     and any(c.islower() for c in token)):
+        return False
+    for variant in _blob_variants(token):
+        lowered = variant.lower()
+        if not any(stem in lowered
+                   for stem in _BLOB_LABEL_STEMS):
+            continue
+        if _SECRET_KV_RE.search(variant) \
+                or _SECRET_PLURAL_RE.search(variant) \
+                or _SECRET_DRESS_RE.search(variant):
+            return True
+    return False
+
+
 def _redact_raw(text: str) -> str:
     text = _BOT_URL_RE.sub("/bot<redacted>/", text)
     text = _BOT_TOKEN_RE.sub("<redacted>", text)
     text = _BEARER_RE.sub(r"\1<redacted>", text)
     text = _SECRET_KV_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_PLURAL_RE.sub(r"\1\2<redacted>", text)
-    return _SECRET_CAMEL_RE.sub(r"\1\2<redacted>", text)
+    text = _SECRET_CAMEL_RE.sub(r"\1\2<redacted>", text)
+    text = _SECRET_DRESS_RE.sub(r"\1\2<redacted>", text)
+    return _redact_encoded_blobs(text)
 
 
 _REDACT_CACHE: dict[str, str] = {}
@@ -723,15 +866,63 @@ class CallbackRegistry:
                 {"0": "o", "1": "i", "3": "e", "4": "a",
                  "5": "s", "@": "a"}))
             folded = re.sub(r"[^a-z]+", "", folded)
-        ambiguous = any(phrase in folded for phrase in (
-            "outcomeunknown", "unknownoutcome", "outcomeunclear",
-            "unclearoutcome", "outcomesunknown",
-            "mayhavefilled", "mighthavefilled",
-            "couldhavefilled", "possiblyfilled",
-            "mayhaveexecuted", "possiblyexecuted",
-            "fillunknown", "unknownfill", "indeterminate",
-            "stateunknown", "statusunknown", "ambiguousfill",
-            "fillambiguous"))
+            # Encoded ambiguity dress (tg11a): a rot13 /
+            # reversed / base64 / base32 / hex "outcome
+            # unknown" token folds in beside the plain text.
+            for token in re.findall(
+                    r"[A-Za-z0-9+/=_-]{4,1024}",
+                    exact_reply[:4096]):
+                for variant in _blob_variants(token) \
+                        if len(token) >= 12 else (
+                            token.translate(_ROT13),
+                            token[::-1]):
+                    folded += re.sub(
+                        r"[^a-z]+", "", variant.lower())
+        # Ambiguity is a composition, not a phrase list
+        # (tg11a): an uncertainty marker beside an execution
+        # subject ("fill unconfirmed", "result unknown",
+        # "may be live", "pending confirmation") kept no
+        # claim and Execute replayed.  Clean refusals carry
+        # neither half together ("unknown alert; nothing
+        # acted", "pending order already exists", "may retry
+        # later" all still release).
+        _marker = any(word in folded for word in (
+            "unknown", "unclear", "uncertain", "ambiguous",
+            "indeterminate", "unconfirmed", "unverified",
+            "doubt", "notsure", "cannotconfirm",
+            "unabletoconfirm"))
+        _subject = any(word in folded for word in (
+            "outcome", "result", "fill", "execution",
+            "executed", "status", "state", "confirm",
+            "placed", "opened", "live", "sent", "submitted",
+            "order", "position", "trade"))
+        _maybe = any(word in folded for word in (
+            "mayhave", "mighthave", "couldhave", "maybe",
+            "possibly", "perhaps", "mayexist", "mightexist",
+            "couldbe", "mightbe", "maybefilled")) and any(
+                word in folded for word in (
+                    "filled", "executed", "placed", "opened",
+                    "live", "sent", "submitted", "traded",
+                    "exist", "happened", "fill", "order",
+                    "position", "trade"))
+        _pending = any(word in folded for word in (
+            "pending", "awaiting")) and any(
+                word in folded for word in (
+                    "confirmation", "outcome", "result",
+                    "fill", "status", "execution", "state"))
+        ambiguous = (_marker and _subject) or _maybe \
+            or _pending or any(phrase in folded for phrase in (
+                "outcomeunknown", "unknownoutcome",
+                "outcomeunclear", "unclearoutcome",
+                "outcomesunknown", "mayhavefilled",
+                "mighthavefilled", "couldhavefilled",
+                "possiblyfilled", "mayhaveexecuted",
+                "possiblyexecuted", "fillunknown",
+                "unknownfill", "indeterminate", "stateunknown",
+                "statusunknown", "ambiguousfill",
+                "fillambiguous", "indoubt"))
+        ambiguous = ambiguous or any(phrase in folded for phrase in (
+            "outcomeunknown", "unknownoutcome", "outcomeunclear", "unclearoutcome", "outcomesunknown", "mayhavefilled", "mighthavefilled", "couldhavefilled", "possiblyfilled", "mayhaveexecuted", "possiblyexecuted", "fillunknown", "unknownfill", "indeterminate", "stateunknown", "statusunknown", "ambiguousfill", "fillambiguous", "resultunknown", "unknownresult", "deliveryunconfirmed", "unconfirmeddelivery", "deliveredunconfirmed", "mayhavelanded", "mighthavelanded", "possiblylanded", "outcomeuncertain", "uncertainoutcome", "fillindoubt", "indoubt", "notconfirmed", "unconfirmed", "confirmationpending", "pendingconfirmation", "mayhaveplaced", "possiblyplaced", "orderunknown", "unknownorder"))
         refused = exact_reply is not None \
             and exact_reply.startswith(
                 f"⛔ {action.value.upper()} ") \

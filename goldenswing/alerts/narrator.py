@@ -220,6 +220,11 @@ def format_score(value: float) -> str:
     star, 59.6 printed "60" in the email subject): precision
     grows until the printed number sits on the same side of
     the 60 threshold (and the 100 cap) as the real score."""
+    # Type dress fails closed (tg11c: nan/inf printed as a
+    # score, a huge int crashed, Decimal/str claimed one).
+    value = _num(value)
+    if value is None or not 0.0 <= value <= 100.0:
+        return "unknown"
     if float(value).is_integer():
         return f"{value:.0f}"
     for places in (1, 2, 3, 4, 6, 8, 10):
@@ -351,8 +356,18 @@ _OPPOSABLE = (
     (_CONFIRM_SWEEP, "confirm"))
 
 
+_DISSENT = re.compile(
+    r"\b(?:not taken|untaken|no take|skipped|blocked|"
+    r"refused|rejected)\b", re.IGNORECASE)
+
+
 def _parse(factors) -> _Facts:
     f = _Facts()
+    if factors is not None and _exact_sequence(factors) is None:
+        # Generator/set/dict evidence is unreadable dissent
+        # risk, never a clean narration (tg11c).
+        f.conflict = True
+        return f
     factors = _exact_sequence(factors)
     if factors is None:
         return f
@@ -372,6 +387,8 @@ def _parse(factors) -> _Facts:
             if s and s.strip():
                 f.conflict = True   # skipped evidence, flagged
             continue
+        if _DISSENT.search(s):
+            f.conflict = True
         for _pattern, _attr in _OPPOSABLE:
             if _negated(_pattern, s):
                 negated.add(_attr)
@@ -388,6 +405,7 @@ def _parse(factors) -> _Facts:
             level = _token_num(m.group(2))
             age = _token_age(m.group(3))
             if level is None or level <= 0 or age is None:
+                f.conflict = True   # foreign-scale sweep
                 continue
             _set_group(f, "sweep", (("sweep_side", m.group(1)),
                                     ("sweep_level", level),
@@ -411,6 +429,7 @@ def _parse(factors) -> _Facts:
         if m:
             age = _token_age(m.group(2), _MAX_FRESH_AGE)
             if age is None:
+                f.conflict = True   # stale/foreign-scale age
                 continue
             _set_group(f, "fresh", (("fresh_kind", m.group(1)),
                                     ("fresh_age", age)))
@@ -418,7 +437,9 @@ def _parse(factors) -> _Facts:
         m = _search(_MOM, s)
         if m:
             value = _token_num(m.group(1), _MAX_ATR_MULT)
-            if value:
+            if value is None:
+                f.conflict = True
+            elif value:
                 _set_fact(f, "momentum", value)
             continue
         m = _search(_DISP, s)
@@ -427,7 +448,9 @@ def _parse(factors) -> _Facts:
             # 0.0x ATR displacement is no claim; strength is
             # part of the first claim (tg7c: a later duplicate
             # respelled "strong" upgraded a plain displacement).
-            if value and _set_fact(f, "disp", value):
+            if value is None:
+                f.conflict = True
+            elif value and _set_fact(f, "disp", value):
                 f.disp_strong = bool(m.group(1))
             continue
         m = _search(_LEVEL, s)
@@ -437,13 +460,17 @@ def _parse(factors) -> _Facts:
         m = _search(_ROOM, s)
         if m:
             value = _token_num(m.group(1), _MAX_ATR_MULT)
-            if value:       # 0.0x ATR of room is no room claim
+            if value is None:
+                f.conflict = True
+            elif value:     # 0.0x ATR of room is no room claim
                 _set_fact(f, "room_atr", value)
             continue
         m = _search(_COMPRESSED, s)
         if m:
             _pct = _token_percentile(m.group(1))
-            if _pct is not None and _pct < 90:
+            if _pct is None:
+                f.conflict = True   # foreign-scale percentile
+            elif _pct < 90:
                 f.compressed = True
             elif _pct is not None:
                 # Percentile contradicts the regime claim
@@ -454,7 +481,9 @@ def _parse(factors) -> _Facts:
         m = _search(_EXPANDED, s)
         if m:
             _pct = _token_percentile(m.group(1))
-            if _pct is not None and _pct > 10:
+            if _pct is None:
+                f.conflict = True
+            elif _pct > 10:
                 f.expanded = True
             elif _pct is not None:
                 f.conflict = True
@@ -483,7 +512,9 @@ def _parse(factors) -> _Facts:
         m = _search(_SQUEEZE, s)
         if m:
             _pct = _token_percentile(m.group(1))
-            if _pct is not None and _pct < 90:
+            if _pct is None:
+                f.conflict = True
+            elif _pct < 90:
                 f.squeezed = True
             elif _pct is not None:
                 f.conflict = True
@@ -506,13 +537,17 @@ def _parse(factors) -> _Facts:
         m = _search(_FIB_CAP, s)
         if m:
             value = _token_num(m.group(1), 5.0)
-            if value:
+            if value is None:
+                f.conflict = True   # percent-scale Fib
+            elif value:
                 _set_fact(f, "fib_cap", value)
             continue
         m = _search(_FIB, s)
         if m:
             value = _token_num(m.group(1), 5.0)
-            if value:
+            if value is None:
+                f.conflict = True   # percent-scale Fib
+            elif value:
                 _set_fact(f, "fib", value)
             continue
         if _search(_CLOUD_IN, s):
@@ -581,19 +616,25 @@ def narrate(signal_ctx) -> str:
     """
     score = None
     has_evidence = False
+    conflict_floor = False
     try:
         # Snapshot each sequence AS READ (tg10c callback
         # TOCTOU: a score getter mutating the factors list
         # after it was read rewrote the narration).
-        factors = _exact_sequence(
-            _get(signal_ctx, "factors", default=[])) or []
+        _factors_raw = _get(signal_ctx, "factors", default=[])
+        factors = _exact_sequence(_factors_raw) or []
         direction = _get(signal_ctx, "direction", default=None)
         targets = _exact_sequence(
             _get(signal_ctx, "targets", default=[])) or []
         score = _get(signal_ctx, "score", default=None)
         # A dict's keys or a string's characters are not
         # factors; anything but a list/tuple narrates nothing.
-        f = _parse(factors)
+        # Snapshot list/tuple as read (callback mutation
+        # cannot swap it); unreadable shapes pass raw so
+        # _parse flags them instead of dropping silently.
+        f = _parse(factors if _exact_sequence(
+            _factors_raw) is not None else _factors_raw)
+        conflict_floor = f.conflict
         # Exactly +/-1 as an exact int (bool, np.bool_, 1.0 and
         # "1" are not directions): anything else has no side
         # to claim — the floor narrates, never a fabricated
@@ -649,6 +690,15 @@ def narrate(signal_ctx) -> str:
             contradiction = True
         if f.compressed and f.expanded:
             f.compressed = f.expanded = False
+            contradiction = True
+        if f.squeezed and f.expanded:
+            f.squeezed = f.expanded = False
+            contradiction = True
+        if (f.zone == "long from discount"
+                and f.penalty == "buying in premium") or (
+                f.zone == "short from premium"
+                and f.penalty == "selling in discount"):
+            f.zone = None
             contradiction = True
         if f.walk and f.walk_opp:
             f.walk = f.walk_opp = False
@@ -770,9 +820,17 @@ def narrate(signal_ctx) -> str:
     value = _num(score)
     if value is not None and 0.0 <= value <= 100.0:
         shown = format_score(value)
+        if conflict_floor:
+            return (f"Signal fired with score {shown} — "
+                    f"weak spot: backing contradicts or is "
+                    f"unreadable; see the backing below.")
         return (f"Signal fired with score {shown} — "
                 f"see the backing below.")
     if has_evidence:
+        if conflict_floor:
+            return ("Signal fired — weak spot: backing "
+                    "contradicts or is unreadable; see the "
+                    "backing below.")
         return "Signal fired — see the backing below."
     # No direction, no factors, no score: nothing fired that this
     # narrator can claim — empty is unknown, not a signal.

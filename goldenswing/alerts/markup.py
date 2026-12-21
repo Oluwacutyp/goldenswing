@@ -149,7 +149,9 @@ _CLAIM_HEADS = frozenset({
     "executed", "executing", "entered", "closed", "closes",
     "long", "longs", "short", "shorts", "buy", "buys",
     "sell", "sells", "live", "signal", "signals",
-    "verdict", "rejected", "refused", "skipped", "blocked"})
+    "verdict", "rejected", "refused", "skipped", "blocked",
+    "bought", "sold", "longing", "shorting", "untaken",
+    "breakeven"})
 _LEET_FOLD = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "@": "a", "$": "s", "l": "i", "|": "i"})
@@ -191,11 +193,14 @@ def _claim_tokens(text: str) -> list[str]:
 _STRONG_CLAIM_HEADS = frozenset({
     "take", "takes", "taken", "filled", "fills", "execute",
     "executed", "executing", "entered", "closed", "closes",
-    "verdict", "rejected", "refused", "skipped", "blocked"})
+    "verdict", "rejected", "refused", "skipped", "blocked",
+    "bought", "sold", "longing", "shorting", "untaken",
+    "breakeven"})
 _CLAIM_COMPLEMENTS = frozenset({
     "filled", "taken", "long", "short", "buy", "sell",
     "now", "live", "signal", "executed", "closed",
-    "trade", "position", "order", "open", "opened"})
+    "trade", "position", "order", "open", "opened",
+    "hit", "banked", "locked", "working", "on"})
 _CLAIM_PAIRS = frozenset({
     ("not", "taken"), ("no", "trade"), ("order", "filled"),
     ("order", "executed"), ("position", "open"),
@@ -203,7 +208,18 @@ _CLAIM_PAIRS = frozenset({
     ("entry", "taken"), ("entry", "filled"),
     ("now", "long"), ("now", "short"), ("went", "long"),
     ("went", "short"), ("trade", "refused"),
-    ("trade", "skipped"), ("trade", "blocked")})
+    ("trade", "skipped"), ("trade", "blocked"),
+    ("tp", "hit"), ("target", "hit"), ("sl", "hit"),
+    ("stop", "loss"), ("stop", "hit"),
+    ("breakeven", "hit"), ("partial", "banked"),
+    ("trail", "locked"), ("in", "position"),
+    ("open", "long"), ("open", "short"),
+    ("position", "live"), ("entry", "live"),
+    ("order", "live"), ("order", "working"),
+    ("pending", "filled"), ("mt5", "open"),
+    ("desk", "filled"), ("go", "long"), ("go", "short"),
+    ("going", "long"), ("going", "short"),
+    ("in", "trade"), ("trade", "on"), ("no", "take")})
 # perf20c: leet-folded vocabularies are pure constants; they
 # were rebuilt (4 set comprehensions of translates) on every
 # _is_claim_line call — every header/detail line rendered.

@@ -320,6 +320,16 @@ _MT5_CALLBACK_PLAIN = frozenset({
     "status", "config", "assess_all", "health", "forecast_train"})
 _MT5_CALLBACK_TOKEN = frozenset({"confirm", "cancel"})
 _MT5_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+#: Minted cmd/page grammar (tg11a): next-button rows mint
+#: ``/name`` plus simple args, live pages mint the same with
+#: dotted args.  ``//pause``, ``/PAUSE``, ``/pause@OtherBot``,
+#: ``/pause;rm`` and ``/status token=x`` parsed as ours and
+#: rode into the command path wearing a button's authority.
+_MT5_CMD_RE = re.compile(
+    r"^/[a-z0-9_]{1,32}(?: [A-Za-z0-9_-]+){0,3}$")
+_MT5_PAGE_CMD_RE = re.compile(
+    r"^/[a-z0-9_]{1,32}"
+    r"(?: [A-Za-z0-9][A-Za-z0-9._+\-]{0,31}){0,2}$")
 
 
 def parse_mt5_callback(data: str) -> tuple[str, str | None] | None:
@@ -353,14 +363,14 @@ def parse_mt5_callback(data: str) -> tuple[str, str | None] | None:
             return None
         return action, arg
     if action == "cmd":
-        if not arg or not arg.startswith("/") or not arg[1:].strip():
+        if not arg or not _MT5_CMD_RE.match(arg):
             return None
         return action, arg
     if action == "page":
         if not arg:
             return None
         cmd_text, sep, page_s = arg.rpartition(":")
-        if not sep or not cmd_text.startswith("/") \
+        if not sep or not _MT5_PAGE_CMD_RE.match(cmd_text) \
                 or _ascii_digits_value(page_s, 10 ** 6) is None:
             return None
         return action, arg

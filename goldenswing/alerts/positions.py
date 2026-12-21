@@ -51,7 +51,9 @@ def _arrow(direction, long: str, short: str) -> str:
 
 
 def _lots(x) -> str:
-    f = bounded_number(x, 1e6)
+    # Foreign-scale volume (shares/units) is not lots
+    # (tg11c: 100000 units wore "100000.00 lots" FILLED).
+    f = bounded_number(x, 1000.0)
     if f is None or f <= 0:
         return "unknown"
     if f < 0.00005:
@@ -329,10 +331,16 @@ class PositionNotifier:
             and _ticket(ticket) != "unknown" \
             and price_number(new_stop) is not None
         head = "🔒 TRAIL" if proven else "⚠️ UNPROVEN STOP MOVE"
+        # Never round across 1R (tg11c: 0.996R wore 1.00R).
+        _lr_txt = "unknown R"
+        if _lr is not None:
+            _lr_txt = f"{_lr:.2f}R"
+            if (float(_lr_txt[:-1]) >= 1.0) != (_lr >= 1.0):
+                _lr_txt = f"{_lr:.3f}R"
         text = (f"{head} {arrow} {_label(instrument)} "
                 f"(ticket {_ticket(ticket)})\n"
                 f"stop → {_fmt(new_stop)} · locking "
-                + (f"{_lr:.2f}R" if _lr is not None else "unknown R"))
+                + _lr_txt)
         return self._send(text, silent=True)
 
     def on_close(self, *, ticket: int, direction: int, exit_price: float,
@@ -343,13 +351,21 @@ class PositionNotifier:
         icon = ("⚪" if _p is None or abs(_p) < 0.005
                 else "💰" if _p > 0 else "💸")
         _reason = exact_str(reason) or ""
-        if _reason in ("tp", "target") and (
+        # Reason synonyms are the same claim (tg11c: "TP" /
+        # "target_hit" beside a loss, "SL" beside a win).
+        _reason_key = _reason.strip().lower().replace(
+            "-", "_").replace(" ", "_")
+        _tp_reasons = ("tp", "target", "take_profit",
+                       "target_hit", "profit_target")
+        _sl_reasons = ("sl", "stop_loss", "stop_hit",
+                       "stopped_out")
+        if _reason_key in _tp_reasons and (
                 _p is None or _p < 0.005):
             # A target claim beside a loss/breakeven is
             # incoherent (tg10c): reason unproven, never
             # "tp @ ..." over a red close.
             reason_txt = "exit reason unproven"
-        elif _reason in ("sl", "stop_loss") and (
+        elif _reason_key in _sl_reasons and (
                 _p is None or _p > -0.005):
             reason_txt = "exit reason unproven"
         else:
@@ -358,9 +374,14 @@ class PositionNotifier:
                           "timeout": "time stop",
                           "tp": "target hit",
                           "target": "target hit",
+                          "take_profit": "target hit",
+                          "target_hit": "target hit",
+                          "profit_target": "target hit",
                           "sl": "stopped",
-                          "stop_loss": "stopped"}.get(
-                              _reason,
+                          "stop_loss": "stopped",
+                          "stop_hit": "stopped",
+                          "stopped_out": "stopped"}.get(
+                              _reason_key,
                               # Unknown reason is data at line
                               # start (tg7c): it cannot open
                               # as TAKE.

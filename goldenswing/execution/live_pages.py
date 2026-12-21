@@ -23,7 +23,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ..alerts.markup import _clean_text, _is_header, render_messages
+from ..alerts.markup import (
+    _clean_text,
+    _is_claim_line,
+    _is_header,
+    render_messages,
+)
 
 _CALLBACK_PREFIX = "mt5:page:"
 _CALLBACK_LIMIT = 64           # Telegram callback_data hard limit
@@ -113,6 +118,32 @@ def _first_line(body: str) -> str:
     return ""
 
 
+def _is_dissent_line(line: str) -> bool:
+    stripped = line.strip()
+    if _is_claim_line(stripped):
+        return True
+    lowered = stripped.lower()
+    return any(word in lowered for word in (
+        "not taken", "halt", "blocked", "refused",
+        "skipped", "unproven", "rejected"))
+
+
+def _key_lines(body: str) -> list[str]:
+    """First line plus the first dissent line (tg11c: a
+    clean first line hid the NOT TAKEN under it on the hub,
+    and a duplicate clean twin hid its dissenting twin)."""
+    out = []
+    first = _first_line(body)
+    if first:
+        out.append(first)
+    for line in body.split("\n"):
+        if line.strip() and line != first \
+                and _is_dissent_line(line):
+            out.append(line)
+            break
+    return out
+
+
 def _fit_one_part(lines: list[str]) -> str | None:
     """Join lines to one rendered part, dropping the longest
     droppable line until it fits (or None when even the bare frame
@@ -122,8 +153,12 @@ def _fit_one_part(lines: list[str]) -> str | None:
         text = "\n".join(lines)
         if len(render_messages(text)) == 1:
             return text
+        # Dissent lines are never dropped to fit (tg11c);
+        # if they alone cannot fit, no page view — the
+        # caller falls back to the lossless split send.
         droppable = [i for i in range(1, len(lines) - 1)
-                     if lines[i].strip()]
+                     if lines[i].strip()
+                     and not _is_dissent_line(lines[i])]
         if not droppable:
             return None
         longest = max(droppable, key=lambda i: len(lines[i]))
@@ -132,7 +167,12 @@ def _fit_one_part(lines: list[str]) -> str | None:
 
 def _page_callback(command: str, page: int) -> str | None:
     if not isinstance(command, str) or isinstance(page, bool) \
-            or not isinstance(page, int) or page < 0:
+            or not isinstance(page, int):
+        return None
+    # Stored int wins (tg11c: an int subclass __format__
+    # forged "0:/execute" into the callback route).
+    page = int.__int__(page)
+    if page < 0:
         return None
     data = f"{_CALLBACK_PREFIX}{command}:{page}"
     try:
@@ -151,6 +191,7 @@ def _section_rows(command: str, sections: list[_Section],
     would exceed the cap."""
     rows: list = []
     row: list = []
+    seen_labels: dict[str, int] = {}
     for idx, sec in enumerate(sections[1:], start=1):
         # Labels are cleaned (tg5c): a surrogate/control in a
         # section title once rode into the button and made
@@ -159,6 +200,14 @@ def _section_rows(command: str, sections: list[_Section],
             or f"Section {idx}"
         if len(label) > _BUTTON_LABEL_LIMIT:
             label = label[:_BUTTON_LABEL_LIMIT - 1].rstrip() + "…"
+        # Duplicate section twins get distinct buttons
+        # (tg11c: two identical "Feed" buttons, one hiding
+        # the dissenting twin).
+        seen_labels[label] = seen_labels.get(label, 0) + 1
+        if seen_labels[label] > 1:
+            suffix = f" ({seen_labels[label]})"
+            label = label[:_BUTTON_LABEL_LIMIT
+                          - len(suffix)].rstrip() + suffix
         data = _page_callback(command, first_page[idx])
         if data is None:
             return None
@@ -233,8 +282,10 @@ def _exact_base_rows(base_markup) -> list:
         for key in dict.keys(base_markup):
             if not isinstance(key, str):
                 return []
-            exact[str.__str__(key)] = dict.__getitem__(
-                base_markup, key)
+            name = str.__str__(key)
+            if name in exact:
+                return []   # duplicate-key twin (tg11c)
+            exact[name] = dict.__getitem__(base_markup, key)
         if set(exact) - {"inline_keyboard"}:
             return []  # unknown top-level keys drop, as before
         raw_rows = exact.get("inline_keyboard")
@@ -254,8 +305,11 @@ def _exact_base_rows(base_markup) -> list:
                 for k in dict.keys(btn):
                     if not isinstance(k, str):
                         return []
+                    name = str.__str__(k)
+                    if name in exact_btn:
+                        return []   # duplicate-key twin
                     v = dict.__getitem__(btn, k)
-                    exact_btn[str.__str__(k)] = (
+                    exact_btn[name] = (
                         str.__str__(v) if isinstance(v, str) else v)
                 callback = exact_btn.get("callback_data")
                 if isinstance(callback, str) and callback.startswith(
@@ -355,23 +409,30 @@ def build_live_pages(text: str, *, command: str,
     if picks:
         picked: list[str] = []
         for pick in picks:
+            # Every matching twin contributes (tg11c: the
+            # first clean Feed hid the dissenting Feed).
             for sec in sections[1:]:
                 if pick.lower() in sec.title.lower():
-                    first = _first_line(sec.body)
-                    if first:
-                        picked.append(first)
-                    break
+                    picked.extend(_key_lines(sec.body))
         if not picked:
             # A pick set that matches nothing (e.g. "/status
             # details" inheriting the /status picks) must not blank
-            # the hub — fall back to one key line per section.
-            picked = [ln for ln in
-                      (_first_line(sec.body) for sec in sections[1:])
-                      if ln]
+            # the hub — fall back to key lines per section.
+            picked = [ln for sec in sections[1:]
+                      for ln in _key_lines(sec.body)]
     else:
-        picked = [ln for ln in
-                  (_first_line(sec.body) for sec in sections[1:])
-                  if ln]
+        # Dissent lines from unpicked sections still ride
+        # the hub (tg11c: a Risk section's NOT TAKEN was
+        # dropped to fit beside clean key lines).
+        picked = [ln for sec in sections[1:]
+                  for ln in _key_lines(sec.body)]
+    # Dissent from ANY section rides the hub, picked or
+    # not (tg11c).
+    for sec in sections[1:]:
+        for line in sec.body.split("\n"):
+            if line.strip() and _is_dissent_line(line) \
+                    and line not in picked:
+                picked.append(line)
     hub_text = _fit_one_part(
         [title, ""] + [ln[:1024] for ln in picked] + [
             "",
