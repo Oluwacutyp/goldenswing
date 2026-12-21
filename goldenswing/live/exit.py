@@ -111,6 +111,19 @@ _ALIASES = {
     "be_hit": "sl_breakeven",
     "invalidated": "invalidation",
     "thesis_dead": "invalidation",
+    # Geo11c plain exit spellings split the vocabulary.
+    "take_profit_hit": "tp3",
+    "profit_target_hit": "tp3",
+    "invalidation_level_hit": "invalidation",
+    "breached_invalidation": "invalidation",
+    "setup_invalidated": "invalidation",
+    "closed_at_stop": "sl",
+    "closed_at_target": "tp3",
+    "expired_setup": "time_stop",
+    "setup_expired": "time_stop",
+    "validity_expired": "time_stop",
+    "stop_loss_level_hit": "sl",
+    "target_price_hit": "tp3",
 }
 # Frozen private copies (geo8c: mutating _ALIASES relabelled
 # a stop as a take-profit in the journal).
@@ -216,7 +229,10 @@ _KNOWN_WORDS = frozenset(_EXIT_REASONS) | frozenset(_ALIASES) \
         "entry_price", "stop_loss", "invalidation",
         "target", "tp", "take_profit", "fraction", "r",
         "bottom", "top", "low", "high", "side", "long",
-        "short", "partials", "exit_reason", "realized_r"})
+        "short", "partials", "exit_reason", "realized_r",
+        "still_valid", "is_valid", "validity", "setup",
+        "geometry", "plan", "trade", "breached",
+        "invalidation_breached", "is_expired"})
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
@@ -228,8 +244,12 @@ _SECRET_RE = re.compile(
     # Geo10c compound dress (see validity._SECRET_RE).
     r"(?i:api[\s_-]?key|password|passwd|secret|token|"
     r"bearer|session(?:id)?|cookie|authorization|"
-    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token)"
+    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token|"
+    r"passphrase|private[\s_-]?key|seed[\s_-]?phrase|"
+    r"mnemonic|access[\s_-]?key|refresh[\s_-]?token)"
     r"(?:\s+is|\s*[:=])?\s*\S+"
+    r"|(?i:\b(?:otp|pin|account[\s_-]?number)"
+    r"(?:\s+is|\s*[:=])\s*\S+)"
     r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{8,})"
     r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
     r"|\b[0-9a-fA-F]{32,}\b"
@@ -554,7 +574,7 @@ def realized_r(partials, final_r: float) -> float:
         frac = _num(fields.get("fraction", 0.0))
         r = _num(fields.get("r", 0.0))
         if frac is None or r is None or abs(r) > 1e6:
-            raise ValueError(f"partial not finite: {p!r}")
+            raise ValueError("partial not finite")
         # Hair boundaries (geo10c): exact Fraction
         # fraction/r a hair past the bound rounded onto
         # it in float and banked.
@@ -564,8 +584,7 @@ def realized_r(partials, final_r: float) -> float:
                     _raw > 1 or _raw < 0
                     if _raw is fields.get("fraction")
                     else abs(_raw) > 10 ** 6):
-                raise ValueError(
-                    f"partial not finite: {p!r}")
+                raise ValueError("partial not finite")
         if frac < 0.0 or frac > 1.0:
             raise ValueError(f"partial fraction out of range: {frac}")
         if type(fields.get("fraction")) is Fraction:
@@ -660,9 +679,17 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         pnl_snap = None
     exit_snap = _num(exit_price) \
         if exit_price is not None else None
+    _exit_unreadable = exit_price is not None and (
+        exit_snap is None
+        or not 1e-4 <= exit_snap <= 1e7)
     if exit_snap is not None \
             and not 1e-4 <= exit_snap <= 1e7:
         exit_snap = None
+    if _exit_unreadable:
+        # Supplied-but-unreadable exit (geo11c: huge-int /
+        # unit / nested exit_price) journaled claimed R
+        # against no exit fact.
+        realized_snap = None
     partials_snap = []
     partials_corrupt = False
     if partials is not None:
@@ -713,7 +740,11 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         "displacement", "confirm", "management", "opposing",
         "entry_tier", "tp_adjustment", "atr_regime",
         "atr_ratio", "late_confirm", "high_vol",
-        "complex_pullback", "narrative", "side"}
+        "complex_pullback", "narrative", "side",
+        "still_valid", "is_valid", "validity", "setup",
+        "geometry", "plan", "trade", "breached",
+        "invalidation_breached", "is_expired", "alive",
+        "valid", "expired"}
     payload: dict = {}
     payload_corrupt = False
     if isinstance(raw_payload, dict):
@@ -733,6 +764,48 @@ def build_journal_entry(state_payload: dict, *, reason: str,
                     payload_corrupt = True
                 continue
             payload[key] = v
+
+    # Nested setup wrapper (geo11c): incoherent geometry
+    # under setup/geometry/plan/trade journaled claimed R
+    # while the flat entry read absent.  Fill absent flat
+    # fields from the wrapper; differing duplicates corrupt.
+    for _wrap in ("setup", "geometry", "plan", "trade"):
+        _wv = payload.get(_wrap)
+        if isinstance(_wv, dict):
+            for _k, _v in _stored_items(_wv, 10000):
+                _canon = _canonical_reason(_k) \
+                    if isinstance(_k, str) else None
+                if _canon in ("direction", "entry", "zone",
+                              "side", "still_valid",
+                              "is_valid", "alive", "valid"):
+                    if _canon in payload and \
+                            payload[_canon] is not _v:
+                        try:
+                            if payload[_canon] != _v:
+                                payload_corrupt = True
+                        except Exception:  # noqa: BLE001
+                            payload_corrupt = True
+                    else:
+                        payload.setdefault(_canon, _v)
+    # Verdict dissent (geo11c): still_valid=false with a
+    # claimed take-profit win journaled the win.
+    for _vk in ("still_valid", "is_valid", "alive",
+                "valid"):
+        _vv = payload.get(_vk)
+        if _vv is False or (type(_vv) in (int, float)
+                            and _vv == 0) or (
+                isinstance(_vv, str)
+                and _canonical_reason(_vv) in (
+                    "false", "no", "dead", "invalid")):
+            payload_corrupt = True
+    for _vk in ("breached", "invalidation_breached",
+                "is_expired", "expired"):
+        if payload.get(_vk) is True:
+            payload_corrupt = True
+    if isinstance(payload.get("validity"), str) and \
+            _canonical_reason(payload["validity"]) in (
+                "dead", "invalid", "expired", "false"):
+        payload_corrupt = True
 
     def _clean_value(v, depth=0):
         # Stored scalars only: sanitize_finite would journal a

@@ -161,8 +161,16 @@ def _stored_str(value) -> str | None:
 # as a default argument below, captured at definition time:
 # a callback (or a prior flip) rebinding the module global
 # _SECRET_RE must not weaken the scrub that journals.
+# Geo11: credential synonyms (mnemonic / seed phrase /
+# passphrase / recovery phrase / otp / pin / credentials)
+# and JWT dress join the geo9/10 shapes; a phrase secret
+# redacts to the end of its clause, not one word of it.
 _SECRET_RE = re.compile(
-    r"(?i)(?:sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
+    r"(?i)(?:(?:mnemonic|seed[ _-]?phrase|"
+    r"recovery[ _-]?phrase|wallet[ _-]?seed|"
+    r"pass[ _-]?phrase)\b[^.;\n]*|"
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
+    r"sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
     r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
     r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
     r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
@@ -171,6 +179,8 @@ _SECRET_RE = re.compile(
     r"private[_-]?key|secret[_-]?key|"
     r"aws[_-]?secret[_-]?access[_-]?key|"
     r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
+    r"one[ _-]?time[ _-]?(?:code|password)|otp|pin|"
+    r"credentials?|mnemonic|passphrase|seed|"
     r"authorization|auth|password|passwd|secret|token)"
     r"\s*(?:[:=]\s*\S+|\s+is\s+\S+|\s+(?=\S*\d)\S{6,})|"
     r"\b[A-Fa-f0-9]{32,}\b|"
@@ -179,17 +189,34 @@ _SECRET_RE = re.compile(
     r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
     r"\b[A-Za-z0-9_+/=-]{40,}\b)")
 
+# Zero-width/format dress and Cyrillic/Greek homoglyphs fold
+# before the scrub (geo11): "pass\u200bword" and a Cyrillic
+# a in "password" are the same credential label.
+_SECRET_FOLD = str.maketrans({
+    "\u200b": None, "\u200c": None, "\u200d": None,
+    "\u2060": None, "\ufeff": None,
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0443": "y",
+    "\u0445": "x", "\u0410": "A", "\u0412": "B",
+    "\u0415": "E", "\u041a": "K", "\u041c": "M",
+    "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+})
 
-def _scrub_text(text: str, _re=_SECRET_RE) -> str:
+
+def _scrub_text(text: str, _re=_SECRET_RE,
+                _fold=_SECRET_FOLD) -> str:
     """Secret-shaped substrings never ride a journaled
-    reason/detail/label (geo9/10): a forged detail or
+    reason/detail/label (geo9/10/11): a forged detail or
     extension source carrying a credential shape is
     redacted, the verdict itself unchanged."""
-    return _re.sub("[redacted]", text)
+    return _re.sub("[redacted]", text.translate(_fold))
 
 
-def _has_secret(text: str, _re=_SECRET_RE) -> bool:
-    return _re.search(text) is not None
+def _has_secret(text: str, _re=_SECRET_RE,
+                _fold=_SECRET_FOLD) -> bool:
+    return _re.search(text.translate(_fold)) is not None
 
 
 _DISSENT_RE = re.compile(
@@ -197,7 +224,9 @@ _DISSENT_RE = re.compile(
     r"approval|gate)\b[^.;]{0,24}?\b(?:refus\w*|reject\w*|"
     r"denied|deny|blocked|failed|no[ _-]?trade|skip\w*|no)\b|"
     r"\b(?:refused|refuse|rejected|denied|no order|"
-    r"no trade|do not trade)\b)")
+    r"no trade|do not trade|expired|cancelled|canceled|"
+    r"invalidated|stale|void|superseded|abandoned)\b|"
+    r"\bthesis\s+(?:dead|broken|invalid)\b)")
 
 
 def _dissent_text(text, _re=_DISSENT_RE) -> bool:
@@ -229,7 +258,8 @@ def _exact(value, allow_decimal: bool = False):
     caller already accepts it (friction's sizing shape);
     elsewhere it stays refused, as ``_num`` refuses it."""
     if type(value) is Decimal:
-        if not allow_decimal or not value.is_finite():
+        if not allow_decimal or not value.is_finite() \
+                or abs(value.adjusted()) > 400:
             return None
         return Fraction(value)
     if isinstance(value, bool) \
@@ -238,12 +268,18 @@ def _exact(value, allow_decimal: bool = False):
     try:
         if isinstance(value, Fraction):
             num, den = Fraction.as_integer_ratio(value)
+            if num.bit_length() > 8192 \
+                    or den.bit_length() > 8192:
+                return None
             return Fraction(num, den)
         if isinstance(value, float):
             num, den = float.as_integer_ratio(value)
             return Fraction(num, den)
         if isinstance(value, int):
-            return Fraction(int.__int__(value))
+            raw_int = int.__int__(value)
+            if raw_int.bit_length() > 8192:
+                return None
+            return Fraction(raw_int)
         for base in type(value).__mro__[1:]:
             if base.__module__ == "numpy" \
                     and base.__name__ == "generic":
@@ -556,13 +592,31 @@ def _machinery_snapshot():
         "LadderDeclaration", "declare_ladder",
         "_ladder_legs", "_banked_roles", "ladder_progress",
         "_JUNK", "_HOMOGLYPHS", "_JOURNAL_KEYS", "_TWIN_KEYS",
+        # Geo11: the adjuncts themselves — rebinding the
+        # secret/dissent patterns or a floor constant
+        # mid-judgment fails closed.
+        "_SECRET_RE", "_SECRET_FOLD", "_DISSENT_RE",
+        "_nested_agrees", "_clean_geometry",
     )
     module_globals = globals()
     snapshot = tuple(module_globals.get(name) for name in names)
+    # Geo11: CONTENTS too — a callback clearing the twin
+    # vocabulary dict in place keeps its identity while
+    # deleting every contradiction check that follows.
+    def _twin_contents():
+        twin = module_globals.get("_TWIN_KEYS")
+        try:
+            return frozenset(twin.items()) \
+                if isinstance(twin, dict) else None
+        except Exception:  # noqa: BLE001 - hostile dict
+            return None
+
+    twin_snapshot = _twin_contents()
 
     def unchanged() -> bool:
         return tuple(module_globals.get(name)
-                     for name in names) == snapshot
+                     for name in names) == snapshot \
+            and _twin_contents() == twin_snapshot
 
     return unchanged
 
@@ -757,28 +811,74 @@ _TWIN_RAW = {
                "runner_target", "runners", "3_tp",
                "three_tp", "third_tp"),
     "legs": ("rungs", "target_prices", "ladder_rungs",
-             "ladder_legs", "take_profits", "leg_prices"),
-    "targets": ("targets", "declared_targets"),
+             "ladder_legs", "take_profits", "leg_prices",
+             # Geo11 plain-English level lists.
+             "take_profit_levels", "target_levels",
+             "exit_levels", "tp_levels",
+             "take_profit_prices", "exit_prices"),
+    "targets": ("targets", "declared_targets",
+                "targets_list", "target_list",
+                "profit_targets", "exit_targets"),
     "fractions": ("weights", "shares", "allocations",
                   "splits", "percentages", "leg_fractions",
-                  "fraction_weights"),
+                  "fraction_weights", "portions",
+                  "partial_fractions", "tier_fractions",
+                  "bank_fractions"),
     "entry": ("entry_price", "entry_fill", "fill_price",
               "entry_level", "open_price", "entry_ref",
-              "fill_level"),
+              "fill_level", "entry_point", "average_entry",
+              "avg_entry", "entry_avg", "fill"),
     "stop": ("stop_loss", "stop_price", "stop_level",
              "invalidation", "invalidation_price",
-             "protective_stop", "sl_price"),
+             "protective_stop", "sl_price", "sl",
+             "stop_loss_price", "invalidation_level",
+             "invalidation_point", "protective_stop_price",
+             "exit_stop"),
     "direction": ("direction", "side", "trade_direction",
-                  "bias", "position_side"),
+                  "bias", "position_side", "order_side",
+                  "trade_side", "position_direction",
+                  "long_short", "buy_sell"),
     "verdict": ("verdict", "decision", "outcome", "result",
                 "status", "approval", "approved",
                 "accepted", "refused", "passed",
                 "qualified", "gate_verdict",
-                "trade_decision", "decision_verdict"),
-    "risk": ("risk_distance", "stop_distance", "risk_price"),
+                "trade_decision", "decision_verdict",
+                "action", "recommendation", "go_no_go",
+                "signal_action"),
+    "risk": ("risk_distance", "stop_distance", "risk_price",
+             "invalidation_distance", "distance_to_stop",
+             "risk_amount"),
     "r0": ("tp1_r", "first_r", "reward_risk", "rr",
-           "r_multiple"),
+           "r_multiple", "risk_reward", "rr_ratio",
+           "risk_reward_ratio", "reward_risk_ratio",
+           "risk_to_reward", "reward_to_risk"),
     "mults": ("r_multiples", "leg_r_multiples"),
+    # Geo11 semantics with no honest counterpart field:
+    # judged against the invariants themselves (friction
+    # bound, geometry ATR floor, gold instrument/unit),
+    # dead-state polarity, points/pips unit dress with no
+    # conversion, and credential fields riding the record.
+    "cost": ("spread", "spread_price", "spread_cost",
+             "slippage", "transaction_cost", "cost"),
+    "friction_ratio": ("friction", "friction_ratio",
+                       "spread_ratio", "cost_ratio"),
+    "atr": ("atr", "volatility_atr", "average_true_range"),
+    "dead": ("expired", "cancelled", "canceled",
+             "invalidated", "stale", "void", "superseded",
+             "abandoned", "thesis_holds", "thesis_intact",
+             "structure_intact", "valid", "active", "alive",
+             "enabled"),
+    "symbol": ("symbol", "instrument", "ticker"),
+    "unit": ("unit", "units", "price_unit", "quote_unit",
+             "denomination", "currency"),
+    "unit_points": ("stop_distance_points", "spread_points",
+                    "target_pips", "stop_pips", "spread_pips",
+                    "distance_points", "distance_pips"),
+    "secret": ("mnemonic", "seed_phrase", "recovery_phrase",
+               "wallet_seed", "passphrase", "pass_phrase",
+               "otp", "pin", "credentials", "credential",
+               "password", "api_key", "private_key",
+               "secret", "token", "session_id"),
 }
 _TWIN_KEYS = {}
 for _semantic, _raws in _TWIN_RAW.items():
@@ -831,7 +931,8 @@ def _twin_agrees(semantic, value, ctx, key=None) -> bool:
         assent = {_canonical_key(w) for w in (
             "trade", "passed", "pass", "approved", "approve",
             "accepted", "accept", "qualified", "yes", "ok",
-            "allowed", "go", "long", "short")}
+            "allowed", "go", "long", "short", "bank",
+            "hold", "enter", "open", "take")}
         return word in assent
     if semantic == "direction":
         expected = ctx.get("direction")
@@ -891,18 +992,161 @@ def _twin_agrees(semantic, value, ctx, key=None) -> bool:
         seq = _bounded_seq(value, cap=8)
         return seq is not None and len(seq) == len(mults) \
             and all(_close(v, m) for v, m in zip(seq, mults))
+    if semantic == "secret" or semantic == "unit_points":
+        # A credential field riding the record, or a
+        # points/pips-denominated claim with no point size
+        # to normalize it (geo11): neither is honest
+        # metadata beside a price ladder — fail closed.
+        return False
+    if semantic == "cost":
+        # Spread/slippage claims judge against the friction
+        # invariant itself: cost beyond 0.10 of the risk
+        # refuses execution, so it cannot ride a banking
+        # ladder (geo11).  Zero is "unmeasured", as in the
+        # r-floor gate.
+        out, risk = _num(value), ctx.get("risk")
+        return out is not None and risk is not None \
+            and 0 <= out <= 0.10 * risk * (1 + 1e-12)
+    if semantic == "friction_ratio":
+        out = _num(value)
+        return out is not None \
+            and 0 <= out <= 0.10 * (1 + 1e-12)
+    if semantic == "atr":
+        # The geometry floor: invalidation >= 0.30x ATR, so
+        # an ATR claim beyond risk/0.30 contradicts the
+        # ladder it rides (geo11).
+        out, risk = _num(value), ctx.get("risk")
+        return out is not None and risk is not None \
+            and 0 < out <= risk / 0.30 * (1 + 1e-9)
+    if semantic == "dead":
+        # Dead-state dress (geo11): expired/cancelled True
+        # and valid/thesis_holds False are a second verdict
+        # killing the ladder; the key's polarity reads with
+        # the value, as with refused/passed.
+        negative_key = key is not None \
+            and _canonical_key(key) in {
+                _canonical_key(w) for w in (
+                    "expired", "cancelled", "canceled",
+                    "invalidated", "stale", "void",
+                    "superseded", "abandoned")}
+        if value is True:
+            return not negative_key
+        if value is False:
+            return negative_key
+        text = _stored_str(value)
+        if text is None:
+            return False
+        word = _canonical_key(text)
+        truthy = {_canonical_key(w) for w in (
+            "true", "yes", "expired", "cancelled", "dead")}
+        falsy = {_canonical_key(w) for w in (
+            "false", "no", "valid", "active", "alive")}
+        if word in truthy:
+            return not negative_key
+        if word in falsy:
+            return negative_key
+        return False
+    if semantic in ("symbol", "unit"):
+        # Foreign instrument / unit dress (geo11): this
+        # ladder is gold in price (USD) units; another
+        # instrument or a pips/points denomination beside
+        # it is a second, foreign geometry.
+        text = _stored_str(value)
+        if text is None:
+            return False
+        word = _canonical_key(text)
+        allowed = {_canonical_key(w) for w in (
+            ("XAUUSD", "XAUUSDm", "XAU", "GOLD")
+            if semantic == "symbol" else
+            ("price", "usd", "dollar", "dollars"))}
+        return word in allowed
     return False
 
 
-def _twins_agree(record: dict, ctx, honest=()) -> bool:
+# Honest geometry names inside a nested wrapper map to the
+# same semantics as their twins (geo11): a nested
+# {"tp1": 3701} beside a 3720 ladder is a second geometry,
+# however innocent the wrapper key reads.
+_NESTED_HONEST = {
+    "tp1": "price0", "tp2": "price1", "runner": "price2",
+    "target": "price0", "legs": "legs",
+    "fractions": "fractions", "entry": "entry",
+    "stop": "stop", "targets": "targets",
+    "direction": "direction",
+}
+
+
+def _nested_agrees(value, ctx, depth=0,
+                   scrub_strings=False) -> bool:
+    """A nested dict/list wrapper beside the honest fields
+    carries no contradicting geometry, verdict dissent or
+    credential (geo11).  List-valued twins judged as a
+    whole (legs/fractions/targets) are not re-read item by
+    item — a leg's own r_multiple is not the TP1 multiple."""
+    if depth > 6:
+        return False
+    if isinstance(value, dict):
+        try:
+            items = list(dict.items(value))
+        except Exception:  # noqa: BLE001 - hostile dict
+            return False
+        if len(items) > 64:
+            return False
+        for key, item in items:
+            if type(key) is not str:
+                return False
+            semantic = _NESTED_HONEST.get(key) \
+                or _twin_semantic(key)
+            if semantic is not None:
+                if not _twin_agrees(semantic, item, ctx, key):
+                    return False
+                continue
+            if isinstance(item, str) and not scrub_strings \
+                    and (_has_secret(item)
+                         or _dissent_text(item)):
+                return False
+            if not _nested_agrees(item, ctx, depth + 1,
+                                  scrub_strings):
+                return False
+        return True
+    it = _stored_iter(value)
+    if it is not None:
+        seq = list(itertools.islice(it, 64 + 1))
+        return len(seq) <= 64 and all(
+            _nested_agrees(item, ctx, depth + 1,
+                           scrub_strings)
+            for item in seq)
+    if isinstance(value, str):
+        # Geometry cleaning scrubs secret strings and keeps
+        # the record (geo9 contract); a banking journal
+        # carrying one is forged (geo11).
+        return scrub_strings or (
+            not _has_secret(value)
+            and not _dissent_text(value))
+    return True
+
+
+def _twins_agree(record: dict, ctx, honest=(),
+                 scrub_strings=False) -> bool:
     """Every vocabulary twin in ``record`` agrees with the
-    honest geometry; honest keys themselves are skipped."""
+    honest geometry; honest keys themselves are skipped.
+    Geo11: a secret/dissent string under any extra key, and
+    any nested wrapper carrying a second geometry, is a
+    forged record exactly like a contradicting twin."""
     for key, value in record.items():
         if key in honest:
             continue
         semantic = _twin_semantic(key)
-        if semantic is not None \
-                and not _twin_agrees(semantic, value, ctx, key):
+        if semantic is not None:
+            if not _twin_agrees(semantic, value, ctx, key):
+                return False
+            continue
+        if isinstance(value, str) and not scrub_strings \
+                and (_has_secret(value)
+                     or _dissent_text(value)):
+            return False
+        if not _nested_agrees(value, ctx,
+                              scrub_strings=scrub_strings):
             return False
     return True
 
@@ -2323,16 +2567,30 @@ def _clean_geometry(value, depth=0):
         if not direction and len(prices) >= 2:
             direction = 1 if prices[1] > prices[0] else -1 \
                 if prices[1] < prices[0] else 0
+        entry_v, stop_v = _num(node.get("entry")), \
+            _num(node.get("stop"))
+        # Geo11: risk / first-R in ctx so honest cost, ATR
+        # and risk_reward fields judge against the node's
+        # own geometry instead of dropping the record.
+        risk_v = abs(entry_v - stop_v) \
+            if entry_v is not None and stop_v is not None \
+            and entry_v != stop_v else None
+        first_v = prices[0] if prices else \
+            target_list[0] if target_list else None
+        r0_v = abs(first_v - entry_v) / risk_v \
+            if first_v is not None and entry_v is not None \
+            and risk_v else None
         ctx = {"prices": prices, "targets": target_list,
-               "entry": _num(node.get("entry")),
-               "stop": _num(node.get("stop")),
-               "direction": direction,
+               "entry": entry_v, "stop": stop_v,
+               "direction": direction, "risk": risk_v,
+               "r0": r0_v,
                "fractions": [0.50, 0.25, 0.25]}
         if not _twins_agree(
                 node, ctx,
                 honest=("entry", "stop", "target", "targets",
                         "tp1", "tp2", "runner", "legs",
-                        "fractions", "direction")):
+                        "fractions", "direction"),
+                scrub_strings=True):
             return {}
         return {_scrub_text(k)[:500]:
                 _clean_geometry(v, depth + 1)
@@ -2345,7 +2603,12 @@ def _clean_geometry(value, depth=0):
         return [_clean_geometry(v, depth + 1) for v in items]
     if isinstance(value, str):
         text = _stored_str(value)
-        return _scrub_text(text)[:500] if text is not None else None
+        return _scrub_text(text[:10000])[:500] \
+            if text is not None else None
+    if type(value) is int and value.bit_length() > 200:
+        # Huge int (geo11): journaling it crashes the
+        # writer past the int-string limit — junk, dropped.
+        return None
     if type(value) in (int, float, bool, type(None)):
         return value if type(value) is not float \
             or math.isfinite(value) else None

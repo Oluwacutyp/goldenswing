@@ -379,24 +379,98 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
     # stale / invalid / complex / waiting never
     # institutionalises over its own verdict, however the
     # verdict is spelled.
+    # Synonym/nested dissent (geo11b): side=/bias= opposite
+    # direction, nested/state verdicts, an unconfirmed
+    # confirmation candle, and foreign entry/trigger/retest
+    # or chase-distance evidence were ignored.
+    def _dissent_out():
+        out.decision, out.reason = \
+            "invalidate", "attempt_dissent"
+        out.log = ("attempt already judged protective — "
+                   "invalidate, no chase")
+        return out
+
+    _dir0 = _exact_int(breakout_dir)
+    _words = {"long": 1, "buy": 1, "bullish": 1, "bull": 1,
+              "short": -1, "sell": -1, "bearish": -1,
+              "bear": -1}
+    def _side_dissents(snap):
+        if not isinstance(snap, dict) or _dir0 not in (1, -1):
+            return False
+        for k in ("side", "bias", "trade_direction",
+                  "signal_direction", "order_side"):
+            if k not in snap:
+                continue
+            v = snap.get(k)
+            w = _exact_int(v)
+            if w is None and isinstance(v, str):
+                w = _words.get(str.__str__(v).strip().lower())
+            n = _strict_num(v)
+            if (w is not None and w != _dir0) or (
+                    w is None and n is not None and n != 0.0):
+                return True
+        return False
+
     if attempt_s is not None:
-        for _key in ("decision", "verdict", "status"):
-            _raw = attempt_s.get(_key)
-            if isinstance(_raw, str):
-                _tokens = {t.rstrip("s") for t in
-                           str.__str__(_raw).lower()
-                           .replace("-", "_").split("_") if t}
+        if _side_dissents(attempt_s) or _side_dissents(bar_s):
+            return _dissent_out()
+        if attempt_s.get("confirmation_candle") is False \
+                or attempt_s.get("confirmed") is False:
+            return _dissent_out()
+        _edge0, _atr0 = _price(edge), _strict_num(atr)
+        for _k in ("entry_price", "trigger_price",
+                   "limit_price", "retest_level"):
+            if _k in attempt_s:
+                _lv = _price(attempt_s.get(_k))
+                if _lv is None or _edge0 is None or not \
+                        _edge0 * 0.5 <= _lv <= _edge0 * 2.0:
+                    return _dissent_out()
+        if "chase_distance" in attempt_s:
+            _cd = _strict_num(attempt_s.get("chase_distance"))
+            if _cd is None or _atr0 is None or _cd > _atr0:
+                return _dissent_out()
+        def _verdict_texts(v, depth=0):
+            if depth > 4:
+                return []
+            if isinstance(v, str):
+                return [str.__str__(v)]
+            if isinstance(v, dict):
+                snap = _stored_dict(v) or {}
+                out_t = []
+                for kk, vv in snap.items():
+                    if kk in ("decision", "verdict", "status",
+                              "state"):
+                        out_t += _verdict_texts(vv, depth + 1)
+                return out_t
+            if isinstance(v, (list, tuple, set, frozenset)):
+                out_t = []
+                for item in v:
+                    out_t += _verdict_texts(item, depth + 1)
+                return out_t
+            return []
+
+        for _key in ("decision", "verdict", "status", "state"):
+            for _raw in _verdict_texts(attempt_s.get(_key)):
+                _tokens = {x.rstrip("s") for x in
+                           _raw.lower().replace("-", "_")
+                           .replace(" ", "_").split("_") if x}
                 if _tokens & {"missed", "mitigated", "stale",
                               "invalid", "complex", "wait",
                               "awaiting", "pending", "expired",
                               "dead", "cancelled", "canceled",
-                              "filled", "runaway"}:
-                    out.decision, out.reason = \
-                        "invalidate", "attempt_dissent"
-                    out.log = ("attempt already judged "
-                               "protective — invalidate, "
-                               "no chase")
-                    return out
+                              "filled", "runaway",
+                              "gone", "unconfirmed"} \
+                        or {"too", "late"} <= _tokens:
+                    return _dissent_out()
+    # Bar close spelled two ways dissenting (geo11b).
+    if bar_s is not None:
+        _close0 = _price(bar_s.get("close"))
+        for _k in ("close_price", "c"):
+            if _k in bar_s:
+                _cv = _price(bar_s.get(_k))
+                if _cv is None or _close0 is None \
+                        or _cv != _close0:
+                    return _dissent_out()
     bar = {}
     if bar_s is not None:
         bar = {k: _price(bar_s.get(k))
@@ -649,7 +723,8 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
 
 _TS_KEYS = ("ts", "time", "timestamp", "bar_time",
             "open_time", "close_time", "datetime", "date",
-            "ts_ms", "epoch", "bar_ts")
+            "ts_ms", "epoch", "bar_ts", "bar_index",
+            "bar_pos", "index", "pos")
 
 
 def _ts_instant(key, value):
@@ -702,7 +777,8 @@ def _snapshot_bar(bar_s):
         return {}
     out = {}
     for key in ("open", "high", "low", "close",
-                "volume_ratio"):
+                "volume_ratio", "side", "bias",
+                "close_price", "c"):
         if key in bar_s:
             snap = _snapshot_scalar(bar_s[key])
             out[key] = snap if snap is not None else bar_s[key]

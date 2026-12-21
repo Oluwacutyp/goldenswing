@@ -993,10 +993,10 @@ def _safe_chase_repr(value) -> str:
             r"\b(basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}|"
             r"[\w-]*(password|passwd|pwd|token|secret|"
             r"api[_-]?key|private[_-]?key|session|cookie|"
-            r"credential|authorization)[\w-]*\s*[:=]|"
+            r"credential|authorization|passphrase|passcode|otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
             r"\b(password|passwd|pwd|token|secret|"
             r"api[_-]?key|private[_-]?key|session|cookie|"
-            r"credential)\s+is\s+\S+)", text):
+            r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+)", text):
         return "'<redacted>'"
     return text
 
@@ -1233,6 +1233,18 @@ def select_order_type(*, direction: int, price: float,
                     ("corrupt zone foreign scale vs price — "
                      "the zone-failed check cannot run, no "
                      "order selected blind"))
+        # Synonym entry level beside the band (geo11b):
+        # entry_price=/retest_level= dissenting from
+        # entry_ref is corrupt geometry, no order blind.
+        for _k in ("entry_price", "limit_price",
+                   "trigger_price", "retest_level"):
+            if _k in zone_s:
+                _lv = _chase_num(zone_s.get(_k))
+                if _lv is None or abs(_lv - entry_ref) > tol:
+                    return ("invalid", 0.0,
+                            "corrupt zone synonym level — "
+                            "dissents from entry_ref, "
+                            "no order selected blind")
         bottom_e, top_e = (_chase_exact(zone_s.get("bottom")),
                            _chase_exact(zone_s.get("top")))
         zone_failed = (
@@ -1323,6 +1335,12 @@ def select_order_type(*, direction: int, price: float,
             urgency_low = urgency_v is not None and (
                 0 < urgency_e < 70 if urgency_e is not None
                 else 0.0 < urgency_v < 70.0)
+            # Corrupt urgency (geo11b): huge-int/string/dict
+            # urgency read not-low and marketed at the thick
+            # level; unreadable urgency cannot prove the
+            # downgrade does not apply.
+            if urgency is not None and urgency_v is None:
+                urgency_low = True
             if intent_family != "market" and urgency_low \
                     and profile_s is not None:
                 # Container dress (geo8b): near nodes in a
@@ -1330,7 +1348,31 @@ def select_order_type(*, direction: int, price: float,
                 # mid-iteration, vanished the downgrade.
                 # Bounded consumption; corrupt/truncated
                 # evidence cannot prove not-thick -> limit.
-                raw_nodes = profile_s.get("high_vol_nodes")
+                # Synonym/nested thickness keys (geo11b):
+                # poc_price=/nodes=/profile={...} thickness
+                # evidence was ignored into a market fill.
+                _nested = _stored_dict(profile_s.get("profile"))
+                _syn_pocs = [profile_s.get(k) for k in
+                             ("poc_price", "point_of_control",
+                              "retest_level")
+                             if profile_s.get(k) is not None]
+                if _nested is not None:
+                    _syn_pocs += [_nested.get(k) for k in
+                                  ("poc", "poc_price",
+                                   "point_of_control")
+                                  if _nested.get(k) is not None]
+                _node_containers = [
+                    profile_s.get(k) for k in
+                    ("high_vol_nodes", "nodes",
+                     "high_volume_nodes", "volume_nodes")
+                    if profile_s.get(k) is not None]
+                if _nested is not None:
+                    _node_containers += [
+                        _nested.get(k) for k in
+                        ("high_vol_nodes", "nodes")
+                        if _nested.get(k) is not None]
+                raw_nodes = _node_containers[0] \
+                    if _node_containers else None
                 # Snapshot POC before the container runs and
                 # each node AT YIELD (geo10b): a generator
                 # mutating the shared POC/node Fraction pair
@@ -1339,6 +1381,8 @@ def select_order_type(*, direction: int, price: float,
                 _poc_snap = (_chase_num(poc_raw),
                              _chase_exact(poc_raw)) \
                     if poc_raw is not None else None
+                _syn_snap = [(_chase_num(v), _chase_exact(v))
+                             for v in _syn_pocs]
                 _nodes_snap: list = []
                 nodes_corrupt = False
                 if raw_nodes is None:
@@ -1371,9 +1415,24 @@ def select_order_type(*, direction: int, price: float,
                                 break
                     except Exception:  # noqa: BLE001 - dying
                         nodes_corrupt = True
+                for _extra in _node_containers[1:]:
+                    if isinstance(_extra, (str, bytes, dict)):
+                        nodes_corrupt = True
+                        continue
+                    try:
+                        for _v in iter(_extra):
+                            _nodes_snap.append(
+                                (_chase_num(_v),
+                                 _chase_exact(_v)))
+                            if len(_nodes_snap) > 10000:
+                                nodes_corrupt = True
+                                break
+                    except Exception:  # noqa: BLE001
+                        nodes_corrupt = True
                 _levels_snap = ([_poc_snap]
                                 if _poc_snap is not None
-                                else []) + _nodes_snap[:10000]
+                                else []) + _syn_snap \
+                    + _nodes_snap[:10000]
                 # A present-but-corrupt POC/node is unproven
                 # thickness; a missing POC invents nothing
                 # (geo7 pin).  Foreign-scale POC/node beside
@@ -1398,8 +1457,12 @@ def select_order_type(*, direction: int, price: float,
                 if thick:
                     return ("limit", float(entry_ref),
                             f"thick level: price {price:.2f} near POC / "
-                            f"high-volume node, urgency {urgency_v:.0f} "
-                            f"< 70 — resting limit at POI, not market")
+                            "high-volume node, urgency "
+                            + (f"{urgency_v:.0f} < 70"
+                               if urgency_v is not None
+                               else "unreadable")
+                            + " — resting limit at POI, "
+                            "not market")
             return ("market", float(price),
                     f"at level: price {price:.2f} within {tol:.2f} of "
                     f"entry {entry_ref:.2f}, trigger confirmed")

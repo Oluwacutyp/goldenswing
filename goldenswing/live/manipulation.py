@@ -405,6 +405,8 @@ def _lookback_bars(tf: str) -> int:
             "five_minutes": "M5", "five_minute": "M5",
             "thirty_minutes": "M30", "half_hour": "M30",
             "sixty_minutes": "H1", "hour": "H1",
+            "five-min": "M5", "fifteen-min": "M15",
+            "thirty-min": "M30",
             "one_hour": "H1", "four_hours": "H4",
             "day": "D1", "daily": "D1", "week": "W1",
             "weekly": "W1", "month": "MN", "monthly": "MN",
@@ -439,6 +441,10 @@ def _lookback_bars(tf: str) -> int:
     # duration measures its own minutes; junk stays H1.
     import re
 
+    # Bare minute count (geo11b): tf="15" / "5" read the
+    # H1 default and aged out the failed test.
+    if tf.isdigit() and int(tf) in (1, 5, 15, 30, 60):
+        tf = f"M{tf}" if int(tf) < 60 else "H1"
     match = re.fullmatch(
         r"(?:(MINUTES|MINUTE|MINS|MIN|MN|M|HOURS|HOUR|HR|H|D|W)"
         r"(\d+)|(\d+)(MINUTES|MINUTE|MINS|MIN|MN|M|HOURS|"
@@ -480,10 +486,10 @@ def _safe_repr(value) -> str:
             r"\b(basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}|"
             r"[\w-]*(password|passwd|pwd|token|secret|"
             r"api[_-]?key|private[_-]?key|session|cookie|"
-            r"credential|authorization)[\w-]*\s*[:=]|"
+            r"credential|authorization|passphrase|passcode|otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
             r"\b(password|passwd|pwd|token|secret|"
             r"api[_-]?key|private[_-]?key|session|cookie|"
-            r"credential)\s+is\s+\S+)", text):
+            r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+)", text):
         return "'<redacted>'"
     return text
 

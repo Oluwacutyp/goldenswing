@@ -304,6 +304,20 @@ _VOCAB_SYNONYMS = {
     "high_risk": "red", "danger": "red",
     "medium_risk": "yellow", "caution": "yellow",
     "low_risk": "green",
+    # Plain-English protective phrases (geo11b): "too late"
+    # / "price ran away" / "no confirmation" proceeded as
+    # unknown text and minted the chase they refuse.
+    "too_late": "missed", "ran_away": "missed",
+    "run_away": "missed", "entry_gone": "missed",
+    "gone": "missed", "chase": "missed",
+    "do_not_enter": "missed", "no_entry": "missed",
+    "no_confirmation": "invalid",
+    "unconfirmed": "invalid",
+    "confirmation_failed": "invalid",
+    "failed_confirmation": "invalid",
+    "wait": "wait_structure", "hold": "wait_structure",
+    "pending": "wait_structure",
+    "retest": "wait_structure",
 }
 
 
@@ -352,10 +366,25 @@ def _canon_vocab(folded: str) -> str:
     if "complex" in token_set or (
             "abc" in token_set and "pullback" in token_set):
         return "complex_pullback"
+    # Plain-English token combos (geo11b).
+    if {"too", "late"} <= token_set or "gone" in token_set \
+            or ("away" in token_set
+                and token_set & {"ran", "run", "running"}):
+        return "missed"
+    if "unconfirmed" in token_set or (
+            "failed" in token_set and token_set
+            & {"confirmation", "candle", "confirm"}) or (
+            "no" in token_set
+            and "confirmation" in token_set):
+        return "invalid"
     if token_set & {"wait", "await", "awaiting", "pending"}:
         for obj in ("retracement", "structure", "fvg"):
             if obj in token_set:
                 return f"wait_{obj}"
+        if token_set & {"retest", "pullback"}:
+            return "wait_structure"
+        if token_set & {"confirmation", "candle", "confirm"}:
+            return "wait_structure"
     if "minor" in token_set:
         return "minor"
     if "red" in token_set:
@@ -403,6 +432,23 @@ def _direction_dissent(value, direction: int) -> bool:
         return False
     word = _direction_word(value)
     return word is None or word != direction
+
+
+#: Plain synonym keys carrying direction evidence (geo11b):
+#: dissent spelled side=/bias=/order_side= was ignored
+#: beside the judged direction= and minted the plan.
+_DIRECTION_KEYS = ("direction", "side", "bias",
+                   "trade_direction", "signal_direction",
+                   "order_side", "dir", "position",
+                   "long_short")
+
+
+def _carried_dissent(snap, direction: int) -> bool:
+    """Any direction evidence in a stored dict dissents."""
+    if not isinstance(snap, dict):
+        return False
+    return any(_direction_dissent(snap.get(k), direction)
+               for k in _DIRECTION_KEYS if k in snap)
 
 
 def _decode_vocab_text(text: str) -> str:
@@ -550,7 +596,48 @@ def _canonical_decision(value) -> str:
     the do-not-chase verdict binds however it is spelled.
     Unknown stored text stays unknown (documented fail-open
     for verdicts this gate does not know)."""
-    return _fold_vocab(value)
+    if isinstance(value, str):
+        return _fold_vocab(value)
+    # Nested wrappers (geo11b): ["missed"] /
+    # {"decision": "missed"} proceeded as unknown text.
+    # The most protective wrapped verdict binds.
+    found = []
+
+    def _walk(v, depth):
+        if depth > 4 or len(found) > 100:
+            return
+        if isinstance(v, str):
+            found.append(_fold_vocab(v))
+        elif isinstance(v, dict):
+            snap = _stored_dict(v) or {}
+            for k, item in snap.items():
+                if k in ("decision", "verdict", "status",
+                         "state", "confirmation"):
+                    _walk(item, depth + 1)
+                elif _fold_vocab(k) in (
+                        "missed", "stale", "mitigated",
+                        "invalid", "wait_retracement",
+                        "wait_structure", "wait_fvg",
+                        "complex_pullback"):
+                    found.append(_fold_vocab(k))
+        elif isinstance(v, (list, tuple, set, frozenset)):
+            items = (list.__iter__(v) if isinstance(v, list)
+                     else tuple.__iter__(v)
+                     if isinstance(v, tuple)
+                     else set.__iter__(v)
+                     if isinstance(v, set)
+                     else frozenset.__iter__(v))
+            for item in items:
+                _walk(item, depth + 1)
+
+    _walk(value, 0)
+    for group in (("missed", "stale", "mitigated", "invalid"),
+                  ("wait_retracement", "wait_structure",
+                   "wait_fvg", "complex_pullback")):
+        for item in found:
+            if item in group:
+                return item
+    return found[0] if found else ""
 
 
 def _stored_dict(value) -> dict | None:
@@ -816,9 +903,15 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     _fvg_snap = {k: (_strict_num(fvg.get(k)),
                      _exact_frac(fvg.get(k)))
                  for k in ("top", "bottom", "ce", "bar_pos")}
-    _dissent = _direction_dissent(disp.get("direction"),
-                                  direction) \
-        or _direction_dissent(fvg.get("direction"), direction)
+    _dissent = _carried_dissent(disp, direction) \
+        or _carried_dissent(fvg, direction) \
+        or _canonical_decision(
+            disp.get("decision", disp.get("verdict"))) in (
+                "missed", "stale", "mitigated", "invalid",
+                "wait_retracement", "wait_structure",
+                "wait_fvg", "complex_pullback") \
+        or disp.get("confirmation_candle") is False \
+        or disp.get("confirmed") is False
     if _dissent:
         base.decision = "invalid"
         base.log = ("STATE 4: displacement/FVG direction "

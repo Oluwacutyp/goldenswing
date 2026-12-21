@@ -531,6 +531,20 @@ _VOCAB_SYNONYMS = {
     "high_risk": "red", "danger": "red",
     "medium_risk": "yellow", "caution": "yellow",
     "low_risk": "green",
+    # Plain-English protective phrases (geo11b): "too late"
+    # / "price ran away" / "no confirmation" proceeded as
+    # unknown text and minted the chase they refuse.
+    "too_late": "missed", "ran_away": "missed",
+    "run_away": "missed", "entry_gone": "missed",
+    "gone": "missed", "chase": "missed",
+    "do_not_enter": "missed", "no_entry": "missed",
+    "no_confirmation": "invalid",
+    "unconfirmed": "invalid",
+    "confirmation_failed": "invalid",
+    "failed_confirmation": "invalid",
+    "wait": "wait_structure", "hold": "wait_structure",
+    "pending": "wait_structure",
+    "retest": "wait_structure",
 }
 
 
@@ -579,10 +593,25 @@ def _canon_vocab(folded: str) -> str:
     if "complex" in token_set or (
             "abc" in token_set and "pullback" in token_set):
         return "complex_pullback"
+    # Plain-English token combos (geo11b).
+    if {"too", "late"} <= token_set or "gone" in token_set \
+            or ("away" in token_set
+                and token_set & {"ran", "run", "running"}):
+        return "missed"
+    if "unconfirmed" in token_set or (
+            "failed" in token_set and token_set
+            & {"confirmation", "candle", "confirm"}) or (
+            "no" in token_set
+            and "confirmation" in token_set):
+        return "invalid"
     if token_set & {"wait", "await", "awaiting", "pending"}:
         for obj in ("retracement", "structure", "fvg"):
             if obj in token_set:
                 return f"wait_{obj}"
+        if token_set & {"retest", "pullback"}:
+            return "wait_structure"
+        if token_set & {"confirmation", "candle", "confirm"}:
+            return "wait_structure"
     if "minor" in token_set:
         return "minor"
     if "red" in token_set:
@@ -630,6 +659,23 @@ def _direction_dissent(value, direction: int) -> bool:
         return False
     word = _direction_word(value)
     return word is None or word != direction
+
+
+#: Plain synonym keys carrying direction evidence (geo11b):
+#: dissent spelled side=/bias=/order_side= was ignored
+#: beside the judged direction= and minted the plan.
+_DIRECTION_KEYS = ("direction", "side", "bias",
+                   "trade_direction", "signal_direction",
+                   "order_side", "dir", "position",
+                   "long_short")
+
+
+def _carried_dissent(snap, direction: int) -> bool:
+    """Any direction evidence in a stored dict dissents."""
+    if not isinstance(snap, dict):
+        return False
+    return any(_direction_dissent(snap.get(k), direction)
+               for k in _DIRECTION_KEYS if k in snap)
 
 
 def _decode_vocab_text(text: str) -> str:
@@ -896,10 +942,10 @@ def _safe_label(value) -> str:
             r"\b(basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}|"
             r"[\w-]*(password|passwd|pwd|token|secret|"
             r"api[_-]?key|private[_-]?key|session|cookie|"
-            r"credential|authorization)[\w-]*\s*[:=]|"
+            r"credential|authorization|passphrase|passcode|otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
             r"\b(password|passwd|pwd|token|secret|"
             r"api[_-]?key|private[_-]?key|session|cookie|"
-            r"credential)\s+is\s+\S+)", text):
+            r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+)", text):
         return "<redacted>"
     return text[:64]
 
@@ -1053,6 +1099,52 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         or _direction_dissent(fvg.get("direction"), direction)
         or _direction_dissent(_disp_dir_raw, direction)
         or _direction_dissent(_sweep_dir_raw, direction))
+    # Synonym-key / verdict dissent (geo11b): side=/bias=
+    # direction evidence and verdict=/status=/kind= protective
+    # verdicts beside the judged fields were ignored.
+    _protective = ("missed", "stale", "mitigated", "invalid",
+                   "wait_retracement", "wait_structure",
+                   "wait_fvg")
+    for _snap in (conf_s, fvg, _disp_s0, _sweep_s0):
+        if _carried_dissent(_snap, direction):
+            _dissent = True
+    if conf_s is None and confirmation is not None:
+        for _k in _DIRECTION_KEYS:
+            if _direction_dissent(
+                    _stored_attr(confirmation, _k), direction):
+                _dissent = True
+    # Zone side is honest support/resistance vocabulary;
+    # only a recognised opposite side dissents there.
+    if _zone_s0 is not None:
+        for _k in _DIRECTION_KEYS:
+            if _k not in _zone_s0:
+                continue
+            _zv = _zone_s0.get(_k)
+            _zw = {"support": 1, "resistance": -1}.get(
+                _fold_plain(_zv) if isinstance(_zv, str)
+                else "", _direction_word(_zv))
+            _zn = _strict_num(_zv)
+            if (_zw is not None and _zw != direction) or (
+                    _zw is None and _zn is not None
+                    and _zn != 0.0):
+                _dissent = True
+    _verdict_raws = [conf_kind_raw]
+    if conf_s is not None:
+        _verdict_raws += [conf_s.get(k) for k in
+                          ("verdict", "status", "state")]
+    if _disp_s0 is not None:
+        _verdict_raws += [_disp_s0.get(k) for k in
+                          ("decision", "verdict", "status",
+                           "state")]
+    if any(_fold_vocab(v) in _protective
+           for v in _verdict_raws if isinstance(v, str)):
+        _dissent = True
+    # Sweep synonym anchors snapshot (geo11b).
+    _sweep_syn = {}
+    if _sweep_s0 is not None:
+        for _k in ("extreme", "low", "high", "sweep"):
+            if _k in _sweep_s0:
+                _sweep_syn[_k] = _strict_num(_sweep_s0.get(_k))
     _breakout_snap = _snap_scalar(breakout_edge) \
         if breakout_edge is not None else None
     _risk_amount_snap = _strict_num(risk_amount)
@@ -1105,6 +1197,25 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
 
     _m5_snap = _plain_frame(m5_frame)
     _m1_snap = _plain_frame(m1_frame)
+    def _unwrap_level(v, depth=0):
+        # Nested opposite level (geo11b): [[110]] /
+        # {"price": 110} read corrupt-and-absent and the
+        # near level never capped the R:R.
+        if depth > 4:
+            return v
+        if isinstance(v, (list, tuple)) and len(v) == 1:
+            items = _stored_items(v)
+            return _unwrap_level(items[0], depth + 1) \
+                if items else v
+        if isinstance(v, dict):
+            snap = _stored_dict(v) or {}
+            for k in ("price", "level", "entry_price",
+                      "limit_price", "trigger_price",
+                      "retest_level"):
+                if k in snap:
+                    return _unwrap_level(snap[k], depth + 1)
+        return v
+
     _opp_snap = None
     _opp_corrupt = False
     _opp_items0 = _stored_items(opposite_levels)
@@ -1112,7 +1223,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         if len(_opp_items0) > 10000:
             _opp_corrupt = True
         else:
-            _opp_snap = [_snap_scalar(v) for v in _opp_items0]
+            _opp_snap = [_snap_scalar(_unwrap_level(v))
+                         for v in _opp_items0]
     elif opposite_levels is not None:
         # Generator/set opposite levels consumed NOW, each
         # element snapshot at yield (geo10b): truncation or
@@ -1122,7 +1234,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 raise TypeError("container dress")
             _opp_snap = []
             for _v in iter(opposite_levels):
-                _opp_snap.append(_snap_scalar(_v))
+                _opp_snap.append(
+                    _snap_scalar(_unwrap_level(_v)))
                 if len(_opp_snap) > 10000:
                     _opp_corrupt = True
                     break
@@ -1158,10 +1271,36 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             flags_items = ["complex_pullback"]
     # Respelled flag (geo8b): "complex_pullback\u200b" /
     # case / hyphen spellings fold to the flag they spell.
-    complex_pullback = flags_truncated or (
-        flags_items is not None and any(
-            _fold_vocab(f) == "complex_pullback"
-            for f in flags_items))
+    # Nested flag wrappers flatten (geo11b): [["missed"]] /
+    # {"flag": "missed"} / {"missed"} hid the dissent.
+    def _flatten_flags(items, depth=0):
+        out = []
+        if depth > 4 or items is None:
+            return out
+        for item in items:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict):
+                snap = _stored_dict(item) or {}
+                out += _flatten_flags(
+                    list(snap.keys()) + list(snap.values()),
+                    depth + 1)
+            elif isinstance(item, (list, tuple, set,
+                                   frozenset)):
+                out += _flatten_flags(
+                    _stored_items(item) or [], depth + 1)
+        return out
+
+    _flags_flat = _flatten_flags(flags_items)
+    complex_pullback = flags_truncated or any(
+        _fold_vocab(f) == "complex_pullback"
+        for f in _flags_flat)
+    if any(_fold_vocab(f) in _protective
+           for f in _flags_flat):
+        return _invalidate(
+            plan, "protective flag dissent in entry evidence",
+            "STATE 5: confirmation flags carry a protective "
+            "verdict — no entry")
     if _dissent:
         return _invalidate(
             plan, "direction dissent in entry evidence",
@@ -1208,6 +1347,16 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             return _invalidate(plan, "corrupt breakout edge",
                                "STATE 5: breakout edge unreadable "
                                "— no entry")
+    if fvg and ("top" not in fvg or "bottom" not in fvg) \
+            and set(fvg) & {"high", "low", "upper", "lower",
+                            "mid", "midpoint", "fvg",
+                            "entry_price", "limit_price",
+                            "trigger_price", "retest_level"}:
+        # Synonym/nested FVG spelling (geo11b) planned a
+        # degenerate band at the close and marketed.
+        return _invalidate(plan, "corrupt FVG geometry",
+                           "STATE 5: FVG spelled with synonym "
+                           "keys — no entry")
     if fvg:
         fvg_top = _fvg_snap["top"][0] if "top" in _fvg_snap \
             else last_close
@@ -1234,6 +1383,16 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             return _invalidate(plan, "corrupt FVG CE",
                                "STATE 5: FVG CE outside the zone "
                                "— no entry")
+        for _k in ("entry_price", "limit_price",
+                   "trigger_price", "retest_level"):
+            if _k in fvg:
+                _lv = _strict_num(fvg.get(_k))
+                if _lv is None or not fvg_bottom <= _lv \
+                        <= fvg_top:
+                    return _invalidate(
+                        plan, "corrupt FVG synonym level",
+                        "STATE 5: FVG synonym level outside "
+                        "the band — no entry")
     else:
         fvg_top = fvg_bottom = fvg_ce = last_close
         fvg_top_e = fvg_bottom_e = Fraction(last_close)
@@ -1371,6 +1530,20 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         cands = []
     else:
         cands = []
+        if _sweep_syn and sweep_wick is None:
+            # Synonym-only sweep anchor (geo11b): the stop
+            # silently re-anchored on the other levels.
+            return _invalidate(
+                plan, "corrupt sweep synonym anchor",
+                "STATE 5: sweep spelled with synonym keys "
+                "— no entry")
+        for _sv in _sweep_syn.values():
+            if _sv is None or _sv <= 0 or not \
+                    last_close * 0.5 <= _sv <= last_close * 2.0:
+                return _invalidate(
+                    plan, "corrupt sweep synonym foreign scale",
+                    "STATE 5: sweep synonym anchor unreadable "
+                    "or foreign scale vs price — no entry")
         if sweep_wick is not None:
             wick = _sweep_snap[0]
             if wick is None or wick <= 0 \

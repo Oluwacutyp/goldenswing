@@ -92,8 +92,12 @@ _SECRET_RE = re.compile(
     # Geo10c compound dress (see validity._SECRET_RE).
     r"(?i:api[\s_-]?key|password|passwd|secret|token|"
     r"bearer|session(?:id)?|cookie|authorization|"
-    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token)"
+    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token|"
+    r"passphrase|private[\s_-]?key|seed[\s_-]?phrase|"
+    r"mnemonic|access[\s_-]?key|refresh[\s_-]?token)"
     r"(?:\s+is|\s*[:=])?\s*\S+"
+    r"|(?i:\b(?:otp|pin|account[\s_-]?number)"
+    r"(?:\s+is|\s*[:=])\s*\S+)"
     r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{8,})"
     r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
     r"|\b[0-9a-fA-F]{32,}\b"
@@ -127,7 +131,13 @@ _KNOWN_KINDS = frozenset({
     "liquidity_sweep_retest", "market_entry",
     "aggressive_entry", "stop_entry", "limit_order",
     "stop_order", "open_price", "high_price",
-    "low_price", "close_price"})
+    "low_price", "close_price",
+    # Geo11c plain kinds / columns.
+    "momentum_entry", "chase_entry", "immediate_entry",
+    "now_entry", "pullback_entry", "retest_entry",
+    "limit_entry", "zone_entry", "patient_entry",
+    "opening", "highest", "lowest", "closing",
+    "long", "buy", "short", "sell"})
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
@@ -298,6 +308,11 @@ def _direction(value) -> int | None:
         v = value.item()
         if type(v) is not int:
             return None
+    elif type(value) is str:
+        # Plain direction synonyms (geo11c): "long"/"buy"
+        # raised while side="long" read in exit journal.
+        return {"long": 1, "buy": 1, "short": -1,
+                "sell": -1}.get(_canonical_kind(value))
     else:
         return None
     return v if v in (1, -1) else None
@@ -452,9 +467,24 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
     # default.
     patient_synonyms = {
         "support_resistance_flip", "order_block_retest",
-        "liquidity_sweep_retest"}
+        "liquidity_sweep_retest",
+        # Geo11c plain patient spellings rested nothing.
+        "pullback_entry", "retest_entry", "limit_entry",
+        "zone_entry", "patient_entry"}
     aggressive_synonyms = {
-        "market_entry", "aggressive_entry", "stop_entry"}
+        "market_entry", "aggressive_entry", "stop_entry",
+        "momentum_entry", "chase_entry",
+        "immediate_entry", "now_entry"}
+    # Nested kind wrapper (geo11c): {"kind": "breakout"}
+    # fell through to the strong-validation limit default.
+    if isinstance(setup_kind, dict):
+        _nested = None
+        for _k, _v in dict.items(setup_kind):
+            if type(_k) is str and _canonical_kind(_k) in (
+                    "kind", "setup_kind", "entry_kind",
+                    "type"):
+                _nested = _v
+        setup_kind = _nested
 
     # Exact kind vocabulary (geo6c): a str subclass stored
     # "breakout" claiming "sr_flip" through __eq__ rested a
@@ -1284,7 +1314,11 @@ def _extract_arrays(df):
                          "open_price": "open",
                          "high_price": "high",
                          "low_price": "low",
-                         "close_price": "close"}.get(
+                         "close_price": "close",
+                         "opening": "open",
+                         "highest": "high",
+                         "lowest": "low",
+                         "closing": "close"}.get(
                              canon, canon)
                 if canon in ("open", "high", "low", "close",
                              "volume"):
@@ -1331,8 +1365,11 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
     """
     snapped = _direction(direction)
     if snapped is None:
+        # Bounded message (geo11c): a huge-int direction
+        # repr'd 400 digits into the live trigger log.
         raise ValueError(
-            f"direction must be +1/-1, got {direction!r}")
+            "direction must be +1/-1, got "
+            f"{type(direction).__name__}")
     direction = snapped
     poi_bottom, poi_top = _price(poi_bottom), _price(poi_top)
     if poi_bottom is None or poi_top is None:

@@ -147,7 +147,10 @@ _AGE_NAMES = frozenset({
     "age", "age_bars", "age_bar", "ages", "aging", "ttl",
     "expiry", "expire", "expires", "time_in_force",
     "bars_resting", "resting_bars", "resting_age",
-    "holding_time", "wait_time", "duration", "lifetime"})
+    "holding_time", "wait_time", "duration", "lifetime",
+    # Geo11c plain clock spellings argued with force.
+    "expiration", "validity_period", "bars_since_entry",
+    "time_since_entry", "minutes_since_placement"})
 # Clock tokens (geo8c): any producer name carrying one as a
 # whole token is the clock voice ("setup_age", "elapsed_bars",
 # "age1" argued with force as fresh producers); a name merely
@@ -161,7 +164,8 @@ _AGE_TOKENS = frozenset({
     "durations", "freshness", "recency", "latency",
     "dwell", "survival", "oldness", "senescence",
     "clock", "timer", "deadline", "time", "life",
-    "old", "resting", "until", "holding"})
+    "old", "resting", "until", "holding", "expiration",
+    "since"})
 # Known vocabulary for leet/encoded respelling folds (geo9c):
 # "4g3"/"YWdl" argued as fresh clock voices, "structur3"
 # voted twice, "a1ive": false restored alive, "b0ttom" hid
@@ -199,6 +203,20 @@ _KNOWN_NAMES = frozenset({
     "version", "schema", "schema_version", "seq",
     "sequence", "prev_seq", "prev_conviction", "history",
     "daily", "limit_order", "stop_order",
+    # Geo11c plain-English vocabulary.
+    "invalidation_level", "invalidation_price",
+    "invalid_below", "invalid_above", "kill_level",
+    "thesis_invalid_below", "stop_price", "stop_level",
+    "stop_loss_price", "take_profit_price",
+    "profit_target", "goal_price", "target_level",
+    "exit_price", "entry", "entry_level", "fill_price",
+    "market_price", "spot_price", "mid_price", "bid",
+    "ask", "bid_price", "ask_price", "spot", "mid",
+    "zone_top", "zone_bottom", "still_valid", "is_valid",
+    "validity", "is_expired", "breached",
+    "invalidation_breached", "expired_at", "setup",
+    "geometry", "plan", "trade", "position", "bounds",
+    "range", "band", "value", "last",
 }) | _AGE_NAMES | _AGE_TOKENS
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
@@ -280,6 +298,14 @@ def _dress_num(v):
                 neg, text = True, text[1:-1].strip()
             if text.endswith("-") and len(text) > 1:
                 neg, text = True, text[:-1].strip()
+            # Unit dress (geo11c): "3670 USD" / "$3670" /
+            # "3600 pts" breached/incohered while producers
+            # abstained on the unreadable string.
+            text = re.sub(
+                r"(?i)^(\$|usd|dollars?)\s*", "", text)
+            text = re.sub(
+                r"(?i)\s*(usd|dollars?|pts?|points?|pips?|"
+                r"oz|ounces?)$", "", text)
             if text.endswith("%"):
                 f = float(text[:-1]) / 100.0
             else:
@@ -662,8 +688,13 @@ _SECRET_RE = re.compile(
     # base64/JWT dress journaled whole.
     r"(?i:api[\s_-]?key|password|passwd|secret|token|"
     r"bearer|session(?:id)?|cookie|authorization|"
-    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token)"
+    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token|"
+    # Geo11c secret synonyms journaled whole.
+    r"passphrase|private[\s_-]?key|seed[\s_-]?phrase|"
+    r"mnemonic|access[\s_-]?key|refresh[\s_-]?token)"
     r"(?:\s+is|\s*[:=])?\s*\S+"
+    r"|(?i:\b(?:otp|pin|account[\s_-]?number)"
+    r"(?:\s+is|\s*[:=])\s*\S+)"
     r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{8,})"
     r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
     r"|\b[0-9a-fA-F]{32,}\b"
@@ -686,7 +717,8 @@ _SECRET_TRIGGERS = (
     "api", "password", "passwd", "secret", "token",
     "bearer", "session", "cookie", "auth", "basic",
     "sk-", "ghp_", "github_pat_", "akia", "xox", "eyj",
-    "begin")
+    "begin", "passphrase", "private", "seed", "mnemonic",
+    "access", "otp", "pin", "account")
 
 
 def _secret_free(detail: str) -> bool:
@@ -742,9 +774,55 @@ def _evidence_items(evidence) -> list:
     before slicing), and a stream that dies mid-snapshot
     keeps the readings it already yielded — a yielded
     breach fact is not un-yielded by the crash after it."""
-    if isinstance(evidence, (str, bytes, dict)) \
+    if isinstance(evidence, (str, bytes)) \
             or evidence is None:
         return []
+    # Dict / nested containers (geo11c): a kill reading
+    # wrapped in {"structure": kill} or [[kill]] was
+    # dropped whole and the setup stayed alive.  Flatten
+    # bounded, stored payloads only.
+    if isinstance(evidence, dict) or (
+            isinstance(evidence, (list, tuple, set, frozenset))
+            and any(isinstance(x, (dict, list, tuple, set,
+                                   frozenset))
+                    for x in (
+                        _stored_seq(evidence, 10001)
+                        if isinstance(evidence, (list, tuple))
+                        else list(evidence)[:10001]))):
+        flat = []
+        stack = [evidence]
+        seen_depth = 0
+        while stack and len(flat) <= _MAX_EVIDENCE:
+            seen_depth += 1
+            if seen_depth > 100000:
+                break
+            item = stack.pop()
+            if isinstance(item, Evidence):
+                flat.append(_copy_evidence(item))
+            elif isinstance(item, dict):
+                stack.extend(
+                    v for _k, v in _stored_items(item, 10000))
+            elif isinstance(item, (list, tuple)):
+                stored = _stored_seq(item, _MAX_EVIDENCE + 1)
+                if stored is not None:
+                    if len(stored) > _MAX_EVIDENCE:
+                        flat.append(Evidence(
+                            "evidence_overflow", -1.0,
+                            "evidence snapshot overflow — "
+                            "dissent cannot be truncated",
+                            force=-4.0))
+                    stack.extend(reversed(
+                        stored[:_MAX_EVIDENCE]))
+            elif isinstance(item, (set, frozenset)):
+                get = set.__iter__ if isinstance(item, set) \
+                    else frozenset.__iter__
+                stack.extend(list(get(item))[:10000])
+        if len(flat) > _MAX_EVIDENCE:
+            flat.append(Evidence(
+                "evidence_overflow", -1.0,
+                "evidence snapshot overflow — dissent "
+                "cannot be truncated", force=-4.0))
+        return flat
     stored = _stored_seq(evidence, _MAX_EVIDENCE + 1)
     if stored is not None:
         # Copies (geo9c): the caller's Evidence object forged
@@ -790,7 +868,8 @@ _FROZEN_GLOBALS = (
     "_AGE_TOKENS", "_KNOWN_NAMES", "_LEET", "_ROT13",
     "_CONFUSABLES", "_SECRET_RE", "_DEFAULT_WEIGHTS",
     "_PRODUCERS", "_CTX_KEYS", "_FRAME_COLS",
-    "_CLOCK_ALIASES", "_COL_ALIASES", "DEFAULT_WEIGHTS")
+    "_CLOCK_ALIASES", "_COL_ALIASES", "DEFAULT_WEIGHTS",
+    "_CTX_SYNONYMS", "_ZONE_SYNONYMS")
 
 
 class _FrozenConstants:
@@ -820,6 +899,10 @@ class _FrozenConstants:
 
 
 def _dir(v):
+    if type(v) is str:
+        # Plain direction synonyms (geo11c).
+        return {"long": 1, "buy": 1, "short": -1,
+                "sell": -1}.get(_canonical_name(v))
     f = _fin(v)
     return int(f) if f in (1.0, -1.0) else None
 
@@ -1498,6 +1581,15 @@ class ValidityState:
         # "false" / numpy False were ignored and log_odds
         # alone resurrected the setup).
         def _dead_marker(v):
+            if isinstance(v, dict):
+                # Nested verdict wrapper (geo11c):
+                # alive={"value": false} restored alive.
+                sub = dict(_stored_items(v, 10000))
+                return any(
+                    _dead_marker(x)
+                    for key in ("value", "alive", "valid",
+                                "still_valid", "is_valid")
+                    for x in _canonical_values(sub, key))
             if isinstance(v, (list, tuple)):
                 stored = _stored_seq(v, 4)
                 return bool(stored) and len(stored) == 1 \
@@ -1535,10 +1627,27 @@ class ValidityState:
         # dead/killed/expired true all resurrected.
         _dead_keys = ("alive", "valid", "is_alive",
                       "living", "active", "status",
-                      "state", "verdict", "outcome")
+                      "state", "verdict", "outcome",
+                      # Geo11c plain verdict spellings.
+                      "still_valid", "is_valid", "validity")
         if any(_dead_marker(v) for key in _dead_keys
                for v in _canonical_values(record, key)):
             caps.append(_logit(_KILL_CONVICTION) - 0.01)
+        # Nested wrapper verdicts (geo11c): setup/state/
+        # verdict={"alive": false} restored alive.  A bare
+        # expiry timestamp is NOT here — age weight is 0;
+        # expired_at records the event, so it caps.
+        for _wrap in ("setup", "state", "verdict",
+                      "geometry", "plan", "trade"):
+            for _wv in _canonical_values(record, _wrap):
+                if isinstance(_wv, dict):
+                    _sub = dict(_stored_items(_wv, 10000))
+                    if any(_dead_marker(v)
+                           for key in _dead_keys
+                           for v in _canonical_values(
+                               _sub, key)):
+                        caps.append(
+                            _logit(_KILL_CONVICTION) - 0.01)
 
         def _true_marker(v):
             if v is True:
@@ -1552,8 +1661,12 @@ class ValidityState:
 
         if any(_true_marker(v)
                for key in ("dead", "killed", "expired",
-                           "invalid", "terminated")
+                           "invalid", "terminated",
+                           "is_expired", "breached",
+                           "invalidation_breached")
                for v in _canonical_values(record, key)):
+            caps.append(_logit(_KILL_CONVICTION) - 0.01)
+        if _canonical_values(record, "expired_at"):
             caps.append(_logit(_KILL_CONVICTION) - 0.01)
         # History the writer does not emit: a dead reading
         # inside it caps the restore (geo10c).
@@ -2283,7 +2396,32 @@ _CTX_SYNONYMS = {
     "sl": "invalidation", "take_profit": "target",
     "tp": "target", "target_price": "target",
     "entry_price": "level", "current_price": "price",
-    "last_price": "price", "close_price": "price"}
+    "last_price": "price", "close_price": "price",
+    # Geo11c plain-English spellings contradicting the
+    # canonical geometry were ignored whole.
+    "invalidation_level": "invalidation",
+    "invalidation_price": "invalidation",
+    "invalid_below": "invalidation",
+    "invalid_above": "invalidation",
+    "kill_level": "invalidation",
+    "kill_price": "invalidation",
+    "thesis_invalid_below": "invalidation",
+    "thesis_invalid_above": "invalidation",
+    "stop_price": "invalidation",
+    "stop_level": "invalidation",
+    "stop_loss_price": "invalidation",
+    "stop_loss_level": "invalidation",
+    "take_profit_price": "target",
+    "take_profit_level": "target",
+    "profit_target": "target",
+    "goal_price": "target",
+    "target_level": "target",
+    "tp_price": "target",
+    "exit_price": "target",
+    "entry": "level",
+    "entry_level": "level",
+    "fill_price": "level",
+    "planned_entry": "level"}
 _ZONE_SYNONYMS = {
     "low": "bottom", "lower": "bottom", "floor": "bottom",
     "min": "bottom", "zone_bottom": "bottom",
@@ -2326,6 +2464,61 @@ def _col_name(k):
     return _COL_ALIASES.get(name, name)
 
 
+def _stored_namespace(v):
+    """Stored __dict__ of a namespace-like wrapper, or None
+    (geo11c: SimpleNamespace ctx/zone abstained whole, and
+    a lying price property claimed intact over a stored
+    breach — stored fields win, getters never run)."""
+    if isinstance(v, dict) or v is None:
+        return None
+    for cls in type(v).__mro__:
+        if cls is object:
+            continue
+        _ga = cls.__dict__.get("__getattribute__")
+        if _ga is not None and type(_ga).__name__ \
+                != "wrapper_descriptor":
+            return None
+        _desc = cls.__dict__.get("__dict__")
+        if _desc is not None and type(_desc).__name__ \
+                not in ("getset_descriptor",
+                        "member_descriptor"):
+            return None
+    try:
+        fields = object.__getattribute__(v, "__dict__")
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(fields, dict):
+        return dict(_stored_items(fields, 10000))
+    return None
+
+
+def _verdict_dead(key, v) -> bool:
+    """Plain verdict dissent (geo11c): still_valid=false /
+    expired=true / breached=true in ctx argued nothing.
+    A bare expiry timestamp is not a verdict — age weight
+    is exactly 0 and expiry alone never kills."""
+    if key in ("still_valid", "is_valid", "valid",
+               "alive", "is_alive", "living", "active"):
+        if v is False or (type(v) in (int, float)
+                          and v == 0):
+            return True
+        return isinstance(v, str) and _canonical_name(v) in (
+            "false", "no", "dead", "off", "invalid",
+            "expired", "not_alive", "no_longer_valid")
+    if key in ("validity", "status", "state", "verdict"):
+        return isinstance(v, str) and _canonical_name(v) in (
+            "false", "no", "dead", "off", "invalid",
+            "expired", "killed", "terminated", "void")
+    if key in ("expired", "is_expired", "breached",
+               "invalidation_breached", "dead", "killed"):
+        if v is True or (type(v) in (int, float)
+                         and v == 1):
+            return True
+        return isinstance(v, str) and _canonical_name(v) in (
+            "true", "yes", "1", "dead", "expired")
+    return False
+
+
 def _canonical_ctx(ctx):
     """(canonical ctx, corrupt?) — respelled known keys are
     the key (geo7c: "price\u200b" breached while exact
@@ -2358,6 +2551,102 @@ def _canonical_ctx(ctx):
             _put(out, canon, v)
         else:
             _put(out, k, v)
+    # Nested wrappers (geo11c): setup/geometry/plan/trade
+    # carrying contradicting geometry or a dead verdict
+    # were ignored while the flat reading argued support.
+    for _wrap in ("setup", "geometry", "plan", "trade",
+                  "position", "order"):
+        _wv = out.get(_wrap)
+        _sub = _wv if isinstance(_wv, dict) \
+            else _stored_namespace(_wv)
+        if not isinstance(_sub, dict):
+            continue
+        for k, v in _stored_items(_sub, 10000):
+            text = _key_text(k)
+            if text is None:
+                continue
+            canon = _canonical_name(text)
+            if _verdict_dead(canon, v):
+                corrupt = True
+            canon = _CTX_SYNONYMS.get(canon, canon)
+            if canon in _CTX_KEYS:
+                _put(out, canon, v)
+            elif canon == "zone" and "zone" not in out:
+                out["zone"] = v
+    # Value wrappers (geo11c): invalidation={"level": X} /
+    # price={"last": X} abstained every producer.
+    for _key in ("level", "invalidation", "target",
+                 "price", "atr"):
+        _wv = out.get(_key)
+        _sub = _wv if isinstance(_wv, dict) \
+            else _stored_namespace(_wv)
+        if isinstance(_sub, dict):
+            _cands = []
+            for k, v in _stored_items(_sub, 10000):
+                text = _key_text(k)
+                if text is None:
+                    continue
+                canon = _canonical_name(text)
+                canon = _CTX_SYNONYMS.get(canon, canon)
+                if canon in ("value", "price", "level",
+                             "last", "current", _key):
+                    _cands.append(v)
+            if _cands:
+                if any(c is not _cands[0] and c != _cands[0]
+                       for c in _cands[1:]):
+                    corrupt = True
+                out[_key] = _cands[0]
+    # Top-level zone edges (geo11c): zone_bottom/zone_top
+    # beside the flat geometry hid the far edge.
+    _zb = out.pop("zone_bottom", None)
+    _zt = out.pop("zone_top", None)
+    # Keys may have been stored under original spelling.
+    for _k in list(out):
+        _t = _key_text(_k)
+        if _t is not None and _canonical_name(_t) in (
+                "zone_bottom", "zone_top"):
+            if _canonical_name(_t) == "zone_bottom":
+                _zb = out.pop(_k)
+            else:
+                _zt = out.pop(_k)
+    if _zb is not None or _zt is not None:
+        if "zone" not in out:
+            out["zone"] = {"bottom": _zb, "top": _zt}
+        else:
+            _cb, _ct = _zone_bounds(out.get("zone"))
+            if (_zb is not None and _cb is not None
+                    and _pos(_zb) != _cb) or (
+                    _zt is not None and _ct is not None
+                    and _pos(_zt) != _ct):
+                corrupt = True
+    # Price synonyms (geo11c): bid/ask/market/spot/mid
+    # through invalidation was not a price fact.  They
+    # legitimately differ from price by the spread, so
+    # they dissent only on breach / foreign scale (the
+    # gather check), never as duplicate-canonical corrupt.
+    _dissent = []
+    for _k in list(out):
+        _t = _key_text(_k)
+        if _t is None:
+            continue
+        _canon = _canonical_name(_t)
+        if _canon in ("market_price", "spot_price",
+                      "mid_price", "bid", "ask",
+                      "bid_price", "ask_price", "spot",
+                      "mid"):
+            _dissent.append(out[_k])
+            if "price" not in out and _canon in (
+                    "market_price", "spot_price",
+                    "mid_price", "spot", "mid"):
+                out["price"] = out[_k]
+    if _dissent:
+        out["_price_dissent"] = _dissent
+    # Verdict dissent at top level (geo11c).
+    for _k, _v in list(out.items()):
+        _t = _key_text(_k)
+        if _t is not None and _verdict_dead(
+                _canonical_name(_t), _v):
+            corrupt = True
     frames = out.get("frames")
     if isinstance(frames, dict):
         canon_frames: dict = {}
@@ -2392,12 +2681,48 @@ def _geometry_kill(ctx):
     is overwhelming evidence, never an abstention other
     producers outvote (geo7c: invalidation on the profit
     side + target on the loss side argued support)."""
+    # Huge-int geometry (geo11c): price/invalidation/
+    # target/atr at 10**400 overflowed _pos to None and
+    # every producer abstained — incoherent, not absent.
+    for _key in ("direction", "level", "invalidation",
+                 "target", "price", "atr"):
+        _v = ctx.get(_key)
+        if isinstance(_v, int) and not isinstance(_v, bool) \
+                and abs(int.__int__(_v)) > 10 ** 15:
+            return f"{_key} huge-int foreign scale"
+        if type(_v) is float and abs(_v) > 1e15:
+            return f"{_key} huge foreign scale"
+    _zone_raw = ctx.get("zone")
+    _zone_vals = []
+    if isinstance(_zone_raw, (list, tuple)):
+        _zone_vals = _stored_seq(_zone_raw, 4) or []
+    elif isinstance(_zone_raw, dict):
+        _zone_vals = [v for _k, v in
+                      _stored_items(_zone_raw, 100)]
+    for _v in _zone_vals:
+        if isinstance(_v, int) and not isinstance(_v, bool) \
+                and abs(int.__int__(_v)) > 10 ** 15:
+            return "zone huge-int foreign scale"
     d = _dir(ctx.get("direction"))
     if d is None:
         return None
     level = _pos(ctx.get("level"))
     inv = _pos(ctx.get("invalidation"))
     target = _pos(ctx.get("target"))
+    # Unit/numeric dress (geo11c): a wrong-side target or
+    # invalidation in dress ("3600 pts") incoheres; dress
+    # is read only in the kill direction, never support.
+    for _name in ("level", "invalidation", "target"):
+        if locals()[_name if _name != "invalidation"
+                    else "inv"] is None:
+            _cand = _dress_num(ctx.get(_name))
+            if _cand is not None and _cand > 0:
+                if _name == "level":
+                    level = _cand
+                elif _name == "invalidation":
+                    inv = _cand
+                else:
+                    target = _cand
     if level is None:
         # Invalidation beyond target is incoherent with or
         # without a level (geo8c: no level abstained it).
@@ -2424,6 +2749,10 @@ def _geometry_kill(ctx):
     # feed splice, not a setup — rescore argued support
     # over a 10x price.
     price = _pos(ctx.get("price"))
+    if price is None:
+        _cand = _dress_num(ctx.get("price"))
+        price = _cand if _cand is not None and _cand > 0 \
+            else None
     for _name, _val in (("price", price),
                         ("invalidation", inv),
                         ("target", target)):
@@ -2459,6 +2788,7 @@ def _geometry_kill(ctx):
 
 def _zone_bounds_dress(zone):
     """Zone bounds reading numeric dress, or (None, None)."""
+    zone = _unwrap_zone(zone)
     if isinstance(zone, dict):
         vals = {}
         for k, v in _stored_items(zone, 10000):
@@ -2520,6 +2850,7 @@ def _dress_breach(ctx):
 def _zone_corrupt(zone) -> bool:
     """Duplicate canonical zone bounds with differing values
     (geo8c: a respelled second bottom masked the far edge)."""
+    zone = _unwrap_zone(zone)
     if not isinstance(zone, dict):
         return False
     seen: dict = {}
@@ -2540,7 +2871,31 @@ def _zone_corrupt(zone) -> bool:
     return False
 
 
+def _unwrap_zone(zone, depth=0):
+    """Nested zone wrapper (geo11c): {"bounds": {...}} /
+    {"range": [lo, hi]} / namespace zone hid the far
+    edge.  Stored payloads only."""
+    if depth > 4:
+        return zone
+    sub = zone if isinstance(zone, dict) \
+        else _stored_namespace(zone)
+    if isinstance(sub, dict):
+        vals = {}
+        for k, v in _stored_items(sub, 10000):
+            text = _key_text(k)
+            if text is not None:
+                vals[_canonical_name(text)] = v
+        if not any(_ZONE_SYNONYMS.get(k, k) in
+                   ("bottom", "top") for k in vals):
+            for key in ("zone", "bounds", "range", "band"):
+                if key in vals:
+                    return _unwrap_zone(vals[key], depth + 1)
+        return sub
+    return zone
+
+
 def _zone_bounds(zone):
+    zone = _unwrap_zone(zone)
     if isinstance(zone, (set, frozenset)):
         # A two-price set is the zone (geo10c: set bounds
         # abstained the far-edge read); order is sorted,
@@ -2575,7 +2930,11 @@ def gather_evidence(ctx: dict) -> list:
     A producer that crashes abstains — a failed read is not
     evidence against the setup."""
     if not isinstance(ctx, dict):
-        return []
+        # Namespace ctx (geo11c): stored fields are the
+        # context; a lying getter never runs.
+        ctx = _stored_namespace(ctx)
+        if ctx is None:
+            return []
     # Snapshot: a producer mutating ctx must not rewrite the
     # context later producers (or the caller) read — a vandal
     # producer flipped direction/price for the breach read.
@@ -2588,6 +2947,30 @@ def gather_evidence(ctx: dict) -> list:
     breach = _dress_breach(ctx)
     if breach is not None:
         return [breach]
+    # Price-synonym dissent (geo11c): bid/ask/market/spot
+    # through invalidation, or foreign scale vs level.
+    _d = _dir(ctx.get("direction"))
+    _inv = _pos(ctx.get("invalidation"))
+    _lvl = _pos(ctx.get("level"))
+    for _raw in ctx.get("_price_dissent") or []:
+        _pv = _pos(_raw)
+        if _pv is None:
+            _cand = _dress_num(_raw)
+            _pv = _cand if _cand is not None and _cand > 0 \
+                else None
+        if _pv is None:
+            continue
+        if _d is not None and _inv is not None \
+                and (_inv - _pv) * _d > 0:
+            return [Evidence(
+                "invalidation_breach", -1.0,
+                f"price synonym {_pv:.2f} through "
+                f"invalidation {_inv:.2f}", force=-4.0)]
+        if _lvl is not None and not 0.5 <= _pv / _lvl <= 2.0:
+            return [Evidence(
+                "geometry_incoherence", -1.0,
+                "incoherent setup geometry: price synonym "
+                "foreign scale vs level", force=-4.0)]
     incoherent = _geometry_kill(ctx)
     if incoherent is not None:
         # Named geometry evidence, not a breach claim:
@@ -3042,6 +3425,12 @@ def _level_integrity(ctx: dict):
     # list/tuple read, so the live zone read abstained);
     # lying list reads stored.
     bottom, top = _zone_bounds(ctx.get("zone"))
+    _dress_zone = False
+    if bottom is None or top is None:
+        # Unit-dress zone (geo11c): far edge in dress
+        # argues only against, never support.
+        bottom, top = _zone_bounds_dress(ctx.get("zone"))
+        _dress_zone = True
     if bottom is None or top is None or bottom >= top:
         return None  # inverted/corrupt zone is absent
     d = _dir(ctx.get("direction"))
@@ -3071,6 +3460,8 @@ def _level_integrity(ctx: dict):
             f"close {worst:.2f} through zone far edge "
             f"{far:.2f} by {depth:.2f} ATR",
             force=-2.0 * min(1.0, depth))
+    if _dress_zone:
+        return None  # dress zone never argues support
     inside = bottom <= price <= top
     return Evidence(
         "level_integrity", 0.1 if inside else 0.0,

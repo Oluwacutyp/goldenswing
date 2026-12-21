@@ -296,8 +296,16 @@ def _pass_consistent(stored: dict) -> bool:
 # as a default argument below, captured at definition time:
 # a callback (or a prior flip) rebinding the module global
 # _SECRET_RE must not weaken the scrub that journals.
+# Geo11: credential synonyms (mnemonic / seed phrase /
+# passphrase / recovery phrase / otp / pin / credentials)
+# and JWT dress join the geo9/10 shapes; a phrase secret
+# redacts to the end of its clause, not one word of it.
 _SECRET_RE = re.compile(
-    r"(?i)(?:sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
+    r"(?i)(?:(?:mnemonic|seed[ _-]?phrase|"
+    r"recovery[ _-]?phrase|wallet[ _-]?seed|"
+    r"pass[ _-]?phrase)\b[^.;\n]*|"
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
+    r"sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
     r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
     r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
     r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
@@ -306,6 +314,8 @@ _SECRET_RE = re.compile(
     r"private[_-]?key|secret[_-]?key|"
     r"aws[_-]?secret[_-]?access[_-]?key|"
     r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
+    r"one[ _-]?time[ _-]?(?:code|password)|otp|pin|"
+    r"credentials?|mnemonic|passphrase|seed|"
     r"authorization|auth|password|passwd|secret|token)"
     r"\s*(?:[:=]\s*\S+|\s+is\s+\S+|\s+(?=\S*\d)\S{6,})|"
     r"\b[A-Fa-f0-9]{32,}\b|"
@@ -314,17 +324,34 @@ _SECRET_RE = re.compile(
     r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
     r"\b[A-Za-z0-9_+/=-]{40,}\b)")
 
+# Zero-width/format dress and Cyrillic/Greek homoglyphs fold
+# before the scrub (geo11): "pass\u200bword" and a Cyrillic
+# a in "password" are the same credential label.
+_SECRET_FOLD = str.maketrans({
+    "\u200b": None, "\u200c": None, "\u200d": None,
+    "\u2060": None, "\ufeff": None,
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0443": "y",
+    "\u0445": "x", "\u0410": "A", "\u0412": "B",
+    "\u0415": "E", "\u041a": "K", "\u041c": "M",
+    "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+})
 
-def _scrub_text(text: str, _re=_SECRET_RE) -> str:
+
+def _scrub_text(text: str, _re=_SECRET_RE,
+                _fold=_SECRET_FOLD) -> str:
     """Secret-shaped substrings never ride a journaled
-    reason/detail/label (geo9/10): a forged detail or
+    reason/detail/label (geo9/10/11): a forged detail or
     extension source carrying a credential shape is
     redacted, the verdict itself unchanged."""
-    return _re.sub("[redacted]", text)
+    return _re.sub("[redacted]", text.translate(_fold))
 
 
-def _has_secret(text: str, _re=_SECRET_RE) -> bool:
-    return _re.search(text) is not None
+def _has_secret(text: str, _re=_SECRET_RE,
+                _fold=_SECRET_FOLD) -> bool:
+    return _re.search(text.translate(_fold)) is not None
 
 
 _DISSENT_RE = re.compile(
@@ -332,7 +359,9 @@ _DISSENT_RE = re.compile(
     r"approval|gate)\b[^.;]{0,24}?\b(?:refus\w*|reject\w*|"
     r"denied|deny|blocked|failed|no[ _-]?trade|skip\w*|no)\b|"
     r"\b(?:refused|refuse|rejected|denied|no order|"
-    r"no trade|do not trade)\b)")
+    r"no trade|do not trade|expired|cancelled|canceled|"
+    r"invalidated|stale|void|superseded|abandoned)\b|"
+    r"\bthesis\s+(?:dead|broken|invalid)\b)")
 
 
 def _dissent_text(text, _re=_DISSENT_RE) -> bool:
@@ -364,7 +393,8 @@ def _exact(value, allow_decimal: bool = False):
     caller already accepts it (friction's sizing shape);
     elsewhere it stays refused, as ``_num`` refuses it."""
     if type(value) is Decimal:
-        if not allow_decimal or not value.is_finite():
+        if not allow_decimal or not value.is_finite() \
+                or abs(value.adjusted()) > 400:
             return None
         return Fraction(value)
     if isinstance(value, bool) \
@@ -373,12 +403,18 @@ def _exact(value, allow_decimal: bool = False):
     try:
         if isinstance(value, Fraction):
             num, den = Fraction.as_integer_ratio(value)
+            if num.bit_length() > 8192 \
+                    or den.bit_length() > 8192:
+                return None
             return Fraction(num, den)
         if isinstance(value, float):
             num, den = float.as_integer_ratio(value)
             return Fraction(num, den)
         if isinstance(value, int):
-            return Fraction(int.__int__(value))
+            raw_int = int.__int__(value)
+            if raw_int.bit_length() > 8192:
+                return None
+            return Fraction(raw_int)
         for base in type(value).__mro__[1:]:
             if base.__module__ == "numpy" \
                     and base.__name__ == "generic":
@@ -505,7 +541,12 @@ def _safe_repr(value) -> str:
     # Exact plain types only (geo6): a subclass repr claims
     # whatever it wants journaled; name the type instead.
     if type(value) is str:
-        return repr(_scrub_text(value))[:80]
+        return repr(_scrub_text(value[:500]))[:80]
+    if type(value) is int and value.bit_length() > 200:
+        # Huge int (geo11): repr(10**10000) raises past the
+        # int-string limit — the refusal detail must not
+        # crash on the corrupt input it is refusing.
+        return f"<int {value.bit_length()} bits>"
     if type(value) in (int, float, bool, type(None)):
         return repr(value)[:80]
     return f"<{type(value).__name__}>"
@@ -609,6 +650,8 @@ def _machinery_snapshot():
         "_machinery_snapshot", "GeometryAssessment",
         "assess_geometry", "floor_verdict_line",
         "floor_verdict_block",
+        # Geo11: the adjuncts themselves, not only helpers.
+        "_SECRET_RE", "_SECRET_FOLD", "_DISSENT_RE",
     )
     module_globals = globals()
     snapshot = tuple(module_globals.get(name) for name in names)

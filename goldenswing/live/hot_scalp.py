@@ -403,10 +403,10 @@ def _secret_shaped(text) -> bool:
         r"\b(basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}|"
         r"[\w-]*(password|passwd|pwd|token|secret|"
         r"api[_-]?key|private[_-]?key|session|cookie|"
-        r"credential|authorization)[\w-]*\s*[:=]|"
+        r"credential|authorization|passphrase|passcode|otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
         r"\b(password|passwd|pwd|token|secret|"
         r"api[_-]?key|private[_-]?key|session|cookie|"
-        r"credential)\s+is\s+\S+)", text))
+        r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+)", text))
 
 
 def _snapshot_frame(frame, keep_extra=False):
@@ -1395,6 +1395,34 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         if isinstance(_anchor_src0.get("swing_ts"), str)
         else _anchor_src0.get("swing_ts"),
     }
+    # Anchor synonym dissent (geo11b): side=/bias= opposite
+    # direction, a dissenting entry/trigger level, or an
+    # unconfirmed confirmation candle beside the anchor
+    # planned on the anchor as if it agreed.
+    if htf_objective is not None:
+        for _k in ("side", "bias", "trade_direction",
+                   "signal_direction", "order_side"):
+            if _k in _anchor_src0:
+                _av = _anchor_src0.get(_k)
+                _aw = _direction(_av)
+                if _aw == 0 and isinstance(_av, str):
+                    _aw = {"long": 1, "buy": 1, "bullish": 1,
+                           "short": -1, "sell": -1,
+                           "bearish": -1}.get(
+                               str.__str__(_av).strip().lower(),
+                               0)
+                if _aw != 0 and _aw != d:
+                    corrupt = True
+        for _k in ("entry_price", "trigger_price",
+                   "limit_price", "retest_level"):
+            if _k in _anchor_src0:
+                _lv = _price(_anchor_src0.get(_k))
+                if _lv is None or _anchor_snap["price"] is None \
+                        or _lv != _anchor_snap["price"]:
+                    corrupt = True
+        if _anchor_src0.get("confirmation_candle") is False \
+                or _anchor_src0.get("confirmed") is False:
+            corrupt = True
     # Hierarchy: bounded consumption, each element snapshot
     # AT YIELD (geo10b) — an element yielded sub-floor then
     # mutated to a clearing price selected on the claim.
