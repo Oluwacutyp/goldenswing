@@ -243,8 +243,12 @@ def test_secret_alert_id_never_readable_in_comment():
     fake = StrictFake()
     res = MT5Executor(fake).place_order(
         req(alert_id="password=" + SEC))
-    assert res.ok is True
-    assert SEC not in fake.sent[0]["comment"]
+    # Order11a/b: secret dress in identity text refuses
+    # pre-send (identity is a minted label, never a
+    # credential carrier) — nothing sent, secret nowhere.
+    assert res.ok is False
+    assert res.reason_code == "order.invalid_request"
+    assert fake.sent == []
     assert SEC not in res.message
 
 

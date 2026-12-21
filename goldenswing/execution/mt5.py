@@ -3296,8 +3296,8 @@ class MT5Executor(Executor):
                     not in (None, "GS"):
                 notes.append(
                     f"comment {_safe_repr(sent_snapshot.get('comment'))} "
-                    f"rejected ({err}); resent once with "
-                    f"minimal comment 'GS'")
+                    f"invalid locally ({err}); resent once "
+                    f"with minimal comment 'GS'")
                 current = dict(sent_snapshot, comment="GS")
                 continue
             if field == "deviation" \
@@ -3306,8 +3306,8 @@ class MT5Executor(Executor):
                 notes.append(
                     f"deviation "
                     f"{_safe_repr(sent_snapshot.get('deviation'))} "
-                    f"rejected ({err}); resent once with "
-                    f"conservative deviation 20")
+                    f"invalid locally ({err}); resent once "
+                    f"with conservative deviation 20")
                 current = dict(sent_snapshot, deviation=20)
                 continue
             return res, "; ".join(notes), None

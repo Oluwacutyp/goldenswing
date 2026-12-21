@@ -1423,7 +1423,19 @@ class OrderResult:
         # booked clean NOT TAKEN.  The broker's own words are
         # a second claim; disagreement is outcome-unknown.
         import re as _re2
-        _msg = self.message.lower()
+        # Own retry narration (battery73): the deterministic
+        # comment/deviation resend note rides a DONE result
+        # ("comment 'X' invalid locally (...); resent once
+        # with minimal comment 'GS'") — its local-rejection
+        # words describe the FIRST send, proven not executed,
+        # not dissent from the fill.  Strip that exact clause
+        # before judging; dissent outside it still flips.
+        _msg = _re2.sub(
+            r"(?:comment|deviation) [^;()]*?"
+            r"(?:invalid locally|rejected) \(.*?\)"
+            r"; resent once with (?:minimal comment 'gs'|"
+            r"conservative deviation 20)",
+            " ", self.message.lower())
         _neg_msg = _re2.search(
             r"\b(rejected|cancelled|canceled|denied|refused|"
             r"expired|unfilled|not filled|no fill|not done|"

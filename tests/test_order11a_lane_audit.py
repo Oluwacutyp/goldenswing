@@ -140,6 +140,24 @@ def test_normalize_message_agreeing_still_passes():
         reason_code="order.rejected"))
     assert res.ok is False
     assert res.reason_code == "order.rejected"
+    # Battery73: own deterministic retry narration riding a
+    # DONE fill is not dissent (first send proven not
+    # executed); dissent outside that clause still flips.
+    assert normalize_order_result(done(
+        message="done | comment 'GS_T1' invalid locally "
+                "(Invalid \"comment\" argument); resent once "
+                "with minimal comment 'GS'")).ok is True
+    assert normalize_order_result(done(
+        message="done | deviation 201 rejected "
+                "(Invalid \"deviation\" argument); resent "
+                "once with conservative deviation 20")
+    ).ok is True
+    res = normalize_order_result(done(
+        message="order rejected by broker | comment 'GS_T1' "
+                "invalid locally (x); resent once with "
+                "minimal comment 'GS'"))
+    assert res.ok is False
+    assert res.reason_code == "order.unknown_broker"
 
 
 # --- (3) fill facts / bid-ask contradictions --------------------
