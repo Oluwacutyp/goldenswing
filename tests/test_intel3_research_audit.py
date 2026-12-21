@@ -134,8 +134,8 @@ def _engine(tmp_path, pbs=None):
     return eng, EngineContext(df=df, states=[], years=1.0)
 
 
-@pytest.mark.parametrize("regime", ["TREND", "junk", None, 123, True,
-                                    "range ", ""])
+@pytest.mark.parametrize("regime", ["junk", None, 123, True,
+                                    "rangee", ""])
 def test_gate_unknown_regime_blocked(tmp_path, regime):
     eng, ctx = _engine(tmp_path)
     verdict = {"allowed": True, "direction": 1, "regime": regime}
@@ -151,6 +151,23 @@ def test_gate_known_regime_and_junk_verdict_fields(tmp_path):
         hierarchy_verdict={"allowed": True, "direction": 1,
                            "regime": "range"})
     assert ok
+    # Judge11c vocabulary: padding / case / synonym spellings
+    # are the regime they name ("ranging" passes a range
+    # scope in test_judge11c), so "range " is range — and a
+    # padded/capitalised TREND is trend, blocked by scope
+    # mismatch for this range playbook, never waved through.
+    for regime in ("range ", " ranging ", "RANGE"):
+        ok, _ = eng.gate_paper_signal(
+            _PB(), _sig(), ctx,
+            hierarchy_verdict={"allowed": True, "direction": 1,
+                               "regime": regime})
+        assert ok, regime
+    for regime in ("TREND", "trend ", "trending"):
+        ok, reason = eng.gate_paper_signal(
+            _PB(), _sig(), ctx,
+            hierarchy_verdict={"allowed": True, "direction": 1,
+                               "regime": regime})
+        assert not ok and "regime" in reason, regime
     for verdict in ({"allowed": "yes", "direction": 1, "regime": "range"},
                     {"allowed": True, "direction": "1", "regime": "range"},
                     {"allowed": True, "direction": True,
@@ -340,12 +357,28 @@ def test_v2_dedupe_no_transitive_chaining_same_object():
 
 
 def test_v2_is_high_quality_forged_score():
+    # Producer shape (score_confluence): factor strings are
+    # "category:label" pillars and direction is the zone's
+    # vote.  Judge11c made bare ["a", "b"] forged — factor
+    # strings must be real pillars — so the honest zone
+    # below is producer-shaped, and the bare strings are
+    # pinned as never quality.
+    pillars = ["structure:support", "vp:POC"]
     assert not is_high_quality(ConfluenceZone(101, 99, 100, 999,
-                                              factors=["a", "b"]))
+                                              factors=pillars,
+                                              direction=1))
     assert not is_high_quality(ConfluenceZone(INF, 99, 100, 2,
-                                              factors=["a", "b"]))
+                                              factors=pillars,
+                                              direction=1))
+    assert not is_high_quality(ConfluenceZone(101, 99, 100, 2,
+                                              factors=["a", "b"],
+                                              direction=1))
+    assert not is_high_quality(ConfluenceZone(101, 99, 100, 2,
+                                              factors=pillars,
+                                              direction=-1))
     assert is_high_quality(ConfluenceZone(101, 99, 100, 2,
-                                          factors=["a", "b"]))
+                                          factors=pillars,
+                                          direction=1))
 
 
 # ------------------------------------------------------------------ fvg

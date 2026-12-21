@@ -245,12 +245,37 @@ def test_dressed_confluence_score_never_votes(score):
 def test_measure_dressed_bias_dissent_never_mints_htf():
     for observed in ({"bias_d1": Decimal(-1), "bias_h4": 1},
                      {"bias_d1": "down", "bias_h4": 1},
-                     {"bias_d1": 0, "bias_h4": 1}):
+                     {"bias_d1": "flat", "bias_h4": 1},
+                     {"bias_d1": Decimal(0), "bias_h4": 1},
+                     {"bias_d1": "banana", "bias_h4": 1}):
         structure = J.measure_decision_structure(
             candidate=dict(CAND),
             evidence={"observed": observed}, context={})
         assert all(r[0] != "htf_bias"
                    for r in structure.reads), observed
+    # An exact neutral is producer shape, not dress
+    # (battery74): observed biases carry 0 for a flat
+    # timeframe, the snapshot carries None for the same
+    # market -- both are an absent vote beside the other
+    # timeframe's exact bias, and mint the same read
+    # (26 Nov: D1 flat, H4 up).
+    for observed in ({"bias_d1": 0, "bias_h4": 1},
+                     {"bias_d1": None, "bias_h4": 1},
+                     {"bias_d1": 0.0, "bias_h4": 1},
+                     {"bias_d1": 0, "bias_h4": -1}):
+        structure = J.measure_decision_structure(
+            candidate=dict(CAND),
+            evidence={"observed": observed}, context={})
+        htf = [r for r in structure.reads
+               if r[0] == "htf_bias"]
+        assert len(htf) == 1, observed
+        assert htf[0][1] == observed["bias_h4"], observed
+    # Both exact neutral: no directional bias, no read.
+    structure = J.measure_decision_structure(
+        candidate=dict(CAND),
+        evidence={"observed": {"bias_d1": 0, "bias_h4": 0}},
+        context={})
+    assert all(r[0] != "htf_bias" for r in structure.reads)
     # A snapshot dissent in dress overrides an observed
     # support bias instead of being ignored beside it.
     structure = J.measure_decision_structure(

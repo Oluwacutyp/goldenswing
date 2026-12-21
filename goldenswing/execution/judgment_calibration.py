@@ -306,10 +306,16 @@ _SECRET_TEXT = re.compile(
     r"(?i)(?:[a-z0-9]+[_\-])?"
     r"(token|secret|password|passwd|pwd|credential|"
     r"api[_\- ]?key|authorization|bearer|private[_\-]?key|"
-    r"access[_\-]?key|terces|nekot|drowssap)\s*"
-    r"(?:[:=]|\bis\b|[-_])?\s*\S+"
-    r"|\b(?:session(?:[_\-]?id)?|cookie|basic)\s*"
-    r"[:=]?\s*[A-Za-z0-9._~+/=\-]{8,}"
+    r"access[_\-]?key|terces|nekot|drowssap)"
+    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+    # battery74: the separator is required — an
+    # underscore-joined identifier (the session
+    # family playbooks) is a name, not a clause.
+    r"|\b(?:session|cookie|basic)"
+    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*|\s+)"
+    r"[A-Za-z0-9._~+/=\-]{8,}"
     r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
     r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"

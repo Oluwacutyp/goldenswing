@@ -63,10 +63,15 @@ _SECRET_LABEL = re.compile(
     r"(?i)(?:[a-z0-9]+[_\-])?"
     r"(?:token|secret|password|passwd|pwd|credential|"
     r"api[_\- ]?key|authorization|bearer|"
-    r"private[_\-]?key|terces|nekot)\s*"
-    r"(?:[:=]|\bis\b|[-_])?\s*\S+"
-    r"|\b(?:session(?:[_\-]?id)?|cookie|basic)\s*"
-    r"[:=]?\s*[A-Za-z0-9._~+/=\-]{8,}")
+    r"private[_\-]?key|terces|nekot)"
+    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+    # battery74: separator required — session_*
+    # identifiers are names, not secret clauses.
+    r"|\b(?:session|cookie|basic)"
+    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*|\s+)"
+    r"[A-Za-z0-9._~+/=\-]{8,}")
 
 
 def _stored_factors(factors, cap=10000):
@@ -204,17 +209,19 @@ def dedupe_cross_category(factors: list[Factor]) -> tuple[list[Factor], list[str
     Returns (surviving factors, merge notes).  Inputs are never
     mutated — a merged keeper is a copy.
     """
-    factors = [snap for f in _stored_factors(factors)
-               if (snap := _factor_snapshot(f)) is not None]
-    # The same object listed twice is ONE factor; the id-drop
-    # below used to drop both copies.
+    # The same object listed twice is ONE factor.  Identity
+    # dedupe runs BEFORE snapshotting: _factor_snapshot mints
+    # a fresh Factor per listing, so an id-drop after it saw
+    # two objects and merged the factor with itself
+    # ("bullish+bullish", battery74).
     seen: set[int] = set()
     unique: list[Factor] = []
-    for f in factors:
+    for f in _stored_factors(factors):
         if id(f) not in seen:
             seen.add(id(f))
             unique.append(f)
-    factors = unique
+    factors = [snap for f in unique
+               if (snap := _factor_snapshot(f)) is not None]
     by_bar: dict[int, list[Factor]] = {}
     for f in factors:
         if int(f.anchor_idx) >= 0:

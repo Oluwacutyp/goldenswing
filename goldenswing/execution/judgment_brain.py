@@ -202,14 +202,32 @@ def _decode_encoded(text: str) -> str:
 _SECRET_TEXT = re.compile(
     # judge11b dress: session/cookie/Basic and camel
     # compounds (accessToken/clientSecret/csrfToken)
-    # rode to/from the brain verbatim.
+    # rode to/from the brain verbatim.  But session/auth
+    # are trading vocabulary too: the producer structure
+    # always carries "session": "overlap", and a bare
+    # keyword + any next word refused every honest draft
+    # (battery74).  Ambiguous keywords (session/cookie/
+    # csrf/auth) need a secret-shaped value (>= 8 token
+    # chars, the confluence/calibration sibling shape);
+    # unambiguous secret nouns and compounds keep the
+    # any-value clause.  A keyword glued into a longer
+    # word ("authentic", "secretary") is that word.
     r"(?i)(?:\b(?:token|secret|password|passwd|pwd|"
     r"credential|api[_\- ]?key|authorization|bearer|"
-    r"session(?:[_\- ]?id)?|cookie|csrf(?:[_\- ]?token)?|"
-    r"auth(?:[_\- ]?token)?|"
-    r"(?:access|refresh|client|private|session|csrf)"
-    r"[_\- ]?(?:token|secret|key|id))\s*"
-    r"(?:[:=]|\bis\b)?\s*\S+"
+    r"(?:access|refresh|client|private|sessions?|csrf|"
+    r"auth|cookies?)[_\- ]?(?:token|secret|key|id))"
+    # battery74 union: separator required (see
+    # judgment_book) — session_* names survive; bare
+    # ambiguous keywords need a secret-shaped value.
+    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+    r"|\b(?:sessions?|cookies?|csrf|auth)(?![A-Za-z_])"
+    r"\s*[\"']?\s*(?:[:=]|\bis\b)?\s*[\"']?"
+    # Value run excludes quote/comma terminators so
+    # "session": "overlap" (7) stays vocabulary, but
+    # quoted-printable mangling ("session=aa.." decodes
+    # to "sessionªa..") still reads as the clause.
+    r"[^\s\"',;:!?()\[\]{}<>]{8,}"
     r"|\bbasic\s+[A-Za-z0-9+/=_-]{8,})"
     r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"

@@ -150,9 +150,15 @@ def _direction_of(value):
     f = _exact_f(value)
     if f in (1.0, -1.0):
         return f
-    if isinstance(value, str) \
-            and str.__str__(value).strip() in ("-1", "-1.0"):
-        return -1.0
+    if isinstance(value, str):
+        # Exact stated spellings, symmetric both signs
+        # (battery74: "-1.0" read bearish while "1.0"
+        # read directionless).
+        stated = str.__str__(value).strip()
+        if stated in ("1", "1.0", "+1", "+1.0"):
+            return 1.0
+        if stated in ("-1", "-1.0"):
+            return -1.0
     word = _canon_word(value) if isinstance(value, str) else ""
     if word in ("long", "longs", "bullish", "bull", "up",
                 "upward", "rising", "north", "1"):
@@ -526,7 +532,12 @@ _SECRET_TEXT = re.compile(
     r"csrf(?:[_\- ]?token)?|auth(?:[_\- ]?token)?|"
     r"(?:access|refresh|client|private|session|csrf)"
     r"[_\- ]?(?:token|secret|key|id))"
-    r"\s*(?:[:=]\s*)?(?:is\b\s*[:=]?\s*)?\S+"
+    # battery74: a real separator (:= / space / is)
+    # must stand between keyword and value — the
+    # session family names are identifiers, and the
+    # optional separator redacted them whole.
+    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
     r"|\bbasic\s+[A-Za-z0-9+/=_-]{8,})"
     r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"

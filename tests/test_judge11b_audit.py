@@ -212,6 +212,38 @@ def test_brain_next_secret_dress(text):
     assert jbr._SECRET_TEXT.search(jbr._decode_encoded(text))
 
 
+@pytest.mark.parametrize("text", [
+    # Producer structure vocabulary (battery74): the
+    # structure always carries "session": "overlap" --
+    # a bare session/auth keyword refused every honest
+    # draft.  Trading prose and glued longer words are
+    # not secret clauses.
+    '{"session": "overlap"}',
+    '{"session_bucket": "overlap"}',
+    "the overlap session held and bias was with",
+    "session overlap, closes accepted above the level",
+    "an authentic displacement, the author of the move",
+    "the secretary of the session high held",
+])
+def test_brain_session_vocabulary_not_secret(text):
+    assert not jbr._SECRET_TEXT.search(
+        jbr._decode_encoded(text)), text
+
+
+@pytest.mark.parametrize("text", [
+    # The same keywords carrying a secret-shaped value
+    # still refuse, JSON dress included.
+    '{"session": "' + _SECRET + '"}',
+    "session is " + _SECRET,
+    "auth " + _SECRET,
+    "cookie " + _SECRET,
+    "tokens=" + _SECRET,
+])
+def test_brain_session_secret_value_still_refused(text):
+    assert jbr._SECRET_TEXT.search(
+        jbr._decode_encoded(text)), text
+
+
 def test_brain_descriptive_still_allowed():
     assert jbr._contradicts(
         "Buyers stepped in and the long bias agreed.",

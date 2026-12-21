@@ -294,13 +294,26 @@ def test_forecast_tag_identity_vocabulary():
 
     for tag_a, tag_b in (("alpha", "alphas"),
                          ("alpha-model", "model-alpha"),
-                         (123, 123), ("123", 123)):
+                         (123, 123), ("123", 123),
+                         # Concatenated respelling is the
+                         # same identity too (battery74:
+                         # tokenising alone broke judge8c's
+                         # "same forecaster" ==
+                         # "sameforecaster").
+                         ("sameforecaster", "same forecaster"),
+                         ("sameforecaster", "same-forecaster"),
+                         ("sameforecaster", "same_forecaster"),
+                         ("alpha-model", "alphamodel"),
+                         ("same forecaster", "forecaster same")):
         table = NS(scores={24: HS(24, tag_a),
                            72: HS(72, tag_b)})
         assert forecast_agreement(0, 1, table)[0] == 1, \
             (tag_a, tag_b)
     table = NS(scores={24: HS(24, "alpha"),
                        72: HS(72, "beta")})
+    assert forecast_agreement(0, 1, table)[0] == 2
+    table = NS(scores={24: HS(24, "alpha model"),
+                       72: HS(72, "alpha modelsx")})
     assert forecast_agreement(0, 1, table)[0] == 2
 
 

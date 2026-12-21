@@ -125,10 +125,16 @@ def _secret_shaped_text(value: str) -> bool:
             r"(?:token|secret|password|passwd|pwd|"
             r"api[_\- ]?key|authorization|bearer|"
             r"credential|private[_\-]?key|access[_\-]?key|"
-            r"terces|nekot|drowssap)\s*"
-            r"(?:[:=]|\bis\b|[-_])?\s*\S+"
-            r"|\b(?:session(?:[_\-]?id)?|cookie|basic)"
-            r"\s*[:=]?\s*[A-Za-z0-9._~+/=\-]{8,}"
+            r"terces|nekot|drowssap)"
+            r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+            r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+            # battery74: separator required (see
+            # judgment_validation) — session_* names
+            # are identifiers, not secret clauses.
+            r"|\b(?:session|cookie|basic)"
+            r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+            r"(?:\s*[^A-Za-z0-9_\-\s]+\s*|\s+)"
+            r"[A-Za-z0-9._~+/=\-]{8,}"
             r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
             r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
             r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
@@ -744,7 +750,8 @@ def forecast_agreement(signal_index: int, direction: int, table,
         return 0, []
     n = 0
     seen_horizons: set[int] = set()
-    seen_tags: set = set()
+    seen_tag_concat: set = set()
+    seen_tag_tokens: set = set()
     # Stored entries only, exact-int horizon keys: a lying
     # dict's get() / a 24.0 respelled key minted horizons
     # the table never held (judge7c).
@@ -764,39 +771,57 @@ def forecast_agreement(signal_index: int, direction: int, table,
         # (judge10c: Cyrillic-only folding let it vote
         # twice); plural / reversed-compound / numeric
         # tags are the same identity too (judge11c).
+        # Identity is BOTH spellings (battery74): the
+        # concatenated canon ("same forecaster" ==
+        # "sameforecaster", judge8c) and the sorted
+        # token multiset ("alpha-model" ==
+        # "model-alpha", judge11c) -- tokenising alone
+        # broke the concatenated respelling and one
+        # forecaster voted twice again.
         if type(tag) is str:
-            _tokens = sorted(
-                t[:-1] if t.endswith("s") and len(t) > 3
-                else t
-                for t in _canon_word(tag).split()
-                if t) or [_canon_word(tag)]
-            # _canon_word strips separators; re-tokenize
-            # the raw tag for compound identity.
             import re as _re
-            _raw_tokens = sorted(
-                _canon_word(t)[:-1]
-                if _canon_word(t).endswith("s")
-                and len(_canon_word(t)) > 3
-                else _canon_word(t)
+
+            def _singular(word):
+                return word[:-1] \
+                    if word.endswith("s") and len(word) > 3 \
+                    else word
+
+            tag_concat = _singular(_canon_word(tag)) or None
+            tag_tokens = tuple(sorted(
+                _singular(_canon_word(t))
                 for t in _re.split(r"[-_./ ]+", tag)
-                if t)
-            tag_key = tuple(_raw_tokens) or None
+                if _canon_word(t))) or None
         elif type(tag) is int:
-            tag_key = (_canon_word(str(tag)),)
+            if abs(tag) <= 10 ** 18:
+                _word = _canon_word(str(tag))
+                tag_concat = (_word[:-1]
+                              if _word.endswith("s")
+                              and len(_word) > 3
+                              else _word) or None
+            else:
+                # A huge int tag never stringifies
+                # (4300-digit limit crash, judge5a pin):
+                # identity is the int itself.
+                tag_concat = ("huge-int", abs(tag))
+            tag_tokens = (tag_concat,) if tag_concat else None
         else:
-            tag_key = None
-        snapshot.append((h, hs, declared, tag, tag_key))
-    for h, hs, declared, tag, tag_key in snapshot:
+            tag_concat = tag_tokens = None
+        snapshot.append(
+            (h, hs, declared, tag, tag_concat, tag_tokens))
+    for h, hs, declared, tag, tag_concat, tag_tokens \
+            in snapshot:
         if id(hs) in seen_horizons:
             continue
         seen_horizons.add(id(hs))
         if declared is not None and (
                 type(declared) is not int or declared != h):
             continue  # a 1d table relabelled as 3d
-        if tag_key is not None:
-            if tag_key in seen_tags:
+        if tag_concat is not None:
+            if tag_concat in seen_tag_concat \
+                    or tag_tokens in seen_tag_tokens:
                 continue
-            seen_tags.add(tag_key)
+            seen_tag_concat.add(tag_concat)
+            seen_tag_tokens.add(tag_tokens)
         try:
             rank = hs.rank(_dir(direction), int(signal_index))
         except (KeyboardInterrupt, GeneratorExit):

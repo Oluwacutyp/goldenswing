@@ -218,11 +218,51 @@ def test_book_negative_bar_selfpair_groups_junk():
     assert jb.judge_lone_triggered(
         _scen("a", 2, direction="x"), ts=1, situation_id="s",
         cfg=jb.BookJudgmentConfig())["verdict"] == "abstain"
+    # Junk directions stay directionless; a stated exact
+    # direction in dress is the direction it states
+    # (judge11b: "long" takes), symmetric both signs
+    # (battery74: "-1.0" read bearish, "1.0" read range).
     assert [jb._side_of({"direction": v})
-            for v in (True, float("nan"), 1.9, "1")] == ["range"] * 4
+            for v in (True, float("nan"), 1.9, "x", "01", "0")
+            ] == ["range"] * 6
+    assert [jb._side_of({"direction": v})
+            for v in ("1", "1.0", "+1", "+1.0", "long")
+            ] == ["bullish"] * 5
+    assert [jb._side_of({"direction": v})
+            for v in ("-1", "-1.0", "short")] == ["bearish"] * 3
     assert jb.judge_lone_triggered(
         _scen("a", HUGE), ts=1, situation_id="s",
         cfg=jb.BookJudgmentConfig())["verdict"] == "abstain"
+
+
+def test_session_family_names_are_not_secret_clauses():
+    # battery74: judge11's secret redactors made the
+    # separator optional, so the underscore continuing an
+    # identifier counted as the secret value and every
+    # session-family playbook name redacted whole — its
+    # pairs joined under "<redacted>" and the family
+    # evaluation read insufficient_data forever.  A name
+    # is not a clause; a clause still redacts.
+    from goldenswing.execution import judgment_book as jb
+    from goldenswing.execution import judgment_thesis as jt
+    from goldenswing.execution import judgment_validation as jv
+    from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
+    names = [s.name for s in PLAYBOOK_REGISTRY]
+    names.append("session_range")
+    assert len(PLAYBOOK_REGISTRY) == 139
+    for name in names:
+        assert jv._display_name(name) == name, name
+        assert jb._redact(name) == name, name
+        assert jt._redact_secrets(name) == name, name
+    val = "abc123XYZvalue"
+    for clause in (f"session={val}", f"session_id={val}",
+                   f"sessionToken={val}", f"cookie: {val}",
+                   f"Basic {val}", f"auth_token={val}",
+                   f"password is {val}",
+                   f"my_password_is_{val}"):
+        assert jv._secret_shaped(clause), clause
+        assert val not in jb._redact(clause), clause
+        assert val not in jt._redact_secrets(clause), clause
 
 
 def test_book_configurations_and_duplicates():

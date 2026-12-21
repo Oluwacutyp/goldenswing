@@ -221,11 +221,20 @@ def test_lone_thesis_invalidated_abstains():
 
 
 def test_lone_directionless_abstains():
-    for direction in (0, None, "1", True):
+    for direction in (0, None, True, 2, "2", "junk"):
         rec = jb.judge_lone_triggered(
             _sc("A", direction=direction),
             ts=1, situation_id="s", cfg=_CFG)
         assert rec["verdict"] == "abstain", direction
+    # Judge11b vocabulary: plain-English / numeric-string
+    # direction is the direction it names ("long" with exact
+    # evidence takes in test_judge11b), so these are NOT
+    # directionless — a lone triggered take stands.
+    for direction in ("1", "+1", "-1", "long", "short"):
+        rec = jb.judge_lone_triggered(
+            _sc("A", direction=direction),
+            ts=1, situation_id="s", cfg=_CFG)
+        assert rec["verdict"] == "take", direction
 
 
 def test_pair_same_direction_is_not_competing():

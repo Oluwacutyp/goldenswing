@@ -512,17 +512,28 @@ _SECRET_KEY = (
     r"|[a4]uth[o0]r[i1]z[a4]t[i1][o0]n"
     # judge11b dress: session/cookie/csrf and camel
     # compounds (csrfToken) rode thesis text verbatim.
-    r"|[s5][e3][s5][s5][i1][o0]n(?:[_\\-\\s.+]*[i1]d)?"
+    r"|[s5][e3][s5][s5][i1][o0]n"
+    r"(?:[_\\-\\s.+]*[i1]d|[_\\-\\s.+]*t[o0]k[e3]n"
+    r"|[_\\-\\s.+]*k[e3]y)?"
     r"|c[o0][o0]k[i1][e3]"
     r"|c[s5]rf(?:[_\\-\\s.+]*t[o0]k[e3]n)?"
+    r"|bearer(?:[_\\-\\s.+]*t[o0]k[e3]n)?"
     r"|cr[e3]d[e3]nt[i1][a4]l[s5]?)")
 _SECRET_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"',;]+)"""
 _SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(" + _SECRET_KEY + r")(?![A-Za-z0-9])"
+    # A plural s before the separator is the same key
+    # (tokens= / api_keys= rode verbatim, battery74).
+    r"(?i)(?<![A-Za-z0-9])(" + _SECRET_KEY
+    + r")(?![A-Za-z0-9]|s(?=[^A-Za-z0-9]|$))"
+    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
     # "password: is X" / "password is: X": the filler is
     # not the value (judge11b left X standing).
-    r"(?:\s*[\"']?\s*(?:[:=]\s*)?(?:\bis\b\s*[:=]?\s*)?"
-    r"(?:(?:bearer|basic)\s+)?|\s+)"
+    # battery74: a real separator is required — the
+    # all-optional tail ate session_* identifiers.
+    r"(?:\s*[\"']?\s*(?:[:=]\s*(?:\bis\b\s*[:=]?\s*)?"
+    r"|\bis\b\s*[:=]?\s*)"
+    r"(?:(?:bearer|basic)\s+)?|\s+|[_\-]is[_\-]"
+    r"|\s*[^A-Za-z0-9_\-\s]+\s*)"
     + _SECRET_VALUE
     + r"|(?<![A-Za-z0-9])(bearer|basic)"
     r"(?:\s*[:=]\s*|\s+)" + _SECRET_VALUE

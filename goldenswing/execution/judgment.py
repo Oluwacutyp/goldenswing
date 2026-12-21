@@ -1824,12 +1824,21 @@ def measure_decision_structure(*, candidate: dict,
     # has none; absent when neither has one.  Absent stays
     # absent, never an assumed bias.
     # Resolved from the originals' stated values (judge11a):
-    # a snapshot bias stated in dress ("down", Decimal(-1),
-    # 0) is still the snapshot's stated bias and overrides
+    # a snapshot bias stated in dress ("down", Decimal(-1))
+    # is still the snapshot's stated bias and overrides
     # an observed support instead of being ignored beside
     # it.  Dress never mints the htf read (exactness is
-    # tracked for the mint below); a stated neutral/junk
-    # bias blocks it.
+    # tracked for the mint below); a stated junk bias
+    # blocks it.  An EXACT neutral (0) is producer shape,
+    # not dress (battery74): hierarchy/range/mt5 observed
+    # biases carry 0 for a flat timeframe while the
+    # snapshot carries None for the same market -- neutral
+    # is an absent vote either way, never dissent beside
+    # the other timeframe's exact bias (26 Nov: D1 flat,
+    # H4 up mints the htf read).  Neutral stated in dress
+    # ("flat", Decimal(0)) still blocks: dress is stated
+    # but unproven, and only the exact producer value is
+    # known-neutral.
     def _resolve_bias(key):
         if market_context is not None \
                 and _orig_mc.get(key) is not None:
@@ -1841,7 +1850,8 @@ def measure_decision_structure(*, candidate: dict,
         _present, value = _stated_bias(raw)
         bias = value if value in (1, -1) else None
         exact = _direction(raw) == bias and bias is not None
-        blocked = value not in (1, -1)
+        blocked = value not in (1, -1) \
+            and _exact_f(raw) != 0.0
         return bias, source, exact, blocked
 
     bias_d1, bias_d1_source, _d1_exact, _d1_blocked = \

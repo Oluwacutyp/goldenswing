@@ -449,14 +449,28 @@ def test_confluence_forged_property_objects_fail_closed():
 
 def test_confluence_forecast_huge_tag_never_crashes():
     class Horizon:
-        tag = 10 ** 5000
+        def __init__(self, tag):
+            self.tag = tag
 
         def rank(self, direction, index):
             return 99.0
 
-    table = type("T", (), {"scores": {24: Horizon()}})()
+    table = type("T", (), {"scores": {24: Horizon(10 ** 5000)}})()
     n, notes = cf.forecast_agreement(0, 1, table)
     assert n == 1 and all(len(note) < 200 for note in notes)
+    # Huge numeric identity still dedupes (judge11c): the
+    # same huge tag on both horizons is ONE forecaster,
+    # distinct huge tags are two — never a crash, never a
+    # stringified tag in the notes.
+    table = type("T", (), {"scores": {
+        24: Horizon(10 ** 5000), 72: Horizon(10 ** 5000)}})()
+    n, notes = cf.forecast_agreement(0, 1, table)
+    assert n == 1 and all(len(note) < 200 for note in notes)
+    table = type("T", (), {"scores": {
+        24: Horizon(10 ** 5000),
+        72: Horizon(10 ** 5000 + 1)}})()
+    n, notes = cf.forecast_agreement(0, 1, table)
+    assert n == 2 and all(len(note) < 200 for note in notes)
 
 
 def test_confluence_cost_gate_oversized_targets_closed():
