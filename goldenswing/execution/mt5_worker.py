@@ -63,8 +63,10 @@ from .mt5 import MT5Executor, sanitize_deviation, sanitize_magic
 _FEED_TUPLE_FIELDS = ("granularities", "auxiliary_tfs", "macro_tfs")
 
 _SECRET_KEY_NORMS = frozenset((
-    "password", "passwd", "secret", "token", "apitoken",
-    "apikey", "credential", "credentials", "auth"))
+    "password", "passwd", "passphrase", "pwd", "secret",
+    "token", "apitoken", "apikey", "credential",
+    "credentials", "auth", "authorization", "session",
+    "private", "seedphrase", "mnemonic"))
 
 
 def _key_norm(key) -> str:
@@ -103,9 +105,16 @@ def _is_secret_key(key) -> bool:
     if not isinstance(key, str):
         return False
     norm = _key_norm(key)
+    if norm.endswith("s") and len(norm) > 3:
+        norm = norm[:-1]
     return norm in _SECRET_KEY_NORMS or norm.endswith((
-        "token", "secret", "password", "passwd", "apikey",
-        "privatekey", "cookie", "credential", "credentials"))
+        "token", "secret", "password", "passwd", "passphrase",
+        "apikey", "privatekey", "cookie", "credential",
+        "credentials", "session", "authorization",
+        "secretkey")) \
+        or norm.startswith((
+            "secret", "session", "authorization", "private",
+            "seedphrase"))
 
 
 def _scrub_error(text: str, known_pw) -> str:
@@ -115,10 +124,18 @@ def _scrub_error(text: str, known_pw) -> str:
     import re as _re
     if isinstance(known_pw, str) and known_pw:
         text = text.replace(known_pw, "<redacted>")
+    text = _re.sub(
+        r"(?i)(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)",
+        r"\1<redacted>\2", text)
     return _re.sub(
-        r"(?i)[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|secret|"
-        r"token|api[_-]?key|private[_-]?key|credential\w*|"
-        r"cookie)[\"']?\s*[:=]\s*[\"']?[^\s\"']+",
+        r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
+    r"|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|"
+        r"passphrase|pwd|secret(?:\s*key)?|token|"
+        r"api[_-]?key|private[_-]?key|credential\w*|cookie|"
+        r"session|authorization)[\"']?\s*(?:[:=]|\bis\b)"
+        r"\s*[\"']?[^\s\"']+"
+        r"|\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
+    r"|\b(?:bearer|basic)\s+\S+",
         "<redacted>", text)
 
 
@@ -142,7 +159,10 @@ def _json_safe(value, _depth=0):
         stored = int.__int__(value)
         return stored if -2 ** 63 < stored < 2 ** 63 else None
     if isinstance(value, str):
-        return str.__str__(value)[:100_000]
+        # Secret shapes inside result strings (exec11c): a
+        # connect message carrying pwd=... rode the ok reply.
+        return _scrub_error(
+            str.__str__(value)[:100_000], None)
     if isinstance(value, float):
         stored_f = float.__float__(value)
         return stored_f if math.isfinite(stored_f) else None
@@ -161,7 +181,8 @@ def _json_safe(value, _depth=0):
             return None
         return {
             "__dataframe__": True,
-            "columns": [str(c)[:64] for c in value.columns],
+            "columns": [_scrub_error(str(c)[:64], None)
+                        for c in value.columns],
             "index": [_json_safe(v, _depth + 1)
                       for v in value.index],
             "rows": [[_json_safe(v, _depth + 1) for v in row]
@@ -264,6 +285,29 @@ def _feed_cfg(data) -> MT5FeedConfig:
                 or type(v) is not int or not 0 < v <= 200_000
                 for k, v in warm.items()):
             raise ValueError("feed cfg warm_bars is degenerate")
+    # Junk identity types (exec11c): login="123"/True floored
+    # silently to attach-to-whatever-terminal; a corrupt hello
+    # must refuse, never connect a different account shape.
+    def _bad(field, ok):
+        if field in d and d[field] is not None and not ok(d[field]):
+            raise ValueError(f"feed cfg {field} is junk")
+    _bad("login", lambda v: type(v) is int
+         and 0 < v <= 999_999_999_999)
+    for _f in ("password", "server", "terminal_path",
+               "warmup_cache_dir"):
+        _bad(_f, lambda v: isinstance(v, str)
+             and 0 < len(v) <= 512
+             and all(c.isprintable() for c in v))
+    _bad("utc_offset_hours", lambda v: type(v) in (int, float)
+         and math.isfinite(float(v)) and -12.0 <= float(v) <= 14.0
+         and abs(float(v) * 2 - round(float(v) * 2)) <= 1e-9)
+    _bad("max_connect_attempts", lambda v: type(v) is int
+         and 1 <= v <= 20)
+    _bad("max_fetch_retries", lambda v: type(v) is int
+         and 0 <= v <= 20)
+    _bad("tick_interval", lambda v: type(v) in (int, float)
+         and math.isfinite(float(v)) and 0 < float(v) <= 60.0)
+    _bad("symbol_explicit", lambda v: isinstance(v, bool))
     return MT5FeedConfig(**d)
 
 
@@ -426,7 +470,8 @@ class _Worker:
                     raise TypeError(
                         f"feed_cfg {field} change refused — "
                         "identity changes via hello/connect")
-            for field in ("terminal_path", "warmup_cache_dir"):
+            for field in ("terminal_path", "warmup_cache_dir",
+                          "utc_offset_hours"):
                 old = getattr(current, field, None)
                 new = getattr(new_cfg, field, None)
                 if old is not None and new is not None \
@@ -601,6 +646,13 @@ def _write_line(out, text: str) -> bool:
 def main() -> int:
     worker = _Worker()
     out = sys.stdout
+    # Replayed request ids (exec11c): a duplicated line
+    # re-dispatched — a duplicated place_order line sent the
+    # order twice.  Ids are monotonic per client; a replay
+    # returns the cached reply, an id reused for a different
+    # payload or regressing past the cache refuses dispatch.
+    _seen: dict[int, tuple[str, str]] = {}
+    _max_id = -1
     while True:
         # Bounded line (exec6a): an over-cap request desyncs
         # the protocol — end the loop, parent respawns.
@@ -644,6 +696,26 @@ def main() -> int:
         req_id = req.get("id")
         if type(req_id) is not int or not 0 <= req_id < 2 ** 63:
             req_id = None
+        if req_id is not None and req_id in _seen:
+            _payload, _cached = _seen[req_id]
+            if _payload == line:
+                if not _write_line(out, _cached):
+                    break
+            else:
+                if not _write_line(out, json.dumps(
+                        {"id": req_id, "ok": False,
+                         "error": "request id replayed with a "
+                                  "different payload — refused",
+                         "symbol": None})):
+                    break
+            continue
+        if req_id is not None and req_id < _max_id:
+            if not _write_line(out, json.dumps(
+                    {"id": req_id, "ok": False,
+                     "error": "request id regressed — replay "
+                              "refused", "symbol": None})):
+                break
+            continue
         method = req.get("method", "")
         args = req.get("args")
         if args is None:
@@ -685,7 +757,13 @@ def main() -> int:
             reply = {"id": req_id, "ok": False,
                      "error": error[:2000],
                      "symbol": symbol}
-        if not _write_line(out, json.dumps(reply)):
+        _reply_line = json.dumps(reply)
+        if req_id is not None:
+            _seen[req_id] = (line, _reply_line)
+            _max_id = max(_max_id, req_id)
+            while len(_seen) > 128:
+                _seen.pop(next(iter(_seen)))
+        if not _write_line(out, _reply_line):
             break
     return 0
 

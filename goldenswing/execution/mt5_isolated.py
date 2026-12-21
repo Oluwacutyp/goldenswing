@@ -82,8 +82,10 @@ _MAX_LINE = 64 * 1024 * 1024
 
 
 _SECRET_KEY_NORMS = frozenset((
-    "password", "passwd", "secret", "token", "apitoken",
-    "apikey", "credential", "credentials", "auth"))
+    "password", "passwd", "passphrase", "pwd", "secret",
+    "token", "apitoken", "apikey", "credential",
+    "credentials", "auth", "authorization", "session",
+    "private", "seedphrase", "mnemonic"))
 
 
 def _redact_args(value, _depth=0):
@@ -105,12 +107,24 @@ def _redact_args(value, _depth=0):
     if isinstance(value, str):
         # Secret shapes inside a string value too (exec10c):
         # a comment carrying password=... printed verbatim.
+        text = re.sub(
+            r"(?i)(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)",
+            r"\1<redacted>\2", str.__str__(value))
         return re.sub(
-            r"(?i)[\w-]*?(?:p[a4]ssw[o0]rd|passwd|secret|"
-            r"token|api[_-]?key|private[_-]?key|cookie)"
-            r"[\"']?\s*[:=]\s*[\"']?[^\s\"']+",
-            "<redacted>", str.__str__(value))[:200]
-    return value
+            r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
+            r"|[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|"
+            r"pwd|secret(?:\s*key)?|token|api[_-]?key|"
+            r"private[_-]?key|credential\w*|cookie|session|"
+            r"authorization)[\"']?\s*(?:[:=]|\bis\b)"
+            r"\s*[\"']?[^\s\"']+"
+            r"|\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
+    r"|\b(?:bearer|basic)\s+\S+",
+            "<redacted>", text)[:200]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    # Sets/bytes/objects (exec11c) rode verbatim into kill
+    # reports; unknown shapes are placeholders, never reprs.
+    return "<...>"
 
 
 class NativeCallKilled(RuntimeError):
@@ -194,9 +208,16 @@ def _is_secret_key(key) -> bool:
     if not isinstance(key, str):
         return False
     norm = _key_norm(key)
+    if norm.endswith("s") and len(norm) > 3:
+        norm = norm[:-1]
     return norm in _SECRET_KEY_NORMS or norm.endswith((
-        "token", "secret", "password", "passwd", "apikey",
-        "privatekey", "cookie", "credential", "credentials"))
+        "token", "secret", "password", "passwd", "passphrase",
+        "apikey", "privatekey", "cookie", "credential",
+        "credentials", "session", "authorization",
+        "secretkey")) \
+        or norm.startswith((
+            "secret", "session", "authorization", "private",
+            "seedphrase"))
 
 
 def _plain_dict(value) -> dict | None:
@@ -484,6 +505,15 @@ class _WorkerClient:
                     f"worker reply corrupt in {method}: "
                     f"envelope keys {sorted(reply)!r}")
             symbol = _wire_symbol(reply.get("symbol"))
+            if ("result" in reply and "error" in reply) or (
+                    reply.get("ok") is True and "error" in reply) \
+                    or (reply.get("ok") is False
+                        and "result" in reply):
+                # Both outcomes in one envelope (exec11c):
+                # ok+error booked success over dissent.
+                raise RuntimeError(
+                    f"worker reply corrupt in {method}: "
+                    "both result and error")
             if reply.get("ok") is True:
                 # Error replies never sync (exec10c): a forged
                 # error carrying a gold variant flipped the
@@ -660,6 +690,13 @@ def _frame_future(idx) -> bool:
 def _frame_from_wire(data) -> pd.DataFrame:
     data = _plain_dict(data)
     if data is not None and data.get("__dataframe__") is True:
+        if any(k not in ("__dataframe__", "columns", "index",
+                         "rows") for k in data):
+            # Extra envelope keys (exec11c) rode authority
+            # beside the bars.
+            raise RuntimeError(
+                "worker dataframe reply corrupt — bars unknown, "
+                "never fabricated")
         rows = data.get("rows")
         columns = data.get("columns")
         index = data.get("index")
@@ -713,7 +750,7 @@ def _frame_from_wire(data) -> pd.DataFrame:
                     else:
                         ok = cell is None or (
                             type(cell) is int
-                            and abs(cell) <= 2 ** 31)
+                            and 0 <= cell <= 2 ** 31)
                     if not ok:
                         raise RuntimeError(
                             f"worker dataframe {col} corrupt "
@@ -780,6 +817,52 @@ def _frame_from_wire(data) -> pd.DataFrame:
             raise RuntimeError(
                 "worker dataframe bid/ask incoherent — ticks "
                 "unknown")
+        # Foreign-scale sequence (exec11c): each bar coherent
+        # alone, closes jumping exactly half/1.5x bar-to-bar
+        # are a foreign instrument spliced into the series.
+        if "close" in columns and len(frame) > 1:
+            _closes = frame["close"].tolist()
+            if any(not (_closes[i] * 0.5 < _closes[i + 1]
+                        < _closes[i] * 1.5)
+                   for i in range(len(_closes) - 1)):
+                raise RuntimeError(
+                    "worker dataframe close jump foreign-scale "
+                    "— bars unknown")
+        if "spread" in columns and "close" in columns and bool(
+                (frame["spread"] > frame["close"] * 0.02).any()):
+            raise RuntimeError(
+                "worker dataframe spread absurd vs price — "
+                "bars unknown")
+        if "time" in columns:
+            # Time column at odds with the index (exec11c)
+            # stamped bars with a second clock.
+            for _cell, _stamp in zip(
+                    frame["time"].tolist(), idx):
+                if _cell is None:
+                    continue
+                if isinstance(_cell, (int, float)) and not \
+                        isinstance(_cell, bool):
+                    # Epoch-seconds server stamp vs UTC index:
+                    # the difference is the broker UTC offset,
+                    # on the half-hour grid within [-12, +14].
+                    _diff = float(_cell) - _stamp.timestamp()
+                    if not (-12 * 3600 <= _diff <= 14 * 3600
+                            and abs(_diff % 1800) < 1.0):
+                        raise RuntimeError(
+                            "worker dataframe time/index "
+                            "incoherent — bars unknown")
+                    continue
+                try:
+                    _parsed = pd.Timestamp(_cell)
+                except Exception:  # noqa: BLE001 - junk stamp
+                    raise RuntimeError(
+                        "worker dataframe time corrupt — bars "
+                        "unknown") from None
+                if pd.isna(_parsed) or abs(
+                        (_parsed - _stamp).total_seconds()) > 1.0:
+                    raise RuntimeError(
+                        "worker dataframe time/index incoherent "
+                        "— bars unknown")
         return frame
     if data is None or (isinstance(data, list) and not data):
         return pd.DataFrame()
@@ -819,6 +902,15 @@ def _tick_from_wire(data, symbol=None):
                     "real_volume", "symbol")):
         return None
     bid, ask = _num(plain.get("bid")), _num(plain.get("ask"))
+    # Synonym price dissent (exec11c): bid_price/ask_price/
+    # mid/spread beside bid/ask naming another market.
+    for _syn, _truth in (("bid_price", bid), ("ask_price", ask)):
+        if _syn in plain:
+            _v = _num(plain.get(_syn))
+            if _v is None or _truth is None or _v != _truth:
+                return None
+    # mid/spread are derived below, never trusted from the
+    # wire (exec9b pinned): dissent there is overwritten.
     # Spread/age bounds mirror the direct executor (exec7a):
     # a 5% spread or a 2020 tick priced management here while
     # the direct path refused both.
@@ -1118,6 +1210,11 @@ class IsolatedMT5Feed:
                     "reason": "worker feed status respelled keys"}
         status = {k: result[k] for k in ("ok", "reason")
                   if k in result}
+        if isinstance(status.get("reason"), str):
+            # Secret dress in the reason (exec11c) rode to
+            # every status consumer verbatim.
+            status["reason"] = _redact_args(
+                status["reason"])[:500]
         if status.get("ok") is not True:
             status["ok"] = False
             if not isinstance(status.get("reason"), str) \
@@ -1222,13 +1319,32 @@ class IsolatedMT5Feed:
                  ("balance", "equity", "margin", "free_margin")}
         tol = max(0.02, abs(money["equity"]) * 1e-9) \
             if money["equity"] is not None else 0.02
+        # Identity dissent (exec11c): connected=False /
+        # is_demo=False / a Real server beside trade_mode 0
+        # served as proven demo; negative money served as
+        # sizing truth.
+        _server = raw_acct.get("server")
+        _dissent = (
+            raw_acct.get("is_demo") is False
+            or raw_acct.get("demo") is False
+            or raw_acct.get("live") is True
+            or raw_acct.get("is_live") is True
+            or (isinstance(raw_acct.get("account_type"), str)
+                and raw_acct["account_type"].strip().casefold()
+                not in ("demo", "test", "trial"))
+            or (isinstance(_server, str) and bool(re.search(
+                r"(?i)(?<![a-z])(real|live)(?![a-z])"
+                r"|(?<=[a-z])(Real|Live)(?![a-z])", _server))))
         coherent = (
-            not _respelled_keys(raw_acct, known)
+            not _dissent
+            and not _respelled_keys(raw_acct, known)
             and money["balance"] is not None
             and money["equity"] is not None
             and money["free_margin"] is not None
             and max(abs(money["balance"]), abs(money["equity"]),
                     abs(money["free_margin"])) <= 1e15
+            and money["balance"] >= 0 and money["equity"] > 0
+            and money["free_margin"] >= 0
             and money["free_margin"] <= money["equity"] + tol
             and (acct.get("margin") is None
                  or (money["margin"] is not None
@@ -1265,6 +1381,8 @@ class IsolatedMT5Feed:
         # (login 0/missing) with trade_mode 0 passed the demo
         # gate.  Real modes stand as reported.
         if acct["trade_mode"] == 0 and not acct["login"]:
+            acct["trade_mode"] = -1
+        if _dissent:
             acct["trade_mode"] = -1
         return acct
 
@@ -1583,7 +1701,8 @@ class IsolatedMT5Executor:
         currency = result.get("currency")
         if _respelled_keys(result, (
                 "balance", "equity", "free_margin", "currency",
-                "connected", "login", "leverage", "trade_mode")) \
+                "connected", "login", "leverage", "trade_mode",
+                "server", "company", "name")) \
                 or balance is None or equity is None \
                 or free is None \
                 or max(abs(balance), abs(equity), abs(free)) > 1e15 \
@@ -1595,6 +1714,13 @@ class IsolatedMT5Executor:
             raise TypeError(
                 f"worker account_state reply corrupt ({result!r})")
         connected = result.get("connected") is True
+        def _label(v):
+            return v[:128] if isinstance(v, str) and v \
+                and all(c.isprintable() for c in v) else None
+        _server = _label(result.get("server"))
+        _server_real = bool(_server and re.search(
+            r"(?i)(?<![a-z])(real|live)(?![a-z])"
+            r"|(?<=[a-z])(Real|Live)(?![a-z])", _server))
         leverage = _num(result.get("leverage"))
         if leverage is None or not 0 < leverage <= 1_000_000:
             leverage = None
@@ -1614,8 +1740,12 @@ class IsolatedMT5Executor:
             trade_mode=(mode if type(mode) is int
                         and mode in (1, 2) else
                         0 if type(mode) is int and mode == 0
-                        and connected and login is not None
-                        and 0 < login < 2 ** 63 else -1))
+                        and connected and not _server_real
+                        and login is not None
+                        and 0 < login < 2 ** 63 else -1),
+            server=_server,
+            company=_label(result.get("company")),
+            name=_label(result.get("name")))
 
     @staticmethod
     def _wire_position(d: dict, symbol) -> Position:
@@ -1710,6 +1840,26 @@ class IsolatedMT5Executor:
                     "place_order",
                     f"fill price {res.price} is foreign-scale "
                     f"against reference {ref}", res.ticket)
+            # Fill beyond target / through stop (exec11c):
+            # the setup that was sized no longer exists at
+            # that price — unknown, reconcile, never booked.
+            _d = wire.direction
+            _stop = _wire_price(wire.stop_loss)
+            _tps = [t for t in (
+                [_wire_price(wire.take_profit)]
+                + [_wire_price(t) for t in
+                   (wire.targets or [])])
+                if t is not None and ref is not None
+                and (t - ref) * _d > 0]
+            if (_stop is not None
+                    and (res.price - _stop) * _d <= 0) or (
+                    _tps and (res.price - min(
+                        _tps, key=lambda t: abs(t - ref))) * _d
+                    >= 0):
+                return self._unknown(
+                    "place_order",
+                    f"fill price {res.price} beyond target / "
+                    "through stop geometry", res.ticket)
         if res.ok and placed_price is not None and (
                 abs(res.price - placed_price)
                 > max(1e-6, placed_price * 1e-9)

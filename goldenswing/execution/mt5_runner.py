@@ -982,8 +982,15 @@ def _respelled_twin_fields(obj, known) -> list:
             keys.extend(dict.keys(vars(klass)))
         except Exception:  # noqa: BLE001,S112 - unreadable class
             continue
+    # Exec11b: the 1024-key scan cap hid dissent — a twin
+    # buried behind 1100 junk attrs evaded and the mutant
+    # identity sent.  Scan every key; a flood past 10000 is
+    # itself unreadable identity (the _respelled_stop_attr
+    # shape), never a truncated clean read.
+    if len(keys) > 10000:
+        return ["__flood__"]
     out = []
-    for key in keys[:1024]:
+    for key in keys:
         if type(key) is str and key in known:
             continue
         if _fold_field_name(key) in folds and key not in out:
@@ -994,6 +1001,73 @@ def _respelled_twin_fields(obj, known) -> list:
 _SECRET_RUN_RE = re.compile(
     r"\b(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])"
     r"[A-Za-z0-9]+(?:[_\-][A-Za-z0-9]+){2,}\b")
+
+
+def _redact_secret_dress(text: str) -> str:
+    """Secret dress the label/run patterns missed (exec11b):
+    a spaced-out keyword (``p a s s w o r d = ...``), otp/pin/
+    seed labels, Cookie/Set-Cookie headers, a bare Basic/
+    Bearer scheme, a ``?sig=`` query value, and a secret
+    chunked into digit+letter groups by spaces/dots/slashes
+    (each chunk under every run cap, the whole reconstructing
+    verbatim in the journal/mirror).  Identity facts (ticket,
+    price, playbook) carry no digit+letter chunk sequence and
+    stand."""
+    # Spaced keyword: single letters separated by space/dot/
+    # dash spelling a credential label, then its value.
+    def _spaced(m):
+        word = re.sub(r"[^A-Za-z]", "", m.group(1)).lower()
+        if word in ("password", "passwd", "token", "secret",
+                    "apikey", "auth", "cookie", "session"):
+            return "<redacted>"
+        return m.group(0)
+
+    text = re.sub(
+        r"\b((?:[A-Za-z][\s.\-]){3,}[A-Za-z])\s*[:=]\s*\S+",
+        _spaced, text)
+    text = re.sub(
+        r"(?i)\b(set-cookie|cookie)\b\s*[:=]\s*[^\n;]+"
+        r"(?:;[^\n]*)?",
+        r"\1=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(basic|bearer|digest)\s+"
+        r"[A-Za-z0-9][A-Za-z0-9+/=_\-]*(?:[\s./][A-Za-z0-9+/=_\-]+)*",
+        r"\1 <redacted>", text)
+    text = re.sub(
+        r"(?i)([?&](?:sig|signature|key|auth|token|secret|"
+        r"password|api[_-]?key)=)[^&\s]+",
+        r"\1<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(otp|pin|seed|mnemonic|passphrase|"
+        r"verification\s+code|security\s+code|one[-\s]time\s+"
+        r"(?:code|password))\b\s*(?:code\s*)?(?:is\s+|[:=]\s*|\s+)"
+        r"['\"]?\S+",
+        r"\1=<redacted>", text)
+
+    def _chunked(m):
+        groups = re.split(r"[\s./_\-]+", m.group(0))
+        total = sum(len(g) for g in groups)
+        if len(groups) >= 3 and total >= 16 and all(
+                any(c.isdigit() for c in g)
+                and any(c.isalpha() for c in g)
+                for g in groups):
+            return "<redacted>"
+        return m.group(0)
+
+    _grp = (r"(?=[A-Za-z0-9]*\d)"
+            r"(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{2,8}")
+    text = re.sub(
+        rf"\b{_grp}(?:[\s./_\-]{_grp}){{2,}}\b",
+        _chunked, text)
+
+    def _single(m):
+        tok = m.group(0)
+        if len(tok) >= 16 and any(c.isdigit() for c in tok) \
+                and any(c.isalpha() for c in tok):
+            return "<redacted>"
+        return tok
+
+    return re.sub(r"\b[A-Za-z0-9]{16,}\b", _single, text)
 
 
 def _safe_refusal_text(value, cap: int = 300) -> str:
@@ -1011,6 +1085,7 @@ def _safe_refusal_text(value, cap: int = 300) -> str:
     text = "".join(
         max(c, " ") for c in text)
     text = " ".join(text.split())
+    text = _redact_secret_dress(text)
     text = _redact_text(text)
     text = _SECRET_RUN_RE.sub(
         lambda m: "<redacted>" if len(m.group(0)) >= 12
@@ -1087,6 +1162,36 @@ def _strict_price(value) -> float | None:
     return out if out is not None and 1e-4 <= out <= 1e7 else None
 
 
+def _tick_spread_price(tick):
+    """(spread price or None, present-but-junk flag) exec11b.
+
+    Stored tick rows only (a lying dict get() claimed a
+    narrow quote over a stored wide one and the friction
+    gate sent), honest numeric dress only (a string spread
+    parsed and governed; bool bid read as 1.0).  A quote
+    side / spread field that is PRESENT but junk or crossed
+    is unmeasurable — never a fall-back to a narrower
+    source that happens to be lying around."""
+    if not isinstance(tick, dict):
+        return None, tick is not None
+    bid_raw = _stored_get(tick, "bid")
+    ask_raw = _stored_get(tick, "ask")
+    if bid_raw is not None or ask_raw is not None:
+        bid = _layer_num(bid_raw)
+        ask = _layer_num(ask_raw)
+        if bid is None or ask is None or bid <= 0 \
+                or ask < bid:
+            return None, True
+        return ask - bid, False
+    raw = _stored_get(tick, "spread")
+    if raw is None:
+        return None, False
+    spread = _layer_num(raw)
+    if spread is None or spread < 0:
+        return None, True
+    return spread, False
+
+
 def _selection_price(tick) -> float:
     """Honest current price for chase/order selection (geo5b).
 
@@ -1098,12 +1203,21 @@ def _selection_price(tick) -> float:
     if not isinstance(tick, dict):
         return 0.0
     mid = _strict_price(_stored_get(tick, "mid"))
-    if mid is not None:
-        return mid
     bid = _strict_price(_stored_get(tick, "bid"))
     ask = _strict_price(_stored_get(tick, "ask"))
     if bid is not None and ask is not None and ask >= bid:
+        # Exec11b: a mid outside its own bid/ask is an
+        # incoherent tick — it steered chase selection to a
+        # resting limit at a price the quote never showed.
+        # No honest selection price exists on a quote that
+        # disagrees with itself; selection refuses named.
+        if mid is not None:
+            return mid if bid <= mid <= ask else 0.0
         return (bid + ask) / 2.0
+    if mid is not None and bid is None and ask is None \
+            and _stored_get(tick, "bid") is None \
+            and _stored_get(tick, "ask") is None:
+        return mid
     return 0.0
 
 
@@ -2017,7 +2131,21 @@ def _tick_now_utc(last_tick: dict | None) -> datetime | None:
     clock is the tick clock).  None when the tick carries no usable
     time — callers fall back to the wall clock."""
     try:
-        ts = pd.Timestamp((last_tick or {}).get("time"))
+        # Exec11b: stored rows only, and only a stamped
+        # instant (ISO text / datetime) is a tick clock — a
+        # numeric stamp parsed as nanoseconds since 1970 and
+        # a lying dict get() claimed a weekday over a stored
+        # weekend stamp.
+        raw = _stored_get(last_tick, "time") \
+            if isinstance(last_tick, dict) else None
+        if isinstance(raw, str):
+            raw = str.__str__(raw)
+            if not raw.strip() or raw.strip().replace(
+                    ".", "", 1).replace("-", "", 1).isdigit():
+                return None
+        elif not isinstance(raw, datetime):
+            return None
+        ts = pd.Timestamp(raw)
         if ts is None or pd.isna(ts):
             return None
         if ts.tzinfo is None:
@@ -2026,6 +2154,37 @@ def _tick_now_utc(last_tick: dict | None) -> datetime | None:
     except Exception:
         # benign: no usable tick time: None, callers fall back to wall clock
         return None
+
+
+def _tick_stamp_problem(last_tick) -> str | None:
+    """Present-but-unusable tick stamp (exec11b).
+
+    An ABSENT stamp is the pinned legacy seam (no-tick-yet
+    orders stand).  A stamp that is present but junk (bool /
+    list / huge int / epoch-numeric / unparseable text) or
+    far-future (>48h past the wall, the entry gate's
+    bad_clock bound — broker offsets are hours, never days)
+    is a corrupt clock: dispatch judged market-open, Friday,
+    news and cooldown on a wall/future clock nobody stamped,
+    and layers skip the entry gate that caught the future
+    shape.  Historical replay stamps stand (age weight 0 —
+    validity is conviction, never clock expiry)."""
+    if not isinstance(last_tick, dict):
+        return None
+    if not dict.__contains__(last_tick, "time"):
+        return None
+    raw = dict.get(last_tick, "time")
+    if raw is None:
+        return None
+    stamp = _tick_now_utc(last_tick)
+    if stamp is None:
+        return ("tick timestamp unreadable "
+                f"({type(raw).__name__}) — clock unproven")
+    if (stamp - datetime.now(timezone.utc)).total_seconds() \
+            > 48 * 3600:
+        return ("tick timestamp far-future "
+                f"({stamp.isoformat()}) — clock unproven")
+    return None
 
 
 #: LIVE ROUTES (owner order 2026-11-25/27 — the promotion gate is
@@ -6571,9 +6730,13 @@ class MT5Runner:
         in /assess (owner, 2026-10-26).  Never raises."""
         now_ref = None
         try:
-            tick = getattr(self, "_last_tick", None)
-            if tick and tick.get("time") is not None:
-                now_ref = pd.Timestamp(tick["time"])
+            # Exec11b: stored stamp, stamped-instant shapes
+            # only (see _tick_now_utc) — a lying get() or an
+            # epoch-numeric stamp minted the evaluation clock.
+            _stamp = _tick_now_utc(
+                getattr(self, "_last_tick", None))
+            if _stamp is not None:
+                now_ref = pd.Timestamp(_stamp)
         except Exception:
             now_ref = None
         if now_ref is None:
@@ -29996,6 +30159,31 @@ class MT5Runner:
             if _reply_vol > _act_vol + _VOL_EPS else 0.0
         _filled = self._done_partial_volume(
             res, ticket, _act_vol)
+
+        def _honest_fill_price(last):
+            """Reply fill price, foreign-scale refused
+            (exec11b): a reply price at 5x the tick/top-entry
+            scale banked a fabricated leg into the drawdown
+            book.  Gold does not move 2x between tick and
+            fill; outside [ref/2, ref*2] the price is not
+            this instrument's fill — P&L stays unbooked,
+            named, and no stale-mid fallback fabricates it."""
+            _reply_price = _strict_price(
+                getattr(res, "price", None))
+            _ref = _strict_price(dict.get(last, "mid")) \
+                or _strict_price(getattr(top, "entry", None))
+            if _reply_price is not None and _ref is not None \
+                    and not _ref / 2.0 <= _reply_price \
+                    <= _ref * 2.0:
+                self.journal.log_note(
+                    f"mt5 trim: ticket {ticket} close reply "
+                    f"price {_reply_price} is foreign-scale vs "
+                    f"reference {_ref} — leg P&L unbooked, "
+                    "reconcile")
+                return None
+            return _reply_price or _strict_price(
+                dict.get(last, "mid"))
+
         if _filled is not None:
             # Exec6b DONE_PARTIAL: part of the top layer closed;
             # book that leg, keep the layer (reduced) and pool
@@ -30004,9 +30192,7 @@ class MT5Runner:
             last = self._last_tick \
                 if type(getattr(self, "_last_tick", None)) is dict \
                 else {}
-            _partial_price = _strict_price(
-                getattr(res, "price", None)) \
-                or _strict_price(dict.get(last, "mid"))
+            _partial_price = _honest_fill_price(last)
             if _partial_price is None:
                 # Order9c: no honest price — reduce the book
                 # by the filled leg and leave its P&L
@@ -30053,8 +30239,7 @@ class MT5Runner:
         # banking at a stale last-tick mid fabricated the
         # leg's P&L into the drawdown latch.  Mid is only
         # the no-fill-price fallback.
-        mid = _strict_price(getattr(res, "price", None)) \
-            or _strict_price(dict.get(last, "mid"))
+        mid = _honest_fill_price(last)
         top_entry = _strict_price(getattr(top, "entry", None))
         top_sl = _strict_price(getattr(top, "sl", None))
         if mid is not None and top_entry is not None \
@@ -30518,6 +30703,22 @@ class MT5Runner:
         """
         fn = getattr(self.feed, "market_open", None)
         if fn is None:
+            # Exec11b: legacy (no broker claim) still owes
+            # calendar agreement — a dropped/replaced feed
+            # claim sent on the weekly close because the
+            # calendar leg only ran behind a broker flag.
+            # Weekday legacy behaviour is unchanged.
+            try:
+                if not _market_hours.xauusd_market_open(
+                        self._evaluation_now().to_pydatetime()):
+                    return False, (
+                        "calendar disagreement: no broker "
+                        "market_open claim, calendar says "
+                        "weekly close — refusing")
+            except Exception as exc:  # noqa: BLE001
+                self._swallow_note(
+                    'market_calendar',
+                    'weekly-calendar market check (legacy feed, no broker flag)', exc)
             return True, ""
         if not callable(fn):
             return False, ("market_open check failed: "
@@ -31199,21 +31400,7 @@ class MT5Runner:
         raises.
         """
         tick = self._last_tick or {}
-        spread_price = None
-        bid, ask = tick.get("bid"), tick.get("ask")
-        try:
-            if bid is not None and ask is not None \
-                    and float(ask) > float(bid) > 0:
-                spread_price = float(ask) - float(bid)
-        except (TypeError, ValueError):
-            spread_price = None
-        if spread_price is None:
-            raw = tick.get("spread")
-            try:
-                spread_price = float(raw) \
-                    if raw is not None else None
-            except (TypeError, ValueError):
-                spread_price = None
+        spread_price, _junk = _tick_spread_price(tick)
         if spread_price is None:
             return None
         try:
@@ -31229,7 +31416,8 @@ class MT5Runner:
         return (f"{_FRICTION_CODE}: {verdict.detail} "
                 f"[spread={verdict.spread_price} "
                 f"stop_distance={verdict.stop_distance} "
-                f"ratio={verdict.ratio} ts={tick.get('time')} "
+                f"ratio={verdict.ratio} "
+                f"ts={_stored_get(tick, 'time')} "
                 f"symbol={self.cfg.symbol} "
                 f"feed={type(self.feed).__name__}]")
 
@@ -31256,23 +31444,12 @@ class MT5Runner:
         """
         tick = self._last_tick or {}
         try:
-            spread_price = None
-            bid, ask = tick.get("bid"), tick.get("ask")
-            try:
-                if bid is not None and ask is not None \
-                        and float(ask) > float(bid) > 0:
-                    spread_price = float(ask) - float(bid)
-            except (TypeError, ValueError):
-                spread_price = None
-            if spread_price is None:
-                raw = tick.get("spread")
-                try:
-                    spread_price = float(raw) \
-                        if raw is not None else None
-                except (TypeError, ValueError):
-                    spread_price = None
+            # Exec11b: stored quote, honest dress; a present-
+            # but-junk quote is unmeasurable and never falls
+            # back to the bar spread column.
+            spread_price, _quote_junk = _tick_spread_price(tick)
             spread_points = None
-            if spread_price is None:
+            if spread_price is None and not _quote_junk:
                 frames = (self._stack.frames
                           if self._stack is not None else {}) or {}
                 for _tf in ("H1", "M5", "M15", "H4", "D1"):
@@ -31281,9 +31458,9 @@ class MT5Runner:
                     if _fr is not None and _cols is not None \
                             and len(_fr) and "spread" in _cols:
                         try:
-                            spread_points = float(
+                            spread_points = _layer_num(
                                 _fr["spread"].iloc[-1])
-                        except (TypeError, ValueError):
+                        except Exception:  # noqa: BLE001
                             spread_points = None
                         break
             verdict = _assess_friction(
@@ -31296,9 +31473,9 @@ class MT5Runner:
             # reading is an unmeasurable spread — fail closed.
             verdict = None
             _veto = (f"{_FRICTION_CODE}: friction gate reading "
-                     f"failed ({type(exc).__name__}: {exc}) — "
+                     f"failed ({type(exc).__name__}) — "
                      "fail closed, no order "
-                     f"[ts={tick.get('time')} "
+                     f"[ts={_stored_get(tick, 'time')} "
                      f"symbol={self.cfg.symbol} "
                      f"feed={type(self.feed).__name__}]")
             return _veto
@@ -31307,7 +31484,8 @@ class MT5Runner:
         return (f"{_FRICTION_CODE}: {verdict.detail} "
                 f"[spread={verdict.spread_price} "
                 f"stop_distance={verdict.stop_distance} "
-                f"ratio={verdict.ratio} ts={tick.get('time')} "
+                f"ratio={verdict.ratio} "
+                f"ts={_stored_get(tick, 'time')} "
                 f"symbol={self.cfg.symbol} "
                 f"feed={type(self.feed).__name__}]")
 
@@ -31366,6 +31544,13 @@ class MT5Runner:
         health = getattr(self, "_health", None)
         if health is None:
             return True, "feed degraded: no health monitor"
+        # Exec11b: a present-but-junk / far-future tick stamp
+        # is a corrupt clock, whatever the health vocabulary
+        # says — dispatch must not judge on a minted clock.
+        _stamp_problem = _tick_stamp_problem(
+            getattr(self, "_last_tick", None))
+        if _stamp_problem is not None:
+            return True, f"feed degraded: {_stamp_problem}"
         if now is None:
             now = self._staleness_now(
                 _tick_now_utc(getattr(self, "_last_tick", None)))
@@ -31373,17 +31558,28 @@ class MT5Runner:
             state = health.tick_state(now)
         except Exception as exc:  # noqa: BLE001 — fail closed
             return True, (f"feed degraded: health unreadable "
-                          f"({type(exc).__name__}: {exc})")
+                          f"({type(exc).__name__})")
+        # Exec11b: the health vocabulary is a closed set
+        # (live / stale / closed_expected / no_ticks).  A
+        # junk state ("STALE" / None / unknown) read
+        # not-degraded and sent — unreadable health is
+        # degraded, never a pass.  Exact stored text only.
+        state = str.__str__(state) \
+            if isinstance(state, str) else None
+        if state not in ("live", "stale", "closed_expected",
+                         "no_ticks"):
+            return True, ("feed degraded: health state "
+                          "unreadable — feed unproven")
         if state == "stale":
             try:
-                age = health.tick_age_sec(now)
+                age = _layer_num(health.tick_age_sec(now))
             except Exception:  # noqa: BLE001 — age is display
                 age = None
             age_txt = (f"{age:.0f}s" if age is not None
-                       else "unknown time")
-            try:
-                threshold = float(health.tick_stale_sec)
-            except (TypeError, ValueError, OverflowError):
+                       and age >= 0 else "unknown time")
+            threshold = _layer_num(
+                getattr(health, "tick_stale_sec", None))
+            if threshold is None or threshold <= 0:
                 threshold = 120.0
             return True, (
                 f"feed stale: no tick for {age_txt} "
@@ -31869,6 +32065,7 @@ class MT5Runner:
                             "balance", "equity", "currency",
                             "server", "free_margin",
                             "margin_free", "margin",
+                            "profit", "credit", "bonus",
                             "trade_allowed", "trade_expert")):
                         _demo_unknown = True
                         _money_unknown.append(
@@ -32013,6 +32210,45 @@ class MT5Runner:
                             > _tol:
                         _money_unknown.append(
                             "margin/free/equity incoherent")
+                # Exec11b: profit/credit/bonus money was never
+                # read at send — equity=balance beside
+                # profit=-60000 (or credit=60000 unaccounted)
+                # sized/placed on money that cannot exist, and
+                # a bonus synonym double-counted the credit
+                # leg.  MT5 equity is balance+credit+profit;
+                # a present leg family must cohere (absent
+                # legs read 0 — a partial family is an
+                # incomplete money read), credit/bonus are
+                # one leg under two names, negative credit
+                # is junk.
+                _legs = {}
+                for _leg in ("profit", "credit", "bonus"):
+                    _raw = _get(_leg)
+                    if _raw is _absent or _raw is None:
+                        continue
+                    _val = _layer_num(_raw)
+                    if _val is None or abs(_val) > 1e12:
+                        _money_unknown.append(_leg)
+                    else:
+                        _legs[_leg] = _val
+                if _legs:
+                    if "credit" in _legs and "bonus" in _legs \
+                            and _legs["credit"] \
+                            != _legs["bonus"]:
+                        _money_unknown.append(
+                            "credit/bonus disagree")
+                    _credit = _legs.get(
+                        "credit", _legs.get("bonus", 0.0))
+                    if _credit < 0:
+                        _money_unknown.append("credit negative")
+                    if _eq is not None and _bal is not None:
+                        _expected = _bal + _credit \
+                            + _legs.get("profit", 0.0)
+                        if abs(_eq - _expected) > max(
+                                0.02, _eq * 1e-9):
+                            _money_unknown.append(
+                                "equity/balance/profit/credit "
+                                "incoherent")
                 # Risk10b: free/margin ride the money pair —
                 # feed free=10000 beside executor free=0
                 # (each coherent alone) placed on the
@@ -32520,8 +32756,22 @@ class MT5Runner:
 
         try:
             executor.halt_check = _halt_check
-        except Exception:  # noqa: BLE001,S110 - refusal passes stand
-            pass
+            if getattr(executor, "halt_check", None) \
+                    is not _halt_check:
+                raise AttributeError("halt_check not installed")
+        except Exception as exc:  # noqa: BLE001 — refuse
+            # Exec11b: an executor that cannot carry the
+            # retry gate (slots/frozen/property) sent anyway
+            # — filling retries then rode without the full
+            # send gate between attempts.  Uninstallable
+            # retry authority is unproven authority.
+            return OrderResult(
+                False,
+                message="retry halt gate could not be "
+                        "installed on the executor "
+                        f"({type(exc).__name__}) — refused, "
+                        "no send without retry authority",
+                reason_code="path.halt")
         self._order_send_inflight = True
         try:
             return normalize_order_result(
@@ -32939,7 +33189,8 @@ class MT5Runner:
         if _cand_dir is None or _cand_entry is None \
                 or _cand_inv is None \
                 or (_cand_entry - _cand_inv) * _cand_dir <= 0 \
-                or type(_cand_index) is not int or _cand_index < 0 \
+                or type(_cand_index) is not int \
+                or not 0 <= _cand_index <= 1_000_000_000 \
                 or _cand_score is None or _cand_score < 0:
             if type(stats) is dict:
                 stats["gate_geometry"] = \
@@ -33005,6 +33256,35 @@ class MT5Runner:
         _cand_eligible = getattr(
             sig, "execution_eligible", None) \
             if hasattr(sig, "execution_eligible") else None
+        # Exec11b runner-identity pin: the candidate was
+        # judged on THIS cfg/executor/feed/guards/book.  A
+        # desk/gate callback flipping cfg.symbol sent an
+        # EURUSD order at gold geometry (the send gate
+        # compared the request against the flipped cfg),
+        # flipping cfg.magic re-attributed the fill, and
+        # swapping executor/feed sent on an unjudged account
+        # seam.  Identity is pinned here and re-proved at
+        # every mutation checkpoint; a change refuses named
+        # and the next tick re-judges on the new identity.
+        def _runner_identity():
+            cfg = getattr(self, "cfg", None)
+            symbol = getattr(cfg, "symbol", None)
+            return (
+                cfg,
+                str.__str__(symbol)
+                if isinstance(symbol, str) else None,
+                getattr(cfg, "magic", None),
+                getattr(cfg, "paused", None),
+                getattr(cfg, "allow_live", None),
+                getattr(self, "executor", None),
+                getattr(self, "feed", None),
+                getattr(self, "guards", None),
+                getattr(self, "tick_manager", None),
+                getattr(self, "entry_gate", None),
+                getattr(self, "news", None),
+            )
+
+        _cand_runner_identity = _runner_identity()
 
         def _candidate_mutated() -> bool:
             try:
@@ -33036,7 +33316,23 @@ class MT5Runner:
                 or bool(_respelled_twin_fields(sig, (
                     "direction", "entry_ref", "invalidation",
                     "index", "score", "targets", "atr",
-                    "execution_eligible"))))
+                    "execution_eligible")))
+                or _runner_identity_changed())
+
+        def _runner_identity_changed() -> bool:
+            # Objects by identity (a lying __eq__ must not
+            # claim the swapped executor is the judged one);
+            # scalar cfg facts by exact value/type.
+            now = _runner_identity()
+            before = _cand_runner_identity
+            if any(now[i] is not before[i]
+                   for i in (0, 5, 6, 7, 8, 9, 10)):
+                return True
+            return now[1] != before[1] \
+                or type(now[2]) is not type(before[2]) \
+                or now[2] != before[2] \
+                or now[3] is not before[3] \
+                or now[4] is not before[4]
 
         def _refuse_mutated() -> bool:
             if not _candidate_mutated():
@@ -36121,10 +36417,28 @@ class MT5Runner:
                 if _fold_field_name(canon) in _known_fold \
                         and key not in twins:
                     twins = [*twins, key]
-            for alias in ("stop_loss", "take_profit"):
-                if dict.__contains__(stored, alias) \
-                        and alias not in twins:
-                    twins = [*twins, alias]
+            # Exec11b: synonym identity fields (stopLoss /
+            # sl_price / stop / target / lots / magic_number
+            # beside sl=None) read as a naked row and computed
+            # geometry replaced the owner's leg tighter than
+            # the stop he actually set.  A synonym is the
+            # same field under another name — ambiguous row,
+            # never tracked/modified on a guessed reading.
+            _alias_folds = {_fold_field_name(a) for a in (
+                "stop_loss", "take_profit", "stoploss",
+                "takeprofit", "sl_price", "tp_price",
+                "sl_level", "tp_level", "stop_level",
+                "target_price", "stop", "target", "entry",
+                "price_open", "open_price", "lots", "qty",
+                "quantity", "side", "position_id", "deal_id",
+                "order_id", "magic_number", "expert_id",
+                "volume_lots", "initial_volume",
+                "current_volume", "instrument")}
+            for key in dict.keys(stored):
+                if type(key) is str and key not in twins \
+                        and _fold_field_name(key) \
+                        in _alias_folds:
+                    twins = [*twins, key]
         return tuple(twins)
 
     @staticmethod
@@ -36218,7 +36532,19 @@ class MT5Runner:
                         (nxt.isalpha() and not prev.isalnum()):
                     c = _leet[c]
             folded.append(c)
-        kind = "".join(
+        # Exec11b: filler words ("limit order" / "pending
+        # limit" / "gtc limit" / "buy limit order") orphaned
+        # the resting order at restart.  Drop filler tokens
+        # only — "stop limit" keeps both identity words and
+        # stays the distinct type it is, never folded.
+        _tokens = [t for t in re.split(
+            r"[^A-Za-z]+", "".join(folded).lower()) if t]
+        _filler = {"order", "pending", "gtc", "day", "good",
+                   "till", "cancelled", "canceled", "working",
+                   "resting"}
+        if len(_tokens) > 1:
+            _tokens = [t for t in _tokens if t not in _filler]
+        kind = "".join(_tokens) if _tokens else "".join(
             c for c in "".join(folded)
             if not c.isspace() and c not in "_-.").lower()
         # i/l are one letter in identity space: leet "1imit"
@@ -36307,6 +36633,7 @@ class MT5Runner:
         text = _SECRET_RUN_RE.sub(
             lambda m: "<redacted>" if len(m.group(0)) >= 12
             else m.group(0), text)
+        text = _redact_secret_dress(text)
         text = _redact_text(text)
         # Forged outcome: emoji / homoglyph / bare TAKE never
         # rides an adoption note or the mirror alert.
@@ -36581,47 +36908,67 @@ class MT5Runner:
             return None
 
         point = stops = freeze = None
+        min_dist = None
         junk = False
         for key, val in _stored_items(cons):
             field = "".join(
                 c for c in _norm_acct_key(key)
                 if c not in "_-. \t")
-            if field == "point":
+            # Exec11b: synonym constraint fields hid the
+            # stops level — stops_level/trade_stops_level
+            # (MT5's own raw names, points), point_size/
+            # tick_size as the grid, min_stop_distance as a
+            # price-distance floor all read as no constraint
+            # and geometry sent inside the real stops level.
+            # Canonicalise, max-wins like respelled twins.
+            if field in ("point", "pointsize", "ticksize"):
                 v = _num(val)
                 if v is None:
                     junk = True
                 elif point is None or v > point:
                     point = v
-            elif field == "stopslevelpoints":
+            elif field in ("stopslevelpoints", "stopslevel",
+                           "tradestopslevel"):
                 v = _field(val)
                 if v is None:
                     junk = True
                 elif stops is None or v > stops:
                     stops = v
-            elif field == "freezelevelpoints":
+            elif field in ("freezelevelpoints", "freezelevel",
+                           "tradefreezelevel"):
                 v = _field(val)
                 if v is None:
                     junk = True
                 elif freeze is None or v > freeze:
                     freeze = v
+            elif field in ("minstopdistance",
+                           "minimumstopdistance",
+                           "stopdistance"):
+                v = _num(val)
+                if v is None or v < 0:
+                    junk = True
+                elif min_dist is None or v > min_dist:
+                    min_dist = v
         grid = point if point is not None and 0 < point <= 1.0 \
             else 0.0
         if junk:
             return None, grid
         if point is None:
             # No grid stated: stops points without a point are
-            # unreadable geometry, not no-margin.
+            # unreadable geometry, not no-margin.  A stated
+            # price-distance floor stands on its own.
             if stops or freeze:
                 return None, 0.0
-            return 0.0, 0.0
+            return (min_dist or 0.0), 0.0
         if point == 0:
-            return (None, 0.0) if stops or freeze else (0.0, 0.0)
+            return (None, 0.0) if stops or freeze else (
+                (min_dist or 0.0), 0.0)
         if point < 0 or point > 1.0:
             return None, 0.0
         pts = max(stops or 0, freeze or 0)
         if pts < 0 or pts > 10 ** 7:
             return None, grid
-        return pts * point, point
+        return max(pts * point, min_dist or 0.0), point
 
     def _adopt_rows(self, live, label):
         """Snapshot broker rows BEFORE any adoption side effect
@@ -36753,7 +37100,8 @@ class MT5Runner:
         if _respelled_twin_fields(order, (
                 "ticket", "magic", "direction", "price",
                 "volume", "sl", "tp", "symbol", "kind",
-                "alert_id")):
+                "alert_id")) \
+                or self._adopt_twin_fields(order):
             self._adopt_note(
                 f"mt5: adopted pending REFUSED ticket "
                 f"{ticket!r}: respelled twin field beside the "

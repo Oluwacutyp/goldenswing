@@ -129,9 +129,14 @@ def _clean_targets(raw) -> tuple[float, ...]:
     # open path mid-book; the stored book is the truth.
     items = list(list.__iter__(raw)) if isinstance(raw, list) \
         else list(tuple.__iter__(raw))
+    if len(items) > 64:
+        # Target flood (exec11c): truncating at 64 hid the
+        # nearest pool past the cap and banked on a farther
+        # one; a writer target book is small — flood is junk.
+        return ()
     # Exec6c: price envelope too — a 1e12 target rode into the
     # close classifier / profit-lock progress as a real pool.
-    return tuple(t for t in (_pos_fin(x) for x in items[:64])
+    return tuple(t for t in (_pos_fin(x) for x in items)
                  if t is not None and 1e-4 <= t <= 1e7)
 
 
@@ -187,6 +192,34 @@ def _bar_key(value) -> str:
             continue
         kept.append(c)
     return "".join(kept).casefold().replace("i", "l")
+
+
+
+_CLOSE_REASON_SYNONYMS = {
+    _bar_key(k): v for k, v in {
+        "stop": "stop", "trail": "trail", "timeout": "timeout",
+        "partial": "partial", "manual": "manual",
+        "stop_out_blowup": "stop_out_blowup",
+        "stop_out": "stop_out_blowup",
+        "stopout": "stop_out_blowup",
+        "liquidation": "stop_out_blowup",
+        "liquidated": "stop_out_blowup",
+        "margin_call": "stop_out_blowup",
+        "blowup": "stop_out_blowup",
+        "blown": "stop_out_blowup",
+    }.items()}
+
+
+def _close_reason(value) -> str | None:
+    """Canonical close reason or None (exec11c): stop-out
+    synonyms (stop_out / liquidation / margin_call / blowup,
+    any separator/case dress) are the same protective close —
+    refusing them left the book open and unmanaged.  Unknown
+    reasons stay refused; the set is closed, just spelled
+    honestly."""
+    if not isinstance(value, str):
+        return None
+    return _CLOSE_REASON_SYNONYMS.get(_bar_key(value))
 
 
 @dataclass
@@ -369,6 +402,14 @@ class ExitStepper:
         # classifier / profit-lock progress read targets[0].
         targets = tuple(t for t in _clean_targets(
             getattr(request, "targets", None)) if (t - fill) * d > 0)
+        if not targets:
+            # TP-only request (exec11c): take_profit was
+            # validated then dropped, so the partial bank
+            # never armed on a TP-only setup.
+            _tp = _pos_fin(getattr(request, "take_profit", None))
+            if _tp is not None and 1e-4 <= _tp <= 1e7 \
+                    and (_tp - fill) * d > 0:
+                targets = (_tp,)
         partial_price: float | None = None
         frac = _fin(getattr(ex, "partial_frac", None))
         if frac is not None and frac > 0:
@@ -385,9 +426,11 @@ class ExitStepper:
         if signal_bar is None or signal_bar < 0:
             signal_bar = ebar or 0
         alert_id = getattr(request, "alert_id", "")
+        _scalp_raw = getattr(request, "is_scalp", False)
         return TrackedPosition(
             ticket=tkt, symbol=symbol, direction=d,
-            alert_id=alert_id if isinstance(alert_id, str) else "",
+            alert_id=str.__str__(alert_id)[:255]
+            if isinstance(alert_id, str) else "",
             volume=volume, orig_volume=volume,
             entry_price=fill, signal_bar=signal_bar,
             entry_bar=ebar if ebar is not None else signal_bar,
@@ -396,7 +439,13 @@ class ExitStepper:
             # Exec10c: the scalp flag was dropped at open, so
             # the scalp holding cap never saw a paper/manager
             # scalp (tick manager re-stamped its own copy).
-            is_scalp=getattr(request, "is_scalp", False) is True)
+            # Scalp synonyms (exec11c): "true"/1 dropped the
+            # holding cap; the cap only ever tightens.
+            is_scalp=_scalp_raw is True
+            or (type(_scalp_raw) is int and _scalp_raw == 1)
+            or (isinstance(_scalp_raw, str)
+                and str.__str__(_scalp_raw).strip().casefold()
+                in ("true", "yes", "scalp")))
 
     def step(self, pos: TrackedPosition, bar: dict,
              bar_index: int) -> list[ExitEvent]:
@@ -699,12 +748,8 @@ class ExitStepper:
             # the book; the stepper's reasons are a closed set.
             # (Junk volume still closes — protective bookkeeping
             # pinned by exec3 — the reason names the mechanism.)
-            _reason = getattr(event, "reason", None)
-            if isinstance(_reason, str):
-                _reason = str.__str__(_reason)
-            if _reason not in (
-                    "stop", "trail", "timeout", "partial", "manual",
-                    "stop_out_blowup"):
+            if _close_reason(getattr(event, "reason", None)) \
+                    is None:
                 return
             pos.volume = 0.0
             pos.closed = True

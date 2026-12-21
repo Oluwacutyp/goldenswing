@@ -40,6 +40,7 @@ from .manager import (
     TrackedPosition,
     _bar_key,
     _clean_targets,
+    _close_reason,
     _direction,
     _fin,
     _integral,
@@ -133,6 +134,56 @@ def _alert_identity(value) -> str:
         parts.append(part)
     # i/l are one glyph in identity costume (exec10c).
     return "-".join(parts).replace("i", "l")
+
+
+
+_SECRET_KEY_WORDS = (
+    "password", "passwd", "passphrase", "pwd", "secret",
+    "token", "apikey", "privatekey", "private", "cookie",
+    "credential", "credentials", "session", "authorization",
+    "seedphrase", "mnemonic", "auth")
+
+
+def _is_secret_key(value) -> bool:
+    """Secret key synonyms (exec11c): pwd / passphrase /
+    session_id / authorization / secret_key / seed_phrase
+    rode imported banked legs into export verbatim."""
+    if not isinstance(value, str):
+        return False
+    norm = _bar_key(value)
+    if norm.endswith("s") and len(norm) > 3:
+        norm = norm[:-1]
+    return any(norm == _bar_key(w)
+               or norm.endswith(_bar_key(w))
+               or norm.startswith(_bar_key(w))
+               for w in _SECRET_KEY_WORDS)
+
+
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
+            r"|[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pwd|"
+    r"secret(?:\s*key)?|token|api[_-]?key|private[_-]?key|"
+    r"credential\w*|cookie|session|authorization)"
+    r"[\"']?\s*(?:[:=]|\bis\b)\s*[\"']?[^\s\"']+"
+    r"|\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
+    r"|\b(?:bearer|basic)\s+\S+"
+    r"|(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)")
+
+
+def _scrub_secret_text(value):
+    if not isinstance(value, str):
+        return value
+    text = str.__str__(value)
+    return _SECRET_TEXT_RE.sub(
+        lambda m: (m.group(1) + "<redacted>" + m.group(2))
+        if m.group(1) else "<redacted>", text)
+
+
+def _clean_label(value, limit=255):
+    """Bounded plain label, secret shapes scrubbed."""
+    if not isinstance(value, str):
+        return ""
+    return _scrub_secret_text(str.__str__(value))[:limit]
 
 
 _GOLD_SYMBOL_RE = re.compile(
@@ -311,7 +362,7 @@ def _has_respelled_twin(raw: dict, known) -> bool:
     canon = {_field_canon(k) for k in known}
     return any(isinstance(k, str) and k not in known
                and _field_canon(k) in canon
-               for k in list(dict.keys(raw))[:512])
+               for k in list(dict.keys(raw)))
 
 
 def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] | None:
@@ -329,10 +380,21 @@ def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] 
     # while the twin said foreign, a EURUSD bar filled the
     # gold book, and respelled time/volume/index evaded the
     # replay and corrupt-volume reads.  Protective-only.
+    if len(dict.keys(bar)) > 512:
+        return None     # key flood hides twins (exec11c)
     if _has_respelled_twin(bar, (
             "index", "time", "open", "high", "low", "close",
             "volume", "symbol")):
         return None
+    if dict.get(bar, "time") is not None:
+        # Future/junk bar stamp (exec11c): a bar dated a day
+        # ahead filled now and poisoned the replay cursor so
+        # the real next bar read as a replay.  Server-tz skew
+        # is hours, never a day; an unreadable stamp is a
+        # corrupt bar, not a timeless one.
+        _tkey = _bar_time_key(dict.get(bar, "time"))
+        if _tkey is None or _tkey > _time.time() + 6 * 3600.0:
+            return None
     if "symbol" in bar and not _is_book_symbol(
             book_symbol or "XAUUSD", dict.get(bar, "symbol")):
         return None
@@ -366,6 +428,7 @@ class PaperExecutor(Executor):
     #: Exness subclass overrides it with its own $12 book — a
     #: junk balance there must never resurrect as $10,000.
     _standing_balance = 10_000.0
+    _standing_spread_cost = COST_PER_OZ
 
     def __init__(self, spec: SymbolSpec | None = None, *,
                  balance: float = 10_000.0,
@@ -473,7 +536,9 @@ class PaperExecutor(Executor):
         if dist is None or vol is None:
             return 0.0
         out = _fin(self._spec.money_for_move(abs(dist), vol))
-        return out if out is not None else 0.0
+        # Negative money for a distance (exec11c) inverted
+        # every P&L sign — unreadable, never minted.
+        return out if out is not None and out >= 0 else 0.0
 
     def _pnl(self, direction: int, entry: float, price: float,
              volume: float) -> float | None:
@@ -483,8 +548,21 @@ class PaperExecutor(Executor):
         money = self._money(dist, volume)
         return money if dist >= 0 else -money
 
+    def _half_spread_value(self) -> float:
+        # Mutated half-spread (exec11c): a negative half
+        # filled longs 100 points favourable and paid exits.
+        # Junk reads as the standing cost, never an edge.
+        half = _fin(getattr(self, "_half_spread", None))
+        if half is not None and 0.0 <= half <= 50.0:
+            return half
+        standing = _fin(getattr(
+            type(self), "_standing_spread_cost", None))
+        return (standing if standing is not None
+                and 0.0 <= standing <= 100.0
+                else COST_PER_OZ) / 2.0
+
     def _exit_price(self, raw: float, direction: int) -> float:
-        return raw - direction * self._half_spread
+        return raw - direction * self._half_spread_value()
 
     def _fire(self, callback, arg) -> None:
         """Invoke a user callback without letting its failure
@@ -798,6 +876,11 @@ class PaperExecutor(Executor):
             else getattr(pos, "symbol", None))
             if isinstance(self._last_close, dict)
             else None) or entry
+        if not entry * 0.5 < ref < entry * 1.5:
+            # Foreign-scale last_close (exec11c): ref=1e12
+            # waved a long stop at 5000 through the wrong-side
+            # check and stranded the position unmanaged.
+            ref = entry
         if (d == 1 and new_sl >= ref) or (d == -1 and new_sl <= ref):
             return OrderResult(
                 False, ticket=tkt,
@@ -905,6 +988,19 @@ class PaperExecutor(Executor):
         # a callback failure never replays a fill/close next bar.
         pending_closes, self._pending_closes = self._pending_closes, []
         pending_orders, self._pending_orders = self._pending_orders, []
+
+        # Junk pending entries (exec11c) crashed the pump
+        # mid-bar; only stored 2-tuples are pending work.
+        if not isinstance(pending_closes, list):
+            pending_closes = []
+        if not isinstance(pending_orders, list):
+            pending_orders = []
+        pending_closes = [
+            e for e in list(list.__iter__(pending_closes))
+            if isinstance(e, (list, tuple)) and len(e) == 2]
+        pending_orders = [
+            e for e in list(list.__iter__(pending_orders))
+            if isinstance(e, (list, tuple)) and len(e) == 2]
 
         # 1. manual closes at the open
         for ticket, volume in pending_closes:
@@ -1045,7 +1141,7 @@ class PaperExecutor(Executor):
                            "reason": "account blown at fill"})
             return
         d = req.direction
-        fill = _pos_fin(o + d * self._half_spread)
+        fill = _pos_fin(o + d * self._half_spread_value())
         if fill is None:
             return
         _ref = _pos_fin(req.entry_ref) or _pos_fin(req.stop_loss)
@@ -1173,8 +1269,8 @@ class PaperExecutor(Executor):
             return
         # Unknown/respelled close reasons never dispatch
         # (exec7c); the stepper's reasons are a closed set.
-        if _reason not in ("stop", "trail", "timeout", "partial",
-                           "manual", "stop_out_blowup"):
+        _reason = _close_reason(_reason)
+        if _reason is None:
             return
         # close
         if ev.level is None:
@@ -1505,8 +1601,15 @@ class PaperExecutor(Executor):
         # Exec5 forged restore envelope + wrong-side stop.
         if volume > 100.0 or orig > 100.0 or entry > 1e7 \
                 or invalidation > 1e7 or stop0 > 1e7 \
-                or (entry - stop0) * d <= 0 \
-                or (entry - invalidation) * d < 0:
+                or (entry - stop0) * d <= entry * 1e-5 \
+                or (entry - stop0) * d > entry * 0.5 \
+                or (entry - invalidation) * d < 0 \
+                or not _on_spec_grid(self._spec, orig):
+            # Dust/off-grid orig, epsilon stop distance
+            # (exec11c): a 0.0001-lot import booked a position
+            # no broker grid holds; epsilon risk denominated
+            # R on fiction.  A partial remainder volume may
+            # sit off-grid honestly — orig may not.
             return None
         risk = _pos_fin(raw.get("risk_price"))
         # Exec7c coherence: an imported risk below the true
@@ -1553,15 +1656,21 @@ class PaperExecutor(Executor):
         legs = raw.get("banked_legs")
         alert_id = raw.get("alert_id")
         opened_at = _pos_fin(raw.get("opened_at"))
+        if opened_at is not None and opened_at > \
+                _time.time() + 6 * 3600.0:
+            opened_at = None
         return TrackedPosition(
             ticket=tkt, symbol=symbol, direction=d,
             volume=volume, orig_volume=max(orig, volume),
             entry_price=entry,
-            signal_bar=signal_bar if signal_bar is not None else 0,
+            signal_bar=signal_bar if signal_bar is not None
+            and 0 <= signal_bar <= 10_000_000 else 0,
             entry_bar=entry_bar if entry_bar is not None
-            else (signal_bar or 0),
+            and 0 <= entry_bar <= 10_000_000
+            else (signal_bar if signal_bar is not None
+                  and 0 <= signal_bar <= 10_000_000 else 0),
             invalidation=invalidation, stop0=stop0, risk_price=risk,
-            alert_id=alert_id if isinstance(alert_id, str) else "",
+            alert_id=_clean_label(alert_id),
             targets=targets,
             partial_price=partial_price,
             partial_done=raw.get("partial_done") is True,
@@ -1569,14 +1678,15 @@ class PaperExecutor(Executor):
             trail_level=trail_level,
             wicked_inv=raw.get("wicked_inv") is True,
             closed=False,
-            atr=atr if atr is not None and atr > 0 else 0.0,
+            atr=atr if atr is not None and 0 < atr <= entry
+            else 0.0,
             no_partial=raw.get("no_partial") is True,
             tiers_done=tiers_done if tiers_done is not None
-            and tiers_done >= 0 else 0,
+            and 0 <= tiers_done <= 1000 else 0,
             bars_held=bars_held if bars_held is not None
-            and bars_held >= 0 else 0,
-            worst_r=worst_r if worst_r is not None and worst_r > 0
-            else 0.0,
+            and 0 <= bars_held <= 10000 else 0,
+            worst_r=worst_r if worst_r is not None
+            and 0 < worst_r <= 1000.0 else 0.0,
             is_scalp=raw.get("is_scalp") is True,
             opened_at=opened_at,
             profit_lock_done=raw.get("profit_lock_done") is True,
@@ -1587,14 +1697,20 @@ class PaperExecutor(Executor):
             # Copied legs (exec7c): imported dicts aliased the
             # caller's objects — later mutation rewrote the
             # audit trail.
-            banked_legs=[dict(dict.items(leg))
-                         for leg in list(list.__iter__(legs))[:64]
-                         if isinstance(leg, dict)]
+            # Secret dress in legs (exec11c): secret keys and
+            # secret-shaped string values never ride export.
+            banked_legs=[
+                {k: (_scrub_secret_text(v)
+                     if isinstance(v, str) else v)
+                 for k, v in dict.items(leg)
+                 if not _is_secret_key(k)}
+                for leg in list(list.__iter__(legs))[:64]
+                if isinstance(leg, dict)]
             if isinstance(legs, list) else [],
-            management_horizon=raw.get("management_horizon")
-            if isinstance(raw.get("management_horizon"), str) else "",
-            management_policy_id=raw.get("management_policy_id")
-            if isinstance(raw.get("management_policy_id"), str) else "")
+            management_horizon=_clean_label(
+                raw.get("management_horizon"), 64),
+            management_policy_id=_clean_label(
+                raw.get("management_policy_id"), 128))
 
     def shift_bar_indices(self, delta: int) -> None:
         """Shift positional bar indices by ``delta`` (buffer rebase).
@@ -1649,14 +1765,16 @@ def _sanitize_meta(raw: dict) -> _Meta:
     final_reason = raw.get("final_reason")
     open_time = raw.get("open_time")
     return _Meta(
-        alert_id=alert_id if isinstance(alert_id, str) else "",
-        magic=magic if magic is not None and magic >= 0 else 0,
+        alert_id=_clean_label(alert_id),
+        magic=magic if magic is not None and 0 <= magic < 2 ** 63
+        else 0,
         open_time=_open_time(open_time),
         banked_pnl=banked if banked is not None else 0.0,
         initial_risk_money=initial if initial is not None
         and initial > 0 else 0.0,
-        final_reason=final_reason if isinstance(final_reason, str)
-        else "")
+        # Only a canonical close reason is a final reason;
+        # secret dress there never exports (exec11c).
+        final_reason=_close_reason(final_reason) or "")
 
 
 def _sanitize_pending_order(item) -> tuple[int, OrderRequest] | None:
@@ -1694,4 +1812,6 @@ def _sanitize_pending_order(item) -> tuple[int, OrderRequest] | None:
     if entry_ref is not None and \
             (entry_ref - request.stop_loss) * request.direction <= 0:
         return None
+    request.alert_id = _clean_label(request.alert_id)
+    request.comment = _clean_label(request.comment, 128)
     return tkt, request

@@ -157,7 +157,11 @@ def _twin_fields(obj, known) -> list:
             keys.extend(dict.keys(vars(klass)))
         except Exception:  # noqa: BLE001,S112
             continue
-    return [k for k in keys[:1024]
+    # Exec11b: the 1024-key cap hid a twin buried behind
+    # junk attrs; scan all, a flood is unreadable identity.
+    if len(keys) > 10000:
+        return ["__flood__"]
+    return [k for k in keys
             if not (type(k) is str and k in known)
             and _fold_field(k) in folds]
 
@@ -531,7 +535,13 @@ def _exact_int(value) -> int | None:
 def _valid_score(value) -> float | None:
     """A producer score: finite number in [0, 100], else None.
     NaN/inf/huge/string/bool scores compared False against the
-    floor (or raised) and emitted (order4a)."""
+    floor (or raised) and emitted (order4a).  Exec11b:
+    Decimal/Fraction/longdouble hair past a bound rounded
+    through float64 into the bound — exact dress bounds
+    judge first (the _dress_in_bounds shape)."""
+    dress = _dress_in_bounds(value, 0.0, 100.0)
+    if dress is False:
+        return None
     f = _finite_float(value)
     return f if f is not None and 0.0 <= f <= 100.0 else None
 
@@ -876,6 +886,18 @@ def _dispatch_ok(result) -> bool:
     _leet = {"0": "o", "1": "i", "3": "e", "4": "a",
              "5": "s", "7": "t"}
     scan = "".join(_leet.get(c, c) for c in folded)
+    # The one honest failure wording: journal log_open
+    # failed on a placed order.  Strip exactly that clause
+    # before the synonym scan so "failed" can refuse every
+    # other shape without un-placing the honest one.
+    scan = re.sub(
+        r"journallogopenfailed.*?orderisplaced", "", scan)
+    scan = scan.replace("logopenfailed", "")
+    # Exec11b: the next synonym family counted as fills —
+    # failed/declined/expired/unconfirmed/not executed/
+    # skipped/blocked/voided/queued/simulated/dry run/
+    # not sent/error/halted/duplicate/market closed/
+    # pending-or-awaiting confirmation/will place/placing.
     if not text.startswith(("✅", "📄")) \
             or "lots@" not in folded \
             or "(ticket" not in folded \
@@ -883,7 +905,18 @@ def _dispatch_ok(result) -> bool:
                 "nottaken", "refused", "unknown", "⛔",
                 "rejected", "cancelled", "canceled",
                 "notplaced", "neverplaced", "unfilled",
-                "notfilled", "nofill", "denied", "aborted")):
+                "notfilled", "nofill", "denied", "aborted",
+                "failed", "failure", "declined", "expired",
+                "unconfirmed", "notconfirmed", "notexecuted",
+                "noorder", "skipped", "blocked", "voided",
+                "bounced", "timedout", "timeout", "queued",
+                "simulated", "dryrun", "notsent", "unsent",
+                "error", "halted", "duplicate",
+                "marketclosed", "pendingconfirmation",
+                "awaitingconfirmation", "awaiting",
+                "willplace", "placing", "deferred",
+                "postponed", "insufficient", "disconnected",
+                "offline", "paused", "killswitch")):
         return False
     # Order10a: placed facts must be broker-possible — a
     # ticket "?", ticket 0, 0.00 lots @ 0.0, negative or

@@ -42,6 +42,7 @@ from .executor import (
     _safe_repr,
     _stored_items,
     _stored_str,
+    _synonym_claims,
     _twin_field,
     snapshot_order_request,
 )
@@ -183,14 +184,25 @@ def _secret_shaped(text: str) -> bool:
     if _redact_message(text) != text:
         return True
     import re
+    import unicodedata
     # Order10a: login/account/session/cookie joined to a
     # value by comment separators rode readable too
     # (GS_login_12345678 in the broker comment).
+    # Exec11a: no-separator (password<value>, login12345678),
+    # compound (secret-key_/credential_/access-token_) and
+    # fullwidth/leet key dress leaked readable — or leaked a
+    # truncated prefix of the value.  Judge the NFKC-folded,
+    # leet-folded text; identity survives as hash only.
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    folded = folded.translate(str.maketrans(
+        {"@": "a", "0": "o", "1": "i", "3": "e", "4": "a",
+         "5": "s", "7": "t", "$": "s"}))
     return re.search(
-        r"(?i)(password|passwd|pwd|token|secret|api[_-]?key|"
+        r"(password|passwd|pwd|token|secret|api[_-]?key|"
         r"auth|bearer|private[_-]?key|login|account|session|"
-        r"cookie)[_=:\-][A-Za-z0-9]{4,}",
-        text) is not None
+        r"cookie|credential|secret[_-]?key|"
+        r"access[_-]?token)[_=:\- ]?[a-z0-9]{4,}",
+        folded) is not None
 
 
 def _exc_text(exc) -> str:
@@ -547,7 +559,11 @@ def _respelled_account_attr(info) -> str | None:
         "balance", "equity", "margin", "margin_free",
         "currency", "login", "leverage", "trade_mode",
         "trade_allowed", "trade_expert", "server", "company",
-        "name"})
+        "name", "credit", "profit", "margin_level",
+        "margin_so_call", "margin_so_mode", "margin_mode",
+        "margin_initial", "margin_maintenance", "assets",
+        "liabilities", "commission_blocked", "fifo_close",
+        "currency_digits"})
 
 
 #: Canonical broker-struct fields whose respelled twin poisons
@@ -558,20 +574,36 @@ _SYMBOL_FIELDS = {
     "trade_tick_value", "trade_tick_size",
     "trade_stops_level", "trade_freeze_level",
     "trade_contract_size", "margin_initial",
-    "margin_maintenance"}
-_TICK_FIELDS = {"bid", "ask", "time", "time_msc"}
+    "margin_maintenance", "visible", "select",
+    "trade_calc_mode", "trade_expiration_mode",
+    "trade_order_mode", "currency_base", "currency_profit",
+    "currency_margin", "spread", "spread_float",
+    "trade_tick_value_profit", "trade_tick_value_loss",
+    "swap_long", "swap_short", "session_deals",
+    "session_buy_orders", "session_sell_orders"}
+_TICK_FIELDS = {"bid", "ask", "time", "time_msc", "last",
+                "volume", "flags", "volume_real"}
 _RESULT_FIELDS = {"retcode", "order", "deal", "price",
-                  "volume", "comment", "bid", "ask"}
-_TERMINAL_FIELDS = {"connected", "build", "trade_allowed"}
+                  "volume", "comment", "bid", "ask",
+                  "request_id", "retcode_external"}
+_TERMINAL_FIELDS = {"connected", "build", "trade_allowed",
+                    "dlls_allowed", "name", "company", "path",
+                    "data_path", "commondata_path", "language"}
 _PENDING_FIELDS = {"ticket", "type", "symbol", "volume_current",
                    "volume_initial", "price_open", "sl", "tp",
-                   "magic", "comment", "time"}
+                   "magic", "comment", "time", "state",
+                   "type_time", "type_filling", "time_setup",
+                   "time_expiration", "price_stoplimit",
+                   "time_done", "position_id", "external_id"}
 _DEAL_FIELDS = {"ticket", "position_id", "entry", "price",
                 "profit", "swap", "commission", "volume",
-                "symbol", "type", "reason", "time"}
+                "symbol", "type", "reason", "time", "order",
+                "comment", "fee", "external_id", "magic"}
 _POSITION_FIELDS = {"ticket", "type", "symbol", "volume",
                     "price_open", "sl", "tp", "magic",
-                    "comment", "time"}
+                    "comment", "time", "profit", "swap",
+                    "price_current", "identifier", "time_update",
+                    "reason", "external_id"}
 
 
 def _done_names_other(res, ticket_i: int) -> bool:
@@ -602,6 +634,7 @@ def _deal_claim(res) -> bool:
     a claim: terminals echo requested volume on rejects."""
     raw = getattr(res, "deal", None)
     return raw is not None and raw != 0
+
 
 
 #: Local-validation field -> stable reason code (orderpath2
@@ -2036,10 +2069,25 @@ class MT5Executor(Executor):
                 reason_code="order.invalid_volume")
         import math
         steps = volume / spec.volume_step
+        # Exact decimal boundary (exec11a): hair-under-min /
+        # hair-over-max / step-epsilon volume passed the
+        # 1e-12/1e-9 float tolerances and round(volume, 8)
+        # sent a size nobody sized.  Judge the decimal repr
+        # the producer stated; float-artifact tails below
+        # 1e-13 lots still stand.
+        _vol_d = Decimal(str(volume))
+        _min_d = Decimal(str(spec.volume_min))
+        _max_d = Decimal(str(spec.volume_max))
+        _step_d = Decimal(str(spec.volume_step))
+        _eps = Decimal("1e-13")
+        _off_step = abs(_vol_d / _step_d
+                        - (_vol_d / _step_d).to_integral_value(
+                            rounding="ROUND_HALF_EVEN")) \
+            * _step_d > _eps if _step_d > 0 else True
         if not math.isfinite(steps) \
-                or volume < spec.volume_min - 1e-12 \
-                or volume > spec.volume_max + 1e-12 \
-                or abs(steps - round(steps)) > 1e-9:
+                or _vol_d < _min_d - _eps \
+                or _vol_d > _max_d + _eps \
+                or _off_step:
             return OrderResult(
                 False, message=f"volume {volume} outside broker "
                                f"spec for {symbol} (min "
@@ -2205,7 +2253,7 @@ class MT5Executor(Executor):
                 "balance", "equity", "free_margin", "currency",
                 "connected", "login", "leverage", "trade_mode",
                 "trade_allowed", "trade_expert", "server",
-                "company", "name")) is not None:
+                "company", "name", "margin_mode")) is not None:
             return OrderResult(
                 False,
                 message="account shape carries a respelled "
@@ -2279,7 +2327,8 @@ class MT5Executor(Executor):
                 getattr(acct, "leverage", None),
                 getattr(acct, "server", None),
                 getattr(acct, "company", None),
-                getattr(acct, "name", None))
+                getattr(acct, "name", None),
+                getattr(acct, "margin_mode", None))
 
     def _capture_identity(self):
         """Pre-send identity for risk-reducing sends; None when
@@ -2381,7 +2430,8 @@ class MT5Executor(Executor):
         the pinned tuple printed the login into refusal
         text that rides journals/alerts/mirror)."""
         names = ("login", "currency", "trade_mode",
-                 "leverage", "server", "company", "name")
+                 "leverage", "server", "company", "name",
+                 "margin_mode")
         if not isinstance(expected, tuple) \
                 or not isinstance(now, tuple):
             return "identity"
@@ -2651,13 +2701,62 @@ class MT5Executor(Executor):
         margin = _stored_num(margin_raw) \
             if margin_raw is not None else None
         currency = _stored_str(getattr(info, "currency", None))
+        # Credit/profit/margin-level coherence (exec11a): the
+        # fields were never read, so credit/profit dissenting
+        # from equity by the whole balance — money that cannot
+        # exist — sized as a clean account.  Present fields
+        # must satisfy equity == balance + credit + profit
+        # and margin_level == equity/margin*100 (0 when no
+        # margin is used); absent stays absent.  A present
+        # junk margin_mode (hedging/netting identity) is
+        # corrupt, never a guessed account type.
+        _absent = object()
+        _extra_ok = True
+        _credit_raw = getattr(info, "credit", _absent)
+        _profit_raw = getattr(info, "profit", _absent)
+        _credit = _stored_num(_credit_raw) \
+            if _credit_raw is not _absent else 0.0
+        _profit = _stored_num(_profit_raw) \
+            if _profit_raw is not _absent else 0.0
+        if (_credit_raw is not _absent and _credit is None) \
+                or (_profit_raw is not _absent
+                    and _profit is None) \
+                or (_credit is not None
+                    and abs(_credit) > 1e15) \
+                or (_profit is not None
+                    and abs(_profit) > 1e15):
+            _extra_ok = False
+        elif (_credit_raw is not _absent
+                or _profit_raw is not _absent) \
+                and balance is not None and equity is not None:
+            _tol0 = max(0.02, abs(equity) * 1e-9)
+            if abs(balance + _credit + _profit - equity) > _tol0:
+                _extra_ok = False
+        _level_raw = getattr(info, "margin_level", _absent)
+        if _level_raw is not _absent:
+            _level = _stored_num(_level_raw)
+            if _level is None or _level < 0 or _level > 1e12:
+                _extra_ok = False
+            elif margin is not None and equity is not None:
+                _expected = equity / margin * 100.0 \
+                    if margin > 0 else 0.0
+                if abs(_level - _expected) > max(
+                        0.1, abs(_expected) * 1e-6):
+                    _extra_ok = False
+        _mmode_raw = getattr(info, "margin_mode", _absent)
+        _mmode = _exact_int(_mmode_raw) \
+            if _mmode_raw is not _absent else None
+        if _mmode_raw is not _absent \
+                and _mmode not in (0, 1, 2):
+            _extra_ok = False
         # Impossible money (exec6a): 1e308 magnitudes sized
         # against, margin_free above equity (free = equity -
         # margin, margin >= 0) licensed oversizing, and a
         # control-char currency rode into journals.
         _tol = max(0.02, abs(equity) * 1e-9) \
             if equity is not None else 0.02
-        if balance is None or equity is None or free_margin is None \
+        if not _extra_ok or balance is None or equity is None \
+                or free_margin is None \
                 or max(abs(balance), abs(equity),
                        abs(free_margin)) > 1e15 \
                 or free_margin > equity + _tol \
@@ -2708,11 +2807,19 @@ class MT5Executor(Executor):
             trade_mode=(mode if mode in (1, 2) else
                         0 if mode == 0 and _connected
                         and _login is not None else -1),
-            trade_allowed=getattr(info, "trade_allowed", None),
+            # Terminal AutoTrading (exec11a): account flags
+            # were judged, terminal_info.trade_allowed=False
+            # (the AutoTrading button off) sent anyway.
+            trade_allowed=(
+                False if term is not None
+                and getattr(term, "trade_allowed", True)
+                is not True
+                else getattr(info, "trade_allowed", None)),
             trade_expert=getattr(info, "trade_expert", None),
             server=getattr(info, "server", None),
             company=getattr(info, "company", None),
-            name=getattr(info, "name", None))
+            name=getattr(info, "name", None),
+            margin_mode=_mmode)
 
     def _position_rows(self, symbol: str | None = None,
                        ticket: int | None = None) -> list:
@@ -2760,10 +2867,32 @@ class MT5Executor(Executor):
             tp = _strict_num(getattr(p, "tp", None))
             comment_raw = getattr(p, "comment", "")
             time_raw = getattr(p, "time", None)
+            # Junk extras (exec11a): price_current/profit/swap/
+            # identifier/time_update present-but-junk booked as
+            # a live row — the struct that cannot state its
+            # own current price/profit is corrupt evidence.
+            _absent = object()
+            _extras_ok = True
+            for _nf in ("price_current", "profit", "swap"):
+                _nv_raw = getattr(p, _nf, _absent)
+                if _nv_raw is not _absent:
+                    _nv = _strict_num(_nv_raw)
+                    if _nv is None or abs(_nv) > 1e15 or (
+                            _nf == "price_current"
+                            and not _PRICE_MIN <= _nv
+                            <= _PRICE_MAX):
+                        _extras_ok = False
+            for _idf in ("identifier", "time_update"):
+                _id_raw = getattr(p, _idf, _absent)
+                if _id_raw is not _absent:
+                    _id_v = _exact_int(_id_raw)
+                    if _id_v is None or _id_v < 0:
+                        _extras_ok = False
             # Envelope (exec6a): entry/volume/sl/tp at 1e308 and
             # a long TP below entry (a limit that would already
             # have filled) were booked as a live book.
-            if ptype not in (buy, sell) or ticket is None \
+            if not _extras_ok \
+                    or ptype not in (buy, sell) or ticket is None \
                     or ticket in seen or psymbol is None \
                     or (symbol is not None and psymbol != symbol) \
                     or magic is None \
@@ -2923,7 +3052,10 @@ class MT5Executor(Executor):
             deal=_snap_id("deal"),
             price=_strict_num(getattr(res, "price", None)),
             volume=_strict_num(getattr(res, "volume", None)),
-            comment=_res_comment(res))
+            comment=_res_comment(res),
+            # Synonym/state claims (exec11a), read once with
+            # the fill facts they may contradict.
+            synonym=_synonym_claims(res))
 
     @staticmethod
     def _wire_snapshot(request) -> dict:
@@ -3266,10 +3398,31 @@ class MT5Executor(Executor):
             refusal = self._stops_refusal(_dir, _px, _sl, _tp)
             if refusal is not None:
                 return refusal
+        # Volume vs spec at the direct seam too (exec11a):
+        # place judged it, _send_with_fillings sent 99 lots
+        # to die at the terminal.  Opens only — a close
+        # volume is judged against the held position.
+        if "position" not in base:
+            _vol = _strict_num(base.get("volume"))
+            if _vol is None:
+                return OrderResult(
+                    False, message="open volume unreadable at "
+                                   "send boundary — refused",
+                    reason_code="order.invalid_volume")
+            refusal = self._volume_refusal(
+                base.get("symbol"), _vol)
+            if refusal is not None:
+                return refusal
         mt5 = self._lib()
         self._validate_consts(mt5)
         requested = _strict_num(base.get("volume"))
         last: OrderResult | None = None
+        # Constant snapshot (exec11a): a callback mutating
+        # the module DONE/retry sets inside order_send
+        # re-judged the answer it had just produced.
+        _done_deal = tuple(_DONE_DEAL)
+        _done_pending = tuple(_DONE_PENDING)
+        _retry_filling = tuple(_RETRY_FILLING)
         # Pinned identity (exec9a): from the place gate when
         # carried, else captured at the first pre-send guard
         # (direct open) or now (close).  Every guard and the
@@ -3320,9 +3473,19 @@ class MT5Executor(Executor):
             _sym, _dir, _vol, _px = margin_context[:4]
             refusal, identity = self._margin_gate(
                 _sym, _dir, _vol, _px, expected=pinned)
-            if refusal is None:
-                pinned = identity
-            return refusal
+            if refusal is not None:
+                return refusal
+            pinned = identity
+            # Fresh tick/book re-judge (exec11a): spread
+            # widening or a duplicate/cap row appearing
+            # during the margin gate rode the stale friction
+            # and book judgements into the send.
+            if len(margin_context) > 8:
+                return self._recheck_open(
+                    _sym, _dir, _px, margin_context[5],
+                    margin_context[6], margin_context[7],
+                    margin_context[8])
+            return None
 
         for filling in self._filling_modes(base["symbol"]):
             if "position" not in base:
@@ -3380,7 +3543,7 @@ class MT5Executor(Executor):
                                   f"request={request} result={_safe_repr(res)}"
                                   f"{suffix}",
                     reason_code="order.unknown_broker")
-            if retcode not in _RETRY_FILLING:
+            if retcode not in _retry_filling:
                 _mismatch = self._post_send_identity(
                     pinned,
                     ticket=_ticket_of(getattr(res, "order", None))
@@ -3389,18 +3552,39 @@ class MT5Executor(Executor):
                     open_gate="position" not in base)
                 if _mismatch is not None:
                     return _mismatch
-            if retcode not in _DONE_DEAL and _deal_claim(res):
+            _neg, _pos, _junk = getattr(
+                res, "synonym", (False, False, False))
+            if retcode in _done_deal and (_neg or _junk):
                 return OrderResult(
                     False,
                     ticket=_ticket_of(getattr(res, "order", None))
                     or _ticket_of(base.get("position")),
-                    message=f"retcode {retcode} carrying deal "
-                            f"{_safe_repr(getattr(res, 'deal', None))} "
+                    message=f"retcode {retcode} contradicted by "
+                            f"synonym/state claim — outcome "
+                            f"unknown, reconcile against "
+                            f"positions{suffix}",
+                    retcode=retcode,
+                    reason_code="order.unknown_broker")
+            if retcode not in _done_deal and (
+                    _pos or _junk or _deal_claim(res)):
+                # Positive-state claim beside a reject or
+                # invalid-fill (exec11a): execution evidence
+                # — unknown, never a clean refusal and never
+                # a filling retry beside it.  An order ticket
+                # alone is not: ids are assigned to rejected
+                # orders too, and the invalid-fill retry is
+                # broker-standard.
+                return OrderResult(
+                    False,
+                    ticket=_ticket_of(getattr(res, "order", None))
+                    or _ticket_of(base.get("position")),
+                    message=f"retcode {retcode} carrying order/"
+                            f"deal/state execution claim "
                             f"— outcome unknown, reconcile "
                             f"against positions{suffix}",
                     retcode=retcode,
                     reason_code="order.unknown_broker")
-            if retcode in _DONE_DEAL:
+            if retcode in _done_deal:
                 order_raw = getattr(res, "order", None)
                 # Order ticket only (exec8a): the DEAL ticket
                 # is a different identity space — DONE with
@@ -3468,8 +3652,19 @@ class MT5Executor(Executor):
                     _steps = volume / _vol_step if _vol_step else float('nan')
                     import math as _math
                     if not _math.isfinite(_steps) \
-                            or abs(_steps - round(_steps)) > 1e-6:
+                            or abs(volume - round(_steps)
+                                   * _vol_step) > 1e-9:
                         _bad_fill = True
+                    # Price grid (exec11a): an off-digits-grid
+                    # fill price booked as a broker fill.
+                    _digits = _exact_int(
+                        getattr(_spec, "digits", None))
+                    if _digits is None or not 0 <= _digits <= 8:
+                        _bad_fill = True
+                    else:
+                        _scaled = price * (10 ** _digits)
+                        if abs(_scaled - round(_scaled)) > 1e-6:
+                            _bad_fill = True
                 if "position" not in base:
                     _buy = base.get("type") == 0  # canonical BUY
                     _sl = _strict_num(base.get("sl")) or 0.0
@@ -3498,7 +3693,7 @@ class MT5Executor(Executor):
                     price=price, volume=volume,
                     message=(_res_comment(res) or "done") + suffix,
                     retcode=retcode)
-            if retcode in _DONE_PENDING:
+            if retcode in _done_pending:
                 return OrderResult(
                     False, ticket=_ticket_of(getattr(res, "order", None)),
                     message=f"retcode {retcode} (placed) on a "
@@ -3508,12 +3703,15 @@ class MT5Executor(Executor):
                     retcode=retcode,
                     reason_code="order.unknown_broker")
             last = OrderResult(
-                False, price=_num_or_zero(getattr(res, "price", None)),
+                False,
+                ticket=_ticket_of(getattr(res, "order", None))
+                or _ticket_of(base.get("position")),
+                price=_num_or_zero(getattr(res, "price", None)),
                 message=f"retcode {retcode}: {_res_comment(res)}"
                         f"{suffix}",
                 retcode=retcode,
                 reason_code=broker_reason_code(retcode))
-            if retcode not in _RETRY_FILLING:
+            if retcode not in _retry_filling:
                 return last
         return last or OrderResult(
             False, message="no filling mode attempted",
@@ -3587,7 +3785,8 @@ class MT5Executor(Executor):
                     reason_code="order.invalid_stops")
         return None
 
-    def _trade_mode_refusal(self, symbol: str, direction: int
+    def _trade_mode_refusal(self, symbol: str, direction: int,
+                            kind: str = "market"
                             ) -> OrderResult | None:
         """Symbol trade_mode pre-send: disabled/close-only/
         long-only/short-only symbols refuse named, never sent
@@ -3604,21 +3803,66 @@ class MT5Executor(Executor):
             info = None
         mode = _exact_int(getattr(info, "trade_mode", None)) \
             if info is not None else None
-        if mode == 4:                      # FULL
-            return None
         codes = {0: "order.trade_disabled",
                  1: "order.long_only", 2: "order.short_only",
                  3: "order.close_only"}
-        if mode == 1 and direction == 1:
-            return None
-        if mode == 2 and direction == -1:
-            return None
-        return OrderResult(
-            False,
-            message=f"symbol {symbol} trade_mode {mode} does not "
-                    f"accept a {'long' if direction == 1 else 'short'}"
-                    f" open — refused pre-send",
-            reason_code=codes.get(mode, "order.trade_disabled"))
+        if not (mode == 4 or (mode == 1 and direction == 1)
+                or (mode == 2 and direction == -1)):
+            return OrderResult(
+                False,
+                message=f"symbol {symbol} trade_mode {mode} "
+                        f"does not accept a "
+                        f"{'long' if direction == 1 else 'short'}"
+                        f" open — refused pre-send",
+                reason_code=codes.get(
+                    mode, "order.trade_disabled"))
+        # Symbol mode dissent (exec11a): visible/select False,
+        # a calc mode outside the MQL5 table, an expiration
+        # mask without GTC (we only ever send GTC), or an
+        # order mask without this order kind / SL all sent
+        # anyway.  Present fields must cohere; absent abstains.
+        _absent = object()
+        for _flag in ("visible", "select"):
+            _v = getattr(info, _flag, _absent)
+            if _v is not _absent and _v is not True:
+                return OrderResult(
+                    False,
+                    message=f"symbol {symbol} {_flag} is not "
+                            f"True — refused pre-send",
+                    reason_code="order.symbol_unavailable")
+        _calc = getattr(info, "trade_calc_mode", _absent)
+        if _calc is not _absent \
+                and _exact_int(_calc) not in (0, 1, 2, 3, 4, 5):
+            return OrderResult(
+                False,
+                message=f"symbol {symbol} trade_calc_mode "
+                        f"{_safe_repr(_calc)} is not an MQL5 "
+                        f"calc mode — refused pre-send",
+                reason_code="order.trade_disabled")
+        _exp = getattr(info, "trade_expiration_mode", _absent)
+        if _exp is not _absent:
+            _exp_i = _exact_int(_exp)
+            if _exp_i is None or not _exp_i & 1:
+                return OrderResult(
+                    False,
+                    message=f"symbol {symbol} expiration mode "
+                            f"{_safe_repr(_exp)} does not "
+                            f"accept GTC — refused pre-send",
+                    reason_code="order.invalid_expiration")
+        _ord = getattr(info, "trade_order_mode", _absent)
+        if _ord is not _absent:
+            _ord_i = _exact_int(_ord)
+            _need = {"market": 1, "limit": 2, "stop": 4}.get(
+                kind, 1) | 16      # kind bit + SL bit
+            if _ord_i is None or _ord_i & _need != _need:
+                return OrderResult(
+                    False,
+                    message=f"symbol {symbol} order mode "
+                            f"{_safe_repr(_ord)} does not "
+                            f"accept {kind} with SL — "
+                            f"refused pre-send",
+                    reason_code="order.trade_disabled")
+        return None
 
     @staticmethod
     def _drift_refusal(request: OrderRequest,
@@ -3775,9 +4019,35 @@ class MT5Executor(Executor):
         _msc_ok = _msc_raw is None or (
             _msc is not None and tick_time is not None
             and abs(_msc - tick_time * 1000) <= 2000)
+        # Tick dissent (exec11a): last/volume/flags were never
+        # read — a last price on another instrument's scale
+        # beside a sane bid/ask, or junk volume/flags, priced
+        # orders.  Present fields must cohere; absent abstains.
+        _tick_ok = True
+        if tick is not None:
+            _absent = object()
+            _last_raw = getattr(tick, "last", _absent)
+            if _last_raw is not _absent:
+                _last = _strict_num(_last_raw)
+                if _last is None or _last < 0 \
+                        or (_last > 0 and bid is not None
+                            and abs(_last - bid) > 0.5 * bid):
+                    _tick_ok = False
+            for _vf in ("volume", "volume_real"):
+                _v_raw = getattr(tick, _vf, _absent)
+                if _v_raw is not _absent:
+                    _v = _strict_num(_v_raw)
+                    if _v is None or _v < 0 or _v > 1e15:
+                        _tick_ok = False
+            _flags_raw = getattr(tick, "flags", _absent)
+            if _flags_raw is not _absent:
+                _flags = _exact_int(_flags_raw)
+                if _flags is None or not 0 <= _flags <= 0xFF:
+                    _tick_ok = False
         import time as _time
         _now = _time.time()
-        if tick is None or bid is None or bid < 1e-4 \
+        if not _tick_ok or tick is None or bid is None \
+                or bid < 1e-4 \
                 or ask is None or ask < bid or ask > 1e7 \
                 or ask - bid > 0.02 * bid \
                 or tick_time is None or not _msc_ok \
@@ -3899,6 +4169,21 @@ class MT5Executor(Executor):
             comment = safe_order_comment(f"GS:{alert_id}")
             tails = {alert_id, comment[3:] if comment[:3]
                      in ("GS_", "GS:") else comment}
+            # Identity respelling (exec11a): a case-variant
+            # alert (T1 vs t1) or a gold suffix variant
+            # (XAUUSDm book vs XAUUSD request) is the same
+            # thesis wearing a respelling — the exact-string
+            # duplicate guard opened a second order.
+            tails_cf = {t.casefold() for t in tails}
+
+            def _same_alert(row):
+                return row["alert_id"] in tails \
+                    or row["alert_id"].casefold() in tails_cf
+
+            def _same_symbol(row):
+                return row["symbol"] == req_symbol or (
+                    _gold_like(row["symbol"])
+                    and _gold_like(req_symbol))
             # A layer is a second deal on the held parent
             # thesis (battery53): same alert identity, often
             # same lots/stop — the duplicate guard refused
@@ -3908,16 +4193,15 @@ class MT5Executor(Executor):
             # symbol, direction); a layer claim with no parent
             # keeps every guard.
             if getattr(request, "is_layer", False) is True and any(
-                    row["alert_id"] in tails
-                    and row["symbol"] == req_symbol
+                    _same_alert(row) and _same_symbol(row)
                     and row["direction"] == req_direction
                     for row in book):
                 return None
             kind = _stored_str(
                 getattr(request, "order_kind", "market"))
             for row in book:
-                if row["alert_id"] not in tails \
-                        or row["symbol"] != req_symbol \
+                if not _same_alert(row) \
+                        or not _same_symbol(row) \
                         or row["direction"] != req_direction:
                     continue
                 # Same thesis: a market order beside any
@@ -3966,6 +4250,27 @@ class MT5Executor(Executor):
                     f"{stop_dist:.3f} (> 0.10) — refused "
                     f"pre-send, setup stays alive",
             reason_code="risk.friction")
+
+    def _recheck_open(self, symbol, direction, price, sl,
+                      alert_id, kind, is_layer):
+        """Fresh tick + book re-judge immediately before an
+        open send (exec11a): the friction/book judgements ran
+        before the margin gate, whose callbacks could widen
+        the spread past the friction bound or land a
+        duplicate/cap row in the book — both rode the stale
+        judgement into the send."""
+        tick, refusal = self._select_and_tick(symbol,
+                                             select=False)
+        if refusal is not None:
+            return refusal
+        refusal = self._friction_refusal(tick, price, sl)
+        if refusal is not None:
+            return refusal
+        from types import SimpleNamespace as _NS
+        return self._book_refusal(_NS(
+            symbol=symbol, direction=direction,
+            alert_id=alert_id, order_kind=kind,
+            is_layer=is_layer))
 
     def place_order(self, request: OrderRequest) -> OrderResult:
         return self._open_dispatch(self._place_order_impl, request)
@@ -4077,7 +4382,8 @@ class MT5Executor(Executor):
             base, _dispatch_internal=True, margin_context=(
                 symbol, 1 if request.direction == 1 else -1,
                 round(volume, 8), float(rounded["price"]),
-                identity))
+                identity, float(rounded["sl"]),
+                request.alert_id, "market", request.is_layer))
 
     def _place_pending(self, request: OrderRequest,
                        kind: str, magic: int | None = None
@@ -4179,7 +4485,8 @@ class MT5Executor(Executor):
                 symbol, ask if request.direction == 1 else bid,
                 price, 0.0) \
             or self._trade_mode_refusal(
-                symbol, 1 if request.direction > 0 else -1) \
+                symbol, 1 if request.direction > 0 else -1,
+                kind) \
             or self._friction_refusal(
                 tick, price, float(rounded["sl"]))
         if refusal is not None:
@@ -4225,17 +4532,25 @@ class MT5Executor(Executor):
         # (size8b, includes the demo leg): draining between
         # the gate above and here rode the stale snapshot.
         _dir = 1 if request.direction > 0 else -1
-        refusal = self._margin_refusal(
-            symbol, _dir, round(volume, 8), price,
-            expected=identity)
+        _done_pending = tuple(_DONE_PENDING)
+        _done_deal = tuple(_DONE_DEAL)
+
+        def _pending_guard():
+            refusal = self._margin_refusal(
+                symbol, _dir, round(volume, 8), price,
+                expected=identity)
+            if refusal is not None:
+                return refusal
+            return self._recheck_open(
+                symbol, _dir, price, float(rounded["sl"]),
+                request.alert_id, kind, request.is_layer)
+
+        refusal = _pending_guard()
         if refusal is not None:
             return refusal
         try:
             res, note, exc = self._order_send(
-                mt5, base,
-                pre_resend=lambda: self._margin_refusal(
-                    symbol, _dir, round(volume, 8), price,
-                    expected=identity))
+                mt5, base, pre_resend=_pending_guard)
         except _PreSendRefusal as _ref:
             return _ref.result
         suffix = f" | {note}" if note else ""
@@ -4256,7 +4571,20 @@ class MT5Executor(Executor):
             retcode=retcode, open_gate=True)
         if _mismatch is not None:
             return _mismatch
-        if retcode in _DONE_PENDING:
+        _neg, _pos, _junk = getattr(
+            res, "synonym", (False, False, False))
+        if retcode in _done_pending and (_neg or _junk):
+            return OrderResult(
+                False,
+                ticket=_ticket_of(getattr(res, "order", None)),
+                price=price,
+                message=f"retcode {retcode} contradicted by "
+                        f"synonym/state claim — outcome "
+                        f"unknown, reconcile against "
+                        f"orders_get{suffix}",
+                retcode=retcode,
+                reason_code="order.unknown_broker")
+        if retcode in _done_pending:
             ticket = _ticket_of(getattr(res, "order", None))
             if ticket is None:
                 return OrderResult(
@@ -4294,7 +4622,7 @@ class MT5Executor(Executor):
                 price=price, volume=volume,
                 message=(_res_comment(res) or "placed") + suffix,
                 retcode=retcode)
-        if retcode in _DONE_DEAL:
+        if retcode in _done_deal:
             # DONE on a pending means it FILLED, not that it is
             # resting: tracking it as a pending order loses the
             # position.  Unknown — reconcile adopts the fill.
@@ -4310,19 +4638,21 @@ class MT5Executor(Executor):
         # of exec10a's market leg): execution evidence
         # contradicting the retcode — unknown, never a clean
         # refusal a caller re-arms beside a possible fill.
-        if _deal_claim(res):
+        if _deal_claim(res) or _pos or _junk:
             return OrderResult(
                 False,
                 ticket=_ticket_of(getattr(res, "order", None)),
                 price=price,
-                message=f"retcode {retcode} carrying deal "
+                message=f"retcode {retcode} carrying deal/order "
                         f"{_safe_repr(getattr(res, 'deal', None))} "
                         f"— outcome unknown, reconcile "
                         f"against positions/orders{suffix}",
                 retcode=retcode,
                 reason_code="order.unknown_broker")
         return OrderResult(
-            False, price=price,
+            False,
+            ticket=_ticket_of(getattr(res, "order", None)),
+            price=price,
             message=f"retcode {retcode}: {_res_comment(res)}"
                     f"{suffix}",
             retcode=retcode,
@@ -4387,6 +4717,41 @@ class MT5Executor(Executor):
             sl = _strict_num(getattr(o, "sl", None))
             tp = _strict_num(getattr(o, "tp", None))
             comment_raw = getattr(o, "comment", "")
+            # State/expiration/filling dissent (exec11a): a
+            # cancelled/filled/rejected state, an expired
+            # DAY/SPECIFIED order, a non-RETURN filling or a
+            # junk stoplimit price rested in the book as live
+            # risk.  Present fields must cohere (state 1
+            # placed / 3 partial are resting); absent abstains.
+            _absent = object()
+            _state_raw = getattr(o, "state", _absent)
+            _state_ok = _state_raw is _absent or (
+                _exact_int(_state_raw) in (1, 3))
+            _ttime_raw = getattr(o, "type_time", _absent)
+            _ttime = _exact_int(_ttime_raw) \
+                if _ttime_raw is not _absent else None
+            _texp_raw = getattr(o, "time_expiration", _absent)
+            _texp = _exact_int(_texp_raw) \
+                if _texp_raw is not _absent else None
+            import time as _time
+            _expiry_ok = (
+                (_ttime_raw is _absent
+                 or _ttime in (0, 1, 2, 3))
+                and (_texp_raw is _absent
+                     or (_texp is not None and _texp >= 0))
+                and not (_ttime in (2, 3) and _texp is not None
+                         and 0 < _texp <= _time.time()))
+            _fill_raw = getattr(o, "type_filling", _absent)
+            _fill_ok = _fill_raw is _absent or (
+                _exact_int(_fill_raw) == 2)
+            _stoplimit_raw = getattr(
+                o, "price_stoplimit", _absent)
+            _stoplimit = _strict_num(_stoplimit_raw) \
+                if _stoplimit_raw is not _absent else None
+            _stoplimit_ok = _stoplimit_raw is _absent or (
+                _stoplimit is not None
+                and (_stoplimit == 0
+                     or _PRICE_MIN <= _stoplimit <= _PRICE_MAX))
             # Envelope + stop/target side vs the resting price
             # (exec6a): 1e308 price/volume and a buy-limit whose
             # SL sits above its price were booked as resting risk.
@@ -4397,6 +4762,8 @@ class MT5Executor(Executor):
                     or not _PRICE_MIN <= price <= _PRICE_MAX \
                     or volume is None or not 0 < volume <= 10_000 \
                     or not _initial_ok \
+                    or not _state_ok or not _expiry_ok \
+                    or not _fill_ok or not _stoplimit_ok \
                     or sl is None or sl < 0 or sl > _PRICE_MAX \
                     or (0 < sl < _PRICE_MIN) \
                     or tp is None or tp < 0 or tp > _PRICE_MAX \
@@ -4492,6 +4859,8 @@ class MT5Executor(Executor):
             "action": self._const(mt5, "TRADE_ACTION_REMOVE"),
             "order": ticket_i}
         identity = self._capture_identity()
+        _done_remove = tuple(_DONE_REMOVE)
+        _done_other = tuple(_DONE_PENDING) + tuple(_DONE_DEAL)
         try:
             res, note, exc = self._order_send(mt5, request)
         except _PreSendRefusal as _ref:
@@ -4512,7 +4881,18 @@ class MT5Executor(Executor):
             identity, ticket=ticket_i, retcode=retcode)
         if _mismatch is not None:
             return _mismatch
-        if retcode in _DONE_REMOVE:
+        _neg, _pos, _junk = getattr(
+            res, "synonym", (False, False, False))
+        if retcode in _done_remove and (_neg or _junk):
+            return OrderResult(
+                False, ticket=ticket_i,
+                message=f"remove DONE contradicted by "
+                        f"synonym/state claim — outcome "
+                        f"unknown, reconcile against "
+                        f"orders_get{suffix}",
+                retcode=retcode,
+                reason_code="order.unknown_broker")
+        if retcode in _done_remove:
             if _done_names_other(res, ticket_i):
                 return OrderResult(
                     False, ticket=ticket_i,
@@ -4526,7 +4906,7 @@ class MT5Executor(Executor):
                                message=(_res_comment(res)
                                         or "removed") + suffix,
                                retcode=retcode)
-        if retcode in _DONE_PENDING + _DONE_DEAL:
+        if retcode in _done_other:
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"remove answered retcode {retcode} — "
@@ -4534,7 +4914,7 @@ class MT5Executor(Executor):
                         f"orders_get",
                 retcode=retcode,
                 reason_code="order.unknown_broker")
-        if _deal_claim(res):
+        if _deal_claim(res) or _pos or _junk:
             # Order10a: a remove refusal carrying a deal is
             # execution evidence — unknown, never clean.
             return OrderResult(
@@ -4711,6 +5091,8 @@ class MT5Executor(Executor):
                 refusal.ticket = ticket_i
                 return refusal
         identity = self._capture_identity()
+        _done_sltp = tuple(_DONE_SLTP)
+        _done_other = tuple(_DONE_PENDING) + tuple(_DONE_DEAL)
         try:
             res, note, exc = self._order_send(mt5, request)
         except _PreSendRefusal as _ref:
@@ -4729,7 +5111,19 @@ class MT5Executor(Executor):
                 identity, ticket=ticket_i, retcode=retcode)
             if _mismatch is not None:
                 return _mismatch
-        if retcode in _DONE_SLTP:
+        _neg, _pos, _junk = getattr(
+            res, "synonym", (False, False, False)) \
+            if res is not None else (False, False, False)
+        if retcode in _done_sltp and (_neg or _junk):
+            return OrderResult(
+                False, ticket=ticket_i,
+                message=f"modify DONE contradicted by "
+                        f"synonym/state claim — outcome "
+                        f"unknown, reconcile against "
+                        f"positions{suffix}",
+                retcode=retcode,
+                reason_code="order.unknown_broker")
+        if retcode in _done_sltp:
             # No identity check here (exec6a): the SLTP result's
             # order field semantics are not established (0, the
             # position, or a fresh id all appear in shapes), so
@@ -4740,7 +5134,7 @@ class MT5Executor(Executor):
                 message=(_res_comment(res) or "done") + suffix,
                 retcode=retcode)
         if retcode is not None \
-                and retcode in _DONE_PENDING + _DONE_DEAL:
+                and retcode in _done_other:
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify answered retcode {retcode} — "
@@ -4752,7 +5146,7 @@ class MT5Executor(Executor):
             return self._no_retcode_result(mt5, res, suffix,
                                            request=request,
                                            ticket=ticket_i)
-        if _deal_claim(res):
+        if _deal_claim(res) or _pos or _junk:
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify retcode {retcode} carrying "
@@ -4803,9 +5197,15 @@ class MT5Executor(Executor):
                 raw = mt5.history_deals_get(*args, **kwargs)
             except Exception:  # noqa: BLE001 — history is total
                 return None
-            if not isinstance(raw, (list, tuple)):
+            # Stored rows (exec11a): a lying list whose
+            # __iter__ hid the OUT deal priced the exit from
+            # the snapshot fallback; a generator/set is a
+            # corrupt container, never iterated into a book.
+            try:
+                rows = _rows_of(raw, "history_deals_get")
+            except MT5Unavailable:
                 return None
-            return [d for d in raw
+            return [d for d in rows
                     if _exact_int(getattr(d, "position_id", None))
                     == ticket_i]
 
@@ -4841,6 +5241,14 @@ class MT5Executor(Executor):
             # invalid deal type all priced the exit verbatim.
             deal_symbol = getattr(d, "symbol", None)
             deal_type = getattr(d, "type", None)
+            # Volume dress (exec11a): a zero-volume OUT deal
+            # priced profit at a price no volume traded.
+            # Corrupt reason reads "other" (pinned exec3:
+            # price/profit stay true, only the label degrades).
+            _reason = _exact_int(getattr(d, "reason", None))
+            _volume_raw = getattr(d, "volume", None)
+            _volume_ok = _volume_raw is None or (
+                volume is not None and volume > 0)
             if when is None or when < 0 \
                     or when > _time.time() + 2 * 86400 \
                     or price is None \
@@ -4851,14 +5259,14 @@ class MT5Executor(Executor):
                     or abs(commission) > 1e15 \
                     or volume is None \
                     or not 0 <= volume <= 10_000 \
+                    or not _volume_ok \
                     or (deal_symbol is not None
                         and _symbol_of(deal_symbol) is None) \
                     or (deal_type is not None
                         and _exact_int(deal_type) not in (0, 1)):
                 continue
             row = (when, price, volume,
-                   profit + swap + commission,
-                   _exact_int(getattr(d, "reason", None)))
+                   profit + swap + commission, _reason)
             # Exec5: duplicate OUT rows (same deal ticket)
             # double-counted profit / skewed weighted price.
             # Exec6a: duplicates that DISAGREE are corrupt

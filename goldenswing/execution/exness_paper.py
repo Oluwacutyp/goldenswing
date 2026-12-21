@@ -59,7 +59,7 @@ from .executor import (
     OrderResult,
     validate_order_request,
 )
-from .manager import _direction, _fin, _integral, _pos_fin
+from .manager import _bar_key, _direction, _fin, _integral, _pos_fin
 from .paper import PaperExecutor, _Meta, _snapshot_request, _valid_bar
 from .risk import SymbolSpec, gold_spec
 
@@ -179,6 +179,7 @@ class ExnessPaperExecutor(PaperExecutor):
     # Junk constructor balance reads as the $12 book, never
     # the base class's $10,000 (see PaperExecutor).
     _standing_balance = START_BALANCE_12
+    _standing_spread_cost = SPREAD_PER_OZ
 
     def __init__(self, spec: SymbolSpec | None = None, *,
                  balance: float = START_BALANCE_12,
@@ -471,9 +472,20 @@ class ExnessPaperExecutor(PaperExecutor):
                         continue
                     so_price = self._stop_out_price(pos)
                     d = _direction(pos.direction)
-                    adverse = _pos_fin(dict.get(
-                        bar, "low" if d == 1 else "high")) \
-                        if d is not None else None
+                    # Respelled adverse spelling (exec11c):
+                    # exact-key read rode through the equity
+                    # stop-out on a corrupt bar; the most
+                    # adverse duplicate spelling governs,
+                    # exactly as the stepper reads it.
+                    _adv_name = "low" if d == 1 else "hlgh"
+                    _adv_vals = [
+                        _pos_fin(v) for k, v in dict.items(bar)
+                        if _bar_key(k) == _adv_name]
+                    _adv_vals = [v for v in _adv_vals
+                                 if v is not None]
+                    adverse = (min(_adv_vals) if d == 1
+                               else max(_adv_vals)) \
+                        if d is not None and _adv_vals else None
                     if so_price is not None and adverse is not None \
                             and ((d == 1 and adverse <= so_price)
                                  or (d == -1
@@ -494,6 +506,17 @@ class ExnessPaperExecutor(PaperExecutor):
         events: list[dict] = []
         pending_closes, self._pending_closes = self._pending_closes, []
         pending_orders, self._pending_orders = self._pending_orders, []
+        # Junk pending entries (exec11c) crashed the pump.
+        if not isinstance(pending_closes, list):
+            pending_closes = []
+        if not isinstance(pending_orders, list):
+            pending_orders = []
+        pending_closes = [
+            e for e in list(list.__iter__(pending_closes))
+            if isinstance(e, (list, tuple)) and len(e) == 2]
+        pending_orders = [
+            e for e in list(list.__iter__(pending_orders))
+            if isinstance(e, (list, tuple)) and len(e) == 2]
 
         # 1. manual closes at the open (base behaviour)
         for ticket, volume in pending_closes:

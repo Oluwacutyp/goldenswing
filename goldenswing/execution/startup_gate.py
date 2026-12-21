@@ -88,18 +88,27 @@ _SECRET_RE = re.compile(
     # Compound/leet/JSON-quoted shapes too (exec10c):
     # client_secret= and {"password": "..."} rode verbatim
     # because \bsecret\b never matches after an underscore
-    # and the quote broke the [:=] leg.
-    r"(?i)[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|secret|"
-    r"token|api[_-]?key|private[_-]?key|credential\w*|"
-    r"cookie|authorization)[\"']?\s*[:=]\s*[\"']?[^\s\"']+"
-    r"|\bbearer\s+\S+"
+    # and the quote broke the [:=] leg.  Synonyms (exec11c):
+    # pwd/passphrase/session/secret key/password-is/Basic/
+    # URL-userinfo rode the verdict headline.
+    r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
+    r"|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|"
+    r"pwd|secret(?:\s*key)?|token|api[_-]?key|"
+    r"private[_-]?key|credential\w*|cookie|session|"
+    r"authorization)[\"']?\s*(?:[:=]|\bis\b)"
+    r"\s*[\"']?[^\s\"']+"
+    r"|\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
+    r"|\b(?:bearer|basic)\s+\S+"
+    r"|(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)"
     r"|\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b")
 
 
 def _redact(text: str) -> str:
     """Secrets never ride a gate verdict (modes7c): a broker
     exception carrying token=... reached the headline."""
-    return _SECRET_RE.sub("<redacted>", text)
+    return _SECRET_RE.sub(
+        lambda m: (m.group(1) + "<redacted>" + m.group(2))
+        if m.group(1) else "<redacted>", text)
 
 
 @dataclass
@@ -307,6 +316,11 @@ def _scan_journal_tail(path: Path,
         lowered = line.lower()
         if b"close" not in lowered and b"open" not in lowered \
                 and b"ticket" not in lowered \
+                and b"event" not in lowered \
+                and b"kind" not in lowered \
+                and b"action" not in lowered \
+                and b"exit" not in lowered \
+                and b"liquidat" not in lowered \
                 and b"\\u" not in lowered:
             # Risk6b: a fully respelled record (Cyrillic
             # homoglyphs / fullwidth in BOTH the type value and
@@ -319,7 +333,9 @@ def _scan_journal_tail(path: Path,
             folded = _norm_token(
                 line.decode("utf-8", errors="ignore"))
             if "close" not in folded and "open" not in folded \
-                    and "ticket" not in folded:
+                    and "ticket" not in folded \
+                    and "event" not in folded \
+                    and "exit" not in folded:
                 continue
         _dup_keys = []
 
@@ -376,9 +392,22 @@ def _scan_journal_tail(path: Path,
             # naming open/close ("closed", "reopen"), beside
             # a ticket is close truth the scan cannot read —
             # counting it as a note PASSed a divergence.
-            if "type" in rec and (not isinstance(_type_raw, str)
-                                  or "close" in _type
-                                  or "open" in _type):
+            # Synonym dress (exec11c): event/kind/action keys
+            # and exit/liquidation/settled type values are
+            # the same record truth in costume.
+            _syn_values = {
+                "open", "close", "closed", "exit", "liquidation",
+                "liquidated", "settled", "filled", "executed",
+                "stopout", "stopoutblowup", "margincall"}
+            _syn = any(
+                _norm_token(k) in ("event", "kind", "action",
+                                   "recordtype")
+                and _norm_token(v) in _syn_values
+                for k, v in rec.items())
+            if _syn or ("type" in rec and (
+                    not isinstance(_type_raw, str)
+                    or "close" in _type or "open" in _type
+                    or _type in _syn_values)):
                 scan.bad_lines += 1
             continue
         ticket = _exact_ticket(rec.get("ticket"))
@@ -593,11 +622,40 @@ def _frame_corruption(frames: dict, now: datetime) -> str | None:
         if rows == 0:
             continue  # empty clock: recoverable gap, pinned
         try:
-            columns = list(frame.columns)[:64]
+            columns = list(frame.columns)
         except Exception:  # noqa: BLE001 - no column truth
             return f"{tf} frame carries no readable columns"
+        if len(columns) > 64 or len({str(c) for c in columns}) != len(columns):
+            # Column flood / duplicate close (exec11c):
+            # truncating at 64 hid the dissenting column.
+            return f"{tf} frame columns corrupt"
         if "close" not in columns:
             return f"{tf} frame carries no close column"
+        # Clock coherence (exec11c): duplicate/regressing
+        # stamps are not a bar series.
+        try:
+            _idx = frame.index
+            if len(_idx) > 1 and (
+                    _idx.has_duplicates
+                    or not _idx.is_monotonic_increasing):
+                return f"{tf} frame clock duplicate/regressing"
+        except Exception:  # noqa: BLE001 - unreadable clock
+            return f"{tf} frame clock unreadable"
+        # OHLC coherence (exec11c): high<low / open outside
+        # the range PASSed on the close alone.
+        if {"open", "high", "low"} <= set(columns):
+            try:
+                _o = float(frame["open"].iloc[-1])
+                _h = float(frame["high"].iloc[-1])
+                _l = float(frame["low"].iloc[-1])
+                _c = float(frame["close"].iloc[-1])
+            except Exception:  # noqa: BLE001
+                return f"{tf} frame OHLC unreadable"
+            if not all(math.isfinite(v) and 1e-4 <= v <= 1e7
+                       for v in (_o, _h, _l, _c)) \
+                    or _h < _l or not _l <= _o <= _h \
+                    or not _l <= _c <= _h:
+                return f"{tf} frame OHLC incoherent"
         try:
             close = frame["close"].iloc[-1]
         except Exception:  # noqa: BLE001 - unreadable close
@@ -653,6 +711,22 @@ def _frame_corruption(frames: dict, now: datetime) -> str | None:
             if plain > now + timedelta(minutes=65):
                 return ("H1 frame last bar is in the future "
                         f"({plain.isoformat()})")
+    # Cross-TF scale (exec11c): an H1 close at 10 beside an
+    # H4 close at 4000 is a foreign instrument's clock.
+    _closes = {}
+    for _tf in ("H4", "D1", "H1"):
+        _fr = dict.get(frames, _tf)
+        if _fr is not None and len(_fr):
+            try:
+                _v = float(_fr["close"].iloc[-1])
+            except Exception:  # noqa: BLE001,S112 - absent close
+                continue
+            if math.isfinite(_v) and _v > 0:
+                _closes[_tf] = _v
+    _vals = list(_closes.values())
+    if len(_vals) > 1 and not (
+            max(_vals) < min(_vals) * 1.5):
+        return "frames carry foreign-scale closes across TFs"
     return None
 
 
@@ -696,7 +770,10 @@ def _demo_proof(executor):
     acct = fn()
     _fields = ("trade_mode", "login", "connected", "balance",
                "equity", "free_margin", "margin_free",
-               "margin", "currency", "server",
+               "margin", "currency", "server", "company",
+               "name", "leverage", "credit", "profit",
+               "margin_level", "is_demo", "demo", "live",
+               "is_live", "account_type",
                "trade_allowed", "trade_expert")
     _canon = {_norm_token(f) for f in _fields}
     if isinstance(acct, dict):
@@ -721,6 +798,10 @@ def _demo_proof(executor):
         trade_flags = {f: dict.get(stored, f) for f in
                        ("trade_allowed", "trade_expert")
                        if f in stored}
+        extra = {f: dict.get(stored, f) for f in (
+            "server", "company", "name", "leverage", "credit",
+            "profit", "margin_level", "is_demo", "demo",
+            "live", "is_live", "account_type") if f in stored}
     elif acct is not None:
         try:
             attrs = object.__getattribute__(acct, "__dict__")
@@ -752,6 +833,11 @@ def _demo_proof(executor):
         trade_flags = {f: getattr(acct, f) for f in
                        ("trade_allowed", "trade_expert")
                        if hasattr(acct, f)}
+        extra = {f: getattr(acct, f) for f in (
+            "server", "company", "name", "leverage", "credit",
+            "profit", "margin_level", "is_demo", "demo",
+            "live", "is_live", "account_type")
+            if hasattr(acct, f)}
     else:
         return "demo proof unreadable: account_state is None", None
     if type(mode) is not int or mode != 0:
@@ -770,6 +856,48 @@ def _demo_proof(executor):
     if has_login and (type(login) is not int
                       or not 0 < login < 2 ** 63):
         return "demo proof failed: account login unproven", None
+    # Identity synonyms (exec11c): is_demo=False, a Real
+    # server, account_type=real, junk leverage and incoherent
+    # credit/profit/margin_level PASSed beside trade_mode 0.
+    # Present fields must agree with proven demo; absent /
+    # None is the documented not-reported shape.
+    for _flag in ("is_demo", "demo"):
+        if extra.get(_flag) is not None \
+                and extra[_flag] is not True:
+            return (f"demo proof failed: account {_flag} "
+                    "not proven demo — entries blocked"), None
+    for _flag in ("live", "is_live"):
+        if extra.get(_flag) is True:
+            return (f"demo proof failed: account {_flag} "
+                    "— entries blocked"), None
+    _atype = extra.get("account_type")
+    if _atype is not None and not (
+            isinstance(_atype, str)
+            and _atype.strip().casefold()
+            in ("demo", "test", "trial")):
+        return ("demo proof failed: account_type not proven "
+                "demo — entries blocked"), None
+    for _label in ("server", "company", "name"):
+        _v = extra.get(_label)
+        if _v is not None and not (
+                isinstance(_v, str) and 0 < len(_v) <= 128
+                and all(c.isprintable() for c in _v)):
+            return (f"demo proof failed: account {_label} "
+                    "unreadable — identity unproven"), None
+    _server = extra.get("server")
+    if isinstance(_server, str) and re.search(
+            r"(?i)(?<![a-z])(real|live)(?![a-z])"
+            r"|(?<=[a-z])(Real|Live)(?![a-z])", _server):
+        return ("demo proof failed: server names a real/live "
+                "account beside trade_mode 0 — identity "
+                "incoherent, entries blocked"), None
+    _lev = extra.get("leverage")
+    if _lev is not None and not (
+            type(_lev) in (int, float)
+            and math.isfinite(float(_lev))
+            and 0 < float(_lev) <= 1_000_000):
+        return ("demo proof failed: account leverage "
+                "unproven — entries blocked"), None
 
     def _money_num(value):
         if isinstance(value, bool) or value is None:
@@ -806,7 +934,8 @@ def _demo_proof(executor):
                 "— blown book, entries blocked"), None
     if has_currency and currency is not None and not (
             isinstance(currency, str) and len(currency) == 3
-            and currency.isascii() and currency.isalpha()):
+            and currency.isascii() and currency.isalpha()
+            and currency == currency.upper()):
         return ("demo proof failed: account currency "
                 "unreadable — money unproven"), None
     equity = parsed.get("equity")
@@ -840,6 +969,43 @@ def _demo_proof(executor):
                 and abs(equity - free - margin) > tol:
             return ("demo proof failed: margin/free/equity "
                     "incoherent"), None
+    # Credit/profit/margin-level coherence (exec11c):
+    # equity = balance + credit + profit is the account
+    # identity; a margin level at odds with equity/margin
+    # is a second money truth.
+    _credit = _money_num(extra.get("credit")) \
+        if extra.get("credit") is not None else None
+    _profit = _money_num(extra.get("profit")) \
+        if extra.get("profit") is not None else None
+    if ("credit" in extra and extra["credit"] is not None
+            and _credit is None) or (
+            "profit" in extra and extra["profit"] is not None
+            and _profit is None):
+        return ("demo proof failed: account credit/profit "
+                "unreadable — money unproven"), None
+    if _credit is not None and _credit < 0:
+        return ("demo proof failed: account credit negative "
+                "— money unproven"), None
+    if balance is not None and equity is not None and (
+            _credit is not None or _profit is not None):
+        _expected = balance + (_credit or 0.0) + (_profit or 0.0)
+        if abs(equity - _expected) > max(
+                0.02, abs(equity) * 1e-9):
+            return ("demo proof failed: balance/credit/"
+                    "profit/equity incoherent"), None
+    _level = extra.get("margin_level")
+    if _level is not None:
+        _level_num = _money_num(_level)
+        if _level_num is None or _level_num < 0:
+            return ("demo proof failed: margin_level "
+                    "unreadable — money unproven"), None
+        if margin is not None and margin > 0 \
+                and equity is not None:
+            _expected_level = equity / margin * 100.0
+            if abs(_level_num - _expected_level) > max(
+                    1.0, _expected_level * 0.02):
+                return ("demo proof failed: margin_level "
+                        "incoherent with equity/margin"), None
     return None, login if has_login else None
 
 
@@ -981,10 +1147,21 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                               getattr(p, "entry_price", _missing),
                               getattr(p, "sl", _missing),
                               getattr(p, "tp", _missing)))
+            def _same_book(sym):
+                # Gold variants are one book (exec11c): a
+                # journal-closed XAUUSDm row escaped the
+                # divergence scan beside symbol XAUUSD.
+                if not isinstance(sym, str):
+                    return False
+                text = str.__str__(sym)
+                if text == symbol:
+                    return True
+                _gold = r"XAUUSD(?:[._-][A-Za-z0-9]{1,6}|[A-Za-z])?"
+                return bool(re.fullmatch(_gold, symbol)
+                            and re.fullmatch(_gold, text))
             positions = [row for row in _snap
                          if row[1] == magic
-                         and isinstance(row[4], str)
-                         and str.__str__(row[4]) == symbol]
+                         and _same_book(row[4])]
             if len(_snap) > 3:
                 # Hard invariant max_positions=3 (exec9c;
                 # exec10c: foreign/manual magic counted too —
@@ -1121,11 +1298,11 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                          getattr(_p, "symbol", None),
                          getattr(_p, "direction", _missing),
                          getattr(_p, "price", _missing),
-                         getattr(_p, "sl", _missing)))
+                         getattr(_p, "sl", _missing),
+                         getattr(_p, "tp", _missing)))
             _pendings = [row for row in _pending_rows
                          if row[0] == magic
-                         and isinstance(row[3], str)
-                         and str.__str__(row[3]) == symbol]
+                         and _same_book(row[3])]
             if len(_snap) + len(_pending_rows) > 3:
                 # Resting exposure counts (exec10c): pendings
                 # under any magic fill into the same book.
@@ -1134,7 +1311,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     "max_positions=3 — entries blocked until "
                     "the book is back inside the cap")
             for (_pm, _pticket, _pvol, _psym, _pdir,
-                 _pprice, _psl) in _pending_rows:
+                 _pprice, _psl, _ptp) in _pending_rows:
                 if _exact_ticket(_pticket) is None:
                     raise TypeError(
                         "broker pending ticket unreadable: "
@@ -1180,7 +1357,16 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                             and _psane(_psl)
                             and _pdir * (float(_pprice)
                                          - float(_psl))
-                            <= 0):
+                            <= 0) \
+                        or (_ptp is not _missing
+                            and _ptp is not None
+                            and (not _psane(_ptp)
+                                 or (_pdir in (1, -1)
+                                     and _psane(_pprice)
+                                     and _pdir * (
+                                         float(_ptp)
+                                         - float(_pprice))
+                                     <= 0))):
                     raise TypeError(
                         "broker pending geometry "
                         "unreadable: direction/price/stop "
@@ -1218,7 +1404,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         now=now)
                     divergent.append(str(ticket))
             for (_pm, _pticket, _pvol, _psym, _pdir,
-                 _pprice, _psl) in _pendings:
+                 _pprice, _psl, _ptp) in _pendings:
                 ticket = int(_pticket)
                 if ticket in scan.closed_tickets \
                         and str(ticket) not in unresolved \

@@ -269,6 +269,98 @@ def _twin_field(obj, canonical) -> str | None:
     return None
 
 
+
+_SYNONYM_FIELDS = {
+    "state", "status", "orderstate", "dealstate", "executed",
+    "filled", "success", "succeeded", "rejected", "cancelled",
+    "canceled", "failed", "expired"}
+_SYNONYM_NEG_WORDS = {
+    "rejected", "cancelled", "canceled", "failed", "failure",
+    "error", "expired", "denied", "refused", "unfilled",
+    "notfilled", "requote", "timeout", "closedby"}
+_SYNONYM_POS_WORDS = {
+    "filled", "executed", "done", "placed", "success",
+    "successful", "completed", "partial", "partiallyfilled"}
+
+
+def _synonym_claims(obj):
+    """(negative, positive, junk) synonym/state claims on a
+    broker struct (exec11a): the canonical retcode was judged
+    while a state=rejected / executed=False / small-caps or
+    leet state field beside DONE booked a clean TAKE, and a
+    state=filled beside a reject booked clean NOT TAKEN.
+    Stored dict + class attributes, folded names; a present
+    synonym with an unreadable/unknown value is junk evidence,
+    never ignored.  Absent synonyms abstain (the real result
+    struct carries none)."""
+    negative = positive = junk = False
+    items = []
+    try:
+        attrs = vars(obj)
+    except Exception:  # noqa: BLE001 - no __dict__
+        attrs = None
+    if isinstance(attrs, dict):
+        items.extend(
+            (k, dict.__getitem__(attrs, k))
+            for k in dict.keys(attrs))
+    seen = {_fold_field_name(k) for k, _v in items
+            if isinstance(k, (str, bytes))}
+    for klass in type(obj).__mro__:
+        if klass is object:
+            continue
+        try:
+            class_items = tuple(vars(klass).items())
+        except Exception:  # noqa: BLE001,S112 - unreadable
+            continue
+        for k, v in class_items:
+            if isinstance(k, (str, bytes)) \
+                    and _fold_field_name(k) not in seen:
+                items.append((k, v))
+    for key, value in items:
+        if not isinstance(key, (str, bytes)):
+            continue
+        name = _fold_field_name(key)
+        if name not in _SYNONYM_FIELDS:
+            continue
+        if name in ("executed", "filled", "success",
+                    "succeeded"):
+            if value is True:
+                positive = True
+            elif value is False:
+                negative = True
+            else:
+                junk = True
+        elif name in ("rejected", "cancelled", "canceled",
+                      "failed", "expired"):
+            if value is True:
+                negative = True
+            elif value is not False:
+                junk = True
+        elif type(value) is int:
+            # ORDER_STATE_*: 1 placed, 3 partial, 4 filled are
+            # execution claims; 2 canceled, 5 rejected,
+            # 6 expired, 9 request-cancel are refusals; 0/7/8
+            # (started/request-add/request-modify) beside a
+            # terminal answer is ambiguous.
+            if value in (1, 3, 4):
+                positive = True
+            elif value in (2, 5, 6, 9):
+                negative = True
+            else:
+                junk = True
+        elif isinstance(value, str):
+            word = _fold_field_name(value)
+            if word in _SYNONYM_NEG_WORDS:
+                negative = True
+            elif word in _SYNONYM_POS_WORDS:
+                positive = True
+            else:
+                junk = True
+        else:
+            junk = True
+    return negative, positive, junk
+
+
 _SECRET_RE = None
 _SECRET_RE2 = None
 _SECRET_RE3 = None
@@ -349,7 +441,9 @@ def _redact_message(text: str) -> str:
             "password", "passwd", "pwd", "token", "secret",
             "apikey", "auth", "login", "account",
             "authorization", "bearer", "privatekey",
-            "session", "cookie"))
+            "session", "cookie", "secretkey", "accesstoken",
+            "authtoken", "clientsecret", "apisecret",
+            "credential", "sessionid"))
         _sep = (r"\s*(?:[:=＝：]|%25(?:3[dD]|3[aA])"
                 r"|%3[dD]|%3[aA]"
                 r"|&#(?:61|58|x3[dDaA]);|&equals;|&colon;)\s*")
@@ -371,7 +465,7 @@ def _redact_message(text: str) -> str:
         _SECRET_RE3 = _re.compile(
             r"(?i)(?P<prefix>"
             r"\b(?:password|passwd|pwd|token|secret|auth|"
-            r"api[_ -]?key)\s+is\s+"
+            r"api[_ -]?key)\s+is\s*[:=]?\s+"
             r"|\b(?:login|account)\s+(?:number|no\.?|id)"
             r"\s*[:#]?\s*"
             r"|\b(?:login|account)[_-]"
@@ -395,6 +489,25 @@ def _redact_message(text: str) -> str:
     # otherwise redact the word Bearer as the authorization
     # value and leave the secret standing.
     import re as _re
+    # Exec11a: literal-escape encoded keys (\\u0070assword /
+    # &#112;assword) decoded before judging — the escape was
+    # the only thing hiding the secret key from every leg.
+    def _decode_escape(m):
+        token = m.group(0)
+        try:
+            if token.startswith(("\\u", "\\x")):
+                code = int(token[2:], 16)  # noqa: FURB166
+            elif token[2:3] in ("x", "X"):
+                code = int(token[3:-1], 16)
+            else:
+                code = int(token[2:-1])
+            return chr(code) if 32 <= code < 0x110000 else token
+        except Exception:  # noqa: BLE001 - keep literal text
+            return token
+    text = _re.sub(
+        r"\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}"
+        r"|&#(?:[0-9]+|x[0-9a-fA-F]+);",
+        _decode_escape, text)
     text = _SECRET_RE3.sub(
         lambda m: m.group("prefix") + "<redacted>", text)
     text = _re.sub(r"(?i)(\bbearer\s+)[^\s,;]+",
@@ -872,6 +985,20 @@ class OrderResult:
                 f"— outcome unknown, reconcile "
                 f"({self.message})")[:10_000]
             self.reason_code = "order.unknown_broker"
+        # Fill-facts inversion (exec11a): a refusal riding a
+        # reject retcode WITH ticket+price+volume kept its
+        # clean refusal code — a possible fill booked NOT
+        # TAKEN.  Ticket alone (cancel/modify) stands.
+        if not self.ok and self.retcode is not None \
+                and self.retcode not in (10008, 10009, 10010) \
+                and self.ticket is not None and self.price > 0 \
+                and self.volume > 0:
+            self.message = (
+                f"contradictory result: refusal retcode "
+                f"{self.retcode} with fill facts "
+                f"— outcome unknown, reconcile "
+                f"({self.message})")[:10_000]
+            self.reason_code = "order.unknown_broker"
 
 
 def snapshot_order_request(request):
@@ -978,6 +1105,7 @@ def normalize_order_result(res) -> OrderResult:
                     "respelled twin field — "
                     "outcome unknown, reconcile",
             reason_code="order.result_unreadable")
+    _neg, _pos, _junk = _synonym_claims(res)
     try:
         ok = getattr(res, "ok", None)
         # Bare shapes (order8a): no ok claim at all (NS(),
@@ -991,6 +1119,14 @@ def normalize_order_result(res) -> OrderResult:
                 message="executor result carries no exact ok "
                         "claim — outcome unknown, reconcile",
                 reason_code="order.result_unreadable")
+        if _junk or (ok is True and _neg) \
+                or (ok is False and _pos):
+            return OrderResult(
+                False,
+                message="executor result synonym/state claim "
+                        "contradicts its ok claim — outcome "
+                        "unknown, reconcile",
+                reason_code="order.unknown_broker")
         _ticket_raw = getattr(res, "ticket", None)
         ticket = _integral(_ticket_raw)
         if isinstance(_ticket_raw, (bool, float)):
@@ -1140,6 +1276,9 @@ class AccountState:
     server: str | None = None
     company: str | None = None
     name: str | None = None
+    # Exec11a: hedging/netting identity (0 netting, 1 exchange,
+    # 2 hedging); None = not reported, junk = -1 sentinel.
+    margin_mode: int | None = None
 
     def __post_init__(self):
         # Forged/corrupt account money (size6b): NaN balance,
@@ -1199,6 +1338,10 @@ class AccountState:
         # printable — a lying str subclass or control-char
         # server name is absent identity, never a pin value.
         import unicodedata as _ud
+        if self.margin_mode is not None and not (
+                type(self.margin_mode) is int
+                and self.margin_mode in (0, 1, 2)):
+            self.margin_mode = -1
         for _name in ("server", "company", "name"):
             _v = _stored_str(getattr(self, _name))
             setattr(self, _name, _v[:128] if _v is not None
