@@ -36,7 +36,15 @@ import pandas as pd
 
 from ..live.atr import atr_series
 from .hierarchy import _frame_sound, _HierarchyBase
+from .live_band import facts_secret_free, secret_text
 from .owner_method import swings
+from .signal_sanity import (
+    bar_index,
+    context_of,
+    fin,
+    fin_pos,
+    snapshot_signal,
+)
 
 
 def _sound(f, want_tf=None) -> bool:
@@ -340,6 +348,54 @@ class _PaulBase(_HierarchyBase):
         if self._fr.get("M15") is None:
             return []
         return super().candidates(ctx)
+
+    def check_live_signal(self, signal, ctx, context=None):
+        """Paul gate (round11): the hierarchy gate binds
+        kind/direction/geometry/evidence but never read the
+        signal's score, ATR, bar or stamp — a score-999,
+        atr-0, future-bar signal verified as a Paul setup.
+        Sleeve score is the documented 60.0 placeholder, on
+        the signal and in its facts."""
+        if signal is None:
+            return super().check_live_signal(signal, ctx, context)
+        snap = snapshot_signal(signal)
+        if snap is None or fin(snap["score"]) != 60.0:
+            return False, "signal is not a paul sleeve setup"
+        entry = fin_pos(snap["entry_ref"])
+        atr = fin_pos(snap["atr"])
+        index = bar_index(snap["index"])
+        factors = snap["factors"]
+        zone = snap["entry_zone"]
+        if entry is None or atr is None or index is None \
+                or atr > entry * 0.05 or atr <= entry * 1e-9 \
+                or snap["timestamp"] is None \
+                or type(factors) not in (list, tuple) \
+                or len(factors) > 32 or any(
+                    type(f) is not str or secret_text(f)
+                    for f in factors) \
+                or type(zone) not in (list, tuple) \
+                or len(zone) != 2 \
+                or fin_pos(zone[0]) is None \
+                or fin_pos(zone[1]) is None \
+                or not zone[0] <= entry <= zone[1]:
+            return False, "paul signal bar/geometry degenerate"
+        df = getattr(ctx, "df", None) if ctx is not None else None
+        if df is not None:
+            try:
+                if index >= len(df) \
+                        or df.index[index] != snap["timestamp"]:
+                    return False, "paul signal bar != chart bar"
+            except Exception:  # noqa: BLE001 - unreadable chart
+                return False, "paul signal bar unreadable"
+        facts = context_of(signal, context)
+        if not facts_secret_free(facts):
+            return False, "paul setup facts carry a secret/twin"
+        if "score" in facts and fin(facts["score"]) != 60.0:
+            return False, "paul score fact != sleeve score"
+        if "score_kind" in facts and facts["score_kind"] \
+                != "sleeve_placeholder":
+            return False, "paul score kind degenerate"
+        return super().check_live_signal(signal, ctx, context)
 
 
 class RbsHaHierPlaybook(_PaulBase):

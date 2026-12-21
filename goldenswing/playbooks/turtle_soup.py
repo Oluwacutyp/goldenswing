@@ -407,6 +407,7 @@ class SweepRecord:
                 or rec.opp_extreme != (rec.sweep_low
                                        if d0 == -1
                                        else rec.sweep_high) \
+                or (rec.sweep_close - rec.sweep_level) * d0 <= 0 \
                 or rec.expiry_bar < rec.sweep_idx:
             raise ValueError("sweep record geometry degenerate")
         if rec.sweep_high - rec.sweep_low > rec.sweep_high * 0.10 \
@@ -430,6 +431,18 @@ class SweepRecord:
         if rec.phase in ("triggered", "armed") \
                 and rec.trigger_idx is None:
             raise ValueError("triggered record without trigger bar")
+        # Phase windows are the engine's own (round11): a
+        # trigger before the sweep or past its window, and an
+        # armed chain confirmed past the confirm window, are
+        # records the machine could never have produced.
+        if rec.phase in ("triggered", "armed") and not (
+                rec.sweep_idx < rec.trigger_idx
+                <= rec.sweep_idx + TRIGGER_BARS):
+            raise ValueError("trigger bar outside its window")
+        if rec.phase == "armed" and (
+                rec.confirm_idx is None
+                or rec.confirm_idx - rec.sweep_idx > CONFIRM_BARS):
+            raise ValueError("confirm bar outside its window")
         if rec.phase == "armed":
             if None in (rec.entry, rec.stop, rec.invalidation,
                         rec.target, rec.atr, rec.confirm_idx,
@@ -641,6 +654,14 @@ class _Engine:
                 # twice (round7c).
                 if key != rec.sweep_idx or key in eng.pending:
                     continue
+                # Epsilon-twin sweep (round11): same extreme
+                # respelled a billionth away under a second
+                # sweep bar is one sweep, one vote.
+                if any(old.direction == rec.direction
+                       and abs(old.sweep_level - rec.sweep_level)
+                       <= rec.sweep_level * 1e-6
+                       for old in eng.pending.values()):
+                    continue
                 eng.pending[key] = rec
         tracker_state = state.get("tracker")
         if tracker_state is not None:
@@ -811,6 +832,7 @@ class TurtleSoupPlaybook(Playbook):
                 or top - bottom < bottom * 1e-6 \
                 or top - bottom > bottom * 0.10 \
                 or entry_f != near or inv_f != far \
+                or (stop_f - extreme_f) * d >= 0 \
                 or (level_f - extreme_f) * d <= 0 \
                 or (inv_f - stop_f) * d < 0 \
                 or abs(inv_f - fin_pos(snap["invalidation"])) \
@@ -834,6 +856,21 @@ class TurtleSoupPlaybook(Playbook):
                 or any(v is None for vs in bars.values()
                        for v in vs):
             return False, "setup bars unreadable"
+        # The swept level IS the prior LOOKBACK_BARS extreme
+        # (round11): a level the bars never printed as their
+        # extreme is a forged pool.  Only judged when the
+        # sweep bar has a full lookback in frame.
+        if idx["sweep_idx"] >= LOOKBACK_BARS:
+            try:
+                col = "high" if d == -1 else "low"
+                prior = [fin_pos(df[col].iloc[i]) for i in range(
+                    idx["sweep_idx"] - LOOKBACK_BARS,
+                    idx["sweep_idx"])]
+            except Exception:  # noqa: BLE001
+                prior = [None]
+            if any(v is None for v in prior) or level_f != (
+                    max(prior) if d == -1 else min(prior)):
+                return False, "sweep level is not the prior extreme"
         sweep_ext = bars["high"][0] if d == -1 else bars["low"][0]
         opp = bars["low"][0] if d == -1 else bars["high"][0]
         confirm_hit = bars["low"][2] < opp if d == -1 \

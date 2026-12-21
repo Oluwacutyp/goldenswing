@@ -65,7 +65,7 @@ from ..live.shared_mechanisms import (
     assess_r_floor,
     declare_ladder,
 )
-from .base import Candidate, EngineContext, Playbook
+from .base import Candidate, EngineContext, Playbook, _plain_copy
 from .signal_sanity import signal_sane
 from .sweep_reversal import strict_band_ok
 
@@ -152,13 +152,23 @@ class _TrendMomentumBase(Playbook):
         clock's)."""
         if type(tf) is str and tf in _tm.TRIGGER_TF_DOWN:
             self._formation_tf = tf
-        self._formation_frame = frame
+        self._formation_frame = frame.copy(deep=True) \
+            if type(frame).__name__ == "DataFrame" else frame
 
     def set_situation(self, snapshot) -> None:
         """Thread the current MarketSituation snapshot (a
         dict in live/situation.py's schema, or None)."""
-        self._situation = snapshot \
-            if isinstance(snapshot, dict) else None
+        # Snapshot (round11): caller mutation after
+        # threading rewrote the scan's market read.
+        if not isinstance(snapshot, dict):
+            self._situation = None
+            return
+        try:
+            self._situation = _plain_copy(snapshot)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil snapshot
+            self._situation = None
 
     @property
     def _trigger_tf(self) -> str:

@@ -135,6 +135,17 @@ def detect(m15: pd.DataFrame, h1: pd.DataFrame | None = None, *,
             or not 0 < target_r <= 10.0 \
             or not 0 <= min_score <= 100.0:
         return []
+    # Mislabelled clocks are absent (round11): an H1-spaced
+    # scan frame is not M15 reclaim bars, and an M15-spaced
+    # bias frame read as H1 is lookahead.  Only judged when
+    # the frame carries a clock (plain OHLC stays readable).
+    from .live_band import frame_spacing_ok
+    for _fr, _mins in ((m15, 15), (h1, 60)):
+        if _fr is not None and len(_fr) >= 2 and (
+                isinstance(_fr.index, pd.DatetimeIndex)
+                or "time" in _fr.columns) \
+                and not frame_spacing_ok(_fr, _mins):
+            return []
     if h1 is not None and len(h1) and len(m15):
         # Foreign-scale bias frame (round10): an H1 series at
         # silver scale cannot bias a gold reclaim.
@@ -276,11 +287,11 @@ def simulate(m15: pd.DataFrame, sig: ReclaimSignal, *,
              hold: int = 64, spread: float = SPREAD_GOLD) -> float:
     """R outcome, stop-first same bar, spread charged in R."""
     # Forged signal/params book no R (play9b).
-    if not _frame_ok(m15) or not isinstance(sig, ReclaimSignal) \
+    if not _frame_ok(m15) or type(sig) is not ReclaimSignal \
             or type(hold) is not int or not 1 <= hold <= 100000 \
             or _exact_num(spread) is None or not 0 <= spread <= 100.0 \
             or type(sig.index) is not int \
-            or not 0 <= sig.index < len(m15) \
+            or not 300 <= sig.index < len(m15) \
             or type(sig.direction) is not int \
             or sig.direction not in (1, -1):
         return 0.0
@@ -309,7 +320,11 @@ def simulate(m15: pd.DataFrame, sig: ReclaimSignal, *,
             or not entry * 0.5 <= extreme <= entry * 2.0 \
             or (level - entry) * d >= 0 \
             or (extreme - level) * d > 0 \
+            or abs(entry - stop) <= entry * 1e-5 \
             or abs(entry - stop) > entry * 0.05 \
+            or (type(comp) is dict
+                and (comp.get("condition") != 10.0
+                     or comp.get("cleanliness") != 5.0)) \
             or abs(target - entry) > 10.0 * abs(entry - stop) \
             or score is None or not 0.0 <= score <= 100.0 \
             or type(sig.grade) is not str \

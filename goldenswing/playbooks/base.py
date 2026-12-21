@@ -138,6 +138,11 @@ def canonical_instrument(symbol: str) -> str:
         # gold: a control/unicode respelling is a forged
         # identity, not a broker suffix (census7a).
         return ""
+    if len(symbol) > 32 or secret_shaped(symbol):
+        # A credential-shaped or unbounded "symbol" is not an
+        # instrument identity; echoing it uppercased into the
+        # context journalled the secret (round11).
+        return ""
     s = symbol.strip().upper()
     # Only a real broker suffix canonicalizes (single letter:
     # XAUUSDm; separated tag: XAUUSD.r / .pro / _i).  A forged
@@ -513,68 +518,131 @@ _CONFIG_ATTRS = ("spread", "_m1", "_m5", "_m15", "_h1",
                  "_h4", "_d1")
 
 
-def _forecast_copy(value):
+def _forecast_copy(value, _depth=0, _memo=None):
     """An unaliased forecast table for a callback body
     (census10a): a scan/check body rewriting the shared
     table's scores poisoned every later playbook's
-    confluence read while identity read clean.  The table
-    is a handful of horizon rows; copying its mapping(s)
-    is cheap, unlike the per-bar states list."""
-    if type(value) is dict:
-        return {k: (dict(v) if type(v) is dict else v)
-                for k, v in value.items()}
+    confluence read while identity read clean.  The copy is
+    deep through containers, arrays and row objects
+    (play11a): a shallow mapping copy aliased the nested
+    horizon rows/arrays, so in-place rewriting of a nested
+    score persisted past the seam."""
+    if _memo is None:
+        _memo = {}
+    if value is None or type(value) in (
+            str, int, float, bool, np.float64, np.int64):
+        return value
+    if id(value) in _memo:
+        return _memo[id(value)]
+    if _depth > 8:
+        return value
     try:
+        if type(value) is dict:
+            out = {}
+            _memo[id(value)] = out
+            for k, v in value.items():
+                out[k] = _forecast_copy(v, _depth + 1, _memo)
+            return out
+        if type(value) in (list, tuple, set, frozenset):
+            items = [_forecast_copy(v, _depth + 1, _memo)
+                     for v in value]
+            out = type(value)(items) \
+                if type(value) is not tuple else tuple(items)
+            _memo[id(value)] = out
+            return out
+        if type(value) is np.ndarray:
+            out = value.copy()
+            _memo[id(value)] = out
+            return out
         clone = copy.copy(value)
+        _memo[id(value)] = clone
+        try:
+            attrs = list(vars(clone).items())
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - no vars rides
+            attrs = []
+        for attr, item in attrs:
+            try:
+                setattr(clone, attr, _forecast_copy(
+                    item, _depth + 1, _memo))
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
+                pass
+        return clone
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - uncopyable rides
         return value
+
+
+def _deep_equal(a, b, _depth=0) -> bool:
+    if a is b:
+        return True
+    if _depth > 8 or type(a) is not type(b):
+        return False
     try:
-        for attr, item in list(vars(clone).items()):
-            if type(item) is dict:
-                setattr(clone, attr, dict(item))
+        if type(a) is dict:
+            return set(a) == set(b) and all(
+                _deep_equal(a[k], b[k], _depth + 1) for k in a)
+        if type(a) in (list, tuple):
+            return len(a) == len(b) and all(
+                _deep_equal(x, y, _depth + 1)
+                for x, y in zip(a, b))
+        if type(a) in (set, frozenset):
+            return a == b
+        if type(a) is np.ndarray:
+            return a.shape == b.shape and bool(
+                np.array_equal(a, b, equal_nan=True))
+        if hasattr(a, "__dict__"):
+            return _deep_equal(vars(a), vars(b), _depth + 1)
+        return bool(a == b)
     except (KeyboardInterrupt, GeneratorExit):
         raise
-    except BaseException:  # noqa: BLE001,S110 - best effort
-        pass
-    return clone
+    except BaseException:  # noqa: BLE001 - unreadable differs
+        return False
 
 
 def _forecast_changed_restore(original, snapshot) -> bool:
     """True when a callback rewrote the forecast table's
     contents; the snapshot contents are restored in place
-    either way they can be (census10a)."""
+    either way they can be (census10a, deep in play11a)."""
     if original is None or snapshot is None:
         return original is not snapshot
-    changed = False
     try:
-        if type(original) is dict and type(snapshot) is dict:
-            if original != snapshot:
-                changed = True
-                original.clear()
-                original.update(snapshot)
-            return changed
-        for attr, want in list(vars(snapshot).items()):
-            if type(want) is not dict:
-                continue
-            current = getattr(original, attr, None)
-            if type(current) is not dict or current != want:
-                changed = True
-                if type(current) is dict:
-                    current.clear()
-                    current.update(want)
-                else:
-                    setattr(original, attr, dict(want))
+        if _deep_equal(original, snapshot):
+            return False
+        restored = _forecast_copy(snapshot)
+        if type(original) is dict and type(restored) is dict:
+            original.clear()
+            original.update(restored)
+        elif hasattr(original, "__dict__") \
+                and hasattr(restored, "__dict__"):
+            for attr, want in list(vars(restored).items()):
+                try:
+                    setattr(original, attr, want)
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+        return True
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - unreadable is changed
         return True
-    return changed
 
 
 def _config_snapshot(pb) -> dict:
     snap = {}
-    inst = getattr(pb, "__dict__", {})
+    try:
+        inst = getattr(pb, "__dict__", {})
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil __dict__
+        return {"__unreadable__": True}
+    if type(inst) is not dict:
+        return {"__unreadable__": True}
     for attr in _CONFIG_ATTRS:
         if attr in inst:
             snap[attr] = inst[attr]
@@ -588,7 +656,14 @@ def _config_changed_restore(pb, snap, *,
                             allow_frames: bool = False) -> bool:
     """True when a callback rewrote config/frame slots;
     the snapshot is restored either way it can be."""
-    inst = getattr(pb, "__dict__", {})
+    try:
+        inst = getattr(pb, "__dict__", {})
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil __dict__
+        return True
+    if type(inst) is not dict or "__unreadable__" in snap:
+        return True
     changed = False
     for attr, want in snap.items():
         if allow_frames and attr != "spread":
@@ -701,6 +776,16 @@ def sound_ohlc_frame(df) -> bool:
         # values per read; producers emit plain frames.
         return False
     cols = list(df.columns)
+    if any(normalize_key(col) in (
+            "open", "high", "low", "close", "time", "volume",
+            "tickvolume", "spread")
+           and col not in ("open", "high", "low", "close",
+                           "time", "volume", "tick_volume",
+                           "spread")
+           for col in cols):
+        # A respelled twin ("Close" beside "close") is a
+        # second truth for one bar (round11).
+        return False
     if len(cols) != len(set(cols)):
         # Any duplicate column makes df[col] a DataFrame for
         # some consumer (volume/tick_volume included).
@@ -748,6 +833,16 @@ def sound_ohlc_frame(df) -> bool:
             elif pd.api.types.is_bool_dtype(dtype) \
                     or pd.api.types.is_complex_dtype(dtype) \
                     or not pd.api.types.is_numeric_dtype(dtype):
+                return False
+            try:
+                aux_vals = df[aux].to_numpy(dtype=float)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if len(aux_vals) and not bool(
+                    np.isfinite(aux_vals).all()
+                    and (aux_vals >= 0).all()):
+                # Negative/infinite volume or spread is corrupt
+                # aux data consumers divide by (round11).
                 return False
     if cols.count("time") > 1:
         # Duplicate time columns made df["time"] a DataFrame and
@@ -1056,7 +1151,10 @@ def _state_facts_ok(value, _depth=0, _budget=None) -> bool:
     long pending/pivot list."""
     if _budget is None:
         _budget = [200000]
-        if not secret_free_facts(value):
+        # Same node budget for the secret scan (round11):
+        # the default 2000-node budget reset honest long
+        # pivot/pending state whole on warm resume.
+        if not secret_free_facts(value, _budget=[200000]):
             return False
     _budget[0] -= 1
     if _budget[0] < 0 or _depth > 16:
@@ -1262,7 +1360,11 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
         zhi = _positive_price(zone[1])
         if zlo is None or zhi is None or zlo > zhi \
                 or (entry_f is not None
-                    and zhi - zlo > entry_f):
+                    and (zhi - zlo > entry_f
+                         or zlo < 0.5 * entry_f
+                         or zhi > 2.0 * entry_f)):
+            # Foreign-scale zone stapled to this entry
+            # (play11a), mirroring signal_sane.
             return False
     factors = snap.get("factors")
     if factors is not None and (
@@ -1305,7 +1407,10 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
     if outcome is None or lying_dunders(type(outcome)) \
             or _descriptor_backed(
                 outcome, ("signal", "entry_index", "exit_index",
-                          "r_net", "hold_bars", "exit_reason")):
+                          "r_net", "hold_bars", "exit_reason",
+                          "partial_taken", "wicked_inv",
+                          "ladder", "tp1_taken", "tp2_taken",
+                          "tp1_price", "tp2_price")):
         return False
     from .signal_sanity import snapshot_signal
     snap = snapshot_signal(getattr(outcome, "signal", None))
@@ -1347,6 +1452,35 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
         # signal+1 holds 72, not 71.  Either exact count is
         # honest; any other number is forged.
         return False
+    # Outcome ladder fields downstream reads (play11a):
+    # exact bool flags, tp prices ahead of entry on entry
+    # scale, tp2 beyond tp1.  A foreign/wrong-side tp price
+    # or text flag minted beside a sound signal.
+    try:
+        for flag in ("partial_taken", "wicked_inv", "ladder",
+                     "tp1_taken", "tp2_taken"):
+            value = getattr(outcome, flag, False)
+            if type(value) is not bool:
+                return False
+        entry_f = _positive_price(snap.get("entry_ref"))
+        direction = _exact_direction(snap.get("direction"))
+        prev = entry_f
+        for field_name in ("tp1_price", "tp2_price"):
+            value = getattr(outcome, field_name, None)
+            if value is None:
+                continue
+            price = _positive_price(value)
+            if price is None or prev is None \
+                    or not entry_f * 1e-9 \
+                    < (price - prev) * direction \
+                    or (price - entry_f) * direction \
+                    > entry_f:
+                return False
+            prev = price
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil outcome junk
+        return False
     context = cand.context
     return isinstance(context, dict) \
         and _bounded_facts(context) \
@@ -1369,7 +1503,47 @@ def _snapshot_candidate(cand):
     return snap
 
 
-def _filter_emitted(self, out, keep, key, snapshot=None):
+def _signal_identity(signal) -> str:
+    from .signal_sanity import snapshot_signal
+    snap = snapshot_signal(signal)
+    return _identity_repr(snap) if snap is not None else ""
+
+
+def _candidate_identity(cand) -> str:
+    outcome = cand.outcome
+    fields = tuple(
+        getattr(outcome, attr, None)
+        for attr in ("entry_index", "exit_index", "r_net",
+                     "hold_bars", "exit_reason",
+                     "partial_taken", "wicked_inv", "ladder",
+                     "tp1_taken", "tp2_taken", "tp1_price",
+                     "tp2_price"))
+    return _identity_repr((
+        cand.playbook, cand.thesis,
+        _finite_number(cand.base_score), cand.context,
+        fields)) + _signal_identity(
+            getattr(outcome, "signal", None))
+
+
+def _identity_repr(value) -> str:
+    """Stable repr of gate-read facts for snapshot identity:
+    dict order and set order are not identity, every value
+    is (play11a)."""
+    if type(value) is dict:
+        return "{" + ",".join(
+            f"{k!r}:{_identity_repr(value[k])}"
+            for k in sorted(value, key=repr)) + "}"
+    if type(value) in (list, tuple):
+        return "[" + ",".join(
+            _identity_repr(v) for v in value) + "]"
+    if type(value) in (set, frozenset):
+        return "{" + ",".join(sorted(
+            _identity_repr(v) for v in value)) + "}"
+    return repr(value)
+
+
+def _filter_emitted(self, out, keep, key, snapshot=None,
+                    identity=None):
     """Drop junk/forged/future/duplicate emissions, journalled
     via last_error — never silently, never into the book."""
     kept, seen, dropped = [], set(), 0
@@ -1403,9 +1577,12 @@ def _filter_emitted(self, out, keep, key, snapshot=None):
         if snapshot:
             # A lying __deepcopy__ mints a different trade
             # than the one keep() approved; the snapshot must
-            # pass the same gate under the same key.
+            # pass the same gate under the same key and the
+            # same full identity (score/kind/R/facts — the
+            # dedupe key alone never named them, play11a).
             try:
                 original = item
+                ident = identity(original) if identity else None
                 item = snapshot(item)
                 # An uncopyable emission rides by reference
                 # (lock-bearing outcome/signal): producer
@@ -1417,7 +1594,9 @@ def _filter_emitted(self, out, keep, key, snapshot=None):
                     and getattr(item, "outcome", None)
                     is getattr(original, "outcome", None))
                 if aliased or not keep(item) \
-                        or key(item) != k:
+                        or key(item) != k \
+                        or (identity is not None
+                            and identity(item) != ident):
                     dropped += 1
                     continue
             except (KeyboardInterrupt, GeneratorExit):
@@ -1444,8 +1623,11 @@ def _wrap_candidates(fn):
         # Only body errors fail closed (battery12: the fixed
         # (self, ctx) wrapper broke every exit_mode playbook).
         bound = signature.bind(self, *args, **kwargs)
-        if not isinstance(bound.arguments.get("ctx"),
-                          EngineContext):
+        if type(bound.arguments.get("ctx")) is not EngineContext:
+            # A subclass with flipping df/instrument fields
+            # answers the wrapper one chart and the scan
+            # another (play11a); producers build the exact
+            # context.
             return []
         if not _identity_ok(self):
             self.last_error = "playbook identity shadowed"
@@ -1588,6 +1770,10 @@ def _wrap_candidates(fn):
             self, out,
             lambda c: _sound_candidate(c, self.name, n_bars)
             and _stamp_ok(c) and _scale_ok(c),
+            # Distinct kind or distinct fill is a distinct
+            # trade, not a duplicate vote (play11a, mirroring
+            # live_signal's kind key); exact duplicates and
+            # score-inflated twins still dedupe to first.
             lambda c: (c.signal_index, c.direction,
                        _positive_price(getattr(
                            c.outcome.signal, "entry_ref", None)),
@@ -1595,8 +1781,14 @@ def _wrap_candidates(fn):
                            c.outcome.signal, "invalidation", None)),
                        tuple(_positive_price(t) for t in
                              (getattr(c.outcome.signal, "targets",
-                                      None) or ()))),
-            snapshot=_snapshot_candidate)
+                                      None) or ())),
+                       getattr(c.outcome.signal, "kind", None)
+                       if type(getattr(c.outcome.signal,
+                                       "kind", None)) is str
+                       else None,
+                       c.entry_index, c.exit_index),
+            snapshot=_snapshot_candidate,
+            identity=_candidate_identity)
     wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
 
@@ -1699,7 +1891,8 @@ def _wrap_live_signal(fn):
                          getattr(sig, "kind", None)
                          if type(getattr(sig, "kind", None))
                          is str else None),
-            snapshot=_safe_deepcopy)
+            snapshot=_safe_deepcopy,
+            identity=_signal_identity)
     wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
 
@@ -1849,7 +2042,12 @@ def _wrap_import_state(fn):
         if not _identity_ok(self):
             _restore_pin_identity(self)
         _config_changed_restore(self, config_snap)
-        processed = getattr(self, "_processed", -1)
+        try:
+            processed = getattr(self, "_processed", -1)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil cursor
+            processed = -1
         if type(processed) not in _EXACT_INTS \
                 or not -1 <= int(processed) <= 10 ** 6:
             self._processed = -1
@@ -2018,7 +2216,10 @@ def _wrap_check(fn):
                     getattr(outcome, attr, None)
                     for attr in ("entry_index", "exit_index",
                                  "r_net", "hold_bars",
-                                 "exit_reason"))
+                                 "exit_reason", "partial_taken",
+                                 "wicked_inv", "ladder",
+                                 "tp1_taken", "tp2_taken",
+                                 "tp1_price", "tp2_price"))
                 watch_signal(getattr(outcome, "signal", None))
                 if isinstance(value.context, dict):
                     watch_dict(value.context)
@@ -2029,7 +2230,11 @@ def _wrap_check(fn):
                         getattr(outcome, attr, None)
                         for attr in ("entry_index", "exit_index",
                                      "r_net", "hold_bars",
-                                     "exit_reason")) \
+                                     "exit_reason",
+                                     "partial_taken",
+                                     "wicked_inv", "ladder",
+                                     "tp1_taken", "tp2_taken",
+                                     "tp1_price", "tp2_price")) \
                         != outcome_fields
                     if changed:
                         (value.playbook, value.base_score,
@@ -2037,7 +2242,10 @@ def _wrap_check(fn):
                         for attr, want in zip(
                                 ("entry_index", "exit_index",
                                  "r_net", "hold_bars",
-                                 "exit_reason"),
+                                 "exit_reason", "partial_taken",
+                                 "wicked_inv", "ladder",
+                                 "tp1_taken", "tp2_taken",
+                                 "tp1_price", "tp2_price"),
                                 outcome_fields):
                             try:
                                 setattr(outcome, attr, want)
@@ -2048,36 +2256,70 @@ def _wrap_check(fn):
                                 pass
                     return changed
                 restorations.append(restore_cand)
-            elif isinstance(value, EngineContext):
+            elif type(value) is EngineContext:
                 fields = (value.df, value.instrument,
                           value.years, value.start_balance,
                           value.states, value.trap_features,
                           value.forecast_table)
                 states = list(value.states) \
                     if type(value.states) is list else None
-                forecast_snap = _forecast_copy(fields[6]) \
+                # The body reads COPIES of chart/trap/forecast
+                # (play11a): in-place rewriting of the shared
+                # frame contents persisted for every later
+                # playbook while identity fields read clean.
+                # Copies are compared after, so approving on
+                # a rewritten chart still refuses.
+                df_copy = fields[0].copy(deep=True) \
+                    if type(fields[0]) is pd.DataFrame \
+                    else fields[0]
+                trap_copy = fields[5].copy(deep=True) \
+                    if type(fields[5]) is pd.DataFrame \
+                    else fields[5]
+                forecast_copy = _forecast_copy(fields[6]) \
                     if fields[6] is not None else None
+                states_copy = list(states) \
+                    if states is not None else fields[4]
+                value.df = df_copy
+                value.trap_features = trap_copy
+                value.forecast_table = forecast_copy
+                value.states = states_copy
+
+                def _frame_same(copy_frame, original):
+                    if copy_frame is original:
+                        return True
+                    if type(copy_frame) is not pd.DataFrame \
+                            or type(original) is not pd.DataFrame:
+                        return False
+                    try:
+                        return bool(copy_frame.equals(original))
+                    except (KeyboardInterrupt, GeneratorExit):
+                        raise
+                    except BaseException:  # noqa: BLE001
+                        return False
 
                 def restore_ctx():
-                    changed = value.df is not fields[0] \
+                    changed = value.df is not df_copy \
                         or value.instrument != fields[1] \
                         or value.years != fields[2] \
                         or value.start_balance != fields[3] \
-                        or value.states is not fields[4] \
-                        or value.trap_features is not fields[5] \
-                        or value.forecast_table is not fields[6] \
+                        or value.states is not states_copy \
+                        or value.trap_features is not trap_copy \
+                        or value.forecast_table \
+                        is not forecast_copy \
                         or (states is not None
-                            and value.states != states)
-                    if _forecast_changed_restore(
-                            fields[6], forecast_snap):
-                        changed = True
-                    if changed:
-                        (value.df, value.instrument,
-                         value.years, value.start_balance,
-                         value.states, value.trap_features,
-                         value.forecast_table) = fields
-                        if states is not None:
-                            value.states[:] = states
+                            and states_copy != states) \
+                        or not _frame_same(df_copy, fields[0]) \
+                        or not _frame_same(trap_copy, fields[5]) \
+                        or (fields[6] is not None
+                            and not _deep_equal(
+                                forecast_copy, fields[6]))
+                    (value.df, value.instrument,
+                     value.years, value.start_balance,
+                     value.states, value.trap_features,
+                     value.forecast_table) = fields
+                    if states is not None \
+                            and type(fields[4]) is list:
+                        fields[4][:] = states
                     return changed
                 restorations.append(restore_ctx)
             elif isinstance(value, dict):
@@ -2087,14 +2329,36 @@ def _wrap_check(fn):
                     value, "entry_ref"):
                 watch_signal(value)
 
-        for value in (*args, *kwargs.values()):
-            watch(value)
+        try:
+            for value in (*args, *kwargs.values()):
+                watch(value)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil facts
+            for restore in restorations:
+                try:
+                    restore()
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+            return False, "context check facts unreadable"
 
         def mutated():
-            changed = _config_changed_restore(
-                self, config_snap)
+            try:
+                changed = _config_changed_restore(
+                    self, config_snap)
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
+                changed = True
             for restore in restorations:
-                changed = restore() or changed
+                try:
+                    changed = restore() or changed
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001
+                    changed = True
             return changed
 
         try:
@@ -2307,7 +2571,7 @@ class Playbook(abc.ABC):
                                 None),
                         "direction", None)) == 0:
                 return False, "candidate is not this playbook's own"
-            if not isinstance(ctx, EngineContext):
+            if type(ctx) is not EngineContext:
                 return False, "no engine context"
             return self.check_live_signal(
                 candidate.outcome.signal, ctx,
@@ -2398,7 +2662,13 @@ class Playbook(abc.ABC):
         costs / geometry, is ``invalid`` — never a fabricated
         ``valid`` verdict downstream sizing could trade on.
         """
-        name = self.name if clean_text(self.name) \
+        try:
+            raw_name = self.name
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil name
+            raw_name = None
+        name = raw_name if clean_text(raw_name) \
             else type(self).__name__ \
             if clean_text(type(self).__name__) else "playbook"
         trigger_ctx = snapshot_trigger_context(ctx)

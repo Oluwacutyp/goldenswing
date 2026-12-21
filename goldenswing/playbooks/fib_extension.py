@@ -31,6 +31,7 @@ import math
 
 import numpy as np
 
+from goldenswing.playbooks.common import _float_array
 from goldenswing.playbooks.owner_method import SPREAD_GOLD, Trigger
 
 STRUCT_LOOKBACK = 200
@@ -241,18 +242,14 @@ def excursions(high, low, t: Trigger, exit_idx: int) -> tuple[float, float]:
     # Total + sound (round10): junk arrays raised, string bars
     # coerced, and a wrong-side stop booked excursions for a
     # trade that never existed.
-    try:
-        h_arr, l_arr = np.asarray(high), np.asarray(low)
-    except (TypeError, ValueError):
+    h_arr, l_arr = _float_array(high), _float_array(low)
+    if h_arr is None or l_arr is None:
         return 0.0, 0.0
     if d == 0 or entry is None or stop is None \
             or entry <= 0 or stop <= 0 \
             or (entry - stop) * d <= max(1e-7, entry * 1e-10) \
             or type(idx) not in _EXACT_INTS \
             or type(exit_idx) not in _EXACT_INTS \
-            or h_arr.dtype.kind not in "fiu" \
-            or l_arr.dtype.kind not in "fiu" \
-            or h_arr.ndim != 1 or l_arr.ndim != 1 \
             or len(h_arr) != len(l_arr) \
             or not 0 <= int(idx) < int(exit_idx) < len(h_arr):
         return 0.0, 0.0
@@ -272,6 +269,17 @@ def excursions(high, low, t: Trigger, exit_idx: int) -> tuple[float, float]:
         mfe = (entry - seg_l.min()) / risk
         mae = (seg_h.max() - entry) / risk
     return float(max(mae, 0.0)), float(max(mfe, 0.0))
+
+
+_KNOWN_WHY = frozenset({
+    "stop", "partial_stop", "target", "both_targets",
+    "timeout", "partial_timeout", "data_end", "open",
+    "invalidation", "trail", "choch", "horizon"})
+
+
+def _why_bucket(why) -> str:
+    return why if type(why) is str and why in _KNOWN_WHY \
+        else "other"
 
 
 def variant_stats(rows: list[dict]) -> dict:
@@ -339,6 +347,10 @@ def variant_stats(rows: list[dict]) -> dict:
             [x["mfe_r"] for x in rows])), 3),
         "mfe_r_mean": round(float(np.mean(
             [x["mfe_r"] for x in rows])), 3),
-        "why": {w: sum(1 for x in rows if x["why"] == w)
-                for w in sorted({x["why"] for x in rows})},
+        # Unknown why text is bucketed, never echoed: a
+        # secret-shaped why journalled verbatim (round11).
+        "why": {w: sum(1 for x in rows
+                       if _why_bucket(x["why"]) == w)
+                for w in sorted({_why_bucket(x["why"])
+                                 for x in rows})},
     }

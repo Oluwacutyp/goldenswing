@@ -143,7 +143,7 @@ from ..live.shared_mechanisms import (
     assess_r_floor,
     declare_ladder,
 )
-from .base import Candidate, EngineContext, Playbook
+from .base import Candidate, EngineContext, Playbook, _plain_copy
 from .signal_sanity import signal_sane
 from .sweep_reversal import strict_band_ok
 
@@ -245,11 +245,29 @@ def _migration_ok(migration) -> bool:
                 and word in ("rising", "falling", "steady")):
             return False
         delta = migration[f"{key}_delta"]
-        if type(delta) not in _EXACT_NUMBERS \
-                or not math.isfinite(float(delta)) \
-                or abs(float(delta)) > 10 ** 6:
+        if type(delta) not in _EXACT_NUMBERS:
+            return False
+        try:
+            delta_f = float(delta)
+        except (OverflowError, ValueError):
+            return False
+        if not math.isfinite(delta_f) or abs(delta_f) > 10 ** 6:
             return False
     return True
+
+
+def _day_key_ok(day_key: str) -> bool:
+    """A day key is a date, never free text: a secret-shaped
+    day_key journalled verbatim (round11).  ISO date, or the
+    producer's compact YYYYMMDD."""
+    import datetime as _dt
+    for fmt in ("%Y-%m-%d", "%Y%m%d"):
+        try:
+            _dt.datetime.strptime(day_key, fmt)
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 def _value_block(state: dict | None) -> dict | None:
@@ -277,6 +295,7 @@ def _value_block(state: dict | None) -> dict | None:
             or type(day_key) is not str or not day_key \
             or len(day_key) > 32 \
             or any(ord(ch) < 32 for ch in day_key) \
+            or not _day_key_ok(day_key) \
             or type(bars) not in _EXACT_INTS \
             or not 0 <= int(bars) <= 100000 \
             or basis not in ("tick", "tick_volume", "volume") \
@@ -287,7 +306,8 @@ def _value_block(state: dict | None) -> dict | None:
             "day_key": day_key,
             "bars": int(bars),
             "volume_basis": basis,
-            "migration": migration}
+            "migration": (dict(migration)
+                          if migration is not None else None)}
 
 
 class _MeanReversionBase(Playbook):
@@ -336,7 +356,8 @@ class _MeanReversionBase(Playbook):
         clock's)."""
         if type(tf) is str and tf == FORMATION_TF:
             self._formation_tf = tf
-        self._formation_frame = frame
+        self._formation_frame = frame.copy(deep=True) \
+            if type(frame).__name__ == "DataFrame" else frame
 
     def set_htf_frame(self, frame, tf="H4") -> None:
         """The HTF frame for the failed continuation's H4
@@ -347,7 +368,8 @@ class _MeanReversionBase(Playbook):
         fallback that makes the read measurable without one."""
         if type(tf) is str and tf in ("H1", "H4", "D1"):
             self._htf_tf = tf
-        self._htf_frame = frame
+        self._htf_frame = frame.copy(deep=True) \
+            if type(frame).__name__ == "DataFrame" else frame
 
     def set_formation_tf(self, tf) -> None:
         """The scan's own clock.  For this family the
@@ -360,8 +382,17 @@ class _MeanReversionBase(Playbook):
     def set_situation(self, snapshot) -> None:
         """Thread the current MarketSituation snapshot (a
         dict in live/situation.py's schema, or None)."""
-        self._situation = snapshot \
-            if isinstance(snapshot, dict) else None
+        # Snapshot (round11): caller mutation after
+        # threading rewrote the scan's market read.
+        if not isinstance(snapshot, dict):
+            self._situation = None
+            return
+        try:
+            self._situation = _plain_copy(snapshot)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil snapshot
+            self._situation = None
 
     @property
     def _horizon(self) -> str:

@@ -47,7 +47,7 @@ from ..golden.detector import GoldenSignal
 from ..live import vol_expansion as _vol
 from ..live.regime import classify_regime
 from ..live.shared_mechanisms import assess_r_floor, resolve_reentry_anchor
-from .base import Candidate, EngineContext, Playbook
+from .base import Candidate, EngineContext, Playbook, _plain_copy
 from .signal_sanity import signal_sane
 from .sweep_reversal import strict_band_ok
 
@@ -113,8 +113,17 @@ class _VolExpansionBase(Playbook):
     def set_situation(self, snapshot) -> None:
         """Thread the current MarketSituation snapshot (a
         dict in live/situation.py's schema, or None)."""
-        self._situation = snapshot if isinstance(snapshot, dict) \
-            else None
+        # Snapshot (round11): caller mutation after
+        # threading rewrote the scan's market read.
+        if not isinstance(snapshot, dict):
+            self._situation = None
+            return
+        try:
+            self._situation = _plain_copy(snapshot)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil snapshot
+            self._situation = None
 
     # -- corroboration ---------------------------------------
 
@@ -349,8 +358,17 @@ class _VolExpansionBase(Playbook):
         self._processed = raw if type(raw) is int \
             and -1 <= raw <= 10 ** 7 else -1
         ts = state.get("processed_ts")
-        self._processed_ts = ts if type(ts) is str and ts \
-            and len(ts) <= 64 else None
+        self._processed_ts = None
+        if type(ts) is str and ts and len(ts) <= 64:
+            # A timestamp, never free text (round11): a
+            # secret/control processed_ts journalled verbatim.
+            try:
+                import pandas as _pd
+                parsed = _pd.Timestamp(ts)
+                if not _pd.isna(parsed):
+                    self._processed_ts = ts
+            except Exception:  # noqa: BLE001 - junk absent
+                self._processed_ts = None
 
     # -- shared signal construction ---------------------------
 

@@ -50,6 +50,7 @@ import numpy as np
 import pandas as pd
 
 from goldenswing.live.atr import atr_series
+from goldenswing.playbooks.common import _float_array
 from goldenswing.playbooks.market_maker import DUR
 from goldenswing.playbooks.owner_method import (
     Trigger,
@@ -71,13 +72,16 @@ def ema(x: np.ndarray, n: int) -> np.ndarray:
     every later bar.  Clean input is byte-identical."""
     # Exact numeric series + length (round10): string bars
     # coerced, a lying int subclass seeded the recursion.
-    try:
-        x = np.asarray(x)
-    except (TypeError, ValueError):
-        return np.full(0, np.nan)
-    if x.dtype.kind not in "fiu" or x.ndim != 1:
-        return np.full(len(x) if x.ndim >= 1 else 0, np.nan)
-    x = x.astype(float)
+    arr = _float_array(x)
+    if arr is None:
+        try:
+            size = len(x)
+        except Exception:  # noqa: BLE001
+            size = 0
+        return np.full(size if type(size) is int
+                       and 0 <= size <= 10_000_000 else 0,
+                       np.nan)
+    x = arr
     out = np.full(len(x), np.nan)
     if type(n) not in (int, np.int8, np.int16, np.int32,
                        np.int64, np.uint8, np.uint16,
@@ -421,21 +425,42 @@ def simulate_exit(ctx: TrendContext, t: Trigger, mode: str,
                   spread: float = SPREAD) -> dict | None:
     """One trade under one exit mode. Stop-first; MFE/give-back kept."""
     n = len(ctx.df)
+    # Exact snapshot, read once (round11): string/lying
+    # entry/stop coerced, and t.entry/t.stop were re-read
+    # inside the walk (callback TOCTOU).
+    _exact = (int, float, np.float16, np.float32, np.float64,
+              np.int8, np.int16, np.int32, np.int64,
+              np.uint8, np.uint16, np.uint32, np.uint64)
+    def _num(v):
+        if type(v) not in _exact:
+            return None
+        try:
+            out = float(v)
+        except (OverflowError, ValueError):
+            return None
+        return out if math.isfinite(out) else None
     try:
-        i, d = t.index, t.direction
-        entry, stop0 = float(t.entry), float(t.stop)
-        spread = float(spread)
+        i_raw, d_raw = t.index, t.direction
+        entry, stop0 = _num(t.entry), _num(t.stop)
+        spread_v = _num(spread)
     except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
         return None
-    if mode not in EXIT_MODES or isinstance(d, bool) or d not in (1, -1) \
-            or isinstance(i, bool) \
-            or not isinstance(i, (int, np.integer)) \
-            or not 0 <= i < n \
-            or not all(math.isfinite(v) and v > 0
-                       for v in (entry, stop0)) \
-            or not math.isfinite(spread) or spread < 0 \
-            or (entry - stop0) * d <= 0:
+    d = int(d_raw) if type(d_raw) in _exact \
+        and _num(d_raw) in (1.0, -1.0) else 0
+    if type(mode) is not str or mode not in EXIT_MODES or d == 0 \
+            or type(i_raw) not in (int, np.int8, np.int16,
+                                   np.int32, np.int64,
+                                   np.uint8, np.uint16,
+                                   np.uint32, np.uint64) \
+            or not 0 <= int(i_raw) < n \
+            or entry is None or stop0 is None \
+            or not 0 < entry <= 10 ** 7 \
+            or not 0 < stop0 <= 10 ** 7 \
+            or spread_v is None or not 0 <= spread_v <= 100 \
+            or (entry - stop0) * d <= entry * 1e-9 \
+            or (entry - stop0) * d > entry:
         return None
+    i, spread = int(i_raw), spread_v
     risk = abs(entry - stop0)
     if risk <= 0 or i + 1 >= n:
         return None
@@ -444,22 +469,28 @@ def simulate_exit(ctx: TrendContext, t: Trigger, mode: str,
     end = min(n, i + 1 + horizon)
     fixed_r = {"fixed15": 1.5, "fixed2": 2.0, "fixed3": 3.0,
                "fixed2_choch": 2.0}.get(mode)
-    target = t.entry + d * fixed_r * risk if fixed_r else None
-    stop = t.stop
+    target = entry + d * fixed_r * risk if fixed_r else None
+    stop = stop0
     mfe = 0.0
     for j in range(i + 1, end):
         if not np.all(np.isfinite(
-                [ctx.o[j], ctx.h[j], ctx.lo[j], ctx.c[j]])):
-            continue  # corrupt bar: absent, no fill fabricated
+                [ctx.o[j], ctx.h[j], ctx.lo[j], ctx.c[j]])) \
+                or min(ctx.o[j], ctx.h[j], ctx.lo[j],
+                       ctx.c[j]) <= 0 \
+                or ctx.h[j] < ctx.lo[j] \
+                or not 0.5 * entry <= ctx.o[j] <= 2.0 * entry:
+            # Corrupt/foreign bar voids the outcome: skipping
+            # it booked exits past a stop nobody saw (round11).
+            return None
         # favourable excursion available before this bar's stop test
         # is counted only if the stop survives the bar (stop-first).
-        fav = (ctx.h[j] - t.entry) / risk if d > 0 \
-            else (t.entry - ctx.lo[j]) / risk
+        fav = (ctx.h[j] - entry) / risk if d > 0 \
+            else (entry - ctx.lo[j]) / risk
         stopped = ctx.lo[j] <= stop if d > 0 else ctx.h[j] >= stop
         if stopped:
             fill = min(float(ctx.o[j]), stop) if d > 0 \
                 else max(float(ctx.o[j]), stop)  # gap fills at open
-            r = (fill - t.entry) * d / risk - cost
+            r = (fill - entry) * d / risk - cost
             return {"r": float(r), "exit": j, "why": "stop",
                     "mfe": float(mfe), "giveback": float(mfe - r),
                     "hold": j - i}
@@ -484,16 +515,18 @@ def simulate_exit(ctx: TrendContext, t: Trigger, mode: str,
             swing = ctx.last_lo[j] if d > 0 else ctx.last_hi[j]
             if np.isfinite(swing) and ((d > 0 and ctx.c[j] < swing)
                                        or (d < 0 and ctx.c[j] > swing)):
-                r = (ctx.c[j] - t.entry) * d / risk - cost
+                r = (ctx.c[j] - entry) * d / risk - cost
                 return {"r": float(r), "exit": j, "why": "choch",
                         "mfe": float(mfe),
                         "giveback": float(mfe - r), "hold": j - i}
-    j = end - 1
-    while j > i and not np.isfinite(ctx.c[j]):
-        j -= 1
-    if not np.isfinite(ctx.c[j]):
+    if end < i + 1 + horizon:
+        # Truncated horizon is unmeasured, never booked at
+        # data end (round11).
         return None
-    r = (ctx.c[j] - t.entry) * d / risk - cost
+    j = end - 1
+    if not np.isfinite(ctx.c[j]) or ctx.c[j] <= 0:
+        return None
+    r = (ctx.c[j] - entry) * d / risk - cost
     return {"r": float(r), "exit": j, "why": "horizon",
             "mfe": float(mfe), "giveback": float(mfe - r),
             "hold": j - i}
@@ -650,12 +683,37 @@ class _TrendEarnerBase(_EarnerBase):
     def _check_evidence(self, ev, d):
         if not isinstance(ev, dict):
             return False, "trend evidence absent"
-        try:
-            score = float(ev.get("trend_score", 0))
-        except (TypeError, ValueError):
+        # Exact score/components (round11): a string score
+        # coerced past the measured gate, and an unbounded
+        # score/components block was never the measured read
+        # (score in [-4.5, 4.5], components in [-1, 1]).
+        _exact = (int, float, np.float16, np.float32,
+                  np.float64, np.int8, np.int16, np.int32,
+                  np.int64, np.uint8, np.uint16, np.uint32,
+                  np.uint64)
+        raw = ev.get("trend_score", 0)
+        if type(raw) not in _exact:
             return False, "trend conviction unmeasured"
-        if not math.isfinite(score) or abs(score) < 2.5:
+        try:
+            score = float(raw)
+        except (OverflowError, ValueError):
+            return False, "trend conviction unmeasured"
+        if not math.isfinite(score) or abs(score) < 2.5 \
+                or abs(score) > 4.5:
             return False, "trend conviction below measured gate 2.5"
+        comps = ev.get("components")
+        if comps is not None:
+            if not isinstance(comps, dict) or len(comps) > 16:
+                return False, "trend components degenerate"
+            for v in comps.values():
+                if type(v) not in _exact:
+                    return False, "trend components degenerate"
+                try:
+                    fv = float(v)
+                except (OverflowError, ValueError):
+                    return False, "trend components degenerate"
+                if not math.isfinite(fv) or abs(fv) > 1.0:
+                    return False, "trend components degenerate"
         if ev.get("exit_mode") != self.exit_mode:
             return False, (
                 f"exit mode is not the measured {self.exit_mode} "

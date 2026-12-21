@@ -320,6 +320,10 @@ def _restored_setup(s, processed: int = -1) -> SleeveSetup | None:
             or index - choch > CHOCH_FRESH_BARS \
             or created < choch - FVG_PAIR_BACK_BARS \
             or atr > mid * 0.05 \
+            or top - bottom > mid * 0.05 \
+            or abs(mid - (top + bottom) / 2.0) \
+            > max(1e-6 * mid, (top - bottom) * 0.01) \
+            or not 0.5 * mid <= level <= 2.0 * mid \
             or not MIN_RISK_ATR <= risk / atr <= MAX_RISK_ATR:
         # Round8 slice C: a future setup filled on the next bar,
         # an ancient one lingered past expiry, atr 1e6 / epsilon
@@ -655,7 +659,7 @@ class FVGMidlinePlaybook(Playbook):
         raw = state.get("pending", [])
         restored = [r for r in
                     (_restored_setup(x, self._processed)
-                     for x in raw) if r is not None] \
+                     for x in raw[-1000:]) if r is not None] \
             if isinstance(raw, (list, tuple)) else []
         seen, self._pending = set(), []
         for setup in restored:

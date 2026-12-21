@@ -591,7 +591,7 @@ def _restored_armed(arm, block_session) -> dict | None:
     d, edge, idx = br.get("direction"), _fin(br.get("edge")), br.get("idx")
     if not _dir_exact(d) or edge is None \
             or type(idx) not in _EXACT_INTS \
-            or not armed_idx <= int(idx) <= armed_idx + 1000:
+            or not armed_idx <= int(idx) <= armed_idx + 24:
         return None
     d = int(d)
     if edge != (pre_high if d == 1 else pre_low):
@@ -599,8 +599,14 @@ def _restored_armed(arm, block_session) -> dict | None:
     pb = arm.get("pullback")
     if pb is not None:
         pb = _fin(pb)
+        # Pullback inside the pre-range (round11): through the
+        # opposite edge the drive already failed — a restored
+        # pullback there mints invalidation beyond the range
+        # the setup claims to retest.  Breakout likewise
+        # inside its opening session (24 H1 bars is generous),
+        # never 1000 bars after arming.
         if pb is None or pb <= 0 or (edge - pb) * d < 0 \
-                or abs(edge - pb) > edge * 0.10:
+                or not pre_low <= pb <= pre_high:
             return None
     out["breakout"] = {"direction": d, "edge": edge, "idx": int(idx)}
     out["pullback"] = pb
@@ -821,6 +827,20 @@ class _Engine:
         eng._last_epoch = le if le is not None and le > 0 else None
         arm = state.get("armed")
         eng.armed = _restored_armed(arm, eng.block_session)
+        if eng.armed is not None:
+            # Block extremes at the armed pre-range's scale
+            # (round11): a foreign-scale block beside an honest
+            # arm arms the NEXT session from a different
+            # instrument's range.  Incoherent pair is absent.
+            lo = eng.armed["pre_low"] * 0.9
+            hi = eng.armed["pre_high"] * 1.1
+            for extreme in (eng.block_high, eng.block_low):
+                if extreme not in (float("inf"), float("-inf")) \
+                        and not lo <= extreme <= hi:
+                    eng.armed = None
+                    eng.block_high = float("-inf")
+                    eng.block_low = float("inf")
+                    break
         return eng
 
 

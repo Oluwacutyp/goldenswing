@@ -84,6 +84,7 @@ import pandas as pd
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import sound_ohlc_frame
+from goldenswing.playbooks.live_band import frame_spacing_ok
 from goldenswing.playbooks.owner_method import (
     Trigger,
     bos_events,
@@ -171,7 +172,7 @@ def _snapshot_pools(pools, n: int):
         presented = list(pools) if pools is not None else []
     except Exception:  # noqa: BLE001 - evil roster absent
         return []
-    out, seen = [], set()
+    out, seen = [], {}
     for pl in presented[:100_000]:
         side = _exact_dir(getattr(pl, "side", None))
         level = _finite_pos(getattr(pl, "level", None))
@@ -181,12 +182,17 @@ def _snapshot_pools(pools, n: int):
                         "london", "ny") or side == 0 \
                 or level is None \
                 or type(avail) not in _EXACT_INTS \
-                or not 0 <= int(avail) < n:
+                or not 0 <= int(avail) < n \
+                or (kind == "pdh" and side != 1) \
+                or (kind == "pdl" and side != -1):
             continue
-        key = (side, level, int(avail))
-        if key in seen:
+        # Epsilon-twin pool (round11): same side/avail level
+        # respelled a billionth away is one pool, one vote;
+        # pdh is buy-side and pdl sell-side by definition.
+        bucket = seen.setdefault((side, int(avail)), [])
+        if any(abs(level - old) <= level * 1e-6 for old in bucket):
             continue
-        seen.add(key)
+        bucket.append(level)
         out.append(Pool(level=level, side=side,
                         avail=int(avail),
                         kind=kind))
@@ -227,6 +233,14 @@ def asof_series(htf: pd.DataFrame, values: np.ndarray, tf: str,
         return np.full(len(times), np.nan)
     if values.shape != (len(htf),):
         return np.full(len(times), np.nan)
+    # Mislabelled clock (round11): M15 bars read as H1 as-of
+    # evidence is lookahead wearing the H1 label.
+    if len(htf) >= 2 and not frame_spacing_ok(htf, DUR[tf]):
+        return np.full(len(times), np.nan)
+    if len(times) >= 2:
+        _q = pd.DataFrame({"time": times.to_numpy()})
+        if not frame_spacing_ok(_q, 15):
+            return np.full(len(times), np.nan)
     end = (htf["time"] + pd.Timedelta(minutes=DUR[tf])).to_numpy()
     q = (times + pd.Timedelta(minutes=15)).to_numpy()
     idx = np.searchsorted(end, q, side="right") - 1
@@ -259,12 +273,29 @@ class Context:
             key = np.asarray(self.keylevel)
             if key.ndim != 1 or key.dtype != bool:
                 return False
+            # One frame's state (round11): mismatched array
+            # lengths, BOS bars outside the frame, duplicated
+            # bucket directions and a non-dict struct are
+            # forged context, not evidence.
+            n = len(np.asarray(self.bias))
+            if len(np.asarray(self.bias_htf)) != n \
+                    or len(key) != n \
+                    or type(self.struct) is not dict:
+                return False
+            if self.dealing_mid is not None:
+                mid = np.asarray(self.dealing_mid, dtype=float)
+                if mid.ndim != 1 or len(mid) != n \
+                        or np.isinf(mid).any():
+                    return False
             if type(self.bos_by_bar) is not dict:
                 return False
             for k, bucket in self.bos_by_bar.items():
-                if type(k) not in _EXACT_INTS or type(bucket) \
-                        not in (list, tuple) or any(
-                            _exact_dir(bd) == 0 for bd in bucket):
+                if type(k) not in _EXACT_INTS \
+                        or not 0 <= int(k) < n \
+                        or type(bucket) not in (list, tuple) \
+                        or len(bucket) != len(set(bucket)) \
+                        or any(_exact_dir(bd) == 0
+                               for bd in bucket):
                     return False
         except Exception:  # noqa: BLE001 - junk ctx absent
             return False
@@ -633,6 +664,8 @@ def run_cell(m15, triggers, spread=0.24):
     except Exception:  # noqa: BLE001 - evil roster absent
         return {"n": 0}, []
     closes = m15["close"].to_numpy(float)
+    atr = atr_series(m15["high"].to_numpy(float),
+                     m15["low"].to_numpy(float), closes)
     clean = []
     for raw in presented[:100_000]:
         kind = getattr(raw, "kind", None)
@@ -653,7 +686,10 @@ def run_cell(m15, triggers, spread=0.24):
                 or type(index) not in _EXACT_INTS \
                 or not 0 <= int(index) < len(closes) \
                 or abs(entry - closes[int(index)]) \
-                > 0.05 * closes[int(index)] \
+                > entry * 1e-6 \
+                or not np.isfinite(atr[int(index)]) \
+                or atr[int(index)] <= 0 \
+                or (entry - stop) * d < 0.2 * atr[int(index)] \
                 or not entry * 1e-9 < (entry - stop) * d <= entry \
                 or not entry * 1e-9 < (target - entry) * d \
                 <= entry:
@@ -711,7 +747,9 @@ class Pool:
 def gen_pools(m15, d1, any_swing=False) -> list[Pool]:
     if not sound_ohlc_frame(m15) or not sound_ohlc_frame(d1) \
             or not _timed_frame(m15) or not _timed_frame(d1) \
-            or type(any_swing) is not bool:
+            or type(any_swing) is not bool \
+            or (len(m15) >= 2
+                and not frame_spacing_ok(m15, 15)):
         return []
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float)
@@ -735,7 +773,11 @@ def gen_pools(m15, d1, any_swing=False) -> list[Pool]:
     med15 = float(np.median(c)) if len(c) else 0.0
     med_d1 = float(np.median(
         d1["close"].to_numpy(float))) if len(d1) else 0.0
-    if not (med15 > 0 and med15 * 0.5 <= med_d1 <= med15 * 2.0):
+    if not (med15 > 0 and med15 * 0.5 <= med_d1 <= med15 * 2.0) \
+            or (len(d1) >= 2
+                and not frame_spacing_ok(d1, 1440)):
+        # Foreign-scale or mislabelled-clock daily frame
+        # (round11): hourly bars are not prior-day extremes.
         d1 = d1.iloc[0:0]
     day_end = (d1["time"] + pd.Timedelta(days=1)).to_numpy()
     q = times.to_numpy()

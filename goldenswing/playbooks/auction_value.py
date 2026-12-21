@@ -71,7 +71,11 @@ from ..live.shared_mechanisms import (
     declare_ladder,
 )
 from .base import Candidate, EngineContext, Playbook
-from .live_band import facts_secret_free, secret_text
+from .live_band import (
+    facts_secret_free,
+    frame_spacing_ok,
+    secret_text,
+)
 from .signal_sanity import (
     context_of,
     fin,
@@ -280,6 +284,7 @@ class _AuctionValueBase(Playbook):
                 or c.get("formation_tf") != FORMATION_TF \
                 or c.get("trigger_tf") != TRIGGER_TF \
                 or c.get("entry_tf") != TRIGGER_TF \
+                or type(c.get("expected_hold_bars")) is not int \
                 or c.get("expected_hold_bars") != EXPECTED_HOLD_BARS \
                 or c.get("volume_basis") != "tick_volume" \
                 or not (c.get("situation_id") is None
@@ -289,10 +294,26 @@ class _AuctionValueBase(Playbook):
         block = _value_block({**value, "status": "ok"})
         extreme = _fin(probe.get("extreme_price"))
         terms = c.get("invalidation_terms")
+        outside = probe.get("outside_closes")
+        # Facts bound to this trade (round11): value/probe at
+        # the entry's own scale (not merely within 2x), a
+        # measured value area (bars >= 1, real width), and an
+        # exact outside-close count the probe actually made.
         if block is None or entry is None \
-                or not entry * 0.5 <= block["poc"] <= entry * 2.0 \
+                or block["bars"] < 1 \
+                or not block["vah"] > block["val"] \
+                or block["vah"] - block["val"] > block["val"] * 0.10 \
+                or any(not entry * 0.9 <= block[k] <= entry * 1.1
+                       for k in ("poc", "vah", "val")) \
                 or extreme is None \
-                or not entry * 0.5 <= extreme <= entry * 2.0 \
+                or not entry * 0.9 <= extreme <= entry * 1.1 \
+                or type(outside) is not int \
+                or not 1 <= outside <= 1000 \
+                or type(probe.get("probe_ts")) is not str \
+                or not probe.get("probe_ts") \
+                or len(probe.get("probe_ts")) > 64 \
+                or secret_text(probe.get("probe_ts")) \
+                or type(probe.get("ref")) is not dict \
                 or type(terms) not in (list, tuple) \
                 or len(terms) > 32 or any(
                     type(t) is not str or secret_text(t)
@@ -321,7 +342,8 @@ class _AuctionValueBase(Playbook):
         """The formation clock + its frame for the scan
         about to run (the scan's own frame is the trigger
         clock's)."""
-        if type(tf) is str and tf in _av.TRIGGER_TF_DOWN:
+        if type(tf) is str and tf in _av.TRIGGER_TF_DOWN \
+                and frame_spacing_ok(frame, 60):
             self._formation_tf = tf
             self._formation_frame = frame
         else:

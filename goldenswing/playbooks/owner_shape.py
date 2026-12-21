@@ -78,6 +78,7 @@ from .base import (
     sound_ohlc_frame,
     sound_spread,
 )
+from .common import _float_array
 from .macd_momentum import _ema
 from .owner_method import (
     Trigger,
@@ -120,14 +121,20 @@ def _exact_dir(value) -> int:
     # direction 2 / fabricated prices past this gate.
     if type(value) not in _EXACT_NUMBERS:
         return 0
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return 0
     return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value) -> float | None:
     if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
     return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
         else None
 
@@ -292,12 +299,9 @@ def _swings_fast(high: np.ndarray, low: np.ndarray, w: int = 2):
     definition and ordering (high before low at the same bar),
     pinned equal by test.  The loop version over 100k M5 bars is
     the scan's hot spot on every M15 close."""
-    try:
-        high = np.asarray(high, dtype=float)
-        low = np.asarray(low, dtype=float)
-    except (TypeError, ValueError):
-        return []
-    if high.ndim != 1 or low.ndim != 1 or len(high) != len(low) \
+    high = _float_array(high)
+    low = _float_array(low)
+    if high is None or low is None or len(high) != len(low) \
             or type(w) not in _EXACT_INTS or int(w) < 1:
         return []
     w = int(w)
@@ -312,6 +316,9 @@ def _swings_fast(high: np.ndarray, low: np.ndarray, w: int = 2):
     # an inf high used to become a swing level here.
     hw_ok = np.isfinite(hw).all(axis=1) & (hw > 0).all(axis=1)
     lw_ok = np.isfinite(lw).all(axis=1) & (lw > 0).all(axis=1)
+    possible = (hw >= lw).all(axis=1)
+    hw_ok &= possible
+    lw_ok &= possible
     is_hi = hw_ok & (hc == hw.max(axis=1)) \
         & (hc[:, None] > hw[:, :w]).all(axis=1) \
         & (hc[:, None] >= hw[:, w + 1:]).all(axis=1)
@@ -584,6 +591,17 @@ def floor_legs(entry: float, stop: float, target: float,
                            FLOOR_MIN_INVALIDATION_ATR,
                            "target_atr": FLOOR_MIN_TARGET_ATR}}
     direction = _exact_dir(direction)
+    if atr_v > entry_v * 0.05 \
+            or (entry_v - stop_v) * direction > entry_v \
+            or (target_v - entry_v) * direction > entry_v:
+        # Foreign-scale geometry / forged ATR: legs are large
+        # ATR multiples of a scale the entry never traded on
+        # (round11).
+        return {"floor_inv_x": None, "floor_tgt_x": None,
+                "floor_passed": False,
+                "floors": {"invalidation_atr":
+                           FLOOR_MIN_INVALIDATION_ATR,
+                           "target_atr": FLOOR_MIN_TARGET_ATR}}
     inv_x = (entry_v - stop_v) * direction / atr_v
     tgt_x = (target_v - entry_v) * direction / atr_v
     if not (math.isfinite(inv_x) and math.isfinite(tgt_x)):
@@ -623,7 +641,15 @@ def render_assessment(context: dict) -> str:
         ev = {}
     d = _exact_dir(context.get("direction", 0))
     side = "LONG" if d > 0 else "SHORT" if d < 0 else "FLAT"
-    passed = context.get("floor_passed") is True
+    # floor_passed alone never mints a signal verdict: the
+    # geometry it claims must cohere (round11).
+    _entry = _finite_pos(context.get("entry"))
+    _stop = _finite_pos(context.get("stop"))
+    _target = _finite_pos(context.get("target"))
+    passed = context.get("floor_passed") is True and d != 0 \
+        and None not in (_entry, _stop, _target) \
+        and (_entry - _stop) * d > _entry * 1e-9 \
+        and (_target - _entry) * d > _entry * 1e-9
     def _px(key):
         v = _finite_pos(context.get(key))
         return v if v is not None else float("nan")
@@ -741,13 +767,13 @@ class OwnerShapePlaybook(Playbook):
                     or direction_mode not in DIRECTION_MODES:
                 raise ValueError(
                     f"direction_mode must be one of "
-                    f"{DIRECTION_MODES}, got {direction_mode!r}")
+                    f"{DIRECTION_MODES}")
             self.direction_mode = direction_mode
         if type(confirmation_tf) is not str \
                 or confirmation_tf not in CONFIRMATION_MODES:
             raise ValueError(
                 f"confirmation_tf must be one of "
-                f"{CONFIRMATION_MODES}, got {confirmation_tf!r}")
+                f"{CONFIRMATION_MODES}")
         self.spread = sound_spread(spread)
         self.confirmation_tf = confirmation_tf
         self.one_active = one_active if type(one_active) is bool \
@@ -764,9 +790,14 @@ class OwnerShapePlaybook(Playbook):
         context description, never a guessed direction."""
         # Degenerate threaded frames are absent (fail closed
         # via frames_threaded), never a crash in the scan.
-        self._m5_df = m5_df if _frame_ok(m5_df, "M5") else None
-        self._h1_df = h1_df if _frame_ok(h1_df, "H1") else None
-        self._h4_df = h4_df if _frame_ok(h4_df, "H4") else None
+        # Own the threaded frames (round11): caller mutation
+        # after threading rewrote the validated chart.
+        self._m5_df = m5_df.copy(deep=True) \
+            if _frame_ok(m5_df, "M5") else None
+        self._h1_df = h1_df.copy(deep=True) \
+            if _frame_ok(h1_df, "H1") else None
+        self._h4_df = h4_df.copy(deep=True) \
+            if _frame_ok(h4_df, "H4") else None
 
     @property
     def frames_threaded(self) -> bool:

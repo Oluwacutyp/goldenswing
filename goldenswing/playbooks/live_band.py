@@ -39,6 +39,7 @@ from .signal_sanity import (
     fin,
     fin_pos,
     normalize_key,
+    secret_free_facts,
     snapshot_signal,
     stamp_in_frame,
 )
@@ -53,13 +54,28 @@ _KIND_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 
 #: Credential-shaped text: a secret label must never ride a
 #: kind/factor/context into the journal, alerts or Telegram.
+#: Word separators are respelling, not identity (round11):
+#: "api key abc", "access token abc", "auth-token-abc" and a
+#: bare "token=abc" label are the same credential as the
+#: underscored assignment, and provider/JWT shapes carry no
+#: label at all.
 _SECRET_RE = re.compile(
-    r"(api[_-]?key|access[_-]?token|auth[_-]?token|"
-    r"password|passwd|private[_-]?key|client[_-]?secret|"
-    r"authorization|credential|secret[_-]?key)"
-    r"\s*[:=]\s*\S+"
-    r"|\bbearer\s+[A-Za-z0-9._-]{8,}"
+    r"(api[\s_-]?key|access[\s_-]?token|auth[\s_-]?token|"
+    r"refresh[\s_-]?token|session[\s_-]?token|"
+    r"api[\s_-]?token|private[\s_-]?key|client[\s_-]?secret|"
+    r"secret[\s_-]?key|signing[\s_-]?key)"
+    r"[\s:=_-]+\S+"
+    r"|\b(token|secret|password|passwd|passphrase|credential|"
+    r"credentials|authorization)\s*[:=]\s*\S+"
+    r"|\b(password|passwd|passphrase|credential|credentials)"
+    r"\s+\S{4,}"
+    r"|\bbearer[\s\-_:]+[A-Za-z0-9._-]{6,}"
     r"|\bsk-[A-Za-z0-9_-]{8,}"
+    r"|\b(?:hf_|gh[pousr]_|github_pat_|glpat-|whsec_)"
+    r"[A-Za-z0-9_-]{8,}"
+    r"|\bxox[bpas]-[A-Za-z0-9-]{8,}"
+    r"|\bAIza[A-Za-z0-9_-]{10,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"|\bAKIA[A-Z0-9]{16}\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----", re.IGNORECASE)
 # Compared against normalize_key output, which folds
@@ -67,10 +83,12 @@ _SECRET_RE = re.compile(
 # identities that can actually arrive — underscored-only
 # entries never matched (battery59).
 _SECRET_KEYS = {
-    "apikey", "accesstoken", "authtoken", "token",
-    "password", "passwd", "privatekey", "clientsecret",
-    "authorization", "credential", "credentials", "secret",
-    "secretkey",
+    "apikey", "accesstoken", "authtoken", "token", "tokenid",
+    "refreshtoken", "sessiontoken", "apitoken", "bearertoken",
+    "password", "passwd", "passphrase", "privatekey",
+    "clientsecret", "authorization", "credential",
+    "credentials", "credentialid", "secret", "secretkey",
+    "secretid", "signingkey", "accesskey", "authkey",
 }
 
 
@@ -84,29 +102,63 @@ def secret_text(value) -> bool:
     return type(value) is str and bool(_SECRET_RE.search(value))
 
 
-def facts_secret_free(value, _budget=None) -> bool:
+def facts_secret_free(value, _budget=None, _depth=0) -> bool:
     """Bounded recursive scan: no secret-labelled key and no
     credential-shaped string anywhere in setup facts.  An
-    unbounded/aliased payload is not setup facts either."""
+    unbounded/aliased payload is not setup facts either.
+    Round11: the shared scanner is the strength floor (bytes
+    dress, cookie/session synonyms) and depth is bounded so
+    a deeply nested payload refuses instead of recursing."""
+    if _depth > 12:
+        return False
     if _budget is None:
         _budget = [5000]
     _budget[0] -= 1
     if _budget[0] < 0:
         return False
     if type(value) is str:
-        return not secret_text(value)
+        return not secret_text(value) \
+            and secret_free_facts(value)
+    if type(value) in (bytes, bytearray):
+        # A bytes fact is text wearing a container: decode and
+        # judge it, never wave it past the label scan.
+        try:
+            decoded = bytes(value).decode("utf-8")
+        except (UnicodeDecodeError, ValueError):
+            return False
+        return not secret_text(decoded) \
+            and secret_free_facts(value)
     if isinstance(value, dict):
         if len(value) > 512:
             return False
-        for k, v in value.items():
+        try:
+            items = list(value.items())
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil facts
+            return False
+        seen_norm = set()
+        for k, v in items:
             norm = normalize_key(k) if type(k) is str else None
+            # Respelled twin keys (round11): "Entry" beside
+            # "entry" is a second, contradictory fact the exact
+            # readers ignore — the fact set refuses whole,
+            # whichever key the producer meant.
+            if norm is not None:
+                if norm in seen_norm:
+                    return False
+                seen_norm.add(norm)
             if norm in _SECRET_KEYS or secret_text(k) \
-                    or not facts_secret_free(v, _budget):
+                    or not facts_secret_free(
+                        k, _budget, _depth + 1) \
+                    or not facts_secret_free(
+                        v, _budget, _depth + 1):
                 return False
         return True
     if isinstance(value, (list, tuple, set, frozenset)):
         return len(value) <= 512 and all(
-            facts_secret_free(v, _budget) for v in value)
+            facts_secret_free(v, _budget, _depth + 1)
+            for v in value)
     return True
 
 #: Entry/risk distance from the signal bar, in ATRs.  Own
@@ -256,6 +308,16 @@ def live_band_ok(signal, ctx) -> tuple[bool, str]:
                 or bar[1] < max(bar[0], close) * (1 - 1e-9) \
                 or bar[2] > min(bar[0], close) * (1 + 1e-9):
             return False, "signal bar impossible"
+    # A claimed ATR orders of magnitude beyond the signal
+    # bar's own range makes every ATR band vacuous (round11:
+    # atr=3000 on a 4-point bar passed entry/risk/target).
+    # Honest ATR is a Wilder mean of recent ranges: it can
+    # exceed one quiet bar, never by 100x its range + entry
+    # scale fraction.
+    if all(cols.count(c) == 1 for c in ("open", "high", "low")):
+        bar_range = bar[1] - bar[2]
+        if atr > max(100.0 * max(bar_range, 0.0), entry * 0.05):
+            return False, "signal ATR forged vs signal bar"
     if abs(entry - close) > MAX_ENTRY_ATR * atr:
         return False, "signal entry far from signal bar"
     stamp = snap["timestamp"]
@@ -264,3 +326,47 @@ def live_band_ok(signal, ctx) -> tuple[bool, str]:
     if stamp is not None and not stamp_in_frame(stamp, df):
         return False, "signal timestamp outside frame"
     return True, ""
+
+
+def frame_spacing_ok(frame, minutes) -> bool:
+    """The frame's own clock IS the labelled clock (round11):
+    median bar spacing exactly ``minutes`` on a strictly
+    increasing datetime index or ``time`` column.  A mislabelled
+    frame (M15 bars threaded as H1 formation, an hourly frame
+    as D1 pools) reads a different market than its label
+    claims — lookahead or stale evidence wearing the clock.
+    Weekend/holiday gaps do not move the median."""
+    if type(frame) is not pd.DataFrame or len(frame) < 2 \
+            or type(minutes) is not int or minutes <= 0:
+        return False
+    try:
+        if isinstance(frame.index, pd.DatetimeIndex):
+            stamps = frame.index
+            if list(frame.columns).count("time") == 1:
+                # Twin clocks must agree: a time column naming
+                # different bars than the index is a second,
+                # contradictory clock.
+                col = pd.DatetimeIndex(pd.to_datetime(
+                    frame["time"], utc=True, errors="raise"))
+                idx = stamps.tz_convert("UTC") \
+                    if stamps.tz is not None else stamps
+                if len(col) != len(idx) or not bool(
+                        (col.asi8 == idx.asi8).all()):
+                    return False
+        elif list(frame.columns).count("time") == 1:
+            stamps = pd.DatetimeIndex(
+                pd.to_datetime(frame["time"], utc=True,
+                               errors="raise"))
+        else:
+            return False
+        if stamps.hasnans or stamps.has_duplicates \
+                or not stamps.is_monotonic_increasing:
+            return False
+        diffs = stamps[1:] - stamps[:-1]
+        # Lower median of a gapped honest clock is the bar
+        # spacing; a weekend gap in a short frame cannot move it.
+        ordered = sorted(diffs)
+        median = ordered[(len(ordered) - 1) // 2]
+        return bool(median == pd.Timedelta(minutes=minutes))
+    except Exception:  # noqa: BLE001 - unreadable clock absent
+        return False

@@ -479,6 +479,11 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
         return False, "corrupt summary (infinite PF with losses)"
     if wins_f == 0 and (pf_f > 0 or total_f > 0):
         return False, "corrupt summary (profit with no wins)"
+    if losses_f == 0 and wins_f and pf_f != float("inf"):
+        # A wins-only book's PF is infinite by construction;
+        # a finite PF beside zero losses is fabricated
+        # bookkeeping (round11).
+        return False, "corrupt summary (finite PF, no losses)"
     if losses_f == 0 and wins_f and total_f < 0:
         return False, "corrupt summary (loss with no losses)"
     if pf_f == 0 and wins_f:
@@ -563,7 +568,10 @@ def floor_aware_invalidation(high, low, entry: float,
     h_arr, l_arr = _float_array(high), _float_array(low)
     if h_arr is None or l_arr is None \
             or len(h_arr) != len(l_arr) \
+            or entry_bar >= len(h_arr) \
             or not _scale_ok(entry, (h_arr + l_arr) / 2.0):
+        # entry_bar beyond the frame selected swings from
+        # bars that do not exist (round11).
         return None
     highs, lows = confirmed_swings(high, low, entry_bar - 3)
     if direction > 0:
@@ -572,8 +580,10 @@ def floor_aware_invalidation(high, low, entry: float,
         pool = [p for _i, p in highs if p > entry]
     extra = extra_levels if type(extra_levels) in (list, tuple) \
         else []
-    pool += [p for p in (_price(v) for v in extra)
-             if p is not None and (entry - p) * direction > 0]
+    pool += [p for p in (_price(v) for v in extra[:1000])
+             if p is not None
+             and 0.5 * entry <= p <= 2.0 * entry
+             and (entry - p) * direction > 0]
     for level in sorted(set(pool),
                         key=lambda p: (entry - p) * direction):
         dist_atr = (entry - level) * direction / atr

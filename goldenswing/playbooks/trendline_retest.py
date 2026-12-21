@@ -436,7 +436,7 @@ class TrendlineRetestPlaybook(Playbook):
                 if key not in seen:
                     seen.add(key)
                     clean.append(record)
-        self._pending = clean
+        self._pending = clean[-1000:]
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         # The shared verdict read (HL trendline as a first-class

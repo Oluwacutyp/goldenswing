@@ -93,6 +93,7 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
+from .common import _float_array
 from .signal_sanity import (
     context_of,
     direction_of,
@@ -202,13 +203,16 @@ class MacdParams:
                 object.__setattr__(self, name, d[name])
         def _float(name, lo=None, hi=1e6):
             v = getattr(self, name)
-            if type(v) not in (int, float) \
-                    or not math.isfinite(float(v)) \
-                    or (lo is not None and float(v) < lo) \
-                    or float(v) > hi:
+            try:
+                fv = float(v) if type(v) in (int, float) else None
+            except (OverflowError, ValueError):
+                fv = None
+            if fv is None or not math.isfinite(fv) \
+                    or (lo is not None and fv < lo) \
+                    or fv > hi:
                 object.__setattr__(self, name, d[name])
             else:
-                object.__setattr__(self, name, float(v))
+                object.__setattr__(self, name, fv)
         def _bool(name):
             # Exact switch only (round10): respelled/encoded
             # text (" yes ") and evil-str lies are not a
@@ -282,11 +286,17 @@ class MacdParams:
         _choice("zero_line_filter", ("Trend Direction", "Off"))
         for name in ("atr_tp_r", "fixed_tp_pips"):
             v = getattr(self, name)
+            def _ladder_ok(vals):
+                try:
+                    nums = [float(x) for x in vals]
+                except (OverflowError, ValueError, TypeError):
+                    return False
+                return all(math.isfinite(x) and 0 < x <= 1e6
+                           for x in nums) \
+                    and nums[0] < nums[1] < nums[2]
             ok = type(v) in (tuple, list) and len(v) == 3 \
-                and all(type(x) in (int, float)
-                        and math.isfinite(float(x))
-                        and 0 < float(x) <= 1e6 for x in v) \
-                and float(v[0]) < float(v[1]) < float(v[2])
+                and all(type(x) in (int, float) for x in v) \
+                and _ladder_ok(v)
             if not ok:
                 object.__setattr__(self, name, d[name])
             else:
@@ -295,6 +305,34 @@ class MacdParams:
                     if name == "atr_tp_r"
                     else tuple(int(x) if float(x).is_integer()
                                else float(x) for x in v))
+        # Relation dress (round11): fast>=slow inverts the MACD
+        # definition, a non-TF htf_minutes reads forming bars
+        # as closed, and a zero quality target is a free gate.
+        if self.fast_length >= self.slow_length:
+            object.__setattr__(self, "fast_length",
+                               d["fast_length"])
+            object.__setattr__(self, "slow_length",
+                               d["slow_length"])
+        if self.regime_fast_length >= self.regime_slow_length:
+            object.__setattr__(self, "regime_fast_length",
+                               d["regime_fast_length"])
+            object.__setattr__(self, "regime_slow_length",
+                               d["regime_slow_length"])
+        if self.htf_minutes not in (1, 5, 15, 60, 240, 1440):
+            object.__setattr__(self, "htf_minutes",
+                               d["htf_minutes"])
+        for name in ("hist_strength_target",
+                     "hist_expansion_target",
+                     "macd_slope_target", "accel_target",
+                     "adx_target", "efficiency_target",
+                     "separation_target_atr",
+                     "volatility_target", "min_separation_mult",
+                     "body_score_target", "close_score_target",
+                     "separation_score_target",
+                     "price_impulse_target_atr", "stop_atr_mult",
+                     "min_abs_strength"):
+            if getattr(self, name) <= 0:
+                object.__setattr__(self, name, d[name])
 
 
 _PARAM_DEFAULTS = {
@@ -321,7 +359,16 @@ def _shift1(x: np.ndarray, fill: float = np.nan,
     return np.concatenate([np.full(k, fill), x[:-k]])
 
 def _sma(x: np.ndarray, n: int) -> np.ndarray:
-    x = np.asarray(x, dtype=float)
+    arr = _float_array(x)
+    if arr is None:
+        try:
+            size = len(x)
+        except Exception:  # noqa: BLE001
+            size = 0
+        return np.full(size if type(size) is int
+                       and 0 <= size <= 10_000_000 else 0,
+                       np.nan)
+    x = arr
     out = np.full(len(x), np.nan)
     if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
             or n < 1:
@@ -336,10 +383,19 @@ def _seeded_ewm(x: np.ndarray, n: int, alpha: float) -> np.ndarray:
     """Pine ta.ema/ta.rma shape: first value = SMA of first n at
     bar n-1, then out = alpha*x + (1-alpha)*out_prev.  NaN before
     the seed; a NaN input after seeding propagates (Pine na)."""
-    x = np.asarray(x, dtype=float)
+    arr = _float_array(x)
+    if arr is None:
+        try:
+            size = len(x)
+        except Exception:  # noqa: BLE001
+            size = 0
+        return np.full(size if type(size) is int
+                       and 0 <= size <= 10_000_000 else 0,
+                       np.nan)
+    x = arr
     out = np.full(len(x), np.nan)
     if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
-            or n < 1 or len(x) < n \
+            or n < 1 or n > 100_000 or len(x) < n \
             or not np.isfinite(alpha) or not 0 < alpha <= 1:
         return out
     seed_vals = x[:n][np.isfinite(x[:n])]
@@ -354,15 +410,34 @@ def _seeded_ewm(x: np.ndarray, n: int, alpha: float) -> np.ndarray:
 
 
 def _ema(x: np.ndarray, n: int) -> np.ndarray:
-    return _seeded_ewm(x, n, 2.0 / (n + 1))
+    if isinstance(n, bool) \
+            or not isinstance(n, (int, np.integer)) or n < 1:
+        arr = _float_array(x)
+        return np.full(len(arr) if arr is not None else 0,
+                       np.nan)
+    return _seeded_ewm(x, int(n), 2.0 / (int(n) + 1))
 
 
 def _rma(x: np.ndarray, n: int) -> np.ndarray:
-    return _seeded_ewm(x, n, 1.0 / n)
+    if isinstance(n, bool) \
+            or not isinstance(n, (int, np.integer)) or n < 1:
+        arr = _float_array(x)
+        return np.full(len(arr) if arr is not None else 0,
+                       np.nan)
+    return _seeded_ewm(x, int(n), 1.0 / int(n))
 
 
 def _wma(x: np.ndarray, n: int) -> np.ndarray:
-    x = np.asarray(x, dtype=float)
+    arr = _float_array(x)
+    if arr is None:
+        try:
+            size = len(x)
+        except Exception:  # noqa: BLE001
+            size = 0
+        return np.full(size if type(size) is int
+                       and 0 <= size <= 10_000_000 else 0,
+                       np.nan)
+    x = arr
     out = np.full(len(x), np.nan)
     if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
             or n < 1:
@@ -374,23 +449,33 @@ def _wma(x: np.ndarray, n: int) -> np.ndarray:
 
 
 def _ma(x: np.ndarray, n: int, kind: str) -> np.ndarray:
+    if type(kind) is not str:
+        arr = _float_array(x)
+        return np.full(len(arr) if arr is not None else 0,
+                       np.nan)
     if kind == "SMA":
         return _sma(x, n)
     if kind == "RMA":
         return _rma(x, n)
     if kind == "WMA":
         return _wma(x, n)
-    return _ema(x, n)
+    if kind == "EMA":
+        return _ema(x, n)
+    # Unknown kind is absent, never a silent EMA (round11).
+    arr = _float_array(x)
+    return np.full(len(arr) if arr is not None else 0, np.nan)
 
 
 def _adx(h: np.ndarray, l: np.ndarray, c: np.ndarray,
          di_len: int, smoothing: int) -> np.ndarray:
     """Pine ta.dmi(di_len, smoothing) ADX component: Wilder-
     smoothed +DM/-DM/TR (RMA), DI+/DI-, DX, ADX = RMA(DX)."""
-    h = np.asarray(h, dtype=float)
-    l = np.asarray(l, dtype=float)
-    c = np.asarray(c, dtype=float)
-    n = min(len(h), len(l), len(c))
+    h, l, c = _float_array(h), _float_array(l), _float_array(c)
+    if h is None or l is None or c is None \
+            or not len(h) == len(l) == len(c):
+        size = len(c) if c is not None else 0
+        return np.full(size, np.nan)
+    n = len(c)
     if isinstance(di_len, bool) or isinstance(smoothing, bool) \
             or not isinstance(di_len, (int, np.integer)) \
             or not isinstance(smoothing, (int, np.integer)) \

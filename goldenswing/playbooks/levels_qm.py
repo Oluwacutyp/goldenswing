@@ -345,12 +345,14 @@ class LevelsQMPlaybook(QMPlaybookBase):
     def set_h4_frame(self, h4) -> None:
         """Thread the terminal's native H4 frame into the playbook.
 
-        Cheap (stores a reference).  Called by the runner on every
-        signal evaluation — the stack frame grows as bars close.
+        Owns a copy (round11): caller mutation after
+        threading rewrote the H4 level read.  Called by the
+        runner on every signal evaluation.
         No H4 -> no signal: there is NO H4-resample fallback
         anywhere on this path.
         """
-        self._h4 = h4
+        self._h4 = h4.copy(deep=True) \
+            if type(h4) is pd.DataFrame else h4
 
     # ------------------------------------------------------- batch path
     def candidates(self, ctx: EngineContext) -> list[Candidate]:

@@ -238,6 +238,7 @@ class SweepRecord:
                                          else rec.sweep_low) \
                 or rec.opp_extreme != (rec.sweep_low if d0 == -1
                                        else rec.sweep_high) \
+                or (rec.sweep_close - rec.sweep_level) * d0 <= 0 \
                 or rec.expiry_bar < rec.sweep_idx:
             raise ValueError("sweep record geometry degenerate")
         if rec.sweep_high - rec.sweep_low > rec.sweep_high * 0.10 \
@@ -264,6 +265,18 @@ class SweepRecord:
         if rec.phase in ("triggered", "armed") \
                 and rec.trigger_idx is None:
             raise ValueError("triggered record without trigger bar")
+        # Phase windows are the engine's own (round11): a
+        # trigger before the sweep or past its window, and an
+        # armed chain confirmed past the confirm window, are
+        # records the machine could never have produced.
+        if rec.phase in ("triggered", "armed") and not (
+                rec.sweep_idx < rec.trigger_idx
+                <= rec.sweep_idx + TRIGGER_BARS):
+            raise ValueError("trigger bar outside its window")
+        if rec.phase == "armed" and (
+                rec.confirm_idx is None
+                or rec.confirm_idx - rec.sweep_idx > CONFIRM_BARS):
+            raise ValueError("confirm bar outside its window")
         if rec.phase == "armed":
             if (rec.entry is None or rec.stop is None
                     or rec.invalidation is None or rec.target is None
@@ -509,7 +522,7 @@ class _Engine:
                 or not facts_secret_free(state):
             return eng
         pending = state.get("pending")
-        if isinstance(pending, dict):
+        if isinstance(pending, dict) and len(pending) <= 10000:
             for k, v in pending.items():
                 try:
                     if type(k) is not str or str(int(k)) != k:
@@ -522,13 +535,25 @@ class _Engine:
                 # double-counts one sweep as two setups (geo5c).
                 if key != rec.sweep_idx or key in eng.pending:
                     continue
+                # Epsilon-twin sweep (round11): same Asia edge
+                # respelled a billionth away under a second
+                # sweep bar is one sweep, one vote.
+                if any(old.direction == rec.direction
+                       and abs(old.sweep_level - rec.sweep_level)
+                       <= rec.sweep_level * 1e-6
+                       for old in eng.pending.values()):
+                    continue
                 eng.pending[key] = rec
         for attr in ("asia_high", "asia_low"):
             v = _fin(state.get(attr))
             setattr(eng, attr, v if v is not None and v > 0 else None)
         if eng.asia_high is not None and eng.asia_low is not None \
-                and not eng.asia_high > eng.asia_low:
-            eng.asia_high = eng.asia_low = None  # inverted range absent
+                and (not eng.asia_high > eng.asia_low
+                     or eng.asia_high - eng.asia_low
+                     > eng.asia_low * 0.10):
+            # Inverted/foreign-width Asia range is absent
+            # (round11): it freezes as the swept level.
+            eng.asia_high = eng.asia_low = None
         le = _fin(state.get("last_epoch"))
         eng._last_epoch = le if le is not None and le > 0 else None
         sess = state.get("asia_session")

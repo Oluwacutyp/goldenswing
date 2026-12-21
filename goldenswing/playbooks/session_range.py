@@ -100,7 +100,11 @@ from ..live.shared_mechanisms import (
 )
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
-from .live_band import facts_secret_free, secret_text
+from .live_band import (
+    facts_secret_free,
+    frame_spacing_ok,
+    secret_text,
+)
 from .signal_sanity import (
     context_of,
     fin,
@@ -195,7 +199,7 @@ def _asia_block(asia: dict | None) -> dict | None:
                  asia.get("width"), asia.get("mid"))
     bars = asia.get("bars")
     if band is None or type(bars) is not int \
-            or not 0 <= bars <= 100000:
+            or not 1 <= bars <= 100000:
         return None
     high, low, width, mid = band
     return {"high": high, "low": low, "mid": mid,
@@ -280,9 +284,17 @@ class _SessionRangeBase(Playbook):
         if asia is not None:
             blocks.append(_asia_block(asia))
         terms = c.get("invalidation_terms")
+        # Facts bound to this trade (round11): the day is a
+        # clean day identity and every range/asia level sits
+        # at the entry's own scale with a real session width,
+        # not merely a mid within 2x of entry.
         if entry is None or not blocks \
                 or any(b is None for b in blocks) \
-                or any(not entry * 0.5 <= b["mid"] <= entry * 2.0
+                or _clean_id(day.get("day_key")) is None \
+                or any(not entry * 0.9 <= b[k] <= entry * 1.1
+                       for b in blocks
+                       for k in ("high", "low", "mid")) \
+                or any(b["width"] > b["low"] * 0.10
                        for b in blocks) \
                 or type(terms) not in (list, tuple) \
                 or len(terms) > 32 or any(
@@ -308,7 +320,8 @@ class _SessionRangeBase(Playbook):
         """The formation clock + its frame for the scan
         about to run (the scan's own frame is the
         trigger clock's)."""
-        if type(tf) is str and tf == FORMATION_TF:
+        if type(tf) is str and tf == FORMATION_TF \
+                and frame_spacing_ok(frame, 60):
             self._formation_tf = tf
             self._formation_frame = frame
         else:

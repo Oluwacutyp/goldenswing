@@ -861,10 +861,16 @@ class FVGLimitPlaybook(Playbook):
         # export_state raise sorting them, reading as {}
         # forever (round7 slice C).
         raw = state.get("consumed")
-        self._consumed = {
-            v for v in raw
-            if bar_index(v) is not None} if isinstance(
+        consumed = {
+            int(v) for v in raw
+            if bar_index(v) is not None
+            and int(v) <= self._processed} if isinstance(
                 raw, (list, tuple, set)) else set()
+        # Bounded + cursor-reachable (round11): future
+        # consumed indices pre-killed zones not yet formed,
+        # and the set grew without bound.  Zones expire in
+        # 100 bars; keep the most recent 10000.
+        self._consumed = set(sorted(consumed)[-10000:])
         tracker_state = state.get("tracker")
         # {} means RESET (fresh load, or rebase fast-forward in runner.py).
         # Must create a FRESH tracker, never keep the stale one: rebase
@@ -897,7 +903,7 @@ class FVGLimitPlaybook(Playbook):
                     except TypeError:
                         continue
                     deduped.append(z)
-                cleaned["zones"] = deduped
+                cleaned["zones"] = deduped[-1000:]
             try:
                 tracker = FVGTracker.from_dict(cleaned)
             except Exception:  # noqa: BLE001 - corrupt = absent
@@ -934,5 +940,9 @@ class FVGLimitH4Playbook(FVGLimitPlaybook):
         6fce2bc (preflight lane catch, 2026-12-12).  Candidates
         read ctx.df (the H4 frame) only; frames stored for
         context parity with other earners."""
-        self._m5, self._h1, self._h4 = m5_df, h1_df, h4_df
-        self._d1, self._m15 = d1_df, m15_df
+        def _own(f):
+            return f.copy(deep=True) \
+                if type(f).__name__ == "DataFrame" else f
+        self._m5, self._h1, self._h4 = (
+            _own(m5_df), _own(h1_df), _own(h4_df))
+        self._d1, self._m15 = _own(d1_df), _own(m15_df)

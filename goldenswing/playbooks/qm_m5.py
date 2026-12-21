@@ -220,13 +220,16 @@ class QMParams:
                 ("max_stop_atr", 0.01, 1000.0),
                 ("base_score", 0.0, 100.0)):
             v = getattr(self, field_name)
-            if type(v) not in (int, float) \
-                    or not _math.isfinite(float(v)) \
-                    or not lo <= float(v) <= hi:
+            try:
+                fv = float(v) if type(v) in (int, float) else None
+            except (OverflowError, ValueError):
+                fv = None
+            if fv is None or not _math.isfinite(fv) \
+                    or not lo <= fv <= hi:
                 object.__setattr__(self, field_name,
                                    defaults[field_name])
             else:
-                object.__setattr__(self, field_name, float(v))
+                object.__setattr__(self, field_name, fv)
         if self.min_stop_atr > self.max_stop_atr:
             object.__setattr__(self, "min_stop_atr",
                                defaults["min_stop_atr"])
@@ -237,8 +240,12 @@ class QMParams:
         for field_name in ("kind", "name"):
             v = getattr(self, field_name)
             if type(v) is not str or not v or len(v) > 64 \
-                    or any(ord(ch) < 32 for ch in v) \
-                    or v != v.strip():
+                    or any(ord(ch) < 32 or ord(ch) == 127
+                           for ch in v) \
+                    or v != v.strip() \
+                    or not all(ch.isascii() and (ch.isalnum()
+                               or ch in "_-") for ch in v) \
+                    or not v[0].isalpha():
                 object.__setattr__(self, field_name,
                                    defaults[field_name])
 
@@ -969,24 +976,37 @@ def _prune_restored(engine, processed: int, swing_n: int) -> None:
             continue
         seen_idx.add(piv.index)
         pivots.append(piv)
-    engine.pivots = pivots
+    # Bounded restore (round11): unbounded pivots/pending/
+    # broken lists were a memory/DoS seam; the machine only
+    # reads the recent tail (last 5 pivots form triples), so
+    # keep the most recent, never the first junk.
+    engine.pivots = pivots[-1000:]
     pending, seen_p2 = [], set()
     for tr in engine.pending:
         if tr.p2.index + swing_n > processed \
                 or tr.p2.index in seen_p2:
             continue
+        # Triple prices must share one scale (round11): a
+        # foreign-scale leg beside gold legs is not a QM.
+        prices = (tr.p0.price, tr.p1.price, tr.p2.price)
+        if max(prices) > 2.0 * min(prices):
+            continue
         seen_p2.add(tr.p2.index)
         pending.append(tr)
-    engine.pending = pending
+    engine.pending = pending[-1000:]
     broken = []
     for br in engine.broken:
         if br.break_index > processed \
                 or br.triple.p2.index + swing_n > br.break_index \
                 or br.triple.p2.index in seen_p2:
             continue
+        prices = (br.triple.p0.price, br.triple.p1.price,
+                  br.triple.p2.price)
+        if max(prices) > 2.0 * min(prices):
+            continue
         seen_p2.add(br.triple.p2.index)
         broken.append(br)
-    engine.broken = broken
+    engine.broken = broken[-1000:]
 
 
 def duplicates_exact(df, times) -> bool:
@@ -1293,7 +1313,7 @@ class QMPlaybookBase(Playbook):
                           ("broken", _Broken)):
             raw = state.get(attr, [])
             setattr(self._engine, attr,
-                    [r for r in map(cls.from_dict, raw)
+                    [r for r in map(cls.from_dict, raw[-100_000:])
                      if r is not None]
                     if isinstance(raw, (list, tuple)) else [])
         _prune_restored(self._engine, self._processed,

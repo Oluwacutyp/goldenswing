@@ -316,8 +316,19 @@ class _Engine:
         if type(raw) is dict and len(raw) <= 10000:
             for k, v in raw.items():
                 rec = _restored_zone(k, v)
-                if rec is not None:
-                    eng.registry[rec["formed_idx"]] = rec
+                if rec is None:
+                    continue
+                # Epsilon-twin zones (round11): the same gap
+                # respelled a billionth wider under a second
+                # formed bar is one zone, one vote.
+                if any(old["direction"] == rec["direction"]
+                       and abs(old["top"] - rec["top"])
+                       <= rec["top"] * 1e-6
+                       and abs(old["bottom"] - rec["bottom"])
+                       <= rec["bottom"] * 1e-6
+                       for old in eng.registry.values()):
+                    continue
+                eng.registry[rec["formed_idx"]] = rec
         consumed = state.get("consumed", [])
         eng.consumed = {i for i in map(bar_index, consumed)
                         if i is not None} \
@@ -655,7 +666,13 @@ class InversionPlaybook(Playbook):
         retest = bar_index(c["retest_idx"])
         if None in (formed, inversion, retest):
             return False, "degenerate setup facts"
-        if not formed <= inversion < retest:
+        # Strict ordering + zone max age (round11): the engine
+        # inverts strictly after formation and deletes zones
+        # past ZONE_MAX_AGE — a formed==inversion or stale
+        # retest fact describes a zone that never lived.
+        if not formed < inversion < retest \
+                or inversion - formed > ZONE_MAX_AGE \
+                or retest - formed > ZONE_MAX_AGE:
             return False, "zone < inversion < retest ordering"
         if retest != signal.index:
             return False, "retest bar != signal bar"

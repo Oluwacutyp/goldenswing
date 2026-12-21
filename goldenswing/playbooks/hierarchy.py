@@ -83,6 +83,7 @@ from .base import (
     sound_spread,
     without_junk_aux,
 )
+from .common import _float_array
 from .inversion import InversionPlaybook
 from .macd_momentum import MacdMomentumPlaybook
 from .market_maker import gen_triggers
@@ -533,6 +534,55 @@ def _frame_sound(f, want_tf=None) -> bool:
     if times.hasnans or times.has_duplicates \
             or not times.is_monotonic_increasing:
         return False
+    # Derived reads must be THIS frame's (round11): a forged
+    # EMA200/HA/end_ns beside sound OHLC minted bias/setups
+    # from a foreign chart.
+    try:
+        ema200 = getattr(f, "ema200", None)
+        ha = getattr(f, "ha", None)
+        end_ns = getattr(f, "end_ns", None)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil _F absent
+        return False
+    if type(ema200) is not np.ndarray \
+            or ema200.dtype.kind not in "fiu" \
+            or ema200.shape != c.shape:
+        return False
+    want_ema = pd.Series(np.asarray(c, float)).ewm(
+        span=200, adjust=False).mean().to_numpy()
+    if not np.allclose(np.asarray(ema200, float), want_ema,
+                       rtol=1e-9, atol=1e-9, equal_nan=True):
+        return False
+    if ha is not None:
+        try:
+            ha_arrays = tuple(ha)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
+            return False
+        if len(ha_arrays) != 4 or any(
+                type(a) is not np.ndarray
+                or a.dtype.kind not in "fiu"
+                or a.shape != c.shape for a in ha_arrays):
+            return False
+        want_ha = heikin_ashi_arrays(
+            np.asarray(o, float), np.asarray(h, float),
+            np.asarray(lo, float), np.asarray(c, float))
+        if any(not np.allclose(np.asarray(a, float), w,
+                               rtol=1e-9, atol=1e-9,
+                               equal_nan=True)
+               for a, w in zip(ha_arrays, want_ha)):
+            return False
+    if end_ns is not None:
+        if type(end_ns) is not np.ndarray \
+                or end_ns.dtype.kind not in "iu" \
+                or end_ns.shape != c.shape:
+            return False
+        want_ns = times.asi8 + TF_MIN[f.tf] * 60_000_000_000
+        if not np.array_equal(
+                np.asarray(end_ns, dtype=np.int64), want_ns):
+            return False
     eq = _end_eq(f.tf, times, end)
     if eq is None:
         want_end = (times + pd.Timedelta(
@@ -590,7 +640,11 @@ def _sound_setups(rows):
                      <= price) \
                 and key not in seen:
             seen.add(key)
-            out.append(row)
+            # Plain copy (round11): caller mutation of the
+            # accepted row must not rewrite the setup.
+            plain = (_t, d, stop, price) + (
+                (target,) if has_target else ())
+            out.append(plain)
     return out
 
 
@@ -838,12 +892,16 @@ def _wma_series(x, n):
     NaN in a window poisons exactly that window)."""
     if type(n) is not int or not 1 <= n <= 100_000:
         return np.full(0, np.nan)
-    try:
-        x = np.asarray(x, dtype=float)
-    except (TypeError, ValueError):
-        return np.full(0, np.nan)
-    if x.ndim != 1:
-        return np.full(0, np.nan)
+    arr = _float_array(x)
+    if arr is None:
+        try:
+            size = len(x)
+        except Exception:  # noqa: BLE001
+            size = 0
+        return np.full(size if type(size) is int
+                       and 0 <= size <= 10_000_000 else 0,
+                       np.nan)
+    x = arr
     w = np.arange(1, n + 1, dtype=float)
     out = np.full(len(x), np.nan)
     if len(x) >= n:
@@ -862,12 +920,16 @@ def _mean_deviation(x, n):
     rolling(n).apply(mean(abs(v - mean(v)))))."""
     if type(n) is not int or not 1 <= n <= 100_000:
         return np.full(0, np.nan)
-    try:
-        x = np.asarray(x, dtype=float)
-    except (TypeError, ValueError):
-        return np.full(0, np.nan)
-    if x.ndim != 1:
-        return np.full(0, np.nan)
+    arr = _float_array(x)
+    if arr is None:
+        try:
+            size = len(x)
+        except Exception:  # noqa: BLE001
+            size = 0
+        return np.full(size if type(size) is int
+                       and 0 <= size <= 10_000_000 else 0,
+                       np.nan)
+    x = arr
     out = np.full(len(x), np.nan)
     if len(x) >= n:
         win = np.lib.stride_tricks.sliding_window_view(x, n)

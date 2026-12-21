@@ -28,18 +28,21 @@ import html
 import math
 import re
 import unicodedata
-from fractions import Fraction
 from functools import lru_cache
 from types import SimpleNamespace
 from urllib.parse import unquote
 
 import numpy as np
 
-#: Exact scalar types (plain or numpy/Fraction producer values).
+#: Exact scalar types (plain or numpy producer values).
+#: Fraction/Decimal dress is refused at emission (base.py)
+#: and everywhere else in the path; the live gate is not a
+#: second dialect that approves what emission dropped
+#: (play11a).
 #: A subclass overriding __eq__/__float__ fabricates facts: an
 #: EvilInt(2) read as direction +1, a broker_stop whose __eq__
 #: answers True to 0 skipped the stop check entirely.
-_EXACT_NUMBERS = (int, float, Fraction, np.float16, np.float32,
+_EXACT_NUMBERS = (int, float, np.float16, np.float32,
                   np.float64, np.int8, np.int16, np.int32,
                   np.int64, np.uint8, np.uint16, np.uint32,
                   np.uint64)
@@ -57,6 +60,10 @@ _CONFUSABLES = {
     "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03bd": "v",
     "\u03ba": "k", "\u03b9": "i", "\u200b": "", "\u200c": "",
     "\u200d": "", "\ufeff": "", "\u2060": "",
+    # Dotless i / palochka / Armenian n (play11a):
+    # "d\u0131rection" is direction wearing a twin.
+    "\u0131": "i", "\u04cf": "l", "\u0578": "n",
+    "\u03c5": "u", "\u03c7": "x",
 }
 
 
@@ -169,6 +176,13 @@ def facts_keys_ok(context: dict, known) -> bool:
     known_norm = {normalize_key(k) for k in known}
     seen = set()
     for key in keys:
+        if type(key) is not str:
+            # Fact identity is text (play11a): a tuple/int/
+            # bool/bytes key beside the exact key is a second
+            # fact the exact readers ignore, journalled as a
+            # contradictory twin.  Nested data maps keep
+            # their int keys — this gate is the top level.
+            return False
         norm = normalize_key(key)
         if norm is None:
             continue
@@ -198,14 +212,20 @@ _SECRET_KEYS = frozenset({
     "seedphrase",
 })
 _SECRET_RE = re.compile(
-    r"(?<![a-z0-9])(?:[a-z]+[_-])?(?:tokens?|"
-    r"api[_-]?(?:key|token)|secrets?(?:[_-]?key)?|"
+    # JSON/quoted/arrow/spaced-compound dress (play11a):
+    # '"token": "..."', "token => ...", "api key: ...",
+    # "session_id=...", "mnemonic: ..." are the credential
+    # assignment they dress as.
+    r"(?<![a-z0-9])[\"\']?(?:[a-z]+[_ -])?(?:tokens?|"
+    r"api[_ -]?(?:key|token)|secrets?(?:[_ -]?key)?|"
     r"passwords?|passphrase|passcode|passwd|pwd|"
-    r"auth(?:[_-]?token)?|credentials?|"
-    r"private[_-]?key|access[_-]?(?:key|token)|"
-    r"session[_-]?token|bearer[_-]?token)"
-    r"(?:[_-](?:value|key|token))?"
-    r"\s*(?:[:=;|>]|\s+(?:is|was)\s+)\s*"
+    r"auth(?:[_ -]?token)?|credentials?|"
+    r"private[_ -]?key|access[_ -]?(?:key|token)|"
+    r"session[_ -]?(?:token|id)|bearer(?:[_ -]?token)?|"
+    r"authorization|cookie|mnemonic|seed[_ -]?phrase|"
+    r"client[_ -]?secret|otp|webhook[_ -]?secret)"
+    r"(?:[_ -](?:value|key|token))?[\"\']?"
+    r"\s*(?:=>|->|[:=;|>]|\s+(?:is|was)\s+)\s*[\"\']?"
     r"(?:bearer\s+|basic\s+)?[^\s\"\',}]{4,}"
     # Reversed key dress (census10a): nekot=... is token=...
     r"|(?<![a-z0-9])(?:nekot|drowssap|terces|esaphssap)"
@@ -235,7 +255,18 @@ def _folded_for_secret(text: str) -> str:
         return text.casefold().translate(_LEET)
     folded = unicodedata.normalize(
         "NFKC", _decoded_text(text)).casefold()
-    return folded.translate(_SMALL_CAPS).translate(_LEET)
+    folded = folded.translate(_SMALL_CAPS)
+    # Homoglyph / zero-width / combining dress (play11a):
+    # "t\u043eken=", "tok\u200ben=" and "to\u0301ken=" are
+    # token= wearing respelling the key fold already knew.
+    folded = "".join(_CONFUSABLES.get(ch, ch)
+                     for ch in folded)
+    folded = unicodedata.normalize("NFKD", folded)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch)
+        not in ("Mn", "Cf", "Cc", "Cs") or ch in "\n\t")
+    return folded.translate(_LEET)
 
 
 def _decoded_blobs(text: str):
@@ -349,6 +380,14 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
         return False
     if type(value) is str:
         return not secret_shaped(value)
+    if type(value) in (bytes, bytearray):
+        # A credential in bytes dress is the credential
+        # (round11): decode strict or refuse unreadable.
+        try:
+            text = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return False
+        return not secret_shaped(text)
     if isinstance(value, dict):
         try:
             items = list(value.items())
@@ -362,8 +401,14 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
             and secret_free_facts(v, _depth + 1, _budget)
             for k, v in items)
     if isinstance(value, (list, tuple, set, frozenset)):
+        try:
+            items = list(value)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil container
+            return False
         return all(secret_free_facts(v, _depth + 1, _budget)
-                   for v in value)
+                   for v in items)
     return True
 
 
@@ -477,7 +522,7 @@ def bar_index(value) -> int | None:
 
 def fin(value) -> float | None:
     """An exact finite number (never bool/text), else None.
-    A huge exact int/Fraction (10**400) overflows float() —
+    A huge exact int (10**400) overflows float() —
     corrupt is absent, never a crash in the gate."""
     if type(value) not in _EXACT_NUMBERS:
         return None
@@ -768,8 +813,16 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
     snap = snapshot_signal(signal)
     if snap is None:
         return False, "signal is not a signal"
-    if ctx is not None and not clean_text(
-            getattr(ctx, "instrument", None)):
+    try:
+        instrument = getattr(ctx, "instrument", None) \
+            if ctx is not None else None
+        df = getattr(ctx, "df", None) \
+            if ctx is not None else None
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil ctx absent
+        return False, "context carries no instrument"
+    if ctx is not None and not clean_text(instrument):
         return False, "context carries no instrument"
     d = direction_of(snap["direction"])
     if d == 0:
@@ -782,7 +835,6 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
         # the owner band requires it.  A present-but-forged
         # kind (control/whitespace/subclass) refuses.
         return False, "signal kind unreadable"
-    df = getattr(ctx, "df", None) if ctx is not None else None
     if df is not None:
         try:
             n = len(df)
@@ -880,7 +932,11 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
             return False, "signal entry zone degenerate"
         zlo, zhi = fin_pos(zone[0]), fin_pos(zone[1])
         if zlo is None or zhi is None or zlo > zhi \
-                or zhi - zlo > entry:
+                or zhi - zlo > entry \
+                or zlo < 0.5 * entry or zhi > 2.0 * entry:
+            # A foreign-scale zone (1.08) stapled to a gold
+            # entry is another instrument's geometry
+            # (play11a); honest zones sit on entry scale.
             return False, "signal entry zone degenerate"
     factors = snap.get("factors")
     if factors is not None and (
@@ -919,6 +975,35 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
                         1e-6 * max(1.0, abs(want)):
                     return False, \
                         "signal live facts geometry mismatch"
+        if "stop" in live:
+            # Live stop is the buffered broker stop: on the
+            # loss side at/beyond invalidation, on entry
+            # scale — never a foreign price (round11).
+            live_stop = fin_pos(live.get("stop"))
+            if live_stop is None \
+                    or (entry - live_stop) * d <= entry * 1e-9 \
+                    or (entry - live_stop) * d > entry \
+                    or (invalidation - live_stop) * d < \
+                    -1e-6 * max(1.0, abs(invalidation)):
+                return False, \
+                    "signal live facts geometry mismatch"
+        if "targets" in live:
+            live_targets = live.get("targets")
+            vals = [fin_pos(v) for v in live_targets] \
+                if type(live_targets) in (list, tuple) else []
+            if type(live_targets) not in (list, tuple) \
+                    or not vals or len(vals) > 32 \
+                    or any(v is None for v in vals) \
+                    or any((v - entry) * d <= entry * 1e-9
+                           or (v - entry) * d > entry
+                           for v in vals) \
+                    or [(v - entry) * d for v in vals] != \
+                    sorted((v - entry) * d for v in vals) \
+                    or (targets and abs(
+                        vals[0] - fin_pos(targets[0]))
+                        > 1e-6 * max(1.0, abs(vals[0]))):
+                return False, \
+                    "signal live facts geometry mismatch"
         if "target" in live and targets:
             got = fin_pos(live.get("target"))
             want = fin_pos(targets[0])
@@ -949,8 +1034,14 @@ def facts_match_signal(signal, context: dict,
         return False, "setup facts unreadable"
     if direction_key in context:
         d = direction_of(context.get(direction_key))
-        if d == 0 or d != direction_of(
-                getattr(signal, "direction", None)):
+        try:
+            signal_d = direction_of(
+                getattr(signal, "direction", None))
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil signal
+            return False, "setup facts direction != signal direction"
+        if d == 0 or d != signal_d:
             return False, "setup facts direction != signal direction"
     return True, ""
 

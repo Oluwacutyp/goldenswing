@@ -275,11 +275,17 @@ def chain_score(state: NarrativeState) -> float:
             and (_num(zone.get("level")) or 0) > 0:
         links += 1
     sweep = state.sweep if type(state.sweep) is dict else {}
-    if sweep and facts_secret_free(sweep) and (
+    _sd = state.direction if type(state.direction) is int \
+        and state.direction in (1, -1) else 0
+    _wick, _edge = _num(sweep.get("wick")), _num(sweep.get("edge"))
+    if sweep and facts_secret_free(sweep) and _sd != 0 and (
+            sweep.get("direction") is None
+            or sweep.get("direction") == _sd) and (
             (type(sweep.get("direction")) is int
-             and sweep.get("direction") in (1, -1))
-            or ((_num(sweep.get("wick")) or 0) > 0
-                and (_num(sweep.get("edge")) or 0) > 0)):
+             and sweep.get("direction") == _sd)
+            or (_wick is not None and _edge is not None
+                and _wick > 0 and _edge > 0
+                and (_edge - _wick) * _sd > 0)):
         links += 1
     disp = state.displacement \
         if type(state.displacement) is dict else {}
@@ -661,23 +667,46 @@ class NarrativePlaybook(Playbook):
         confirm = c.get("confirm") if type(c) is dict else None
         level = _num(zone.get("level")) \
             if type(zone) is dict else None
-        if not facts_secret_free(c) \
+        # Chain facts bound to this trade (round11): exact
+        # ENTRY state, narrative text naming this direction,
+        # zone/sweep at the entry's own scale, sweep direction
+        # and wick side agreeing with the trade, and a real
+        # (non-zero) displacement.
+        d = snap["direction"] if type(snap["direction"]) is int \
+            and snap["direction"] in (1, -1) else 0
+        text = c.get("narrative") if type(c) is dict else None
+        words = {w.strip(":,.;()[]").upper()
+                 for w in text.split()} \
+            if type(text) is str else set()
+        wick = _num(sweep.get("wick")) \
+            if type(sweep) is dict else None
+        edge = _num(sweep.get("edge")) \
+            if type(sweep) is dict else None
+        sweep_dir = sweep.get("direction") \
+            if type(sweep) is dict else None
+        sweep_ok = type(sweep) is dict and bool(sweep) and (
+            sweep_dir is None
+            or (type(sweep_dir) is int and sweep_dir == d)) and (
+            (wick is None and edge is None
+             and sweep_dir is not None)
+            or (wick is not None and edge is not None
+                and entry is not None
+                and entry * 0.9 <= wick <= entry * 1.1
+                and entry * 0.9 <= edge <= entry * 1.1
+                and (edge - wick) * d > 0))
+        if not facts_secret_free(c) or d == 0 \
+                or type(c.get("narrative_state")) is not int \
                 or c.get("narrative_state") != ENTRY \
-                or type(c.get("narrative")) is not str \
-                or secret_text(c.get("narrative")) \
+                or type(text) is not str or secret_text(text) \
+                or "ENTRY" not in words \
+                or ("SHORT" if d == 1 else "LONG") in words \
                 or level is None or entry is None \
-                or not entry * 0.5 <= level <= entry * 2.0 \
-                or type(sweep) is not dict \
-                or not ((sweep.get("direction")
-                         == snap["direction"])
-                        or ((_num(sweep.get("wick")) or 0) > 0
-                            and entry * 0.5
-                            <= (_num(sweep.get("edge")) or 0)
-                            <= entry * 2.0)) \
+                or not entry * 0.9 <= level <= entry * 1.1 \
+                or not sweep_ok \
                 or type(disp) is not dict \
                 or disp.get("valid") is not True \
                 or _num(disp.get("move_atr")) is None \
-                or not 0.0 <= _num(disp.get("move_atr")) <= 10.0 \
+                or not 0.0 < _num(disp.get("move_atr")) <= 10.0 \
                 or type(confirm) is not dict \
                 or confirm.get("decision") not in (
                     "confirm", "wait_retracement",

@@ -89,6 +89,7 @@ import pandas as pd
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import sound_ohlc_frame
+from goldenswing.playbooks.common import _float_array
 from goldenswing.playbooks.market_maker import Context, Pool, stats
 from goldenswing.playbooks.owner_method import Trigger
 from goldenswing.playbooks.signal_sanity import clean_text
@@ -110,14 +111,20 @@ def _exact_dir(value) -> int:
     # direction 2 / fabricated prices past this gate.
     if type(value) not in _EXACT_NUMBERS:
         return 0
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return 0
     return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value) -> float | None:
     if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
     return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
         else None
 
@@ -190,7 +197,8 @@ def _dedupe_triggers(triggers, n: int, closes=None):
             continue
         # Kind is a label, not identity: the same geometry
         # respelled is one vote (play6b).
-        key = (tr.index, tr.direction, tr.stop, tr.target)
+        key = (tr.index, tr.direction, tr.entry, tr.stop,
+               tr.target)
         if key in seen:
             continue
         seen.add(key)
@@ -239,12 +247,16 @@ def _snapshot_ctx(m15, ctx):
         arrays = {}
         for name, raw in (("bias", bias_raw),
                           ("bias_htf", bias_htf_raw)):
+            if isinstance(raw, np.ma.MaskedArray):
+                return None
             a = np.asarray(raw)
             if a.shape != (n,) or a.dtype == bool \
                     or not np.issubdtype(a.dtype, np.integer) \
                     or not set(np.unique(a).tolist()) <= {-1, 0, 1}:
                 return None
             arrays[name] = np.array(a, dtype=int, copy=True)
+        if isinstance(keylevel_raw, np.ma.MaskedArray):
+            return None
         kl = np.asarray(keylevel_raw)
         if kl.shape != (n,) or kl.dtype != bool:
             return None
@@ -267,8 +279,10 @@ def _snapshot_ctx(m15, ctx):
         if mid_raw is None:
             mid = None
         else:
-            mid = np.asarray(mid_raw, dtype=float)
-            if mid.shape != (n,) or np.isinf(mid).any():
+            mid = _float_array(mid_raw)
+            if mid is None or mid.shape != (n,) \
+                    or np.isinf(mid).any() \
+                    or (np.isfinite(mid) & (mid <= 0)).any():
                 return None
             mid = np.array(mid, dtype=float, copy=True)
         return Context(
@@ -276,7 +290,9 @@ def _snapshot_ctx(m15, ctx):
             keylevel=np.array(kl, dtype=bool, copy=True),
             struct={}, bos_by_bar=bos, dealing_mid=mid,
             bias_htf=arrays["bias_htf"])
-    except (TypeError, AttributeError, ValueError):
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil ctx absent
         return None
 
 
@@ -312,6 +328,11 @@ def confirm_event(df: pd.DataFrame, k: int, d: int) -> str | None:
 
 
 def _confirm_arrays(o, h, lo, c, k: int, d: int) -> str | None:
+    o, h, lo, c = (_float_array(o), _float_array(h),
+                   _float_array(lo), _float_array(c))
+    if o is None or h is None or lo is None or c is None \
+            or not len(o) == len(h) == len(lo) == len(c):
+        return None
     d = _exact_dir(d)
     if d == 0 or type(k) not in _EXACT_INTS \
             or int(k) < 2 or int(k) >= len(c) \
@@ -319,7 +340,9 @@ def _confirm_arrays(o, h, lo, c, k: int, d: int) -> str | None:
                 [o[k], h[k], lo[k], c[k], o[k - 1], h[k - 1],
                  lo[k - 1], c[k - 1], o[k - 2], h[k - 2],
                  lo[k - 2], c[k - 2]]).all() \
-            or h[k] < lo[k]:
+            or h[k] < lo[k] or h[k - 1] < lo[k - 1] \
+            or h[k - 2] < lo[k - 2] \
+            or min(o[k], h[k], lo[k], c[k]) <= 0:
         return None
     body = abs(c[k] - o[k]); rng = max(h[k] - lo[k], 1e-12)
     if d > 0:

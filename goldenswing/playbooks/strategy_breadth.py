@@ -48,6 +48,7 @@ import pandas as pd
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import sound_ohlc_frame
+from goldenswing.playbooks.common import _float_array
 from goldenswing.playbooks.market_maker import asof_series, stats
 from goldenswing.playbooks.owner_method import bos_events, direction_series, swings
 from goldenswing.playbooks.signal_sanity import clean_text
@@ -68,15 +69,21 @@ def _exact_dir(value) -> int:
     # declared, exactly as base._exact_direction refuses.
     if type(value) not in _EXACT_NUMBERS:
         return 0
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return 0
     return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value) -> float | None:
     if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
-    return out if math.isfinite(out) and out > 0 else None
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) and 0 < out <= 10 ** 7 else None
 
 
 _TF_MIN = MappingProxyType(
@@ -138,14 +145,34 @@ def _asof_age_ok(htf, tf: str, times) -> np.ndarray:
 
 
 def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
+    """Load one MT5 export CSV from ``root``.
+
+    Round11: a URL root fetched remote content, ``~other``
+    expanded into another home, and a symlinked CSV escaped
+    the root entirely.  The file must resolve inside the
+    resolved root, and its content must be a sound frame on
+    the labelled clock before any consumer sees it.
+    """
     if type(tf) is not str or tf not in _TF_MIN \
             or type(root) is not str or not root \
-            or any(ord(ch) < 32 for ch in root) \
+            or len(root) > 512 \
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in root) \
+            or "://" in root \
             or ".." in root.replace("\\", "/").split("/"):
         raise ValueError("unknown timeframe or root")
     import os
-    p = os.path.expanduser(f"{root}/mt5-{tf}-20251201-20261211.csv")
-    df = pd.read_csv(p, parse_dates=["time"])
+    from pathlib import Path
+    expanded = os.path.expanduser(root)
+    if expanded == root and root.startswith("~"):
+        raise ValueError("unknown timeframe or root")
+    root_path = Path(expanded).resolve()
+    p = root_path / f"mt5-{tf}-20251201-20261211.csv"
+    resolved = p.resolve()
+    if resolved.parent != root_path or not resolved.is_file():
+        raise ValueError("export file escapes root")
+    df = pd.read_csv(resolved, parse_dates=["time"])
+    if not _frame_ok(df, tf):
+        raise ValueError("export frame is not sound OHLC")
     return df
 
 
@@ -175,6 +202,8 @@ def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
     target = entry + d * rr * risk
     cost = spread / risk
     for j in range(i + 1, min(len(df), i + 1 + timeout)):
+        if not 0.5 * entry <= o[j] <= 2.0 * entry:
+            return None  # foreign-scale gap bar (round11)
         if d > 0:
             if lo[j] <= stop:
                 return (min(float(o[j]), stop) - entry) / risk - cost
@@ -185,7 +214,11 @@ def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
                 return (entry - max(float(o[j]), stop)) / risk - cost
             if lo[j] <= target:
                 return rr - cost
-    j = min(len(df) - 1, i + timeout)
+    if i + timeout >= len(df):
+        # Truncated horizon is unmeasured, never a booked
+        # timeout R at data end (round11).
+        return None
+    j = i + timeout
     return d * (c[j] - entry) / risk - cost
 
 
@@ -206,7 +239,7 @@ def run_trades(df, trades, timeout=96):
         except (TypeError, ValueError):
             continue
         if type(i) not in _EXACT_INTS \
-                or type(tag) is not str \
+                or not clean_text(tag) \
                 or _exact_dir(d) == 0 \
                 or _finite_pos(stop) is None:
             continue
@@ -432,13 +465,19 @@ def candle_pattern(df, k, d):
 
 
 def _pattern_arrays(o, h, lo, c, k, d):
-    if _exact_dir(d) == 0 or type(k) is not int \
+    o, h, lo, c = (_float_array(o), _float_array(h),
+                   _float_array(lo), _float_array(c))
+    if o is None or h is None or lo is None or c is None \
+            or not len(o) == len(h) == len(lo) == len(c) \
+            or _exact_dir(d) == 0 or type(k) is not int \
             or k < 3 or k >= len(c) \
             or not np.isfinite(
                 [o[k], h[k], lo[k], c[k], o[k - 1], h[k - 1],
                  lo[k - 1], c[k - 1], o[k - 2], h[k - 2],
                  lo[k - 2], c[k - 2]]).all() \
-            or h[k] < lo[k] or h[k - 1] < lo[k - 1]:
+            or h[k] < lo[k] or h[k - 1] < lo[k - 1] \
+            or h[k - 2] < lo[k - 2] \
+            or min(o[k], h[k], lo[k], c[k]) <= 0:
         return None
     body = abs(c[k] - o[k]); rng = max(h[k] - lo[k], 1e-12)
     up_wick = h[k] - max(o[k], c[k]); dn_wick = min(o[k], c[k]) - lo[k]

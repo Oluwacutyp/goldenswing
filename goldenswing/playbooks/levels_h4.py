@@ -708,12 +708,13 @@ class LevelsH4SupBuyPlaybook(Playbook):
         raw = state.get("signalled", [])
         self._signalled = set()
         if isinstance(raw, (list, tuple)):
-            for entry in raw[:100000]:
+            for entry in raw[-100000:]:
                 if isinstance(entry, (list, tuple)) \
                         and len(entry) == 2:
                     price = fin_pos(entry[0])
                     bar = bar_index(entry[1])
-                    if price is not None and bar is not None:
+                    if price is not None and bar is not None \
+                            and bar <= self._processed:
                         self._signalled.add((price, bar))
         # {} means RESET (fresh load / rebase fast-forward): build
         # a FRESH engine, never keep stale streaming state.
@@ -722,7 +723,7 @@ class LevelsH4SupBuyPlaybook(Playbook):
                           ("broken", _Broken)):
             raw = state.get(attr, [])
             setattr(self._qm_engine, attr,
-                    [r for r in map(cls.from_dict, raw)
+                    [r for r in map(cls.from_dict, raw[-100_000:])
                      if r is not None]
                     if isinstance(raw, (list, tuple)) else [])
         _prune_restored(self._qm_engine, self._processed,
@@ -733,7 +734,7 @@ class LevelsH4SupBuyPlaybook(Playbook):
         # is forged state (play7b).
         prev, seen_prev = [], set()
         if isinstance(raw, (list, tuple)):
-            for r in map(_touch_from_dict, raw[:1000]):
+            for r in map(_touch_from_dict, raw[-1000:]):
                 if r is None \
                         or r.touch_index != self._processed:
                     continue

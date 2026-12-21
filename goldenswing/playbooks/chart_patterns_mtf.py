@@ -44,6 +44,7 @@ import pandas as pd
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import sound_ohlc_frame
+from goldenswing.playbooks.common import _float_array
 from goldenswing.playbooks.market_maker import DUR
 from goldenswing.playbooks.owner_method import direction_series, swings
 from goldenswing.playbooks.strategy_breadth import _pattern_arrays
@@ -90,11 +91,17 @@ def _frame_ok(df, tf: str) -> bool:
     daily bars as closed (lookahead, play5b audit)."""
     if type(tf) is not str or tf not in DUR \
             or not sound_ohlc_frame(df) or len(df) < 3 \
-            or "time" not in df:
+            or list(df.columns).count("time") != 1 \
+            or not pd.api.types.is_datetime64_any_dtype(
+                df["time"]):
+        # String/epoch clocks parse into another era
+        # (round11, sibling _frame_ok contract).
         return False
-    times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True)) \
-        if not pd.api.types.is_datetime64_any_dtype(df["time"]) \
-        else pd.DatetimeIndex(df["time"])
+    times = pd.DatetimeIndex(df["time"])
+    if isinstance(df.index, pd.DatetimeIndex) and (
+            (df.index.tz is None) != (times.tz is None)
+            or not (df.index.asi8 == times.asi8).all()):
+        return False
     if times.hasnans or not times.is_monotonic_increasing \
             or times.has_duplicates:
         return False
@@ -121,6 +128,16 @@ def bias_series(df, tf, bias_df):
             n = 0
         return np.full(n if type(n) is int and n >= 0 else 0,
                        np.nan)
+    # Same instrument scale + same clock awareness, or the
+    # bias votes from a foreign chart (round11).
+    if (pd.DatetimeIndex(df["time"]).tz is None) != (
+            pd.DatetimeIndex(bias_df["time"]).tz is None):
+        return np.full(len(df), np.nan)
+    med = float(np.median(df["close"].to_numpy(float)))
+    bias_med = float(np.median(bias_df["close"].to_numpy(float)))
+    if not (np.isfinite(med) and np.isfinite(bias_med)
+            and med > 0 and 0.5 * med <= bias_med <= 2.0 * med):
+        return np.full(len(df), np.nan)
     values = direction_series(bias_df).astype(float)
     end = (bias_df["time"]
            + pd.Timedelta(minutes=DUR[BIAS_TF[tf]])).to_numpy()
@@ -137,8 +154,14 @@ def bias_series(df, tf, bias_df):
 def _rounding_arrays(c, h, w=48):
     """Per decision bar i: (coef0, ss, bottom_j, rim, depth) for
     the quadratic U over c[i-w:i]; NaN where undefined."""
+    c, h = _float_array(c), _float_array(h)
+    if c is None or h is None or len(c) != len(h):
+        size = len(c) if c is not None else 0
+        nan = np.full(size, np.nan)
+        return nan, nan.copy(), np.full(size, -1), \
+            nan.copy(), nan.copy()
     n = len(c)
-    if isinstance(w, bool) or not isinstance(w, int) or w < 3:
+    if type(w) is not int or not 3 <= w <= 100_000:
         w = 48
     coef0 = np.full(n, np.nan); ss = np.full(n, np.nan)
     bottom = np.full(n, -1); rim = np.full(n, np.nan)
@@ -169,8 +192,12 @@ def _rounding_arrays(c, h, w=48):
 
 def _rectangle_arrays(h, lo, w=32):
     """Per decision bar i: (top, bot) percentiles of h/lo[i-w:i]."""
+    h, lo = _float_array(h), _float_array(lo)
+    if h is None or lo is None or len(h) != len(lo):
+        size = len(h) if h is not None else 0
+        return np.full(size, np.nan), np.full(size, np.nan)
     n = len(h)
-    if isinstance(w, bool) or not isinstance(w, int) or w < 3:
+    if type(w) is not int or not 3 <= w <= 100_000:
         w = 32
     top = np.full(n, np.nan); bot = np.full(n, np.nan)
     if n <= w:

@@ -46,6 +46,7 @@ import pandas as pd
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import sound_ohlc_frame
+from goldenswing.playbooks.common import _float_array
 
 SPREAD_GOLD = 0.24
 
@@ -64,14 +65,20 @@ def _exact_dir(value) -> int:
     # minted a price.  Decimal/Fraction dress is not declared.
     if type(value) not in _EXACT_NUMBERS:
         return 0
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return 0
     return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value) -> float | None:
     if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
     return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
         else None
 
@@ -128,12 +135,18 @@ class Trigger:
 
 
 def sma(x: np.ndarray, n: int) -> np.ndarray:
-    try:
-        x = np.asarray(x, dtype=float)
-    except (TypeError, ValueError):
-        return np.full(0, np.nan)
-    if x.ndim != 1:
-        return np.full(0, np.nan)
+    # Exact numeric bars only (round11): string/masked/lying
+    # bars coerced into a direction read.
+    arr = _float_array(x)
+    if arr is None:
+        try:
+            size = len(x)
+        except Exception:  # noqa: BLE001 - junk absent
+            size = 0
+        return np.full(size if type(size) is int
+                       and 0 <= size <= 10_000_000 else 0,
+                       np.nan)
+    x = arr
     out = np.full(len(x), np.nan)
     if type(n) not in _EXACT_INTS or not 1 <= int(n) <= 100_000:
         return out
@@ -177,14 +190,9 @@ def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
     right bars — evaluated as shifted-array masks.  Exact float
     comparisons, no arithmetic, so the swing set is bit-identical.
     """
-    if isinstance(high, (str, bytes)) or isinstance(low, (str, bytes)):
-        return []
-    try:
-        high = np.asarray(high, dtype=float)
-        low = np.asarray(low, dtype=float)
-    except (TypeError, ValueError):
-        return []
-    if high.ndim != 1 or low.ndim != 1:
+    high = _float_array(high)
+    low = _float_array(low)
+    if high is None or low is None:
         return []
     n = len(high)
     if n != len(low) or type(w) not in _EXACT_INTS \
@@ -195,8 +203,8 @@ def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
     core_l = low[w:n - w]
     # Degenerate bars mint nothing (centre + confirmation window
     # finite positive), same seam as every swing detector.
-    hi_ok = np.isfinite(core_h) & (core_h > 0)
-    lo_ok = np.isfinite(core_l) & (core_l > 0)
+    hi_ok = np.isfinite(core_h) & (core_h > 0) & (core_h >= core_l)
+    lo_ok = np.isfinite(core_l) & (core_l > 0) & (core_h >= core_l)
     for k in range(1, w + 1):
         hi_ok &= core_h > high[w - k:n - w - k]
         hi_ok &= core_h >= high[w + k:n - w + k]
@@ -210,6 +218,12 @@ def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
             & (low[w - k:n - w - k] > 0)
         lo_ok &= np.isfinite(low[w + k:n - w + k]) \
             & (low[w + k:n - w + k] > 0)
+        # An inverted neighbour bar is an impossible window:
+        # no swing mints from it (round11).
+        hi_ok &= high[w - k:n - w - k] >= low[w - k:n - w - k]
+        hi_ok &= high[w + k:n - w + k] >= low[w + k:n - w + k]
+        lo_ok &= high[w - k:n - w - k] >= low[w - k:n - w - k]
+        lo_ok &= high[w + k:n - w + k] >= low[w + k:n - w + k]
     out = []
     hi_idx = np.flatnonzero(hi_ok) + w
     lo_idx = np.flatnonzero(lo_ok) + w
@@ -355,6 +369,10 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
     cost_r = spread / risk
     end = min(len(df), t.index + 1 + timeout)
     for j in range(t.index + 1, end):
+        if not 0.5 * t.entry <= o[j] <= 2.0 * t.entry:
+            # A foreign-scale gap bar (gold entry, FX open)
+            # booked hundreds of R (round11): unmeasured.
+            return None
         if t.direction > 0:
             if lo[j] <= t.stop:
                 fill = min(float(o[j]), t.stop)  # gap fills at open

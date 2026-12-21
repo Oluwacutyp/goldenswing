@@ -743,7 +743,7 @@ class FVGEdgeM15Playbook(Playbook):
         # neighbours survive.
         m = _EdgeMachine(start=0)
         by_mid: dict[int, _Zone] = {}
-        for zd in zones_data:
+        for zd in zones_data[-1000:]:
             if not isinstance(zd, dict):
                 continue
             mid = bar_index(zd.get("mid_idx"))
@@ -754,6 +754,8 @@ class FVGEdgeM15Playbook(Playbook):
             if mid is None or mid > self._processed or d == 0 \
                     or top is None or bottom is None \
                     or not top - bottom > top * 1e-9 \
+                    or top - bottom > top * 0.05 \
+                    or bottom < top * 0.5 \
                     or time_s is None or time_s < 0 \
                     or type(zd.get("order_placed")) is not bool \
                     or type(zd.get("mitigated")) is not bool \
