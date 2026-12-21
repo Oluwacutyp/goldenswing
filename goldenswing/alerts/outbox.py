@@ -457,7 +457,7 @@ _SECRET_SHAPE_RE = re.compile(
 # those three chars void the prefilter.
 _SECRET_SHAPE_TRIGGERS = (
     "tok", "t0k", "api", "secr", "s3cr", "private", "sess",
-    "s3ss", "phrase", "uth", "pass", "ssw", "credential",
+    "s3ss", "phrase", "uth", "pass", "ssw", "credential", "mnem",
     "kie", "otp", "totp", "iban", "cvv", "sid", "jwt",
     "pwd", "bearer", "basic", "digest", "ghp_", "gho_",
     "ghu_", "ghs_", "ghr_", "github_pat_", "sk-", "xox",

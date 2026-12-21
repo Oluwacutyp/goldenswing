@@ -771,6 +771,27 @@ class ChartRead:
             # is an honest hand read and stays).
             self.vah = self.val = None
         self.zones = _clean_zones(self.zones)
+        # Crossed structure judged before the foreign-scale
+        # filter below (chart8c): that filter anchors on the
+        # median claimed price, so foreign poc/vah/val beside
+        # a foreign swing dropped the honest gold lows and
+        # left the foreign swing standing as measured, the
+        # incoherence masked.  Only in-frame swings count --
+        # out-of-frame indices are dropped below, as before.
+        _bc = _exact_count(self.bars_count, 0, _MAX_BARS) or 0
+        _eh = [(i, p) for i, p in self.swings_high
+               if _bc and i < _bc]
+        _el = [(i, p) for i, p in self.swings_low
+               if _bc and i < _bc]
+        _crossed = bool(
+            _eh and _el and max(p for _, p in _eh) <= min(
+                p for _, p in _el))
+        if self.trendline_high and self.trendline_low \
+                and _bc and self.trendline_high[1][0] < _bc \
+                and self.trendline_low[1][0] < _bc and max(
+                    p for _, p in self.trendline_high) <= min(
+                    p for _, p in self.trendline_low):
+            _crossed = True
         # Foreign scale beside honest (chart10a): a 1.08 swing
         # beside 2010 gold swings is another instrument's
         # geometry; anchor on the median claimed price.
@@ -856,7 +877,7 @@ class ChartRead:
         # crossed) are incoherent structure: every price field
         # measured beside them is untrusted, however mutually
         # consistent at a foreign scale (chart8c).
-        _incoherent = bool(
+        _incoherent = _crossed or bool(
             self.swings_high and self.swings_low and max(
                 p for _, p in self.swings_high) <= min(
                 p for _, p in self.swings_low))

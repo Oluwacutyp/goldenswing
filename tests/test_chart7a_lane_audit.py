@@ -114,8 +114,10 @@ def test_chart_text_redacts_secrets_everywhere():
         assert SECRET not in mod._text(f"token={SECRET}", 512)
         assert SECRET not in mod._text(f"Bearer {SECRET}", 512)
     assert SECRET not in tiles._text(f"token={SECRET}")
-    # tiles canonicalizes homoglyphs like the other surfaces
-    assert tiles._text("ЕNTRY ТAKE") == "ENTRY TAKE"
+    # tiles canonicalizes homoglyphs like the other surfaces;
+    # homoglyph TAKE scrubs as the claim word it is (chart10)
+    assert tiles._text("ЕNTRY ТARGET") == "ENTRY TARGET"
+    assert tiles._text("ТAKE") == ""
     assert E._text("ENTRY 2,010.0", 64) == "ENTRY 2,010.0"
 
 

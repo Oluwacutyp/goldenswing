@@ -327,10 +327,17 @@ def _walk_frame(n, freq, start=3672.0, vol=0.003, seed=7):
     rng = np.random.default_rng(seed)
     rets = rng.normal(0.0, vol, size=n)
     close = start * np.exp(np.cumsum(rets))
-    high = close * (1 + np.abs(rng.normal(0, vol * 0.5, size=n)))
-    low = close * (1 - np.abs(rng.normal(0, vol * 0.5, size=n)))
     open_ = np.roll(close, 1)
     open_[0] = close[0]
+    # Coherent bars: the range contains open and close.  The old
+    # range-around-close-only shape put the open outside
+    # [low, high] on most bars — geometrically impossible bars
+    # the reader ATR (round11) masks whole, so ATR stayed 0
+    # past bar 200 and every resolved horizon read void.
+    high = np.maximum(open_, close) * (
+        1 + np.abs(rng.normal(0, vol * 0.5, size=n)))
+    low = np.minimum(open_, close) * (
+        1 - np.abs(rng.normal(0, vol * 0.5, size=n)))
     idx = pd.date_range("2025-01-01", periods=n, freq=freq, tz="UTC")
     return pd.DataFrame(
         {"open": open_, "high": high, "low": low, "close": close},

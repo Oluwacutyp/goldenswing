@@ -95,8 +95,11 @@ def test_mpl_patch_angle_and_color_geometry_refused():
 # ----------------------------------------------------------------- engine
 def test_homoglyph_respellings_canonicalize():
     for mod in (E, A, S):
-        # Cyrillic IE/TE are not a second ENTRY/TAKE label
-        assert mod._text("ЕNTRY ТAKE", 64) == "ENTRY TAKE"
+        # Cyrillic IE/TE are not a second ENTRY/TARGET label;
+        # a homoglyph TAKE canonicalizes then scrubs as the
+        # claim word it is (chart10), never a second label
+        assert mod._text("ЕNTRY ТARGET", 64) == "ENTRY TARGET"
+        assert mod._text("ТAKE", 64) == ""
 
 
 def test_features_misaligned_or_negative_never_crash_or_draw():

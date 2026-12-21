@@ -247,9 +247,15 @@ def test_signal_view_exact_direction_prices_fib_zone_order_spans():
                       {"level": 3710, "side": "support"}]))
     assert p["fib"]["range"] == [3600.0, 3800.0]
     assert p["fib"]["ote"] == [3720.0, 3750.0]
-    assert p["fib"]["levels"] == [[0.5, 3700.0], [0.786, 3740.0]]
+    # 0.5 claimed at two prices: dissent poisons the level,
+    # first-wins would hide the twin (chart10b)
+    assert p["fib"]["levels"] == [[0.786, 3740.0]]
     assert p["zone"]["top"] == 3720.0 and p["zone"]["bottom"] == 3680.0
     assert [z["level"] for z in p["nearby"]] == [3710.0]
+    # honest reversed ladder still sorts by fraction
+    p = payload(view_html(
+        fib_levels=[[0.786, 3740], [0.5, 3700]]))
+    assert p["fib"]["levels"] == [[0.5, 3700.0], [0.786, 3740.0]]
     # spans align to cleaned bars: corrupt first bars dropped
     f = frame()
     f.loc[f.index[:5], "close"] = np.nan

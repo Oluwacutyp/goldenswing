@@ -4,7 +4,10 @@ closed bars on the same real ticks (gs-core port, audit standard).
 Reads the vendored real-tick excerpt (first 4h of the MT5 tick export,
 2026-10-14), builds closed M1 bars in Python, aggregates to H2/M3 with
 the repo's own ``_aggregate``, runs the Rust replay with ``--bars-out``,
-and asserts exact OHLC + volume agreement on every closed M1/M3/H2 bar.
+and asserts exact OHLC + volume agreement on every closed M1/M3 bar
+and every H2 bar Python's coverage gate admits (the fixture's first,
+edge-truncated H2 bucket is refused by Python and closed partial by
+Rust — that admission difference is pinned, not papered over).
 
 The Rust binary is built on demand (``cargo build --release``) when it
 is absent; the test skips only when no Rust toolchain is available AND
@@ -120,15 +123,34 @@ def test_python_m1_h2_m3_matches_rust(tmp_path):
     as_of = pd.Timestamp(last_ts)
     h2 = _aggregate(m1, "2h", 120, as_of)
     m3 = _aggregate(m1, "3min", 3, as_of)
-    # The window must actually exercise the aggregation: 2 closed H2
-    # bars and dozens of M3 bars, or the test proves nothing.
-    assert len(h2) == 2, len(h2)
+    # The window must actually exercise the aggregation: dozens of
+    # M3 bars and a fully covered H2 bar, or the test proves
+    # nothing.  The fixture starts 02:24, so the 02:00 H2 bucket
+    # holds 96/120 M1 bars with its first bar 24 minutes into the
+    # window — past the eighth-of-window edge (15 min) the Python
+    # coverage gate allows (reader11c edge truncation, pinned in
+    # test_reader11c_lane_audit).  Python therefore admits only
+    # the fully covered 04:00 H2 bar; Rust closes partial buckets
+    # (engine gap_closes_partial_bucket) and also emits 02:00.
+    # Admission differs by design; OHLC on admitted bars must not.
+    assert len(h2) == 1, len(h2)
+    assert h2.index[0] == pd.Timestamp(
+        "2026-10-14 04:00:00", tz="UTC")
     assert len(m3) >= 40, len(m3)
     assert len(m1) >= 200, len(m1)
 
     rust = _rust_bars(_rust_binary(), FIXTURE, tmp_path / "bars.csv")
-    for tf, py in (("M1", m1), ("M3", m3), ("H2", h2)):
+    for tf, py in (("M1", m1), ("M3", m3)):
         got = rust.get(tf, [])
         want = _py_bars(py)
         assert len(got) == len(want), (tf, len(got), len(want))
         assert got == want, tf
+    got_h2 = rust.get("H2", [])
+    want_h2 = _py_bars(h2)
+    # Exactly one extra Rust bar: the edge-truncated 02:00 bucket
+    # Python refuses.  Every admitted bar matches exactly.
+    assert len(got_h2) == len(want_h2) + 1, (
+        len(got_h2), len(want_h2))
+    assert got_h2[0][0] == int(pd.Timestamp(
+        "2026-10-14 02:00:00", tz="UTC").timestamp())
+    assert got_h2[1:] == want_h2
