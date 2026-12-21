@@ -25,16 +25,26 @@ def test_gap_stop_fills_at_open_every_simulator():
     assert om_sim(DF, TRIG)["r"] == LIVE_R
     assert sb_sim(DF, 0, 1, 190.0) == LIVE_R
     # Producer-coherent signal: components sum to the score,
-    # grade is the score's own grade.
+    # grade is the score's own grade, and the index sits past
+    # detect()'s 300-bar warmup (simulate() books no R for a
+    # pre-warmup/forged index — round11, pinned in
+    # test_play11b_audit).  Same geometry as DF, replayed on a
+    # warmup-length frame: 301 flat bars at the entry, then
+    # the identical gap bar.
+    warm = pd.DataFrame({
+        "open": [200.0] * 301 + [180.0],
+        "high": [200.0] * 301 + [185.0],
+        "low": [200.0] * 301 + [175.0],
+        "close": [200.0] * 301 + [182.0]})
     sig = ReclaimSignal(
-        index=0, direction=1, entry=200.0, stop=190.0,
+        index=300, direction=1, entry=200.0, stop=190.0,
         target=220.0, level=195.0, extreme=189.0,
         score=100.0, grade="A+",
         components={"depth": 15.0, "reclaim_close": 20.0,
                     "wick": 15.0, "freshness": 10.0,
                     "relvol": 10.0, "displacement": 15.0,
                     "condition": 10.0, "cleanliness": 5.0})
-    assert sw_sim(DF, sig) == LIVE_R
+    assert sw_sim(warm, sig) == LIVE_R
     out = simulate_ladder(DF.high.to_numpy(float),
                           DF.low.to_numpy(float),
                           DF.close.to_numpy(float), TRIG, 230.0,

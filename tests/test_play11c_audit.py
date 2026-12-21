@@ -78,7 +78,11 @@ from goldenswing.playbooks import (
 from goldenswing.playbooks import (
     vol_expansion as VE,
 )
-from goldenswing.playbooks.base import canonical_instrument, sound_ohlc_frame
+from goldenswing.playbooks.base import (
+    canonical_instrument,
+    sound_ohlc_frame,
+    without_junk_aux,
+)
 from goldenswing.playbooks.owner_method import Trigger
 
 HUGE = 10 ** 400
@@ -358,6 +362,30 @@ def test_sound_frame_respelled_twin_and_aux():
     df["spread"] = -1.0
     assert sound_ohlc_frame(df) is False
     assert sound_ohlc_frame(frame(10)) is True
+    # Junk aux composed: neutralised to the all-NaN absent
+    # marker, the sound chart survives (battery69: round11's
+    # finite-aux check refused the marker itself, so _norm
+    # returned None and _prep_frame crashed).  Direct gates
+    # stay shut: inf/partial-NaN aux is refused whole, and
+    # present-but-junk never reads as a dropped column.
+    for junk in ("x", -5.0, np.inf, np.nan):
+        df = frame(10)
+        df["tick_volume"] = junk
+        out = without_junk_aux(df)
+        assert "tick_volume" in out.columns
+        assert out["tick_volume"].isna().all()
+        assert sound_ohlc_frame(out) is True
+    df = frame(10)
+    df["tick_volume"] = np.inf
+    assert sound_ohlc_frame(df) is False
+    df = frame(10)
+    df["tick_volume"] = 100.0
+    df.loc[df.index[3], "tick_volume"] = np.nan
+    assert sound_ohlc_frame(df) is False
+    assert sound_ohlc_frame(without_junk_aux(df)) is True
+    df = frame(10)
+    df["tick_volume"] = np.nan
+    assert sound_ohlc_frame(df) is True  # absent marker
 
 
 # -- loader: root escape / URL / symlink ------------------------------

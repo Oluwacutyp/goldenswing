@@ -258,9 +258,14 @@ def test_range_upto_causal_cut_ignores_future_h4():
     h4 = _h4_of(h1)
     future_idx = pd.date_range(h1.index[-1] + pd.Timedelta(hours=4),
                                 periods=4, freq="4h", tz="UTC")
+    # OHLC only, matching _h4_of's columns: carrying extra aux
+    # columns (volume/spread) the base H4 lacks makes concat
+    # mint NaN aux on every real bar, and the threaded-frame
+    # seam then refuses the whole frame as unsound (round11
+    # aux guard) before the causal cut is ever reached — the
+    # pin below is about the cut, not about corrupt aux.
     future = pd.DataFrame({"open": 5000.0, "high": 5100.0, "low": 4900.0,
-                           "close": 5000.0, "volume": 100,
-                           "real_volume": 0, "spread": 30},
+                           "close": 5000.0},
                           index=future_idx)
     h4_future = pd.concat([h4, future])
     pb = RangeSweepReclaimPlaybook()

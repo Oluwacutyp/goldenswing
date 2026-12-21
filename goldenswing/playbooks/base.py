@@ -731,26 +731,49 @@ def sound_spread(value, default: float = 0.24) -> float:
 
 def without_junk_aux(df):
     """Frame with junk aux columns (volume/tick_volume/spread
-    of text/bool/complex dtype) neutralised to NaN: junk aux
-    is absent aux, never a reason to idle every playbook on
-    a sound OHLC chart, and never fabricated unit volume
-    either (round8 merge: slice A refused the frame, slice B
-    treated junk volume as absent — composed, the chart
-    survives and volume consumers refuse on non-finite)."""
+    of text/bool/complex dtype, or numeric aux carrying any
+    non-finite or negative value) neutralised to all-NaN:
+    junk aux is absent aux, never a reason to idle every
+    playbook on a sound OHLC chart, and never fabricated
+    unit volume either (round8 merge: slice A refused the
+    frame, slice B treated junk volume as absent —
+    composed, the chart survives and volume consumers
+    refuse on non-finite).  The all-NaN column is the
+    absent marker: dropping it would be indistinguishable
+    from a genuinely absent column, whose consumers fall
+    back to unit volume.  One corrupt value poisons the
+    whole aux series — a partial series is not evidence."""
     if type(df) is not pd.DataFrame:
         return df
     cols = list(df.columns)
     junk = []
     for aux in ("volume", "tick_volume", "spread"):
-        if cols.count(aux) == 1:
-            dtype = df[aux].dtype
-            if isinstance(dtype, np.dtype):
-                if dtype.kind not in "fiu":
-                    junk.append(aux)
-            elif pd.api.types.is_bool_dtype(dtype) \
-                    or pd.api.types.is_complex_dtype(dtype) \
-                    or not pd.api.types.is_numeric_dtype(dtype):
+        if cols.count(aux) != 1:
+            continue
+        dtype = df[aux].dtype
+        if isinstance(dtype, np.dtype):
+            if dtype.kind not in "fiu":
                 junk.append(aux)
+                continue
+            if dtype.kind == "u":
+                continue  # unsigned: finite, never negative
+        elif pd.api.types.is_bool_dtype(dtype) \
+                or pd.api.types.is_complex_dtype(dtype) \
+                or not pd.api.types.is_numeric_dtype(dtype):
+            junk.append(aux)
+            continue
+        try:
+            vals = df[aux].to_numpy(dtype=float)
+        except (TypeError, ValueError, OverflowError):
+            junk.append(aux)
+            continue
+        # Already all-NaN is the absent marker itself;
+        # anything else non-finite/negative is junk.
+        if len(vals) and not bool(
+                (np.isfinite(vals).all()
+                 and (vals >= 0).all())
+                or np.isnan(vals).all()):
+            junk.append(aux)
     if not junk:
         return df
     out = df.copy()
@@ -839,10 +862,18 @@ def sound_ohlc_frame(df) -> bool:
             except (TypeError, ValueError, OverflowError):
                 return False
             if len(aux_vals) and not bool(
-                    np.isfinite(aux_vals).all()
-                    and (aux_vals >= 0).all()):
+                    (np.isfinite(aux_vals).all()
+                     and (aux_vals >= 0).all())
+                    or np.isnan(aux_vals).all()):
                 # Negative/infinite volume or spread is corrupt
                 # aux data consumers divide by (round11).
+                # All-NaN aux is the absent marker
+                # without_junk_aux stamps on junk aux: the
+                # chart survives, volume consumers refuse on
+                # non-finite, and present-but-junk stays
+                # distinct from a genuinely absent column
+                # (whose consumers use unit volume).  Partial
+                # NaN is neither — refused whole.
                 return False
     if cols.count("time") > 1:
         # Duplicate time columns made df["time"] a DataFrame and

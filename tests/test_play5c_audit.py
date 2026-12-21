@@ -416,7 +416,12 @@ def test_sane_armed_records_still_restore():
                          "engine": {"pending": {"10": rec}}})
     assert len(turtle.export_state()["engine"]["pending"]) == 1
     judas = P.JudasSwingPlaybook()
+    # Entry is the swept Asia level, and the sweep bar closed
+    # back inside it (round11): raising sweep_level to the
+    # entry without the close/trigger left the close beyond
+    # the level, a record the producer never makes.
     rec = _armed_record(sweep_session="london", sweep_level=3700.0,
+                        sweep_close=3701.0, trigger_level=3701.0,
                         entry=3700.0, stop=3688.75,
                         invalidation=3690.0, target=3716.875)
     judas.import_state({"processed": 20,

@@ -205,18 +205,33 @@ _B90 = {k: float(FR[k].iloc[90])
         for k in ("open", "high", "low", "close")}
 _STOP90 = _B90["low"] - 0.25 * 5.0
 _TARGET90 = (C - 1) + 1.5 * ((C - 1) - _STOP90)
-_TURTLE = {"sweep_idx": 90, "direction": 1, "phase": "armed",
-           "sweep_level": C - 1, "sweep_high": _B90["high"],
-           "sweep_low": _B90["low"], "sweep_close": _B90["close"],
-           "sweep_open": _B90["open"],
-           "sweep_extreme": _B90["low"],
-           "opp_extreme": _B90["high"],
-           "trigger_level": _B90["close"],
-           "trigger_idx": 92, "confirm_idx": 94,
-           "fvg_top": C - 1, "fvg_bottom": C - 3,
-           "fvg_formed_idx": 93, "entry": C - 1, "stop": _STOP90,
-           "invalidation": C - 3, "target": _TARGET90, "atr": 5.0,
-           "expiry_bar": 106}
+# Turtle's sane chain is the frame's real short sweep at bar
+# 94 (round11 binds sweep_level to the prior 20-bar extreme
+# the producer swept: bar 90's low never swept its prior
+# extreme, so the old long fixture's invented level is a
+# forged pool now).  Trigger bar 96 closes below the sweep
+# close, confirm bar 99 trades through the sweep low, and
+# retest bar 100 touches the FVG band and holds below its
+# near (bottom) edge.  Entry is that near edge, invalidation
+# the far edge, stop sweep extreme + 0.25 ATR, target 1.5R,
+# expiry confirm + 12.
+_B94 = {k: float(FR[k].iloc[94])
+        for k in ("open", "high", "low", "close")}
+_TSTOP = _B94["high"] + 0.25 * 5.0
+_TTARGET = (C + 1) - 1.5 * (_TSTOP - (C + 1))
+_TURTLE = {"sweep_idx": 94, "direction": -1, "phase": "armed",
+           "sweep_level": float(FR.high.iloc[74:94].max()),
+           "sweep_high": _B94["high"],
+           "sweep_low": _B94["low"], "sweep_close": _B94["close"],
+           "sweep_open": _B94["open"],
+           "sweep_extreme": _B94["high"],
+           "opp_extreme": _B94["low"],
+           "trigger_level": _B94["close"],
+           "trigger_idx": 96, "confirm_idx": 99,
+           "fvg_top": C + 3, "fvg_bottom": C + 1,
+           "fvg_formed_idx": 98, "entry": C + 1, "stop": _TSTOP,
+           "invalidation": C + 3, "target": _TTARGET, "atr": 5.0,
+           "expiry_bar": 111}
 
 _JUDAS = {"sweep_idx": 90, "direction": 1, "phase": "armed",
           "sweep_level": C - 1, "sweep_high": _B90["high"],
@@ -234,9 +249,9 @@ _JUDAS = {"sweep_idx": 90, "direction": 1, "phase": "armed",
 def test_turtle_sane_restored_emits_and_passes_own_gate():
     pb = P.TurtleSoupPlaybook()
     pb.import_state({"processed": 99, "engine": {
-        "pending": {"90": dict(_TURTLE)}, "tracker": None}})
+        "pending": {"94": dict(_TURTLE)}, "tracker": None}})
     out = _live(pb)
-    assert len(out) == 1 and out[0].direction == 1
+    assert len(out) == 1 and out[0].direction == -1
     ok, reason = pb.check_live_signal(out[0], CTX, None)
     assert ok, reason
 
@@ -245,7 +260,7 @@ def test_turtle_duplicate_key_and_forged_geometry_dropped():
     # Same sweep under a mismatched second key emitted twice.
     pb = P.TurtleSoupPlaybook()
     pb.import_state({"processed": 99, "engine": {"pending": {
-        "90": dict(_TURTLE),
+        "94": dict(_TURTLE),
         "7": dict(_TURTLE, entry=C - 2, target=C + 13)},
         "tracker": None}})
     assert len(_live(pb)) == 1
@@ -257,7 +272,7 @@ def test_turtle_duplicate_key_and_forged_geometry_dropped():
                 dict(_TURTLE, expiry_bar=91)):
         pb = P.TurtleSoupPlaybook()
         pb.import_state({"processed": 99, "engine": {
-            "pending": {"90": bad}, "tracker": None}})
+            "pending": {"94": bad}, "tracker": None}})
         assert _live(pb) == [], bad
         assert pb.export_state()["engine"]["pending"] == {}
 
@@ -470,7 +485,8 @@ def _honest_fact_case(name):
         pb = getattr(P, name)()
         rec = _TURTLE if name == "TurtleSoupPlaybook" else _JUDAS
         pb.import_state({"processed": 99, "engine": {
-            "pending": {"90": dict(rec)}, "tracker": None}})
+            "pending": {str(rec["sweep_idx"]): dict(rec)},
+            "tracker": None}})
         out = _live(pb)
         assert len(out) == 1, name
         return out[0], copy.deepcopy(out[0].live_context)

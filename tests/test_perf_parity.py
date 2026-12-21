@@ -49,6 +49,16 @@ def _bars(n=600, seed=7):
     low = close - np.abs(rng.normal(0, 1.5, n))
     high[200:206] = high[200]
     low[300:306] = low[300]
+    # Ties must sit on POSSIBLE bars: clamping the opposite
+    # extreme keeps high >= low.  Unclamped, the planted high
+    # tie left bars 201/203/204/205 inverted (low > high), and
+    # swings() rightly mints nothing from an impossible window
+    # (round11, pinned in test_play11c_audit) while the plain
+    # fractal loop above still does — that divergence is the
+    # guard working, not a vectorization break.  This parity
+    # pin is vectorized-vs-loop on sound bars.
+    low[200:206] = np.minimum(low[200:206], high[200])
+    high[300:306] = np.maximum(high[300:306], low[300])
     return high, low, close
 
 
