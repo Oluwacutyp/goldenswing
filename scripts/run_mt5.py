@@ -522,6 +522,24 @@ _AUTHORITY_SYNONYMS = {
         ("GS_MT5_GO_LIVE", "GS_MT5_ALLOW_LIVE"),
         ("GS_MT5_LIVE", "GS_MT5_ALLOW_LIVE"),
         ("ALLOW_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_ENABLE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ENABLE_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("MT5_ALLOW_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_REAL_MONEY_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_GO_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ENABLE_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_AUTO_EXECUTE", "GS_AUTO_EXECUTE"),
+        ("GS_AUTOMATIC_EXECUTION", "GS_AUTO_EXECUTE"),
+        ("GS_MT5_AUTOTRADE", "GS_AUTO_EXECUTE"),
+        ("GS_AUTOSTART_ENABLE", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_ENABLE_AUTOSTART", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_AUTOSTART", "GS_AUTOSTART_SELF_INSTALL"),
         ("GS_AUTOTRADE", "GS_AUTO_EXECUTE"),
         ("GS_AUTOSTART_INSTALL", "GS_AUTOSTART_SELF_INSTALL"),
         ("GS_SELF_INSTALL_AUTOSTART",
@@ -637,8 +655,11 @@ def _value_is_loose(val, safest) -> bool:
 
 _PROFILE_ROOT_KEYS = frozenset({
     "SYSTEMROOT", "WINDIR", "APPDATA", "LOCALAPPDATA",
-    "USERPROFILE", "HOME", "TEMP", "TMP", "PROGRAMFILES",
-    "PROGRAMFILES(X86)", "PROGRAMDATA"})
+    "USERPROFILE", "HOME", "TEMP", "TMP", "TMPDIR",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
+    "ALLUSERSPROFILE", "PUBLIC", "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)", "PROGRAMW6432", "HOMEDRIVE",
+    "HOMEPATH", "SYSTEMDRIVE", "XDG_RUNTIME_DIR"})
 
 
 def _profile_root_ok(key, val) -> bool:
@@ -647,9 +668,20 @@ def _profile_root_ok(key, val) -> bool:
     TEMP redirects the child's user-site/profile/temp."""
     if type(key) is not str or type(val) is not str:
         return False
-    if _dotenv_canonical(key) not in _PROFILE_ROOT_KEYS:
+    canon = _dotenv_canonical(key)
+    if canon not in _PROFILE_ROOT_KEYS:
         return True
     text = val.strip().strip('"').strip()
+    if canon in ("HOMEDRIVE", "SYSTEMDRIVE"):
+        # A bare drive letter is the honest spelling; a
+        # relative word re-roots every profile path under it.
+        return bool(re.fullmatch(r"[A-Za-z]:", text)
+                    or re.match(r"^[A-Za-z]:[\\/]", text))
+    if canon == "HOMEPATH":
+        # Root-relative by design (under HOMEDRIVE); a plain
+        # relative/UNC/parent-escaping spelling redirects.
+        return bool(re.match(r"^\\[^\\]", text)
+                    and ".." not in re.split(r"[\\/]+", text))
     if not text or text.startswith(("\\\\", "//")):
         return False
     return bool(re.match(r"^[A-Za-z]:[\\/]", text)
@@ -2091,7 +2123,15 @@ def _write_supervisor_pid_file(pid_file: Path, run_id: str,
             # never reads it (scripts10c).
             raise ValueError(
                 f"pid file under symlinked ancestor: {pid_file}")
+        try:
+            _pst = os.lstat(pid_file.parent)
+            _parent_id = (_pst.st_dev, _pst.st_ino)
+        except OSError:
+            _parent_id = None
         pid_file.parent.mkdir(parents=True, exist_ok=True)
+        if _parent_id is None:
+            _pst = os.lstat(pid_file.parent)
+            _parent_id = (_pst.st_dev, _pst.st_ino)
         payload = json.dumps({"pid": os.getpid(), "run_id": run_id,
                               "started_at": started_iso})
         # Unique tmp: two supervisors racing a start shared one
@@ -2115,6 +2155,17 @@ def _write_supervisor_pid_file(pid_file: Path, run_id: str,
             _write_fd_all(fd, payload.encode("utf-8"))
         finally:
             os.close(fd)
+        # Ancestor-swap recheck before publish (feed11c):
+        # a journal dir swapped for a symlink/different dir
+        # after the entry check must not receive the record.
+        if _ancestor_is_symlink(Path(pid_file)) \
+                or Path(pid_file).parent.is_symlink():
+            raise ValueError(
+                f"pid file under symlinked ancestor: {pid_file}")
+        _pst = os.lstat(pid_file.parent)
+        if (_pst.st_dev, _pst.st_ino) != _parent_id:
+            raise ValueError(
+                f"pid file parent swapped: {pid_file}")
         for attempt in range(12):
             try:
                 os.replace(tmp, pid_file)
@@ -3368,6 +3419,24 @@ def _system_binary(name: str) -> str:
             # C:\Windows\..\evil disguises a different root
             # (scripts10c).
             return root + "\\" + relative
+    if os.name == "nt":
+        # feed11c: bare taskkill.exe/powershell.exe fallback
+        # resolves in the caller's directory first on
+        # Windows; ask the kernel for the real root instead.
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.GetSystemWindowsDirectoryW(
+                buf, len(buf))
+            root = buf.value.rstrip("\\/") \
+                if 0 < n < len(buf) else ""
+            if re.fullmatch(
+                    r"[A-Za-z]:\\[^\\/:*?\"<>|]+"
+                    r"(?:\\[^\\/:*?\"<>|]+)*", root) \
+                    and _validated_journal_value(root) == root:
+                return root + "\\" + relative
+        except Exception:  # noqa: BLE001,S110 - fall through
+            pass
     return stem + ".exe"
 
 
@@ -5743,7 +5812,7 @@ def _ascii_int_arg(text: str) -> int:
     value = _ascii_int_value(text)
     if value is None:
         raise argparse.ArgumentTypeError(
-            f"not an ASCII integer: {text!r}")
+            "not an ASCII integer (value redacted)")
     return value
 
 
@@ -5768,7 +5837,7 @@ def _ascii_float_arg(text: str) -> float:
     value = _ascii_float_value(text)
     if value is None:
         raise argparse.ArgumentTypeError(
-            f"not a finite ASCII decimal: {text!r}")
+            "not a finite ASCII decimal (value redacted)")
     return value
 
 

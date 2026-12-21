@@ -180,8 +180,15 @@ def _fin(value) -> float | None:
         elif isinstance(value, Fraction):
             v = (Fraction.numerator.__get__(value)
                  / Fraction.denominator.__get__(value))
+            if v == 0.0 and Fraction.numerator.__get__(value):
+                # Underflow dress (feed11a audit): a nonzero
+                # exact value below float resolution read as
+                # an honest zero volume/price claim.
+                return None
         elif isinstance(value, Decimal):
             v = Decimal.__float__(value)
+            if v == 0.0 and value != 0:
+                return None
         elif type(value).__module__ == "numpy" and type(
                 value).__name__ in (
                 "float16", "float32", "float64", "int8", "int16",
@@ -217,12 +224,33 @@ def _margin_num(value) -> float | None:
 _SECRET_PATTERNS = (
     # Quoted JSON-ish keys and "password is X" / "pwd X"
     # dress (feed10a audit: only bare key=value redacted).
-    re.compile(r"(?i)[\"']?(password|passwd|pwd|token|secret|"
-               r"api[_-]?key|authorization|auth)[\"']?\s*[:=]"
-               r"\s*[\"']?\S+"),
-    re.compile(r"(?i)\b(password|passwd|pwd|token|secret)"
-               r"\s+(?:is\s+)?\S+"),
-    re.compile(r"(?i)\b(?:bearer|basic)\s+\S+"),
+    # Compound keys, scheme-after-key and quoted multi-word
+    # values (feed11a audit): Authorization=Bearer <secret>
+    # consumed only the scheme word and leaked the secret;
+    # passphrase/session_id/*_key keys and password="a b c"
+    # rode verbatim.
+    re.compile(
+        r"(?i)\b(?:authorization|auth|token|password|passwd|"
+        r"pwd)\s*[:=]\s*(?:bearer|basic|digest|token)\s+\S+"),
+    re.compile(
+        r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
+        r"passphrase|passcode|token|secret|credentials?|"
+        r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
+        r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
+        r"secret[_-]?key|accountkey|session|cookie|otp|pin|"
+        r"mnemonic|seed[_-]?phrase|verification[_-]?code|"
+        r"recovery[_-]?code|authorization|auth)"
+        r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=]|->|\|)\s*"
+        r"(?:\"[^\"]*\"|'[^']*'|\S+)"),
+    re.compile(
+        r"(?i)\b(password|passwd|pwd|passphrase|token|secret)"
+        r"\s+(?:is\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)"),
+    re.compile(r"(?i)\bresponse\s*=\s*\S+"),
+    re.compile(r"(?i)\b(?:bearer|basic)[\s:]+\S+"),
+    re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bya29\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"\bsk-(?:ant|proj)-[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"\bxapp-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bglpat-[A-Za-z0-9_-]{15,}\b"),
@@ -268,7 +296,22 @@ def _safe_text(value, *, secrets=(), limit=240) -> str:
             # exact/hex/b64 redaction).
             b64 = base64.b64encode(raw).decode()
             url_b64 = base64.urlsafe_b64encode(raw).decode()
+            import codecs as _codecs
             variants += [
+                # Reversed/rot13/base32/base85 and separator-
+                # joined dress (feed11a audit): each carried
+                # the configured secret past exact redaction.
+                plain[::-1],
+                _codecs.encode(plain, "rot_13"),
+                base64.b32encode(raw).decode(),
+                base64.b85encode(raw).decode(),
+                base64.a85encode(raw).decode(),
+                " ".join(plain), ".".join(plain),
+                "\u200b".join(plain), "-".join(plain),
+                "".join(f"&#X{ord(c):X};" for c in plain),
+                "".join(f"\\U{ord(c):08x}" for c in plain),
+                "".join(f"\\x{ord(c):02x}" for c in plain),
+                "".join(f"={b:02X}" for b in raw),
                 raw.hex(), raw.hex().upper(),
                 raw.hex(":"), raw.hex(" "),
                 b64, b64.rstrip("="),
@@ -286,7 +329,7 @@ def _safe_text(value, *, secrets=(), limit=240) -> str:
             if variant:
                 text = text.replace(variant, "[redacted]")
     # URL userinfo password and a whole PEM block (feed10a).
-    text = re.sub(r"(://[^/\s:@]+:)[^@\s]+@",
+    text = re.sub(r"(://[^/\s:@]*:)[^@\s]+@",
                   r"\1[redacted]@", text)
     text = re.sub(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
@@ -352,6 +395,24 @@ _HOMOGLYPHS = {
     "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
     "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
     "\u1d22": "z",
+    # Small-caps f and modifier/superscript letters
+    # (feed11a audit): margin_ꜰree and ᵇⁱᵈ had no fold.
+    "\ua730": "f", "\u1da0": "f", "\u1d4f": "m",
+    "\u1d43": "a", "\u1d47": "b", "\u1d9c": "c",
+    "\u1d48": "d", "\u1d49": "e",
+    "\u1d4d": "g", "\u02b0": "h", "\u2071": "i",
+    "\u02b2": "j", "\u1d4e": "n",
+    "\u1d52": "o", "\u1d56": "p", "\u02b3": "r",
+    "\u02e2": "s", "\u1d57": "t", "\u1d58": "u",
+    "\u1d5b": "v", "\u02b7": "w", "\u02e3": "x",
+    "\u02b8": "y", "\u1dbb": "z", "\u1d4b": "k",
+    "\u02e1": "l",
+    "\u2090": "a", "\u2091": "e", "\u2095": "h",
+    "\u1d62": "i", "\u2c7c": "j", "\u2096": "k",
+    "\u2097": "l", "\u2098": "m", "\u2099": "n",
+    "\u2092": "o", "\u209a": "p", "\u1d63": "r",
+    "\u209b": "s", "\u209c": "t", "\u1d64": "u",
+    "\u1d65": "v", "\u2093": "x",
 }
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "8": "b", "@": "a", "$": "s"}
@@ -376,7 +437,15 @@ def _key_variants(key) -> set:
             r"\\u([0-9a-fA-F]{4})",
             lambda m: chr(int(m.group(1), 16)), plain)
         decoded = re.sub(
-            r"&#x([0-9a-fA-F]{1,6});",
+            r"\\U([0-9a-fA-F]{8})",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
+            decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"&#[xX]([0-9a-fA-F]{1,6});",
             lambda m: chr(int(m.group(1), 16))
             if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
             decoded)
@@ -397,7 +466,7 @@ def _key_variants(key) -> set:
     norm = "".join(
         _HOMOGLYPHS.get(ch, ch) for ch in norm
         if unicodedata.category(ch) not in ("Mn", "Me", "Cf")
-        and ch not in "_- .\t\r\n")
+        and ch not in "_- ./\\\t\r\n")
     variants = {norm}
     for ch, folded in _LEET.items():
         variants = {v.replace(ch, folded) for v in variants}
@@ -425,39 +494,152 @@ def _respelled_key(keys, canonical) -> object:
     # affix-stripping: honest MT5 fields (margin_level,
     # margin_initial beside margin, price_current beside
     # price_open) must never read as twins.
+    # Synonym/plural vocabulary (feed11a audit): best_bid /
+    # offer / bids / instrument / balances / position_id /
+    # stop_loss_price beside the canonical field is the same
+    # second claim in plain English — rounds 1-10 folded
+    # respellings only and served the canonical print whole.
+    # Curated against honest MT5 companions (tick_value /
+    # trade_tick_size beside point, identifier beside
+    # ticket, margin_level beside margin never read twins).
     _aliases = {
-        "bid": {"bidprice"}, "ask": {"askprice"},
-        "last": {"lastprice"},
-        "symbol": {"symbolname"}, "name": {"symbolname"},
+        "bid": {"bidprice", "bestbid", "topbid", "bidpx",
+                "pxbid", "currentbid", "latestbid",
+                "marketbid", "spotbid", "quotebid",
+                "bidquote", "bidvalue", "bidrate",
+                "bidlevel", "bidamount", "buyprice", "pricebid",
+                "buyingprice"},
+        "ask": {"askprice", "offer", "offerprice",
+                "bestask", "topask", "askpx", "pxask",
+                "currentask", "latestask", "marketask",
+                "spotask", "quoteask", "askquote",
+                "askvalue", "askrate", "asklevel",
+                "askamount", "sellprice", "sellingprice",
+                "priceask"},
+        "last": {"lastprice", "tradeprice", "latestprice",
+                 "lasttrade", "lastquote"},
+        "mid": {"midprice", "midpx", "midpoint",
+                "midquote", "price", "marketprice",
+                "spotprice", "currentprice", "quoteprice"},
+        "spread": {"spreadprice", "spreadpoints",
+                   "spreadvalue", "spreadamount",
+                   "quotedspread"},
+        "symbol": {"symbolname", "instrument", "ticker",
+                   "pair", "asset", "currencypair",
+                   "symbolcode", "instrumentname",
+                   "instrumentcode", "tickersymbol"},
+        "name": {"symbolname", "instrument", "ticker",
+                 "pair", "symbolcode", "instrumentname"},
+        "time": {"timestamp", "epoch", "datetime",
+                 "datestamp", "tradetime", "ticktime",
+                 "bartime", "eventtime"},
+        "time_msc": {"timems", "timestampms", "epochms",
+                     "timemillis"},
+        "time_update": {"updatetime", "updatedat",
+                        "modifiedat"},
         "balance": {"accountbalance", "balanceusd",
-                    "balanceamount"},
-        "equity": {"accountequity", "equityvalue"},
-        "margin": {"usedmargin", "marginused"},
-        "margin_free": {"freemargin"},
-        "login": {"loginid", "accountlogin", "accountid"},
-        "server": {"servername"},
-        "trade_mode": {"trademodecode"},
-        "currency": {"currencycode", "accountcurrency"},
-        "leverage": {"accountleverage"},
-        "price_open": {"openprice", "entryprice"},
-        "open": {"openprice"}, "close": {"closeprice"},
-        "high": {"highprice"}, "low": {"lowprice"},
-        "sl": {"stoploss", "slprice"},
-        "tp": {"takeprofit", "tpprice"},
-        "volume": {"volumelots", "lots"},
-        "ticket": {"ticketid"},
+                    "balanceamount", "cash", "funds",
+                    "accountcash", "cashbalance",
+                    "availablebalance", "totalbalance"},
+        "equity": {"accountequity", "equityvalue",
+                   "netliquidation", "accountvalue",
+                   "netequity", "totalequity",
+                   "equityamount"},
+        "margin": {"usedmargin", "marginused",
+                   "marginamount", "totalmargin"},
+        "margin_free": {"freemargin", "availablemargin",
+                        "marginavailable",
+                        "freemarginamount",
+                        "availablefunds", "buyingpower"},
+        "login": {"loginid", "accountlogin", "accountid",
+                  "accountnumber", "accountno",
+                  "accountnum", "userlogin"},
+        "server": {"servername", "broker", "brokername",
+                   "serverhost", "hostname"},
+        "trade_mode": {"trademodecode", "tradingmode",
+                       "marketmode"},
+        "currency": {"currencycode", "accountcurrency",
+                     "basecurrency", "denomination"},
+        "leverage": {"accountleverage", "leverageratio"},
+        "price_open": {"openprice", "entryprice",
+                       "openingprice", "openrate", "price"},
+        "price_current": {"currentprice", "marketprice",
+                          "spotprice", "latestprice",
+                          "price"},
+        "open": {"openprice", "openingprice", "openrate",
+                 "firstprice"},
+        "close": {"closeprice", "closingprice",
+                  "closerate", "adjclose",
+                  "adjustedclose", "lastprice"},
+        "high": {"highprice", "highestprice", "highrate",
+                 "sessionhigh", "dayhigh"},
+        "low": {"lowprice", "lowestprice", "lowrate",
+                "sessionlow", "daylow"},
+        "sl": {"stoploss", "slprice", "stoplossprice",
+               "stopprice", "stoplosslevel", "sllevel"},
+        "tp": {"takeprofit", "tpprice",
+               "takeprofitprice", "targetprice",
+               "takeprofitlevel", "tplevel"},
+        "volume": {"volumelots", "lots", "qty",
+                   "quantity", "vol", "tradevolume",
+                   "volumecount", "size", "amount"},
+        "tick_volume": {"qty", "quantity", "vol"},
+        "real_volume": {"qty", "quantity", "vol"},
+        "volume_real": {"qty", "quantity", "vol"},
+        "ticket": {"ticketid", "positionid", "orderid",
+                   "positionticket", "orderticket",
+                   "dealid", "positionnumber"},
+        "type": {"side", "direction", "positiontype",
+                 "tradetype", "ordertype"},
         "point": {"pointvalue", "pointsize"},
-        "digits": {"digitscount"},
-        "visible": {"isvisible"},
+        "digits": {"digitscount", "digitcount",
+                   "decimalplaces", "precision"},
+        "visible": {"isvisible", "visibility", "shown"},
         "select": {"selected", "isselected"},
-        "trade_contract_size": {"contractsize"},
-        "margin_initial": {"initialmargin"},
-        "connected": {"isconnected"},
-        "trade_allowed": {"tradingallowed"},
-        "time_msc": {"timems"},
+        "trade_contract_size": {"contractsize",
+                                "contractamount",
+                                "lotsize"},
+        "margin_initial": {"initialmargin",
+                           "marginrequirement"},
+        "connected": {"isconnected", "online",
+                      "connectionstatus"},
+        "trade_allowed": {"tradingallowed", "cantrade",
+                          "tradable", "tradeable"},
+        "trade_expert": {"expertallowed", "eaallowed"},
+        "magic": {"magicnumber", "expertid",
+                  "advisorid"},
+        "comment": {"note", "remark", "ordercomment",
+                    "positioncomment"},
+        "profit": {"pnl", "unrealizedprofit",
+                   "floatingprofit"},
+        "swap": {"rollover", "swapamount"},
+        "commission": {"fee", "commissionamount"},
+        "identifier": {"positionidentifier"},
+        "external_id": {"externalidentifier"},
+        "tf": {"timeframe", "interval", "granularity"},
+        "utc_offset": {"offset", "utcoffsetseconds",
+                       "offsetseconds"},
+        "offset_seconds": {"offset", "utcoffset"},
+        "rows": {"rowcount", "count"},
+        "last_bar": {"lastbartime", "lastbarstamp"},
+        "saved_at": {"savedtime", "savestamp"},
+        "warm_bars": {"warmcount", "warmbarcount"},
+        "content_key": {"contenthash", "cachekey"},
+        "flags": {"flag", "tickflags", "tickflag"},
     }
     for name in canonical:
         folded |= _aliases.get(name, set())
+        # Plural/singular dress (feed11a audit): bids /
+        # balances / equities / closes beside the singular
+        # canonical (flag beside flags, digit beside
+        # digits) is the same second claim.
+        for _v in list(_key_variants(name)):
+            folded.add(_v + "s")
+            folded.add(_v + "es")
+            if _v.endswith("y"):
+                folded.add(_v[:-1] + "ies")
+            if _v.endswith("s") and len(_v) > 2:
+                folded.add(_v[:-1])
     for key in keys:
         if type(key) is str and key in canonical:
             continue
@@ -1655,7 +1837,8 @@ class MT5Feed:
             tick = mt5.symbol_info_tick(_symbol)
             if _respelled_attr(tick, {
                     "bid", "ask", "time", "time_msc", "volume",
-                    "volume_real", "symbol", "last", "flags"}):
+                    "volume_real", "symbol", "last", "flags",
+                    "mid", "spread", "type"}):
                 raise MT5Unavailable(
                     "tick respelled duplicate field")
             bid = _fin(_attr(tick, "bid"))
@@ -1999,7 +2182,8 @@ class MT5Feed:
         # tick_volume is the convention, it wins.
         _twin = _column_twin(df, {
             "time", "open", "high", "low", "close", "volume",
-            "tick_volume", "real_volume", "spread", "symbol"})
+            "tick_volume", "real_volume", "spread", "symbol",
+            "bid", "ask", "mid", "last"})
         if _twin is not None:
             raise MT5Unavailable(
                 "MT5 rates respelled/divergent duplicate "
@@ -2081,7 +2265,8 @@ class MT5Feed:
         if _column_twin(df, {
                 "time", "open", "high", "low", "close",
                 "volume", "tick_volume", "real_volume",
-                "spread", "symbol"}) is not None:
+                "spread", "symbol", "bid", "ask", "mid",
+                "last"}) is not None:
             return empty
         df = df.loc[:, ~df.columns.duplicated(keep="first")]
         if not {"open", "high", "low", "close"} <= set(df.columns):
@@ -2978,7 +3163,8 @@ class MT5Feed:
             if _column_twin(df, {
                     "open", "high", "low", "close", "volume",
                     "tick_volume", "real_volume", "spread",
-                    "symbol"}) is not None or any(
+                    "symbol", "bid", "ask", "mid",
+                    "last"}) is not None or any(
                     isinstance(col, str) and re.fullmatch(
                         r"(open|high|low|close|volume|"
                         r"real_volume|spread)\.\d+", col)
@@ -3061,7 +3247,8 @@ class MT5Feed:
                 or _column_twin(frame, {
                     "open", "high", "low", "close", "volume",
                     "tick_volume", "real_volume", "spread",
-                    "symbol"}) is not None):
+                    "symbol", "bid", "ask", "mid",
+                    "last"}) is not None):
             return  # never bank off-grid/foreign cache truth
         try:
             import tempfile
@@ -3843,7 +4030,8 @@ class MT5Feed:
             return None
         _twin = _respelled_attr(t, {
             "bid", "ask", "time", "time_msc", "volume",
-            "volume_real", "symbol", "last", "flags"})
+            "volume_real", "symbol", "last", "flags",
+            "mid", "spread", "type"})
         if _twin is not None:
             self._tick_warn(
                 "invalid",
@@ -5023,7 +5211,7 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
     if _respelled_key(dict.keys(tick), {
             "symbol", "bid", "ask", "mid", "spread", "time",
             "tick_volume", "real_volume", "volume",
-            "volume_real", "flags", "last"}) is not None:
+            "volume_real", "flags", "last", "type"}) is not None:
         return False
     ts = _get("time")
     # pd.NaT is a datetime subclass: check NaT first, or the

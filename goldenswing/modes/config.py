@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from ..backtest.ablation import P2_FLAGS
@@ -30,12 +31,33 @@ from ..golden.detector import DetectorConfig
 #: was built at this gate).
 GOLDEN_THRESHOLD = 60.0
 
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f",
+    "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
+    "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ꜱ": "s",
+    "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+
+
+def _fold_secret_text(text: str) -> str:
+    """NFKC + small-caps fold: fullwidth/small-caps secret words
+    (ｔｏｋｅｎ＝, ᴛᴏᴋᴇɴ=) are the same assignment (feed11b)."""
+    return unicodedata.normalize("NFKC", text).translate(_SMALL_CAPS)
+
+
 _SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|"
-    r"private[_-]?key|credential|authorization|bearer)"
+    r"private[_-]?key|credential|authorization|bearer|basic|"
+    r"digest|cookie|session|jwt|private|seed[ _-]?phrase|"
+    r"mnemonic|t[_.\- ]o[_.\- ]k[_.\- ]e[_.\- ]n)"
     r"\s*(?:[:=]|is)\s*\S+")
-_SECRET_SHAPE_RE = re.compile(r"\b(?:sk|ghp|gho|xox[baprs])[-_]"
-                              r"[A-Za-z0-9_\-]{8,}")
+_SECRET_SHAPE_RE = re.compile(
+    r"\b(?:sk|ghp|gho|ghu|ghs|ghr|xox[baprs])[-_]"
+    r"[A-Za-z0-9_\-]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
+    r"\.[A-Za-z0-9_\-]{4,}"
+    r"|\b\d{6,}:[A-Za-z0-9_\-]{20,}"
+    r"|(://[^/\s:@]+:)[^/\s@]+(@)")
 
 
 def _safe_repr(v) -> str:
@@ -46,9 +68,64 @@ def _safe_repr(v) -> str:
         text = repr(v)
     except Exception:  # noqa: BLE001 - refusal path
         text = f"<{type(v).__name__}>"
+    text = _fold_secret_text(text)
     text = _SECRET_ASSIGN_RE.sub(r"\1=<redacted>", text)
-    text = _SECRET_SHAPE_RE.sub("<redacted>", text)
+    text = _SECRET_SHAPE_RE.sub(
+        lambda m: (m.group(1) + "<redacted>" + m.group(2)
+                   if m.lastindex else "<redacted>"), text)
     return text if len(text) <= 80 else text[:77] + "..."
+
+
+_AUTHORITY_WORDS = (
+    "live", "demo", "paper", "prod", "production", "real",
+    "mainnet", "testnet", "shadow", "sim", "simulated",
+    "simulation", "simulator", "sandbox", "virtual", "mock",
+    "ghost", "phantom", "funded", "realtime", "actual",
+    "genuine")
+_AUTHORITY_SUFFIX = (
+    "trading", "trade", "mode", "money", "account", "only",
+    "feed", "desk", "book", "exec", "execution", "data",
+    "stream", "signals", "signal", "market", "tape", "prices",
+    "quotes", "engine", "bot", "system", "alerts", "cash",
+    "funds", "ed", "ing", "x", "go")
+_AUTHORITY_PREFIX = ("x", "go", "my", "the", "its")
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t"})
+
+
+def _authority_claim(p: str) -> bool:
+    # Compound/plural/reversed/doubled dress is the same claim
+    # (modes10b): livetrading, lives, evil, liive.  lively/alive/
+    # paperless/democracy stay honest: no authority word + known
+    # suffix.
+    forms = {p, re.sub(r"(.)\1+", r"\1", p)}
+    forms |= {f[:-1] for f in list(forms) if f.endswith("s")}
+    forms |= {f[::-1] for f in list(forms)}
+    return any(
+        f in _AUTHORITY_WORDS
+        or any(f == a + suf for a in _AUTHORITY_WORDS
+               for suf in _AUTHORITY_SUFFIX)
+        or any(f == pre + a for a in _AUTHORITY_WORDS
+               for pre in _AUTHORITY_PREFIX)
+        for f in forms)
+
+
+def _authority_name(v) -> bool:
+    """A mode identity claiming an authority tier: live/demo/
+    paper and their shadow/sim/funded/realtime synonyms, in
+    component, compound, or underscore-split spelling
+    (l_i_v_e, s_h_a_d_o_w_trading).  There is no shadow tier:
+    everything is live demo, and a backtest mode dressed as one
+    of these tiers fabricates authority evidence (feed11b)."""
+    if not isinstance(v, str):
+        return True
+    text = str.__str__(v)
+    parts = [p.rstrip("0123456789").translate(_LEET)
+             for p in text.split("_")]
+    squashed = text.replace("_", "").rstrip(
+        "0123456789").translate(_LEET)
+    return any(_authority_claim(p) for p in parts) \
+        or _authority_claim(squashed)
 
 
 @dataclass(frozen=True)
@@ -104,50 +181,29 @@ class ModeConfig:
                 raise ValueError(f"ModeConfig.{name} must be a "
                                  f"non-empty unpadded str, got "
                                  f"{_safe_repr(v)}")
-            if name == "name":
-                # Authority vocabulary is not a mode identity:
-                # a backtest mode named (or leet-respelled)
-                # live/demo/paper/prod dresses paper evidence
-                # as authority-mode evidence in every report
-                # (modes9c).  Component-wise, so lively_scalp
-                # stays honest.
-                _leet = str.maketrans({"0": "o", "1": "i", "3": "e",
-                                       "4": "a", "5": "s", "7": "t"})
-                _parts = [p.rstrip("0123456789").translate(_leet)
-                          for p in v.split("_")]
-                _auth = ("live", "demo", "paper", "prod",
-                         "production", "real", "mainnet", "testnet")
-                _suffix = ("trading", "trade", "mode", "money",
-                           "account", "only", "feed", "desk",
-                           "book", "exec", "execution")
-                def _claims(p, _auth=_auth, _suffix=_suffix):
-                    # Compound/plural/reversed/doubled dress is
-                    # the same claim (modes10b): livetrading,
-                    # lives, evil, liive.  lively/alive stay
-                    # honest: no authority word + known suffix.
-                    forms = {p, re.sub(r"(.)\1+", r"\1", p)}
-                    forms |= {f[:-1] for f in list(forms)
-                              if f.endswith("s")}
-                    forms |= {f[::-1] for f in list(forms)}
-                    return any(
-                        f in _auth
-                        or any(f == a + suf for a in _auth
-                               for suf in _suffix)
-                        or any(f == pre + a for a in _auth
-                               for pre in ("x", "go", "my"))
-                        for f in forms)
-                if any(_claims(p) for p in _parts):
-                    raise ValueError(
-                        "ModeConfig.name must not claim an "
-                        f"authority mode, got {_safe_repr(v)}")
+            if name == "name" and _authority_name(v):
+                # Authority vocabulary is not a mode identity
+                # (modes9c, feed11b synonyms/split spelling).
+                raise ValueError(
+                    "ModeConfig.name must not claim an "
+                    f"authority mode, got {_safe_repr(v)}")
         # Interval/period coherence: a bar longer than the whole
         # fetch window (999d bars in a 1d period) can never yield
         # a mode sample while reading as configured (modes10b).
         _iv = re.fullmatch(r"([1-9][0-9]*)(m|h|d)", self.interval)
         _per = re.fullmatch(r"([1-9][0-9]*)(d|mo|y)", self.period)
-        if _iv is not None and _per is not None:
+        if _iv is not None:
             _iv_min = int(_iv.group(1)) * {"m": 1, "h": 60,
                                            "d": 1440}[_iv.group(2)]
+            if _iv_min > 31 * 24 * 60:
+                # Beyond the data layer's forming-bar/spacing
+                # boundary (31d) no honest sample exists, even
+                # under an open max/ytd period (feed11b).
+                raise ValueError(
+                    "ModeConfig.interval beyond any honest "
+                    f"sample boundary, got "
+                    f"{_safe_repr(self.interval)}")
+        if _iv is not None and _per is not None:
             _per_min = int(_per.group(1)) * {
                 "d": 1440, "mo": 30 * 1440,
                 "y": 365 * 1440}[_per.group(2)]
@@ -320,8 +376,17 @@ class ModeConfig:
             # callable (bound method / plain attribute) rides
             # as the original table object.
             try:
-                stable = getattr(route_table, "cap_for", None) \
-                    == cap_for
+                again = getattr(route_table, "cap_for", None)
+                # Identity, never lying __eq__: a flipping
+                # property returning eq-True callables read
+                # stable and un-muted later (feed11b).  A bound
+                # method of the table itself is stable dress.
+                stable = again is cap_for or (
+                    getattr(again, "__self__", None) is route_table
+                    and getattr(cap_for, "__self__", None)
+                    is route_table
+                    and getattr(again, "__func__", None)
+                    is getattr(cap_for, "__func__", None))
             except Exception:  # noqa: BLE001 - junk seam
                 stable = False
             if stable:

@@ -27,7 +27,7 @@ from ..backtest.harness import (ExitConfig, book_metrics, build_book,
 from ..features.engine import read_and_featurize
 from ..golden.detector import GoldenSignal, GoldenSwingDetector
 from ..reader.state import MarketState
-from .config import SWING, ModeConfig, _safe_repr
+from .config import SWING, ModeConfig, _authority_name, _safe_repr
 from .data import load_mode_universe
 from .routing import RouteTable, build_matrix, derive_route_table
 from .simulate import simulate_scalp
@@ -158,6 +158,18 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
         elif sig_ts.tzinfo is not None and state_ts.tzinfo is None:
             state_ts = state_ts.tz_localize("UTC")
         if int(sig_ts.value) != int(state_ts.value):
+            return False
+    # Present-but-junk mode identity: an authority-claiming name
+    # or a NaN/zero threshold on a duck mode must not pass entry
+    # filters as a configured mode (feed11b).  Absent fields
+    # carry no claim (the duck-filter shape).
+    _mode_name = getattr(mode, "name", None)
+    if _mode_name is not None and _authority_name(_mode_name):
+        return False
+    _mode_thr = getattr(mode, "threshold", None)
+    if _mode_thr is not None:
+        _thr = _finite(_mode_thr)
+        if _thr is None or not 1.0 <= _thr <= 100.0:
             return False
     killzone_only = _plain_bool(getattr(mode, "killzone_only", None))
     if killzone_only is None:
@@ -332,14 +344,37 @@ def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
             "to simulate a foreign instrument as gold")
     # Snapshot the signal list: a getter growing the caller's
     # list mid-run must not mint extra outcomes (modes9c).
+    # Bounded consumption: an endless/hostile container refuses
+    # loudly; a scan carries at most a few signals per bar
+    # (feed11b).
+    _cap = max(64, (len(df) if isinstance(df, pd.DataFrame)
+                    else 0) * 2 + 16)
     if isinstance(signals, list):
         signals = list.copy(signals)
     elif isinstance(signals, tuple):
         signals = tuple.__getitem__(signals, slice(None))
     else:
-        signals = list(signals)
+        bounded = []
+        for _sig in signals:
+            bounded.append(_sig)
+            if len(bounded) > _cap:
+                raise ValueError(
+                    "signal container exceeds any honest scan "
+                    "for this frame — refusing to simulate")
+        signals = bounded
+    if len(signals) > _cap:
+        raise ValueError(
+            "signal container exceeds any honest scan for this "
+            "frame — refusing to simulate")
     out = []
+    seen_signals = set()
     for sig in signals:
+        # The same signal object listed thrice mints one outcome,
+        # not a triple-counted book (feed11b).  Distinct twin
+        # objects are the caller's list as given (modes7a).
+        if id(sig) in seen_signals:
+            continue
+        seen_signals.add(id(sig))
         if exit_style == "swing_v2":
             o = simulate_signal_v2(df, sig, ExitConfig(cost=cost_f))
         else:

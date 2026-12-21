@@ -22,8 +22,9 @@ from fractions import Fraction
 from pathlib import Path
 
 from ..backtest.data import REPO_ROOT
-from .config import FAST_SCALP, SCALP, SWING
-from .routing import PHASE_GROUPS, _cell_consistent, matrix_rows
+from .config import FAST_SCALP, SCALP, SWING, _authority_name
+from .routing import (PHASE_GROUPS, _cell_consistent,
+                      _fold_phase, _fold_playbook, matrix_rows)
 from .runner import ModeRun, RoutingStudy, run_mode, run_swing_routing
 from ..golden.detector import PLAYBOOKS
 
@@ -173,19 +174,29 @@ def _n(v) -> str:
 _SECRET_WORDS = frozenset({
     "token", "secret", "password", "passwd", "pwd", "credential",
     "credentials", "authorization", "bearer", "auth", "apikey",
-    "privatekey", "accesskey", "sessionkey"})
+    "privatekey", "accesskey", "sessionkey", "session",
+    "cookie", "jwt", "private", "mnemonic"})
 _SECRET_TEXT_RES = (
     # Authorization: Bearer <value> — the old pattern redacted
     # only the word Bearer and leaked the credential (modes7a).
-    re.compile(r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic)"
-               r"\s+)\S+"),
-    re.compile(r"(?i)\b(bearer|basic)\s+\S+"),
+    re.compile(r"(?i)\b(authorization\s*[:=]\s*"
+               r"(?:bearer|basic|digest)\s+)\S+"),
+    re.compile(r"(?i)\b(bearer|basic|digest)\s+\S+"),
     re.compile(r"(?i)\b(token|secret|password|passwd|pwd|"
                r"api[_\- ]?key|private[_\- ]?key|credential|"
-               r"authorization)\b\s*(?:[:=]|is)\s*\S+"),
+               r"authorization|cookie|session|jwt|private|"
+               r"seed[ _\-]?phrase|mnemonic|"
+               r"t[_\.\- ]o[_\.\- ]k[_\.\- ]e[_\.\- ]n)"
+               r"\b\s*(?:[:=]|is)\s*\S+"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
 )
+
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f",
+    "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
+    "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ꜱ": "s",
+    "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 _CONFUSABLES = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
@@ -245,6 +256,10 @@ def _redact(text: str) -> str:
     # encoded original (modes9c).
     decoded = "".join(ch for ch in text
                       if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
+    # Fullwidth/small-caps secret words are the same assignment
+    # (feed11b): judge and render the folded form.
+    decoded = unicodedata.normalize(
+        "NFKC", decoded).translate(_SMALL_CAPS)
     for _ in range(3):
         nxt = _unquote(_html.unescape(decoded))
         if nxt == decoded:
@@ -281,7 +296,8 @@ def _canon_key(key: str) -> str:
     # Homoglyph + leet fold: Cyrillic-\u043e "t\u043eken" and
     # "t0ken" are the token key respelled, for duplicate and
     # secret checks alike (modes9c).
-    text = text.translate(_CONFUSABLES).translate(_LEET_FOLD)
+    text = text.translate(_SMALL_CAPS).translate(
+        _CONFUSABLES).translate(_LEET_FOLD)
     return " ".join(text.split()).casefold()
 
 
@@ -292,7 +308,8 @@ def _secret_key(key: str) -> bool:
     return any(w in _SECRET_WORDS for w in words) or any(
         w in joined for w in ("token", "secret", "password",
                               "passwd", "apikey", "privatekey",
-                              "credential", "authorization"))
+                              "credential", "authorization",
+                              "session", "cookie", "jwt"))
 
 
 def _line(v, cap=200) -> str:
@@ -806,7 +823,8 @@ def _routing_section(st: RoutingStudy) -> list[str]:
     else:
         muted_raw = ()
     muted_set = frozenset(
-        (str.__str__(k[0]), str.__str__(k[1])) for k in muted_raw
+        (_fold_phase(k[0]), _fold_playbook(k[1]))
+        for k in muted_raw
         if isinstance(k, (tuple, list)) and len(k) == 2
         and isinstance(k[0], str) and isinstance(k[1], str))
     min_n = _count(getattr(table, "min_n", None)) \
@@ -941,6 +959,16 @@ def build_modes_report(swing: ModeRun, scalp: ModeRun, fast: ModeRun,
                    for name, interval in identities):
         raise ValueError("mode runs must carry distinct "
                          "mode identities")
+    if any(not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name)
+           or _authority_name(name)
+           or not re.fullmatch(r"[1-9][0-9]{0,3}(?:m|h|d)",
+                               interval)
+           for name, interval in identities):
+        # An authority-dressed identity (live_trading / shadow /
+        # demo) rendered as a mode section claims a tier the
+        # backtest never ran in (feed11b).
+        raise ValueError("mode runs must not claim an authority "
+                         "mode identity")
     lines = [
         "# GoldenSwing — Modes + Phase Routing (Phase 5)",
         "",
@@ -1069,8 +1097,9 @@ def _routing_payload(routing: RoutingStudy) -> dict:
     for key, c in _plain_dict(getattr(routing, "cells", None)).items():
         if not isinstance(key, tuple) or len(key) != 2:
             continue
-        ph = str.__str__(key[0]) if isinstance(key[0], str) else None
-        pb = str.__str__(key[1]) if isinstance(key[1], str) else None
+        ph = _fold_phase(key[0]) if isinstance(key[0], str) else None
+        pb = _fold_playbook(key[1]) \
+            if isinstance(key[1], str) else None
         if ph not in PHASE_GROUPS or pb not in PLAYBOOKS:
             continue
         name = f"{ph}|{pb}"
@@ -1093,12 +1122,12 @@ def _routing_payload(routing: RoutingStudy) -> dict:
     else:
         muted_raw = ()
     muted = sorted(
-        f"{str.__str__(k[0])}|{str.__str__(k[1])}"
+        f"{_fold_phase(k[0])}|{_fold_playbook(k[1])}"
         for k in muted_raw
         if isinstance(k, (tuple, list)) and len(k) == 2
         and isinstance(k[0], str) and isinstance(k[1], str)
-        and str.__str__(k[0]) in PHASE_GROUPS
-        and str.__str__(k[1]) in PLAYBOOKS)
+        and _fold_phase(k[0]) in PHASE_GROUPS
+        and _fold_playbook(k[1]) in PLAYBOOKS)
     return {
         "cells": cells, "muted": muted,
         "off_book60": _plain_dict(routing.off_book60),

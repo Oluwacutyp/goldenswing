@@ -184,16 +184,26 @@ def _fin(value):
             v = float(int.__int__(value))
         elif isinstance(value, Decimal):
             v = Decimal.__float__(value)
+            if v == 0.0 and value != 0:
+                return None  # underflow dress (feed11a)
         elif isinstance(value, Fraction):
             v = (float(Fraction.numerator.__get__(value))
                  / float(Fraction.denominator.__get__(value)))
+            if v == 0.0 and Fraction.numerator.__get__(value):
+                return None
         else:
             # Numpy by stored value; any other Real is
             # absent, never __float__-trusted (feed8c).
+            # longdouble is not a wire print (feed11a audit).
             import numpy as _np
 
             if isinstance(value, (_np.integer, _np.floating)) \
-                    and not isinstance(value, _np.bool_):
+                    and not isinstance(value, _np.bool_) \
+                    and type(value).__name__ in (
+                        "int8", "int16", "int32", "int64",
+                        "uint8", "uint16", "uint32",
+                        "uint64", "float16", "float32",
+                        "float64"):
                 v = float(_np.asarray(value).item())
             else:
                 return None
@@ -215,22 +225,24 @@ _SECRET_KV_RE = re.compile(
     r"passkeys?|(?:access|security|backup|one[-_]?time)"
     r"[-_]?code|(?:recovery|login|webhook|signing)[-_]?keys?|"
     r"connection[-_]?string|drowssap|nekot|terces|"
-    r"mnemonic|totp|otp|privkey|bearer|jwt|private|"
+    r"mnemonic|totp|otp|pin|privkey|bearer|jwt|private|"
+    r"master[-_]?key|encryption[-_]?key|accountkey|"
+    r"verification[-_]?code|recovery[-_]?code|"
     r"password|passwd|pwd|secret|token)"
     r"(?:[_-][A-Za-z0-9]+)*)"
-    r"(\s*(?::=|=>|[:=]|%3[dDaA]|&#0*61;|&#x0*3[dD];|"
+    r"(\s*(?::=|=>|->|[:=|]|%3[dDaA]|&#0*61;|&#x0*3[dD];|"
     r"\bis\b)\s*|\s+)\S+")
 _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
 # Shapes beyond key=value (web6c): "password hunter2",
 # "passwd=...", "api-key: ...", a Bearer credential, and
 # URL userinfo all rode the error detail verbatim.
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
-_URL_CRED_RE = re.compile(r"(://)[^/@\s:]+:[^/@\s]+@")
+_URL_CRED_RE = re.compile(r"(://)[^/@\s:]*:[^/@\s]+@")
 _AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 # Round7 shapes: JSON-quoted keys/values, quoted multi-word
 # values, %3D-encoded separators, Basic auth, bare JWTs — all
 # rode the detail verbatim past the key=value redactor.
-_BASIC_RE = re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}")
+_BASIC_RE = re.compile(r"(?i)\bBasic[\s:]+\S+")
 _JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
     r"\.[A-Za-z0-9_-]{4,}")
@@ -245,9 +257,14 @@ _TOKEN_SHAPE_RE = re.compile(
     r"|\bpypi-[A-Za-z0-9_-]{20,}"
     r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
     r"|\bAIza[0-9A-Za-z_-]{20,}"
+    r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
+    r"|\bya29\.[A-Za-z0-9_-]{10,}\b"
+    r"|\bsk-(?:ant|proj)-[A-Za-z0-9_-]{10,}\b"
+    r"|\bxapp-[A-Za-z0-9-]{10,}\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _SESSION_KV_RE = re.compile(
     r"(?i)\b(session|cookie|sessionid|csrf|xsrf)"
+    r"(?:[_-][A-Za-z0-9]+)*"
     r"(\s*(?::=|=>|[:=]|%3[dD])\s*)\S+")
 _QUOTED_KV_RE = re.compile(
     r"(?i)\b((?:[A-Za-z0-9]+[_-])*(?:bot_token|api[-_]?key|"
@@ -257,10 +274,12 @@ _QUOTED_KV_RE = re.compile(
     r"passkeys?|(?:access|security|backup|one[-_]?time)"
     r"[-_]?code|(?:recovery|login|webhook|signing)[-_]?keys?|"
     r"connection[-_]?string|drowssap|nekot|terces|"
-    r"mnemonic|totp|otp|privkey|bearer|jwt|private|"
+    r"mnemonic|totp|otp|pin|privkey|bearer|jwt|private|"
+    r"master[-_]?key|encryption[-_]?key|accountkey|"
+    r"verification[-_]?code|recovery[-_]?code|"
     r"password|passwd|pwd|secret|token)"
     r"(?:[_-][A-Za-z0-9]+)*)"
-    r"([\"']?\s*(?::=|=>|[:=]|%3[dDaA])\s*)"
+    r"([\"']?\s*(?::=|=>|[:=]|%3[dDaA])\s*|\s+is\s+)"
     r"(\"[^\"]*\"|'[^']*')")
 _COOKIE_RE = re.compile(
     r"(?i)\b(set-cookie|cookie)(\s*[:=]\s*)"
@@ -271,7 +290,7 @@ _LEET_KV_RE = re.compile(
     r"(?i)\b(p[a@4]ssw[o0]rd|p[a@4]sswd|"
     r"[a@4]p[i1][-_]?key|t[o0]k[e3]n|s[e3]cr[e3]t|"
     r"p[a@4]ssw[o0]rd[_-]?hash)"
-    r"(\s*(?::=|=>|[:=]|%3[dDaA])\s*|\s+)\S+")
+    r"(\s*(?::=|=>|[:=]|%3[dDaA])\s*|\s+)(?!->|\|)\S+")
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)\bAuthorization\s*[:=]\s*"
     r"(?:Basic|Bearer|Digest|Token|ApiKey)\b.*")
@@ -413,7 +432,21 @@ _WT_KNOWN_ATTRS = frozenset({
     "real_volume", "volume", "volume_real", "flags",
 })
 _WT_KNOWN_NORM = frozenset(
-    _norm_name(k) for k in _WT_KNOWN_ATTRS)
+    _norm_name(k) for k in _WT_KNOWN_ATTRS) | frozenset(
+    # Synonym/plural vocabulary (feed11a audit): best_bid /
+    # offer / instrument / closes / forming beside the exact
+    # wire attrs was ignored and the canonical record served.
+    _norm_name(k) for k in (
+        "bids", "asks", "best_bid", "best_ask", "offer",
+        "offer_price", "bid_price", "ask_price",
+        "buy_price", "sell_price", "instrument", "ticker",
+        "pair", "mid_price", "midpoint", "price",
+        "last_price", "trade_price", "epoch", "qty",
+        "quantity", "volumes", "closes", "opens", "highs",
+        "lows", "close_price", "open_price", "high_price",
+        "low_price", "forming", "is_closed", "closed",
+        "complete", "is_complete", "side", "direction",
+        "type", "top_bid", "top_ask", "market_price"))
 
 
 def _respelled_attr(obj) -> bool:

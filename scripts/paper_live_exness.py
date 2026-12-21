@@ -93,29 +93,54 @@ ASSUMED_MODEL_NOTE = (
 
 
 def _argv_guard(parser, argv):
-    """Duplicate flags (argparse last-wins) and --help-plus-junk
-    (help swallows the rest) silently changed the run; refuse.
-    Abbreviation is off at the parser (allow_abbrev=False)."""
+    """Known flags only, stated once, values redacted
+    (feed11c): argparse echoed unknown/positional/
+    boolean=value secret dress verbatim, and duplicate
+    flags last-won.  Abbreviation is off at the parser."""
     tokens = list(sys.argv[1:] if argv is None else argv)
+    if len(tokens) > 16:
+        parser.error("too many arguments")
+    _value = {'poll-seconds', 'max-bars'}
+    _bool = {'once', 'help'}
     seen = set()
-    for tok in tokens:
-        if tok == "--":
-            break
-        if type(tok) is not str:
+    skip_next = False
+    for idx, tok in enumerate(tokens):
+        if type(tok) is not str or len(tok) > 8192:
             parser.error("argv must be plain strings")
-        if tok.startswith("--") and len(tok) > 2:
-            name = tok[2:].split("=", 1)[0]
-            if name in seen:
-                parser.error(f"duplicate flag --{name}")
-            seen.add(name)
-        elif tok.startswith("-") and tok != "-" \
-                and not tok[1].isdigit():
-            if tok != "-h":
-                parser.error(f"unknown flag {tok}")
-            if "h" in seen:
-                parser.error("duplicate flag -h")
-            seen.add("h")
-    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            if idx + 1 < len(tokens):
+                parser.error(
+                    "unrecognized arguments (value redacted)")
+            break
+        if tok in ("-h", "--help"):
+            name = "help"
+        elif tok.startswith("--") and len(tok) > 2:
+            name, eq, _val = tok[2:].partition("=")
+            if name not in _value and name not in _bool:
+                parser.error(
+                    "unrecognized arguments (value redacted)")
+            if eq and name in _bool:
+                parser.error(
+                    f"argument --{name}: ignored explicit "
+                    "argument (value redacted)")
+            if name in _value and not eq \
+                    and idx + 1 < len(tokens):
+                nxt = tokens[idx + 1]
+                if type(nxt) is str and (
+                        not nxt.startswith("-")
+                        or _re.fullmatch(
+                            r"-\d+|-\d*\.\d+", nxt)):
+                    skip_next = True
+        else:
+            parser.error(
+                "unrecognized arguments (value redacted)")
+        if name in seen:
+            parser.error(f"duplicate flag --{name}")
+        seen.add(name)
+    if "help" in seen and len(tokens) > 1:
         parser.error("--help takes no other arguments")
     return tokens
 
@@ -126,7 +151,7 @@ def _strict_int(text):
     if type(text) is not str or not _re.fullmatch(
             r"[+-]?[0-9]{1,18}", text):
         raise argparse.ArgumentTypeError(
-            f"not a plain integer: {text!r}")
+            "not a plain integer (value redacted)")
     return int(text)
 
 
@@ -137,11 +162,11 @@ def _strict_float(text):
             r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)"
             r"([eE][+-]?[0-9]{1,3})?", text):
         raise argparse.ArgumentTypeError(
-            f"not a plain number: {text!r}")
+            "not a plain number (value redacted)")
     value = float(text)
     if not math.isfinite(value):
         raise argparse.ArgumentTypeError(
-            f"not a finite number: {text!r}")
+            "not a finite number (value redacted)")
     return value
 
 

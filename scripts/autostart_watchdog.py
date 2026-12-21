@@ -400,7 +400,11 @@ def _argv_arms_live(argv) -> bool:
     if type(argv) in (list, tuple) and len(argv) > 256:
         return True
     _synonyms = ("enablelive", "golive", "livetrading",
-                 "allowreal", "realmoney", "liveallowed")
+                 "allowreal", "realmoney", "liveallowed",
+                 "livemode", "tradinglive", "mt5live",
+                 "goreal", "enablereal", "allowrealmoney",
+                 "realtrading", "liveenable",
+                 "enablelivetrading")
     for a in argv:
         if type(a) is not str:
             # A str-subclass token's stored value is what the
@@ -419,10 +423,18 @@ def _argv_arms_live(argv) -> bool:
         # rot13, reversed and base64 tokens arm by decoding.
         stems = lib._decoded_stems(token) | {
             lib._fold_stem(token)}
+        _flag_part, _eq, _flag_val = token.partition("=")
+        _false_value = bool(_eq) and _flag_val.strip().strip(
+            "\"'").casefold() in (
+            "0", "false", "no", "off", "demo", "disabled")
+        if _false_value and lib._fold_stem(
+                _flag_part) in ("live", "allowlive") + _synonyms:
+            continue
         for stem_all in stems:
             negated = any(
                 stem_all.startswith(prefix)
                 and ("allowlive" in stem_all[len(prefix):]
+                     or stem_all[len(prefix):] == "live"
                      or any(syn in stem_all[len(prefix):]
                             for syn in _synonyms))
                 for prefix in ("no", "dis", "disable", "not"))
@@ -451,13 +463,32 @@ def _argv_arms_live(argv) -> bool:
                         and parts[-1].strip().strip(
                             "\"'").casefold() in (
                             "1", "true", "yes", "on",
-                            "enabled"):
+                            "enabled", "enable", "live",
+                            "real"):
                     return True
-        if token.startswith("-"):
-            stem = lib._fold_stem(token.split("=", 1)[0])
-            if len(stem) >= 5 and stem.startswith("allow") \
-                    and "allowlive".startswith(stem):
-                return True  # argparse abbreviation shape
+        if token.startswith("-") or _flag_part.startswith(
+                ("%", "&")):
+            # feed11c: --liv (abbreviation), --live=1
+            # (=value dress) and compound synonyms claimed
+            # live authority past the exact-stem check.
+            _targets = ("live", "allowlive") + _synonyms
+            for stem in lib._decoded_stems(_flag_part) | {
+                    lib._fold_stem(_flag_part)}:
+                if any(stem.startswith(prefix)
+                       and stem[len(prefix):] in _targets
+                       for prefix in ("no", "dis", "disable",
+                                      "not")):
+                    continue
+                if stem in _targets or stem.endswith("live") \
+                        or any(syn in stem
+                               for syn in _synonyms):
+                    # endswith: leet folding turns mt5live
+                    # into mtslive, past the exact synonym.
+                    return True
+                if len(stem) >= 3 and any(
+                        target.startswith(stem)
+                        for target in _targets):
+                    return True  # abbreviation shape
     return False
 
 
@@ -496,13 +527,30 @@ def _is_fate_arg(arg, *, engine: bool = False) -> bool:
     raw = _arg_norm(arg).split("=", 1)[0].translate(_dashes)
     if raw in ("-h", "--h", "--v"):
         return True
-    if not raw.startswith("-"):
-        return False
-    stem = re.sub(r"[^a-z0-9]+", "", raw)
     fates = ("help", "version", "enginechild") if engine \
         else ("help", "version")
-    return len(stem) >= 2 and any(
-        fate.startswith(stem) for fate in fates)
+    if not raw.startswith("-"):
+        # Encoded dash/letters (feed11c): --%68elp and
+        # &#45;&#45;help exit at the console exactly like
+        # --help; the literal dash test read them live.
+        if not any(c in arg for c in "%&\\"):
+            return False
+        return any(
+            len(stem) >= 2 and any(
+                fate.startswith(stem) for fate in fates)
+            for stem in lib._decoded_stems(
+                arg.split("=", 1)[0]))
+    stem = re.sub(r"[^a-z0-9]+", "", raw)
+    if len(stem) >= 2 and any(
+            fate.startswith(stem) for fate in fates):
+        return True
+    # Leet/encoded respelling of the fate stem itself
+    # (--h31p, --engine-ch1ld, --%68elp).
+    return any(
+        len(decoded) >= 2 and any(
+            fate.startswith(decoded) for fate in fates)
+        for decoded in lib._decoded_stems(
+            arg.split("=", 1)[0]))
 
 
 def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
@@ -530,7 +578,95 @@ def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
             continue
         if _is_fate_arg(arg, engine=True):
             return None
+    if not _gs_argv_shape_ok(args):
+        # feed11c: an argv main() rejects at the console
+        # (unknown/duplicate-contradictory/missing-value/
+        # junk-numeric/positional/boolean=value) is a ghost
+        # that already exited — the fate-only check read it
+        # as a live supervisor and the watchdog never
+        # restarted the dead engine.  Mirrors run_mt5's
+        # _argv_shape_ok vocabulary.
+        return None
     return script, args
+
+
+_GS_VALUE_DESTS = {
+    "symbol": "symbol", "terminal-path": "terminal_path",
+    "max-ticks": "max_ticks", "risk-pct": "risk_pct",
+    "tick-interval": "tick_interval", "journal": "journal"}
+_GS_BOOL_DESTS = {
+    "allow-live": "allow_live", "no-allow-live": "allow_live",
+    "poll-commands": "poll_commands",
+    "no-poll-commands": "poll_commands",
+    "no-tick-log": "tick_log", "detach": "detach"}
+
+
+def _gs_argv_shape_ok(args) -> bool:
+    seen = set()
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            return i == len(args)
+        if arg in ("-h", "--help"):
+            return False
+        if arg == "--mt5-supervisor":
+            continue
+        if arg == "--supervisor-token":
+            if i < len(args) and _gs_token_consumes(args[i]):
+                i += 1
+            continue
+        if arg.startswith("--supervisor-token="):
+            continue
+        if not arg.startswith("--") or len(arg) <= 2:
+            return False
+        name, eq, value = arg[2:].partition("=")
+        if name in _GS_VALUE_DESTS:
+            dest = _GS_VALUE_DESTS[name]
+            if dest in seen:
+                return False
+            seen.add(dest)
+            if not eq:
+                if i >= len(args):
+                    return False
+                value = args[i]
+                if value.startswith("-") and value != "-" \
+                        and not re.fullmatch(
+                            r"-\d+|-\d*\.\d+", value):
+                    return False
+                i += 1
+            if name == "max-ticks" and not re.fullmatch(
+                    r"[+-]?[0-9]{1,18}", value.strip()):
+                return False
+            if name in ("risk-pct", "tick-interval") and (
+                    not re.fullmatch(
+                        r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+                        r"(?:[eE][+-]?[0-9]+)?",
+                        value.strip())
+                    or not math.isfinite(float(value))):
+                return False
+            continue
+        if name in _GS_BOOL_DESTS:
+            if eq:
+                return False
+            dest = _GS_BOOL_DESTS[name]
+            if dest in seen:
+                return False
+            seen.add(dest)
+            continue
+        return False
+    return True
+
+
+def _gs_token_consumes(nxt) -> bool:
+    if not isinstance(nxt, str) or nxt == "--":
+        return False
+    if nxt.startswith("--"):
+        return nxt[2:].split("=", 1)[0] not in (
+            set(_GS_VALUE_DESTS) | set(_GS_BOOL_DESTS)
+            | {"mt5-supervisor", "supervisor-token"})
+    return True
 
 
 _GS_RELATIVE_OK = {"run_mt5.py", "scripts/run_mt5.py"}
@@ -1467,10 +1603,25 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
             # Empty directory placeholder: remove and write the
             # real record.  Non-empty: rmdir fails, save fails.
             state.rmdir()
+        # Parent identity before any callback-shaped work
+        # (feed11c): an ancestor swapped for a symlink (or a
+        # different real dir) between the check above and
+        # the publish wrote the record into the victim tree.
+        try:
+            _pst = os.lstat(state.parent)
+            _parent_id = (_pst.st_dev, _pst.st_ino)
+        except OSError:
+            _parent_id = None
         clean = sorted(
             t for t in (_epoch_value(t) for t in items)
             if t is not None and 0 < t < 1e11)[-20:]
         state.parent.mkdir(parents=True, exist_ok=True)
+        if _parent_id is None:
+            try:
+                _pst = os.lstat(state.parent)
+                _parent_id = (_pst.st_dev, _pst.st_ino)
+            except OSError:
+                return False
         # Unique O_EXCL tmp: a pre-planted symlink at the old
         # predictable tmp name was written through into its
         # target, then replaced onto the state path as a link.
@@ -1482,6 +1633,15 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
             _write_all(fd, json.dumps(clean).encode("utf-8"))
         finally:
             os.close(fd)
+        if state.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        try:
+            _pst = os.lstat(state.parent)
+        except OSError:
+            return False
+        if (_pst.st_dev, _pst.st_ino) != _parent_id:
+            return False
         for attempt in range(12):
             try:
                 os.replace(tmp, state)
@@ -2010,7 +2170,7 @@ def _ascii_int(value):
     if (type(value) is not str or not value or len(value) > 100
             or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
         raise argparse.ArgumentTypeError(
-            f"must be an ASCII integer, got {value!r}")
+            "must be an ASCII integer (value redacted)")
     return int(value)
 
 

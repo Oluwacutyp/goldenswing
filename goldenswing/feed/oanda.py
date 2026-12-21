@@ -51,15 +51,37 @@ import pandas as pd
 _log = logging.getLogger(__name__)
 
 _SECRET_TEXT = re.compile(
-    r"(?i)(password|passwd|token|secret|api[_-]?key|"
-    r"private[_-]?key|session|cookie|authorization|bearer|basic|"
-    r"t0ken|pass\u200bword|%70assword)"
-    r"([\"']?\s*[:=]\s*[\"']?|\s+)[^\s,;\"']+"
+    # Compound keys, scheme-after-key, quoted multi-word and
+    # connection-string dress (feed11a audit): the bare
+    # key=value redactor leaked Authorization=Bearer <secret>
+    # (scheme word consumed), passphrase/session_id/*_key
+    # keys, password="a b c", redis empty-user and Azure
+    # AccountKey strings, and SG./ya29./sk-ant- shapes.
+    r"(?i)\b(?:authorization|auth|token|password|passwd|pwd)"
+    r"\s*[:=]\s*(?:bearer|basic|digest|token)\s+\S+"
+    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
+    r"passphrase|passcode|token|secret|credentials?|"
+    r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
+    r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
+    r"secret[_-]?key|accountkey|session|cookie|otp|pin|"
+    r"mnemonic|seed[_-]?phrase|verification[_-]?code|"
+    r"recovery[_-]?code|authorization|bearer|basic|auth|"
+    r"t[o0]k[e3]n|p[a@4]ssw[o0]rd|s[e3]cr[e3]t)"
+    r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=]|->|\|)\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
+    r"|\b(password|passwd|pwd|passphrase|token|secret)"
+    r"\s+(?:is\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)"
+    r"|\b(?:bearer|basic)[\s:]+\S+"
+    r"|\bresponse\s*=\s*\S+"
     r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"
     r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}"
+    r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
+    r"|\bya29\.[A-Za-z0-9_-]{10,}\b"
+    r"|\bsk-(?:ant|proj)-[A-Za-z0-9_-]{10,}\b"
+    r"|\bxapp-[A-Za-z0-9-]{10,}\b"
     r"|\b[0-9]{6,}:[A-Za-z0-9_\-]{20,}"
-    r"|://[^/\s:@]+:[^/\s:@]+@"
+    r"|://[^/\s:@]*:[^/\s:@]+@"
     r"|(^|[\s\"'])(/home/|/Users/)[^\s\"']*")
 
 
@@ -73,6 +95,15 @@ def _redact(text) -> str:
         return "unreadable error"
     if type(plain) is not str:
         plain = str.__str__(plain)
+    plain = "".join(
+        c for c in plain
+        if ord(c) not in (0x200b, 0x200c, 0x200d, 0xfeff,
+                          0x2060, 0x00ad))
+    plain = re.sub(
+        r"%([0-9A-Fa-f]{2})",
+        lambda m: chr(int(m.group(1), 16))
+        if 32 <= int(m.group(1), 16) < 127 else m.group(0),
+        plain)
     return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
 
@@ -168,11 +199,23 @@ def _safe_float(value):
             # 4000 as 9999 through the sanity gate.
             v = (float(Fraction.numerator.__get__(value))
                  / float(Fraction.denominator.__get__(value)))
+            if v == 0.0 and Fraction.numerator.__get__(value):
+                # Underflow dress (feed11a audit): nonzero
+                # exact value below float resolution read
+                # as an honest zero claim.
+                return None
         else:
             import numpy as _np
 
             if isinstance(value, (_np.integer, _np.floating)) \
-                    and not isinstance(value, _np.bool_):
+                    and not isinstance(value, _np.bool_) \
+                    and type(value).__name__ in (
+                        "int8", "int16", "int32", "int64",
+                        "uint8", "uint16", "uint32", "uint64",
+                        "float16", "float32", "float64"):
+                # longdouble is not a wire print (feed11a
+                # audit): its extra precision minted prices
+                # no float seam ever sent.
                 v = float(_np.asarray(value).item())
             else:
                 return None
@@ -257,6 +300,56 @@ def _norm_key_plain(plain: str) -> str:
     return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
 
 
+# Synonym/plural vocabulary (feed11a audit): symbol/ticker
+# beside instrument, timeframe beside granularity,
+# is_complete/forming dissent beside complete, closes beside
+# c — plain-English second claims rounds 1-10 ignored whole.
+# Curated against honest OANDA companions (bids/asks pricing
+# levels, bid/ask/mid candle components never read twins).
+_ALIAS_RAW = {
+    "instrument": {"symbol", "ticker", "pair",
+                   "instruments", "symbol_code",
+                   "instrument_name"},
+    "symbol": {"instrument", "ticker", "pair"},
+    "granularity": {"timeframe", "tf", "interval",
+                    "period", "granularities",
+                    "bar_interval"},
+    "candles": {"candle", "bars", "ohlc", "candle_list"},
+    "time": {"timestamp", "epoch", "datetime",
+             "datestamp", "times"},
+    "complete": {"is_complete", "closed", "is_closed",
+                 "forming", "is_forming", "final",
+                 "completes", "completed", "is_final"},
+    "mid": {"mid_price", "mids", "midpoint", "price",
+            "close_price", "last_price", "market_price"},
+    "volume": {"volumes", "qty", "quantity", "vol"},
+    "tradeable": {"tradable", "can_trade", "halted",
+                  "is_tradeable", "tradeability"},
+    "bid": {"best_bid", "bid_price", "buy_price",
+            "top_bid", "bids"},
+    "ask": {"offer", "offer_price", "best_ask",
+            "ask_price", "sell_price", "top_ask",
+            "asks"},
+    "o": {"open", "opens", "open_price", "opening"},
+    "h": {"high", "highs", "high_price", "highest"},
+    "l": {"low", "lows", "low_price", "lowest"},
+    "c": {"close", "closes", "close_price", "closing",
+          "bid", "ask", "best_bid", "offer"},
+    "prices": {"price", "quotes", "quote", "price_list"},
+    "bids": {"bid", "best_bid", "bid_levels"},
+    "asks": {"ask", "offer", "best_ask", "ask_levels"},
+    "status": {"state", "trade_status", "market_status",
+               "statuses"},
+    "closeoutBid": {"closeout_bid_price", "closeoutbid"},
+    "closeoutAsk": {"closeout_ask_price", "closeoutask"},
+    "price": {"prices", "quote_price", "level_price",
+              "mid_price"},
+}
+_ALIAS_NORM = {
+    _norm_key(_k): {_norm_key(_a) for _a in _v}
+    for _k, _v in _ALIAS_RAW.items()}
+
+
 def _respelled_keys(mapping, names) -> bool:
     """A near-miss key ("tradeable ", "Instrument") beside the
     exact vocabulary is ambiguous evidence (feed7b audit): the
@@ -264,6 +357,9 @@ def _respelled_keys(mapping, names) -> bool:
     Unicode respellings (zero-width/fullwidth/homoglyph,
     feed8b audit) are the same near miss."""
     _normed = {_norm_key(_n) for _n in names}
+    for _n in names:
+        _normed |= _ALIAS_NORM.get(_norm_key(_n), set())
+        _normed.add(_norm_key(str(_n) + "s"))
     for k in mapping:
         _was_bytes = isinstance(k, (bytes, bytearray))
         if _was_bytes:
@@ -844,6 +940,13 @@ def normalize_oanda_candles(payload: dict,
     """
     rows = []
     payload = _exact_dict(payload)
+    if payload is not None and _respelled_keys(
+            payload, {"instrument", "granularity",
+                      "candles"}):
+        # Synonym identity beside the canonical payload
+        # fields (feed11a audit): symbol=EUR_USD /
+        # timeframe=M1 served as the requested series.
+        return _empty_bars()
     candles = payload.get("candles") if payload else None
     if isinstance(candles, list):
         # Exact stored prints (feed7b audit): a list subclass

@@ -92,11 +92,57 @@ def _duplicate_flag(argv, flags):
     return None
 
 
+def _argv_guard(parser, argv):
+    """Known flags only, stated once, values redacted
+    (feed11c): argparse echoed unknown/positional/
+    boolean=value secret dress, and --help swallowed junk
+    (including a duplicated --kill-switch) at exit 0."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if len(tokens) > 16:
+        parser.error("too many arguments")
+    _value = {"reason", "state", "journal", "kill-path"}
+    _bool = {"kill-switch", "help"}
+    seen = set()
+    skip_next = False
+    for idx, tok in enumerate(tokens):
+        if type(tok) is not str or len(tok) > 8192:
+            parser.error("argv must be plain strings")
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            if idx + 1 < len(tokens):
+                parser.error(
+                    "unrecognized arguments (value redacted)")
+            break
+        if tok in ("-h", "--help"):
+            name = "help"
+        elif tok.startswith("--") and len(tok) > 2:
+            name, eq, _val = tok[2:].partition("=")
+            if name not in _value and name not in _bool:
+                parser.error(
+                    "unrecognized arguments (value redacted)")
+            if eq and name in _bool:
+                parser.error(
+                    f"argument --{name}: ignored explicit "
+                    "argument (value redacted)")
+            if name in _value and not eq \
+                    and idx + 1 < len(tokens):
+                nxt = tokens[idx + 1]
+                if type(nxt) is str and not nxt.startswith("-"):
+                    skip_next = True
+        else:
+            parser.error(
+                "unrecognized arguments (value redacted)")
+        if name in seen:
+            parser.error(f"duplicate flag --{name}")
+        seen.add(name)
+    if "help" in seen and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def main(argv: list[str] | None = None) -> int:
-    if _duplicate_flag(argv, ('--reason', '--state', '--journal', '--kill-switch', '--kill-path')):
-        print('duplicate flag — refusing',
-              file=sys.stderr)
-        return 2
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--reason", required=True,
                     help="why the halt is being cleared (journaled)")
@@ -109,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="also remove the KILL file if present")
     ap.add_argument("--kill-path", default=None,
                     help="KILL file path (default: data/KILL)")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(_argv_guard(ap, argv))
     for flag, value in (("--state", args.state),
                         ("--journal", args.journal),
                         ("--kill-path", args.kill_path)):

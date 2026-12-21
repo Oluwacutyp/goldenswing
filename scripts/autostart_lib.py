@@ -293,6 +293,24 @@ _AUTHORITY_SYNONYMS = {
         ("GS_MT5_GO_LIVE", "GS_MT5_ALLOW_LIVE"),
         ("GS_MT5_LIVE", "GS_MT5_ALLOW_LIVE"),
         ("ALLOW_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_ENABLE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ENABLE_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("MT5_ALLOW_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_REAL_MONEY_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_GO_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ENABLE_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_AUTO_EXECUTE", "GS_AUTO_EXECUTE"),
+        ("GS_AUTOMATIC_EXECUTION", "GS_AUTO_EXECUTE"),
+        ("GS_MT5_AUTOTRADE", "GS_AUTO_EXECUTE"),
+        ("GS_AUTOSTART_ENABLE", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_ENABLE_AUTOSTART", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_AUTOSTART", "GS_AUTOSTART_SELF_INSTALL"),
         ("GS_AUTOTRADE", "GS_AUTO_EXECUTE"),
         ("GS_AUTOSTART_INSTALL", "GS_AUTOSTART_SELF_INSTALL"),
         ("GS_SELF_INSTALL_AUTOSTART",
@@ -366,16 +384,26 @@ def _is_authority_alias_key(key) -> bool:
 #: ground (config10c).
 _PROFILE_ROOT_KEYS = frozenset({
     "systemroot", "windir", "appdata", "localappdata",
-    "userprofile", "home", "temp", "tmp", "programfiles",
-    "programfiles(x86)", "programdata"})
+    "userprofile", "home", "temp", "tmp", "tmpdir",
+    "programfiles", "programfiles(x86)", "programdata",
+    "allusersprofile", "public", "commonprogramfiles",
+    "commonprogramfiles(x86)", "programw6432", "homedrive",
+    "homepath", "systemdrive", "xdg_runtime_dir"})
 
 
 def _profile_root_ok(key, val) -> bool:
     if type(key) is not str or type(val) is not str:
         return False
-    if (_norm_env_key(key) or "") not in _PROFILE_ROOT_KEYS:
+    canon = _norm_env_key(key) or ""
+    if canon not in _PROFILE_ROOT_KEYS:
         return True
     text = val.strip().strip('"').strip()
+    if canon in ("homedrive", "systemdrive"):
+        return bool(re.fullmatch(r"[A-Za-z]:", text)
+                    or re.match(r"^[A-Za-z]:[\\/]", text))
+    if canon == "homepath":
+        return bool(re.match(r"^\\[^\\]", text)
+                    and ".." not in re.split(r"[\\/]+", text))
     if not text or text.startswith(("\\\\", "//")):
         return False
     return bool(re.match(r"^[A-Za-z]:[\\/]", text)
@@ -874,7 +902,10 @@ _PS_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
 
 
 def _ps_quote(value: str) -> str:
-    if type(value) is not str or "\x00" in value:
+    if type(value) is not str or any(
+            ord(c) < 32 or 127 <= ord(c) <= 159
+            or unicodedata.category(c) in ("Cf", "Zl", "Zp")
+            for c in value):
         # A str subclass whose replace() lies breaks out of
         # the single-quoted PowerShell string (injection via
         # a spec field); exact strings only, quote-doubled.
@@ -1038,6 +1069,26 @@ def _system_root() -> str | None:
             # root: the absolute powershell.exe built from it
             # is the planted one (scripts10c).
             return text
+    if os.name == "nt":
+        # feed11c: junk/missing SystemRoot fell back to a
+        # bare powershell.exe, which CreateProcess resolves
+        # in the caller's directory first - a planted binary
+        # in the repo cwd.  The kernel knows the real
+        # Windows directory regardless of the environment.
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.GetSystemWindowsDirectoryW(
+                buf, len(buf))
+            text = buf.value.rstrip("\\/") \
+                if 0 < n < len(buf) else ""
+            if re.fullmatch(
+                    r"[A-Za-z]:\\[^\\/:*?\"<>|]+"
+                    r"(?:\\[^\\/:*?\"<>|]+)*", text) \
+                    and not _path_junk(text):
+                return text
+        except Exception:  # noqa: BLE001,S110 - fall through
+            pass
     return None
 
 

@@ -22,10 +22,14 @@ out-of-sample proof.  MODES.md says so, in those words.
 """
 from __future__ import annotations
 
+import html as _html
 import math
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
+from urllib.parse import unquote as _unquote
 
 from ..golden.detector import PLAYBOOKS, playbook_of
 
@@ -132,18 +136,65 @@ def _cap_below(threshold: float) -> float:
     return cap if cap < threshold else math.nextafter(threshold, 0.0)
 
 
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f",
+    "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
+    "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ꜱ": "s",
+    "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x"})
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s"})
+
+
 def _fold_token(v):
     """Respelled identity folds to its canonical token: case,
-    separator and padding dress (Trend_Up / trend-up / trendup)
-    is the same phase/playbook, never an escape from a measured
-    mute (modes10b).  Stored text only (modes6a)."""
+    separator, padding, encoded (%5f, &#95;, \\u005f), small-caps,
+    fullwidth, homoglyph, leet and zero-width dress is the same
+    phase/playbook, never an escape from a measured mute
+    (modes10b, feed11b).  Stored text only (modes6a)."""
     if not isinstance(v, str):
         return v
-    folded = str.__str__(v).strip().casefold()
-    folded = folded.replace("-", "_").replace(" ", "_")
+    folded = str.__str__(v)
+    for _ in range(4):
+        nxt = _unquote(_html.unescape(folded))
+        nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        if nxt == folded:
+            break
+        folded = nxt
+    folded = unicodedata.normalize("NFKC", folded)
+    folded = "".join(c for c in folded
+                     if unicodedata.category(c)
+                     not in ("Cf", "Cc", "Cs", "Mn", "Me")
+                     and not unicodedata.combining(c))
+    folded = folded.strip().casefold().translate(
+        _SMALL_CAPS).translate(_CONFUSABLES).translate(_LEET)
+    folded = re.sub(r"[\s\-./:;|]+", "_", folded)
     while "__" in folded:
         folded = folded.replace("__", "_")
     return folded.strip("_")
+
+
+_PHASE_SYNONYMS = {
+    "uptrend": "trend", "downtrend": "trend",
+    "trending": "trend", "ranging": "consolidation",
+    "range": "consolidation", "sideways": "consolidation",
+    "accumulating": "accumulation",
+    "distributing": "distribution",
+    "manipulating": "manipulation",
+    "expanding": "expansion", "consolidating": "consolidation",
+}
+
+
+def _singular(folded: str) -> str:
+    return "_".join(part[:-1] if len(part) > 3
+                    and part.endswith("s") else part
+                    for part in folded.split("_"))
 
 
 _PHASE_FOLDED = {}
@@ -157,23 +208,27 @@ for _group in PHASE_GROUPS:
 def _fold_phase(v):
     folded = _fold_token(v)
     if isinstance(folded, str):
-        if folded in _PHASE_FOLDED:
-            return _PHASE_FOLDED[folded]
-        squashed = folded.replace("_", "")
-        if squashed in _PHASE_FOLDED:
-            return _PHASE_FOLDED[squashed]
+        for cand in (folded, _singular(folded)):
+            if cand in _PHASE_SYNONYMS:
+                return _PHASE_SYNONYMS[cand]
+            if cand in _PHASE_FOLDED:
+                return _PHASE_FOLDED[cand]
+            squashed = cand.replace("_", "")
+            if squashed in _PHASE_FOLDED:
+                return _PHASE_FOLDED[squashed]
     return _plain_str(v)
 
 
 def _fold_playbook(v):
     folded = _fold_token(v)
     if isinstance(folded, str):
-        if folded in PLAYBOOKS:
-            return folded
-        squashed = folded.replace("_", "")
-        for pb in PLAYBOOKS:
-            if squashed == pb.replace("_", ""):
-                return pb
+        for cand in (folded, _singular(folded)):
+            if cand in PLAYBOOKS:
+                return cand
+            squashed = cand.replace("_", "")
+            for pb in PLAYBOOKS:
+                if squashed == pb.replace("_", ""):
+                    return pb
     return _plain_str(v)
 
 
@@ -253,12 +308,23 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
         # string / dict has no honest slot for a signal bar.
         return {}
     states = _plain_seq(states)
+    # Bounded consumption: an endless/hostile outcome container
+    # must not hang the matrix; a shadow book carries at most a
+    # few outcomes per bar (feed11b).
+    _cap = max(1024, len(states) * 8)
     plain_outcomes = _plain_seq(outcomes)
     if plain_outcomes is not None:
+        if len(plain_outcomes) > _cap:
+            return {}
         outcomes = plain_outcomes
     else:
         try:
-            outcomes = list(outcomes)
+            bounded = []
+            for _o in outcomes:
+                bounded.append(_o)
+                if len(bounded) > _cap:
+                    return {}
+            outcomes = bounded
         except TypeError:
             return {}
     for o in outcomes:
@@ -449,22 +515,41 @@ class RouteTable:
         object.__setattr__(self, "cells", plain_cells)
         muted = self.muted
         if isinstance(muted, (str, bytes, dict)):
-            muted = ()
-        entries = _plain_seq(muted)
-        if entries is None:
-            try:
-                entries = list(muted)
-            except TypeError:
+            entries = []
+        else:
+            entries = _plain_seq(muted)
+            if entries is None and isinstance(
+                    muted, (set, frozenset)):
+                entries = list(set.copy(muted)
+                               if isinstance(muted, set)
+                               else frozenset.copy(muted))
+            if entries is None:
+                # Bounded consumption of a generator/hostile
+                # container: measured mutes are at most
+                # phases x playbooks (feed11b).
                 entries = []
+                try:
+                    for _entry in muted:
+                        entries.append(_entry)
+                        if len(entries) > 1000:
+                            break
+                except TypeError:
+                    entries = []
+            entries = entries[:1000]
         plain_entries = []
         for k in entries:
-            pair = _plain_seq(k)
-            if pair is not None and len(pair) == 2:
-                phase = _fold_phase(pair[0])
-                playbook = _fold_playbook(pair[1])
-                if phase in PHASE_GROUPS \
-                        and isinstance(playbook, str) and playbook:
-                    plain_entries.append((phase, playbook))
+            pair = _plain_seq(k) if isinstance(
+                k, (tuple, list)) else None
+            if pair is None or len(pair) != 2:
+                continue
+            phase = _fold_phase(pair[0])
+            playbook = _fold_playbook(pair[1])
+            if phase in PHASE_GROUPS \
+                    and isinstance(playbook, str) and playbook:
+                plain_entries.append((phase, playbook))
+        # Junk entries drop (established doctrine, modes6a: a
+        # lying-vocabulary entry is not a mute); only a forged
+        # muted set past the frozen gate caps at cap_for time.
         object.__setattr__(self, "muted", frozenset(plain_entries))
 
     def cap_for(self, phase_raw: str | None, playbook: str) -> float | None:

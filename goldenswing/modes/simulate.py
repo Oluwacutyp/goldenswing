@@ -197,6 +197,10 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
                           for p in targets):
         return None  # no mapped pool ahead — no scalp target
     target = float(min(targets, key=lambda p: abs(p - entry)))
+    if abs(target - entry) < 0.01 - 1e-9:
+        # A sub-cent pool is not a quoted gold price: booking a
+        # target fill on it fabricates the exit (feed11b).
+        return None
     last = min(t + hz, n - 1)
     if last > t:
         gaps = index[t + 1:last + 1] - index[t:last]

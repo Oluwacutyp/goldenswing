@@ -199,7 +199,21 @@ def _norm_name(name) -> str:
     return re.sub(r"[\s_\-./\\]+", "", s).replace("rn", "m")
 
 
-_KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS)
+_KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS) | frozenset(
+    # Synonym/plural vocabulary (feed11a audit): best_bid /
+    # offer / instrument / mid_price / qty beside the exact
+    # tick keys was warehoused/exported as an ignorable
+    # extra while the canonical print served as truth.
+    _norm_name(k) for k in (
+        "bids", "asks", "best_bid", "best_ask", "offer",
+        "offer_price", "bid_price", "ask_price",
+        "buy_price", "sell_price", "instrument", "ticker",
+        "pair", "mid_price", "midpoint", "price",
+        "last_price", "trade_price", "timestamp", "epoch",
+        "qty", "quantity", "volumes", "times", "symbols",
+        "spreads", "mids", "flag", "side", "direction",
+        "type", "top_bid", "top_ask", "current_bid",
+        "market_price", "spot_price"))
 #: Row bound (data8b) for normalize_tick_frame.
 _MAX_NORMALIZE_ROWS = 20_000_000
 
@@ -1290,7 +1304,13 @@ class TickLogger:
 
                         if isinstance(v, (_np.integer,
                                           _np.floating)) \
-                                and not isinstance(v, _np.bool_):
+                                and not isinstance(v, _np.bool_) \
+                                and type(v).__name__ in (
+                                    "int8", "int16", "int32",
+                                    "int64", "uint8", "uint16",
+                                    "uint32", "uint64",
+                                    "float16", "float32",
+                                    "float64"):
                             f = float(_np.asarray(v).item())
                         else:
                             return None
@@ -1741,7 +1761,12 @@ def _clean_numeric(series):
                 f = (float(Fraction.numerator.__get__(v))
                      / float(Fraction.denominator.__get__(v)))
             elif isinstance(v, (np.integer, np.floating)) \
-                    and not isinstance(v, np.bool_):
+                    and not isinstance(v, np.bool_) \
+                    and type(v).__name__ in (
+                        "int8", "int16", "int32", "int64",
+                        "uint8", "uint16", "uint32",
+                        "uint64", "float16", "float32",
+                        "float64"):
                 f = float(np.asarray(v).item())
             else:
                 return np.nan
@@ -1809,7 +1834,12 @@ def _tick_times(series):
 
                 if isinstance(v, (_np.integer,
                                   _np.floating)) \
-                        and not isinstance(v, _np.bool_):
+                        and not isinstance(v, _np.bool_) \
+                        and type(v).__name__ in (
+                            "int8", "int16", "int32",
+                            "int64", "uint8", "uint16",
+                            "uint32", "uint64", "float16",
+                            "float32", "float64"):
                     f = float(_np.asarray(v).item())
                 else:
                     return None

@@ -13,6 +13,8 @@ instant as the gold bar it aligns to.
 """
 from __future__ import annotations
 
+import base64 as _b64
+import codecs as _codecs
 import html as _html
 import os
 import re
@@ -214,7 +216,34 @@ def _fold_header(name) -> str:
         _CONFUSABLES).translate(_LEET).replace("i", "l")
     # Separator/quote/bracket dressing is one identity
     # ("o.p.e.n", "'open'", "[open]" beside "open", data10a).
-    return re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", folded)
+    folded = re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", folded)
+    # Encoded twins are one identity too (feed11b): a base64,
+    # reversed or rot13 spelling of a bar name beside the plain
+    # column is ambiguous tape, never an extra column to ignore.
+    _known = {"open", "hlgh", "low", "close", "volume"} | set(
+        _BAR_SYNONYMS)
+    if folded in _known:
+        return folded
+    for cand in (folded[::-1],
+                 _codecs.decode(folded, "rot_13")
+                 if folded.isalpha() else ""):
+        cand = cand.replace("i", "l")
+        if cand in _known:
+            return cand
+    raw = plain.strip()
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw) \
+            and len(raw) >= 4:
+        try:
+            decoded = _b64.b64decode(
+                raw + "=" * (-len(raw) % 4),
+                validate=False).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            decoded = ""
+        if decoded.isalpha():
+            cand = decoded.casefold().replace("i", "l")
+            if cand in _known:
+                return cand
+    return folded
 
 
 def _numeric_ohlcv(df: pd.DataFrame) -> bool:

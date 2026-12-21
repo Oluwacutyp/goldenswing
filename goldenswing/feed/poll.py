@@ -32,18 +32,37 @@ import pandas as pd
 _log = logging.getLogger(__name__)
 
 _SECRET_TEXT = re.compile(
-    # Quoted/compound/respelled keys too (feed9b):
-    # "token": "x", session=/private_key=/t0ken= and
-    # Authorization/Basic rode past the data9b redactor.
-    r"(?i)(password|passwd|token|secret|api[_-]?key|"
-    r"private[_-]?key|session|cookie|authorization|bearer|basic|"
-    r"t0ken|pass\u200bword|%70assword)"
-    r"([\"']?\s*[:=]\s*[\"']?|\s+)[^\s,;\"']+"
+    # Compound keys, scheme-after-key, quoted multi-word and
+    # connection-string dress (feed11a audit): the bare
+    # key=value redactor leaked Authorization=Bearer <secret>
+    # (scheme word consumed), passphrase/session_id/*_key
+    # keys, password="a b c", redis empty-user and Azure
+    # AccountKey strings, and SG./ya29./sk-ant- shapes.
+    r"(?i)\b(?:authorization|auth|token|password|passwd|pwd)"
+    r"\s*[:=]\s*(?:bearer|basic|digest|token)\s+\S+"
+    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
+    r"passphrase|passcode|token|secret|credentials?|"
+    r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
+    r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
+    r"secret[_-]?key|accountkey|session|cookie|otp|pin|"
+    r"mnemonic|seed[_-]?phrase|verification[_-]?code|"
+    r"recovery[_-]?code|authorization|bearer|basic|auth|"
+    r"t[o0]k[e3]n|p[a@4]ssw[o0]rd|s[e3]cr[e3]t)"
+    r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=]|->|\|)\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
+    r"|\b(password|passwd|pwd|passphrase|token|secret)"
+    r"\s+(?:is\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)"
+    r"|\b(?:bearer|basic)[\s:]+\S+"
+    r"|\bresponse\s*=\s*\S+"
     r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"
     r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}"
+    r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
+    r"|\bya29\.[A-Za-z0-9_-]{10,}\b"
+    r"|\bsk-(?:ant|proj)-[A-Za-z0-9_-]{10,}\b"
+    r"|\bxapp-[A-Za-z0-9-]{10,}\b"
     r"|\b[0-9]{6,}:[A-Za-z0-9_\-]{20,}"
-    r"|://[^/\s:@]+:[^/\s:@]+@"
+    r"|://[^/\s:@]*:[^/\s:@]+@"
     r"|(^|[\s\"'])(/home/|/Users/)[^\s\"']*")
 
 
@@ -57,6 +76,15 @@ def _redact(text) -> str:
         return "unreadable error"
     if type(plain) is not str:
         plain = str.__str__(plain)
+    plain = "".join(
+        c for c in plain
+        if ord(c) not in (0x200b, 0x200c, 0x200d, 0xfeff,
+                          0x2060, 0x00ad))
+    plain = re.sub(
+        r"%([0-9A-Fa-f]{2})",
+        lambda m: chr(int(m.group(1), 16))
+        if 32 <= int(m.group(1), 16) < 127 else m.group(0),
+        plain)
     return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
 
@@ -205,11 +233,23 @@ def _safe_float(value):
         elif isinstance(value, Fraction):
             v = (float(Fraction.numerator.__get__(value))
                  / float(Fraction.denominator.__get__(value)))
+            if v == 0.0 and Fraction.numerator.__get__(value):
+                # Underflow dress (feed11a audit): nonzero
+                # exact value below float resolution read
+                # as an honest zero claim.
+                return None
         else:
             import numpy as _np
 
             if isinstance(value, (_np.integer, _np.floating)) \
-                    and not isinstance(value, _np.bool_):
+                    and not isinstance(value, _np.bool_) \
+                    and type(value).__name__ in (
+                        "int8", "int16", "int32", "int64",
+                        "uint8", "uint16", "uint32", "uint64",
+                        "float16", "float32", "float64"):
+                # longdouble is not a wire print (feed11a
+                # audit): its extra precision minted prices
+                # no float seam ever sent.
                 v = float(_np.asarray(value).item())
             else:
                 return None
@@ -503,6 +543,29 @@ def normalize_bars(raw: pd.DataFrame,
         df.columns = df.columns.get_level_values(0)
     labels = [str.__str__(c) if isinstance(c, str) else c
               for c in _stored_labels(df.columns)]
+    # Synonym/plural columns (feed11a audit): closes /
+    # close_price / bid / symbol=EURUSD beside the canonical
+    # OHLC was dropped and the canonical print served whole.
+    # Adj Close / Dividends / Stock Splits are honest
+    # yfinance companions and never read as twins.
+    _synonym_norms = {_norm_name(_c) for _c in (
+        "closes", "close_price", "last_price", "mid_price",
+        "price", "bid", "ask", "best_bid", "best_ask",
+        "offer", "offer_price", "symbol", "instrument",
+        "ticker", "pair", "volumes", "qty", "quantity",
+        "timestamp", "epoch", "opens", "highs", "lows",
+        "open_price", "high_price", "low_price",
+        "buy_price", "sell_price", "trade_price")}
+    for _c in labels:
+        _plain_c = _c
+        if isinstance(_c, (bytes, bytearray)):
+            try:
+                _plain_c = bytes(_c).decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                continue
+        if isinstance(_plain_c, str) and _norm_name(
+                _plain_c) in _synonym_norms:
+            return empty
     # Respelled duplicate (data8b): Open/open, "open "/open and
     # open\u200b/open are two divergent claims about one price;
     # lowercasing + first-wins silently booked the first.
