@@ -35,12 +35,14 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PosixPath, WindowsPath
 
 from ..live.preflight import _respelled_keys
+from ..state_io import replace_with_retry
 from .bundle import BUNDLE_MANIFEST_NAME, bundle_manifest_bytes, bytes_member
 from .model import (
     clean_multiline_text,
     exact_dict,
     exact_str,
     neutralise_verdict_line,
+    phrase_dissent,
     redact_alert_secrets,
     single_line_text,
     snapshot_bytes,
@@ -372,7 +374,13 @@ def _open_dir_chain(out_dir: Path) -> int:
 
 
 def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
-                      caption: str, stats: dict | None = None
+                      caption: str, stats: dict | None = None,
+                      _redact=redact_alert_secrets,
+                      _neutralise=neutralise_verdict_line,
+                      _phrase=phrase_dissent,
+                      _replace=replace_with_retry,
+                      _manifest=bundle_manifest_bytes,
+                      _member=bytes_member
                       ) -> tuple[Path, dict]:
     """Pack one day's desk card as a desk bundle.
 
@@ -428,7 +436,7 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # A caption line cannot open as a trade verdict on the
     # public draft queue (tg7c TAKE forge).
     caption = "\n".join(
-        neutralise_verdict_line(line)
+        _neutralise(line)
         for line in caption.split("\n"))
     if not caption.strip():
         raise ValueError("desk bundle caption is empty")
@@ -438,13 +446,16 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # The caption crosses to a public draft queue: a filesystem
     # path or credential-shaped fragment in it is disclosure,
     # never desk copy (web5b).
-    if redact_alert_secrets(caption) != caption or re.search(
+    if _redact(caption) != caption or re.search(
             r"(?:^|\s)(?:/home/|/Users/|/root/|/tmp/|"
                  r"[A-Za-z]:[\\/]|~/|\\\\[^\\\s]+\\)",
                  caption) or re.search(
             r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
             r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
-            r"password|passwd|pwd|auth|credential|"
+            r"password|passwd|pwd|auth|credential|passcode|"
+            r"iban|cvv|otp|seed[\s_-]?phrase|"
+            r"recovery[\s_-]?phrase|account[\s_-]?number|"
+            r"card[\s_-]?number|"
             r"ssh[\s_-]?key|t[o0]ken|passw[o0]rd|s[e3]cret)"
             r"\s*(?:[:=]|\bis\b|\s)\s*\S+",
             caption) or re.search(
@@ -584,6 +595,29 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             # All-win/all-loss books cannot net sub-cent
             # (tg8c: 2 wins netting +0.001).
             pnl = None
+    # Affix/currency/authority twins (tg12c): pnl_usd /
+    # currency_code / amount / a dissent note beside the
+    # exact stats, or a caption saying the order was not
+    # filled beside a claimed win, nulls the numbers --
+    # never a public card claiming what its own record
+    # refuses.
+    _twin_bad = _phrase(caption)
+    for _key, _value in _raw_stats.items():
+        if _key in _known or not isinstance(_key, str):
+            continue
+        _squashed = re.sub(r"[^a-z0-9]", "", _key.casefold())
+        if (_squashed in ("mirroronly", "donotsend",
+                          "owneronly", "notfilled",
+                          "unfilled") and _value not in (
+                None, False, 0, "")) \
+                or any(word in _squashed for word in (
+                "pnl", "profit", "currency", "amount",
+                "cash", "gain", "earnings", "winrate")) \
+                or (isinstance(_value, str)
+                    and _phrase(_value)):
+            _twin_bad = True
+    if _twin_bad:
+        pnl = win_rate = None
     currency = stats.get("currency")
     family = {
         "bundle": "goldenswing desk card",
@@ -620,9 +654,9 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         family, indent=2, ensure_ascii=False,
         allow_nan=False).encode("utf-8")
     members = [
-        bytes_member(DESK_PNG_MEMBER, png),
-        bytes_member(DESK_CAPTION_MEMBER, caption_bytes),
-        bytes_member(DESK_FAMILY_MEMBER, family_bytes),
+        _member(DESK_PNG_MEMBER, png),
+        _member(DESK_CAPTION_MEMBER, caption_bytes),
+        _member(DESK_FAMILY_MEMBER, family_bytes),
     ]
     # Atomic replace: build the zip beside the target and
     # rename it over — a failure mid-write leaves the previous
@@ -649,7 +683,7 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                 os.close(dir_fd)
             raise
     try:
-        manifest = bundle_manifest_bytes(
+        manifest = _manifest(
             members, created_by="goldenswing",
             kind=DESK_BUNDLE_KIND)
         if dir_fd is not None:
@@ -679,8 +713,21 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                     raise ValueError(
                         "desk bundle temp was swapped; "
                         "refusing to publish through it")
-                os.rename(tmp_name, zip_path.name,
-                          src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                # battery77: pinned publish rides
+                # replace_with_retry, never a direct rename.
+                _replace(tmp_name, zip_path.name,
+                         _dir_fd=dir_fd)
+                _landed = os.stat(zip_path.name,
+                                  dir_fd=dir_fd,
+                                  follow_symlinks=False)
+                if (_landed.st_dev, _landed.st_ino) != tmp_id:
+                    try:
+                        os.unlink(zip_path.name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    raise ValueError(
+                        "desk bundle temp was swapped; "
+                        "refusing to publish through it")
             except BaseException:
                 try:
                     _now = os.stat(tmp_name, dir_fd=dir_fd,
@@ -718,7 +765,16 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                         "desk bundle temp was swapped; "
                         "refusing to publish through it")
                 os.chmod(tmp_name, 0o600)
-                os.replace(tmp_name, zip_path)
+                _replace(tmp_name, zip_path)
+                _landed = os.lstat(zip_path)
+                if (_landed.st_dev, _landed.st_ino) != tmp_id:
+                    try:
+                        os.unlink(zip_path)
+                    except OSError:
+                        pass
+                    raise ValueError(
+                        "desk bundle temp was swapped; "
+                        "refusing to publish through it")
             except BaseException:
                 try:
                     _now = os.lstat(tmp_name)

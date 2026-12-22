@@ -45,7 +45,7 @@ import unicodedata
 from typing import NamedTuple
 from urllib.parse import unquote as _unquote
 
-from .model import redact_alert_secrets
+from .model import phrase_dissent, redact_alert_secrets
 
 MESSAGE_LIMIT = 4096           # Telegram text-message hard limit
 _CAPTION_LIMIT = 1024          # Telegram photo/document caption limit
@@ -130,7 +130,10 @@ _SECRET_BOUNDARY_RE = re.compile(
     r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
     r"password|passwd|authorization|bearer|cookie|"
     r"session[\s_-]?id|chat[\s_-]?id|owner[\s_-]?id|"
-    r"mirror[\s_-]?id|account[\s_-]?id)"
+    r"mirror[\s_-]?id|account[\s_-]?id|passcode|iban|cvv|"
+    r"otp|seed[\s_-]?phrase|recovery[\s_-]?phrase|"
+    r"account[\s_-]?number|card[\s_-]?number|"
+    r"sort[\s_-]?code|routing[\s_-]?number)"
     r"\s*(?:[:=]|\bis\b)\s*(?:basic\s+|bearer\s+)?\S+"
     r"|\bBearer\s+\S+"
     r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
@@ -238,7 +241,13 @@ _CLAIM_COMPOUNDS_FOLDED = frozenset(
     for comp in _CLAIM_COMPLEMENTS_FOLDED)
 
 
-def _is_claim_line(text: str) -> bool:
+def _is_claim_line(text: str, _phrase=phrase_dissent,
+                   _heads=_CLAIM_HEADS_FOLDED,
+                   _comps=_CLAIM_COMPLEMENTS_FOLDED,
+                   _pairs=_CLAIM_PAIRS_FOLDED,
+                   _strong=_STRONG_CLAIM_HEADS_FOLDED,
+                   _compounds=_CLAIM_COMPOUNDS_FOLDED,
+                   _not_taken=_NOT_TAKEN_FOLDED) -> bool:
     """A verdict/claim line in any dress (tg9c): TAKE / NOT
     TAKEN / FILLED / LIVE / SIGNAL opening the line, past a
     leading emoji/marker and leet/fullwidth respelling.
@@ -249,26 +258,30 @@ def _is_claim_line(text: str) -> bool:
     a verdict complement ("LIVE filled", "SIGNAL LONG") or a
     claim separator ("LIVE — ...", "LIVE: ...").  Strong
     verdict verbs claim on their own."""
+    # Plain-English phrase dissent (tg12c) is a claim line:
+    # never header bold, never collapsed into detail.
+    if _phrase(text):
+        return True
     tokens = _claim_tokens(text)
     if not tokens:
         return False
-    heads = _CLAIM_HEADS_FOLDED
-    complements = _CLAIM_COMPLEMENTS_FOLDED
+    heads = _heads
+    complements = _comps
     # Synonym pairs / compound / reversed dress (tg10c:
     # ORDER FILLED, POSITION OPEN, TAKELONG, EKAT beside a
     # complement).
-    pairs = _CLAIM_PAIRS_FOLDED
+    pairs = _pairs
     if len(tokens) > 1 and (
             tuple(tokens[:2]) in pairs
             or (tokens[0][::-1] in heads
                 and tokens[1] in complements)
-            or tokens[0] in _CLAIM_COMPOUNDS_FOLDED):
+            or tokens[0] in _compounds):
         return True
-    if tokens[:2] == _NOT_TAKEN_FOLDED:
+    if tokens[:2] == _not_taken:
         return True
     if tokens[0] not in heads:
         return False
-    strong = _STRONG_CLAIM_HEADS_FOLDED
+    strong = _strong
     if tokens[0] in strong or len(tokens) == 1:
         return True
     if tokens[1] in complements:
@@ -345,6 +358,8 @@ _BOUNDARY_TRIGGERS = (
     "token", "api", "secret", "private", "password",
     "passwd", "authorization", "bearer", "cookie",
     "session", "chat", "owner", "mirror", "account",
+    "passcode", "iban", "cvv", "otp", "phrase", "number",
+    "sort", "routing",
     "sk_live_", "sk_test_", "sk-proj-", "sk-", "ghp_",
     "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
     "glpat-", "xai-", "hf_", "npm_", "pypi-", "dop_v1_",
@@ -352,7 +367,9 @@ _BOUNDARY_TRIGGERS = (
 _DIGIT_COLON_RE = re.compile(r"\d{5,}:")
 
 
-def _clean_text_uncached(text) -> str:
+def _clean_text_uncached(text, _boundary=_SECRET_BOUNDARY_RE,
+                         _triggers=_BOUNDARY_TRIGGERS,
+                         _redact=redact_alert_secrets) -> str:
     """Coerce to sendable text: non-str is absent (never a crash
     at the Telegram boundary), and characters Telegram/JSON
     cannot carry (NUL and other C0 controls except tab/newline,
@@ -403,15 +420,15 @@ def _clean_text_uncached(text) -> str:
     if ("\u017f" in text or "\u0131" in text
             or "\u0130" in text
             or any(trigger in _lowered
-                   for trigger in _BOUNDARY_TRIGGERS)
+                   for trigger in _triggers)
             or _DIGIT_COLON_RE.search(text)) \
-            and _SECRET_BOUNDARY_RE.search(text) is not None:
-        text = _SECRET_BOUNDARY_RE.sub("<redacted>", text)
+            and _boundary.search(text) is not None:
+        text = _boundary.sub("<redacted>", text)
     # tg10c dress the boundary regex cannot spell: space /
     # encoded separators, leet/fullwidth/small-caps labels,
     # auth/pwd/session/credential, rk_live_/whsec_/private
     # key headers.
-    text = redact_alert_secrets(text)
+    text = _redact(text)
     return text
 
 
@@ -477,7 +494,7 @@ def _indent_of(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
 
 
-def _is_header(line: str) -> bool:
+def _is_header(line: str, _claim=_is_claim_line) -> bool:
     """A section header in the house plain-text style.
 
     Shape: not indented, opens with a symbol/emoji token (never a
@@ -498,7 +515,7 @@ def _is_header(line: str) -> bool:
         return False
     if any(ch.isalnum() for ch in head):
         return False                    # a word/digit-led line
-    if _is_claim_line(rest):
+    if _claim(rest):
         # A claim line never wears header bold, whatever fresh
         # emoji dresses it (tg9c: "🚀 TAKE — LONG filled").
         return False
@@ -510,7 +527,8 @@ def _is_header(line: str) -> bool:
     return first_alpha.isupper()
 
 
-def _detail_child_flags(lines: list[str]) -> list[bool]:
+def _detail_child_flags(lines: list[str],
+                        _claim=_is_claim_line) -> list[bool]:
     """Per line: is it inside an expandable detail block?
 
     A detail block opens at one of the known detail headers/lines
@@ -544,7 +562,7 @@ def _detail_child_flags(lines: list[str]) -> list[bool]:
             # warning emoji, or leet/fullwidth dress hid too).
             if lines[j].strip().startswith(
                     ("⛔", "✅", "❌", "⚠", "🚫")) \
-                    or _is_claim_line(lines[j]):
+                    or _claim(lines[j]):
                 j += 1
                 continue
             flags[j] = True
@@ -756,7 +774,10 @@ class _Line(NamedTuple):
     is_header: bool
 
 
-def render_messages(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
+def render_messages(text: str, limit: int = MESSAGE_LIMIT,
+                    _clean=_clean_text,
+                    _detail=_detail_child_flags,
+                    _header=_is_header) -> list[str]:
     """Render plain structured text to Telegram HTML messages.
 
     Returns one HTML string per Telegram message, each ``<= limit``
@@ -768,14 +789,14 @@ def render_messages(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     blockquote is closed/reopened across such a seam.
     """
     limit = _sane_limit(limit)
-    cleaned = _clean_text(text)
+    cleaned = _clean(text)
     if not cleaned:
         return []               # empty is no message, not success
     raw_lines: list[str] = []
     for line in cleaned.split("\n"):
         raw_lines.extend(_wrap_long_line(line, limit - 64))
-    detail = _detail_child_flags(raw_lines)
-    headers = [_is_header(line) for line in raw_lines]
+    detail = _detail(raw_lines)
+    headers = [_header(line) for line in raw_lines]
 
     lines: list[_Line] = []
     for idx, raw in enumerate(raw_lines):

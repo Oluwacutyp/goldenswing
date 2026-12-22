@@ -118,14 +118,19 @@ def _exact_int(value) -> int | None:
 def _exact_number(value) -> float | None:
     if type(value) is float:
         return value
-    if type(value) is int:
-        return float(value)
     if isinstance(value, bool):
         return None
     if isinstance(value, float):
         return float.__add__(value, 0.0)
     if isinstance(value, int):
-        return float(int.__add__(value, 0))
+        exact = int.__add__(value, 0)
+        # tg12a: a huge int (10**5000) crashed float() with
+        # OverflowError in timeout/deduper/retry_after paths.
+        # Signed infinity keeps every caller's isfinite gate
+        # fail-closed (default window, capped retry wait).
+        if exact.bit_length() > 1024:
+            return math.inf if exact > 0 else -math.inf
+        return float(exact)
     return None
 
 
@@ -245,7 +250,18 @@ def _redact(text, token=None) -> str:
     # refresh_token=, session=/cookie/Basic blobs, leet
     # labels) rode error detail verbatim — this redactor
     # knew only its own bot token.
-    return outbox._redact_secret_shapes(out)
+    # tg12a: honest compounds (token_count=5, margin_used=10)
+    # survive the shape redactor; plain-phrase secrets lose
+    # their whole tail (a recovery phrase's last eleven words
+    # and a spaced IBAN's groups rode detail verbatim).
+    protected, restore = _protect_honest_vocab(out)
+    # Plain-phrase tail first: the shape redactor alone
+    # redacts label+first word and leaves the rest.
+    out = _redact_plain_secrets(protected)
+    out = outbox._redact_secret_shapes(out)
+    for placeholder, original in restore:
+        out = out.replace(placeholder, original)
+    return out
 
 
 def _shift_text(text: str, shift: int) -> str:
@@ -1190,6 +1206,463 @@ _MIRROR_QUALIFIERS = frozenset({
     "a", "an", "my", "our"})
 #: Owner-only marker emoji, with or without variation selector.
 _MIRROR_BLOCKED_MARKERS = frozenset({"⚠", "⛔", "📅", "🛑", "⚪"})
+
+# ------------------------------------------------------- tg12a dress
+#: Honest compounds whose strong-word fragment is not account
+#: state (tg12a overreach): ``token_count=5`` / ``margin_used``
+#: / ``fencing_token`` mirrored never, while ``token=<secret>``
+#: and spaced ``margin 5000`` still block.  Registry names
+#: ``owner_shape*`` / ``owner_ema_*`` are playbooks, not
+#: authority.  A compound carrying a secret-shaped value is
+#: NOT stripped — the value decides.
+_HONEST_COMPOUND_RE = re.compile(
+    r"(?<![A-Za-z0-9_])("
+    r"session_(?:open|close|closed|london|newyork|new_york|"
+    r"asia|asian|tokyo|high|low|range|index|count|number|"
+    r"name|state|start|end|bar|bars)"
+    r"|pin_bar(?:_[a-z]+)?|token_count|fencing_token"
+    r"|sweep_index|planned_targets?|margin_[a-z]+"
+    r"|currency_[a-z]{3}|stop_loss(?:_[a-z]+)?"
+    r"|owner_(?:shape|ema)(?:_[a-z]+)*"
+    r"|currency(?=\s*[:=]\s*[A-Za-z]{3}(?![A-Za-z0-9])))"
+    r"(\s*[:=]\s*([A-Za-z0-9_.%+\-]+))?"
+    r"(?![A-Za-z0-9_])", re.IGNORECASE)
+_HONEST_NUMERIC_ONLY = (
+    "token_count", "sweep_index", "planned_target",
+    "stop_loss", "margin_", "pin_bar", "session_high",
+    "session_low", "session_range", "session_index",
+    "session_count", "session_number")
+
+
+def _honest_value_ok(compound: str, value) -> bool:
+    if value is None:
+        return True
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", value):
+        return True
+    lowered = compound.lower()
+    if lowered.startswith(_HONEST_NUMERIC_ONLY):
+        return False
+    if lowered.startswith("fencing_token"):
+        return len(value) <= 16 and value.isalnum()
+    return bool(re.fullmatch(r"[A-Za-z]{2,12}", value))
+
+
+def _strip_honest_vocab(text):
+    """Text with honest compounds neutralised for judging."""
+    exact = _exact_str(text)
+    if exact is None:
+        return text
+
+    def _sub(match):
+        if _honest_value_ok(match.group(1), match.group(3)):
+            return "honestfield"
+        return match.group(0)
+
+    return _HONEST_COMPOUND_RE.sub(_sub, exact)
+
+
+def _protect_honest_vocab(text: str):
+    """(protected, restore pairs) for the detail redactor."""
+    restore = []
+
+    def _sub(match):
+        if not _honest_value_ok(match.group(1), match.group(3)):
+            return match.group(0)
+        placeholder = f"\ue000{len(restore)}\ue001"
+        restore.append((placeholder, match.group(0)))
+        return placeholder
+
+    return _HONEST_COMPOUND_RE.sub(_sub, text), restore
+
+
+#: Plain-English dissent (tg12a): beside an exact TAKE/FILL/
+#: LONG headline or exact alert fields, these phrases negate
+#: the claim or the routing — negations stand, the mirror
+#: copy is withheld, the owner leg still sends.  Descriptive
+#: negations (``stop not hit``, ``no error``, ``setup not
+#: dead``) are not in the set and still mirror.
+_DISSENT_PHRASES = frozenset({
+    ("mirror", "only"), ("only", "mirror"),
+    ("only", "for", "the", "mirror"),
+    ("not", "for", "mirror"), ("not", "for", "the", "mirror"),
+    ("do", "not", "mirror"), ("never", "mirror"),
+    ("no", "mirror"), ("do", "not", "send"),
+    ("never", "send"), ("do", "not", "forward"),
+    ("not", "to", "send"), ("not", "the", "owner"),
+    ("owner", "only"), ("not", "filled"), ("never", "filled"),
+    ("was", "not", "filled"), ("fill", "did", "not", "happen"),
+    ("not", "a", "fill"), ("not", "taken"), ("never", "taken"),
+    ("no", "trade"), ("do", "not", "trade"),
+    ("not", "opened"), ("entry", "missed"),
+    ("missed", "entry"), ("no", "entry"),
+    ("setup", "is", "dead"), ("setup", "dead"),
+    ("dead", "setup"), ("setup", "invalid"),
+    ("invalid", "setup"), ("setup", "expired"),
+    ("expired", "setup"), ("setup", "cancelled"),
+    ("setup", "canceled"), ("signal", "cancelled"),
+    ("signal", "canceled"), ("signal", "expired"),
+    ("signal", "invalid"), ("false", "signal"),
+    ("not", "a", "signal"), ("signal", "retracted"),
+    ("setup", "retracted"), ("setup", "is", "invalidated"),
+    ("setup", "invalidated"), ("no", "longer", "valid"),
+    ("do", "not", "execute"), ("not", "executed"),
+    ("execution", "failed"), ("order", "rejected"),
+    ("broker", "rejected"), ("rejected", "by", "broker"),
+    ("fill", "failed"), ("failed", "fill"),
+    ("no", "position", "opened"), ("order", "cancelled"),
+    ("order", "canceled"), ("trade", "cancelled"),
+    ("trade", "canceled"), ("entry", "cancelled"),
+    ("entry", "canceled"), ("not", "a", "trade"),
+    ("do", "not", "take"), ("stand", "down"),
+    ("signal", "withdrawn"), ("setup", "withdrawn")})
+_CONTRACTIONS = {
+    "don": ("do", "not"), "doesn": ("does", "not"),
+    "didn": ("did", "not"), "isn": ("is", "not"),
+    "wasn": ("was", "not"), "weren": ("were", "not"),
+    "hasn": ("has", "not"), "haven": ("have", "not"),
+    "couldn": ("could", "not"), "wouldn": ("would", "not"),
+    "shouldn": ("should", "not"), "won": ("will", "not"),
+    "can": ("can", "not"), "ain": ("is", "not")}
+_FIELD_AFFIXES = (
+    "usd", "eur", "gbp", "jpy", "xau", "amount", "value",
+    "amt", "currency")
+_OUTCOME_FIELDS = frozenset({
+    "outcome", "status", "fill_status", "execution",
+    "execution_status", "result", "verdict", "decision",
+    "state"})
+_OUTCOME_DISSENT = frozenset({
+    "rejected", "failed", "failure", "cancelled", "canceled",
+    "expired", "dead", "invalid", "unknown", "not_filled",
+    "unfilled", "not_taken", "not_executed", "missed",
+    "refused", "denied", "error", "none", "no", "false", "0",
+    "withdrawn", "retracted", "invalidated"})
+_CLAIM_OUTCOME_OK = frozenset({
+    "filled", "placed_pending", "placed", "executed",
+    "taken", "open", "live", "active"})
+_BOOL_FALSE_FIELDS = frozenset({
+    "filled", "taken", "placed", "executed", "valid",
+    "alive", "active", "send", "mirror", "should_send",
+    "should_mirror", "is_filled", "is_taken", "is_placed",
+    "is_valid", "is_alive"})
+_BOOL_TRUE_FIELDS = frozenset({
+    "dead", "cancelled", "canceled", "expired", "invalid",
+    "owner_only", "mirror_only", "do_not_send",
+    "do_not_mirror", "is_dead", "is_cancelled"})
+_AUTHORITY_FIELDS = frozenset({
+    "recipient", "chat", "chat_id", "owner", "owner_id",
+    "authority", "audience", "routing", "route", "target",
+    "user", "user_id", "actor", "principal", "account",
+    "account_id", "telegram_id", "sender", "author"})
+
+
+def _field_core(name: str) -> str:
+    """Field name with currency/number affix twins stripped:
+    ``filled_usd`` / ``usd_owner`` / ``chat1`` judge as their
+    core field (tg12a)."""
+    core = name.strip().lower()
+    changed = True
+    while changed:
+        changed = False
+        for affix in _FIELD_AFFIXES:
+            if core.startswith(affix + "_"):
+                core = core[len(affix) + 1:]
+                changed = True
+            if core.endswith("_" + affix):
+                core = core[:-(len(affix) + 1)]
+                changed = True
+        stripped = re.sub(r"_?\d+$", "", core)
+        if stripped != core and stripped:
+            core = stripped
+            changed = True
+    return core
+
+
+def _dissent_tokens(text: str) -> list:
+    tokens = re.findall(
+        r"[a-z0-9]+", _fold_headline(_strip_honest_vocab(text)))
+    out = []
+    index = 0
+    while index < len(tokens):
+        if index + 1 < len(tokens) \
+                and tokens[index] in _CONTRACTIONS \
+                and tokens[index + 1] == "t":
+            out.extend(_CONTRACTIONS[tokens[index]])
+            index += 2
+        else:
+            out.append(tokens[index])
+            index += 1
+    return out
+
+
+#: Bounded field=value scan: an unbounded name pattern
+#: backtracks quadratically over a megabyte-long token in
+#: attachment bytes (tg12a oversized-photo stall).
+_FIELD_VALUE_RE = re.compile(
+    r"(?<![a-z0-9_])([a-z][a-z0-9_]{0,40})\s*[:=]\s*"
+    r"([a-z0-9][a-z0-9_+\-.]{0,60})")
+
+
+def _dissent_blocked(text) -> bool:
+    """Plain-phrase / field=value dissent in this content."""
+    exact = _exact_str(text)
+    if exact is None or not exact.strip():
+        return False
+    tokens = _dissent_tokens(exact)
+    if any("8858363750" in token for token in tokens):
+        return True     # recipient named, affix twins included
+    for size in (2, 3, 4):
+        if any(tuple(tokens[i:i + size]) in _DISSENT_PHRASES
+               for i in range(len(tokens) - size + 1)):
+            return True
+    folded = _fold_headline(_strip_honest_vocab(exact))
+    for name, value in _FIELD_VALUE_RE.findall(folded):
+        core = _field_core(name)
+        if core in _OUTCOME_FIELDS \
+                and value in _OUTCOME_DISSENT:
+            return True
+        if core in _BOOL_FALSE_FIELDS and value in (
+                "no", "false", "0", "none", "not"):
+            return True
+        if core in _BOOL_TRUE_FIELDS and value in (
+                "yes", "true", "1"):
+            return True
+        if core in _AUTHORITY_FIELDS and (
+                value == "mirror" or value.isdigit()):
+            return True
+        if core in ("mirror", "owner", "audience", "routing",
+                    "route") and value == "only":
+            return True
+    return False
+
+
+def _claim_outcome_blocked(text) -> bool:
+    """TAKE/FILL claim whose outcome field is not a filled /
+    placed_pending outcome (tg12a): TAKE only on those."""
+    exact = _exact_str(text)
+    if exact is None:
+        return False
+    first = exact.strip().splitlines()[0] if exact.strip() else ""
+    if not first.startswith(("✅ TAKE", "MT5 FILL")):
+        return False
+    folded = _fold_headline(_strip_honest_vocab(exact))
+    for name, value in _FIELD_VALUE_RE.findall(folded):
+        if _field_core(name) in _OUTCOME_FIELDS \
+                and value not in _CLAIM_OUTCOME_OK:
+            return True
+    return False
+
+
+#: Plain-phrase secret labels (tg12a): the label plus a real
+#: value, in content/markup/joined fields the caption gate
+#: never reads whole.  Descriptive mentions (count/hint/
+#: format/sent) are not values.
+_PLAIN_SECRET_RE = re.compile(
+    r"(?i)\b(recovery[\s_]+phrase|seed[\s_]+phrase|"
+    r"seed[\s_]+words|mnemonic[\s_]+phrase|"
+    r"recovery[\s_]+words|pass[\s_]*phrase|"
+    r"passcode|one[\s\-_]time[\s_]+(?:code|passcode)|otp|cvv|"
+    r"iban)(?![A-Za-z])[\s_]*(?:is\s+|[:=]\s*)?([^\s,;]+)?"
+    r"((?:[\s_]+[A-Za-z0-9]{2,})*)")
+_PLAIN_SECRET_STOP = frozenset({
+    "count", "hint", "format", "example", "field", "blank",
+    "sent", "expired", "reset", "required", "missing",
+    "none", "redacted", "words", "phrase", "is", "the",
+    "a", "an", "for", "to"})
+
+
+def _plain_secret_blocked(text) -> bool:
+    exact = _exact_str(text)
+    if exact is None or not exact.strip():
+        return False
+    for match in _PLAIN_SECRET_RE.finditer(exact[:65536]):
+        label = match.group(1).lower()
+        value = (match.group(2) or "").strip("<>[]()\"'")
+        tail = [w for w in (match.group(3) or "").split()
+                if w.lower() not in _PLAIN_SECRET_STOP]
+        if not value or value.lower() in _PLAIN_SECRET_STOP:
+            continue
+        if "phrase" in label or "words" in label:
+            if len(value) >= 8 or tail:
+                return True
+        elif label == "iban":
+            if re.match(r"[A-Za-z]{2}\d{2}", value):
+                return True
+        elif (value.isdigit() and 3 <= len(value) <= 8) \
+                or (len(value) >= 6 and any(
+                    ch.isdigit() for ch in value)):
+            return True
+    return False
+
+
+def _redact_plain_secrets(text: str) -> str:
+    """Detail/log redaction: the whole tail goes, not the
+    first word of a recovery phrase or IBAN group."""
+    def _sub(match):
+        label = match.group(1).lower()
+        value = (match.group(2) or "")
+        if value.lower().strip("<>[]()\"'") in (
+                "count", "hint", "format", "example"):
+            return match.group(0)
+        if "phrase" in label or "words" in label \
+                or label == "iban":
+            return "<redacted>"
+        return "<redacted>"
+
+    return _PLAIN_SECRET_RE.sub(_sub, text)
+
+
+#: Alert fields a producer actually emits; anything else on
+#: the alert is a second read (tg12a).
+_ALERT_KNOWN_FIELDS = frozenset({
+    "alert_id", "instrument", "mode", "direction", "kind",
+    "score", "is_golden", "entry_ref", "entry_zone",
+    "invalidation", "targets", "factors", "timestamp",
+    "bar_index", "atr", "forecast_note", "chart_png", "text",
+    "send_results"})
+_ALERT_EXPLICIT_DISSENT = (
+    "note", "notes", "comment", "comments", "message",
+    "detail", "details", "reason", "description", "status",
+    "outcome", "fill_status", "execution", "verdict",
+    "taken", "filled", "is_filled", "placed", "executed",
+    "valid", "alive", "dead", "cancelled", "canceled",
+    "expired", "mirror_only", "owner_only", "do_not_send",
+    "do_not_mirror", "should_send", "should_mirror")
+
+
+def _value_dissent(value, budget: list, depth: int = 0) -> bool:
+    """Dissent/sensitive string inside a container dress:
+    dict/set/list/tuple/generator nesting dropped the dissent
+    the flat field would have carried (tg12a).  Unscannable
+    or oversized containers fail closed."""
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 4:
+        return True
+    exact = _exact_text(value)
+    if exact is not None:
+        return _mirror_blocked_caption(exact)
+    if value is None or type(value) is bool:
+        return False
+    if _exact_number(value) is not None:
+        return False
+    if isinstance(value, dict):
+        snap = _dict_snapshot(value, max_keys=64)
+        if snap is None:
+            return True
+        return any(
+            _value_dissent(key, budget, depth + 1)
+            or _value_dissent(item, budget, depth + 1)
+            for key, item in snap.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(itertools.islice(iter(value), 65))
+        if len(items) > 64:
+            return True
+        return any(_value_dissent(item, budget, depth + 1)
+                   for item in items)
+    # Generator/iterator dress: consume bounded, judge items.
+    try:
+        iterator = iter(value)
+    except Exception:  # noqa: BLE001 — unscannable second read
+        return True
+    if iterator is not value:
+        return True
+    items = list(itertools.islice(iterator, 65))
+    if len(items) > 64:
+        return True
+    return any(_value_dissent(item, budget, depth + 1)
+               for item in items)
+
+
+def _alert_dissent_blocked(alert, text) -> bool:
+    """Second-read dissent on an alert (tg12a): plain-phrase
+    fields, boolean outcome flags, affix/currency/number
+    twins of recipient/authority/outcome fields, container
+    dress on exact fields, and huge numerics — beside exact
+    direction/kind/text fields that claim a live signal."""
+    items = []
+    stored = getattr(alert, "__dict__", None)
+    if isinstance(stored, dict):
+        items = list(itertools.islice(
+            dict.items(stored), 129))
+        if len(items) > 128:
+            return True
+    seen = {name for name, _value in items
+            if type(name) is str}
+    missing = object()
+    for name in _ALERT_EXPLICIT_DISSENT:
+        if name not in seen:
+            value = _safe_attr(alert, name, missing)
+            if value is not missing:
+                items.append((name, value))
+    claim = bool(text) and text.strip().startswith(
+        ("✅ TAKE", "MT5 FILL"))
+    for name, value in items:
+        if type(name) is not str:
+            return True
+        if name in _ALERT_KNOWN_FIELDS:
+            if name in ("targets", "entry_zone", "factors") \
+                    and value is not None \
+                    and not isinstance(value, (list, tuple)):
+                return True     # generator/set/dict dress
+            if name in ("score", "entry_ref", "invalidation",
+                        "atr") and value is not None:
+                number = _exact_number(value)
+                if number is None or not math.isfinite(number) \
+                        or abs(number) > 1e15:
+                    return True
+            if name == "bar_index" and value is not None:
+                exact_int = _exact_int(value)
+                if exact_int is None \
+                        or exact_int.bit_length() > 63:
+                    return True
+            if name == "targets" and isinstance(
+                    value, (list, tuple)):
+                for target in list(
+                        _list_snapshot(value, 64) or [object()]):
+                    number = _exact_number(target)
+                    if number is None \
+                            or not math.isfinite(number) \
+                            or abs(number) > 1e15:
+                        return True
+            if name == "forecast_note" and value is not None \
+                    and _exact_text(value) is None:
+                return True     # container dress
+            continue
+        if value is None:
+            continue
+        core = _field_core(name)
+        if core in _AUTHORITY_FIELDS:
+            return True
+        if core in ("mirror", "owner", "audience", "routing",
+                    "route") and (_exact_text(value) or "") \
+                .strip().lower() == "only":
+            return True
+        if core in _BOOL_FALSE_FIELDS and (
+                value is False
+                or (_exact_number(value) == 0
+                    and type(value) is not bool)
+                or (_exact_text(value) or "").strip().lower()
+                in ("no", "false", "0", "none", "not")):
+            return True
+        if core in _BOOL_TRUE_FIELDS and (
+                value is True
+                or (_exact_number(value) == 1
+                    and type(value) is not bool)
+                or (_exact_text(value) or "").strip().lower()
+                in ("yes", "true", "1")):
+            return True
+        if core in _OUTCOME_FIELDS:
+            word = (_exact_text(value) or "").strip().lower() \
+                .replace(" ", "_").replace("-", "_")
+            if value is False or word in _OUTCOME_DISSENT:
+                return True
+            if claim and word and word not in _CLAIM_OUTCOME_OK:
+                return True
+        if value is not False and _dissent_blocked(
+                name.replace("_", " ")):
+            return True
+        if _value_dissent(value, [256]):
+            return True
+    return False
 #: Cyrillic/Greek/small-caps homoglyphs of Latin letters: a
 #: caption reading ``Stаtus``/``SТATUS``/``ꜱᴛᴀᴛᴜꜱ`` to the
 #: recipient must classify as status.  Applied AFTER casefold
@@ -1756,6 +2229,15 @@ def _mirror_blocked_caption(caption) -> bool:
         return False
     if len(exact) > 262_144:
         return True     # oversized caption: fail closed (tg7b)
+    # tg12a: plain-phrase dissent / claim-outcome dissent /
+    # plain-phrase secrets block like owner-only headlines;
+    # honest compounds are neutralised before every check
+    # below so token_count/margin_*/owner_shape still mirror.
+    if _dissent_blocked(exact) \
+            or _claim_outcome_blocked(exact) \
+            or _plain_secret_blocked(exact):
+        return True
+    exact = _strip_honest_vocab(exact)
     # Scan headline-shaped lines, not only line one (tg6a): a
     # neutral title over an owner-only second line, qualifier
     # stacking, and a signal headline with an owner-only line
@@ -1849,6 +2331,9 @@ def _mirror_blocked_filename(name) -> bool:
         # to chart.png, which announces nothing (tg7b).
         return False
     base = exact.replace("\\", "/").rsplit("/", 1)[-1]
+    if _dissent_blocked(base) or _plain_secret_blocked(base):
+        return True
+    base = _strip_honest_vocab(base)
     tokens = re.findall(r"[a-z0-9]+", _fold_headline(base))
     return _tokens_blocked_whole(tokens) \
         or _phrase_blocked(tokens) \
@@ -1895,6 +2380,12 @@ def _mirror_blocked_content(content) -> bool:
     if len(runs) > 1_048_576:
         runs = runs[:524_288] + b" " + runs[-524_288:]
     text = _fold_headline(runs.decode("ascii"))
+    # tg12a: plain-phrase secrets / dissent in attachment
+    # bytes (no digit after the label) mirrored under a
+    # neutral caption; honest compounds stay exempt.
+    if _plain_secret_blocked(text) or _dissent_blocked(text):
+        return True
+    text = _strip_honest_vocab(text)
     return bool(_CONTENT_LABEL_RE.search(text)) \
         or _encoded_sensitive_blocked(text[:262_144])
 
@@ -1963,7 +2454,8 @@ def _markup_json(reply_markup) -> str | None:
         placeholder = _exact_text(placeholder)
         if placeholder is None or len(placeholder) > 64 \
                 or _clean_text(placeholder) != placeholder \
-                or _redact_text(placeholder) != placeholder:
+                or _redact_text(placeholder) != placeholder \
+                or _plain_secret_blocked(placeholder):
             return None
         clean["input_field_placeholder"] = placeholder
     for flag in ("resize_keyboard", "one_time_keyboard",
@@ -2002,7 +2494,8 @@ def _markup_json(reply_markup) -> str | None:
                 text.encode("utf-8")
             except UnicodeEncodeError:
                 return None
-            if _clean_text(text) != text or _redact_text(text) != text:
+            if _clean_text(text) != text or _redact_text(text) != text \
+                    or _plain_secret_blocked(text):
                 return None
             clean_btn["text"] = text
             if "style" in btn:
@@ -2033,7 +2526,8 @@ def _markup_json(reply_markup) -> str | None:
                     return None
                 if _clean_text(data) != data \
                         or any(c in data for c in "\n\r\t") \
-                        or _redact_text(data) != data:
+                        or _redact_text(data) != data \
+                        or _plain_secret_blocked(data):
                     return None
                 clean_btn["callback_data"] = data
             if url is not None:
@@ -2197,9 +2691,12 @@ def _canonical_body(parsed) -> dict | None:
         if exact is not None:
             body[key] = exact[:4000]
     code = _exact_int(snap.get("error_code"))
+    if code is not None and code.bit_length() > 63:
+        code = None     # tg12a: huge error_code is junk, not a code
     if code is None:
         raw_code = _exact_text(snap.get("error_code"))
-        if raw_code is not None and raw_code.strip().isdigit():
+        if raw_code is not None and raw_code.strip().isdigit() \
+                and len(raw_code.strip()) <= 18:
             code = int(raw_code.strip())
     if code is not None:
         body["error_code"] = code
@@ -2285,6 +2782,133 @@ _FAIL_CLOSED_SNAPSHOT = MappingProxyType({
 #: skeletons only, bounded.  In-memory only, never logged.
 _SPLIT_REGISTRY: dict = {}
 _SPLIT_LOCK = threading.Lock()
+
+#: tg12a mid-send integrity: a transport/render callback
+#: clearing or rebinding module vocabularies/helpers during
+#: the owner leg forged the mirror leg (classification for
+#: send(alert) runs after that leg; fan-out legs re-judge
+#: direct/secret refusal).  One operation captures the
+#: identities it started with; any later leg that finds them
+#: changed refuses — fail closed, owner leg already stands.
+#: _TG_CALL/_skill_available/_DOCUMENT_LIMIT_MB are config
+#: with their own freeze/monkeypatch shapes and are excluded.
+_INTEGRITY_GLOBALS = (
+    "MIRROR_PREFIXES", "_MIRROR_BLOCKED_HEADLINES",
+    "_MIRROR_BLOCKED_WORDS", "_STRONG_SENSITIVE",
+    "_STRONG_EXACT", "_STRONG_BENIGN",
+    "_MIRROR_BLOCKED_PHRASES", "_MIRROR_QUALIFIERS",
+    "_MIRROR_BLOCKED_MARKERS", "_CONFUSABLES", "_MORSE",
+    "_B32_PAD_FOR", "_SHIFTED_FORMS", "_SHIFT_TARGETS",
+    "_BLOCKED_RE", "_STRONG_RE", "_JOINED_RES",
+    "_CONTENT_LABEL_RE", "_DISSENT_PHRASES",
+    "_HONEST_COMPOUND_RE", "_PLAIN_SECRET_RE",
+    "_FIELD_VALUE_RE",
+    "mirror_worthy", "_mirror_blocked_caption",
+    "_mirror_blocked_filename", "_mirror_blocked_content",
+    "_contains_secret", "_bytes_contain_secret",
+    "_combined_secret", "_redact", "_markup_json",
+    "_dissent_blocked", "_plain_secret_blocked",
+    "_alert_dissent_blocked", "_value_dissent",
+    "_strip_honest_vocab", "_fold_headline",
+    "_strong_blocked_tokens", "_phrase_blocked",
+    "_encoded_sensitive_blocked", "_valid_token",
+    "_sanitize_filename", "inline_keyboard",
+    "_clean_text", "_exact_text", "caption_parts",
+    "render_messages", "_redact_text", "make_callback_data",
+    "AlertAction", "Alert", "SendResult", "direction_value",
+    "outbox", "_FREEZE_MARKER", "_FAIL_CLOSED_SNAPSHOT",
+    "_SPLIT_REGISTRY", "_SPLIT_LOCK",
+    "_integrity_capture", "_integrity_intact")
+_INTEGRITY_METHODS = (
+    "_direct_refusal", "_secret_refusal", "_fan_out",
+    "_recipients", "_owner_chat", "_target_chat",
+    "_markup_for_target", "_mirror_refusal",
+    "_book_mirror_failures", "_primary_send_text",
+    "_primary_send_photo", "_primary_send_document",
+    "_primary_send", "_post_with_retry",
+    "_post_with_retry_status", "_attempt", "_skill_attempt",
+    "_split_secret_risk", "_record_non_owner",
+    "_is_recipient_target", "_junk_target", "_token",
+    "_token_blocked_now", "mode", "_frozen", "_freeze",
+    "_integrity_ok", "_tamper_refusal")
+
+
+def _integrity_capture(sender) -> tuple:
+    """Identities this operation started with (tg12a)."""
+    module_globals = globals()
+    captured = [module_globals.get(name)
+                for name in _INTEGRITY_GLOBALS]
+    captured.append(dict(_CONFUSABLES))
+    captured.append(dict(_MORSE))
+    captured.append(dict(_B32_PAD_FOR))
+    try:
+        from . import commands as _commands
+        captured.extend(
+            getattr(_commands, name, None) for name in (
+                "_valid_tg_id", "_owner_id",
+                "_parse_recipient_ids"))
+    except Exception:  # noqa: BLE001 — capture is best-effort
+        captured.extend([None, None, None])
+    captured.extend(
+        getattr(outbox, name, None) for name in (
+            "_redact_secret_shapes", "_stored_env",
+            "_env_authority", "resolve_outbox", "write_alert",
+            "_mirror_synonym_countermand",
+            "_owner_synonym_countermand"))
+    cls = type(sender)
+    captured.extend(
+        cls.__dict__.get(name) for name in _INTEGRITY_METHODS)
+    instance = getattr(sender, "__dict__", {})
+    captured.append(tuple(
+        (name, instance[name]) for name in _INTEGRITY_METHODS
+        if isinstance(instance, dict) and name in instance))
+    try:
+        with _SPLIT_LOCK:
+            split = frozenset(
+                (key, entry)
+                for key, entries in _SPLIT_REGISTRY.items()
+                for entry in entries)
+    except Exception:  # noqa: BLE001
+        split = frozenset()
+    captured.append(split)
+    return tuple(captured)
+
+
+def _integrity_intact(sender, captured) -> bool:
+    """True iff nothing captured was cleared/rebound since."""
+    if type(captured) is not tuple or not captured:
+        return True     # no operation snapshot: nothing to judge
+    try:
+        current = _integrity_capture(sender)
+    except Exception:  # noqa: BLE001 — tamper that breaks capture
+        return False
+    if len(current) != len(captured):
+        return False
+    # Split-registry entries may only grow during an
+    # operation (_record_non_owner claims fragments); a
+    # cleared/removed entry is tamper.  Everything else is
+    # identity, with mutable vocabularies compared by value.
+    if not captured[-1] <= current[-1]:
+        return False
+    mutable_at = {
+        len(_INTEGRITY_GLOBALS),
+        len(_INTEGRITY_GLOBALS) + 1,
+        len(_INTEGRITY_GLOBALS) + 2}
+    for index, (before, now) in enumerate(
+            zip(captured[:-2], current[:-2])):
+        if index in mutable_at:
+            if before != now:
+                return False
+        elif before is not now:
+            return False
+    # An instance attribute shadowing a critical method
+    # mid-send is rebinding by another name; a shadow that
+    # was there at freeze is the caller's baseline.
+    before_shadows, now_shadows = captured[-2], current[-2]
+    return len(before_shadows) == len(now_shadows) and not any(
+        b_name != n_name or b_value is not n_value
+        for (b_name, b_value), (n_name, n_value)
+        in zip(before_shadows, now_shadows))
 
 
 class TelegramSender:
@@ -2508,6 +3132,11 @@ class TelegramSender:
             # module global mid-send once executed a foreign
             # binary with the payload (tg7b).
             "tg_call": _exact_text(_TG_CALL) or "",
+            # tg12a: vocabularies/helpers this operation
+            # started with; later legs refuse if a callback
+            # cleared/rebound them mid-send.
+            "integrity": _integrity_capture(self),
+            "integrity_fn": _integrity_intact,
         })
         local.snapshot = snapshot
         _FREEZE_DEPTH.depth = depth + 1
@@ -2516,6 +3145,34 @@ class TelegramSender:
         finally:
             _FREEZE_DEPTH.depth = depth
             local.snapshot = None
+
+    def _integrity_ok(self) -> bool:
+        """False when a callback tampered with module
+        vocabularies/helpers mid-operation (tg12a).  Outside
+        an operation there is nothing to judge."""
+        local = _safe_attr(self, "_op_local")
+        snap = getattr(local, "snapshot", None) \
+            if local is not None else None
+        if snap is None:
+            return True
+        if type(snap) is not MappingProxyType:
+            return False
+        fn = snap.get("integrity_fn")
+        captured = snap.get("integrity")
+        if not callable(fn) or type(captured) is not tuple:
+            return False
+        try:
+            return fn(self, captured) is True
+        except Exception:  # noqa: BLE001 — tamper breaks judging
+            return False
+
+    def _tamper_refusal(self):
+        if self._integrity_ok():
+            return None
+        return SendResult(
+            "telegram", False, self.mode,
+            "module vocabularies/helpers changed mid-send — "
+            "refused, nothing sent")
 
     def _token_blocked_now(self) -> bool:
         """Junk-token block revalidated at use (config7c): a
@@ -2701,10 +3358,13 @@ class TelegramSender:
                 f"{type(exc).__name__}: {detail}")
         raw_status = _safe_attr(resp, "status_code")
         status = _exact_int(raw_status)
+        if status is not None and status.bit_length() > 63:
+            status = None   # tg12a: huge status is unusable
         if status is None:
             exact_status = _exact_text(raw_status)
             if exact_status is not None \
-                    and exact_status.strip().isdigit():
+                    and exact_status.strip().isdigit() \
+                    and len(exact_status.strip()) <= 18:
                 status = int(exact_status.strip())
         if status is None:
             return False, _AttemptError(
@@ -2977,6 +3637,13 @@ class TelegramSender:
         made = 0
         for attempt in range(attempts):
             made = attempt + 1
+            if not self._integrity_ok():
+                # tg12a: vocabularies/helpers changed
+                # mid-operation; no further leg sends on
+                # tampered judging.
+                return False, (
+                    "module vocabularies/helpers changed "
+                    "mid-send — refused, nothing sent"), False
             fresh_data, fresh_files = _copy_payload(snapshot)
             try:
                 result = attempt_fn(exact_url, fresh_data, fresh_files)
@@ -3285,9 +3952,22 @@ class TelegramSender:
         # config10b: generic secret dress addressed to a
         # non-owner chat is secret content too, not only
         # this sender's own bearer token.
+        # tg12a: honest compounds are not secret shapes, and
+        # a plain-phrase secret split across fields (caption
+        # "recovery" + filename "phrase_alpha") is joined
+        # before judging.
+        _joined = " ".join(
+            exact for text in texts
+            if (exact := _exact_text(text)) is not None)
+        if _plain_secret_blocked(_joined):
+            return SendResult(
+                "telegram", False, self.mode,
+                "secret-shaped content addressed to a "
+                "non-owner chat — refused, nothing sent")
         if any((exact := _exact_text(text)) is not None
                and outbox._redact_secret_shapes(
-                   exact[:65536]) != exact[:65536]
+                   _strip_honest_vocab(exact[:65536]))
+               != _strip_honest_vocab(exact[:65536])
                for text in texts):
             return SendResult(
                 "telegram", False, self.mode,
@@ -3439,6 +4119,8 @@ class TelegramSender:
             return primary_result
         if self._fan_active():
             return primary_result
+        if not self._integrity_ok():
+            return primary_result   # tg12a: tampered judging
         recipients = self._recipients()
         if not recipients or self.mode == "outbox":
             return primary_result
@@ -3594,6 +4276,9 @@ class TelegramSender:
             and not _combined_secret(
                 (caption, path if isinstance(path, str) else None),
                 (content,), self._token()) \
+            and not _plain_secret_blocked(
+                f"{caption or ''} "
+                f"{path if isinstance(path, str) else ''}") \
             and not self._split_secret_risk(
                 (caption,), (content,))
         if mirror is True and chat_id is not None \
@@ -3653,6 +4338,8 @@ class TelegramSender:
             and not _bytes_contain_secret(png, self._token()) \
             and not _combined_secret(
                 (caption, filename), (png,), self._token()) \
+            and not _plain_secret_blocked(
+                f"{caption or ''} {filename or ''}") \
             and not self._split_secret_risk(
                 (caption, filename), (png,))
         if mirror is True and chat_id is not None \
@@ -3701,7 +4388,9 @@ class TelegramSender:
         alert_id = _exact_text(_raw_id)
         if alert_id is None:
             _int_id = _exact_int(_raw_id)
-            alert_id = str(_int_id) if _int_id is not None else "alert"
+            # tg12a: str(huge int) crashes on the digit cap.
+            alert_id = str(_int_id) if _int_id is not None \
+                and _int_id.bit_length() <= 63 else "alert"
         # UNKNOWN never mirrors (tg5a): an alert whose direction
         # is junk/0 is UNKNOWN whatever its (forged/mutated) text
         # header claims.  Duck alerts with no direction attr at
@@ -3791,6 +4480,9 @@ class TelegramSender:
                         _exact_text(_factor) or "unknown"):
                     kind_ok = False
                     break
+        # tg12a: second-read dissent beside the exact fields.
+        if _alert_dissent_blocked(alert, text):
+            kind_ok = False
         # Snapshot every outbox field once (tg7b): the outbox
         # leg once re-read a flipping alert and filed a
         # different thesis than classification approved.
@@ -3840,6 +4532,8 @@ class TelegramSender:
             return result
         if self._fan_active():
             return result
+        if not self._integrity_ok():
+            return result   # tg12a: tampered judging mid-send
         recipients = self._recipients()
         if not recipients or self.mode == "outbox":
             return result
@@ -3907,6 +4601,9 @@ class TelegramSender:
         under the complete message.  ``delivered`` only when every
         part was accepted.
         """
+        _tamper = self._tamper_refusal()
+        if _tamper is not None:
+            return _tamper
         _junk = self._junk_target(chat_id)
         if _junk is not None:
             return _junk
@@ -4025,6 +4722,9 @@ class TelegramSender:
         is 50MB per document — larger files are refused up front with
         an honest message rather than a doomed upload.
         """
+        _tamper = self._tamper_refusal()
+        if _tamper is not None:
+            return _tamper
         _junk = self._junk_target(chat_id)
         if _junk is not None:
             return _junk
@@ -4181,6 +4881,9 @@ class TelegramSender:
         ``reply_markup`` rides the photo when given (the /desk card
         carries its nav keyboard, like a document does).
         """
+        _tamper = self._tamper_refusal()
+        if _tamper is not None:
+            return _tamper
         _junk = self._junk_target(chat_id)
         if _junk is not None:
             return _junk
@@ -4307,6 +5010,9 @@ class TelegramSender:
 
     def _primary_send_op(self, alert: Alert, _snapshot=None
                       ) -> SendResult:
+        _tamper = self._tamper_refusal()
+        if _tamper is not None:
+            return _tamper
         _snap_alert = None
         if _snapshot is not None:
             _snap = _list_snapshot(_snapshot, 4)
@@ -4325,7 +5031,8 @@ class TelegramSender:
         _id_text = _exact_text(_snap_id)
         if _id_text is None:
             _id_int = _exact_int(_snap_id)
-            _id_text = str(_id_int) if _id_int is not None else "alert"
+            _id_text = str(_id_int) if _id_int is not None \
+                and _id_int.bit_length() <= 63 else "alert"
         _snap_id = _id_text
         if alert is None or text is None or not text.strip():
             return SendResult(

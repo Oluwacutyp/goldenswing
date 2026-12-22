@@ -35,9 +35,12 @@ from .model import (
     exact_sequence,
     exact_str,
     make_alert_id,
+    phrase_dissent,
+    redact_alert_secrets,
     single_line_text,
     snapshot_bytes,
 )
+from .outbox import _redact_secret_shapes
 
 
 def _safe_attr(obj, name, default=None):
@@ -67,7 +70,8 @@ _DETAIL_CAP = 1000
 _MAX_SENDERS = 16
 
 
-def _clean_detail(detail) -> str:
+def _clean_detail(detail, _redact=redact_alert_secrets,
+                  _shape_fn=_redact_secret_shapes) -> str:
     """Sender detail as journal-safe text: bot-token segments
     redacted (a junk sender's exception once carried the full
     ``/bot<token>/`` URL into the result), controls dropped,
@@ -163,6 +167,14 @@ def _clean_detail(detail) -> str:
         for chunk in _chunks)
     out = "".join(ch if ch.isprintable() or ch in "\n\t" else " "
                   for ch in out)
+    # Plain-phrase/affix secrets (tg12c: passcode/iban/cvv/
+    # seed phrase in a sender detail rode the journal
+    # verbatim) and a partial bot-token half (split-secret:
+    # the labelled/first half never rides out to be
+    # completed by a later detail).
+    out = re.sub(r"\b\d{5,}:[A-Za-z0-9_\-]{4,}",
+                 "<redacted>", out)
+    out = _redact(_shape_fn(out))
     return out[:_DETAIL_CAP]
 
 
@@ -249,6 +261,60 @@ def _snapshot_signal(signal):
             setattr(snap, name, list(
                 tuple.__getitem__(value, slice(None, 1024))))
     return snap
+
+
+def _signal_dissent(signal, forecast_line,
+                    _phrase=phrase_dissent) -> str | None:
+    """Phrase/authority dissent beside the exact signal
+    fields (tg12c): an outcome/verdict/authority/note field
+    -- or any extra stored field, a factor, or the forecast
+    line -- saying "order was not filled" / "broker
+    rejected it" / "mirror only" / "do not send", or a
+    do_not_send/mirror_only/not_filled flag, is a second
+    truth about this signal.  Dispatching it as a LONG/
+    SHORT signal mints mirror delivery over a refusal.
+    Returns the dissent text, named, or None."""
+    try:
+        stored = exact_dict(vars(signal)) or {}
+    except TypeError:
+        stored = {}
+    stack = [forecast_line]
+    for key, value in stored.items():
+        key_text = exact_str(key) if isinstance(key, str) \
+            else None
+        if key_text is not None:
+            squashed = re.sub(r"[^a-z0-9]", "",
+                              key_text.casefold())
+            if squashed in ("donotsend", "mirroronly",
+                            "owneronly", "notfilled",
+                            "unfilled", "rejected",
+                            "refused") and value not in (
+                    None, False, 0, ""):
+                return key_text.replace("_", " ")
+        stack.append(value)
+    seen = 0
+    while stack:
+        seen += 1
+        if seen > 10000:
+            return "unreadable dissent shape"
+        current = stack.pop()
+        if isinstance(current, str):
+            text = exact_str(current) or ""
+            if _phrase(text):
+                return text
+        elif isinstance(current, dict):
+            stack.extend(dict.values(current))
+        elif isinstance(current, (list, tuple, set,
+                                  frozenset)):
+            if isinstance(current, list):
+                stack.extend(
+                    list.__getitem__(current, slice(None, 1024)))
+            elif isinstance(current, tuple):
+                stack.extend(list(tuple.__getitem__(
+                    current, slice(None, 1024))))
+            else:
+                stack.extend(list(current)[:1024])
+    return None
 
 
 class AlertService:
@@ -441,7 +507,9 @@ class AlertService:
 
     def process(self, df, state, signal, *, instrument: str = "XAUUSD",
                 mode: str = "swing", features=None,
-                forecast=None, chart_style: str | None = None) -> Alert | None:
+                forecast=None, chart_style: str | None = None,
+                _build=build_alert, _make_id=make_alert_id,
+                _dissent=_signal_dissent) -> Alert | None:
         """Build and dispatch an alert for ``signal`` at ``state``.
 
         Returns None when the dedup/cooldown suppresses it.  The
@@ -470,7 +538,7 @@ class AlertService:
                 or len(mode) > 32 or any(
                     not ch.isprintable() for ch in mode):
             raise ValueError("mode is not a short printable string")
-        base_alert_id = make_alert_id(
+        base_alert_id = _make_id(
             instrument, identity[1], identity[2])
         claim = self._claim(identity, base_alert_id)
         if claim is None:
@@ -493,13 +561,29 @@ class AlertService:
                     forecast_line = forecast.line()
                 except Exception:  # noqa: BLE001 — note is optional
                     forecast_line = None
-            alert = build_alert(signal, instrument=instrument,
-                                mode=mode, chart_png=png,
-                                forecast_note=forecast_line)
+            alert = _build(signal, instrument=instrument,
+                           mode=mode, chart_png=png,
+                           forecast_note=forecast_line)
         except BaseException:
             self._rollback(identity, alert_id, prev_last)
             raise
         alert.alert_id = alert_id
+        dissent = _dissent(signal, forecast_line)
+        if dissent is not None:
+            # Refused/mirror-only signal (tg12c): renders
+            # NOT TAKEN named for the owner, mirrors nothing
+            # -- no sender is called at all.
+            note = single_line_text(dissent, "", 200)
+            alert.text = (
+                f"⛔ NOT TAKEN — {alert.instrument} "
+                f"{alert.direction_label}: {note}\n\n"
+                + alert.text)
+            alert.is_golden = False
+            alert.send_results = [SendResult(
+                "sender", False, "error",
+                "dispatch withheld: phrase dissent beside "
+                "signal fields")]
+            return alert
         # Dispatch begins: the claim is kept whatever senders do —
         # a sender that delivered is never duplicated by a retry.
         results: list[SendResult] = []

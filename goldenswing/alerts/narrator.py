@@ -360,8 +360,86 @@ _DISSENT = re.compile(
     r"\b(?:not taken|untaken|no take|skipped|blocked|"
     r"refused|rejected)\b", re.IGNORECASE)
 
+#: Plain-English phrase dissent (tg12c): beside an exact
+#: outcome/authority field, "order was not filled" / "broker
+#: rejected it" / "mirror only" / "do not send" is a second
+#: truth about the trade -- it must never mint a TAKE/SIGNAL
+#: rendering, a green booked close, or mirror delivery.
+#: Negations stand: "order was filled", "stop was not hit"
+#: and "not only filled" carry no dissent phrase.
+_PHRASE_VERBS = frozenset({
+    "filled", "taken", "executed", "opened", "placed",
+    "sent", "mirrored", "traded", "happened", "occurred",
+    "completed", "booked", "fill", "trade", "happen",
+    "occur"})
+_PHRASE_ACTIONS = frozenset({
+    "send", "mirror", "trade", "execute", "place", "fill",
+    "take", "open", "book", "route"})
+_PHRASE_SUBJECTS = frozenset({
+    "broker", "order", "entry", "trade", "execution",
+    "fill", "position"})
+_PHRASE_REFUSALS = frozenset({
+    "rejected", "refused", "cancelled", "canceled",
+    "failed", "skipped", "blocked"})
+_PHRASE_UNFILLED = frozenset({
+    "unfilled", "notfilled", "untaken", "nontaken",
+    "unexecuted", "unbooked"})
 
-def _parse(factors) -> _Facts:
+
+def phrase_dissent(text, _verbs=_PHRASE_VERBS,
+                   _actions=_PHRASE_ACTIONS,
+                   _subjects=_PHRASE_SUBJECTS,
+                   _refusals=_PHRASE_REFUSALS,
+                   _unfilled=_PHRASE_UNFILLED) -> bool:
+    """Plain-English refusal/authority dissent in one text.
+
+    Vocabularies are captured defaults (tg12c): a callback
+    clearing/rebinding the module vocabularies mid-render
+    cannot blind a judgement already in flight."""
+    text = _exact_str(text)
+    if text is None:
+        return False
+    words = re.findall(
+        r"[a-z0-9]+",
+        text.casefold().replace("n't", " not")
+        .replace("cannot", "can not"))
+    for i, word in enumerate(words):
+        before = words[max(0, i - 3):i]
+        negated_before = any(
+            w in ("not", "never", "no") for w in before[-2:])
+        if word in _unfilled and not negated_before:
+            return True
+        if word in ("skipped", "blocked") \
+                and not negated_before:
+            return True
+        if word in ("mirror", "owner", "signal") \
+                and words[i + 1:i + 2] == ["only"] \
+                and not negated_before:
+            return True
+        if word == "do" and words[i + 1:i + 2] == ["not"] \
+                and any(w in _actions
+                        for w in words[i + 2:i + 4]):
+            return True
+        if word in ("not", "never", "no") \
+                and words[i + 1:i + 2] != ["only"] \
+                and any(w in _verbs
+                        for w in words[i + 1:i + 4]):
+            return True
+        if word in _refusals and not negated_before and (
+                any(w in _subjects for w in before)
+                or any(w in ("was", "been", "is", "were")
+                       for w in before[-2:])
+                or words[i + 1:i + 3] == ["by", "broker"]):
+            return True
+        if word == "failed" and words[i + 1:i + 2] == ["to"] \
+                and any(w in _actions
+                        for w in words[i + 2:i + 4]):
+            return True
+    return False
+
+
+def _parse(factors, _dissent=_DISSENT,
+           _phrase=phrase_dissent) -> _Facts:
     f = _Facts()
     if factors is not None and _exact_sequence(factors) is None:
         # Generator/set/dict evidence is unreadable dissent
@@ -381,13 +459,21 @@ def _parse(factors) -> _Facts:
         # Stored factor wins (tg6a): a str subclass whose
         # slicing hides its stored negation ("no liquidity
         # sweep...") once narrated the sweep as fact.
+        raw_factor = s
         s = _exact_str(s)
         if s is None or len(s) > 500 or "\n" in s \
                 or "\r" in s or "\x00" in s:
-            if s and s.strip():
-                f.conflict = True   # skipped evidence, flagged
+            if (s and s.strip()) or (
+                    s is None and raw_factor is not None
+                    and not (type(raw_factor) in (
+                        list, tuple, set, frozenset, dict)
+                        and len(raw_factor) == 0)):
+                # Nested container dress (tg12c): a list/dict/
+                # set/generator factor is unreadable evidence,
+                # never silently dropped dissent.
+                f.conflict = True
             continue
-        if _DISSENT.search(s):
+        if _dissent.search(s) or _phrase(s):
             f.conflict = True
         for _pattern, _attr in _OPPOSABLE:
             if _negated(_pattern, s):
@@ -607,7 +693,7 @@ def _get(ctx, *names, default=None):
     return default
 
 
-def narrate(signal_ctx) -> str:
+def narrate(signal_ctx, _parse_fn=_parse) -> str:
     """Event-ordered narration of what happened to produce this signal.
 
     Accepts an Alert, a GoldenSignal, or a dict with ``factors`` /
@@ -632,7 +718,7 @@ def narrate(signal_ctx) -> str:
         # Snapshot list/tuple as read (callback mutation
         # cannot swap it); unreadable shapes pass raw so
         # _parse flags them instead of dropping silently.
-        f = _parse(factors if _exact_sequence(
+        f = _parse_fn(factors if _exact_sequence(
             _factors_raw) is not None else _factors_raw)
         conflict_floor = f.conflict
         # Exactly +/-1 as an exact int (bool, np.bool_, 1.0 and

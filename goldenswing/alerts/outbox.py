@@ -29,6 +29,7 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path, PosixPath, WindowsPath
 
+from ..state_io import replace_with_retry
 from .model import (
     Alert,
     clean_multiline_text,
@@ -37,6 +38,7 @@ from .model import (
     exact_int,
     exact_str,
     finite_number,
+    phrase_dissent,
     price_number,
     redact_alert_secrets,
     safe_filename_component,
@@ -775,7 +777,12 @@ _STRONG_LABEL = (
     r"|wallet[\s_-]?seed|api[\s_-]?credential"
     r"|session[\s_-]?cookie|passkey|mnemonic|passphrase"
     r"|passcode|password|passwd|credentials?|cookie"
-    r"|token|secret|otp|totp|iban|cvv"
+    r"|account[\s_-]?number|card[\s_-]?number"
+    r"|sort[\s_-]?code|routing[\s_-]?number"
+    r"|authenticator[\s_-]?code|pass[\s_-]?code"
+    r"|pin[\s_-]?code|security[\s_-]?code"
+    r"|one[\s_-]?time[\s_-]?code"
+    r"|token|secret|otp|totp|iban|cvv2|cvv"
     r"|p[@a4]ssw[o0]rd|p[@a4]sswd|s[e3]cr[e3]t"
     r"|t[o0]k[e3]n|c[o0]{2}kie)")
 #: Bare seed/pin/recovery/key/ssn/2fa vocabulary (config11b):
@@ -832,6 +839,7 @@ _SECRET_SHAPE_TRIGGERS = (
     # config11b mid/compound labels (pin only in assignment
     # dress, so "shipping"/"pinned" prose keeps the fast path).
     "seed", "recovery", "backup", "verif", "security",
+    "account", "card", "sort", "routing", "authenticator",
     "login", "ssn", "2fa", "mfa", "cert", "signing",
     "refresh", "access", "wallet", "one_time", "one-time",
     "onetime", "time_code", "pin=", "pin:", "pin =",
@@ -841,15 +849,53 @@ _SECRET_SHAPE_TRIGGERS = (
 _DIGIT_COLON_RE = re.compile(r"\d{5,}:")
 
 
-def _redact_secret_shapes(text: str) -> str:
+#: Honest compounds (tg12c): token_count/fencing/session
+#: clocks/pin_bar/sweep_index/planned_targets/margin_*/
+#: currency_*/stop_loss are facts, not credentials -- the
+#: shape regex ate them whole while passcode/iban/cvv
+#: phrases rode verbatim (overreach both ways).
+_HONEST_SHAPE_RE = re.compile(
+    r"\b(?:token_count|fencing_token|pin_bar|sweep_index|"
+    r"planned_targets|stop_loss|session_(?:open|close|"
+    r"opening|closing|range|high|low|id_count|volume|"
+    r"score|label|name)|margin_[A-Za-z0-9_]+|"
+    r"currency_[A-Za-z0-9_]+)"
+    r"(?:\s*[:=]\s*[^\s,;]+)?", re.IGNORECASE)
+_AFFIX_SECRET_RE = re.compile(
+    r"\b(?:[A-Za-z0-9]+[._-])*(?:passcode|iban|cvv2?|otp|"
+    r"seed[._-]phrase|recovery[._-]phrase|"
+    r"account[._-]number|card[._-]number|"
+    r"sort[._-]code|routing[._-]number)"
+    r"(?:[._-][A-Za-z0-9]{4,})+(?:[:=]\S+)?\b",
+    re.IGNORECASE)
+
+
+def _redact_secret_shapes(text: str,
+                          _regex=_SECRET_SHAPE_RE,
+                          _triggers=_SECRET_SHAPE_TRIGGERS,
+                          _honest=_HONEST_SHAPE_RE,
+                          _affix=_AFFIX_SECRET_RE) -> str:
     if "\u017f" not in text and "\u0131" not in text \
             and "\u0130" not in text:
         lowered = text.lower()
         if not any(trigger in lowered
-                   for trigger in _SECRET_SHAPE_TRIGGERS) \
+                   for trigger in _triggers) \
                 and not _DIGIT_COLON_RE.search(text):
             return text
-    return _SECRET_SHAPE_RE.sub("<redacted>", text)
+    # Protect honest compounds through the shape pass.
+    protected: list[str] = []
+    marker = "\ue000"
+    if marker not in text:
+        def _stash(match):
+            protected.append(match.group(0))
+            return f"{marker}{len(protected) - 1}{marker}"
+        text = _honest.sub(_stash, text)
+    text = _affix.sub("<redacted>", text)
+    text = _regex.sub("<redacted>", text)
+    for index, original in enumerate(protected):
+        text = text.replace(
+            f"{marker}{index}{marker}", original)
+    return text
 
 
 def _usable_path(value) -> Path | None:
@@ -903,14 +949,15 @@ def _meta_number(value):
     return number
 
 
-def _meta_text(value):
+def _meta_text(value, _redact=redact_alert_secrets,
+               _shape=_redact_secret_shapes):
     exact = exact_str(value)
     if exact is not None:
         value = exact[:2000]   # tg7b: never scan megabytes
     # Secret dress never writes to disk (tg11c: meta/txt
     # carried labelled secrets verbatim).
     cleaned = single_line_text(
-        redact_alert_secrets(_redact_secret_shapes(
+        _redact(_shape(
             value if isinstance(value, str) else "")),
         "", 200)
     return cleaned or None
@@ -954,7 +1001,11 @@ def _numeric_list(value, name, *, exact_len=None):
     return out
 
 
-def _build_payloads(alert, safe_id: str, safe_channel: str):
+def _build_payloads(alert, safe_id: str, safe_channel: str,
+                    _redact=redact_alert_secrets,
+                    _shape=_redact_secret_shapes,
+                    _phrase=phrase_dissent,
+                    _meta=_meta_text):
     """Validate everything and build all payload bytes up front —
     junk raises here, before the outbox is even created."""
     text = exact_str(_safe(alert, "text", None))
@@ -962,7 +1013,7 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
         raise TypeError("alert text is not a string")
     if len(text) > _MAX_TEXT_CHARS:
         raise TypeError("alert text is oversized")
-    text = redact_alert_secrets(_redact_secret_shapes(
+    text = _redact(_shape(
         clean_multiline_text(text)))
     chart = _safe(alert, "chart_png", b"")
     if chart is None:
@@ -986,7 +1037,7 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
     exact_stamp = exact_datetime(timestamp)
     if exact_str(timestamp) is not None:
         stamp = single_line_text(
-            redact_alert_secrets(
+            _redact(
                 exact_str(timestamp)[:2000]), "", 200) or None
     elif exact_stamp is not None:
         stamp = single_line_text(
@@ -1008,16 +1059,19 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
     _score = score_number(_safe(alert, "score", None))
     meta = {
         "alert_id": safe_id,
-        "instrument": _meta_text(_safe(alert, "instrument", None)),
-        "mode": _meta_text(_safe(alert, "mode", None)),
+        "instrument": _meta(_safe(alert, "instrument", None)),
+        "mode": _meta(_safe(alert, "mode", None)),
         "direction": direction_value(_safe(alert, "direction", None)),
-        "kind": _meta_text(_safe(alert, "kind", None)),
+        "kind": _meta(_safe(alert, "kind", None)),
         # Golden derives from the score, never a flag that
         # contradicts it; foreign-scale prices are null
         # (tg11c: score 10 + is_golden, entry 1e308).
         "score": _score,
+        # Phrase dissent in the persisted text (tg12c) is
+        # not a golden signal, whatever the flag claims.
         "is_golden": _safe(alert, "is_golden", None) is True
-        and _score is not None and _score >= 60.0,
+        and _score is not None and _score >= 60.0
+        and not _phrase(text),
         "entry_ref": price_number(
             _safe(alert, "entry_ref", None)),
         "entry_zone": _numeric_list(
@@ -1028,12 +1082,12 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
         "targets": _numeric_list(
             _safe(alert, "targets", None), "targets"),
         "factors": [single_line_text(
-            redact_alert_secrets(_redact_secret_shapes(
+            _redact(_shape(
                 (exact_str(f) or "")[:2000])), "", 500)
             for f in factors],
         "bar_index": bar_index,
         "timestamp": stamp,
-        "forecast_note": _meta_text(
+        "forecast_note": _meta(
             _safe(alert, "forecast_note", None)),
     }
     meta_bytes = json.dumps(meta, indent=2, allow_nan=False).encode(
@@ -1046,7 +1100,8 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
     return meta, meta_bytes, txt_bytes, chart, text
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes,
+                  _replace=replace_with_retry) -> None:
     """Write via a temp file in the same directory + rename, so
     a failure never leaves a torn file at the destination.
 
@@ -1091,9 +1146,26 @@ def _atomic_write(path: Path, data: bytes) -> None:
                 raise OSError(
                     "outbox temp was swapped; refusing to "
                     "publish through it")
-            os.rename(tmp_name, path.name,
-                      src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            # battery77: the pinned publish rides the same
+            # replace_with_retry seam (held-open retry,
+            # read-only clear, source-shape guard), never a
+            # direct rename/replace bypassing it.
+            _replace(tmp_name, path.name, _dir_fd=dir_fd)
             tmp_name = None
+            # Tmp-name swap inside the publish window
+            # (tg12c): only the inode we wrote may land at
+            # the destination; a swapped inode is unlinked
+            # and the publish refuses.
+            _landed = os.stat(path.name, dir_fd=dir_fd,
+                              follow_symlinks=False)
+            if (_landed.st_dev, _landed.st_ino) != tmp_id:
+                try:
+                    os.unlink(path.name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise OSError(
+                    "outbox temp was swapped; refusing to "
+                    "publish through it")
         except BaseException:
             if tmp_name is not None:
                 try:
@@ -1121,7 +1193,8 @@ def _unlink_confined(path: Path) -> None:
 
 
 def write_alert(outbox_dir: str | Path, alert: Alert,
-                channel: str) -> list[Path]:
+                channel: str,
+                _build=_build_payloads) -> list[Path]:
     out = _usable_path(outbox_dir)
     if out is None:
         raise ValueError(f"outbox dir {outbox_dir!r} is not a usable path")
@@ -1131,7 +1204,7 @@ def write_alert(outbox_dir: str | Path, alert: Alert,
     # ``TELEGRAM`` replayed the same alert as a duplicate file.
     safe_channel = safe_filename_component(
         channel, "channel", 32).lower()
-    payloads = _build_payloads(alert, safe_id, safe_channel)
+    payloads = _build(alert, safe_id, safe_channel)
     # Preflight + write are one critical section: concurrent
     # same-id writes cannot both pass preflight on an empty slot
     # and silently overwrite each other.
@@ -1150,7 +1223,8 @@ def _read_capped(path: Path, limit: int) -> bytes:
         return fh.read(limit + 1)
 
 
-def _write_alert_locked(out, safe_id, safe_channel, payloads):
+def _write_alert_locked(out, safe_id, safe_channel, payloads,
+                        _atomic=_atomic_write):
     meta, meta_bytes, txt_bytes, chart, text = payloads
     # tg7b: a symlinked outbox dir redirects every write to
     # wherever it points — refused, like symlink targets.
@@ -1377,13 +1451,13 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
     written: list[Path] = []
     try:
         if chart and existing_png is None:
-            _atomic_write(png_path, chart)
+            _atomic(png_path, chart)
             written.append(png_path)
         if existing_txt is None:
-            _atomic_write(txt_path, txt_bytes)
+            _atomic(txt_path, txt_bytes)
             written.append(txt_path)
         if meta_state != "current":
-            _atomic_write(meta_path, meta_bytes)
+            _atomic(meta_path, meta_bytes)
             written.append(meta_path)
     except BaseException:
         # Roll back THIS call's new files: a half-written alert

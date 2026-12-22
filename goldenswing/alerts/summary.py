@@ -34,6 +34,7 @@ from .model import (
     exact_int,
     exact_sequence,
     exact_str,
+    phrase_dissent,
     redact_alert_secrets,
     single_line_text,
 )
@@ -89,7 +90,8 @@ _SECRET_VOCAB = frozenset({
     "privatephrase", "iban", "cvv", "cvv2", "otp",
     "onetimecode", "onetimepasscode", "backupcode",
     "authenticatorcode", "pincode", "sortcode",
-    "accountnumber", "routingnumber"})
+    "accountnumber", "routingnumber", "cardnumber",
+    "pin"})
 
 
 _SMALL_CAPS = str.maketrans({
@@ -174,7 +176,20 @@ _HONEST_COMPOUND_RE = re.compile(
     r"margin_\w+|currency_\w+)(?:[:=].*)?$")
 
 
-def _redact_secrets(text: str) -> str:
+_HONEST_SUMMARY_RE = re.compile(
+    r"\b(?:token_count|fencing_token|pin_bar|sweep_index|"
+    r"planned_targets|stop_loss|session_(?:open|close|"
+    r"opening|closing|range|high|low|id_count|volume|"
+    r"score|label|name)|margin_[A-Za-z0-9_]+|"
+    r"currency_[A-Za-z0-9_]+)"
+    r"(?:\s*[:=]\s*[^\s,;]+)?", re.IGNORECASE)
+
+
+def _redact_secrets(text: str, _preflight=_redact,
+                    _model=redact_alert_secrets,
+                    _vocab_set=_SECRET_VOCAB,
+                    _words=_SECRET_WORDS,
+                    _honest=_HONEST_SUMMARY_RE) -> str:
     """Space/leet/homoglyph secret spellings (jrnl8b: halt
     reason "token X" rode the summary verbatim)."""
     # Percent-encoded separator dress ("token%20X", jrnl9b)
@@ -183,10 +198,21 @@ def _redact_secrets(text: str) -> str:
     if "%" in text:
         text = _PCT_SEP_RE.sub(" ", text)
         text = _PCT_EQ_RE.sub("=", text)
-    text = _redact(text)
+    # Honest compounds (tg12c) survive both redactors;
+    # plain-phrase/affix secrets (passcode/iban/cvv,
+    # my_passcode=, card number) redact via the model pass
+    # the summary loop alone missed.
+    protected: list[str] = []
+    marker = "\ue001"
+    if marker not in text:
+        def _stash(match):
+            protected.append(match.group(0))
+            return f"{marker}{len(protected) - 1}{marker}"
+        text = _honest.sub(_stash, text)
+    text = _preflight(_model(text))
     # Plural/reversed/em-dash dress (jrnl10b).
     words = text.split()
-    _secret_vocab = _SECRET_VOCAB
+    _secret_vocab = _vocab_set
     out, i = [], 0
     while i < len(words):
         squash = _leet_squash(words[i].rstrip(":="))
@@ -200,7 +226,7 @@ def _redact_secrets(text: str) -> str:
             out.append(_parts[0] + "=<redacted>")
             i += 1
             continue
-        _hit = squash in _SECRET_WORDS \
+        _hit = squash in _words \
             or bool(_vocab(words[i].rstrip(":=_"))
                     & _secret_vocab)
         if _HONEST_COMPOUND_RE.match(
@@ -209,7 +235,7 @@ def _redact_secrets(text: str) -> str:
         if words[i][-1:] in (",", ".") and \
                 not re.search(r"[:=;()\[\]]", words[i]):
             _hit = False  # prose punctuation, no value
-        _pair_hit = pair in _SECRET_WORDS \
+        _pair_hit = pair in _words \
             or pair.rstrip("s") in _secret_vocab
         if _hit or _pair_hit:
             step = 2 if _pair_hit and not _hit else 1
@@ -225,7 +251,11 @@ def _redact_secrets(text: str) -> str:
             i = j
         else:
             out.append(words[i]); i += 1
-    return " ".join(out)
+    out_text = " ".join(out)
+    for index, original in enumerate(protected):
+        out_text = out_text.replace(
+            f"{marker}{index}{marker}", original)
+    return out_text
 _MAX_RECORDS = 200_000
 
 
@@ -378,7 +408,8 @@ def _population_of(rec: dict):
     return None
 
 
-def _claim_bad(mapping: dict, sign) -> bool:
+def _claim_bad(mapping: dict, sign,
+               _verdict_keys=_VERDICT_KEYS) -> bool:
     """Verdict/population/foreign claim in one mapping
     (jrnl11b), top-level or nested wrapper alike."""
     if _population_of(mapping) == "foreign":
@@ -401,17 +432,32 @@ def _claim_bad(mapping: dict, sign) -> bool:
                     "cent", "cents", "jpy", "eur", "gbp",
                     "ngn"}:
             return True
+        if voc & {"amount", "cash", "gain", "earnings",
+                  "realized", "money", "net"} \
+                and sign is not None:
+            # Money twins (tg12c): amount_usd/cash/gain/net
+            # contradicting pnl_money sign is a second read
+            # of the close, never green on the exact field.
+            _twin = _fin(value)
+            if _twin is not None and abs(_twin) >= 0.005 \
+                    and (_twin > 0) != (sign > 0):
+                return True
         if voc & {"multiplier", "fx", "conversion"} \
                 and value is not None:
             num = _fin(value)
             if num is None or num != 1.0:
                 return True
-        if voc & _VERDICT_KEYS and isinstance(value, str):
+        if voc & _verdict_keys and isinstance(value, str):
             declared = _vocab(value)
             if declared & {"unknown", "unbooked", "void",
                            "cancelled", "canceled",
                            "pending", "open", "opened",
-                           "unclosed"}:
+                           "unclosed", "rejected", "refused",
+                           "skipped", "blocked", "unfilled",
+                           "notfilled", "failed"}:
+                # Affix verdict twins (tg12c): verdict_text=
+                # rejected / status_text=unfilled beside a
+                # booked win is the same dissent.
                 return True
             if sign is not None and (
                     declared & _WIN_VOCAB and sign < 0
@@ -420,7 +466,62 @@ def _claim_bad(mapping: dict, sign) -> bool:
     return False
 
 
-def _unbooked_close(rec: dict) -> bool:
+def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
+    """Phrase/authority dissent anywhere in a record (tg12c):
+    a note/detail/nested container saying "order was not
+    filled" / "broker rejected it" / "mirror only" / "do
+    not send", an authority flag (mirror_only/do_not_send/
+    not_filled), an audience/destination naming the mirror,
+    or a huge-int ticket/alert identity beside the exact
+    booked fields is unresolved evidence -- never a green
+    net on the exact spelling alone.  Container dress
+    (list/dict/set/generator, snapshot-flattened) is scanned
+    bounded, never dropped."""
+    stack = [rec]
+    seen = 0
+    while stack:
+        seen += 1
+        if seen > 10000:
+            return True
+        current = stack.pop()
+        if isinstance(current, dict):
+            for key, value in dict.items(current):
+                key_text = exact_str(key) \
+                    if isinstance(key, str) else None
+                if key_text is not None:
+                    squashed = re.sub(
+                        r"[^a-z0-9]", "",
+                        key_text.casefold())
+                    if squashed in (
+                            "mirroronly", "donotsend",
+                            "owneronly", "notfilled",
+                            "unfilled", "rejected",
+                            "refused") and _flagged(value):
+                        return True
+                    if squashed in (
+                            "audience", "destination",
+                            "sendto", "authority",
+                            "recipient") and isinstance(
+                            value, str) and _vocab(
+                            value) & {"mirror", "owner"}:
+                        return True
+                    if squashed in ("ticket", "alertid") \
+                            and isinstance(value, int) \
+                            and not isinstance(value, bool) \
+                            and int.bit_length(value) > 60:
+                        return True
+                stack.append(value)
+        elif isinstance(current, (list, tuple, set,
+                                  frozenset)):
+            stack.extend(current)
+        elif isinstance(current, str) \
+                and _phrase(exact_str(current) or ""):
+            return True
+    return False
+
+
+def _unbooked_close(rec: dict, _claim=_claim_bad,
+                    _dissent=_record_dissent) -> bool:
     """A close that declares itself unbooked/unknown/open,
     or whose declared outcome contradicts its PnL sign
     (risk8c: every one wore a green net + 100% win rate).
@@ -428,6 +529,8 @@ def _unbooked_close(rec: dict) -> bool:
     not a booked close and is judged elsewhere."""
     if exact_str(rec.get("type")) != "close":
         return False
+    if _dissent(rec):
+        return True
     for key in ("status", "state", "outcome"):
         # A present non-string status is unresolved
         # evidence (tg8c: status=123 / an evil-eq object
@@ -516,7 +619,7 @@ def _unbooked_close(rec: dict) -> bool:
             return True
     _sign = _pnl_main if _pnl_main is not None \
         and abs(_pnl_main) >= 0.005 else None
-    if _claim_bad(rec, _sign):
+    if _claim(rec, _sign):
         return True
     _stack = [v for v in rec.values()
               if isinstance(v, (dict, list, tuple))]
@@ -527,7 +630,7 @@ def _unbooked_close(rec: dict) -> bool:
             return True
         _cur = _stack.pop()
         if isinstance(_cur, dict):
-            if _claim_bad(dict(_cur), _sign):
+            if _claim(dict(_cur), _sign):
                 return True
             _stack.extend(v for v in dict(_cur).values()
                           if isinstance(
@@ -562,7 +665,11 @@ def build_daily_summary(*, day: str | None = None,
                         balance: float | None = None,
                         drawdown_pct: float | None = None,
                         open_positions: int = 0,
-                        alerts_sent: int = 0) -> str:
+                        alerts_sent: int = 0,
+                        _dissent=_record_dissent,
+                        _unbooked=_unbooked_close,
+                        _redact_fn=_redact_secrets,
+                        _model_redact=redact_alert_secrets) -> str:
     """Render the day's summary as plain text.
 
     ``day`` defaults to the current NY trading day (the old
@@ -911,7 +1018,8 @@ def build_daily_summary(*, day: str | None = None,
              # Mirror-as-owner / callback-reset record
              # (risk12c) is unresolved authority evidence.
              or _authority_fields(r)
-             or _unbooked_close(r))
+             or _unbooked(r)
+             or _dissent(r))
         and (_day_of(r) == day or _day_of(r) is None))
     _pops = {c for c in (_population_of(r) for r in todays
                          if type(r) is dict
@@ -1078,7 +1186,7 @@ def build_daily_summary(*, day: str | None = None,
         # rode verbatim through single_line_text).
         _halt_text = exact_str(halt_reason)
         reason = single_line_text(
-            redact_alert_secrets(_redact_secrets(_halt_text))
+            _model_redact(_redact_fn(_halt_text))
             if _halt_text is not None else halt_reason,
             "", 200) or "no reason given"
         # Markup is data, never a forged link/verdict.

@@ -361,14 +361,78 @@ def _blob_is_secret(token: str) -> bool:
     return False
 
 
+#: Plain-English phrase secrets (tg12b): "recovery phrase is
+#: alpha bravo ..." / "one time code is 739201" / "password is
+#: correct horse ..." rode out whole or past the first word —
+#: the KV grammar needs an underscore compound and redacts one
+#: token.  A phrase label plus an assignment word (is/was/:/=/-)
+#: redacts the whole clause; the strong phrase labels
+#: (recovery/seed/secret phrase, mnemonic) redact on a bare
+#: space too.  Status prose survives: a value opening with
+#: count/hint/reset/expired/changed/required/not is a report
+#: about the secret, not the secret ("seed phrase count: 12",
+#: "passphrase hint: blue", "password reset sent").
+_SECRET_PHRASE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"(?:((?:recovery|seed|secret|private|pass|backup|wallet)"
+    r"[\s_-]phrase"
+    r"|passphrase|password|passcode|pass[\s_-]code"
+    r"|one[\s_-]time[\s_-](?:code|passcode|password)"
+    r"|(?:verification|security|auth|login|backup|recovery"
+    r"|reset|access)[\s_-]code"
+    r"|api[\s_-]key|private[\s_-]key|secret[\s_-]key"
+    r"|access[\s_-]token|session[\s_-](?:token|id|key)"
+    r"|mnemonic|otp|totp|cvv|ssn|iban)"
+    r"(\s+(?:is|was)\s+|\s*[:=]\s*|\s+-\s+|\s+)"
+    r"|(pin|secret|token)"
+    r"(\s+(?:is|was)\s+|\s*[:=]\s*|\s+-\s+))"
+    r"(?!(?:count|hint|reset|expired|changed|required"
+    r"|incorrect|invalid|missing|empty|not|never|policy"
+    r"|length|strength|manager|field|prompt|entry|screen"
+    r"|the\s+(?:message|button|chart|level))\b)"
+    r"[^\n;|]+")
+#: Honest compounds the compound-token grammar over-redacted
+#: (tg12b pin overreach): a fencing token is a lease counter,
+#: margin/currency/session/pin compounds are desk vocabulary —
+#: only the credential suffixes (session_token/session_id,
+#: pinned secret in tg11a) stay secret.
+_HONEST_KV_KEYS = frozenset({
+    "fencing_token", "token_count", "pin_bar", "pin_level",
+    "sweep_index", "planned_targets", "stop_loss",
+})
+_HONEST_KV_PREFIXES = ("margin_", "currency_")
+
+
+def _kv_sub(match):
+    key = match.group(1).lower()
+    if key in _HONEST_KV_KEYS \
+            or key.startswith(_HONEST_KV_PREFIXES):
+        return match.group(0)
+    return f"{match.group(1)}{match.group(2)}<redacted>"
+
+
+def _dress_sub(match):
+    # A compound assignment wearing dress (tg12b): pin_level=
+    # 2400 is the honest pin_level field, not "pin" plus a
+    # secret — the dress value is itself a key=value pair.
+    whole = match.group(0)
+    value = whole[len(match.group(1)) + len(match.group(2)):]
+    if re.match(r"[A-Za-z][A-Za-z0-9]*=[^=]", value):
+        return whole
+    return f"{match.group(1)}{match.group(2)}<redacted>"
+
+
 def _redact_raw(text: str) -> str:
     text = _BOT_URL_RE.sub("/bot<redacted>/", text)
     text = _BOT_TOKEN_RE.sub("<redacted>", text)
     text = _BEARER_RE.sub(r"\1<redacted>", text)
-    text = _SECRET_KV_RE.sub(r"\1\2<redacted>", text)
+    text = _SECRET_PHRASE_RE.sub(
+        lambda m: f"{m.group(1) or m.group(3)}"
+                  f"{m.group(2) or m.group(4)}<redacted>", text)
+    text = _SECRET_KV_RE.sub(_kv_sub, text)
     text = _SECRET_PLURAL_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_CAMEL_RE.sub(r"\1\2<redacted>", text)
-    text = _SECRET_DRESS_RE.sub(r"\1\2<redacted>", text)
+    text = _SECRET_DRESS_RE.sub(_dress_sub, text)
     return _redact_encoded_blobs(text)
 
 
@@ -603,6 +667,80 @@ class CallbackResult:
 #: that is unknown by then; inflight claims are never evicted.
 _MAX_CLAIMS = 1024
 _CLAIMS_INIT_LOCK = threading.Lock()
+#: Shadow claims (tg12b): a handler clearing/rebinding/popping
+#: the registry's own claim store (or its lock) mid-tap and
+#: re-entering dispatch duplicated Execute — the snapshot
+#: restore at finish came after the inner tap had acted.  The
+#: shadow lives outside the registry object, keyed weakly by
+#: it, and a claim consults both stores; clearing one store
+#: never re-arms a tap the other still holds.
+import weakref as _weakref
+
+_CLAIM_SHADOW: _weakref.WeakKeyDictionary = \
+    _weakref.WeakKeyDictionary()
+_CLAIM_SHADOW_LOCK = threading.Lock()
+#: Redaction/ambiguity vocabularies a handler must not clear
+#: or rebind mid-tap (tg12b): clearing _SECRET_KV_RE or
+#: poisoning _REDACT_CACHE inside the handler leaked the
+#: secret in its own reply and could release an
+#: outcome-unknown claim.  Dispatch snapshots these before
+#: the handler and restores them after, whatever it did.
+_VOCAB_NAMES = (
+    "_UNCLEAN_RE", "_INVISIBLE_RE", "_HOMOGLYPHS",
+    "_BOT_URL_RE", "_BOT_TOKEN_RE", "_SECRET_KV_RE",
+    "_SECRET_PLURAL_RE", "_SECRET_CAMEL_RE", "_BEARER_RE",
+    "_SECRET_DRESS_RE", "_SECRET_PHRASE_RE", "_BLOB_RE",
+    "_ROT13", "_U_ESCAPE_RE", "_SMALLCAPS", "_PCT_RE",
+    "_ENTITY_RE", "_BLOB_LABEL_STEMS", "_BLOB_CACHE",
+    "_REDACT_CACHE", "_HONEST_KV_KEYS", "_HONEST_KV_PREFIXES",
+    "_MAX_CLAIMS", "_redact_text", "_redact_raw",
+    "_clean_reply_text", "_safe_exc", "_exact_text",
+    "_exact_action", "_decode_dress", "_blob_variants",
+    "parse_callback_data", "CallbackResult", "AlertAction",
+    "CALLBACK_PREFIX", "_VOCAB_NAMES", "_VOCAB_MUTABLE",
+    "_CLAIM_SHADOW", "_CLAIM_SHADOW_LOCK", "_CLAIMS_INIT_LOCK",
+    "_vocab_snapshot", "_vocab_restore", "_shadow_for",
+)
+_VOCAB_MUTABLE = ("_HOMOGLYPHS", "_SMALLCAPS", "_ROT13",
+                  "_BLOB_CACHE", "_REDACT_CACHE")
+
+
+def _vocab_snapshot():
+    snap = {}
+    for name in _VOCAB_NAMES:
+        value = globals().get(name)
+        snap[name] = dict(value) \
+            if name in _VOCAB_MUTABLE and type(value) is dict \
+            else value
+    return snap
+
+
+def _vocab_restore(snap) -> None:
+    for name, value in snap.items():
+        if name in _VOCAB_MUTABLE and type(value) is dict:
+            current = globals().get(name)
+            if type(current) is dict:
+                if current != value:
+                    current.clear()
+                    current.update(value)
+                continue
+        if globals().get(name) is not value:
+            globals()[name] = value
+
+
+def _shadow_for(registry):
+    """This registry's shadow claim dict, or None when the
+    registry cannot be weakly keyed (unhashable junk shape —
+    the caller then fails closed on Execute-class taps)."""
+    try:
+        with _CLAIM_SHADOW_LOCK:
+            shadow = _CLAIM_SHADOW.get(registry)
+            if shadow is None:
+                shadow = {}
+                _CLAIM_SHADOW[registry] = shadow
+            return shadow
+    except BaseException:  # noqa: BLE001 — unhashable registry
+        return None
 
 
 class CallbackRegistry:
@@ -696,6 +834,10 @@ class CallbackRegistry:
                     "claim unavailable; nothing acted."), None
         claims, lock = store
         key = (alert_id, action.value)
+        shadow = _shadow_for(self)
+        if shadow is None:
+            return (f"⛔ {action.value} refused — duplicate-tap "
+                    "claim unavailable; nothing acted."), None
         with lock:
             if len(claims) > _MAX_CLAIMS * 4:
                 # Mutated/huge claim store (tg8a): refuse, never
@@ -729,15 +871,42 @@ class CallbackRegistry:
                             f"for this alert ({old_action} is "
                             "acting) — duplicate tap ignored, "
                             "nothing acted twice."), None
+            # Shadow consult (tg12b): merge the visible store
+            # into the shadow, then judge the shadow too — a
+            # store cleared/rebound mid-tap reads empty here
+            # while the shadow still holds the inflight claim.
+            with _CLAIM_SHADOW_LOCK:
+                for old_key, state in claims.items():
+                    if shadow.get(old_key) != "done":
+                        shadow[old_key] = state
+                for old_key, state in list(shadow.items()):
+                    old_id, old_action = old_key
+                    if old_id != alert_id:
+                        continue
+                    if old_action == action.value or \
+                            state == "inflight":
+                        return (
+                            f"⏭ {action.value} already "
+                            f"{'in progress' if state == 'inflight' else 'done'} "
+                            "for this alert — duplicate tap "
+                            "ignored, nothing acted twice."), None
+                if len(shadow) > _MAX_CLAIMS * 4:
+                    for old_key, state in list(shadow.items()):
+                        if state == "done" and \
+                                len(shadow) > _MAX_CLAIMS * 4:
+                            del shadow[old_key]
+                shadow[key] = "inflight"
             if len(claims) >= _MAX_CLAIMS:
                 for old_key, state in list(claims.items()):
                     if state == "done":
                         del claims[old_key]
                         break
                 else:
+                    with _CLAIM_SHADOW_LOCK:
+                        shadow.pop(key, None)
                     return (f"⛔ {action.value} refused — too many "
                             "actions in flight; nothing acted."), None
-            snapshot = dict(claims)
+            snapshot = (dict(claims), claims, lock)
             claims[key] = "inflight"
             return None, snapshot
 
@@ -750,17 +919,31 @@ class CallbackRegistry:
         # handler's explicit pre-send refusal reply (below),
         # matching its own claim rollback.
         try:
-            store = CallbackRegistry._claim_store(self)
-            if store is None:
-                return
-            claims, lock = store
+            if type(snapshot) is tuple and len(snapshot) == 3:
+                snap_claims, claims, lock = snapshot
+            else:
+                store = CallbackRegistry._claim_store(self)
+                if store is None:
+                    return
+                claims, lock = store
+                snap_claims = snapshot
+            # The claimed store objects are the authority
+            # (tg12b): a handler rebinding/deleting _claims or
+            # _claims_lock mid-tap gets the originals back, so
+            # the next tap judges the same store this tap
+            # claimed in — never a fresh empty one.
+            try:
+                object.__setattr__(self, "_claims", claims)
+                object.__setattr__(self, "_claims_lock", lock)
+            except BaseException:  # noqa: BLE001,S110 — shadow holds
+                pass
             with lock:
                 # Restore done claims a mid-tap store mutation
                 # erased (tg10a): clearing/swapping/popping the
                 # store during the handler re-armed this tap and
                 # every earlier done Execute.
-                if type(snapshot) is dict:
-                    for old_key, state in snapshot.items():
+                if type(snap_claims) is dict:
+                    for old_key, state in snap_claims.items():
                         if state == "done" \
                                 and old_key not in claims:
                             claims[old_key] = "done"
@@ -769,6 +952,19 @@ class CallbackRegistry:
                 elif claims.get((alert_id, action.value)) \
                         == "inflight":
                     del claims[(alert_id, action.value)]
+            shadow = _shadow_for(self)
+            if shadow is not None:
+                with _CLAIM_SHADOW_LOCK:
+                    if type(snap_claims) is dict:
+                        for old_key, state in \
+                                snap_claims.items():
+                            if state == "done":
+                                shadow[old_key] = "done"
+                    if keep:
+                        shadow[(alert_id, action.value)] = "done"
+                    elif shadow.get((alert_id, action.value)) \
+                            == "inflight":
+                        del shadow[(alert_id, action.value)]
         except BaseException:  # noqa: BLE001,S110 — never break reply
             pass
 
@@ -840,17 +1036,39 @@ class CallbackRegistry:
             self, action, alert_id)
         if refusal is not None:
             return CallbackResult(False, action, alert_id, refusal)
+        # Vocabularies/handler identity snapshot (tg12b): the
+        # handler runs with the claim held, so anything it
+        # clears or rebinds — redaction vocabularies, caches,
+        # its own registration — is restored before the reply
+        # is judged, redacted or the claim finished.
+        vocab = _vocab_snapshot()
+        try:
+            handler_obj = self._handler
+        except BaseException:  # noqa: BLE001 — evil getattr
+            handler_obj = None
         try:
             reply = handle(action, alert)
         except BaseException as exc:  # noqa: BLE001 — a tap never
             # breaks the poll loop (SystemExit included, tg7a —
             # commands dispatch already caught BaseException);
             # the failure is the reply, named, redacted, bounded.
+            _vocab_restore(vocab)
+            try:
+                object.__setattr__(self, "_handler", handler_obj)
+                object.__setattr__(self, "_handle", handle)
+            except BaseException:  # noqa: BLE001,S110
+                pass
             CallbackRegistry._finish_claim(
                 self, action, alert_id, snapshot=snapshot)
             return CallbackResult(
                 False, action, alert_id,
                 f"{action.value} failed: {_safe_exc(exc)}")
+        _vocab_restore(vocab)
+        try:
+            object.__setattr__(self, "_handler", handler_obj)
+            object.__setattr__(self, "_handle", handle)
+        except BaseException:  # noqa: BLE001,S110
+            pass
         exact_reply = _exact_text(reply)
         # Explicit pre-send refusal (tg7a): the execution
         # handler's "⛔ <LABEL> ... refused" reply is its
@@ -907,12 +1125,24 @@ class CallbackRegistry:
             "unknown", "unclear", "uncertain", "ambiguous",
             "indeterminate", "unconfirmed", "unverified",
             "doubt", "notsure", "cannotconfirm",
-            "unabletoconfirm"))
+            "unabletoconfirm",
+            # Plain-English ambiguity (tg12b): "do not know if
+            # it filled", "cannot tell whether order landed",
+            # "result is a mystery", "never heard back", "no
+            # answer from broker", "fill unresolved" all
+            # released the claim and Execute replayed.
+            "donotknow", "dontknow", "cannottell", "canttell",
+            "mystery", "unresolved", "inconclusive",
+            "undetermined", "notknown", "neverheard",
+            "noanswer", "noresponse", "brokerdidnotanswer",
+            "checkaccount", "beforeretry", "verifyaccount",
+            "whetheritfilled", "whetheritlanded"))
         _subject = any(word in folded for word in (
             "outcome", "result", "fill", "execution",
             "executed", "status", "state", "confirm",
             "placed", "opened", "live", "sent", "submitted",
-            "order", "position", "trade"))
+            "order", "position", "trade", "broker", "account",
+            "landed", "retry", "filled"))
         _maybe = any(word in folded for word in (
             "mayhave", "mighthave", "couldhave", "maybe",
             "possibly", "perhaps", "mayexist", "mightexist",

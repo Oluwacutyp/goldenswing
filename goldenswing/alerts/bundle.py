@@ -76,7 +76,8 @@ _NAME_CONFUSABLES = str.maketrans({
     "\u03bf": "o", "1": "l", "0": "o"})
 
 
-def _validate_member_name(name, is_dir: bool = False) -> str:
+def _validate_member_name(name, is_dir: bool = False,
+                          _redact=redact_alert_secrets) -> str:
     """A confined archive member name or a clean refusal: no
     traversal, absolute paths, backslashes, empty/dot components,
     controls/surrogates, or the reserved contract manifest name."""
@@ -108,8 +109,8 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
     # listing (tg10c: "token-<secret>.txt" rode the
     # manifest): label+value dress across -/_ separators.
     _spaced = name.replace("-", " ").replace("_", " ")
-    if redact_alert_secrets(_spaced) != _spaced or \
-            redact_alert_secrets(name) != name:
+    if _redact(_spaced) != _spaced or \
+            _redact(name) != name:
         raise ValueError(
             f"bundle member name {name!r} carries a credential")
     body = name.removesuffix("/")
@@ -159,7 +160,9 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
 _SECRET_TEXT_RE = re.compile(
     r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
     r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
-    r"password|passwd|auth|credential)"
+    r"password|passwd|auth|credential|passcode|iban|cvv|"
+    r"otp|seed[\s_-]?phrase|recovery[\s_-]?phrase|"
+    r"account[\s_-]?number|card[\s_-]?number)"
     r"\s*(?:[:=]|\bis\b|\s)\s*\S+"
     r"|\bBearer\s+\S+"
     r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
@@ -170,7 +173,9 @@ _SECRET_TEXT_RE = re.compile(
     r"|~/|[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|file://)")
 
 
-def _validate_text(value, field: str) -> str:
+def _validate_text(value, field: str,
+                   _redact=redact_alert_secrets,
+                   _regex=_SECRET_TEXT_RE) -> str:
     value = exact_str(value)
     if value is None or not value.strip():
         raise TypeError(f"bundle {field} is not a non-empty string")
@@ -181,8 +186,8 @@ def _validate_text(value, field: str) -> str:
     # Manifest metadata crosses hosts (tg8c): a credential
     # or filesystem path in created_by/kind is disclosure
     # packed into every bundle, never a family label.
-    if _SECRET_TEXT_RE.search(value) or \
-            redact_alert_secrets(value) != value:
+    if _regex.search(value) or \
+            _redact(value) != value:
         # tg10c dress: provider prefixes, encoded/space
         # separators, session/chat/cookie/authorization and
         # small-caps labels all rode created_by verbatim.
@@ -223,7 +228,8 @@ def sha256_file(path: str | Path) -> str:
 
 
 def member_entry(name: str, *, size: int, sha256: str,
-                 is_dir: bool = False) -> dict:
+                 is_dir: bool = False,
+                 _validate=_validate_member_name) -> dict:
     """One manifest member dict, in the contract's field shape.
 
     Exact types only: size a non-negative int (bool/float/str
@@ -231,7 +237,7 @@ def member_entry(name: str, *, size: int, sha256: str,
     confined relative member name (see _validate_member_name)."""
     if not isinstance(is_dir, bool):
         raise TypeError("bundle member is_dir is not a bool")
-    name = _validate_member_name(name, is_dir)
+    name = _validate(name, is_dir)
     size = exact_int(size)
     if size is None:
         raise TypeError("bundle member size is not an exact integer")
@@ -282,7 +288,11 @@ def file_member(name: str, path: str | Path) -> dict:
 
 
 def bundle_manifest(members, *, created_by: str, kind: str = "",
-                    created_at: float | None = None) -> dict:
+                    created_at: float | None = None,
+                    _validate=_validate_text,
+                    _entry=member_entry,
+                    _redact=redact_alert_secrets,
+                    _regex=_SECRET_TEXT_RE) -> dict:
     """Build the standard bundle manifest dict.
 
     ``members`` is an iterable of dicts with ``name`` / ``size`` /
@@ -290,12 +300,12 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     ``bundle_manifest`` accepts, producing the same output shape.
     Junk shapes, duplicate names and the reserved manifest name
     are refused cleanly; ``created_at`` must be finite."""
-    created_by = _validate_text(created_by, "created_by")
+    created_by = _validate(created_by, "created_by")
     kind = exact_str(kind)
     if kind is None or len(kind) > _MAX_TEXT_LEN or any(
             not ch.isprintable() for ch in kind) \
-            or _SECRET_TEXT_RE.search(kind) \
-            or redact_alert_secrets(kind) != kind:
+            or _regex.search(kind) \
+            or _redact(kind) != kind:
         raise TypeError("bundle kind is not clean text")
     if created_at is None:
         created = time.time()
@@ -344,7 +354,7 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
         if set(member) - {"name", "size", "sha256", "is_dir"}:
             raise ValueError(
                 "bundle member carries unknown fields")
-        entry = member_entry(
+        entry = _entry(
             member["name"], size=member["size"],
             sha256=member["sha256"],
             is_dir=member.get("is_dir", False))

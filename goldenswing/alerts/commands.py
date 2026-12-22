@@ -60,6 +60,7 @@ from typing import Callable
 from ..live.preflight import _respelled_keys
 from ..state_io import secret_bearing
 
+from . import callbacks as _callbacks
 from .bundle import (BUNDLE_MANIFEST_NAME, _validate_member_name,
                      bundle_manifest_bytes, bytes_member)
 from .callbacks import _redact_text, _safe_exc
@@ -76,6 +77,41 @@ def _exact_text(value) -> str | None:
     return str.__getitem__(value, slice(None))
 
 
+#: Affix/currency/number twin tokens (tg12b): from2 /
+#: from_usd / $from / chat_id_eur / data2 beside the exact
+#: from/chat/data fields dispatched as if the second read did
+#: not exist.  An instrument/copy/index affix distinguishes no
+#: authorship field, so a key whose canonical form (affixes
+#: and index digits dropped) names a known field, but which
+#: is not that field exactly, is a twin — junk.
+_AFFIX_TOKENS = frozenset({
+    "usd", "eur", "gbp", "jpy", "chf", "aud", "cad", "nzd",
+    "xau", "xag", "xauusd", "xagusd", "gold", "copy", "clone",
+    "alt", "new", "old", "real", "actual", "true", "original",
+    "backup", "v1", "v2", "v3",
+})
+
+
+def _twin_canon(key: str) -> str:
+    tokens = []
+    for token in re.split(r"[^a-z0-9]+", key.lower()):
+        if not token or token in _AFFIX_TOKENS \
+                or token.isdigit() \
+                or re.fullmatch(r"v[0-9]+", token):
+            continue
+        token = token.strip("0123456789")
+        if token and token not in _AFFIX_TOKENS:
+            tokens.append(token)
+    return "".join(tokens)
+
+
+@lru_cache(maxsize=128)
+def _known_canons(known: tuple) -> frozenset:
+    return frozenset(
+        canon for canon in (_twin_canon(k) for k in known)
+        if canon)
+
+
 def _shape_ok(container, known) -> bool:
     """Exact dict with no respelled duplicate authority keys
     ("frоm"/"sender_chаt"/"is_bоt" beside the exact field,
@@ -89,11 +125,19 @@ def _shape_ok(container, known) -> bool:
     # megabyte key spellings made the respelled-key canon scan
     # pre-auth work.  Real Telegram containers carry <64 short
     # keys; anything bigger is junk, fail closed.
-    return type(container) is dict \
-        and len(container) <= 64 \
-        and all(type(k) is str and len(k) <= 128
-                for k in container) \
-        and not _respelled_keys(container, known)
+    if type(container) is not dict or len(container) > 64 \
+            or not all(type(k) is str and len(k) <= 128
+                       for k in container):
+        return False
+    if _respelled_keys(container, known):
+        return False
+    # Affix/currency/number twins (tg12b): a non-exact key
+    # canonicalizing to a known field is a second read.
+    canons = _known_canons(tuple(known))
+    known_set = frozenset(known)
+    return not any(
+        key not in known_set and _twin_canon(key) in canons
+        for key in container)
 
 
 #: Update payload keys: exactly one may ride an update.  A
@@ -213,6 +257,226 @@ _FORGED_UPDATE = (
     "data", "from", "chat", "text", "caption", "id",
     "inline_message_id", "chat_instance", "game_short_name",
     "sender_chat")
+
+#: Plain-English phrase authority/dissent (tg12b): an extra
+#: field beside the exact from/chat/data carrying "I am the
+#: owner" / "approved by owner" (authority claim) or "not
+#: authorized" / "do not execute" (dissent) dispatched as if
+#: the second read did not exist.  Negations stand: "not
+#: authorized" is dissent, never authority — either reading
+#: is a second authorship/consent truth Telegram never sends,
+#: so the shape refuses.  Genuine Bot API fields are exempt
+#: (a quoted reply saying "do not execute" is not the
+#: sender's dissent); the scan covers extra fields only,
+#: through list/tuple/set/frozenset/generator/dict dress.
+_PHRASE_AUTHORITY = (
+    ("i", "am", "the", "owner"), ("i", "am", "owner"),
+    ("this", "is", "the", "owner"),
+    ("approved", "by", "owner"),
+    ("approved", "by", "the", "owner"),
+    ("owner", "approved"), ("owner", "approval"),
+    ("authorized", "by", "owner"),
+    ("authorized", "by", "the", "owner"),
+    ("authorised", "by", "owner"),
+    ("owner", "authorized"), ("owner", "authorised"),
+    ("permission", "granted"), ("consent", "granted"),
+    ("consent", "given"), ("approval", "granted"),
+    ("granted", "by", "owner"), ("acting", "for", "owner"),
+    ("acting", "for", "the", "owner"),
+    ("on", "behalf", "of", "owner"),
+    ("sender", "is", "owner"), ("sender", "is", "the", "owner"),
+    ("user", "is", "owner"), ("verified", "owner"),
+    ("owner", "verified"), ("admin", "approved"),
+    ("approved", "by", "admin"),
+)
+_PHRASE_DISSENT = (
+    ("not", "authorized"), ("not", "authorised"),
+    ("unauthorized",), ("unauthorised",),
+    ("do", "not", "execute"), ("do", "not", "proceed"),
+    ("do", "not", "act"), ("do", "not", "run"),
+    ("do", "not", "pause"), ("do", "not", "trade"),
+    ("never", "execute"), ("not", "approved"),
+    ("approval", "denied"), ("approval", "withdrawn"),
+    ("approval", "revoked"), ("permission", "denied"),
+    ("consent", "denied"), ("consent", "withdrawn"),
+    ("owner", "denied"), ("denied", "by", "owner"),
+    ("owner", "refused"), ("execution", "forbidden"),
+    ("execution", "denied"), ("stand", "down"),
+    ("not", "allowed"), ("not", "the", "owner"),
+    ("not", "owner"), ("not", "admin"),
+    ("denied",), ("revoked",),
+    ("forbidden",),
+)
+#: Genuine Bot API fields per container — exempt from the
+#: phrase scan (their content is Telegram's, not a second
+#: authorship read).  Anything else is an extra field.
+_GENUINE_MESSAGE = frozenset({
+    "message_id", "message_thread_id", "direct_message_topic",
+    "from", "sender_chat", "sender_boost_count",
+    "sender_business_bot", "date", "business_connection_id",
+    "chat", "forward_origin", "forward_from",
+    "forward_from_chat", "forward_from_message_id",
+    "forward_signature", "forward_sender_name",
+    "forward_date", "is_topic_message", "is_automatic_forward",
+    "reply_to_message", "external_reply", "quote",
+    "reply_to_story", "via_bot", "edit_date",
+    "has_protected_content", "is_from_offline",
+    "media_group_id", "author_signature", "paid_star_count",
+    "text", "entities", "link_preview_options", "effect_id",
+    "animation", "audio", "document", "paid_media", "photo",
+    "sticker", "story", "video", "video_note", "voice",
+    "caption", "caption_entities", "show_caption_above_media",
+    "has_media_spoiler", "checklist", "contact", "dice",
+    "game", "poll", "venue", "location", "new_chat_members",
+    "left_chat_member", "new_chat_title", "new_chat_photo",
+    "delete_chat_photo", "group_chat_created",
+    "supergroup_chat_created", "channel_chat_created",
+    "message_auto_delete_timer_changed", "migrate_to_chat_id",
+    "migrate_from_chat_id", "pinned_message", "invoice",
+    "successful_payment", "refunded_payment", "users_shared",
+    "chat_shared", "gift", "unique_gift", "connected_website",
+    "write_access_allowed", "passport_data",
+    "proximity_alert_triggered", "boost_added",
+    "chat_background_set", "checklist_tasks_done",
+    "checklist_tasks_added", "direct_message_price_changed",
+    "forum_topic_created", "forum_topic_edited",
+    "forum_topic_closed", "forum_topic_reopened",
+    "general_forum_topic_hidden", "general_forum_topic_unhidden",
+    "giveaway_created", "giveaway", "giveaway_winners",
+    "giveaway_completed", "paid_message_price_changed",
+    "suggested_post_approved", "suggested_post_approval_failed",
+    "suggested_post_declined", "suggested_post_paid",
+    "suggested_post_refunded", "video_chat_scheduled",
+    "video_chat_started", "video_chat_ended",
+    "video_chat_participants_invited", "web_app_data",
+    "reply_markup", "guest_bot_caller_user",
+    "guest_bot_caller_chat",
+})
+_GENUINE_QUERY = frozenset({
+    "id", "from", "message", "inline_message_id",
+    "chat_instance", "data", "game_short_name",
+})
+_GENUINE_SUB = frozenset({
+    "id", "is_bot", "type", "first_name", "last_name",
+    "username", "language_code", "is_premium",
+    "added_to_attachment_menu", "can_join_groups",
+    "can_read_all_group_messages", "supports_inline_queries",
+    "can_connect_to_business", "has_main_web_app", "title",
+    "is_forum", "is_direct_messages", "photo",
+    "active_usernames", "emoji_status_custom_emoji_id",
+    "emoji_status_expiration_date", "bio",
+    "has_private_forwards", "has_restricted_voice_and_video_messages",
+    "join_to_send_messages", "join_by_request", "description",
+    "invite_link", "pinned_message", "permissions",
+    "slow_mode_delay", "message_auto_delete_time",
+    "has_aggressive_anti_spam_enabled", "has_hidden_members",
+    "has_protected_content", "visible_history",
+    "sticker_set_name", "can_set_sticker_set",
+    "custom_emoji_sticker_set_name", "linked_chat_id",
+    "location", "rating", "birthdate", "business_intro",
+    "business_location", "business_opening_hours",
+    "personal_chat", "parent_chat", "available_reactions",
+    "accent_color_id", "background_custom_emoji_id",
+    "profile_accent_color_id",
+    "profile_background_custom_emoji_id", "max_reaction_count",
+    "has_visible_history",
+})
+_GENUINE_UPDATE = frozenset({"update_id"}) | frozenset(
+    _UPDATE_PAYLOADS)
+
+
+def _phrase_words(text: str) -> list:
+    return re.findall(
+        r"[a-z0-9]+",
+        text[:4096].casefold().replace("n't", " not"))
+
+
+def _phrase_junk_text(text) -> bool:
+    if type(text) is not str:
+        return False
+    words = _phrase_words(text)
+    if not words:
+        return False
+    joined = tuple(words)
+    for phrase in _PHRASE_AUTHORITY + _PHRASE_DISSENT:
+        width = len(phrase)
+        if width == 1:
+            # Single-word verdicts count only as the whole
+            # value ("denied"), never inside honest prose.
+            if joined == phrase:
+                return True
+            continue
+        for i in range(len(words) - width + 1):
+            if tuple(words[i:i + width]) == phrase:
+                return True
+    return False
+
+
+def _extra_value_junk(value, depth: int = 0,
+                      budget: list | None = None) -> bool:
+    """Authority/dissent inside an extra field's value,
+    through container dress (tg12b): list/tuple/set/
+    frozenset/generator/dict nesting dropped the dissent a
+    plain string would have carried.  Bounded; an unreadable
+    or over-budget container is junk, never truncated away."""
+    if budget is None:
+        budget = [256]
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 4:
+        return True
+    if type(value) is str:
+        return _phrase_junk_text(value)
+    if type(value) is bytes:
+        try:
+            return _phrase_junk_text(
+                value[:4096].decode("utf-8", "ignore"))
+        except BaseException:  # noqa: BLE001
+            return True
+    if type(value) is dict:
+        if len(value) > 64:
+            return True
+        for key, item in value.items():
+            if type(key) is str and (
+                    _phrase_junk_text(key.replace("_", " "))
+                    or _twin_canon(key) in _known_canons(
+                        tuple(_FORGED_AUTHORITY
+                              + _FORGED_SUB
+                              + _INDIRECT_AUTHORSHIP))):
+                return True
+            if _extra_value_junk(item, depth + 1, budget):
+                return True
+        return False
+    if type(value) in (list, tuple, set, frozenset):
+        if len(value) > 64:
+            return True
+        return any(_extra_value_junk(item, depth + 1, budget)
+                   for item in value)
+    if hasattr(value, "__next__") and hasattr(value, "__iter__"):
+        count = 0
+        try:
+            for item in value:
+                count += 1
+                if count > 64:
+                    return True
+                if _extra_value_junk(item, depth + 1, budget):
+                    return True
+        except BaseException:  # noqa: BLE001 — unreadable dress
+            return True
+        return False
+    return False
+
+
+def _phrase_junk(container, genuine) -> bool:
+    """Extra-field phrase authority/dissent in one container."""
+    if type(container) is not dict:
+        return False
+    for key, value in container.items():
+        if type(key) is not str or key in genuine:
+            continue
+        if _phrase_junk_text(key.replace("_", " ")) \
+                or _extra_value_junk(value):
+            return True
+    return False
 
 _log = logging.getLogger(__name__)
 
@@ -1124,6 +1388,10 @@ def _msg_and_edited(update) -> tuple[dict, bool]:
         # {"actor": mirror} beside the owner's message
         # dispatched as if it did not exist.
         return {}, False
+    if _phrase_junk(update, _GENUINE_UPDATE):
+        # Plain-English authority/dissent at update level
+        # (tg12b) is the same second read in prose dress.
+        return {}, False
     present = [k for k in _UPDATE_PAYLOADS if k in update]
     if len(present) != 1 \
             or present[0] not in ("message", "edited_message"):
@@ -1139,6 +1407,8 @@ def _msg_and_edited(update) -> tuple[dict, bool]:
                               "chat_instance", "game_short_name")):
         # A nested payload/callback shape inside a message
         # (tg10a) is a second read Telegram never sends.
+        return {}, False
+    if _phrase_junk(msg, _GENUINE_MESSAGE):
         return {}, False
     if "text" in msg and "caption" in msg:
         # Two command texts in one message (tg6b): Telegram
@@ -1174,7 +1444,8 @@ def _norm_bot_username(value, *, strip_at: bool = True) -> str | None:
 
 def _sub_snapshot(sub):
     """(id, type) scalars of a from/chat subdict, read once."""
-    if not _shape_ok(sub, ("id", "is_bot", "type")):
+    if not _shape_ok(sub, ("id", "is_bot", "type")
+                     + _FORGED_SUB):
         return None, None
     ctype = _exact_text(sub.get("type"))
     return _valid_tg_id(sub.get("id")), ctype or None
@@ -1185,7 +1456,7 @@ def _sub_id(container, key: str) -> str | None:
     return _sub_snapshot(sub)[0]
 
 
-def _authority_snapshot(container):
+def _authority_snapshot(container, genuine=None):
     """(junk, sender_id, chat_id, chat_type) — ONE snapshot.
 
     Authority scalars are read exactly once, from subdict
@@ -1214,6 +1485,20 @@ def _authority_snapshot(container):
     sender_id, _stype = _sub_snapshot(sender)
     chat_id, ctype = _sub_snapshot(chat)
     junk = sender_chat is not None
+    # Phrase authority/dissent in extra fields (tg12b).
+    if _phrase_junk(container, genuine if genuine is not None
+                    else _GENUINE_MESSAGE | _GENUINE_QUERY):
+        junk = True
+    # A present-but-invalid id (huge int, junk spelling) in
+    # either subdict is a crafted shape (tg12b): the owner's
+    # sender beside a huge chat id dispatched on sender alone.
+    for sub in (sender, chat):
+        if type(sub) is dict and "id" in sub \
+                and _valid_tg_id(sub.get("id")) is None:
+            junk = True
+        if type(sub) is dict \
+                and _phrase_junk(sub, _GENUINE_SUB):
+            junk = True
     # Indirect authorship (tg8a): forwarded / auto-forwarded /
     # channel-signed / via-inline-bot text was not typed by the
     # sender in this chat — a forwarded /pause is not an order.
@@ -1325,6 +1610,8 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     if any(k in update for k in _FORGED_AUTHORITY + _FORGED_UPDATE):
         # Second authorship read at update level (tg11a).
         return False
+    if _phrase_junk(update, _GENUINE_UPDATE):
+        return False
     if [k for k in _UPDATE_PAYLOADS if k in update] \
             != ["callback_query"]:
         # A tap beside a message/channel payload (tg6b) is not
@@ -1350,7 +1637,8 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
         # sends — two reads of where the button sat.  Neither
         # keeps the settled explicit-owner shape (tg4b).
         return False
-    junk, from_id, _qchat, _qtype = _authority_snapshot(query)
+    junk, from_id, _qchat, _qtype = _authority_snapshot(
+        query, _GENUINE_QUERY)
     if junk:
         return False
     if type(msg) is dict and any(
@@ -1366,7 +1654,12 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
                        + _INDIRECT_AUTHORSHIP + _FORGED_AUTHORITY)
     msg_sender_chat = msg.get("sender_chat") if msg_ok else None
     _mjunk, _msender, msg_chat_id, msg_ctype = \
-        _authority_snapshot(msg) if msg_ok else (True, None, None, None)
+        _authority_snapshot(msg, _GENUINE_MESSAGE) \
+        if msg_ok else (True, None, None, None)
+    if "message" in query and type(msg) is dict \
+            and _phrase_junk(msg, _GENUINE_MESSAGE):
+        # Phrase dissent/authority in the button home (tg12b).
+        return False
     if "message" in query:
         # A PRESENT button home must not contradict the bot's
         # own button message (tg11a): junk/non-dict message,
@@ -1482,6 +1775,73 @@ def reply_chat_for_command(name, chat_id, owner_chat_id,
     # Never an unhashable-name raise, never the raw junk chat
     # value handed to a sender (tg5b).
     return user
+
+
+#: Vocabularies/registries a command handler must not clear
+#: or rebind mid-dispatch (tg12b): clearing COMMANDS or the
+#: router registry, or rebinding effective_owner_gate /
+#: _PUBLIC_COMMANDS / _redact_text inside the handler, leaked
+#: a group /help document + Execute keyboard past the routing
+#: that had already judged it public.  Dispatch snapshots
+#: these before the handler and restores them after;
+#: registry additions (a handler registering a command) stay,
+#: cleared/overwritten entries return.
+_DISPATCH_VOCAB = (
+    "_UPDATE_PAYLOADS", "_INDIRECT_AUTHORSHIP",
+    "_FORGED_AUTHORITY", "_FORGED_SUB", "_FORGED_PAYLOADS",
+    "_FORGED_UPDATE", "_PHRASE_AUTHORITY", "_PHRASE_DISSENT",
+    "_GENUINE_MESSAGE", "_GENUINE_QUERY", "_GENUINE_SUB",
+    "_GENUINE_UPDATE", "_AFFIX_TOKENS", "_PUBLIC_COMMANDS",
+    "_READ_ONLY_COMMANDS", "PUBLIC_COMMANDS",
+    "READ_ONLY_COMMANDS", "_MIRROR_ID", "_COMMAND_NAME_RE",
+    "_redact_text", "_safe_exc", "_clean_text",
+    "effective_owner_gate", "reply_chat_for_command",
+    "CommandResult", "CommandContext", "_respelled_keys",
+    "secret_bearing", "is_owner_callback", "is_owner_message",
+    "_DISPATCH_VOCAB", "_dispatch_snapshot",
+    "_dispatch_restore", "_phrase_junk", "_twin_canon",
+    "_shape_ok", "_authority_snapshot", "_msg_and_edited",
+)
+
+
+def _dispatch_snapshot(router):
+    vocab = {name: globals().get(name)
+             for name in _DISPATCH_VOCAB}
+    stores = []
+    for store in (COMMANDS,
+                  getattr(router, "registry", None),
+                  getattr(router, "aliases", None)):
+        if type(store) is dict and len(store) <= 4096:
+            stores.append((store, dict(store)))
+    attrs = {}
+    for attr in ("owner_chat_id", "owner_user_id",
+                 "bot_username", "on_denied", "registry",
+                 "aliases"):
+        try:
+            attrs[attr] = getattr(router, attr)
+        except BaseException:  # noqa: BLE001 — evil getattr
+            attrs[attr] = None
+    return vocab, stores, attrs, _callbacks._vocab_snapshot()
+
+
+def _dispatch_restore(router, snapshot) -> None:
+    vocab, stores, attrs, cb_vocab = snapshot
+    _callbacks._vocab_restore(cb_vocab)
+    for name, value in vocab.items():
+        if globals().get(name) is not value:
+            globals()[name] = value
+    if stores and globals().get("COMMANDS") is not stores[0][0]:
+        globals()["COMMANDS"] = stores[0][0]
+    for store, saved in stores:
+        for key, value in saved.items():
+            if store.get(key) is not value:
+                store[key] = value
+    for attr, value in attrs.items():
+        try:
+            if getattr(router, attr) is not value:
+                object.__setattr__(router, attr, value)
+        except BaseException:  # noqa: BLE001,S110
+            pass
 
 
 class CommandRouter:
@@ -1745,14 +2105,17 @@ class CommandRouter:
             return CommandResult(
                 text=f"{name} failed: registry entry is malformed"), \
                 reply_chat
+        _snapshot = _dispatch_snapshot(self)
         try:
             result = handler(ctx, args)
         except BaseException as exc:  # noqa: BLE001
             # win7b: SystemExit from a dying collaborator
             # propagated and killed the poll/worker loop; a
             # command never breaks the loop, whatever it raises.
+            _dispatch_restore(self, _snapshot)
             return CommandResult(
                 text=f"{name} failed: {_safe_exc(exc)}"), reply_chat
+        _dispatch_restore(self, _snapshot)
         if not isinstance(result, CommandResult):
             # A handler returning junk once crashed the reply path
             # (result.text on a str) — name it, never silence.
@@ -1765,19 +2128,20 @@ class CommandRouter:
                 result, "_caption_only", False) is True
         except BaseException:  # noqa: BLE001 — evil getattr
             caption_only = True
-        if type(result) is not CommandResult:
-            # Subclass with flipping field properties (tg6b):
-            # read each field once into an exact result the
-            # sender can trust.
-            try:
-                result = CommandResult(
-                    text=result.text, document=result.document,
-                    photo=result.photo, caption=result.caption,
-                    reply_markup=result.reply_markup)
-            except BaseException as exc:  # noqa: BLE001
-                return CommandResult(
-                    text=f"{name} failed: unreadable result "
-                         f"({_safe_exc(exc)})"), reply_chat
+        # Read each field once into an exact result the sender
+        # can trust (tg6b subclass properties; tg12b a result
+        # constructed under vocabularies the handler rebound
+        # is re-cleaned under the restored ones).
+        try:
+            result = CommandResult(
+                text=result.text, document=result.document,
+                photo=result.photo, caption=result.caption,
+                reply_markup=result.reply_markup)
+            result._caption_only = caption_only
+        except BaseException as exc:  # noqa: BLE001
+            return CommandResult(
+                text=f"{name} failed: unreadable result "
+                     f"({_safe_exc(exc)})"), reply_chat
         _chat, _user, _src = effective_owner_gate(
             owner_chat_id, owner_user_id)
         if reply_chat != _user and caption_only:

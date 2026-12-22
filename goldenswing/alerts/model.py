@@ -14,7 +14,7 @@ from fractions import Fraction
 from types import SimpleNamespace
 from urllib.parse import unquote as _unquote
 
-from .narrator import format_score, narrate
+from .narrator import format_score, narrate, phrase_dissent
 
 # --------------------------------------------------------------------- #
 # Shared strict-value helpers for the alerts surface.  The rule across
@@ -308,7 +308,11 @@ _SECRET_LABELS = frozenset({
     "refresh", "access", "key", "apicredential",
     "clientkey", "sessioncookie", "csrftoken", "xsrftoken",
     "bearertoken", "masterpassword", "adminpassword",
-    "rootpassword", "dbpassword", "databasepassword"})
+    "rootpassword", "dbpassword", "databasepassword",
+    # tg12c plain-phrase secrets beside exact fields.
+    "passcode", "iban", "cvv", "cvv2", "cardnumber",
+    "accountnumber", "sortcode", "routingnumber",
+    "authenticatorcode", "passcodevalue"})
 _SECRET_PROVIDER_RE = re.compile(
     r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
     r"|\b(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|"
@@ -403,7 +407,40 @@ _LABEL_BYTES = tuple(
     label.encode() for label in _SECRET_LABELS)
 
 
-def redact_alert_secrets(text: str) -> str:
+#: Honest compounds (tg12c): a count/clock/pattern fact is
+#: not a credential -- token_count/fencing/session_open/
+#: pin_bar/sweep_index/planned_targets/margin_*/currency_*/
+#: stop_loss survive while session_token still redacts.
+_HONEST_COMPOUNDS = frozenset({
+    "tokencount", "fencingtoken", "pinbar", "sweepindex",
+    "plannedtargets", "stoploss", "sessionopen",
+    "sessionclose", "sessionopening", "sessionclosing",
+    "sessionrange", "sessionhigh", "sessionlow",
+    "sessionidcount", "sessionvolume", "sessionscore",
+    "sessionlabel", "sessionname"})
+_HONEST_PREFIXES = ("margin", "currency")
+#: Strong plain-phrase labels: the next token is the secret
+#: however short (a labelled half must never ride out to be
+#: completed by a later message, tg12c split-secret).
+_STRONG_PHRASE_LABELS = frozenset({
+    "passcode", "iban", "cvv", "cvv2", "otp", "totp",
+    "seedphrase", "recoveryphrase", "mnemonic",
+    "passphrase", "cardnumber", "accountnumber",
+    "sortcode", "routingnumber", "authenticatorcode"})
+
+
+def _honest_compound(skeleton: str) -> bool:
+    return skeleton in _HONEST_COMPOUNDS or any(
+        skeleton.startswith(prefix)
+        and len(skeleton) > len(prefix)
+        for prefix in _HONEST_PREFIXES)
+
+
+def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
+                         _provider=_SECRET_PROVIDER_RE,
+                         _triggers=_PROVIDER_TRIGGERS,
+                         _label_bytes=_LABEL_BYTES,
+                         _strong=_STRONG_PHRASE_LABELS) -> str:
     """Credential-shaped fragments redacted in every dress
     (tg10c): space/encoded separators, leet/fullwidth/
     small-caps labels, auth/pwd/session/credential labels,
@@ -416,9 +453,9 @@ def redact_alert_secrets(text: str) -> str:
         return ""
     lowered = text.lower()
     if any(trigger in lowered
-           for trigger in _PROVIDER_TRIGGERS) \
+           for trigger in _triggers) \
             or _DIGIT_COLON_RE.search(text):
-        text = _SECRET_PROVIDER_RE.sub("<redacted>", text)
+        text = _provider.sub("<redacted>", text)
     # perf20c label-compact prefilter: the word loop below can
     # only redact beside a word (or labelled/encoded prefix)
     # whose skeleton IS a secret label.  When every non-ASCII
@@ -434,7 +471,7 @@ def redact_alert_secrets(text: str) -> str:
             "ascii", "ignore").lower().translate(
                 _COMPACT_TABLE, delete=_COMPACT_DELETE)
         if not any(label in compact
-                   for label in _LABEL_BYTES):
+                   for label in _label_bytes):
             return text
     words = list(re.finditer(r"\S+", text))
     if not words:
@@ -448,26 +485,80 @@ def redact_alert_secrets(text: str) -> str:
         if "%" in word:
             encoded = _ENCODED_SEP_RE.split(word)
             if len(encoded) > 1 and encoded[1] and \
-                    _skeleton_word(encoded[0]) in _SECRET_LABELS:
+                    _skeleton_word(encoded[0]) in _labels:
                 redact.add(i)
                 continue
         if ":" in word or "=" in word:
             labelled = _LABEL_SEP_RE.split(word, maxsplit=1)
             if len(labelled) > 1 and labelled[1] and \
-                    _skeleton_word(labelled[0]) in _SECRET_LABELS:
+                    not _honest_compound(
+                        _skeleton_word(labelled[0])) and (
+                        _skeleton_word(labelled[0]) in _labels
+                        or any(
+                            _skeleton_word(part) in _labels
+                            or _skeleton_word(part).rstrip("s")
+                            in _labels
+                            for part in re.split(
+                                r"[._-]", labelled[0]))):
                 redact.add(i)
                 continue
+        # Affix dress (tg12c: "passcode-<value>",
+        # "passcode_<value>", "my_passcode" beside a value):
+        # a secret label as one component of a compound word
+        # carrying a value component redacts the whole word,
+        # unless the compound is an honest fact above.
+        _parts = [part for part in re.split(r"[._-]", word)
+                  if part]
+        if len(_parts) > 1 and not _honest_compound(
+                _skeleton_word(word.split("=")[0]
+                               .split(":")[0])) and any(
+                _skeleton_word(part) in _labels
+                or _skeleton_word(part).rstrip("s") in _labels
+                for part in _parts) and (
+                # A strong label affix redacts with any value
+                # component; a weak label (session/token in
+                # a registry name like
+                # session_opening_breakout) needs a
+                # secret-shaped value component.
+                any(_skeleton_word(part) in _strong
+                    for part in _parts)
+                or any(
+                    len(part) >= 8
+                    and any(ch.isdigit() for ch in part)
+                    and _skeleton_word(part) not in _labels
+                    for part in _parts)):
+            redact.add(i)
+            continue
         # Two-word labels (tg11c: "seed phrase <value>";
-        # config11b: recovery/backup/... code, seed words).
+        # config11b: recovery/backup/... code, seed words;
+        # tg12c: pass/pin/security/authenticator code,
+        # account/card/routing number, sort code).
         if _skeleton_word(word) in (
                 "seed", "recovery", "backup", "verification",
-                "security", "login", "wallet") \
+                "security", "login", "wallet", "pass", "pin",
+                "account", "card", "sort", "routing",
+                "authenticator") \
                 and i + 2 < len(words) and _skeleton_word(
                     words[i + 1].group(0)) in (
-                        "phrase", "code", "words", "seed"):
+                        "phrase", "code", "words", "seed",
+                        "number"):
             redact.add(i + 2)
             continue
-        if _skeleton_word(word) not in _SECRET_LABELS:
+        if _skeleton_word(word) == "one" \
+                and i + 3 < len(words) and _skeleton_word(
+                    words[i + 1].group(0)) == "time" \
+                and _skeleton_word(
+                    words[i + 2].group(0)) in (
+                        "code", "passcode", "password"):
+            redact.add(i + 3)
+            continue
+        if _skeleton_word(word).rstrip("s") in _labels \
+                and _skeleton_word(word) not in _labels:
+            # Plural dress ("passcodes <value>").
+            if i + 1 < len(words):
+                redact.add(i + 1)
+            continue
+        if _skeleton_word(word) not in _labels:
             continue
         explicit = word.rstrip().endswith((":", "="))
         j = i + 1
@@ -483,6 +574,11 @@ def redact_alert_secrets(text: str) -> str:
         secretish = len(value) >= 12 or (
             len(value) >= 8 and any(
                 ch.isdigit() for ch in value))
+        if _skeleton_word(word) in _strong and len(value) >= 3 \
+                and value.casefold() not in (
+                    "check", "format", "valid", "expired",
+                    "required", "missing", "entry", "code"):
+            secretish = True
         if explicit or secretish:
             redact.add(j)
     if not redact:
@@ -497,7 +593,8 @@ def redact_alert_secrets(text: str) -> str:
     return "".join(out)
 
 
-def neutralise_verdict_line(text: str) -> str:
+def neutralise_verdict_line(text: str,
+                            _phrase=phrase_dissent) -> str:
     """Dynamic text that would OPEN a line as a trade verdict
     (TAKE / NOT TAKEN / FILLED / LONG ..., fullwidth and
     homoglyph respellings included) is demoted to a quoted
@@ -505,6 +602,11 @@ def neutralise_verdict_line(text: str) -> str:
     "✅ TAKE — LONG filled" line inside the alert, mirroring
     as a fill that never happened).  TAKE is only ever the
     outcome card's word, never a data field's."""
+    # Plain-English phrase dissent (tg12c) demotes like a
+    # verdict head: it is a note about a refused/mirror-only
+    # trade, never a line that opens as the outcome itself.
+    if _phrase(text):
+        return f"note: {text}"
     # Encoded dress decodes for detection (tg10c:
     # "%54%41%4b%45" / "&#84;AKE" opened a verdict line).
     # perf20c: no "%"/"&" = decode identity; ASCII folds by
@@ -533,7 +635,10 @@ def neutralise_verdict_line(text: str) -> str:
     return _neutralise_verdict_tokens(text, tokens)
 
 
-def _neutralise_verdict_tokens(text, tokens) -> str:
+def _neutralise_verdict_tokens(text, tokens,
+                               _heads=_VERDICT_HEADS,
+                               _pairs=_VERDICT_PAIRS,
+                               _comps=_VERDICT_COMPLEMENTS) -> str:
     def _variants(token):
         folded_leet = token.translate(_VERDICT_LEET)
         return {token, folded_leet,
@@ -552,7 +657,7 @@ def _neutralise_verdict_tokens(text, tokens) -> str:
             break
         joined += token
         for variant in _variants(joined):
-            if variant in _VERDICT_HEADS or variant in (
+            if variant in _heads or variant in (
                     "nottaken", "mt5fill", "mt5close",
                     "mt5layer", "mt5pending", "mt5panic",
                     "mt5desk", "mt5partial", "mt5breakeven"):
@@ -564,14 +669,14 @@ def _neutralise_verdict_tokens(text, tokens) -> str:
     # TAKES / ENTERED / ORDER FILLED / TAKELONG / EKAT
     # beside a complement all open as a verdict).
     pair_verdict = len(tokens) > 1 and (
-        tuple(tokens[:2]) in _VERDICT_PAIRS
-        or (tokens[0][::-1] in _VERDICT_HEADS
-            and tokens[1] in _VERDICT_COMPLEMENTS)
+        tuple(tokens[:2]) in _pairs
+        or (tokens[0][::-1] in _heads
+            and tokens[1] in _comps)
         or any(tokens[0] == head + comp
-               for head in _VERDICT_HEADS
-               for comp in _VERDICT_COMPLEMENTS))
+               for head in _heads
+               for comp in _comps))
     if tokens and (fragment_verdict or pair_verdict
-                   or _variants(tokens[0]) & _VERDICT_HEADS
+                   or _variants(tokens[0]) & _heads
                    or tokens[:2] == ["not", "taken"] or
                    (tokens[0] == "mt5" and len(tokens) > 1 and
                     _variants(tokens[1]) & {
@@ -786,7 +891,8 @@ def _timestamp_text(ts) -> str:
         return "unknown time"
 
 
-def _clean_factors(factors) -> list[str]:
+def _clean_factors(factors, _redact=redact_alert_secrets,
+                   _neutralise=neutralise_verdict_line) -> list[str]:
     if factors is not None and exact_sequence(factors) is None:
         # Generator/set/dict dissent is unreadable evidence,
         # never "none recorded" (tg11c).
@@ -795,8 +901,17 @@ def _clean_factors(factors) -> list[str]:
     if factors is None:
         return []
     out = []
+    if any(exact_str(factor) is None and factor is not None
+           and not (type(factor) in (list, tuple, set,
+                                     frozenset, dict)
+                    and len(factor) == 0)
+           for factor in factors):
+        # Nested container dress (tg12c): dissent inside a
+        # list/dict/set factor is unreadable evidence, named
+        # unknown -- never "none recorded" over it.
+        out.append("factors unknown (unreadable shape)")
     for factor in factors[:MAX_FACTORS]:
-        cleaned = redact_alert_secrets(
+        cleaned = _redact(
             single_line_text(factor, "", 500))
         if cleaned:
             out.append(cleaned)
@@ -807,9 +922,9 @@ def _clean_factors(factors) -> list[str]:
         # factor rides as a demoted note.
         dropped = factors[MAX_FACTORS:]
         for factor in dropped:
-            cleaned = redact_alert_secrets(
+            cleaned = _redact(
                 single_line_text(factor, "", 500))
-            if cleaned and neutralise_verdict_line(
+            if cleaned and _neutralise(
                     cleaned).startswith("note:"):
                 out.append(cleaned)
                 break
@@ -817,7 +932,11 @@ def _clean_factors(factors) -> list[str]:
     return out
 
 
-def build_alert_text(a: Alert) -> str:
+def build_alert_text(a: Alert,
+                     _redact=redact_alert_secrets,
+                     _neutralise=neutralise_verdict_line,
+                     _clean=_clean_factors,
+                     _narrate=narrate) -> str:
     """The full thesis as plain text — Telegram caption / email body.
 
     Render-side honesty mirrors build_alert's gate: wrong-side or
@@ -833,12 +952,12 @@ def build_alert_text(a: Alert) -> str:
     label = {1: "LONG", -1: "SHORT"}.get(side, "UNKNOWN")
     icon = {"LONG": "🟢", "SHORT": "🔴"}.get(label, "⚪")
     arrow = {"LONG": "▲", "SHORT": "▼"}.get(label, "•")
-    instrument = redact_alert_secrets(single_line_text(
+    instrument = _redact(single_line_text(
         getattr(a, "instrument", None), "unknown", 64)) \
         or "unknown"
-    mode = redact_alert_secrets(single_line_text(
+    mode = _redact(single_line_text(
         getattr(a, "mode", None), "unknown", 32)) or "unknown"
-    kind = redact_alert_secrets(single_line_text(
+    kind = _redact(single_line_text(
         getattr(a, "kind", None), "unknown", 64)) or "unknown"
     score = score_number(getattr(a, "score", None))
     star = " ★ GOLDEN SWING" if score is not None \
@@ -935,7 +1054,7 @@ def build_alert_text(a: Alert) -> str:
                 f"Risk distance: {_fmt(risk)} "
                 f"({ratio_txt}x ATR)")
     lines.append("")
-    factors = _clean_factors(getattr(a, "factors", None))
+    factors = _clean(getattr(a, "factors", None))
     # Narrate from a sanitized shim: junk factors/score/targets can
     # never crash the narrator or leak a repr/inf into the thesis.
     # T1 keeps its slot: a junk/wrong-side first target is unknown
@@ -945,26 +1064,26 @@ def build_alert_text(a: Alert) -> str:
         factors=factors, direction=side,
         targets=[t1] if targets else [], score=score)
     try:
-        narration = single_line_text(narrate(shim), "", 2000)
+        narration = single_line_text(_narrate(shim), "", 2000)
     except Exception:  # noqa: BLE001 — narration is presentation
         narration = ""
     if narration and not re.search(r"\b(?:inf|nan)\b", narration,
                                    re.IGNORECASE):
-        lines.append(neutralise_verdict_line(narration))
+        lines.append(_neutralise(narration))
         lines.append("")
     if factors:
         lines.append("Backing:")
         for factor in factors:
             # tg8b: factors render as their own lines, so a
             # verdict-shaped factor demotes like a note does.
-            lines.append(f"• {neutralise_verdict_line(factor)}")
+            lines.append(f"• {_neutralise(factor)}")
     else:
         lines.append("Backing: none recorded")
-    note = redact_alert_secrets(single_line_text(
+    note = _redact(single_line_text(
         getattr(a, "forecast_note", None), "", 1000))
     if note:
         lines.append("")
-        lines.append(neutralise_verdict_line(note))
+        lines.append(_neutralise(note))
     return "\n".join(lines)
 
 

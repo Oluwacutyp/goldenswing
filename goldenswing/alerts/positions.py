@@ -19,6 +19,7 @@ from .model import (
     exact_int,
     exact_str,
     neutralise_verdict_line,
+    phrase_dissent,
     price_number,
     redact_alert_secrets,
     send_failure_detail,
@@ -87,7 +88,9 @@ _SECRET_LABEL_RE = re.compile(
     r"secret|s3cret|password|p4ssword|passwd|auth|"
     r"authorization|credential|cookie|"
     r"session[\s_-]?id|chat[\s_-]?id|owner[\s_-]?id|"
-    r"mirror[\s_-]?id|account[\s_-]?id)"
+    r"mirror[\s_-]?id|account[\s_-]?id|passcode|iban|cvv|"
+    r"otp|seed[\s_-]?phrase|recovery[\s_-]?phrase|"
+    r"account[\s_-]?number|card[\s_-]?number)"
     r"\s*(?:[:=]|%3[dD]|\bis\b|\s)\s*"
     r"(?:basic\s+|bearer\s+)?\S+"
     r"|\bBearer\s*:?\s*\S+"
@@ -104,14 +107,14 @@ _SECRET_LABEL_RE = re.compile(
     r"|-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}")
 
 
-def _redact_label(text: str) -> str:
+def _redact_label(text: str, _regex=_SECRET_LABEL_RE,
+                  _redact=redact_alert_secrets) -> str:
     """Credential-shaped fragments in a data label are
     redacted, never rendered to the lifecycle surface
     (tg8c: a close reason carried its token verbatim)."""
     # tg10c dress: pwd/session labels, encoded separators,
     # fullwidth/small-caps label spellings.
-    return redact_alert_secrets(
-        _SECRET_LABEL_RE.sub("<redacted>", text))
+    return _redact(_regex.sub("<redacted>", text))
 
 
 _LEET_FOLD = str.maketrans({
@@ -169,7 +172,9 @@ def _dressed_verdict(text: str) -> bool:
     return "".join(singles) in _VERDICT_SKELETONS
 
 
-def _label(value, limit: int = 64) -> str:
+def _label(value, limit: int = 64,
+           _redact_fn=_redact_label,
+           _neutralise=neutralise_verdict_line) -> str:
     """Text field as one sanitized line (no injected fake lines,
     no junk reprs)."""
     # Redact BEFORE truncation (tg9c: truncating first left a
@@ -177,9 +182,9 @@ def _label(value, limit: int = 64) -> str:
     # label opening as a verdict ("✅ TAKE filled" as the
     # instrument, any dress) is demoted to a note, never a
     # fill claim riding beside the real direction (tg8c).
-    text = _redact_label(
+    text = _redact_fn(
         single_line_text(value, "unknown", 4096))
-    text = neutralise_verdict_line(text)
+    text = _neutralise(text)
     if _dressed_verdict(text) \
             and not text.startswith("note:"):
         text = f"note: {text}"
@@ -345,12 +350,18 @@ class PositionNotifier:
 
     def on_close(self, *, ticket: int, direction: int, exit_price: float,
                  reason: str, pnl_money: float | None, r_net: float,
-                 hold_bars: int, instrument: str = "XAUUSD") -> str:
+                 hold_bars: int, instrument: str = "XAUUSD",
+                 _phrase=phrase_dissent) -> str:
         arrow = _arrow(direction, "▲", "▼")
         _p = bounded_number(pnl_money, MAX_MONEY)
         icon = ("⚪" if _p is None or abs(_p) < 0.005
                 else "💰" if _p > 0 else "💸")
         _reason = exact_str(reason) or ""
+        # Plain-English phrase dissent (tg12c): a close whose
+        # own reason says the order was not filled / broker
+        # rejected it / mirror only is not a proven exit
+        # beside a money-bag PnL -- unproven, named.
+        _refused = _phrase(_reason)
         # Reason synonyms are the same claim (tg11c: "TP" /
         # "target_hit" beside a loss, "SL" beside a win).
         _reason_key = _reason.strip().lower().replace(
@@ -359,7 +370,9 @@ class PositionNotifier:
                        "target_hit", "profit_target")
         _sl_reasons = ("sl", "stop_loss", "stop_hit",
                        "stopped_out")
-        if _reason_key in _tp_reasons and (
+        if _refused:
+            reason_txt = "exit reason unproven (not taken)"
+        elif _reason_key in _tp_reasons and (
                 _p is None or _p < 0.005):
             # A target claim beside a loss/breakeven is
             # incoherent (tg10c): reason unproven, never
@@ -399,7 +412,8 @@ class PositionNotifier:
             _r = None       # PnL/R sign contradiction: R unknown
         proven = direction_value(direction) is not None \
             and _ticket(ticket) != "unknown" \
-            and price_number(exit_price) is not None
+            and price_number(exit_price) is not None \
+            and not _refused
         if not proven:
             icon = "⚠️"
         head = "CLOSED" if proven else "UNPROVEN EXIT"

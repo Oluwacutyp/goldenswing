@@ -36,6 +36,8 @@ from .model import (
     exact_str,
     finite_number,
     format_score,
+    phrase_dissent,
+    redact_alert_secrets,
     safe_filename_component,
     score_number,
     single_line_text,
@@ -255,6 +257,19 @@ def _redact_password(text: str, password: str) -> str:
     for variant in variants:
         if len(variant) >= 4:
             out = out.replace(variant, "<redacted>")
+    if len(password) >= 8:
+        # Split-secret completion (tg12c): a >=8-char
+        # contiguous fragment of the password in one message
+        # and the rest in a later message/instance completes
+        # the credential for a reader holding both -- the
+        # fragment itself redacts, whichever half it is.
+        def _fragment(match):
+            token = match.group(0)
+            core = token.strip(".,;)\"'")
+            if len(core) >= 8 and core in password:
+                return token.replace(core, "<redacted>")
+            return token
+        out = re.sub(r"\S{8,}", _fragment, out)
     if 4 <= len(password) <= 256:
         # Split respellings: punctuation/space threading and
         # HTML tags/comments threaded through the password
@@ -469,7 +484,10 @@ class EmailSender:
             else "outbox"
 
     def build_message(self, alert: Alert,
-                      _config=None) -> EmailMessage:
+                      _config=None,
+                      _shape=_redact_secret_shapes,
+                      _model=redact_alert_secrets,
+                      _phrase=phrase_dissent) -> EmailMessage:
         # Direction UNKNOWN is unknown (never silently SHORT),
         # score finite-or-unknown, golden is True only, and every
         # header field is single-line sanitized.
@@ -518,22 +536,31 @@ class EmailSender:
         if _password:
             instrument = _redact_password(instrument, _password)
             mode = _redact_password(mode, _password)
-        instrument = _redact_secret_shapes(instrument)
-        mode = _redact_secret_shapes(mode)
+        instrument = _model(_shape(instrument))
+        mode = _model(_shape(mode))
         text = exact_str(_safe(alert, "text"))
         if text is None:
             raise TypeError("alert text is not a string")
         if len(text) > _MAX_TEXT_CHARS:
             raise ValueError("alert text exceeds the email cap")
         msg = EmailMessage()
-        msg["Subject"] = (f"[GoldenSwing] {arrow} {instrument} "
-                          f"score {score_txt}{star} — {mode}")
+        # Phrase dissent in the body (tg12c) names NOT TAKEN
+        # in the subject -- never a GOLDEN signal subject
+        # over a refused/mirror-only record.
+        if _phrase(text):
+            msg["Subject"] = (
+                f"[GoldenSwing] NOT TAKEN {arrow} "
+                f"{instrument} — {mode}")
+        else:
+            msg["Subject"] = (
+                f"[GoldenSwing] {arrow} {instrument} "
+                f"score {score_txt}{star} — {mode}")
         msg["From"] = config["user"] or "goldenswing@localhost"
         msg["To"] = config["recipient"] or ""
         _body = clean_multiline_text(text)
         if _password:
             _body = _redact_password(_body, _password)
-        msg.set_content(_redact_secret_shapes(_body))
+        msg.set_content(_model(_shape(_body)))
         chart = _safe(alert, "chart_png", b"")
         if chart:
             # Buffer length before the copy, never a lying
