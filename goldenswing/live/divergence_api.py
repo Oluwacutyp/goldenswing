@@ -54,10 +54,12 @@ import sys
 import time
 import unicodedata
 import uuid
+from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from itertools import islice
+from types import MappingProxyType
 
 from goldenswing.live.journal_lock import append_journal_record
 from goldenswing.live.monitor import JOURNAL_RECORD_VERSION
@@ -184,7 +186,11 @@ def _safe_repr(value, cap: int = 80) -> str:
     elif isinstance(value, bool) or value is None:
         text = repr(value)
     elif _stored_int(value) is not None:
-        text = str(_stored_int(value))
+        # A 5000-digit int crashed str() on the digit limit
+        # (web12a) — a validation error became a 500.
+        stored_int = _stored_int(value)
+        text = str(stored_int) \
+            if stored_int.bit_length() <= 256 else "<huge int>"
     else:
         return f"<{type(value).__name__}>"
     if len(text) > cap:
@@ -243,7 +249,7 @@ def _normalize_divergence_seq(value) -> int:
         f"{_safe_repr(value)}")
 
 
-_FIELD_CAPS = {"reason": 2000}
+_FIELD_CAPS = MappingProxyType({"reason": 2000})
 
 # Bidi override/isolate controls (web9a): provenance carrying
 # them renders as a different string than it stores.
@@ -257,6 +263,7 @@ _CREDENTIAL_TEXT_RE = re.compile(
     r"|(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token"
     r"|refresh[_-]?token|auth[_-]?token|token|secret"
     r"|password|passwd|credential|passcode|passphrase"
+    r"|iban|cvv|recovery[_-]?phrase|seed[_-]?phrase"
     r"|private[_-]?key)\d*\s*[:=]\s*)\S+"
     r"|(\b)eyj[a-z0-9_-]{8,}\.[a-z0-9_-]+\.[a-z0-9_-]+"
     # Plain-English dress (web11a): "password was ...",
@@ -264,16 +271,163 @@ _CREDENTIAL_TEXT_RE = re.compile(
     # journaled/rode the core list whole; only the terminal
     # seam knew these words.  Weak words need the verb.
     r"|\b(?:[a-z0-9]+)?(pass[ _./|-]*words?"
-    r"|pass[ _.-]*phrases?|passcodes?|auth[ _.-]*code"
-    r"|recovery[ _.-]*code|verification[ _.-]*code"
+    r"|pass[ _.-]*phrases?|pass[ _.-]*codes?|passcodes?"
+    r"|auth[ _.-]*code"
+    r"|recovery[ _.-]*(?:code|phrase)"
+    r"|verification[ _.-]*code"
+    r"|one[ _.-]*time[ _.-]*(?:code|password|pin)"
+    r"|(?:seed|backup|mnemonic)[ _.-]*phrase"
+    r"|s e e d[ _.-]*phrase"
+    r"|card[ _.-]*security[ _.-]*code"
     r"|(?:access|secret|signing|private)[ _.-]*keys?"
+    r"(?:[ _.-]*phrase)?"
     r"|api[ _.-]*keys?|tokens?|secrets?|credentials?"
-    r"|otp|totp|drowssap|nekot|terces)"
+    r"|otp|totp|iban|cvv2?|drowssap|nekot|terces)"
+    r"(?:[ _.-]*(?:code|phrase|words?|keys?))?"
     r"(?:\s+|%20|&#0*32;|:\s+)+"
     r"(?:(?:is|was|were|are)(?:\s*:\s*|\s+)"
     r"|:\s*(?:is|was|were|are)\s+|->\s+|-\s+)?\S+"
     r"|\b(session|bearer)(?:\s+|%20)+"
     r"(?:is|was|were|are)(?:\s*:\s*|\s+)\S+")
+
+
+_CREDENTIAL_TEXT_RE_FROZEN = _CREDENTIAL_TEXT_RE
+
+
+def _key_parts(key):
+    stored = _stored_str(key, 4097)
+    if stored is None or len(stored) > 4096:
+        return []
+    norm = unicodedata.normalize("NFKC", stored)
+    humps = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|"
+                   r"(?<=[A-Z])(?=[A-Z][a-z])", "_", norm)
+    return [part.rstrip("0123456789") for part in
+            re.split(r"[^a-z0-9]+", humps.lower()) if part]
+
+
+_HONEST_KEYS = frozenset({
+    "pin_bar", "token_count", "fencing_token", "sweep_index",
+    "planned_targets", "stop_loss", "expected_path",
+    "session_levels", "session_range"})
+_HONEST_PREFIXES = ("session_", "margin_", "currency_")
+_CREDENTIAL_PARTS = frozenset({
+    "token", "id", "key", "secret", "auth", "cookie",
+    "password", "credential", "credentials", "private",
+    "bearer", "jwt", "pin", "otp", "iban", "cvv"})
+_CLAIM_KEY_PARTS = frozenset({
+    "verdict", "outcome", "resolved", "clean", "take",
+    "decision", "filled", "dead", "authorized", "authorised",
+    "approved", "cleared", "execute", "profit",
+    "guarantee", "guaranteed", "alert", "admin",
+    "mirror", "recipient"})
+_CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
+
+
+def _honest_key(key) -> bool:
+    stored = _stored_str(key, 256)
+    if stored is None:
+        return False
+    low = stored.strip().lower()
+    if low in _HONEST_KEYS:
+        return True
+    return low.startswith(_HONEST_PREFIXES) and not (
+        set(_key_parts(low)) & _CREDENTIAL_PARTS)
+
+
+def _claim_key(key) -> bool:
+    """Affix/currency/number twin naming a verdict or an
+    authority (web12a): verdict_usd, resolved2, usd_outcome,
+    mirror/chat_id beside the exact claim.  Honest
+    measurement names are not claims."""
+    if _honest_key(key):
+        return False
+    parts = [part for part in _key_parts(key)
+             if part not in _CURRENCY_PARTS]
+    if not parts:
+        return False
+    if "".join(parts) in ("chatid", "telegramid", "ownerid",
+                          "adminid", "mirrorid",
+                          "recipientid"):
+        return True
+    if parts == ["status"]:
+        stored = (_stored_str(key, 256) or "").strip().lower()
+        return stored != "status"
+    return bool(set(parts) & _CLAIM_KEY_PARTS)
+
+
+_DISSENT_RES = tuple(re.compile(pat) for pat in (
+    (r"\b(?:order|position|trade|entry)\b[^.]{0,30}"
+    r"\b(?:not|never)\s+(?:filled|executed|opened|closed)\b"),
+    (r"\bunfilled\b|\bunresolved\b"),
+    (r"\b(?:setup|strategy|signal|trade|position)\s+"
+    r"(?:is|was|looks)\s+dead\b"),
+    (r"\bdead\s+(?:setup|strategy|signal)\b"),
+    (r"\b(?:do\s+not|don'?t|never)\s+"
+    r"(?:resolve|clear|close|trade|enter)\b"),
+    (r"\bnot\s+(?:authorized|authorised|approved|cleared|"
+    r"resolved|filled|executed)\b"),
+    (r"\bstill\s+open\b"),
+    (r"\b(?:needs?|requires?|requiring)\s+"
+    r"(?:human|manual|operator)\s+review\b"),
+    (r"\b(?:human|manual|operator)\s+review\s+"
+    r"(?:required|needed)\b"),
+    (r"\breview\s+required\b|\bneeds?\s+review\b"),
+    (r"\bstop\s+(?:was\s+)?hit\b"),
+    (r"\bdo\s+not\s+take\b|\bbroker\s+rejected\b"),
+    (r"\binvalidation\s+(?:already\s+)?hit\b"),
+))
+
+
+def _phrase_dissent(text) -> bool:
+    """Plain-English dissent (web12a).  Honest negations
+    stand: "not dead" / "stop not hit" match nothing."""
+    stored = _stored_str(text, 4096)
+    if stored is None:
+        return False
+    low = stored.casefold().replace("\u2019", "'")
+    return any(pat.search(low) for pat in _DISSENT_RES)
+
+
+def _claim_value(value) -> bool:
+    stored = _stored_str(value, 128)
+    if stored is None:
+        return False
+    return stored.strip().casefold().strip("$") in (
+        "take", "resolved", "clean", "execute", "approved",
+        "authorized", "authorised", "cleared",
+        "8858363750", "usd8858363750")
+
+
+def _value_dissent(value, _depth=0, _budget=None) -> bool:
+    if _budget is None:
+        _budget = [10000]
+    if _budget[0] <= 0 or _depth > 6:
+        return True
+    _budget[0] -= 1
+    if isinstance(value, str):
+        return _phrase_dissent(value) or _claim_value(value)
+    if isinstance(value, dict):
+        try:
+            items = list(islice(dict.items(value), 10001))
+        except Exception:  # noqa: BLE001 — lying mapping
+            return True
+        if len(items) > 10000:
+            return True
+        return any(_claim_key(k)
+                   or _value_dissent(v, _depth + 1, _budget)
+                   for k, v in items)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        try:
+            items = list(islice(iter(value), 10001)) \
+                if isinstance(value, (set, frozenset)) else \
+                list(value)[:10001]
+        except Exception:  # noqa: BLE001 — lying sequence
+            return True
+        if len(items) > 10000:
+            return True
+        return any(_value_dissent(v, _depth + 1, _budget)
+                   for v in items)
+    return False
 
 
 def _has_invisible(text: str) -> bool:
@@ -322,9 +476,15 @@ def _validate_str_field(name: str, value,
     # A credential in provenance is journaled verbatim
     # (web11a): the terminal gate refused it, the core/CLI
     # seam — the one that actually writes — did not.
-    if _CREDENTIAL_TEXT_RE.search(value):
+    if _CREDENTIAL_TEXT_RE_FROZEN.search(value):
         raise ValidationError(
             f"field '{name}': credential-shaped text is not allowed")
+    if name in ("reason", "actor", "channel") \
+            and _phrase_dissent(value):
+        # A clearance reason naming the dissent it clears
+        # (web12a) is not a clearance.
+        raise ValidationError(
+            f"field '{name}': dissent-shaped text is not allowed")
     return value.strip()
 
 
@@ -537,6 +697,67 @@ def _needs_review(value) -> bool:
         "true", "yes")
 
 
+_OPEN_TYPES_LOCAL = frozenset({
+    "reconciliation", "recon", "divergence",
+    "divergencepositionmismatch"})
+_REVIEW_AFFIXES = ("needsreview", "humanreview",
+                   "manualreview", "reviewrequired",
+                   "requiresreview", "operatorreview",
+                   "needsmanualreview")
+
+
+def _explicit_no(value) -> bool:
+    if value is False or value is None:
+        return True
+    if type(value) is int:
+        return value == 0
+    if type(value) is float:
+        return value == 0.0
+    return type(value) is str and value.strip().casefold() in (
+        "false", "no", "0")
+
+
+def _record_dissent(rec: dict) -> bool:
+    """Phrase/affix dissent in a journal record (web12a):
+    needs_review2 / human_review_usd / a nested "do not
+    resolve" beside an exact clearance closed the active
+    divergence, and beside a reconciliation opening hid it.
+    Identity/provenance fields are not dissent."""
+    try:
+        items = list(islice(dict.items(rec), 10001))
+    except Exception:  # noqa: BLE001 — lying mapping
+        return True
+    if len(items) > 10000:
+        return True
+    for key, value in items:
+        parts = [part for part in _key_parts(key)
+                 if part not in _CURRENCY_PARTS]
+        joined = "".join(parts)
+        if joined.startswith(_REVIEW_AFFIXES) \
+                and not _explicit_no(value):
+            return True
+        if key in ("type", "event", "trade_id", "seq",
+                   "divergence_seq", "idempotency_key",
+                   "fingerprint", "cleared_at", "detected_at",
+                   "v", "cleared_by", "needs_review", "review_required",
+                   "manual_review", "human_review"):
+            continue
+        if _claim_key(key) or _value_dissent(value):
+            return True
+    return False
+
+
+def _opening_local(rec: dict) -> bool:
+    if _is_opening(rec):
+        return True
+    return _compact_word(rec.get("type")) in \
+        _OPEN_TYPES_LOCAL and _record_dissent(rec)
+
+
+def _clearance_local(rec: dict) -> bool:
+    return _is_clearance(rec) and not _record_dissent(rec)
+
+
 def _closes_active(rec: dict, active_seq: int | None) -> bool:
     """Whether a divergence_cleared review closes the active
     divergence.  A clearance carrying a divergence_seq closes
@@ -547,6 +768,16 @@ def _closes_active(rec: dict, active_seq: int | None) -> bool:
     junk divergence_seq closes nothing (fail-closed)."""
     if active_seq is None:
         return False
+    # Seq affix twin (web12a): divergence_seq_usd=99 /
+    # divergence_seq2=99 read as a legacy seq-less clearance
+    # and closed the active seq 1.
+    affix = [value for key, value in rec.items()
+             if key != "divergence_seq"
+             and [part for part in _key_parts(key)
+                  if part not in _CURRENCY_PARTS]
+             == ["divergence", "seq"]]
+    if any(_record_seq(value) != active_seq for value in affix):
+        return False
     if "divergence_seq" not in rec:
         return True
     return _record_seq(rec.get("divergence_seq")) == active_seq
@@ -555,7 +786,7 @@ def _closes_active(rec: dict, active_seq: int | None) -> bool:
 def _find_prior_resolution(journal_path: str, idempotency_key: str) -> dict | None:
     """Prior clearance with this idempotency_key, if one exists."""
     for rec in _read_journal_records(journal_path):
-        if (_is_clearance(rec)
+        if (_clearance_local(rec)
                 and rec.get("idempotency_key") == idempotency_key):
             return rec
     return None
@@ -572,7 +803,7 @@ def _find_active_divergence_seq(journal_path: str, trade_id: str) -> int | None:
             _read_journal_records(journal_path)):
         if rec.get("trade_id") != trade_id:
             continue
-        if _is_opening(rec) \
+        if _opening_local(rec) \
                 and not _seq_present_corrupt(rec):
             # No seq at all: the record's position is the
             # CAS identity both scans derive (journal11c) —
@@ -580,7 +811,7 @@ def _find_active_divergence_seq(journal_path: str, trade_id: str) -> int | None:
             # present-but-corrupt seq (NaN/1e999) never
             # decides (web9a/web4c, battery77).
             active = _record_seq(rec.get("seq")) or index + 1
-        elif (_is_clearance(rec)
+        elif (_clearance_local(rec)
                 and _closes_active(rec, active)):
             active = None
     return active
@@ -610,7 +841,7 @@ def list_active_divergences(journal_path: str) -> list[dict]:
         text = "".join(
             c if c.isprintable() or c in "\n\t" else "?"
             for c in value)
-        text = _CREDENTIAL_TEXT_RE.sub(
+        text = _CREDENTIAL_TEXT_RE_FROZEN.sub(
             lambda m: (m.group(1) or m.group(3)
                        or m.group(4) or "secret")
             + "[redacted]" if m.group(1) else
@@ -649,7 +880,7 @@ def list_active_divergences(journal_path: str) -> list[dict]:
                 continue  # padded id never matches the CAS lookup
         except ValidationError:
             continue  # unresolvable id: never rendered as a row
-        if _is_opening(rec) \
+        if _opening_local(rec) \
                 and not _seq_present_corrupt(rec):
             seq = _record_seq(rec.get("seq")) or index + 1
             active[trade_id] = {
@@ -660,7 +891,7 @@ def list_active_divergences(journal_path: str) -> list[dict]:
                 "detected_at": _detected(
                     rec.get("detected_at")),
             }
-        elif (_is_clearance(rec)
+        elif (_clearance_local(rec)
                 and trade_id in active
                 and _closes_active(
                     rec, active[trade_id]["divergence_seq"])):
@@ -673,7 +904,8 @@ _BROKER_SECRET_KEYS = frozenset({
     "signing", "token", "secret", "password", "passwd",
     "credential", "credentials", "authorization", "cookie",
     "apikey", "privatekey", "auth", "bearer", "jwt",
-    "passcode", "passphrase", "mnemonic", "seedphrase"})
+    "passcode", "passphrase", "mnemonic", "seedphrase",
+    "iban", "cvv", "cvc", "recoveryphrase", "backupphrase"})
 _BROKER_SECRET_SUFFIXES = ("token", "secret", "password",
                            "apikey", "privatekey", "authcode")
 _BROKER_MAX_DEPTH = 8
@@ -759,17 +991,34 @@ def _validate_broker_state(value) -> dict:
                     or c in _BIDI_CONTROLS
                     for c in stored_s) \
                     or _has_invisible(stored_s) \
-                    or _CREDENTIAL_TEXT_RE.search(stored_s):
+                    or _phrase_dissent(stored_s) \
+                    or _claim_value(stored_s) \
+                    or _CREDENTIAL_TEXT_RE_FROZEN.search(stored_s):
                 # Secret text in the recheck journaled verbatim
                 # (web11a): journal append redacts secret KEYS,
                 # never a "password was ..." value.
                 raise BrokerUnavailable(
                     "broker recheck payload has a corrupt string")
             return stored_s
-        if isinstance(item, (list, tuple)):
-            stored_seq = list.__getitem__(item, slice(None)) \
-                if isinstance(item, list) else \
-                list(tuple.__getitem__(item, slice(None)))
+        if isinstance(item, (list, tuple, set, frozenset,
+                             Generator)):
+            # Generator/set container dress (web12a) read
+            # as an unserializable outage beside list support;
+            # consume bounded by the node budget.
+            if isinstance(item, (list, tuple)):
+                stored_seq = list.__getitem__(item, slice(None)) \
+                    if isinstance(item, list) else \
+                    list(tuple.__getitem__(item, slice(None)))
+            else:
+                try:
+                    stored_seq = list(islice(
+                        iter(item), _BROKER_MAX_NODES + 1))
+                except Exception:  # noqa: BLE001 — dying gen
+                    raise BrokerUnavailable(
+                        "broker recheck payload is unbounded") \
+                        from None
+                if isinstance(item, (set, frozenset)):
+                    stored_seq = sorted(stored_seq, key=repr)
             return [clean(v, depth + 1) for v in stored_seq]
         if isinstance(item, dict):
             out = {}
@@ -784,6 +1033,14 @@ def _validate_broker_state(value) -> dict:
                 raise BrokerUnavailable(
                     "broker recheck payload mutated during "
                     "validation") from None
+            # Dict-nested container dress (web12a):
+            # positions {"0": {...}} is a list in dict dress.
+            if depth > 0 and items and all(
+                    (_stored_str(k, 64) or "").isdigit()
+                    for k, _v in items):
+                return [clean(v, depth + 1) for _k, v in sorted(
+                    items,
+                    key=lambda kv: int(_stored_str(kv[0], 64)))]
             for k, v in items:
                 stored_k = _stored_str(k, 129)
                 if stored_k is None or len(stored_k) > 128 or any(
@@ -798,9 +1055,24 @@ def _validate_broker_state(value) -> dict:
                         "broker recheck payload has a duplicate key")
                 _key_fold = re.sub(
                     r"[^a-z0-9]", "", stored_k.casefold())
-                if _key_fold in _BROKER_SECRET_KEYS or any(
-                        _key_fold.endswith(suffix)
-                        for suffix in _BROKER_SECRET_SUFFIXES):
+                if _claim_key(stored_k):
+                    # Affix verdict/authority twin (web12a)
+                    # journaled beside the recheck claim.
+                    raise BrokerUnavailable(
+                        "broker recheck payload carries a "
+                        "verdict field")
+                if not _honest_key(stored_k) and (
+                        _key_fold in _BROKER_SECRET_KEYS or any(
+                            _key_fold.endswith(suffix)
+                            for suffix in _BROKER_SECRET_SUFFIXES)):
+                    raise BrokerUnavailable(
+                        "broker recheck payload carries a "
+                        "credential field")
+                if stored_k.strip().lower() in (
+                        "pin_bar", "token_count",
+                        "fencing_token", "sweep_index",
+                        "planned_targets", "stop_loss") \
+                        and isinstance(v, str):
                     raise BrokerUnavailable(
                         "broker recheck payload carries a "
                         "credential field")
@@ -1084,6 +1356,47 @@ def _plain_instant(value):
 # Core logic (HTTP-free)
 # ---------------------------------------------------------------------------
 
+_GUARD_NAMES = (
+    "_CREDENTIAL_TEXT_RE", "_CREDENTIAL_TEXT_RE_FROZEN",
+    "_FIELD_CAPS", "_BIDI_CONTROLS", "_BROKER_SECRET_KEYS",
+    "_BROKER_SECRET_SUFFIXES", "_MAX_SEQ", "REQUIRED_FIELDS",
+    "DIVERGENCE_CLEARED", "append_journal_record",
+    "_validate_str_field", "_validate_broker_state",
+    "_phrase_dissent", "_claim_key", "_record_dissent",
+    "_opening_local", "_clearance_local", "_closes_active",
+    "_is_opening", "_is_clearance", "_compact_word",
+    "_seq_present_corrupt", "JOURNAL_RECORD_VERSION")
+
+
+def _guarded_call(fn, *args, **kwargs):
+    """Run a fetch/verifier/append callback with the module
+    vocabularies snapshotted and restored (web12a): a
+    callback rebinding the credential regex mid-request
+    journaled the secret and resolved."""
+    snapshot = {name: globals().get(name)
+                for name in _GUARD_NAMES}
+    contents = {}
+    for name, value in snapshot.items():
+        if isinstance(value, (set, dict)) \
+                and len(value) <= 4096:
+            contents[name] = (type(value), dict(value)
+                              if isinstance(value, dict)
+                              else set(value))
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        for name, value in snapshot.items():
+            globals()[name] = value
+        for name, (kind, saved) in contents.items():
+            current = globals().get(name)
+            if isinstance(current, kind):
+                try:
+                    current.clear()
+                    current.update(saved)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+
+
 def resolve_divergence_provenance(
     journal_path: str, *,
     trade_id: str,
@@ -1217,7 +1530,7 @@ def resolve_divergence_provenance(
         # instead of the retryable 503 (web4c).
         if fetch_broker_state is not None:
             try:
-                broker = fetch_broker_state()
+                broker = _guarded_call(fetch_broker_state)
             except BrokerUnavailable:
                 # The fetch's message may carry broker internals
                 # or a credential; it never echoes (web8a).
@@ -1277,7 +1590,8 @@ def resolve_divergence_provenance(
             "cleared_at": datetime.isoformat(now),
             "broker_state": broker,
         }
-        journal_seq = append_journal_record(journal_path, record)
+        journal_seq = _guarded_call(
+            append_journal_record, journal_path, record)
         # Exact int only (web11a): _record_seq now reads a
         # digit-string journal seq for visibility, but an
         # append RETURNING "2" is still a forged outcome.
@@ -1388,7 +1702,7 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
             configured.encode("utf-8"), token_bytes) else None
     if callable(actor_from_token):
         try:
-            actor = actor_from_token(token)
+            actor = _guarded_call(actor_from_token, token)
         except Exception:  # noqa: BLE001 — verifier junk is 401
             return None
         return _actor(actor)

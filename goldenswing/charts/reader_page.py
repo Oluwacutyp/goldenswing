@@ -74,6 +74,163 @@ _PRICE_CAP = 1e7
 _MAX_TARGETS = 20
 
 
+
+# Plain-phrase secrets / dissent / honest vocab (web12c):
+# "seed phrase: <v>", "iban <v>", "one time code <v>" rode
+# page text verbatim; pin_bar / token_count were redacted
+# as secrets (overreach).  Phrase dissent beside an agree
+# verdict is withdrawn; negations stand.
+_SECRET_PHRASE12 = None  # built below with re
+_HONEST12 = None
+_PHRASE12 = None
+
+
+def _build12():
+    global _SECRET_PHRASE12, _HONEST12, _PHRASE12
+    import re as _re12
+    _SECRET_PHRASE12 = _re12.compile(
+        r"(?i)\b((?:recovery|seed|secret|mnemonic|backup|"
+        r"wallet)[ _-]?phrase|pass[ _-]?phrase|"
+        r"private[ _-]?key|api[ _-]?key|access[ _-]?token|"
+        r"session[ _-]?cookie|one[ _-]?time[ _-]?(?:code|"
+        r"password)|verification[ _-]?code|"
+        r"security[ _-]?code|authenticator[ _-]?code|"
+        r"backup[ _-]?codes?|card[ _-]?number|"
+        r"account[ _-]?number|sort[ _-]?code|passcode|"
+        r"iban|cvv|cvc)"
+        r"(\s*(?::=|=>|[:=~#@/])\s*"
+        r"|\s+(?:is|was|are|were)\s*:?\s*|\s+)"
+        r'("[^"]*"|' + "'[^']*'" + r'|\S+)')
+    _HONEST12 = _re12.compile(
+        r"(?i)\b(session[ _-](?:open|close|high|low|volume|"
+        r"vwap|range|levels?|stats|count|bars|ticks|spread|"
+        r"mid|bid|ask|price|change|pnl|profit|trades)|"
+        r"pin[ _-]bar|token[ _-]count|fencing[ _-]token|"
+        r"sweep[ _-]index|planned[ _-]targets|"
+        r"margin[ _-]\w+|currency[ _-]\w+|stop[ _-]loss)\b")
+    _PHRASE12 = _re12.compile(
+        r"(?i)(?:\bnot\s+(?:gold|xauusd|xau)\b"
+        r"|\bis\s+(?:bitcoin|btc|ethereum|eth|silver|oil|"
+        r"nasdaq|eurusd|gbpusd|usdjpy)\b"
+        r"|\b(?:bar|candle)\s+still\s+forming\b"
+        r"|\bstill\s+forming\b"
+        r"|(?<!not )\bfeed\s+(?:is\s+)?disconnected\b"
+        r"|\bconnection\s+lost\b"
+        r"|\bfeed\s+(?:is\s+)?down\b"
+        r"|\bdo\s+not\s+use\b|\bdon'?t\s+use\b"
+        r"|\bwrong\s+(?:symbol|instrument)\b"
+        r"|\bforeign\s+series\b"
+        r"|(?<!not )\bdata\s+is\s+stale\b"
+        r"|(?<!not )\bstale\s+data\b)")
+
+
+_build12()
+
+
+def _phrase12(value) -> bool:
+    _restore12()
+    if not isinstance(value, str):
+        return False
+    plain = " ".join(str.__str__(value).split())[:512]
+    return bool(_PHRASE12.search(plain))
+
+
+def _protect12(clean):
+    _restore12()
+    held = []
+
+    def _hold(m):
+        held.append(m.group(0))
+        return f"\x00{len(held) - 1}\x00"
+
+    return _HONEST12.sub(_hold, clean), held
+
+
+def _unprotect12(clean, held):
+    for i, word in enumerate(held):
+        clean = clean.replace(f"\x00{i}\x00", word)
+    return clean
+
+
+def _scrub12(clean: str) -> str:
+    _restore12()
+    import re as _re12
+    # Spaced-letter secret labels (p a s s c o d e).
+    def _join(m):
+        joined = m.group(0).replace(" ", "")
+        return joined if joined.casefold() in (
+            "passcode", "password", "seedphrase",
+            "passphrase") else m.group(0)
+
+    clean = _re12.sub(r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b",
+                      _join, clean)
+    clean = _SECRET_PHRASE12.sub(r"\1\2[redacted]", clean)
+    return " ".join(clean.split())
+
+
+def _denegate12(value):
+    """Negated revoked words stand (web12c): 'not stale' /
+    'feed not disconnected' is honest, not dissent."""
+    if not isinstance(value, str):
+        return value
+    import re as _re12
+    return _re12.sub(
+        r"(?i)\b(?:not|never|no longer)\s+"
+        r"(?:stale|archived|disabled|suspended|disconnected|"
+        r"demoted|retired|blocked|paused|expired|outdated|"
+        r"revoked|forming)\b", "current", str.__str__(value))
+
+
+def _materialize12(value, cap):
+    """Container dress (web12c): generator/set/dict-nested
+    rows snapshot bounded at arrival, dissent included;
+    a lying container reads empty, never crashes."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None, cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None, cap)))
+    if isinstance(value, dict):
+        vals = [dict.get(value, k)
+                for k in list(dict.keys(value))[:cap]]
+        if len(vals) == 1 and isinstance(
+                vals[0], (list, tuple, set, frozenset)):
+            return _materialize12(vals[0], cap)
+        return vals
+    if isinstance(value, (set, frozenset)):
+        return list(value)[:cap]
+    if isinstance(value, (str, bytes)) or value is None:
+        return []
+    try:
+        out = []
+        for item in value:
+            if len(out) >= cap:
+                break
+            out.append(item)
+        return out
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 — broken container
+        return []
+
+
+_FROZEN12 = {}
+
+
+def _restore12() -> None:
+    if not _FROZEN12:
+        return
+    _g = globals()
+    for _k, _v in _FROZEN12.items():
+        if _g.get(_k) is not _v:
+            _g[_k] = _v
+
+
+def _freeze12(names) -> None:
+    for _n in names:
+        if _n in globals():
+            _FROZEN12[_n] = globals()[_n]
+
+
 def _text(value, cap=256):
     """Bounded printable text or '': junk types (huge int, NaN,
     objects) are absent, never str()-rendered as fact."""
@@ -89,9 +246,11 @@ def _text(value, cap=256):
                     for c in str.__str__(value)[:8192])
     # Compound keys (web8c): client_secret=/refresh_token=
     # slipped the shared redactor's word boundary.
-    clean = _redact_compound(" ".join(clean.split()))
-    return redact_secret_text(
-        _scrub11(_scrub_claims(_scrub11(clean))))[:cap]
+    clean, _held = _protect12(" ".join(clean.split()))
+    clean = _redact_compound(clean)
+    return _unprotect12(redact_secret_text(
+        _scrub12(_scrub11(_scrub_claims(
+            _scrub11(_scrub12(clean)))))), _held)[:cap]
 
 
 def _scrub11(clean: str) -> str:
@@ -171,11 +330,7 @@ def _tf(value) -> str:
 
 
 def _seq(value, cap):
-    if isinstance(value, list):
-        return list.__getitem__(value, slice(None, cap))
-    if isinstance(value, tuple):
-        return list(tuple.__getitem__(value, slice(None, cap)))
-    return []
+    return _materialize12(value, cap)
 
 
 def _get(mapping, key, default=None):
@@ -243,7 +398,7 @@ def _revoked11(value) -> bool:
     if plain is None:
         return False
     folded = " ".join(re.sub(
-        r"[^a-z ]+", " ", plain.casefold()).split())
+        r"[^a-z ]+", " ", _denegate12(plain).casefold()).split())
     words = set(folded.split())
     return bool(words & set(_REVOKED11)) or any(
         phrase in folded for phrase in _REVOKED11 if " " in phrase)
@@ -326,8 +481,13 @@ def _clean_reader(reader, anchor=None, last_bar=None):
                     last_bar is not None
                     and _epoch11 - last_bar > 4 * 86400):
                 _as_of_bad = True
+    if _as_of_raw.strip() and _parsed11 is None and (
+            "+" in _as_of_raw or _as_of_raw.strip().endswith(
+                ("Z", "UTC"))):
+        _as_of_bad = True
     if _overflow or _tf_dup or _as_of_bad or any(
-            evidence_revoked(_get(reader, k))
+            _phrase12(_get(reader, k))
+            or evidence_revoked(_denegate12(_get(reader, k)))
             or _revoked11(_get(reader, k)) for k in (
                 "verdict_line", "confluence_line",
                 "entry_line", "validity_line")):
@@ -402,6 +562,20 @@ def _clean_reader(reader, anchor=None, last_bar=None):
     }
 
 
+_freeze12((
+    "_SECRET_PHRASE12", "_HONEST12", "_PHRASE12",
+    "_REVOKED11", "_LEVEL_COLORS", "_TRENDLINE_COLORS",
+    "_READER_TFS", "_text", "_scrub11", "_scrub12",
+    "_phrase12", "_protect12", "_unprotect12",
+    "_denegate12", "_materialize12", "_scale_ok11",
+    "_symbol", "_tf", "_seq", "_get", "_plain", "_price",
+    "_field", "_ts_of", "_revoked11", "_clean_reader",
+    "_redact_compound", "_scrub_claims", "_scale_ok",
+    "_claim_symbol", "_spacing_ok", "redact_secret_text",
+    "evidence_revoked", "exact_number", "clean_bar_dicts",
+    "dumps_for_html", "rsi_wilder"))
+
+
 def build_reader_chart_model(*, frames, reads, entry_clock,
                              zone=None, entry=None, stop=None,
                              targets=None, direction=0,
@@ -419,6 +593,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     A TF whose read is absent contributes nothing — never
     invented.
     """
+    _restore12()
     frames = frames if isinstance(frames, dict) else {}
     reads = reads if isinstance(reads, dict) else {}
     _dir_exact = exact_number(direction) if isinstance(
@@ -734,18 +909,15 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
     the path written, or None on failure (never raises into
     the signal path — the text alert still goes out).
     """
+    _restore12()
     if not isinstance(model, dict):
         return None
     # Whitelist the embedded model (web5b): extra keys / blobs
     # a caller attached never ride the page file.
     from .safe_json import clean_bar_dicts as _clean_bars
-    _raw_bars = _get(model, "bars")
-    if isinstance(_raw_bars, list):
-        _raw_bars = list.__getitem__(
-            _raw_bars, slice(-5000, None))
-    elif isinstance(_raw_bars, tuple):
-        _raw_bars = list(tuple.__getitem__(
-            _raw_bars, slice(-5000, None)))
+    _raw_bars = _materialize12(_get(model, "bars"), 20000)
+    _restore12()
+    _raw_bars = _raw_bars[-5000:]
     _bars = _clean_bars(_raw_bars)[-500:]
     # Future bars are not the live edge (web8c): the shared
     # cleaner allows 2d; this page allows 120s of skew.
@@ -837,11 +1009,14 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                                "label": _text(_get(t, "label"), 64)})
     _levels, _seen_labels = [], set()
     _level_groups = {}
+    _levels_raw = _materialize12(_get(model, "levels"), 5001)
+    _restore12()
+    _levels_trunc = len(_levels_raw) > 50
     _homoglyphs = str.maketrans({
         "\u0430": "a", "\u0435": "e", "\u043e": "o",
         "\u0440": "p", "\u0441": "c", "\u0445": "x",
         "\u0443": "y", "\u0456": "i"})
-    for lv in _rows("levels", 50):
+    for lv in _levels_raw[:50]:
         if not isinstance(lv, dict) \
                 or not _in_scale(_price(_get(lv, "price"))):
             continue
@@ -950,7 +1125,10 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         "symbol": _symbol(_get(model, "symbol")),
         "tf": _tf(_get(model, "tf")),
         "title": _text(_get(model, "title"), 512),
-        "note": _text(_get(model, "note"), 1024),
+        "note": (_text(_get(model, "note"), 1024)
+                 + (" Levels truncated: more line(s) are "
+                    "not shown and may dissent."
+                    if _levels_trunc else ""))[:1024],
         "bars": _bars,
         "fib": [] if _forged else _fib,
         "reader": _clean_reader(

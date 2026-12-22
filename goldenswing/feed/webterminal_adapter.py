@@ -328,6 +328,22 @@ _SECRET_KV2_RE = re.compile(
     r"(\s*(?::=|=>|->|[:=|~#@/]|\.[:=])\s*"
     r"|\s+(?:is|was|are|were)\s*:?\s*|\s+)"
     r'("[^"]*"|' + "'[^']*'" + r'|\S+)')
+# Plain-English secret labels (web12c): "seed phrase: <v>",
+# "iban <v>", "one time code <v>" rode the detail verbatim —
+# the compound-key redactors need an underscore or ate only
+# the first label word and left the value standing.
+_SECRET_PHRASE_RE = re.compile(
+    r"(?i)\b((?:recovery|seed|secret|mnemonic|backup|"
+    r"wallet)[ _-]?phrase|pass[ _-]?phrase|"
+    r"private[ _-]?key|api[ _-]?key|access[ _-]?token|"
+    r"session[ _-]?cookie|one[ _-]?time[ _-]?(?:code|"
+    r"password)|verification[ _-]?code|security[ _-]?code|"
+    r"authenticator[ _-]?code|backup[ _-]?codes?|"
+    r"card[ _-]?number|account[ _-]?number|sort[ _-]?code|"
+    r"passcode|iban|cvv|cvc)"
+    r"(\s*(?::=|=>|[:=~#@/])\s*"
+    r"|\s+(?:is|was|are|were)\s*:?\s*|\s+)"
+    r'("[^"]*"|' + "'[^']*'" + r'|\S+)')
 _PCT_LETTER_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 
 _HOMOGLYPHS = str.maketrans({
@@ -343,7 +359,8 @@ _HOMOGLYPHS = str.maketrans({
 _SECRET_WORDS_FOLD = (
     "password", "passwd", "secret", "token", "credential",
     "credentials", "passphrase", "passcode", "mnemonic",
-    "bearer", "private", "privkey", "apikey")
+    "bearer", "private", "privkey", "apikey", "seedphrase",
+    "recoveryphrase", "privatekey", "secretphrase")
 _SPLIT_KEY_RE = re.compile(
     "(?i)\\b(?:" + "|".join(
         "[-_./| ]?".join(word) for word in _SECRET_WORDS_FOLD)
@@ -396,6 +413,7 @@ def _safe_detail(exc) -> str:
     """Client exception detail for an error message: bounded,
     one line, secret-redacted (web5c: a login failure carrying
     ``password=...`` rode MT5Unavailable into logs/alerts)."""
+    _restore_vocab()
     try:
         detail = str(exc)
     except BaseException:  # noqa: BLE001 — hostile __str__
@@ -436,6 +454,7 @@ def _safe_detail(exc) -> str:
     # left the quoted secret verbatim (broken at e5d719c).
     # KV2 still precedes the plain patterns (web11c):
     # "password ~ <v>" — the plain patterns ate "~".
+    detail = _SECRET_PHRASE_RE.sub(r"\1\2<redacted>", detail)
     detail = _QUOTED_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _SECRET_KV2_RE.sub(r"\1\2<redacted>", detail)
     detail = _LEET_KV_RE.sub(r"\1\2<redacted>", detail)
@@ -563,30 +582,124 @@ _WT_KNOWN_NORM = frozenset(
         "open_usd", "high_usd", "low_usd"))
 
 
+
+# Plain-English phrase dissent (web12c): note="this is
+# bitcoin, not gold" / status="feed disconnected" /
+# "bar still forming" / "do not use" beside the exact wire
+# record was dropped and the record served as gold.  A
+# negation stands: "gold, not bitcoin", "feed not
+# disconnected", "bar not forming", "not stale" serve.
+_PHRASE_DISSENT_RE = re.compile(
+    r"(?i)(?:\bnot\s+(?:gold|xauusd|xau)\b"
+    r"|\bis\s+(?:bitcoin|btc|ethereum|eth|silver|oil|"
+    r"nasdaq|eurusd|gbpusd|usdjpy)\b"
+    r"|\b(?:bar|candle)\s+still\s+forming\b"
+    r"|\bstill\s+forming\b"
+    r"|(?<!not )\bfeed\s+(?:is\s+)?disconnected\b"
+    r"|\bconnection\s+lost\b|\bfeed\s+(?:is\s+)?down\b"
+    r"|\bdo\s+not\s+use\b|\bdon'?t\s+use\b"
+    r"|\bwrong\s+(?:symbol|instrument)\b"
+    r"|\bforeign\s+series\b"
+    r"|(?<!not )\bdata\s+is\s+stale\b"
+    r"|(?<!not )\bstale\s+data\b)")
+_PHRASE_WHOLE = frozenset({
+    "disconnected", "offline", "stale", "forming",
+    "do not use", "not gold", "connection lost"})
+
+
+def _phrase_dissent(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    plain = " ".join(str.__str__(value).split())[:512]
+    return plain.casefold() in _PHRASE_WHOLE or bool(
+        _PHRASE_DISSENT_RE.search(plain))
+
+
+# Affix/currency/number twins (web12c): symbol_usd,
+# close_v2, alt_close, eur_close, xauusd_close beside the
+# exact fields served foreign/stale bars as gold.  Honest
+# pinned vocabulary (session_*, margin_*, currency_*,
+# planned_targets, sweep_index, fencing_token, token_count,
+# pin_bar, stop_loss) is not a twin.
+_AFFIX_CORES = frozenset(_norm_name(_c) for _c in (
+    "symbol", "bid", "ask", "open", "high", "low", "close",
+    "mid", "price", "time", "timestamp", "volume", "spread",
+    "tick_volume", "real_volume"))
+_AFFIX_WORDS = tuple(_norm_name(_w) for _w in (
+    "xauusd", "eurusd", "gbpusd", "usdjpy", "gold", "silver",
+    "bitcoin", "usd", "eur", "gbp", "jpy", "xau", "btc",
+    "eth", "alt", "copy", "second", "new", "old", "live",
+    "current", "prev", "previous", "next", "real", "raw",
+    "v", "a", "b"))
+_PINNED_NORM_PREFIXES = tuple(_norm_name(_w) for _w in (
+    "session", "margin", "currency", "planned_targets",
+    "sweep_index", "fencing_token", "token_count", "pin_bar",
+    "stop_loss"))
+
+
+def _affix_twin(name) -> bool:
+    norm = _norm_name(name)
+    if norm in _AFFIX_CORES or norm.startswith(
+            _PINNED_NORM_PREFIXES):
+        return False
+    rest = norm
+    for _ in range(3):
+        stripped = rest
+        for affix in _AFFIX_WORDS:
+            if rest.startswith(affix) \
+                    and len(rest) > len(affix):
+                stripped = rest[len(affix):]
+                break
+            if rest.endswith(affix) \
+                    and len(rest) > len(affix):
+                stripped = rest[:-len(affix)]
+                break
+        if stripped == rest:
+            break
+        rest = stripped
+        if rest in _AFFIX_CORES:
+            return True
+    return False
+
+
 def _respelled_attr(obj) -> bool:
     """A respelled known attribute (Symbol=EURUSD beside
     symbol=XAUUSD, feed9c) is a second claim about the
     record, never an ignorable extra.  Instance and class
     attribute names are judged; a hostile __dir__/__getattr__
     never decides."""
+    _restore_vocab()
     names = set()
-    try:
-        stored = vars(obj)
-        if isinstance(stored, dict):
-            names.update(stored.keys())
-    except Exception:  # noqa: BLE001,S110 — no stored attrs
-        pass
-    for klass in type(obj).__mro__:
+    values = []
+    if isinstance(obj, dict):
+        for _k in list(dict.keys(obj))[:500]:
+            names.add(_k)
+            values.append(dict.get(obj, _k))
+    else:
         try:
-            names.update(vars(klass).keys())
-        except Exception:  # noqa: BLE001,S112
-            continue
+            stored = vars(obj)
+            if isinstance(stored, dict):
+                names.update(stored.keys())
+                values.extend(stored.values())
+        except Exception:  # noqa: BLE001,S110 — no stored attrs
+            pass
+        for klass in type(obj).__mro__:
+            try:
+                _kv = vars(klass)
+                names.update(_kv.keys())
+                values.extend(
+                    v for k, v in _kv.items()
+                    if isinstance(v, str)
+                    and not k.startswith("__"))
+            except Exception:  # noqa: BLE001,S112
+                continue
     for name in names:
         if isinstance(name, str) \
-                and name not in _WT_KNOWN_ATTRS \
-                and _norm_name(name) in _WT_KNOWN_NORM:
+                and name not in _WT_KNOWN_ATTRS and (
+                    _norm_name(name) in _WT_KNOWN_NORM
+                    or _affix_twin(name)):
             return True
-    return False
+    return any(_phrase_dissent(v) for v in values[:500])
 
 
 def _alias_claim(obj, canonical, alias):
@@ -754,7 +867,9 @@ def _snapshot_record(rec):
         if _respelled_attr(rec):
             return snap
         for _name in _WT_KNOWN_ATTRS:
-            _val = getattr(rec, _name, _MISSING)
+            _val = dict.get(rec, _name, _MISSING) \
+                if isinstance(rec, dict) else getattr(
+                    rec, _name, _MISSING)
             if _val is not _MISSING:
                 setattr(snap, _name, _val)
     except (KeyboardInterrupt, SystemExit):
@@ -773,27 +888,96 @@ def _candle_list(value) -> list | None:
     if value is None or isinstance(
             value, (str, bytes, dict, pd.DataFrame)):
         return None
-    if isinstance(value, list):
-        if list.__len__(value) > _MAX_CANDLES:
-            return None
-        return [_snapshot_record(list.__getitem__(value, i))
-                for i in range(list.__len__(value))]
-    if isinstance(value, tuple):
-        if tuple.__len__(value) > _MAX_CANDLES:
-            return None
-        return [_snapshot_record(tuple.__getitem__(value, i))
-                for i in range(tuple.__len__(value))]
+    # Container dress (web12c): set/frozenset replies and
+    # nested list/tuple/set records were dropped or served
+    # unjudged; flatten bounded, snapshot each at arrival.
+    items = []
+    _poison = []
+
+    def _take(item, depth=0):
+        if isinstance(item, dict) and not (
+                {"time", "timestamp", "open", "close"}
+                & set(dict.keys(item))) and any(
+                _phrase_dissent(v)
+                for v in list(dict.values(item))[:50]):
+            # A dissent-only dict in the stream (web12c) is
+            # not a corrupt candle to drop beside the honest
+            # remainder; it refuses the reply whole.
+            _poison.append(True)
+            return
+        if len(items) > _MAX_CANDLES:
+            return
+        if depth < 3 and isinstance(
+                item, (list, tuple, set, frozenset)):
+            seq = list(item) if isinstance(
+                item, (set, frozenset)) else [
+                    item[i] for i in range(len(item))]
+            for _sub in seq[:_MAX_CANDLES + 1]:
+                _take(_sub, depth + 1)
+            return
+        items.append(_snapshot_record(item))
+
     try:
-        items = []
-        for _item in islice(iter(value), _MAX_CANDLES + 1):
-            # Snapshot at arrival, before the stream's next
-            # step can mutate the yielded record (web11c).
-            items.append(_snapshot_record(_item))
+        if isinstance(value, (list, tuple, set, frozenset)):
+            if len(value) > _MAX_CANDLES:
+                return None
+            for _item in list(value):
+                _take(_item)
+        else:
+            for _item in islice(iter(value), _MAX_CANDLES + 1):
+                # Snapshot at arrival, before the stream's
+                # next step can mutate the yielded record
+                # (web11c).
+                _take(_item)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:  # noqa: BLE001 — broken stream absent
         return None
+    if _poison:
+        return None
     return items if len(items) <= _MAX_CANDLES else None
+
+
+# Frozen vocabularies/helpers (web12c): a client callback
+# clearing _WT_KNOWN_NORM / rebinding _scale_ok or the
+# secret regexes mid-adapt forged a clean record/secret.
+# Every seam restores the import-time originals first.
+_FROZEN_VOCAB = {}
+
+
+def _restore_vocab() -> None:
+    if not _FROZEN_VOCAB:
+        return
+    _g = globals()
+    for _k, _v in _FROZEN_VOCAB.items():
+        if _g.get(_k) is not _v:
+            _g[_k] = _v
+
+
+for _frozen_name in (
+        "_SECRET_KV_RE", "_BOT_TOKEN_RE", "_BEARER_RE",
+        "_URL_CRED_RE", "_AWS_KEY_RE", "_BASIC_RE", "_JWT_RE",
+        "_TOKEN_SHAPE_RE", "_SESSION_KV_RE", "_QUOTED_KV_RE",
+        "_COOKIE_RE", "_LEET_KV_RE", "_AUTH_SCHEME_RE",
+        "_SECRET_KV2_RE", "_SECRET_PHRASE_RE",
+        "_PHRASE_DISSENT_RE", "_PCT_LETTER_RE", "_SPLIT_KEY_RE",
+        "_ESCAPE_RE", "_SYMBOL_RE", "_HOMOGLYPHS",
+        "_SECRET_WORDS_FOLD", "_WT_KNOWN_ATTRS",
+        "_WT_KNOWN_NORM", "_PHRASE_WHOLE", "_AFFIX_CORES",
+        "_AFFIX_WORDS", "_PINNED_NORM_PREFIXES", "_TF_SECONDS",
+        "BAR_COLUMNS", "VALID_TIMEFRAMES", "MAX_PRICE",
+        "MIN_PRICE", "MAX_VOLUME", "MAX_SPREAD_POINTS",
+        "EPOCH_FLOOR", "EPOCH_CEILING", "_MAX_CANDLES",
+        "MAX_TICK_AGE_SECONDS", "MAX_FUTURE_SKEW_SECONDS",
+        "_scale_ok", "_respelled_attr", "_phrase_dissent",
+        "_affix_twin", "_fin", "_exact_int", "_offset",
+        "_valid_symbol", "_alias_claim", "_wire_count",
+        "_fold_secret_text", "_safe_detail",
+        "_snapshot_record", "_candle_list", "_norm_name",
+        "DIVERGENT_DUPLICATE_FLOOR",
+        "DIVERGENT_DUPLICATE_FRACTION"):
+    _FROZEN_VOCAB[_frozen_name] = globals()[_frozen_name]
+del _frozen_name
 
 
 def candles_to_frame(candles: Sequence[CandleLike],
@@ -816,7 +1000,8 @@ def candles_to_frame(candles: Sequence[CandleLike],
     a corrupt record, absent —
     never a fabricated zero (magnitude overflow alone reads 0).
     """
-    empty = pd.DataFrame(columns=BAR_COLUMNS)
+    _restore_vocab()
+    empty = pd.DataFrame(columns=list(BAR_COLUMNS))
     empty.index = pd.DatetimeIndex([], tz="UTC")
     offset = _offset(utc_offset_seconds)
     if timeframe is not None and (
@@ -912,6 +1097,11 @@ def candles_to_frame(candles: Sequence[CandleLike],
             "close": cl, "volume": vol,
             "real_volume": real_vol, "spread": spread})
     if not rows:
+        return empty
+    if len(records) >= 100 and len(rows) * 10 < len(records):
+        # Junk flood (web12c): 1,000 corrupt records beside
+        # two honest bars served the honest remainder as the
+        # whole reply; a flood is a broken/foreign stream.
         return empty
     rows.sort(key=lambda r: r["time"])  # stable: arrival order kept
     if timeframe is not None and _TF_SECONDS[timeframe] <= 86400:
@@ -1028,6 +1218,7 @@ def tick_to_dict(tick: TickLike,
     Volumes are 0 when the wire record decodes none, and
     their real values when it carries them.
     """
+    _restore_vocab()
     offset = _offset(utc_offset_seconds)
     if _respelled_attr(tick):
         raise ValueError(
@@ -1414,7 +1605,9 @@ class WebTerminalFeed:
             raise MT5Unavailable(
                 "web-terminal feed identity mutated during "
                 "get_candles")
+        _restore_vocab()
         candles = _candle_list(reply)
+        _restore_vocab()
         if self._symbol != pin or self._offset_pin != offset \
                 or self._get_candles is not self._get_candles_pin:
             # Generator flipped identity while materializing
@@ -1481,6 +1674,13 @@ class WebTerminalFeed:
                     datetime.second.__get__(value),
                     datetime.microsecond.__get__(value),
                     tzinfo=datetime.tzinfo.__get__(value))
+                if exact.tzinfo is not None:
+                    _off = exact.utcoffset()
+                    if _off is None or not (
+                            -12 * 3600 <= _off.total_seconds()
+                            <= 14 * 3600) or (
+                            _off.total_seconds() % 60):
+                        return None
                 return (exact if exact.tzinfo is not None else
                         exact.replace(tzinfo=timezone.utc)
                         ).astimezone(timezone.utc)

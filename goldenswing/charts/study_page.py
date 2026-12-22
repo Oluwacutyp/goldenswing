@@ -95,13 +95,10 @@ def forced_matplotlib() -> bool:
 
 
 def _seq(value, cap):
-    """First ``cap`` stored items of a list/tuple, else []:
-    a subclass slice claim never invents rows (chart6c)."""
-    if isinstance(value, list):
-        return list.__getitem__(value, slice(None, cap))
-    if isinstance(value, tuple):
-        return list(tuple.__getitem__(value, slice(None, cap)))
-    return []
+    """First ``cap`` items, container dress included
+    (web12c): generator/set/dict-nested rows snapshot at
+    arrival; stored list/tuple slices never invent rows."""
+    return _materialize12(value, cap)
 
 
 def _get(mapping, key, default=None):
@@ -132,14 +129,172 @@ def _redact_compound(clean: str) -> str:
     return tv_page._redact_compound(clean)
 
 
+
+# Plain-phrase secrets / dissent / honest vocab (web12c):
+# "seed phrase: <v>", "iban <v>", "one time code <v>" rode
+# page text verbatim; pin_bar / token_count were redacted
+# as secrets (overreach).  Phrase dissent beside an agree
+# verdict is withdrawn; negations stand.
+_SECRET_PHRASE12 = None  # built below with re
+_HONEST12 = None
+_PHRASE12 = None
+
+
+def _build12():
+    global _SECRET_PHRASE12, _HONEST12, _PHRASE12
+    import re as _re12
+    _SECRET_PHRASE12 = _re12.compile(
+        r"(?i)\b((?:recovery|seed|secret|mnemonic|backup|"
+        r"wallet)[ _-]?phrase|pass[ _-]?phrase|"
+        r"private[ _-]?key|api[ _-]?key|access[ _-]?token|"
+        r"session[ _-]?cookie|one[ _-]?time[ _-]?(?:code|"
+        r"password)|verification[ _-]?code|"
+        r"security[ _-]?code|authenticator[ _-]?code|"
+        r"backup[ _-]?codes?|card[ _-]?number|"
+        r"account[ _-]?number|sort[ _-]?code|passcode|"
+        r"iban|cvv|cvc)"
+        r"(\s*(?::=|=>|[:=~#@/])\s*"
+        r"|\s+(?:is|was|are|were)\s*:?\s*|\s+)"
+        r'("[^"]*"|' + "'[^']*'" + r'|\S+)')
+    _HONEST12 = _re12.compile(
+        r"(?i)\b(session[ _-](?:open|close|high|low|volume|"
+        r"vwap|range|levels?|stats|count|bars|ticks|spread|"
+        r"mid|bid|ask|price|change|pnl|profit|trades)|"
+        r"pin[ _-]bar|token[ _-]count|fencing[ _-]token|"
+        r"sweep[ _-]index|planned[ _-]targets|"
+        r"margin[ _-]\w+|currency[ _-]\w+|stop[ _-]loss)\b")
+    _PHRASE12 = _re12.compile(
+        r"(?i)(?:\bnot\s+(?:gold|xauusd|xau)\b"
+        r"|\bis\s+(?:bitcoin|btc|ethereum|eth|silver|oil|"
+        r"nasdaq|eurusd|gbpusd|usdjpy)\b"
+        r"|\b(?:bar|candle)\s+still\s+forming\b"
+        r"|\bstill\s+forming\b"
+        r"|(?<!not )\bfeed\s+(?:is\s+)?disconnected\b"
+        r"|\bconnection\s+lost\b"
+        r"|\bfeed\s+(?:is\s+)?down\b"
+        r"|\bdo\s+not\s+use\b|\bdon'?t\s+use\b"
+        r"|\bwrong\s+(?:symbol|instrument)\b"
+        r"|\bforeign\s+series\b"
+        r"|(?<!not )\bdata\s+is\s+stale\b"
+        r"|(?<!not )\bstale\s+data\b)")
+
+
+_build12()
+
+
+def _phrase12(value) -> bool:
+    _restore12()
+    if not isinstance(value, str):
+        return False
+    plain = " ".join(str.__str__(value).split())[:512]
+    return bool(_PHRASE12.search(plain))
+
+
+def _protect12(clean):
+    _restore12()
+    held = []
+
+    def _hold(m):
+        held.append(m.group(0))
+        return f"\x00{len(held) - 1}\x00"
+
+    return _HONEST12.sub(_hold, clean), held
+
+
+def _unprotect12(clean, held):
+    for i, word in enumerate(held):
+        clean = clean.replace(f"\x00{i}\x00", word)
+    return clean
+
+
+def _scrub12(clean: str) -> str:
+    _restore12()
+    import re as _re12
+    # Spaced-letter secret labels (p a s s c o d e).
+    def _join(m):
+        joined = m.group(0).replace(" ", "")
+        return joined if joined.casefold() in (
+            "passcode", "password", "seedphrase",
+            "passphrase") else m.group(0)
+
+    clean = _re12.sub(r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b",
+                      _join, clean)
+    clean = _SECRET_PHRASE12.sub(r"\1\2[redacted]", clean)
+    return " ".join(clean.split())
+
+
+def _denegate12(value):
+    """Negated revoked words stand (web12c): 'not stale' /
+    'feed not disconnected' is honest, not dissent."""
+    if not isinstance(value, str):
+        return value
+    import re as _re12
+    return _re12.sub(
+        r"(?i)\b(?:not|never|no longer)\s+"
+        r"(?:stale|archived|disabled|suspended|disconnected|"
+        r"demoted|retired|blocked|paused|expired|outdated|"
+        r"revoked|forming)\b", "current", str.__str__(value))
+
+
+def _materialize12(value, cap):
+    """Container dress (web12c): generator/set/dict-nested
+    rows snapshot bounded at arrival, dissent included;
+    a lying container reads empty, never crashes."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None, cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None, cap)))
+    if isinstance(value, dict):
+        vals = [dict.get(value, k)
+                for k in list(dict.keys(value))[:cap]]
+        if len(vals) == 1 and isinstance(
+                vals[0], (list, tuple, set, frozenset)):
+            return _materialize12(vals[0], cap)
+        return vals
+    if isinstance(value, (set, frozenset)):
+        return list(value)[:cap]
+    if isinstance(value, (str, bytes)) or value is None:
+        return []
+    try:
+        out = []
+        for item in value:
+            if len(out) >= cap:
+                break
+            out.append(item)
+        return out
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 — broken container
+        return []
+
+
+_FROZEN12 = {}
+
+
+def _restore12() -> None:
+    if not _FROZEN12:
+        return
+    _g = globals()
+    for _k, _v in _FROZEN12.items():
+        if _g.get(_k) is not _v:
+            _g[_k] = _v
+
+
+def _freeze12(names) -> None:
+    for _n in names:
+        if _n in globals():
+            _FROZEN12[_n] = globals()[_n]
+
+
 def _text(x, cap=128) -> str:
     if not isinstance(x, str):
         return ""
     clean = "".join(c if c.isprintable() else "" if ord(c) in (0xAD, 0xFEFF) or 0x200B <= ord(c) <= 0x200F or 0x202A <= ord(c) <= 0x202E or 0x2060 <= ord(c) <= 0x2064 else " "
                     for c in str.__str__(x)[:8192])
-    return redact_secret_text(_scrub11(tv_page._scrub_claims(
-        _scrub11(_redact_compound(
-            " ".join(clean.split()))))))[:cap]
+    clean, _held = _protect12(" ".join(clean.split()))
+    return _unprotect12(redact_secret_text(_scrub12(
+        _scrub11(tv_page._scrub_claims(_scrub11(
+            _scrub12(_redact_compound(clean))))))), _held)[:cap]
 
 
 def _scrub11(clean: str) -> str:
@@ -452,6 +607,17 @@ def _heikin_ashi(view):
 
 
 # ------------------------------------------------------------ render()
+_freeze12((
+    "_SECRET_PHRASE12", "_HONEST12", "_PHRASE12",
+    "_TF_VOCAB", "_text", "_scrub11", "_scrub12",
+    "_phrase12", "_protect12", "_unprotect12",
+    "_denegate12", "_materialize12", "_scale_ok11",
+    "_symbol", "_tf", "_seq", "_get", "_plain", "_exact",
+    "_price", "_redact_compound", "_fmt", "_direction",
+    "_dim", "_epoch", "_line", "redact_secret_text",
+    "exact_number"))
+
+
 def build_render_model(df, state, signal=None, *, style="classic",
                        window=120, margin=12, features=None,
                        annotation_lines=(), instrument="XAUUSD",
@@ -466,6 +632,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
     # Degenerate inputs fail closed: junk style/window/margin/
     # text are defaults/absent, a junk state index anchors at
     # the last real bar, never a crash or invented geometry.
+    _restore12()
     style = _plain(style)
     if style not in ("classic", "heikin_ashi", "line",
                      "blueprint", "signal"):
@@ -474,12 +641,12 @@ def build_render_model(df, state, signal=None, *, style="classic",
     margin = _dim(margin, 12, 0, 100)
     instrument = _symbol(instrument)
     timeframe = _tf(timeframe)
-    _raw_ann = annotation_lines
+    _raw_ann = _materialize12(annotation_lines, 5001)
+    _restore12()
     annotation_lines = [_text(x, 500)
-                        for x in _seq(annotation_lines, 50)
+                        for x in _raw_ann[:50]
                         if isinstance(x, str)]
-    if isinstance(_raw_ann, (list, tuple)) and len(
-            _raw_ann) > 50:
+    if len(_raw_ann) > 50:
         annotation_lines = annotation_lines[:49] + [
             (f"Ledger truncated: {len(_raw_ann) - 49} "
              "line(s) not shown and may dissent.")]
@@ -1411,10 +1578,12 @@ def _esc(text) -> str:
                     for c in str.__str__(text)[:8192])
     # Escaping is not redaction (web7c): a secret-shaped
     # instrument/title/ledger line printed verbatim, escaped.
-    return _html.escape(
-        redact_secret_text(_scrub11(tv_page._scrub_claims(
-            _scrub11(_redact_compound(clean)))))[:1024],
-        quote=True)
+    clean, _held = _protect12(clean)
+    return _html.escape(_unprotect12(
+        redact_secret_text(_scrub12(_scrub11(
+            tv_page._scrub_claims(_scrub11(
+                _scrub12(_redact_compound(clean))))))),
+        _held)[:1024], quote=True)
 
 
 def build_chart_page(cfg: dict) -> str:
@@ -1423,6 +1592,7 @@ def build_chart_page(cfg: dict) -> str:
     defaults/dashes: a missing width crashed, a huge height
     made a 10**9px page, direction 0 drew SHORT, NaN score
     printed "score nan"."""
+    _restore12()
     if not isinstance(cfg, dict):
         cfg = {}
     # Whitelist cfg/header keys (web5b): extra keys a caller
@@ -1486,7 +1656,11 @@ def build_chart_page(cfg: dict) -> str:
     # entry and an inverted/far zone all printed/drew as the
     # plan — the builders judged these, this seam must too.
     from .safe_json import clean_bar_dicts as _cbd0
-    _bars0 = _cbd0(_get(cfg, "bars"))
+    _bars_raw12 = _materialize12(_get(cfg, "bars"), 20000)
+    _restore12()
+    cfg = dict(cfg)
+    cfg["bars"] = _bars_raw12
+    _bars0 = _cbd0(_bars_raw12)
     _closes0 = sorted(b["close"] for b in _bars0
                       if _exact(b.get("close")))
     _med0 = _closes0[len(_closes0) // 2] if _closes0 else None
@@ -1587,12 +1761,12 @@ def build_chart_page(cfg: dict) -> str:
     header["atr"] = _atr0 if _atr0 is not None and \
         0 < _atr0 <= 1e6 else None
     cfg["header"] = header
-    _raw_ledger = _get(cfg, "ledger")
+    _raw_ledger = _materialize12(_get(cfg, "ledger"), 5001)
+    _restore12()
     ledger = [_text(x, 500)
-              for x in _seq(_raw_ledger, 50)
+              for x in _raw_ledger[:50]
               if isinstance(x, str)]
-    if isinstance(_raw_ledger, (list, tuple)) and len(
-            _raw_ledger) > 50:
+    if len(_raw_ledger) > 50:
         # Truncation hiding dissent (web11c): a revoked line
         # past the cap dropped silently beside the agree head.
         ledger = ledger[:49] + [
@@ -1855,6 +2029,7 @@ def build_bento_model(stats: dict, *, kind: str,
     150% win rate and negative counts drew as fact. Absent P&L
     with no closes stays the real zero the contract names; a
     present-but-corrupt P&L is a dash."""
+    _restore12()
     kind = _plain(kind)
     if kind not in ("desk", "recap"):
         raise ValueError(f"unknown bento kind {kind!r}")
@@ -1873,8 +2048,10 @@ def build_bento_model(stats: dict, *, kind: str,
         text = "".join(
             ch if ch.isprintable() and ch not in "\u2028\u2029"
             else " " for ch in str.__str__(v))
-        return redact_secret_text(_scrub11(
-            _redact_compound(" ".join(text.split()))))[:cap]
+        text, _held = _protect12(" ".join(text.split()))
+        return _unprotect12(redact_secret_text(_scrub12(
+            _scrub11(_scrub12(_redact_compound(text))))),
+            _held)[:cap]
     # Day is a real, non-future calendar date or absent: a
     # "2099-01-01"/"LIVE" day dressed stale stats as current.
     day = ""
@@ -2026,6 +2203,7 @@ def build_bento_model(stats: dict, *, kind: str,
         or (len(_ticker_clean) == 256
             and _ticker_norm.startswith(_ticker_clean))) \
         and "[redacted]" not in _ticker_clean \
+        and not _phrase12(_ticker_clean) \
         and not any(w in _ticker_clean.upper().split()
                     for w in ("TAKE", "LONG", "SHORT",
                               "BUY", "SELL"))

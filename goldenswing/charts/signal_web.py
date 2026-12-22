@@ -425,6 +425,316 @@ _SAFE13_RE = re.compile('(?:[0-9a-fA-F]{2}[:\\- ]){3,}[0-9a-fA-F]{2}')
 _SAFE14_RE = re.compile('[^0-9a-fA-F]')
 _SAFE15_RE = re.compile('[^a-z0-9]')
 
+
+# --- Round12 (web12b): phrase dissent, plain secrets, pinned
+# honest identifiers, affix twins, container dissent. ---
+_DISSENT_PHRASES = (
+    ("order", "was", "not", "filled"),
+    ("order", "not", "filled"), ("not", "filled"),
+    ("no", "fill"), ("never", "filled"),
+    ("broker", "rejected"), ("rejected", "by", "broker"),
+    ("rejected", "by", "the", "broker"),
+    ("order", "rejected"), ("order", "cancelled"),
+    ("order", "canceled"), ("cancelled", "by", "broker"),
+    ("canceled", "by", "broker"),
+    ("setup", "is", "dead"), ("setup", "dead"),
+    ("trade", "is", "dead"), ("idea", "is", "dead"),
+    ("do", "not", "take"), ("do", "not", "enter"),
+    ("target", "already", "reached"),
+    ("already", "reached", "the", "target"),
+    ("already", "hit", "the", "target"),
+    ("entry", "was", "missed"), ("entry", "missed"),
+    ("missed", "the", "entry"), ("missed", "entry"),
+    ("position", "was", "never", "opened"),
+    ("never", "opened"), ("not", "taken"),
+    ("was", "not", "taken"), ("not", "ordered"),
+    ("no", "order", "placed"), ("order", "never", "placed"),
+    ("never", "placed"), ("fill", "never", "happened"))
+_NEGATORS = frozenset({"not", "never", "no"})
+_SECRET_PLAIN = frozenset({
+    "iban", "cvv", "cvc", "otp", "totp", "passcode",
+    "passcodes", "seedphrase", "recoveryphrase"})
+_SECRET_COMPOUNDS = frozenset({
+    "recoveryphrase", "seedphrase", "seedwords",
+    "passcode", "backupphrase", "verificationcode",
+    "privatekey", "apikey", "iban", "cvv", "otp"})
+_CLAIM_PAIRS = frozenset({
+    ("buy", "signal"), ("sell", "signal"),
+    ("live", "trade"), ("live", "signal"),
+    ("strong", "buy"), ("strong", "sell"),
+    ("entry", "confirmed"), ("order", "filled"),
+    ("open", "trade"), ("open", "position"),
+    ("place", "order"), ("execute", "now"),
+    ("enter", "now"), ("take", "now"), ("take", "it"),
+    ("take", "this"), ("buy", "now"), ("sell", "now"),
+    ("go", "long"), ("go", "short"), ("real", "trade"),
+    ("no", "risk"), ("sure", "win"), ("trade", "now"),
+    ("long", "now"), ("short", "now")})
+_SECRET_PARTS = frozenset({
+    "token", "secret", "secrets", "password", "passwd",
+    "passcode", "seed", "pin", "otp", "iban", "cvv",
+    "credential", "credentials", "cookie", "bearer",
+    "auth", "apikey", "privatekey", "mnemonic",
+    "passphrase"})
+_PINNED_IDENTS = frozenset({
+    "token_count", "fencing_token", "pin_bar",
+    "sweep_index", "planned_targets", "stop_loss"})
+
+
+def _words_of(text):
+    folded = unicodedata.normalize(
+        "NFKC", str.__str__(text)).casefold()
+    return re.findall(r"[a-z0-9]+", folded.replace("n't", " not"))
+
+
+def _phrase_dissent(text, _restore=None):
+    """Plain-English dissent (web12b): "order was not filled"
+    beside an exact TAKE is a refused record, not analysis.
+    Negations stand: "stop not hit", "setup is not dead" and
+    "target not reached" carry no dissent phrase."""
+    if _restore is not None:
+        _restore()
+    if not isinstance(text, str):
+        return False
+    words = _words_of(text[:1024])
+    for phrase in _DISSENT_PHRASES:
+        width = len(phrase)
+        for i in range(len(words) - width + 1):
+            if tuple(words[i:i + width]) != phrase:
+                continue
+            if phrase[0] not in _NEGATORS and any(
+                    w in _NEGATORS
+                    for w in words[max(0, i - 2):i]):
+                continue
+            return True
+    return False
+
+
+def _plain_secret(text):
+    """Plain-phrase secrets (web12b): iban/cvv and spaced or
+    split labels ("i b a n", "re covery phrase") leak the
+    same as the exact spelling."""
+    if re.search(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b", text):
+        return True
+    toks = _words_of(text)
+    if any(t in _SECRET_PLAIN for t in toks):
+        return True
+    for width in (2, 3, 4):
+        for i in range(len(toks) - width + 1):
+            if "".join(toks[i:i + width]) in _SECRET_COMPOUNDS:
+                return True
+    return False
+
+
+def _honest_ident_token(tok):
+    """Pinned/registry identifier (web12b): session_*,
+    pin_bar, token_count, fencing_token, sweep_index,
+    planned_targets, margin_*, currency_*, stop_loss and
+    registry-shaped underscore names are names, not claims
+    — owner_shape / killzone_open / levels_h4_sup_buy were
+    refused for one part. Claim pairs and secret parts
+    (buy_signal, owner_token, session_id) stay refused."""
+    low = tok.casefold()
+    if low in _PINNED_IDENTS:
+        return True
+    # A hyphenated/mixed-case opaque secret is not a name:
+    # registry identifiers are underscore-joined, one case,
+    # short parts with at most a clock digit or two.
+    if "_" not in tok or len(tok) > 48 or not (
+            tok == tok.lower() or tok == tok.upper()):
+        return False
+    if not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", low):
+        return False
+    parts = low.split("_")
+    if any(len(part) > 16 or sum(
+            c.isdigit() for c in part) > 2 for part in parts):
+        return False
+    if parts[0] in ("session", "margin", "currency") and \
+            parts[-1] not in ("id", "key", "token", "secret",
+                              "cookie"):
+        return True
+    if any(part in _SECRET_PARTS for part in parts):
+        return False
+    if parts[-1] in ("id", "key", "cookie"):
+        return False
+    return not any(
+        (parts[i], parts[i + 1]) in _CLAIM_PAIRS
+        for i in range(len(parts) - 1))
+
+
+def _mask_honest_idents(text):
+    return re.sub(
+        r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+",
+        lambda m: "pinnedident"
+        if _honest_ident_token(m.group(0)) else m.group(0),
+        text)
+
+
+_AFFIX_TOKENS = frozenset({
+    "usd", "xau", "eur", "gbp", "alt", "copy", "final",
+    "real", "actual", "measured", "reported", "value"})
+_TWIN_CANON = {
+    "verdict": "verdict", "decision": "verdict",
+    "outcome": "outcome", "result": "outcome",
+    "status": "status", "eligible": "eligible",
+    "qualified": "eligible", "ok": "eligible",
+    "ordered": "ordered", "filled": "filled",
+    "fill": "filled", "entry": "entry", "stop": "stop",
+    "target": "target", "tp": "target",
+    "win_rate": "win_rate", "expectancy": "expectancy",
+    "pnl": "pnl", "profit": "pnl", "r": "r",
+    "total_r": "total_r", "closed": "closed", "n": "n",
+    "wins": "wins", "reason": "outcome"}
+_REFUSAL_WORDS = frozenset({
+    "refused", "rejected", "declined", "vetoed", "blocked",
+    "denied", "halted", "expired", "ineligible",
+    "unqualified", "not_eligible", "not_qualified",
+    "not_taken", "no_setup", "not_ready", "hold", "stop",
+    "invalidation", "cancelled", "canceled", "dead",
+    "missed", "unfilled", "no", "false", "none"})
+
+
+def _canon_key(key):
+    if not isinstance(key, str):
+        return None, False
+    raw = re.sub(r"[^a-z0-9]+", "_",
+                 str.__str__(key).casefold()).strip("_")
+    if not raw:
+        return None, False
+    toks = [t for t in raw.split("_") if t]
+    while len(toks) > 1 and toks[-1] in _AFFIX_TOKENS:
+        toks.pop()
+    while len(toks) > 1 and toks[0] in _AFFIX_TOKENS:
+        toks.pop(0)
+    stem = "_".join(toks)
+    stem = re.sub(r"^(tp|target|entry|stop|verdict|outcome|"
+                  r"eligible|ordered|filled|win_rate|"
+                  r"expectancy|pnl|closed|wins|status)\d+$",
+                  r"\1", stem)
+    canon = _TWIN_CANON.get(stem)
+    if canon is None:
+        return None, False
+    exact_keys = {
+        "verdict": {"verdict"}, "outcome": {"outcome", "reason"},
+        "status": {"status"},
+        "eligible": {"eligible", "qualified", "ok"},
+        "ordered": {"ordered"}, "filled": {"filled", "fill"}}
+    return canon, raw not in exact_keys.get(canon, {canon})
+
+
+def _twin_dissent(canon, value, exact, is_twin=True):
+    """One affix twin beside its exact field (web12b):
+    verdict_usd/pnl_usd/eligible2/tp1_xau contradicting the
+    exact claim is dissent the exact field cannot outvote.
+    Agreeing twins stand."""
+    if isinstance(value, str) and _phrase_dissent(value):
+        return True
+    if canon in ("eligible", "ordered", "filled"):
+        return value is False or (isinstance(value, str)
+                                  and "_".join(
+                                      _words_of(value))
+                                  in _REFUSAL_WORDS)
+    if canon in ("verdict", "outcome", "status"):
+        if not isinstance(value, str):
+            return False
+        words = "_".join(_words_of(value))
+        if words in _REFUSAL_WORDS or words.split(
+                "_")[0] in _REFUSAL_WORDS - {"no"}:
+            # A status twin naming open/closed agrees with a
+            # fill; only refusal words dissent there.
+            return not (canon == "status" and words in (
+                "open", "closed", "filled", "taken"))
+        return isinstance(exact, str) and words != "_".join(
+            _words_of(exact))
+    twin_num = _exact(value)
+    if twin_num is None:
+        return False
+    if canon == "pnl" and twin_num < 0:
+        if not is_twin:
+            return True
+        exact_num = _exact(exact)
+        return exact_num is None or exact_num >= 0
+    exact_num = _exact(exact)
+    if exact_num is None:
+        return canon in ("win_rate", "expectancy") and \
+            twin_num <= 0
+    if (twin_num < 0) != (exact_num < 0) and \
+            twin_num != 0 and exact_num != 0:
+        return True
+    if canon in ("win_rate", "r", "total_r"):
+        return abs(twin_num - exact_num) > 0.01
+    if canon in ("entry", "stop", "target"):
+        return abs(twin_num - exact_num) > max(
+            0.01, 0.001 * abs(exact_num))
+    if canon in ("closed", "n", "wins"):
+        return twin_num != exact_num
+    return False
+
+
+def _scan_dissent(node, depth, budget):
+    if budget[0] <= 0 or depth > 12:
+        return True
+    budget[0] -= 1
+    if isinstance(node, str):
+        return _phrase_dissent(node)
+    if isinstance(node, dict):
+        items = list(dict.items(node))
+        if len(items) > 5000 or (len(items) > 200 and not all(
+                isinstance(v, dict) for _k, v in items)):
+            return True  # junk flood past the scan cap
+        exact = {}
+        for key, value in items:
+            canon, is_twin = _canon_key(key)
+            if canon is not None and not is_twin:
+                exact.setdefault(canon, value)
+                if canon in ("total_r", "r", "expectancy"):
+                    exact.setdefault("pnl", value)
+        _is_candidate = {"entry", "stop", "target", "r"} <= {
+            k for k, _v in items if isinstance(k, str)}
+        for key, value in items:
+            if isinstance(key, str) and _phrase_dissent(key):
+                return True
+            canon, is_twin = _canon_key(key)
+            if canon is not None and not (
+                    key == "reason" and isinstance(value, str)
+                    and " " in value.strip()) and not (
+                    _is_candidate and key == "reason") and \
+                    _twin_dissent(canon, value,
+                                  exact.get(canon), is_twin):
+                return True
+            if _scan_dissent(value, depth + 1, budget):
+                return True
+        return False
+    if isinstance(node, (list, tuple, set, frozenset)):
+        if len(node) > 100000:
+            return True
+        return any(_scan_dissent(v, depth + 1, budget)
+                   for v in node)
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        count = 0
+        try:
+            for value in node:
+                count += 1
+                if count > 5000 or _scan_dissent(
+                        value, depth + 1, budget):
+                    return True
+        except Exception:  # noqa: BLE001 — unreadable dress
+            return True
+        return False
+    return False
+
+
+def _model_dissent(model, _restore=None):
+    """Dissent anywhere in the page model (web12b): phrase,
+    affix twin, generator/set/dict-nested record or junk
+    flood beside the exact TAKE claim."""
+    if _restore is not None:
+        _restore()
+    if not isinstance(model, dict):
+        return False
+    return _scan_dissent(model, 0, [60000])
+
+
 _ASCII_TEXT_TABLE = {
     code: " " for code in range(128)
     if not chr(code).isprintable()}
@@ -617,7 +927,7 @@ def _opaque_token(tok: str) -> bool:
                      and max(len(seg) for seg in segments) <= 2)))
 
 
-def _safe_text(value, cap=512):
+def _safe_text(value, cap=512, _restore=None):
     """Free text a page may print, or None (web6b): a verdict/
     reader/fib line carrying a secret assignment, a bearer
     token, a filesystem path or a URL is disclosure dressed as
@@ -626,8 +936,18 @@ def _safe_text(value, cap=512):
     a JWT) is likewise refused, as is forged status wording:
     a reader/fib line saying TAKE / executed / live / owner
     is a verdict the book never earned (web7b)."""
+    if _restore is not None:
+        _restore()
     text = _text(value, cap)
-    if text is None or _SECRET_TEXT.search(text):
+    if text is None or _plain_secret(text) or \
+            _phrase_dissent(text):
+        return None
+    # Pinned/registry identifiers are names (web12b): mask
+    # them for the vocabulary checks, return them whole.
+    _original = text
+    text = _mask_honest_idents(text) \
+        if "_" in text else text
+    if _SECRET_TEXT.search(text):
         return None
     # Provider/owner-id and dressed SIGNAL/VERDICT spellings
     # (chart8b): plain analysis words ride, leet/encoded and
@@ -664,7 +984,7 @@ def _safe_text(value, cap=512):
         return None
     if _encoded_vocab(text):
         return None
-    return text
+    return _original
 
 
 def _encoded_vocab(text: str) -> bool:
@@ -757,12 +1077,18 @@ def _encoded_vocab(text: str) -> bool:
                for w in _FORGED_WORDS)
 
 
-def _ident(value, cap=32):
+def _ident(value, cap=32, _restore=None):
     """One identifier token (symbol/playbook) or None: spaces
     forge a second price/verdict ("XAUUSD 9999 LIVE"), a path
     or secret word is disclosure (web6b)."""
+    if _restore is not None:
+        _restore()
     text = _text(value, cap)
+    if text is not None and _honest_ident_token(text) and \
+            not _plain_secret(text):
+        return text
     if text is None or len(text) < 2 or ".." in text \
+            or _plain_secret(text) \
             or text.count("/") > 1 \
             or not all(c.isascii() and (c.isalnum()
                                         or c in "._/-")
@@ -2271,7 +2597,7 @@ def _fmt_price(value, dec: int = 2) -> str:
         return "—"
     # Never dress a hair-under price as the round number
     # above it (web10b): 2599.999 is not 2,600.00.
-    while dec < 6 and round(v, dec) == round(round(v, dec)) \
+    while dec < 10 and round(v, dec) == round(round(v, dec)) \
             and round(v, dec) != v:
         dec += 1
     return f"{v:,.{dec}f}"
@@ -3133,7 +3459,7 @@ def _book_unreadable(model) -> bool:
     return False
 
 
-def build_signal_web_page(model) -> str:
+def build_signal_web_page(model, _restore=None) -> str:
     """The self-contained signal-web page for a model dict.
 
     Total on a degenerate model and fail-closed: every section
@@ -3143,13 +3469,26 @@ def build_signal_web_page(model) -> str:
     never the caller's unbounded/junk payload — and placeholder
     substitution is single-pass (a payload %%N%% stays literal).
     """
+    if _restore is not None:
+        _restore()
     if not isinstance(model, dict):
         model = {}
+    # Phrase/twin/container dissent beside the exact TAKE
+    # claim (web12b) voids the summary below.
+    _dissent = _model_dissent(model)
+    if _restore is not None:
+        _restore()
     lwc = _LWC_BUNDLE.read_text(encoding="utf-8")
     summary, summary_ok = _normalized_summary(model)
     as_of = _stamp(_get(model, "as_of")) or "unknown"
     groups = _normalized_groups(model)
     if summary_ok and _book_unreadable(model):
+        summary_ok = False
+        summary = {"n": None, "wins": None, "expectancy": None,
+                   "total_r": None, "win_rate": None,
+                   "profit_factor": None}
+    _claimed_take = _text(_get(model, "verdict"), 32) == "TAKE"
+    if _dissent and _claimed_take:
         summary_ok = False
         summary = {"n": None, "wins": None, "expectancy": None,
                    "total_r": None, "win_rate": None,
@@ -3297,6 +3636,8 @@ def build_signal_web_page(model) -> str:
     # PF means "no losing trade" ONLY when every trade won;
     # a missing/negative/NaN PF beside losers is unknown, and
     # unknown never earns.
+    if _restore is not None:
+        _restore()  # callback rebinding cannot mint TAKE
     derived_exp = total_r / n if summary_ok and n \
         and total_r is not None else None
     derived_wr = wins / n if summary_ok and n \
@@ -3319,7 +3660,12 @@ def build_signal_web_page(model) -> str:
                       or (pf is not None and pf >= VERDICT_MIN_PF)))
     claimed = _text(_get(model, "verdict"), 32)
     verdict = "TAKE" if claimed == "TAKE" and earns else "HOLD"
-    if claimed == "TAKE" and not earns and not _fully_listed:
+    if claimed == "TAKE" and _dissent:
+        verdict_line = (
+            "NOT TAKEN — the record itself dissents from the "
+            "TAKE claim (refused, unfilled or contradicted "
+            "beside it), so no TAKE is earned here.")
+    elif claimed == "TAKE" and not earns and not _fully_listed:
         # A claimed unlisted remainder assumed all-winners
         # minted TAKE (chart9b): truncation hides dissent.
         verdict_line = (
@@ -3664,9 +4010,12 @@ def build_signal_web_page(model) -> str:
             f"{candidate_count} trades, "
             f"{'—' if n is None else n} finished. "),
     }
-    return re.sub(r"%%([A-Z0-9_]+)%%",
-                  lambda m: values.get(m.group(1), m.group(0)),
-                  _PAGE_TEMPLATE)
+    _page = re.sub(r"%%([A-Z0-9_]+)%%",
+                   lambda m: values.get(m.group(1), m.group(0)),
+                   _PAGE_TEMPLATE)
+    if _restore is not None:
+        _restore()
+    return _page
 
 
 _MAX_EXPORT_BYTES = 512 * 1024 * 1024
@@ -3828,6 +4177,72 @@ def build_signal_web_from_export(export_dir, *, out_path,
                                    reader=reader_model)
     out = _write_page(out_path, build_signal_web_page(model))
     return out, model
+
+
+
+# --- Vocab freeze (web12b): a callback mid-render rebinding
+# or clearing module vocabularies/regexes/helpers/thresholds
+# cannot forge TAKE or clean text. Snapshot at import in a
+# closure; entry points restore through a captured default.
+def _make_vocab_restore():
+    _names = (
+        "_SECRET_TEXT", "_HOMOGLYPHS", "_LEET", "_SMALL_CAPS",
+        "_FORGED_WORDS", "_ROT13", "_ATBASH", "_MORSE",
+        "_GREEK_FOLD", "_FOLD_LEET_TABLES", "_VARIANT_TABLES",
+        "_SEP_FOLD_RE", "_SAFE0_RE", "_SAFE1_RE", "_SAFE2_RE",
+        "_SAFE3_RE", "_SAFE4_RE", "_SAFE5_RE", "_SAFE6_RE",
+        "_SAFE7_RE", "_SAFE8_RE", "_SAFE9_RE", "_SAFE10_RE",
+        "_SAFE11_RE", "_SAFE12_RE", "_SAFE13_RE", "_SAFE14_RE",
+        "_SAFE15_RE", "_ASCII_TEXT_TABLE", "OUTCOMES",
+        "CHART_TFS", "FIB_FRACS", "VERDICT_MIN_EXP",
+        "VERDICT_MIN_WIN_RATE", "VERDICT_MIN_PF", "MAX_ABS_R",
+        "MAX_COUNT", "MAX_PRICE", "_FINISHED", "_READER_TFS",
+        "_SESSION_COLORS", "_SESSION_PLAIN", "_PAGE_TEMPLATE",
+        "_DISSENT_PHRASES", "_NEGATORS", "_SECRET_PLAIN",
+        "_SECRET_COMPOUNDS", "_CLAIM_PAIRS", "_SECRET_PARTS",
+        "_PINNED_IDENTS", "_AFFIX_TOKENS", "_TWIN_CANON",
+        "_REFUSAL_WORDS", "_safe_text", "_ident", "_fold_text",
+        "_encoded_word", "_threaded_secret", "_opaque_token",
+        "_encoded_vocab", "_exact", "_price", "_r_value",
+        "_count_or_none", "_normalized_summary",
+        "_normalized_groups", "_book_unreadable",
+        "_clean_reader", "_clean_coverage", "_clean_charts",
+        "_clean_levels", "_clean_expected_path",
+        "_phrase_dissent", "_plain_secret",
+        "_honest_ident_token", "_mask_honest_idents",
+        "_canon_key", "_twin_dissent", "_scan_dissent",
+        "_model_dissent", "exact_number", "evidence_revoked",
+        "clean_bar_dicts", "dumps_for_html", "is_secret_key",
+        "html", "math", "re", "unicodedata", "_time")
+    _frozen = {}
+    for _name in _names:
+        _value = globals()[_name]
+        _frozen[_name] = dict(_value) if isinstance(
+            _value, dict) else _value
+    _caps = {name: globals()[name] for name in (
+        "MAX_CANDIDATES", "MAX_GROUP_ROWS", "MAX_BARS",
+        "MAX_FRAME_ROWS")}
+
+    def _restore():
+        _g = globals()
+        for _name, _value in _frozen.items():
+            _g[_name] = dict(_value) if isinstance(
+                _value, dict) else _value
+        for _name, _cap in _caps.items():
+            _cur = _g.get(_name)
+            if not isinstance(_cur, (int, float)) or \
+                    isinstance(_cur, bool) or _cur > _cap:
+                _g[_name] = _cap
+
+    return _restore
+
+
+_restore_vocab = _make_vocab_restore()
+_safe_text.__defaults__ = (512, _restore_vocab)
+_ident.__defaults__ = (32, _restore_vocab)
+_phrase_dissent.__defaults__ = (_restore_vocab,)
+_model_dissent.__defaults__ = (_restore_vocab,)
+build_signal_web_page.__defaults__ = (_restore_vocab,)
 
 
 if __name__ == "__main__":

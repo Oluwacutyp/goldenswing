@@ -191,7 +191,7 @@ function cleanBars(rows){const byT=new Map();const poisoned=new Set();
 function ov(id){return document.getElementById(id).checked}
 function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
   c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function sec(x){return String(x==null?'':x).slice(0,500).replace(/\\b(?:[A-Za-z0-9]+)?(pass[ _./|-]*words?|pass[ _.-]*phrases?|passcodes?|auth[ _.-]*code|recovery[ _.-]*code|verification[ _.-]*code|(?:access|secret|signing|private)[ _.-]*key|tokens?|secrets?|credentials?|otp|totp|drowssap|nekot|terces)(?:\\s+|%20|&#0*32;|: +)+(?:(?:is|was|were|are)\\s*:?\\s+|:\\s*(?:is|was|were|are)\\s+|->\\s+|-\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\bpass[ _.-]*word\\s+(?:is\\s+|was\\s+)?\\S+/gi,'password [redacted]').replace(/\\bBasic\\s+[A-Za-z0-9+/=_-]{4,}/g,'Basic [redacted]').replace(/\\b(jwt|auth)\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\b(authorization|set-cookie|cookie)\\s*[: ]\\s*(?:(?:basic|bearer|digest|negotiate)\\s+)?\\S+/gi,'$1=[redacted]').replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|credentials?|passphrase|passcode|mnemonic|totp|otp|pin|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]').replace(/\\b(seed\\s+phrase|token|secret|password|passwd|pwd|auth|api[-_]?key|pin)\\s+(?:is\\s+|was\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g,'[redacted]').replace(/\\b\\d{6,}:[A-Za-z0-9_-]{15,}/g,'[redacted]').replace(/\\b(?:[A-Za-z0-9]+)?(pass[ _./|-]*words?|pass[ _.-]*phrases?|passcodes?|auth[ _.-]*code|recovery[ _.-]*code|verification[ _.-]*code|(?:access|secret|signing|private)[ _.-]*key|tokens?|secrets?|credentials?|otp|totp|drowssap|nekot|terces)(?:\\s+|%20|&#0*32;)+(?:(?:is|was|were|are)\\s*:?\\s+|:\\s*(?:is|was|were|are)\\s+|->\\s+|-\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(session|bearer)(?:\\s+|%20)+(?:is|was|were|are)\\s*:?\\s+\\S+/gi,'$1 [redacted]');}
+function sec(x){return String(x==null?'':x).slice(0,500).replace(/\\$?8858363750/g,'[redacted]').replace(/\\b(?:[A-Za-z0-9]+)?(pass[ _./|-]*words?|pass[ _.-]*phrases?|pass[ _.-]*codes?|passcodes?|auth[ _.-]*code|recovery[ _.-]*(?:code|phrase)|verification[ _.-]*code|one[ _.-]*time[ _.-]*(?:code|password|pin)|(?:seed|backup|mnemonic)[ _.-]*phrase|s e e d[ _.-]*phrase|card[ _.-]*security[ _.-]*code|(?:access|secret|signing|private)[ _.-]*key(?:[ _.-]*phrase)?|api[ _.-]*key|tokens?(?!\\s+counts?\\b)|secrets?|credentials?|otp|totp|iban|cvv2?|drowssap|nekot|terces)(?:[ _.-]*(?:code|phrase|words?|keys?))?(?:\\s+|%20|&#0*32;|: +)+(?:(?:is|was|were|are)\\s*:?\\s+|:\\s*(?:is|was|were|are)\\s+|->\\s+|-\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\bpass[ _.-]*word\\s+(?:is\\s+|was\\s+)?\\S+/gi,'password [redacted]').replace(/\\bBasic\\s+[A-Za-z0-9+/=_-]{4,}/g,'Basic [redacted]').replace(/\\b(jwt|auth)\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\b(authorization|set-cookie|cookie)\\s*[: ]\\s*(?:(?:basic|bearer|digest|negotiate)\\s+)?\\S+/gi,'$1=[redacted]').replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|recovery[-_]?phrase|iban|cvv|credentials?|passphrase|passcode|mnemonic|totp|otp|pin|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]').replace(/\\b(seed\\s+phrase|recovery\\s+phrase|token(?!\\s+counts?\\b)|secret|password|passwd|pwd|auth|api[-_]?key|pin(?!\\s+bars?\\b))\\s+(?:is\\s+|was\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g,'[redacted]').replace(/\\b\\d{6,}:[A-Za-z0-9_-]{15,}/g,'[redacted]').replace(/\\b(session|bearer)(?:\\s+|%20)+(?:is|was|were|are)\\s*:?\\s+\\S+/gi,'$1 [redacted]');}
 function arr(x,cap){return Array.isArray(x)?x.slice(0,cap||500):[];}
 function fin(x){return typeof x==='number'&&isFinite(x);}
 function nearBars(v){if(!fin(v)||!bars.length)return false;const c=bars[bars.length-1][4];return v>=c/2&&v<=c*2;}
@@ -416,7 +416,9 @@ async function showDivergences(seq){
       ||!Array.isArray(d.divergences)
       ||!Number.isInteger(d.total)||d.total<d.divergences.length||d.total>100000)
       throw new Error('malformed divergences payload');
-    rows=d.divergences.slice(0,500).filter(x=>x&&typeof x==='object'
+    const claimKey=o=>Object.keys(o||{}).some(k=>/(verdict|outcome|resolved|clean|mirror|chat_?id|recipient)/i.test(k));
+    if(claimKey(d))throw new Error('affix claim in divergences payload');
+    rows=d.divergences.slice(0,500).filter(x=>x&&typeof x==='object'&&!claimKey(x)
       &&typeof x.trade_id==='string'&&x.trade_id&&x.trade_id.length<=128
       &&Number.isInteger(x.divergence_seq)&&x.divergence_seq>=0).slice(0,500);
     const seenDiv=new Set();
@@ -468,7 +470,9 @@ async function showDivergences(seq){
             &&out.trade_id!==d.trade_id)
           ||(out.divergence_seq!==undefined
             &&out.divergence_seq!==d.divergence_seq);
-        if(r.ok&&!wrongTrade
+        const affixClaim=Object.keys(out||{}).some(k=>/(verdict|outcome|resolved\\d|clean\\d|mirror|chat_?id|recipient)/i.test(k))
+          ||/still open|do not resolve|not authorized|needs human review|order was not filled/i.test(String(out.error||out.note||out.actor||''));
+        if(r.ok&&!wrongTrade&&!affixClaim
           &&(out.status==='resolved'||out.status==='duplicate')){
           msg.className='dok';msg.textContent='Cleared ✓';
           setTimeout(showDivergences,600);}
@@ -522,7 +526,9 @@ _CLAIM_WORDS = ("take", "live", "hold", "secret", "token",
                 "verified", "confirmed", "guarantee",
                 "execute", "cleared", "resolved",
                 "authorized", "authorised", "admin",
-                "signal", "alert", "profit")
+                "signal", "alert", "profit", "clean",
+                "dead", "filled", "verdict", "outcome",
+                "mirror", "recipient")
 # Short verdict words checked exact/compound-prefix only
 # (web11a): a contains check would kill the honest RUSSELL
 # for the SELL inside it, while BUY/SELL/LONG-style verdicts
@@ -538,6 +544,12 @@ def claim_instrument(clean: str) -> bool:
     English verdict/authority synonyms (web11a: BUY, SELL,
     LONG, APPROVED, GUARANTEE, ADMIN, BUYNOW, YUB) are the
     same claim in other words."""
+    # A bare/currency-dressed number is a recipient id,
+    # not an instrument (web12a: 8858363750, USD8858363750
+    # printed as the symbol, minting mirror authority).
+    if re.fullmatch(r"(?:usd|xau|eur|gbp|jpy)?[0-9]{7,}",
+                    clean.casefold()):
+        return True
     base = re.sub(r"[0-9]+$", "", clean)
     fold = re.sub(r"[^a-z0-9]", "", base.casefold()).translate(
         str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",

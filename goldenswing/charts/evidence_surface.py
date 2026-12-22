@@ -102,6 +102,163 @@ _FAMILY_WORDS = {
 }
 
 
+
+# Plain-phrase secrets / dissent / honest vocab (web12c):
+# "seed phrase: <v>", "iban <v>", "one time code <v>" rode
+# page text verbatim; pin_bar / token_count were redacted
+# as secrets (overreach).  Phrase dissent beside an agree
+# verdict is withdrawn; negations stand.
+_SECRET_PHRASE12 = None  # built below with re
+_HONEST12 = None
+_PHRASE12 = None
+
+
+def _build12():
+    global _SECRET_PHRASE12, _HONEST12, _PHRASE12
+    import re as _re12
+    _SECRET_PHRASE12 = _re12.compile(
+        r"(?i)\b((?:recovery|seed|secret|mnemonic|backup|"
+        r"wallet)[ _-]?phrase|pass[ _-]?phrase|"
+        r"private[ _-]?key|api[ _-]?key|access[ _-]?token|"
+        r"session[ _-]?cookie|one[ _-]?time[ _-]?(?:code|"
+        r"password)|verification[ _-]?code|"
+        r"security[ _-]?code|authenticator[ _-]?code|"
+        r"backup[ _-]?codes?|card[ _-]?number|"
+        r"account[ _-]?number|sort[ _-]?code|passcode|"
+        r"iban|cvv|cvc)"
+        r"(\s*(?::=|=>|[:=~#@/])\s*"
+        r"|\s+(?:is|was|are|were)\s*:?\s*|\s+)"
+        r'("[^"]*"|' + "'[^']*'" + r'|\S+)')
+    _HONEST12 = _re12.compile(
+        r"(?i)\b(session[ _-](?:open|close|high|low|volume|"
+        r"vwap|range|levels?|stats|count|bars|ticks|spread|"
+        r"mid|bid|ask|price|change|pnl|profit|trades)|"
+        r"pin[ _-]bar|token[ _-]count|fencing[ _-]token|"
+        r"sweep[ _-]index|planned[ _-]targets|"
+        r"margin[ _-]\w+|currency[ _-]\w+|stop[ _-]loss)\b")
+    _PHRASE12 = _re12.compile(
+        r"(?i)(?:\bnot\s+(?:gold|xauusd|xau)\b"
+        r"|\bis\s+(?:bitcoin|btc|ethereum|eth|silver|oil|"
+        r"nasdaq|eurusd|gbpusd|usdjpy)\b"
+        r"|\b(?:bar|candle)\s+still\s+forming\b"
+        r"|\bstill\s+forming\b"
+        r"|(?<!not )\bfeed\s+(?:is\s+)?disconnected\b"
+        r"|\bconnection\s+lost\b"
+        r"|\bfeed\s+(?:is\s+)?down\b"
+        r"|\bdo\s+not\s+use\b|\bdon'?t\s+use\b"
+        r"|\bwrong\s+(?:symbol|instrument)\b"
+        r"|\bforeign\s+series\b"
+        r"|(?<!not )\bdata\s+is\s+stale\b"
+        r"|(?<!not )\bstale\s+data\b)")
+
+
+_build12()
+
+
+def _phrase12(value) -> bool:
+    _restore12()
+    if not isinstance(value, str):
+        return False
+    plain = " ".join(str.__str__(value).split())[:512]
+    return bool(_PHRASE12.search(plain))
+
+
+def _protect12(clean):
+    _restore12()
+    held = []
+
+    def _hold(m):
+        held.append(m.group(0))
+        return f"\x00{len(held) - 1}\x00"
+
+    return _HONEST12.sub(_hold, clean), held
+
+
+def _unprotect12(clean, held):
+    for i, word in enumerate(held):
+        clean = clean.replace(f"\x00{i}\x00", word)
+    return clean
+
+
+def _scrub12(clean: str) -> str:
+    _restore12()
+    import re as _re12
+    # Spaced-letter secret labels (p a s s c o d e).
+    def _join(m):
+        joined = m.group(0).replace(" ", "")
+        return joined if joined.casefold() in (
+            "passcode", "password", "seedphrase",
+            "passphrase") else m.group(0)
+
+    clean = _re12.sub(r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b",
+                      _join, clean)
+    clean = _SECRET_PHRASE12.sub(r"\1\2[redacted]", clean)
+    return " ".join(clean.split())
+
+
+def _denegate12(value):
+    """Negated revoked words stand (web12c): 'not stale' /
+    'feed not disconnected' is honest, not dissent."""
+    if not isinstance(value, str):
+        return value
+    import re as _re12
+    return _re12.sub(
+        r"(?i)\b(?:not|never|no longer)\s+"
+        r"(?:stale|archived|disabled|suspended|disconnected|"
+        r"demoted|retired|blocked|paused|expired|outdated|"
+        r"revoked|forming)\b", "current", str.__str__(value))
+
+
+def _materialize12(value, cap):
+    """Container dress (web12c): generator/set/dict-nested
+    rows snapshot bounded at arrival, dissent included;
+    a lying container reads empty, never crashes."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None, cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None, cap)))
+    if isinstance(value, dict):
+        vals = [dict.get(value, k)
+                for k in list(dict.keys(value))[:cap]]
+        if len(vals) == 1 and isinstance(
+                vals[0], (list, tuple, set, frozenset)):
+            return _materialize12(vals[0], cap)
+        return vals
+    if isinstance(value, (set, frozenset)):
+        return list(value)[:cap]
+    if isinstance(value, (str, bytes)) or value is None:
+        return []
+    try:
+        out = []
+        for item in value:
+            if len(out) >= cap:
+                break
+            out.append(item)
+        return out
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 — broken container
+        return []
+
+
+_FROZEN12 = {}
+
+
+def _restore12() -> None:
+    if not _FROZEN12:
+        return
+    _g = globals()
+    for _k, _v in _FROZEN12.items():
+        if _g.get(_k) is not _v:
+            _g[_k] = _v
+
+
+def _freeze12(names) -> None:
+    for _n in names:
+        if _n in globals():
+            _FROZEN12[_n] = globals()[_n]
+
+
 def _state_of(row: dict) -> str:
     if not isinstance(row, dict):
         return "plain"
@@ -113,10 +270,13 @@ def _state_of(row: dict) -> str:
     notes = str.__str__(notes) if isinstance(notes, str) else ""
     # Small-caps / spaced-letter dissent is the same word
     # (web10c: MEASURED ᴡɪᴛʜᴅʀᴀᴡɴ rendered Measured).
+    notes = _denegate12(notes)
     _folded_notes = _dressed_fold(notes)
     _spaced = re.sub(
         r"\b(?:[a-z] )+[a-z]\b",
         lambda m: m.group(0).replace(" ", ""), _folded_notes)
+    if _phrase12(notes):
+        return "uncertain"
     norm = " ".join(re.sub(
         r"[^A-Z0-9]+", " ",
         (notes + " " + _spaced).upper()).split())
@@ -340,8 +500,14 @@ def _rows(value):
     elif isinstance(value, tuple):
         truncated = len(value) > 1000
         items = tuple.__getitem__(value, slice(1000))
-    elif isinstance(value, (str, bytes, dict, set,
-                            frozenset)):
+    elif isinstance(value, dict):
+        # Dict-nested rows (web12c) are judged, not dropped.
+        vals = _materialize12(value, 1001)
+        truncated = len(vals) > 1000
+        items = vals[:1000]
+        return [r for r in items if isinstance(r, dict)], \
+            truncated
+    elif isinstance(value, (str, bytes, set, frozenset)):
         return [], False
     else:
         try:
@@ -903,22 +1069,29 @@ def _text(value) -> str:
     folded = re.sub(r"\b(?:\w )+(\w)\b",
                     lambda m: m.group(0).replace(" ", ""),
                     folded)
+    _restore12()
+    if _SECRET_PHRASE12.search(clean):
+        return ""
+    # Honest pinned vocab (web12c) is not a secret claim:
+    # fencing_token / token_count / pin_bar render.
+    _check = _HONEST12.sub("honest", clean)
+    _check_folded = _HONEST12.sub("honest", folded)
     if re.search(
             r"(?i)\brisk[ _-]?free\b|\b100\s*%\s*win\b|"
             r"\bwinners?\b", clean) \
-            or _dressed_forged(clean) \
-            or _encoded_secret(clean) \
-            or _SECRET_TEXT.search(clean) \
-            or _SECRET_TEXT.search(folded) \
-            or _SECRET_TEXT.search(_squashed(clean)) \
+            or _dressed_forged(_check) \
+            or _encoded_secret(_check) \
+            or _SECRET_TEXT.search(_check) \
+            or _SECRET_TEXT.search(_check_folded) \
+            or _SECRET_TEXT.search(_squashed(_check)) \
             or _SECRET_TEXT.search(
-                _squashed(clean).casefold().translate(
+                _squashed(_check).casefold().translate(
                     str.maketrans({"@": "a", "0": "o",
                                    "1": "i", "3": "e"}))) \
             or re.search(r"(?i)AKIA[0-9A-Z]{12,}",
-                         _squashed(clean)) \
-            or _SECRET_TEXT.search(_squashed(clean)[::-1]) \
-            or _dressed_forged(_squashed(clean)[::-1]) \
+                         _squashed(_check)) \
+            or _SECRET_TEXT.search(_squashed(_check)[::-1]) \
+            or _dressed_forged(_squashed(_check)[::-1]) \
             or any(len(tok) >= 32 and (
                        tok.isalnum()
                        or (all(c.isalnum() or c in "_-."
@@ -926,7 +1099,7 @@ def _text(value) -> str:
                            and any(c.isdigit() for c in tok)
                            and any(c.isupper() for c in tok)
                            and any(c.islower() for c in tok)))
-                   for tok in clean.split()):
+                   for tok in _check.split()):
         # A bare long hex/alnum token is a key shape with no
         # keyword beside it (census8c; assessment parity).
         # Pure-alnum tokens need no mixed case: a 49-char
@@ -936,6 +1109,18 @@ def _text(value) -> str:
         # keep the mixed-case requirement.
         return ""
     return html.escape(clean[:4096])
+
+
+_freeze12((
+    "_SECRET_PHRASE12", "_HONEST12", "_PHRASE12",
+    "_SECRET_TEXT", "_DRESSED_FORGED", "_DRESSED_SHAPE",
+    "_ROUND10_CLAIM", "_ROUND10_PHRASES", "STATES",
+    "_FAMILY_WORDS", "_text", "_state_of", "_rows",
+    "_skeleton", "_dressed_fold", "_dressed_decoded",
+    "_round10_forged", "_dressed_forged", "_squashed",
+    "_encoded_secret", "_phrase12", "_protect12",
+    "_unprotect12", "_denegate12", "_materialize12",
+    "_scrub12"))
 
 
 def render_evidence_section(model) -> str:
@@ -948,6 +1133,7 @@ def render_evidence_section(model) -> str:
     conflicting rows and a forged verdict line never render as
     measured — the verdict is recomputed from the rows shown.
     """
+    _restore12()
     if not isinstance(model, dict):
         model = {}
 
@@ -970,6 +1156,7 @@ def render_evidence_section(model) -> str:
     # verdict counts only rows shown.
     census, seen_families = [], set()
     _census_rows, _census_trunc = _rows(_get(model, "census"))
+    _restore12()
     for c in _census_rows:
         family = _canon(_get(c, "family"))
         if family in seen_families or family not in _FAMILY_WORDS:
@@ -1005,6 +1192,7 @@ def render_evidence_section(model) -> str:
                  "uncertain": 2, "measured": 3, "noted": 4,
                  "plain": 5}
     _raw_groups, _groups_trunc = _rows(_get(model, "groups"))
+    _restore12()
     if _census_trunc or _groups_trunc:
         _omitted[0] += 1
     _group_rows = sorted(

@@ -127,7 +127,7 @@ def _age_words(age) -> str:
     # 35999.9s is not 10.0h (chart10b boundary dressing):
     # digits show until the shown figure stops claiming an
     # integer hour the age has not reached.
-    while dec < 6:
+    while dec < 10:
         shown = float(f"{hours:.{dec}f}")
         if shown == round(hours) and shown != hours:
             dec += 1
@@ -242,7 +242,106 @@ def _sanitize_bento_model(model, stats):
     return model
 
 
-def ticker_line(ticker: dict) -> str:
+
+# --- Round12 ticker dissent (web12b): phrase/twin/container
+# dissent in extra ticker fields beside the quote claim. ---
+_TICKER_DISSENT_PHRASES = (
+    ("order", "was", "not", "filled"),
+    ("order", "not", "filled"), ("not", "filled"),
+    ("no", "fill"), ("never", "filled"),
+    ("broker", "rejected"), ("rejected", "by", "broker"),
+    ("order", "rejected"), ("order", "cancelled"),
+    ("order", "canceled"), ("setup", "is", "dead"),
+    ("setup", "dead"), ("do", "not", "take"),
+    ("target", "already", "reached"),
+    ("entry", "was", "missed"), ("entry", "missed"),
+    ("missed", "the", "entry"), ("never", "opened"),
+    ("not", "taken"), ("was", "not", "taken"),
+    ("not", "ordered"), ("no", "order", "placed"),
+    ("order", "never", "placed"), ("never", "placed"))
+
+
+def _ticker_words(text):
+    folded = str.__str__(text).casefold().replace("n't", " not")
+    return "".join(
+        ch if ch.isalnum() else " " for ch in folded).split()
+
+
+def _phrase_dissent(text, _restore=None):
+    if _restore is not None:
+        _restore()
+    if not isinstance(text, str):
+        return False
+    words = _ticker_words(text[:1024])
+    for phrase in _TICKER_DISSENT_PHRASES:
+        width = len(phrase)
+        for i in range(len(words) - width + 1):
+            if tuple(words[i:i + width]) != phrase:
+                continue
+            if phrase[0] not in ("not", "never", "no") and any(
+                    w in ("not", "never", "no")
+                    for w in words[max(0, i - 2):i]):
+                continue
+            return True
+    return False
+
+
+def _ticker_dissent(node, depth=0, _budget=None):
+    if _budget is None:
+        _budget = [20000]
+    if _budget[0] <= 0 or depth > 12:
+        return True
+    _budget[0] -= 1
+    if isinstance(node, str):
+        return _phrase_dissent(node)
+    if isinstance(node, dict):
+        items = list(dict.items(node))
+        if len(items) > 200:
+            return True
+        for key, value in items:
+            if isinstance(key, str):
+                if _phrase_dissent(key):
+                    return True
+                stem = "_".join(_ticker_words(key))
+                for affix in ("_usd", "_xau", "2", "3"):
+                    if stem.endswith(affix) and len(stem) > len(affix):
+                        stem = stem[:-len(affix)]
+                if stem in ("eligible", "ordered", "filled",
+                            "qualified", "ok") and value is False:
+                    return True
+                if stem in ("verdict", "outcome", "status",
+                            "state") and isinstance(value, str) \
+                        and "_".join(_ticker_words(value)) in (
+                            "refused", "rejected", "hold",
+                            "not_taken", "stop", "dead",
+                            "cancelled", "canceled"):
+                    return True
+                if stem == "pnl":
+                    num = _fin(value)
+                    if num is not None and num < 0 and \
+                            "_".join(_ticker_words(key)) != "pnl":
+                        return True
+            if _ticker_dissent(value, depth + 1, _budget):
+                return True
+        return False
+    if isinstance(node, (list, tuple, set, frozenset)):
+        return any(_ticker_dissent(v, depth + 1, _budget)
+                   for v in node)
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        count = 0
+        try:
+            for value in node:
+                count += 1
+                if count > 5000 or _ticker_dissent(
+                        value, depth + 1, _budget):
+                    return True
+        except Exception:  # noqa: BLE001 — unreadable dress
+            return True
+        return False
+    return False
+
+
+def ticker_line(ticker: dict, _restore=None) -> str:
     """The market ticker strip's one line, from the runner's
     ``desk_ticker`` dict (see
     :meth:`goldenswing.execution.mt5_runner.MT5Runner.desk_ticker`).
@@ -257,8 +356,13 @@ def ticker_line(ticker: dict) -> str:
     card draws this line and the /desk caption carries it, so
     the two can never disagree.
     """
+    if _restore is not None:
+        _restore()
     if not isinstance(ticker, dict):
         ticker = {}
+    _dissent = _ticker_dissent(ticker)
+    if _restore is not None:
+        _restore()
     # Snapshot known keys once: a lying dict cannot answer the
     # freshness check one way and the price another (web5b).
     # Stored data, never a lying get() (chart6b).
@@ -305,7 +409,9 @@ def ticker_line(ticker: dict) -> str:
                         "SIGNALLIVE",
                         # Round11 claim/secret symbols
                         # (chart11b).
-                        "SEED", "PIN", "OTP", "RECOVERY",
+                        "SEED", "PIN", "OTP", "RECOVERY", "IBAN",
+                        "CVV", "CVC", "RECOVERYPHRASE",
+                        "SEEDPHRASE",
                         "PASSPHRASE", "MNEMONIC", "PASSCODE",
                         "STRONG", "BUY", "SELL", "TPHIT",
                         "BOUGHT", "SOLD", "INPOSITION",
@@ -387,12 +493,17 @@ def ticker_line(ticker: dict) -> str:
         state = "unknown"
     elif state == "live" and _age_v > 120.0:
         state = "stale"
+    if _dissent:
+        price = None
     if price is None:
         # A refused/absent price must not erase the freshness
         # verdict (battery48): a "live" label with no readable
         # age beside a junk symbol claimed "no tick yet"
         # instead of freshness unknown; stale likewise.
-        reason = ("market closed — no tick yet"
+        reason = ("NOT TAKEN — the record itself dissents "
+                  "from the quote claim"
+                  if _dissent else
+                  "market closed — no tick yet"
                   if state == "closed_expected"
                   else "freshness unknown — no usable tick"
                   if state == "unknown"
@@ -401,7 +512,7 @@ def ticker_line(ticker: dict) -> str:
         parts.append(symbol + " — " + reason)
     else:
         _dec = 2
-        while _dec < 6 and round(price, _dec) == round(
+        while _dec < 10 and round(price, _dec) == round(
                 round(price, _dec)) \
                 and round(price, _dec) != price:
             _dec += 1  # 2599.999 is not 2,600.00 (web10b)
@@ -420,7 +531,11 @@ def ticker_line(ticker: dict) -> str:
     # DXY is an index (~70-165 historically): 9,999,999 or 0.01
     # is corrupt, never a quote (web6b). Generous bounds.
     if dxy is not None and 1.0 <= dxy <= 1000.0:
-        parts.append(f"DXY {dxy:,.2f}")
+        _ddec = 2
+        while _ddec < 10 and round(dxy, _ddec) == round(
+                round(dxy, _ddec)) and round(dxy, _ddec) != dxy:
+            _ddec += 1  # 103.9999999 is not DXY 104.00
+        parts.append(f"DXY {dxy:,.{_ddec}f}")
     else:
         # Status is the tracker's own vocabulary only: a forged
         # status cannot print a fake DXY price or a path.
@@ -444,7 +559,44 @@ def ticker_line(ticker: dict) -> str:
         if isinstance(_sess, str) else None
     if label:
         parts.append(label)
-    return " · ".join(parts)
+    _line = " · ".join(parts)
+    if _restore is not None:
+        _restore()
+    return _line
+
+
+
+# --- Ticker vocab freeze (web12b): clearing session words /
+# DXY statuses or rebinding ticker helpers cannot forge a
+# clean quote.
+def _make_ticker_restore():
+    _names = ("_SESSION_WORDS", "_DXY_STATUSES",
+              "_MAX_TICKER_PRICE", "_fin", "_age_words",
+              "_dressed_symbol_part", "_phrase_dissent",
+              "_ticker_dissent", "_ticker_words",
+              "_TICKER_DISSENT_PHRASES", "math")
+    _frozen = {}
+    for _name in _names:
+        _value = globals()[_name]
+        _frozen[_name] = (dict(_value) if isinstance(_value, dict)
+                          else set(_value) if isinstance(
+                              _value, (set, frozenset))
+                          else _value)
+
+    def _restore():
+        _g = globals()
+        for _name, _value in _frozen.items():
+            _g[_name] = (dict(_value) if isinstance(_value, dict)
+                         else set(_value) if isinstance(
+                             _value, (set, frozenset))
+                         else _value)
+
+    return _restore
+
+
+_restore_ticker_vocab = _make_ticker_restore()
+ticker_line.__defaults__ = (_restore_ticker_vocab,)
+_phrase_dissent.__defaults__ = (_restore_ticker_vocab,)
 
 _FIGSIZE = (12, 6.27)        # at 100 dpi -> 1200x627 px (LinkedIn)
 _DPI = 100

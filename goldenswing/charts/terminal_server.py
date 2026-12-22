@@ -81,6 +81,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
 from threading import BoundedSemaphore, Lock, Thread
+from types import MappingProxyType
 from urllib.parse import parse_qs, urlparse
 
 from ..reader import session_timeframes as sessions
@@ -94,8 +95,12 @@ from .safe_json import (
 from .structure import measure_workspace, mtf_state
 from .terminal import build_terminal_page, claim_instrument
 
-TF_INTERVALS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
-                "H1": 3600, "H4": 14400, "D1": 86400}
+# Frozen vocabularies (web12a): a provider/hook callback
+# clearing or rebinding a module vocabulary mid-request
+# forged the clean/resolved verdict it was judged by.
+TF_INTERVALS = MappingProxyType(
+    {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
+     "H1": 3600, "H4": 14400, "D1": 86400})
 TF_ORDER = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
 _BARS_CAP = 500
 
@@ -161,6 +166,31 @@ def _seq_scan(value, cap):
             return list(islice(value, cap))
         except Exception:  # noqa: BLE001 — dying generator
             return None
+    if isinstance(value, dict):
+        # Dict-nested dress (web12a): {"0": row, "1": row},
+        # {"rows": [...]} and {"a": row, "b": row} dissent
+        # read as empty beside list support.  Stored items
+        # only, bounded; a plain mapping of scalars (an
+        # overlays {"swings": True} claim) stays refused.
+        try:
+            items = list(islice(dict.items(value), cap + 1))
+        except Exception:  # noqa: BLE001 — lying mapping
+            return None
+        if len(items) > cap:
+            return [v for _k, v in items[:cap]]
+        keys = [_stored_str(k, 64) for k, _v in items]
+        if items and all(k is not None and k.isdigit()
+                         for k in keys):
+            return [v for _k, v in sorted(
+                items, key=lambda kv: int(
+                    _stored_str(kv[0], 64)))][:cap]
+        if len(items) == 1:
+            nested = _seq_scan(items[0][1], cap)
+            if nested is not None:
+                return nested
+        if items and all(isinstance(v, (dict, list, tuple))
+                         for _k, v in items):
+            return [v for _k, v in items][:cap]
     return None
 
 
@@ -182,16 +212,169 @@ def _finite_num(value):
     return exact_number(value)
 
 
+def _key_parts(key):
+    stored = _stored_str(key, 4097)
+    if stored is None or len(stored) > 4096:
+        return []
+    norm = unicodedata.normalize("NFKC", stored)
+    humps = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|"
+                   r"(?<=[A-Z])(?=[A-Z][a-z])", "_", norm)
+    return [part.rstrip("0123456789") for part in
+            re.split(r"[^a-z0-9]+", humps.lower()) if part]
+
+
+# Honest vocabulary pinned (web12a): these names are
+# measurement, never a credential or a verdict — pin_bar
+# was eaten as a PIN, token_count as a token, and every
+# session_* playbook name as a session credential.
+_HONEST_KEYS = frozenset({
+    "pin_bar", "token_count", "fencing_token", "sweep_index",
+    "planned_targets", "stop_loss", "expected_path",
+    "session_levels", "session_range"})
+_HONEST_PREFIXES = ("session_", "margin_", "currency_")
+_CREDENTIAL_PARTS = frozenset({
+    "token", "id", "key", "secret", "auth", "cookie",
+    "password", "credential", "credentials", "private",
+    "bearer", "jwt", "pin", "otp", "iban", "cvv"})
+
+
+def _honest_key(key) -> bool:
+    stored = _stored_str(key, 256)
+    if stored is None:
+        return False
+    low = stored.strip().lower()
+    if low in _HONEST_KEYS:
+        return True
+    return low.startswith(_HONEST_PREFIXES) and not (
+        set(_key_parts(low)) & _CREDENTIAL_PARTS)
+
+
+_CLAIM_KEY_PARTS = frozenset({
+    "verdict", "outcome", "resolved", "clean", "take",
+    "decision", "filled", "dead", "authorized", "authorised",
+    "approved", "cleared", "execute", "profit",
+    "guarantee", "guaranteed", "alert", "admin",
+    "mirror", "recipient"})
+_CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
+
+
+def _claim_key(key) -> bool:
+    """An affix/currency/number twin naming a verdict or an
+    authority (web12a): verdict_usd, resolved2, usd_outcome,
+    clean2 and mirror/chat_id rode beside the exact claim
+    minting resolve/TAKE/clean.  Honest measurement names
+    and registry playbook names are not claims."""
+    if _honest_key(key):
+        return False
+    parts = [part for part in _key_parts(key)
+             if part not in _CURRENCY_PARTS]
+    if not parts:
+        return False
+    joined = "".join(parts)
+    if joined in ("chatid", "telegramid", "ownerid",
+                  "adminid", "mirrorid", "recipientid"):
+        return True
+    if parts == ["status"]:
+        stored = (_stored_str(key, 256) or "").strip().lower()
+        return stored != "status"
+    return bool(set(parts) & _CLAIM_KEY_PARTS)
+
+
+_DISSENT_RES = tuple(re.compile(pat) for pat in (
+    (r"\b(?:order|position|trade|entry)\b[^.]{0,30}"
+    r"\b(?:not|never)\s+(?:filled|executed|opened|closed)\b"),
+    (r"\bunfilled\b|\bunresolved\b"),
+    (r"\b(?:setup|strategy|signal|trade|position)\s+"
+    r"(?:is|was|looks)\s+dead\b"),
+    (r"\bdead\s+(?:setup|strategy|signal)\b"),
+    (r"\b(?:do\s+not|don'?t|never)\s+"
+    r"(?:resolve|clear|close|trade|enter)\b"),
+    (r"\bnot\s+(?:authorized|authorised|approved|cleared|"
+    r"resolved|filled|executed)\b"),
+    (r"\bstill\s+open\b"),
+    (r"\b(?:needs?|requires?|requiring)\s+"
+    r"(?:human|manual|operator)\s+review\b"),
+    (r"\b(?:human|manual|operator)\s+review\s+"
+    r"(?:required|needed)\b"),
+    (r"\breview\s+required\b|\bneeds?\s+review\b"),
+    (r"\bstop\s+(?:was\s+)?hit\b"),
+    (r"\bdo\s+not\s+take\b|\bbroker\s+rejected\b"),
+    (r"\binvalidation\s+(?:already\s+)?hit\b"),
+))
+
+
+def _phrase_dissent(text) -> bool:
+    """Plain-English dissent (web12a): the phrase beside an
+    exact claim is the truth the claim contradicts.  Honest
+    negations stand: "not dead" and "stop not hit" match
+    nothing here."""
+    stored = _stored_str(text, 4096)
+    if stored is None:
+        return False
+    low = stored.casefold().replace("\u2019", "'")
+    return any(pat.search(low) for pat in _DISSENT_RES)
+
+
+def _claim_value(value) -> bool:
+    stored = _stored_str(value, 128)
+    if stored is None:
+        return False
+    low = stored.strip().casefold().strip("$")
+    return low in ("take", "resolved", "clean", "execute",
+                   "approved", "authorized", "authorised",
+                   "cleared", "filled", "dead", "8858363750",
+                   "usd8858363750")
+
+
+def _value_dissent(value, _depth=0, _budget=None) -> bool:
+    """Phrase/affix dissent anywhere in a bounded value:
+    nested dict/list/generator dress hid it beside the
+    exact claim (web12a)."""
+    if _budget is None:
+        _budget = [10000]
+    if _budget[0] <= 0 or _depth > 6:
+        return True  # unscannable is not clean
+    _budget[0] -= 1
+    if isinstance(value, str):
+        return _phrase_dissent(value) or _claim_value(value)
+    if isinstance(value, dict):
+        try:
+            items = list(islice(dict.items(value), 10001))
+        except Exception:  # noqa: BLE001 — lying mapping
+            return True
+        if len(items) > 10000:
+            return True
+        return any(_claim_key(k)
+                   or _value_dissent(v, _depth + 1, _budget)
+                   for k, v in items)
+    if isinstance(value, (list, tuple, set, frozenset,
+                          Generator)):
+        scan = _seq_scan(value, 10001)
+        if scan is None or len(scan) > 10000:
+            return True
+        return any(_value_dissent(v, _depth + 1, _budget)
+                   for v in scan)
+    return False
+
+
 _SECRET_SEP = r"(?:\s+|%20|&#0*32;|&nbsp;|:\s+)+"
 _EXTRA_SECRET_RE = re.compile(
     r"\b(?:[a-z0-9]+)?"
-    r"(pass[ _./|-]*words?|pass[ _.-]*phrases?|passcodes?"
-    r"|passwd|pwd|auth[ _.-]*code|recovery[ _.-]*code"
+    r"(pass[ _./|-]*words?|pass[ _.-]*phrases?"
+    r"|pass[ _.-]*codes?|passcodes?"
+    r"|passwd|pwd|auth[ _.-]*code"
+    r"|recovery[ _.-]*(?:code|phrase)"
     r"|verification[ _.-]*code"
+    r"|one[ _.-]*time[ _.-]*(?:code|password|pin)"
+    r"|(?:seed|backup|mnemonic)[ _.-]*phrase"
+    r"|s e e d[ _.-]*phrase"
+    r"|card[ _.-]*security[ _.-]*code"
     r"|(?:access|secret|signing|private)[ _.-]*keys?"
+    r"(?:[ _.-]*phrase)?"
     r"|api[ _.-]*keys?|session[ _.-]*(?:id|key|token)"
     r"|tokens?|secrets?|credentials?|otp|totp|jwt"
-    r"|drowssap|nekot|terces)"
+    r"|iban|cvv2?|drowssap|nekot|terces)"
+    + r"(?:[ _.-]*(?:code|phrase|words?|keys?))?"
     + _SECRET_SEP
     + r"(?:(?:is|was|were|are)(?:\s*:\s*|\s+)"
     r"|:\s*(?:is|was|were|are)\s+|->\s+|-\s+)?\S+"
@@ -200,6 +383,11 @@ _EXTRA_SECRET_RE = re.compile(
     r"|\b(jwt|auth)\s*[:=]\s*\S+"
     r"|\bBasic\s+[A-Za-z0-9+/=_-]{4,}"
     r"|\bauth\s+\S{8,}", re.IGNORECASE)
+
+
+_EXTRA_SECRET_RE_FROZEN = _EXTRA_SECRET_RE
+_MIRROR_RE = re.compile(r"(?:usd\s*)?\$?8858363750",
+                        re.IGNORECASE)
 
 
 def _redact_all(text):
@@ -214,7 +402,11 @@ def _redact_all(text):
     # Extra dress first (web11a): safe_json redacting
     # "verification code is" to "verification code
     # [redacted]" left the secret standing after it.
-    return redact_secret_text(_EXTRA_SECRET_RE.sub(
+    # Frozen pattern (web12a): a callback rebinding the
+    # module regex mid-request must not unredact the reply.
+    # The mirror recipient id is authority, never a label.
+    text = _MIRROR_RE.sub("[redacted]", text)
+    return redact_secret_text(_EXTRA_SECRET_RE_FROZEN.sub(
         lambda m: (m.group(1) or m.group(2) or "secret")
         + " [redacted]", text))
 
@@ -245,9 +437,31 @@ def _clean_text(value, cap):
     # Claim synonyms (chart11c): enter-now/go-long/
     # live-signal/execute-now and seed/pin dress rode the
     # terminal text whole; the tv scrub is the shared seam.
+    # Honest phrases pinned (web12a): pin bar / token count
+    # / fencing token / session range / <redacted> were
+    # eaten by the pin/token dress; protect them through
+    # the scrub and restore them verbatim.
+    protected = []
+
+    def _protect(match):
+        protected.append(match.group(0))
+        return f"\ue000{len(protected) - 1}\ue001"
+
+    clean = re.sub(
+        r"<redacted>|\bpin bars?\b|\btoken counts?\b"
+        r"|\bfencing token\b|\bsession (?:range|levels?)\b"
+        r"|\bsweep index\b|\bplanned targets?\b"
+        r"|\bmargin level\b|\bcurrency pair\b"
+        r"|\bstop loss\b", _protect, clean,
+        flags=re.IGNORECASE)
     from .tv_page import _scrub_claims
-    return _redact_all(_scrub_claims(clean))[:cap].rstrip() \
-        or None
+    # Redact before the scrub too (web12a): scrubbing
+    # "private key phrase is X" first left "[redacted] is X"
+    # with the secret standing after it.
+    out = _redact_all(_scrub_claims(_redact_all(clean)))
+    for index, phrase in enumerate(protected):
+        out = out.replace(f"\ue000{index}\ue001", phrase)
+    return out[:cap].rstrip() or None
 
 
 def _clean_studies(raw):
@@ -268,8 +482,13 @@ def _clean_studies(raw):
            and (_sig_dt - datetime.now(timezone.utc)
                 ).total_seconds() <= 2 * 86400 else None,
            "zone": None, "nearby": [], "fib": None}
+    if _phrase_dissent(out["signal"]):
+        # Phrase dissent beside the studies claim (web12a):
+        # the dissent stands as provenance, the zone/levels/
+        # fib it contradicts do not render.
+        return out
     zone = _dict_get(raw, "zone")
-    if isinstance(zone, dict):
+    if isinstance(zone, dict) and not _value_dissent(zone):
         top, bottom = _finite_num(_dict_get(zone, "top")), \
             _finite_num(_dict_get(zone, "bottom"))
         if top is not None and bottom is not None \
@@ -282,10 +501,10 @@ def _clean_studies(raw):
     _nearby_raw = _dict_get(raw, "nearby")
     # Scan past the render cap (web10a): a conflicting row at
     # 51 was hidden by truncation and the first claim rendered.
-    _nearby_scan = _seq_scan(_nearby_raw, 10000) \
-        if _stored_len(_nearby_raw) <= 10000 else []
+    _nearby_scan = _seq_scan(_nearby_raw, 100000) \
+        if _stored_len(_nearby_raw) <= 100000 else []
     for z in _nearby_scan or []:
-        if not isinstance(z, dict):
+        if not isinstance(z, dict) or _value_dissent(z):
             continue
         level = _finite_num(_dict_get(z, "level"))
         if level is None or not 0 < level <= 1e7:
@@ -326,9 +545,21 @@ def _clean_studies(raw):
     out["nearby"] = out["nearby"][:50]
     fib = _dict_get(raw, "fib")
     if isinstance(fib, dict):
+        # Materialize generator containers once (web12a):
+        # the dissent scan must not consume the levels the
+        # claim then renders from.
+        fib = {k: (_seq_scan(v, 100000)
+                   if k in ("levels", "range", "ote")
+                   and isinstance(v, (Generator, set,
+                                      frozenset, dict))
+                   else v)
+               for k, v in islice(dict.items(fib), 64)}
+    if isinstance(fib, dict) and not _value_dissent(fib):
         def _pair(v):
-            pair = _seq_snapshot(v, 2)
-            if pair is not None and len(pair) >= 2:
+            # Generator/set/dict-nested pair dress (web12a)
+            # read as no range beside list support.
+            pair = _seq_scan(v, 3)
+            if pair is not None and len(pair) == 2:
                 lo, hi = _finite_num(pair[0]), _finite_num(pair[1])
                 if lo is not None and hi is not None \
                         and hi > lo > 0 and hi <= 1e7:
@@ -343,10 +574,10 @@ def _clean_studies(raw):
         _seen_frac = {}
         _frac_conflict = set()
         _levels_raw = _dict_get(fib, "levels")
-        _levels_scan = _seq_scan(_levels_raw, 10000) \
-            if _stored_len(_levels_raw) <= 10000 else []
+        _levels_scan = _seq_scan(_levels_raw, 100000) \
+            if _stored_len(_levels_raw) <= 100000 else []
         for item in _levels_scan or []:
-            pair = _seq_snapshot(item, 2)
+            pair = _seq_scan(item, 3)
             if pair is not None and len(pair) >= 2:
                 frac, price = _finite_num(pair[0]), \
                     _finite_num(pair[1])
@@ -375,13 +606,15 @@ def _clean_studies(raw):
     return out
 
 
-_SENSITIVE_KEY_PARTS = {
+_SENSITIVE_KEY_PARTS = frozenset({
     "token", "path", "secret", "password", "passwd", "credential",
     "credentials", "authorization", "cookie", "apikey", "privatekey",
     "auth", "bearer", "accesskey", "secretkey", "jwt", "pass",
     "authkey", "signingkey", "mnemonic", "seedphrase", "private",
     "pin", "authcode", "recoverycode", "wallet", "entropy",
-    "signing"}
+    "signing", "iban", "cvv", "cvc", "recoveryphrase",
+    "backupphrase", "passcode"})
+_SENSITIVE_FROZEN = _SENSITIVE_KEY_PARTS
 
 
 def _sensitive_key(key: str) -> bool:
@@ -390,10 +623,10 @@ def _sensitive_key(key: str) -> bool:
     stored = _stored_str(key)
     if stored is None:
         return True
-    if stored in ("expected_path", "session_levels",
-                  "session_range"):
-        # The measured overlays, not a path / session credential
-        # (battery48: "session" substring killed both overlays).
+    if _honest_key(stored):
+        # Honest measurement vocabulary (web12a), session_*
+        # playbook names included; a credential part under
+        # the prefix (session_token) stays sensitive.
         return False
     if is_secret_key(stored):
         return True
@@ -416,9 +649,9 @@ def _sensitive_key(key: str) -> bool:
             or joined.endswith("path") \
             or "session" in joined:
         return True
-    return joined in _SENSITIVE_KEY_PARTS or any(
-        part in _SENSITIVE_KEY_PARTS for part in parts) or bool(
-        pairs & _SENSITIVE_KEY_PARTS)
+    return joined in _SENSITIVE_FROZEN or any(
+        part in _SENSITIVE_FROZEN for part in parts) or bool(
+        pairs & _SENSITIVE_FROZEN)
 
 
 def _bounded_payload(value, _depth: int = 0, _budget=None):
@@ -451,7 +684,21 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
         out = {}
         poisoned_keys = set()
         try:
-            items = islice(dict.items(value), 64)
+            # Junk flood past the render cap (web12a): a
+            # dissent/claim/secret key at position 65 was
+            # truncated away while the first 64 rendered as
+            # the clean claim.  Scan bounded past the cap;
+            # dissent anywhere past it drops the dict.
+            scanned = list(islice(dict.items(value), 10001))
+            if len(scanned) > 10000:
+                return None
+            if len(scanned) > 64 and any(
+                    _claim_key(k) or _sensitive_key(
+                        _stored_str(k, 4097) or "")
+                    or _value_dissent(v)
+                    for k, v in scanned[64:]):
+                return None
+            items = scanned[:64]
             for k, v in items:
                 # The sensitive check reads the FULL key (web9a):
                 # truncating to 64 first let "aaa...token" ride
@@ -459,7 +706,16 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
                 # past the read bound is dropped outright.
                 stored_key = _stored_str(k, 4097)
                 if stored_key is None or len(stored_key) > 4096 \
-                        or _sensitive_key(stored_key):
+                        or _sensitive_key(stored_key) \
+                        or _claim_key(stored_key):
+                    continue
+                # Honest numeric names carry numbers, never a
+                # secret string dressed as token_count (web12a).
+                if stored_key.strip().lower() in (
+                        "pin_bar", "token_count",
+                        "fencing_token", "sweep_index",
+                        "planned_targets", "stop_loss") \
+                        and isinstance(v, str):
                     continue
                 key = _clean_text(stored_key, 64)
                 # Truncated-key collision (web10a): first-wins
@@ -478,8 +734,16 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
         return out
     if isinstance(value, (list, tuple, set, frozenset, Generator)):
         try:
+            # Dissent past the 1000 render cap (web12a) was
+            # truncated behind the rendered claim list.
+            scan = _seq_scan(value, 10001) or []
+            if len(scan) > 10000:
+                return []
+            if len(scan) > 1000 and any(
+                    _value_dissent(v) for v in scan[1000:]):
+                return []
             return [_bounded_payload(v, _depth + 1, _budget)
-                    for v in _seq_scan(value, 1000) or []]
+                    for v in scan[:1000]]
         except Exception:  # noqa: BLE001 — lying sequence
             return []
     return None
@@ -501,6 +765,10 @@ def filter_structure(structure, overlays) -> dict:
               if isinstance(o, str)} \
         if _overlay_scan is not None else set()
     unreadable = []
+    if structure is not None and not isinstance(structure, dict):
+        # A dissent string / junk shape as the whole structure
+        # read as all-measured empty (web12a).
+        unreadable.append("structure")
     src = structure if isinstance(structure, dict) else {}
     # Whitelist: only the measured keys ride along. Copying the
     # whole dict passed any extra key a measure bug attached
@@ -520,8 +788,13 @@ def filter_structure(structure, overlays) -> dict:
         if key in wanted and raw_group is not None \
                 and group is None:
             unreadable.append(key)
-        out[key] = [_bounded_payload(g) for g in group
-                    if isinstance(g, dict)] \
+        # Phrase/affix dissent in a row (web12a) drops the
+        # row claim it contradicts; honest negations stand.
+        out[key] = [bounded for g in group
+                    if isinstance(g, dict)
+                    and not _value_dissent(g)
+                    for bounded in (_bounded_payload(g),)
+                    if isinstance(bounded, dict)] \
             if group is not None and key in wanted else []
     # Conflicting duplicates (web10a/11a): two swings/breaks/
     # liquidity rows on one bar, two fvgs on one created bar,
@@ -583,17 +856,40 @@ def filter_structure(structure, overlays) -> dict:
             # bounded another into the payload.
             value = _dict_get(rng, k)
             out["session_range"][k] = _bounded_payload(value) \
-                if isinstance(value, dict) else None
+                if isinstance(value, dict) \
+                and not _value_dissent(value) else None
     else:
         out["session_range"] = {"prior": None, "current": None}
     vol = _dict_get(src, "volatility")
     out["volatility"] = _bounded_payload(vol) \
         if "volatility" in wanted \
-        and isinstance(vol, dict) else {"regime": "unknown"}
+        and isinstance(vol, dict) \
+        and not _value_dissent(vol) else {"regime": "unknown"}
     path = _dict_get(src, "expected_path")
+    _pts = _seq_scan(_dict_get(path, "points"), 10001) \
+        if isinstance(path, dict) else None
+    if isinstance(path, dict) and _pts is not None:
+        path = {k: (_pts if k == "points" else v)
+                for k, v in islice(dict.items(path), 64)}
+    _path_dissent = _value_dissent(path) \
+        if isinstance(path, dict) else False
+    # A conflicting point past the bounded 1000 cap
+    # (web12a) was truncated behind the drawn path.
+    if isinstance(path, dict) and not _path_dissent \
+            and _pts is not None and len(_pts) > 1000:
+        _seen_pts = {}
+        for _pt in _pts:
+            if isinstance(_pt, dict):
+                _bar = _dict_get(_pt, "bar")
+                if _bar in _seen_pts \
+                        and _seen_pts[_bar] != _pt:
+                    path = None
+                    break
+                _seen_pts[_bar] = _pt
     out["expected_path"] = _bounded_payload(path) \
         if "expected_path" in wanted \
-        and isinstance(path, dict) else None
+        and isinstance(path, dict) \
+        and not _path_dissent else None
     if isinstance(out["expected_path"], dict):
         # One bar, two path prices (web11a): the drawn line
         # claimed both; neither point is the measured path.
@@ -914,8 +1210,8 @@ def _canonical_ipv6(host) -> bool:
         and ip.teredo is None
 
 
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-_WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "*"})
 _SECURITY_HEADERS = (
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
@@ -1004,13 +1300,15 @@ def _clean_divergences(rows):
     Truncation is named via total/truncated, never silent."""
     if rows is None:
         rows = []
-    if not isinstance(rows, (list, tuple)):
-        return None
+    # Generator/dict-nested rows (web12a) read as provider
+    # corruption beside list support; consume bounded.
     # Stored length/slice only: a list subclass claiming
     # len()==10000 (or 0) forged the banner total.
-    stored_total = _stored_len(rows)
-    if stored_total > 100000:
+    if _stored_len(rows) > 100000:
         return None  # provider corruption, not a banner
+    scanned = _seq_scan(rows, 100001)
+    if scanned is None or len(scanned) > 100000:
+        return None
     out = []
     seen = {}
     # Exact total (web9a): scanning only the render cap counted
@@ -1018,8 +1316,23 @@ def _clean_divergences(rows):
     # read "showing 1 of 2, truncated") and never validated the
     # rows beyond the cap. Scan every stored row (bounded
     # above), render the first _DIVERGENCE_CAP unique.
-    for row in _seq_snapshot(rows, stored_total):
+    for row in scanned:
         if not isinstance(row, dict):
+            return None
+        # Affix claim beside the active row (web12a):
+        # resolved2 / verdict_usd / mirror / status=resolved
+        # contradicts the divergence it rides on — provider
+        # corruption (500 unknown), never a clean banner.
+        # Phrase dissent in note/event stands: it IS the row.
+        try:
+            _row_items = list(islice(dict.items(row), 65))
+        except Exception:  # noqa: BLE001 — lying mapping
+            return None
+        if len(_row_items) > 64 or any(
+                _claim_key(k)
+                or (_key_parts(k) == ["status"]
+                    and _claim_value(v))
+                for k, v in _row_items):
             return None
         trade_id = _stored_str(_dict_get(row, "trade_id"))
         seq = _stored_int(_dict_get(row, "divergence_seq"))
@@ -1071,11 +1384,12 @@ _SINGLETON_HEADERS = ("Host", "Content-Length", "Transfer-Encoding",
 # Hop-by-hop Connection tokens naming a framing/credential header
 # ask intermediaries to strip that header — a parser differential
 # against this server, which reads it. Refuse the shape.
-_HOP_HEADERS = {"host", "content-length", "transfer-encoding",
+_HOP_HEADERS = frozenset({"host", "content-length",
+                "transfer-encoding",
                 "authorization", "content-type", "origin",
                 "referer", "expect", "sec-fetch-site",
                 "sec-fetch-mode", "sec-fetch-dest",
-                "sec-fetch-user"}
+                "sec-fetch-user"})
 
 
 def _deadline_s() -> float:
@@ -1259,6 +1573,73 @@ def _auth_shape_ok(auth) -> bool:
     return len(parts) == 2 and parts[0].lower() == "bearer" \
         and bool(parts[1]) and len(parts[1]) <= 4096 \
         and all(33 <= ord(c) <= 126 for c in parts[1])
+
+
+_GUARD_NAMES = (
+    "TF_INTERVALS", "TF_ORDER", "DEFAULT_OVERLAYS",
+    "ALL_OVERLAYS", "_EXTRA_SECRET_RE",
+    "_EXTRA_SECRET_RE_FROZEN", "_SENSITIVE_KEY_PARTS",
+    "_SENSITIVE_FROZEN", "_HOP_HEADERS", "_SINGLETON_HEADERS",
+    "_BIDI_CONTROLS", "_LOOPBACK_HOSTS", "_WILDCARD_HOSTS",
+    "_SECURITY_HEADERS", "_DIVERGENCE_CAP", "_BARS_CAP",
+    "_REQUEST_DEADLINE_S", "build_terminal_page",
+    "claim_instrument", "measure_workspace", "mtf_state",
+    "clean_bar_rows", "dumps_strict", "exact_number",
+    "is_secret_key", "redact_secret_text", "sessions",
+    "_clean_text", "_bounded_payload", "_clean_divergences",
+    "_clean_studies", "filter_structure", "_redact_all",
+    "_sensitive_key", "_claim_key", "_phrase_dissent",
+    "_value_dissent", "_clean_instrument", "_host_allowed",
+    "_origin_allowed", "_auth_shape_ok")
+
+
+def _guarded_call(fn, *args, **kwargs):
+    """Run a provider/hook callback with the module
+    vocabularies snapshotted and restored (web12a): a
+    callback clearing _SENSITIVE_KEY_PARTS, rebinding the
+    credential regex or replacing a helper mid-request
+    forged the clean/resolved verdict it was judged by.
+    The shared scrub/redact helpers are restored too."""
+    snapshot = {name: globals().get(name)
+                for name in _GUARD_NAMES}
+    contents = {}
+    for name, value in snapshot.items():
+        if isinstance(value, (set, dict)) \
+                and len(value) <= 4096:
+            contents[name] = (type(value), dict(value)
+                              if isinstance(value, dict)
+                              else set(value))
+    shared = []
+    try:
+        from . import safe_json as _sj
+        from . import tv_page as _tv
+        for module, attr in ((_tv, "_scrub_claims"),
+                             (_sj, "redact_secret_text"),
+                             (_sj, "is_secret_key"),
+                             (_sj, "dumps_strict"),
+                             (_sj, "exact_number")):
+            shared.append((module, attr,
+                           getattr(module, attr, None)))
+    except Exception:  # noqa: BLE001 — helpers optional here
+        shared = []
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        for name, value in snapshot.items():
+            globals()[name] = value
+        for name, (kind, saved) in contents.items():
+            current = globals().get(name)
+            if isinstance(current, kind):
+                try:
+                    current.clear()
+                    current.update(saved)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        for module, attr, value in shared:
+            try:
+                setattr(module, attr, value)
+            except Exception:  # noqa: BLE001,S110
+                pass
 
 
 def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
@@ -1657,7 +2038,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         render_evidence_section,
                     )
                     body = render_evidence_section(
-                        evidence_surface_model())
+                        _guarded_call(evidence_surface_model))
                     page = (
                         "<!DOCTYPE html><html><head><meta "
                         "charset='utf-8'><title>GoldenSwing "
@@ -1720,7 +2101,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                             400, {"error": "unknown overlays"})
                         return
                 try:
-                    frame = provider.frames(tf)
+                    frame = _guarded_call(provider.frames, tf)
                 except Exception:  # noqa: BLE001
                     self._send_json(500, {"error": "provider error"})
                     return
@@ -1798,7 +2179,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         500, {"error": "provider error"})
                     return
                 try:
-                    studies = _clean_studies(provider.studies())
+                    studies = _clean_studies(
+                        _guarded_call(provider.studies))
                 except Exception:  # noqa: BLE001
                     studies = None
                 if before is not None and studies is not None:
@@ -1813,7 +2195,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     if signal_dt is None or signal_dt > before:
                         studies = None
                 try:
-                    structure = measure_workspace(frame)
+                    structure = _guarded_call(measure_workspace, frame)
                 except Exception:  # noqa: BLE001
                     structure = {"as_of": None, "bars": len(frame),
                                  "swings": [], "breaks": [],
@@ -1837,7 +2219,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 states = {}
                 for tf in TF_ORDER:
                     try:
-                        frame = provider.frames(tf)
+                        frame = _guarded_call(provider.frames, tf)
                     except Exception:  # noqa: BLE001
                         states[tf] = {"tf": tf, "available": False,
                                       "reason": "provider error"}
@@ -1865,7 +2247,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                                       "reason": "measure failed"}
                         continue
                     try:
-                        raw_state = mtf_state(bounded, tf=tf)
+                        raw_state = _guarded_call(mtf_state, bounded, tf=tf)
                         if not isinstance(raw_state, dict):
                             raise TypeError("junk state")
                         # Whitelist: extra keys a measure bug
@@ -1928,7 +2310,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 return
             if path == "/api/status":
                 try:
-                    raw = provider.status()
+                    raw = _guarded_call(provider.status)
                 except Exception:  # noqa: BLE001
                     self._send_json(500, {"error": "provider error"})
                     return
@@ -1952,7 +2334,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         404, {"error": "divergences not wired"})
                     return
                 try:
-                    rows = hook()
+                    rows = _guarded_call(hook)
                 except Exception:  # noqa: BLE001 — provider read
                     self._send_json(500, {"error": "provider error"})
                     return
@@ -2121,6 +2503,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         # outside it, a canonical body with no
                         # reason KeyError'd into a 500.
                         or _has_invisible(body["reason"])
+                        or _phrase_dissent(body["reason"])
                         or _redact_all(body["reason"])
                         != body["reason"])) \
                     or ("idempotency_key" in body and (
@@ -2146,7 +2529,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             expected = {k: body.get(k) for k in (
                 "trade_id", "divergence_seq", "idempotency_key")}
             try:
-                code, payload = hook(headers, body)
+                code, payload = _guarded_call(hook, headers, body)
             except Exception:  # noqa: BLE001 — never leak internals
                 self._send_json(500, {"status": "error",
                                       "error": "internal error"})
@@ -2170,6 +2553,22 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                           "trade_id", "divergence_seq",
                           "idempotency_key", "actor", "channel")
                          if dict.__contains__(payload, k)}
+            # Affix claim / phrase dissent in an extra reply
+            # field (web12a) beside resolved was whitelisted
+            # away and the clearance relayed clean.
+            try:
+                _reply_items = list(islice(
+                    dict.items(payload), 65))
+            except Exception:  # noqa: BLE001 — lying mapping
+                _reply_items = []
+            _reply_affix = len(_reply_items) > 64 or any(
+                _claim_key(k)
+                or (k not in ("status", "error", "journal_seq",
+                              "trade_id", "divergence_seq",
+                              "idempotency_key", "actor",
+                              "channel")
+                    and _value_dissent(v))
+                for k, v in _reply_items)
             clean = {k: _bounded_payload(v)
                      for k, v in raw_reply.items()}
             # Reply identity/vocabulary (web7a): a hook reply
@@ -2191,6 +2590,12 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # as success. Fields present must be exact; seqs
             # relay as JSON integers, not 2.0.
             if _stored_str(raw_reply.get("status")) != status:
+                consistent = False
+            if _reply_affix:
+                consistent = False
+            if status in ("resolved", "duplicate") and any(
+                    _phrase_dissent(raw_reply.get(field))
+                    for field in ("actor", "channel", "error")):
                 consistent = False
             if "trade_id" in raw_reply:
                 if _stored_str(raw_reply["trade_id"]) \

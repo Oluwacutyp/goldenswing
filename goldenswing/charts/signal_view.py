@@ -73,7 +73,14 @@ def _json_for_html(obj) -> str:
 
 def _fmt(x: float) -> str:
     v = _num(x)
-    return f"{v:,.1f}" if v is not None else "—"
+    if v is None:
+        return "—"
+    # Hair rounding (web12b): 3749.999999 is not 3,750.0.
+    dec = 1
+    while dec < 10 and round(v, dec) == round(round(v, dec)) \
+            and round(v, dec) != v:
+        dec += 1
+    return f"{v:,.{dec}f}"
 
 
 
@@ -181,6 +188,348 @@ _MORSE = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
           "--.-": "q", ".-.": "r", "...": "s", "-": "t",
           "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
           "-.--": "y", "--..": "z"}
+
+
+# --- Round12 (web12b): phrase dissent, plain secrets, pinned
+# honest identifiers, affix twins, container dissent. ---
+_DISSENT_PHRASES = (
+    ("order", "was", "not", "filled"),
+    ("order", "not", "filled"), ("not", "filled"),
+    ("no", "fill"), ("never", "filled"),
+    ("broker", "rejected"), ("rejected", "by", "broker"),
+    ("rejected", "by", "the", "broker"),
+    ("order", "rejected"), ("order", "cancelled"),
+    ("order", "canceled"), ("cancelled", "by", "broker"),
+    ("canceled", "by", "broker"),
+    ("setup", "is", "dead"), ("setup", "dead"),
+    ("trade", "is", "dead"), ("idea", "is", "dead"),
+    ("do", "not", "take"), ("do", "not", "enter"),
+    ("target", "already", "reached"),
+    ("already", "reached", "the", "target"),
+    ("already", "hit", "the", "target"),
+    ("entry", "was", "missed"), ("entry", "missed"),
+    ("missed", "the", "entry"), ("missed", "entry"),
+    ("position", "was", "never", "opened"),
+    ("never", "opened"), ("not", "taken"),
+    ("was", "not", "taken"), ("not", "ordered"),
+    ("no", "order", "placed"), ("order", "never", "placed"),
+    ("never", "placed"), ("fill", "never", "happened"))
+_NEGATORS = frozenset({"not", "never", "no"})
+_SECRET_PLAIN = frozenset({
+    "iban", "cvv", "cvc", "otp", "totp", "passcode",
+    "passcodes", "seedphrase", "recoveryphrase"})
+_SECRET_COMPOUNDS = frozenset({
+    "recoveryphrase", "seedphrase", "seedwords",
+    "passcode", "backupphrase", "verificationcode",
+    "privatekey", "apikey", "iban", "cvv", "otp"})
+_CLAIM_PAIRS = frozenset({
+    ("buy", "signal"), ("sell", "signal"),
+    ("live", "trade"), ("live", "signal"),
+    ("strong", "buy"), ("strong", "sell"),
+    ("entry", "confirmed"), ("order", "filled"),
+    ("open", "trade"), ("open", "position"),
+    ("place", "order"), ("execute", "now"),
+    ("enter", "now"), ("take", "now"), ("take", "it"),
+    ("take", "this"), ("buy", "now"), ("sell", "now"),
+    ("go", "long"), ("go", "short"), ("real", "trade"),
+    ("no", "risk"), ("sure", "win"), ("trade", "now"),
+    ("long", "now"), ("short", "now")})
+_SECRET_PARTS = frozenset({
+    "token", "secret", "secrets", "password", "passwd",
+    "passcode", "seed", "pin", "otp", "iban", "cvv",
+    "credential", "credentials", "cookie", "bearer",
+    "auth", "apikey", "privatekey", "mnemonic",
+    "passphrase"})
+_PINNED_IDENTS = frozenset({
+    "token_count", "fencing_token", "pin_bar",
+    "sweep_index", "planned_targets", "stop_loss"})
+
+
+def _words_of(text):
+    folded = unicodedata.normalize(
+        "NFKC", str.__str__(text)).casefold()
+    return _re.findall(r"[a-z0-9]+", folded.replace("n't", " not"))
+
+
+def _phrase_dissent(text, _restore=None, _exclude=()):
+    """Plain-English dissent (web12b): "order was not filled"
+    beside an exact TAKE is a refused record, not analysis.
+    Negations stand: "stop not hit", "setup is not dead" and
+    "target not reached" carry no dissent phrase."""
+    if _restore is not None:
+        _restore()
+    if not isinstance(text, str):
+        return False
+    words = _words_of(text[:1024])
+    for phrase in _DISSENT_PHRASES:
+        if phrase in _exclude:
+            continue
+        width = len(phrase)
+        for i in range(len(words) - width + 1):
+            if tuple(words[i:i + width]) != phrase:
+                continue
+            if phrase[0] not in _NEGATORS and any(
+                    w in _NEGATORS
+                    for w in words[max(0, i - 2):i]):
+                continue
+            return True
+    return False
+
+
+def _plain_secret(text):
+    """Plain-phrase secrets (web12b): iban/cvv and spaced or
+    split labels ("i b a n", "re covery phrase") leak the
+    same as the exact spelling."""
+    if _re.search(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b", text):
+        return True
+    toks = _words_of(text)
+    if any(t in _SECRET_PLAIN for t in toks):
+        return True
+    for width in (2, 3, 4):
+        for i in range(len(toks) - width + 1):
+            if "".join(toks[i:i + width]) in _SECRET_COMPOUNDS:
+                return True
+    return False
+
+
+def _honest_ident_token(tok):
+    """Pinned/registry identifier (web12b): session_*,
+    pin_bar, token_count, fencing_token, sweep_index,
+    planned_targets, margin_*, currency_*, stop_loss and
+    registry-shaped underscore names are names, not claims
+    — owner_shape / killzone_open / levels_h4_sup_buy were
+    refused for one part. Claim pairs and secret parts
+    (buy_signal, owner_token, session_id) stay refused."""
+    low = tok.casefold()
+    if low in _PINNED_IDENTS:
+        return True
+    if "_" not in tok or len(tok) > 48 or not (
+            tok == tok.lower() or tok == tok.upper()):
+        return False
+    if not _re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", low):
+        return False
+    parts = low.split("_")
+    if any(len(part) > 16 or sum(
+            c.isdigit() for c in part) > 2 for part in parts):
+        return False
+    if parts[0] in ("session", "margin", "currency") and \
+            parts[-1] not in ("id", "key", "token", "secret",
+                              "cookie"):
+        return True
+    if any(part in _SECRET_PARTS for part in parts):
+        return False
+    if parts[-1] in ("id", "key", "cookie"):
+        return False
+    return not any(
+        (parts[i], parts[i + 1]) in _CLAIM_PAIRS
+        for i in range(len(parts) - 1))
+
+
+def _mask_honest_idents(text):
+    return _re.sub(
+        r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+",
+        lambda m: "pinnedident"
+        if _honest_ident_token(m.group(0)) else m.group(0),
+        text)
+
+
+_AFFIX_TOKENS = frozenset({
+    "usd", "xau", "eur", "gbp", "alt", "copy", "final",
+    "real", "actual", "measured", "reported", "value"})
+_TWIN_CANON = {
+    "verdict": "verdict", "decision": "verdict",
+    "outcome": "outcome", "result": "outcome",
+    "status": "status", "state": "status", "eligible": "eligible",
+    "qualified": "eligible", "ok": "eligible",
+    "ordered": "ordered", "filled": "filled",
+    "fill": "filled", "entry": "entry", "stop": "stop",
+    "target": "target", "tp": "target",
+    "win_rate": "win_rate", "expectancy": "expectancy",
+    "pnl": "pnl", "profit": "pnl", "r": "r",
+    "total_r": "total_r", "closed": "closed", "n": "n",
+    "wins": "wins", "reason": "outcome"}
+_REFUSAL_WORDS = frozenset({
+    "refused", "rejected", "declined", "vetoed", "blocked",
+    "denied", "halted", "expired", "ineligible",
+    "unqualified", "not_eligible", "not_qualified",
+    "not_taken", "no_setup", "not_ready", "hold", "stop",
+    "invalidation", "cancelled", "canceled", "dead",
+    "missed", "unfilled", "no", "false", "none"})
+
+
+def _canon_key(key):
+    if not isinstance(key, str):
+        return None, False
+    raw = _re.sub(r"[^a-z0-9]+", "_",
+                 str.__str__(key).casefold()).strip("_")
+    if not raw:
+        return None, False
+    toks = [t for t in raw.split("_") if t]
+    while len(toks) > 1 and toks[-1] in _AFFIX_TOKENS:
+        toks.pop()
+    while len(toks) > 1 and toks[0] in _AFFIX_TOKENS:
+        toks.pop(0)
+    stem = "_".join(toks)
+    stem = _re.sub(r"^(tp|target|entry|stop|verdict|outcome|"
+                  r"eligible|ordered|filled|win_rate|"
+                  r"expectancy|pnl|closed|wins|status)\d+$",
+                  r"\1", stem)
+    canon = _TWIN_CANON.get(stem)
+    if canon is None:
+        return None, False
+    exact_keys = {
+        "verdict": {"verdict"}, "outcome": {"outcome", "reason"},
+        "status": {"status", "state"},
+        "eligible": {"eligible", "qualified", "ok"},
+        "ordered": {"ordered"}, "filled": {"filled", "fill"}}
+    return canon, raw not in exact_keys.get(canon, {canon})
+
+
+def _twin_dissent(canon, value, exact, is_twin=True):
+    """One affix twin beside its exact field (web12b):
+    verdict_usd/pnl_usd/eligible2/tp1_xau contradicting the
+    exact claim is dissent the exact field cannot outvote.
+    Agreeing twins stand."""
+    if isinstance(value, str) and _phrase_dissent(value):
+        return True
+    if canon in ("eligible", "ordered", "filled"):
+        return value is False or (isinstance(value, str)
+                                  and "_".join(
+                                      _words_of(value))
+                                  in _REFUSAL_WORDS)
+    if canon in ("verdict", "outcome", "status"):
+        if not isinstance(value, str):
+            return False
+        words = "_".join(_words_of(value))
+        if words in _REFUSAL_WORDS or words.split(
+                "_")[0] in _REFUSAL_WORDS - {"no"}:
+            # A status twin naming open/closed agrees with a
+            # fill; only refusal words dissent there.
+            return not (canon == "status" and words in (
+                "open", "closed", "filled", "taken"))
+        return isinstance(exact, str) and words != "_".join(
+            _words_of(exact))
+    twin_num = _num(value)
+    if twin_num is None:
+        return False
+    if canon == "pnl" and twin_num < 0:
+        if not is_twin:
+            return True
+        exact_num = _num(exact)
+        return exact_num is None or exact_num >= 0
+    exact_num = _num(exact)
+    if exact_num is None:
+        return canon in ("win_rate", "expectancy") and \
+            twin_num <= 0
+    if (twin_num < 0) != (exact_num < 0) and \
+            twin_num != 0 and exact_num != 0:
+        return True
+    if canon in ("win_rate", "r", "total_r"):
+        return abs(twin_num - exact_num) > 0.01
+    if canon in ("entry", "stop", "target"):
+        return abs(twin_num - exact_num) > max(
+            0.01, 0.001 * abs(exact_num))
+    if canon in ("closed", "n", "wins"):
+        return twin_num != exact_num
+    return False
+
+
+def _scan_dissent(node, depth, budget, _exclude=()):
+    if budget[0] <= 0 or depth > 12:
+        return True
+    budget[0] -= 1
+    if isinstance(node, str):
+        return _phrase_dissent(node, _exclude=_exclude)
+    if isinstance(node, dict):
+        items = list(dict.items(node))
+        if len(items) > 5000 or (len(items) > 200 and not all(
+                isinstance(v, dict) for _k, v in items)):
+            return True  # junk flood past the scan cap
+        exact = {}
+        for key, value in items:
+            canon, is_twin = _canon_key(key)
+            if canon is not None and not is_twin:
+                exact.setdefault(canon, value)
+                if canon in ("total_r", "r", "expectancy"):
+                    exact.setdefault("pnl", value)
+        _is_candidate = {"entry", "stop", "target", "r"} <= {
+            k for k, _v in items if isinstance(k, str)}
+        for key, value in items:
+            if isinstance(key, str) and _phrase_dissent(key, _exclude=_exclude):
+                return True
+            canon, is_twin = _canon_key(key)
+            if canon is not None and not (
+                    key == "reason" and isinstance(value, str)
+                    and " " in value.strip()) and not (
+                    _is_candidate and key == "reason") and \
+                    _twin_dissent(canon, value,
+                                  exact.get(canon), is_twin):
+                return True
+            if _scan_dissent(value, depth + 1, budget, _exclude):
+                return True
+        return False
+    if isinstance(node, (list, tuple, set, frozenset)):
+        if len(node) > 100000:
+            return True
+        return any(_scan_dissent(v, depth + 1, budget, _exclude)
+                   for v in node)
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        count = 0
+        try:
+            for value in node:
+                count += 1
+                if count > 5000 or _scan_dissent(
+                        value, depth + 1, budget, _exclude):
+                    return True
+        except Exception:  # noqa: BLE001 — unreadable dress
+            return True
+        return False
+    return False
+
+
+
+def _lifecycle_dissent(lifecycle, _restore=None):
+    """Refused-record dissent in a lifecycle (web12b):
+    phrase/twin/container dissent beside the fill claim.
+    With an exit present, "target already reached" /
+    "setup is dead" are the honest close, not dissent."""
+    if lifecycle is None:
+        return False
+    node = {}
+    try:
+        raw_vars = vars(lifecycle)
+    except Exception:  # noqa: BLE001 — junk lifecycle
+        raw_vars = {}
+    if isinstance(raw_vars, dict):
+        node.update(dict.items(raw_vars))
+    for name in ("exit_reason", "note", "status", "state",
+                 "verdict", "outcome", "reason", "eligible",
+                 "eligible2", "ordered", "ordered2",
+                 "ordered_usd", "filled", "meta", "pnl_usd",
+                 "verdict_usd"):
+        if name not in node:
+            try:
+                value = getattr(lifecycle, name, None)
+            except Exception:  # noqa: BLE001
+                value = None
+            if value is not None:
+                node[name] = value
+    for name in ("stop_events", "partials"):
+        events = getattr(lifecycle, name, None)
+        if isinstance(events, (list, tuple)):
+            node[name + "_reasons"] = [
+                getattr(e, "reason", None) for e in events[:1000]]
+    exclude = ()
+    if _price(getattr(lifecycle, "exit_price", None)) \
+            is not None:
+        exclude = (("target", "already", "reached"),
+                   ("setup", "is", "dead"), ("setup", "dead"),
+                   ("trade", "is", "dead"),
+                   ("idea", "is", "dead"))
+    dissent = _scan_dissent(node, 0, [20000], exclude)
+    if _restore is not None:
+        _restore()
+    return dissent
 
 
 def _dressed_decoded(text: str) -> bool:
@@ -562,11 +911,19 @@ def _dressed_forged(text: str) -> bool:
                 return True
     return "".join(singles) in _DRESSED_FORGED
 
-def _safe_text(x, cap=256):
+def _safe_text(x, cap=256, _restore=None):
     """Free text the page may print, or "" (chart6b): secret /
     path / verdict-claim words in a label are disclosure or a
     forged verdict, never analysis."""
+    if _restore is not None:
+        _restore()
     text = _text(x, cap)
+    if text and (_plain_secret(text)
+                 or _phrase_dissent(text)):
+        return ""
+    _original = text
+    if "_" in text:
+        text = _mask_honest_idents(text)
     # Respelled secrets fold too (chart7b): invisible/fullwidth/
     # p@ssword/spaced single letters are the same word, and a
     # bot-token shape is disclosure with no keyword beside it.
@@ -592,7 +949,7 @@ def _safe_text(x, cap=256):
     if any(len(tok) >= 32 and tok.isalnum()
            for tok in text.split()):
         return ""
-    return text
+    return _original
 
 
 def _num(x):
@@ -906,13 +1263,19 @@ def _lc_window(lifecycle):
     return fill, fill_ts, exit_price, exit_ts, in_life
 
 
-def _lifecycle_lines(lifecycle) -> list[str]:
+def _lifecycle_lines(lifecycle, _restore=None) -> list[str]:
     """Lifecycle facts for the entry-timeframe analysis: the same
     LifecycleStudy the PNG role A renders — fill, every confirmed
     stop move, partial legs, the exit. Nothing reconstructed,
     and junk fields are absent rather than a crash."""
     if lifecycle is None:
         return []
+    if _restore is not None:
+        _restore()
+    if _lifecycle_dissent(lifecycle):
+        return [("NOT TAKEN — the record itself dissents "
+                 "from the fill claim (refused, unfilled or "
+                 "contradicted beside it).")]
     if _lc_unreadable(lifecycle):
         return [("Lifecycle evidence unreadable — events "
                  "hidden in a wrapper are not judged here.")]
@@ -954,8 +1317,26 @@ def _lifecycle_lines(lifecycle) -> list[str]:
     return lines
 
 
-def _lifecycle_payload(lifecycle):
-    if lifecycle is None or _lc_unreadable(lifecycle):
+def _lifecycle_payload(lifecycle, _restore=None):
+    if lifecycle is None:
+        return None
+    if _restore is not None:
+        _restore()
+    if _lifecycle_dissent(lifecycle):
+        _anchor = _price(getattr(lifecycle, "entry_ref", None))
+        _initial = _price(getattr(
+            lifecycle, "initial_broker_stop", None))
+        if _initial is not None and _anchor is not None and \
+                not _anchor / 2 <= _initial <= _anchor * 2:
+            _initial = None
+        return {
+            "state": "planned", "not_taken": True,
+            "ticket": None, "fill": None, "fill_ts": None,
+            "initial_broker_stop": _initial,
+            "current_broker_stop": _initial,
+            "stop_events": [], "partials": [],
+            "exit": None, "exit_reason": ""}
+    if _lc_unreadable(lifecycle):
         return None
     fill, fill_ts, exit_price, _exit_ts, in_life = \
         _lc_window(lifecycle)
@@ -998,7 +1379,7 @@ def _lifecycle_payload(lifecycle):
              else "open" if fill is not None or stops or partials
              else "planned")
     return {
-        "state": state,
+        "state": state, "not_taken": False,
         "ticket": _ticket_or_none(getattr(lifecycle, "ticket", None)),
         "fill": fill,
         "fill_ts": fill_ts,
@@ -1130,40 +1511,19 @@ def _qm_payload(qm_pattern, entry=None):
 
 
 
-def _verdict_dissent(node, depth=0) -> bool:
+def _verdict_dissent(node, depth=0, _restore=None) -> bool:
     """Wrapper dissent in the verdict dict (chart11b):
     verdict={meta: {verdict: refused}} beside a drawn plan
-    rendered the plan as proven.  Any nested
-    verdict/result/outcome/status refusal, eligible/ok
-    False, unproves the geometry."""
+    rendered the plan as proven.  Round12 (web12b): phrase
+    dissent, affix twins (eligible2, verdict_usd, pnl_usd),
+    generator/set/dict-nested records and junk flood past
+    the scan cap unprove the geometry the same way."""
+    if _restore is not None:
+        _restore()
     if depth > 6:
-        return False
-    if isinstance(node, dict):
-        for key, value in list(dict.items(node))[:100]:
-            name = _text(key, 32).casefold() \
-                if isinstance(key, str) else ""
-            if name in ("verdict", "result", "outcome",
-                        "status", "decision") and isinstance(
-                            value, str):
-                canon = _re.sub(
-                    r"[^a-z]+", "_",
-                    _dressed_fold(str.__str__(value))).strip("_")
-                if canon in ("not_qualified", "no_setup",
-                             "not_eligible", "not_ready") or (
-                        set(canon.split("_")) & {
-                            "refused", "rejected", "declined",
-                            "vetoed", "blocked", "denied",
-                            "unqualified", "expired",
-                            "ineligible", "halted"}):
-                    return True
-            if name in ("eligible", "ok") and value is False:
-                return True
-            if _verdict_dissent(value, depth + 1):
-                return True
-    elif isinstance(node, (list, tuple)):
-        return any(_verdict_dissent(v, depth + 1)
-                   for v in list(node)[:100])
-    return False
+        return True
+    return _scan_dissent(node, depth, [20000])
+
 
 def build_signal_view_html(*, frames, entry: float, stop: float,
                            targets, direction: int, playbook: str,
@@ -1177,7 +1537,7 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
                            fill_price: float | None = None,
                            signal_time: str | None = None,
                            qm_pattern: dict | None = None,
-                           lifecycle=None) -> str:
+                           lifecycle=None, _restore=None) -> str:
     """Render the self-contained signal view page (HTML string).
 
     Step 7: the page shows the DECISION score (``decision_score``;
@@ -1189,6 +1549,8 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     Raises ValueError when no timeframe has bars — the caller turns
     that into 'no view', never into an empty page.
     """
+    if _restore is not None:
+        _restore()
     # Degenerate inputs are absent, never a crash and never a
     # fabricated value: junk scalars -> None, junk containers
     # -> empty, absurd magnitudes -> absent.
@@ -1330,8 +1692,13 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         direction = 0
         targets = []
         stop = broker_stop = None
+    _verdict_dissent_flag = _verdict_dissent(verdict)
+    _lifecycle_dissent_flag = _lifecycle_dissent(lifecycle)
+    if _restore is not None:
+        _restore()
     verdict = verdict if isinstance(verdict, dict) else {}
-    if direction and _verdict_dissent(verdict):
+    if direction and (_verdict_dissent_flag
+                      or _lifecycle_dissent_flag):
         _geometry_unproven = True
         direction = 0
         targets = []
@@ -1532,6 +1899,11 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     vr = _num(_get(vol, "volume_ratio"))
     if vr is not None and 0 <= vr <= 1000:
         header_lines.append(f"Volume ratio: {vr:g}")
+    if _verdict_dissent_flag or _lifecycle_dissent_flag:
+        header_lines.append(
+            "NOT TAKEN — the record itself dissents from "
+            "the plan claim (refused, unfilled or "
+            "contradicted beside it)")
     if _geometry_unproven:
         header_lines.append(
             "Geometry unproven — stop/target incoherent or "
@@ -1540,6 +1912,8 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         header_lines.append(
             f"Targets: {_total_t} planned legs — chart draws the "
             f"first {len(drawn_targets) - 1} + ladder top")
+    if _restore is not None:
+        _restore()
     payload = {
         "meta": {
             "instrument": instrument, "playbook": playbook,
@@ -1601,7 +1975,7 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         f"</button>" for tf in tfs)
     data_json = _json_for_html(payload)
     from . import tv_page
-    return f"""<!DOCTYPE html>
+    _page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Signal view</title>
@@ -1629,6 +2003,9 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
 <script>{tv_page.CHART_BUILDER_JS}</script>
 <script>{_STUDY_JS}</script>
 </body></html>"""
+    if _restore is not None:
+        _restore()
+    return _page
 
 
 _STUDY_CSS = """
@@ -1947,3 +2324,59 @@ document.getElementById('chart').addEventListener('dblclick',
 })();
 })();
 """
+
+
+# --- Vocab freeze (web12b): callback rebinding/clearing
+# module vocabularies/regexes/helpers mid-render cannot
+# forge a clean plan or fill.
+def _make_vocab_restore():
+    _names = (
+        "TF_ORDER", "_SECRET_TEXT", "_DRESSED_FORGED",
+        "_DRESSED_SHAPE", "_DRESSED_HOMOGLYPHS", "_MORSE",
+        "_ROUND10_CLAIM", "_ROUND10_PHRASES",
+        "_DISSENT_PHRASES", "_NEGATORS", "_SECRET_PLAIN",
+        "_SECRET_COMPOUNDS", "_CLAIM_PAIRS", "_SECRET_PARTS",
+        "_PINNED_IDENTS", "_AFFIX_TOKENS", "_TWIN_CANON",
+        "_REFUSAL_WORDS", "_safe_text", "_dressed_forged",
+        "_round10_forged", "_dressed_decoded",
+        "_dressed_fold", "_num", "_price", "_direction",
+        "_text", "_verdict_dissent", "_lifecycle_payload",
+        "_lifecycle_lines", "_lifecycle_dissent",
+        "_phrase_dissent", "_plain_secret",
+        "_honest_ident_token", "_mask_honest_idents",
+        "_canon_key", "_twin_dissent", "_scan_dissent",
+        "_fmt", "sessions", "clean_bar_rows",
+        "dumps_for_html", "chart_targets", "effective_r",
+        "panel_role", "score_text", "score_value",
+        "_re", "_base64", "math", "unicodedata", "_time",
+        "pairwise")
+    _frozen = {}
+    for _name in _names:
+        _value = globals()[_name]
+        _frozen[_name] = dict(_value) if isinstance(
+            _value, dict) else _value
+    _cap = globals()["_BARS_CAP"]
+
+    def _restore():
+        _g = globals()
+        for _name, _value in _frozen.items():
+            _g[_name] = dict(_value) if isinstance(
+                _value, dict) else _value
+        _cur = _g.get("_BARS_CAP")
+        if not isinstance(_cur, (int, float)) or \
+                isinstance(_cur, bool) or _cur > _cap:
+            _g["_BARS_CAP"] = _cap
+
+    return _restore
+
+
+_restore_vocab = _make_vocab_restore()
+_safe_text.__defaults__ = (256, _restore_vocab)
+_phrase_dissent.__defaults__ = (_restore_vocab, ())
+_verdict_dissent.__defaults__ = (0, _restore_vocab)
+_lifecycle_payload.__defaults__ = (_restore_vocab,)
+_lifecycle_lines.__defaults__ = (_restore_vocab,)
+_lifecycle_dissent.__defaults__ = (_restore_vocab,)
+build_signal_view_html.__kwdefaults__ = {
+    **(build_signal_view_html.__kwdefaults__ or {}),
+    "_restore": _restore_vocab}
