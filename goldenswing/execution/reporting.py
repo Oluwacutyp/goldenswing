@@ -122,17 +122,20 @@ _SMALL_CAPS = str.maketrans({
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
-def _vocab(value) -> set:
+def _vocab(value) -> frozenset:
     """Vocabulary identity (jrnl10b): compound / synonym /
     plural / reversed / small-caps dress — "loser",
     "still_open", "nepo", "ᴏᴘᴇɴ" are the claim they name,
     never a new field beside the honest economics."""
     if not isinstance(value, str):
-        return set()
+        return frozenset()
     stored = str.__str__(value)
     if len(stored) <= 128:
-        return set(_vocab_cached(stored))
-    return set(_vocab_uncached(stored))
+        # perf21b: cached frozenset itself — every caller
+        # only intersects/tests membership; the set() copy
+        # per key/value per record was pure overhead.
+        return _vocab_cached(stored)
+    return frozenset(_vocab_uncached(stored))
 
 
 @functools.lru_cache(maxsize=8192)
@@ -146,15 +149,23 @@ def _vocab_uncached(stored: str) -> set:
     # new fields/values beside the exact claim).
     decoded = stored
     for _ in range(3):
-        nxt = _unquote(_html.unescape(decoded))
+        # perf21b: no %/& trigger = both decoders identity.
+        if "%" not in decoded and "&" not in decoded:
+            break
+        nxt = decoded
+        if "&" in nxt:
+            nxt = _html.unescape(nxt)
+        if "%" in nxt:
+            nxt = _unquote(nxt)
         if nxt == decoded:
             break
         decoded = nxt
     text = _canon(decoded.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
-    for variant in (text, text.replace("l", "i"),
-                    text.replace("i", "l")):
+    for variant in dict.fromkeys(
+            (text, text.replace("l", "i"),
+             text.replace("i", "l"))):
         out |= {t for t in re.split(r"[^a-z0-9]+", variant)
                 if t}
         squash = re.sub(r"[^a-z0-9]", "", variant)
@@ -193,8 +204,9 @@ def _population_of(row: dict):
         if not isinstance(key, str) or not isinstance(
                 value, str):
             continue
-        if _vocab(key) & _POP_KEYS or _vocab(key) & {
-                "account"} and _vocab(key) & {
+        _kvoc = _vocab(key)
+        if _kvoc & _POP_KEYS or _kvoc & {
+                "account"} and _kvoc & {
                 "type", "kind", "mode"}:
             voc = _vocab(value)
             if voc & _FOREIGN_POP:
@@ -279,14 +291,34 @@ _SECRET_SHAPE_RE = re.compile(
     r"|://[^\s/@:]+:[^\s/@]+@")
 
 
+_PCT_SEP_RE = re.compile(r"%(?:20|09|0a|0d)", re.IGNORECASE)
+_PCT_EQ_RE = re.compile(r"%(?:3d|3a)", re.IGNORECASE)
+# perf21b: constant vocab hoisted (rebuilt per call) and
+# per-word pair squash memoized (words repeat per label).
+_REDACT_SECRET_VOCAB = frozenset({
+    "token", "secret", "password", "passwd", "apikey",
+    "accesstoken", "bottoken", "authtoken", "auth",
+    "bearer", "cookie", "session", "sessionid", "chatid",
+    "accountid", "ownerid", "mirrorid", "credential",
+    "privatekey", "authorization", "passphrase",
+    "passcode", "accesskey", "secretkey", "seedphrase",
+    "mnemonic", "nekot", "terces", "drowssap"})
+
+
+@functools.lru_cache(maxsize=8192)
+def _pair_squash(word: str) -> str:
+    return re.sub(r"[^a-z0-9]", "",
+                  _canon(word).translate(_LEET))
+
+
 def _redact_secrets(text: str) -> str:
     """Secret spellings in any dress: space form, leet /
     homoglyph keyword, "Authorization Basic X" (jrnl8b);
     provider/id/URL shapes too (tg9c)."""
     # Percent-encoded separator dress ("token%20X", jrnl9b).
-    text = re.sub(r"%(?:20|09|0a|0d)", " ", text,
-                  flags=re.IGNORECASE)
-    text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
+    if "%" in text:
+        text = _PCT_SEP_RE.sub(" ", text)
+        text = _PCT_EQ_RE.sub("=", text)
     text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     # Plain owner/mirror/admin identity (risk10c: "owner X"
     # rode the recap verbatim; owner_id was already caught).
@@ -303,21 +335,12 @@ def _redact_secrets(text: str) -> str:
     # Plural/reversed/em-dash dress (jrnl10b): "tokens X" /
     # "nekot X" / "token—X" / "api keys X" rode verbatim.
     words = text.split(" ")
-    _secret_vocab = {
-        "token", "secret", "password", "passwd", "apikey",
-        "accesstoken", "bottoken", "authtoken", "auth",
-        "bearer", "cookie", "session", "sessionid", "chatid",
-        "accountid", "ownerid", "mirrorid", "credential",
-        "privatekey", "authorization", "passphrase",
-        "passcode", "accesskey", "secretkey", "seedphrase",
-        "mnemonic", "nekot", "terces", "drowssap"}
+    _secret_vocab = _REDACT_SECRET_VOCAB
     out, i = [], 0
     while i < len(words):
         squash = _leet_squash(words[i].rstrip(":="))
-        pair = re.sub(r"[^a-z0-9]", "", _canon(
-            words[i]).translate(_LEET)) + (
-            re.sub(r"[^a-z0-9]", "", _canon(
-                words[i + 1]).translate(_LEET))
+        pair = _pair_squash(words[i]) + (
+            _pair_squash(words[i + 1])
             if i + 1 < len(words) else "")
         _parts = re.split(r"[—–/|;,.()\[\]{}<>]+", words[i])
         if len(_parts) > 1 and _parts[0] and _parts[1] \
@@ -365,6 +388,18 @@ _EXTRA_HOMOGLYPHS = str.maketrans({
 
 
 def _canon_label(value) -> str:
+    # perf21b: labels repeat per trade/row; pure function.
+    if type(value) is str and len(value) <= 128:
+        return _canon_label_cached(value)
+    return _canon_label_uncached(value)
+
+
+@functools.lru_cache(maxsize=8192)
+def _canon_label_cached(value: str) -> str:
+    return _canon_label_uncached(value)
+
+
+def _canon_label_uncached(value) -> str:
     # Homoglyph respellings fold too (jrnl8b: a homoglyph
     # alert/playbook was a second identity/sample; tg9c:
     # lowercase Cyrillic lookalikes the shared map omits).
@@ -444,6 +479,19 @@ def _bounded(value, lo=None, hi=None):
 
 
 def _one_line(value, cap=200) -> str:
+    # perf21b: exact-str labels repeat (playbook/reason);
+    # the redact word-scan is pure per (text, cap).
+    if type(value) is str and len(value) <= 256:
+        return _one_line_cached(value, cap)
+    return _one_line_uncached(value, cap)
+
+
+@functools.lru_cache(maxsize=8192)
+def _one_line_cached(value: str, cap: int) -> str:
+    return _one_line_uncached(value, cap)
+
+
+def _one_line_uncached(value, cap=200) -> str:
     """Plain-text single line: control / line-separator chars
     become spaces, length capped — a label never injects a
     forged report line or floods the message."""
@@ -466,6 +514,55 @@ def _one_line(value, cap=200) -> str:
             cut = cut.rsplit(" ", 1)[0]
         return cut.rstrip()
     return text
+
+
+# perf21b: per-key/per-row set literals hoisted to
+# constants and key token/squash verdicts memoized —
+# _unbooked_row runs on every trade row in every
+# recap/stats/scan pass and rebuilt them all per key.
+_HALT_FLAG_VOCAB = frozenset({
+    "halt", "halted", "stopped", "paused", "sidelined",
+    "shutdown", "barred", "banned", "quarantined",
+    "deactivated", "disputed", "unreconciled"})
+_REVIEW_FLAG_VOCAB = frozenset({
+    "flag", "pending", "required", "needs", "manual"})
+_R_TWIN_VOCAB = frozenset({
+    "net", "total", "multiple", "realized", "closed",
+    "final", "return"})
+_PNL_TWIN_VOCAB = frozenset({"pnl", "profit"})
+_UNBOOKED_DECLARED_VOCAB = frozenset({
+    "unknown", "unbooked", "void", "cancelled",
+    "canceled", "pending", "open", "opened", "unclosed"})
+_BOOKED_TOKENS = frozenset({"booked", "settled", "confirmed"})
+_HALT_SQUASH_WORDS = (
+    "needsreview", "halted", "killswitch", "manualreview",
+    "sidelined", "shutdown", "quarantined",
+    "flagforreview", "reviewpending", "unreconciled",
+    "disputed")
+_R_NET_TOKENS = frozenset({"r", "net"})
+_PNL_MONEY_TOKENS = frozenset({"pnl", "money"})
+_OUTCOME_TOKENS = frozenset({
+    "outcome", "settlement", "status", "state"})
+_UNBOOKED_VALUE_TOKENS = frozenset({
+    "unknown", "unbooked", "void", "cancelled",
+    "canceled", "pending", "sidelined", "shutdown",
+    "barred", "halted", "halt", "paused", "stopped",
+    "disputed", "unreconciled"})
+_OUTCOME_UNBOOKED_TOKENS = frozenset({
+    "unknown", "open", "pending", "unbooked", "void",
+    "cancelled", "canceled"})
+_WIN_TOKENS = frozenset({"win", "won", "profit"})
+_LOSS_TOKENS = frozenset({"loss", "lost", "lose"})
+
+
+@functools.lru_cache(maxsize=8192)
+def _key_tokens_set(text: str) -> frozenset:
+    return frozenset(_key_tokens(text))
+
+
+@functools.lru_cache(maxsize=8192)
+def _key_squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", _canon(text))
 
 
 def _unbooked_row(row: dict) -> bool:
@@ -516,21 +613,15 @@ def _unbooked_row(row: dict) -> bool:
         if not isinstance(_k, str) or _v is None:
             continue
         _voc = _vocab(_k)
-        if _voc & {"halt", "halted", "stopped", "paused",
-                   "sidelined", "shutdown", "barred",
-                   "banned", "quarantined", "deactivated",
-                   "disputed", "unreconciled"} \
-                or ("review" in _voc and _voc & {
-                    "flag", "pending", "required", "needs",
-                    "manual"}) \
+        if _voc & _HALT_FLAG_VOCAB \
+                or ("review" in _voc and _voc
+                    & _REVIEW_FLAG_VOCAB) \
                 and not (isinstance(_v, str)
                          and not str.__str__(_v).strip()) \
                 and _flagged_value(_v):
             return True
         if _k not in ("r_net", "r_multiple") \
-                and "r" in _voc and _voc & {
-                    "net", "total", "multiple", "realized",
-                    "closed", "final", "return"}:
+                and "r" in _voc and _voc & _R_TWIN_VOCAB:
             _twin = _finite(_v)
             if _twin is None or (_r_main is not None
                                  and abs(_twin - _r_main)
@@ -538,7 +629,7 @@ def _unbooked_row(row: dict) -> bool:
                 return True
         if _k not in ("pnl_money", "pnl", "profit",
                       "realized_pnl") \
-                and _voc & {"pnl", "profit"}:
+                and _voc & _PNL_TWIN_VOCAB:
             _twin = _finite(_v)
             if _twin is None or (
                     _pnl_main is not None
@@ -563,9 +654,7 @@ def _unbooked_row(row: dict) -> bool:
         _declared = _vocab(
             bytes(_v).decode("utf-8", "replace")
             if isinstance(_v, (bytes, bytearray)) else _v)
-        if _declared & {"unknown", "unbooked", "void",
-                        "cancelled", "canceled", "pending",
-                        "open", "opened", "unclosed"}:
+        if _declared & _UNBOOKED_DECLARED_VOCAB:
             return True
         _sign = _r_main if _r_main is not None \
             and abs(_r_main) >= 0.005 else _pnl_sign
@@ -588,28 +677,23 @@ def _unbooked_row(row: dict) -> bool:
     for _k, _v in row.items():
         if not isinstance(_k, str):
             continue
-        _tokens = set(_key_tokens(str.__str__(_k)))
-        _squash = re.sub(r"[^a-z0-9]", "",
-                         _canon(str.__str__(_k)))
-        if _tokens & {"booked", "settled", "confirmed"} \
+        _tokens = _key_tokens_set(str.__str__(_k))
+        _squash = _key_squash(str.__str__(_k))
+        if _tokens & _BOOKED_TOKENS \
                 and "unbooked" not in _tokens \
                 and _v is not True and _v is not None:
             return True
-        if any(w in _squash for w in (
-                "needsreview", "halted", "killswitch",
-                "manualreview", "sidelined", "shutdown",
-                "quarantined", "flagforreview",
-                "reviewpending", "unreconciled",
-                "disputed")) and _flagged_value(_v):
+        if any(w in _squash for w in _HALT_SQUASH_WORDS) \
+                and _flagged_value(_v):
             return True
-        if _tokens >= {"r", "net"} and _k != "r_net" \
+        if _tokens >= _R_NET_TOKENS and _k != "r_net" \
                 and _v is not None:
             _twin = _finite(_v)
             if _twin is None or (_r_main is not None
                                  and abs(_twin - _r_main)
                                  > 0.011):
                 return True
-        if _tokens >= {"pnl", "money"} \
+        if _tokens >= _PNL_MONEY_TOKENS \
                 and _k != "pnl_money" and _v is not None:
             _twin = _finite(_v)
             if _twin is None or (
@@ -618,19 +702,13 @@ def _unbooked_row(row: dict) -> bool:
                     and abs(_pnl_main) >= 0.005
                     and (_twin > 0) != (_pnl_main > 0)):
                 return True
-        if _tokens & {"outcome", "settlement", "status",
-                      "state"} and isinstance(
+        if _tokens & _OUTCOME_TOKENS and isinstance(
                           _v, (str, bytes, bytearray)):
             _vtext = (bytes(_v).decode("utf-8", "replace")
                       if isinstance(_v, (bytes, bytearray))
                       else str.__str__(_v))
-            _vtokens = set(_key_tokens(_vtext))
-            if _vtokens & {"unknown", "unbooked", "void",
-                           "cancelled", "canceled",
-                           "pending", "sidelined",
-                           "shutdown", "barred", "halted",
-                           "halt", "paused", "stopped",
-                           "disputed", "unreconciled"}:
+            _vtokens = _key_tokens_set(_vtext)
+            if _vtokens & _UNBOOKED_VALUE_TOKENS:
                 return True
     # Nested economics/halt evidence (risk10c):
     # {"detail": {"r_net": -5, "halted": True}} beside a
@@ -679,12 +757,9 @@ def _unbooked_row(row: dict) -> bool:
                                 is not None and abs(
                                     _pnl_main) >= 0.005 \
                                 else None
-                            if _decl & {
-                                    "unknown", "unbooked",
-                                    "void", "cancelled",
-                                    "canceled", "pending",
-                                    "open", "opened",
-                                    "unclosed"} or (
+                            if _decl \
+                                    & _UNBOOKED_DECLARED_VOCAB \
+                                    or (
                                     _sign is not None and (
                                         _decl & _WIN_VOCAB
                                         and _sign < 0
@@ -722,16 +797,14 @@ def _unbooked_row(row: dict) -> bool:
         canon = _leet_canon(outcome)
         if canon in _UNBOOKED_CANONS:
             return True
-        _otokens = set(_key_tokens(str.__str__(outcome)))
-        if _otokens & {"unknown", "open", "pending",
-                       "unbooked", "void", "cancelled",
-                       "canceled"}:
+        _otokens = _key_tokens_set(str.__str__(outcome))
+        if _otokens & _OUTCOME_UNBOOKED_TOKENS:
             return True
         r_value = _finite(row.get("r_net"))
         if r_value is not None and (
-                _otokens & {"win", "won", "profit"}
+                _otokens & _WIN_TOKENS
                 and r_value <= 0
-                or _otokens & {"loss", "lost", "lose"}
+                or _otokens & _LOSS_TOKENS
                 and r_value >= 0
                 or 
                 canon in _WIN_CANONS
@@ -782,6 +855,24 @@ def _deep_plain(value, depth=0):
     return value
 
 
+# perf21b: known-field tuple hoisted out of the per-row
+# snapshot (rebuilt for every trade row).
+_KNOWN_ROW_FIELDS = (
+    "alert_id", "ticket", "playbook",
+    "direction", "entry", "exit", "r_net",
+    "pnl_money", "stop", "volume",
+    "risk_money", "hold_bars", "reason",
+    "opened_ts", "closed_ts", "needs_review",
+    "symbol", "instrument", "booked",
+    "settled", "confirmed", "unbooked",
+    "pending", "void", "cancelled",
+    "canceled", "outcome", "status", "state",
+    "kind", "type", "pnl", "profit",
+    "realized_pnl", "r_multiple", "oos_trades",
+    "oos_return_pct", "oos_total_r", "oos_pf",
+    "variant", "source")
+
+
 def _dict_rows(rows) -> list[dict]:
     """Trade rows only — a junk entry is not a trade and must
     not inflate the count or render as one.  A dict subclass
@@ -796,20 +887,7 @@ def _dict_rows(rows) -> list[dict]:
             return memo[id(r)]
         try:
             plain = {}
-            _known = (
-                "alert_id", "ticket", "playbook",
-                "direction", "entry", "exit", "r_net",
-                "pnl_money", "stop", "volume",
-                "risk_money", "hold_bars", "reason",
-                "opened_ts", "closed_ts", "needs_review",
-                "symbol", "instrument", "booked",
-                "settled", "confirmed", "unbooked",
-                "pending", "void", "cancelled",
-                "canceled", "outcome", "status", "state",
-                "kind", "type", "pnl", "profit",
-                "realized_pnl", "r_multiple", "oos_trades",
-                "oos_return_pct", "oos_total_r", "oos_pf",
-                "variant", "source")
+            _known = _KNOWN_ROW_FIELDS
             if _respelled_keys(dict.copy(r), _known) \
                     or _leet_respelled(dict.copy(r), _known):
                 # A respelled twin field ("r_nеt"=-5 beside
@@ -829,7 +907,11 @@ def _dict_rows(rows) -> list[dict]:
                 elif isinstance(v, int) \
                         and not isinstance(v, bool):
                     v = int.__int__(v)
-                plain[key] = _deep_plain(v)
+                # perf21b: exact scalars are already plain
+                # (v was just exact-ified above).
+                plain[key] = v if type(v) in (
+                    str, int, float, bool, type(None)) \
+                    else _deep_plain(v)
             if _unbooked_row(plain) or _evil_flag(
                     plain.get("needs_review")):
                 # Economics unproven, never graded.
@@ -1067,12 +1149,26 @@ def _canon_num(value):
 
 
 def _canon_ts(value):
+    if type(value) is str and len(value) <= 64:
+        return _canon_ts_cached(value)
+    return _canon_ts_uncached(value)
+
+
+@functools.lru_cache(maxsize=8192)
+def _canon_ts_cached(value: str):
+    return _canon_ts_uncached(value)
+
+
+def _canon_ts_uncached(value):
     parsed = _parse_ts(value)
     if parsed is not None:
         return ("ts", parsed.astimezone(timezone.utc).isoformat())
     if value is None:
         return ("missing",)
     return ("junk", type(value).__name__, _one_line(value, 64))
+
+
+_AID_DIGITS_RE = re.compile(r"\+?(\d{1,19})(?:\.0+)?")
 
 
 def _trade_key(t: dict):
@@ -1089,7 +1185,14 @@ def _trade_key(t: dict):
                 and not math.isfinite(aid)) or not str(aid):
         return None
     ticket = t.get("ticket")
-    if isinstance(ticket, str) and ticket.strip():
+    if type(ticket) is str and ticket.strip().isascii() \
+            and ticket.strip().isdigit() \
+            and len(ticket.strip()) <= 19:
+        # perf21b: plain digit ticket — sci/hex/bin/oct
+        # dress cannot match digits alone and the canon
+        # label is the digits; float() is the same read.
+        ticket = float(ticket.strip())
+    elif isinstance(ticket, str) and ticket.strip():
         # Scientific/hex dress (jrnl10b): "9e0"/"0x9" is
         # ticket 9, never a second sample.
         _ttext = unicodedata.normalize(
@@ -1123,14 +1226,16 @@ def _trade_key(t: dict):
     if isinstance(aid, float) and math.isfinite(aid) \
             and float.__float__(aid).is_integer():
         aid_key = str(int(float.__float__(aid)))
-    elif isinstance(aid, str) and re.fullmatch(
-            r"\+?(\d{1,19})(?:\.0+)?",
-            unicodedata.normalize(
-                "NFKC", str.__str__(aid)).strip()):
-        aid_key = str(int(re.fullmatch(
-            r"\+?(\d{1,19})(?:\.0+)?",
-            unicodedata.normalize(
-                "NFKC", str.__str__(aid)).strip()).group(1)))
+    elif isinstance(aid, str) and (
+            _aid_match := _AID_DIGITS_RE.fullmatch(
+                str.__str__(aid).strip()
+                if str.__str__(aid).isascii() else
+                unicodedata.normalize(
+                    "NFKC", str.__str__(aid)).strip())):
+        # perf21b: one normalize + one fullmatch (was two
+        # of each); ASCII strip is the NFKC identity here
+        # only when the whole aid is ASCII.
+        aid_key = str(int(_aid_match.group(1)))
     else:
         # Separator dress (jrnl10b): "a-1"/"a_1" is alert
         # a1 respelled, never a minted second sample.
@@ -1329,6 +1434,17 @@ def _pf(gross_win: float, gross_loss: float,
 _OPEN_STATE_VALUES = frozenset({
     "open", "opened", "pending", "active", "live", "working",
     "unclosed", "in progress", "in_progress"})
+# perf21b: canonical open-state set hoisted (it was a set
+# comprehension over _leet_canon per row per key).
+_OPEN_STATE_CANONS = frozenset(
+    _leet_canon(v) for v in _OPEN_STATE_VALUES)
+_OPEN_STATE_TOKENS = frozenset({
+    "open", "opened", "pending", "unclosed", "working"})
+_OPEN_STATE_VOCAB = frozenset({
+    "open", "opened", "pending", "unclosed", "active",
+    "live", "working", "running", "ongoing", "unfilled",
+    "resting", "awaiting", "inflight"})
+_IN_PROGRESS = frozenset({"in", "progress"})
 
 
 def _open_state_row(row: dict) -> bool:
@@ -1338,26 +1454,31 @@ def _open_state_row(row: dict) -> bool:
     for key in ("status", "state", "kind", "type"):
         value = row.get(key)
         if isinstance(value, str) and (
-                _leet_canon(value) in {
-                    _leet_canon(v)
-                    for v in _OPEN_STATE_VALUES}
+                _leet_canon(value) in _OPEN_STATE_CANONS
                 # Compound dress (risk10c): "still_open" /
                 # "open_position" / "pending_close" wore a
                 # closed win in the recap.  Synonym/plural/
                 # reversed dress too (jrnl10b):
                 # "active_position"/"in-progress"/"opens"/
                 # "nepo" are the open claim.
-                or set(_key_tokens(str.__str__(value))) & {
-                    "open", "opened", "pending", "unclosed",
-                    "working"}
-                or _vocab(value) & {
-                    "open", "opened", "pending", "unclosed",
-                    "active", "live", "working", "running",
-                    "ongoing", "unfilled", "resting",
-                    "awaiting", "inflight"}
-                or {"in", "progress"} <= _vocab(value)):
+                or _key_tokens_set(str.__str__(value))
+                & _OPEN_STATE_TOKENS
+                or _vocab(value) & _OPEN_STATE_VOCAB
+                or _IN_PROGRESS <= _vocab(value)):
             return True
     return False
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_gold_symbol(sym: str) -> bool:
+    # perf21b: symbol verdict is pure and repeats per row;
+    # encoded-variant expansion ran per trade before.
+    _label = _canon_label(sym).upper()
+    _syms = {_label.replace(" ", ""),
+             re.sub(r"[^A-Z0-9=]", "", _label)}
+    for _var in _encoded_variants(sym):
+        _syms.add(_canon_label(_var).upper().replace(" ", ""))
+    return bool(_syms & _GOLD_SYMBOLS)
 
 
 def _is_history_row(row: dict) -> bool:
@@ -1374,13 +1495,7 @@ def _is_history_row(row: dict) -> bool:
         # Separator/base64 dress is the same gold symbol
         # (risk10c: "XAU-USD" / base64 XAUUSD losses were
         # dropped as foreign, hiding them from totals).
-        _syms = {_canon_label(sym).upper().replace(" ", "")}
-        _syms.add(re.sub(r"[^A-Z0-9=]", "",
-                         _canon_label(sym).upper()))
-        for _var in _encoded_variants(str.__str__(sym)):
-            _syms.add(_canon_label(_var).upper()
-                      .replace(" ", ""))
-        if not _syms & _GOLD_SYMBOLS:
+        if not _is_gold_symbol(str.__str__(sym)):
             return False
     # Temporal impossibility (jrnl9b): opened after closed,
     # or a negative hold, is not a closed trade's history.
@@ -1424,6 +1539,40 @@ def _conflicting_identities(rows: list[dict]) -> int:
                 _canon_num(row.get("pnl_money")))
         groups.setdefault(key, set()).add(econ)
     return sum(1 for econs in groups.values() if len(econs) > 1)
+
+
+def _sign_contradictions(rows) -> int:
+    # perf21b: _finite read once per field (was 5x/row).
+    count = 0
+    for r in rows:
+        r_net = _finite(r.get("r_net"))
+        pnl = _finite(r.get("pnl_money"))
+        if r_net is not None and pnl is not None \
+                and abs(r_net) >= 0.005 \
+                and abs(pnl) >= 0.005 \
+                and (r_net > 0) != (pnl > 0):
+            count += 1
+    return count
+
+
+def _geometry_contradictions(rows) -> int:
+    count = 0
+    for r in rows:
+        direction = r.get("direction")
+        if type(direction) is not int \
+                or direction not in (1, -1):
+            continue
+        entry = _finite(r.get("entry"))
+        exit_ = _finite(r.get("exit"))
+        pnl = _finite(r.get("pnl_money"))
+        if entry is not None and exit_ is not None \
+                and pnl is not None \
+                and abs(exit_ - entry) >= 1.0 \
+                and abs(pnl) >= 0.005 \
+                and ((direction * (exit_ - entry)) > 0) \
+                != (pnl > 0):
+            count += 1
+    return count
 
 
 def _stats(rows: list[dict]) -> dict:
@@ -1479,30 +1628,12 @@ def _stats(rows: list[dict]) -> dict:
             if c and c != "foreign"}) > 1 else 0)
         # PnL/R sign contradiction is unproven evidence,
         # never a clean win/loss (tg9c).
-        + sum(1 for r in rows
-              if _finite(r.get("r_net")) is not None
-              and _finite(r.get("pnl_money")) is not None
-              and abs(_finite(r.get("r_net"))) >= 0.005
-              and abs(_finite(r.get("pnl_money"))) >= 0.005
-              and (_finite(r.get("r_net")) > 0)
-              != (_finite(r.get("pnl_money")) > 0))
+        + _sign_contradictions(rows)
         # Entry/exit geometry (jrnl9b): a long that fell
         # $100 cannot book +$100 PnL — jointly impossible
         # row, totals unproven.  Sub-$1 moves stay unjudged
         # (fees/swap can flip those honestly).
-        + sum(1 for r in rows
-              if type(r.get("direction")) is int
-              and r.get("direction") in (1, -1)
-              and _finite(r.get("entry")) is not None
-              and _finite(r.get("exit")) is not None
-              and _finite(r.get("pnl_money")) is not None
-              and abs(_finite(r.get("exit"))
-                      - _finite(r.get("entry"))) >= 1.0
-              and abs(_finite(r.get("pnl_money"))) >= 0.005
-              and ((r.get("direction")
-                    * (_finite(r.get("exit"))
-                       - _finite(r.get("entry")))) > 0)
-              != (_finite(r.get("pnl_money")) > 0)),
+        + _geometry_contradictions(rows),
     }
     if overflow:
         out["overflow"] = True
@@ -2157,6 +2288,19 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
 
 
 def _parse_ts(value) -> datetime | None:
+    # perf21b: journal stamps repeat across rows/windows;
+    # exact-str parse is pure.
+    if type(value) is str and len(value) <= 64:
+        return _parse_ts_cached(value)
+    return _parse_ts_uncached(value)
+
+
+@functools.lru_cache(maxsize=8192)
+def _parse_ts_cached(value: str) -> datetime | None:
+    return _parse_ts_uncached(value)
+
+
+def _parse_ts_uncached(value) -> datetime | None:
     """Journal ts (ISO) -> aware datetime; None when unparseable.
     Exact shapes only: a number/bool/list is not a timestamp."""
     if isinstance(value, datetime):

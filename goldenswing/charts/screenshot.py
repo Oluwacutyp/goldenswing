@@ -348,6 +348,11 @@ def _expand_path_text(value) -> str:
     return os.path.expanduser(os.path.expandvars(text))
 
 
+_TOOL_BROWSER_NAMES = (
+    "chrome", "chrome.exe", "headless_shell",
+    "chrome-headless-shell")
+
+
 def _provisioned_candidates() -> list:
     out: list = []
     # Playwright's cache: ~/.cache on POSIX,
@@ -374,12 +379,28 @@ def _provisioned_candidates() -> list:
         roots = [home / "workspace" / "tools", home / "tools"]
     for root in roots:
         if root.is_dir():
-            for pattern in ("**/chrome", "**/chrome.exe",
-                            "**/headless_shell",
-                            "**/chrome-headless-shell"):
-                out.extend(sorted(
-                    str(p) for p in itertools.islice(
-                        root.glob(pattern), 256) if p.is_file()))
+            # perf21b: ONE os.walk collecting every browser
+            # basename, instead of four pathlib ** globs
+            # each re-walking the whole tools tree (the
+            # recap render paid ~2s of glob walk per shot
+            # on a provisioned box).  Candidate order is
+            # the historical one — per root, per pattern
+            # name, sorted paths, capped at 256 — and
+            # symlink dirs are not followed, exactly as
+            # Path.glob("**/...") behaved.
+            found: dict = {name: [] for name in
+                           _TOOL_BROWSER_NAMES}
+            for dirpath, _dirnames, filenames in os.walk(
+                    root):
+                for filename in filenames:
+                    bucket = found.get(filename)
+                    if bucket is not None:
+                        candidate = os.path.join(
+                            dirpath, filename)
+                        if os.path.isfile(candidate):
+                            bucket.append(candidate)
+            for name in _TOOL_BROWSER_NAMES:
+                out.extend(sorted(found[name])[:256])
     return out
 
 

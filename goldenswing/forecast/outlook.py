@@ -567,7 +567,11 @@ def _dominant(up: float | None, dn: float | None
 def _sample_horizon(s: dict, horizon: int) -> bool:
     """Exact horizon match: int(inf) crashed, int(True)==1 and
     int(24.9)==24 fabricated membership in the pool."""
-    h = _canon_horizon(s.get("horizon"))
+    raw = s.get("horizon")
+    # perf21c exact-int fast path (the journaled shape).
+    if type(raw) is int:
+        return raw == horizon and 0 < raw <= 10 ** 9
+    h = _canon_horizon(raw)
     return h is not None and h == horizon
 
 
@@ -587,21 +591,28 @@ def _dedupe_pool(pool: list[dict]) -> list[dict]:
     return out
 
 
-def _horizon_pool(samples: list, horizon: int) -> list[dict]:
+def _horizon_pool(samples: list, horizon: int,
+                  _snapshotted: bool = False) -> list[dict]:
     """Every resolved sample at this horizon, any band — the
     unconditional base rate the shrunk probabilities pull toward."""
-    return _dedupe_pool([s for s in _snapshot_samples(samples)
+    # perf21c: _snapshotted samples are already the stored
+    # snapshot; re-snapshotting them per pool/horizon was
+    # ~10 full stored_dict passes per build_outlook.
+    return _dedupe_pool([s for s in (samples if _snapshotted
+                                     else _snapshot_samples(samples))
                          if _sample_horizon(s, horizon)])
 
 
 def _band_pool(samples: list, horizon: int, dom_dir: str,
-               dom_band: str) -> list[dict]:
+               dom_band: str,
+               _snapshotted: bool = False) -> list[dict]:
     """Resolved live forecasts whose dominant direction + rank
     band match the current read at this horizon — the conditional
     sample.  A sample's own dominant side is recomputed from its
     journaled ranks, so the conditioning is exactly the state's."""
     pool: list[dict] = []
-    for s in _snapshot_samples(samples):
+    for s in (samples if _snapshotted
+              else _snapshot_samples(samples)):
         if not _sample_horizon(s, horizon):
             continue
         d, r = _dominant(s.get("up"), s.get("dn"))
@@ -983,15 +994,17 @@ def horizon_outlook(*, horizon: int, up_rank: float | None,
                     atr: float | None, samples: list,
                     h1: pd.DataFrame | None,
                     disagreement: float | None,
-                    trained_entry: dict | None = None) -> dict:
+                    trained_entry: dict | None = None,
+                    _samples_snapshotted: bool = False) -> dict:
     """One horizon's outlook: F1 empirical estimation, with the
     F2 trained estimate folded in per _apply_trained when the
     runner supplies one."""
     out = _horizon_outlook_f1(
         horizon=horizon, up_rank=up_rank, dn_rank=dn_rank,
         close=close, atr=atr,
-        samples=_snapshot_samples(samples), h1=h1,
-        disagreement=disagreement)
+        samples=(samples if _samples_snapshotted
+                 else _snapshot_samples(samples)), h1=h1,
+        disagreement=disagreement, _snapshotted=True)
     _apply_trained(out, trained_entry, close=close)
     return out
 
@@ -1000,7 +1013,8 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
                         dn_rank: float | None, close: float | None,
                         atr: float | None, samples: list,
                         h1: pd.DataFrame | None,
-                        disagreement: float | None) -> dict:
+                        disagreement: float | None,
+                        _snapshotted: bool = False) -> dict:
     """F1 estimation proper.  Every estimated field is None with
     ``unavailable_reason`` set when the data cannot carry it."""
     out: dict[str, Any] = {
@@ -1043,7 +1057,8 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
         return out
     dom_band = band_for_rank(dom_rank) if dom_rank is not None \
         else None
-    cond_pool = _band_pool(samples, horizon, dom_dir, dom_band) \
+    cond_pool = _band_pool(samples, horizon, dom_dir, dom_band,
+                           _snapshotted=_snapshotted) \
         if dom_dir and dom_band else []
 
     # ── estimation sample: band-conditional, else unconditional ──
@@ -1081,7 +1096,8 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
             f"{MIN_UNCOND_N}")
         out["probabilities"] = _probabilities(
             cond_pool, deadband=None,
-            prior_pool=_horizon_pool(samples, horizon))
+            prior_pool=_horizon_pool(
+                samples, horizon, _snapshotted=_snapshotted))
         return out
 
     ret = est["ret_pct"]
@@ -1117,7 +1133,8 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
         out["unavailable_reason"] = "corrupt estimation sample"
         out["probabilities"] = _probabilities(
             cond_pool, deadband=None,
-            prior_pool=_horizon_pool(samples, horizon))
+            prior_pool=_horizon_pool(
+                samples, horizon, _snapshotted=_snapshotted))
         return out
     out.update({
         "direction": direction,
@@ -1134,7 +1151,8 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
         "unavailable_reason": None,
     })
     out["probabilities"] = _probabilities(
-        cond_pool, deadband, prior_pool=_horizon_pool(samples, horizon))
+        cond_pool, deadband, prior_pool=_horizon_pool(
+            samples, horizon, _snapshotted=_snapshotted))
 
     # ── scenario + invalidation: the label machinery's barriers ──
     if atr is not None and atr > 0:
@@ -1515,7 +1533,8 @@ def build_outlook(*, ranks: dict, close: float | None,
                 dn_rank=pair.get("dn"), close=close, atr=atr,
                 samples=eff_samples, h1=eff_h1,
                 disagreement=_disagreement(model_probs, h),
-                trained_entry=entry)
+                trained_entry=entry,
+                _samples_snapshotted=True)
         expiry[str(h)] = (str(cutoff + pd.Timedelta(hours=h))
                           if cutoff is not None else None)
     graduated = [key for key, ho in horizons.items()

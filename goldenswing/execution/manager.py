@@ -45,6 +45,16 @@ def _fin(value) -> float | None:
     ``numbers.Real`` registration has no stored value and is
     refused, as are Decimal and hostile ``__float__`` objects
     (the hook is never invoked)."""
+    # perf21c exact-type fast path: the tick path's own shapes
+    # (35 _fin reads per on_tick).
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if type(value) is int:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     if type(value) is Decimal:
         # Exact Decimal is a producer number shape (exec9c,
         # the tick-tier precedent); a Decimal subclass with a

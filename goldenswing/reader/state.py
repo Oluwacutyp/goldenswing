@@ -756,6 +756,15 @@ def _plain_evidence(item, cls):
     return candidate
 
 
+#: perf21a: (MarketState list field, evidence kind) in
+#: _lists order, built once not per state.
+_STATE_EVIDENCE_FIELDS = (
+    ("recent_swing_highs", "swing_high"),
+    ("recent_swing_lows", "swing_low"),
+    ("pools_above", "pool"), ("pools_below", "pool"),
+    ("active_fvgs", "fvg"), ("active_obs", "ob"),
+    ("active_flips", "flip"))
+
 #: perf20b: built once, not per snapshot list (7 per state).
 _EVIDENCE_SPEC = {
     "swing_high": (SwingPoint, "high"),
@@ -765,6 +774,99 @@ _EVIDENCE_SPEC = {
     "ob": (OrderBlock, None),
     "flip": (FlipLevel, None),
 }
+
+
+def _exact_evidence_verdict(item, kind, want_kind, index,
+                            band):
+    """(ok, dedup key) for an exact-class item whose
+    fields pass the _exact_evidence gate, else None to
+    reconstruct whole.  perf21a: gate, activity and key
+    in one field pass with the close band precomputed —
+    every snapshot re-judged every live structure through
+    _plain_evidence + _exact_evidence + _near_close
+    separately.  Conditions mirror both verbatim; exact
+    prices are finite, so the isnan/round-None branches
+    of the general path cannot arise here."""
+    if kind == "swing_high" or kind == "swing_low":
+        price, idx = item.price, item.index
+        confirmed, k = item.confirmed_at, item.kind
+        if not (type(price) is float
+                and 1e-12 <= price <= 1e12
+                and type(idx) is int and 0 <= idx <= 10**12
+                and type(confirmed) is int
+                and -10**12 <= confirmed <= 10**12
+                and type(k) is str
+                and k in ("high", "low")):
+            return None
+        return (k == want_kind
+                and 0 <= idx <= confirmed <= index
+                and (band is None
+                     or band[0] <= price <= band[1]),
+                (kind, idx))
+    if kind == "pool":
+        price, side = item.price, item.side
+        strength, created = item.strength, item.created_at
+        swept, cleared = item.swept_at, item.cleared_at
+        if not (type(price) is float
+                and 1e-12 <= price <= 1e12
+                and type(side) is str
+                and side in ("bsl", "ssl")
+                and type(strength) is int
+                and 1 <= strength <= 10**12
+                and type(created) is int
+                and 0 <= created <= 10**12
+                and _exact_stamp(swept)
+                and _exact_stamp(cleared)):
+            return None
+        return (1 <= strength <= min(1_000_000, index + 1)
+                and created <= index
+                and swept is None and cleared is None
+                and (band is None
+                     or band[0] <= price <= band[1]),
+                (kind, round(price, 6), side, created))
+    if kind == "fvg" or kind == "ob":
+        top, bottom = item.top, item.bottom
+        direction, created = item.direction, item.created_at
+        mitigated = item.mitigated_at
+        if not (type(top) is float and 1e-12 <= top <= 1e12
+                and type(bottom) is float
+                and 1e-12 <= bottom <= 1e12
+                and (top > bottom if kind == "fvg"
+                     else top >= bottom)
+                and type(direction) is int
+                and direction in (1, -1)
+                and type(created) is int
+                and 0 <= created <= 10**12
+                and _exact_stamp(mitigated)):
+            return None
+        ok = (created <= index and mitigated is None
+              and (band is None
+                   or (band[0] <= top <= band[1]
+                       and band[0] <= bottom <= band[1])))
+        if kind == "ob":
+            candle = item.candle_index
+            if not (type(candle) is int
+                    and 0 <= candle <= 10**12):
+                return None
+            ok = ok and candle >= 0
+        return (ok, (kind, round(top, 6), round(bottom, 6),
+                     created))
+    # flip
+    price, direction = item.price, item.direction
+    broken, swing, active = (item.broken_at,
+                             item.swing_index, item.active)
+    if not (type(price) is float and 1e-12 <= price <= 1e12
+            and type(direction) is int
+            and direction in (1, -1)
+            and type(broken) is int
+            and type(swing) is int
+            and 0 <= swing <= broken <= 10**12
+            and type(active) is bool):
+        return None
+    return (active is True and broken <= index
+            and (band is None
+                 or band[0] <= price <= band[1]),
+            (kind, round(price, 6), broken))
 
 
 def _evidence_list(items, kind, index, close=None, seen=None):
@@ -783,7 +885,24 @@ def _evidence_list(items, kind, index, close=None, seen=None):
     out = []
     if seen is None:
         seen = set()
+    # _near_close's band, once: an absent/non-exact close
+    # judges no scale (band None = always near).
+    band = (close / 5.0, close * 5.0) \
+        if close is not None and _exact_price(close) else None
     for raw in items[:512]:
+        if type(raw) is cls:
+            try:
+                verdict = _exact_evidence_verdict(
+                    raw, kind, want_kind, index, band)
+            except AttributeError:
+                verdict = None
+            if verdict is not None:
+                ok, key = verdict
+                if not ok or key in seen:
+                    continue
+                seen.add(key)
+                out.append(raw)
+                continue
         item = _plain_evidence(raw, cls)
         if item is None:
             continue
@@ -1096,19 +1215,16 @@ class MarketState:
                                   self.active_flips)
                         if all(type(_v) is list for _v in _lists):
                             _pool_seen = set()
-                            for _name, _v, _kind in zip(
-                                    ("recent_swing_highs",
-                                     "recent_swing_lows",
-                                     "pools_above", "pools_below",
-                                     "active_fvgs", "active_obs",
-                                     "active_flips"), _lists,
-                                    ("swing_high", "swing_low",
-                                     "pool", "pool", "fvg", "ob",
-                                     "flip")):
+                            for (_name, _kind), _v in zip(
+                                    _STATE_EVIDENCE_FIELDS,
+                                    _lists):
+                                # _evidence_list's [:512]
+                                # slice is the snapshot copy;
+                                # a list(_v) first copied twice.
                                 object.__setattr__(
                                     self, _name,
                                     _evidence_list(
-                                        list(_v), _kind, t,
+                                        _v, _kind, t,
                                         self.close,
                                         _pool_seen
                                         if _kind == "pool"

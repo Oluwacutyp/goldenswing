@@ -721,10 +721,32 @@ _SECRET_TRIGGERS = (
     "access", "otp", "pin", "account")
 
 
+#: perf21a: QM re-judges the same constant details every
+#: bar (586k _secret_free calls per 10k-bar scan, each a
+#: lower() plus 25 substring scans).  Memoise the exact
+#: verdict per exact detail string, bounded; a subclass
+#: detail never rides the cache (its __eq__/__hash__ lie).
+_SECRET_FREE_CACHE: dict = {}
+_SECRET_FREE_CACHE_MAX = 4096
+
+
 def _secret_free(detail: str) -> bool:
     """Sufficient condition for ``not _SECRET_RE.search``:
     exact, never a guess — a False here only means the
     caller runs the real regex."""
+    if type(detail) is str:
+        hit = _SECRET_FREE_CACHE.get(detail)
+        if hit is not None:
+            return hit
+        verdict = _secret_free_uncached(detail)
+        if len(_SECRET_FREE_CACHE) >= _SECRET_FREE_CACHE_MAX:
+            _SECRET_FREE_CACHE.clear()
+        _SECRET_FREE_CACHE[detail] = verdict
+        return verdict
+    return _secret_free_uncached(detail)
+
+
+def _secret_free_uncached(detail: str) -> bool:
     if "=" in detail:
         return False
     lower = detail.lower()
@@ -981,16 +1003,24 @@ def _evidence_fields_sound(name, value, detail, force) -> bool:
     construction, and a secret-free clean detail needs no
     regex search.  False only means the caller runs the
     original full check — never a different verdict."""
-    return (type(name) is str and name in _SOUND_NAMES
-            and type(detail) is str
-            and len(detail) <= _MAX_DETAIL
-            and _secret_free(detail)
-            and _clean_identity(detail)
-            and type(value) is float
-            and -1.0 <= value <= 1.0
-            and type(force) is float
-            and -_FORCE_MAX <= force <= _FORCE_MAX
-            and not (name == "age" and (value or force)))
+    # perf21a: cheap exact checks first; the secret-free
+    # memo and ascii-clean verdict read inline (identical
+    # predicates — _secret_free/_clean_identity remain the
+    # authority on a cache miss / non-ascii detail).
+    if type(name) is not str or name not in _SOUND_NAMES \
+            or type(value) is not float \
+            or not -1.0 <= value <= 1.0 \
+            or type(force) is not float \
+            or not -_FORCE_MAX <= force <= _FORCE_MAX \
+            or (name == "age" and (value or force)) \
+            or type(detail) is not str \
+            or len(detail) > _MAX_DETAIL:
+        return False
+    secret = _SECRET_FREE_CACHE.get(detail)
+    if secret is None:
+        secret = _secret_free(detail)
+    return secret and (detail.isascii()
+                       or _clean_identity(detail))
 
 
 @dataclass(frozen=True)
@@ -1884,6 +1914,39 @@ def _evidence_copy(name, value, detail, force) -> Evidence:
     return ev
 
 
+#: perf21a clamped-weight-map cache: id(weights dict) ->
+#: (dict ref, key ids, value ids, clamped map, items).
+#: The refs keep every id unrecyclable while cached; a
+#: hit requires identical key/value objects (exact
+#: str/float, immutable), so any mutation or
+#: lying-subclass swap re-validates whole.
+_WMAP_CACHE: dict = {}
+_WMAP_CACHE_MAX = 16
+
+
+def _wmap_cached(stored_w):
+    hit = _WMAP_CACHE.get(id(stored_w))
+    if hit is None or hit[0] is not stored_w:
+        return None
+    # Identity of every key/value object (the cached
+    # items tuple keeps the originals alive, so ids
+    # cannot recycle): any swap — even for an equal
+    # lying subclass — misses and re-validates whole.
+    if tuple(map(id, stored_w)) != hit[1] \
+            or tuple(map(id, stored_w.values())) != hit[2]:
+        return None
+    return hit[3]
+
+
+def _wmap_store(stored_w, wmap) -> None:
+    if len(_WMAP_CACHE) >= _WMAP_CACHE_MAX:
+        _WMAP_CACHE.clear()
+    _WMAP_CACHE[id(stored_w)] = (
+        stored_w, tuple(map(id, stored_w)),
+        tuple(map(id, stored_w.values())), wmap,
+        tuple(stored_w.items()))
+
+
 def _rejudge_exact(state, evidence, weights):
     """rejudge for the exact-plain live shape (perf20b), or
     None to run the original whole.  The QM scan re-judges
@@ -1924,17 +1987,31 @@ def _rejudge_exact(state, evidence, weights):
     # canonical unique keys (sound names), exact finite
     # floats clamped to the learning bounds, age voiceless,
     # absent producer at plain voice 1.0.
-    wmap = {}
-    for k, v in stored_w.items():
-        if type(k) is not str or k not in _SOUND_NAMES \
-                or type(v) is not float \
-                or not math.isfinite(v):
-            return None
-        if k != "age":
-            wmap[k] = max(_WEIGHT_MIN, min(_WEIGHT_MAX, v))
+    # perf21a: the same weights dict is re-validated and
+    # re-clamped on every bar of a QM scan.  Cache the
+    # clamped map against the dict's exact items (type
+    # sets re-checked, so a key/value swapped for a lying
+    # subclass misses and re-validates whole).
+    wmap = _wmap_cached(stored_w)
+    if wmap is None:
+        wmap = {}
+        for k, v in stored_w.items():
+            if type(k) is not str or k not in _SOUND_NAMES \
+                    or type(v) is not float \
+                    or not math.isfinite(v):
+                return None
+            if k != "age":
+                wmap[k] = max(_WEIGHT_MIN,
+                              min(_WEIGHT_MAX, v))
+        _wmap_store(stored_w, wmap)
     # Group sound readings by name (first-occurrence order,
-    # the original by_name insertion order).
-    by_name: dict[str, list] = {}
+    # the original by_name insertion order).  perf21a:
+    # unique names (the QM shape) merge to themselves —
+    # collect rows directly and only build by_name lists
+    # when a duplicate actually appears.
+    rows = []
+    seen_names = set()
+    by_name: dict[str, list] | None = None
     for item in evidence:
         if type(item) is not Evidence:
             return None
@@ -1949,8 +2026,19 @@ def _rejudge_exact(state, evidence, weights):
         if not _evidence_fields_sound(name, value, detail,
                                       force):
             return None
-        by_name.setdefault(name, []).append(
-            (value, detail, force))
+        if by_name is not None:
+            by_name.setdefault(name, []).append(
+                (value, detail, force))
+        elif name in seen_names:
+            by_name = {}
+            for r_name, r_value, r_detail, r_force in rows:
+                by_name.setdefault(r_name, []).append(
+                    (r_value, r_detail, r_force))
+            by_name.setdefault(name, []).append(
+                (value, detail, force))
+        else:
+            seen_names.add(name)
+            rows.append((name, value, detail, force))
     # History tail copy prepared pre-mutation (the >199
     # branch copies plain entries; flat exact entries copy
     # identically, anything else keeps the original).
@@ -1974,8 +2062,9 @@ def _rejudge_exact(state, evidence, weights):
               and math.isfinite(lo_raw)
               else math.log(prior0 / (1.0 - prior0)))
     bars0 = bars_raw if 0 <= bars_raw <= 10 ** 9 else None
-    merged = []  # (name, value, detail, force), one voice each
-    for name, evs in by_name.items():
+    merged = rows if by_name is None else []
+    # (name, value, detail, force), one voice each
+    for name, evs in (by_name or {}).items():
         if len(evs) == 1:
             value, detail, force = evs[0]
         else:
@@ -2038,26 +2127,20 @@ def _rejudge_exact(state, evidence, weights):
     alive = conv >= _KILL_CONVICTION
     movers.sort(key=lambda m: -abs(m["contribution"]))
     # Verdict movers are the _sound_movers transform of the
-    # sorted movers (identity clamps on these exact fields,
-    # age zeroed); state keeps pre-sound dict copies.
-    verdict_movers = []
-    for m in movers:
-        if m["name"] == "age":
-            verdict_movers.append({
-                "name": "age", "value": 0.0, "weight": 0.0,
-                "contribution": 0.0, "detail": m["detail"]})
-        else:
-            verdict_movers.append({
-                "name": m["name"],
-                "value": max(-1.0, min(1.0, m["value"])),
-                "weight": max(0.0, min(4.0, m["weight"])),
-                "contribution": max(
-                    -44.0, min(44.0, m["contribution"])),
-                "detail": m["detail"]})
+    # sorted movers: on these exact fields every clamp is
+    # the identity (value in [-1,1], weight in [0,4],
+    # |contribution| <= 4*1+10 < 44, age already zeroed),
+    # so the mover dicts themselves are the verdict movers;
+    # state keeps its own pre-sound dict copies below, so
+    # verdict-mover mutation cannot rewrite the journal.
+    verdict_movers = movers
+    # perf21a: pos/neg need no re-sort — filtering the
+    # -abs(contribution) order already yields positives
+    # contribution-descending and negatives ascending,
+    # ties in the same stable order both sorts kept.
     if alive:
         pos = [m for m in verdict_movers
                if m["contribution"] > 0]
-        pos.sort(key=lambda m: -m["contribution"])
         bits = "; ".join(
             f"{m['name']} {m['value']:+.2f}" for m in pos[:3])
         detail_text = (f"conviction {conv:.2f} holds"
@@ -2066,7 +2149,6 @@ def _rejudge_exact(state, evidence, weights):
     else:
         neg = [m for m in verdict_movers
                if m["contribution"] < 0]
-        neg.sort(key=lambda m: m["contribution"])
         bits = "; ".join(
             f"{m['name']} {m['value']:+.2f} "
             f"(w{m['weight']:.2f})"

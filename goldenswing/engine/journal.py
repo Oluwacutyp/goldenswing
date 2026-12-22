@@ -34,6 +34,7 @@ import copy
 import datetime
 import decimal
 import fractions
+import functools
 import hashlib
 import hmac
 import json
@@ -170,14 +171,24 @@ class IdempotencyConflict(JournalError):
         self.committed_seq = committed_seq
 
 
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_ASCII_FORMAT_RE = re.compile("[\x00-\x1f\x7f]")
+
+
 def _has_surrogate(text: str) -> bool:
-    return any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+    # perf21b: C scan instead of a per-char genexpr on
+    # every payload string.
+    return not text.isascii() and \
+        _SURROGATE_RE.search(text) is not None
 
 
 def _has_format_char(text: str) -> bool:
     # Zero-width/bidi/control respelling (journal7a): "key" and
     # "key\u200b" are different identities that display the same.
     # ZWNJ/ZWJ stay legitimate (real names/keys need them).
+    if text.isascii():
+        # ASCII Cf/Cs are empty; Cc is exactly C0 + DEL.
+        return _ASCII_FORMAT_RE.search(text) is not None
     return any(
         c not in "\u200c\u200d"
         and unicodedata.category(c) in ("Cf", "Cc", "Cs")
@@ -235,6 +246,12 @@ def _has_confusable(text: str) -> bool:
     return any(c in _CONFUSABLES for c in text)
 
 
+_PCT_DECODE_RE = re.compile(r"%[0-9a-fA-F]{2}")
+_ENT_DECODE_RE = re.compile(r"&#[xX]?[0-9a-fA-F]+;")
+_ESC_U_DECODE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_ESC_X_DECODE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+
+
 def _decode_encoded(text: str) -> str:
     """Percent/HTML/escape decoding, repeated, for identity
     comparison only: "%6bey" and "&#107;ey" name "key" to any
@@ -253,37 +270,65 @@ def _decode_encoded(text: str) -> str:
     # exact field downstream, while one pass left it a second
     # identity beside the honest field.  Bounded; every pass
     # that changes the text shortens it.
+    # perf21b: each stage guarded by its exact trigger
+    # literal, evaluated on the current text (a stage can
+    # mint the next stage's trigger) — plain keys/values
+    # paid five regex scans per pass before.
     for _ in range(8):
         if "%" not in text and "&" not in text \
                 and "\\" not in text:
             break
-        decoded = text.replace("&amp;", "&").replace(
-            "&AMP;", "&")
-        decoded = re.sub(r"%[0-9a-fA-F]{2}", pct, decoded)
-        decoded = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, decoded)
-        decoded = re.sub(r"\\u([0-9a-fA-F]{4})",
-                         lambda m: chr(int(m.group(1), 16)),
-                         decoded)
-        decoded = re.sub(r"\\x([0-9a-fA-F]{2})",
-                         lambda m: chr(int(m.group(1), 16)),
-                         decoded)
+        decoded = text
+        if "&" in decoded:
+            decoded = decoded.replace("&amp;", "&").replace(
+                "&AMP;", "&")
+        if "%" in decoded:
+            decoded = _PCT_DECODE_RE.sub(pct, decoded)
+        if "&#" in decoded:
+            decoded = _ENT_DECODE_RE.sub(ent, decoded)
+        if "\\u" in decoded:
+            decoded = _ESC_U_DECODE_RE.sub(
+                lambda m: chr(int(m.group(1), 16)), decoded)
+        if "\\x" in decoded:
+            decoded = _ESC_X_DECODE_RE.sub(
+                lambda m: chr(int(m.group(1), 16)), decoded)
         if decoded == text:
             break
         text = decoded
     return text
 
 
+_SKELETON_FOLD = str.maketrans(
+    {**_CONFUSABLES, **_SMALL_CAPS})
+_LEET_TABLE = str.maketrans(_LEET)
+_SKELETON_DROP = dict.fromkeys(map(ord, "._- "), None)
+
+
 def _skeleton(text: str) -> str:
     """Identity skeleton: decoded, NFKC, homoglyph/leet folded,
     casefolded, separators dropped.  Two identities sharing a
-    skeleton are one identity respelled (journal8a)."""
-    folded = unicodedata.normalize("NFKC", _decode_encoded(text))
-    folded = "".join(
-        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
-        for c in folded)
-    folded = folded.casefold()
-    folded = "".join(_LEET.get(c, c) for c in folded)
-    return "".join(c for c in folded if c not in "._- ")
+    skeleton are one identity respelled (journal8a).
+
+    perf21b: field names repeat on every record and the
+    verdict is pure, so short exact strings memoize; the
+    folds are translate tables, not per-char genexprs."""
+    if type(text) is str and len(text) <= 128:
+        return _skeleton_cached(text)
+    return _skeleton_uncached(text)
+
+
+@functools.lru_cache(maxsize=8192)
+def _skeleton_cached(text: str) -> str:
+    return _skeleton_uncached(text)
+
+
+def _skeleton_uncached(text: str) -> str:
+    decoded = _decode_encoded(text)
+    folded = decoded if decoded.isascii() else \
+        unicodedata.normalize("NFKC", decoded).translate(
+            _SKELETON_FOLD)
+    return folded.casefold().translate(
+        _LEET_TABLE).translate(_SKELETON_DROP)
 
 
 _SECRET_KEY_EXACT = {
@@ -360,9 +405,8 @@ def _secret_value_hit(text: str) -> bool:
     if decoded.isascii():
         folded = decoded
     else:
-        folded = "".join(
-            _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
-            for c in unicodedata.normalize("NFKC", decoded))
+        folded = unicodedata.normalize(
+            "NFKC", decoded).translate(_SKELETON_FOLD)
     variants = {text, decoded, folded}
     stripped = text.strip()
     if 16 <= len(stripped) <= 8192:
@@ -491,20 +535,37 @@ def _dissent_error(data) -> bool:
     return bool(voices and econ and voices != econ)
 
 
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_SEGMENT_RE = re.compile(r"[a-z0-9]+")
+
+
 def _key_segments(key: str) -> list:
     """Vocabulary segments of a key: decoded, homoglyph /
     small-caps / leet folded, camel and separator split, so
     "api_token", "apiToken" and "api-token" share segments
     while "authority" and "tokenizer" stay whole words."""
-    folded = unicodedata.normalize("NFKC", _decode_encoded(key))
-    folded = "".join(
-        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c)) for c in folded)
-    folded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", folded)
-    folded = "".join(_LEET.get(c, c) for c in folded.casefold())
-    return re.findall(r"[a-z0-9]+", folded)
+    decoded = _decode_encoded(key)
+    folded = decoded if decoded.isascii() else \
+        unicodedata.normalize("NFKC", decoded).translate(
+            _SKELETON_FOLD)
+    folded = _CAMEL_SPLIT_RE.sub(" ", folded)
+    folded = folded.casefold().translate(_LEET_TABLE)
+    return _SEGMENT_RE.findall(folded)
 
 
 def _is_secret_key(key: str) -> bool:
+    # perf21b: pure per field name; names repeat per record.
+    if type(key) is str and len(key) <= 128:
+        return _is_secret_key_cached(key)
+    return _is_secret_key_uncached(key)
+
+
+@functools.lru_cache(maxsize=8192)
+def _is_secret_key_cached(key: str) -> bool:
+    return _is_secret_key_uncached(key)
+
+
+def _is_secret_key_uncached(key: str) -> bool:
     squashed = "".join(
         c for c in _skeleton(key) if c.isalnum())
     if squashed in _SECRET_KEY_ALLOW:
@@ -729,7 +790,8 @@ def _freeze_data(value, _depth: int = 0,
                 raise TypeError(
                     "payload keys must not carry format/control "
                     "or homoglyph characters")
-            canon = unicodedata.normalize("NFC", key)
+            canon = key if key.isascii() else \
+                unicodedata.normalize("NFC", key)
             fold = _skeleton(key)
             if canon in out or fold in folded:
                 raise TypeError(
@@ -917,12 +979,21 @@ def _parse_payload(raw: bytes) -> dict:
         snapshot = _snapshot_data(payload["data"])
         # JSON-spelling equality, not ==: -0.0 == 0.0 hid a
         # stored spelling this journal never writes (9a).
-        if json.dumps(snapshot, sort_keys=True) != json.dumps(
-                payload["data"], sort_keys=True):
+        # perf21b: one compact dumps per side (equality of
+        # the spelling is separator-independent) and the
+        # hash is sha256 of the snapshot's compact blob —
+        # payload_hash would re-snapshot + re-dump it.
+        _snap_blob = json.dumps(
+            snapshot, sort_keys=True, separators=(",", ":"),
+            allow_nan=False)
+        if _snap_blob != json.dumps(
+                payload["data"], sort_keys=True,
+                separators=(",", ":"), allow_nan=False):
             raise CorruptionError(
                 "frame data is not stored canonical")
         payload["data"] = snapshot
-        actual_hash = payload_hash(payload["data"])
+        actual_hash = hashlib.sha256(
+            _snap_blob.encode("utf-8")).hexdigest()
     except (TypeError, ValueError, RecursionError) as exc:
         raise CorruptionError(
             f"frame payload unhashable: {exc}") from exc
@@ -939,9 +1010,19 @@ def _parse_payload(raw: bytes) -> dict:
     # although this journal only ever writes the compact
     # sort_keys form.  A restore shape the writer cannot
     # produce is corruption, not a spelling variant.
-    canonical = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"),
-        allow_nan=False).encode("utf-8")
+    # perf21b: canonical assembly from the already-dumped
+    # data blob — keys sort data < idempotency_key <
+    # payload_hash, and the hash just proved itself the
+    # exact hex string.  Byte-identical to the dumps of
+    # the whole payload (pinned in tests).
+    canonical = (
+        '{"data":' + _snap_blob
+        + (',"idempotency_key":' + json.dumps(
+            payload["idempotency_key"], sort_keys=True,
+            separators=(",", ":"), allow_nan=False)
+           if "idempotency_key" in payload else "")
+        + ',"payload_hash":' + json.dumps(actual_hash)
+        + "}").encode("utf-8")
     if canonical != raw:
         raise CorruptionError(
             "frame payload is not stored canonical")

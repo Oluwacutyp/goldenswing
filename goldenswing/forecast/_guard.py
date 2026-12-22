@@ -101,6 +101,8 @@ def stored_str(value: Any) -> str | None:
     None.  Equality hooks claim "live"/"calibrated" over
     stored "blocked"/"uncalibrated"; the stored text is the
     statement of record."""
+    if type(value) is str:
+        return value
     if isinstance(value, str):
         return str.__str__(value)
     return None
@@ -125,6 +127,11 @@ def stored_dict(value: Any) -> dict | None:
     shapes); anything else is not a statement of record."""
     if not isinstance(value, dict):
         return None
+    # perf21c: exact dict with exact str keys normalizes to
+    # itself — no key can collide after normalization.
+    if type(value) is dict and all(
+            type(key) is str for key in value):
+        return dict(value)
     out: dict = {}
     for key, item in dict.items(value):
         plain = stored_str(key)
@@ -214,6 +221,15 @@ def fin(value: Any) -> float | None:
     and a bare claim object with only ``__float__`` stated a
     measurement nothing stored.  Exact Decimal/Fraction are
     real stored numerics; their subclasses are not read."""
+    # perf21c exact-type fast path (dress/subclasses below).
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if type(value) is int:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     if isinstance(value, (bool, np.bool_)) or value is None \
             or isinstance(value, (str, bytes, bytearray)):
         return None
@@ -296,6 +312,11 @@ def count(value: Any) -> int | None:
 
 def label01(value: Any) -> int | None:
     """A binary label exactly 0/1 (bool refused), else absent."""
+    # perf21c exact-type fast path.
+    if type(value) is int:
+        return value if value in (0, 1) else None
+    if type(value) is float:
+        return int(value) if value in (0.0, 1.0) else None
     if isinstance(value, (bool, np.bool_)):
         return None
     v = fin(value)

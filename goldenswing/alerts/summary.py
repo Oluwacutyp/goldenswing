@@ -97,16 +97,19 @@ _SMALL_CAPS = str.maketrans({
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
-def _vocab(value) -> set:
+def _vocab(value) -> frozenset:
     """Vocabulary identity (jrnl10b): compound / synonym /
     plural / reversed / small-caps dress — "closed",
     "still_open", "loser", "esolc" are the claim they name."""
     if not isinstance(value, str):
-        return set()
+        return frozenset()
     stored = str.__str__(value)
     if len(stored) <= 128:
-        return set(_vocab_cached(stored))
-    return set(_vocab_uncached(stored))
+        # perf21b: cached frozenset itself — every caller
+        # only intersects/tests membership; the set() copy
+        # per key/value per record was pure overhead.
+        return _vocab_cached(stored)
+    return frozenset(_vocab_uncached(stored))
 
 
 @functools.lru_cache(maxsize=8192)
@@ -117,15 +120,23 @@ def _vocab_cached(stored: str) -> frozenset:
 def _vocab_uncached(stored: str) -> set:
     decoded = stored  # percent/entity, double-encoded too
     for _ in range(3):
-        nxt = _unquote(_html.unescape(decoded))
+        # perf21b: no %/& trigger = both decoders identity.
+        if "%" not in decoded and "&" not in decoded:
+            break
+        nxt = decoded
+        if "&" in nxt:
+            nxt = _html.unescape(nxt)
+        if "%" in nxt:
+            nxt = _unquote(nxt)
         if nxt == decoded:
             break
         decoded = nxt
     text = _canon(decoded.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
-    for variant in (text, text.replace("l", "i"),
-                    text.replace("i", "l")):
+    for variant in dict.fromkeys(
+            (text, text.replace("l", "i"),
+             text.replace("i", "l"))):
         out |= {t for t in re.split(r"[^a-z0-9]+", variant)
                 if t}
         squash = re.sub(r"[^a-z0-9]", "", variant)
@@ -138,27 +149,34 @@ def _vocab_uncached(stored: str) -> set:
     return out
 
 
+_PCT_SEP_RE = re.compile(r"%(?:20|09|0a|0d)", re.IGNORECASE)
+_PCT_EQ_RE = re.compile(r"%(?:3d|3a)", re.IGNORECASE)
+
+
+@functools.lru_cache(maxsize=8192)
+def _pair_squash(word: str) -> str:
+    return re.sub(r"[^a-z0-9]", "",
+                  _canon(word).translate(_LEET))
+
+
 def _redact_secrets(text: str) -> str:
     """Space/leet/homoglyph secret spellings (jrnl8b: halt
     reason "token X" rode the summary verbatim)."""
     # Percent-encoded separator dress ("token%20X", jrnl9b)
     # and any whitespace run: "token  X" / "token\tX" leaked
     # past the single-space word scan.
-    text = re.sub(r"%(?:20|09|0a|0d)", " ", text,
-                  flags=re.IGNORECASE)
-    text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
+    if "%" in text:
+        text = _PCT_SEP_RE.sub(" ", text)
+        text = _PCT_EQ_RE.sub("=", text)
     text = _redact(text)
     # Plural/reversed/em-dash dress (jrnl10b).
     words = text.split()
     _secret_vocab = _SECRET_VOCAB
     out, i = [], 0
     while i < len(words):
-        squash = re.sub(r"[^a-z0-9]", "",
-                        _leet_canon(words[i].rstrip(":=")))
-        pair = re.sub(r"[^a-z0-9]", "", _canon(
-            words[i]).translate(_LEET)) + (
-            re.sub(r"[^a-z0-9]", "", _canon(
-                words[i + 1]).translate(_LEET))
+        squash = _leet_squash(words[i].rstrip(":="))
+        pair = _pair_squash(words[i]) + (
+            _pair_squash(words[i + 1])
             if i + 1 < len(words) else "")
         _parts = re.split(r"[—–/|;,.()\[\]{}<>]+", words[i])
         if len(_parts) > 1 and _parts[0] and _parts[1] \

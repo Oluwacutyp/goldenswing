@@ -190,6 +190,16 @@ def _plain_num(v) -> float | None:
     stored $100 claiming $1e9 sized VOLUME_MAX, risk_pct stored
     1% claiming 25% sized 25x.  numpy float64 is a float subclass
     and reads stored; Fraction/str/arbitrary objects refuse."""
+    # perf21c exact-type fast path (subclasses keep the
+    # stored-value read below).
+    if type(v) is float:
+        return v if math.isfinite(v) else None
+    if type(v) is int:
+        try:
+            out = float(v)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
@@ -595,6 +605,30 @@ def _clean_display(text, cap: int = 2000) -> str:
     (the internal reasons) passes through unchanged."""
     if not isinstance(text, str):
         return ""
+    # perf21c identity fast path: exact printable ASCII,
+    # already whitespace-collapsed, inside the cap, and
+    # carrying no secret-pattern trigger (every pattern
+    # needs one of these substrings or a 30+ char token) is
+    # its own cleaning — the spec name on every sizing.
+    if type(text) is str and type(cap) is int \
+            and 0 <= len(text) <= cap and text.isascii() \
+            and text == " ".join(text.split()) \
+            and (not text or (" " <= min(text)
+                              and max(text) <= "~")):
+        _lower = text.lower()
+        if all(_t not in _lower for _t in (
+                "authorization", "api", "access", "auth",
+                "client", "private", "pass", "credential",
+                "secret", "pwd", "pin", "otp", "token",
+                "cookie", "session", "bearer", "sk-",
+                "glpat", "xai-", "sk_", "rk_", "pk_",
+                "whsec", "shpat", "dop_v1", "ya29", "sg.",
+                "hf_", "npm_", "pypi-", "ghp_", "gho_",
+                "ghu_", "ghs_", "ghr_", "github", "xox",
+                "akia", "aiza", "eyj", "begin", "://")) \
+                and all(len(_tok) < 30
+                        for _tok in text.split()):
+            return text
     # Bounded scan (risk10a): a forged 10MB spec name /
     # exception / halt reason was cleaned whole to render a
     # capped prefix.  The scan bound is a multiple of the
@@ -1091,14 +1125,10 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
         spec_name = spec_name or "unknown"
     except Exception:  # noqa: BLE001
         spec_name = "unknown"
-    if not all(_finite_num(v)
-               for v in (balance, risk_pct, entry, stop,
-                         tick_value, tick_size,
-                         volume_min, volume_max,
-                         volume_step)):
-        return SizingResult(0.0, 0.0, "non-finite sizing input refused")
     # Plain floats from here, read at STORED value: float()
     # dispatched to lying __float__ overrides (size6a).
+    # perf21c: one _plain_num pass — _finite_num was the same
+    # read repeated for the refusal check.
     balance, risk_pct, entry, stop = (
         _plain_num(balance), _plain_num(risk_pct),
         _plain_num(entry), _plain_num(stop))
@@ -1106,6 +1136,10 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     volume_min, volume_max, volume_step = (
         _plain_num(volume_min), _plain_num(volume_max),
         _plain_num(volume_step))
+    if None in (balance, risk_pct, entry, stop,
+                tick_value, tick_size,
+                volume_min, volume_max, volume_step):
+        return SizingResult(0.0, 0.0, "non-finite sizing input refused")
     if balance <= 0:
         return SizingResult(0.0, 0.0, f"balance must be positive (got {balance})")
     # Account-money envelope (size7b): balance past the

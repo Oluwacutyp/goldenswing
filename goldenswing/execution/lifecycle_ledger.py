@@ -164,19 +164,22 @@ _SMALL_CAPS = str.maketrans({
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
-def _vocab(value) -> set:
+def _vocab(value) -> frozenset:
     """Vocabulary identity (jrnl10b): compound / synonym /
     plural / reversed / small-caps dress of one word —
     "closed", "trade_close", "esolc", "ᴄʟᴏꜱᴇ" are the
     close claim, never a new record kind that hides a loss
     beside the honest fields."""
     if not isinstance(value, str):
-        return set()
+        return frozenset()
     stored = str.__str__(value)
     if len(stored) <= 128:
         # Keys/labels repeat per record; vocab is pure.
-        return set(_vocab_cached(stored))
-    return set(_vocab_uncached(stored))
+        # perf21b: cached frozenset itself — every caller
+        # only intersects/tests membership; the set() copy
+        # per key/value per record was pure overhead.
+        return _vocab_cached(stored)
+    return frozenset(_vocab_uncached(stored))
 
 
 @functools.lru_cache(maxsize=8192)
@@ -187,8 +190,9 @@ def _vocab_cached(stored: str) -> frozenset:
 def _vocab_uncached(stored: str) -> set:
     text = _canon(stored.translate(_SMALL_CAPS)).translate(_LEET)
     out = set()
-    for variant in (text, text.replace("l", "i"),
-                    text.replace("i", "l")):
+    for variant in dict.fromkeys(
+            (text, text.replace("l", "i"),
+             text.replace("i", "l"))):
         out |= {t for t in re.split(r"[^a-z0-9]+", variant)
                 if t}
         squash = re.sub(r"[^a-z0-9]", "", variant)
@@ -259,6 +263,17 @@ def source_class(record: dict) -> str:
         src = record.get("source")
     if not isinstance(src, str):
         return "unknown"
+    if type(src) is str and len(src) <= 128:
+        return _source_class_cached(src)
+    return _source_class_uncached(src)
+
+
+@functools.lru_cache(maxsize=4096)
+def _source_class_cached(src: str) -> str:
+    return _source_class_uncached(src)
+
+
+def _source_class_uncached(src: str) -> str:
     if src in LIVE_DECISION_SOURCES:
         return "live"
     if src in ANALYTICAL_SOURCES:
@@ -486,12 +501,22 @@ _SECRET_VOCAB = {
     "authorization"}
 
 
+_PCT_SEP_RE = re.compile(r"%(?:20|09|0a|0d)", re.IGNORECASE)
+_PCT_EQ_RE = re.compile(r"%(?:3d|3a)", re.IGNORECASE)
+
+
+@functools.lru_cache(maxsize=8192)
+def _pair_squash(word: str) -> str:
+    return re.sub(r"[^a-z0-9]", "",
+                  _canon(word).translate(_LEET))
+
+
 def _redact_label(text: str) -> str:
     # Percent-encoded separator dress ("token%20X", jrnl9b)
     # is a space to every downstream decoder; scan it as one.
-    text = re.sub(r"%(?:20|09|0a|0d)", " ", text,
-                  flags=re.IGNORECASE)
-    text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
+    if "%" in text:
+        text = _PCT_SEP_RE.sub(" ", text)
+        text = _PCT_EQ_RE.sub("=", text)
     text = _SECRET_SPACE_RE.sub(r"\1=<redacted>", _redact(text))
     # Plural/reversed/compound/em-dash dress (jrnl10b):
     # "tokens X" / "nekot X" / "token—X" / "api keys X"
@@ -509,10 +534,8 @@ def _redact_label(text: str) -> str:
         vocab = _vocab(words[i].rstrip(":=_"))
         pair = ""
         if i + 1 < len(words):
-            pair = re.sub(r"[^a-z0-9]", "", _canon(
-                words[i]).translate(_LEET)) + re.sub(
-                r"[^a-z0-9]", "", _canon(
-                    words[i + 1]).translate(_LEET))
+            pair = _pair_squash(words[i]) + _pair_squash(
+                words[i + 1])
             pair = pair.rstrip("s")
         hit = bool(vocab & _SECRET_VOCAB)
         if hit or pair in _SECRET_VOCAB:
@@ -590,7 +613,10 @@ def _fingerprint(rec: dict):
     """Exact-record identity for identityless records: a
     byte-identical re-emit is a replay, not a second trade."""
     try:
-        return repr(sorted(
+        # perf21b: the sorted tuple itself is the identity
+        # key — repr() of it only built a big string to
+        # hash; tuple equality partitions identically.
+        return tuple(sorted(
             (str(k), repr(v)) for k, v in rec.items()))
     except (Exception, SystemExit):  # noqa: BLE001
         return None
@@ -774,10 +800,7 @@ class LedgerFold:
                     return
         if rec.get("evaluation_source") is not None \
                 and rec.get("source") is not None \
-                and source_class(
-                    {"evaluation_source":
-                     rec.get("evaluation_source")}) \
-                != source_class(
+                and cls != source_class(
                     {"evaluation_source": rec.get("source")}):
             self._corrupt_records += 1
             return

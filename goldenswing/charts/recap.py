@@ -87,19 +87,30 @@ def _squash_cached(text: str) -> str:
 # was rebuilt (with a fresh leet table) on every sanitize.
 _RECAP_KNOWN_SQ = frozenset(_squash(k) for k in _RECAP_KEYS)
 _RECAP_KEY_SET = frozenset(_RECAP_KEYS)
+# perf21b: halt-reason secret squash set is constant; it
+# was rebuilt per sanitize.
+_RECAP_SECRET_SQ = frozenset(_squash(v) for v in (
+    "token", "secret", "password", "passwd",
+    "apikey", "authorization", "bearer", "cookie",
+    "session", "sessionid", "chatid", "accountid",
+    "authtoken", "dg9rzw4", "credential", "credentials",
+    "privatekey"))
 
 
-def _vocab(value) -> set:
+def _vocab(value) -> frozenset:
     """Vocabulary identity (jrnl10b): compound / synonym /
     plural / reversed / small-caps dress — "detlah",
     "losses_count", "review_needed" beside honest fields
     are the halt/loss claim they name."""
     if not isinstance(value, str):
-        return set()
+        return frozenset()
     stored = str.__str__(value)
     if len(stored) <= 128:
-        return set(_vocab_cached(stored))
-    return set(_vocab_uncached(stored))
+        # perf21b: cached frozenset itself — every caller
+        # only intersects/tests membership; the set() copy
+        # per key/value per record was pure overhead.
+        return _vocab_cached(stored)
+    return frozenset(_vocab_uncached(stored))
 
 
 @functools.lru_cache(maxsize=8192)
@@ -111,15 +122,23 @@ def _vocab_uncached(stored: str) -> set:
     from ..live.preflight import _canon
     decoded = stored  # percent/entity, double-encoded too
     for _ in range(3):
-        nxt = _unquote(_html.unescape(decoded))
+        # perf21b: no %/& trigger = both decoders identity.
+        if "%" not in decoded and "&" not in decoded:
+            break
+        nxt = decoded
+        if "&" in nxt:
+            nxt = _html.unescape(nxt)
+        if "%" in nxt:
+            nxt = _unquote(nxt)
         if nxt == decoded:
             break
         decoded = nxt
     text = _canon(decoded.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
-    for variant in (text, text.replace("l", "i"),
-                    text.replace("i", "l")):
+    for variant in dict.fromkeys(
+            (text, text.replace("l", "i"),
+             text.replace("i", "l"))):
         out |= {t for t in re.split(r"[^a-z0-9]+", variant)
                 if t}
         squash = re.sub(r"[^a-z0-9]", "", variant)
@@ -438,10 +457,7 @@ def _sanitize_recap_stats(stats):
     if isinstance(clean.get("halt_reason"), str):
         # Secret spellings never ride the badge (jrnl8b).
         _words = re.sub(r"%(?:20|09|0a|0d)", " ", str.__str__(clean["halt_reason"]), flags=re.IGNORECASE).split()
-        _secret = {_squash(v) for v in (
-            "token", "secret", "password", "passwd",
-            "apikey", "authorization", "bearer", "cookie", "session", "sessionid", "chatid", "accountid", "authtoken", "dg9rzw4",
-            "credential", "credentials", "privatekey")}
+        _secret = _RECAP_SECRET_SQ
         _out, _i = [], 0
         while _i < len(_words):
             _sq = _squash(_words[_i].rstrip(":="))

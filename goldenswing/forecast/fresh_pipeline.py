@@ -1194,8 +1194,8 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
         raise ValueError(
             "evaluate_fresh: X is not a clean numeric frame "
             "on a chronological index")
-    if np.isinf(X.to_numpy(dtype=float)).any() \
-            or (np.abs(X.to_numpy(dtype=float)) > 1e12).any():
+    _xv = X.to_numpy(dtype=float)  # perf21c: one materialisation
+    if np.isinf(_xv).any() or (np.abs(_xv) > 1e12).any():
         raise ValueError(
             "evaluate_fresh: X carries infinite features — "
             "corrupt magnitudes are not measurements")

@@ -404,6 +404,23 @@ def _synonym_agrees(name: str, canonical, synonym) -> bool:
     return False
 
 
+_SYNONYMS_CACHE: dict = {}
+
+
+def _synonyms_for(name: str):
+    # perf21b: synonym frozenset + max length are pure
+    # per canonical name; rebuilt per authority read.
+    hit = _SYNONYMS_CACHE.get(name)
+    if hit is None:
+        synonyms = frozenset(_ENV_SYNONYMS.get(name, ()))
+        hit = (synonyms, max(
+            (len(n) for n in synonyms), default=0))
+        if len(_SYNONYMS_CACHE) >= 256:
+            _SYNONYMS_CACHE.clear()
+        _SYNONYMS_CACHE[name] = hit
+    return hit
+
+
 def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
     """``(value, ambiguous, present)`` for an authority var.
 
@@ -433,24 +450,31 @@ def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
         else snapshot
     if rows is None:
         return None, True, False   # unreadable: fail closed
-    synonyms = frozenset(_ENV_SYNONYMS.get(name, ()))
-    max_len = max((len(n) for n in synonyms), default=0)
+    synonyms, max_len = _synonyms_for(name)
     values = []
     synonym_values = []
     dressed = False
     for key, val in rows.items():
-        kind = _key_kind(key, name)
-        if kind == "exact":
-            values.append(val)
+        # perf21b: one upper() per exact-str key decides
+        # both the canonical and synonym reads (the two
+        # helpers each upper-cased every key per call).
+        if type(key) is str:
+            if len(key) <= max(max_len, len(name)) \
+                    and key.isascii():
+                upper = key.upper()
+                if len(key) == len(name) and upper == name:
+                    values.append(val)
+                    continue
+                if len(key) <= max_len \
+                        and upper in synonyms \
+                        and not _blank_env_value(val):
+                    synonym_values.append(val)
             continue
+        kind = _key_kind(key, name)
         if kind == "dressed":
             dressed = True
             continue
-        kind = _named_kind(key, synonyms, max_len)
-        if kind == "exact":
-            if not _blank_env_value(val):
-                synonym_values.append(val)
-        elif kind == "dressed":
+        if _named_kind(key, synonyms, max_len) == "dressed":
             dressed = True
     if dressed:
         return None, True, True

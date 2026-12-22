@@ -170,6 +170,15 @@ def _fin(value) -> float | None:
     Fraction subclass whose __float__ claims 4000 over a stored
     1 minted a gold bid.  Exact numpy scalars keep serving;
     any other numbers.Real dress is absent evidence."""
+    # perf21c exact-type fast path: the tick path's own shapes.
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if type(value) is int:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     if isinstance(value, bool):
         return None
     try:
@@ -417,6 +426,14 @@ _HOMOGLYPHS = {
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "8": "b", "@": "a", "$": "s"}
 
+#: perf21c: _key_variants/_respelled_key are pure functions of
+#: the stored key text / canonical set, and the tick path ran
+#: both per print (26 variant folds + the alias table rebuilt
+#: for every tick).  Bounded caches keyed on the exact plain
+#: text / frozenset; a miss computes the original fold whole.
+_KEY_VARIANTS_CACHE: dict = {}
+_RESPELLED_FOLDED_CACHE: dict = {}
+
 
 def _key_variants(key) -> set:
     """Normalised spellings of one field/column key: NFKC,
@@ -428,6 +445,11 @@ def _key_variants(key) -> set:
     plain = _plain_str(key)
     if plain is None:
         return set()
+    _cache_key = plain if len(plain) <= 128 else None
+    if _cache_key is not None:
+        cached = _KEY_VARIANTS_CACHE.get(_cache_key)
+        if cached is not None:
+            return set(cached)
     # Encoded spellings (feed10a audit): %62id, %2562id,
     # \u0062id and &#98;id beside bid were ignored twins.
     # Decode bounded rounds before folding; an honest field
@@ -475,7 +497,12 @@ def _key_variants(key) -> set:
                     for v in variants for repl in ("i", "l")}
     # balance1 / 1balance: a digit-flanked canonical spelling.
     variants |= {v.strip("0123456789") for v in list(variants)}
-    return {v for v in variants if v}
+    out = {v for v in variants if v}
+    if _cache_key is not None:
+        if len(_KEY_VARIANTS_CACHE) >= 4096:
+            _KEY_VARIANTS_CACHE.clear()
+        _KEY_VARIANTS_CACHE[_cache_key] = frozenset(out)
+    return out
 
 
 def _respelled_key(keys, canonical) -> object:
@@ -485,6 +512,20 @@ def _respelled_key(keys, canonical) -> object:
     (case/separator/homoglyph/leet/bytes/fullwidth) makes
     the payload ambiguous — which print is the truth?"""
     canonical = set(canonical)
+    # perf21c: the folded twin set is a pure function of the
+    # exact canonical names (every call site passes literals);
+    # a subclass/non-str canonical name never rides the cache.
+    _cache_key = frozenset(canonical) if all(
+        type(name) is str for name in canonical) else None
+    if _cache_key is not None:
+        _folded = _RESPELLED_FOLDED_CACHE.get(_cache_key)
+        if _folded is not None:
+            for key in keys:
+                if type(key) is str and key in canonical:
+                    continue
+                if _key_variants(key) & _folded:
+                    return key
+            return None
     folded = set()
     for name in canonical:
         folded |= _key_variants(name)
@@ -640,6 +681,10 @@ def _respelled_key(keys, canonical) -> object:
                 folded.add(_v[:-1] + "ies")
             if _v.endswith("s") and len(_v) > 2:
                 folded.add(_v[:-1])
+    if _cache_key is not None:
+        if len(_RESPELLED_FOLDED_CACHE) >= 512:
+            _RESPELLED_FOLDED_CACHE.clear()
+        _RESPELLED_FOLDED_CACHE[_cache_key] = frozenset(folded)
     for key in keys:
         if type(key) is str and key in canonical:
             continue
@@ -762,6 +807,10 @@ def _junk_symbol_text(text) -> bool:
     """Whitespace/control/bidi-format dress in a symbol or
     server name (feed10a audit): XAUUSD+U+202E and a server
     carrying a forged log line stood as config truth."""
+    # perf21c: plain ASCII alnum carries no whitespace,
+    # control or Cf dress by construction.
+    if type(text) is str and text.isascii() and text.isalnum():
+        return False
     import unicodedata
     return any(c.isspace() or ord(c) < 32 or ord(c) == 127
                or unicodedata.category(c) == "Cf"
@@ -5225,8 +5274,8 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
         ts = _plain_dt(ts)
         if ts is None or not 2000 <= ts.year <= 2100:
             return False
-    elif _fin(ts) is None \
-            or not 946684800 < _fin(ts) < 4102444800:
+    elif (_ts_fin := _fin(ts)) is None \
+            or not 946684800 < _ts_fin < 4102444800:
         return False
     # Future stamp (data4b audit): one 2099 print delivered,
     # then every real tick read out-of-order and the pump was
@@ -5235,7 +5284,7 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
     # tighter bound blinds the pump on an honest stream.
     try:
         stamp = ts.timestamp() if isinstance(ts, datetime) \
-            else _fin(ts)
+            else _ts_fin
         if isinstance(ts, datetime) and ts.tzinfo is None:
             stamp = ts.replace(tzinfo=timezone.utc).timestamp()
     except Exception:  # noqa: BLE001 - corrupt stamp absent

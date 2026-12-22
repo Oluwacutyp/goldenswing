@@ -178,6 +178,11 @@ def _exact_bytes(value) -> bytes | None:
 
 # The separator class _redact_forms threads between token
 # chars (perf20c prefilter below).
+_BOT_PATH_RE = re.compile(r"/bot[^/\s\"']+")
+_BOT_TOKEN_RE = re.compile(r"\bbot\d+:[A-Za-z0-9_\-]+")
+_BOT_RESPELLED_RE = re.compile(
+    r"\b\d{5,}[\s\u200b\ufeff]*:[\s\u200b\ufeff]*"
+    r"[A-Za-z0-9_\-]{20,}")
 _REDACT_SEP_RE = re.compile(
     r"[\s.\-_/\\|·•\u00ad\u034f\u061c\u180e\u200b-\u200f"
     r"\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]+")
@@ -199,14 +204,12 @@ def _redact(text, token=None) -> str:
             out = ""
         out = _exact_text(out) or ""
     out = out[:8000]     # details only; never scan megabytes
-    out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>", out)
-    out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
+    out = _BOT_PATH_RE.sub("/bot<redacted>", out)
+    out = _BOT_TOKEN_RE.sub("bot<redacted>", out)
     # Respelled token (tg6c): zero-width / whitespace / newline
     # threaded through it, or percent-encoded, is still the
     # token to anyone who copies it out of a journal.
-    out = re.sub(
-        r"\b\d{5,}[\s\u200b\ufeff]*:[\s\u200b\ufeff]*"
-        r"[A-Za-z0-9_\-]{20,}", "<redacted>", out)
+    out = _BOT_RESPELLED_RE.sub("<redacted>", out)
     exact_token = _exact_text(token)
     if exact_token:
         out = out.replace(exact_token, "<redacted>")
@@ -332,6 +335,12 @@ def _redact_forms(exact_token: str):
     return pattern, pct, tuple(blobs)
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]{0,64}>")
+# perf21b: ASCII alnum-skeleton delete table (the regex
+# [^a-z0-9] on ASCII text deletes exactly these).
+_NON_ALNUM_DELETE = {
+    c: None for c in range(128)
+    if not (48 <= c <= 57 or 97 <= c <= 122)}
 _FORMAT_CHARS_RE = re.compile(
     r"[\s\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e"
     r"\u2060-\u2064\u2066-\u206f\ufeff]+")
@@ -477,23 +486,34 @@ def _contains_secret_shallow(text, token) -> bool:
     if any(v in exact for v in variants):
         return True
     compact = _FORMAT_CHARS_RE.sub("", exact)
-    if any(v in compact for v in variants):
+    # perf21b: an identity transform's variant scan is the
+    # scan just done — most captions carry no format chars,
+    # no % and no entity, and paid all five scans anyway.
+    if compact != exact and any(
+            v in compact for v in variants):
         return True
     # Decoding layers: percent (twice — double-encoded) and
     # HTML entities, then the same variant check.
-    decoded = compact
-    for _ in range(2):
+    if "%" in compact:
+        decoded = compact
+        for _ in range(2):
+            try:
+                nxt = urllib.parse.unquote(decoded)
+            except Exception:  # noqa: BLE001 — junk encoding
+                break
+            if nxt == decoded:
+                break
+            decoded = nxt
+            if any(v in decoded for v in variants):
+                return True
+    if "&" in compact:
         try:
-            decoded = urllib.parse.unquote(decoded)
-        except Exception:  # noqa: BLE001 — junk encoding
-            break
-        if any(v in decoded for v in variants):
+            unescaped = _html.unescape(compact)
+        except Exception:  # noqa: BLE001
+            unescaped = compact
+        if unescaped != compact and any(
+                v in unescaped for v in variants):
             return True
-    try:
-        if any(v in _html.unescape(compact) for v in variants):
-            return True
-    except Exception:  # noqa: BLE001
-        pass
     # Folded + alnum-compact: fullwidth/homoglyph spellings
     # and any separator threading collapse to the token's
     # alnum skeleton.
@@ -501,8 +521,11 @@ def _contains_secret_shallow(text, token) -> bool:
     if secret.casefold() in folded:
         return True
     # HTML tags threaded through the token render away.
-    folded = re.sub(r"<[^>]{0,64}>", "", folded)
-    skeleton = re.sub(r"[^a-z0-9]", "", folded)
+    if "<" in folded:
+        folded = _HTML_TAG_RE.sub("", folded)
+    skeleton = folded.translate(_NON_ALNUM_DELETE) \
+        if folded.isascii() else re.sub(
+            r"[^a-z0-9]", "", folded)
     secret_skeleton, variant_skeletons = \
         _secret_skeletons(secret)
     if secret_skeleton and secret_skeleton in skeleton:
@@ -515,6 +538,10 @@ _ESCAPE_RE = re.compile(
     r"\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})"
     r"|x([0-9a-fA-F]{2}))")
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
+_WS_FRAG_RE = re.compile(r"[A-Za-z0-9+/=_-]+")
+_B32_BLOB_RE = re.compile(r"[A-Za-z2-7]+={0,6}")
+# Valid base32 data-length residue -> exact pad count.
+_B32_PAD_FOR = {0: 0, 2: 6, 4: 4, 5: 3, 7: 1}
 
 
 def _decoded_blob_texts(text: str, _dedupe: bool = False):
@@ -566,11 +593,17 @@ def _decoded_blob_texts(text: str, _dedupe: bool = False):
                 candidates.append(decoder(padded))
             except Exception:  # noqa: BLE001,S110 — junk blob
                 pass
-        try:
-            candidates.append(base64.b32decode(
-                blob.upper() + "=" * (-len(blob) % 8)))
-        except Exception:  # noqa: BLE001,S110 — junk blob
-            pass
+        # perf21b: base32 alphabet/length gate — a blob
+        # carrying 0/1/8/9/-/_/+// or an impossible length
+        # residue can only raise in b32decode; most caption
+        # blobs paid the exception path.
+        _b32_data = blob.rstrip("=")
+        if _B32_BLOB_RE.fullmatch(blob) and                 len(blob) - len(_b32_data) <=                 _B32_PAD_FOR.get(len(_b32_data) % 8, -1):
+            try:
+                candidates.append(base64.b32decode(
+                    blob.upper() + "=" * (-len(blob) % 8)))
+            except Exception:  # noqa: BLE001,S110 — junk blob
+                pass
         for raw in candidates:
             if raw and len(raw) <= 8192:
                 # latin-1 keeps NUL-threaded UTF-16 readable
@@ -608,8 +641,10 @@ def _contains_secret(text, token, _depth: int = 0) -> bool:
     secret_skeleton, _variants = _secret_skeletons(secret)
     atbash, shifted, bound, blob_limit = _secret_gate(secret)
     if secret_skeleton:
-        skeleton = re.sub(
-            r"[^a-z0-9]", "", _fold_secret_text(exact))
+        _folded = _fold_secret_text(exact)
+        skeleton = _folded.translate(_NON_ALNUM_DELETE) \
+            if _folded.isascii() else re.sub(
+                r"[^a-z0-9]", "", _folded)
         if atbash in skeleton:
             return True
         # Letters-only and letters+digits Caesar shapes.
@@ -1331,16 +1366,17 @@ def _headline_blocked(tokens) -> bool:
 
 def _phrase_blocked(tokens, *, anywhere: bool = True) -> bool:
     """An owner-only phrase in the token run (tg8b)."""
-    pairs = [tuple(tokens[i:i + 2])
-             for i in range(len(tokens) - 1)]
     if anywhere:
         return any(pair in _MIRROR_BLOCKED_PHRASES
-                   for pair in pairs)
-    if pairs and pairs[0] in _MIRROR_BLOCKED_PHRASES:
+                   for pair in itertools.pairwise(tokens))
+    if len(tokens) < 2:
+        return False
+    if (tokens[0], tokens[1]) in _MIRROR_BLOCKED_PHRASES:
         return True
-    return bool(len(pairs) > 1
+    return bool(len(tokens) > 2
                 and tokens[0] in _MIRROR_QUALIFIERS
-                and pairs[1] in _MIRROR_BLOCKED_PHRASES)
+                and (tokens[1], tokens[2])
+                in _MIRROR_BLOCKED_PHRASES)
 
 
 _STRONG_RE = re.compile("|".join(
@@ -1348,7 +1384,10 @@ _STRONG_RE = re.compile("|".join(
         _STRONG_SENSITIVE, key=len, reverse=True)))
 
 
+@functools.lru_cache(maxsize=8192)
 def _strong_token(token: str) -> bool:
+    # perf21b: pure verdict, caption vocabulary repeats
+    # (same shape as _blocked_token's perf17c cache).
     if token in _STRONG_BENIGN:
         return False
     for variant in _leet_variants(token):
@@ -1493,6 +1532,10 @@ _MORSE = {
     "--..": "z"}
 
 
+_SHIFT_TARGET_MAX_LEN = max(len(w) for w in _SHIFT_TARGETS)
+_ROT47_TABLE = str.maketrans({
+    chr(c): chr(33 + (c - 33 + 47) % 94)
+    for c in range(33, 127)})
 _CAESAR_TABLES = tuple(
     str.maketrans(
         "abcdefghijklmnopqrstuvwxyz",
@@ -1500,19 +1543,35 @@ _CAESAR_TABLES = tuple(
     for shift in range(1, 26))
 
 
+# perf21b: every Atbash/Caesar respelling of a shift
+# target, precomputed once — a token lands on a target
+# under some shift iff it IS one of these respellings.
+# The per-token 26 translate+lookup passes were the
+# encoded-sensitive scan's sink on honest captions.
+_SHIFTED_FORMS = frozenset(
+    form for word in _SHIFT_TARGETS
+    for form in [word.translate(_ATBASH)] + [
+        word.translate(table) for table in _CAESAR_TABLES])
+
+
 def _shifted_sensitive(tokens) -> bool:
     """Atbash / any-Caesar sensitive word (tg11b):
     ``yzozmxv`` / ``edodqfh`` read balance to anyone who
     shifts them; rot13 was the only shift judged."""
-    for token in dict.fromkeys(tokens[:2048]):
-        if not 5 <= len(token) <= 16 or not token.isalpha():
-            continue
-        if token.translate(_ATBASH) in _SHIFT_TARGETS:
-            return True
-        if any(token.translate(table) in _SHIFT_TARGETS
-               for table in _CAESAR_TABLES):
-            return True
-    return False
+    return any(
+        5 <= len(token) <= 16 and token.isalpha()
+        and token in _SHIFTED_FORMS
+        for token in dict.fromkeys(tokens[:2048]))
+
+
+_HEX0X_SEQ_RE = re.compile(
+    r"(?:0x[0-9a-fA-F]{2}[\s,:;-]*){4,}")
+_HEX0X_PAIR_RE = re.compile(r"0x([0-9a-fA-F]{2})")
+_HEX_SEQ_RE = re.compile(
+    r"(?:[0-9a-fA-F]{2}[\s,:;-]){3,}[0-9a-fA-F]{2}")
+_HEX_PAIR_RE = re.compile(r"[0-9a-fA-F]{2}")
+_QP_SEQ_RE = re.compile(r"(?:=[0-9a-fA-F]{2}){4,}")
+_QP_PAIR_RE = re.compile(r"=([0-9a-fA-F]{2})")
 
 
 def _byte_sequence_sensitive(text: str) -> bool:
@@ -1520,18 +1579,16 @@ def _byte_sequence_sensitive(text: str) -> bool:
     ``62 61 6c …``, ``62:61:…``, ``0x62…`` and ``=62=61…``
     decode to balance while tokenising into harmless pairs."""
     sequences = []
-    for match in re.finditer(
-            r"(?:0x[0-9a-fA-F]{2}[\s,:;-]*){4,}", text):
-        sequences.append(re.findall(
-            r"0x([0-9a-fA-F]{2})", match.group()))
-    for match in re.finditer(
-            r"(?:[0-9a-fA-F]{2}[\s,:;-]){3,}[0-9a-fA-F]{2}",
-            text):
-        sequences.append(re.findall(
-            r"[0-9a-fA-F]{2}", match.group()))
-    for match in re.finditer(r"(?:=[0-9a-fA-F]{2}){4,}", text):
-        sequences.append(re.findall(
-            r"=([0-9a-fA-F]{2})", match.group()))
+    if "0x" in text:
+        for match in _HEX0X_SEQ_RE.finditer(text):
+            sequences.append(_HEX0X_PAIR_RE.findall(
+                match.group()))
+    for match in _HEX_SEQ_RE.finditer(text):
+        sequences.append(_HEX_PAIR_RE.findall(match.group()))
+    if "=" in text:
+        for match in _QP_SEQ_RE.finditer(text):
+            sequences.append(_QP_PAIR_RE.findall(
+                match.group()))
     for pairs in sequences[:32]:
         try:
             decoded = bytes(
@@ -1546,11 +1603,15 @@ def _byte_sequence_sensitive(text: str) -> bool:
     return False
 
 
+_MORSE_RE = re.compile(r"(?:[.-]{1,4}[ /]){3,}[.-]{1,4}")
+
+
 def _morse_sensitive(text: str) -> bool:
     """Morse sensitive word (tg11b): ``-... .- .-.. …`` is
     balance to the recipient who reads it."""
-    for match in re.finditer(
-            r"(?:[.-]{1,4}[ /]){3,}[.-]{1,4}", text):
+    if "-" not in text and "." not in text:
+        return False
+    for match in _MORSE_RE.finditer(text):
         letters = "".join(
             _MORSE.get(part, "")
             for part in re.split(r"[ /]+", match.group())
@@ -1604,13 +1665,15 @@ def _encoded_sensitive_blocked(text: str, _depth: int = 0) -> bool:
     # ROT47 token-level exact landing only: whole-text
     # ROT47 of honest long prose gibberish-collides with a
     # strong substring by chance.
-    for token in text.split()[:2048]:
-        if not 5 <= len(token) <= 32:
+    _split_tokens = text.split()
+    for token in _split_tokens[:2048]:
+        # perf21b: ROT47 preserves length and the targets
+        # cap at _SHIFT_TARGET_MAX_LEN; translate is the
+        # exact per-char map in C.
+        if not 5 <= len(token) <= _SHIFT_TARGET_MAX_LEN:
             continue
-        decoded = "".join(
-            chr(33 + (ord(ch) - 33 + 47) % 94)
-            if "!" <= ch <= "~" else ch for ch in token)
-        if decoded.lower() in _SHIFT_TARGETS:
+        if token.translate(_ROT47_TABLE).lower() \
+                in _SHIFT_TARGETS:
             return True
     # Whitespace-threaded blob (tg11b): ``YmFsYW5j ZSA1MDAw``
     # is one base64 word split for the reader; joining
@@ -1618,23 +1681,40 @@ def _encoded_sensitive_blocked(text: str, _depth: int = 0) -> bool:
     # decoded layer must still read as sensitive words.
     # Token windows, never a backtracking regex over a long
     # blob token (an 11MB photo caption scan went quadratic).
-    _ws_tokens = text.split()[:512]
+    _ws_tokens = _split_tokens[:512]
+    # perf21b: fragment validity/flags once per fragment —
+    # each window re-ran the fullmatch and four any() scans
+    # over the joined text for up to four windows.
+    _ws_facts = [
+        (2 <= len(f) <= 4096
+         and _WS_FRAG_RE.fullmatch(f) is not None,
+         any(ch.isdigit() for ch in f),
+         any(ch.isupper() for ch in f),
+         any(ch.islower() for ch in f),
+         any(ch in "+/=" for ch in f))
+        for f in _ws_tokens]
     for _start in range(len(_ws_tokens)):
         joined = ""
-        for _frag in _ws_tokens[_start:_start + 4]:
-            if len(_frag) < 2 or len(_frag) > 4096 or not re.fullmatch(
-                    r"[A-Za-z0-9+/=_-]+", _frag):
+        _digit = _upper = _lower = _punct = False
+        for _off in range(4):
+            _idx = _start + _off
+            if _idx >= len(_ws_tokens):
                 break
-            joined += _frag
+            _valid, _d, _u, _l, _pn = _ws_facts[_idx]
+            if not _valid:
+                break
+            joined += _ws_tokens[_idx]
+            _digit = _digit or _d
+            _upper = _upper or _u
+            _lower = _lower or _l
+            _punct = _punct or _pn
             if len(joined) < 12 or len(joined) > 8192:
                 continue
             # Blob-like only: honest prose words joined decode
             # to junk; a split base64 word carries digits and
             # mixed case / blob punctuation.
-            if not any(ch.isdigit() for ch in joined) or not (
-                    any(ch.isupper() for ch in joined)
-                    and any(ch.islower() for ch in joined)
-                    or any(ch in "+/=" for ch in joined)):
+            if not _digit or not (
+                    _upper and _lower or _punct):
                 continue
             for decoded in _decoded_blob_texts(
                     joined, _dedupe=True):

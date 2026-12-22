@@ -95,6 +95,13 @@ _LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
          "7": "t", "8": "b", "@": "a", "$": "s"}
 
 
+#: perf21c: _canon is a pure function of the stored text and
+#: the separators flag; on_tick re-canonicalised the same
+#: playbook/flag words every tick.  Bounded cache keyed on
+#: the exact plain text; a miss computes the fold whole.
+_CANON_CACHE: dict = {}
+
+
 def _canon(value, *, separators: bool = True) -> str:
     """One canonical identity spelling (exec7c): NFKD,
     format/combining chars stripped, homoglyphs and leet
@@ -107,7 +114,14 @@ def _canon(value, *, separators: bool = True) -> str:
     identity."""
     if not isinstance(value, str):
         return ""
-    current = unicodedata.normalize("NFKD", str.__str__(value))
+    _plain = str.__str__(value)
+    _cache_key = (_plain, bool(separators)) \
+        if len(_plain) <= 256 else None
+    if _cache_key is not None:
+        _cached = _CANON_CACHE.get(_cache_key)
+        if _cached is not None:
+            return _cached
+    current = unicodedata.normalize("NFKD", _plain)
     # Fixpoint over the WHOLE transform (battery53, same
     # shape as entry_gates._canon_text): a leet fold can put
     # a neighbour in word position ("S1@T1") AND separator
@@ -144,8 +158,16 @@ def _canon(value, *, separators: bool = True) -> str:
         # i/l are one letter in identity space (exec9c).
         folded = "".join(kept).casefold().replace("i", "l")
         if folded == current:
+            if _cache_key is not None:
+                if len(_CANON_CACHE) >= 4096:
+                    _CANON_CACHE.clear()
+                _CANON_CACHE[_cache_key] = folded
             return folded
         current = folded
+    if _cache_key is not None:
+        if len(_CANON_CACHE) >= 4096:
+            _CANON_CACHE.clear()
+        _CANON_CACHE[_cache_key] = current
     return current
 
 

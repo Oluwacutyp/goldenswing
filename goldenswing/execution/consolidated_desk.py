@@ -260,6 +260,11 @@ def _canon_label(v) -> str:
     v = _exact_str(v)
     if v is None or len(v) > 1024:
         return ""  # huge label: no identity, no normalize flood
+    # perf21c ASCII fast path: NFKD/NFKC identity, no
+    # confusable or Cf/Mn/Me char, casefold is lower.
+    if v.isascii():
+        return "".join(ch for ch in v.lower()
+                       if ch.isalnum() or ch == "_")
     text = unicodedata.normalize("NFKD", v).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
@@ -275,6 +280,10 @@ def _visible_text(v) -> str:
     v = _exact_str(v)
     if v is None:
         return ""
+    # perf21c ASCII fast path: NFKC identity, no confusable
+    # or Cf/Mn/Me char exists in ASCII.
+    if v.isascii():
+        return v[:8192].strip()
     text = unicodedata.normalize("NFKC", v[:8192]).translate(
         _CONFUSABLES)
     text = "".join(

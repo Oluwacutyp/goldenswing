@@ -115,6 +115,13 @@ def _leet_fold_once(decomposed: str) -> str:
     return "".join(out)
 
 
+#: perf21c: _canon_text is a pure function of the stored
+#: text; fingerprint/session checks re-canonicalised the
+#: same playbook/session words per candidate.  Bounded
+#: cache keyed on the exact plain text.
+_CANON_TEXT_CACHE: dict = {}
+
+
 def _canon_text(text: str) -> str:
     """One canonical identity spelling (exec7c): NFKD, format
     chars (zero-width, word joiner, soft hyphen, bidi
@@ -130,7 +137,13 @@ def _canon_text(text: str) -> str:
     # the check side — same-thesis revalidation (Step 17)
     # refused as a stranger.  Each pass only removes chars
     # or folds leet/i to letters, so this terminates.
-    current = unicodedata.normalize("NFKD", str.__str__(text))
+    _plain = str.__str__(text)
+    _cache_key = _plain if len(_plain) <= 256 else None
+    if _cache_key is not None:
+        _cached = _CANON_TEXT_CACHE.get(_cache_key)
+        if _cached is not None:
+            return _cached
+    current = unicodedata.normalize("NFKD", _plain)
     for _pass in range(8):
         decomposed = _leet_fold(current)
         kept = []
@@ -145,8 +158,16 @@ def _canon_text(text: str) -> str:
         # "fa1se"/"hot_sca1p" leet for false/hot_scalp).
         folded = "".join(kept).casefold().replace("i", "l")
         if folded == current:
+            if _cache_key is not None:
+                if len(_CANON_TEXT_CACHE) >= 4096:
+                    _CANON_TEXT_CACHE.clear()
+                _CANON_TEXT_CACHE[_cache_key] = folded
             return folded
         current = folded
+    if _cache_key is not None:
+        if len(_CANON_TEXT_CACHE) >= 4096:
+            _CANON_TEXT_CACHE.clear()
+        _CANON_TEXT_CACHE[_cache_key] = current
     return current
 
 

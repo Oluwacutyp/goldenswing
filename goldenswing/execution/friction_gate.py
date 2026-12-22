@@ -251,17 +251,69 @@ _SECRET_FOLD = str.maketrans({
 })
 
 
+#: perf21c sufficient secret-free condition for _SECRET_RE:
+#: every keyword alternative contains one of these substrings
+#: (case-insensitively, after the fold — ASCII text folds to
+#: itself), and every bare-blob alternative needs a
+#: whitespace token of 12+ chars.  Text proven free here is
+#: its own scrub; anything else runs the full regex.
+_SECRET_TRIGGERS = (
+    "mnemonic", "seed", "recovery", "wallet", "passphrase",
+    "pass phrase", "pass_phrase", "pass-phrase", "eyj", "sk",
+    "ghp", "github", "akia", "authorization", "bearer",
+    "basic", "api", "access", "refresh", "auth", "client",
+    "private", "secret", "aws", "session", "cookie", "otp",
+    "pin", "credential", "passwd", "password", "token",
+    "one time", "one_time", "one-time", "onetime")
+
+
+def _secret_free(text: str) -> bool:
+    if not text.isascii():
+        return False
+    lower = text.lower()
+    for trigger in _SECRET_TRIGGERS:
+        if trigger in lower:
+            return False
+    # Bare-blob legs: padded base64 needs "=", the mixed
+    # segment needs 20+ chars with digit+letter (the regex
+    # is case-insensitive, so its [A-Z]/[a-z] lookaheads
+    # both read any letter), hex needs 32 hex chars, the
+    # token segment 40+ chars.  A token meeting none of
+    # those shapes ("invalidation") cannot carry a blob.
+    for tok in text.split():
+        if len(tok) < 12:
+            continue
+        if "=" in tok or len(tok) >= 40:
+            return False
+        if len(tok) >= 32:
+            _run = 0
+            for c in tok:
+                _run = _run + 1 if c in \
+                    "0123456789abcdefABCDEF" else 0
+                if _run >= 32:
+                    return False
+        if len(tok) >= 20 \
+                and any(c.isdigit() for c in tok) \
+                and any(c.isalpha() for c in tok):
+            return False
+    return True
+
+
 def _scrub_text(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD) -> str:
     """Secret-shaped substrings never ride a journaled
     reason/detail/label (geo9/10/11): a forged detail or
     extension source carrying a credential shape is
     redacted, the verdict itself unchanged."""
+    if _secret_free(text):
+        return text
     return _re.sub("[redacted]", text.translate(_fold))
 
 
 def _has_secret(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD) -> bool:
+    if _secret_free(text):
+        return False
     return _re.search(text.translate(_fold)) is not None
 
 
@@ -275,19 +327,41 @@ _DISSENT_RE = re.compile(
     r"\bthesis\s+(?:dead|broken|invalid)\b)")
 
 
+#: perf21c sufficient dissent-free condition for
+#: _DISSENT_RE: every alternative contains one of these
+#: substrings case-insensitively (the bare "no" leg needs a
+#: verdict/gate word beside it, itself a trigger).
+_DISSENT_TRIGGERS = (
+    "verdict", "decision", "outcome", "result", "status",
+    "approval", "gate", "refus", "reject", "denied", "deny",
+    "blocked", "failed", "skip", "expired", "cancel",
+    "invalidated", "stale", "void", "superseded",
+    "abandoned", "thesis", "no order", "no trade",
+    "no-trade", "no_trade", "do not trade")
+
+
 def _dissent_text(text, _re=_DISSENT_RE) -> bool:
     """A verdict/decision dissent riding a label/detail
     (geo10): "verdict: refused" beside a pass, or a
     "census refuse" extension source, is a second verdict
     contradicting the first — fail closed."""
-    return isinstance(text, str) \
-        and _re.search(str.__str__(text)) is not None
+    if not isinstance(text, str):
+        return False
+    plain = str.__str__(text)
+    lower = plain.lower()
+    if all(trigger not in lower
+           for trigger in _DISSENT_TRIGGERS):
+        return False
+    return _re.search(plain) is not None
 
 
 def _exact_typed(value) -> bool:
     """An exact-typed number whose float64 reading can round
     across a floor (geo10): Fraction, Decimal, or a numpy
     longdouble wider than float64."""
+    # perf21c: exact plain shapes are never exact-typed.
+    if type(value) in (float, int, bool, str, type(None)):
+        return False
     if isinstance(value, (Fraction, Decimal)):
         return True
     return type(value).__module__ == "numpy" \
@@ -426,6 +500,16 @@ def _finite(value) -> float | None:
     subclass claiming a tame spread while storing a wide one
     converts through the base class; a custom ``numbers.Real``
     registration has no stored value and is refused."""
+    # perf21c exact-type fast path (subclasses and dress
+    # keep the stored-value path below).
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if type(value) is int:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     if type(value) is Decimal:
         # Exact Decimal is the sizing path's own number shape
         # (exec9c, the tick-tier precedent): refusing it

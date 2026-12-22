@@ -153,6 +153,16 @@ def _exact_f(value):
     never a numeric string, finite — else absent.  For the
     fields that vote or denominate R (confluence score,
     room_r), coercion fabricates evidence."""
+    # perf21c exact-type fast path (subclasses keep the
+    # stored-value read below).
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if type(value) is int:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
@@ -172,6 +182,10 @@ _PRICE_MAX = 1e7
 
 
 def _price_f(value):
+    # perf21c exact-float fast path.
+    if type(value) is float:
+        return value if _PRICE_MIN <= value <= _PRICE_MAX \
+            else None
     out = _exact_f(value)
     return out if out is not None \
         and _PRICE_MIN <= out <= _PRICE_MAX else None
@@ -619,7 +633,27 @@ def _blob_is_secret(token: str, _depth=0) -> bool:
     return False
 
 
+#: perf21c: _redact_secrets is a pure function of the exact
+#: text and the verdict path runs it ~84x per judgment over
+#: mostly repeating keys/labels/notes.  Bounded cache; a miss
+#: computes the original redaction whole.
+_REDACT_CACHE: dict = {}
+
+
 def _redact_secrets(text: str) -> str:
+    if type(text) is str and len(text) <= 512:
+        cached = _REDACT_CACHE.get(text)
+        if cached is not None:
+            return cached
+        out = _redact_secrets_uncached(text)
+        if len(_REDACT_CACHE) >= 8192:
+            _REDACT_CACHE.clear()
+        _REDACT_CACHE[text] = out
+        return out
+    return _redact_secrets_uncached(text)
+
+
+def _redact_secrets_uncached(text: str) -> str:
     text = _decode_encoded(text).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
@@ -658,6 +692,17 @@ def _canon_label(value) -> str:
     value = _exact_str(value)
     if value is None:
         return ""
+    # perf21c ASCII fast path: no decode trigger (%/&/\\),
+    # NFKD/NFKC are identity on ASCII, no confusable or
+    # Cf/Mn/Me char exists there, casefold is lower — the
+    # fold is exactly the lowercase alphanumeric core (with
+    # the same oversized-core refusal below).
+    if value.isascii() and "%" not in value \
+            and "&" not in value and "\\" not in value:
+        core = "".join(ch for ch in value if ch.isalnum())
+        if len(value) > 4096 and len(core) > 4096:
+            return ""
+        return core.lower()
     if len(value) <= 16384:
         value = _decode_encoded(value)
     if len(value) > 4096:
@@ -1311,8 +1356,18 @@ def _clean_bars(bars) -> list[dict]:
     at most the presentation window.  A hand-built
     structure journaled 1e308/-5/NaN bars and an impossible
     high<low candle rode the measured chart (judge7a)."""
-    rows = _seq_items(bars, 1000) if isinstance(
-        bars, (list, tuple)) else None
+    # perf21c: an exact list of exact dicts with exact str
+    # keys snapshots to itself row by row (_dict is the
+    # identity there) — skip the copies.  Any other shape
+    # keeps the stored-storage read.
+    _exact_rows = type(bars) is list \
+        and list.__len__(bars) <= 1000 and all(
+            type(row) is not dict
+            or all(type(k) is str for k in row)
+            for row in bars)
+    rows = bars if _exact_rows else (
+        _seq_items(bars, 1000) if isinstance(
+            bars, (list, tuple)) else None)
     if rows is None:
         return []
     out = []
@@ -1321,7 +1376,8 @@ def _clean_bars(bars) -> list[dict]:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        row = _dict(row)
+        if not _exact_rows:
+            row = _dict(row)
         stamp = row.get("t")
         if isinstance(stamp, bool) or not isinstance(
                 stamp, (str, int)):
@@ -1357,6 +1413,56 @@ def _clean_bars(bars) -> list[dict]:
     return out[-CHART_BARS:]
 
 
+def _chart_bars_fast(frame):
+    """perf21c exact-frame path for _chart_bars, or None to
+    fall back: an exact pandas DataFrame whose OHLC columns
+    are unique float64/int64 — iterrows upcasts those to the
+    same float64 values to_numpy(dtype=float) reads, so the
+    bars are byte-identical without 12 Series constructions.
+    Any other shape (subclass, duplicate/object/bool/wide
+    columns, a fake frame) keeps the original iterrows read."""
+    try:
+        import pandas as _pd
+        if type(frame) is not _pd.DataFrame:
+            return None
+        columns = list(frame.columns)
+        if any(columns.count(k) != 1 for k in
+               ("open", "high", "low", "close")):
+            return None
+        cols = []
+        for k in ("open", "high", "low", "close"):
+            series = frame[k]
+            if series.dtype.kind not in "fi" \
+                    or series.dtype.itemsize != 8:
+                return None
+            cols.append(series.to_numpy(dtype=float)[-CHART_BARS:])
+        index = list(frame.index[-CHART_BARS:])
+        out = []
+        for pos, idx in enumerate(index):
+            stamp = (idx.isoformat() if hasattr(idx, "isoformat")
+                     else pos)
+            if not isinstance(stamp, (str, int)) \
+                    or isinstance(stamp, bool):
+                stamp = pos
+            prices = [_price_f(col[pos]) for col in cols]
+            if any(v is None for v in prices):
+                continue
+            if not (prices[2] <= prices[0] <= prices[1]
+                    and prices[2] <= prices[3] <= prices[1]):
+                continue
+            out.append({
+                "t": stamp[:64] if isinstance(stamp, str)
+                else stamp,
+                "o": round(prices[0], 2),
+                "h": round(prices[1], 2),
+                "l": round(prices[2], 2),
+                "c": round(prices[3], 2),
+            })
+        return _clean_bars(out)
+    except (Exception, SystemExit):  # noqa: BLE001
+        return None
+
+
 def _chart_bars(frame) -> list[dict]:
     """The entry-clock frame's recent candles as plain data
     (most recent last): time, open, high, low, close.  The
@@ -1364,6 +1470,9 @@ def _chart_bars(frame) -> list[dict]:
     the computed numbers.  [] when there is no frame."""
     if frame is None:
         return []
+    fast = _chart_bars_fast(frame)
+    if fast is not None:
+        return fast
     try:
         tail = frame.tail(CHART_BARS)
         out = []

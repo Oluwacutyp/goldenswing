@@ -23,6 +23,8 @@ proves the guard catches it; the honest tree passes.
 from __future__ import annotations
 
 import ast
+import base64
+import bisect
 import functools
 import html
 import importlib.util
@@ -89,11 +91,14 @@ _GAP = (r"(?:[\(\[]?(?:" + _GAP_ADJ + r")(?:-[a-z]+)?"
         r"[\)\]]?" + _SEP + r")")
 
 
+_SPELLED_SPLIT_RE = re.compile(r"[\s-]+")
+
+
 def _spelled_value(words: str):
     total = current = 0
     seen = False
-    parts = [w for w in re.split(
-        r"[\s-]+", words.lower().strip(" -")) if w]
+    parts = [w for w in _SPELLED_SPLIT_RE.split(
+        words.lower().strip(" -")) if w]
     if len(parts) == 1 and parts[0] in _ORDINALS:
         return None
     for w in parts:
@@ -142,6 +147,30 @@ def _roman_value(token: str):
     return total if canon == token else None
 
 
+# perf21b: claim patterns precompiled once — the guard
+# rebuilt/re-hashed them per token, per noun occurrence,
+# per surface file (stale scan was the battery's sink).
+_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_PLAIN_DIGITS_RE = re.compile(r"[0-9][0-9,]*")
+_APPROX_RE = re.compile(r"[~\u2248](.+)")
+_DRESSED_RE = re.compile(r"(.+?)(?:\+|ish)", re.IGNORECASE)
+_SCI_RE = re.compile(
+    r"([0-9]+(?:\.[0-9]+)?)[eE]([+-]?[0-9]+)")
+_RADIX_RE = re.compile(
+    r"0[xX]([0-9a-fA-F]+)|0[bB]([01]+)|0[oO]([0-7]+)")
+_FRAC_RE = re.compile(r"([0-9][0-9,]*)/([0-9][0-9,]*)")
+_APOS_RE = re.compile(r"[0-9]{1,3}(?:'[0-9]{3})+")
+_MIXED_DIGIT_RE = re.compile(
+    r"([0-9]+)-(" + "|".join(_ONES) + r")", re.IGNORECASE)
+_ARITH_RE = re.compile(r"([0-9]+)([+\-*xX])([0-9]+)")
+_B64_RE = re.compile(r"[A-Za-z0-9+/]{2,}={0,2}")
+_DIGITS_ONLY_RE = re.compile(r"[0-9]+")
+_FINAL_DIGIT_RE = re.compile(
+    r"\+?([0-9][0-9,_]*?)(?:\.([0-9]+))?"
+    r"(?:st|nd|rd|th)?", re.IGNORECASE)
+_ORDINAL_END_RE = re.compile(r"(?:st|nd|rd|th)$", re.IGNORECASE)
+
+
 def _digit_claim(raw: str):
     """(value, respelled) for a digit-shaped token, else None.
 
@@ -152,63 +181,61 @@ def _digit_claim(raw: str):
     a plain count are presentation, not respelling."""
     # Markdown link first: wrapper stripping would eat its
     # brackets and leave a non-count (census9c).
-    link = re.fullmatch(
-        r"\[([^\]]+)\]\([^)]*\)",
-        unicodedata.normalize(
-            "NFKC", raw.strip().translate(_INVISIBLE)))
+    # perf21b: ASCII is NFKC/invisible-translate identity.
+    _stripped = raw.strip()
+    link = _LINK_RE.fullmatch(
+        _stripped if _stripped.isascii()
+        else unicodedata.normalize(
+            "NFKC", _stripped.translate(_INVISIBLE)))
     if link:
         return _digit_claim(link.group(1))
     token = raw.strip(
         "(*`_\"'[]{}<>).;:!?\u201c\u201d\u2018\u2019")
     if not token:
         return None
-    cleaned = unicodedata.normalize(
-        "NFKC", token.translate(_INVISIBLE))
-    if re.fullmatch(r"[0-9][0-9,]*", cleaned):
+    cleaned = token if token.isascii() else \
+        unicodedata.normalize(
+            "NFKC", token.translate(_INVISIBLE))
+    if _PLAIN_DIGITS_RE.fullmatch(cleaned):
         return int(cleaned.replace(",", "")), raw != cleaned \
             and token != cleaned
     # Census9c respellings: markdown link, approx/at-least/
     # -ish dressing, scientific, hex/binary/octal, fraction,
     # apostrophe grouping and mixed digit-spelled forms are
     # the same count in a costume, never an honest count.
-    approx = re.fullmatch(r"[~\u2248](.+)", cleaned)
+    approx = _APPROX_RE.fullmatch(cleaned)
     if approx:
         inner = _digit_claim(approx.group(1))
         return (inner[0], True) if inner else None
-    dressed = re.fullmatch(r"(.+?)(?:\+|ish)", cleaned,
-                           re.IGNORECASE)
-    if dressed and _digit_claim(dressed.group(1)) is not None:
-        return _digit_claim(dressed.group(1))[0], True
-    sci = re.fullmatch(
-        r"([0-9]+(?:\.[0-9]+)?)[eE]([+-]?[0-9]+)", cleaned)
+    dressed = _DRESSED_RE.fullmatch(cleaned)
+    if dressed:
+        _inner = _digit_claim(dressed.group(1))
+        if _inner is not None:
+            return _inner[0], True
+    sci = _SCI_RE.fullmatch(cleaned)
     if sci:
         exp = int(sci.group(2))
         if abs(exp) > 18:
             return (10 ** 19 if exp > 0 else 0), True
         return float(sci.group(1)) * 10 ** exp, True
-    radix = re.fullmatch(r"0[xX]([0-9a-fA-F]+)"
-                         r"|0[bB]([01]+)|0[oO]([0-7]+)", cleaned)
+    radix = _RADIX_RE.fullmatch(cleaned)
     if radix:
         for group, base in ((1, 16), (2, 2), (3, 8)):
             if radix.group(group):
                 return int(radix.group(group), base), True
-    frac = re.fullmatch(r"([0-9][0-9,]*)/([0-9][0-9,]*)",
-                        cleaned)
+    frac = _FRAC_RE.fullmatch(cleaned)
     if frac and int(frac.group(2).replace(",", "")):
         return (int(frac.group(1).replace(",", ""))
                 / int(frac.group(2).replace(",", ""))), True
-    if re.fullmatch(r"[0-9]{1,3}(?:'[0-9]{3})+", cleaned):
+    if _APOS_RE.fullmatch(cleaned):
         return int(cleaned.replace("'", "")), True
-    mixed = re.fullmatch(
-        r"([0-9]+)-(" + "|".join(_ONES) + r")", cleaned,
-        re.IGNORECASE)
+    mixed = _MIXED_DIGIT_RE.fullmatch(cleaned)
     if mixed:
         return (int(mixed.group(1))
                 + _ONES[mixed.group(2).lower()]), True
     # Arithmetic dress (census11c): "31+108 / 139-108 /
     # 31*1 playbooks" is a count computed in costume.
-    arith = re.fullmatch(
-        r"([0-9]+)([+\-*xX])([0-9]+)", cleaned)
+    arith = _ARITH_RE.fullmatch(cleaned)
     if arith:
         a, b = int(arith.group(1)), int(arith.group(3))
         op = arith.group(2)
@@ -219,9 +246,8 @@ def _digit_claim(raw: str):
     # 31 in a costume; only a token decoding to plain digits
     # counts, so ordinary words ending in "=" stay prose.
     # Unpadded dress (census11c): "MzE" decodes the same.
-    if re.fullmatch(r"[A-Za-z0-9+/]{2,}={0,2}", cleaned) \
+    if _B64_RE.fullmatch(cleaned) \
             and len(cleaned.rstrip("=")) % 4 != 1:
-        import base64
 
         try:
             padded = cleaned.rstrip("=")
@@ -230,18 +256,16 @@ def _digit_claim(raw: str):
                 padded, validate=True).decode("ascii")
         except Exception:  # noqa: BLE001
             decoded = ""
-        if re.fullmatch(r"[0-9]+", decoded):
+        if _DIGITS_ONLY_RE.fullmatch(decoded):
             return int(decoded), True
-    digits = "".join(
+    # perf21b: ASCII digits map to themselves.
+    digits = cleaned if cleaned.isascii() else "".join(
         str(unicodedata.digit(c)) if c.isdigit() else c
         for c in cleaned)
-    m = re.fullmatch(
-        r"\+?([0-9][0-9,_]*?)(?:\.([0-9]+))?"
-        r"(?:st|nd|rd|th)?", digits, re.IGNORECASE)
+    m = _FINAL_DIGIT_RE.fullmatch(digits)
     if m and (digits != cleaned or cleaned != token
               or any(c in cleaned for c in "+_.")
-              or re.search(r"(?:st|nd|rd|th)$", cleaned,
-                           re.IGNORECASE)):
+              or _ORDINAL_END_RE.search(cleaned)):
         value = int(m.group(1).replace(",", "").replace("_", ""))
         if m.group(2) and int(m.group(2)):
             return value + int(m.group(2)) / 10 ** len(
@@ -250,6 +274,7 @@ def _digit_claim(raw: str):
     return None
 
 
+@functools.lru_cache(maxsize=128)
 def _noun_pattern(noun: str):
     # A respelled noun is the same noun (census9c/10c):
     # zero-width or a hyphen between its letters
@@ -261,6 +286,11 @@ def _noun_pattern(noun: str):
     return r"(?<![A-Za-z])" + r"[\u200b\u200c\u200d\ufeff-]?".join(
         re.escape(c) if c != " " else r"\s+"
         for c in noun) + plural_dress + r"(?![A-Za-z])"
+
+
+@functools.lru_cache(maxsize=128)
+def _noun_re(noun: str):
+    return re.compile(_noun_pattern(noun), re.IGNORECASE)
 
 
 _SMALL_CAPS = str.maketrans({
@@ -275,44 +305,70 @@ _SMALL_CAPS = str.maketrans({
     "\u1d22": "z"})
 
 
+_PCT_U_RE = re.compile(r"%u([0-9a-fA-F]{4})")
+_PCT_RE = re.compile(r"%([0-9a-fA-F]{2})")
+_ESC_BIG_U_RE = re.compile(r"\\U([0-9a-fA-F]{8})")
+_ESC_U_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_ESC_X_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+_SPACED_LETTER_RE = re.compile(r"\b(?:[A-Za-z] ){4,}[A-Za-z]\b")
+
+
 @functools.lru_cache(maxsize=64)
 def _normalized(text: str):
     # HTML entities, fullwidth and invisible characters fold
     # to the claim a reader (or renderer) sees (census9c);
     # percent-encoding, literal \\u/\\x escapes and small
     # caps are the same dressing (census10c).
-    text = html.unescape(text)
+    # perf21b: every stage is guarded by its exact trigger
+    # literal — a stage whose trigger is absent is the
+    # identity, so plain surfaces return the SAME string
+    # and callers skip the duplicate second claim pass.
+    if "&" in text:
+        text = html.unescape(text)
     # Double-encoded dress (census11c): "%2531" is "%31" is
     # "31"; percent decoding iterates to the reader's text.
-    for _ in range(3):
-        decoded = re.sub(
-            r"%u([0-9a-fA-F]{4})",
+    if "%" in text:
+        for _ in range(3):
+            decoded = text
+            if "%u" in decoded:
+                decoded = _PCT_U_RE.sub(
+                    lambda m: chr(int(m.group(1), 16)), decoded)
+            decoded = _PCT_RE.sub(
+                lambda m: chr(int(m.group(1), 16)), decoded)
+            if decoded == text:
+                break
+            text = decoded
+    if "\\U" in text:
+        text = _ESC_BIG_U_RE.sub(
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
+            text)
+    if "\\u" in text:
+        text = _ESC_U_RE.sub(
             lambda m: chr(int(m.group(1), 16)), text)
-        decoded = re.sub(
-            r"%([0-9a-fA-F]{2})",
-            lambda m: chr(int(m.group(1), 16)), decoded)
-        if decoded == text:
-            break
-        text = decoded
-    text = re.sub(
-        r"\\U([0-9a-fA-F]{8})",
-        lambda m: chr(int(m.group(1), 16))
-        if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
-        text)
-    text = re.sub(
-        r"\\u([0-9a-fA-F]{4})",
-        lambda m: chr(int(m.group(1), 16)), text)
-    text = re.sub(
-        r"\\x([0-9a-fA-F]{2})",
-        lambda m: chr(int(m.group(1), 16)), text)
+    if "\\x" in text:
+        text = _ESC_X_RE.sub(
+            lambda m: chr(int(m.group(1), 16)), text)
     # Spaced-letter noun (census11c): "p l a y b o o k s"
     # is the noun with a space between every letter.
-    text = re.sub(
-        r"\b(?:[A-Za-z] ){4,}[A-Za-z]\b",
-        lambda m: m.group(0).replace(" ", ""), text)
+    if _SPACED_LETTER_RE.search(text):
+        text = _SPACED_LETTER_RE.sub(
+            lambda m: m.group(0).replace(" ", ""), text)
+    if text.isascii():
+        # NFKC + invisible/small-caps translates are the
+        # identity on ASCII (perf21b).
+        return text
     return unicodedata.normalize(
         "NFKC", text.translate(_INVISIBLE)).translate(
         _SMALL_CAPS)
+
+
+def _variants(text):
+    """(text,) or (text, normalized): when normalization is
+    the identity the second claim pass would re-find the
+    exact same claims and merge-dedupe them (perf21b)."""
+    norm = _normalized(text)
+    return (text,) if norm == text else (text, norm)
 
 
 def _merge_claims(*claim_lists):
@@ -325,20 +381,44 @@ def _merge_claims(*claim_lists):
     return merged
 
 
+# perf21b: tail/head claim patterns are noun-independent
+# constants; they were rebuilt + re-hashed per occurrence.
+_GAP_CLAIM_RE = re.compile(
+    r"([^\s]+?)" + _SEP + _GAP + r"{1,4}$", re.IGNORECASE)
+_TOKEN_CLAIM_RE = re.compile(r"([^\s]+?)(?:" + _SEP + r")?$")
+_MIXED_CLAIM_RE = re.compile(
+    r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)"
+    r"([0-9]+)(?:" + _SEP + _GAP + r"{0,4})?$",
+    re.IGNORECASE)
+_SPELLED_CLAIM_RE = re.compile(
+    r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)"
+    r"(?:" + _GAP + r"{0,4})?$", re.IGNORECASE)
+_ROMAN_CLAIM_RE = re.compile(
+    r"\b([IVXLCDM]{2,}|[ivxlcdm]{3,})"
+    r"(?:" + _SEP + _GAP + r"{0,4})?$")
+_AFTER_SEP_RE = re.compile(
+    r"\s*(?:(?:->|=>|\u2192)\s*|[:=\u2014-]\s*|"
+    r"\(\s*(?:total\s*)?|[\[\{]\s*|#\s*|"
+    r"(?:numbering|totaling|totalling|counting|"
+    r"total|count|number)\s*:?\s+|"
+    r"in\s+total\s*:?\s+|(?=[0-9]))", re.IGNORECASE)
+_AFTER_TOKEN_RE = re.compile(r"([^\s,;)]+)")
+_AFTER_SPELLED_RE = re.compile(
+    r"((?:" + _NUM_WORD + r")"
+    r"(?:[\s-]+(?:" + _NUM_WORD + r"))*)", re.IGNORECASE)
+_AFTER_ROMAN_RE = re.compile(r"([IVXLCDM]{2,}|[ivxlcdm]{3,})\b")
+
+
 def _claims_before_once(text: str, noun: str):
     claims = []
-    for m in re.finditer(_noun_pattern(noun), text,
-                         re.IGNORECASE):
+    for m in _noun_re(noun).finditer(text):
         tail = text[max(0, m.start() - 120):m.start()]
         # Direct claim, then the same claim behind gap
         # adjectives ("31 live playbooks", census9c/10c).
         # The separator is optional: "31playbooks" is glued,
         # not absent.
-        gap = re.search(
-            r"([^\s]+?)" + _SEP + _GAP + r"{1,4}$",
-            tail, re.IGNORECASE)
-        token = re.search(
-            r"([^\s]+?)(?:" + _SEP + r")?$", tail)
+        gap = _GAP_CLAIM_RE.search(tail)
+        token = _TOKEN_CLAIM_RE.search(tail)
         found = False
         for cand in (token, gap):
             if cand:
@@ -350,10 +430,7 @@ def _claims_before_once(text: str, noun: str):
                     break
         if found:
             continue
-        mixed = re.search(
-            r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)"
-            r"([0-9]+)(?:" + _SEP + _GAP + r"{0,4})?$",
-            tail, re.IGNORECASE)
+        mixed = _MIXED_CLAIM_RE.search(tail)
         if mixed:
             base = _spelled_value(mixed.group(1))
             if base is not None:
@@ -361,19 +438,14 @@ def _claims_before_once(text: str, noun: str):
                     (base + int(mixed.group(2)),
                      mixed.group(0).strip(), True))
                 continue
-        spelled = re.search(
-            r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)"
-            r"(?:" + _GAP + r"{0,4})?$",
-            tail, re.IGNORECASE)
+        spelled = _SPELLED_CLAIM_RE.search(tail)
         if spelled:
             value = _spelled_value(spelled.group(1))
             if value is not None:
                 claims.append((value,
                                spelled.group(1).strip(), False))
                 continue
-        roman = re.search(
-            r"\b([IVXLCDM]{2,}|[ivxlcdm]{3,})"
-            r"(?:" + _SEP + _GAP + r"{0,4})?$", tail)
+        roman = _ROMAN_CLAIM_RE.search(tail)
         if roman:
             value = _roman_value(roman.group(1).upper())
             if value is not None:
@@ -393,49 +465,38 @@ def _claims_before(text: str, noun: str):
     second pass reads what a renderer would show.
     Noun-anchored: only the text before each noun occurrence
     is examined, so scanning every surface stays cheap."""
-    return _merge_claims(
-        _claims_before_once(text, noun),
-        _claims_before_once(_normalized(text), noun))
+    return _merge_claims(*(
+        _claims_before_once(variant, noun)
+        for variant in _variants(text)))
 
 
 def _claims_after_once(text: str, noun: str):
     claims = []
-    for m in re.finditer(_noun_pattern(noun), text,
-                         re.IGNORECASE):
+    for m in _noun_re(noun).finditer(text):
         head = text[m.end():m.end() + 80]
         # Reversed/compound dress (census10c): "playbooks
         # total 31", "playbook count: 31", "playbooks -> 31",
         # "playbooks [31]", "playbooks #31", a bare digit
         # ("total playbooks 31", glued "playbooks31").
-        sep = re.match(
-            r"\s*(?:(?:->|=>|\u2192)\s*|[:=\u2014-]\s*|"
-            r"\(\s*(?:total\s*)?|[\[\{]\s*|#\s*|"
-            r"(?:numbering|totaling|totalling|counting|"
-            r"total|count|number)\s*:?\s+|"
-            r"in\s+total\s*:?\s+|(?=[0-9]))",
-            head, re.IGNORECASE)
+        sep = _AFTER_SEP_RE.match(head)
         if not sep:
             continue
         rest = head[sep.end():]
-        token = re.match(r"([^\s,;)]+)", rest)
+        token = _AFTER_TOKEN_RE.match(rest)
         if token:
             digit = _digit_claim(token.group(1))
             if digit is not None:
                 claims.append(
                     (digit[0], token.group(1), digit[1]))
                 continue
-        spelled = re.match(
-            r"((?:" + _NUM_WORD + r")"
-            r"(?:[\s-]+(?:" + _NUM_WORD + r"))*)", rest,
-            re.IGNORECASE)
+        spelled = _AFTER_SPELLED_RE.match(rest)
         if spelled:
             value = _spelled_value(spelled.group(1))
             if value is not None:
                 claims.append((value,
                                spelled.group(1).strip(), False))
                 continue
-        roman = re.match(r"([IVXLCDM]{2,}|[ivxlcdm]{3,})\b",
-                         rest)
+        roman = _AFTER_ROMAN_RE.match(rest)
         if roman:
             value = _roman_value(roman.group(1).upper())
             if value is not None:
@@ -449,10 +510,19 @@ def _claims_after(text: str, noun: str):
     "playbooks numbering 31" — the guard read only before
     the noun, so the same false count walked past by moving
     to the other side of it, in any spelling."""
-    return _merge_claims(
-        _claims_after_once(text, noun),
-        _claims_after_once(_normalized(text), noun))
+    return _merge_claims(*(
+        _claims_after_once(variant, noun)
+        for variant in _variants(text)))
 
+
+
+@functools.lru_cache(maxsize=128)
+def _reversed_re(singular: str):
+    return re.compile(
+        r"(?<![A-Za-z0-9])([^\s]+?)\s+"
+        r"(?:is|are|was|were)\s+the\s+"
+        + _noun_pattern(singular)
+        + r"\s+(?:count|total|roster)\b", re.IGNORECASE)
 
 
 def _claims_reversed(text, noun):
@@ -460,13 +530,8 @@ def _claims_reversed(text, noun):
     leads, the noun trails inside a count phrase."""
     singular = noun.removesuffix("s")
     claims = []
-    for variant in (text, _normalized(text)):
-        for m in re.finditer(
-                r"(?<![A-Za-z0-9])([^\s]+?)\s+"
-                r"(?:is|are|was|were)\s+the\s+"
-                + _noun_pattern(singular)
-                + r"\s+(?:count|total|roster)\b",
-                variant, re.IGNORECASE):
+    for variant in _variants(text):
+        for m in _reversed_re(singular).finditer(variant):
             digit = _digit_claim(m.group(1))
             if digit is not None:
                 claims.append((digit[0], m.group(1), digit[1]))
@@ -509,29 +574,38 @@ _SYNONYM_NOUNS = (
     "rules", "signals", "bots", "traders", "methods")
 
 
+_REGISTRY_VALUE_PAT = (r"((?:(?:" + _NUM_WORD + r")[\s-]+)+"
+                       r"|[^\s.,;]+)")
+_REGISTRY_RES = (
+    re.compile(
+        r"\b(?:playbook\s+)?(?:registry|roster)"
+        r"(?:\s+(?:size|count|total)"
+        r"\s*(?:is\s+)?[:=]?\s*"
+        r"|\s+(?:carries|numbers|holds|contains)\s+)"
+        + _REGISTRY_VALUE_PAT, re.IGNORECASE),
+    re.compile(
+        r"\b(?:playbook\s+)?(?:registry|roster)"
+        r"\s*[:=]\s*" + _REGISTRY_VALUE_PAT
+        + r"(?=\s*(?:[.,;)\]]|$))", re.IGNORECASE))
+
+
 def _registry_size_claims(text):
     """Registry-size claims with no playbook noun (census11c):
     "registry size: 31", "registry carries thirty-one",
     "playbook roster: 31" name the roster count directly."""
     claims = []
-    value_pat = (r"((?:(?:" + _NUM_WORD + r")[\s-]+)+"
-                 r"|[^\s.,;]+)")
-    for variant in (text, _normalized(text)):
+    for variant in _variants(text):
+        # perf21b: both patterns need the literal registry /
+        # roster word; most surfaces never name it.
+        lowered = variant.casefold()
+        if "registry" not in lowered \
+                and "roster" not in lowered:
+            continue
         # Bare-colon form only when the value ends the
         # claim: "Registry: 3 strategies measured" is a
         # subset count, not the registry size.
-        patterns = (
-            r"\b(?:playbook\s+)?(?:registry|roster)"
-            r"(?:\s+(?:size|count|total)"
-            r"\s*(?:is\s+)?[:=]?\s*"
-            r"|\s+(?:carries|numbers|holds|contains)\s+)"
-            + value_pat,
-            r"\b(?:playbook\s+)?(?:registry|roster)"
-            r"\s*[:=]\s*" + value_pat
-            + r"(?=\s*(?:[.,;)\]]|$))")
-        for pat in patterns:
-            for m in re.finditer(
-                    pat, variant, re.IGNORECASE):
+        for pat in _REGISTRY_RES:
+            for m in pat.finditer(variant):
                 raw = m.group(1).strip()
                 digit = _digit_claim(raw)
                 if digit is not None:
@@ -619,29 +693,44 @@ def _count_test_functions(root):
     ``__init__`` follow pytest's rules."""
     root = Path(root)
 
+    # perf21b: one sorted rglob feeds both lists (the tree
+    # was walked + sorted twice), and visibility reads the
+    # relative parts by slicing the root prefix instead of
+    # a relative_to() construction per file.
+    _root_parts = len(root.parts)
+
     def _visible(p):
-        parts = p.relative_to(root).parts
+        parts = p.parts[_root_parts:]
         return "__pycache__" not in parts and not any(
             part.startswith(".") for part in parts)
 
-    files = sorted(
-        p for p in root.rglob("*.py")
-        if (p.name.startswith("test_")
-            or p.name.endswith("_test.py")) and _visible(p))
+    files = []
     modules = {}
     for p in sorted(root.rglob("*.py")):
-        if _visible(p):
-            modules.setdefault(p.stem, []).append(p)
+        if not _visible(p):
+            continue
+        modules.setdefault(p.stem, []).append(p)
+        if p.name.startswith("test_") \
+                or p.name.endswith("_test.py"):
+            files.append(p)
 
     _ns_cache = {}
     _extra_methods = {}
 
+    _resolve_cache = {}
+
     def _resolve_module(name, near):
-        cands = modules.get(name) or []
-        for cand in cands:
-            if cand.parent == near.parent:
-                return cand
-        return cands[0] if cands else None
+        # perf21b: modules is fixed for the count; the same
+        # (name, directory) resolved tens of thousands of
+        # times through import/class-base walks.
+        key = (name, near.parent)
+        if key not in _resolve_cache:
+            cands = modules.get(name) or []
+            _resolve_cache[key] = next(
+                (cand for cand in cands
+                 if cand.parent == near.parent),
+                cands[0] if cands else None)
+        return _resolve_cache[key]
 
     def _classify(value, ns, path, _depth=0,
                   _name=""):
@@ -1158,6 +1247,48 @@ def test_playbooks_command_count_is_computed():
         assert name in res.text
 
 
+_BANNED_COUNT_RE = re.compile(
+    r"\b(?:31|33|34|36)\b|thirty[- ](?:one|three|four|six)")
+_HYPHEN_PLAYBOOK_RE = re.compile(
+    r"([^\s]+?)-playbook\b", re.IGNORECASE)
+_ALL_DIGIT_PLAYBOOKS_RE = re.compile(
+    r"\ball\s+(\d[\d,]*)\s+playbooks\b", re.IGNORECASE)
+
+
+def _banned_near(lowered, banned_spans, word):
+    """Exact equivalent of the census11c synonym prefilter
+    regex ``banned[^.\n]{0,60}word|word[^.\n]{0,60}banned``
+    (perf21b): that search backtracked over every surface
+    for every synonym noun; occurrence windows decide the
+    same existence question in C substring scans."""
+    starts = []
+    pos = lowered.find(word)
+    while pos != -1:
+        starts.append(pos)
+        pos = lowered.find(word, pos + 1)
+    if not starts:
+        return False
+    for b_start, b_end in banned_spans:
+        # banned ... word
+        i = bisect.bisect_left(starts, b_end)
+        if i < len(starts) and starts[i] - b_end <= 60:
+            gap = lowered[b_end:starts[i]]
+            if "." not in gap and "\n" not in gap:
+                return True
+        # word ... banned: nearest word ending at/before
+        # the banned start is the only candidate that can
+        # fit the 60-char gap (earlier words end earlier).
+        j = bisect.bisect_right(
+            starts, b_start - len(word)) - 1
+        if j >= 0:
+            w_end = starts[j] + len(word)
+            if b_start - w_end <= 60:
+                gap = lowered[w_end:b_start]
+                if "." not in gap and "\n" not in gap:
+                    return True
+    return False
+
+
 def _stale_count_hits(surfaces, root, expected=None):
     """Banned stale roster counts in any respelling (census7c):
     fullwidth/zero-width digits, spelled, roman, hyphenated or
@@ -1196,9 +1327,10 @@ def _stale_count_hits(surfaces, root, expected=None):
         # Hyphenated singular is a roster claim at any scale
         # (census9c): "100-playbook roster" is not an
         # evaluation count like "719 playbook evaluations".
-        for m in re.finditer(
-                r"([^\s]+?)-playbook\b",
-                _normalized(text), re.IGNORECASE):
+        _norm_text = _normalized(text)
+        for m in _HYPHEN_PLAYBOOK_RE.finditer(
+                _norm_text) if "-playbook" in \
+                _norm_text.casefold() else ():
             digit = _digit_claim(m.group(1))
             value = digit[0] if digit else _spelled_value(
                 m.group(1))
@@ -1212,20 +1344,16 @@ def _stale_count_hits(surfaces, root, expected=None):
         # values only — "67 signals" / "38 methods" are
         # legit non-roster counts in code and docs.
         lowered = text.casefold()
+        # perf21b: banned spans once per surface, not a
+        # backtracking search per synonym noun.
+        banned_spans = [(m.start(), m.end()) for m in
+                        _BANNED_COUNT_RE.finditer(lowered)]
         for noun in _SYNONYM_NOUNS:
             # Banned values only: no banned count near the
             # noun, no claim to read (keeps the surface
             # scan cheap on large code files).
-            if not re.search(
-                    r"(?:\b(?:31|33|34|36)\b|thirty[- ]"
-                    r"(?:one|three|four|six))"
-                    r"[^.\n]{0,60}" + re.escape(
-                        noun.split()[0])
-                    + r"|" + re.escape(noun.split()[0])
-                    + r"[^.\n]{0,60}"
-                    r"(?:\b(?:31|33|34|36)\b|thirty[- ]"
-                    r"(?:one|three|four|six))",
-                    lowered):
+            if not banned_spans or not _banned_near(
+                    lowered, banned_spans, noun.split()[0]):
                 continue
             for value, raw, _r in (
                     _claims_before(text, noun)
@@ -1240,20 +1368,28 @@ def _stale_count_hits(surfaces, root, expected=None):
                 hits.append(
                     f"{p.relative_to(root)}: stale registry "
                     f"size {raw!r}")
-        norm = " ".join(unicodedata.normalize(
-            "NFKC", text.translate(_INVISIBLE)).split())
-        for m in re.finditer(r"\ball\s+(\d[\d,]*)\s+playbooks\b",
-                             norm, re.IGNORECASE):
+        # perf21b: ASCII NFKC/invisible-translate identity.
+        norm = " ".join(
+            (text if text.isascii() else
+             unicodedata.normalize(
+                 "NFKC", text.translate(_INVISIBLE))).split())
+        for m in _ALL_DIGIT_PLAYBOOKS_RE.finditer(norm):
             hits.append(
                 f"{p.relative_to(root)}: hand-counted "
                 f"'all {m.group(1)} playbooks'")
+        _joined = None
         for value, raw, _r in playbook_claims:
             # "all three playbooks" naming a subset is not a
             # roster count; a roster-scale spelled claim is.
-            if value >= 20 and re.search(r"\ball\s+(?:"
+            # perf21b: the joined text was rebuilt per claim;
+            # no literal "all" means no match can exist.
+            if value < 20 or "all" not in lowered:
+                continue
+            if _joined is None:
+                _joined = " ".join(text.split())
+            if re.search(r"\ball\s+(?:"
                          + re.escape(raw) + r")\s+playbooks\b",
-                         " ".join(text.split()),
-                         re.IGNORECASE):
+                         _joined, re.IGNORECASE):
                 hits.append(
                     f"{p.relative_to(root)}: hand-counted "
                     f"'all {raw} playbooks'")
@@ -1311,10 +1447,17 @@ def _conflict_marker_hits(root):
     hard = tuple(c * 7 for c in "<>|")
     soft = "=" * 7
     hits = []
+    _root_parts = len(root.parts)
     for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.suffix not in _TEXT_SUFFIXES:
+        if p.suffix not in _TEXT_SUFFIXES or not p.is_file():
             continue
-        if _SKIP_DIRS & set(p.relative_to(root).parts):
+        if _SKIP_DIRS & set(p.parts[_root_parts:]):
+            continue
+        # perf21b: a hard marker line needs the marker bytes
+        # somewhere in the file; decode/split only then
+        # (the exact read_text path below, unchanged).
+        raw = p.read_bytes()
+        if not any(c.encode() * 7 in raw for c in "<>|"):
             continue
         lines = p.read_text(errors="ignore").splitlines()
         flagged = [(i, ln) for i, ln in enumerate(lines, 1)

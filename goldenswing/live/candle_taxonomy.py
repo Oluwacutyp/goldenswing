@@ -132,9 +132,29 @@ def patterns_at(o, h, l, c, atr_v: float, i: int) -> list[tuple[str, int]]:
         atr_v = 0.0
     if i < 1 or i >= n or not (len(o) == len(h) == len(l) == n):
         return out
-    if not _valid_ohlc(o[max(0, i - 4):i + 1], h[max(0, i - 4):i + 1],
-                       l[max(0, i - 4):i + 1],
-                       c[max(0, i - 4):i + 1]).all():
+    # perf21a: exact float64 arrays (the hierarchy scan
+    # shape) judge the 5-bar window scalar-wise — the
+    # sliced valid_ohlc built ~20 tiny arrays per bar.
+    # Same predicate per bar; anything else keeps the
+    # array path whole.
+    if type(o) is np.ndarray and type(h) is np.ndarray \
+            and type(l) is np.ndarray \
+            and type(c) is np.ndarray \
+            and o.ndim == h.ndim == l.ndim == c.ndim == 1 \
+            and o.dtype == h.dtype == l.dtype == c.dtype \
+            == np.float64:
+        for j in range(max(0, i - 4), i + 1):
+            oo, hh, ll, cc = o[j], h[j], l[j], c[j]
+            if not (np.isfinite(oo) and np.isfinite(hh)
+                    and np.isfinite(ll) and np.isfinite(cc)
+                    and oo > 0 and hh > 0 and ll > 0 and cc > 0
+                    and hh >= max(oo, cc)
+                    and ll <= min(oo, cc)):
+                return out
+    elif not _valid_ohlc(o[max(0, i - 4):i + 1],
+                         h[max(0, i - 4):i + 1],
+                         l[max(0, i - 4):i + 1],
+                         c[max(0, i - 4):i + 1]).all():
         return out
     rng = h[i] - l[i]
     if rng <= 0:

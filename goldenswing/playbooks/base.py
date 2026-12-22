@@ -23,7 +23,15 @@ import pandas as pd
 
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
-from ..reader.state import MarketState
+from ..reader.state import (
+    FairValueGap,
+    LiquidityPool,
+    MarketState,
+    OrderBlock,
+    StructureEvent,
+    SweepEvent,
+    SwingPoint,
+)
 from .signal_sanity import (
     clean_text,
     facts_keys_ok,
@@ -669,15 +677,42 @@ def _same_fact(a, b) -> bool:
         return False
 
 
+#: perf21a exact-MarketState snapshot shape: gate facts as
+#: a tuple in _STATE_GATE_FIELDS order and containers as
+#: (field, list, items copy, item id tuple).  The generic
+#: path below rebuilt a 25-key dict, 25 hasattr/getattr
+#: pairs and an item-facts scan per state per candidate
+#: check (sweep_reversal: 104 checks x 2000 states);
+#: slots evidence has no __dict__, so its item facts are
+#: empty by construction, and container identity is the
+#: id tuple (the items copy keeps every original alive,
+#: so no id can be recycled under the snapshot).  Any
+#: non-exact field/item falls back to the generic path
+#: for that state whole — verdicts identical.
+_STATE_GATE_TYPES = frozenset(
+    (float, int, str, bool, type(None),
+     StructureEvent, SweepEvent))
+_STATE_ITEM_TYPES = frozenset(
+    (SwingPoint, LiquidityPool, FairValueGap, OrderBlock))
+_STATE_FAST_LIST_FIELDS = _STATE_LIST_FIELDS[:-1]  # no "pools" slot
+
+
 def _states_snapshot(states):
     """(state, {attr: fact}, [(container, items, item
-    facts)]) for the shared states, or None unreadable."""
+    facts)]) for the shared states, or None unreadable.
+    Exact MarketStates snapshot as (state, gate-fact
+    tuple, [(field, list, items, item ids)])."""
     if type(states) is not list:
         return None
     snap = []
+    seen_items: set = set()
     try:
         for state in states:
             if type(state) is MarketState:
+                fast = _market_state_snapshot(state)
+                if fast is not None:
+                    snap.append(fast)
+                    continue
                 attrs = [f for f in
                          (*_STATE_GATE_FIELDS,
                           *_STATE_LIST_FIELDS)
@@ -692,17 +727,29 @@ def _states_snapshot(states):
                 value = getattr(state, attr)
                 if type(value) is list:
                     items = list(value)
-                    item_facts = [
-                        (item, dict(vars(item)))
-                        for item in items
-                        if hasattr(item, "__dict__")]
+                    # perf21a: one item-facts copy per item
+                    # object per snapshot — the same pool/
+                    # zone rides dozens of consecutive
+                    # states; restoring it once restores it
+                    # everywhere (changed verdict identical).
+                    item_facts = []
+                    for item in items:
+                        if hasattr(item, "__dict__") \
+                                and id(item) not in seen_items:
+                            seen_items.add(id(item))
+                            item_facts.append(
+                                (item, dict(vars(item))))
                     containers.append(
                         (value, items, item_facts))
                     facts[attr] = value
                 elif hasattr(value, "__dict__"):
-                    containers.append(
-                        (value, None,
-                         [(value, dict(vars(value)))]))
+                    if id(value) in seen_items:
+                        containers.append((value, None, []))
+                    else:
+                        seen_items.add(id(value))
+                        containers.append(
+                            (value, None,
+                             [(value, dict(vars(value)))]))
                     facts[attr] = value
                 else:
                     facts[attr] = value
@@ -714,6 +761,45 @@ def _states_snapshot(states):
     return snap
 
 
+def _market_state_snapshot(state):
+    """Exact-shape snapshot entry, or None for the generic
+    path (deleted slot, junk-typed field, foreign item)."""
+    try:
+        facts = (state.index, state.close, state.atr,
+                 state.trend, state.bias, state.zone,
+                 state.vol_regime, state.eq_position,
+                 state.range_high, state.range_low,
+                 state.daily_trend, state.daily_bias,
+                 state.structure_event_age, state.sweep_age,
+                 state.atr_percentile, state.momentum,
+                 state.last_sweep, state.last_structure_event)
+        lists = (state.recent_swing_highs,
+                 state.recent_swing_lows, state.pools_above,
+                 state.pools_below, state.active_fvgs,
+                 state.active_obs)
+    except AttributeError:
+        return None
+    if not set(map(type, facts)) <= _STATE_GATE_TYPES \
+            or type(lists[0]) is not list \
+            or type(lists[1]) is not list \
+            or type(lists[2]) is not list \
+            or type(lists[3]) is not list \
+            or type(lists[4]) is not list \
+            or type(lists[5]) is not list:
+        return None
+    # One item-type set for all six lists (perf21a).
+    if not set(map(type, lists[0] + lists[1] + lists[2]
+                   + lists[3] + lists[4] + lists[5])) \
+            <= _STATE_ITEM_TYPES:
+        return None
+    containers = [
+        (field, value, list(value),
+         tuple(map(id, value)))
+        for field, value in zip(_STATE_FAST_LIST_FIELDS,
+                                lists)]
+    return state, (facts, tuple(map(id, facts))), containers
+
+
 def _states_changed_restore(snap) -> bool:
     """True when a callback rewrote shared state facts;
     the snapshot facts are restored in place either way."""
@@ -722,6 +808,89 @@ def _states_changed_restore(snap) -> bool:
     changed = False
     for state, facts, containers in snap:
         if facts is None:
+            continue
+        if type(facts) is tuple:
+            # perf21a exact-MarketState entry (see
+            # _market_state_snapshot): container identity
+            # by id tuple, gate facts identity-first.  The
+            # unchanged shape (every callback that behaved)
+            # proves itself by id tuples alone; any
+            # mismatch falls to the per-field restore.
+            values, value_ids = facts
+            try:
+                current = (state.index, state.close,
+                           state.atr, state.trend,
+                           state.bias, state.zone,
+                           state.vol_regime,
+                           state.eq_position,
+                           state.range_high, state.range_low,
+                           state.daily_trend,
+                           state.daily_bias,
+                           state.structure_event_age,
+                           state.sweep_age,
+                           state.atr_percentile,
+                           state.momentum, state.last_sweep,
+                           state.last_structure_event)
+                current_lists = (state.recent_swing_highs,
+                                 state.recent_swing_lows,
+                                 state.pools_above,
+                                 state.pools_below,
+                                 state.active_fvgs,
+                                 state.active_obs)
+            except AttributeError:
+                current = current_lists = None
+            if current is not None \
+                    and tuple(map(id, current)) == value_ids \
+                    and tuple(map(id, current_lists)) == tuple(
+                        id(c[1]) for c in containers) \
+                    and all(tuple(map(id, c[1])) == c[3]
+                            for c in containers):
+                continue
+            facts = values
+            for field, container, items, ids in containers:
+                if tuple(map(id, container)) != ids:
+                    changed = True
+                    try:
+                        container[:] = items
+                    except (KeyboardInterrupt,
+                            GeneratorExit):
+                        raise
+                    except BaseException:  # noqa: BLE001,S110
+                        pass
+                try:
+                    current = getattr(state, field,
+                                      _PIN_MISSING)
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001
+                    current = _PIN_MISSING
+                if current is not container:
+                    changed = True
+                    try:
+                        setattr(state, field, container)
+                    except (KeyboardInterrupt,
+                            GeneratorExit):
+                        raise
+                    except BaseException:  # noqa: BLE001,S110
+                        pass
+            for attr, want in zip(_STATE_GATE_FIELDS, facts):
+                try:
+                    current = getattr(state, attr,
+                                      _PIN_MISSING)
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001
+                    current = _PIN_MISSING
+                if current is not want \
+                        and not _same_fact(current, want):
+                    changed = True
+                    try:
+                        setattr(state, attr, want)
+                    except (KeyboardInterrupt,
+                            GeneratorExit):
+                        raise
+                    except BaseException:  # noqa: BLE001,S110
+                        pass
             continue
         for container, items, item_facts in containers:
             if items is not None and (
@@ -743,8 +912,9 @@ def _states_changed_restore(snap) -> bool:
                 except BaseException:  # noqa: BLE001
                     changed = True
                     continue
-                if set(current) != set(want) or any(
-                        not _same_fact(current[k], want[k])
+                if current.keys() != want.keys() or any(
+                        current[k] is not want[k]
+                        and not _same_fact(current[k], want[k])
                         for k in want):
                     changed = True
                     try:

@@ -715,12 +715,19 @@ def eqraid_setups(m15: _F):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
-    hs, ls = [], []
-    for i in range(3, len(c) - 3):
-        if h[i] == max(h[i - 3:i + 4]):
-            hs.append(i)
-        if lo[i] == min(lo[i - 3:i + 4]):
-            ls.append(i)
+    # perf21a: sliding-window extremes — h[i] is the max
+    # of its 7-bar window exactly when it equals the
+    # window max (ties all count, as the slice scan did);
+    # _frame_sound already proved finite bars.
+    if len(c) > 6:
+        win_h = np.lib.stride_tricks.sliding_window_view(
+            h, 7).max(axis=1)
+        win_lo = np.lib.stride_tricks.sliding_window_view(
+            lo, 7).min(axis=1)
+        hs = (np.flatnonzero(h[3:-3] == win_h) + 3).tolist()
+        ls = (np.flatnonzero(lo[3:-3] == win_lo) + 3).tolist()
+    else:
+        hs, ls = [], []
     out = []
     for a in range(len(hs) - 1):
         i, j = hs[a], hs[a + 1]

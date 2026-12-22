@@ -66,6 +66,16 @@ def _num(value) -> float | None:
     volume; float("3738") rode into the broker dict — orderpath /
     exec2 lanes).  A hostile __float__ raising anything at all is
     unreadable, never a crash in the order path (size4c)."""
+    # perf21c exact-type fast path (subclasses/dress keep the
+    # stored-value path below).
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if type(value) is int:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     if isinstance(value, (bool, str, bytes)):
         return None
     try:
@@ -566,6 +576,23 @@ _SECRET_RE3 = None
 _SECRET_RE4 = None
 
 
+#: perf21c sufficient secret-free condition for every leg of
+#: _redact_message: plain-key legs need a keyword substring,
+#: respelled-key legs need an assignment separator character
+#: (colon/equals/fullwidth/percent/entity forms), decode
+#: legs need
+#: ``%``/``&``/``\\``, JWT needs ``eyJ``, PEM needs ``-----``.
+#: Ordinary broker wording ("done", "invalid stops") is its
+#: own redaction; anything not proven free runs every leg.
+_REDACT_TRIGGERS = (
+    "password", "passwd", "pwd", "token", "secret", "api",
+    "auth", "login", "account", "bearer", "basic", "session",
+    "cookie", "credential", "private", "seed", "mnemonic",
+    "pass", "otp", "pin", "verification", "one-time",
+    "one time", "onetime", "response", "access", "eyj",
+    "-----", ":", "=", "%", "&", "\\", "＝", "：", "\x00")
+
+
 def _redact_message(text: str) -> str:
     """Secret shapes out of broker/refusal text (order9a): a
     result message carrying ``password=...`` / ``login 12345678``
@@ -591,6 +618,10 @@ def _redact_message(text: str) -> str:
     and ``Authorization: Bearer ...`` — all rode verbatim.
     Respelled keys redact only beside an assignment separator
     (never the bare-space leg), so ordinary wording stands."""
+    if type(text) is str and len(text) <= 512:
+        _lower = text.lower()
+        if all(_t not in _lower for _t in _REDACT_TRIGGERS):
+            return text
     global _SECRET_RE, _SECRET_RE2, _SECRET_RE3, _SECRET_RE4
     if _SECRET_RE is None:
         import re as _re

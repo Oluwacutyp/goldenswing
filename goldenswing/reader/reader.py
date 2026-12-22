@@ -2493,6 +2493,14 @@ class MarketReader:
             if _age_v is not None and not (
                     type(_age_v) is int and 0 <= _age_v <= t):
                 return _orig()
+        # perf21a: _near_ref(price, close) band once — an
+        # out-of-abs-range close judges nothing near (empty
+        # band), exactly _near_ref's verdict per price.
+        if _ABS_PRICE_MIN <= close <= _ABS_PRICE_MAX:
+            _blo, _bhi = close / _SCALE_RATIO, \
+                close * _SCALE_RATIO
+        else:
+            _blo, _bhi = 1.0, -1.0
         # events: exact objects or absent; unsound -> None,
         # exactly as _sound_event's exact path verdicts.
         ev = last_event
@@ -2507,7 +2515,7 @@ class MarketReader:
                     or not 0 <= ev.index <= t \
                     or not _ABS_PRICE_MIN <= ev.level \
                     <= _ABS_PRICE_MAX \
-                    or not _near_ref(ev.level, close) \
+                    or not (_blo <= ev.level <= _bhi) \
                     or not _fresh_beyond(ev.index, ev.direction,
                                          ev.level, t, close) \
                     or ev.kind not in ("BOS", "CHOCH"):
@@ -2524,10 +2532,10 @@ class MarketReader:
                     or not 0 <= sw.index <= t \
                     or not _ABS_PRICE_MIN <= sw.level \
                     <= _ABS_PRICE_MAX \
-                    or not _near_ref(sw.level, close) \
+                    or not (_blo <= sw.level <= _bhi) \
                     or not _fresh_beyond(sw.index, sw.direction,
                                          sw.level, t, close) \
-                    or not _near_ref(sw.extreme, close) \
+                    or not (_blo <= sw.extreme <= _bhi) \
                     or not _ABS_PRICE_MIN <= sw.extreme \
                     <= _ABS_PRICE_MAX \
                     or (sw.direction == 1 and not sw.extreme
@@ -2545,7 +2553,7 @@ class MarketReader:
                         or type(_s.price) is not float \
                         or not _ABS_PRICE_MIN <= _s.price \
                         <= _ABS_PRICE_MAX \
-                        or not _near_ref(_s.price, close) \
+                        or not (_blo <= _s.price <= _bhi) \
                         or type(_s.index) is not int \
                         or _s.index in _seen_idx \
                         or type(_s.confirmed_at) is not int \
@@ -2574,7 +2582,7 @@ class MarketReader:
                         or not 0 <= _p.created_at <= t \
                         or _p.swept_at is not None \
                         or _p.cleared_at is not None \
-                        or not _near_ref(_p.price, close) \
+                        or not (_blo <= _p.price <= _bhi) \
                         or (_p.price, _p.side, _p.strength,
                             _p.created_at) in _pool_seen \
                         or (_p.side == "ssl" and _p.price
@@ -2605,8 +2613,8 @@ class MarketReader:
                     or _g.direction not in (1, -1) \
                     or type(_g.created_at) is not int \
                     or _g.created_at in _seen_created \
-                    or not _near_ref(_g.top, close) \
-                    or not _near_ref(_g.bottom, close) \
+                    or not (_blo <= _g.top <= _bhi) \
+                    or not (_blo <= _g.bottom <= _bhi) \
                     or (_g.created_at == t
                         and math.isfinite(close) and (
                             (_g.direction == 1 and _g.top
@@ -2633,8 +2641,8 @@ class MarketReader:
                     or not 0 <= _o.created_at <= t \
                     or type(_o.candle_index) is not int \
                     or _o.created_at in _seen_created \
-                    or not _near_ref(_o.top, close) \
-                    or not _near_ref(_o.bottom, close) \
+                    or not (_blo <= _o.top <= _bhi) \
+                    or not (_blo <= _o.bottom <= _bhi) \
                     or not 0 <= _o.candle_index <= _o.created_at \
                     or _o.mitigated_at is not None:
                 return _orig()
@@ -2650,7 +2658,7 @@ class MarketReader:
                     or type(_f.broken_at) is not int \
                     or type(_f.swing_index) is not int \
                     or _f.broken_at in _seen_broken \
-                    or not _near_ref(_f.price, close) \
+                    or not (_blo <= _f.price <= _bhi) \
                     or not _fresh_beyond(_f.broken_at,
                                          _f.direction, _f.price,
                                          t, close) \
@@ -2672,12 +2680,12 @@ class MarketReader:
         if daily_swing_high is not None and not (
                 _ABS_PRICE_MIN <= daily_swing_high
                 <= _ABS_PRICE_MAX
-                and _near_ref(daily_swing_high, close)):
+                and (_blo <= daily_swing_high <= _bhi)):
             daily_swing_high = None
         if daily_swing_low is not None and not (
                 _ABS_PRICE_MIN <= daily_swing_low
                 <= _ABS_PRICE_MAX
-                and _near_ref(daily_swing_low, close)):
+                and (_blo <= daily_swing_low <= _bhi)):
             daily_swing_low = None
         if daily_swing_high is not None \
                 and daily_swing_low is not None \
@@ -2697,8 +2705,8 @@ class MarketReader:
             <= _ABS_PRICE_MAX else None
         if (_shi is None) != (_slo is None) or (
                 _shi is not None and _slo is not None
-                and (_shi < _slo or not _near_ref(_shi, close)
-                     or not _near_ref(_slo, close))):
+                and (_shi < _slo or not (_blo <= _shi <= _bhi)
+                     or not (_blo <= _slo <= _bhi))):
             _shi = _slo = None
         sess_hi = _shi if _shi is not None else float("nan")
         sess_lo = _slo if _slo is not None else float("nan")
@@ -2717,8 +2725,8 @@ class MarketReader:
             _a, _b = _range
             if _ABS_PRICE_MIN <= _a <= _ABS_PRICE_MAX \
                     and _ABS_PRICE_MIN <= _b <= _ABS_PRICE_MAX \
-                    and _near_ref(_a, close) \
-                    and _near_ref(_b, close) and _a >= _b:
+                    and (_blo <= _a <= _bhi) \
+                    and (_blo <= _b <= _bhi) and _a >= _b:
                 r_hi, r_lo = _a, _b
         if r_hi is None:
             _w = slice(max(0, t - 50), t + 1)

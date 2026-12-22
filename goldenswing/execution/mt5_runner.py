@@ -1757,7 +1757,11 @@ def _norm_env_word(raw: str) -> str:
     claim."""
     if not isinstance(raw, str):
         return ""
-    text = unicodedata.normalize("NFKC", str.__str__(raw))
+    stored = str.__str__(raw)
+    if stored.isascii():
+        # perf21b: NFKC + zero-width strip are identity.
+        return stored.strip().lower()
+    text = unicodedata.normalize("NFKC", stored)
     text = "".join(c for c in text
                    if c not in "\u200b\u200c\u200d\ufeff")
     return text.strip().lower()
@@ -1775,6 +1779,20 @@ _ENV_KEY_CONFUSABLES = {
 
 
 def _plain_fold_env_key(text: str) -> tuple:
+    # perf21b: queried var names repeat per read; the fold
+    # is pure.  Bulk environ keys go through the cached
+    # _fold_env_key_text already.
+    if type(text) is str and len(text) <= 128:
+        return _plain_fold_env_key_cached(text)
+    return _plain_fold_env_key_uncached(text)
+
+
+@functools.lru_cache(maxsize=4096)
+def _plain_fold_env_key_cached(text: str) -> tuple:
+    return _plain_fold_env_key_uncached(text)
+
+
+def _plain_fold_env_key_uncached(text: str) -> tuple:
     if not text.isascii():
         text = unicodedata.normalize("NFKD", text).lower()
         text = "".join(
@@ -1844,6 +1862,9 @@ _ENV_SNAPSHOT_CTX: contextvars.ContextVar = \
     contextvars.ContextVar("gs_env_snapshot", default=None)
 
 
+_ENV_INDEX_CACHE: list = [None, None]
+
+
 def _build_env_index():
     """(exact, folded, unreadable) index of stored environ
     rows.  exact: upper-name -> [values]; folded: fold ->
@@ -1861,6 +1882,20 @@ def _build_env_index():
             return {}, {}, True
     else:
         return {}, {}, True
+    # perf21b: outside a from_env snapshot every _env_raw
+    # rebuilt this index — folding every environ key per
+    # read (20k junk keys: ~250ms per single-var read).
+    # When every stored row is exact str/str, the items
+    # tuple IS the index's whole input, so an unchanged
+    # environ reuses the built index; any mutation is a
+    # different tuple and rebuilds.  Non-plain rows never
+    # cache (identity/evil-eq semantics stay per-read).
+    cache_key = None
+    if all(type(k) is str and type(v) is str
+           for k, v in items):
+        cache_key = tuple(items)
+        if _ENV_INDEX_CACHE[0] == cache_key:
+            return _ENV_INDEX_CACHE[1]
     exact: dict = {}
     folded: dict = {}
     for key, val in items:
@@ -1872,7 +1907,11 @@ def _build_env_index():
         for variant in _fold_env_key(key):
             folded.setdefault(variant, []).append(
                 (key, plain_val))
-    return exact, folded, False
+    index = (exact, folded, False)
+    if cache_key is not None:
+        _ENV_INDEX_CACHE[0] = cache_key
+        _ENV_INDEX_CACHE[1] = index
+    return index
 
 
 def _env_state(name: str):
