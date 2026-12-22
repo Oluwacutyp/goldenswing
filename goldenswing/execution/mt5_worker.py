@@ -118,6 +118,10 @@ def _is_secret_key(key) -> bool:
     # the old session/private/auth prefixes redacted them.
     if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
         return False
+    import re as _re_affix
+    norm = _re_affix.sub(
+        r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|[0-9]+)$",
+        "", norm)
     return norm in _SECRET_KEY_NORMS or norm.endswith(
         ("token", "secret", "password", "passwd", "passphrase",
         "apikey", "privatekey", "cookie", "credential",
@@ -139,6 +143,12 @@ def _scrub_error(text: str, known_pw) -> str:
     import re as _re
     if isinstance(known_pw, str) and known_pw:
         text = text.replace(known_pw, "<redacted>")
+    text = _re.sub(
+        r"(?i)\b(recovery[ _-]phrase|seed[ _-]phrase|"
+        r"mnemonic(?:[ _-]phrase)?|otp[ _-]code|cvv|cvc|"
+        r"iban|pass[ _-]?code|card[ _-]number)"
+        r"\s*(?:is|are|was|were|[:=])?\s+[^.;\n]+",
+        r"\1 is <redacted>", text)
     text = _re.sub(
         r"(?i)(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)",
         r"\1<redacted>\2", text)

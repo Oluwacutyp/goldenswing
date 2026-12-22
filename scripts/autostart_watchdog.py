@@ -432,15 +432,46 @@ def _argv_arms_live(argv) -> bool:
         _false_value = bool(_eq) and _flag_val.strip().strip(
             "\"'").casefold() in (
             "0", "false", "no", "off", "demo", "disabled")
-        if _false_value and lib._fold_stem(
-                _flag_part) in ("live", "allowlive") + _synonyms:
+        _stem0 = lib._fold_stem(_flag_part)
+        # Phrase/affix dress (config12c): --live-trading-
+        # is-off and --please-no-live read as arming,
+        # --demo-only=true armed, --demo-only=false (a
+        # grant claim) did not, affix countermands
+        # --allow-live-usd=0 armed, and the grant phrase
+        # --trade-live-please never refused.
+        _inverted = ("demoonly", "paperonly", "nolive",
+                     "neverlive", "liveforbidden",
+                     "livedisabled", "liveoff",
+                     "demoaccountonly",
+                     "papertradingonly", "keepdemo",
+                     "staydemo", "forbidlive")
+        if token.startswith("-") and any(
+                _stem0 == inv or _stem0.startswith(inv)
+                for inv in _inverted):
+            if _false_value:
+                return True  # demo-only=false claims live
+            continue  # stated countermand never arms
+        if _false_value and (
+                _stem0 in ("live", "allowlive") + _synonyms
+                or any(_stem0.startswith(target)
+                       for target in
+                       ("allowlive",) + _synonyms)):
             continue
+        if token.startswith("-") \
+                and lib._phrase_countermand(token):
+            continue
+        if token.startswith("-") and re.search(
+                r"\b(?:trade|trading|go|allow|permit"
+                r"|authorize|enable|arm|unlock) live\b"
+                r"|\blive trading\b|\breal money\b",
+                re.sub(r"[^a-z0-9]+", " ",
+                       token.casefold())):
+            return True
         # Plain-English countermand flags (config11c):
         # --forbid-live / --never-live / --demo-only read as
         # arming because the stem ends in "live"; a stated
         # countermand never arms (a loose =value on one is
         # ambiguous and still refuses below).
-        _stem0 = lib._fold_stem(_flag_part)
         _neg_prefixes = ("no", "dis", "disable", "not",
                          "forbid", "never", "block",
                          "prevent", "deny", "refuse",
@@ -1732,7 +1763,21 @@ def _spawn_env() -> dict:
         # beside the exact =1, GIT_CONFIG_*/BASH_ENV/
         # OPENSSL_CONF code vars) never ride; an encoded
         # countermand drops the exact row it contradicts.
-        if stem in strip_stems or stem.startswith("python") \
+        # Proxy/credential affix secrets + phrase rows
+        # never ride (config12c): HTTPS_PROXY_USD /
+        # PROXY_CREDENTIALS / GS_SESSION_COOKIE_2 and
+        # GS_NOTE="live trading is off" rode verbatim.
+        if any(marker in stem for marker in
+               ("proxy", "credential", "cookie",
+                "passcode", "verificationcode",
+                "recoveryphrase", "signingkey",
+                "encryptionkey", "masterkey",
+                "magiclink")) \
+                or (canon.startswith(("gs_", "mt5_"))
+                    and not lib._secret_shaped_key(key)
+                    and lib._phrase_countermand(val)) \
+                or stem in strip_stems \
+                or stem.startswith("python") \
                 or stem in ("pathext", "comspec", "psmodulepath",
                             "psexecutionpolicypreference") \
                 or re.match(r"(?:ld|dyld)[^a-z0-9]", canon) \

@@ -113,9 +113,16 @@ def _redact_args(value, _depth=0):
     if isinstance(value, str):
         # Secret shapes inside a string value too (exec10c):
         # a comment carrying password=... printed verbatim.
+        # No-separator phrase secret tail (config12a).
+        text = re.sub(
+            r"(?i)\b(recovery[ _-]phrase|seed[ _-]phrase|"
+            r"mnemonic(?:[ _-]phrase)?|otp[ _-]code|cvv|cvc|"
+            r"iban|pass[ _-]?code|card[ _-]number)"
+            r"\s*(?:is|are|was|were|[:=])?\s+[^.;\n]+",
+            r"\1 is <redacted>", str.__str__(value))
         text = re.sub(
             r"(?i)(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)",
-            r"\1<redacted>\2", str.__str__(value))
+            r"\1<redacted>\2", text)
         return re.sub(
             r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)(?:\s+token)?\s+\S+|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pass[\s_-]?code|pwd|secret(?:[\s_-]?(?:key|phrase))?|token|api[\s_-]?key|private[\s_-]?(?:key|phrase)|credentials?|cookie(?:\s+value)?|session(?:[\s_-]?(?:id|cookie|token|key))?|authorization|pin(?:[\s_-]?code)?|otp|cvv|cvc|iban|seed(?:[\s_-]?phrase)?|recovery[\s_-]?(?:phrase|code)|one[\s_-]?time[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|access[\s_-]?code|auth[\s_-]?code|login[\s_-]?(?:code|details)|card[\s_-]?number|(?:bank[\s_-]?)?account[\s_-]?number|routing[\s_-]?number|sort[\s_-]?code|two[\s_-]?factor(?:[\s_-]?code)?|2fa(?:[\s_-]?code)?|wallet[\s_-]?seed)(?:\s+for\s+(?:the\s+)?[\w-]+)?[\"']?\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b|\bvalue\b\s*(?:[:=]|\bis\b)?|-)\s*[\"']?[^\s\"']+|\b(?:password|passwd|pwd|passcode|card[\s_-]?number|iban|sort[\s_-]?code|wallet[\s_-]?seed|two[\s_-]?factor[\s_-]?code)\s+[^\s\"']+|\b(?:pin|otp|cvv|cvc)\s+(?=[^\s\"']*\d)[^\s\"']+|\b(?:bearer|basic)(?:\s+token)?\s+\S+",
             "<redacted>", text)[:200]
@@ -218,6 +225,10 @@ def _is_secret_key(key) -> bool:
     # the old session/private/auth prefixes redacted them.
     if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
         return False
+    # Affix secret twin (config12a): iban_2 / cvv_usd.
+    norm = re.sub(
+        r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|[0-9]+)$",
+        "", norm)
     return norm in _SECRET_KEY_NORMS or norm.endswith(
         ("token", "secret", "password", "passwd", "passphrase",
         "apikey", "privatekey", "cookie", "credential",
@@ -273,6 +284,14 @@ def _live_dissent(raw, _depth=0) -> bool:
     beside trade_mode 0 served as proven demo."""
     if _depth > 3 or not isinstance(raw, dict):
         return False
+    # Phrase/container dissent (config12a): note="account
+    # is real" / flags={"live account"} beside trade_mode
+    # 0 served as proven demo.
+    from .mt5_config import _phrase_in_value
+    if _phrase_in_value(raw, demo_only=False):
+        # demo-only agrees with a demo read; halt/real
+        # phrases (incl. "account is real") dissent.
+        return True
     for key, value in list(dict.items(raw))[:64]:
         if isinstance(value, dict) and _live_dissent(
                 value, _depth + 1):
@@ -280,6 +299,10 @@ def _live_dissent(raw, _depth=0) -> bool:
         if not isinstance(key, str):
             continue
         norm = _key_norm(key)
+        # Affix twin (config12a): live_usd / is_demo_2.
+        norm = re.sub(
+            r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
+            r"[0-9]+)$", "", norm)
         if norm in ("isdemo", "demo", "practice", "paper",
                     "sandbox") and value is False:
             return True

@@ -283,7 +283,8 @@ from .mt5_commands import (mt5_back_keyboard, mt5_confirm_keyboard,
                            mt5_router, parse_mt5_callback)
 from .mt5_config import (ALL_PLAYBOOK_NAMES, LiveConfigStore,
                          _encoded_scalar, _encoded_variants,
-                         _kill_names, _secret_shaped,
+                         _kill_names, _phrase_in_value,
+                         _secret_shaped,
                          canonical_token,
                          dropped_monthly_target,
                          unknown_disabled_names)
@@ -1801,8 +1802,14 @@ _SECRET_PHRASE_RE = re.compile(
     r"secret(?:[ _-](?:phrase|key))?|seed[ _-]phrase|"
     r"recovery[ _-]phrase|private[ _-](?:key|phrase)|"
     r"mnemonic(?:[ _-]phrase)?|access[ _-]code|"
-    r"auth[ _-]code|login[ _-]credential|credentials?)"
-    r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+")
+    r"auth[ _-]code|login[ _-]credential|credentials?|"
+    # No-separator phrase secrets (config12a): "recovery
+    # phrase alpha bravo" / "otp code 123456" leaked whole.
+    r"otp[ _-]code|cvv|cvc|iban|card[ _-]number|"
+    r"sort[ _-]code|wallet[ _-]seed)"
+    r"\s*(?:is|are|was|were|[:=])?\s+[^.;\n]+|"
+    r"(?i:\b(password|pass[ _-]?code|credentials?)"
+    r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+)")
 
 def _redact_secret_dress(text: str) -> str:
     """Secret dress the label/run patterns missed (exec11b):
@@ -2476,6 +2483,10 @@ def _warm_frame_problem(frame, tf: str) -> str | None:
 
 _ENV_TRUE = ("1", "true", "yes", "on")
 _ENV_FALSE = ("0", "false", "no", "off")
+# Frozen copies (config12a): a callback rebinding the
+# public tuples mid-check must not rewrite bool words.
+_ENV_TRUE_FROZEN = tuple(_ENV_TRUE)
+_ENV_FALSE_FROZEN = tuple(_ENV_FALSE)
 
 
 def _norm_env_word(raw: str) -> str:
@@ -2531,10 +2542,24 @@ def _plain_fold_env_key_uncached(text: str) -> tuple:
             if unicodedata.category(c)
             not in ("Cf", "Cc", "Cs", "Mn", "Me"))
     folded = text.lower().translate(_ENV_KEY_DROP)
+    folded = folded.strip("$\u20ac\xa3")
     variants = [folded.translate(_ENV_LEET_TABLE_I)]
     if "1" in folded:
         variants.append(folded.translate(_ENV_LEET_TABLE_L))
-    return tuple(dict.fromkeys(variants))
+    # Affix twin (config12a): GS_MT5_ALLOW_LIVE_USD / _2
+    # fold to the var they twin.
+    affixed = []
+    for variant in variants:
+        base = variant
+        for _ in range(3):
+            stripped = re.sub(
+                r"(?:usd|eur|gbp|jpy|ngn|currency|copy|"
+                r"backup|alt|new|old|[0-9]+)$", "", base)
+            if stripped == base or len(stripped) < 4:
+                break
+            base = stripped
+        affixed.append(base)
+    return tuple(dict.fromkeys(variants + affixed))
 
 
 @functools.lru_cache(maxsize=8192)
@@ -2549,14 +2574,29 @@ def _fold_env_key_text(text: str) -> tuple:
     # (b64 R1/TV, rot13 TF/ZG, hex 47/4d, reversed ..SG/..TM,
     # percent/entity markers) — bulk junk keys skip decode.
     _head = text[:2].upper()
-    if len(text) <= 64 and (_head in (
-            "R1", "TF", "47", "TV", "ZG", "4D")
+    # Triple/escape dress (config12a, runner config11a
+    # shape): b64^3 heads VW/VK, double UJ/VF, literal
+    # backslash escapes evaded the MT5 fold.
+    if len(text) <= 96 and (_head in (
+            "R1", "TF", "47", "TV", "ZG", "4D", "UJ", "VF",
+            "VW", "VK")
             or text[-2:].upper() in ("SG", "TM")
-            or "%" in text or "&" in text):
+            or text.endswith("=")
+            or "%" in text or "&" in text
+            or "\\" in text):
         for candidate in _encoded_variants(text):
             for variant in _plain_fold_env_key(candidate):
                 if variant not in variants:
                     variants.append(variant)
+    # Packed key=value env key (config12a).
+    for _packed in [text, *_encoded_variants(text)] \
+            if ("=" in text or ":" in text
+                or "&" in text) else []:
+        for _part in re.split(r"[=:]", _packed):
+            if _part and _part != _packed:
+                for variant in _plain_fold_env_key(_part):
+                    if variant not in variants:
+                        variants.append(variant)
     return tuple(variants)
 
 
@@ -2719,7 +2759,7 @@ def _autostart_opted_out() -> bool:
     # Ambiguous/respelled authority (config8a) opts out:
     # an exact "1" beside a respelled "0" must not install.
     return ambiguous or (isinstance(raw, str)
-                         and _norm_env_word(raw) in _ENV_FALSE)
+                         and _norm_env_word(raw) in _ENV_FALSE_FROZEN)
 
 
 def _preflight_config_snapshot(cfg) -> dict:
@@ -2755,6 +2795,8 @@ def _echo_val(value) -> str:
     the warning that reports it."""
     if value is None or type(value) is bool:
         return repr(value)
+    if type(value) is int and value.bit_length() > 63:
+        return "<int huge>"  # config12a digit-limit crash
     if type(value) in (int, float):
         return repr(value)
     if isinstance(value, str):
@@ -2793,9 +2835,9 @@ def _env_bool(name: str, default: bool) -> bool:
     if text is None or not text.strip():
         return default
     low = _norm_env_word(text)
-    if low in _ENV_TRUE:
+    if low in _ENV_TRUE_FROZEN:
         return True
-    if low in _ENV_FALSE:
+    if low in _ENV_FALSE_FROZEN:
         return False
     if _encoded_scalar(text) is not None:
         # Encoded bool (config9a): safest default stands —
@@ -2845,7 +2887,13 @@ def _env_float(name: str, default: float, lo: float, hi: float,
                      "%s stands", name, _echo_val(raw), default)
         return default
     val = float(text.strip())
-    ok = math.isfinite(val) and val <= hi and (
+    # Decimal hair (config12a): 0.1000...01 past the cap
+    # rounded through float64 and passed as the cap.
+    _exact = Decimal(text.strip())
+    _exact_ok = _exact <= Decimal(str(hi)) and (
+        _exact > Decimal(str(lo)) if lo_exclusive
+        else _exact >= Decimal(str(lo)))
+    ok = _exact_ok and math.isfinite(val) and val <= hi and (
         val > lo if lo_exclusive else val >= lo)
     if not ok:
         _log.warning("%s=%s outside [%s, %s] — default %s "
@@ -3917,6 +3965,48 @@ class MT5RunnerConfig:
             ladder_rungs=_env_int("GS_LADDER_RUNGS", 3, 1, 10),
             ladder_split=_ladder_split_from_env(),
         )
+        # Phrase/affix-cap dissent (config12a): GS_NOTE=
+        # "demo only please" beside GS_MT5_ALLOW_LIVE=1 and
+        # GS_MAX_RISK_PCT(_USD) caps beside GS_RISK_PCT
+        # read inert.  Phrases only disarm; caps only
+        # tighten; negations stand (helper-judged).
+        _index = _ENV_SNAPSHOT_CTX.get() or _build_env_index()
+        _exact_rows, _folded_rows, _unreadable = _index
+        if not _unreadable:
+            for _name, _entries in _exact_rows.items():
+                if not _name.startswith(("GS_", "MT5_")):
+                    continue
+                for _val, _is_exact in _entries:
+                    if _phrase_in_value(
+                            _val, demo_only=True):
+                        if cfg.allow_live:
+                            _log.warning(
+                                "phrase env countermand "
+                                "beside GS_MT5_ALLOW_LIVE "
+                                "- allow_live disarmed")
+                        cfg.allow_live = False
+            for _cap_name in ("GS_MAX_RISK_PCT",
+                              "GS_RISK_CAP_PCT"):
+                _caps = []
+                for _suffix in ("", "_USD", "_2"):
+                    for _val, _is_exact in _exact_rows.get(
+                            _cap_name + _suffix, []):
+                        _text = _env_text_value(_val)
+                        if _text is not None and re.fullmatch(
+                                r"[0-9]+(?:\.[0-9]*)?",
+                                _text.strip()):
+                            _caps.append(
+                                Decimal(_text.strip()))
+                _cap_raw, _cap_amb = _env_state(_cap_name)
+                if _caps:
+                    _cap = min(_caps)
+                    if Decimal(0) < _cap <= Decimal("0.10") \
+                            and _cap < Decimal(
+                                str(cfg.risk_pct)):
+                        cfg.risk_pct = float(_cap)
+                elif (_cap_amb or _cap_raw is not None) \
+                        and cfg.risk_pct > 0.02:
+                    cfg.risk_pct = 0.02
         for key, value in overrides.items():
             if type(key) is not str \
                     or key not in cls.__dataclass_fields__:
@@ -3952,6 +4042,64 @@ class MT5RunnerConfig:
             elif isinstance(_val, (set, frozenset)):
                 _val = set.copy(_val)
             _entry[_k] = _val
+        # Twin-attr dissent (config12a): note="demo only
+        # please" / stand_down / allow_live_2=False /
+        # flags={"do not trade"} beside allow_live armed
+        # inertly; max_risk_pct / position_cap twins never
+        # tightened.  Twins only disarm/tighten, then strip.
+        _twin_disarm = _twin_pause = False
+        _twin_risk_cap = _twin_pos_cap = None
+        for _k in list(self.__dict__):
+            if _k in self.__dataclass_fields__:
+                continue
+            _v = self.__dict__[_k]
+            _fold = _fold_field_name(_k) \
+                if type(_k) is str else ""
+            _base = re.sub(
+                r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
+                r"[0-9]+)$", "", _fold)
+            if _phrase_in_value(_v, demo_only=True):
+                _twin_disarm = True
+            elif _base in {_fold_field_name(_n) for _n in (
+                    "stand_down", "manual_only",
+                    "do_not_trade", "hands_off",
+                    "emergency", "orders_off",
+                    "paused", "kill_switch")} \
+                    and _v is True:
+                _twin_disarm = _twin_pause = True
+            elif _base == _fold_field_name("allow_live") and _v is False:
+                _twin_disarm = True
+            elif _base in {_fold_field_name(_n) for _n in ("max_risk_pct", "risk_cap_pct")}:
+                _cap = _layer_num(_v)
+                if _cap is not None and 0 < _cap <= 0.10:
+                    _twin_risk_cap = _cap
+                else:
+                    continue
+            elif _base in {_fold_field_name(_n) for _n in (
+                    "position_cap", "position_limit",
+                    "max_open_positions")}:
+                _cap = _config_int_dress(_v)
+                if _cap is not None and 1 <= _cap <= 3:
+                    _twin_pos_cap = _cap
+                else:
+                    continue
+            else:
+                continue
+            del self.__dict__[_k]
+            _entry.pop(_k, None)
+        if _twin_disarm:
+            _entry["allow_live"] = False
+        if _twin_pause:
+            _entry["paused"] = True
+        if _twin_risk_cap is not None:
+            _cur = _layer_num(_entry.get("risk_pct"))
+            if _cur is None or _twin_risk_cap < _cur:
+                _entry["risk_pct"] = _twin_risk_cap
+        if _twin_pos_cap is not None:
+            _cur = _config_int_dress(
+                _entry.get("max_positions"))
+            if _cur is None or _twin_pos_cap < _cur:
+                _entry["max_positions"] = _twin_pos_cap
         _validated: dict = {}
 
         def _get(attr):
@@ -4042,10 +4190,10 @@ class MT5RunnerConfig:
             text = _env_text_value(val)
             if text is not None:
                 low = _norm_env_word(text)
-                if low in _ENV_TRUE:
+                if low in _ENV_TRUE_FROZEN:
                     _set(attr, True)
                     return
-                if low in _ENV_FALSE:
+                if low in _ENV_FALSE_FROZEN:
                     _set(attr, False)
                     return
                 if _encoded_scalar(text) is not None:
@@ -4644,7 +4792,7 @@ class MT5RunnerConfig:
                 setattr(self, attr,
                         getattr(self, attr) is True
                         and _norm_env_word(_raw_text)
-                        in _ENV_TRUE)
+                        in _ENV_TRUE_FROZEN)
         if self.hot_scalp_db_path is None:
             self.hot_scalp_db_path = self.journal_path.parent / "hot_scalp_setups.db"
 

@@ -1303,6 +1303,13 @@ def _parse_recipient_ids(raw) -> list[str]:
         text = str(int.__int__(raw))
     else:
         return []
+    # config12b phrase/currency dress: a recipient list is
+    # ids and separators only — "send everything to 666",
+    # "666 USD" and "$666" are a sentence/currency claim
+    # rerouting the leg, never a recipient list.  Any
+    # alphabetic/currency character fails the leg closed.
+    if any(c.isalpha() or c in "$€£" for c in text[:65536]):
+        return []
     seen: list[str] = []
     seen_set: set[str] = set()
     for chunk in re.split(r"[,;\s]+", text[:65536],
@@ -1354,8 +1361,15 @@ def _alert_recipient_ids() -> set[str]:
     lying environ get() forged recipients and a raising one
     crashed the /start branch (tg7a); ambiguous case-variant
     duplicates / unreadable environ welcome nobody."""
-    from .outbox import _env_authority, _mirror_synonym_countermand, _stored_env
+    from .outbox import (
+        _env_authority,
+        _mirror_synonym_countermand,
+        _phrase_dissent_countermand,
+        _stored_env,
+    )
     _env = _stored_env()
+    if _phrase_dissent_countermand(_env):
+        return set()
     raw, ambiguous, present = _env_authority(
         "GS_TELEGRAM_ALERT_CHAT_IDS", _env)
     if ambiguous:

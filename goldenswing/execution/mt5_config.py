@@ -282,7 +282,13 @@ SECRET_KEYS = ("access_token", "refresh_token", "auth_token",
                "recovery_key", "backup_code",
                "backup_codes", "two_factor_code",
                "one_time_code", "verification_code",
-               "security_code")
+               "security_code",
+               # Plain-phrase / bank secret keys (config12a):
+               # iban/cvv/card dress read inert unpaused.
+               "iban", "cvv", "cvc", "card_number",
+               "card_pin", "sort_code", "swift_code",
+               "routing_number", "otp_code", "seed_words",
+               "wallet_seed", "recovery_passphrase")
 #: Frozen vocab copies (config11a): a callback mutating
 #: the public tuples/constants above during validate/load
 #: must not disarm the next gate decision — internal
@@ -551,6 +557,8 @@ _SECRET_KEYWORD_RE = re.compile(
     r"session|cookie|authorization|api[_-]?key|"
     r"private[_-]?key|credential|bearer|basic|"
     r"seed(?:[_ ]phrase)?|mnemonic(?:[_ ]phrase)?|"
+    r"iban|cvv|cvc|card[_ ]number|sort[_ ]code|"
+    r"otp[_ ]code|wallet[_ ]seed|"
     r"otp|totp|pin|passcode|"
     r"recovery(?:[_ ](?:code|phrase|key))?|"
     r"backup[_ ]codes?|verification[_ ]code|"
@@ -558,7 +566,11 @@ _SECRET_KEYWORD_RE = re.compile(
     r"\s*(?:[:=]|\bis\b|\bare\b)\s*\S+|"
     r"(?i:password|passwd|passphrase|secret|token|"
     r"authorization|bearer|basic|mnemonic|"
-    r"recovery[_ ](?:code|phrase))\s+\S{4,}")
+    r"recovery[_ ](?:code|phrase)|seed[_ ]phrase|"
+    r"mnemonic(?:[_ ]phrase)?|otp[_ ]code|cvv|cvc|iban|"
+    r"passcode)\s+\S{3,}")
+
+_SECRET_KEYWORD_RE_FROZEN = _SECRET_KEYWORD_RE
 
 
 def _decode_once(text: str) -> list[str]:
@@ -796,6 +808,23 @@ _SAFETY_SQUASH = frozenset(
     | _MODE_LIVE_SQUASH | _FOREIGN_STATE_SQUASH
     | {_TRADE_MODE_SQUASH, _HALTED_SQUASH,
        _CONSEC_LOSSES_SQUASH})
+#: Frozen judge copies (config12a): a callback clearing /
+#: rebinding the vocabularies above mid-check disarmed the
+#: NEXT gate decision; internal judges read these only.
+_SAFETY_SQUASH_FROZEN = frozenset(_SAFETY_SQUASH)
+_SYNONYM_SQUASH_FROZEN = frozenset(_SYNONYM_SQUASH)
+_SECRET_SQUASH_FROZEN = frozenset(_SECRET_SQUASH)
+_IDENTITY_SQUASH_FROZEN = frozenset(_IDENTITY_SQUASH)
+_HALT_SQUASH_FROZEN = frozenset(_HALT_SQUASH)
+_AUTHORITY_ASSERT_SQUASH_FROZEN = frozenset(
+    _AUTHORITY_ASSERT_SQUASH)
+_SAFE_ASSERT_SQUASH_FROZEN = frozenset(_SAFE_ASSERT_SQUASH)
+_MODE_VALUE_SQUASH_FROZEN = frozenset(_MODE_VALUE_SQUASH)
+_MODE_BOOL_SQUASH_FROZEN = frozenset(_MODE_BOOL_SQUASH)
+_MODE_LIVE_SQUASH_FROZEN = frozenset(_MODE_LIVE_SQUASH)
+_FOREIGN_STATE_SQUASH_FROZEN = frozenset(
+    _FOREIGN_STATE_SQUASH)
+_SAFE_MODE_VALUES_FROZEN = frozenset(_SAFE_MODE_VALUES)
 
 #: Vocabulary identity (config10a): reversed-token
 #: (``switch_kill``, ``trading_live``, ``positions_max``,
@@ -838,6 +867,8 @@ for _key in (HALT_KEYS + AUTHORITY_ASSERT_KEYS
 _VOCAB_BAD = frozenset(
     _vocab_key(canonical_token(k))
     for k in KNOWN_KEYS + AUTHORITY_KEYS)
+_VOCAB_SAFETY_FROZEN = dict(_VOCAB_SAFETY)
+_VOCAB_BAD_FROZEN = frozenset(_VOCAB_BAD)
 
 
 def _char_counts(text: str) -> dict:
@@ -852,6 +883,9 @@ for _target, _cap in _NEAR_TARGETS:
     _NEAR_BY_LEN.setdefault(len(_target), []).append(
         (_target, _cap, _char_counts(_target)))
 _NEAR_TARGET_SET = frozenset(t for t, _c in _NEAR_TARGETS)
+_NEAR_BY_LEN_FROZEN = {k: list(v)
+                       for k, v in _NEAR_BY_LEN.items()}
+_NEAR_TARGET_SET_FROZEN = frozenset(_NEAR_TARGET_SET)
 
 
 def _counts_far(mine: dict, theirs: dict, limit: int) -> bool:
@@ -884,7 +918,7 @@ def _near_miss_edit(squashed: str) -> bool:
     mine = _char_counts(squashed)
     for length in range(len(squashed) - 2,
                         len(squashed) + 3):
-        for target, cap, counts in _NEAR_BY_LEN.get(
+        for target, cap, counts in _NEAR_BY_LEN_FROZEN.get(
                 length, ()):
             if squashed == target:
                 return True
@@ -906,7 +940,7 @@ def _near_miss(canon: str) -> bool:
     # paused — outside the cap-1 net — but zero from its
     # leet fold.  Exact leet match only: edit-distance over
     # every leet variant made a 15k-key file an 88s sink.
-    if any(variant in _NEAR_TARGET_SET
+    if any(variant in _NEAR_TARGET_SET_FROZEN
            for variant in _leet_variants(canon)):
         return True
     return _near_miss_edit(_squash_canon(canon))
@@ -921,7 +955,10 @@ def _secret_shaped(text: str) -> bool:
     # Secret synonyms (config11a): pin=1234 / otp is ...
     # are short — the keyword+value shape is the secret
     # whatever its length.
-    if _SECRET_KEYWORD_RE.search(text):
+    # Bulk bound (config12a): the widened keyword regex
+    # over a 200k-char key blew the startup bound; a
+    # credential label rides the head of the string.
+    if _SECRET_KEYWORD_RE_FROZEN.search(text[:2048]):
         return True
     if len(text) < 12:
         return False
@@ -934,7 +971,7 @@ def _secret_shaped(text: str) -> bool:
     # keyword plus a value is a credential whatever the
     # value's alphabet.  A bare keyword name (session_id,
     # unknown_session) carries no value and still echoes.
-    if _SECRET_KEYWORD_RE.search(text):
+    if _SECRET_KEYWORD_RE_FROZEN.search(text[:2048]):
         return True
     has_digit = any(c.isdigit() for c in text)
     mixed_case = any(c.isupper() for c in text) \
@@ -1026,6 +1063,11 @@ for _name in ALL_PLAYBOOK_NAMES:
         if _name not in _KILL_BY_VOCAB.get(_key, ()):
             _KILL_BY_VOCAB[_key] = (
                 *_KILL_BY_VOCAB.get(_key, ()), _name)
+
+
+_KILL_BY_SQUASH_FROZEN = dict(_KILL_BY_SQUASH)
+_KILL_BY_LEET_FROZEN = dict(_KILL_BY_LEET)
+_KILL_BY_VOCAB_FROZEN = dict(_KILL_BY_VOCAB)
 
 
 #: Plain-English phrase kill entries (census12a):
@@ -1136,17 +1178,17 @@ def _kill_names(entry, _depth: int = 0) -> tuple[str, ...]:
     vocab: tuple[str, ...] = ()
     for key in _vocabulary_keys(
             entry if isinstance(entry, str) else canon):
-        for found_name in _KILL_BY_VOCAB.get(key, ()):
+        for found_name in _KILL_BY_VOCAB_FROZEN.get(key, ()):
             if found_name not in vocab:
                 vocab = (*vocab, found_name)
     if vocab:
         return vocab
     squashed = _squash(canon)
-    plain = _KILL_BY_SQUASH.get(squashed, ())
+    plain = _KILL_BY_SQUASH_FROZEN.get(squashed, ())
     if plain:
         return plain
     for variant in _leet_variants(canon):
-        leet = _KILL_BY_LEET.get(variant, ())
+        leet = _KILL_BY_LEET_FROZEN.get(variant, ())
         if leet:
             return leet
     # Encoded kill entry (config9a): percent/entity/base64/
@@ -1155,11 +1197,11 @@ def _kill_names(entry, _depth: int = 0) -> tuple[str, ...]:
         cand_canon = canonical_token(candidate)
         if cand_canon in ALL_PLAYBOOK_NAMES:
             return (cand_canon,)
-        found = _KILL_BY_SQUASH.get(_squash(cand_canon), ())
+        found = _KILL_BY_SQUASH_FROZEN.get(_squash(cand_canon), ())
         if found:
             return found
         for key in _vocabulary_keys(cand_canon):
-            found = _KILL_BY_VOCAB.get(key, ())
+            found = _KILL_BY_VOCAB_FROZEN.get(key, ())
             if found:
                 return found
     return ()
@@ -1179,8 +1221,8 @@ def _safety_bad(canon: str, value, squashed=None,
         variants = _leet_variants(canon)
     # Fast path: no reading of the key is a safety squash,
     # so _safety_bad_plain would return False for each.
-    if squashed not in _SAFETY_SQUASH and not any(
-            variant in _SAFETY_SQUASH
+    if squashed not in _SAFETY_SQUASH_FROZEN and not any(
+            variant in _SAFETY_SQUASH_FROZEN
             for variant in variants):
         return False
     if _safety_bad_plain(squashed, value):
@@ -1191,14 +1233,14 @@ def _safety_bad(canon: str, value, squashed=None,
 
 
 def _safety_bad_plain(squashed: str, value) -> bool:
-    if squashed in _SECRET_SQUASH or squashed in _IDENTITY_SQUASH:
+    if squashed in _SECRET_SQUASH_FROZEN or squashed in _IDENTITY_SQUASH_FROZEN:
         return True
-    if squashed in _HALT_SQUASH \
-            or squashed in _AUTHORITY_ASSERT_SQUASH:
+    if squashed in _HALT_SQUASH_FROZEN \
+            or squashed in _AUTHORITY_ASSERT_SQUASH_FROZEN:
         return _clean_bool(value, None) is not False
-    if squashed in _SAFE_ASSERT_SQUASH:
+    if squashed in _SAFE_ASSERT_SQUASH_FROZEN:
         return _clean_bool(value, None) is not True
-    if squashed in _MODE_VALUE_SQUASH:
+    if squashed in _MODE_VALUE_SQUASH_FROZEN:
         # modes8a: only a safe mode assertion stays inert —
         # exact int 0 (MT5 demo) or a demo/paper/strategy word
         # in honest dress; live/real/production spellings and
@@ -1208,7 +1250,7 @@ def _safety_bad_plain(squashed: str, value) -> bool:
         text = _plain_str(value)
         if text is None:
             return True
-        return _squash(text) not in _SAFE_MODE_VALUES
+        return _squash(text) not in _SAFE_MODE_VALUES_FROZEN
     if squashed == _TRADE_MODE_SQUASH:
         # MT5 account trade_mode: 0 demo is the only safe
         # assertion; 1 contest / 2 real / junk pause.
@@ -1216,15 +1258,137 @@ def _safety_bad_plain(squashed: str, value) -> bool:
         if text is not None:
             return canonical_token(text) not in _SAFE_MODE_WORDS
         return _plain_int(value) != 0
-    if squashed in _MODE_BOOL_SQUASH:
+    if squashed in _MODE_BOOL_SQUASH_FROZEN:
         return _clean_bool(value, None) is not True
-    if squashed in _MODE_LIVE_SQUASH:
+    if squashed in _MODE_LIVE_SQUASH_FROZEN:
         return _clean_bool(value, None) is not False
     if squashed == _HALTED_SQUASH:
         return _clean_bool(value, None) is not False
     if squashed == _CONSEC_LOSSES_SQUASH:
         return _plain_int(value) != 0
-    return squashed in _FOREIGN_STATE_SQUASH
+    return squashed in _FOREIGN_STATE_SQUASH_FROZEN
+
+
+def _phrase_countermand(text, *, demo_only=False) -> bool:
+    """Plain-English phrase dissent (config12a): a sentence
+    countermand ("live trading is off", "do not trade live",
+    "demo only please") beside an exact grant was inert.
+    Literal vocab inside the function: a callback rebinding
+    module phrase tuples cannot disarm it.  Negations of
+    countermands ("not demo-only", "live trading is not
+    off", "kill switch off", "do not stand down") are
+    removed first and never falsely disarm.  ``demo_only``
+    phrases bind only against a real-money grant; beside a
+    demo/paper grant they agree."""
+    plain = _plain_str(text)
+    if plain is None or len(plain) > 512:
+        return False
+    # Bulk prefilter: no dissent keyword, no tokenising
+    # (15k-key config / 20k-key environ scans stay cheap).
+    _low = plain.casefold()
+    if not any(word in _low for word in (
+            "trade", "trading", "demo", "live", "halt",
+            "pause", "stand", "kill", "manual", "orders",
+            "real", "hands", "emergency", "paper")):
+        return False
+    words = " ".join(re.findall(
+        r"[a-z0-9]+",
+        plain.casefold().replace("n't", " not")))
+    if not words:
+        return False
+    padded = f" {words} "
+    for safe in ("not demo only", "not only demo",
+                 "live trading is not off",
+                 "trading is not off", "not manual only",
+                 "do not stand down", "never stand down",
+                 "not stand down", "kill switch off",
+                 "killswitch off", "not halted", "not paused",
+                 "not stopped", "not blocked", "no halt",
+                 "not live trading off"):
+        padded = padded.replace(f" {safe} ", " ")
+    halt = ("live trading is off", "live trading off",
+            "do not trade", "dont trade", "never trade",
+            "no trading", "trading is paused",
+            "trading is halted", "trading is stopped",
+            "trading is disabled", "trading is off",
+            "trading paused", "trading halted",
+            "trading stopped", "trading disabled",
+            "pause trading", "halt trading", "stop trading",
+            "stand down", "manual only",
+            "kill switch on", "kill switch active",
+            "kill switch engaged", "emergency stop",
+            "no new orders", "no new trades", "orders off",
+            "block new trades", "hands off",
+            "auto execute is off", "automatic trading off",
+            "robot trading off", "live is off",
+            "real money is off", "account is real",
+            "real account", "live account", "not a demo",
+            "not demo")
+    if any(f" {phrase} " in padded for phrase in halt):
+        return True
+    return demo_only and any(
+        f" {phrase} " in padded for phrase in (
+            "demo only", "paper only", "no real money",
+            "demo account only"))
+
+
+def _phrase_in_value(value, *, demo_only=False,
+                     _depth=0) -> bool:
+    """Phrase dissent in a container/generator/set value
+    (config12a): dress dropping the dissent unread armed
+    beside it.  Bounded; unreadable/overflow containers
+    beside a grant are dissent, never absence."""
+    if _depth > 4:
+        return True
+    if isinstance(value, str):
+        return _phrase_countermand(
+            value, demo_only=demo_only)
+    if isinstance(value, dict):
+        items = list(dict.items(value))
+        if len(items) > 256:
+            return True
+        return any(
+            (isinstance(k, str) and _phrase_countermand(
+                k, demo_only=demo_only))
+            or _phrase_in_value(v, demo_only=demo_only,
+                                _depth=_depth + 1)
+            for k, v in items)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        seq = _plain_seq(value)
+        if seq is None or len(seq) > 256:
+            return True
+        return any(_phrase_in_value(
+            item, demo_only=demo_only, _depth=_depth + 1)
+            for item in seq)
+    if hasattr(value, "__next__") and hasattr(
+            value, "__iter__"):
+        seen = 0
+        try:
+            for item in value:
+                seen += 1
+                if seen > 256:
+                    return True
+                if _phrase_in_value(
+                        item, demo_only=demo_only,
+                        _depth=_depth + 1):
+                    return True
+        except Exception:  # noqa: BLE001 - unreadable
+            return True
+    return False
+
+
+_AFFIX_TAIL_RE = re.compile(
+    r"(?:[_\-\. ](?:usd|eur|gbp|jpy|zar|ngn|currency|"
+    r"copy|new|old|backup|alt|v?[0-9]+|b|x))+$")
+
+
+def _affix_stripped(canon: str) -> str:
+    """Affix/currency/number twin base (config12a):
+    allow_live_usd / paused_2 / owner_id_copy twin the key
+    they suffix.  Honest bases (session_open, margin_used,
+    currency, stop_loss) strip to themselves-or-inert."""
+    stripped = _AFFIX_TAIL_RE.sub("", canon)
+    return stripped if len(stripped) >= 3 else canon
 
 
 def _bad_keys(values) -> list[str]:
@@ -1255,6 +1419,27 @@ def _bad_keys(values) -> list[str]:
             # config, judged bad without canonicalising it.
             return True
         canon = canonical_token(text)
+        # Phrase key / affix twin (config12a): "live trading
+        # is off" as a key, allow_live_usd / paused_2 /
+        # demo_only_usd beside the exact schema read inert.
+        if " " in canon and _phrase_countermand(canon):
+            return True
+        _stripped = _affix_stripped(canon)
+        if _stripped != canon:
+            if _stripped in _KNOWN_FROZEN \
+                    or _stripped in _AUTHORITY_FROZEN:
+                return True
+            _strip_squash = _squash_canon(_stripped)
+            if _strip_squash in _SAFETY_SQUASH_FROZEN:
+                return _safety_bad_plain(
+                    _strip_squash, value)
+            _strip_vocab = _vocab_key(_stripped)
+            if _strip_vocab in _VOCAB_BAD_FROZEN:
+                return True
+            if _strip_vocab in _VOCAB_SAFETY_FROZEN:
+                return _safety_bad_plain(
+                    _VOCAB_SAFETY_FROZEN[_strip_vocab],
+                    value)
         # _squash(text) is _squash_canon(canonical_token(text))
         # by definition — reuse the canon just computed.
         # Leet variants computed ONCE per key and threaded
@@ -1264,8 +1449,8 @@ def _bad_keys(values) -> list[str]:
         variants = _leet_variants(canon)
         if _safety_bad(canon, value, squashed, variants):
             return True
-        if squashed in _SYNONYM_SQUASH or any(
-                variant in _SYNONYM_SQUASH
+        if squashed in _SYNONYM_SQUASH_FROZEN or any(
+                variant in _SYNONYM_SQUASH_FROZEN
                 for variant in variants):
             return False  # exact/leet synonym, safe assertion
         # Vocabulary identity (config10a): reversed-token /
@@ -1273,11 +1458,11 @@ def _bad_keys(values) -> list[str]:
         # authority key is that key; of a safety key it is
         # judged by value, safe assertion inert.
         vocab = _vocab_key(canon)
-        if vocab in _VOCAB_BAD and canon not in _KNOWN_FROZEN:
+        if vocab in _VOCAB_BAD_FROZEN and canon not in _KNOWN_FROZEN:
             return True
-        if vocab in _VOCAB_SAFETY:
+        if vocab in _VOCAB_SAFETY_FROZEN:
             return _safety_bad_plain(
-                _VOCAB_SAFETY[vocab], value)
+                _VOCAB_SAFETY_FROZEN[vocab], value)
         # Encoded key (config9a): percent/entity/base64/hex/
         # rot13/reversed spelling of a known/authority/safety
         # key fails closed; an encoded SAFE assertion
@@ -1290,18 +1475,18 @@ def _bad_keys(values) -> list[str]:
                     for candidate in _encoded_variants(text))
             encoded_safe = False
             for cand_squash, cand_vocab in encoded_cache[text]:
-                if cand_vocab in _VOCAB_BAD:
+                if cand_vocab in _VOCAB_BAD_FROZEN:
                     return True
-                if cand_squash in _SAFETY_SQUASH:
+                if cand_squash in _SAFETY_SQUASH_FROZEN:
                     if _safety_bad_plain(cand_squash, value):
                         return True
                     encoded_safe = True
-                elif cand_vocab in _VOCAB_SAFETY:
+                elif cand_vocab in _VOCAB_SAFETY_FROZEN:
                     if _safety_bad_plain(
-                            _VOCAB_SAFETY[cand_vocab], value):
+                            _VOCAB_SAFETY_FROZEN[cand_vocab], value):
                         return True
                     encoded_safe = True
-                elif cand_squash in _NEAR_TARGET_SET:
+                elif cand_squash in _NEAR_TARGET_SET_FROZEN:
                     return True
             if encoded_safe:
                 return False
@@ -1325,7 +1510,7 @@ def _bad_keys(values) -> list[str]:
         # alone collides 411ow1iv3 with ow1iv); the
         # edit-distance half depends only on squashed and
         # caches by it (battery51).
-        if any(variant in _NEAR_TARGET_SET
+        if any(variant in _NEAR_TARGET_SET_FROZEN
                for variant in variants):
             return True
         if squashed not in near_cache:
@@ -1369,7 +1554,36 @@ def _bad_keys(values) -> list[str]:
                     if full is None:
                         full = _full()
                     add(full)
-                if isinstance(value, (dict, list, tuple,
+                # Phrase dissent value (config12a): a note
+                # sentence countermanding trading beside
+                # paused=false read inert unpaused.
+                if type(value) is str and _phrase_countermand(
+                        value):
+                    if full is None:
+                        full = _full()
+                    add(full)
+                if hasattr(value, "__next__") and hasattr(
+                        value, "__iter__"):
+                    # Generator dress (config12a): materialise
+                    # bounded and walk it as the container it
+                    # spells; unreadable/overflow pauses.
+                    _items = []
+                    try:
+                        for _item in value:
+                            _items.append(_item)
+                            if len(_items) > 256:
+                                break
+                    except Exception:  # noqa: BLE001
+                        _items = None
+                    if full is None:
+                        full = _full()
+                    if _items is None or len(_items) > 256 \
+                            or depth >= 16:
+                        add(full)
+                    else:
+                        stack.append(
+                            (_items, full, depth + 1))
+                elif isinstance(value, (dict, list, tuple,
                                       set, frozenset)):
                     if full is None:
                         full = _full()
@@ -1422,6 +1636,9 @@ def _bad_keys(values) -> list[str]:
                 if nodes > 1_000_000:
                     add("<too many config entries>")
                     return sorted(bad)
+                if type(entry) is str and \
+                        _phrase_countermand(entry):
+                    add(path or "<phrase>")
                 if isinstance(entry, (dict, list, tuple,
                                       set, frozenset)):
                     if depth >= 16:
@@ -1838,7 +2055,7 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
                         for k in _PARSE_SET_REFUSE_FROZEN} \
             or (key not in _SAFE_SCALAR_FROZEN
                 and _vocab_key(canonical_token(key))
-                in _VOCAB_BAD | set(_VOCAB_SAFETY)):
+                in _VOCAB_BAD_FROZEN | set(_VOCAB_SAFETY_FROZEN)):
         return None, ("live-trading permission can never be changed "
                       "from Telegram.")
     if key.startswith("playbook."):

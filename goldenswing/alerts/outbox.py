@@ -268,6 +268,20 @@ def _wrapper_variants(name: str) -> tuple:
     # GS_TELEGRAM_BOT__TOKEN (one delimiter doubled).
     out += [name[:i] + "__" + name[i + 1:]
             for i, c in enumerate(name) if c == "_"]
+    # config12b affix/currency/number twins: *_2 / *_USD /
+    # *_OLD / *_NEW / *_BACKUP / *_COPY and glued-digit
+    # (TOKEN2, OWNER2_ID, CHAT2_ID) spellings are the same
+    # readable second authority beside the canonical var;
+    # agreeing affix twins stay live like any synonym.
+    _affixes = ("_2", "_USD", "_OLD", "_NEW", "_BACKUP",
+                "_COPY", "2")
+    out += [name + affix for affix in _affixes]
+    _parts = name.split("_")
+    if len(_parts) >= 3:
+        out.append("_".join(
+            _parts[:-2] + [_parts[-2] + "2", _parts[-1]]))
+    if rest.startswith(_UNPREFIXED_OK):
+        out += [rest + affix for affix in _affixes]
     if name.endswith(("_TOKEN", "_PASSWORD", "_SECRET",
                       "_KEY", "_CREDENTIAL", "_CREDENTIALS")):
         # A secret-file var names a different credential
@@ -540,8 +554,90 @@ def _decode_id_dress(text: str) -> str:
     return text
 
 
+#: config12b plain-English phrase dissent: a sentence naming
+#: the mirror as owner/authority (or everything's recipient)
+#: beside exact config is a second readable authority, not
+#: junk prose.  Honest lifecycle prose ("mirror receives
+#: lifecycle only", "send lifecycle alerts to the mirror")
+#: matches none of these.
+_PHRASE_MIRROR_AUTHORITY_RE = re.compile(
+    r"\bmirror\s+is\s+(?:the\s+)?(?:real\s+)?owner\b"
+    r"|\bowner\s+is\s+(?:the\s+)?mirror\b"
+    r"|\b(?:give|grant)\s+(?:the\s+)?mirror\s+"
+    r"(?:authority|buttons?|commands?|owner\w*|control)\b"
+    r"|\bmirror\s+(?:gets|receives)\s+(?:everything|all)\b"
+    r"|\bsend\s+(?:everything|all)\b[^.;]*\bto\s+"
+    r"(?:the\s+)?mirror\b", re.IGNORECASE)
+_PHRASE_AUTHORITY_RE = re.compile(
+    r"\b(?:real\s+)?(?:owner|admin|master|operator)\b"
+    r"|\bsend\s+(?:everything|all)\b", re.IGNORECASE)
+
+
+def _phrase_id_claims(text: str) -> set:
+    """Ids a plain-English authority sentence names."""
+    if _PHRASE_MIRROR_AUTHORITY_RE.search(text):
+        return {_MIRROR_ID}
+    if not _PHRASE_AUTHORITY_RE.search(text):
+        return set()
+    out = set()
+    for token in re.findall(r"[$€£]?\s*([+-]?\d[\d\s._-]*\d|\d)",
+                            text):
+        digits = re.sub(r"[\s._-]+", "", token)
+        canon = _canon_id_text(digits)
+        if canon is not None:
+            out.add(canon)
+    return out
+
+
+def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
+    """config12b: phrase dissent in ANY GS_/service env row
+    beside exact config (a NOTE/COMMENT var reading "the
+    mirror is the owner") countermands the sender — the env
+    as a whole must not claim two authorities.  Bounded,
+    stored rows only; honest lifecycle prose stays live."""
+    if snapshot is None:
+        return False
+    for key, val in snapshot.items():
+        if type(key) is not str or len(key) > 128:
+            continue
+        upper = key.upper()
+        if not upper.startswith(
+                ("GS_", "GOLDENSWING_", "TELEGRAM_", "SMTP_",
+                 "ALERT_", "EMAIL_", "MAIL_")):
+            continue
+        text = exact_str(val) if isinstance(val, str) else None
+        if text is None or len(text) > 4096:
+            continue
+        if _PHRASE_MIRROR_AUTHORITY_RE.search(text):
+            return True
+        if re.search(r"\bowner\s+is\s+[$€£]?\s*8858363750\b",
+                     text, re.IGNORECASE):
+            return True
+        if re.search(
+                r"\bsend\s+(?:everything|all)\b[^.;]*\bto\s+"
+                r"[$€£]?\s*\d", text, re.IGNORECASE):
+            return True
+        if email and re.search(
+                r"\bsend\s+(?:everything|all)\b[^.;]*\bto\s+"
+                r"[^\s@]+@[^\s@]+", text, re.IGNORECASE):
+            return True
+    return False
+
+
 def _loose_id_text(text: str, depth: int) -> set:
     text = _decode_id_dress(text.strip())
+    # config12b currency dress: $8858363750 / USD 8858363750 /
+    # 8858363750_usd name the id they dress.
+    _currency = re.fullmatch(
+        r"[$€£]\s*([+-]?[\d\s._-]+)"
+        r"|(?:usd|eur|gbp)\s+([+-]?[\d\s._-]+)"
+        r"|([+-]?[\d\s._-]+?)[\s_-]*(?:usd|eur|gbp|dollars?)",
+        text.strip(), re.IGNORECASE)
+    if _currency:
+        text = next(g for g in _currency.groups() if g)
+    _phrase = _phrase_id_claims(text)
+    if _phrase:
+        return _phrase
     # Unwrap quoting/bracketing and a label prefix, bounded.
     for _ in range(4):
         stripped = text.strip()
@@ -642,12 +738,19 @@ def _loose_id_values(value, depth: int = 0) -> set:
     if isinstance(value, (Decimal, Fraction)):
         # Stored ratio, never a subclass __int__ claim; finite
         # and magnitude judged before any int conversion.
-        if isinstance(value, Decimal) \
-                and not Decimal.is_finite(value):
+        # config12b: magnitude judged BEFORE the ratio —
+        # Decimal("1e1000000") materialised a million-digit
+        # int in an owner slot.
+        if isinstance(value, Decimal) and (
+                not Decimal.is_finite(value)
+                or Decimal.adjusted(value) >= 19):
             return set()
         ratio = Decimal.as_integer_ratio(value) \
             if isinstance(value, Decimal) \
             else Fraction.as_integer_ratio(value)
+        if ratio[0].bit_length() > 128 \
+                or ratio[1].bit_length() > 128:
+            return set()
         if ratio[1] == 1 and ratio[0] \
                 and abs(ratio[0]) < 10 ** 19:
             return {str(ratio[0])}
@@ -702,7 +805,24 @@ def _loose_id_values(value, depth: int = 0) -> set:
             out |= _loose_id_values(key, depth + 1)
             out |= _loose_id_values(item, depth + 1)
         return out
-    return set()
+    # config12b container/generator dress: a generator /
+    # iterator / range / dict-keys owner value naming the
+    # mirror named nobody.  Bounded consumption; an evil or
+    # endless iterable is a claim, never a crash or a hang.
+    try:
+        iterator = iter(value)
+    except BaseException:  # noqa: BLE001 — not a container
+        return set()
+    out = set()
+    try:
+        items = list(itertools.islice(iterator, 66))
+    except BaseException:  # noqa: BLE001 — forged dying iterable
+        return {_HUGE_ID_CLAIM}
+    if len(items) > 64:
+        return {_HUGE_ID_CLAIM}
+    for item in items:
+        out |= _loose_id_values(item, depth + 1)
+    return out
 
 
 def _owner_synonym_countermand(snapshot, chat_id) -> bool:
@@ -868,13 +988,33 @@ _AFFIX_SECRET_RE = re.compile(
     r"sort[._-]code|routing[._-]number)"
     r"(?:[._-][A-Za-z0-9]{4,})+(?:[:=]\S+)?\b",
     re.IGNORECASE)
+#: config12b plain-phrase secrets: the whole clause after a
+#: recovery/seed phrase label, every spaced IBAN group, and
+#: affix labels (passcode_usd=, iban_2=, cvv_2 X) — the
+#: shape regex redacted one token and left the tail.
+_PHRASE_SECRET_RE = re.compile(
+    r"\b((?:recovery|seed|secret|private|backup)[\s_-]phrase"
+    r"|passphrase|mnemonic)"
+    r"(?:\s+(?:is|was)\s+|\s*[:=]\s*|\s+)"
+    r"(?!(?:count|hint|reset|expired|changed|required|"
+    r"invalid|missing|empty|not|never|policy|length|"
+    r"strength|manager|field|prompt|entry|screen)\b)"
+    r"[^\n;|]+"
+    r"|\b(iban)(?:\s+(?:is|was)\s+|\s*[:=]\s*|\s+)"
+    r"(?!(?:format|valid|count|required|missing|check)\b)"
+    r"[A-Za-z0-9]{2,}(?:[ ]+[A-Za-z0-9]{2,}){0,7}"
+    r"|\b(?:passcode|iban|cvv2?|otp|recovery[\s_-]phrase|"
+    r"seed[\s_-]phrase)[._-](?:usd|eur|gbp|2|old|new|backup)"
+    r"(?:\s+(?:is|was)\s+|\s*[:=]\s*|\s+)\S+",
+    re.IGNORECASE)
 
 
 def _redact_secret_shapes(text: str,
                           _regex=_SECRET_SHAPE_RE,
                           _triggers=_SECRET_SHAPE_TRIGGERS,
                           _honest=_HONEST_SHAPE_RE,
-                          _affix=_AFFIX_SECRET_RE) -> str:
+                          _affix=_AFFIX_SECRET_RE,
+                          _phrase=_PHRASE_SECRET_RE) -> str:
     if "\u017f" not in text and "\u0131" not in text \
             and "\u0130" not in text:
         lowered = text.lower()
@@ -890,6 +1030,9 @@ def _redact_secret_shapes(text: str,
             protected.append(match.group(0))
             return f"{marker}{len(protected) - 1}{marker}"
         text = _honest.sub(_stash, text)
+    text = _phrase.sub(
+        lambda m: f"{m.group(1) or m.group(2) or ''} "
+                  "<redacted>".strip(), text)
     text = _affix.sub("<redacted>", text)
     text = _regex.sub("<redacted>", text)
     for index, original in enumerate(protected):

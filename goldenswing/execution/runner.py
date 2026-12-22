@@ -64,7 +64,7 @@ from .manager import ExitStepper
 from .mt5 import MT5Executor, MT5Unavailable
 from .paper import CloseRecord, PaperExecutor
 from .mt5_config import (_encoded_scalar, _encoded_variants,
-                         _secret_shaped)
+                         _phrase_in_value, _secret_shaped)
 from .risk import RiskConfig, RiskGuards, gold_spec
 from ..state_io import validate_state_path
 
@@ -146,7 +146,18 @@ def _fold_field(raw) -> str:
         c for c in _canon_word(text) if c not in "_-. \t\x00")
     leet = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "@": "a", "$": "s", "l": "i"}
-    return "".join(leet.get(c, c) for c in folded)
+    out = "".join(leet.get(c, c) for c in folded)
+    # Affix/currency/number twin (config12a):
+    # stand_down_2 / auto_execute_usd fold to the field
+    # they twin; honest bases strip to inert names.
+    for _ in range(3):
+        stripped = re.sub(
+            r"(?:usd|eur|gbp|jpy|ngn|currency|copy|backup|"
+            r"alt|new|old|[0-9]+)$", "", out)
+        if stripped == out or len(stripped) < 4:
+            break
+        out = stripped
+    return out
 
 
 def _twin_fields(obj, known) -> list:
@@ -258,10 +269,26 @@ def _plain_fold_env_key(text: str) -> tuple:
             if unicodedata.category(c)
             not in ("Cf", "Cc", "Cs", "Mn", "Me"))
     folded = text.lower().translate(_ENV_KEY_DROP)
+    folded = folded.strip("$\u20ac\xa3")
     variants = [folded.translate(_ENV_LEET_I)]
     if "1" in folded:
         variants.append(folded.translate(_ENV_LEET_L))
-    return tuple(dict.fromkeys(variants))
+    # Affix twin (config12a): GS_PAUSED_2 /
+    # GS_MAX_RISK_PCT_USD / $GS_AUTO_EXECUTE fold to the
+    # var they twin, so a contradicting affix row is
+    # ambiguous authority, never inert beside the grant.
+    affixed = []
+    for variant in variants:
+        base = variant
+        for _ in range(3):
+            stripped = re.sub(
+                r"(?:usd|eur|gbp|jpy|ngn|currency|copy|"
+                r"backup|alt|new|old|[0-9]+)$", "", base)
+            if stripped == base or len(stripped) < 4:
+                break
+            base = stripped
+        affixed.append(base)
+    return tuple(dict.fromkeys(variants + affixed))
 
 
 @functools.lru_cache(maxsize=8192)
@@ -399,6 +426,10 @@ def _env_lookup(snapshot, name: str):
 def _echo_val(value) -> str:
     """Config value echo (config9a): secret-shaped/long
     strings and containers redact to type+len."""
+    if type(value) is int and value.bit_length() > 63:
+        # Huge-int hair (config12a): repr(10**5000) raises
+        # the digit-limit ValueError inside validate.
+        return "<int huge>"
     if value is None or type(value) in (bool, int, float):
         return repr(value)
     if isinstance(value, str):
@@ -1491,6 +1522,15 @@ class RunnerConfig:
             "require_hierarchy")}
         _twin_halt = _twin_hier = False
         for _key in list(self.__dict__):
+            if _key not in self.__dataclass_fields__ and \
+                    _phrase_in_value(self.__dict__[_key]):
+                # Phrase twin (config12a): note="do not
+                # trade live" / flags={"stand down"} beside
+                # auto_execute armed inertly.
+                _twin_halt = True
+                del self.__dict__[_key]
+                _entry.pop(_key, None)
+                continue
             if _key not in self.__dataclass_fields__ \
                     and _fold_field(_key) in _twin_folds:
                 # A plain-English halt/gate twin asserted
@@ -1503,6 +1543,13 @@ class RunnerConfig:
                 if self.__dict__[_key] is True and \
                         _fold_field(_key) in _hier_twin_folds:
                     _twin_hier = True
+                if self.__dict__[_key] is False and \
+                        _fold_field(_key) in (
+                            _fold_field("auto_execute"),
+                            _fold_field("autotrade")):
+                    # Affix auto twin asserted off
+                    # (config12a) countermands the grant.
+                    _twin_halt = True
                 del self.__dict__[_key]
                 _entry.pop(_key, None)
         _validated: dict = {}
@@ -1770,13 +1817,57 @@ class RunnerConfig:
         for _wrap in ("limits", "config", "risk",
                       "settings"):
             _nested = _src_rows.get(_wrap)
+            # List-wrapped limits (config12a) dropped caps.
+            if isinstance(_nested, (list, tuple, set,
+                                    frozenset)):
+                _nested = next(
+                    (x for x in _nested
+                     if isinstance(x, dict)), None)
             if isinstance(_nested, dict):
                 for _k, _v in dict.items(_nested):
                     if type(_k) is str \
                             and _k not in _src_rows:
                         _src_rows[_k] = _v
+        # Affix cap aliases (config12a): max_positions_2 /
+        # max_positions_usd twin the cap they suffix.
+        for _k in list(_src_rows):
+            _alias = re.sub(
+                r"(?:[_\-. ](?:usd|eur|gbp|jpy|ngn|copy|"
+                r"backup|alt|v?[0-9]+))+$", "", _k)
+            if _alias != _k and _alias not in _src_rows:
+                _src_rows[_alias] = _src_rows[_k]
         for _k in list(_src_rows):
             _v = _src_rows[_k]
+            # Container/generator cap dress (config12a):
+            # {1} / (x for x in [1]) / {"1","2"} dropped
+            # the tighter cap.  Tightest readable wins.
+            if isinstance(_v, (list, tuple, set, frozenset)) \
+                    or (hasattr(_v, "__next__")
+                        and hasattr(_v, "__iter__")):
+                _items = []
+                try:
+                    for _item in _v:
+                        _items.append(_item)
+                        if len(_items) > 64:
+                            break
+                except Exception:  # noqa: BLE001
+                    _items = []
+                _nums = []
+                for _item in _items:
+                    _exact = _exact_int(_item)
+                    if _exact is None and type(_item) is str \
+                            and re.fullmatch(
+                                r"[0-9]+", _item.strip()):
+                        _exact = int(_item.strip())
+                    if _exact is not None:
+                        _nums.append(_exact)
+                    else:
+                        _flt = _finite_float(_item)
+                        if _flt is not None:
+                            _nums.append(_flt)
+                if _nums:
+                    _src_rows[_k] = min(_nums)
+                    _v = _src_rows[_k]
             if isinstance(_v, dict) and len(_v) == 1:
                 _inner_key = next(iter(_v))
                 if type(_inner_key) is str and \
@@ -2259,6 +2350,28 @@ class RunnerConfig:
             if _wbool("confluence_required",
                       "require_confluence") is True:
                 _confluence = True
+        # Phrase dissent env (config12a): GS_NOTE="live
+        # trading is off" beside GS_AUTO_EXECUTE=1 armed.
+        # Demo-only phrases agree with paper auto-execute
+        # and do not bind here; halt phrases disarm.
+        if _auto and snapshot is not None:
+            for _pk, _pv in snapshot.items():
+                _ptext = _env_text_value(_pk)
+                if _ptext is None:
+                    continue
+                _pupper = _ptext.strip().upper()
+                if not (_pupper.startswith(("GS_", "MT5_"))
+                        or _pupper in (
+                            "NOTE", "COMMENT", "STATUS",
+                            "MESSAGE", "FLAGS")):
+                    continue
+                if _phrase_in_value(_pv):
+                    print("RunnerConfig: phrase env "
+                          "countermand beside "
+                          "GS_AUTO_EXECUTE — safest False "
+                          "stands", flush=True)
+                    _auto = False
+                    break
         _symbol, _sym_amb = _env_lookup_index(index, "GS_SYMBOL")
         # Foreign symbol synonyms (config11a):
         # GS_INSTRUMENT disagreeing with GS_SYMBOL is

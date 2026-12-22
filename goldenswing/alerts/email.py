@@ -357,6 +357,15 @@ class EmailSender:
             self.user = None
             self.password = None
             self.port = 587
+        # config12b phrase dissent beside exact config (a
+        # note var reading "send everything to evil@…")
+        # fails the sender closed, same snapshot.
+        if outbox._phrase_dissent_countermand(_env, email=True):
+            self.host = None
+            self.recipient = None
+            self.user = None
+            self.password = None
+            self.port = 587
         # config9b: same snapshot as host/recipient/creds.
         self.outbox_dir = outbox.resolve_outbox(outbox_dir, _env)
         _timeout = finite_number(timeout)

@@ -465,7 +465,9 @@ def _authority_alias_stem(stem: str):
            ("live", "real", "auto", "autostart", "demo",
             "paper")):
         for syn, canon in _AUTHORITY_SYNONYMS_BY_LEN:
-            if len(syn) >= 9 and syn in stem:
+            # config12c mirror: affix twins of the short
+            # inverted names (GS_NO_LIVE_USD) resolve too.
+            if len(syn) >= 8 and syn in stem:
                 return canon
     best = None
     for pos, auth in _AUTHORITY_BY_FIRST.get(stem[0], ()):
@@ -593,11 +595,63 @@ _INVERTED_AUTHORITY_STEMS = frozenset(_fold_stem(n) for n in (
     "GS_NO_REAL_MONEY"))
 
 
+def _is_inverted_stem(stem) -> bool:
+    """Inverted alias stem, affix twins included
+    (config12c, mirror of run_mt5): GS_DEMO_ONLY_USD /
+    GS_NO_LIVE_2 never flipped, so the exact grant rode
+    the spawn beside a truthy countermand."""
+    return type(stem) is str and any(
+        stem == inv or (len(inv) >= 8 and inv in stem)
+        for inv in _INVERTED_AUTHORITY_STEMS)
+
+
+#: Plain-English phrase dissent (config12c, mirror of
+#: run_mt5): sentence/comment countermands are conflict
+#: evidence; a grant phrase never grants.
+_PHRASE_COUNTERMAND_RE = re.compile(
+    r"\b(?:do not|dont|never|no|not|forbid\w*|prevent\w*"
+    r"|block\w*|disable\w*|stop|keep|stay|remain\w*)\b"
+    r".{0,40}?\b(?:live|real money|real trading|demo"
+    r"|paper)\b"
+    r"|\b(?:live|real|trading live|trade live)"
+    r"(?: money| trading| mode| account)?\b.{0,30}?"
+    r"\b(?:off|disabled|forbidden|prohibited|blocked"
+    r"|denied|not allowed|halted|suspended|revoked"
+    r"|inactive|locked|unarmed|never)\b"
+    r"|\b(?:demo|paper|sandbox|simulation)"
+    r"(?: account| trading| mode)? only\b"
+    r"|\bonly (?:demo|paper|sandbox|simulation)\b"
+    r"|\bdemo account\b"
+    r"|\ballow live\b.{0,20}?\b(?:0|false|off|no|never"
+    r"|disabled)\b")
+
+
+def _phrase_countermand(text) -> bool:
+    if type(text) is not str or not text:
+        return False
+    candidates = [text]
+    if len(text) <= 512:
+        candidates.extend(_decoded_texts(text))
+    for cand in candidates:
+        plain = re.sub(r"[^a-z0-9]+", " ",
+                       cand.casefold()).strip()
+        if _PHRASE_COUNTERMAND_RE.search(plain):
+            return True
+    return False
+
+
+def _secret_shaped_key(key) -> bool:
+    return type(key) is str and any(
+        marker in _fold_stem(key) for marker in
+        ("password", "passwd", "token", "secret",
+         "credential", "apikey", "privatekey"))
+
+
 def _authority_value_for_stem(stem, val):
     """Canonical conflict value for an alias row; inverted
     demo-only rows flip (truthy -> safest "0", falsy ->
     loose "1", junk -> a sentinel conflicting with either)."""
-    if stem not in _INVERTED_AUTHORITY_STEMS:
+    if not _is_inverted_stem(stem):
         return val
     tokens = set()
     if type(val) is str:
@@ -1306,7 +1360,21 @@ def _ps_env() -> dict:
         if any(marker in stem for stem in stems
                for marker in ("password", "passwd", "token",
                               "secret", "credential",
-                              "apikey", "privatekey")) \
+                              "apikey", "privatekey",
+                              # Proxy/cookie affix family
+                              # (config12c): HTTPS_PROXY_USD
+                              # / GS_SESSION_COOKIE_2 rode
+                              # the PowerShell child.
+                              "proxy", "cookie", "passcode",
+                              "verificationcode",
+                              "recoveryphrase",
+                              "signingkey",
+                              "encryptionkey",
+                              "masterkey", "magiclink")) \
+                or ((_norm_env_key(key) or "").startswith(
+                        ("gs_", "mt5_"))
+                    and not _secret_shaped_key(key)
+                    and _phrase_countermand(val)) \
                 or _fold_stem(key) in (
                     _fold_stem("GS_MT5_LOGIN"),
                     _fold_stem("GS_TELEGRAM_OWNER_ID")):
@@ -1462,8 +1530,8 @@ def append_regular(path: Path, text: str) -> bool:
 _SECRET_NAME = (
     r"(?:token|secret|password|passphrase|passkey|passwd|pwd"
     r"|api[_-]?key|otp|mnemonic|seed[_-]?phrase"
-    r"|access[_-]?(?:key|token)|private[_-]?key|credential"
-    r"|session|cookie|auth"
+    r"|access[_-]?(?:key|token)|private[_-]?key|credentials?"
+    r"|session|cookie|auth|proxy"
     # Plain secret synonyms (config11c): pin/passcode/
     # verification-code/jwt/signing-key/recovery-phrase
     # values rode diagnostics unredacted.
@@ -1473,7 +1541,11 @@ _SECRET_NAME = (
     r"|magic[_-]?link|one[_-]?time|private|keyfile|keystore"
     r"|account[_-]?(?:number|id)|mt5[_-]?account|bearer)")
 _SECRET_SUFFIX = (
-    r"(?:[_-](?:id|key|token|secret|value|hash|code))*")
+    # Space/currency/number suffix dress (config12c):
+    # "password phrase <s>", "auth header is <s>",
+    # token_usd=<s> leaked whole.
+    r"(?:[ _-](?:id|key|token|secret|value|hash|code"
+    r"|phrase|header|cookie|usd|eur|gbp|jpy|[0-9]+))*")
 # No \b before the name: GS_MT5_PASSWORD= / GS_TELEGRAM_BOT_
 # TOKEN= carry the secret name after an underscore, where
 # \b never matches, and the value rode into the journal
@@ -1505,9 +1577,30 @@ _SECRET_PATTERNS = (
         + r"\s*[:=]\s*)([\"'])(.*?)\2"), r"\1\2***\2"),
     (re.compile(
         r"(?i)(" + _SECRET_NAME + _SECRET_SUFFIX + r")"
-        r"(\s*[:=]\s*|\s+)(\S+)"), r"\1=***"),
+        r"(\s*[:=]\s*|\s+(?:is|was|are|were|equals?)\s+"
+        r"|\s+)(\S+)"), r"\1=***"),
+    # Filler-word copula (config12c): "the token for the
+    # bot is <secret>" named the secret three words later;
+    # plain-phrase secrets leaked from this redactor whole.
+    (re.compile(
+        r"(?i)\b(token|secret|password|passcode|cookie"
+        r"|credentials?|api[ _-]?key)"
+        r"(?:\s+(?:for|the|bot|api|access|login|mt5"
+        r"|telegram|dashboard|proxy|session|auth)){0,5}"
+        r"\s+(?:is|was|are|were)\s+\S+"), r"\1=***"),
     (re.compile(r"(://[^/\s:@]+):[^/\s@]+@"), r"\1:***@"),
 )
+
+#: Honest diagnostic names (config12c, mirror of run_mt5).
+_HONEST_NAME_RE = re.compile(
+    r"(?i)\b(?:pin_bar|token_count|fencing_token"
+    r"|sweep_index|planned_targets|margin\w*|currency\w*"
+    r"|stop_loss|session_open|session_close"
+    r"|session_range)\s*[:=]\s*\S+")
+_HONEST_STEMS = frozenset({
+    "pinbar", "tokencount", "fencingtoken", "sweepindex",
+    "plannedtargets", "stoploss", "sessionopen",
+    "sessionclose", "sessionrange"})
 
 
 _SECRET_STEMS = frozenset({
@@ -1520,7 +1613,7 @@ _SECRET_STEMS = frozenset({
     "jwt", "signing", "encryption", "masterkey", "salt",
     "wallet", "seed", "magiclink", "onetime", "private",
     "keyfile", "keystore", "accountnumber", "mt5account",
-    "bearer"})
+    "bearer", "proxy", "credentials"})
 
 
 def _redact_secrets(text: str) -> str:
@@ -1532,6 +1625,25 @@ def _redact_secrets(text: str) -> str:
     if type(text) is not str:
         return ""
     text = text.translate(_SMALLCAPS)
+    # Honest names survive whole (config12c): pin_bar /
+    # token_count / fencing_token / sweep_index carry a
+    # secret substring across a word boundary.
+    _held: list[str] = []
+
+    def _hold(match):
+        _held.append(match.group(0))
+        return f"GS12CHONEST{len(_held) - 1}Z"
+
+    text = _HONEST_NAME_RE.sub(_hold, text)
+    # Filler-word copula FIRST (config12c): the generic
+    # pattern ate "for"/"password" as the value and left
+    # the real secret standing after it.
+    text = re.sub(
+        r"(?i)\b(token|secret|password|passcode|cookie"
+        r"|credentials?|api[ _-]?key)"
+        r"(?:\s+(?:for|the|bot|api|access|login|mt5"
+        r"|telegram|dashboard|proxy|session|auth)){0,5}"
+        r"\s+(?:is|was|are|were)\s+\S+", r"\1=***", text)
     for pattern, repl in _SECRET_PATTERNS:
         text = pattern.sub(repl, text)
 
@@ -1541,13 +1653,20 @@ def _redact_secrets(text: str) -> str:
             name, found, _val = token.partition(sep)
             if not found or not _val:
                 continue
+            stem = _fold_stem(name.strip("-\"\'"))
+            if stem in _HONEST_STEMS or stem.startswith(
+                    ("margin", "currency")):
+                continue
             stems = _decoded_stems(name.strip("-\"\'"))
             if any(secret in stem for stem in stems
                    for secret in _SECRET_STEMS):
                 return name + sep + "***"
         return token
 
-    return re.sub(r"[^\s,;]+", _token_sub, text)
+    text = re.sub(r"[^\s,;]+", _token_sub, text)
+    for idx, value in enumerate(_held):
+        text = text.replace(f"GS12CHONEST{idx}Z", value)
+    return text
 
 
 def journal(journal_dir: Path, text: str) -> None:

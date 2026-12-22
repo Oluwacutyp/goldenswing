@@ -528,6 +528,20 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                     and _skeleton_word(part) not in _labels
                     for part in _parts)):
             redact.add(i)
+            # config12b affix label beside a spaced value
+            # ("cvv_2 X", "passcode_usd X"): the value token
+            # is the secret, not the affix word alone.
+            if "=" not in word and ":" not in word \
+                    and any(_skeleton_word(part) in (
+                        "usd", "eur", "gbp", "2", "old",
+                        "new", "backup") for part in _parts) \
+                    and i + 1 < len(words):
+                _j = i + 1
+                if _skeleton_word(words[_j].group(0)) in (
+                        "is", "was") and _j + 1 < len(words):
+                    redact.add(_j)
+                    _j += 1
+                redact.add(_j)
             continue
         # Two-word labels (tg11c: "seed phrase <value>";
         # config11b: recovery/backup/... code, seed words;
@@ -542,7 +556,31 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                     words[i + 1].group(0)) in (
                         "phrase", "code", "words", "seed",
                         "number"):
-            redact.add(i + 2)
+            # config12b: "recovery phrase is X alpha" —
+            # the filler is not the value, and a phrase
+            # secret is the whole clause tail.
+            _j = i + 2
+            if _skeleton_word(words[_j].group(0)) in (
+                    "is", "was") and _j + 1 < len(words):
+                _j += 1
+            if _skeleton_word(
+                    words[_j].group(0)) not in (
+                    "count", "hint", "reset", "expired",
+                    "changed", "required", "invalid",
+                    "missing", "empty", "not", "never",
+                    "policy", "length", "strength",
+                    "manager", "field", "prompt", "entry",
+                    "screen", "format", "valid", "check"):
+                if _skeleton_word(
+                        words[i + 1].group(0)) in (
+                        "phrase", "words"):
+                    for _k in range(_j, len(words)):
+                        redact.add(_k)
+                        if any(c in words[_k].group(0)
+                               for c in ";|"):
+                            break
+                else:
+                    redact.add(_j)
             continue
         if _skeleton_word(word) == "one" \
                 and i + 3 < len(words) and _skeleton_word(
@@ -564,9 +602,20 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
         j = i + 1
         if j < len(words) and _skeleton_word(
                 words[j].group(0)) in ("basic", "bearer",
-                                       "digest", "is"):
+                                       "digest", "is", "was"):
             if j + 1 < len(words):
                 redact.update((j, j + 1))
+                # config12b spaced IBAN / phrase tail:
+                # every following group is the secret.
+                if _skeleton_word(word) in (
+                        "iban", "mnemonic", "passphrase",
+                        "seedphrase", "recoveryphrase"):
+                    for _k in range(
+                            j + 2, min(len(words), j + 10)):
+                        redact.add(_k)
+                        if any(c in words[_k].group(0)
+                               for c in ";|"):
+                            break
             continue
         if j >= len(words):
             continue
@@ -581,6 +630,15 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
             secretish = True
         if explicit or secretish:
             redact.add(j)
+            if _skeleton_word(word) in (
+                    "iban", "mnemonic", "passphrase",
+                    "seedphrase", "recoveryphrase"):
+                for _k in range(
+                        j + 1, min(len(words), j + 9)):
+                    redact.add(_k)
+                    if any(c in words[_k].group(0)
+                           for c in ";|"):
+                        break
     if not redact:
         return text
     out, pos = [], 0

@@ -383,6 +383,9 @@ _SECRET_PHRASE_RE = re.compile(
     r"|api[\s_-]key|private[\s_-]key|secret[\s_-]key"
     r"|access[\s_-]token|session[\s_-](?:token|id|key)"
     r"|mnemonic|otp|totp|cvv|ssn|iban)"
+    # config12b affix labels: passcode_usd= / iban_2= /
+    # cvv_2 X are the same phrase secret with a twin suffix.
+    r"(?:[_-](?:usd|eur|gbp|2|old|new|backup))?"
     r"(\s+(?:is|was)\s+|\s*[:=]\s*|\s+-\s+|\s+)"
     r"|(pin|secret|token)"
     r"(\s+(?:is|was)\s+|\s*[:=]\s*|\s+-\s+))"

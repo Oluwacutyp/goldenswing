@@ -2854,10 +2854,29 @@ def _integrity_capture(sender) -> tuple:
             "_redact_secret_shapes", "_stored_env",
             "_env_authority", "resolve_outbox", "write_alert",
             "_mirror_synonym_countermand",
-            "_owner_synonym_countermand"))
+            "_owner_synonym_countermand",
+            "_phrase_dissent_countermand"))
     cls = type(sender)
     captured.extend(
         cls.__dict__.get(name) for name in _INTEGRITY_METHODS)
+    # config12b: env-authority vocabularies by VALUE — a
+    # transport hook clearing outbox._ENV_SYNONYMS in place
+    # (identity intact) or rebinding commands._MIRROR_ID
+    # mid-send forged later legs' authority judgment.
+    try:
+        from . import commands as _commands2
+        _vocab = (
+            frozenset(
+                (canon, tuple(synonyms))
+                for canon, synonyms
+                in outbox._ENV_SYNONYMS.items()),
+            tuple(outbox._OWNER_SYNONYMS),
+            tuple(outbox._MIRROR_SYNONYMS),
+            _commands2._MIRROR_ID,
+            outbox._MIRROR_ID)
+    except Exception:  # noqa: BLE001 — tampered vocab shape
+        _vocab = None
+    captured.append(_vocab)
     instance = getattr(sender, "__dict__", {})
     captured.append(tuple(
         (name, instance[name]) for name in _INTEGRITY_METHODS
@@ -2890,12 +2909,14 @@ def _integrity_intact(sender, captured) -> bool:
     # identity, with mutable vocabularies compared by value.
     if not captured[-1] <= current[-1]:
         return False
+    if captured[-3] != current[-3]:
+        return False
     mutable_at = {
         len(_INTEGRITY_GLOBALS),
         len(_INTEGRITY_GLOBALS) + 1,
         len(_INTEGRITY_GLOBALS) + 2}
     for index, (before, now) in enumerate(
-            zip(captured[:-2], current[:-2])):
+            zip(captured[:-3], current[:-3])):
         if index in mutable_at:
             if before != now:
                 return False
@@ -2996,6 +3017,12 @@ class TelegramSender:
             self.extra_chat_ids = []
         if outbox._owner_synonym_countermand(
                 _env, self.chat_id):
+            self.chat_id = None
+            self.extra_chat_ids = []
+        # config12b phrase dissent beside exact config (a
+        # note var claiming the mirror is the owner) fails
+        # the whole sender closed, same snapshot.
+        if outbox._phrase_dissent_countermand(_env):
             self.chat_id = None
             self.extra_chat_ids = []
         # Recursion guard is THREAD-local (races lane): sends run

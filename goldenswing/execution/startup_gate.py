@@ -103,8 +103,14 @@ _SECRET_PHRASE_RE = re.compile(
     r"secret(?:[ _-](?:phrase|key))?|seed[ _-]phrase|"
     r"recovery[ _-]phrase|private[ _-](?:key|phrase)|"
     r"mnemonic(?:[ _-]phrase)?|access[ _-]code|"
-    r"auth[ _-]code|login[ _-]credential|credentials?)"
-    r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+")
+    r"auth[ _-]code|login[ _-]credential|credentials?|"
+    # No-separator phrase secrets (config12a): "recovery
+    # phrase alpha bravo" / "otp code 123456" leaked whole.
+    r"otp[ _-]code|cvv|cvc|iban|card[ _-]number|"
+    r"sort[ _-]code|wallet[ _-]seed)"
+    r"\s*(?:is|are|was|were|[:=])?\s+[^.;\n]+|"
+    r"(?i:\b(password|pass[ _-]?code|credentials?)"
+    r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+)")
 
 def _redact(text: str) -> str:
     """Secrets never ride a gate verdict (modes7c): a broker
@@ -195,6 +201,17 @@ class GateVerdict:
         stored["block_reason"] = _redact(str.__str__(reason)) \
             if isinstance(reason, str) and str.__str__(reason) \
             else None
+        # Phrase dissent beside ready (config12a): a
+        # headline/line countermanding trading ("live
+        # trading is off") opened entries on a ready gate.
+        # Demo-only headlines agree and stand.
+        from .mt5_config import _phrase_in_value
+        if _phrase_in_value(stored["headline"]) or \
+                _phrase_in_value(stored["lines"]):
+            stored["ready"] = False
+            if not stored["block_reason"]:
+                stored["block_reason"] = \
+                    "phrase dissent beside startup verdict"
         if stored.get("ready") is not True \
                 or stored["block_reason"]:
             stored["ready"] = False

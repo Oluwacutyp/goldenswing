@@ -709,7 +709,10 @@ def _authority_name_for_stem(stem: str):
            ("live", "real", "auto", "autostart", "demo",
             "paper")):
         for syn, name in _AUTHORITY_SYNONYMS_BY_LEN:
-            if len(syn) >= 9 and syn in stem:
+            # config12c: len>=8 so affix twins of the short
+            # inverted names (GS_NO_LIVE_USD, DEMO_ONLY_2)
+            # resolve too; they were inert beside the grant.
+            if len(syn) >= 8 and syn in stem:
                 return name
     best = None
     for pos, auth_stem, name in \
@@ -814,13 +817,24 @@ _INVERTED_AUTHORITY_STEMS = frozenset(_env_stem(n) for n in (
     "GS_NO_REAL_MONEY"))
 
 
+def _is_inverted_stem(stem) -> bool:
+    """Inverted alias stem, affix twins included
+    (config12c): GS_DEMO_ONLY_USD / GS_NO_LIVE_2 carry the
+    inverted name with a currency/number affix and never
+    flipped, so a truthy countermand read as a loose grant
+    and the exact grant armed beside it."""
+    return type(stem) is str and any(
+        stem == inv or (len(inv) >= 8 and inv in stem)
+        for inv in _INVERTED_AUTHORITY_STEMS)
+
+
 def _authority_value_for_stem(stem, val):
     """Value an alias row contributes to its canonical
     authority conflict set.  Inverted (demo-only) rows flip:
     truthy reads as the safest "0", falsy as the loose "1",
     junk/ambiguous as a sentinel that conflicts with either
     side — ambiguity beside a grant is safest, never armed."""
-    if stem not in _INVERTED_AUTHORITY_STEMS:
+    if not _is_inverted_stem(stem):
         return val
     tokens = _value_tokens(val)
     truthy = bool(tokens & (_SAFEST_VALUE_SYNONYMS["1"]
@@ -842,9 +856,57 @@ def _dotenv_twin_value(key, val):
     GS_DEMO_ONLY=0 reads as a grant in dress (never blocks)."""
     if type(key) is str:
         for stem in _decoded_stems(key):
-            if stem in _INVERTED_AUTHORITY_STEMS:
+            if _is_inverted_stem(stem):
                 return _authority_value_for_stem(stem, val)
     return val
+
+
+#: Plain-English phrase dissent (config12c): a sentence or
+#: comment countermand ("# live trading is off", "do not
+#: trade live", "demo account only") beside an exact grant
+#: was inert — only key-shaped countermands poisoned.  A
+#: stated dissent is conflict evidence (safest stands); a
+#: grant phrase ("live trading please") never grants.
+_PHRASE_COUNTERMAND_RE = re.compile(
+    r"\b(?:do not|dont|never|no|not|forbid\w*|prevent\w*"
+    r"|block\w*|disable\w*|stop|keep|stay|remain\w*)\b"
+    r".{0,40}?\b(?:live|real money|real trading|demo"
+    r"|paper)\b"
+    r"|\b(?:live|real|trading live|trade live)"
+    r"(?: money| trading| mode| account)?\b.{0,30}?"
+    r"\b(?:off|disabled|forbidden|prohibited|blocked"
+    r"|denied|not allowed|halted|suspended|revoked"
+    r"|inactive|locked|unarmed|never)\b"
+    r"|\b(?:demo|paper|sandbox|simulation)"
+    r"(?: account| trading| mode)? only\b"
+    r"|\bonly (?:demo|paper|sandbox|simulation)\b"
+    r"|\bdemo account\b"
+    r"|\ballow live\b.{0,20}?\b(?:0|false|off|no|never"
+    r"|disabled)\b")
+
+
+def _phrase_countermand(text) -> bool:
+    """Sentence/comment dissent against live authority in
+    plain English, any dress (quoted, container, encoded
+    value): conflict evidence only, never a grant."""
+    if type(text) is not str or not text:
+        return False
+    candidates = [text]
+    if len(text) <= 512:
+        candidates.extend(_decoded_texts(text))
+    for cand in candidates:
+        plain = re.sub(r"[^a-z0-9]+", " ",
+                       cand.casefold()).strip()
+        if _PHRASE_COUNTERMAND_RE.search(plain):
+            return True
+    return False
+
+
+def _secret_shaped_key(key) -> bool:
+    return type(key) is str and any(
+        marker in _env_stem(key) for marker in
+        ("password", "passwd", "token", "secret",
+         "credential", "apikey", "privatekey"))
 
 
 _PROFILE_ROOT_KEYS = frozenset({
@@ -1044,11 +1106,29 @@ def _load_dotenv() -> int:
     # in any dress (case variant, encoded key/value) never
     # stays armed — countermanded live must not spawn, with
     # or without a .env file.
+    # Phrase dissent in a preset row (config12c):
+    # GS_NOTE="live trading is off" in the explicit env was
+    # inert beside a loose exact preset / .env grant.
+    # Only owner-namespace rows are dissent evidence: an
+    # ambient row whose value merely mentions demo/live
+    # (a test-runner marker naming this very test) is not
+    # the owner's countermand.
+    _phrase_preset = any(
+        type(_pv) is str and type(_pk) is str
+        and _dotenv_canonical(_pk).startswith(
+            ("GS_", "MT5_"))
+        and not _secret_shaped_key(_pk)
+        and _phrase_countermand(_pv)
+        for _pk, _pv, _stems in _preset_rows)
+    if _phrase_preset:
+        _countermanded.add("GS_MT5_ALLOW_LIVE")
     _poisoned_preset: set[str] = set()
     for _key, _safest in _DOTENV_AUTHORITY_SAFEST.items():
         if _safest not in ("0", "1"):
             continue
-        _loose = _counter = False
+        _loose = False
+        _counter = _phrase_preset \
+            and _key == "GS_MT5_ALLOW_LIVE"
         for _pk, _pv, _stems in _preset_rows:
             if type(_pv) is not str:
                 continue
@@ -1176,7 +1256,18 @@ def _load_dotenv() -> int:
             if _swallow_until in line:
                 _swallow_until = None
             continue
-        if not line or line.startswith("#"):
+        if not line:
+            continue
+        if line.startswith("#"):
+            # Comment dissent (config12c): "# live trading
+            # is off" / "#GS_MT5_ALLOW_LIVE=0" beside the
+            # exact grant was skipped as a mere comment.
+            if _phrase_countermand(line):
+                _say("MT5 startup: .env comment countermands "
+                     "live authority — safest stands")
+                _poison("GS_MT5_ALLOW_LIVE",
+                        "has a comment countermand",
+                        twin_value="0")
             continue
         if line.startswith("/*") and "*/" not in line[2:]:
             _swallow_until = "*/"
@@ -1207,9 +1298,53 @@ def _load_dotenv() -> int:
             for _name in _names:
                 _poison(_name, "has a multiline duplicate",
                         twin_value=_eq_val)
+            # Phrase dissent split across the block
+            # (config12c): GS_NOTE="live trading / is off"
+            # was swallowed whole, grant unopposed.
+            _block = [line]
+            for _later in _lines[_line_idx + 1:]:
+                _block.append(_later)
+                if _opener in _later:
+                    break
+            if not _secret_shaped_key(_k0) \
+                    and _phrase_countermand(
+                        " ".join(_block)):
+                _poison("GS_MT5_ALLOW_LIVE",
+                        "has a multiline phrase "
+                        "countermand", twin_value="0")
             _say("MT5 startup: .env multiline value — "
                  "block skipped, inner lines never load")
             continue
+        # Phrase dissent on the line itself (config12c):
+        # a sentence ("do not trade live"), a quoted/export
+        # phrase value (GS_NOTE="live trading is off"), a
+        # container dress (GS_SETTINGS={"live_trading":
+        # "off"}) or a trailing comment (GS_SYMBOL=XAUUSDm
+        # # demo only) was inert beside the exact grant.
+        # Poison first, then let an honest assignment on
+        # the same line load as before; a phrase-only line
+        # loads nothing.  A credential value is not a
+        # dissent statement and is exempt.
+        _line_key = line.partition("=")[0] \
+            if "=" in line else ""
+        # A bare exact authority assignment is judged by
+        # the duplicate/conflict path below, not as a
+        # phrase ("GS_MT5_ALLOW_LIVE=0" is the countermand
+        # itself); the same line with a dissenting trailing
+        # comment is phrase evidence.
+        _bare_exact = bool(re.fullmatch(
+            r"(?i)(?:export[ \t]+)?(?:GS|MT5)_[A-Z0-9_]+"
+            r"\s*=\s*[\"']?[A-Za-z0-9_.\-]*[\"']?", line))
+        if not _bare_exact \
+                and not _secret_shaped_key(_line_key) \
+                and _phrase_countermand(line):
+            _say("MT5 startup: .env phrase countermands "
+                 "live authority — safest stands")
+            _poison("GS_MT5_ALLOW_LIVE",
+                    "has a phrase countermand",
+                    twin_value="0")
+            if "=" not in line:
+                continue
         # Dressed countermand lines (config10c): PowerShell
         # $env:/[Environment]::, YAML key: value, declare/set/
         # setx dress in a .env was inert beside the grant.
@@ -1953,6 +2088,16 @@ def _sanitize_spawn_env(env) -> dict:
                             _authority_value_for_stem(_st, _v))
     _conflicts = {st for st, vs in _by_stem.items()
                   if len(vs) > 1}
+    # Phrase dissent riding the spawn env (config12c):
+    # GS_NOTE="live trading is off" beside the exact =1
+    # rode verbatim, exact grant unopposed in the child.
+    if any(type(_k) is str and type(_v) is str
+           and _dotenv_canonical(_k).startswith(
+               ("GS_", "MT5_"))
+           and not _secret_shaped_key(_k)
+           and _phrase_countermand(_v)
+           for _k, _v in rows.items()):
+        _conflicts.add(_env_stem("GS_MT5_ALLOW_LIVE"))
     # Internal fate keys: the spawner's exact marker wins
     # over a conflicting session variant (modes9a).
     _conflicts -= {_env_stem("GS_MT5_SUPERVISOR_PID"),
@@ -1967,7 +2112,22 @@ def _sanitize_spawn_env(env) -> dict:
         _stems = _decoded_stems(key)
         _key_stem = _env_stem(key)
         _alias_name = _authority_name_for_stem(_key_stem)
-        if canon in _CODE_INJECTION_ENV \
+        # Proxy/credential affix secrets + phrase rows
+        # never ride (config12c): HTTPS_PROXY_USD /
+        # PROXY_CREDENTIALS / GS_SESSION_COOKIE_2 carried
+        # credentials into the child beside the exact
+        # proxy-family scrub; honest session_open /
+        # token_count rows carry none of these markers.
+        if any(marker in _key_stem for marker in
+               ("proxy", "credential", "cookie",
+                "passcode", "verificationcode",
+                "recoveryphrase", "signingkey",
+                "encryptionkey", "masterkey",
+                "magiclink")) \
+                or (canon.startswith(("GS_", "MT5_"))
+                    and not _secret_shaped_key(key)
+                    and _phrase_countermand(val)) \
+                or canon in _CODE_INJECTION_ENV \
                 or _stems & _CODE_INJECTION_STEMS \
                 or any(st.startswith(
                     ("python", "gitconfig", "dotnet",
@@ -2491,11 +2651,39 @@ def _remove_supervisor_pid_file(pid_file: Path,
               "may survive", flush=True)
 
 
+#: Honest diagnostic names (config12c) that carry a secret
+#: substring across a word boundary (pin_bar, token_count,
+#: fencing_token, sweep_index, session_open, margin_usd):
+#: over-redacting them ate the evidence they exist to show.
+_HONEST_NAME_RE = re.compile(
+    r"(?i)\b(?:pin_bar|token_count|fencing_token"
+    r"|sweep_index|planned_targets|margin\w*|currency\w*"
+    r"|stop_loss|session_open|session_close"
+    r"|session_range)\s*[:=]\s*\S+")
+
+
+def _protect_honest(text: str):
+    held: list[str] = []
+
+    def _hold(match):
+        held.append(match.group(0))
+        return f"GS12CHONEST{len(held) - 1}Z"
+
+    return _HONEST_NAME_RE.sub(_hold, text), held
+
+
+def _restore_honest(text: str, held: list) -> str:
+    for idx, value in enumerate(held):
+        text = text.replace(f"GS12CHONEST{idx}Z", value)
+    return text
+
+
 def _redact_text_secrets(line: str) -> str:
     """Credential values masked in free text (scripts10c):
     Basic/Digest authorization and session/cookie/auth
     shapes rode marker/heartbeat/reason text into the
     supervisor log, journal and alert unredacted."""
+    line, _held = _protect_honest(line)
     line = re.sub(
         r"(?i)\b(Authorization\s*[:=]\s*"
         r"(?:Basic|Bearer|Digest)\s+)\S+", r"\1***", line)
@@ -2519,8 +2707,10 @@ def _redact_text_secrets(line: str) -> str:
 
     line = re.sub(
         r"(?i)\bsession"
-        r"((?:[_-](?:id|key|token|secret|value|hash|code))*)"
-        r"(\s*[:=]\s*|\s+)(\S+)", _session_sub, line)
+        r"((?:[ _-](?:id|key|token|secret|value|hash|code"
+        r"|cookie|header))*)"
+        r"(\s*[:=]\s*|\s+(?:is|was|are|were)\s+|\s+)"
+        r"(\S+)", _session_sub, line)
     # Telegram bot token, bare or in a bot<id>:<token> URL
     # path (feed12c): the URL-userinfo rule never saw it.
     line = re.sub(
@@ -2531,25 +2721,47 @@ def _redact_text_secrets(line: str) -> str:
     line = re.sub(
         r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
         r"\.[A-Za-z0-9_-]{8,}\b", "***", line)
+    # Filler-word copula FIRST (config12c): the generic
+    # rule below ate "for"/"password" as the value and
+    # left the real secret standing after it.
+    line = re.sub(
+        r"(?i)\b(token|secret|password|passcode|cookie"
+        r"|credentials?|api[-_ ]?key)"
+        r"(?:\s+(?:for|the|bot|api|access|login|mt5"
+        r"|telegram|dashboard|proxy|session|auth)){0,5}"
+        r"\s+(?:is|was|are|were)\s+\S+", r"\1=***", line)
     line = re.sub(
         r"(?i)(token|secret|password|passphrase|passkey"
-        r"|passwd|pwd|api[-_ ]?key|credential|private[-_ ]?key"
+        r"|passwd|pwd|api[-_ ]?key|credentials?"
+        r"|private[-_ ]?key"
         r"|access[-_]?(?:key|token)|cookie|auth|otp|mnemonic"
         r"|pin|pass[-_]?code|verification|recovery|backup"
         r"|login[-_]?code|security[-_]?code|2fa|mfa|totp|jwt"
         r"|signing|encryption|master[-_]?key|salt|wallet"
         r"|seed|magic[-_]?link|one[-_]?time|private|keyfile"
         r"|keystore|account[-_]?(?:number|id)"
-        r"|mt5[-_]?account|bearer)"
-        r"(?:[_-](?:id|key|token|secret|value|hash|code"
-        r"|phrase|link|number))*"
+        r"|mt5[-_]?account|bearer|proxy)"
+        # Space/currency/number suffix dress (config12c):
+        # "password phrase <s>", "auth header is <s>",
+        # token_usd=<s>, token_2=<s> leaked whole.
+        r"(?:[ _-](?:id|key|token|secret|value|hash|code"
+        r"|phrase|link|number|header|cookie|usd|eur|gbp"
+        r"|jpy|[0-9]+))*"
         # Copula dress (feed12c): "password is <secret>"
         # redacted only the "is" and left the secret standing.
         r"(\s*[:=]\s*|\s+(?:is|was|are|were|equals?)\s+"
         r"|\s+)\S+", r"\1=***", line)
+    # Filler-word copula (config12c): "the token for the
+    # bot is <secret>" named the secret three words later.
+    line = re.sub(
+        r"(?i)\b(token|secret|password|passcode|cookie"
+        r"|credentials?|api[-_ ]?key)"
+        r"(?:\s+(?:for|the|bot|api|access|login|mt5"
+        r"|telegram|dashboard|proxy|session|auth)){0,5}"
+        r"\s+(?:is|was|are|were)\s+\S+", r"\1=***", line)
     line = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",
                   r"\1:***@", line)
-    return line
+    return _restore_honest(line, _held)
 
 
 def _sanitize_one_line(text, cap: int = 2000) -> str:
@@ -4330,7 +4542,8 @@ _SECRET_NAME_RE = re.compile(
     r"|login[-_]?code|security[-_]?code|2fa|mfa|totp|jwt"
     r"|signing|encryption|master[-_]?key|salt|wallet|seed"
     r"|magic[-_]?link|one[-_]?time|private|keyfile|keystore"
-    r"|account[-_]?(?:number|id)|mt5[-_]?account|bearer")
+    r"|account[-_]?(?:number|id)|mt5[-_]?account|bearer"
+    r"|proxy")
 _SECRET_STEMS = frozenset({
     "password", "passphrase", "passkey", "passwd", "pwd",
     "token", "secret", "apikey", "otp", "mnemonic",
@@ -4341,10 +4554,23 @@ _SECRET_STEMS = frozenset({
     "jwt", "signing", "encryption", "masterkey", "salt",
     "wallet", "seed", "magiclink", "onetime", "private",
     "keyfile", "keystore", "accountnumber", "mt5account",
-    "bearer"})
+    "bearer", "proxy", "credentials"})
+
+_HONEST_STEMS = frozenset({
+    "pinbar", "tokencount", "fencingtoken", "sweepindex",
+    "plannedtargets", "stoploss", "sessionopen",
+    "sessionclose", "sessionrange"})
 
 
 def _is_secret_name(name: str) -> bool:
+    # Honest diagnostic names (config12c) survive whole:
+    # pin_bar / token_count / fencing_token / sweep_index /
+    # session_open / margin_* / currency_* are evidence,
+    # not credentials, despite the secret substring.
+    stem = _env_stem(name.strip("-\"'"))
+    if stem in _HONEST_STEMS or stem.startswith(
+            ("margin", "currency")):
+        return False
     if _SECRET_NAME_RE.search(name.translate(_SMALLCAPS)):
         return True
     return any(secret in stem
@@ -4364,7 +4590,44 @@ def _redact_cmdline(cmdline) -> str:
     tokens = _cmdline_tokens(cmdline)
     out: list[str] = []
     redact_next = 0
+    # Plain-phrase secret (config12c): "my password is <s>",
+    # "the token for the bot is <s>" split across argv
+    # tokens leaked whole — a bare secret word arms a
+    # short filler/copula window and the first real value
+    # token after it redacts.  Honest counters (token
+    # count) abort the window.
+    _phrase_words = frozenset({
+        "password", "token", "secret", "cookie",
+        "passcode", "credentials", "credential", "proxy",
+        "auth", "api", "session", "passphrase"})
+    _filler = frozenset({
+        "is", "was", "are", "were", "equals", "for",
+        "the", "bot", "phrase", "header", "cookie",
+        "key", "access", "login", "mt5", "telegram",
+        "dashboard", "a", "an",
+        # A second secret word extends the window
+        # ("proxy password is <s>"), never fills it.
+        "password", "token", "secret", "passcode",
+        "credentials", "credential", "proxy", "auth",
+        "api", "session", "passphrase"})
+    _abort = frozenset({
+        "count", "bar", "index", "total", "open",
+        "close", "range", "targets"})
+    phrase_pending = 0
     for tok in tokens:
+        if phrase_pending:
+            word = tok.strip("\"'.,:;").casefold()
+            if word in _filler and phrase_pending > 1:
+                phrase_pending -= 1
+                out.append(tok)
+                continue
+            phrase_pending = 0
+            if word not in _abort \
+                    and not tok.startswith("--") \
+                    and not (word.isdigit()
+                             and len(word) <= 6):
+                out.append("<redacted>")
+                continue
         if redact_next:
             redact_next -= 1
             if _supervisor_token_consumes(tok):
@@ -4399,12 +4662,15 @@ def _redact_cmdline(cmdline) -> str:
             redact_next = 2
             continue
         if tok.casefold() in ("bearer", "basic", "digest",
-                              "token", "negotiate") \
+                              "negotiate") \
                 or re.fullmatch(
                     r"(?i)authorization[:=]\S+", tok):
             out.append(tok)
             redact_next = 1
             continue
+        if tok.strip("\"'.,:;").casefold() \
+                in _phrase_words:
+            phrase_pending = 7
         # URL userinfo (https://user:pass@host) is a
         # credential riding an ordinary argument.
         tok = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",

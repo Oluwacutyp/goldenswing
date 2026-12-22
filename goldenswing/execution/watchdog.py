@@ -368,6 +368,8 @@ class FeedWatchdog:
 
     def check_staleness(self, now: datetime | None = None) -> bool:
         """True if entries are allowed.  Halts + alerts on staleness."""
+        if self._phrase_halted():
+            return False
         now = _coerce_dt(now) or datetime.now(timezone.utc)
         self.checks = self.checks + 1 \
             if type(self.checks) is int else 1
@@ -422,9 +424,65 @@ class FeedWatchdog:
             return False
         return not self.stale_halted
 
+    def _phrase_halted(self) -> bool:
+        # Config twin phrase dissent (config12a):
+        # cfg.note="do not trade" beside a healthy feed
+        # allowed entries.  Literal vocab, negations stand.
+        try:
+            stored = object.__getattribute__(
+                self.cfg, "__dict__")
+        except Exception:  # noqa: BLE001
+            return False
+        if type(stored) is not dict:
+            return False
+        for key, value in list(dict.items(stored)):
+            if key in ("staleness_bars",
+                       "timeframe_seconds",
+                       "heartbeat_path",
+                       "heartbeat_stale_s",
+                       "deadman_outbox"):
+                continue
+            texts = []
+            if isinstance(value, str):
+                texts = [str.__str__(value)]
+            elif isinstance(value, (list, tuple, set,
+                                    frozenset)):
+                texts = [str.__str__(x) for x in value
+                         if isinstance(x, str)]
+            for text in texts:
+                words = " ".join(re.findall(
+                    r"[a-z0-9]+",
+                    text.casefold().replace(
+                        "n't", " not")))
+                padded = f" {words} "
+                for safe in ("not demo only",
+                             "live trading is not off",
+                             "kill switch off", "not paused",
+                             "not halted",
+                             "do not stand down"):
+                    padded = padded.replace(
+                        f" {safe} ", " ")
+                if any(f" {phrase} " in padded
+                       for phrase in (
+                           "do not trade", "stand down",
+                           "live trading is off",
+                           "trading is paused",
+                           "trading is halted", "no trading",
+                           "kill switch on", "manual only",
+                           "no new orders", "orders off")):
+                    return True
+            if value is True and type(key) is str and \
+                    re.sub(r"[^a-z]", "", key.casefold()) \
+                    in ("standdown", "manualonly",
+                        "donottrade", "paused",
+                        "killswitch"):
+                return True
+        return False
+
     @property
     def entries_allowed(self) -> bool:
-        return not self.stale_halted
+        return not self.stale_halted \
+            and not self._phrase_halted()
 
     # ------------------------------------------------------------ heartbeat
     def beat(self) -> None:
