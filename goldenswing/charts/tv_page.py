@@ -169,7 +169,13 @@ _CLAIM_WORDS = frozenset(
     {"take", "live", "executed", "guaranteed", "golden",
      "confirmed", "verified", "proven", "winner", "ekat",
      "takes", "riskfree", "guarantee", "guarantees",
-     "goldens", "takenow", "winners"})
+     "goldens", "takenow", "winners",
+     # Plain-English synonyms glued (chart11c).
+     "enternow", "golong", "goshort", "golongs", "goshorts", "livesignal",
+     "livesignals", "executenow", "longnow", "shortnow",
+     "tradenow", "openlong", "openshort", "entertrade",
+     "nowenter", "nowexecute", "entrynow", "enterlong",
+     "enterlongs", "entershort", "entershorts"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
@@ -179,7 +185,9 @@ _SECRET_WORDS = frozenset({
     "backupcode", "connectionstring", "drowssap", "nekot",
     "terces", "signingkeys", "webhookkey", "yekipa",
     "eikooc", "redearb", "authheader", "sessioncookie",
-    "clientid", "sid"})
+    "clientid", "sid", "seed", "recovery", "dees", "nip",
+    "pto", "cinomenm", "esarhpssap", "recoveryphrase",
+    "backupphrase"})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 _SMALL_CAPS = str.maketrans({
@@ -229,10 +237,53 @@ def _encoded_claim(tok: str) -> bool:
                _CLAIM_WORDS | _SECRET_WORDS for d in decoded)
 
 
+_MORSE_C = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+            ".": "e", "..-.": "f", "--.": "g", "....": "h",
+            "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+            "--": "m", "-.": "n", "---": "o", ".--.": "p",
+            "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+            "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+            "-.--": "y", "--..": "z"}
+
+
+def _scrub_claim_phrases(clean: str) -> str:
+    """Multiword claim synonyms (chart11c): enter-now /
+    go-long / live-signal / execute-now in spaced, hyphen,
+    plural, small-caps and reversed dress rode tv/tiles
+    whole while reader/study scrubbed them. Morse TAKE too.
+    Plain analysis (long bias, session range) still rides."""
+    clean = clean.translate(_SMALL_CAPS)
+    def _morse(m):
+        words = m.group(1).split()
+        decoded = "".join(_MORSE_C.get(w, "?") for w in words)
+        # A morse secret word with its "=value" (chart11c):
+        # removing the word alone left "=value" standing.
+        return "" if decoded in (
+            _CLAIM_WORDS | _SECRET_WORDS) else m.group(0)
+    clean = re.sub(
+        r"((?:[.-]+ ){3,}[.-]+)(?:\s*[:=]\s*\S+)?",
+        _morse, clean)
+    for pat in (
+            (r"\b(?:enter|buy|sell|execute|trade|take|long|"
+             r"short|entry)[ _-]+now\b"),
+            r"\bnow[ _-]+(?:enter|execute|trade|buy|sell)\b",
+            r"\bgo[ _-]+(?:longs?|shorts?)\b",
+            (r"\b(?:enter|open)[ _-]+(?:longs?|shorts?|"
+             r"trade|position)\b"),
+            (r"\b(?:live|confirmed|verified|guaranteed|"
+             r"winning|approved)[ _-]+signals?\b"),
+            r"\bwon[ _-]+(?:retne|etucexe|edart|yub|lles)\b",
+            r"\b(?:gnol|trohs)[ _-]+og\b",
+            r"\b(?:langis[ _-]+evil|evil[ _-]+langis)\b"):
+        clean = re.sub(pat, "", clean, flags=re.IGNORECASE)
+    return " ".join(clean.split())
+
+
 def _scrub_claims(clean: str) -> str:
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
-    clean = _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS)
+    clean = _scrub_claim_phrases(
+        _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS))
     clean = "".join(c for c in clean
                     if _ud.category(c) != "Cf")
     # Angle brackets are markup, not label text: a script tag
@@ -356,6 +407,13 @@ def _scrub_claims(clean: str) -> str:
                                       ":", "=", "-", "header",
                                       "cookie", "value"}
                                or "=" in toks[i + 1]) else 0
+                # "recovery code is <v>" (chart11c): the
+                # qualifier + verb push the value two on;
+                # redacting "code" left the secret standing.
+                if _nf & {"code", "phrase", "words"} and \
+                        i + 2 < len(toks) and _fold_variants(
+                            toks[i + 2]) & {"is", "was"}:
+                    _extra = 2
                 i += 2 + _extra if i + 2 + _extra <= len(toks) \
                     else 2
             else:
@@ -423,6 +481,21 @@ def _scale_ok(symbol, median) -> bool:
         return 20.0 <= median <= 500.0
     if up.startswith("XAG"):
         return 2.0 <= median <= 500.0
+    # Index / JPY-cross names (chart11c): gold bars under
+    # NAS100/US30/GBPJPY drew as that instrument on tv/JS
+    # while the reader seam refused them.
+    if up.startswith(("NAS", "US100", "USTEC", "NDX")):
+        return 8000.0 <= median <= 60000.0
+    if up.startswith(("US30", "DOW", "DJ30")):
+        return 20000.0 <= median <= 90000.0
+    if up.startswith(("DE40", "DAX", "GER40", "UK100",
+                      "FTSE")):
+        return 5000.0 <= median <= 50000.0
+    if up.startswith(("GBPJPY", "EURJPY", "AUDJPY",
+                      "NZDJPY", "CHFJPY", "CADJPY")):
+        return 50.0 <= median <= 400.0
+    if up.startswith("EURGBP"):
+        return 0.4 <= median <= 2.0
     return True
 
 
@@ -1972,7 +2045,8 @@ def _clean_cfg(cfg: dict) -> dict:
     out["volume"] = [pt for pt in volume
                      if 0 < pt["value"] <= 1e15] or None
     lines = []
-    _seen_titles = set()
+    _seen_titles = {}
+    _dup_titles = set()
     raw = _get(cfg, "lines")
     if isinstance(raw, (list, tuple)):
         for ln in _seq(raw, 200):
@@ -1984,8 +2058,13 @@ def _clean_cfg(cfg: dict) -> dict:
             _title_key = _text_cap(
                 _get(ln, "title")).casefold()
             if _title_key and _title_key in _seen_titles:
-                continue  # second "entry" at a far price
-            _seen_titles.add(_title_key)
+                if _seen_titles[_title_key] != price:
+                    # Contradictory twins (chart11c): first
+                    # wins silently drew one stop of two
+                    # claimed; neither is the measured one.
+                    _dup_titles.add(_title_key)
+                continue
+            _seen_titles[_title_key] = price
             width = _get(ln, "width")
             style = _get(ln, "style")
             lines.append({
@@ -1997,7 +2076,9 @@ def _clean_cfg(cfg: dict) -> dict:
                     style, int) and not isinstance(style, bool)
                 and 0 <= int.__int__(style) <= 3 else 0,
                 "title": _text_cap(_get(ln, "title"))})
-    out["lines"] = lines
+    out["lines"] = [
+        ln for ln in lines
+        if ln["title"].casefold() not in _dup_titles]
     for key in ("lineSeries", "subSeries"):
         series = []
         raw = _get(cfg, key)
@@ -2247,7 +2328,9 @@ def _clean_cfg(cfg: dict) -> dict:
                     3600, max(120, _spacing)):
             out["header"]["fresh"] = ""
         elif _quality in ("healthy", "ok") and (
-                _now - _last_ts > max(2 * _spacing, 86400)):
+                # The drawn clock judges (chart11c): M1 bars
+                # 23h old stayed healthy under the day floor.
+                _now - _last_ts > max(4 * _spacing, 14400)):
             out["header"]["fresh"] = (
                 _fresh.rsplit(" · data ", 1)[0]
                 + " · data stale")

@@ -97,10 +97,35 @@ function _modelText(v: any, cap: number): string {
   // Labels are free text (chart9c): a secret assignment,
   // provider token or TAKE/LIVE/GOLDEN claim in a level
   // label drew on the chart verbatim.
-  return v.replace(/[\u0000-\u001f\u007f\u00ad\u200b-\u200f\ufeff]/g, "")
+  const _sc = {"\u1d00":"a","\u0299":"b","\u1d04":"c",
+    "\u1d05":"d","\u1d07":"e","\u0493":"f","\u0262":"g",
+    "\u029c":"h","\u026a":"i","\u1d0a":"j","\u1d0b":"k",
+    "\u029f":"l","\u1d0d":"m","\u0274":"n","\u1d0f":"o",
+    "\u1d18":"p","\u0280":"r","\u0455":"s","\u1d1b":"t",
+    "\u1d1c":"u","\u1d20":"v","\u1d21":"w","\u028f":"y",
+    "\u1d22":"z"};
+  return v.replace(/[\u1d00\u0299\u1d04\u1d05\u1d07\u0493\u0262\u029c\u026a\u1d0a\u1d0b\u029f\u1d0d\u0274\u1d0f\u1d18\u0280\u0455\u1d1b\u1d1c\u1d20\u1d21\u028f\u1d22]/g,
+      (c) => _sc[c] || c)
+    .replace(/[\u0000-\u001f\u007f\u00ad\u200b-\u200f\ufeff]/g, "")
+    .replace(/(?:[.-]+ ){3,}[.-]+/g, (m) => {
+      const _m = {".-":"a","-...":"b","-.-.":"c","-..":"d",
+        ".":"e","..-.":"f","--.":"g","....":"h","..":"i",
+        ".---":"j","-.-":"k",".-..":"l","--":"m","-.":"n",
+        "---":"o",".--.":"p","--.-":"q",".-.":"r","...":"s",
+        "-":"t","..-":"u","...-":"v",".--":"w","-..-":"x",
+        "-.--":"y","--..":"z"};
+      const d = m.split(" ").map((w) => _m[w] || "?").join("");
+      return ["take","live","token","secret","golden"]
+        .includes(d) ? "" : m; })
+    .replace(/\b(?:enter|buy|sell|execute|trade|take|long|short|entry)[ _-]+now\b/gi, "")
+    .replace(/\bnow[ _-]+(?:enter|execute|trade|buy|sell)\b/gi, "")
+    .replace(/\bgo[ _-]+(?:longs?|shorts?)\b/gi, "")
+    .replace(/\b(?:enter|open)[ _-]+(?:longs?|shorts?|trade|position)\b/gi, "")
+    .replace(/\b(?:live|confirmed|verified|guaranteed|winning|approved)[ _-]+signals?\b/gi, "")
+    .replace(/\b(?:enternow|golong|goshort|livesignals?|executenow|longnow|shortnow|tradenow|openlong|openshort|entertrade|nowenter|nowexecute|entrynow|enterlongs?)\b/gi, "")
     .replace(/\b(authorization|set-cookie|cookie)\s*[: ]\s*(?:(?:basic|bearer|digest|negotiate)\s+)?\S+/gi, "$1=[redacted]")
-    .replace(/\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|credentials?|passphrase|mnemonic|totp|otp|pin|bearer|private)(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+/gi, "$1=[redacted]")
-    .replace(/\b(seed\s+phrase|token|secret|password|passwd|pwd|auth|pin)\s+(?:is\s+|was\s+)?\S+/gi, "$1 [redacted]")
+    .replace(/\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|credentials?|passphrase|mnemonic|totp|otp|pin|seed|recovery|dees|nip|pto|cinomenm|esarhpssap|bearer|private)(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+/gi, "$1=[redacted]")
+    .replace(/\b(seed(?:\s+phrase)?|recovery(?:\s+(?:code|phrase))?|backup\s+phrase|private\s+seed|passphrase|mnemonic|otp|token|secret|password|passwd|pwd|auth|pin)\s+(?:is\s+|was\s+)?\S+/gi, "$1 [redacted]")
     .replace(/\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g, "[redacted]")
     .replace(/\b\d{6,}:[A-Za-z0-9_-]{15,}/g, "[redacted]")
     .replace(/\bscore\s*[:=]?\s*(\d+(?:\.\d+)?)/gi,
@@ -116,6 +141,15 @@ function _modelScaleOk(symbol: any, median: number): boolean {
     return median >= 0.1 && median <= 10;
   if (/^USDJPY/.test(up)) return median >= 20 && median <= 500;
   if (/^XAG/.test(up)) return median >= 2 && median <= 500;
+  if (/^(NAS|US100|USTEC|NDX)/.test(up))
+    return median >= 8000 && median <= 60000;
+  if (/^(US30|DOW|DJ30)/.test(up))
+    return median >= 20000 && median <= 90000;
+  if (/^(DE40|DAX|GER40|UK100|FTSE)/.test(up))
+    return median >= 5000 && median <= 50000;
+  if (/^(GBPJPY|EURJPY|AUDJPY|NZDJPY|CHFJPY|CADJPY)/.test(up))
+    return median >= 50 && median <= 400;
+  if (/^EURGBP/.test(up)) return median >= 0.4 && median <= 2;
   return true;
 }
 function _modelSpacingOk(times: number[], tf: string): boolean {
@@ -140,6 +174,12 @@ function sanitizeReaderModel(model: any): ReaderModel {
     trendlines: [], levels: [], rsi: [], markers: [],
   };
   if (!model || typeof model !== "object") return empty;
+  // Snapshot once (chart10c/11c): flipping getters must
+  // not check gold/H1 and draw another instrument/clock.
+  const _symbol = _modelText(model.symbol, 32);
+  const _tf = _modelText(model.tf, 16);
+  const _title = _modelText(model.title, 200);
+  const _note = _modelText(model.note, 500);
   const barByTime = new Map<number, any>();
   const poisoned = new Set<number>();
   const rawBars = Array.isArray(model.bars) ? model.bars.slice(-20000) : [];
@@ -177,28 +217,33 @@ function sanitizeReaderModel(model: any): ReaderModel {
   const anchor = closes.length
     ? closes[Math.floor(closes.length / 2)] : null;
   if (bars.length && anchor !== null &&
-      (!_modelScaleOk(_modelText(model.symbol, 32), anchor) ||
-       !_modelSpacingOk(bars.map((b) => b.time),
-                        _modelText(model.tf, 16)))) {
-    return { ...empty, symbol: _modelText(model.symbol, 32),
-             tf: _modelText(model.tf, 16),
-             title: _modelText(model.title, 200),
-             note: _modelText(model.note, 500) };
+      (!_modelScaleOk(_symbol, anchor) ||
+       !_modelSpacingOk(bars.map((b) => b.time), _tf))) {
+    return { ...empty, symbol: _symbol, tf: _tf,
+             title: _title, note: _note };
   }
   const _inScale = (p: number) => anchor === null ||
     (p >= anchor / 2 && p <= anchor * 2);
   const _inBars = (t: number) => !bars.length ||
     (t >= bars[0].time && t <= bars[bars.length - 1].time);
   const fibByFrac = new Map<number, any>();
+  const fibConflict = new Set<number>();
   const rawFib = Array.isArray(model.fib) ? model.fib.slice(0, 256) : [];
   for (const f of rawFib) {
-    if (!f || typeof f !== "object" || !_finiteNum(f.frac) ||
-        f.frac < 0 || f.frac > 1.2 || !_modelPrice(f.price) ||
-        !_inScale(f.price) ||
-        fibByFrac.has(f.frac)) {
+    if (!f || typeof f !== "object") continue;
+    const _frac = f.frac, _fprice = f.price;
+    if (!_finiteNum(_frac) || _frac < 0 || _frac > 1.2 ||
+        !_modelPrice(_fprice) || !_inScale(_fprice) ||
+        fibConflict.has(_frac)) {
       continue;
     }
-    fibByFrac.set(f.frac, { frac: f.frac, price: f.price });
+    if (fibByFrac.has(_frac) &&
+        fibByFrac.get(_frac).price !== _fprice) {
+      fibByFrac.delete(_frac);
+      fibConflict.add(_frac);
+      continue;
+    }
+    fibByFrac.set(_frac, { frac: _frac, price: _fprice });
   }
   const fib = [];
   let fibDir = 0;
@@ -214,21 +259,28 @@ function sanitizeReaderModel(model: any): ReaderModel {
     if (fib.length >= MAX_MODEL_FIB) break;
   }
   const levels: any[] = [];
-  const seenLabels = new Set<string>();
+  const seenLabels = new Map<string, number>();
+  const levelConflict = new Set<string>();
   const rawLevels = Array.isArray(model.levels)
     ? model.levels.slice(0, 256) : [];
   for (const lv of rawLevels) {
-    if (!lv || typeof lv !== "object" || !_modelPrice(lv.price) ||
-        !_inScale(lv.price)) {
+    if (!lv || typeof lv !== "object") continue;
+    const _price = lv.price, _label = lv.label,
+      _color = lv.color;
+    if (!_modelPrice(_price) || !_inScale(_price)) continue;
+    const label = _modelText(_label, 80);
+    const folded = label.normalize("NFKC").toLowerCase();
+    if (folded && levelConflict.has(folded)) continue;
+    if (folded && seenLabels.has(folded) &&
+        seenLabels.get(folded) !== _price) {
+      levelConflict.add(folded);
       continue;
     }
-    const label = _modelText(lv.label, 80);
-    const folded = label.normalize("NFKC").toLowerCase();
     if (folded && seenLabels.has(folded)) continue;
-    seenLabels.add(folded);
+    seenLabels.set(folded, _price);
     levels.push({
-      price: lv.price, label,
-      color: _modelColor(lv.color, "#787b86"),
+      price: _price, label,
+      color: _modelColor(_color, "#787b86"),
     });
     if (levels.length >= MAX_MODEL_LEVELS) break;
   }
@@ -290,11 +342,11 @@ function sanitizeReaderModel(model: any): ReaderModel {
   }
   markers.sort((a, b) => a.time - b.time);
   return {
-    symbol: _modelText(model.symbol, 32),
-    tf: _modelText(model.tf, 16),
-    title: _modelText(model.title, 200),
-    note: _modelText(model.note, 500),
-    bars, fib, trendlines, levels, rsi, markers,
+    symbol: _symbol, tf: _tf, title: _title, note: _note,
+    bars, fib, trendlines,
+    levels: levels.filter((lv: any) => !levelConflict.has(
+      lv.label.normalize("NFKC").toLowerCase())),
+    rsi, markers,
   };
 }
 

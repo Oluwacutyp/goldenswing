@@ -148,7 +148,11 @@ def _dressed_symbol_part(parts) -> bool:
               "session", "cookie", "basic", "evil",
               "taketrade", "buynow", "sellnow", "enternow",
               "golong", "goshort", "livesignal",
-              "signallive"}
+              "signallive", "seed", "pin", "otp",
+              "recovery", "passphrase", "mnemonic",
+              "strongbuy", "opentrade", "tphit",
+              "bought", "inposition", "orderworking",
+              "executenow", "entryconfirmed"}
     for part in parts:
         low = part.casefold()
         if low.translate(str.maketrans(
@@ -298,11 +302,24 @@ def ticker_line(ticker: dict) -> str:
                         "SESSION", "COOKIE", "BASIC", "EVIL",
                         "TAKETRADE", "BUYNOW", "SELLNOW",
                         "ENTERNOW", "LIVESIGNAL",
-                        "SIGNALLIVE"}) \
+                        "SIGNALLIVE",
+                        # Round11 claim/secret symbols
+                        # (chart11b).
+                        "SEED", "PIN", "OTP", "RECOVERY",
+                        "PASSPHRASE", "MNEMONIC", "PASSCODE",
+                        "STRONG", "BUY", "SELL", "TPHIT",
+                        "BOUGHT", "SOLD", "INPOSITION",
+                        "ORDERWORKING", "EXECUTENOW",
+                        "ENTRYCONFIRMED", "OPENTRADE",
+                        "STRONGBUY", "STRONGSELL"}) \
                     and "".join(_parts) not in {
                         "GOLONG", "GOSHORT", "TAKENOW",
                         "LIVESIGNAL", "SIGNALLIVE",
-                        "TAKETRADE"} \
+                        "TAKETRADE", "STRONGBUY",
+                        "STRONGSELL", "OPENTRADE",
+                        "ENTRYCONFIRMED", "EXECUTENOW",
+                        "INPOSITION", "ORDERWORKING",
+                        "TPHIT"} \
                     and not any(
                         p.translate(str.maketrans({
                             "0": "O", "1": "I", "3": "E",

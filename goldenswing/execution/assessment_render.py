@@ -133,6 +133,25 @@ def _snapshot(obj, depth=0, budget=None):
             else:
                 out[name] = _snapshot(value, depth + 1, budget)
         return out
+    if isinstance(obj, (set, frozenset)) or (
+            hasattr(obj, "__next__")
+            and hasattr(obj, "__iter__")):
+        # Generator/set dissent (chart11b): contradictory
+        # evidence in a generator or set snapshot to None
+        # and rendered "none recorded" beside a SIGNAL.
+        # Materialize bounded, like a list.
+        items = []
+        try:
+            for _v in obj:
+                items.append(_v)
+                if len(items) >= 1000:
+                    break
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(obj, (set, frozenset)):
+            items.sort(key=repr)
+        return [_snapshot(v, depth + 1, budget)
+                for v in items]
     if isinstance(obj, (list, tuple)):
         # 1000, not 200 (census10b): a dissenting evidence
         # item past position 200 was truncated out of the
@@ -153,7 +172,8 @@ def _get(mapping, key):
 _SECRET_WORDS = ("password", "passwd", "apikey", "secret",
                  "token", "t0ken", "bearer", "credential",
                  "cookie", "authorization", "privatekey",
-                 "seedphrase", "mnemonic")
+                 "seedphrase", "mnemonic", "passphrase",
+                 "passcode", "otp")
 _SECRET_SHAPE = _re.compile(
     r"(://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|[A-Za-z]:\\\\|\\\\[\w.-]+\\"
@@ -269,6 +289,77 @@ def _dressed_forged(text: str) -> bool:
             or any(tokens[i:i + 2] == ["verdict", "signal"]
                    for i in range(len(tokens) - 1))):
         return True
+    # Round11 plain-English claim/lifecycle/secret synonyms
+    # (chart11b): execute-now / strong buy / TP hit / seed
+    # hunter2 rode assessment free text verbatim.  Honest
+    # analysis (pin bar, seed of the move, recovery rally,
+    # take-profit hit on retest) still rides.
+    _phrases11 = {
+        ("execute", "now"), ("open", "trade"),
+        ("open", "position"), ("strong", "buy"),
+        ("strong", "sell"), ("entry", "confirmed"),
+        ("confirmed", "entry"), ("take", "it"),
+        ("take", "this"), ("buy", "signal"),
+        ("sell", "signal"), ("long", "now"),
+        ("short", "now"), ("enter", "trade"),
+        ("enter", "position"), ("place", "order"),
+        ("send", "order"), ("act", "now"), ("jump", "in"),
+        ("signal", "confirmed"), ("trade", "confirmed"),
+        ("approved", "entry"), ("entry", "approved"),
+        ("execution", "confirmed"), ("live", "trade"),
+        ("trade", "live"), ("position", "live"),
+        ("active", "trade"), ("active", "position"),
+        ("running", "trade"), ("recovery", "code"),
+        ("backup", "phrase"), ("pass", "phrase"),
+        ("private", "seed"), ("wallet", "seed"),
+        ("seed", "phrase"), ("seed", "words"),
+        ("verification", "code"), ("auth", "code"),
+        ("login", "code"), ("time", "passcode"),
+        ("secret", "phrase")}
+    _toks11 = [t for t in tokens if t.isalpha()]
+    if any((_toks11[i], _toks11[i + 1]) in _phrases11
+           for i in range(len(_toks11) - 1)):
+        return True
+    _life11 = {("tp", "hit"), ("target", "hit"),
+               ("target", "reached"), ("in", "position"),
+               ("order", "working"), ("order", "filled"),
+               ("position", "open"), ("trade", "open")}
+    if len(_toks11) <= 3 and (
+            any((_toks11[i], _toks11[i + 1]) in _life11
+                for i in range(len(_toks11) - 1))
+            or _toks11[:1] in (["bought"], ["sold"],
+                               ["filled"])):
+        return True
+    _compound11 = {"executenow", "opentrade", "openposition",
+                   "strongbuy", "strongsell", "tphit",
+                   "inposition", "orderworking",
+                   "entryconfirmed", "takeit"}
+    if "".join(_toks11) in _compound11:
+        return True
+    _rev11 = [t[::-1] for t in _toks11]
+    if any((_rev11[i], _rev11[i + 1]) in _phrases11
+           or (_rev11[i + 1], _rev11[i]) in _phrases11
+           for i in range(len(_rev11) - 1)):
+        return True
+    _secret11 = {"seed", "pin", "otp", "recovery",
+                 "passphrase", "mnemonic", "passcode"}
+    _raw11 = text.split()
+    for i, tok in enumerate(_toks11):
+        word = tok if tok in _secret11 else (
+            tok[::-1] if tok[::-1] in _secret11
+            and i == 0 else None)
+        if word is None:
+            continue
+        if len(_toks11) == 1:
+            return True
+        nxt = _raw11[i + 1] if i + 1 < len(_raw11) else ""
+        if any(c.isdigit() for c in nxt) or (
+                i < len(_raw11)
+                and _raw11[i].rstrip(".,;").endswith((":", "="))) \
+                or (len(_toks11) <= 3
+                    and i + 1 < len(_toks11)
+                    and len(_toks11[i + 1]) >= 5):
+            return True
     for run in _re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
         try:
             decoded = bytes(
@@ -304,7 +395,7 @@ def _dressed_forged(text: str) -> bool:
                 decoded.append(bytes.fromhex(clean))
             except ValueError:
                 pass
-        if len(clean) >= 8 and _re.fullmatch(
+        if len(clean) >= 6 and _re.fullmatch(
                 r"[A-Za-z0-9+/]+={0,2}", clean) and (
                 clean.endswith("=") or len(clean) % 4 == 0):
             try:
@@ -315,11 +406,16 @@ def _dressed_forged(text: str) -> bool:
                 pass
         for raw in decoded:
             try:
-                word = raw.decode("ascii").casefold()
+                _raw_word = raw.decode("ascii")
+                word = _raw_word.casefold()
             except UnicodeDecodeError:
                 continue
-            if word.isprintable() and any(
-                    w in word for w in _DRESSED_FORGED):
+            if word.isprintable() and (
+                    any(w in word for w in _DRESSED_FORGED)
+                    or (len(word) < len(clean)
+                        and _dressed_forged(_raw_word))):
+                # Triple-encoded (chart11b): decode the
+                # decoded until the claim word stands bare.
                 return True
     return "".join(singles) in _DRESSED_FORGED
 
@@ -364,6 +460,9 @@ def _is_secret_text(text: str) -> bool:
     if any(word in compact for word in _SECRET_WORDS):
         return True
     skeleton = _claim_skeleton(text)
+    _skel_compact = _re.sub(r"[^a-z0-9]", "", skeleton)
+    if any(word in _skel_compact for word in _SECRET_WORDS):
+        return True
     if _SECRET_SHAPE.search(text) \
             or _SECRET_SHAPE.search(_fold(text)) \
             or _SECRET_SHAPE.search(_squashed(text)) \
@@ -1183,6 +1282,56 @@ def _grouped_evidence_section(items: list[dict],
             lines.append(f"    {mark} {item} ({det}, bar {ts})")
     return lines
 
+
+_DISSENT_WORDS = frozenset({
+    "refused", "rejected", "declined", "vetoed", "blocked",
+    "denied", "unqualified", "expired", "ineligible",
+    "halted", "refusal", "veto"})
+_DISSENT_PHRASES = frozenset({
+    "not_qualified", "no_setup", "not_eligible",
+    "refused_in_order_path", "not_ready"})
+
+
+def _nested_dissent(node, depth=0) -> bool:
+    """Wrapper dissent beside a SIGNAL (chart11b):
+    meta={verdict: refused}, execution={eligible: False},
+    geometry={ok: False} hid under a green verdict because
+    only the canonical layers were read.  Scenario/evidence/
+    marker subtrees state their own stances and are skipped;
+    every other verdict/result/outcome/status/eligible/ok
+    read must agree with a takeable signal."""
+    if depth > 6:
+        return False
+    if isinstance(node, dict):
+        for key, value in node.items():
+            name = _canon_word(key) if isinstance(
+                key, str) else ""
+            if name in ("competing_scenarios",
+                        "rejected_alternatives",
+                        "evidence_items",
+                        "supporting_evidence",
+                        "contradictory_evidence",
+                        "capability_markers", "census",
+                        "independent_evidence_groups"):
+                continue
+            if name in ("verdict", "result", "outcome",
+                        "status", "decision") and isinstance(
+                            value, str):
+                canon = _canon_word(value)
+                if canon in _DISSENT_PHRASES or (
+                        set(canon.split("_"))
+                        & _DISSENT_WORDS):
+                    return True
+            if name in ("eligible", "ok") and value is False:
+                return True
+            if _nested_dissent(value, depth + 1):
+                return True
+    elif isinstance(node, (list, tuple)):
+        return any(_nested_dissent(v, depth + 1)
+                   for v in node[:100])
+    return False
+
+
 def render_assessment(record: dict, *,
                       symbol: str | None = None) -> str:
     """Render one evaluation record's market assessment as
@@ -1368,6 +1517,38 @@ def render_assessment(record: dict, *,
             verdict = "watch"
             _geometry_note = (
                 "floor hard line failed — not a takeable plan")
+    if verdict == "signal" and _nested_dissent(rec):
+        verdict = "watch"
+        _geometry_note = (
+            "nested refusal/dissent contradicts the signal "
+            "— not a takeable plan")
+    if verdict == "signal":
+        # Foreign/claim instrument (chart11b): gold-scale
+        # geometry under EURUSD/JPY/silver, or a claim/secret
+        # word as the instrument, is not a gold signal.
+        _inst_raw = symbol if isinstance(
+            symbol, str) and symbol else rec.get("instrument")
+        _inst_canon = _canon_word(_inst_raw).upper()
+        _fx_caps = {"EURUSD": 10.0, "GBPUSD": 10.0,
+                    "AUDUSD": 10.0, "NZDUSD": 10.0,
+                    "USDCAD": 10.0, "USDCHF": 10.0,
+                    "XAGUSD": 500.0, "XAG": 500.0,
+                    "SILVER": 500.0, "USOIL": 1000.0,
+                    "WTIUSD": 1000.0, "UKOIL": 1000.0,
+                    "BRENT": 1000.0}
+        _cap = _fx_caps.get(_inst_canon)
+        if _cap is None and _inst_canon.endswith("JPY"):
+            _cap = 1000.0
+        _entry_now = _strict_price(cand.get("entry")) \
+            if isinstance(cand, dict) else None
+        if (_cap is not None and _entry_now is not None
+                and _entry_now > _cap) or (
+                isinstance(_inst_raw, str) and _inst_raw
+                and instrument == "instrument not recorded"):
+            verdict = "watch"
+            _geometry_note = (
+                "instrument/geometry incoherent "
+                "— not a takeable plan")
     if shadow and verdict == "signal":
         # Belt and braces: a judgment record's derived verdict
         # is "watch" by construction; if a future record shape
@@ -1511,7 +1692,13 @@ def render_assessment(record: dict, *,
             _placed = ("filled", "placed_pending", "layer_filled",
                        "layer_pending")
             _refused = ("refused_in_order_path", "rejected")
-            if ex.get("eligible") is True and outcome in _placed:
+            if ex.get("eligible") is False or (
+                    set(_canon_word(outcome).split("_"))
+                    & _DISSENT_WORDS):
+                layer.append("order: refused ("
+                             + _clean_text(
+                                 outcome, "refused", 64) + ")")
+            elif ex.get("eligible") is True and outcome in _placed:
                 layer.append(f"order: placed ({outcome})")
             elif outcome == "not_attempted":
                 layer.append("order: not attempted")

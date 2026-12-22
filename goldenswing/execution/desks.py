@@ -485,9 +485,46 @@ class DeskEvaluation:
 
 
 # ------------------------------------------------------------ state readers
+
+def _wrapper_dissent(node, depth=0) -> bool:
+    """Nested wrapper dissent (chart11b): situation
+    meta={verdict: refused}, a TF state carrying
+    meta={readiness: not_ready} or execution={eligible:
+    False} planned anyway because only canonical fields
+    were read."""
+    if depth > 4:
+        return False
+    if isinstance(node, dict):
+        for key, value in list(dict.items(node))[:100]:
+            name = _canon_key(key) if isinstance(
+                key, str) else ""
+            if name in ("meta", "execution", "geometry",
+                        "decision", "verdict_block"):
+                if _wrapper_dissent(value, depth + 1):
+                    return True
+                continue
+            if depth and name in (
+                    "verdict", "result", "outcome", "status",
+                    "readiness", "decision") and isinstance(
+                        value, str):
+                canon = _canon_key(value)
+                if canon in ("notready", "no_setup",
+                             "nosetup", "noteligible",
+                             "not_eligible") or canon in (
+                        "refused", "rejected", "declined",
+                        "vetoed", "blocked", "denied",
+                        "expired", "ineligible", "halted",
+                        "not_ready"):
+                    return True
+            if depth and name in ("eligible", "ok") \
+                    and value is False:
+                return True
+    return False
+
 def _per_tf(situation: dict | None) -> dict:
     if not isinstance(situation, dict) \
-            or _has_twin(situation, ("per_tf",)):
+            or _has_twin(situation, ("per_tf",)) \
+            or _wrapper_dissent(situation):
         return {}
     per_tf = _dget(situation, "per_tf")
     if not isinstance(per_tf, dict) or _has_twin(per_tf, (
@@ -516,7 +553,9 @@ def _state_usable(state, tf: str | None = None) -> bool:
     (judge5b/intel6c).  Absent fields stay absent — older
     fixtures and producers without the fields are not gated
     on them."""
-    if not isinstance(state, dict) or _has_twin(state, (
+    if not isinstance(state, dict) \
+            or _wrapper_dissent(state) \
+            or _has_twin(state, (
             "bias", "readiness", "freshness_s", "volatility",
             "phase", "swings", "last_structure_event",
             "momentum", "last_close", "regime_confidence")):

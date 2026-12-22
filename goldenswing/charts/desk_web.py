@@ -46,7 +46,7 @@ import unicodedata
 from datetime import date, timedelta
 from itertools import islice, pairwise
 
-from .safe_json import dumps_strict
+from .safe_json import dumps_strict, is_secret_key
 
 _CSS = """
 :root{--bg:#0b0e13;--panel:#12161f;--edge:#232a38;--text:#e8ecf3;
@@ -238,6 +238,16 @@ def _label_uncached(value):
             ("entry", "confirmed"), ("order", "filled"),
             ("open", "trade"), ("open", "position"),
             ("place", "order"), ("execute", "now"),
+            ("enter", "now"), ("go", "long"), ("go", "short"),
+            ("go", "longs"), ("go", "shorts"),
+            ("live", "signals"), ("long", "now"),
+            ("short", "now"), ("trade", "now"),
+            ("open", "long"), ("open", "short"),
+            ("enter", "trade"), ("enter", "long"),
+            ("enter", "longs"), ("now", "enter"),
+            ("now", "execute"), ("entry", "now"),
+            ("won", "retne"), ("gnol", "og"),
+            ("langis", "evil"),
             ("seed", "words"), ("pass", "code"))
             for i in range(len(_parts) - 1)):
         return None
@@ -308,7 +318,11 @@ _FORGED_WORDS = frozenset({
     "takeit", "buyitnow", "signalnow", "enternow", "livetrade",
     "buysignal", "sellsignal", "takethis", "openposition",
     "orderfilled", "entryconfirmed", "seedwords", "executenow",
-    "strongbuy", "strongsell"})
+    "strongbuy", "strongsell", "golong", "goshort", "golongs", "goshorts",
+    "livesignal", "livesignals", "longnow", "shortnow",
+    "tradenow", "openlong", "openshort", "entertrade",
+    "nowenter", "nowexecute", "entrynow", "enterlong",
+    "enterlongs"})
 
 # perf20c pure constants, rebuilt per _label call before
 # (morse/vocab dicts, rot13/atbash/leet translate tables,
@@ -342,7 +356,11 @@ _LABEL_VOCAB = frozenset({
     "takeit", "buyitnow", "signalnow", "enternow", "livetrade",
     "buysignal", "sellsignal", "takethis", "openposition",
     "orderfilled", "entryconfirmed", "seedwords", "executenow",
-    "strongbuy", "strongsell"})
+    "strongbuy", "strongsell", "golong", "goshort", "golongs", "goshorts",
+    "livesignal", "livesignals", "longnow", "shortnow",
+    "tradenow", "openlong", "openshort", "entertrade",
+    "nowenter", "nowexecute", "entrynow", "enterlong",
+    "enterlongs"})
 _LABEL_LEET_TABLES = tuple(
     str.maketrans({**_LEET, "1": one or "i", "|": one})
     for one in ("i", "l", ""))
@@ -610,10 +628,13 @@ def _payload(obj, depth=0, _budget=None):
     if isinstance(obj, dict):
         out = {}
         for k, v in islice(dict.items(obj), 1000):
-            key = _label(k) if isinstance(k, str) else (
+            # Secret-named keys (chart11c): a nested seed/pin
+            # twin rode the payload; _label alone allowed it.
+            key = None if is_secret_key(k) else (
+                _label(k) if isinstance(k, str) else (
                 str(k) if isinstance(k, int)
                 and not isinstance(k, bool)
-                and abs(k) <= 10 ** 9 else None)
+                and abs(k) <= 10 ** 9 else None))
             if key is not None and key not in out:
                 out[key] = _payload(v, depth + 1, _budget)
         return out

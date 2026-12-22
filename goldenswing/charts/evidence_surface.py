@@ -154,7 +154,14 @@ def _state_of(row: dict) -> str:
              "SUSPENDED", "QUARANTINED", "DEMOTED",
              "RETIRED", "KILLED", "BLOCKED", "PAUSED",
              "UNVERIFIED", "UNCONFIRMED", "PRELIMINARY",
-             "PROVISIONAL", "ESTIMATED", "FAILED"}
+             "PROVISIONAL", "ESTIMATED", "FAILED",
+             # Revocation morphology (chart11b).
+             "REVOCATION", "EXPIRY", "STALENESS",
+             "DEMOTION", "DOWNGRADED", "LAPSED",
+             "VOIDED", "OUTDATED", "RETIREMENT",
+             "DISQUALIFIED", "ANNULLED", "RESCINDED",
+             "WITHDRAWAL", "RETRACTION", "SUSPENSION",
+             "QUARANTINE", "DEPRECATION", "CANCELLATION"}
             & set(norm.split())) or (
             re.match(r"MEASURED (?:BUT )?SUPERSEDED\b(?! BY)",
                      norm)):
@@ -533,6 +540,23 @@ def _dressed_decoded(text: str) -> bool:
     toks = text.split()
     if len(toks) >= 4 and all(t in _MORSE for t in toks):
         decoded.append("".join(_MORSE[t] for t in toks))
+    # Partial / double entity dress (chart11b): a token
+    # spelled in entities beside plain text, and &amp;#84;
+    # one layer up, decode to the same word.
+    _ent = text
+    for _ in range(3):
+        _ent = _ent.replace("&amp;", "&")
+        if "&#" not in _ent:
+            break
+        try:
+            _ent = re.sub(
+                r"&#x?[0-9a-fA-F]+;",
+                lambda m: chr(int(m.group(0)[3:-1], 16))
+                if m.group(0)[2] in "xX"
+                else chr(int(m.group(0)[2:-1])), _ent)
+        except (ValueError, OverflowError):
+            break
+        decoded.append(_ent)
     return any(w in d.casefold() for d in decoded
                for w in _DRESSED_FORGED)
 
@@ -554,7 +578,22 @@ _ROUND10_PHRASES = frozenset({
     ("verified", "trade"), ("proven", "signal"),
     ("winning", "signal"), ("approved", "trade"),
     ("approved", "signal"), ("guaranteed", "profit"),
-    ("guaranteed", "signal"), ("guaranteed", "trade")})
+    ("guaranteed", "signal"), ("guaranteed", "trade"),
+    # Round11 plain-English synonyms (chart11b).
+    ("open", "trade"), ("open", "position"),
+    ("strong", "buy"), ("strong", "sell"),
+    ("entry", "confirmed"), ("confirmed", "entry"),
+    ("take", "it"), ("take", "this"), ("buy", "signal"),
+    ("sell", "signal"), ("long", "now"), ("short", "now"),
+    ("enter", "trade"), ("enter", "position"),
+    ("place", "order"), ("send", "order"),
+    ("act", "now"), ("jump", "in"),
+    ("signal", "confirmed"), ("trade", "confirmed"),
+    ("approved", "entry"), ("entry", "approved"),
+    ("execution", "confirmed"), ("live", "trade"),
+    ("trade", "live"), ("position", "live"),
+    ("active", "trade"), ("active", "position"),
+    ("running", "trade")})
 
 
 def _round10_forged(text: str) -> bool:
@@ -568,6 +607,62 @@ def _round10_forged(text: str) -> bool:
     if any((toks[i], toks[i + 1]) in _ROUND10_PHRASES
            for i in range(len(toks) - 1)):
         return True
+    # Round11 (chart11b): lifecycle status claims, compounds,
+    # reversed phrases and seed/pin/otp/recovery secret
+    # synonyms.  Honest analysis (pin bar, seed of the move,
+    # recovery rally, take-profit hit on retest) still rides:
+    # lifecycle words are status-shaped only when short, and
+    # a secret synonym needs a value beside it.
+    _life = {("tp", "hit"), ("target", "hit"),
+             ("target", "reached"), ("in", "position"),
+             ("order", "working"), ("order", "filled"),
+             ("position", "open"), ("trade", "open")}
+    if len(toks) <= 3 and (
+            any((toks[i], toks[i + 1]) in _life
+                for i in range(len(toks) - 1))
+            or toks[:1] in (["bought"], ["sold"], ["filled"])):
+        return True
+    _compound = {"executenow", "opentrade", "openposition",
+                 "strongbuy", "strongsell", "tphit",
+                 "inposition", "orderworking",
+                 "entryconfirmed", "takeit"}
+    if "".join(toks) in _compound or any(
+            "".join(re.findall(r"[a-z]+", _dressed_fold(raw)))
+            in _compound for raw in text.split()):
+        return True
+    _rev = [t[::-1] for t in toks]
+    if any((_rev[i], _rev[i + 1]) in _ROUND10_PHRASES
+           or (_rev[i + 1], _rev[i]) in _ROUND10_PHRASES
+           for i in range(len(_rev) - 1)):
+        return True
+    _secret_phrases = {
+        ("recovery", "code"), ("backup", "phrase"),
+        ("pass", "phrase"), ("private", "seed"),
+        ("wallet", "seed"), ("seed", "phrase"),
+        ("seed", "words"), ("verification", "code"),
+        ("auth", "code"), ("login", "code"),
+        ("time", "passcode"), ("secret", "phrase")}
+    if any((toks[i], toks[i + 1]) in _secret_phrases
+           for i in range(len(toks) - 1)):
+        return True
+    _secret_words = {"seed", "pin", "otp", "recovery",
+                     "passphrase", "mnemonic", "passcode"}
+    _raw11 = text.split()
+    for i, tok in enumerate(toks):
+        word = tok if tok in _secret_words else (
+            tok[::-1] if tok[::-1] in _secret_words
+            and i == 0 else None)
+        if word is None:
+            continue
+        if len(toks) == 1:
+            return True
+        nxt = _raw11[i + 1] if i + 1 < len(_raw11) else ""
+        if any(c.isdigit() for c in nxt) or (
+                i < len(_raw11)
+                and _raw11[i].rstrip(".,;").endswith((":", "="))) \
+                or (len(toks) <= 3 and i + 1 < len(toks)
+                    and len(toks[i + 1]) >= 5):
+            return True
     _plural = {"takes", "signals", "verdicts",
                "executions", "guarantees"}
     _raw = text.split()
@@ -634,7 +729,7 @@ def _dressed_forged(text: str) -> bool:
             or _round10_forged(text):
         return True
     _cur = text
-    for _ in range(3):
+    for _ in range(6):
         if len(re.findall(r"%[0-9a-fA-F]{2}", _cur)) < 3:
             break
         _cur = re.sub(

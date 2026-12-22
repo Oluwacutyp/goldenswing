@@ -8,6 +8,7 @@ pyplot import, exactly as the old top-level imports did.
 from __future__ import annotations
 
 import base64
+import html
 import math
 import re
 import sys
@@ -61,7 +62,12 @@ _CLAIM10 = frozenset({
     "buys", "sells", "takes", "passes", "takenow", "enternow",
     "executenow", "exitnow", "golong", "goshort", "takeprofit",
     "livefeed", "ekat", "evil", "langis", "executed",
-    "guaranteed", "execute", "enter"})
+    "guaranteed", "execute", "enter",
+    # plain-English compounds (chart11a)
+    "opentrade", "closetrade", "strongbuy", "strongsell",
+    "marketbuy", "marketsell", "tradenow", "openlong",
+    "openshort", "enterlong", "entershort", "placeorder",
+    "instantbuy", "instantsell", "buysignal", "sellsignal"})
 _SECRET10 = frozenset({
     "token", "tokens", "password", "passwords", "passwordis",
     "passwd", "pwd", "secret", "secrets", "apikey", "apikeys",
@@ -69,54 +75,121 @@ _SECRET10 = frozenset({
     "authorization", "privatekey", "privatekeys", "refreshtoken",
     "refreshtokens", "accesstoken", "accesstokens", "credential",
     "credentials", "passphrase", "otp", "totp", "mnemonic",
-    "seedphrase", "csrf", "xsrf"})
+    "seedphrase", "csrf", "xsrf",
+    # plain-English secret compounds (chart11a); pin/seed/
+    # recovery alone are honest chart words, handled by shape
+    "passcode", "passcodes", "pincode", "recoverycode",
+    "recoverycodes", "backupcode", "backupcodes", "authcode",
+    "verificationcode", "secretkey", "signingkey", "masterkey",
+    "encryptionkey", "accesskey", "accesskeys", "onetimecode",
+    "privateseed", "walletseed"})
+_REVOKED11 = frozenset({
+    "revoked", "revocation", "expired", "expiry", "withdrawn",
+    "retracted", "void", "voided", "superseded", "cancelled",
+    "canceled", "invalidated", "stale", "unproven"})
+_CLAIM_PAIRS11 = frozenset({
+    ("open", "trade"), ("open", "long"), ("open", "short"),
+    ("close", "trade"), ("close", "position"),
+    ("place", "order"), ("place", "trade"),
+    ("strong", "buy"), ("strong", "sell"),
+    ("market", "buy"), ("market", "sell"),
+    ("trade", "now"), ("enter", "long"), ("enter", "short"),
+    ("buy", "signal"), ("sell", "signal"),
+    ("instant", "buy"), ("instant", "sell"),
+    ("long", "position"), ("short", "position"),
+    ("immediate", "buy"), ("immediate", "sell"),
+    ("action", "buy"), ("action", "sell"),
+    ("verdict", "buy"), ("verdict", "sell"),
+    ("decision", "buy"), ("decision", "sell"),
+    ("recommendation", "buy"), ("recommendation", "sell")})
+_SECRET_PAIRS11 = frozenset({
+    ("pin", "code"), ("seed", "phrase"), ("pass", "phrase"),
+    ("recovery", "code"), ("recovery", "codes"),
+    ("backup", "code"), ("backup", "codes"),
+    ("secret", "key"), ("signing", "key"), ("master", "key"),
+    ("encryption", "key"), ("access", "key"),
+    ("verification", "code"), ("auth", "code"),
+    ("otp", "code"), ("totp", "code"),
+    ("mnemonic", "phrase"), ("private", "seed"),
+    ("wallet", "seed"), ("onetime", "code"),
+    ("one", "time"), ("2fa", "code"), ("api", "key")})
 _LEET10 = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                          "5": "s", "7": "t", "@": "a", "$": "s"})
 
 
-def _fold10(tok):
+_SMALLCAPS_SNAP = tuple(_SMALLCAPS.items())
+_LEET_SNAP = tuple(_LEET10.items())
+
+
+def _fold10(tok, _small=_SMALLCAPS_SNAP, _leet=_LEET_SNAP):
+    # snapshots captured at def time: a callback rebinding the
+    # module vocabularies mid-render must not poison later
+    # renders (chart11a TOCTOU)
     base = unicodedata.normalize("NFKC", tok).translate(
-        _SMALLCAPS).casefold()
+        dict(_small)).casefold()
     base = "".join(c for c in unicodedata.normalize("NFKD", base)
                    if not unicodedata.combining(c))
-    return re.sub(r"[^a-z0-9@$]", "", base).translate(_LEET10)
+    return re.sub(r"[^a-z0-9@$]", "", base).translate(
+        dict(_leet))
 
 
 def _decoded10(tok):
     core = tok.strip(",;()[]{}<>\"'")
-    for _ in range(5):
-        if "%" not in core:
-            break
-        nxt = unquote(core)
+    for _ in range(6):
+        nxt = html.unescape(unquote(core))
+        # escape dress: \u0054 / \x54 spell the same claim
+        nxt = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), nxt)
         if nxt == core:
             break
         core = nxt
     return core
 
 
-def _encoded10(tok):
-    core = tok.strip(",;()[]{}<>\"'")
-    decoded = []
-    if len(core) >= 8 and len(core) % 2 == 0 and re.fullmatch(
-            r"[0-9a-fA-F]+", core):
-        try:
-            decoded.append(bytes.fromhex(core).decode(
-                "ascii", "ignore"))
-        except ValueError:
-            decoded.append("")
-    if len(core) >= 8 and re.fullmatch(
-            r"[A-Za-z0-9+/]+={0,2}", core):
-        try:
-            decoded.append(base64.b64decode(
-                core + "=" * (-len(core) % 4)).decode(
-                "ascii", "ignore"))
-        except Exception:  # noqa: BLE001 -- not encoded text
-            decoded.append("")
-    for text in decoded:
-        folds = {_fold10(t) for t in re.split(r"[^A-Za-z0-9]+",
-                                              text) if t}
-        if folds & (_CLAIM10 | _SECRET10):
-            return True
+def _encoded10(tok, _vocab=_CLAIM10 | _SECRET10):
+    # triple/quadruple-encoded dress (chart11a): decode layer
+    # by layer, judging every layer, bounded depth
+    frontier = [tok.strip(",;()[]{}<>\"'")]
+    seen = set()
+    for _ in range(5):
+        nxt_frontier = []
+        for core in frontier:
+            if not core or core in seen or len(core) > 4096:
+                continue
+            seen.add(core)
+            decoded = []
+            if len(core) >= 8 and len(core) % 2 == 0 \
+                    and re.fullmatch(r"[0-9a-fA-F]+", core):
+                try:
+                    decoded.append(bytes.fromhex(core).decode(
+                        "ascii", "ignore"))
+                except ValueError:
+                    decoded.append("")
+            if len(core) >= 8 and re.fullmatch(
+                    r"[A-Za-z0-9+/]+={0,2}", core):
+                try:
+                    decoded.append(base64.b64decode(
+                        core + "=" * (-len(core) % 4)).decode(
+                        "ascii", "ignore"))
+                except Exception:  # noqa: BLE001
+                    decoded.append("")
+            for text in decoded:
+                folds = {_fold10(t) for t in re.split(
+                    r"[^A-Za-z0-9]+", text) if t}
+                if folds & _vocab or folds & {
+                        "pin", "seed", "recovery"}:
+                    return True
+                nxt_frontier.append(text.strip())
+                nxt_frontier.extend(
+                    t for t in re.split(r"[^A-Za-z0-9+/=]+", text)
+                    if len(t) >= 8)
+        frontier = nxt_frontier
+        if not frontier:
+            break
     return False
 
 
@@ -127,11 +200,20 @@ def _credentialish10(tok):
         or any(c in core for c in "+/=_-"))
 
 
-def scrub_claim_secret_text(text):
-    """Drop claim tokens/phrases, redact secret values (10a)."""
+def scrub_claim_secret_text(
+        text, _claim=_CLAIM10, _secret=_SECRET10,
+        _revoked=_REVOKED11, _cpairs=_CLAIM_PAIRS11,
+        _spairs=_SECRET_PAIRS11):
+    """Drop claim tokens/phrases, redact secret values (10a).
+
+    Vocabularies are def-time snapshots (chart11a): rebinding
+    the module names mid-render cannot empty the scrub for
+    this or later renders."""
     if type(text) is not str:
         return ""
     toks = text.split(" ")
+    _folds_all = {_fold10(_decoded10(t)) for t in toks if t}
+    _measured_dead = bool(_folds_all & _revoked)
     out = []
     i = 0
     while i < len(toks):
@@ -143,8 +225,62 @@ def scrub_claim_secret_text(text):
         fold = _fold10(decoded)
         nxt = toks[i + 1] if i + 1 < len(toks) else ""
         nfold = _fold10(_decoded10(nxt)) if nxt else ""
+        if fold == "measured" and _measured_dead:
+            i += 1
+            continue
+        # plain-English secret phrases (chart11a): the value
+        # sits past is/are/was or directly after the phrase;
+        # "one time code is <v>" is a three-word head
+        _head = 0
+        _nhead = _fold10(re.split(
+            r"[:=]", _decoded10(nxt), maxsplit=1)[0]) if nxt \
+            else ""
+        if nxt and (fold, _nhead) in _spairs:
+            _head = 2
+            if (fold, _nhead) == ("one", "time") and i + 2 < len(
+                    toks) and _fold10(toks[i + 2]) == "code":
+                _head = 3
+        if _head:
+            j = i + _head
+            # assignment glued to the head's last word
+            if "=" in toks[j - 1] or ":" in toks[j - 1]:
+                out.append("[redacted]")
+                i = j
+                continue
+            while j < len(toks) and _fold10(toks[j]) in (
+                    "is", "are", "was", ":", "=", "redacted"):
+                j += 1
+            out.append(tok)
+            if j < len(toks) and toks[j]:
+                out.append("[redacted]")
+                i = j + 1
+            else:
+                i = j
+            continue
+        # pin/seed/recovery + credential-shaped value; honest
+        # "pin bar" / "seed level" / "recovery rally" stay
+        if fold in ("pin", "seed", "recovery") and nxt and (
+                _credentialish10(nxt)
+                or nfold in ("is", "are", "was")):
+            j = i + 1
+            while j < len(toks) and _fold10(toks[j]) in (
+                    "is", "are", "was", ":", "="):
+                j += 1
+            out.append(tok)
+            if j < len(toks) and toks[j]:
+                out.append("[redacted]")
+                i = j + 1
+            else:
+                i = j
+            continue
+        if nxt and (fold, nfold) in _cpairs:
+            i += 2
+            # trailing "now" is part of the claim phrase
+            if i < len(toks) and _fold10(toks[i]) == "now":
+                i += 1
+            continue
         # split secret key: "tok en=X" / "pass word X" / "api key is X"
-        if nxt and fold + nfold in _SECRET10 | {"apikey"}:
+        if nxt and fold + nfold in _secret | {"apikey"}:
             out.append("[redacted]")
             i += 2
             if "=" not in nxt and ":" not in nxt:
@@ -172,7 +308,7 @@ def scrub_claim_secret_text(text):
                                      ("live", "feed"))):
             i += 2
             continue
-        if fold in _CLAIM10 or _encoded10(decoded):
+        if fold in _claim or _encoded10(decoded):
             i += 1
             continue
         # auth scheme with a credential-shaped value: "Basic <v>"
@@ -188,7 +324,10 @@ def scrub_claim_secret_text(text):
             kfold = _fold10(key)
             parts = {_fold10(part) for part in
                      re.split(r"[_-]", key)}
-            if kfold in _SECRET10 or parts & _SECRET10:
+            if kfold in _secret or parts & _secret \
+                    or kfold in ("pin", "seed", "recovery",
+                                 "2fa") \
+                    or parts & {"pin", "seed", "recovery"}:
                 out.append("[redacted]")
                 value = re.split(r"[:=]", decoded, maxsplit=1)[1]
                 i += 1
@@ -196,14 +335,18 @@ def scrub_claim_secret_text(text):
                         and i < len(toks):
                     i += 1  # "password-is: <v>" value is next
                 continue
-        if fold in _SECRET10:
+        if fold in _secret:
             out.append(tok)
             i += 1
             if i < len(toks) and toks[i]:
                 out.append("[redacted]")
-                if _fold10(toks[i]) in ("is", "was", "basic",
-                                        "bearer", "digest") \
-                        and i + 1 < len(toks):
+                # fillers between key and value: "mnemonic
+                # phrase is <v>" / "secret key is <v>" -- the
+                # value is past every filler (chart11a)
+                while i < len(toks) and _fold10(toks[i]) in (
+                        "is", "are", "was", "basic", "bearer",
+                        "digest", "phrase", "code", "key", "redacted",
+                        ":", "=") and i + 1 < len(toks):
                     i += 1
                 i += 1
             continue

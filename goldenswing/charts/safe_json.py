@@ -65,7 +65,9 @@ _SECRET_WORDS = frozenset({
     "onetimecode", "loginkey", "webhookkey",
     "connectionstring", "drowssap", "nekot", "terces",
     "authheader", "sessionvalue", "sid", "clientid",
-    "yekipa", "eikooc", "redearb"})
+    "yekipa", "eikooc", "redearb", "pin", "pincode",
+    "recovery", "recoveryphrase", "backupphrase",
+    "dees", "nip", "pto", "cinomenm", "esarhpssap"})
 _SECRET_SUFFIXES = ("token", "secret", "password", "passwd",
                     "apikey", "privatekey", "credential",
                     "passcode", "passphrase", "privkey", "csrf",
@@ -174,6 +176,9 @@ _MEASURE_SECRET_RE = re.compile(
 # triggers in the FOLDED text (chart8a: leet/diacritic/
 # homoglyph respellings fold to the plain trigger first).
 _REDACT_TRIGGERS = (
+    "pin", "recovery", "backup", "dees", "nip", "pto",
+    "cinomenm", "esarhpssap", "s e e", "p i n", "o t p",
+    "se-ed", "mnem-", "- ---",
     "bearer", "authorization", "token", "secret", "password",
     "passwd", "credential", "passcode", "passphrase",
     "privkey", "private", "session", "api", "auth", "begin",
@@ -206,11 +211,20 @@ def _is_secret_folded(folded: str) -> bool:
     # Trailing digits are a respelling (token2, bearer2), never
     # a different field.
     core = folded.rstrip("0123456789")
+    if core in _SECRET_WORDS:
+        return True  # dees: plural strip must not unname it
     if core.endswith("s") and len(core) > 3:
         core = core[:-1]  # plural respelling (web10c)
     if core in _LEGIT_WORDS:
         return False
     if core in _SECRET_WORDS or core.endswith(_SECRET_SUFFIXES):
+        return True
+    # Synonym heads (chart11c): seedValue / recoveryPhrase /
+    # pinCode named the secret beside the value and rode whole.
+    if core.startswith(("seed", "recovery", "backupphrase",
+                        "mnemonic", "passphrase")) or (
+            core.startswith("pin") and core[3:] in (
+                "code", "value", "hash", "id", "key")):
         return True
     if _SECRET_SUBSTR_RE.search(core):
         return True
@@ -261,7 +275,10 @@ _SECRET_WORD = (
     r"(?:auth|authorization)[ _.-]*header|"
     r"session[ _.-]*cookie|client[ _.-]*id|sid|"
     r"token|secret|passwd|credential|privkey|mnemonic|"
-    r"cookie|csrf|xsrf|pwd|seed|otp|auth)")
+    r"cookie|csrf|xsrf|pwd|seed|otp|auth|pin|recovery|"
+    r"dees|nip|pto|cinomenm|esarhpssap|"
+    r"(?:recovery|backup)[ _.-]*phrase|"
+    r"se[ _.-]ed|mnem[ _.-]onic)")
 _SECRET_VALUE_RE = re.compile(
     r"\b(bearer(?:\s*[:=]\s*|\s+|%2o|\+))\S{4,}"
     r"|\b(authorization" + _SEP
@@ -277,7 +294,11 @@ _SECRET_VALUE_RE = re.compile(
     r"\s+)\S{4,}"
     r"|\b(basic\s+)(?=\S*\d)\S{4,}"
     r"|\b((?:token|secret|cookie|api[ _.-]*key|"
-    r"private[ _.-]*key|seed[ _.-]*phrase|mnemonic|"
+    r"private[ _.-]*key|seed(?:[ _.-]*phrase)?|"
+    r"mnemonic(?:[ _.-]*phrase)?|"
+    r"(?:pin|otp)(?:[ _.-]*code)?|"
+    r"recovery(?:[ _.-]*(?:code|phrase))?|"
+    r"backup[ _.-]*phrase|private[ _.-]*seed|"
     r"session[ _.-]*(?:id|cookie)|credential|passphrase|"
     r"passcode|authorization|sid)\s+(?:is|was)\s+)"
     r"(?!(?:required|strict|policy|reset|changed|expired|"
@@ -286,15 +307,46 @@ _SECRET_VALUE_RE = re.compile(
     r"(?:is|was)[-_: ]*)\S+"
     # spaced-letter respelling (t o k e n = ...): the same
     # assignment to every reader (chart9a)
+    # compound spaced heads first, and bare spaced heads
+    # never eat phrase/code/level/rally/bar as the value:
+    # "seed phrase <v>" / "pin code <v>" leaked the real
+    # value, "seed level" was eaten (chart11 merge)
+    r"|\b((?:s\s*e\s*e\s*d\s+phrase|"
+    r"(?:p\s*i\s*n|o\s*t\s*p)\s+code)"
+    r"(?:\s+(?:is|was|are))?\s*[:= ]\s*)\S{4,}"
     r"|\b((?:t\s*o\s*k\s*e\s*n|p\s*a\s*s\s*s\s*w\s*o"
     r"\s*r\s*d|s\s*e\s*c\s*r\s*e\s*t|a\s*p\s*i\s*k"
-    r"\s*e\s*y|b\s*e\s*a\s*r\s*e\s*r)\s*[:= ]\s*)\S{4,}"
+    r"\s*e\s*y|b\s*e\s*a\s*r\s*e\s*r|"
+    r"s\s*e\s*e\s*d|p\s*i\s*n|o\s*t\s*p)"
+    r"\s*[:= ]\s*)"
+    r"(?!(?:phrase|code|level|rally|bar)\b)\S{4,}"
+    # morse secret word (chart11c): "- --- -.- . -. =<v>"
+    r"|((?:-\s+---\s+-\.-\s+\.\s+-\.)\s*[:=]\s*)\S+"
     # space-separated header value (X-Api-Key <value>): no
     # separator glyph at all (chart9a)
     r"|\b((?:x[ _.-]*)?(?:api[ _.-]*key|access[ _.-]*token|"
     r"refresh[ _.-]*token|auth[ _.-]*token|csrf[ _.-]*token)"
     r"\s+)\S{4,}"
     r"|\b((?:otp|verification)[ _.-]*code\s*[:=]?\s*)\S+"
+    # "pin code is <v>": the code/phrase tail is part of the
+    # secret name, never the value -- consuming it as the
+    # value left the real value standing (chart11 merge).
+    # Compound names first: an optional tail would match the
+    # bare head and eat the tail as the value.
+    r"|\b((?:seed[ _.-]*phrase|(?:pin|otp)[ _.-]*code|"
+    r"mnemonic[ _.-]*phrase|"
+    r"recovery[ _.-]*(?:code|phrase)|"
+    r"backup[ _.-]*phrase|private[ _.-]*seed)"
+    r"(?:\s+(?:is|was|are))?\s+)"
+    r"(?!(?:required|strict|policy|reset|changed|expired|"
+    r"invalid|incorrect|missing|empty|weak|strong|"
+    r"range|count|total|usage|limit)\b)\S{4,}"
+    r"|\b((?:seed|pin|otp|passphrase|mnemonic|recovery)"
+    r"(?:\s+(?:is|was|are))?\s+)"
+    r"(?!(?:required|strict|policy|reset|changed|expired|"
+    r"invalid|incorrect|missing|empty|weak|strong|"
+    r"range|count|total|usage|limit|level|rally|bar|"
+    r"phrase|code)\b)\S{4,}"
     r"|\b((?:password|passwd|pwd|passcode)\s+is\s+)"
     r"(?!(?:required|strict|policy|reset|changed|expired|"
     r"invalid|incorrect|missing|empty|weak|strong)\b)\S{4,}"
@@ -424,7 +476,7 @@ def _redact_secret_text_uncached(text: str) -> str:
     assignment standing does the decoded spelling replace
     the text — honest encoded text stays byte-identical."""
     out = _redact_once(text)
-    if "%25" not in out and "&#38;" not in out \
+    if "%25" not in out and "&#" not in out \
             and "&amp;#" not in out:
         return out
     import html as _html
@@ -885,6 +937,7 @@ def clean_bar_rows(rows) -> list:
 #: evidence as current. Folded like every other vocabulary
 #: here (small caps, homoglyphs, plurals, split spellings).
 _REVOKED_WORDS = frozenset({
+    "stale", "archived", "demoted", "outdated",
     "revoked", "revocation", "void", "voided", "expired",
     "expiry", "withdrawn", "withdrawal", "retracted",
     "superseded", "cancelled", "canceled", "annulled",

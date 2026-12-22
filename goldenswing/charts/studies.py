@@ -321,7 +321,8 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
         _hi = float(_vals.max()) * 2.0 if _vals is not None \
             and len(_vals) else None
         out = {}
-        _seen = set()
+        _seen = {}
+        _poisoned = set()
         for name, price in list(dict.items(levels))[:64]:
             p = _fin(price)
             if p is None or not 0 < p <= 1e7 \
@@ -343,11 +344,18 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
             if folded not in (
                     "origin", "extreme", "impulse origin",
                     "impulse extreme", "defended swing",
-                    "turn swing", "broken swing") \
-                    or folded in _seen:
+                    "turn swing", "broken swing"):
                 continue
-            _seen.add(folded)
+            if folded in _seen:
+                if _seen[folded] != p:
+                    # respelled duplicate twin at another
+                    # price: neither stands (chart11a)
+                    _poisoned.add(folded)
+                continue
+            _seen[folded] = p
             out[label] = np.full(len(frame), p)
+        out = {k: v for k, v in out.items()
+               if k.casefold() not in _poisoned}
         return out or None
     if kind == "ema_pair":
         fp = _period(_get(params, "fast", 9), 9)

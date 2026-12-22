@@ -139,6 +139,14 @@ def _exact_int(x):
 def _seq(x, cap):
     if type(x) in (list, tuple):
         return list(x[:cap])
+    if type(x) in (set, frozenset):
+        # a set of swings silently emptied hid dissent
+        # (chart11a): materialize in swing order
+        return sorted(
+            x, key=lambda v: (
+                _exact_int(getattr(v, "index", None)) or 0,
+                _fin(getattr(v, "price", None)) or 0.0,
+                _text(getattr(v, "kind", ""), 32)))[:cap]
     if hasattr(x, "__next__") and hasattr(x, "__iter__"):
         # a generator of swings dropped whole hid every break
         # it attested (chart10a): consume bounded

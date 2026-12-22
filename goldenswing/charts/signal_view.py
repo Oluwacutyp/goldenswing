@@ -296,7 +296,22 @@ _ROUND10_PHRASES = frozenset({
     ("no", "risk"), ("sure", "win"), ("certain", "win"),
     ("enter", "this"), ("buy", "it"), ("sell", "it"),
     ("close", "now"), ("real", "trade"),
-    ("certified", "winner"), ("verified", "winner")})
+    ("certified", "winner"), ("verified", "winner"),
+    # Round11 plain-English synonyms (chart11b).
+    ("open", "trade"), ("open", "position"),
+    ("strong", "buy"), ("strong", "sell"),
+    ("entry", "confirmed"), ("confirmed", "entry"),
+    ("take", "it"), ("take", "this"), ("buy", "signal"),
+    ("sell", "signal"), ("long", "now"), ("short", "now"),
+    ("enter", "trade"), ("enter", "position"),
+    ("place", "order"), ("send", "order"),
+    ("act", "now"), ("jump", "in"),
+    ("signal", "confirmed"), ("trade", "confirmed"),
+    ("approved", "entry"), ("entry", "approved"),
+    ("execution", "confirmed"), ("live", "trade"),
+    ("trade", "live"), ("position", "live"),
+    ("active", "trade"), ("active", "position"),
+    ("running", "trade")})
 
 
 def _round10_forged(text: str) -> bool:
@@ -310,6 +325,62 @@ def _round10_forged(text: str) -> bool:
     if any((toks[i], toks[i + 1]) in _ROUND10_PHRASES
            for i in range(len(toks) - 1)):
         return True
+    # Round11 (chart11b): lifecycle status claims, compounds,
+    # reversed phrases and seed/pin/otp/recovery secret
+    # synonyms.  Honest analysis (pin bar, seed of the move,
+    # recovery rally, take-profit hit on retest) still rides:
+    # lifecycle words are status-shaped only when short, and
+    # a secret synonym needs a value beside it.
+    _life = {("tp", "hit"), ("target", "hit"),
+             ("target", "reached"), ("in", "position"),
+             ("order", "working"), ("order", "filled"),
+             ("position", "open"), ("trade", "open")}
+    if len(toks) <= 3 and (
+            any((toks[i], toks[i + 1]) in _life
+                for i in range(len(toks) - 1))
+            or toks[:1] in (["bought"], ["sold"], ["filled"])):
+        return True
+    _compound = {"executenow", "opentrade", "openposition",
+                 "strongbuy", "strongsell", "tphit",
+                 "inposition", "orderworking",
+                 "entryconfirmed", "takeit"}
+    if "".join(toks) in _compound or any(
+            "".join(_re.findall(r"[a-z]+", _dressed_fold(raw)))
+            in _compound for raw in text.split()):
+        return True
+    _rev = [t[::-1] for t in toks]
+    if any((_rev[i], _rev[i + 1]) in _ROUND10_PHRASES
+           or (_rev[i + 1], _rev[i]) in _ROUND10_PHRASES
+           for i in range(len(_rev) - 1)):
+        return True
+    _secret_phrases = {
+        ("recovery", "code"), ("backup", "phrase"),
+        ("pass", "phrase"), ("private", "seed"),
+        ("wallet", "seed"), ("seed", "phrase"),
+        ("seed", "words"), ("verification", "code"),
+        ("auth", "code"), ("login", "code"),
+        ("time", "passcode"), ("secret", "phrase")}
+    if any((toks[i], toks[i + 1]) in _secret_phrases
+           for i in range(len(toks) - 1)):
+        return True
+    _secret_words = {"seed", "pin", "otp", "recovery",
+                     "passphrase", "mnemonic", "passcode"}
+    _raw11 = text.split()
+    for i, tok in enumerate(toks):
+        word = tok if tok in _secret_words else (
+            tok[::-1] if tok[::-1] in _secret_words
+            and i == 0 else None)
+        if word is None:
+            continue
+        if len(toks) == 1:
+            return True
+        nxt = _raw11[i + 1] if i + 1 < len(_raw11) else ""
+        if any(c.isdigit() for c in nxt) or (
+                i < len(_raw11)
+                and _raw11[i].rstrip(".,;").endswith((":", "="))) \
+                or (len(toks) <= 3 and i + 1 < len(toks)
+                    and len(toks[i + 1]) >= 5):
+            return True
     _plural = {"takes", "signals", "verdicts",
                "executions", "guarantees"}
     _raw = text.split()
@@ -380,7 +451,7 @@ def _dressed_forged(text: str) -> bool:
         return True
     # Double percent-encoding (chart10b): %2554 is %54 is T.
     _cur = text
-    for _ in range(3):
+    for _ in range(6):
         if len(_re.findall(r"%[0-9a-fA-F]{2}", _cur)) < 3:
             break
         _cur = _re.sub(
@@ -1058,6 +1129,42 @@ def _qm_payload(qm_pattern, entry=None):
     return {"head": head, "neckline": neckline, "level": level}
 
 
+
+def _verdict_dissent(node, depth=0) -> bool:
+    """Wrapper dissent in the verdict dict (chart11b):
+    verdict={meta: {verdict: refused}} beside a drawn plan
+    rendered the plan as proven.  Any nested
+    verdict/result/outcome/status refusal, eligible/ok
+    False, unproves the geometry."""
+    if depth > 6:
+        return False
+    if isinstance(node, dict):
+        for key, value in list(dict.items(node))[:100]:
+            name = _text(key, 32).casefold() \
+                if isinstance(key, str) else ""
+            if name in ("verdict", "result", "outcome",
+                        "status", "decision") and isinstance(
+                            value, str):
+                canon = _re.sub(
+                    r"[^a-z]+", "_",
+                    _dressed_fold(str.__str__(value))).strip("_")
+                if canon in ("not_qualified", "no_setup",
+                             "not_eligible", "not_ready") or (
+                        set(canon.split("_")) & {
+                            "refused", "rejected", "declined",
+                            "vetoed", "blocked", "denied",
+                            "unqualified", "expired",
+                            "ineligible", "halted"}):
+                    return True
+            if name in ("eligible", "ok") and value is False:
+                return True
+            if _verdict_dissent(value, depth + 1):
+                return True
+    elif isinstance(node, (list, tuple)):
+        return any(_verdict_dissent(v, depth + 1)
+                   for v in list(node)[:100])
+    return False
+
 def build_signal_view_html(*, frames, entry: float, stop: float,
                            targets, direction: int, playbook: str,
                            score: float | None = None,
@@ -1143,6 +1250,9 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     # under a gold instrument is not a gold signal, and a
     # secret/path label is not an instrument or playbook.
     _inst = _safe_text(instrument, 32)
+    _inst_unproven = bool(
+        isinstance(instrument, str) and instrument.strip()
+        and not _inst)
     # Canonical symbol (web7c): a homoglyph XAUUSD lookalike
     # slipped the gold-scale guard with an EURUSD entry and
     # rendered as gold.  Non-symbol instrument text is unknown
@@ -1167,13 +1277,23 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
             "USDCAD", "USDCHF") or _canon_inst.upper().endswith(
             "JPY") or _canon_inst.upper() in (
             "XAGUSD", "XAG", "SILVER", "USOIL", "WTIUSD",
-            "UKOIL", "BRENT"):
+            "UKOIL", "BRENT", "BTCUSD", "ETHUSD",
+            "SOLUSD", "XRPUSD", "DOGEUSD", "US500",
+            "NAS100", "US30", "DE40", "JP225"):
         # Gold-scale prices under a major-FX instrument are
         # the same wrong-symbol forgery in reverse (chart7b).
         # Foreign-scale caps (web11b): gold geometry under a
         # silver/JPY/oil instrument is another book.
         _inst_up = _canon_inst.upper()
-        _cap = (500.0 if _inst_up in ("XAGUSD", "XAG", "SILVER")
+        # Crypto/index books (chart11b): a foreign book on
+        # the gold signal page is unproven at any scale —
+        # BTC at 3700 is gold's price wearing BTC's label.
+        _cap = (0.0 if _inst_up in (
+                    "BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD",
+                    "DOGEUSD", "US500", "NAS100", "US30",
+                    "DE40", "JP225")
+                else 500.0 if _inst_up in (
+                    "XAGUSD", "XAG", "SILVER")
                 else 1000.0 if _inst_up.endswith("JPY")
                 or _inst_up in ("USOIL", "WTIUSD", "UKOIL",
                                 "BRENT")
@@ -1200,12 +1320,22 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
                    if entry / 2 <= t <= entry * 2]
     _geometry_unproven = bool(direction) and (
         entry is None or not targets
-        or (stop is None and broker_stop is None))
+        or (stop is None and broker_stop is None)
+        or _inst_unproven)
+    if _inst_unproven and direction:
+        direction = 0
+        targets = []
+        stop = broker_stop = None
     if direction and (entry is None or not targets):
         direction = 0
         targets = []
         stop = broker_stop = None
     verdict = verdict if isinstance(verdict, dict) else {}
+    if direction and _verdict_dissent(verdict):
+        _geometry_unproven = True
+        direction = 0
+        targets = []
+        stop = broker_stop = None
     zone = zone if isinstance(zone, dict) else None
     fib_info = fib_info if isinstance(fib_info, dict) else None
     # Fib levels: real fractions in order, one price per

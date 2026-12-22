@@ -322,6 +322,8 @@ _SECRET_TEXT = re.compile(
     r"|yekipa|eikooc|redearb|pass[ _-]?codes?|seed[ _-]?words?"
     r"|recovery[ _-]?phrase|verification[ _-]?code|2fa"
     r"|wallet[ _-]?seed|private[ _-]?seed|login[ _-]?details"
+    r"|\bseed\b|\bpin\b|\botp\b|recovery[ _-]?(?:code|phrase)"
+    r"|backup[ _-]?phrase|passphrase|mnemonic"
     r"|scores?\s*[:=]?\s*\d{3,}"
     r"|\b\w+\s*=\s*\S|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|[A-Za-z]:\\\\"
@@ -374,7 +376,12 @@ _FORGED_WORDS = frozenset({
     "takeit", "buyitnow", "signalnow", "enternow", "livetrade",
     "buysignal", "sellsignal", "takethis", "openposition",
     "orderfilled", "entryconfirmed", "seedwords", "executenow",
-    "strongbuy", "strongsell"})
+    "strongbuy", "strongsell", "golong", "goshort", "golongs", "goshorts",
+    "livesignal", "livesignals", "longnow", "shortnow",
+    "tradenow", "openlong", "openshort", "entertrade",
+    "nowenter", "nowexecute", "entrynow", "enterlong",
+    "enterlongs", "seed", "pin", "otp", "recoveryphrase",
+    "backupphrase", "dees", "nip", "pto"})
 
 # perf20c pure constants, rebuilt per call before.
 _ROT13 = str.maketrans(
@@ -645,6 +652,8 @@ def _safe_text(value, cap=512):
         # "tok-en", "t ake" fold to token pairs whose join
         # is the forged word.
         tokens = _SAFE6_RE.findall(folded)
+        if any(tok in _FORGED_WORDS for tok in tokens):
+            return None
         for width in (2, 3):
             for i in range(len(tokens) - width + 1):
                 if "".join(tokens[i:i + width]) in _FORGED_WORDS:
@@ -2796,9 +2805,12 @@ def _clean_reader(reader, last_close=None):
         or len(_raw) != len(_raw_rows)
         or any(tf not in _READER_TFS for tf in _tfs))
     _revoked_extra = re.compile(
-        r"(?i)\b(obsolete|expires?|expiring|stale evidence|"
-        r"no longer valid|do not use|outdated)\b")
-    if _unreadable or len(_raw) > 20 \
+        r"(?i)\b(obsolete|expires?|expiring|stale|archived|"
+        r"demoted|no longer valid|do not use|outdated)\b")
+    _as_of_raw = _get(reader, "as_of")
+    _as_of_bad = _as_of_raw is not None and \
+        _stamp(_as_of_raw) is None
+    if _as_of_bad or _unreadable or len(_raw) > 20 \
             or len(set(_tfs)) != len(_tfs) or any(
             _revoked_extra.search(_text(_get(reader, k), 512)
                                   or "")

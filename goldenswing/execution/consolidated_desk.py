@@ -144,7 +144,8 @@ def _exact_str(v) -> str | None:
 
 
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(bot_token|api_key|apikey|password|secret|token)"
+    r"(?i)\b(bot_token|api_key|apikey|password|secret|token"
+    r"|seed|pin|otp|recovery|passphrase|mnemonic|passcode)"
     r"(\s*[:=]\s*)\S+")
 _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
 
@@ -622,6 +623,23 @@ class DeskProposal:
             return _snapshot_proposal(self).degenerate_reason()
         if _identity(self.playbook) is None:
             return "playbook identity is not a bounded name"
+        if _canon_label(self.playbook) in (
+                "strongbuy", "strongsell", "opentrade",
+                "takeit", "executenow", "entryconfirmed",
+                "seed", "pin", "otp", "recovery",
+                "passphrase", "mnemonic", "passcode",
+                "tphit", "bought", "inposition",
+                "orderworking") or _SECRET_KV_RE.search(
+                    str.__str__(self.playbook)) or (
+                len(str.__str__(self.playbook).split()) > 1
+                and _canon_label(
+                    str.__str__(self.playbook).split()[0])
+                in ("seed", "pin", "otp", "recovery",
+                    "passphrase", "mnemonic")):
+            # A claim/secret word is not a playbook identity
+            # (chart11b): "strong-buy" / "seed hunter2"
+            # proposed as a desk thesis.
+            return "playbook identity is a claim/secret word"
         if _fin(self.direction) not in (1.0, -1.0):
             # Never repr the junk: a secret/huge direction rode
             # the decision reason and journal verbatim (web5c).

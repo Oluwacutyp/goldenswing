@@ -117,7 +117,9 @@ def _scrub11(clean: str) -> str:
         r"approved)[ _-]+signals?\b", "", clean)
     clean = re.sub(
         r"(?i)\bguaranteed[ _-]+profit\b", "", clean)
-    clean = re.sub(r"(?i)\blangis\b", "", clean)
+    clean = re.sub(
+        r"(?i)\b(?:langis[ _-]+evil|evil[ _-]+langis|langis)\b",
+        "", clean)
     return " ".join(clean.split())
 
 
@@ -228,7 +230,8 @@ def _ts_of(index_value):
 
 
 _REVOKED11 = (
-    "stale", "archived", "disabled", "suspended",
+    "stale", "archived", "demoted", "outdated",
+    "disabled", "suspended",
     "quarantined", "demoted", "retired", "killed",
     "blocked", "paused", "not current", "no longer valid",
     "unverified", "unconfirmed", "preliminary",
@@ -263,8 +266,20 @@ def _clean_reader(reader, anchor=None, last_bar=None):
     # agree-only head presented dead or partial evidence as
     # the whole measurement. Refuse, named.
     _raw_rows = _get(reader, "rows")
-    _overflow = isinstance(_raw_rows, (list, tuple)) and \
-        len(_raw_rows) > 50
+    # Nested/generator/dict rows (chart11c): dissent in a
+    # wrapper read as no rows beside an all-agree verdict,
+    # while signal_web already refused the same shape.
+    _overflow = (
+        _raw_rows is not None
+        and not isinstance(_raw_rows, (list, tuple))) or (
+        isinstance(_raw_rows, (list, tuple)) and (
+            len(_raw_rows) > 50
+            or any(not isinstance(_r, dict)
+                   for _r in _seq(_raw_rows, 5001))
+            or any(_plain(_get(_r, "state")) not in (
+                "agree", "conflict", "neutral", "missing")
+                for _r in _seq(_raw_rows, 5001)
+                if isinstance(_r, dict))))
     _tf_seen, _tf_dup = set(), False
     if isinstance(_raw_rows, (list, tuple)):
         for _r in _seq(_raw_rows, 5001):
@@ -958,8 +973,8 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 "bcdca2a528db7c9b386918c99c544bde3eda3f0204"
                 "ec2d23a64411d4cb4686c9") or _hashlib.sha256(
                 _reader_bytes).hexdigest() != (
-                "50e7074c9a8e1e48b7c211f1720edf1b214e684ec44787b8"
-                "6c057bf088d1a318"):
+                "4894ad00722737bc968bd98284f418df785d11c13b2113e4"
+                "bd92cc0441c73b11"):
             return None
         lwc_js = _lwc_bytes.decode("utf-8")
         reader_js = _reader_bytes.decode("utf-8")

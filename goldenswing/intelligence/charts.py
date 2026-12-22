@@ -148,7 +148,11 @@ _CLAIM_WORDS = frozenset({
     "signals", "buys", "sells", "takes", "passes", "takenow",
     "enternow", "executenow", "exitnow", "golong", "goshort",
     "takeprofit", "livefeed", "ekat", "evil", "langis",
-    "execute", "enter"})
+    "execute", "enter",
+    "opentrade", "closetrade", "strongbuy", "strongsell",
+    "marketbuy", "marketsell", "tradenow", "openlong",
+    "openshort", "enterlong", "entershort", "placeorder",
+    "instantbuy", "instantsell", "buysignal", "sellsignal"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
@@ -157,56 +161,120 @@ _SECRET_WORDS = frozenset({
     # compound/session/plural secret dress (chart10a)
     "tokens", "passwords", "passwordis", "secrets", "apikeys",
     "sessionid", "jwt", "privatekeys", "refreshtoken",
-    "refreshtokens", "accesstoken", "csrf", "xsrf"})
+    "refreshtokens", "accesstoken", "csrf", "xsrf",
+    "passcode", "passcodes", "pincode", "recoverycode",
+    "recoverycodes", "backupcode", "backupcodes", "authcode",
+    "verificationcode", "secretkey", "signingkey", "masterkey",
+    "encryptionkey", "accesskey", "accesskeys", "onetimecode",
+    "privateseed", "walletseed"})
+_REVOKED11 = frozenset({
+    "revoked", "revocation", "expired", "expiry", "withdrawn",
+    "retracted", "void", "voided", "superseded", "cancelled",
+    "canceled", "invalidated", "stale", "unproven"})
+_CLAIM_PAIRS11 = frozenset({
+    ("open", "trade"), ("open", "long"), ("open", "short"),
+    ("close", "trade"), ("close", "position"),
+    ("place", "order"), ("place", "trade"),
+    ("strong", "buy"), ("strong", "sell"),
+    ("market", "buy"), ("market", "sell"),
+    ("trade", "now"), ("enter", "long"), ("enter", "short"),
+    ("buy", "signal"), ("sell", "signal"),
+    ("instant", "buy"), ("instant", "sell"),
+    ("go", "buy"), ("go", "sell"),
+    ("long", "position"), ("short", "position"),
+    ("immediate", "buy"), ("immediate", "sell"),
+    ("action", "buy"), ("action", "sell"),
+    ("verdict", "buy"), ("verdict", "sell"),
+    ("decision", "buy"), ("decision", "sell"),
+    ("recommendation", "buy"), ("recommendation", "sell")})
+_SECRET_PAIRS11 = frozenset({
+    ("pin", "code"), ("seed", "phrase"), ("pass", "phrase"),
+    ("recovery", "code"), ("recovery", "codes"),
+    ("backup", "code"), ("backup", "codes"),
+    ("secret", "key"), ("signing", "key"), ("master", "key"),
+    ("encryption", "key"), ("access", "key"),
+    ("verification", "code"), ("auth", "code"),
+    ("otp", "code"), ("totp", "code"),
+    ("mnemonic", "phrase"), ("private", "seed"),
+    ("wallet", "seed"), ("onetime", "code"),
+    ("one", "time"), ("2fa", "code")})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 
 
-def _fold_variants(tok: str) -> set:
+_SMALLCAPS_SNAP = tuple(_SMALLCAPS10.items())
+_HOMO_SNAP = tuple(_HOMOGLYPHS.items())
+_LEET_SNAP = tuple(_LEET.items())
+
+
+def _fold_variants(tok: str, _small=_SMALLCAPS_SNAP,
+                   _homo=_HOMO_SNAP,
+                   _leet=_LEET_SNAP) -> set:
     import unicodedata as _ud
     base = _ud.normalize("NFKC", tok).translate(
-        _SMALLCAPS10).casefold().translate(_HOMOGLYPHS)
+        dict(_small)).casefold().translate(dict(_homo))
     base = "".join(c for c in _ud.normalize("NFKD", base)
                    if not _ud.combining(c))
     compact = re.sub(r"[^a-z0-9@$]", "", base)
     out = set()
     for one in ("i", "l"):
         out.add(compact.translate(str.maketrans(
-            {**_LEET, "1": one})))
+            {**dict(_leet), "1": one})))
     return out
 
 
-def _encoded_claim(tok: str) -> bool:
-    """Hex/base64 token decoding to a claim/secret word."""
+def _encoded_claim(tok: str,
+                   _vocab=_CLAIM_WORDS | _SECRET_WORDS) -> bool:
+    """Hex/base64 token decoding (layer by layer, chart11a
+    triple-encoded dress) to a claim/secret word."""
     import base64 as _b64
-    core = tok.strip(",;()[]{}<>\"'")
-    decoded = []
-    if len(core) >= 8 and len(core) % 2 == 0 and re.fullmatch(
-            r"[0-9a-fA-F]+", core):
-        try:
-            decoded.append(bytes.fromhex(core).decode(
-                "ascii", "ignore"))
-        except ValueError:
-            decoded.append("")
-    if len(core) >= 8 and re.fullmatch(
-            r"[A-Za-z0-9+/]+={0,2}", core):
-        try:
-            decoded.append(_b64.b64decode(
-                core + "=" * (-len(core) % 4),
-                validate=False).decode("ascii", "ignore"))
-        except Exception:  # noqa: BLE001 — not encoded text
-            decoded.append("")
-    for d in decoded:
-        folds = set()
-        for part in re.split(r"[^A-Za-z0-9]+", d):
-            if part:
-                folds |= _fold_variants(part)
-        if folds & (_CLAIM_WORDS | _SECRET_WORDS):
-            return True
+    frontier = [tok.strip(",;()[]{}<>\"'")]
+    seen = set()
+    for _ in range(5):
+        nxt_frontier = []
+        for core in frontier:
+            if not core or core in seen or len(core) > 4096:
+                continue
+            seen.add(core)
+            decoded = []
+            if len(core) >= 8 and len(core) % 2 == 0 \
+                    and re.fullmatch(r"[0-9a-fA-F]+", core):
+                try:
+                    decoded.append(bytes.fromhex(core).decode(
+                        "ascii", "ignore"))
+                except ValueError:
+                    decoded.append("")
+            if len(core) >= 8 and re.fullmatch(
+                    r"[A-Za-z0-9+/]+={0,2}", core):
+                try:
+                    decoded.append(_b64.b64decode(
+                        core + "=" * (-len(core) % 4),
+                        validate=False).decode(
+                        "ascii", "ignore"))
+                except Exception:  # noqa: BLE001
+                    decoded.append("")
+            for text in decoded:
+                folds = set()
+                for part in re.split(r"[^A-Za-z0-9]+", text):
+                    if part:
+                        folds |= _fold_variants(part)
+                if folds & _vocab or folds & {
+                        "pin", "seed", "recovery"}:
+                    return True
+                nxt_frontier.append(text.strip())
+                nxt_frontier.extend(
+                    t for t in re.split(r"[^A-Za-z0-9+/=]+", text)
+                    if len(t) >= 8)
+        frontier = nxt_frontier
+        if not frontier:
+            break
     return False
 
-
-def _scrub_claims(clean: str) -> str:
+def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
+                  _secret=_SECRET_WORDS,
+                  _revoked=_REVOKED11,
+                  _cpairs=_CLAIM_PAIRS11,
+                  _spairs=_SECRET_PAIRS11) -> str:
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
     clean = _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS)
@@ -224,6 +292,8 @@ def _scrub_claims(clean: str) -> str:
                    clean)
     clean = re.sub(r"\[[0-9;]*m", "", clean)
     toks = clean.split()
+    _measured_dead = bool(
+        {f for t in toks for f in _fold_variants(t)} & _revoked)
     out = []
     i = 0
     while i < len(toks):
@@ -239,20 +309,74 @@ def _scrub_claims(clean: str) -> str:
                     and toks[j].isalpha():
                 letters.append(toks[j].casefold())
                 j += 1
-            if "".join(letters) in _CLAIM_WORDS:
+            if "".join(letters) in _claim:
                 i = j
                 continue
         core = tok
-        for _ in range(3):  # double-encoded claims decode too
-            if "%" not in core:
+        for _ in range(6):  # entity/escape/percent dress (11a)
+            import html as _html
+            _dec = _html.unescape(_unquote(core))
+            _dec = re.sub(r"\\u([0-9a-fA-F]{4})",
+                          lambda m: chr(int(m.group(1), 16)),
+                          _dec)
+            _dec = re.sub(r"\\x([0-9a-fA-F]{2})",
+                          lambda m: chr(int(m.group(1), 16)),
+                          _dec)
+            if _dec == core:
                 break
-            decoded = _unquote(core)
-            if decoded == core:
-                break
-            core = decoded
+            core = _dec
         core = core.strip(",;()[]{}<>\"'")
         folds = _fold_variants(core)
-        if folds & _CLAIM_WORDS or _encoded_claim(core):
+        if folds == {"measured"} and _measured_dead:
+            i += 1
+            continue
+        if i + 1 < len(toks) and toks[i + 1]:
+            _nh = _fold_variants(re.split(
+                r"[:=]", toks[i + 1], maxsplit=1)[0])
+            _pairs = {(a, b) for a in folds for b in _nh}
+            if _pairs & _cpairs:
+                i += 2
+                if i < len(toks) and _fold_variants(
+                        toks[i]) == {"now"}:
+                    i += 1
+                continue
+            if _pairs & _spairs:
+                _head = 3 if ("one", "time") in _pairs \
+                    and i + 2 < len(toks) and _fold_variants(
+                        toks[i + 2]) == {"code"} else 2
+                j = i + _head
+                if "=" in toks[j - 1] or ":" in toks[j - 1]:
+                    out.append("[redacted]")
+                    i = j
+                    continue
+                while j < len(toks) and _fold_variants(
+                        toks[j]) & {"is", "are", "was", ":",
+                                    "=", "redacted"}:
+                    j += 1
+                out.append(tok)
+                if j < len(toks) and toks[j]:
+                    out.append("[redacted]")
+                    i = j + 1
+                else:
+                    i = j
+                continue
+            if folds & {"seed", "recovery"} and (
+                    len(toks[i + 1]) >= 8 and any(
+                        c.isdigit() for c in toks[i + 1])
+                    or _nh & {"is", "are", "was"}):
+                j = i + 1
+                while j < len(toks) and _fold_variants(
+                        toks[j]) & {"is", "are", "was", ":",
+                                    "=", "redacted"}:
+                    j += 1
+                out.append(tok)
+                if j < len(toks) and toks[j]:
+                    out.append("[redacted]")
+                    i = j + 1
+                else:
+                    i = j
+                continue
+        if folds & _claim or _encoded_claim(core):
             i += 1
             continue
         # Provider-token shapes are credentials with no key
@@ -320,10 +444,10 @@ def _scrub_claims(clean: str) -> str:
                              maxsplit=1)[0]
             pair = {a + b for a in folds
                     for b in _fold_variants(_nkey)}
-            if pair & _CLAIM_WORDS:
+            if pair & _claim:
                 i += 2
                 continue
-            if pair & _SECRET_WORDS:
+            if pair & _secret:
                 out.append("[redacted]")
                 i += 3 if i + 2 < len(toks) else 2
                 continue
@@ -342,7 +466,9 @@ def _scrub_claims(clean: str) -> str:
                     out.append("score")
                     i += 1
                     continue
-            if (key_folds | parts) & _SECRET_WORDS:
+            if (key_folds | parts) & _secret or key_folds & {
+                    "pin", "seed", "recovery", "2fa"} \
+                    or parts & {"pin", "seed", "recovery"}:
                 out.append("[redacted]")
                 i += 1
                 # "Authorization: Basic <v>" / "Cookie: sid=<v>"
@@ -361,7 +487,7 @@ def _scrub_claims(clean: str) -> str:
                             and i < len(toks) and toks[i]:
                         i += 1
                 continue
-        if folds & _SECRET_WORDS:
+        if folds & _secret:
             # "token <value>" / respelled bearer: the value is
             # disclosure, whatever spelling the key wore.
             out.append(tok)
@@ -371,10 +497,14 @@ def _scrub_claims(clean: str) -> str:
                 # "Cookie sid=<v>": the value sits one token
                 # past the filler/scheme/pair (chart9c).
                 _nf = _fold_variants(toks[i + 1])
-                _extra = 1 if (_nf & {"basic", "digest",
-                                      "negotiate", "is", "was",
-                                      ":", "=", "-"}
-                               or "=" in toks[i + 1]) else 0
+                _extra = 0
+                while i + 1 + _extra < len(toks) and (
+                        _fold_variants(toks[i + 1 + _extra]) & {
+                            "basic", "digest", "negotiate",
+                            "is", "are", "was", "phrase",
+                            "code", "key", "redacted", ":", "=", "-"}
+                        or "=" in toks[i + 1 + _extra]):
+                    _extra += 1
                 i += 2 + _extra if i + 2 + _extra <= len(toks) \
                     else 2
             else:
@@ -407,10 +537,11 @@ def _scrub_claims(clean: str) -> str:
     return " ".join(out)
 
 
-def _claim_symbol(clean: str) -> bool:
+def _claim_symbol(clean: str, _claim=_CLAIM_WORDS,
+                  _secret=_SECRET_WORDS) -> bool:
     """A claim/secret word dressed as the instrument."""
     return bool(_fold_variants(clean) & (
-        _CLAIM_WORDS | _SECRET_WORDS | {"hold", "owner"}))
+        _claim | _secret | {"hold", "owner"}))
 
 
 

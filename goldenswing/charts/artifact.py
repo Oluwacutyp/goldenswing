@@ -1550,6 +1550,17 @@ def _bounded_json(value, _depth=0, _budget=None, _seen=None):
             key = _text(k, 128) if type(k) is str else ""
             if not key or key in out:
                 continue  # truncated-key collision: first wins
+            _kfold = "".join(
+                c for c in key.casefold() if c.isalnum())
+            if _kfold in (
+                    "geometry", "meta", "wrapper", "verdict",
+                    "target", "targets", "entry", "stop", "zone",
+                    "zones", "signal", "decision", "action",
+                    "trade", "position", "direction"):
+                # nested/wrapper twin banking a second geometry
+                # or verdict beside the honest record (chart11a):
+                # provenance is not a geometry channel
+                continue
             out[key] = _bounded_json(val, _depth + 1,
                                      _budget, _seen)
         return out

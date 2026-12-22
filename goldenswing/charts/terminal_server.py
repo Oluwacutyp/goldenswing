@@ -242,7 +242,12 @@ def _clean_text(value, cap):
     clean = "".join(c if c.isprintable()
                     and not 0xD800 <= ord(c) <= 0xDFFF else " "
                     for c in stored).strip()
-    return _redact_all(clean)[:cap].rstrip() or None
+    # Claim synonyms (chart11c): enter-now/go-long/
+    # live-signal/execute-now and seed/pin dress rode the
+    # terminal text whole; the tv scrub is the shared seam.
+    from .tv_page import _scrub_claims
+    return _redact_all(_scrub_claims(clean))[:cap].rstrip() \
+        or None
 
 
 def _clean_studies(raw):

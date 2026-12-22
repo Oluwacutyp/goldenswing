@@ -1830,10 +1830,24 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
     if hasattr(_zone_items, "__next__"):
         _zone_items = [z for _, z in zip(
             range(2000), _zone_items)]
+    elif type(_zone_items) in (set, frozenset):
+        # a set of zones silently emptied hid every zone it
+        # attested (chart11a): materialize deterministically
+        _zone_items = sorted(
+            _zone_items,
+            key=lambda z: (_price(getattr(z, "level", None))
+                           or 0.0,
+                           _text(getattr(z, "side", ""), 32)))
     for z in _seq(_zone_items, 2000):
         lvl = _price(getattr(z, "level", None))
         if lvl is None:
             continue
+        _inst = _text(
+            getattr(z, "instrument", None)
+            or getattr(z, "symbol", None) or "", 32).upper()
+        if _inst and _inst not in (
+                "XAUUSD", "XAU/USD", "GOLD", "XAU"):
+            continue  # foreign instrument at gold scale (11a)
         if entry_v is not None and not (
                 entry_v / 10 <= lvl <= entry_v * 10):
             continue  # foreign scale beside honest (chart10a)
@@ -1858,6 +1872,14 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
                     # is computed against the frame, never guessed.
                     "tf": _tf,
                     "swing_ts": _swing_ts_text(_swing_ts)})
+    # one level claimed as both support and resistance is
+    # contradictory dissent: neither twin stands (chart11a)
+    _sides = {}
+    for d in out:
+        if d["side"]:
+            _sides.setdefault(d["level"], set()).add(d["side"])
+    out = [d for d in out
+           if len(_sides.get(d["level"], ())) <= 1]
     if entry_v is not None:
         out.sort(key=lambda d: abs(d["level"] - entry_v))
     return out[:cap]
@@ -3961,8 +3983,20 @@ def _fresh_str(tf: str, freshness) -> str:
             parsed = parsed.tz_localize("UTC")
         if parsed.timestamp() <= time.time() + 120:
             bits.append(f"last bar {_text(last, 64)}")
-    quality = _text(row.get("quality"), 64)
-    if quality in ("healthy", "ok"):
+    _raw_q = row.get("quality")
+    quality = _raw_q.strip().casefold() \
+        if type(_raw_q) is str else ""
+    if quality not in ("fresh", "live", "current", "good",
+                       "valid", "up-to-date", "uptodate",
+                       "realtime", "real-time", "active"):
+        quality = _text(_raw_q, 64).casefold()
+    if quality in ("fresh", "live", "current", "good", "valid",
+                   "up-to-date", "uptodate", "realtime",
+                   "real-time", "active", "healthy", "ok"):
+        # synonym all-clear over ancient bars (chart11a) is
+        # judged against the clock exactly like healthy/ok;
+        # a recent bar keeps the canonical healthy word
+        _synonym = quality not in ("healthy", "ok")
         # Healthy over an ancient last bar (or no stamp at
         # all) is a forged all-clear on the mpl rung too:
         # freshness is judged against the clock (chart9a,
@@ -3976,6 +4010,8 @@ def _fresh_str(tf: str, freshness) -> str:
             if time.time() - parsed.timestamp() > max(
                     2 * _tf_s, 86400):
                 quality = "stale"
+            elif _synonym:
+                quality = "healthy"
     if quality in ("healthy", "degraded", "halt", "ok",
                    "stale", "missing", "unknown", "closed"):
         bits.append(f"data {quality}")

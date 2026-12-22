@@ -166,7 +166,9 @@ def _scrub11(clean: str) -> str:
         r"approved)[ _-]+signals?\b", "", clean)
     clean = _re11.sub(
         r"(?i)\bguaranteed[ _-]+profit\b", "", clean)
-    clean = _re11.sub(r"(?i)\blangis\b", "", clean)
+    clean = _re11.sub(
+        r"(?i)\b(?:langis[ _-]+evil|evil[ _-]+langis|langis)\b",
+        "", clean)
     return " ".join(clean.split())
 
 
