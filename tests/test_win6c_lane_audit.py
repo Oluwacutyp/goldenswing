@@ -229,6 +229,25 @@ def test_atomic_write_json_deep_nesting_no_recursion_crash(tmp_path):
     assert isinstance(loads_state_json(path.read_text()), dict)
 
 
+def test_secret_past_depth_64_still_refused(tmp_path):
+    # battery77: depth alone is not secret-bearing (the clean
+    # 5000-deep nest above writes), but a secret buried past
+    # the old depth-64 blanket is found by the iterative scan
+    # and still refuses — no depth blind spot either way.
+    from goldenswing.state_io import atomic_write_json, secret_bearing
+
+    obj = cur = {}
+    for _ in range(500):
+        cur["n"] = {}
+        cur = cur["n"]
+    cur["api_key"] = "hunter2secretvalue"
+    assert secret_bearing(obj) is True
+    path = tmp_path / "deep_secret.json"
+    with pytest.raises(ValueError):
+        atomic_write_json(path, obj)
+    assert not path.exists()
+
+
 def test_risk_overflow_and_torn_state_never_clears_halt(tmp_path):
     from goldenswing.execution.risk import RiskGuards
 

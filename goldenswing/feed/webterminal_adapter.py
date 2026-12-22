@@ -298,7 +298,12 @@ _LEET_KV_RE = re.compile(
     r"(?i)\b(p[a@4]ssw[o0]rd|p[a@4]sswd|"
     r"[a@4]p[i1][-_]?key|t[o0]k[e3]n|s[e3]cr[e3]t|"
     r"p[a@4]ssw[o0]rd[_-]?hash)"
-    r"(\s*(?::=|=>|[:=]|%3[dDaA])\s*|\s+)(?!->|\|)\S+")
+    # A verb separator is not the value (battery77):
+    # "password is '<v>'" ate "is" and left the quoted
+    # secret standing; quoted values redact whole.
+    r"(\s*(?::=|=>|[:=]|%3[dDaA])\s*"
+    r"|\s+(?:is|was|are|were)\s*:?\s*|\s+)"
+    r"(?!->|\|)(?:\"[^\"]*\"|'[^']*'|\S+)")
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)\bAuthorization\s*[:=]\s*"
     r"(?:Basic|Bearer|Digest|Token|ApiKey)\b.*")
@@ -320,7 +325,8 @@ _SECRET_KV2_RE = re.compile(
     r"credential|bearer|"
     r"[A-Za-z0-9]+[_-]key|(?-i:[a-z]+Key))"
     r"(?:[_-][A-Za-z0-9]+)*)"
-    r"(\s*(?::=|=>|->|[:=|~#@/]|\.[:=])\s*|\s+)"
+    r"(\s*(?::=|=>|->|[:=|~#@/]|\.[:=])\s*"
+    r"|\s+(?:is|was|are|were)\s*:?\s*|\s+)"
     r'("[^"]*"|' + "'[^']*'" + r'|\S+)')
 _PCT_LETTER_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 

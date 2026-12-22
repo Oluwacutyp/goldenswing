@@ -774,17 +774,36 @@ _SECRET_LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "@": "a", "$": "s", "!": "i",
 })
+# A redaction placeholder is not secret material
+# (battery77): producers clean "passphrase=<v>" to
+# "passphrase=<redacted>", and this seam then refused the
+# cleaned record — so the purge save never landed and the
+# real secret stayed on disk (risk9a/10a/11a), the ledger
+# file was never created (web5c) and lifecycle saves raised
+# (order11c).  The placeholder exempts only itself: a
+# credential-shaped token standing after it (the scheme-
+# consumed decoy dress) still refuses.
+_SECRET_PLACEHOLDER = (
+    r"[\"']?(?:<redacted>|\[redacted\]|redacted|\*{3,})"
+    r"[\"']?(?![A-Za-z0-9])")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:passphrase|passcode|password|"
     r"passwd|pwd|hmac|mnemonic|seed[_\- ]?phrase|otp|totp|"
-    r"jwt|bearer|cookie|credential|authorization|"
+    r"jwt|bearer|cookie|credentials?|authorization|"
     r"private[_\- ]?key|api[_\- ]?key|master[_\- ]?key|"
-    r"signing[_\- ]?key|access[_\- ]?code|"
+    r"signing[_\- ]?key|secret[_\- ]?key|access[_\- ]?code|"
     r"backup[_\- ]?code|recovery[_\- ]?code|authcode|"
     r"keystore|token|secret)"
-    r"\s*(?:[:=]|\bis\b)\s*\S+"
+    r"\s*(?:[:=]|\b(?:is|was|are|were)\b\s*:?)\s*"
+    r"(?:" + _SECRET_PLACEHOLDER
+    + r"\s+(?=\S*\d)[A-Za-z0-9_\-]{12,}"
+    # "password is: <redacted>": the colon must not
+    # backtrack into the value slot (battery77).
+    r"|(?!" + _SECRET_PLACEHOLDER
+    + r"|: *" + _SECRET_PLACEHOLDER + r"|: *$)\S+)"
     r"|(?<![A-Za-z0-9])(?:session|auth|seed|pin)"
-    r"\s*(?:[:=]|\bis\b)\s*[A-Za-z0-9_\-]{12,}"
+    r"\s*(?:[:=]|\b(?:is|was|are|were)\b\s*:?)\s*"
+    r"[A-Za-z0-9_\-]{12,}"
     r"|(?:sk-live-|sk-proj-)[A-Za-z0-9_-]{6,}"
     r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
     r"|github_pat_[A-Za-z0-9_]{8,}"
@@ -882,23 +901,47 @@ def secret_bearing(value) -> bool:
     """True when a record/state value carries secret material
     under any synonym/encoded key or secret-dress text value,
     at any depth.  Node-bounded; oversized counts as bearing
-    (fail closed, never a depth blind spot)."""
-    stack = [(value, 0)]
+    (fail closed, never a depth blind spot).
+
+    Depth itself is NOT bearing (battery77): the walk is
+    iterative, so a clean 5000-deep nest scans whole and the
+    writer's sanitize truncates it — the old depth>64 blanket
+    refused that state as "secret material" while adding no
+    detection (a secret past depth 64 is found by scanning,
+    not by refusing everything deep)."""
+    stack = [value]
     seen = set()
     nodes = 0
     while stack:
-        node, depth = stack.pop()
+        node = stack.pop()
         nodes += 1
-        if nodes > 100000 or depth > 64:
+        if nodes > 100000:
             return True
         if isinstance(node, dict):
             if id(node) in seen:
                 continue
             seen.add(id(node))
+            if dict.__len__(node) > 100000:
+                return True
             for key, sub in dict.items(node):
-                if type(key) is str and _secret_key_name(key):
+                # Exemptions (battery77): a secret key carrying
+                # only the redaction placeholder carries no
+                # material; SetupStore's claim fencing_token is
+                # an exact int generation counter, not a
+                # credential (refusing it dropped every
+                # hot-scalp candidate record).  Exact name +
+                # exact int only: a string fencing_token, a
+                # bool, or any respelling is still secret.
+                if type(key) is str and _secret_key_name(key) \
+                        and not (type(sub) is str and sub.strip()
+                                 .casefold() in (
+                                     "<redacted>", "[redacted]",
+                                     "redacted")) \
+                        and not (key == "fencing_token"
+                                 and type(sub) is int
+                                 and 0 <= sub <= 10 ** 12):
                     return True
-                stack.append((sub, depth + 1))
+                stack.append(sub)
         elif isinstance(node, (list, tuple)):
             if id(node) in seen:
                 continue
@@ -906,7 +949,7 @@ def secret_bearing(value) -> bool:
             items = list.__getitem__(node, slice(100000)) \
                 if isinstance(node, list) else \
                 list(tuple.__getitem__(node, slice(100000)))
-            stack.extend((item, depth + 1) for item in items)
+            stack.extend(items)
         elif type(node) is str and _SECRET_TEXT_RE.search(node):
             return True
     return False
@@ -986,7 +1029,8 @@ def fsync_dir(path: Path) -> None:
 
 def replace_with_retry(src: str | Path, dst: str | Path, *,
                        attempts: int = 12,
-                       _sleep=time.sleep) -> None:
+                       _sleep=time.sleep,
+                       _dir_fd: int | None = None) -> None:
     """os.replace that survives a transiently-open destination.
 
     POSIX replace onto an open file is atomic and instant.
@@ -997,6 +1041,13 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     the write (risk state, desk ledger) was lost.  Bounded
     retry with backoff (~2.5s total) rides out the transient;
     a genuinely locked destination still raises, loudly.
+
+    ``_dir_fd`` (private, battery77): ``src``/``dst`` are
+    basenames inside the pinned parent directory
+    (journal11c ancestor-swap pin).  The pinned publish MUST
+    ride this same seam — it once called os.replace directly,
+    silently dropping the held-open retry, the read-only-bit
+    clear and the source-shape guard on every POSIX write.
     """
     # A reserved/ADS/trailing-dot destination is a device or
     # a different file than named: refuse before any replace.
@@ -1015,19 +1066,28 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     # read, or a symlink the next append wrote through (win6c).
     # Same-file (respelled/hardlink alias) replace deletes the
     # source name / errors on Windows — never a state update.
-    if not stat.S_ISREG(os.lstat(src).st_mode):
+    src_info = os.lstat(src, dir_fd=_dir_fd)
+    if not stat.S_ISREG(src_info.st_mode):
         raise OSError(f"replace source is not a regular file: {src}")
     try:
-        same = os.path.samefile(src, dst)
+        dst_info = os.lstat(dst, dir_fd=_dir_fd)
     except OSError:
-        same = False
+        dst_info = None
+    if _dir_fd is None:
+        try:
+            same = os.path.samefile(src, dst)
+        except OSError:
+            same = False
+    else:
+        # samefile has no dir_fd form; the pinned names'
+        # lstat identities are the same judgement (a symlink
+        # destination is swapped, never followed).
+        same = dst_info is not None and (
+            src_info.st_dev, src_info.st_ino) == (
+            dst_info.st_dev, dst_info.st_ino)
     if same:
         raise OSError(
             f"replace source and destination are one file: {dst}")
-    try:
-        dst_info = os.lstat(dst)
-    except OSError:
-        dst_info = None
     if dst_info is not None and stat.S_ISREG(dst_info.st_mode) \
             and not dst_info.st_mode & stat.S_IWRITE:
         # Read-only destination (win9b): POSIX replace
@@ -1037,7 +1097,8 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
         # the bit on the destination FILE (lstat: a symlink's
         # target is never chmodded; replace swaps the link).
         try:
-            os.chmod(dst, dst_info.st_mode | stat.S_IWRITE)
+            os.chmod(dst, dst_info.st_mode | stat.S_IWRITE,
+                     dir_fd=_dir_fd)
         except OSError as exc:
             raise PermissionError(
                 f"replace destination is read-only and the "
@@ -1045,7 +1106,11 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     delay = 0.02
     for attempt in range(attempts):
         try:
-            os.replace(src, dst)
+            if _dir_fd is None:
+                os.replace(src, dst)
+            else:
+                os.replace(src, dst, src_dir_fd=_dir_fd,
+                           dst_dir_fd=_dir_fd)
             return
         except PermissionError:
             if attempt == attempts - 1:
@@ -1166,9 +1231,13 @@ def atomic_write_text(path: str | Path, text: str,
                 fh.flush()
                 os.fsync(fh.fileno())
             # Publish inside the pinned directory: an ancestor
-            # swap cannot redirect the replace (journal11c).
-            os.replace(tmp_name, path.name,
-                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            # swap cannot redirect the replace (journal11c) —
+            # through replace_with_retry, so the held-open
+            # retry / read-only clear / source guard ride the
+            # pinned publish too (battery77: the direct
+            # os.replace here dropped all three on POSIX).
+            replace_with_retry(tmp_name, path.name,
+                               _dir_fd=dir_fd)
             tmp_name = None
             try:
                 os.fsync(dir_fd)

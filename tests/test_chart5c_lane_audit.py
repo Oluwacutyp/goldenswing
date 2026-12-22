@@ -288,19 +288,31 @@ def test_reader_page_deep_whitelist(tmp_path):
     out = tmp_path / "reader.html"
     got = build_reader_chart_page({
         "title": "t", "bars": [],
-        "levels": [{"price": 4000, "label": "x", "token": "SECRET"}],
-        "fib": [{"frac": 0.5, "price": 4000, "path": "/home/x"}],
-        "trendlines": [{"p1": {"time": 1, "price": 2, "token": "S2"},
+        "levels": [{"price": 4000, "label": "x",
+                    "token": "SECRETLEAK5C"}],
+        "fib": [{"frac": 0.5, "price": 4000,
+                 "path": "/home/leak5c"}],
+        "trendlines": [{"p1": {"time": 1, "price": 2,
+                               "token": "S2LEAK5C"},
                         "p2": {"time": 3, "price": 4},
                         "color": "red;evil", "label": "L"}],
-        "rsi": [{"time": 1, "value": 999, "path": "/home/y"}],
-        "markers": [{"time": 1, "text": "m", "token": "S3"}],
+        "rsi": [{"time": 1, "value": 999,
+                 "path": "/home/leak5y"}],
+        "markers": [{"time": 1, "text": "m",
+                     "token": "S3LEAK5C"}],
     }, path=out)
     assert got == out
     page = out.read_text()
-    for leak in ("SECRET", "/home/x", "/home/y", "S2", "S3",
+    # Distinctive leak tokens (battery77 B): the old "S3"
+    # needle is a substring of "US30" in the vendored reader
+    # JS, so it matched the bundle itself, never a leak.
+    for leak in ("SECRETLEAK5C", "/home/leak5c",
+                 "/home/leak5y", "S2LEAK5C", "S3LEAK5C",
                  '"value":999'):
         assert leak not in page
+    # Both halves: the honest level/fib still ride the page.
+    assert '"price":4000' in page.replace(" ", "")
+    assert '"label":"x"' in page.replace(" ", "")
 
 
 def test_reader_page_fifo_refused_not_blocked(tmp_path):

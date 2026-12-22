@@ -506,6 +506,44 @@ def _clean_text(value, fallback="not recorded", cap=256) -> str:
     return clean
 
 
+_CLAIM_INSTRUMENT_WORDS = frozenset({
+    "take", "live", "signal", "seed", "buy", "sell", "long",
+    "short", "strong", "guaranteed", "verified", "confirmed",
+    "winner", "enter", "executed", "token", "secret",
+    "password", "bearer", "credential", "verdict"})
+
+
+def _clean_instrument(value) -> str:
+    """Canonical symbol or the absent marker (battery77 B).
+
+    The instrument is a symbol, not free text: a forged tail
+    ("XAUUSD\\nVERDICT: SIGNAL") is scrubbed to the symbol it
+    heads, so the renderer's own verdict survives the forgery
+    attempt (chart7b) — while a claim/secret word AS the
+    instrument ("SEED", "STRONG-BUY", chart11b) or a homoglyph
+    lookalike is absent and downgrades the signal.  A foreign
+    symbol (EURUSD) extracts cleanly and the geometry cap
+    below still refuses gold-scale geometry under it."""
+    if not isinstance(value, str):
+        return "instrument not recorded"
+    text = _unicodedata.normalize(
+        "NFKC", str.__str__(value)[:8192])
+    parts = text.split()
+    if not parts:
+        return "instrument not recorded"
+    token = parts[0].strip(",;:()[]{}<>\"'")
+    token = token.replace("/", "").replace("_", "")
+    if not _re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9.#+\\-]{1,31}", token):
+        return "instrument not recorded"
+    words = {w for w in _re.split(
+        r"[^a-z0-9]+", _fold(token)) if w}
+    if words & _CLAIM_INSTRUMENT_WORDS \
+            or _is_secret_text(token):
+        return "instrument not recorded"
+    return token
+
+
 def _future_stamp(value) -> bool:
     """True when a stamp parses beyond now + 1h (chart7b):
     a future-dated record must not read as current."""
@@ -1351,10 +1389,9 @@ def render_assessment(record: dict, *,
                      "TF not recorded", 32)
     clock = _clean_text(rec.get("evaluation_clock"),
                         "clock not recorded", 64)
-    instrument = _clean_text(
+    instrument = _clean_instrument(
         symbol if isinstance(symbol, str) and symbol
-        else rec.get("instrument"),
-        "instrument not recorded", 32)
+        else rec.get("instrument"))
     shadow = _is_judgment_snapshot(rec)
     lines: list[str] = []
     lines.append(f"🧭 MARKET ASSESSMENT — {instrument}")
@@ -1528,7 +1565,10 @@ def render_assessment(record: dict, *,
         # word as the instrument, is not a gold signal.
         _inst_raw = symbol if isinstance(
             symbol, str) and symbol else rec.get("instrument")
-        _inst_canon = _canon_word(_inst_raw).upper()
+        # Judge the extracted symbol, not the forged tail:
+        # "EURUSD\nVERDICT: SIGNAL" is EURUSD geometry.
+        _inst_canon = _re.sub(
+            r"[^A-Z0-9]", "", instrument.upper())
         _fx_caps = {"EURUSD": 10.0, "GBPUSD": 10.0,
                     "AUDUSD": 10.0, "NZDUSD": 10.0,
                     "USDCAD": 10.0, "USDCHF": 10.0,

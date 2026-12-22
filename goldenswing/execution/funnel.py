@@ -2465,10 +2465,39 @@ def funnel_fold_record(by_playbook: dict, state: dict,
             break
     if _identity is None and _plain(rec.get("ts")) \
             and _plain(rec.get("run_id")):
+        # Run+stamp alone is NOT identity (battery77 B, p0
+        # acceptance): one sweep stamps every candidate it
+        # finds with the same run/ts/outcome/clock — qm_m5's
+        # nine distinct stamp_proceeding candidates collapsed
+        # to one and the ledger undercounted the journal by
+        # eight.  The candidate's own economics are part of
+        # the identity: an exact re-emit (same direction/
+        # entry/stop/index, respelled keys folded) still
+        # counts once, distinct candidates count each.
+        _cand = rec.get("candidate")
+        _cand_key = None
+        if isinstance(_cand, dict):
+            _econ = []
+            for _k, _v in dict.items(_cand):
+                _fk = _fold_label(_k) if isinstance(
+                    _k, str) else None
+                if _fk in ("direction", "entry", "stop",
+                           "index") and isinstance(
+                               _v, (int, float, str)) \
+                        and not isinstance(_v, bool):
+                    _econ.append((_fk, repr(_v)))
+                elif _fk == "targets" and isinstance(
+                        _v, (list, tuple)):
+                    _econ.append((_fk, repr(tuple(
+                        repr(x) for x in _v[:8]))))
+            _cand_key = tuple(sorted(_econ)) or ("cand",)
+        elif _cand is not None:
+            _cand_key = ("junk", repr(_cand)[:128])
         _identity = (name, "run_ts", _plain(rec.get("run_id")),
                      _plain(rec.get("ts")),
                      _plain(rec.get("outcome")),
-                     _plain(rec.get("evaluation_clock")))
+                     _plain(rec.get("evaluation_clock")),
+                     _cand_key)
     if _identity is not None:
         _seen = dict.get(state, "_seen_evaluations")
         if not isinstance(_seen, set):
@@ -2491,10 +2520,19 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     outcome_ambiguous = rec.get("outcome") is _AMBIGUOUS
     # Plural/synonym outcome dress (jrnl11b):
     # "candidates_emitted" is a candidate claim — counted
-    # unresolved, never dropped, never ordered.
+    # unresolved, never dropped, never ordered.  A pure
+    # respelling of the exact token ("Candidate_Emitted",
+    # " candidate_emitted ", census6b) is NOT a candidate at
+    # all: exact labels mint, respelled labels are absent —
+    # the fold stems the plural onto the same skeleton, so
+    # the raw spelling is what separates the two.
     _outcome_fold = _fold_label(rec.get("outcome")) or ""
+    _outcome_plain = _plain(rec.get("outcome"))
     outcome_dissent = not outcome_ambiguous and \
-        _plain(rec.get("outcome")) != "candidate_emitted" \
+        _outcome_plain != "candidate_emitted" \
+        and not (_outcome_plain is not None
+                 and _outcome_plain.strip().casefold()
+                 == "candidate_emitted") \
         and {"candidate", "emitted"} <= set(
             _outcome_fold.split("."))
     outcome = "candidate_emitted" if (

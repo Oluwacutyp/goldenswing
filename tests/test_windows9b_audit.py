@@ -67,10 +67,15 @@ def test_replace_onto_readonly_dest_clears_bit_like_posix(
     os.chmod(dst, 0o444)
     real_replace = os.replace
 
-    def win_replace(src, dst_):
-        if not os.stat(dst_).st_mode & stat.S_IWRITE:
+    def win_replace(src, dst_, **kw):
+        # battery77: the POSIX publish is dir_fd-pinned
+        # (journal11c), so dst_ may be a basename inside the
+        # pinned parent — resolve it there, same Windows
+        # refusal shape, assertion unchanged.
+        if not os.stat(dst_, dir_fd=kw.get(
+                "dst_dir_fd")).st_mode & stat.S_IWRITE:
             raise PermissionError(13, "Access is denied")
-        return real_replace(src, dst_)
+        return real_replace(src, dst_, **kw)
 
     monkeypatch.setattr(os, "replace", win_replace)
     monkeypatch.setattr(s.time, "sleep", lambda _x: None)

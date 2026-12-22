@@ -460,11 +460,24 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
     mismatched = [r.get("type") for r in this_run
                   if type(r.get("commit")) is not str
                   or r["commit"] != commit]
-    dirty_values = {r.get("dirty_tree") for r in exact_records
-                    if type(r.get("dirty_tree")) is bool}
+    # Dirty is a per-run fact (battery77): a prior run on a
+    # clean tree and this run after a runtime cache landed
+    # (data/news_cache.json) legitimately differ, exactly as
+    # run_id/commit already may.  A flip WITHIN one run_id is
+    # still forged provenance.
+    dirty_by_run: dict = {}
+    for r in exact_records:
+        if type(r.get("dirty_tree")) is bool \
+                and type(r.get("run_id")) is str:
+            dirty_by_run.setdefault(r["run_id"], set()).add(
+                r["dirty_tree"])
+    dirty_consistent = all(
+        len(v) <= 1 for v in dirty_by_run.values())
+    this_dirty_values = dirty_by_run.get(run_id, set()) \
+        if type(run_id) is str else set()
     ok = (bool(records) and not junk_records and not missing_prov
           and bool(this_run) and not mismatched
-          and len(dirty_values) <= 1
+          and dirty_consistent
           and _exact_str(commit)
           and commit.strip().casefold() != "unknown")
     detail = (f"{len(records)} records; missing provenance on "
@@ -479,8 +492,8 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
     # (census10c commit-swap PASS).
     return _verdict(
         runner, checks, commit=commit, run_id=run_id,
-        expected_dirty=(next(iter(dirty_values))
-                        if len(dirty_values) == 1 else None))
+        expected_dirty=(next(iter(this_dirty_values))
+                        if len(this_dirty_values) == 1 else None))
 
 
 _UNSET = object()

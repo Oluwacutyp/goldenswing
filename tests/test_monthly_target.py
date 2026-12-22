@@ -66,10 +66,20 @@ def write_journal(path: Path, closes) -> TradeJournal:
     ts), the same shape the desk suite seeds."""
     journal = TradeJournal(path)
     for idx, (day, pnl) in enumerate(closes):
-        opened = datetime(day.year, day.month, day.day, 9, 0,
-                          tzinfo=timezone.utc).isoformat()
-        closed = datetime(day.year, day.month, day.day, 10, 0,
-                          tzinfo=timezone.utc).isoformat()
+        if isinstance(day, datetime):
+            # Exact close instant (battery77 B): the desk
+            # handler seed pins closes in the past inside the
+            # trading month instead of a fixed 10:00 UTC that
+            # is still future early in the UTC day.
+            from datetime import timedelta
+            closed_dt = day
+            opened = (closed_dt - timedelta(hours=1)).isoformat()
+            closed = closed_dt.isoformat()
+        else:
+            opened = datetime(day.year, day.month, day.day, 9, 0,
+                              tzinfo=timezone.utc).isoformat()
+            closed = datetime(day.year, day.month, day.day, 10, 0,
+                              tzinfo=timezone.utc).isoformat()
         journal.append({
             "type": "open", "alert_id": f"tj{idx}",
             "instrument": "XAUUSD", "playbook": "qm_m5_native",
@@ -390,8 +400,12 @@ class _DeskCtrl:
 
     def __init__(self, *, target="absent"):
         from types import SimpleNamespace
-        self.guards = SimpleNamespace(
-            state={"day": date.today().isoformat()})
+
+        from goldenswing.live.market_hours import trading_day
+        self.guards = SimpleNamespace(state={
+            "day": (trading_day()
+                    or datetime.now(timezone.utc).date()
+                    ).isoformat()})
         if target != "absent":
             self.get_live_config = lambda: {
                 "monthly_target": target}
@@ -405,13 +419,26 @@ class DeskHandlerTests(unittest.TestCase):
         from goldenswing.execution.mt5_commands import (
             MT5_COMMANDS, CommandContext)
         tmp = tempfile.mkdtemp()
-        today = date.today()
-        first = today.replace(day=1)
-        # Two closes inside the CURRENT month summing +35.00 —
-        # the desk day is always the real today, so the seed
-        # rides the live calendar like the desk suite's does.
+        # Two closes inside the CURRENT trading month summing
+        # +35.00, both already in the past (battery77 B): the
+        # old seed stamped today's close 10:00 UTC, a future
+        # row before 10:00 UTC that reporting rightly excludes
+        # (jrnl11b), halving the month.  Pin instants inside
+        # the trading-month window the desk itself reads.
+        from datetime import timedelta
+
+        from goldenswing.live.market_hours import trading_day, trading_month_window
+        now = datetime.now(timezone.utc)
+        today = trading_day() or now.date()
+        start, _end = trading_month_window(today)
+        close1 = start + timedelta(hours=2)
+        close2 = now - timedelta(minutes=10)
+        if close2 <= close1:
+            close1 = start + timedelta(minutes=2)
+            close2 = min(start + timedelta(minutes=7),
+                         now + timedelta(minutes=4))
         journal = write_journal(Path(tmp) / "journal.jsonl", [
-            (first, 17.5), (today, 17.5)])
+            (close1, 17.5), (close2, 17.5)])
         ctx = CommandContext(journal=journal, mt5_control=ctrl,
                              live_positions=[])
         return MT5_COMMANDS["/desk"][1](ctx, [])

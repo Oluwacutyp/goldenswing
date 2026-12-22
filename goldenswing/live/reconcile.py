@@ -620,17 +620,59 @@ def _compact_word(value) -> str:
     return re.sub(r"[^a-z0-9]", "", _canon(value))
 
 
+def _explicit_no_review(value) -> bool:
+    """An explicit no-review spelling (battery77): False,
+    None, numeric zero and "false"/"no"/"0" state the
+    obligation is absent — the dashboard's _needs_review
+    already read them closed while this scan opened on
+    "false" (web4c), two truths for one record.  Anything
+    else (True, "true", 1, junk) is a claim: unknown review
+    state fails closed."""
+    if value is False or value is None:
+        return True
+    if type(value) is int:
+        return value == 0
+    if type(value) is float:
+        return value == 0.0
+    return type(value) is str and value.strip().casefold() in (
+        "false", "no", "0")
+
+
 def _review_claim(d: dict) -> bool:
     """A review obligation in any synonym spelling
     (journal11c): review_required/manual_review beside
     needs_review=False vanished from both divergence scans.
-    Only exact False under every spelling carries none."""
+    Only an explicit no-review spelling under every key
+    carries none."""
     for key, value in d.items():
         if type(key) is str \
                 and _compact_word(key) in _REVIEW_KEYS \
-                and value is not False and value is not None:
+                and not _explicit_no_review(value):
             return True
     return False
+
+
+def _seq_present_corrupt(d: dict) -> bool:
+    """A present-but-unreadable seq (battery77): NaN /
+    1e999 / junk constants never decide (web9a/web4c) —
+    the record is corrupt in both scans, not an opening
+    with a synthesized identity.  An ABSENT seq is the
+    legacy/truncated shape and stays visible."""
+    if "seq" not in d:
+        return False
+    value = d.get("seq")
+    if type(value) is int:
+        return not 1 <= value <= 10 ** 19
+    if type(value) is float:
+        return not (math.isfinite(value)
+                    and value == int(value)
+                    and 1 <= value <= 10 ** 19)
+    if type(value) is str:
+        text = value.strip()
+        return not (text.isascii() and text.isdigit()
+                    and len(text) <= 19
+                    and 1 <= int(text) <= 10 ** 19)
+    return True
 
 
 def _is_opening(d: dict) -> bool:
@@ -690,27 +732,49 @@ def _unresolved_divergences(journal_path: str) -> dict:
                 # act as a clearance.  A truncated line
                 # (journal11c) names it in raw text even
                 # though no JSON object survives.
+                # First occurrence decides (battery77): a
+                # duplicate needs_review true-then-false is
+                # the opening it first claimed (journal11c),
+                # false-then-true never opened (web9a), and
+                # a duplicate clearance seq 99-then-1 does
+                # not close seq 1.  Last-wins let the later
+                # forgery decide; blanket-pending let a
+                # false-first line block startup while the
+                # dashboard showed nothing.
+                def _first_wins(pairs):
+                    obj = {}
+                    for k, v in pairs:
+                        if k not in obj:
+                            obj[k] = v
+                    return obj
                 try:
-                    raw = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+                    raw = json.loads(
+                        line, object_pairs_hook=_first_wins)
+                except (json.JSONDecodeError, ValueError,
+                        RecursionError):
                     raw = None
                 if type(raw) is dict:
-                    canon_keys = {_compact_word(k) for k in raw
-                                  if type(k) is str}
-                    canon_vals = {_compact_word(v)
-                                  for v in raw.values()
-                                  if type(v) is str}
-                    if canon_keys & _REVIEW_KEYS \
-                            or canon_vals & _OPEN_TYPES \
-                            or "divergencepositionmismatch" \
-                            in canon_vals:
-                        tid = _clean_id(raw.get("trade_id")) \
-                            or "<corrupt-journal-line>"
+                    if _seq_present_corrupt(raw):
+                        continue
+                    tid = _clean_id(raw.get("trade_id"))
+                    if tid is not None and (
+                            _is_opening(raw) or (
+                                _review_claim(raw)
+                                and _compact_word(
+                                    raw.get("event"))
+                                == "divergenceposition"
+                                   "mismatch")):
                         pending[tid] = {
                             "event": raw.get("event")
                             if type(raw.get("event")) is str
                             else DIVERGENCE,
                             "seq": raw.get("seq")}
+                    elif tid is not None \
+                            and _is_clearance(raw) \
+                            and tid in pending \
+                            and _clearance_seq_ok(
+                                raw, pending[tid]):
+                        del pending[tid]
                 else:
                     compact_line = _compact_word(line)
                     if any(word in compact_line for word in (
@@ -744,10 +808,11 @@ def _unresolved_divergences(journal_path: str) -> dict:
             tid = _clean_id(d.get("trade_id"))
             if tid is None:
                 continue
-            if _is_opening(d):
+            if _is_opening(d) and not _seq_present_corrupt(d):
                 # Exact True, "true", 1, any junk: review
-                # state unknown fails closed.  Only an exact
-                # False carries no obligation (risk6c).
+                # state unknown fails closed.  Only an
+                # explicit no-review spelling carries no
+                # obligation (risk6c/battery77).
                 pending[tid] = d
             elif _is_clearance(d) and tid in pending \
                     and _clearance_seq_ok(d, pending[tid]):

@@ -882,6 +882,25 @@ def _dict_rows(rows) -> list[dict]:
     and another for the total."""
     out, memo = [], {}
 
+    def _standin(source) -> dict:
+        # The unproven stand-in keeps the row's open-state
+        # declaration (battery77 B, jrnl7b): collapsing a
+        # status="open" row to a bare needs_review marker
+        # erased WHY it was excluded — the recap then graded
+        # the marker itself as an unknown-R trade and never
+        # named the open row.  Economics stay erased.
+        row = {"needs_review": True}
+        try:
+            stored = {str.__str__(k): str.__str__(v)
+                      for k, v in dict.items(source)
+                      if isinstance(k, str)
+                      and isinstance(v, str)}
+        except (Exception, SystemExit):  # noqa: BLE001
+            stored = {}
+        if _open_state_row(stored):
+            row["status"] = "open"
+        return row
+
     def _snapshot(r):
         if id(r) in memo:
             return memo[id(r)]
@@ -894,7 +913,7 @@ def _dict_rows(rows) -> list[dict]:
                 # r_net=+1) is a second read of the row
                 # (risk7c): economics unknown, never graded
                 # on the exact spelling alone.
-                memo[id(r)] = {"needs_review": True}
+                memo[id(r)] = _standin(r)
                 return memo[id(r)]
             for k, v in dict.copy(r).items():
                 if not isinstance(k, str):
@@ -915,10 +934,10 @@ def _dict_rows(rows) -> list[dict]:
             if _unbooked_row(plain) or _evil_flag(
                     plain.get("needs_review")):
                 # Economics unproven, never graded.
-                plain = {"needs_review": True}
+                plain = _standin(plain)
             memo[id(r)] = plain
         except (Exception, SystemExit):  # noqa: BLE001
-            memo[id(r)] = {"needs_review": True}
+            memo[id(r)] = _standin(r)
         return memo[id(r)]
 
     # Stored members win over a lying list/tuple subclass

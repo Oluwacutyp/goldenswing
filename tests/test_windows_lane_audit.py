@@ -93,17 +93,30 @@ def test_atomic_replace_rides_out_held_open_destination(
     real_replace = os.replace
     calls = {"n": 0}
 
-    def flaky(src, dst):
+    def flaky(src, dst, **kw):
         # state_io.os IS the global os module: an unscoped patch
         # also counts (and refuses) a background thread's
         # unrelated replace under battery load — calls read 4.
-        # Only this destination is held open.
-        if os.fspath(dst) != os.fspath(p):
-            return real_replace(src, dst)
+        # Only this destination is held open.  battery77: the
+        # POSIX publish is dir_fd-pinned (journal11c), so dst
+        # may be p's basename inside the pinned parent —
+        # identify it by (dir identity, basename), assertion
+        # unchanged.
+        dir_fd = kw.get("dst_dir_fd")
+        if dir_fd is None:
+            ours = os.fspath(dst) == os.fspath(p)
+        else:
+            parent = os.stat(p.parent)
+            pinned = os.fstat(dir_fd)
+            ours = os.fspath(dst) == p.name and (
+                pinned.st_dev, pinned.st_ino) == (
+                parent.st_dev, parent.st_ino)
+        if not ours:
+            return real_replace(src, dst, **kw)
         calls["n"] += 1
         if calls["n"] < 3:
             raise PermissionError(32, "being used by another process")
-        return real_replace(src, dst)
+        return real_replace(src, dst, **kw)
 
     monkeypatch.setattr(state_io.os, "replace", flaky)
     state_io.atomic_write_json(p, {"a": 1})

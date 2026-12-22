@@ -25,3 +25,10 @@ goldenswing/execution/judgment_go/gsjudgment.exe
 
 # gs-core Rust build artifacts (built by `cargo build`, never committed).
 gs-core/target/
+# Runtime artifacts the engine writes into data/ (news cache,
+# autostart log, trained forecast, reports) — never source, and
+# creating one mid-run must not flip provenance dirty_tree.
+data/news_cache.json
+data/autostart.log
+data/forecast_trained_v1.joblib
+data/reports/

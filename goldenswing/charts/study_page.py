@@ -2009,6 +2009,26 @@ def build_bento_model(stats: dict, *, kind: str,
         pnl_sub = "no closed trades — nothing realized"
     if currency:
         pnl_sub = currency + " · " + pnl_sub
+    # Ticker (web5b): a scrub-altered ticker is absent, but a
+    # merely LONG one is bounded — comparing the 256-capped
+    # clean against the full normalized text dropped every
+    # over-cap ticker to None instead of truncating it.  Pure
+    # truncation is exact-prefix at the cap; a claim/secret
+    # scrub inside the cap breaks the prefix (or leaves a
+    # redaction) and still drops the ticker whole.
+    _ticker_clean = _line(ticker_text, 256) \
+        if isinstance(ticker_text, str) else ""
+    _ticker_norm = " ".join(
+        str.__str__(ticker_text).split()) \
+        if isinstance(ticker_text, str) else ""
+    _ticker_ok = bool(_ticker_clean) and (
+        _ticker_clean == _ticker_norm
+        or (len(_ticker_clean) == 256
+            and _ticker_norm.startswith(_ticker_clean))) \
+        and "[redacted]" not in _ticker_clean \
+        and not any(w in _ticker_clean.upper().split()
+                    for w in ("TAKE", "LONG", "SHORT",
+                              "BUY", "SELL"))
     model: dict = {
         "kind": kind, "day": day,
         "width": 1200, "height": 627 if kind == "desk" else 700,
@@ -2034,18 +2054,7 @@ def build_bento_model(stats: dict, *, kind: str,
         "equity_unavailable": "account read n/a",
         "drawdown": drawdown, "drawdown_limit": limit,
         "drawdown_label": f"DAY DRAWDOWN vs {limit:.0%} DAILY HALT",
-        "ticker_text": (_line(ticker_text, 256)
-                        if isinstance(ticker_text, str)
-                        and _line(ticker_text, 256)
-                        and _line(ticker_text, 256) == " ".join(
-                            ticker_text.split())
-                        and "[redacted]" not in _line(
-                            ticker_text, 256)
-                        and not any(w in _line(
-                            ticker_text, 256).upper().split()
-                            for w in ("TAKE", "LONG", "SHORT",
-                                      "BUY", "SELL"))
-                        else None),
+        "ticker_text": _ticker_clean if _ticker_ok else None,
     }
     if equity is not None and balance is not None:
         bal = f"bal {balance:,.2f}"

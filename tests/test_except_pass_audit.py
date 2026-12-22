@@ -280,7 +280,16 @@ def test_except_pass_census_is_the_benign_set_only():
     # retry authority now refuses the send outright, so
     # the pass site is gone, not renamed.  All 59 sites
     # reason-carrying, asserted below.
-    assert len(sites) == 59
+    # 60 on db7b603 (battery77, census red on pristine):
+    # +1 since 1730429, handler-by-handler diff (+1/-0
+    # gross): the battery76 _heal_protected_row frozen-row
+    # guard — copying a broker-confirmed SL/TP onto the
+    # caller's row fails on a frozen row and the pass
+    # leaves that row naked (sl=None), so the naked-book
+    # send gate still refuses entries beside it and the
+    # next broker re-read decides; fail-closed, never an
+    # invented level.  Reason-carrying, asserted below.
+    assert len(sites) == 60
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

@@ -65,6 +65,7 @@ from goldenswing.live.reconcile import (
     _compact_word,
     _is_clearance,
     _is_opening,
+    _seq_present_corrupt,
 )
 
 try:
@@ -427,7 +428,32 @@ def _read_journal_records(journal_path: str) -> list[dict]:
                         parse_constant=_journal_constant)
                 except (json.JSONDecodeError, RecursionError,
                         ValueError):
-                    # A truncated/duplicate-key divergence
+                    # First occurrence decides (battery77,
+                    # reconcile parity): duplicate
+                    # needs_review true-then-false opens
+                    # (journal11c), false-then-true never
+                    # opened (web9a), duplicate clearance
+                    # seq 99-then-1 closes nothing.  A line
+                    # that still parses leniently is judged
+                    # by its first claims, not synthesized.
+                    def _first_wins(pairs):
+                        obj = {}
+                        for k, v in pairs:
+                            if k not in obj:
+                                obj[k] = v
+                        return obj
+                    try:
+                        raw = json.loads(
+                            line,
+                            object_pairs_hook=_first_wins,
+                            parse_constant=_journal_constant)
+                    except (json.JSONDecodeError,
+                            RecursionError, ValueError):
+                        raw = None
+                    if isinstance(raw, dict):
+                        out.append(raw)
+                        continue
+                    # A truncated divergence
                     # line vanished from this scan while the
                     # startup gate blocked on it (journal11c):
                     # synthesize the opening it names, with
@@ -546,10 +572,13 @@ def _find_active_divergence_seq(journal_path: str, trade_id: str) -> int | None:
             _read_journal_records(journal_path)):
         if rec.get("trade_id") != trade_id:
             continue
-        if _is_opening(rec):
-            # No readable seq: the record's position is the
+        if _is_opening(rec) \
+                and not _seq_present_corrupt(rec):
+            # No seq at all: the record's position is the
             # CAS identity both scans derive (journal11c) —
-            # invisible-but-blocking is not a truth.
+            # invisible-but-blocking is not a truth.  A
+            # present-but-corrupt seq (NaN/1e999) never
+            # decides (web9a/web4c, battery77).
             active = _record_seq(rec.get("seq")) or index + 1
         elif (_is_clearance(rec)
                 and _closes_active(rec, active)):
@@ -620,7 +649,8 @@ def list_active_divergences(journal_path: str) -> list[dict]:
                 continue  # padded id never matches the CAS lookup
         except ValidationError:
             continue  # unresolvable id: never rendered as a row
-        if _is_opening(rec):
+        if _is_opening(rec) \
+                and not _seq_present_corrupt(rec):
             seq = _record_seq(rec.get("seq")) or index + 1
             active[trade_id] = {
                 "trade_id": trade_id,

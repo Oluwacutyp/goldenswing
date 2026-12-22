@@ -172,19 +172,37 @@ def _today_journal(tmp_path):
     # NOTE: timezone.utc, NOT datetime.UTC — this file imports
     # the datetime CLASS, and the UTC alias lives on the
     # datetime MODULE, not the class.
-    from goldenswing.live.market_hours import trading_day
-    today = (trading_day()
-             or datetime.now(timezone.utc).date()).isoformat()
+    from datetime import timedelta
+
+    from goldenswing.live.market_hours import trading_day, trading_day_window
+    now = datetime.now(timezone.utc)
+    day = trading_day() or now.date()
+    today = day.isoformat()
+    # Pin the close inside today's trading-day window AND in
+    # the past (battery77 B): a fixed 10:05 UTC stamp is a
+    # FUTURE close when the suite runs before 10:05 UTC, and
+    # reporting rightly excludes future rows (jrnl11b 5-minute
+    # skew) — the desk then showed +0.00/HALTED.  Producer
+    # shape: a close the journal could already hold.
+    window = trading_day_window(day)
+    close_ts = min(
+        datetime(day.year, day.month, day.day, 10, 5,
+                 tzinfo=timezone.utc),
+        now - timedelta(minutes=10))
+    if window is not None and close_ts < window[0] + timedelta(
+            minutes=2):
+        close_ts = window[0] + timedelta(minutes=2)
+    open_ts = close_ts - timedelta(minutes=5)
     journal = TradeJournal(tmp_path / "today.jsonl")
     journal.append({"type": "open", "alert_id": "t1",
                     "instrument": "XAUUSD", "playbook": "fvg_limit",
                     "direction": 1, "entry": 2005.0, "stop": 1990.0,
                     "volume": 0.01, "risk_money": 17.5,
-                    "ts": today + "T10:00:00+00:00"})
+                    "ts": open_ts.isoformat()})
     journal.append({"type": "close", "alert_id": "t1", "ticket": 1,
                     "exit": 2031.0, "reason": "target",
                     "pnl_money": 26.25, "r_net": 1.5, "hold_bars": 3,
-                    "ts": today + "T10:05:00+00:00"})
+                    "ts": close_ts.isoformat()})
     return journal, today
 
 

@@ -1466,7 +1466,13 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                     # plural and reversed forms all name the
                     # stamped key's voice.
                     raise TypeError("respelled seq key refused")
-                if _is_secret_key(key):
+                if depth == 0 and key == "seq":
+                    # Caller seq is dropped and re-stamped
+                    # (perf19c): never traverse its value —
+                    # a huge-int caller seq refused a record
+                    # whose stamped form is honest.
+                    out[key] = 0
+                elif _is_secret_key(key):
                     # Secrets never reach the journal file (8a);
                     # the subtree is not traversed.
                     out[key] = "[redacted]"
@@ -1499,7 +1505,14 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             if abs(exact) >= 10 ** 19:
                 # The restore checker refuses >19-digit ints
                 # as forged; writing one wedged the journal
-                # on the NEXT append (journal11a).
+                # on the NEXT append (journal11a).  An int
+                # past the digit-conversion bound is an
+                # oversize record (perf19c: ValueError, like
+                # every too-large refusal, no file created);
+                # a merely forged magnitude is TypeError.
+                if exact.bit_length() > 14300:
+                    raise ValueError(
+                        "journal record too large")
                 raise TypeError(
                     "journal record int too large")
             return exact

@@ -410,7 +410,11 @@ def _scrub_claims(clean: str) -> str:
                 # "recovery code is <v>" (chart11c): the
                 # qualifier + verb push the value two on;
                 # redacting "code" left the secret standing.
-                if _nf & {"code", "phrase", "words"} and \
+                # "secret key was <v>" is the same shape
+                # (battery77): "key" is a qualifier, not
+                # the value.
+                if _nf & {"code", "phrase", "words",
+                          "key", "keys"} and \
                         i + 2 < len(toks) and _fold_variants(
                             toks[i + 2]) & {"is", "was"}:
                     _extra = 2
@@ -2055,16 +2059,22 @@ def _clean_cfg(cfg: dict) -> dict:
             price = _exact(_get(ln, "price"))
             if price is None or not 0 < price <= 1e7:
                 continue
-            _title_key = _text_cap(
-                _get(ln, "title")).casefold()
+            _title = _text_cap(_get(ln, "title"))
+            _title_key = _title.casefold()
             if _title_key and _title_key in _seen_titles:
-                if _seen_titles[_title_key] != price:
-                    # Contradictory twins (chart11c): first
-                    # wins silently drew one stop of two
-                    # claimed; neither is the measured one.
+                _prev_price, _prev_title = \
+                    _seen_titles[_title_key]
+                if _prev_price != price \
+                        and _prev_title == _title:
+                    # Contradictory exact twins (chart11c):
+                    # first wins silently drew one stop of
+                    # two claimed; neither is the measured
+                    # one.  A RESPELLED twin ("Entry" beside
+                    # "entry", chart7c) is the forgery beside
+                    # the honest line — only it drops.
                     _dup_titles.add(_title_key)
                 continue
-            _seen_titles[_title_key] = price
+            _seen_titles[_title_key] = (price, _title)
             width = _get(ln, "width")
             style = _get(ln, "style")
             lines.append({
@@ -2075,7 +2085,7 @@ def _clean_cfg(cfg: dict) -> dict:
                 "style": int.__int__(style) if isinstance(
                     style, int) and not isinstance(style, bool)
                 and 0 <= int.__int__(style) <= 3 else 0,
-                "title": _text_cap(_get(ln, "title"))})
+                "title": _title})
     out["lines"] = [
         ln for ln in lines
         if ln["title"].casefold() not in _dup_titles]
