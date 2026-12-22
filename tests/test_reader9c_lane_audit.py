@@ -200,10 +200,16 @@ def test_honest_unknown_labels_still_pass():
     assert m.amd_phase == "markup"
     assert m.playbook == "judas_swing"
     for respelled in ("m4nipulation", "manipulati0n",
-                      "manipulation_", "manipulation phase"):
+                      "manipulation phase"):
         m = st.mapping_for(KZ_TS, amd_phase=respelled)
         assert "manipulation_in_killzone" not in m.tags
         assert m.amd_phase != "manipulation"
+    # Separator dress of a known label canonicalizes to it
+    # (the "qm m5"/"QM-M5" contract): "manipulation_" is the
+    # manipulation label, not a free label evading its tag.
+    m = st.mapping_for(KZ_TS, amd_phase="manipulation_")
+    assert m.amd_phase == "manipulation"
+    assert "manipulation_in_killzone" in m.tags
 
 
 # ---- forged reserved tags ----------------------------------------

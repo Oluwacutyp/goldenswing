@@ -17,6 +17,7 @@ import pytest
 from conftest import make_df
 
 from goldenswing.backtest.harness import Outcome
+from goldenswing.features.state import FeatureSet, PhaseState
 from goldenswing.golden.detector import GoldenSignal
 from goldenswing.modes import data as mdata
 from goldenswing.modes import report as mreport
@@ -357,7 +358,8 @@ def test_composed_frame_through_simulate_matrix_report(tmp_path):
     frame.to_csv(p)
     df = mdata._load_cached(p, "15m")
     assert df is not None and len(df) == 200
-    states = [_state(i, features=NS(phase=NS(phase="trend_up")))
+    states = [_state(i, features=FeatureSet(
+                index=i, phase=PhaseState(phase="trend_up")))
               for i in range(len(df))]
     sigs = [_sig(index=i, timestamp=df.index[i].isoformat(),
                  kind="sweep_reversal", invalidation=99.0,

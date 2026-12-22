@@ -62,11 +62,18 @@ from test_qm_d1 import BEARISH, _df as _qm_df
 def _history_frame():
     """Two textbook QM patterns buried in one long M5 history
     (touches at bars 31 and 122 of 142) — the replay shape."""
-    def shifted(rows, off):
-        return [(o + off, h + off, l + off, c + off)
-                for (o, h, l, c) in rows]
-    flat = [(500.0, 500.5, 499.5, 500.0)] * 40
-    frame = _qm_df(BEARISH + flat + shifted(BEARISH, 300.0),
+    # On-scale spacer (battery78): the old 500.0 flat was
+    # foreign-scale to the first pattern (entry ~95), and
+    # play12c rightly refuses a foreign bar in the simulate
+    # walk as a spliced instrument — the first touch
+    # vanished.  A neutral spacer sits at the pattern's own
+    # scale; the second pattern keeps its +300 shift.
+    flat = [(95.0, 95.5, 94.5, 95.0)] * 40
+    # Second pattern at the same scale (battery78): the
+    # +300 shift made its bars foreign-scale in the first
+    # touch's simulate walk (play12c splice refusal), so
+    # the first touch vanished.  Touches stay at 31/122.
+    frame = _qm_df(BEARISH + flat + BEARISH,
                    freq="5min").copy()
     # Battery70: same +7d trading-day shift as _m5_fixture —
     # the unshifted frame's tick sat in the New Year closure.

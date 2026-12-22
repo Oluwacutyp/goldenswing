@@ -103,9 +103,15 @@ def test_lying_float_int_subclass_stored_value_wins():
                        fractal_n=ClaimInt(999)).sanitized()
     assert cfg.displacement_min == 0.001
     assert cfg.fractal_n == 999
-    # Midpoint canonicalizes claimed bounds to plain float.
+    # Stored bounds win in the evidence dataclasses (reader12b
+    # contract): the __float__ claim (0.001) never mints the
+    # midpoint; honest plain bounds read identically.  The
+    # snapshot seam still canonicalizes to the claimed plain
+    # float (round6 contract above).
     g = FairValueGap(ClaimFloat(3710.0), ClaimFloat(3690.0), 1, 0)
-    assert g.midpoint == 0.001
+    assert g.midpoint == 3700.0
+    assert type(g.top) is float and type(g.bottom) is float
+    assert FairValueGap(3710.0, 3690.0, 1, 0).midpoint == 3700.0
     assert _snap(close=ClaimFloat(3700.0)).close == 0.001
     assert indicators._period(ClaimInt(999), 50) == 999
 
@@ -186,14 +192,32 @@ def test_nearest_toctou_zone_materialized_plain():
 
     flip = Flip()
     # Construction admits exact-plain evidence only: the duck
-    # zone is absent from the stored state, never read.
+    # zone is absent from the stored state, never read, and
+    # assigned after construction it stays absent (reader12b:
+    # only real FairValueGap stored slots speak).
     ms = _state(active_fvgs=[flip])
     assert ms.active_fvgs == [] and flip.n == 0
-    # Assigned after construction, nearest materializes the
-    # first validated read as a plain zone (TOCTOU-safe).
     ms.active_fvgs = [flip]
+    assert ms.nearest_fvg(1) is None and flip.n == 0
+
+    # A FairValueGap subclass whose top property flips to inf
+    # on a second read: stored slots win, the property is
+    # never consulted, and nearest materializes a plain zone.
+    class FlipZone(FairValueGap):
+        @property
+        def top(self):
+            self.n += 1
+            return 3710.0 if self.n == 1 else float("inf")
+
+    zone = object.__new__(FlipZone)
+    zone.n = 0
+    for name, value in (("top", 3710.0), ("bottom", 3690.0),
+                        ("direction", 1), ("created_at", 0),
+                        ("mitigated_at", None)):
+        FairValueGap.__dict__[name].__set__(zone, value)
+    ms.active_fvgs = [zone]
     got = ms.nearest_fvg(1)
-    assert got is not flip
+    assert got is not zone and zone.n == 0
     assert type(got) is FairValueGap
     assert (got.top, got.bottom, got.direction, got.created_at) == \
         (3710.0, 3690.0, 1, 0)

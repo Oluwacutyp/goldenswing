@@ -19,6 +19,7 @@ import math
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from goldenswing.frame_identity import frame_content_key
 from goldenswing.live.atr import _wilder_from_tr
@@ -352,13 +353,22 @@ def test_spacing_and_frame_sound_parity():
     assert H._spacing_ok("H4", good) is False
     assert H._spacing_ok("H4", good, end_ns=f.end_ns) is False
     assert H._frame_sound(f, "M5") is True
-    for col, val in [("c", np.nan), ("h", np.inf), ("c", 0.0),
-                     ("c", -1.0)]:
-        g = H._F("M5", good)
-        getattr(g, col)[10] = val
+    # Cached prep arrays are frozen (round12): a caller's
+    # in-place edit cannot poison later scans, so corrupt
+    # bars enter through the source frame, never by writing
+    # into the prep.
+    assert not f.c.flags.writeable
+    with pytest.raises(ValueError):
+        f.c[10] = np.nan
+    for col, val in [("close", np.nan), ("high", np.inf),
+                     ("close", 0.0), ("close", -1.0)]:
+        bad = good.copy(deep=True)
+        bad.loc[bad.index[10], col] = val
+        g = H._F("M5", bad)
         assert H._frame_sound(g, "M5") is False
-    g = H._F("M5", good)
-    g.o[10] = g.h[10] + 1.0  # impossible bar
+    bad = good.copy(deep=True)
+    bad.loc[bad.index[10], "open"] = bad["high"].iloc[10] + 1.0
+    g = H._F("M5", bad)  # impossible bar
     assert H._frame_sound(g, "M5") is False
 
 

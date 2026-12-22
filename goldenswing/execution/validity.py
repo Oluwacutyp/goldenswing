@@ -1306,17 +1306,23 @@ class Evidence:
         if f is None and type(self.force) in (Decimal,
                                               Fraction):
             dress = _dress_num(self.force)
+            # Kill dress only beside a dead value leg
+            # (battery78): support value + huge kill force
+            # is incoherent junk, neutral — never a kill
+            # minted from a corrupt magnitude alone.
             f = dress if dress is not None and dress < 0 \
-                else None
+                and v is not None and v < 0 else None
         # Exec12b huge-int kill dress: a breach force/value
         # past float range neutralized and the setup survived
         # its own kill claim.  Dead direction only, clamped;
-        # huge support stays junk.
+        # huge support stays junk.  The force leg needs the
+        # value leg dead too (above).
         if v is None and type(self.value) is int \
                 and self.value < 0:
             v = -1.0
         if f is None and type(self.force) is int \
-                and self.force < 0:
+                and self.force < 0 \
+                and v is not None and v < 0:
             f = -_FORCE_MAX
         object.__setattr__(
             self, "value",

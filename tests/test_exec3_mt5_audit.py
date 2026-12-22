@@ -132,8 +132,15 @@ def test_sane_filling_retry_ioc_fok_return_and_corrupt_mask():
     def send(request):
         sent.append(dict(request))
         code = next(codes)
+        # Honest invalid-fill answer: no order/deal/fill
+        # facts and the terminal's own "invalid fill"
+        # comment (exec12a: comment is a claim field, so
+        # the _res default "done" beside 10030 is
+        # contradictory wording = unknown, pinned in
+        # test_order4b_lane_audit).
         return _res(code) if code == 10009 else _res(
-            code, order=0, deal=0, price=0.0, volume=0.0)
+            code, order=0, deal=0, price=0.0, volume=0.0,
+            comment="invalid fill")
     fake.order_send = send
     assert MT5Executor(fake).place_order(_req()).ok
     assert [s["type_filling"] for s in sent] == [

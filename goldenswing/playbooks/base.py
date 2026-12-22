@@ -2697,7 +2697,7 @@ def _wrap_frame_setter(fn):
             self.last_error = "playbook identity shadowed"
             return None
 
-        def clean(value):
+        def clean(value, key=None):
             if type(value) is pd.DataFrame:
                 # Own the threaded frame: caller mutation after
                 # set_frames must not rewrite the chart a
@@ -2723,7 +2723,7 @@ def _wrap_frame_setter(fn):
                             f"duplicate frame key {plain_k!r}")
                     if norm is not None:
                         seen_norm.add(norm)
-                    out[plain_k] = clean(v)
+                    out[plain_k] = clean(v, plain_k)
                 return out
             if type(value) in (list, tuple):
                 return [clean(v) for v in value]
@@ -2733,7 +2733,16 @@ def _wrap_frame_setter(fn):
                 # setter (round12 merge): scrubbing it to
                 # None left a present-but-holed situation
                 # snapshot downstream gates read as threaded.
+                # Exception (battery78): an id/label field
+                # whose readers already clean-id it
+                # (situation_id, opening_type) scrubs to
+                # absent — nuking the whole snapshot also
+                # killed the honest zones beside it, which
+                # play10b pins as surviving.
                 if secret_shaped(plain):
+                    if key in ("situation_id",
+                               "opening_type"):
+                        return None
                     raise ValueError(
                         "secret-shaped threaded fact")
                 return plain

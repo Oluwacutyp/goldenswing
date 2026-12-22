@@ -571,7 +571,9 @@ def _level_plain_values(columns, level) -> set:
 
 
 def normalize_bars(raw: pd.DataFrame,
-                   _continuity: bool = True) -> pd.DataFrame:
+                   _continuity: bool = True,
+                   _drop_secret_extras: bool = False
+                   ) -> pd.DataFrame:
     """yfinance -> load_gold_h1 conventions (shared by warm start and
     every poll so the two can never disagree on format).
 
@@ -643,7 +645,19 @@ def normalize_bars(raw: pd.DataFrame,
     _synonym_norms |= {_norm_name(_c) for _c in (
         "close_usd", "usd_close", "open_usd", "usd_open",
         "high_usd", "low_usd", "volume_usd")}
-    for _c in labels:
+    _secret_norms = {_norm_name(_c) for _c in (
+        "token", "session_id", "password", "api_key",
+        "secret", "pin", "otp", "cookie", "authorization",
+        "credential", "private_key", "seed_phrase",
+        "passphrase", "mnemonic", "bearer", "jwt")}
+    _secret_norms |= {affix + _n
+                      for _n in list(_secret_norms)
+                      for affix in ("usd", "xauusd", "gold")}
+    _secret_norms |= {_n + affix
+                      for _n in list(_secret_norms)
+                      for affix in ("usd", "xauusd")}
+    _drop_pos = []
+    for _pos, _c in enumerate(labels):
         _plain_c = _c
         if isinstance(_c, (bytes, bytearray)):
             try:
@@ -652,7 +666,21 @@ def normalize_bars(raw: pd.DataFrame,
                 continue
         if isinstance(_plain_c, str) and _norm_name(
                 _plain_c) in _synonym_norms:
+            # drop_forming seam only (battery78): a secret
+            # extra column is stripped and the honest bars
+            # serve (data9b contract); the poll gate still
+            # refuses the whole frame (feed12a).  Price
+            # twins refuse at both seams.
+            if _drop_secret_extras and _norm_name(
+                    _plain_c) in _secret_norms:
+                _drop_pos.append(_pos)
+                continue
             return empty
+    if _drop_pos:
+        _keep = [i for i in range(len(labels))
+                 if i not in _drop_pos]
+        df = df.iloc[:, _keep]
+        labels = [labels[i] for i in _keep]
     # Respelled duplicate (data8b): Open/open, "open "/open and
     # open\u200b/open are two divergent claims about one price;
     # lowercasing + first-wins silently booked the first.
@@ -875,7 +903,8 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
     # and extra/secret columns rode along verbatim.
     # Continuity stays the poll gate's job: this seam only
     # removes the forming bar from a judged frame.
-    df = normalize_bars(df, _continuity=False)
+    df = normalize_bars(df, _continuity=False,
+                        _drop_secret_extras=True)
     if len(df) == 0:
         return _empty_bars()
     # Time-based closed filter: "all but last" delivered

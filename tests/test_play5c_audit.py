@@ -99,6 +99,12 @@ def _honest_sig(pb, sig):
     """Stamp sig as pb's own producer does (round10 identity +
     setup facts); generic families keep the plain sane shape."""
     e = sig.entry_ref
+    if pb.name in _AUCTION_HYP or pb.name in _SESSION_HYP:
+        # Producer stamps the signal bar (battery78): the
+        # day-bound fact gate binds day_key/probe stamps to
+        # it; an unstamped signal is not the honest shape.
+        sig.timestamp = pd.Timestamp("2026-10-03 02:00",
+                                     tz="UTC")
     if pb.name in _AUCTION_HYP:
         sig.kind, sig.score = pb.name, 64.0
         sig.live_context = {
@@ -109,10 +115,10 @@ def _honest_sig(pb, sig):
             "situation_id": "sit-1",
             "volume_basis": "tick_volume",
             "value": {"poc": e, "vah": e + 5.0, "val": e - 5.0,
-                      "day_key": "2026-01-05", "bars": 10,
+                      "day_key": "2026-10-03", "bars": 10,
                       "volume_basis": "tick_volume",
                       "migration": None},
-            "probe": {"probe_ts": "2026-01-05",
+            "probe": {"probe_ts": "2026-10-03",
                       "extreme_price": e, "ref": {},
                       "outside_closes": 2},
             "invalidation_terms": ["close back inside"]}
@@ -124,10 +130,10 @@ def _honest_sig(pb, sig):
             "formation_tf": "H1", "trigger_tf": "M15",
             "entry_tf": "M15", "situation_id": None,
             "opening_type": "open_drive",
-            "day": {"day_key": "2026-01-05",
+            "day": {"day_key": "2026-10-03",
                     "range": {"high": e + 2.0, "low": e - 2.0,
                               "width": 4.0, "mid": e,
-                              "bar_ts": "2026-01-05"},
+                              "bar_ts": "2026-10-03"},
                     "asia": {"high": e + 1.0, "low": e - 1.0,
                              "mid": e, "width": 2.0, "bars": 7}},
             "invalidation_terms": ["close back inside"]}

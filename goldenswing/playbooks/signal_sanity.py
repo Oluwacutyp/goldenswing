@@ -235,7 +235,12 @@ _GEOMETRY_SYNONYMS = {
     "targetss": "targets", "takeprofits": "targets",
     "plannedtargets": "planned_targets",
     "scores": "score", "scorevalue": "score",
-    "signalindex": "index", "barindex": "index",
+    # bar_index is NOT a signal-index twin (battery78):
+    # honest per-clock evidence (owner_shape direction
+    # alignment H4 bar 203 / M5 confirmation bar 9816
+    # beside M15 signal bar 3274) dropped every candidate
+    # at emission.  signal_index remains the twin.
+    "signalindex": "index",
     "indexes": "index", "indices": "index",
     "entryzone": "zone", "zones": "zone",
 }
@@ -311,9 +316,19 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                                       <= 2.0 * entry_f)
 
     def _value_ok(canon, value, strict=True):
+        if value is None:
+            # An absent leg (ladder tp1/planned target not
+            # planned) claims no geometry; refusing it
+            # dead-lived honest auction/session/reversion
+            # emission (battery78).
+            return True
         if canon == "direction":
             if type(value) is str:
                 text = value.strip().casefold()
+                if text in ("support", "resistance"):
+                    # A zone's side (narrative HTF zone), not
+                    # a trade direction claim (battery78).
+                    return True
                 want = {"long": 1, "buy": 1, "short": -1,
                         "sell": -1}.get(text)
                 return want is not None and (d == 0
@@ -342,6 +357,15 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                 entry_f * 1e-9 < (entry_f - got) * d \
                 <= entry_f
         if canon == "target":
+            # Label targets (battery78): rotation plans name
+            # WHICH level ("poc" / "opposite_edge" /
+            # "asia_mid" / "ib_mid"), not a price — reading
+            # the label as a price twin dropped every
+            # auction/mean-reversion/session emission.
+            if type(value) is str and value.strip().casefold() \
+                    in ("poc", "vah", "val", "opposite_edge",
+                        "asia_mid", "ib_mid", "mid", "midpoint"):
+                return True
             got = fin_pos(value)
             if not _on_scale(got):
                 return False
@@ -381,12 +405,28 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                 not strict or index_i is None
                 or got == index_i)
         if canon == "zone":
+            if value is None:
+                return True  # unset runner zone, not a twin
             if isinstance(value, dict):
                 # Honest producer zone dict (narrative
-                # {"level": ...}): price values on entry
-                # scale stand, a foreign level refuses.
-                prices = [fin_pos(v) for v in value.values()
-                          if type(v) in _EXACT_NUMBERS]
+                # {"level": ..., "score": 80}): only
+                # price-named values are geometry — a zone
+                # score/bars count is not a foreign level
+                # (battery78).  A foreign level refuses.
+                named = [v for k, v in value.items()
+                         if type(k) is str and (
+                             k in ("level", "price", "top",
+                                   "bottom", "high", "low",
+                                   "mid", "wick", "edge",
+                                   "extreme_price")
+                             or k.endswith(("_level",
+                                            "_price")))]
+                if any(v is not None
+                       and type(v) not in _EXACT_NUMBERS
+                       for v in named):
+                    return False
+                prices = [fin_pos(v) for v in named
+                          if v is not None]
                 return bool(prices) and all(
                     _on_scale(v) for v in prices)
             if type(value) not in (list, tuple) \
@@ -1602,18 +1642,16 @@ def append_unique_setup(out: list, setup: dict) -> bool:
             if type(setup.get("targets"))
             in (list, tuple) else None):
         return False
-    # Distinct stop/target/kind is a distinct trade, not a
-    # duplicate vote (round12, mirroring emission dedupe);
-    # exact duplicates still dedupe to first.
+    # One level, one trade per bar (battery78): distinct
+    # stop/target from distinct sweep records of the SAME
+    # level is the same retest counted again — widening
+    # this key to stop/target (round12) triple-counted
+    # judas/turtle/trap candidates.  Distinct kind/fill
+    # stays distinct at the emission dedupe layer, where
+    # kind is a real field.
     def _setup_key(item):
         return (direction_of(item.get("direction")),
-                fin_pos(item.get("entry")),
-                fin_pos(item.get("stop"))
-                if "stop" in item else None,
-                fin_pos(item.get("target"))
-                if "target" in item else None,
-                item.get("kind")
-                if type(item.get("kind")) is str else None)
+                fin_pos(item.get("entry")))
     key = _setup_key(setup)
     if key[0] == 0 or key[1] is None:
         return False

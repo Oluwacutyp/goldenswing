@@ -19,8 +19,9 @@ from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.narrative import NarrativePlaybook
 
 
-def _df(n=120):
-    idx = pd.date_range("2025-01-01", periods=n, freq="h", tz="UTC")
+def _df(n=120, freq="h"):
+    idx = pd.date_range("2025-01-01", periods=n, freq=freq,
+                        tz="UTC")
     close = 2000.0 + np.zeros(n)
     df = pd.DataFrame({
         "open": close - 0.2, "high": close + 0.5,
@@ -64,7 +65,15 @@ def test_threaded_stack_fires_bare_refuses(monkeypatch):
     ctx = EngineContext(df=df, states=[], years=1.0)
     assert pb.live_signal([], len(df) - 1, df=df) == []
     assert pb.candidates(ctx) == []
+    # Mislabelled clocks are not an HTF leg (round12 clock
+    # check): the same hourly frame wearing H4/M15/D1
+    # labels stays degraded.
     pb.set_stack_frames({"H1": df, "H4": df, "M15": df, "D1": df})
+    assert pb.live_signal([], len(df) - 1, df=df) == []
+    # Properly-spaced threaded stack (production shape).
+    pb.set_stack_frames({"H1": df, "H4": _df(40, "4h"),
+                         "M15": _df(480, "15min"),
+                         "D1": _df(10, "D")})
     assert pb.live_signal([], len(df) - 1, df=df) != []
     assert len(pb.candidates(ctx)) == 1
 

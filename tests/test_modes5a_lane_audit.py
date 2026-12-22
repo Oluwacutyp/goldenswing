@@ -22,6 +22,7 @@ import pytest
 from conftest import make_df
 
 from goldenswing.backtest.harness import Outcome
+from goldenswing.features.state import FeatureSet, PhaseState
 from goldenswing.golden.detector import GoldenSignal
 from goldenswing.modes import data as mdata
 from goldenswing.modes import report as mreport
@@ -193,8 +194,22 @@ def test_matrix_string_huge_r_and_junk_state_absent():
     assert build_matrix([_outcome("-1.5")] * 40, st) == {}
     assert build_matrix([_outcome(HUGE)], st) == {}
     assert build_matrix([_outcome(-1.0)], [NS()]) == {}
-    assert build_matrix([_outcome(-1.0)],
-                        [_state(index=0, features=NS())]) == {}
+    # Constructor admits a real FeatureSet only: junk/duck
+    # features clean to absent (unknown phase, never the
+    # duck's claimed trend), while a corrupt features object
+    # assigned past the constructor is absent evidence in
+    # the matrix, not an unknown-phase cell.
+    duck = _state(index=0, features=NS(phase=NS(phase="trend_up")))
+    assert duck.features is None
+    assert list(build_matrix([_outcome(-1.0)], [duck])) == [
+        ("unknown", "trend_continuation")]
+    corrupt = _state(index=0)
+    corrupt.features = NS()
+    assert build_matrix([_outcome(-1.0)], [corrupt]) == {}
+    honest = _state(index=0, features=FeatureSet(
+        index=0, phase=PhaseState(phase="trend_up")))
+    assert list(build_matrix([_outcome(-1.0)], [honest])) == [
+        ("trend", "trend_continuation")]
     assert build_matrix([_outcome(-1.0, kind=["continuation"])],
                         st) == {}
     # (position in the states list is the matrix contract — the

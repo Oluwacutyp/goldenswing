@@ -19,6 +19,7 @@ import pytest
 from conftest import make_df
 
 from goldenswing.backtest.harness import Outcome
+from goldenswing.features.state import FeatureSet, PhaseState
 from goldenswing.golden.detector import GoldenSignal
 from goldenswing.modes import data as mdata
 from goldenswing.modes import report as mreport
@@ -185,8 +186,9 @@ def test_denormal_threshold_cap_never_underflows_to_zero():
 
 def test_matrix_exact_numeric_r_and_flipping_phase_signal():
     cells = build_matrix([_outcome(Decimal("-1.5"))] * 40,
-                         [_state(0, features=NS(
-                             phase=NS(phase="trend_up")))])
+                         [_state(0, features=FeatureSet(
+                             index=0, phase=PhaseState(
+                                 phase="trend_up")))])
     cell, = cells.values()
     assert cell.n == 40 and cell.avg_r == -1.5
     assert build_matrix([_outcome(np.ma.masked)], [_state(0)]) == {}
@@ -201,7 +203,14 @@ def test_matrix_exact_numeric_r_and_flipping_phase_signal():
             return NS(phase="trend_up" if self.calls == 1
                       else "expansion_up")
 
-    st = _state(0, features=FlipFeatures())
+    # Constructor admits a real FeatureSet only: the duck
+    # features object is cleaned to absent, never read.
+    flip = FlipFeatures()
+    st = _state(0, features=flip)
+    assert st.features is None and flip.calls == 0
+    # Assigned past the constructor, build_matrix snapshots
+    # the first phase read (TOCTOU-safe).
+    st.features = flip
     cells = build_matrix([_outcome(-1.0)], [st])
     assert list(cells) == [("trend", "sweep_reversal")]
 
@@ -217,8 +226,9 @@ def test_matrix_exact_numeric_r_and_flipping_phase_signal():
                 if self.calls == 1 else _sig(index=0, kind="continuation")
 
     cells = build_matrix([FlipOutcome()],
-                         [_state(0, features=NS(
-                             phase=NS(phase="trend_up")))])
+                         [_state(0, features=FeatureSet(
+                             index=0, phase=PhaseState(
+                                 phase="trend_up")))])
     assert list(cells) == [("trend", "sweep_reversal")]
 
 
@@ -468,7 +478,8 @@ def test_main5_payload_cells_vocab_and_argv_abbrev(monkeypatch):
 # ------------------------------------------------------------ composed
 def test_composed_honest_mutes_forged_twin_mints_nothing():
     df = make_df(ROWS * 6)
-    states = [_state(i, features=NS(phase=NS(phase="trend_up")))
+    states = [_state(i, features=FeatureSet(
+                index=i, phase=PhaseState(phase="trend_up")))
               for i in range(len(df))]
     sigs = [_sig(index=i, timestamp=df.index[i].isoformat(),
                  kind="sweep_reversal") for i in range(10, 50)]

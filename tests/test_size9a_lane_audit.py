@@ -150,12 +150,24 @@ def test_kelly_alert_id_type_dress_dedupes():
 
 def test_kelly_leet_encoded_homoglyph_twins_skipped():
     twins = ("r_n3t", "w1n", "r%5fnet", "cl9uZXQ=", "725f6e6574",
-             "e_arg", "w\u03b9n", "alert1d", "pnl_m0ney")
+             "e_arg", "w\u03b9n", "pnl_m0ney")
     for twin in twins:
         rows = ([{"r_net": 2.0, twin: -1.0} for _ in range(10)]
                 + [{"r_net": -1.0} for _ in range(10)])
         ev = kelly_fraction(rows, cap=0.02)
         assert ev["skipped"] == 10 and ev["n"] == 10, twin
+    # "alert1d" is the identity field in leet dress (size12b
+    # value-judged fields): distinct ids are distinct trades,
+    # one replayed id dedupes to a single trade.
+    rows = ([{"r_net": 2.0, "alert1d": i} for i in range(10)]
+            + [{"r_net": -1.0, "alert1d": 100 + i}
+               for i in range(10)])
+    ev = kelly_fraction(rows, cap=0.02)
+    assert ev["skipped"] == 0 and ev["n"] == 20
+    rows = ([{"r_net": 2.0, "alert1d": -1.0} for _ in range(10)]
+            + [{"r_net": -1.0} for _ in range(10)])
+    ev = kelly_fraction(rows, cap=0.02)
+    assert ev["skipped"] == 9 and ev["n"] == 11
 
 
 def test_kelly_result_synonym_contradiction_skipped():

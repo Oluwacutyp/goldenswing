@@ -24,6 +24,7 @@ import pandas as pd
 import pytest
 from conftest import make_df
 
+from goldenswing.features.state import FeatureSet, PhaseState
 from goldenswing.golden.detector import GoldenSignal
 from goldenswing.modes import data as mdata
 from goldenswing.modes import report as mreport
@@ -364,7 +365,8 @@ def test_composed_honest_routes_hostile_refused_named(tmp_path):
         outcomes = mrunner._simulate(SCALP, df, sigs,
                                      SCALP.cost_per_oz)
         pd.testing.assert_frame_equal(df, before)
-    states = [_state(i, features=NS(phase=NS(phase="trend_up")))
+    states = [_state(i, features=FeatureSet(
+                index=i, phase=PhaseState(phase="trend_up")))
               for i in range(len(df))]
     table = derive_route_table(build_matrix(outcomes, states))
     assert table.cap_for("Trend-Up", "Sweep_Reversal") == 59.0

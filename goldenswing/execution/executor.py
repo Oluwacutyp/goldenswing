@@ -494,11 +494,11 @@ def _phrase_claims(text, _stored=_stored_str):
     msg = _stored(text)
     if not msg:
         return False, False
-    # Own retry narration (battery73/order12a): the
+    # Own retry narration (battery73/order12a/78): the
     # deterministic comment/deviation resend clause describes
     # the first, proven-not-executed send — stripped wherever
-    # phrase claims judge (message/detail/comment), dissent
-    # outside the clause still flips.
+    # phrase claims judge (message/detail/comment synonym scan
+    # included), dissent outside the clause still flips.
     msg = _re.sub(
         r"(?:comment|deviation) [^;()]*?"
         r"(?:invalid locally|rejected) \(.*?\)"

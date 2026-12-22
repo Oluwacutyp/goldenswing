@@ -469,7 +469,28 @@ def test_except_return_census():
     # _safe_refusal_text, fail-closed behaviour
     # unchanged).  Reason/surface assertions below
     # verify every handler.
-    assert len(ending) == 264
+    # 265 on c4af5d8 (battery78, census red on pristine):
+    # +1 net ending handler since db7b603 = single
+    # 119 -> 120; multi (120), raise-ending (24),
+    # bare-raise (10) and break (1) unchanged;
+    # 120 + 120 + 24 + 1 = 265.  Handler-by-handler diff
+    # vs db7b603: the sole new ending handler is the
+    # exec12b _stored_fields guard — an object with no
+    # readable stored __dict__ returns None
+    # (absent-as-no-claim; the exact identity/demo/feed
+    # gates beside the dissent scans still decide);
+    # reasoned in place.
+    # 266 on bec1cfd (battery78 ship recount): +1 net
+    # ending handler since c4af5d8 = multi 120 -> 121;
+    # single (120), raise-ending (24), bare-raise (10)
+    # and break (1) unchanged; 120 + 121 + 24 + 1 = 266.
+    # Handler-by-handler diff vs c4af5d8: risk12b added
+    # the _acct_phrase_dissent unreadable-iterable single
+    # (exception -> True dissent, fail-closed, reasoned
+    # in place) and census12's vocab restore turned the
+    # _judgment_authority single into a multi (restore +
+    # same fail-closed return).
+    assert len(ending) == 266
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -564,7 +585,11 @@ def test_except_return_census():
     # risk11b _end_book_tickets unreadable-book None
     # enumerated in the census note above, fail-closed
     # and reasoned in place (asserted below).
-    assert len(single) == 119
+    # 120 on c4af5d8 (battery78): +1 net single, the
+    # exec12b _stored_fields absent-as-no-claim None
+    # enumerated in the census note above, reasoned
+    # in place (asserted below).
+    assert len(single) == 120
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -612,7 +637,11 @@ def test_except_return_census():
     # 120 on 8cec032 (battery61): +1 net surfacing multi
     # (_heal_pool pricing failure, enumerated above),
     # token-asserted below.
-    assert len(multi) == 120
+    # 121 on bec1cfd (battery78 ship recount): the
+    # _judgment_authority handler gained the census12
+    # vocab restore before its fail-closed return
+    # (enumerated above), token-asserted below.
+    assert len(multi) == 121
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books
@@ -629,7 +658,10 @@ def test_except_return_census():
               "veto", "detail", "_note_tick_error", "_send",
               "print(", "unstopped", "_layer_skip", "_unbooked",
               "_adopt_note",  # battery46: adoption journal note
-              "_broker_unknown")
+              "_broker_unknown",
+              # battery78 ship recount: _judgment_authority
+              # returns its fail-closed reason string.
+              "evaluation failed")
     for node in multi:
         body = ast.unparse(node)
         assert any(t in body for t in tokens), (

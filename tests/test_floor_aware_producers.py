@@ -94,22 +94,28 @@ def _inversion_rec():
 
 
 def test_inversion_setup_repairs_to_structural_swing():
+    # ATR on the entry's scale (battery78): atr 10 on
+    # entry 100 is 10% of price and the producer refuses
+    # it as foreign geometry (pinned below); atr 4 keeps
+    # the same 0.80x-ATR structural swing shape.
     _o, h, l, _c = _arrays(high=103.0, low=95.0)
-    h[20] = 108.0  # swing high 0.80x ATR behind short entry 100
+    h[20] = 103.2  # swing high 0.80x ATR behind short entry 100
     setup = InversionEngine._setup(
-        _inversion_rec(), 10.0, 50, -1, h, l)
+        _inversion_rec(), 4.0, 50, -1, h, l)
     assert setup is not None
     assert setup["entry"] == 100.0
-    assert setup["invalidation"] == 108.0
+    assert setup["invalidation"] == 103.2
     assert setup["floor_repair"]["invalidation_orig"] == 101.0
     geo = assess_geometry(
         entry=setup["entry"], invalidation=setup["invalidation"],
-        targets=[setup["target"]], direction=-1, atr=10.0)
+        targets=[setup["target"]], direction=-1, atr=4.0)
     assert not geo.refused
+    assert InversionEngine._setup(
+        _inversion_rec(), 10.0, 50, -1, h, l) is None
 
 
 def test_inversion_setup_abstains_without_structural_swing():
     _o, h, l, _c = _arrays(high=103.0, low=95.0)
     setup = InversionEngine._setup(
-        _inversion_rec(), 10.0, 50, -1, h, l)
+        _inversion_rec(), 4.0, 50, -1, h, l)
     assert setup is None

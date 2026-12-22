@@ -22,6 +22,7 @@ import pytest
 from conftest import make_df
 
 from goldenswing.backtest.harness import Outcome
+from goldenswing.features.state import FeatureSet, PhaseState
 from goldenswing.golden.detector import GoldenSignal
 from goldenswing.modes import data as mdata
 from goldenswing.modes import report as mreport
@@ -149,7 +150,8 @@ def test_route_table_cells_snapshot_and_ambiguous_dropped():
 
 
 def test_matrix_forged_outcome_geometry_mints_no_cell():
-    st = _state(0, features=NS(phase=NS(phase="trend_up")))
+    st = _state(0, features=FeatureSet(
+        index=0, phase=PhaseState(phase="trend_up")))
 
     def outcome(**kw):
         base = {"signal": _sig(index=0, kind="sweep_reversal"),
@@ -444,7 +446,8 @@ def test_composed_degenerate_mints_nothing_honest_mutes(tmp_path):
                 for i in range(2, 42)]
         outcomes = mrunner._simulate(SCALP, df, sigs, SCALP.cost_per_oz)
         pd.testing.assert_frame_equal(df, before)
-    states = [_state(i, features=NS(phase=NS(phase="trend_up")))
+    states = [_state(i, features=FeatureSet(
+                index=i, phase=PhaseState(phase="trend_up")))
               for i in range(len(df))]
     cells = build_matrix(outcomes, states)
     table = derive_route_table(cells)

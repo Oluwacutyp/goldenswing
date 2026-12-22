@@ -616,16 +616,28 @@ def _entry_geometry(state) -> tuple | None:
 
 
 def _signal_from_state(state: NarrativeState, entry_frame,
-                       index: int | None = None) -> GoldenSignal | None:
+                       index: int | None = None,
+                       timestamp=None) -> GoldenSignal | None:
     geometry = _entry_geometry(state)
     if geometry is None or not _valid_frame(entry_frame):
         return None
-    if index is not None and (not _exact_int(index) or index < 0
-                              or index >= len(entry_frame)):
+    if timestamp is None and index is not None and (
+            not _exact_int(index) or index < 0
+            or index >= len(entry_frame)):
+        return None
+    if timestamp is not None and (
+            not _exact_int(index) or index < 0):
         return None
     entry_price, stop, targets = geometry
     atr = _num(state.entry.get("atr"))
-    bar = len(entry_frame) - 1 if index is None else index
+    # Index/timestamp name the JUDGED frame's bar (battery78):
+    # live_signal t is an H1 bar while the entry frame is
+    # M15 — stamping entry_frame.index[t] minted a signal
+    # dated days before its bar and the emission filter
+    # dropped it.  The scale close is the entry frame's
+    # last causal bar.
+    bar = len(entry_frame) - 1 if index is None \
+        or timestamp is not None else index
     close_bar = _num(entry_frame["close"].iloc[bar])
     score = chain_score(state)
     if atr is None or atr < entry_price * 1e-5 \
@@ -638,8 +650,9 @@ def _signal_from_state(state: NarrativeState, entry_frame,
     if type(describe) is not str or secret_text_r12(describe):
         return None
     sig = GoldenSignal(
-        index=bar,
-        timestamp=entry_frame.index[bar],
+        index=len(entry_frame) - 1 if index is None else index,
+        timestamp=timestamp if timestamp is not None
+        else entry_frame.index[bar],
         direction=state.direction,
         score=score,
         kind="narrative",
@@ -832,8 +845,9 @@ class NarrativePlaybook(Playbook):
                 entry_frame = _entry_frame(frames_i)
                 if entry_frame is None:
                     entry_frame = h1.iloc[:i + 1]
-                sig = _signal_from_state(state, entry_frame,
-                                         index=i)
+                sig = _signal_from_state(
+                    state, entry_frame, index=i,
+                    timestamp=h1.index[i])
                 if sig is not None:
                     episodes.append((i, sig, state))
             prev_entry = _exact_int(state.state) \
@@ -865,7 +879,8 @@ class NarrativePlaybook(Playbook):
         entry_frame = _entry_frame(frames)
         if entry_frame is None:
             return []
-        sig = _signal_from_state(state, entry_frame, index=t)
+        sig = _signal_from_state(state, entry_frame, index=t,
+                                 timestamp=ts)
         if sig is None:
             return []
         return [sig]

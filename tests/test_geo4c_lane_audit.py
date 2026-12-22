@@ -320,14 +320,21 @@ def test_narrative_truncated_timeout_unmeasured():
         df.index = pd.date_range("2026-01-05", periods=len(rows),
                                  freq="15min", tz="UTC")
         return df
+    # Plan risk on the entry's scale (battery78): the
+    # default invalidation 90 is 10% of entry 100 and the
+    # ladder refuses it as foreign geometry (pinned
+    # below); an honest plan stop sits within 5%.
+    plan = sig(targets=[115.0, 125.0, 135.0],
+               invalidation=96.0)
     df = _dated([(100, 101, 99, 100)] * 6)
-    assert _simulate_state5_ladder(
-        df, sig(targets=[115.0, 125.0, 135.0])) is None
+    assert _simulate_state5_ladder(df, plan) is None
     # exit before the data ends is measured even when short
     df = _dated([(100, 101, 99, 100), (100, 101, 99, 100),
                  (100, 136, 99, 135)] + [(135, 136, 134, 135)] * 3)
-    oc = _simulate_state5_ladder(df, sig(targets=[115.0, 125.0, 135.0]))
+    oc = _simulate_state5_ladder(df, plan)
     assert oc is not None and oc.exit_reason == "tp3"
+    assert _simulate_state5_ladder(
+        df, sig(targets=[115.0, 125.0, 135.0])) is None
 
 
 def test_range_truncated_timeout_unmeasured():

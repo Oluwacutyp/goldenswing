@@ -131,6 +131,14 @@ def _finite_pos(value):
         else None
 
 
+def _delta_seconds(delta):
+    """Seconds for a timedelta scalar/array (battery78):
+    tz-aware time columns subtract to Timedelta objects
+    with no numpy astype; tz-naive subtract to
+    timedelta64.  Both are the same honest clock."""
+    return pd.to_timedelta(delta).total_seconds()
+
+
 def _timed_frame(df) -> bool:
     """Plain frame with one real datetime ``time`` column
     and no duplicate columns (round9): junk structure is
@@ -256,8 +264,7 @@ def asof_series(htf: pd.DataFrame, values: np.ndarray, tf: str,
         # Stale HTF evidence (round12): the last completed
         # bar carried across a gap beyond a long weekend is
         # history wearing a bias label.
-        age = (q[ok] - end[idx[ok]]).astype(
-            "timedelta64[s]").astype(float)
+        age = _delta_seconds(q[ok] - end[idx[ok]])
         fresh = age <= max(4 * DUR[tf] * 60, 4 * 24 * 3600)
         chosen = np.flatnonzero(ok)[fresh]
         out[chosen] = values[idx[chosen]]
@@ -825,10 +832,8 @@ def gen_pools(m15, d1, any_swing=False) -> list[Pool]:
     q = times.to_numpy()
     for n in range(len(d1)):
         k = int(np.searchsorted(q, day_end[n], side="left"))
-        if k < len(m15) and len(q) and (
-                q[k] - day_end[n]).astype(
-                    "timedelta64[s]").astype(float) \
-                <= 4 * 24 * 3600:
+        if k < len(m15) and len(q) and _delta_seconds(
+                q[k] - day_end[n]) <= 4 * 24 * 3600:
             pools.append(Pool(float(d1["high"].iloc[n]), 1, k, "pdh"))
             pools.append(Pool(float(d1["low"].iloc[n]), -1, k, "pdl"))
     # session extremes, available at session end

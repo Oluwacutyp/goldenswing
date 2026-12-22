@@ -1477,7 +1477,7 @@ def _candidate_dissent(sig, direction, symbol, magic,
         invalidation)
 
 
-def _feed_dissent(feed, symbol):
+def _feed_dissent(feed, symbol, tick_arrived=True):
     """Feed plain-English dissent (exec12b): a disconnected /
     closed / foreign-symbol / live feed beside a healthy
     health vocabulary placed.  Stored attrs only; a legacy
@@ -1485,6 +1485,16 @@ def _feed_dissent(feed, symbol):
     fields = _stored_fields(feed)
     if fields is None:
         return None
+    if isinstance(feed, MT5Feed) and not tick_arrived:
+        # Our own feed's connected=False before any tick is
+        # the pre-connect startup state, judged by
+        # _feed_degraded + the market-open gate
+        # (no_ticks/pre-connect is pinned not-a-gate there);
+        # reading it as a dissent synonym masked the
+        # startup gate (battery78).  Disconnected AFTER a
+        # tick arrived is dissent beside a healthy tick and
+        # still refuses; a foreign feed's claim always does.
+        fields.pop("connected", None)
     return _feed_dissent_fields(fields, symbol)
 
 
@@ -33738,11 +33748,17 @@ class MT5Runner:
                                     != _layer_num(_r_sl)
                                     for v in _syn_sl)):
                             _book_naked = True
+                        # The row's own symbol is its
+                        # identity, not dissent (battery78):
+                        # a manual EURUSD/XAUUSDm position
+                        # counts toward the cap, it is not
+                        # naked book.  Symbol synonyms
+                        # naming a different instrument than
+                        # the row itself still dissent.
                         _r_dissent = _r_dir in (1, -1) and (
                             _identity_dissent(
                                 _r_fields, _r_dir,
-                                getattr(self.cfg, "symbol",
-                                        None),
+                                _r_fields.get("symbol"),
                                 _r_fields.get("magic"))
                             is not None)
                         if _r_dissent or (
@@ -34814,7 +34830,9 @@ class MT5Runner:
         # placed on a seam nobody judged.
         _feed_bad = _feed_dissent(
             getattr(self, "feed", None),
-            getattr(self.cfg, "symbol", None)) \
+            getattr(self.cfg, "symbol", None),
+            tick_arrived=bool(
+                getattr(self, "_last_tick", None))) \
             or _tick_dissent(
                 getattr(self, "_last_tick", None),
                 getattr(self.cfg, "symbol", None))

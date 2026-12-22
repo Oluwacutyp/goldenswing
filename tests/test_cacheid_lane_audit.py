@@ -107,7 +107,11 @@ def test_ob_cache_content_key_bounded_no_nan_leak():
              "mid": 100.0, "formed": 20, "atr": 1.0}
     r1 = ob.simulate_setup(obframe(), dict(setup))["r"]
     hot = obframe()
-    hot.loc[25:40, ["open", "high", "low", "close"]] += 500.0
+    # Interior move within the instrument's scale
+    # (battery78): a +500 splice is a foreign-scale gap
+    # bar and the sim refuses it whole (pinned below);
+    # cache identity only needs a different interior.
+    hot.loc[25:40, ["open", "high", "low", "close"]] += 5.0
     r2 = ob.simulate_setup(hot, dict(setup))["r"]
     assert r1 != r2  # same edges, different interior, different sim
     nan_df = obframe()
@@ -117,6 +121,9 @@ def test_ob_cache_content_key_bounded_no_nan_leak():
         # the NaN edge neither leaks nor enters the cache at all.
         assert ob.simulate_setup(nan_df, dict(setup)) is None
     assert len(ob._DF_CACHE) == 2
+    foreign = obframe()
+    foreign.loc[25:40, ["open", "high", "low", "close"]] += 500.0
+    assert ob.simulate_setup(foreign, dict(setup)) is None
     for i in range(40):
         ob.simulate_setup(obframe(float(i + 1)), dict(setup))
     assert len(ob._DF_CACHE) <= ob._CACHE_MAX

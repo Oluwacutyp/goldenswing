@@ -131,12 +131,24 @@ def test_legit_filling_retry_on_10030():
     # never retries (exec10a).
     sent = _script(
         fake, lambda r, n: _res(10030, order=0, deal=0,
-                                price=0.0, volume=0.0)
+                                price=0.0, volume=0.0,
+                                comment="invalid fill")
         if n == 1 else _res())
     out = MT5Executor(fake).place_order(_req())
     assert out.ok, out.message
     assert len(sent) == 2
     assert sent[0]["type_filling"] != sent[1]["type_filling"]
+    # Other half (exec12a): the same 10030 wearing a "done"
+    # comment is contradictory wording — unknown, no retry.
+    fake = FakeMT5()
+    sent = _script(
+        fake, lambda r, n: _res(10030, order=0, deal=0,
+                                price=0.0, volume=0.0,
+                                comment="done"))
+    out = MT5Executor(fake).place_order(_req())
+    assert not out.ok
+    assert out.reason_code == "order.unknown_broker"
+    assert len(sent) == 1
 
 
 # ------------------------------------------------- 2. enum constants

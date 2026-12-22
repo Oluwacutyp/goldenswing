@@ -15,7 +15,7 @@ from goldenswing.experiments.retest_entry import (
     select_pool_target,
     simulate_trade,
 )
-from goldenswing.features.state import SDZone, ZonesState
+from goldenswing.features.state import FeatureSet, SDZone, ZonesState
 from goldenswing.reader.state import (LiquidityPool, MarketState,
                                       StructureEvent, SweepEvent)
 
@@ -56,7 +56,11 @@ def _state(t, bos_age=2, direction=1, bos_level=118.0, sweep_age=5,
         last_sweep=sw, sweep_age=sweep_age if sw else None,
         pools_above=list(pools) if direction == 1 else [],
         pools_below=list(pools) if direction == -1 else [],
-        features=SimpleNamespace(zones=zones) if zones is not None else None)
+        # Real producer shape (battery78): MarketState only
+        # carries a genuine FeatureSet; a namespace twin is
+        # stripped as junk features at construction.
+        features=FeatureSet(index=t, zones=zones)
+        if zones is not None else None)
 
 
 def _flat_states(n, t_setup=100, **kw):
@@ -177,6 +181,29 @@ def test_setup_requires_features_attached():
     df = _quiet_df(120)
     states = [_state(i, kind=None) for i in range(120)]
     states[100] = _state(100, zones=None, sweep_index=95)
+    assert scan_setups(df, states) == []
+
+
+def test_junk_namespace_features_do_not_scan():
+    # Pin the other half (battery78): a SimpleNamespace
+    # filed as features is not a FeatureSet — stripped at
+    # MarketState construction, so no setup scans from it,
+    # while the honest FeatureSet shape above does.
+    df = _quiet_df(120)
+    states = _flat_states(120, t_setup=100,
+                          zones=_zones_state(created_at=90),
+                          sweep_index=95)
+    junk = _state(100, zones=_zones_state(created_at=90),
+                  sweep_index=95)
+    states[100] = MarketState(
+        index=100, timestamp=None, close=116.0, atr=10.0,
+        trend="up", bias=1, daily_bias=1,
+        last_structure_event=junk.last_structure_event,
+        structure_event_age=2, last_sweep=junk.last_sweep,
+        sweep_age=5,
+        features=SimpleNamespace(
+            zones=_zones_state(created_at=90)))
+    assert states[100].features is None
     assert scan_setups(df, states) == []
 
 
