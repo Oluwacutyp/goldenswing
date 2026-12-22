@@ -187,8 +187,15 @@ _LEET = str.maketrans({
 def _fold_header(name) -> str:
     if isinstance(name, bytes):
         plain = name.decode("utf-8", "replace")
-    elif isinstance(name, tuple) and len(name) == 1:
-        return _fold_header(name[0])
+    elif isinstance(name, tuple):
+        # Tuple-nested label (data12a), as backtest.data.
+        parts = [_fold_header(p) for p in name]
+        for part in parts:
+            if part in _BAR_SYNONYMS or part in {
+                    "open", "hlgh", "low", "close", "volume",
+                    "spread", "bld", "ask"}:
+                return part
+        return "".join(parts)
     elif isinstance(name, str):
         plain = str.__str__(name)
     else:
@@ -198,6 +205,12 @@ def _fold_header(name) -> str:
         nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
                      lambda m: chr(int(m.group(1), 16)), nxt)
         nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(r"\\U([0-9a-fA-F]{8})",
+                     lambda m: chr(int(m.group(1), 16))
+                     if int(m.group(1), 16) < 0x110000
+                     else m.group(0), nxt)
+        nxt = re.sub(r"%u([0-9a-fA-F]{4})",
                      lambda m: chr(int(m.group(1), 16)), nxt)
         nxt = re.sub(
             r"=([0-9a-fA-F]{2})",
@@ -220,10 +233,28 @@ def _fold_header(name) -> str:
     # Encoded twins are one identity too (feed11b): a base64,
     # reversed or rot13 spelling of a bar name beside the plain
     # column is ambiguous tape, never an extra column to ignore.
-    _known = {"open", "hlgh", "low", "close", "volume"} | set(
-        _BAR_SYNONYMS)
+    _known = {"open", "hlgh", "low", "close", "volume",
+              "spread", "bld", "ask"} | set(_BAR_SYNONYMS)
     if folded in _known:
         return folded
+    # Wrapper/nested vocabulary (data12a), as backtest.data.
+    tokens = [t for t in re.split(r"[^0-9A-Za-z]+", plain) if t]
+    if len(tokens) > 1:
+        folded_tokens = [_fold_header(t) for t in tokens]
+        wrapper = {"data", "bar", "bars", "candle", "candles",
+                   "ohlc", "ohlcv", "quote", "payload",
+                   "record", "row", "xauusd", "xau", "gold",
+                   "usd", "eur", "value", "prlce", "prlnt"}
+        canonical = {"open", "hlgh", "low", "close",
+                     "volume", "spread", "bld", "ask"}
+        identities = [_BAR_SYNONYMS.get(t, t)
+                      for t in folded_tokens
+                      if (t in _BAR_SYNONYMS or t in canonical)
+                      and t != "prlce"]
+        if len(identities) == 1 and all(
+                t in wrapper or t in _BAR_SYNONYMS
+                or t in canonical for t in folded_tokens):
+            return identities[0]
     for cand in (folded[::-1],
                  _codecs.decode(folded, "rot_13")
                  if folded.isalpha() else ""):
@@ -231,6 +262,15 @@ def _fold_header(name) -> str:
         if cand in _known:
             return cand
     raw = plain.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) \
+            and len(raw) % 2 == 0:
+        try:
+            cand = bytes.fromhex(raw).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            cand = ""
+        cand = cand.casefold().replace("i", "l")
+        if cand in _known:
+            return cand
     if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw) \
             and len(raw) >= 4:
         try:
@@ -323,8 +363,35 @@ def _spacing_proves_interval(df: pd.DataFrame,
 #: clean its spacing/clock are (modes9c).  Unknown symbols carry
 #: no scale claim here.
 _SYMBOL_SCALE = {"GC=F": (50.0, 1_000_000.0),
-                 "SI=F": (5.0, 1_000.0),
-                 "DX-Y.NYB": (20.0, 1_000.0)}
+                "SI=F": (5.0, 1_000.0),
+                "DX-Y.NYB": (20.0, 1_000.0),
+                # Foreign families (data12a): gold bars under
+                # an FX/oil/index/stock symbol served and
+                # cached as that instrument's history.
+                "EURUSD=X": (0.1, 10.0), "GBPUSD=X": (0.1, 10.0),
+                "AUDUSD=X": (0.1, 10.0), "NZDUSD=X": (0.1, 10.0),
+                "USDCAD=X": (0.1, 10.0), "USDCHF=X": (0.1, 10.0),
+                "USDJPY=X": (20.0, 500.0), "JPY=X": (20.0, 500.0),
+                "EURJPY=X": (20.0, 500.0),
+                "GBPJPY=X": (20.0, 500.0),
+                "CL=F": (5.0, 300.0), "BZ=F": (5.0, 300.0),
+                "NG=F": (0.5, 50.0), "HG=F": (1.0, 20.0),
+                "PL=F": (200.0, 3000.0), "PA=F": (200.0, 3500.0),
+                "ES=F": (5000.0, 20000.0),
+                "NQ=F": (5000.0, 60000.0),
+                "YM=F": (5000.0, 200000.0),
+                "RTY=F": (500.0, 10000.0),
+                "^GSPC": (5000.0, 20000.0),
+                "^DJI": (5000.0, 200000.0),
+                "^IXIC": (5000.0, 60000.0),
+                "^RUT": (500.0, 10000.0), "^TNX": (0.1, 20.0),
+                "BTC-USD": (10000.0, 500000.0),
+                "ETH-USD": (50.0, 20000.0),
+                "SOL-USD": (1.0, 2000.0),
+                "XRP-USD": (0.01, 50.0),
+                "AAPL": (5.0, 2000.0), "MSFT": (5.0, 2000.0),
+                "NVDA": (5.0, 2000.0), "TSLA": (5.0, 2000.0),
+                "AMZN": (5.0, 2000.0), "META": (5.0, 2000.0)}
 
 
 def _scale_ok(df: pd.DataFrame, symbol) -> bool:

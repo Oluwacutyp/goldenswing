@@ -658,6 +658,8 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                 tmp_name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL
                 | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+            _tmp_st = os.fstat(tmp_fd)
+            tmp_id = (_tmp_st.st_dev, _tmp_st.st_ino)
             try:
                 with os.fdopen(tmp_fd, "wb") as fh, \
                         zipfile.ZipFile(
@@ -667,11 +669,24 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                     zf.writestr(DESK_CAPTION_MEMBER, caption_bytes)
                     zf.writestr(DESK_FAMILY_MEMBER, family_bytes)
                     zf.writestr(BUNDLE_MANIFEST_NAME, manifest)
+                # Tmp-name swap (data12c): publish only the
+                # inode we wrote, never a swapped-in file.
+                _now = os.stat(tmp_name, dir_fd=dir_fd,
+                               follow_symlinks=False)
+                if not _is_regular(_now.st_mode) \
+                        or _now.st_nlink != 1 \
+                        or (_now.st_dev, _now.st_ino) != tmp_id:
+                    raise ValueError(
+                        "desk bundle temp was swapped; "
+                        "refusing to publish through it")
                 os.rename(tmp_name, zip_path.name,
                           src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             except BaseException:
                 try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
+                    _now = os.stat(tmp_name, dir_fd=dir_fd,
+                                   follow_symlinks=False)
+                    if (_now.st_dev, _now.st_ino) == tmp_id:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
                 except OSError:
                     pass
                 raise
@@ -681,6 +696,8 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             fd, tmp_name = tempfile.mkstemp(
                 dir=str(out_dir), prefix=f".{zip_path.name}.",
                 suffix=".tmp")
+            _tmp_st = os.fstat(fd)
+            tmp_id = (_tmp_st.st_dev, _tmp_st.st_ino)
             os.close(fd)
             try:
                 with zipfile.ZipFile(
@@ -694,11 +711,19 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                     raise ValueError(
                         f"desk bundle target {zip_path.name} is "
                         "a symlink; refusing to follow it")
+                _now = os.lstat(tmp_name)
+                if not _is_regular(_now.st_mode) \
+                        or (_now.st_dev, _now.st_ino) != tmp_id:
+                    raise ValueError(
+                        "desk bundle temp was swapped; "
+                        "refusing to publish through it")
                 os.chmod(tmp_name, 0o600)
                 os.replace(tmp_name, zip_path)
             except BaseException:
                 try:
-                    os.unlink(tmp_name)
+                    _now = os.lstat(tmp_name)
+                    if (_now.st_dev, _now.st_ino) == tmp_id:
+                        os.unlink(tmp_name)
                 except OSError:
                     pass
                 raise

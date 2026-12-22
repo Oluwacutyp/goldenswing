@@ -2158,10 +2158,18 @@ _SECRET_EXPORT_RE = re.compile(
     r"token|secret|password|passwd|passphrase|passcode|"
     r"apikey|private|credential|hmac|mnemonic|keystore|"
     r"signature|wallet|envrc|netrc|npmrc|pypirc|shadow|"
-    r"authorizedkeys|sshconfig")
+    r"authorizedkeys|sshconfig|"
+    # Plain-English / glued vocabulary (data12c).
+    # _norm_name folds l->i, so l-bearing words wear [li].
+    r"[li]ogincode|onetimecode|recoverycode|cardnumber|"
+    r"accountnumber|keyfi[li]e|keypair|keyva[li]ue|"
+    r"keychain|truststore|dotenv|csrf|xsrf|nekot|"
+    r"(?:auth|pwd|otp|jwt|hmac|pin|seed|cred)"
+    r"(?:va[li]ue|data|info|code)")
 _SECRET_EXPORT_TOKENS = {
     "hmac", "otp", "totp", "mfa", "seed", "pin", "auth",
-    "pwd", "jwt", "ssh", "keys", "key", "vault",
+    "pwd", "jwt", "ssh", "keys", "key", "vault", "cvv",
+    "iban", "ssn", "csrf", "login", "passport",
 }
 
 
@@ -2441,9 +2449,17 @@ def export_tick_history(feed, start: datetime, end: datetime,
                        dst_dir_fd=parent_fd)
             tmp_name = None
         except BaseException:
-            if tmp_name is not None:
+            if tmp_name is not None and tmp_fd is not None:
+                # Cleanup deletes only our inode (data12c):
+                # a swapped-in file is not ours to remove.
                 try:
-                    os.unlink(tmp_name, dir_fd=parent_fd)
+                    _now = os.stat(
+                        tmp_name, dir_fd=parent_fd,
+                        follow_symlinks=False)
+                    _own = os.fstat(tmp_fd)
+                    if (_now.st_dev, _now.st_ino) == \
+                            (_own.st_dev, _own.st_ino):
+                        os.unlink(tmp_name, dir_fd=parent_fd)
                 except OSError:
                     pass
             raise
@@ -2476,8 +2492,11 @@ def export_tick_history(feed, start: datetime, end: datetime,
         os.replace(tmp_name, out_path)
     except BaseException:
         try:
-            os.unlink(tmp_name)
-        except OSError:
+            _now = os.lstat(tmp_name)
+            if (_now.st_dev, _now.st_ino) == \
+                    (written.st_dev, written.st_ino):
+                os.unlink(tmp_name)
+        except (OSError, NameError):
             pass
         raise
     return out_path, len(norm)

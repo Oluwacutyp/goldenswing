@@ -76,6 +76,10 @@ _SECRET_TEXT_RE = re.compile(
     r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
     r"hmac|passcode|private|signature|pin|session(?:[_\- ]?id)?|"
     r"set[_\- ]?cookie|cookie|auth|"
+    r"login[._\- ]?code|one[._\- ]?time[._\- ]?code|"
+    r"recovery[._\- ]?code|card[._\- ]?number|"
+    r"account[._\- ]?number|authvalue|key[._\- ]?value|"
+    r"csrf|cvv|iban|ssn|login|"
     r"authorization|bearer|credential)[\"']?"
     r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)"
     r"\S+")
@@ -1105,6 +1109,7 @@ def write_report(trades: list[dict], path: str | Path, *,
             f"report path {path} ancestor unusable/"
             f"symlinked: {exc}") from exc
     tmp = None
+    tmp_id = None
     try:
         for _attempt in range(100):
             tmp = f".{path.name}.{os.urandom(8).hex()}.tmp"
@@ -1118,6 +1123,8 @@ def write_report(trades: list[dict], path: str | Path, *,
                 continue
         else:
             raise ValueError("cannot create report temp file")
+        _tmp_st = os.fstat(fd)
+        tmp_id = (_tmp_st.st_dev, _tmp_st.st_ino)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
@@ -1130,13 +1137,24 @@ def write_report(trades: list[dict], path: str | Path, *,
         if st is not None and (
                 not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1):
             raise ValueError(f"report path {path} is a symlink")
+        _now = os.stat(tmp, dir_fd=dir_fd,
+                       follow_symlinks=False)
+        if not _stat.S_ISREG(_now.st_mode) \
+                or _now.st_nlink != 1 \
+                or (_now.st_dev, _now.st_ino) != tmp_id:
+            raise ValueError(
+                "report temp was swapped; refusing to "
+                "publish through it")
         os.replace(tmp, path.name, src_dir_fd=dir_fd,
                    dst_dir_fd=dir_fd)
         tmp = None
     finally:
         if tmp is not None:
             try:
-                os.unlink(tmp, dir_fd=dir_fd)
+                _now = os.stat(tmp, dir_fd=dir_fd,
+                               follow_symlinks=False)
+                if (_now.st_dev, _now.st_ino) == tmp_id:
+                    os.unlink(tmp, dir_fd=dir_fd)
             except OSError:
                 pass
         os.close(dir_fd)

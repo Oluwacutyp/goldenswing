@@ -2335,6 +2335,7 @@ def _gzip_journal(src: Path, out_path: Path,
             ) from exc
         tmp_fd = None
         tmp_name = None
+        tmp_id = None
         try:
             try:
                 _tst = os.stat(out_path.name,
@@ -2364,6 +2365,7 @@ def _gzip_journal(src: Path, out_path: Path,
                         "gzip refused")
                 tmp_fd, tmp_name = _tmp_fd(
                     out_dir_fd, f".{out_path.name}.")
+                tmp_id = _tmp_identity(tmp_fd)
                 with os.fdopen(os.dup(src_fd), "rb") as f_in, \
                         gzip.GzipFile(
                             fileobj=os.fdopen(
@@ -2384,6 +2386,10 @@ def _gzip_journal(src: Path, out_path: Path,
                                     "document cap")
             finally:
                 os.close(src_fd)
+            if not _tmp_intact(out_dir_fd, tmp_name, tmp_id):
+                raise ValueError(
+                    "gzip temp was swapped; refusing to "
+                    "publish through it")
             # Replace swaps the directory entry inside the
             # pinned dir: a symlink/hardlink at the target
             # name is unlinked, its victim never truncated.
@@ -2393,11 +2399,7 @@ def _gzip_journal(src: Path, out_path: Path,
             tmp_name = None
             return out_path
         except BaseException:
-            if tmp_name is not None:
-                try:
-                    os.unlink(tmp_name, dir_fd=out_dir_fd)
-                except OSError:
-                    pass
+            _unlink_own_tmp(out_dir_fd, tmp_name, tmp_id)
             raise
         finally:
             if tmp_fd is not None:
@@ -2422,6 +2424,7 @@ def _gzip_journal(src: Path, out_path: Path,
     fd, tmp_name = tempfile.mkstemp(
         dir=str(out_path.parent),
         prefix=f".{out_path.name}.", suffix=".tmp")
+    tmp_id = _tmp_identity(fd)
     os.close(fd)
     try:
         with src.open("rb") as f_in, gzip.open(
@@ -2441,12 +2444,12 @@ def _gzip_journal(src: Path, out_path: Path,
             raise ValueError(
                 f"gzip target {out_path.name} became a "
                 "non-regular file; refusing")
+        if not _tmp_intact(None, tmp_name, tmp_id):
+            raise ValueError(
+                "gzip temp was swapped; refusing to publish")
         os.replace(tmp_name, out_path)
     except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        _unlink_own_tmp(None, tmp_name, tmp_id)
         raise
     return out_path
 
@@ -2782,12 +2785,26 @@ _SECRET_KEY_RE = re.compile(
     r"apikey|private|credential|authorization|bearer|session|"
     r"cookie|mnemonic|signature|keystore|masterkey|"
     r"accesscode|backupcode|verificationcode|recoveryphrase|"
-    r"wallet|key$")
+    # Plain-English + glued-short-token vocabulary (data12c):
+    # login/one-time/recovery code, card/account number,
+    # authvalue/key_value and reversed spellings name the
+    # same secret as their synonym forms.
+    r"logincode|onetimecode|recoverycode|securitycode|"
+    r"cardnumber|accountnumber|routingnumber|socialsecurity|"
+    r"dateofbirth|passport|driverslicense|keyfile|keypair|"
+    r"keyvalue|keydata|keyinfo|keychain|keyring|truststore|"
+    r"dotenv|securityanswer|recoverywords|backupphrase|"
+    r"seedphrase|csrf|xsrf|nekot|terces|drowssap|"
+    r"(?:auth|pwd|otp|jwt|hmac|pin|seed|cred|creds)"
+    r"(?:value|data|info|code|key|token|secret)|"
+    r"^(?:auth|pwd|otp|jwt|hmac|pin|seed|cred|creds|login)"
+    r"[0-9]*$|wallet|key$")
 #: Short secret words judged as whole key tokens only, so an
 #: honest ``config_fingerprint`` / ``author`` never refuses.
 _SECRET_KEY_TOKENS = {
     "hmac", "otp", "totp", "mfa", "2fa", "seed", "pin",
-    "auth", "pwd", "jwt", "ssh",
+    "auth", "pwd", "jwt", "ssh", "cvv", "cvc", "iban", "ssn",
+    "csrf", "xsrf", "cred", "creds", "login", "dotenv",
 }
 _SECRET_MEMBER_RE = re.compile(
     r"(^|/)(\.env(\..*)?|id_(rsa|ed25519|ecdsa)(\.pub)?|"
@@ -2805,7 +2822,18 @@ _EXPORT_SECRET_KV_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"(hmac|seed|passphrase|auth|jwt|mnemonic|otp|totp|"
     r"private|signature|keystore|master[_\- ]?key|"
-    r"access[_\- ]?code)"
+    r"access[_\- ]?code|"
+    # Plain-English labels (data12c).
+    r"login[_\- ]?code|one[_\- ]?time[_\- ]?code|"
+    r"recovery[_\- ]?code|security[_\- ]?code|"
+    r"card[_\- ]?number|account[_\- ]?number|"
+    r"routing[_\- ]?number|social[_\- ]?security|"
+    r"date[_\- ]?of[_\- ]?birth|passport|"
+    r"seed[_\- ]?phrase(?:[_\- ]?value)?|"
+    r"key[_\- ]?(?:value|file|pair|data)|"
+    r"authvalue|authdata|pwdvalue|otpvalue|jwtvalue|"
+    r"hmacvalue|pinvalue|seedvalue|security[_\- ]?answer|"
+    r"csrf|xsrf|cvv|cvc|iban|ssn|cookie|session|login)"
     r"(\s*(?:[:=]|\bis\b)\s*)[^\s\"',}]+")
 _SECRET_SEGMENTS = {
     "private", "keys", "key", "secrets", "secret", "vault",
@@ -2888,13 +2916,30 @@ def _encoded_secret_token(token: str, depth: int = 0) -> bool:
             candidates.append(bytes.fromhex(token))
         except ValueError:
             pass
-    padded = token.rstrip("=")
-    padded += "=" * (-len(padded) % 4)
-    try:
-        candidates.append(base64.b64decode(
-            padded, altchars=b"-_", validate=False))
-    except (binascii.Error, ValueError):
-        pass
+    for form in (token, token[::-1]):
+        padded = form.rstrip("=")
+        padded += "=" * (-len(padded) % 4)
+        try:
+            candidates.append(base64.b64decode(
+                padded, altchars=b"-_", validate=False))
+        except (binascii.Error, ValueError):
+            pass
+    # Base32 and rot13 dress (data12c): the same secret shape
+    # in another alphabet is still that secret.
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", token) \
+            and len(token) >= 16:
+        padded = token.rstrip("=")
+        padded += "=" * (-len(padded) % 8)
+        try:
+            candidates.append(base64.b32decode(padded))
+        except (binascii.Error, ValueError):
+            pass
+    candidates.append(
+        token.translate(str.maketrans(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "abcdefghijklmnopqrstuvwxyz",
+            "NOPQRSTUVWXYZABCDEFGHIJKLM"
+            "nopqrstuvwxyzabcdefghijklm")).encode())
     for raw in candidates:
         try:
             decoded = raw.decode("utf-8")
@@ -2911,11 +2956,57 @@ def _encoded_secret_token(token: str, depth: int = 0) -> bool:
     return False
 
 
+def _decoded_is_secret(raw: bytes) -> bool:
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return decoded.isprintable() and bool(
+        _SECRET_SHAPE_RE.search(decoded) or re.search(
+            r"(?i)(?:token|secret|password|api[_-]?key|"
+            r"hmac|passcode|auth|seed|login|recovery)"
+            r"[^A-Za-z0-9]{0,3}[:=]", decoded))
+
+
 def _export_redact(text: str) -> str:
     """Export-surface redaction: the reply redactor plus the
     synonym vocabulary and encoded secret shapes a manifest
-    value / RESULTS line can carry (data11c)."""
+    value / RESULTS line can carry (data11c).  Grouped/
+    wrapped encodings (data12c) — base64 in 4/8-char groups,
+    hex byte pairs, quoted-printable and \\x runs — are the
+    same secret with separators, and bracket/tag labels
+    (``[token] X``) assign like ``token=`` does."""
     text = _redact_text(str.__str__(text))
+    text = re.sub(
+        r"(?i)(?:\[(?:token|secret|password|auth)\]|"
+        r"\((?:token|secret|password|auth)\))\s*\S+",
+        "<redacted>", text)
+    text = re.sub(
+        r"(?is)<(token|secret|password|auth)>.*?</\1>",
+        "<redacted>", text)
+    text = re.sub(
+        r"(?:=[0-9A-Fa-f]{2}){8,}",
+        lambda m: "<redacted>" if _decoded_is_secret(bytes(
+            int(m.group(0)[i + 1:i + 3], 16)
+            for i in range(0, len(m.group(0)), 3)))
+        else m.group(0), text)
+    text = re.sub(
+        r"(?:\\x[0-9A-Fa-f]{2}){8,}",
+        lambda m: "<redacted>" if _decoded_is_secret(bytes(
+            int(m.group(0)[i + 2:i + 4], 16)
+            for i in range(0, len(m.group(0)), 4)))
+        else m.group(0), text)
+    text = re.sub(
+        r"(?:[0-9A-Fa-f]{2}[ :]){11,}[0-9A-Fa-f]{2}",
+        lambda m: "<redacted>" if _decoded_is_secret(
+            bytes.fromhex(re.sub(r"[ :]", "", m.group(0))))
+        else m.group(0), text)
+    text = re.sub(
+        r"(?:[A-Za-z0-9+/=_-]{4,8}[ \n]){2,}"
+        r"[A-Za-z0-9+/=_-]{2,}",
+        lambda m: "<redacted>" if _encoded_secret_token(
+            re.sub(r"[ \n]", "", m.group(0)))
+        else m.group(0), text)
     text = _EXPORT_SECRET_KV_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     return re.sub(
@@ -2955,6 +3046,15 @@ def _secret_member_name(name) -> bool:
 
 def _secret_key_name(key: str) -> bool:
     """A key/segment naming a secret in any spelling."""
+    # Digit-suffixed short words (pwd123/auth2, data12c):
+    # judged before leet folding turns digits into letters.
+    raw_compact = re.sub(
+        r"[^a-z0-9]", "",
+        _fold_text(str.__str__(key)).casefold())
+    if re.fullmatch(
+            r"(?:auth|pwd|otp|jwt|hmac|pin|seed|cred|creds|"
+            r"login)[0-9]+", raw_compact):
+        return True
     canon = _canon_key(key)
     if _SECRET_KEY_RE.search(canon):
         return True
@@ -3125,6 +3225,41 @@ def _tmp_fd(dir_fd: int, prefix: str):
     raise OSError("cannot create bundle temp file")
 
 
+def _tmp_identity(fd: int):
+    st = os.fstat(fd)
+    return (st.st_dev, st.st_ino)
+
+
+def _tmp_intact(dir_fd, name: str, identity) -> bool:
+    """The tmp NAME still is the inode we created/wrote
+    (data12c, battery68 residual): a callback/race swapping
+    the name for an attacker file/symlink/hardlink must
+    neither publish that inode nor delete it in cleanup."""
+    if identity is None or name is None:
+        return False
+    try:
+        if dir_fd is None:
+            st = os.lstat(name)
+        else:
+            st = os.stat(name, dir_fd=dir_fd,
+                         follow_symlinks=False)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 \
+        and (st.st_dev, st.st_ino) == identity
+
+
+def _unlink_own_tmp(dir_fd, name, identity) -> None:
+    if name is not None and _tmp_intact(dir_fd, name, identity):
+        try:
+            if dir_fd is None:
+                os.unlink(name)
+            else:
+                os.unlink(name, dir_fd=dir_fd)
+        except OSError:
+            pass
+
+
 def _target_refused(dir_fd: int, name: str) -> bool:
     """Existing target is a symlink / non-regular file."""
     try:
@@ -3191,6 +3326,7 @@ def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn,
         fd, tmp_name = tempfile.mkstemp(
             dir=str(out_dir), prefix=f".{zip_path.name}.",
             suffix=".tmp")
+        tmp_id = _tmp_identity(fd)
         os.close(fd)
         try:
             write_fn(Path(tmp_name))
@@ -3203,13 +3339,14 @@ def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn,
                 raise ValueError(
                     f"bundle target {zip_path.name} became a "
                     "symlink; refusing to write through it")
+            if not _tmp_intact(None, tmp_name, tmp_id):
+                raise ValueError(
+                    "bundle temp was swapped; refusing to "
+                    "publish through it")
             os.chmod(tmp_name, 0o644)
             os.replace(tmp_name, zip_path)
         except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+            _unlink_own_tmp(None, tmp_name, tmp_id)
             raise
         return zip_path.stat().st_size
     own_fds = _pinned_fds is None
@@ -3231,6 +3368,7 @@ def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn,
                           os.dup(_pinned_fds[1]))
     tmp_fd = None
     tmp_name = None
+    tmp_id = None
     try:
         if _target_refused(zip_fd, zip_path.name):
             raise ValueError(
@@ -3238,6 +3376,7 @@ def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn,
                 "or not a regular file; refusing to write "
                 "through it")
         tmp_fd, tmp_name = _tmp_fd(out_fd, f".{zip_path.name}.")
+        tmp_id = _tmp_identity(tmp_fd)
         # The writer opens the temp by its fd path: the inode
         # is the pinned one whatever the ancestors now claim.
         tmp_path = Path(f"/proc/self/fd/{tmp_fd}") \
@@ -3253,17 +3392,17 @@ def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn,
             raise ValueError(
                 f"bundle target {zip_path.name} became a "
                 "symlink; refusing to write through it")
+        if not _tmp_intact(out_fd, tmp_name, tmp_id):
+            raise ValueError(
+                "bundle temp was swapped; refusing to "
+                "publish through it")
         os.fchmod(tmp_fd, 0o644)
         os.replace(tmp_name, zip_path.name,
                    src_dir_fd=out_fd, dst_dir_fd=zip_fd)
         tmp_name = None
         return os.fstat(tmp_fd).st_size
     except BaseException:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name, dir_fd=out_fd)
-            except OSError:
-                pass
+        _unlink_own_tmp(out_fd, tmp_name, tmp_id)
         raise
     finally:
         if tmp_fd is not None:
@@ -3295,12 +3434,14 @@ def _atomic_text_write(path: Path, text: str) -> Path:
                 "it") from exc
         tmp_fd = None
         tmp_name = None
+        tmp_id = None
         try:
             if _target_refused(parent_fd, path.name):
                 raise ValueError(
                     f"document path {path.name} is a symlink/"
                     "not a regular file; refusing")
             tmp_fd, tmp_name = _tmp_fd(parent_fd, f".{path.name}.")
+            tmp_id = _tmp_identity(tmp_fd)
             with os.fdopen(os.dup(tmp_fd), "w",
                            encoding="utf-8") as fh:
                 fh.write(text)
@@ -3310,17 +3451,17 @@ def _atomic_text_write(path: Path, text: str) -> Path:
                 raise ValueError(
                     f"document path {path.name} became a "
                     "symlink; refusing")
+            if not _tmp_intact(parent_fd, tmp_name, tmp_id):
+                raise ValueError(
+                    "document temp was swapped; refusing to "
+                    "publish through it")
             os.replace(tmp_name, path.name,
                        src_dir_fd=parent_fd,
                        dst_dir_fd=parent_fd)
             tmp_name = None
             return path
         except BaseException:
-            if tmp_name is not None:
-                try:
-                    os.unlink(tmp_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
+            _unlink_own_tmp(parent_fd, tmp_name, tmp_id)
             raise
         finally:
             if tmp_fd is not None:
@@ -3343,6 +3484,7 @@ def _atomic_text_write(path: Path, text: str) -> Path:
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent), prefix=f".{path.name}.",
         suffix=".tmp")
+    tmp_id = _tmp_identity(fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
@@ -3352,12 +3494,12 @@ def _atomic_text_write(path: Path, text: str) -> Path:
             raise ValueError(
                 f"document path {path} became a symlink; "
                 "refusing to write through it")
+        if not _tmp_intact(None, tmp_name, tmp_id):
+            raise ValueError(
+                "document temp was swapped; refusing")
         os.replace(tmp_name, path)
     except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        _unlink_own_tmp(None, tmp_name, tmp_id)
         raise
     return path
 
@@ -3375,9 +3517,17 @@ def _strict_key_canons(key: str) -> frozenset:
     4096 distinct keys evicts, never grows without limit, and
     eviction only costs a recompute — results are identical."""
     alias = _decode_alias(key)
-    return frozenset(
-        {" ".join(_fold_text(form).casefold().split())
-         for form in (key, alias) if form})
+    forms = set()
+    for form in (key, alias):
+        if not form:
+            continue
+        folded = " ".join(_fold_text(form).casefold().split())
+        forms.add(folded)
+        # Separator respellings are one key (data12c):
+        # a_b / a-b / a b / ab beside each other is a second
+        # voice, exactly as _plain_manifest already judged.
+        forms.add(re.sub(r"[^a-z0-9]", "", folded))
+    return frozenset(forms)
 
 
 def _strict_json_loads(text: str):
@@ -3394,15 +3544,24 @@ def _strict_json_loads(text: str):
         if not math.isfinite(v):
             raise ValueError(f"non-finite JSON number {s}")
         return v
+    def _int(s):
+        # Huge ints (data12c) are damage, not state: a
+        # 100-digit count/id overflowed every downstream
+        # float/format consumer while parsing as truth.
+        if len(s.lstrip("-")) > 19:
+            raise ValueError("JSON int out of band")
+        v = int(s)
+        if abs(v) > 2 ** 63 - 1:
+            raise ValueError("JSON int out of band")
+        return v
     def _pairs(pairs):
         out = {}
         canon_seen = set()
         for key, value in pairs:
             # Respelled duplicates are duplicates (data11c):
             # case/space/encoded/homoglyph twins of one field
-            # are a second voice, never last-wins.  Separators
-            # stay distinct here (``a_b`` beside ``a-b`` in a
-            # journal record is two fields, not a respelling).
+            # are a second voice, never last-wins; separator
+            # respellings (a_b/ab, data12c) likewise.
             canons = _strict_key_canons(key)
             if key in out or canons & canon_seen:
                 raise ValueError("duplicate JSON key")
@@ -3410,6 +3569,7 @@ def _strict_json_loads(text: str):
             out[key] = value
         return out
     return json.loads(text, parse_constant=_bad, parse_float=_float,
+                      parse_int=_int,
                       object_pairs_hook=_pairs)
 
 
@@ -3624,25 +3784,27 @@ def write_journal_slice(src: Path, out_path: Path,
                                      create=True)
             tmp_fd = None
             tmp_name = None
+            tmp_id = None
             try:
                 if _target_refused(parent_fd, out_path.name):
                     return None
                 tmp_fd, tmp_name = _tmp_fd(
                     parent_fd, f".{out_path.name}.")
+                tmp_id = _tmp_identity(tmp_fd)
                 with os.fdopen(os.dup(tmp_fd), "wb") as fh:
                     fh.write(payload)
-                if _target_refused(parent_fd, out_path.name):
+                if _target_refused(parent_fd, out_path.name) \
+                        or not _tmp_intact(
+                            parent_fd, tmp_name, tmp_id):
+                    _unlink_own_tmp(
+                        parent_fd, tmp_name, tmp_id)
                     return None
                 os.replace(tmp_name, out_path.name,
                            src_dir_fd=parent_fd,
                            dst_dir_fd=parent_fd)
                 tmp_name = None
             except BaseException:
-                if tmp_name is not None:
-                    try:
-                        os.unlink(tmp_name, dir_fd=parent_fd)
-                    except OSError:
-                        pass
+                _unlink_own_tmp(parent_fd, tmp_name, tmp_id)
                 raise
             finally:
                 if tmp_fd is not None:
@@ -3655,18 +3817,17 @@ def write_journal_slice(src: Path, out_path: Path,
             fd, tmp_name = tempfile.mkstemp(
                 dir=str(out_path.parent),
                 prefix=f".{out_path.name}.", suffix=".tmp")
+            tmp_id = _tmp_identity(fd)
             try:
                 with os.fdopen(fd, "wb") as fh:
                     fh.write(payload)
-                if out_path.is_symlink():
-                    os.unlink(tmp_name)
+                if out_path.is_symlink() or not _tmp_intact(
+                        None, tmp_name, tmp_id):
+                    _unlink_own_tmp(None, tmp_name, tmp_id)
                     return None
                 os.replace(tmp_name, out_path)
             except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+                _unlink_own_tmp(None, tmp_name, tmp_id)
                 raise
     except OSError:
         return None

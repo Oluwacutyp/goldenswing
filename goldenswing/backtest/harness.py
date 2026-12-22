@@ -1635,8 +1635,18 @@ def _plain_dict(x) -> dict | None:
     return out
 
 
+def _pf_value(pf) -> float | None:
+    """PF as a plain float: inf only when the STORED float is
+    inf — Decimal('Infinity') and a float subclass whose __eq__
+    claims inf over a stored 0.1 are dress, not a no-loss book
+    (bt12b)."""
+    if isinstance(pf, float) and math.isinf(float.__float__(pf)):
+        return float("inf") if float.__float__(pf) > 0 else None
+    return _fin(pf)
+
+
 def _pf_coherent(n: int, win_rate: float, avg_r: float, pf) -> bool:
-    if pf == float("inf"):
+    if _pf_value(pf) == float("inf"):
         # All-win, or wins beside exactly-zero-R trades; epsilon
         # avg R is zero-R dressing, not a winning book (bt10b).
         return n > 0 and win_rate > 0.0 and avg_r > _EPS_R
@@ -1693,7 +1703,7 @@ def _book_geometry_ok(count, win_rate, pf, avg_r, return_pct,
     magnitude free, so only the Sharpe floor bound applies."""
     if not count or count < 1:
         return True
-    pf_inf = pf == float("inf")
+    pf_inf = _pf_value(pf) == float("inf")
     pf_f = None if pf_inf else _fin(pf)
     if sharpe is not None and avg_r is not None and sharpe != 0.0:
         floor = 1e-6 * max(1.0, abs(avg_r))
@@ -1781,7 +1791,7 @@ def _check_book_dict(b, cap: int, hold_cap: float = MAX_HOLD_BARS) -> dict:
                 trades < 2 or vals["avg_r"] == 0.0
                 or (vals["sharpe"] > 0) != (vals["avg_r"] > 0)))
             or (vals["avg_r"] <= 0 and vals["return_pct"] > 0)
-            or (plain["pf"] == float("inf")
+            or (_pf_value(plain["pf"]) == float("inf")
                 and vals["max_dd_pct"] != 0.0)
             or (vals["return_pct"] == -100.0
                 and vals["max_dd_pct"] != 100.0)):
@@ -1794,7 +1804,7 @@ def _check_book_dict(b, cap: int, hold_cap: float = MAX_HOLD_BARS) -> dict:
         # return beyond the Jensen bound (geometric mean of
         # 1+1%*R factors cannot exceed their arithmetic mean).
         if abs(vals["sharpe"]) > 1e6 or vals["avg_hold"] < 1.0 \
-                or (plain["pf"] != float("inf")
+                or (_pf_value(plain["pf"]) != float("inf")
                     and vals["win_rate"] < 100.0
                     and (_fin(plain["pf"]) or 0.0) > 0
                     and vals["max_dd_pct"] == 0.0) \
@@ -1818,8 +1828,7 @@ def _check_book_dict(b, cap: int, hold_cap: float = MAX_HOLD_BARS) -> dict:
             if vals["return_pct"] > bound + 1e-6 * max(
                     1.0, abs(bound)):
                 raise ValueError("backtest report book forged")
-    pf = float("inf") if plain["pf"] == float("inf") \
-        else _fin(plain["pf"])
+    pf = _pf_value(plain["pf"])
     return {"trades": trades, **vals, "pf": pf}
 
 
@@ -1834,8 +1843,7 @@ def _check_slice_dict(sl, cap: int) -> dict:
             or abs(avg) > MAX_ABS_R \
             or not _pf_coherent(n, win, avg, plain["pf"]):
         raise ValueError("backtest report slice forged")
-    pf = float("inf") if plain["pf"] == float("inf") \
-        else _fin(plain["pf"])
+    pf = _pf_value(plain["pf"])
     return {"n": n, "win_rate": win, "avg_r": avg, "pf": pf}
 
 

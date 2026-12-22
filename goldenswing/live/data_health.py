@@ -425,6 +425,13 @@ _SECRET_RE = re.compile(
     r"backup[._\- ]?code|verification[._\- ]?code|"
     r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
     r"hmac|passcode|private|signature|pin|auth|seed|"
+    # Plain-English labels (data12c).
+    r"login[._\- ]?code|one[._\- ]?time[._\- ]?code|"
+    r"recovery[._\- ]?code|card[._\- ]?number|"
+    r"account[._\- ]?number|social[._\- ]?security|"
+    r"date[._\- ]?of[._\- ]?birth|passport|"
+    r"security[._\- ]?answer|key[._\- ]?value|"
+    r"authvalue|seedvalue|csrf|cvv|iban|ssn|login|"
     r"authorization|bearer|credential)[\"']?"
     r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)\S+")
 _SECRET_SPACE_RE = re.compile(
@@ -500,6 +507,14 @@ def _encoded_secret_token(token: str, depth: int = 0) -> bool:
             padded, altchars=b"-_", validate=False))
     except (binascii.Error, ValueError):
         pass
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", token) \
+            and len(token) >= 16:
+        padded = token.rstrip("=")
+        padded += "=" * (-len(padded) % 8)
+        try:
+            candidates.append(base64.b32decode(padded))
+        except (binascii.Error, ValueError):
+            pass
     for raw in candidates:
         try:
             decoded = raw.decode("utf-8")
@@ -580,6 +595,13 @@ def _clean_reason(value) -> str:
     # Encoded/split secret parity with the export modules
     # (data10c): a base64/hex secret shape or "sk live ..."
     # rode the gap reason into the alert and log verbatim.
+    # Grouped/wrapped base64 (data12c) is the same secret.
+    text = re.sub(
+        r"(?:[A-Za-z0-9+/=_-]{4,8}[ \n]){2,}"
+        r"[A-Za-z0-9+/=_-]{2,}",
+        lambda m: "<redacted>" if _encoded_secret_token(
+            re.sub(r"[ \n]", "", m.group(0)))
+        else m.group(0), text)
     text = re.sub(
         r"[A-Za-z0-9+/=_-]{12,}",
         lambda m: "<redacted>"
@@ -935,6 +957,7 @@ class GapTracker:
             text = json.dumps(self._state, allow_nan=False)
             dir_fd = self._open_state_dir()
             tmp = None
+            tmp_id = None
             try:
                 try:
                     st = os.stat("gap_state.json", dir_fd=dir_fd,
@@ -958,10 +981,20 @@ class GapTracker:
                         continue
                 else:
                     raise OSError("cannot create gap state temp")
+                _tmp_st = os.fstat(fd)
+                tmp_id = (_tmp_st.st_dev, _tmp_st.st_ino)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(text)
                     fh.flush()
                     os.fsync(fh.fileno())
+                _now = os.stat(tmp, dir_fd=dir_fd,
+                               follow_symlinks=False)
+                if not _stat.S_ISREG(_now.st_mode) \
+                        or _now.st_nlink != 1 \
+                        or (_now.st_dev, _now.st_ino) != tmp_id:
+                    raise OSError(
+                        "gap state temp was swapped; "
+                        "refusing to publish through it")
                 os.replace(tmp, "gap_state.json",
                            src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 tmp = None
@@ -969,7 +1002,11 @@ class GapTracker:
             finally:
                 if tmp is not None:
                     try:
-                        os.unlink(tmp, dir_fd=dir_fd)
+                        _now = os.stat(
+                            tmp, dir_fd=dir_fd,
+                            follow_symlinks=False)
+                        if (_now.st_dev, _now.st_ino) == tmp_id:
+                            os.unlink(tmp, dir_fd=dir_fd)
                     except OSError:
                         pass
                 os.close(dir_fd)

@@ -1059,6 +1059,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
         | getattr(os, "O_NOFOLLOW", 0))
     tmp_name = None
+    tmp_id = None
     try:
         for _ in range(64):
             tmp_name = (f".{path.name}."
@@ -1074,18 +1075,32 @@ def _atomic_write(path: Path, data: bytes) -> None:
                 continue
         else:
             raise OSError("outbox temp name collision")
+        _tmp_st = os.fstat(fd)
+        tmp_id = (_tmp_st.st_dev, _tmp_st.st_ino)
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
+            _now = os.stat(tmp_name, dir_fd=dir_fd,
+                           follow_symlinks=False)
+            import stat as _stat
+            if not _stat.S_ISREG(_now.st_mode) \
+                    or _now.st_nlink != 1 \
+                    or (_now.st_dev, _now.st_ino) != tmp_id:
+                raise OSError(
+                    "outbox temp was swapped; refusing to "
+                    "publish through it")
             os.rename(tmp_name, path.name,
                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             tmp_name = None
         except BaseException:
             if tmp_name is not None:
                 try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
+                    _now = os.stat(tmp_name, dir_fd=dir_fd,
+                                   follow_symlinks=False)
+                    if (_now.st_dev, _now.st_ino) == tmp_id:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
                 except OSError:
                     pass
             raise

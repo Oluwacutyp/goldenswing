@@ -43,6 +43,9 @@ from .harness import (
     _fin,
     _int_ok,
     _NoDupAction,
+    _pf_coherent,
+    _pf_value,
+    _plain_dict,
     _write_report_file,
     book_metrics,
     build_book,
@@ -102,9 +105,14 @@ def window_ok(window) -> bool:
     the legacy 3-tuple (clock+bars, no digest) compared across
     instruments sharing a clock, and an empty/junk digest or a
     bars count below the book counts verdicts on unknown data."""
+    if isinstance(window, tuple):
+        # Stored items only: a tuple subclass __getitem__ that
+        # flips its clock between check and comparison is dress.
+        window = tuple(tuple.__iter__(window))
     if not (isinstance(window, tuple) and len(window) == 4
             and type(window[0]) is str and type(window[1]) is str
-            and _int_ok(window[2]) is not None and window[2] > 0
+            and _int_ok(window[2]) is not None
+            and 0 < _int_ok(window[2]) <= 10 ** 8
             and type(window[3]) is str
             and re.fullmatch(r"[0-9a-f]{64}", window[3])):
         return False
@@ -121,8 +129,10 @@ def window_ok(window) -> bool:
     # Coverage arithmetic: even M1 bars need a minute each — a
     # window claiming more bars than its span can hold at the
     # finest TF is forged, however well-formed the digest looks.
+    if end > pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1):
+        return False    # future-dated pooling is not history (bt12b)
     span_minutes = (end - start).total_seconds() / 60.0
-    return window[2] - 1 <= span_minutes
+    return _int_ok(window[2]) - 1 <= span_minutes
 
 
 PEER_NAMES = ("silver", "dollar")
@@ -353,12 +363,12 @@ def book_consistent(book, count_key: str = "trades") -> bool:
     claiming +5% is unmeasured.  (Counts/window/n_signals are
     checked by the caller — absent counts never reach here as
     measured.)"""
-    if not isinstance(book, dict):
+    book = _plain_dict(book)
+    if book is None:
         return False
-    book = dict(book)       # plain snapshot, no flipping get()
     count = _int_ok(book.get(count_key))
-    if count is not None and count < 0:
-        return False
+    if count is not None and not 0 <= count <= 10 ** 7:
+        return False    # huge-int count: unmeasured, no crash
     # Synonym/secret twin keys beside the honest vocabulary are
     # dissent in a second language (bt11b), never metadata.
     if not set(book) <= {count_key, "trades", "n", "lo", "hi",
@@ -368,7 +378,7 @@ def book_consistent(book, count_key: str = "trades") -> bool:
         return False
     pf_raw = book.get("pf")
     pf = _fin(pf_raw)
-    pf_inf = pf_raw == float("inf") and not isinstance(pf_raw, bool)
+    pf_inf = _pf_value(pf_raw) == float("inf")
     if "pf" in book and pf is None and not pf_inf:
         return False
     if pf is not None and pf < 0:
@@ -412,6 +422,10 @@ def book_consistent(book, count_key: str = "trades") -> bool:
         wins = round(win * count / 100.0)
         if abs(win - 100.0 * wins / count) > 1e-6:
             return False
+    if count and win is not None and avg is not None \
+            and "pf" in book and not _pf_coherent(
+                count, win, avg, pf_raw):
+        return False    # epsilon/capped gross geometry (bt12b)
     if pf_inf:
         if win is not None and win != 100.0:
             return False
@@ -601,17 +615,26 @@ def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
         # Plain snapshots: a dict subclass whose get() flips its
         # story between the consistency check and the delta read
         # must not verdict on two different books.
-        books = [dict(b) for b in raw_books]
+        books = [_plain_dict(b) for b in raw_books]
+        if any(b is None for b in books):
+            return "UNMEASURED"
         wa, wb = getattr(base, "window", None), \
             getattr(res, "window", None)
+        wa = tuple(tuple.__iter__(wa)) if isinstance(wa, tuple) else wa
+        wb = tuple(tuple.__iter__(wb)) if isinstance(wb, tuple) else wb
         if not window_ok(wa) or not window_ok(wb) or wa != wb:
             return "UNMEASURED"  # absent/different data: no comparison
-        if _int_ok(books[2].get("n")) is not None \
-                and _int_ok(books[0].get("trades")) is not None \
-                and books[2]["n"] < books[0]["trades"] \
-                or _int_ok(books[3].get("n")) is not None \
-                and _int_ok(books[1].get("trades")) is not None \
-                and books[3]["n"] < books[1]["trades"]:
+        # Plain stored ints only: a lying-int subclass whose
+        # comparisons deny its stored value must not cover a
+        # book it does not cover (bt12b).
+        shadow_n = [_int_ok(books[2].get("n")),
+                    _int_ok(books[3].get("n"))]
+        book_n = [_int_ok(books[0].get("trades")),
+                  _int_ok(books[1].get("trades"))]
+        if (shadow_n[0] is not None and book_n[0] is not None
+                and shadow_n[0] < book_n[0]) or (
+                shadow_n[1] is not None and book_n[1] is not None
+                and shadow_n[1] < book_n[1]):
             return "UNMEASURED"  # book not subset of promoted
         if not (count_measured(books[0], "trades")
                 and count_measured(books[1], "trades")
@@ -620,10 +643,11 @@ def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
             return "UNMEASURED"
         if not (result_counts_ok(base) and result_counts_ok(res)):
             return "UNMEASURED"
-        if _int_ok(getattr(base, "n_signals", None)) is None \
-                or _int_ok(getattr(res, "n_signals", None)) is None:
+        n_signals = [_int_ok(getattr(base, "n_signals", None)),
+                     _int_ok(getattr(res, "n_signals", None))]
+        if any(v is None for v in n_signals):
             return "UNMEASURED"
-        if max(base.n_signals, res.n_signals) > wa[2]:
+        if max(n_signals) > _int_ok(wa[2]):
             return "UNMEASURED"  # more signals than bars in window
         if not (book_consistent(books[0])
                 and book_consistent(books[1])
@@ -652,7 +676,31 @@ def _fmt(v, spec: str) -> str:
     f = _fin(v)
     if f is not None:
         return format(f, spec)
-    return "inf" if v == float("inf") else "—"
+    return "inf" if _pf_value(v) == float("inf") else "—"
+
+
+def _plain_config(res):
+    """Plain ConfigResult copy read once (bt12b): a property
+    that flips book60 between the row check and the render
+    must not print numbers no check ever saw.  Returns
+    (copy, book-object ids for the shared-book guard)."""
+    raw = {}
+    ids = {}
+    for attr in ("book60", "book50", "shadow", "shadow60"):
+        value = getattr(res, attr, None)
+        ids[attr] = id(value)
+        plain = _plain_dict(value)
+        raw[attr] = plain if plain is not None else value
+    window = getattr(res, "window", None)
+    if isinstance(window, tuple):
+        window = tuple(tuple.__iter__(window))
+    n_signals = _int_ok(getattr(res, "n_signals", None))
+    name = getattr(res, "name", "")
+    copy = ConfigResult(
+        name if type(name) is str else "", n_signals, raw["book60"],
+        raw["book50"], raw["shadow"], raw["shadow60"],
+        window=window)
+    return copy, ids
 
 
 def check_anchor(res, return_pct: float, pf: float,
@@ -660,35 +708,34 @@ def check_anchor(res, return_pct: float, pf: float,
     """An anchor row must reproduce its documented numbers or the
     whole comparison is invalid — a drifted anchor (-50% / 3
     trades) used to print under a "must reproduce" heading."""
-    if _fin(return_pct) is None or return_pct < -100.0 \
-            or _fin(pf) is None or pf < 0 \
-            or _int_ok(trades) is None or trades <= 0:
+    ret_f, pf_f, trades_i = _fin(return_pct), _fin(pf), _int_ok(trades)
+    if ret_f is None or ret_f < -100.0 or pf_f is None or pf_f < 0 \
+            or trades_i is None or trades_i <= 0:
         raise ValueError("anchor expectation itself is forged "
                          "(NaN params passed every comparison)")
-    book = getattr(res, "book60", None)
+    res, _ids = _plain_config(res)
+    book = res.book60
     if not isinstance(book, dict) \
-            or _int_ok(book.get("trades")) != trades \
+            or _int_ok(book.get("trades")) != trades_i \
             or _fin(book.get("return_pct")) is None \
-            or abs(book["return_pct"] - return_pct) > 0.05 \
+            or abs(_fin(book["return_pct"]) - ret_f) > 0.05 \
             or _fin(book.get("pf")) is None \
-            or abs(book["pf"] - pf) > 0.005 \
+            or abs(_fin(book["pf"]) - pf_f) > 0.005 \
             or not result_counts_ok(res) \
             or not book_consistent(book):
         raise ValueError(
-            f"anchor does not reproduce {return_pct:+.2f}% / "
-            f"PF {pf:.2f} / {trades} trades — comparison invalid")
+            f"anchor does not reproduce {ret_f:+.2f}% / "
+            f"PF {pf_f:.2f} / {trades_i} trades — comparison invalid")
 
 
 def check_report_row(res) -> None:
     """A report row's books must be complete, typed, internally
     consistent numbers — forged/missing fields are a named
     refusal, never a KeyError or a printed nan."""
-    books = [getattr(res, "book60", None),
-             getattr(res, "book50", None),
-             getattr(res, "shadow60", None)]
-    books = [dict(b) if isinstance(b, dict) else b for b in books]
+    res, _ids = _plain_config(res)
+    books = [res.book60, res.book50, res.shadow60]
     if any(not isinstance(b, dict) for b in books) \
-            or _int_ok(getattr(res, "n_signals", None)) is None \
+            or res.n_signals is None \
             or not result_counts_ok(res):
         raise ValueError("report row is not a measured result")
     for key in ("trades", "pf", "return_pct", "max_dd_pct", "avg_r"):
@@ -704,30 +751,41 @@ def check_report_row(res) -> None:
             or not book_consistent(books[0]) \
             or not book_consistent(books[1]) \
             or not book_consistent(books[2], "n") \
-            or books[2]["n"] < books[0]["trades"]:
+            or _int_ok(books[2]["n"]) < _int_ok(books[0]["trades"]):
         raise ValueError("report row numbers are forged/inconsistent")
 
 
 def _row(label: str, base: ConfigResult, res: ConfigResult) -> str:
     if type(label) is not str or "|" in label or "\n" in label:
         raise ValueError("report row label would forge table rows")
-    check_report_row(base)
-    check_report_row(res)
-    b, r = res.book60, res.book50
+    # Snapshot once, check and render the same plain copies:
+    # re-reading res.book60 for the render was a property-flip
+    # TOCTOU printing forged numbers under a checked row.
+    base_c, base_ids = _plain_config(base)
+    res_c, res_ids = _plain_config(res)
+    check_report_row(base_c)
+    check_report_row(res_c)
+    b, r = res_c.book60, res_c.book50
     delta = None
-    if _fin(res.shadow60.get("avg_r")) is not None \
-            and _fin(base.shadow60.get("avg_r")) is not None:
-        delta = res.shadow60["avg_r"] - base.shadow60["avg_r"]
+    if _fin(res_c.shadow60.get("avg_r")) is not None \
+            and _fin(base_c.shadow60.get("avg_r")) is not None:
+        delta = _fin(res_c.shadow60["avg_r"]) \
+            - _fin(base_c.shadow60["avg_r"])
+    shared = base is not res and (
+        base_ids["book60"] == res_ids["book60"]
+        or base_ids["shadow60"] == res_ids["shadow60"])
+    verdict = "UNMEASURED" if shared else verdict_for(base_c, res_c)
     return (
-        f"| {label} | {res.n_signals} | {res.shadow60['n']} | "
-        f"{b['trades']} | {_fmt(b['pf'], '.2f')} | "
+        f"| {label} | {res_c.n_signals} | "
+        f"{_int_ok(res_c.shadow60['n'])} | "
+        f"{_int_ok(b['trades'])} | {_fmt(b['pf'], '.2f')} | "
         f"{_fmt(b['return_pct'], '+.2f')}% | "
         f"{_fmt(b['max_dd_pct'], '.2f')}% | "
         f"{_fmt(b['avg_r'], '+.3f')} | "
-        f"{_fmt(res.shadow60['avg_r'], '+.3f')} | "
+        f"{_fmt(res_c.shadow60['avg_r'], '+.3f')} | "
         f"{_fmt(delta, '+.3f')} | "
         f"{_fmt(r['return_pct'], '+.2f')}% | "
-        f"{verdict_for(base, res)} |")
+        f"{verdict} |")
 
 
 def build_features_report(r: AblationResult) -> str:

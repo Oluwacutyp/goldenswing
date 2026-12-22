@@ -87,13 +87,13 @@ import pandas as pd
 from ..live.multitf import PRESETS, TimeframeConfig, atr14, check_hard_veto, evaluate_bias, find_swings, get_preset
 from ..live.revival import (VARIANTS as REVIVAL_VARIANTS, body_stop_level, find_breaker, godce_allow, has_bodybreak, has_engulfing, marco_entry, ote_zone, retest_edge_limit)
 from .harness import (_NoDupAction, _ascii_float, _dir_ok, _fin,
-                      _frame_arrays, _int_ok, _plain_dict,
+                      _frame_arrays, _int_ok, _pf_value, _plain_dict,
                       _plain_items, _plain_str, _pos, _vocab_key)
 from .mtf12 import (TF_MINUTES, _EPS_R, _check_tf_frame,
                     _check_tz, _closed_pos, _frame_duration,
-                    _plain_trade, _secret_shaped, _trade_identity,
-                    build_tf_frames, infer_tf, load_ohlc_csv,
-                    session_of)
+                    _normalized_reason, _plain_trade, _secret_shaped,
+                    _trade_identity, _trade_row_ok, build_tf_frames,
+                    infer_tf, load_ohlc_csv, session_of)
 from .real_trader import EMERGENCY_BARS, PATIENCE_BARS, causal_asia_arrays, daily_pools, detect_displacement, detect_sweep, killzone_of, limit_fill_scan
 
 # Exness Standard MT5 specs (user screenshot + verified stop-out)
@@ -254,6 +254,12 @@ def _summarize_dollar(trades: list[dict]) -> dict:
         if ident is None:
             continue       # incoherent geometry: unmeasured (bt10b)
         key, order, sig = ident
+        if not _trade_row_ok(plain, v, dollar=True):
+            # As mtf12: never counts, still conflicts a twin.
+            if key in by_key and by_key[key] != sig:
+                conflicted.add(key)
+            by_key.setdefault(key, sig)
+            continue
         if key in by_key:
             if by_key[key] != sig:
                 conflicted.add(key)
@@ -294,8 +300,7 @@ def _summarize_dollar(trades: list[dict]) -> dict:
             "moves_caught": int(sum(
                 1 for plain, _v in rows
                 if _v > _EPS_R
-                and _plain_str(plain.get("exit_reason"))
-                == "target"))}
+                and _normalized_reason(plain) == "target"))}
 
 
 def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConfig, *,
@@ -1072,7 +1077,7 @@ def _check_dollar_summary(s) -> dict:
             - {"total_trades", "wins", "moves_caught",
                "profit_factor"}}
     pf_raw = plain["profit_factor"]
-    pf = float("inf") if pf_raw == float("inf") else _fin(pf_raw)
+    pf = _pf_value(pf_raw)
     if n is None or n < 0 or wins is None or not 0 <= wins <= n \
             or moves is None or not 0 <= moves <= wins \
             or any(v is None for v in vals.values()) \

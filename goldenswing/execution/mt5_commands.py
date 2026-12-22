@@ -34,6 +34,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import unicodedata
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -2131,6 +2132,17 @@ def _plain_dt(dt):
                     tzinfo=dt.tzinfo)
 
 
+_HEADER_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03bf": "o", "\u03c1": "p",
+    "\u03c4": "t", "\u03c7": "x",
+})
+
+
 def _csv_data_rows(path: Path, dir_fd=None) -> int:
     """Strict CSV data-row count (data11c): every row must
     carry the header's field count, the header must not
@@ -2172,8 +2184,23 @@ def _csv_data_rows(path: Path, dir_fd=None) -> int:
         raise ExportAllError(
             f"export CSV {path.name} has no honest header; "
             "refusing")
-    header = [field.strip().casefold() for field in rows[0]]
-    if len(set(header)) != len(header):
+    # Respelled headers are duplicates (data12c): homoglyph/
+    # leet/fullwidth/separator twins (time/t\u0456me, open/0pen,
+    # time/time_) are a second claim about one column.
+    def _header_key(field):
+        folded = unicodedata.normalize(
+            "NFKD", field.strip().casefold())
+        folded = "".join(
+            ch for ch in folded
+            if not unicodedata.category(ch).startswith("M")
+            and unicodedata.category(ch) != "Cf")
+        folded = folded.translate(_HEADER_HOMOGLYPHS)
+        folded = folded.translate(str.maketrans(
+            {"0": "o", "1": "i", "3": "e", "4": "a",
+             "5": "s", "7": "t"}))
+        return re.sub(r"[^a-z0-9]", "", folded)
+    header = [_header_key(field) for field in rows[0]]
+    if len(set(header)) != len(header) or not all(header):
         raise ExportAllError(
             f"export CSV {path.name} respells a header "
             "column; refusing")
@@ -2189,14 +2216,40 @@ def _verify_manifest_counts(csvs: dict, details,
                             dir_fd=None) -> None:
     """Manifest counts must match the members actually
     packed: recount every CSV before the ZIP is built."""
+    # Degenerate details refuse as ExportAllError (data12c),
+    # never crash or pass by equality dress: a bool/float/
+    # string count, a missing count, an unhashable file, a
+    # non-dict detail, or a duplicated file entry is not
+    # manifest truth.  An empty detail list is no recount.
+    if not isinstance(details, (list, tuple)) or not details \
+            or not isinstance(csvs, dict):
+        raise ExportAllError(
+            "export manifest counts are degenerate; refusing")
+    seen_files = set()
     for detail in details:
-        if not detail or not detail.get("file"):
-            continue
-        path = csvs.get(detail["file"])
-        if path is None or _csv_data_rows(path, dir_fd) \
-                != detail["count"]:
+        if not isinstance(detail, dict):
             raise ExportAllError(
-                f"export manifest count for {detail['file']} "
+                "export manifest count detail is not a "
+                "mapping; refusing")
+        file_name = detail.get("file")
+        count = detail.get("count")
+        if file_name is None and type(count) is int \
+                and count == 0:
+            continue  # honest empty TF: no file, no rows
+        if not isinstance(file_name, str) or not file_name \
+                or file_name in seen_files \
+                or isinstance(count, bool) \
+                or not isinstance(count, int) \
+                or count < 0 or count > 10 ** 12:
+            raise ExportAllError(
+                "export manifest count detail is degenerate; "
+                "refusing")
+        seen_files.add(file_name)
+        path = csvs.get(file_name)
+        if path is None or _csv_data_rows(path, dir_fd) \
+                != count:
+            raise ExportAllError(
+                f"export manifest count for {file_name} "
                 "does not match the packed rows; refusing")
 
 

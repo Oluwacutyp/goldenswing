@@ -22,9 +22,12 @@ forward-filled).
 """
 from __future__ import annotations
 
+import base64 as _b64
+import codecs as _codecs
 import datetime as _dt
 import html as _html
 import io
+import itertools
 import math
 import os
 import re
@@ -213,8 +216,15 @@ _SECRET_KEYS = (
     "one time code", "one time pin", "verification code",
     "security code", "access code", "login code",
     "reset code", "auth code", "2fa code", "totp",
-    "otp code", "sessionid", "webhook url", "webhook")
-_SECRET_SEP = (r"(?:\s*[:=;|>]\s*|\uff1a\s*"
+    "otp code", "sessionid", "webhook url", "webhook",
+    # Key-id dress (data12a): access-key-id leaked plainly.
+    "access key id", "secret key id", "api key id")
+_SECRET_SEP = (r"(?:\s*(?:::|=>)\s*|\s*[:=;|>]\s*|\uff1a\s*"
+               # Plain-English/parenthetical dress (data12a):
+               # "token equals <v>", "password is set to <v>",
+               # "token (secret): <v>" leaked plainly.
+               r"|\s+equals\s+|\s+(?:is\s+)?set\s+to\s+"
+               r"|\s*\([^)]{1,32}\)\s*[:=]\s*"
                r"|%(?:25)*3[da]"
                r"|&#0*(?:61|58);|&#x0*3[da];|&equals;|&colon;"
                # Double-entity dress (reader12c):
@@ -233,9 +243,11 @@ _SECRET_SEP = (r"(?:\s*[:=;|>]\s*|\uff1a\s*"
                r"|\s+[-\u2013\u2014]\s+|\s*->\s*)")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
-    r"((?:\\?[\"'])?(?:"
+    # Wrapper dress (data12a): "**token** <v>", "`token`:",
+    # "[token]"/"(token)"/"__password__" leaked plainly.
+    r"((?:\*\*|__|\\?[\"'`\[(])?(?:"
     + "|".join(_flex_key(k) for k in _SECRET_KEYS)
-    + r")s?(?:\\?[\"'])?" + _SECRET_SEP
+    + r")s?(?:\*\*|__|\\?[\"'`\])])?" + _SECRET_SEP
     + r"(?:basic|bearer|token)?\s*)"
     + r"(?:\\?\"[^\"]*\\?\"|'[^']*'|[\"']?[^\s\"',}]+)"
     r"|(?<![A-Za-z0-9_])(" + _flex_key("bearer")
@@ -266,15 +278,16 @@ _SECRET_TEXT_RE = re.compile(
     # "token, <v>", "token(<v>)", "token/<v>", "token_<v>"
     # leak exactly as "token=<v>" did (reader11c).  The value
     # floor keeps honest prose ("token, count rose") intact.
-    r"|(?<![A-Za-z0-9_])([\"']?(?:"
+    r"|(?<![A-Za-z0-9_])((?:\*\*|__|[\" '`\[(])?(?:"
     + "|".join(_flex_key(k) for k in _SECRET_KEYS)
-    + r")s?[\"']?\s*[,/\\(_]\s*)[^\s\"',}]{8,}"
+    + r")s?(?:\*\*|__|[\" '`\])])?\s*[,/\\(_]\s*)"
+    r"[^\s\"',}]{8,}"
     # Bare-space dress (reader12c): "token <v>" / "here is
     # the token <v>" with a credential-length mixed value;
     # the length+digit floor keeps honest prose intact.
-    r"|(?<![A-Za-z0-9_])((?:\\?[\"'])?(?:"
+    r"|(?<![A-Za-z0-9_])((?:\*\*|__|\\?[\" '`\[(])?(?:"
     + "|".join(_flex_key(k) for k in _SECRET_KEYS)
-    + r")s?(?:\\?[\"'])?\s+)"
+    + r")s?(?:\*\*|__|\\?[\" '`\])])?\s+)"
     + r"(?=[^\s]*\d)(?=[^\s]*[A-Za-z])[^\s\"',}]{16,}"
     # URL-embedded credentials and webhook URLs carry the
     # secret in the address itself (reader11c).
@@ -356,6 +369,14 @@ def _decoded_name(plain: str) -> str:
         nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
                      lambda m: chr(int(m.group(1), 16)), nxt)
         nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        # Long/legacy escapes (data12a): "\\U0000006fpen"
+        # and "%u006fpen" are "open" wearing an encoding.
+        nxt = re.sub(r"\\U([0-9a-fA-F]{8})",
+                     lambda m: chr(int(m.group(1), 16))
+                     if int(m.group(1), 16) < 0x110000
+                     else m.group(0), nxt)
+        nxt = re.sub(r"%u([0-9a-fA-F]{4})",
                      lambda m: chr(int(m.group(1), 16)), nxt)
         nxt = re.sub(
             r"=([0-9a-fA-F]{2})",
@@ -597,6 +618,36 @@ def symbol_scale_ok(symbol, price) -> bool:
         return 0.01 <= price <= 50.0
     if up.startswith("DOGE"):
         return 0.001 <= price <= 20.0
+    # Crosses/metals/indices/stocks (data12a): gold-scale
+    # prices under EURGBP, platinum, GER40, US500 or AAPL
+    # are another series dressed as that instrument.
+    if up.startswith("EURGBP"):
+        return 0.5 <= price <= 2.0
+    if up.startswith("XPT"):
+        return 200.0 <= price <= 3000.0
+    if up.startswith("XPD"):
+        return 200.0 <= price <= 3500.0
+    if up.startswith(("GER40", "DE40", "DAX")):
+        return 5000.0 <= price <= 60000.0
+    if up.startswith(("US500", "SPX500")):
+        return 5000.0 <= price <= 20000.0
+    if up.startswith(("JP225", "NIKKEI")):
+        return 10000.0 <= price <= 120000.0
+    if up.startswith(("FTSE", "UK100")):
+        return 5000.0 <= price <= 25000.0
+    if up.startswith(("AAPL", "MSFT", "NVDA", "TSLA",
+                      "AMZN", "META", "GOOGL", "NFLX")):
+        return 5.0 <= price <= 2000.0
+    if up.startswith("USDTRY"):
+        return 1.0 <= price <= 200.0
+    if up.startswith("USDZAR"):
+        return 1.0 <= price <= 100.0
+    if up.startswith(("COPPER", "HG")):
+        return 1.0 <= price <= 20.0
+    if up.startswith("NATGAS"):
+        return 0.5 <= price <= 50.0
+    if up.startswith("ETH"):
+        return 50.0 <= price <= 20000.0
     return True
 
 
@@ -619,6 +670,9 @@ def tape_coherent(frame, symbol="XAUUSD") -> bool:
         "XAU", "GOLD", "GC", "XAG", "GLD", "IAU", "SLV",
         "SPY", "QQQ", "IWM", "DIA", "USOIL", "XTI", "WTI",
         "BRENT", "UKOIL", "US30", "DJ30", "NAS100", "USTEC",
+        "EURGBP", "XPT", "XPD", "GER40", "DE40", "DAX",
+        "US500", "SPX500", "JP225", "NIKKEI", "FTSE",
+        "UK100", "AAPL", "MSFT", "NVDA", "TSLA",
         *_MAJOR_FX)) or up.endswith("JPY")
     if not judged or not isinstance(frame, pd.DataFrame) \
             or not len(frame) \
@@ -931,8 +985,7 @@ def sound_bars(frame) -> pd.DataFrame:
     # price is ambiguous — the whole read is absent, never
     # first-wins (data9a; clean_bars already refused these,
     # the shared gate did not).
-    folded = [_bar_key(fold_key(c).replace("i", "l"))
-              for c in plain_cols]
+    folded = [_fold_header(c) for c in plain_cols]
     if len(set(folded)) != len(folded):
         return pd.DataFrame(columns=cols + ["volume"])
     # Bool/str/object/complex OHLCV is corrupt, not a price:
@@ -1170,6 +1223,25 @@ _BAR_SYNONYMS = {
     "v": "volume", "vol": "volume", "volume": "volume",
     "volumes": "volume", "volumel": "volume",
     "volume2": "volume",
+    # Plain-English synonyms (data12a): first/last print,
+    # bar/candle open, *_value, max/min price and qty/
+    # quantity/traded-volume are the bar columns in words;
+    # spread/bid/ask twins likewise collide with the kept
+    # extra.  Distinct measurements (open_interest, vwap,
+    # mid_price, tick_volume) are NOT synonyms.
+    "flrstprlce": "open", "flrstprlnt": "open",
+    "lastprlnt": "close", "baropen": "open",
+    "candleopen": "open", "barclose": "close",
+    "candleclose": "close", "sesslonopen": "open",
+    "sesslonclose": "close", "openvalue": "open",
+    "closevalue": "close", "hlghvalue": "high",
+    "lowvalue": "low", "maxprlce": "high",
+    "mlnprlce": "low", "qty": "volume",
+    "quantlty": "volume", "volumetraded": "volume",
+    "tradedvolume": "volume", "tradevolume": "volume",
+    "spread": "spread", "spreads": "spread",
+    "spreadprlce": "spread", "bld": "bid",
+    "bldprlce": "bid", "ask": "ask", "askprlce": "ask",
     "ts": "timestamp", "tlmestamp": "timestamp",
     "tlme": "timestamp", "date": "timestamp",
     "datetlme": "timestamp", "epoch": "timestamp",
@@ -1195,6 +1267,66 @@ def _fold_header(name) -> str:
     # (data10a), as are synonym/plural/mangled spellings of a
     # bar column (data11a, _bar_key above).
     folded = re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", folded)
+    if folded in _BAR_SYNONYMS:
+        return _bar_key(folded)
+    # Wrapper/nested vocabulary (data12a): "data.open",
+    # "bar[open]", "xauusd_open", "open_usd", "price_open"
+    # is the bar column wearing a container/instrument/
+    # currency wrapper — one identity, never a dropped extra.
+    # Two bar tokens ("high_low_range", "close_to_close") or
+    # a non-wrapper word ("open_interest") stay distinct.
+    tokens = [t for t in re.split(
+        r"[^0-9A-Za-z]+", _decoded_name(plain or "")) if t]
+    if len(tokens) > 1:
+        folded_tokens = []
+        for tok in tokens:
+            ft = unicodedata.normalize("NFKD", tok)
+            ft = "".join(c for c in ft
+                         if unicodedata.category(c)
+                         not in ("Cf", "Cc", "Cs", "Mn", "Me")
+                         and not unicodedata.combining(c))
+            folded_tokens.append(
+                ft.casefold().translate(_CONFUSABLES)
+                .translate(_SMALL_CAPS).translate(_LEET)
+                .replace("i", "l"))
+        wrapper = {"data", "bar", "bars", "candle", "candles",
+                   "ohlc", "ohlcv", "quote", "payload",
+                   "record", "row", "xauusd", "xau", "gold",
+                   "usd", "eur", "value", "prlce", "prlnt"}
+        identities = [_bar_key(t) for t in folded_tokens
+                      if t in _BAR_SYNONYMS and t != "prlce"]
+        if len(identities) == 1 and all(
+                t in wrapper or t in _BAR_SYNONYMS
+                for t in folded_tokens):
+            return identities[0]
+    # Encoded twins (data12a; modes refused these since
+    # feed11b, the intel loader served them): reversed,
+    # rot13, base64 and hex spellings of a bar name beside
+    # the plain column are ambiguous tape.
+    known = {"open", "hlgh", "low", "close", "volume",
+             "spread", "bld", "ask"} | set(_BAR_SYNONYMS)
+    cands = [folded[::-1]]
+    if folded.isalpha():
+        cands.append(_codecs.decode(folded, "rot_13"))
+    raw = (plain or "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) \
+            and len(raw) % 2 == 0:
+        try:
+            cands.append(bytes.fromhex(raw).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw) \
+            and len(raw) >= 4:
+        try:
+            cands.append(_b64.b64decode(
+                raw + "=" * (-len(raw) % 4),
+                validate=False).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for cand in cands:
+        cand = cand.casefold().replace("i", "l")
+        if cand in known:
+            return _bar_key(cand)
     return _bar_key(folded)
 
 
@@ -1278,7 +1410,33 @@ _FILENAME_TF_TOKENS = {
     "15min": "M15", "30min": "M30", "60min": "H1",
     "1h": "H1", "2h": "H2", "4h": "H4", "24h": "D1",
     "1hour": "H1", "4hour": "H4", "1day": "D1",
+    # yfinance/plain-English spellings (data12a): "x_15m",
+    # "x_1d", "x_daily", "x_240m" claimed a granularity the
+    # H1 bars did not prove and served anyway.
+    "1m": "M1", "3m": "M3", "5m": "M5", "15m": "M15",
+    "30m": "M30", "60m": "H1", "240m": "H4", "1440m": "D1",
+    "1d": "D1", "1w": "W1", "hourly": "H1", "daily": "D1",
+    "weekly": "W1", "monthly": "MN1", "1minute": "M1",
+    "3minute": "M3", "5minute": "M5", "15minute": "M15",
+    "30minute": "M30", "60minute": "H1", "240minute": "H4",
+    "1440minute": "D1", "15minutes": "M15",
+    "30minutes": "M30", "60minutes": "H1", "1hr": "H1",
+    "2hr": "H2", "4hr": "H4", "24hr": "D1", "2hour": "H2",
 }
+_TF_CLAIM_MINUTES = {**TF_MINUTES, "W1": 10080, "MN1": 43200}
+# Foreign-instrument filename claims (data12a): gold bars in
+# an EURUSD/silver/BTC-named file are not this loader's tape.
+_FOREIGN_FILE_TOKENS = frozenset({
+    "eurusd", "gbpusd", "audusd", "nzdusd", "usdcad",
+    "usdchf", "usdjpy", "eurjpy", "gbpjpy", "xagusd",
+    "silver", "btcusd", "bitcoin", "ethusd", "ethereum",
+    "xptusd", "platinum"})
+_FOREIGN_FILE_PAIRS = frozenset({
+    ("eur", "usd"), ("gbp", "usd"), ("aud", "usd"),
+    ("nzd", "usd"), ("usd", "cad"), ("usd", "chf"),
+    ("usd", "jpy"), ("eur", "jpy"), ("gbp", "jpy"),
+    ("xag", "usd"), ("btc", "usd"), ("eth", "usd"),
+    ("xpt", "usd")})
 
 
 def _filename_tf_claims(name: str) -> set:
@@ -1299,7 +1457,7 @@ def _filename_granularity_ok(frame: pd.DataFrame, name: str,
     tf = claims.pop() if claims else default_tf
     if tf is None or len(frame) < 2:
         return True
-    minutes = TF_MINUTES[tf]
+    minutes = _TF_CLAIM_MINUTES[tf]
     diffs = frame.index.to_series().diff().dropna() \
         .dt.total_seconds() / 60.0
     if not len(diffs) or (diffs < 0.9 * minutes).any():
@@ -1319,6 +1477,13 @@ def _filename_granularity_ok(frame: pd.DataFrame, name: str,
 
 def _load_oanda(path: Path) -> pd.DataFrame:
     path = _path_or_error(path, "oanda csv path")
+    _tokens = [t for t in re.split(
+        r"[^a-z0-9]+", path.name.casefold()) if t]
+    if any(t in _FOREIGN_FILE_TOKENS for t in _tokens) or any(
+            pair in _FOREIGN_FILE_PAIRS
+            for pair in itertools.pairwise(_tokens)):
+        raise ValueError(
+            f"{_label(path)}: foreign-instrument filename")
     try:
         with _open_csv(path) as fh:
             df = pd.read_csv(fh)
@@ -1370,7 +1535,8 @@ def _load_oanda(path: Path) -> pd.DataFrame:
     if not len(out):
         pass
     elif len(claims) == 1:
-        step = pd.Timedelta(minutes=TF_MINUTES[claims.pop()])
+        step = pd.Timedelta(
+            minutes=_TF_CLAIM_MINUTES[claims.pop()])
         out = out[out.index + step <= now]
     else:
         out = out[out.index <= now]

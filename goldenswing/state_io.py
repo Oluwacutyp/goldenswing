@@ -740,7 +740,8 @@ _SECRET_TOKENS = frozenset({
     "token", "secret", "password", "passwd", "passphrase",
     "passcode", "credential", "credentials", "authorization",
     "bearer", "cookie", "mnemonic", "keystore", "hmac",
-    "otp", "totp", "jwt", "pwd", "cvv",
+    "otp", "totp", "jwt", "pwd", "cvv", "iban", "ssn",
+    "csrf", "xsrf", "cred", "creds", "login",
 })
 _SECRET_COMPOUNDS = (
     "apikey", "privatekey", "masterkey", "signingkey",
@@ -748,6 +749,14 @@ _SECRET_COMPOUNDS = (
     "backupcode", "recoverycode", "verificationcode",
     "sessionid", "sessionkey", "sessioncookie", "authkey",
     "encryptionkey", "otpcode", "totpcode", "pincode",
+    # Plain-English / glued vocabulary (data12c).
+    "logincode", "onetimecode", "securitycode", "cardnumber",
+    "accountnumber", "routingnumber", "socialsecurity",
+    "dateofbirth", "passportnumber", "keyfile", "keyvalue",
+    "authvalue", "authdata", "pwdvalue", "otpvalue",
+    "jwtvalue", "hmacvalue", "pinvalue", "seedvalue",
+    "securityanswer", "recoverywords", "backupphrase",
+    "keychain", "truststore", "dotenv", "nekot",
 )
 _SECRET_HOMOGLYPHS = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o",

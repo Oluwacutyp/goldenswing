@@ -1769,6 +1769,10 @@ _SECRET_TEXT_RE = re.compile(
     r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
     r"api[_\- ]?k3y|api[_\- ]?key|authorization|bearer|"
     r"session(?:[_\- ]?id)?|set[_\- ]?cookie|cookie|auth|"
+    r"login[_\- ]?code|one[_\- ]?time[_\- ]?code|"
+    r"recovery[_\- ]?code|card[_\- ]?number|"
+    r"account[_\- ]?number|authvalue|key[_\- ]?value|"
+    r"csrf|cvv|iban|ssn|login|"
     r"credential)\s*(?:[:=]|%3d|\s+is\s+)\s*\S+"
     r"|\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
     r"api[_\- ]?key|authorization|bearer|session|cookie|"
@@ -1933,6 +1937,7 @@ def _write_export_file(out_path: Path, text: str) -> None:
             "training export path ancestor unusable/"
             "symlinked; refusing to write through it") from exc
     tmp = None
+    tmp_id = None
     try:
         for _attempt in range(100):
             tmp = (f".{out_path.name}."
@@ -1947,6 +1952,8 @@ def _write_export_file(out_path: Path, text: str) -> None:
         else:
             raise ValueError(
                 "cannot create training export temp file")
+        _tmp_st = os.fstat(fd)
+        tmp_id = (_tmp_st.st_dev, _tmp_st.st_ino)
         with os.fdopen(fd, "wb") as fh:
             fh.write(text.encode("utf-8"))
             fh.flush()
@@ -1962,6 +1969,15 @@ def _write_export_file(out_path: Path, text: str) -> None:
                 or st.st_nlink > 1):
             raise ValueError(
                 "training export path is a symlink/hardlink")
+        _now = os.stat(tmp, dir_fd=dir_fd,
+                       follow_symlinks=False)
+        import stat as _stat2
+        if not _stat2.S_ISREG(_now.st_mode) \
+                or _now.st_nlink != 1 \
+                or (_now.st_dev, _now.st_ino) != tmp_id:
+            raise ValueError(
+                "training export temp was swapped; "
+                "refusing to publish through it")
         os.replace(tmp, out_path.name, src_dir_fd=dir_fd,
                    dst_dir_fd=dir_fd)
         tmp = None
@@ -1972,7 +1988,10 @@ def _write_export_file(out_path: Path, text: str) -> None:
     finally:
         if tmp is not None:
             try:
-                os.unlink(tmp, dir_fd=dir_fd)
+                _now = os.stat(tmp, dir_fd=dir_fd,
+                               follow_symlinks=False)
+                if (_now.st_dev, _now.st_ino) == tmp_id:
+                    os.unlink(tmp, dir_fd=dir_fd)
             except OSError:
                 pass
         os.close(dir_fd)

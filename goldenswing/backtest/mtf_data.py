@@ -66,11 +66,37 @@ _SCALE_BANDS = (("XAU", (50.0, 1_000_000.0)),
                 ("NZDUSD", (0.1, 10.0)),
                 ("USDCAD", (0.1, 10.0)),
                 ("USDCHF", (0.1, 10.0)),
-                ("USDJPY", (20.0, 500.0)))
+                ("USDJPY", (20.0, 500.0)),
+                # Foreign families (data12a): gold bars
+                # under EUR_GBP/GBP_JPY/XPT/BTC/oil/index
+                # identities served as that instrument.
+                ("EURGBP", (0.5, 2.0)),
+                ("XPT", (200.0, 3000.0)),
+                ("XPD", (200.0, 3500.0)),
+                ("BTC", (10000.0, 500000.0)),
+                ("ETH", (50.0, 20000.0)),
+                ("BCO", (5.0, 300.0)),
+                ("WTICO", (5.0, 300.0)),
+                ("NATGAS", (0.5, 50.0)),
+                ("DE30", (5000.0, 60000.0)),
+                ("SPX500", (5000.0, 20000.0)),
+                ("NAS100", (5000.0, 60000.0)),
+                ("US30", (5000.0, 200000.0)),
+                ("JP225", (10000.0, 120000.0)),
+                ("XCU", (1.0, 20.0)),
+                ("USDTRY", (1.0, 200.0)),
+                ("USDZAR", (1.0, 100.0)))
 
 
 def _scale_ok(df: pd.DataFrame, instrument: str) -> bool:
     compact = instrument.replace("_", "")
+    if compact.endswith("JPY") and not compact.startswith("USDJPY"):
+        # JPY crosses (GBP_JPY, EUR_JPY) at gold scale are
+        # foreign tape (data12a).
+        if not len(df) or "close" not in df.columns:
+            return False
+        values = df["close"].to_numpy(dtype=float)
+        return bool(((values >= 20.0) & (values <= 500.0)).all())
     for prefix, band in _SCALE_BANDS:
         if compact.startswith(prefix):
             if not len(df) or "close" not in df.columns:
@@ -253,6 +279,12 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
         return pd.DataFrame(
             columns=["open", "high", "low", "close", "volume"])
     out = clean_bars(pd.concat(frames))
+    if not len(out):
+        # All-corrupt page: absent tape, never a crash on
+        # the empty frame's RangeIndex clock (data12a).
+        return pd.DataFrame(
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex([], tz="UTC"))
     # Closed bars only, end bound or not: the still-forming
     # bar's close/high/low are not final prints — serving it
     # as history is intrabar lookahead (data9a; the H1 loader

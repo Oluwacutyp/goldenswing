@@ -453,7 +453,13 @@ def build_tf_frames(frames: dict[str, pd.DataFrame],
 _SECRET_RE = re.compile(
     r"sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|github_pat_|AKIA[0-9A-Z]{16}"
     r"|xox[baprs]-|-----BEGIN|bearer\s|api[_-]?key"
-    r"|access[_-]?token|secret|password", re.IGNORECASE)
+    r"|access[_-]?token|secret|password|credential"
+    # Plain-English / wrapper vocabulary is the same leak
+    # (bt12b): "token is X", "[credential] X".
+    r"|\b(?:api[ _-]?key|access[ _-]?token|secret(?: key)?|token"
+    r"|credential|password)\s+(?:is|:|=)\s*\S+"
+    r"|\[(?:credential|secret|token|api[ _-]?key)\]\s*\S+",
+    re.IGNORECASE)
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{40,}")
 
 
@@ -475,24 +481,27 @@ def _secret_shaped(text) -> bool:
     norm = unicodedata.normalize("NFKC", plain)
     norm = "".join(c for c in norm
                    if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
-    # Encoded spellings are the same token (bt11b): html
+    # Encoded spellings are the same token (bt11b/bt12b): html
     # entities, literal unicode escapes, repeated percent
-    # encoding, spaced-out, reversed and rot13 labels decode
-    # before the check, or the encoding is the leak.
-    norm = html.unescape(norm)
-    if "\\u" in norm or "\\x" in norm:
-        try:
-            norm = codecs.decode(norm, "unicode_escape")
-        except Exception:  # noqa: BLE001, S110 - undecodable
-            pass
-    for _ in range(3):
-        unq = urllib.parse.unquote(norm)
-        if unq == norm:
+    # encoding and quoted-printable decode REPEATEDLY (double/
+    # triple/quadruple layers) before the check, or the
+    # encoding depth is the leak.
+    for _ in range(6):
+        decoded = html.unescape(urllib.parse.unquote(norm))
+        decoded = re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if "\\u" in decoded or "\\x" in decoded:
+            try:
+                decoded = codecs.decode(decoded, "unicode_escape")
+            except Exception:  # noqa: BLE001, S110 - undecodable
+                pass
+        if decoded == norm:
             break
-        norm = unq
+        norm = decoded
     if _SECRET_RE.search(norm) or _LONG_TOKEN_RE.search(norm):
         return True
-    squashed = re.sub(r"\s+", "", norm)
+    squashed = re.sub(r"[\s.]+", "", norm)
     if _SECRET_RE.search(squashed) \
             or _SECRET_RE.search(norm[::-1]) \
             or _SECRET_RE.search(codecs.encode(norm, "rot_13")):
@@ -587,6 +596,103 @@ def _plain_trade(t) -> dict | None:
 
 
 
+# Keys are _vocab_key-normalized spellings (leet/separator
+# folding included), computed, never hand-folded.
+_REASON_ALIASES = {
+    _vocab_key(k): v for k, v in {
+        "target": "target", "take profit": "target",
+        "tp": "target", "target hit": "target",
+        "stop": "stop", "stop loss": "stop", "sl": "stop",
+        "stopped out": "stop",
+        "stop_out_blowup": "stop_out_blowup",
+        "timeout": "timeout", "timed out": "timeout",
+        "trail": "trail", "trailing stop": "trail",
+        "partial": "partial",
+        "structure_break": "structure_break",
+    }.items()}
+_FACT_KEYS = {_vocab_key(k) for k in (
+    "direction", "session", "killzone", "regime", "amd_phase",
+    "exit_reason", "currency", "ccy", "instrument", "symbol",
+    "ticker", "timestamp", "datetime", "date")}
+
+
+def _declared(t: dict, *names):
+    """Value declared under any respelling/plain-English key
+    ("exit reason" is exit_reason), or None when absent."""
+    wanted = {_vocab_key(n) for n in names}
+    for k, v in t.items():
+        if _vocab_key(k) in wanted:
+            return v
+    return None
+
+
+def _normalized_reason(t: dict):
+    """Canonical exit reason, "" when absent, None when the
+    declared vocabulary is unknown (unmeasured, bt12b)."""
+    raw = _declared(t, "exit_reason")
+    if raw is None:
+        return ""
+    plain = _plain_str(raw)
+    if plain is None:
+        return None
+    return _REASON_ALIASES.get(_vocab_key(plain))
+
+
+def _trade_row_ok(t: dict, value: float, *, dollar: bool = False) -> bool:
+    """Declared row facts a summary may pool (bt12b): known
+    exit vocabulary with sign geometry (plain-English "stop
+    loss" at +5R is the same impossible outcome as "stop"),
+    no nested second vocabulary of slice facts, no foreign
+    currency/instrument pooling into the USD gold book, and
+    no future-dated trades dressed as history."""
+    reason = _normalized_reason(t)
+    if reason is None:
+        return False
+    if reason in ("stop", "stop_out_blowup") and value > (
+            _EPS_R if dollar else 0.5):
+        return False
+    if not dollar and reason in ("target", "partial") \
+            and value < -1.0:
+        return False
+    for v in t.values():
+        if isinstance(v, dict):
+            nested = _plain_dict(v)
+            if nested is None or any(
+                    _vocab_key(k) in _FACT_KEYS for k in nested):
+                return False
+    currency = _declared(t, "currency", "ccy")
+    if currency is not None:
+        plain = _plain_str(currency)
+        if plain is None or _vocab_key(plain) not in {
+                _vocab_key(c) for c in
+                ("usd", "$", "dollar", "dollars")}:
+            return False
+    instrument = _declared(t, "instrument", "symbol", "ticker")
+    if instrument is not None:
+        plain = _plain_str(instrument)
+        if plain is None or _vocab_key(plain) not in {
+                _vocab_key(c) for c in
+                ("xauusd", "gc=f", "gc", "gold", "xau")}:
+            return False
+    stamp = _declared(t, "timestamp", "datetime", "date",
+                      "exit_time", "entry_time", "signal_time")
+    if stamp is not None:
+        plain = _plain_str(stamp)
+        if plain is None:
+            return False
+        try:
+            ts = pd.Timestamp(plain)
+        except (ValueError, TypeError, OverflowError):
+            return False
+        if pd.isna(ts):
+            return False
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        if ts > pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1):
+            return False
+    return True
+
+
 def _summarize(trades: list[dict], risk_money: float) -> dict:
     """Aggregate over measurable trades only: a non-finite r_net is
     unmeasured and excluded (it used to poison every total), and a
@@ -623,6 +729,15 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
         if ident is None:
             continue           # incoherent geometry: unmeasured
         key, order, sig = ident
+        if not _trade_row_ok(t, r):
+            # Foreign/future/nested/impossible-reason facts
+            # (bt12b): the row never counts, but its identity
+            # signature still conflicts a dissenting twin —
+            # dropping it silently cherry-picked the other copy.
+            if key in by_key and by_key[key] != sig:
+                conflicted.add(key)
+            by_key.setdefault(key, sig)
+            continue
         if key in by_key:
             if by_key[key] != sig:
                 conflicted.add(key)   # copies disagree: neither counts

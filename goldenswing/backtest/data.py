@@ -13,6 +13,8 @@ be mislabelled as futures.
 """
 from __future__ import annotations
 
+import base64 as _b64
+import codecs as _codecs
 import csv as _csv
 import datetime as _dt
 import html as _html
@@ -124,8 +126,15 @@ def _norm_name(name) -> str:
     (data9a)."""
     if isinstance(name, bytes):
         plain = name.decode("utf-8", "replace")
-    elif isinstance(name, tuple) and len(name) == 1:
-        return _norm_name(name[0])
+    elif isinstance(name, tuple):
+        # Tuple-nested label (data12a): ("open", "x") /
+        # ("data", "open") beside the plain column is the
+        # same ambiguous tape, never a dropped extra.
+        parts = [_norm_name(p) for p in name]
+        for part in parts:
+            if part in _BAR_SYNONYMS or part in _CANONICAL_FOLDED:
+                return part
+        return "".join(parts)
     elif isinstance(name, str):
         plain = str.__str__(name)
     else:
@@ -138,6 +147,12 @@ def _norm_name(name) -> str:
         nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
                      lambda m: chr(int(m.group(1), 16)), nxt)
         nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(r"\\U([0-9a-fA-F]{8})",
+                     lambda m: chr(int(m.group(1), 16))
+                     if int(m.group(1), 16) < 0x110000
+                     else m.group(0), nxt)
+        nxt = re.sub(r"%u([0-9a-fA-F]{4})",
                      lambda m: chr(int(m.group(1), 16)), nxt)
         nxt = re.sub(
             r"=([0-9a-fA-F]{2})",
@@ -156,7 +171,55 @@ def _norm_name(name) -> str:
     s = s.replace("i", "l")  # leet 1 is both i and l
     # Separator/quote/bracket dressing ("'open'", "[open]",
     # "open:") is one identity with the plain name (data10a).
-    return re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", s)
+    s = re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", s)
+    if s in _BAR_SYNONYMS or s in _CANONICAL_FOLDED:
+        return s
+    # Wrapper/nested vocabulary (data12a): "data.open",
+    # "bar[open]", "xauusd_open", "open_usd", "price_open"
+    # is the bar column wearing a wrapper — one identity.
+    # Two bar tokens / non-wrapper words stay distinct.
+    tokens = [t for t in re.split(r"[^0-9A-Za-z]+", plain) if t]
+    if len(tokens) > 1:
+        folded_tokens = [_norm_name(t) for t in tokens]
+        wrapper = {"data", "bar", "bars", "candle", "candles",
+                   "ohlc", "ohlcv", "quote", "payload",
+                   "record", "row", "xauusd", "xau", "gold",
+                   "usd", "eur", "value", "prlce", "prlnt"}
+        canonical = {"open", "hlgh", "low", "close",
+                     "volume", "spread", "bld", "ask"}
+        identities = [_BAR_SYNONYMS.get(t, t)
+                      for t in folded_tokens
+                      if (t in _BAR_SYNONYMS or t in canonical)
+                      and t != "prlce"]
+        if len(identities) == 1 and all(
+                t in wrapper or t in _BAR_SYNONYMS
+                or t in canonical for t in folded_tokens):
+            return identities[0]
+    # Encoded twins (data12a; modes refused since feed11b):
+    # reversed/rot13/base64/hex spellings of a bar name.
+    known = _CANONICAL_FOLDED | set(_BAR_SYNONYMS)
+    cands = [s[::-1]]
+    if s.isalpha():
+        cands.append(_codecs.decode(s, "rot_13"))
+    raw = plain.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) and len(raw) % 2 == 0:
+        try:
+            cands.append(bytes.fromhex(raw).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw) and len(raw) >= 4:
+        try:
+            cands.append(_b64.b64decode(
+                raw + "=" * (-len(raw) % 4),
+                validate=False).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for cand in cands:
+        cand = cand.casefold().replace("i", "l")
+        if cand in known:
+            return cand
+    return s
+
 
 
 # Synonym/plural/pandas-mangled spellings of one bar column
@@ -184,7 +247,27 @@ _BAR_SYNONYMS = {
     "mldclose": "close",
     "v": "volume", "vol": "volume", "volumes": "volume",
     "volumel": "volume", "volume2": "volume",
+    # Plain-English synonyms (data12a): first/last print,
+    # bar/candle open, *_value, max/min price, qty/quantity/
+    # traded-volume; spread/bid/ask twins collide with the
+    # kept extra.  open_interest/vwap/mid_price stay distinct.
+    "flrstprlce": "open", "flrstprlnt": "open",
+    "lastprlnt": "close", "baropen": "open",
+    "candleopen": "open", "barclose": "close",
+    "candleclose": "close", "sesslonopen": "open",
+    "sesslonclose": "close", "openvalue": "open",
+    "closevalue": "close", "hlghvalue": "high",
+    "lowvalue": "low", "maxprlce": "high",
+    "mlnprlce": "low", "qty": "volume",
+    "quantlty": "volume", "volumetraded": "volume",
+    "tradedvolume": "volume", "tradevolume": "volume",
+    "spread": "spread", "spreads": "spread",
+    "spreadprlce": "spread", "bld": "bid",
+    "bldprlce": "bid", "ask": "ask", "askprlce": "ask",
 }
+_CANONICAL_FOLDED = frozenset({
+    "open", "hlgh", "low", "close", "volume", "spread",
+    "bld", "ask"})
 
 
 def _respelled_dup(columns) -> bool:
@@ -221,7 +304,34 @@ def _label(path) -> str:
 #: this identity however clean their clock is (data10a).
 _SYMBOL_BAND = {"GC=F": (50.0, 1_000_000.0),
                 "SI=F": (5.0, 1_000.0),
-                "DX-Y.NYB": (20.0, 1_000.0)}
+                "DX-Y.NYB": (20.0, 1_000.0),
+                # Foreign families (data12a): gold bars under
+                # an FX/oil/index/stock symbol served and
+                # cached as that instrument's history.
+                "EURUSD=X": (0.1, 10.0), "GBPUSD=X": (0.1, 10.0),
+                "AUDUSD=X": (0.1, 10.0), "NZDUSD=X": (0.1, 10.0),
+                "USDCAD=X": (0.1, 10.0), "USDCHF=X": (0.1, 10.0),
+                "USDJPY=X": (20.0, 500.0), "JPY=X": (20.0, 500.0),
+                "EURJPY=X": (20.0, 500.0),
+                "GBPJPY=X": (20.0, 500.0),
+                "CL=F": (5.0, 300.0), "BZ=F": (5.0, 300.0),
+                "NG=F": (0.5, 50.0), "HG=F": (1.0, 20.0),
+                "PL=F": (200.0, 3000.0), "PA=F": (200.0, 3500.0),
+                "ES=F": (5000.0, 20000.0),
+                "NQ=F": (5000.0, 60000.0),
+                "YM=F": (5000.0, 200000.0),
+                "RTY=F": (500.0, 10000.0),
+                "^GSPC": (5000.0, 20000.0),
+                "^DJI": (5000.0, 200000.0),
+                "^IXIC": (5000.0, 60000.0),
+                "^RUT": (500.0, 10000.0), "^TNX": (0.1, 20.0),
+                "BTC-USD": (10000.0, 500000.0),
+                "ETH-USD": (50.0, 20000.0),
+                "SOL-USD": (1.0, 2000.0),
+                "XRP-USD": (0.01, 50.0),
+                "AAPL": (5.0, 2000.0), "MSFT": (5.0, 2000.0),
+                "NVDA": (5.0, 2000.0), "TSLA": (5.0, 2000.0),
+                "AMZN": (5.0, 2000.0), "META": (5.0, 2000.0)}
 #: Interior hole above this is missing tape, not calendar
 #: (the MTF loader's HOLE doctrine, data10a).
 _MAX_HOLE = pd.Timedelta(days=14)
