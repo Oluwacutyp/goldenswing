@@ -347,7 +347,7 @@ _SECRET_RE = re.compile(
     r"|nekot|terces|drowssap)"
     # Assigned dress redacts any value; space dress only a
     # secret-shaped one ("token expired" is prose, not a leak).
-    r"((?:[-_][a-z]+)*\s*(?:[:=]|%3d|&#61;|\\u003d)\s*\S+"
+    r"((?:[-_][a-z]+)*\s*(?:[:=;()\[\]]|%3d|&#61;|\\u003d)\s*\S+"
     r"|\s+(?:is\s+)?[A-Za-z0-9_+/\-]{8,})"
     r"|\b(?:sk-(?:proj-|live-)?|sk_live_|sk_test_"
     r"|ghp_|gho_|github_pat_|glpat-|xox[baprs]-)"
@@ -2114,6 +2114,42 @@ def classify_reason(reason: str) -> str:
     return "gate.location"
 
 
+def _stream_rows(records):
+    """Yield rows snapshotting AS YIELDED (jrnl11b TOCTOU):
+    materialising a generator first let a later yield
+    mutate an already-yielded refusal into an order."""
+    if isinstance(records, (list, tuple)):
+        yield from _rows(records)
+        return
+    if hasattr(records, "__next__") and hasattr(
+            records, "__iter__"):
+        count = 0
+        try:
+            for item in records:
+                count += 1
+                if count > 2_000_000:
+                    break
+                yield item
+        except Exception:  # noqa: BLE001 — keep yielded
+            return
+        return
+    return
+
+
+def _deep_plain(value, depth=0):
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        return {k: _deep_plain(v, depth + 1)
+                for k, v in _snap(value).items()}
+    if isinstance(value, (list, tuple)):
+        return [_deep_plain(v, depth + 1)
+                for v in _rows(value)]
+    if isinstance(value, str):
+        return _plain(value)
+    return value
+
+
 def evaluation_records(records: list[dict]) -> list[dict]:
     """All funnel evaluation records in a journal read.
 
@@ -2121,8 +2157,9 @@ def evaluation_records(records: list[dict]) -> list[dict]:
     is exact, and rows are snapshots (mutating a returned row
     never rewrites the journal record)."""
     out = []
-    for rec in _rows(records):
-        snap = _snap(rec)
+    for rec in _stream_rows(records):
+        snap = _deep_plain(rec) if isinstance(
+            rec, dict) else {}
         if _plain(snap.get("type")) == "evaluation":
             out.append(snap)
     return out
@@ -2339,6 +2376,34 @@ def funnel_fold_record(by_playbook: dict, state: dict,
             kind is not None and _token(kind) is None):
         return  # respelled kind: neither trigger nor presence
     name = _token(rec.get("playbook"), "?")
+    # Duplicate identity (jrnl11b): an exact re-emit carrying
+    # identity (alert/evaluation id, or run+stamp) is one
+    # evaluation, never a minted candidate/order.  Bare
+    # identityless records stay distinct events.
+    _identity = None
+    for _id_key in ("alert_id", "evaluation_id", "event_id"):
+        _id_val = rec.get(_id_key)
+        if isinstance(_id_val, (str, int)) and not isinstance(
+                _id_val, bool) and str(_id_val):
+            _identity = (name, _id_key, _fold_label(
+                str(_id_val)) or str(_id_val))
+            break
+    if _identity is None and _plain(rec.get("ts")) \
+            and _plain(rec.get("run_id")):
+        _identity = (name, "run_ts", _plain(rec.get("run_id")),
+                     _plain(rec.get("ts")),
+                     _plain(rec.get("outcome")),
+                     _plain(rec.get("evaluation_clock")))
+    if _identity is not None:
+        _seen = dict.get(state, "_seen_evaluations")
+        if not isinstance(_seen, set):
+            _seen = set()
+            dict.__setitem__(state, "_seen_evaluations",
+                             _seen)
+        if _identity in _seen:
+            return
+        if len(_seen) < 1_000_000:
+            _seen.add(_identity)
     slot = _repair_slot(dict.get(by_playbook, name))
     dict.__setitem__(by_playbook, name, slot)
     slot["evaluations"] += 1
@@ -2349,8 +2414,47 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     # dissent survives as unresolved, never dropped, never
     # ordered (census7b).
     outcome_ambiguous = rec.get("outcome") is _AMBIGUOUS
-    outcome = "candidate_emitted" if outcome_ambiguous \
+    # Plural/synonym outcome dress (jrnl11b):
+    # "candidates_emitted" is a candidate claim — counted
+    # unresolved, never dropped, never ordered.
+    _outcome_fold = _fold_label(rec.get("outcome")) or ""
+    outcome_dissent = not outcome_ambiguous and \
+        _plain(rec.get("outcome")) != "candidate_emitted" \
+        and {"candidate", "emitted"} <= set(
+            _outcome_fold.split("."))
+    outcome = "candidate_emitted" if (
+        outcome_ambiguous or outcome_dissent) \
         else _token(rec.get("outcome"), "?")
+    # Foreign population / future stamp (jrnl11b): a
+    # backtest/simulated candidate, or one stamped ahead
+    # of now, never mints ordered/qualified in the live
+    # funnel.  Warmup/replay census rows stay counted.
+    _foreign_pop = False
+    for _src_key in ("evaluation_source", "source", "mode",
+                     "population", "environment", "origin"):
+        _src_fold = _fold_label(rec.get(_src_key)) or ""
+        if set(_src_fold.split(".")) & {
+                _fold_label(_w) for _w in (
+                    "backtest", "backtested", "simulated",
+                    "simulation", "hypothetical",
+                    "offline")}:
+            _foreign_pop = True
+    _future = False
+    _ts_text = _plain(rec.get("ts")) or _plain(
+        rec.get("timestamp"))
+    if _ts_text:
+        try:
+            _parsed = datetime.fromisoformat(
+                _ts_text.replace("Z", "+00:00"))
+        except ValueError:
+            _parsed = None
+        if _parsed is not None:
+            if _parsed.tzinfo is None:
+                _parsed = _parsed.replace(
+                    tzinfo=timezone.utc)
+            _future = _parsed > datetime.now(
+                timezone.utc) + timedelta(minutes=5)
+    _dissent = outcome_dissent or _foreign_pop or _future
     slot["outcomes"][outcome] = \
         slot["outcomes"].get(outcome, 0) + 1
     intended = _plain(rec.get("intended_tf"))
@@ -2362,7 +2466,8 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     if outcome == "candidate_emitted":
         slot["candidates"] += 1
         dec = terminal_decision(rec.get("decision")) or {}
-        bucket = "unresolved" if outcome_ambiguous \
+        bucket = "unresolved" if (
+            outcome_ambiguous or _dissent) \
             else decision_bucket(dec)
         slot["terminal"][bucket] += 1
         code = _code(dec.get("reason_code")) \
@@ -2371,7 +2476,8 @@ def funnel_fold_record(by_playbook: dict, state: dict,
         by_code = slot["terminal_by_code"].setdefault(bucket, {})
         by_code[code] = by_code.get(code, 0) + 1
         av = _snap(dec.get("analytical_verdict"))
-        if _plain(av.get("verdict")) == "qualified":
+        if _plain(av.get("verdict")) == "qualified" \
+                and not _dissent:
             slot["qualified"] += 1
         if bucket == "refused" and code != "no_code_recorded":
             slot["refusals_by_code"][code] = \
@@ -2390,13 +2496,14 @@ def funnel_fold_record(by_playbook: dict, state: dict,
                 slot["refusals_by_category"][cat] = \
                     slot["refusals_by_category"].get(cat, 0) + 1
         if dec.get("execution_eligible") is True \
+                and not _dissent \
                 and bucket not in ("shelf", "ineligible"):
             slot["reached_execution"] += 1
         ores = _token(dec.get("order_result"))
         # A fill label on a non-ordered terminal is a
         # contradiction, not an order (census8b): the
         # orders map must not resurrect a refused fill.
-        if ores is not None and not (
+        if ores is not None and not _dissent and not (
                 ores in ORDERED_RESULTS
                 and bucket != "ordered"):
             slot["orders"][ores] = \
@@ -2440,7 +2547,7 @@ def summarize_evaluations(records: list[dict],
     """
     by_playbook: dict[str, dict] = {}
     state: dict = {"frame_mismatches": 0, "trigger_events": {}}
-    for rec in _rows(records):
+    for rec in _stream_rows(records):
         funnel_fold_record(by_playbook, state, rec)
     not_called: list[str] = []
     seen: set[str] = set()

@@ -24,8 +24,10 @@ same stats dict renders byte-identical output.
 from __future__ import annotations
 
 import functools
+import html as _html
 import io
 import re
+from urllib.parse import unquote as _unquote
 
 from ._mpl import plt as _mpl
 from .tiles import BG as _BG
@@ -57,6 +59,11 @@ _SMALL_CAPS = str.maketrans({
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
     "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
     "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᵃ": "a", "ᵇ": "b", "ᶜ": "c", "ᵈ": "d", "ᵉ": "e",
+    "ᶠ": "f", "ᵍ": "g", "ʰ": "h", "ⁱ": "i", "ʲ": "j",
+    "ᵏ": "k", "ˡ": "l", "ᵐ": "m", "ⁿ": "n", "ᵒ": "o",
+    "ᵖ": "p", "ʳ": "r", "ˢ": "s", "ᵗ": "t", "ᵘ": "u",
+    "ᵛ": "v", "ʷ": "w", "ˣ": "x", "ʸ": "y", "ᶻ": "z",
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e",
@@ -102,7 +109,13 @@ def _vocab_cached(stored: str) -> frozenset:
 
 def _vocab_uncached(stored: str) -> set:
     from ..live.preflight import _canon
-    text = _canon(stored.translate(
+    decoded = stored  # percent/entity, double-encoded too
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(decoded))
+        if nxt == decoded:
+            break
+        decoded = nxt
+    text = _canon(decoded.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
     for variant in (text, text.replace("l", "i"),
@@ -195,6 +208,63 @@ def _sanitize_recap_stats(stats):
                          or {"review", "needed"} <= _voc):
             contra.append(_k)
             continue
+        # Verdict/population/foreign claims (jrnl11b):
+        # verdict="loss" / source="backtest" /
+        # denomination="cents" beside a healthy card.
+        if _voc & {"verdict", "grade", "classification",
+                   "judgement", "judgment", "call",
+                   "rating", "assessment"} \
+                and _vocab(_v) & {
+                    "loss", "lost", "lose", "loser",
+                    "losing", "red", "defeat", "fail",
+                    "failed", "failure", "unknown",
+                    "unbooked", "open", "pending"}:
+            contra.append(_k)
+            continue
+        if _voc & {"source", "mode", "environment",
+                   "population", "origin", "venue",
+                   "book"} and _vocab(_v) & {
+                    "backtest", "simulated", "simulation",
+                    "replay", "hypothetical", "warmup",
+                    "offline", "historical"}:
+            contra.append(_k)
+            continue
+        if _voc & {"currency", "ccy", "denomination"} \
+                and not (isinstance(_v, str) and str.__str__(
+                    _v).strip().upper() == "USD"):
+            contra.append(_k)
+            continue
+        if isinstance(_v, (dict, list, tuple)):
+            _stack, _bad = [_v], False
+            while _stack and not _bad:
+                _cur = _stack.pop()
+                if isinstance(_cur, dict):
+                    for _nk, _nv in dict(_cur).items():
+                        if isinstance(_nk, str) and (
+                                _vocab(_nk) & {
+                                    "loss", "losses"}
+                                and type(_nv) in (int, float)
+                                and _nv != plain.get(
+                                    "losses")
+                                or _vocab(_nk) & {
+                                    "verdict", "grade",
+                                    "outcome", "result"}
+                                and _vocab(_nv) & {
+                                    "loss", "loser",
+                                    "failed", "unknown",
+                                    "open"}):
+                            _bad = True
+                            break
+                        if isinstance(_nv, (dict, list,
+                                            tuple)):
+                            _stack.append(_nv)
+                else:
+                    _stack.extend(
+                        x for x in _cur if isinstance(
+                            x, (dict, list, tuple)))
+            if _bad:
+                contra.append(_k)
+                continue
         for _words, _field in _count_synonyms:
             if _voc & _words and _voc & {
                     "count", "total", "closed", "open",
@@ -377,7 +447,7 @@ def _sanitize_recap_stats(stats):
             _sq = _squash(_words[_i].rstrip(":="))
             _pair = _sq + _squash(_words[_i + 1]) \
                 if _i + 1 < len(_words) else ""
-            _parts = re.split(r"[—–/|]+", _words[_i])
+            _parts = re.split(r"[—–/|;,.()\[\]{}<>]+", _words[_i])
             if len(_parts) > 1 and _parts[0] and _parts[1] \
                     and _vocab(_parts[0].rstrip(":=_")) & {
                         "token", "secret", "password",
@@ -387,6 +457,10 @@ def _sanitize_recap_stats(stats):
                 _out.append(_parts[0] + "=<redacted>")
                 _i += 1
                 continue
+            if _words[_i][-1:] in (",", ".") and not \
+                    re.search(r"[:=;()\[\]]", _words[_i]):
+                _out.append(_words[_i]); _i += 1
+                continue  # prose punctuation, no value
             _voc_hit = bool(_vocab(
                 _words[_i].rstrip(":=_")) & {
                     "token", "secret", "password", "passwd",

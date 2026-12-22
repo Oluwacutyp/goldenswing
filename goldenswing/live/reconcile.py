@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -598,6 +599,74 @@ def resolve_divergence(journal_path: str, trade_id: str, note: str,
     return append_journal_record(journal_path, record)
 
 
+_REVIEW_KEYS = frozenset({
+    "needsreview", "reviewrequired", "manualreview",
+    "manualreviewrequired", "requiresreview",
+    "needsmanualreview", "humanreview", "operatorreview",
+    "review"})
+_OPEN_TYPES = frozenset({
+    "reconciliation", "recon", "divergence",
+    "divergencepositionmismatch"})
+_CLEAR_TYPES = frozenset({
+    "review", "clearance", "resolved", "divergencereview"})
+_CLEAR_EVENTS = frozenset({
+    "divergencecleared", "cleared", "resolved",
+    "divergenceresolved"})
+
+
+def _compact_word(value) -> str:
+    if type(value) is not str:
+        return ""
+    return re.sub(r"[^a-z0-9]", "", _canon(value))
+
+
+def _review_claim(d: dict) -> bool:
+    """A review obligation in any synonym spelling
+    (journal11c): review_required/manual_review beside
+    needs_review=False vanished from both divergence scans.
+    Only exact False under every spelling carries none."""
+    for key, value in d.items():
+        if type(key) is str \
+                and _compact_word(key) in _REVIEW_KEYS \
+                and value is not False and value is not None:
+            return True
+    return False
+
+
+def _is_opening(d: dict) -> bool:
+    return _compact_word(d.get("type")) in _OPEN_TYPES \
+        and _review_claim(d)
+
+
+def _is_clearance(d: dict) -> bool:
+    return _compact_word(d.get("type")) in _CLEAR_TYPES \
+        and _compact_word(d.get("event")) in _CLEAR_EVENTS \
+        and not _review_claim(d)
+
+
+def _clearance_seq_ok(d: dict, pending_rec: dict) -> bool:
+    """A clearance naming a divergence_seq clears only that
+    seq (journal11c): seq 99 / junk cleared the startup
+    gate while the dashboard CAS still blocked — one truth.
+    A legacy clearance with no seq still clears; a pending
+    record with no readable seq (corrupt line) is cleared
+    by any exact seq the dashboard could name."""
+    if "divergence_seq" not in d:
+        return True
+    claimed = d.get("divergence_seq")
+    if type(claimed) is str and claimed.strip().isdigit():
+        claimed = int(claimed.strip())
+    if type(claimed) is not int or claimed < 1:
+        return False
+    pending_seq = pending_rec.get("seq")
+    if type(pending_seq) is str \
+            and pending_seq.strip().isdigit():
+        pending_seq = int(pending_seq.strip())
+    if type(pending_seq) is not int or pending_seq < 1:
+        return True
+    return claimed == pending_seq
+
+
 def _unresolved_divergences(journal_path: str) -> dict:
     """{trade_id: event} for needs_review reconciliations with no later
     divergence_cleared. The journal is append-only, so a resolved divergence
@@ -618,45 +687,70 @@ def _unresolved_divergences(journal_path: str) -> dict:
                 # needs_review key hid it.  A corrupt line
                 # that names a reconciliation/divergence is
                 # pending review, never silence; it can never
-                # act as a clearance.
+                # act as a clearance.  A truncated line
+                # (journal11c) names it in raw text even
+                # though no JSON object survives.
                 try:
                     raw = json.loads(line)
                 except (json.JSONDecodeError, ValueError):
                     raw = None
                 if type(raw) is dict:
-                    canon_keys = {_canon(k) for k in raw
+                    canon_keys = {_compact_word(k) for k in raw
                                   if type(k) is str}
-                    canon_vals = {_canon(v) for v in raw.values()
+                    canon_vals = {_compact_word(v)
+                                  for v in raw.values()
                                   if type(v) is str}
-                    if "needs_review" in canon_keys \
-                            or "reconciliation" in canon_vals \
-                            or DIVERGENCE in canon_vals:
+                    if canon_keys & _REVIEW_KEYS \
+                            or canon_vals & _OPEN_TYPES \
+                            or "divergencepositionmismatch" \
+                            in canon_vals:
                         tid = _clean_id(raw.get("trade_id")) \
                             or "<corrupt-journal-line>"
                         pending[tid] = {
                             "event": raw.get("event")
                             if type(raw.get("event")) is str
-                            else DIVERGENCE}
+                            else DIVERGENCE,
+                            "seq": raw.get("seq")}
+                else:
+                    compact_line = _compact_word(line)
+                    if any(word in compact_line for word in (
+                            "reconciliation", "divergence",
+                            "needsreview", "reviewrequired",
+                            "manualreview")):
+                        match = re.search(
+                            r'"trade_id"\s*:\s*"([^"]{1,512})"',
+                            line)
+                        tid = _clean_id(
+                            match.group(1) if match else None) \
+                            or "<corrupt-journal-line>"
+                        seq_match = re.search(
+                            r'"seq"\s*:\s*(\d{1,19})', line)
+                        pending[tid] = {
+                            "event": DIVERGENCE,
+                            "seq": int(seq_match.group(1))
+                            if seq_match else None}
                 continue
-            try:
-                d = upcast_trade_record(d)
-            except (ValueError, TypeError, AttributeError):
-                continue
-            t = d.get("type")
+            # A reconciliation/review record without "v" was
+            # upcast to a legacy trade and vanished from this
+            # scan while the dashboard listed it (journal11c):
+            # explicit divergence vocabulary is never legacy.
+            if not (_is_opening(d) or _is_clearance(d)
+                    or _compact_word(d.get("type"))
+                    in _OPEN_TYPES | _CLEAR_TYPES):
+                try:
+                    d = upcast_trade_record(d)
+                except (ValueError, TypeError, AttributeError):
+                    continue
             tid = _clean_id(d.get("trade_id"))
             if tid is None:
                 continue
-            if type(t) is str \
-                    and _canon(t) == "reconciliation" \
-                    and d.get("needs_review") is not False \
-                    and "needs_review" in d:
+            if _is_opening(d):
                 # Exact True, "true", 1, any junk: review
                 # state unknown fails closed.  Only an exact
                 # False carries no obligation (risk6c).
                 pending[tid] = d
-            elif (t == "review"
-                    and d.get("event") == DIVERGENCE_CLEARED
-                    and tid in pending):
+            elif _is_clearance(d) and tid in pending \
+                    and _clearance_seq_ok(d, pending[tid]):
                 del pending[tid]
     return {tid: d.get("event") for tid, d in pending.items()}
 

@@ -56,7 +56,12 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..state_io import atomic_write_text, loads_state_json, read_state_text
+from ..state_io import (
+    atomic_write_text,
+    loads_state_json,
+    read_state_text,
+    secret_bearing,
+)
 from .judgment_thesis import (
     DEFAULT_RECOVER_BAND,
     DEFAULT_WEAKEN_DROP,
@@ -740,13 +745,21 @@ def _secret_key_name(key) -> bool:
     compact = "".join(
         ch for ch in _canon_word(key).translate(_LEET)
         if ch.isalnum())
+    # Synonym vocabulary (journal11c): passphrase / hmac /
+    # seed_phrase / otp / mnemonic / recovery / wallet /
+    # jwt restored and re-journaled beside the old spellings.
     return compact in ("auth", "session", "private",
-                       "cookie") or any(
+                       "cookie", "pin", "jwt", "hmac",
+                       "otp", "totp") or any(
         word in compact for word in (
             "token", "secret", "password", "passwd", "pwd",
-            "apikey", "privatekey", "credential",
-            "authorization", "bearer", "sessionkey",
-            "accesskey", "authkey", "cookie"))
+            "passphrase", "passcode", "apikey", "privatekey",
+            "credential", "authorization", "bearer",
+            "sessionkey", "sessionid", "accesskey",
+            "authkey", "authcode", "accesscode",
+            "backupcode", "recoverycode", "seedphrase",
+            "signingkey", "walletkey", "masterkey",
+            "mnemonic", "keystore", "cookie"))
 
 
 def _clean_label_text(value, cap=256) -> str:
@@ -822,7 +835,12 @@ def _clean_s1(value):
 def _secret_scan(node) -> bool:
     """Iterative secret scan, no depth blind spot (judge9c:
     a secret nested at depth 7 restored and re-journaled);
-    node-bounded, oversized counts as secret-bearing."""
+    node-bounded, oversized counts as secret-bearing.  The
+    shared seam vocabulary (journal11c) judges synonym /
+    encoded keys and secret-dress text beside the local
+    stricter bare-word keys."""
+    if secret_bearing(node):
+        return True
     stack, seen_nodes = [node], 0
     while stack:
         seen_nodes += 1

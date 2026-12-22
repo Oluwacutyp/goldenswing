@@ -37,8 +37,10 @@ from pathlib import Path
 
 from ..finite import sanitize_finite
 from ..state_io import (
+    _parent_identity,
     append_jsonl,
     loads_state_json,
+    secret_bearing,
     validate_state_path,
 )
 
@@ -795,7 +797,14 @@ class TradeJournal:
             raise TypeError(
                 f"journal record must be a dict, "
                 f"got {type(record).__name__}")
+        _parent_before = _parent_identity(self.path)
         _check_str_keys(record)
+        if secret_bearing(record):
+            # Synonym/encoded secret keys persisted verbatim
+            # and rode every export (journal11c).
+            raise ValueError(
+                "journal record carries secret material; "
+                "refusing to persist it")
         # A respelled duplicate of a load-bearing key
         # ({"type": "close", "Type": "open"}) would persist
         # ambiguous evidence every reader resolves differently
@@ -840,7 +849,7 @@ class TradeJournal:
         # instead of re-resolving at each seam.
         key = _chain_key(self.path)
         with _chain_lock_for(self.path, key):
-            return self._append_chained(record, key)
+            return self._append_chained(record, key, _parent_before)
 
     def _chain_prev(self, key: str | None = None) -> str:
         if key is None:
@@ -908,7 +917,8 @@ class TradeJournal:
         return b""
 
     def _append_chained(self, record: dict,
-                        key: str | None = None) -> dict:
+                        key: str | None = None,
+                        _parent_before=...) -> dict:
         if key is None:
             key = _chain_key(self.path)
         prev = self._chain_prev(key)
@@ -926,7 +936,8 @@ class TradeJournal:
                 self.path, record, default=str,
                 fsync=record.get("type") in (
                     "open", "close", "skip"),
-                _resolved=key)
+                _resolved=key,
+                _parent_before=_parent_before)
         except Exception as exc:
             self.write_failures += 1
             self.last_write_error = (

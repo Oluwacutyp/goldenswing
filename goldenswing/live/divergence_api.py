@@ -61,6 +61,11 @@ from itertools import islice
 
 from goldenswing.live.journal_lock import append_journal_record
 from goldenswing.live.monitor import JOURNAL_RECORD_VERSION
+from goldenswing.live.reconcile import (
+    _compact_word,
+    _is_clearance,
+    _is_opening,
+)
 
 try:
     import fcntl
@@ -388,7 +393,9 @@ def _read_journal_records(journal_path: str) -> list[dict]:
         with os.fdopen(fd, "rb") as f:
             fd = None
             first = True
+            line_no = 0
             while True:
+                line_no += 1
                 raw = f.readline(_MAX_JOURNAL_LINE + 2)
                 if not raw:
                     break
@@ -420,6 +427,35 @@ def _read_journal_records(journal_path: str) -> list[dict]:
                         parse_constant=_journal_constant)
                 except (json.JSONDecodeError, RecursionError,
                         ValueError):
+                    # A truncated/duplicate-key divergence
+                    # line vanished from this scan while the
+                    # startup gate blocked on it (journal11c):
+                    # synthesize the opening it names, with
+                    # the seq it carries or its line number
+                    # as the CAS identity, never silence.
+                    compact_line = _compact_word(line)
+                    if any(word in compact_line for word in (
+                            "reconciliation", "divergence",
+                            "needsreview", "reviewrequired",
+                            "manualreview")):
+                        tid_match = re.search(
+                            r'"trade_id"\s*:\s*"([^"]{1,512})"',
+                            line)
+                        seq_match = re.search(
+                            r'"seq"\s*:\s*(\d{1,19})', line)
+                        out.append({
+                            "type": "reconciliation",
+                            "trade_id": tid_match.group(1)
+                            if tid_match
+                            else "<corrupt-journal-line>",
+                            "event":
+                                "divergence_position_mismatch",
+                            "needs_review": True,
+                            "seq": int(seq_match.group(1))
+                            if seq_match else line_no,
+                            "note": "corrupt journal line "
+                                    "naming a divergence",
+                        })
                     continue
                 if isinstance(d, dict):
                     out.append(d)
@@ -493,8 +529,7 @@ def _closes_active(rec: dict, active_seq: int | None) -> bool:
 def _find_prior_resolution(journal_path: str, idempotency_key: str) -> dict | None:
     """Prior clearance with this idempotency_key, if one exists."""
     for rec in _read_journal_records(journal_path):
-        if (rec.get("type") == "review"
-                and rec.get("event") == DIVERGENCE_CLEARED
+        if (_is_clearance(rec)
                 and rec.get("idempotency_key") == idempotency_key):
             return rec
     return None
@@ -507,16 +542,16 @@ def _find_active_divergence_seq(journal_path: str, trade_id: str) -> int | None:
     divergence_cleared review closes it. Returns None when none is active.
     """
     active: int | None = None
-    for rec in _read_journal_records(journal_path):
+    for index, rec in enumerate(
+            _read_journal_records(journal_path)):
         if rec.get("trade_id") != trade_id:
             continue
-        if rec.get("type") == "reconciliation" \
-                and _needs_review(rec.get("needs_review")):
-            seq = _record_seq(rec.get("seq"))
-            if seq is not None:
-                active = seq
-        elif (rec.get("type") == "review"
-                and rec.get("event") == DIVERGENCE_CLEARED
+        if _is_opening(rec):
+            # No readable seq: the record's position is the
+            # CAS identity both scans derive (journal11c) —
+            # invisible-but-blocking is not a truth.
+            active = _record_seq(rec.get("seq")) or index + 1
+        elif (_is_clearance(rec)
                 and _closes_active(rec, active)):
             active = None
     return active
@@ -573,7 +608,8 @@ def list_active_divergences(journal_path: str) -> list[dict]:
         ).total_seconds() <= 2 * 86400 else None
 
     active: dict[str, dict] = {}
-    for rec in _read_journal_records(journal_path):
+    for index, rec in enumerate(
+            _read_journal_records(journal_path)):
         trade_id = rec.get("trade_id")
         if not isinstance(trade_id, str):
             continue
@@ -584,20 +620,17 @@ def list_active_divergences(journal_path: str) -> list[dict]:
                 continue  # padded id never matches the CAS lookup
         except ValidationError:
             continue  # unresolvable id: never rendered as a row
-        if rec.get("type") == "reconciliation" \
-                and _needs_review(rec.get("needs_review")):
-            seq = _record_seq(rec.get("seq"))
-            if seq is not None:
-                active[trade_id] = {
-                    "trade_id": trade_id,
-                    "divergence_seq": seq,
-                    "event": _display(rec.get("event"), 128),
-                    "note": _display(rec.get("note"), 2000) or "",
-                    "detected_at": _detected(
-                        rec.get("detected_at")),
-                }
-        elif (rec.get("type") == "review"
-                and rec.get("event") == DIVERGENCE_CLEARED
+        if _is_opening(rec):
+            seq = _record_seq(rec.get("seq")) or index + 1
+            active[trade_id] = {
+                "trade_id": trade_id,
+                "divergence_seq": seq,
+                "event": _display(rec.get("event"), 128),
+                "note": _display(rec.get("note"), 2000) or "",
+                "detected_at": _detected(
+                    rec.get("detected_at")),
+            }
+        elif (_is_clearance(rec)
                 and trade_id in active
                 and _closes_active(
                     rec, active[trade_id]["divergence_seq"])):

@@ -58,6 +58,8 @@ from pathlib import Path
 from typing import Callable
 
 from ..live.preflight import _respelled_keys
+from ..state_io import secret_bearing
+
 from .bundle import (BUNDLE_MANIFEST_NAME, _validate_member_name,
                      bundle_manifest_bytes, bytes_member)
 from .callbacks import _redact_text, _safe_exc
@@ -3454,15 +3456,29 @@ def _scan_last_manifest(src: Path) -> tuple[bytes | None, dict | None]:
                     if b'"manifest"' not in ln:
                         continue
                     try:
-                        rec = json.loads(ln)
+                        # Strict (journal11c): duplicate keys
+                        # last-wins minted a manifest from an
+                        # "open" record, and its commit rode
+                        # verbatim into every surface.
+                        rec = _strict_json_loads(
+                            ln.decode("utf-8"))
                     except (ValueError, UnicodeDecodeError):
-                        continue
+                        return None, None
                     if isinstance(rec, dict) and rec.get("type") == "manifest":
+                        def _field(name, rec=rec):
+                            value = rec.get(name)
+                            return _export_redact(value) \
+                                if isinstance(value, str) \
+                                else None
                         return ln, {
-                            "commit": rec.get("commit"),
-                            "dirty_tree": rec.get("dirty_tree"),
-                            "config_fingerprint": rec.get("config_fingerprint"),
-                            "ts": rec.get("ts"),
+                            "commit": _field("commit"),
+                            "dirty_tree": rec.get("dirty_tree")
+                            if isinstance(
+                                rec.get("dirty_tree"), bool)
+                            else None,
+                            "config_fingerprint":
+                                _field("config_fingerprint"),
+                            "ts": _field("ts"),
                         }
     except OSError:
         return None, None
@@ -3531,7 +3547,11 @@ def write_journal_slice(src: Path, out_path: Path,
             rec = _strict_json_loads(ln.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return None
-        return rec if isinstance(rec, dict) else None
+        if not isinstance(rec, dict) or secret_bearing(rec):
+            # A secret-bearing record is damage counted in
+            # provenance, never exported (journal11c).
+            return None
+        return rec
 
     chosen: list[bytes] = []
     total = 0
@@ -3864,6 +3884,38 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
     return "\n".join(lines)
 
 
+def _member_secret_content(path: Path) -> bool:
+    """True when a JSON/JSONL bundle member carries secret
+    material under any synonym/encoded key or secret-dress
+    text (journal11c).  Unparseable lines fall back to the
+    raw-text redaction scan."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return True
+    if path.suffix == ".json":
+        try:
+            return secret_bearing(_strict_json_loads(
+                raw.decode("utf-8-sig")))
+        except (ValueError, UnicodeDecodeError):
+            return _export_redact(
+                raw.decode("utf-8", "ignore")) != raw.decode(
+                    "utf-8", "ignore")
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = _strict_json_loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            text = line.decode("utf-8", "ignore")
+            if _export_redact(text) != text:
+                return True
+            continue
+        if secret_bearing(rec):
+            return True
+    return False
+
+
 def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                      files: list[Path], data_dir: Path,
                      manifest_base: dict, results_md_fn,
@@ -3981,6 +4033,15 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                 skipped.append({"arcname": arc,
                                 "reason": f"{size} bytes > 20MB cap"})
                 continue
+            if p.suffix in (".jsonl", ".json") \
+                    and _member_secret_content(p):
+                # Secret-bearing journal/state content never
+                # packs (journal11c), whatever its filename.
+                skipped.append({
+                    "arcname": arc,
+                    "reason": "secret-bearing content; "
+                              "never packed"})
+                continue
             raw_bytes += size
             members.append((p, arc, _pin_member(p)))
         return members, skipped, raw_bytes
@@ -4070,7 +4131,11 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                 if not isinstance(results_md, str):
                     raise TypeError(
                         "RESULTS.md builder did not return text")
-                results_bytes = results_md.encode("utf-8")
+                # Callback text is export surface too
+                # (journal11c): secret dress redacts here,
+                # whatever the builder returned.
+                results_bytes = _export_redact(
+                    results_md).encode("utf-8")
                 if len(results_bytes) \
                         > HARVEST_MAX_RESULTS_BYTES:
                     raise ValueError(
@@ -4110,7 +4175,8 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
             outcome["files"] = entries
             outcome["skipped"] = skipped
 
-        _atomic_zip_write(out_dir, zip_path, _build)
+        outcome["zip_bytes"] = _atomic_zip_write(
+            out_dir, zip_path, _build)
         return outcome
 
     zip_path = out_dir / f"{zip_prefix}-{stamp}.zip"
@@ -4132,17 +4198,17 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
         manifest["skipped"] = outcome["skipped"] + [{
             "arcname": "(full bundle)",
             "reason": "raw input over cap — slim fallback"}]
-        if slim_path.stat().st_size > HARVEST_MAX_ZIP_BYTES:
+        if outcome["zip_bytes"] > HARVEST_MAX_ZIP_BYTES:
             slim_path.unlink(missing_ok=True)
             raise ValueError(
                 "even the slim harvest exceeds the 45MB ZIP cap")
-        manifest["zip_bytes"] = slim_path.stat().st_size
+        manifest["zip_bytes"] = outcome["zip_bytes"]
         manifest["zip_name"] = slim_path.name
         return slim_path, manifest
     outcome = _write_zip(zip_path, full_members, full_skipped)
     manifest["files"] = outcome["files"]
     manifest["skipped"] = outcome["skipped"]
-    if zip_path.stat().st_size > HARVEST_MAX_ZIP_BYTES:
+    if outcome["zip_bytes"] > HARVEST_MAX_ZIP_BYTES:
         if slim_plan is None:
             zip_path.unlink(missing_ok=True)
             raise ValueError("bundle exceeds the 45MB ZIP cap "
@@ -4162,10 +4228,10 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
             "arcname": "(full bundle)",
             "reason": f"ZIP > {HARVEST_MAX_ZIP_BYTES} bytes — slim fallback"}]
         zip_path = slim_path
-        if zip_path.stat().st_size > HARVEST_MAX_ZIP_BYTES:
+        if outcome["zip_bytes"] > HARVEST_MAX_ZIP_BYTES:
             zip_path.unlink(missing_ok=True)
             raise ValueError("even the slim harvest exceeds the 45MB ZIP cap")
-    manifest["zip_bytes"] = zip_path.stat().st_size
+    manifest["zip_bytes"] = outcome["zip_bytes"]
     manifest["zip_name"] = zip_path.name
     return zip_path, manifest
 
@@ -4274,7 +4340,8 @@ def _jsonl_health(path: Path) -> tuple[int, int]:
             except (UnicodeDecodeError, ValueError):
                 bad += 1
                 continue
-            if not isinstance(rec, dict):
+            if not isinstance(rec, dict) \
+                    or secret_bearing(rec):
                 bad += 1
                 continue
             records += 1
@@ -4595,7 +4662,14 @@ def build_state_bundle(ctx: CommandContext, *,
                     f"state file {p.name} exceeds the 20MB cap "
                     "— export refused")
             try:
-                _strict_json_loads(p.read_text(encoding="utf-8-sig"))
+                _parsed_state = _strict_json_loads(
+                    p.read_text(encoding="utf-8-sig"))
+                if secret_bearing(_parsed_state):
+                    raise StateBundleError(
+                        f"state file {p.name} carries secret "
+                        "material — export refused")
+            except StateBundleError:
+                raise
             except (ValueError, OSError, UnicodeDecodeError) as exc:
                 raise StateBundleError(
                     f"state file {p.name} is not readable strict "

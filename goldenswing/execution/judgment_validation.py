@@ -45,7 +45,6 @@ import binascii
 import hashlib
 import html
 import re
-import json
 import math
 import unicodedata
 from datetime import datetime, timezone
@@ -471,41 +470,84 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
     """Tolerant JSONL read: returns (records, malformed_count).
     A torn final line (the runner was mid-append at a crash) is
     counted, never fatal — the journal is evidence, and evidence
-    with a torn edge still testifies."""
+    with a torn edge still testifies.
+
+    Strict per line, mirroring the forecast reader
+    (journal11c): this reader followed symlinks, blocked on
+    FIFOs, loaded the whole file unbounded, and accepted
+    1e999/huge-int/respelled-duplicate rows the forecast
+    reader counted malformed — the same journal testified
+    two ways.  Invalid UTF-8 is malformed, never silently
+    replacement-mangled into a record."""
+    import os
+    import stat as _stat
+
+    from ..state_io import loads_state_json
+
     if isinstance(path, str):
         path = str.__str__(path)
     if not isinstance(path, (str, Path)) or (
             isinstance(path, str) and not path.strip()):
         raise ValueError("journal path is not a file path")
+    journal_path = Path(path)
+    if journal_path.is_symlink() or any(
+            parent.is_symlink()
+            for parent in journal_path.absolute().parents):
+        raise OSError(
+            f"journal path is a link — refused: {path}")
+    fd = os.open(str(path), os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise OSError(
+                f"journal path is not a regular file: {path}")
+        if st.st_size > 64 * 1024 * 1024:
+            raise OSError(
+                f"journal oversized ({st.st_size} bytes) — "
+                "refusing to load it whole")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 64 * 1024 * 1024:
+                raise OSError(
+                    "journal grew past the read cap — refused")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
     records: list[dict] = []
     malformed = 0
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
-    for line in text.splitlines():
-        if len(line) > 1_000_000:
+    for raw in b"".join(chunks).splitlines():
+        if len(raw) > 1_000_000:
             malformed += 1
             continue
-        line = line.strip()
-        if not line:
+        if not raw.strip():
             continue
         try:
-            def _no_dup_keys(pairs):
-                obj = {}
-                for key, value in pairs:
-                    if key in obj:
-                        raise ValueError("duplicate JSON key")
-                    obj[key] = value
-                return obj
-            row = json.loads(
-                line, object_pairs_hook=_no_dup_keys,
-                parse_constant=lambda name: (_ for _ in ()).throw(
-                    ValueError(name)))
-        except (ValueError, RecursionError):
+            line = raw.decode("utf-8-sig")
+            row = loads_state_json(line)
+        except (ValueError, UnicodeDecodeError, RecursionError):
             malformed += 1
             continue
-        if isinstance(row, dict):
-            records.append(row)
-        else:
+        if not isinstance(row, dict):
             malformed += 1
+            continue
+        # Respelled duplicate keys are a second verdict
+        # (journal11c): "type" beside a homoglyph twin both
+        # survived exact-duplicate checks.
+        canons = ["".join(
+            ch for ch in _canon_label(key) if ch.isalnum())
+            for key in row]
+        if len(set(canons)) != len(canons):
+            malformed += 1
+            continue
+        records.append(row)
     return records, malformed
 
 

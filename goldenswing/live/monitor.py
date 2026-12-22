@@ -286,6 +286,12 @@ class LiveStats:
 
         if total == 0:
             return stats
+        # Duplicate replay rows mint nothing (journal11c):
+        # a restored/duplicated journal line (same seq, or
+        # same trade_id trade summary under a fresh seq)
+        # double-counted wins/total_r into NOMINAL.
+        _seen_seqs: set[int] = set()
+        _seen_trades: set[str] = set()
         with open(journal_path, encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
@@ -311,6 +317,10 @@ class LiveStats:
                     continue
                 if _seq <= start_seq:
                     continue  # already covered by snapshot
+                if _seq > 0:
+                    if _seq in _seen_seqs:
+                        continue  # duplicate replay row
+                    _seen_seqs.add(_seq)
                 # Three record types, one journal:
                 #   "trade"         -> P&L projection (r_multiple on actual fills)
                 #   "fill"          -> execution-quality evidence (slippage audit)
@@ -331,6 +341,21 @@ class LiveStats:
                     # A respelled/invented type ("trаde") fell
                     # through and counted as a trade (risk6c).
                     continue
+                # A synonym R voice beside r_multiple is a
+                # second verdict on the same trade
+                # (journal11c): net_r=-5 beside r_multiple=+2
+                # counted the win and hid the loss claim.
+                if any(type(k) is str and _canon(k).replace(
+                        "_", "").replace("-", "") in (
+                        "netr", "rnet", "pnl", "pnlmoney",
+                        "profit", "netpnl", "totalr")
+                        for k in d):
+                    continue
+                _tid = d.get("trade_id")
+                if type(_tid) is str and _tid:
+                    if _tid in _seen_trades:
+                        continue  # duplicate trade summary
+                    _seen_trades.add(_tid)
                 r = _finite(d.get("r_multiple"))
                 if r is None:
                     continue

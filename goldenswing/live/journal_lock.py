@@ -30,6 +30,7 @@ Contract:
 """
 from __future__ import annotations
 
+import base64
 import datetime
 import decimal
 import errno
@@ -110,12 +111,28 @@ def _decode_encoded(text: str) -> str:
                        else int(body))
         except (ValueError, OverflowError):
             return m.group(0)
-    text = re.sub(r"%[0-9a-fA-F]{2}", pct, text)
-    text = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, text)
-    text = re.sub(r"\\u([0-9a-fA-F]{4})",
-                  lambda m: chr(int(m.group(1), 16)), text)
-    text = re.sub(r"\\x([0-9a-fA-F]{2})",
-                  lambda m: chr(int(m.group(1), 16)), text)
+    # Repeated passes (journal11a): a double/triple-encoded
+    # twin ("%2561pi_key", "&amp;#97;pi_key") decodes to the
+    # exact field downstream, while one pass left it a second
+    # identity beside the honest field.  Bounded; every pass
+    # that changes the text shortens it.
+    for _ in range(8):
+        if "%" not in text and "&" not in text \
+                and "\\" not in text:
+            break
+        decoded = text.replace("&amp;", "&").replace(
+            "&AMP;", "&")
+        decoded = re.sub(r"%[0-9a-fA-F]{2}", pct, decoded)
+        decoded = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, decoded)
+        decoded = re.sub(r"\\u([0-9a-fA-F]{4})",
+                         lambda m: chr(int(m.group(1), 16)),
+                         decoded)
+        decoded = re.sub(r"\\x([0-9a-fA-F]{2})",
+                         lambda m: chr(int(m.group(1), 16)),
+                         decoded)
+        if decoded == text:
+            break
+        text = decoded
     return text
 
 
@@ -134,6 +151,7 @@ _SECRET_KEY_EXACT = {
     "fencingtoken", "authorization", "credential", "credentials",
     "clientsecret", "sessionkey", "encryptionkey", "signingkey",
     "secretkey", "sharedsecret", "jwt", "cookie", "setcookie",
+    "seed", "pin", "recovery", "keyphrase",
 }
 # Compound shapes (journal9a): "api_key_value", "bearer_token"
 # and "client_secret_value" carry the secret marker mid-key,
@@ -152,7 +170,17 @@ _SECRET_KEY_MARKERS = (
     "signingkey", "encryptionkey", "sessionkey", "secretkey",
     "masterkey", "accesskey", "sharedkey", "hmackey",
     "recoverycode", "backupcode", "authcode",
-    "verificationcode", "logincode")
+    "verificationcode", "logincode",
+    # Plain-English synonyms (journal11a): seed / recovery /
+    # backup phrase and word compounds, key-phrase, and the
+    # sms/security/access/mfa code family carried plain values
+    # beside the exact fields they twin.
+    "recoveryphrase", "recoverywords", "recoverykey",
+    "backupphrase", "backupwords", "restorephrase",
+    "keyphrase", "privatewords", "seedwords", "seedvalue",
+    "pinvalue", "securitycode", "accesscode", "smscode",
+    "mfacode", "twofactorcode", "walletseed", "masterseed",
+    "privateseed")
 _SECRET_KEY_ALLOW = {
     "tokenversion", "tokencount", "tokentype", "tokenid",
     "tokenname", "secretnote", "passwordhint",
@@ -172,6 +200,154 @@ _SECRET_VALUE_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
     r"|://[^/\s:@]+:[^/\s@]+@"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+# Lowercase bearer/basic with a credential-shaped token
+# (journal11a): "bearer <token>" rode raw while the
+# capitalized spelling redacted; honest "basic structure"
+# prose (short, digit-free next word) stays.
+_SECRET_VALUE_CI_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+(?=\S{12,})"
+    r"(?=\S*[\d\-_./+=])\S+")
+
+
+def _secret_value_hit(text: str) -> bool:
+    """Secret VALUE dress (journal11a): percent/entity
+    encoded, small-caps/homoglyph, reversed bearer/basic,
+    and whole-string base64/hex encodings of a secret shape
+    are the secret, not a spelling variant of a note."""
+    decoded = _decode_encoded(text)
+    if decoded.isascii():
+        folded = decoded
+    else:
+        folded = "".join(
+            _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+            for c in unicodedata.normalize("NFKC", decoded))
+    variants = {text, decoded, folded}
+    stripped = text.strip()
+    if 16 <= len(stripped) <= 8192:
+        if len(stripped) % 4 == 0 and re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", stripped):
+            try:
+                variants.add(base64.b64decode(
+                    stripped, validate=True).decode("latin-1"))
+            except Exception:  # noqa: BLE001, S110 — not base64 dress
+                pass
+        if len(stripped) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", stripped):
+            try:
+                variants.add(bytes.fromhex(
+                    stripped).decode("latin-1"))
+            except Exception:  # noqa: BLE001, S110 — not hex dress
+                pass
+    if any(_SECRET_VALUE_RE.search(v)
+           or _SECRET_VALUE_CI_RE.search(v) for v in variants):
+        return True
+    # Reversed dress: only the bearer/basic shape reversed is
+    # unambiguous enough to refuse on.
+    return any(
+        re.search(r"(?:Bearer|Basic)\s+\S+", v)
+        or _SECRET_VALUE_CI_RE.search(v)
+        for v in (decoded[::-1], folded[::-1]))
+
+
+
+# Outcome-voice dissent (journal11a): outcome/result/verdict
+# synonyms, plurals, compounds and reversed spellings beside
+# the exact field are second voices for the same verdict; a
+# win twin beside an honest loss (or signed economics
+# contradicting the voice) mints a win / hides a loss in any
+# fold that reads the other voice.  Agreeing voices are
+# honest and pass identical.
+_OUTCOME_VOICE_KEYS = {
+    "outcome", "outcomes", "result", "results", "verdict",
+    "verdicts", "tradeoutcome", "finaloutcome",
+    "traderesult", "finalresult", "closingresult",
+    "tradeverdict", "finalverdict",
+}
+_WIN_WORDS = {
+    "win", "won", "winner", "profit", "profitable", "tp",
+    "takeprofit", "targethit", "success", "successful",
+    "positive", "gain", "gains",
+}
+_LOSS_WORDS = {
+    "loss", "lost", "loser", "sl", "stoploss", "stoppedout",
+    "failure", "failed", "negative", "losing",
+}
+_BE_WORDS = {
+    "breakeven", "be", "scratch", "flat", "neutral", "draw",
+    "tie",
+}
+_ECON_KEYS = {
+    "rmultiple", "rnet", "netr", "totalr", "pnl", "netpnl",
+    "profitloss", "pnlmoney", "netprofit",
+}
+_WRAPPER_KEYS = {
+    "record", "data", "payload", "entry", "trade", "close",
+    "closed", "wrapper",
+}
+
+
+def _voice_polarity(value):
+    if type(value) is not str:
+        return None
+    word = _skeleton(value)
+    if word in _WIN_WORDS:
+        return 1
+    if word in _LOSS_WORDS:
+        return -1
+    if word in _BE_WORDS:
+        return 0
+    return None
+
+
+def _econ_sign(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif type(value) is str and len(value) <= 32:
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(number):
+        return None
+    return (number > 0) - (number < 0)
+
+
+def _dissent_polarities(data):
+    """(voice polarities, economics signs) at the record
+    level and one nested wrapper level."""
+    levels = [data]
+    for key, value in data.items():
+        if _skeleton(key) in _WRAPPER_KEYS \
+                and isinstance(value, dict):
+            levels.append(value)
+    voices, econ = set(), set()
+    for level in levels:
+        for key, value in level.items():
+            skeleton = _skeleton(key)
+            if skeleton in _OUTCOME_VOICE_KEYS \
+                    or skeleton[::-1] in _OUTCOME_VOICE_KEYS:
+                polarity = _voice_polarity(value)
+                if polarity is not None:
+                    voices.add(polarity)
+            elif skeleton in _ECON_KEYS:
+                sign = _econ_sign(value)
+                if sign:
+                    econ.add(sign)
+    return voices, econ
+
+
+def _dissent_error(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    voices, econ = _dissent_polarities(data)
+    if len(voices) > 1:
+        return True
+    return bool(voices and econ and voices != econ)
 
 
 def _key_segments(key: str) -> list:
@@ -214,14 +390,31 @@ def _is_secret_key(key: str) -> bool:
             if nxt not in _TOKEN_META:
                 return True
         elif segment in ("auth", "auths", "bearer", "bearers",
-                         "otp", "totp"):
+                         "otp", "totp", "mfa", "2fa", "pins"):
             return True
-        elif segment == "pin":
-            # pin_bar is an honest pattern fact; only the
-            # credential compound is the secret.
+        elif segment in ("seed", "seeds"):
+            # Seed metadata stays honest; the seed itself and
+            # its compounds are the credential (journal11a).
             nxt = segments[idx + 1] \
                 if idx + 1 < len(segments) else None
-            if nxt in ("code", "number", "value"):
+            if nxt not in ("count", "type", "id", "name",
+                           "version", "index"):
+                return True
+        elif segment == "recovery":
+            # Market recovery_rate stays honest; recovery
+            # phrase/words/key and the bare word are not.
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in ("rate", "ratio", "pct", "percent",
+                           "time", "period", "factor", "count"):
+                return True
+        elif segment == "pin":
+            # pin_bar is an honest pattern fact; every other
+            # pin compound (login_pin, pin_codes, bare pin)
+            # is the credential (journal11a).
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in ("bar", "bars", "candle", "pattern"):
                 return True
     # Separator-free compounds ("mytoken", "mybearer") end in
     # the vocabulary word; tokenizer shapes stay honest.
@@ -245,11 +438,19 @@ _SEQ_TWINS = {
     "seq", "seqs", "sequence", "sequences", "seqno", "seqnum",
     "seqid", "sequenceno", "sequencenumber", "sequenceid",
     "recordseq", "journalseq", "entryseq", "qes", "ecneuqes",
+    # Compound voices (journal11a): seq_value / record_sequence
+    # / seq_counter beside the stamped seq are the same second
+    # voice; reversed compounds fold through the reversed check.
+    "seqvalue", "seqnumber", "seqcounter", "sequencevalue",
+    "sequencecounter", "recordsequence", "journalsequence",
+    "entrysequence", "valueseq",
 }
 
 
 def _is_seq_twin(key: str) -> bool:
-    return _skeleton(key) in _SEQ_TWINS
+    skeleton = _skeleton(key)
+    return skeleton in _SEQ_TWINS \
+        or skeleton[::-1] in _SEQ_TWINS
 
 
 def _lock_exclusive(f, blocking: bool, _msvcrt=None) -> bool:
@@ -828,16 +1029,28 @@ def _dress_number(value):
         return stored if math.isfinite(stored) else None
     if isinstance(value, decimal.Decimal):
         try:
-            stored = float(decimal.Decimal.__str__(value))
-        except (ValueError, OverflowError):
+            exact = decimal.Decimal(
+                decimal.Decimal.__str__(value))
+            stored = float(exact)
+        except (ValueError, OverflowError,
+                decimal.InvalidOperation):
             return None
-        return stored if math.isfinite(stored) else None
+        # Hair boundary (journal11a): a Decimal a hair past
+        # the cap collapsed onto it through float and passed
+        # a bound it truly exceeds.
+        if not math.isfinite(stored) \
+                or decimal.Decimal(repr(stored)) != exact:
+            return None
+        return stored
     if type(value) is fractions.Fraction:
         try:
             stored = value.numerator / value.denominator
         except OverflowError:
             return None
-        return stored if math.isfinite(stored) else None
+        if not math.isfinite(stored) \
+                or fractions.Fraction(repr(stored)) != value:
+            return None
+        return stored
     if type(value).__module__ == "numpy":
         try:
             item = value.item()
@@ -1089,6 +1302,34 @@ def _count_and_check_seq(f) -> int:
             if key != "seq" and _is_seq_twin(key):
                 raise OSError(
                     "journal respelled seq key forged")
+        # Restore shape the writer cannot produce (journal11a):
+        # a plain secret key/value at any depth, nested folded
+        # duplicate twins, or contradictory outcome voices on
+        # disk are forged; appending past them blesses the
+        # leak / win twin as journal history.
+        stack = [rec]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                seen_nested = set()
+                for nkey, nvalue in node.items():
+                    nskeleton = _skeleton(nkey)
+                    if nskeleton in seen_nested:
+                        raise OSError(
+                            "journal duplicate folded key forged")
+                    seen_nested.add(nskeleton)
+                    if _is_secret_key(nkey) \
+                            and nvalue != "[redacted]":
+                        raise OSError(
+                            "journal secret value forged")
+                    stack.append(nvalue)
+            elif isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, str) \
+                    and _secret_value_hit(node):
+                raise OSError("journal secret value forged")
+        if _dissent_error(rec):
+            raise OSError("journal outcome voices contradict")
         if "seq" not in rec:
             return
         seq = rec["seq"]
@@ -1254,7 +1495,14 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         if isinstance(value, bool) or value is None:
             return value
         if isinstance(value, int):
-            return int.__int__(value)
+            exact = int.__int__(value)
+            if abs(exact) >= 10 ** 19:
+                # The restore checker refuses >19-digit ints
+                # as forged; writing one wedged the journal
+                # on the NEXT append (journal11a).
+                raise TypeError(
+                    "journal record int too large")
+            return exact
         if isinstance(value, float):
             stored = float.__float__(value)
             return stored + 0.0 if stored == 0 else stored
@@ -1266,7 +1514,7 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                 value, "utf-8", "surrogatepass").decode(
                 "utf-8", "surrogatepass")
             return ("[redacted]"
-                    if _SECRET_VALUE_RE.search(plain_str)
+                    if _secret_value_hit(plain_str)
                     else plain_str)
         # No unknown object reaches sanitize_finite (journal7a):
         # its float()/item()/isoformat() dispatch ran caller
@@ -1354,19 +1602,52 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             "journal record scalar has no exact JSON form: "
             f"{type(value).__name__}")
 
-    from goldenswing.finite import sanitize_finite
-    from goldenswing.state_io import validate_state_path
-    # Pins snapshotted before callbacks run (journal10a): a
-    # tzinfo/numpy callback flipping the record cap, the
-    # secret checker or the hold registry mid-snapshot wrote
-    # oversized / leaked records and broke re-entrancy.
-    pins_before = (
-        _MAX_RECORD_CHARS, _is_secret_key, _skeleton,
-        _SECRET_VALUE_RE, _is_seq_twin, journal_transaction,
-        _find_hold, _sibling_path, _count_and_check_seq,
-        _open_nofollow, id(_holds), id(_state_lock),
-        id(_skip_state_lock), json, hashlib)
+    # Imported BEFORE the snapshot (journal11a): importing
+    # after let a callback flip finite.sanitize_finite /
+    # state_io.validate_state_path and have the append pick
+    # up the flipped function, injecting a win outcome.
+    from goldenswing import finite as _finite_mod
+    from goldenswing import state_io as _state_mod
+    sanitize_finite = _finite_mod.sanitize_finite
+    validate_state_path = _state_mod.validate_state_path
+
+    def _holds_snapshot():
+        return {k: (id(v[0]), v[1], v[2],
+                    id(v[3]) if v[3] is not None else None, v[4])
+                for k, v in _holds.items()}
+
+    def _pins():
+        # Pins snapshotted before callbacks run (journal10a):
+        # a tzinfo/numpy callback flipping the record cap,
+        # the secret checker or the hold registry mid-snapshot
+        # wrote oversized / leaked records and broke
+        # re-entrancy.  Contents and module attributes too
+        # (journal11a): adding "apikey" to the allow set the
+        # pinned checker reads leaked the NEXT append, and
+        # clearing _holds inside a transaction deadlocked the
+        # nested append flocking against itself.
+        return (
+            _MAX_RECORD_CHARS, _is_secret_key, _skeleton,
+            _SECRET_VALUE_RE, _is_seq_twin, journal_transaction,
+            _find_hold, _sibling_path, _count_and_check_seq,
+            _open_nofollow, id(_holds), id(_state_lock),
+            id(_skip_state_lock), json, hashlib,
+            frozenset(_SECRET_KEY_EXACT),
+            frozenset(_SECRET_KEY_ALLOW),
+            _SECRET_KEY_MARKERS, _TOKEN_META,
+            dict(_CONFUSABLES), dict(_SMALL_CAPS), dict(_LEET),
+            frozenset(_SEQ_TWINS), _SECRET_VALUE_CI_RE,
+            _secret_value_hit, _dissent_error,
+            json.dumps, json.loads, hashlib.sha256,
+            unicodedata.category, unicodedata.normalize,
+            _finite_mod.sanitize_finite,
+            _state_mod.validate_state_path,
+            _holds_snapshot())
+
+    pins_before = _pins()
     _saved_holds = (_holds, _state_lock, _skip_state_lock)
+    _saved_hold_contents = {k: list(v)
+                            for k, v in _holds.items()}
 
     def _restore_pins() -> None:
         # Refusing alone left the flipped cap/checker live
@@ -1377,28 +1658,53 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         global _count_and_check_seq, _open_nofollow
         global _holds, _state_lock, _skip_state_lock
         global json, hashlib
+        global _SECRET_KEY_MARKERS, _TOKEN_META
+        global _SECRET_VALUE_CI_RE
+        global _secret_value_hit, _dissent_error
         (_MAX_RECORD_CHARS, _is_secret_key, _skeleton,
          _SECRET_VALUE_RE, _is_seq_twin, journal_transaction,
          _find_hold, _sibling_path, _count_and_check_seq,
          _open_nofollow, _holds_id, _state_id, _skip_id,
-         json, hashlib) = pins_before
+         json, hashlib, exact_vocab, allow_vocab,
+         _SECRET_KEY_MARKERS, _TOKEN_META, confusables,
+         small_caps, leet, seq_twins, _SECRET_VALUE_CI_RE,
+         _secret_value_hit, _dissent_error, json_dumps,
+         json_loads, hashlib_sha256, uni_category,
+         uni_normalize, sanitize_attr, validate_attr,
+         _holds_snap) = pins_before
         _holds, _state_lock, _skip_state_lock = _saved_holds
+        _holds.clear()
+        _holds.update(_saved_hold_contents)
+        _SECRET_KEY_EXACT.clear()
+        _SECRET_KEY_EXACT.update(exact_vocab)
+        _SECRET_KEY_ALLOW.clear()
+        _SECRET_KEY_ALLOW.update(allow_vocab)
+        _CONFUSABLES.clear()
+        _CONFUSABLES.update(confusables)
+        _SMALL_CAPS.clear()
+        _SMALL_CAPS.update(small_caps)
+        _LEET.clear()
+        _LEET.update(leet)
+        _SEQ_TWINS.clear()
+        _SEQ_TWINS.update(seq_twins)
+        json.dumps, json.loads = json_dumps, json_loads
+        hashlib.sha256 = hashlib_sha256
+        unicodedata.category = uni_category
+        unicodedata.normalize = uni_normalize
+        _finite_mod.sanitize_finite = sanitize_attr
+        _state_mod.validate_state_path = validate_attr
 
     try:
         snapshot = thaw(plain(record, 0, frozenset()))
     except BaseException:
         _restore_pins()
         raise
-    pins_now = (
-        _MAX_RECORD_CHARS, _is_secret_key, _skeleton,
-        _SECRET_VALUE_RE, _is_seq_twin, journal_transaction,
-        _find_hold, _sibling_path, _count_and_check_seq,
-        _open_nofollow, id(_holds), id(_state_lock),
-        id(_skip_state_lock), json, hashlib)
-    if pins_now != pins_before:
+    if _pins() != pins_before:
         _restore_pins()
         raise TypeError(
             "journal pins changed during record snapshot")
+    if _dissent_error(snapshot):
+        raise TypeError("record outcome voices contradict")
     journal_path = os.path.realpath(str(validate_state_path(
         journal_path, what="journal path")))
 

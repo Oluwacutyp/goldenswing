@@ -9,10 +9,12 @@ numbers are the audited ones, not a side counter's.
 from __future__ import annotations
 
 import functools
+import html as _html
 import math
 import re
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import unquote as _unquote
 
 from ..live.market_hours import trading_day
 from ..live.preflight import (
@@ -87,6 +89,11 @@ _SMALL_CAPS = str.maketrans({
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
     "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
     "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᵃ": "a", "ᵇ": "b", "ᶜ": "c", "ᵈ": "d", "ᵉ": "e",
+    "ᶠ": "f", "ᵍ": "g", "ʰ": "h", "ⁱ": "i", "ʲ": "j",
+    "ᵏ": "k", "ˡ": "l", "ᵐ": "m", "ⁿ": "n", "ᵒ": "o",
+    "ᵖ": "p", "ʳ": "r", "ˢ": "s", "ᵗ": "t", "ᵘ": "u",
+    "ᵛ": "v", "ʷ": "w", "ˣ": "x", "ʸ": "y", "ᶻ": "z",
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
@@ -108,7 +115,13 @@ def _vocab_cached(stored: str) -> frozenset:
 
 
 def _vocab_uncached(stored: str) -> set:
-    text = _canon(stored.translate(
+    decoded = stored  # percent/entity, double-encoded too
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(decoded))
+        if nxt == decoded:
+            break
+        decoded = nxt
+    text = _canon(decoded.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
     for variant in (text, text.replace("l", "i"),
@@ -147,7 +160,7 @@ def _redact_secrets(text: str) -> str:
             re.sub(r"[^a-z0-9]", "", _canon(
                 words[i + 1]).translate(_LEET))
             if i + 1 < len(words) else "")
-        _parts = re.split(r"[—–/|]+", words[i])
+        _parts = re.split(r"[—–/|;,.()\[\]{}<>]+", words[i])
         if len(_parts) > 1 and _parts[0] and _parts[1] \
                 and _vocab(_parts[0].rstrip(":=_")) & \
                 _secret_vocab:
@@ -157,6 +170,9 @@ def _redact_secrets(text: str) -> str:
         _hit = squash in _SECRET_WORDS \
             or bool(_vocab(words[i].rstrip(":=_"))
                     & _secret_vocab)
+        if words[i][-1:] in (",", ".") and \
+                not re.search(r"[:=;()\[\]]", words[i]):
+            _hit = False  # prose punctuation, no value
         _pair_hit = pair in _SECRET_WORDS \
             or pair.rstrip("s") in _secret_vocab
         if _hit or _pair_hit:
@@ -264,7 +280,7 @@ def _canon_id(aid: str) -> str:
     # "5" counted one close three times into the net).
     folded = _canon(aid).translate(_ID_CONFUSABLES)
     # Separator dress (jrnl10b): "a-1"/"a_1" is alert a1.
-    folded = re.sub(r"[-_./\\]+", "", folded)
+    folded = re.sub(r"[^a-z0-9]+", "", folded)
     folded = re.sub(r"([a-z])0+([0-9])", r"\1\2", folded)
     return "".join(
         ch for ch in folded
@@ -294,6 +310,77 @@ def _ts_of(rec: dict):
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed
     return None
+
+
+_VERDICT_KEYS = {"outcome", "result", "status", "state",
+                 "verdict", "grade", "classification",
+                 "judgement", "judgment", "call", "rating",
+                 "assessment"}
+_WIN_VOCAB = {"win", "won", "winner", "profit", "gain",
+              "green", "pass", "passed", "success"}
+_LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
+               "red", "defeat", "fail", "failed", "failure"}
+_FOREIGN_POP = {"backtest", "backtested", "simulated",
+                "simulation", "replay", "hypothetical",
+                "warmup", "offline", "historical"}
+
+
+def _population_of(rec: dict):
+    for key, value in rec.items():
+        if isinstance(key, str) and isinstance(value, str) \
+                and _vocab(key) & {"source", "mode",
+                                   "environment",
+                                   "population", "origin",
+                                   "venue", "book"}:
+            voc = _vocab(value)
+            if voc & _FOREIGN_POP:
+                return "foreign"
+            for cat in ("live", "real", "paper", "demo"):
+                if cat in voc:
+                    return "live" if cat == "real" else cat
+    return None
+
+
+def _claim_bad(mapping: dict, sign) -> bool:
+    """Verdict/population/foreign claim in one mapping
+    (jrnl11b), top-level or nested wrapper alike."""
+    if _population_of(mapping) == "foreign":
+        return True
+    for key, value in mapping.items():
+        if not isinstance(key, str):
+            continue
+        voc = _vocab(key)
+        if voc & {"backtest", "simulated", "simulation",
+                  "replay", "hypothetical"} \
+                and _flagged(value):
+            return True
+        if voc & {"currency", "ccy", "denomination"} \
+                and value not in (None, "") and not (
+                isinstance(value, str) and str.__str__(
+                    value).strip().upper() == "USD"):
+            return True
+        if (voc & {"quoted"} or key == "money") \
+                and _vocab(value) & {
+                    "cent", "cents", "jpy", "eur", "gbp",
+                    "ngn"}:
+            return True
+        if voc & {"multiplier", "fx", "conversion"} \
+                and value is not None:
+            num = _fin(value)
+            if num is None or num != 1.0:
+                return True
+        if voc & _VERDICT_KEYS and isinstance(value, str):
+            declared = _vocab(value)
+            if declared & {"unknown", "unbooked", "void",
+                           "cancelled", "canceled",
+                           "pending", "open", "opened",
+                           "unclosed"}:
+                return True
+            if sign is not None and (
+                    declared & _WIN_VOCAB and sign < 0
+                    or declared & _LOSS_VOCAB and sign > 0):
+                return True
+    return False
 
 
 def _unbooked_close(rec: dict) -> bool:
@@ -390,6 +477,27 @@ def _unbooked_close(rec: dict) -> bool:
         if _vocab(rec.get(_key)) & {
                 "cent", "cents", "jpy", "eur", "gbp", "ngn"}:
             return True
+    _sign = _pnl_main if _pnl_main is not None \
+        and abs(_pnl_main) >= 0.005 else None
+    if _claim_bad(rec, _sign):
+        return True
+    _stack = [v for v in rec.values()
+              if isinstance(v, (dict, list, tuple))]
+    _seen = 0
+    while _stack:
+        _seen += 1
+        if _seen > 10000:
+            return True
+        _cur = _stack.pop()
+        if isinstance(_cur, dict):
+            if _claim_bad(dict(_cur), _sign):
+                return True
+            _stack.extend(v for v in dict(_cur).values()
+                          if isinstance(
+                              v, (dict, list, tuple)))
+        else:
+            _stack.extend(v for v in _cur if isinstance(
+                v, (dict, list, tuple)))
     outcome = exact_str(rec.get("outcome"))
     pnl = _fin(rec.get("pnl_money"))
     if pnl is not None and abs(pnl) >= 0.005:
@@ -474,7 +582,24 @@ def build_daily_summary(*, day: str | None = None,
         for _field in ("type", "alert_id"):
             if isinstance(exact_rec.get(_field), str):
                 exact_rec[_field] = exact_str(exact_rec[_field])
-        return exact_rec
+
+        def _deep(value, depth=0):
+            # Nested wrapper frozen as yielded (jrnl11b
+            # TOCTOU): a later yield mutating detail.verdict
+            # rewrote the first close's dissent.
+            if depth > 8:
+                return None
+            if isinstance(value, dict):
+                return {exact_str(k) if isinstance(k, str)
+                        else k: _deep(v, depth + 1)
+                        for k, v in dict.items(value)}
+            if isinstance(value, (list, tuple)):
+                return [_deep(v, depth + 1) for v in value]
+            if isinstance(value, str):
+                return exact_str(value)
+            return value
+
+        return {k: _deep(v) for k, v in exact_rec.items()}
 
     if records is None or isinstance(records, (str, bytes, dict)):
         record_list = []
@@ -615,10 +740,18 @@ def build_daily_summary(*, day: str | None = None,
                     _hex = re.fullmatch(
                         r"0[xX]([0-9a-fA-F]{1,16})",
                         _ticket_text)
+                    _bin = re.fullmatch(
+                        r"0[bB]([01]{1,60})", _ticket_text)
+                    _oct = re.fullmatch(
+                        r"0[oO]([0-7]{1,20})", _ticket_text)
                     if _sci:
                         ticket = int(_sci.group(1))
                     elif _hex:
                         ticket = int(_hex.group(1), 16)
+                    elif _bin:
+                        ticket = int(_bin.group(1), 2)
+                    elif _oct:
+                        ticket = int(_oct.group(1), 8)
             elif type(ticket) is float \
                     and math.isfinite(ticket) \
                     and ticket.is_integer() \
@@ -734,6 +867,12 @@ def build_daily_summary(*, day: str | None = None,
              or _contradiction_fields(r)
              or _unbooked_close(r))
         and (_day_of(r) == day or _day_of(r) is None))
+    _pops = {c for c in (_population_of(r) for r in todays
+                         if type(r) is dict
+                         and r.get("type") == "close")
+             if c and c != "foreign"}
+    if len(_pops) > 1:
+        needs_review += 1  # mixed books pooled (jrnl11b)
     opens = [r for r in todays if r.get("type") == "open"]
     closes = [r for r in todays if r.get("type") == "close"]
     skips = [r for r in todays if r.get("type") == "skip"]

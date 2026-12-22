@@ -29,6 +29,7 @@ Rules (all enforced here, nowhere else):
 """
 from __future__ import annotations
 
+import base64
 import copy
 import datetime
 import decimal
@@ -235,7 +236,7 @@ def _has_confusable(text: str) -> bool:
 
 
 def _decode_encoded(text: str) -> str:
-    """One pass of percent/HTML/escape decoding, for identity
+    """Percent/HTML/escape decoding, repeated, for identity
     comparison only: "%6bey" and "&#107;ey" name "key" to any
     downstream decoder (journal8a)."""
     def pct(m):
@@ -247,12 +248,28 @@ def _decode_encoded(text: str) -> str:
                        else int(body))
         except (ValueError, OverflowError):
             return m.group(0)
-    text = re.sub(r"%[0-9a-fA-F]{2}", pct, text)
-    text = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, text)
-    text = re.sub(r"\\u([0-9a-fA-F]{4})",
-                  lambda m: chr(int(m.group(1), 16)), text)
-    text = re.sub(r"\\x([0-9a-fA-F]{2})",
-                  lambda m: chr(int(m.group(1), 16)), text)
+    # Repeated passes (journal11a): a double/triple-encoded
+    # twin ("%2561pi_key", "&amp;#97;pi_key") decodes to the
+    # exact field downstream, while one pass left it a second
+    # identity beside the honest field.  Bounded; every pass
+    # that changes the text shortens it.
+    for _ in range(8):
+        if "%" not in text and "&" not in text \
+                and "\\" not in text:
+            break
+        decoded = text.replace("&amp;", "&").replace(
+            "&AMP;", "&")
+        decoded = re.sub(r"%[0-9a-fA-F]{2}", pct, decoded)
+        decoded = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, decoded)
+        decoded = re.sub(r"\\u([0-9a-fA-F]{4})",
+                         lambda m: chr(int(m.group(1), 16)),
+                         decoded)
+        decoded = re.sub(r"\\x([0-9a-fA-F]{2})",
+                         lambda m: chr(int(m.group(1), 16)),
+                         decoded)
+        if decoded == text:
+            break
+        text = decoded
     return text
 
 
@@ -275,6 +292,7 @@ _SECRET_KEY_EXACT = {
     "fencingtoken", "authorization", "credential", "credentials",
     "clientsecret", "sessionkey", "encryptionkey", "signingkey",
     "secretkey", "sharedsecret", "jwt", "cookie", "setcookie",
+    "seed", "pin", "recovery", "keyphrase",
 }
 # Compound shapes (journal9a): "api_key_value", "bearer_token"
 # and "client_secret_value" carry the secret marker mid-key,
@@ -293,7 +311,17 @@ _SECRET_KEY_MARKERS = (
     "signingkey", "encryptionkey", "sessionkey", "secretkey",
     "masterkey", "accesskey", "sharedkey", "hmackey",
     "recoverycode", "backupcode", "authcode",
-    "verificationcode", "logincode")
+    "verificationcode", "logincode",
+    # Plain-English synonyms (journal11a): seed / recovery /
+    # backup phrase and word compounds, key-phrase, and the
+    # sms/security/access/mfa code family carried plain values
+    # beside the exact fields they twin.
+    "recoveryphrase", "recoverywords", "recoverykey",
+    "backupphrase", "backupwords", "restorephrase",
+    "keyphrase", "privatewords", "seedwords", "seedvalue",
+    "pinvalue", "securitycode", "accesscode", "smscode",
+    "mfacode", "twofactorcode", "walletseed", "masterseed",
+    "privateseed")
 _SECRET_KEY_ALLOW = {
     "tokenversion", "tokencount", "tokentype", "tokenid",
     "tokenname", "secretnote", "passwordhint",
@@ -313,6 +341,154 @@ _SECRET_VALUE_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
     r"|://[^/\s:@]+:[^/\s@]+@"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+# Lowercase bearer/basic with a credential-shaped token
+# (journal11a): "bearer <token>" rode raw while the
+# capitalized spelling redacted; honest "basic structure"
+# prose (short, digit-free next word) stays.
+_SECRET_VALUE_CI_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+(?=\S{12,})"
+    r"(?=\S*[\d\-_./+=])\S+")
+
+
+def _secret_value_hit(text: str) -> bool:
+    """Secret VALUE dress (journal11a): percent/entity
+    encoded, small-caps/homoglyph, reversed bearer/basic,
+    and whole-string base64/hex encodings of a secret shape
+    are the secret, not a spelling variant of a note."""
+    decoded = _decode_encoded(text)
+    if decoded.isascii():
+        folded = decoded
+    else:
+        folded = "".join(
+            _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+            for c in unicodedata.normalize("NFKC", decoded))
+    variants = {text, decoded, folded}
+    stripped = text.strip()
+    if 16 <= len(stripped) <= 8192:
+        if len(stripped) % 4 == 0 and re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", stripped):
+            try:
+                variants.add(base64.b64decode(
+                    stripped, validate=True).decode("latin-1"))
+            except Exception:  # noqa: BLE001, S110 — not base64 dress
+                pass
+        if len(stripped) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", stripped):
+            try:
+                variants.add(bytes.fromhex(
+                    stripped).decode("latin-1"))
+            except Exception:  # noqa: BLE001, S110 — not hex dress
+                pass
+    if any(_SECRET_VALUE_RE.search(v)
+           or _SECRET_VALUE_CI_RE.search(v) for v in variants):
+        return True
+    # Reversed dress: only the bearer/basic shape reversed is
+    # unambiguous enough to refuse on.
+    return any(
+        re.search(r"(?:Bearer|Basic)\s+\S+", v)
+        or _SECRET_VALUE_CI_RE.search(v)
+        for v in (decoded[::-1], folded[::-1]))
+
+
+
+# Outcome-voice dissent (journal11a): outcome/result/verdict
+# synonyms, plurals, compounds and reversed spellings beside
+# the exact field are second voices for the same verdict; a
+# win twin beside an honest loss (or signed economics
+# contradicting the voice) mints a win / hides a loss in any
+# fold that reads the other voice.  Agreeing voices are
+# honest and pass identical.
+_OUTCOME_VOICE_KEYS = {
+    "outcome", "outcomes", "result", "results", "verdict",
+    "verdicts", "tradeoutcome", "finaloutcome",
+    "traderesult", "finalresult", "closingresult",
+    "tradeverdict", "finalverdict",
+}
+_WIN_WORDS = {
+    "win", "won", "winner", "profit", "profitable", "tp",
+    "takeprofit", "targethit", "success", "successful",
+    "positive", "gain", "gains",
+}
+_LOSS_WORDS = {
+    "loss", "lost", "loser", "sl", "stoploss", "stoppedout",
+    "failure", "failed", "negative", "losing",
+}
+_BE_WORDS = {
+    "breakeven", "be", "scratch", "flat", "neutral", "draw",
+    "tie",
+}
+_ECON_KEYS = {
+    "rmultiple", "rnet", "netr", "totalr", "pnl", "netpnl",
+    "profitloss", "pnlmoney", "netprofit",
+}
+_WRAPPER_KEYS = {
+    "record", "data", "payload", "entry", "trade", "close",
+    "closed", "wrapper",
+}
+
+
+def _voice_polarity(value):
+    if type(value) is not str:
+        return None
+    word = _skeleton(value)
+    if word in _WIN_WORDS:
+        return 1
+    if word in _LOSS_WORDS:
+        return -1
+    if word in _BE_WORDS:
+        return 0
+    return None
+
+
+def _econ_sign(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif type(value) is str and len(value) <= 32:
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(number):
+        return None
+    return (number > 0) - (number < 0)
+
+
+def _dissent_polarities(data):
+    """(voice polarities, economics signs) at the record
+    level and one nested wrapper level."""
+    levels = [data]
+    for key, value in data.items():
+        if _skeleton(key) in _WRAPPER_KEYS \
+                and isinstance(value, dict):
+            levels.append(value)
+    voices, econ = set(), set()
+    for level in levels:
+        for key, value in level.items():
+            skeleton = _skeleton(key)
+            if skeleton in _OUTCOME_VOICE_KEYS \
+                    or skeleton[::-1] in _OUTCOME_VOICE_KEYS:
+                polarity = _voice_polarity(value)
+                if polarity is not None:
+                    voices.add(polarity)
+            elif skeleton in _ECON_KEYS:
+                sign = _econ_sign(value)
+                if sign:
+                    econ.add(sign)
+    return voices, econ
+
+
+def _dissent_error(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    voices, econ = _dissent_polarities(data)
+    if len(voices) > 1:
+        return True
+    return bool(voices and econ and voices != econ)
 
 
 def _key_segments(key: str) -> list:
@@ -356,14 +532,31 @@ def _is_secret_key(key: str) -> bool:
             if nxt not in _TOKEN_META:
                 return True
         elif segment in ("auth", "auths", "bearer", "bearers",
-                         "otp", "totp"):
+                         "otp", "totp", "mfa", "2fa", "pins"):
             return True
-        elif segment == "pin":
-            # pin_bar is an honest pattern fact; only the
-            # credential compound is the secret.
+        elif segment in ("seed", "seeds"):
+            # Seed metadata stays honest; the seed itself and
+            # its compounds are the credential (journal11a).
             nxt = segments[idx + 1] \
                 if idx + 1 < len(segments) else None
-            if nxt in ("code", "number", "value"):
+            if nxt not in ("count", "type", "id", "name",
+                           "version", "index"):
+                return True
+        elif segment == "recovery":
+            # Market recovery_rate stays honest; recovery
+            # phrase/words/key and the bare word are not.
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in ("rate", "ratio", "pct", "percent",
+                           "time", "period", "factor", "count"):
+                return True
+        elif segment == "pin":
+            # pin_bar is an honest pattern fact; every other
+            # pin compound (login_pin, pin_codes, bare pin)
+            # is the credential (journal11a).
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in ("bar", "bars", "candle", "pattern"):
                 return True
     # Separator-free compounds ("mytoken", "mybearer") end in
     # the vocabulary word; tokenizer shapes stay honest.
@@ -378,7 +571,7 @@ def _is_secret_key(key: str) -> bool:
 
 
 def _redact_secret_value(text: str) -> str:
-    return "[redacted]" if _SECRET_VALUE_RE.search(text) else text
+    return "[redacted]" if _secret_value_hit(text) else text
 
 def _check_leader_id(leader_id) -> str:
     # A surrogate leader_id passed construction then crashed
@@ -733,6 +926,11 @@ def _parse_payload(raw: bytes) -> dict:
     except (TypeError, ValueError, RecursionError) as exc:
         raise CorruptionError(
             f"frame payload unhashable: {exc}") from exc
+    if _dissent_error(payload["data"]):
+        # A forged frame whose voices contradict mints the
+        # win twin in every fold that reads it (journal11a).
+        raise CorruptionError(
+            "frame data voices contradict")
     if payload.get("payload_hash") != actual_hash:
         raise CorruptionError(
             "frame payload_hash does not match its data")
@@ -1283,16 +1481,39 @@ class DeterministicJournal:
             encode_frame, fsync_dir, validate_state_path,
             json, hashlib, hmac,
             id(self._frames),
+            # Payload/offset too (journal11a): rewriting a
+            # committed frame's payload in memory forged the
+            # record frames() hands out while seq/chain pins
+            # stayed clean and verify() read the honest disk.
             tuple((f["seq"], f["chain"], f["epoch"], f["term"],
-                   f["token_version"]) for f in self._frames),
+                   f["token_version"], f["payload"],
+                   f["offset"]) for f in self._frames),
             id(self._idempotency),
             tuple(sorted(
-                (k, v["seq"], v["payload_hash"])
+                (k, v["seq"], v["payload_hash"],
+                 copy.deepcopy(v["payload"]))
                 for k, v in self._idempotency.items())),
             self._file_size, self._fingerprint,
             self._tail_bytes, self._content_hasher.digest(),
             self._dir_identity, self._pinned_path,
-            id(self._lock))
+            id(self._lock),
+            # Vocabulary CONTENTS and module function
+            # attributes (journal11a): the checker identity
+            # was pinned while a callback added "apikey" to
+            # the allow set it reads, or flipped json.dumps
+            # on the pinned module, and item 2 leaked / a
+            # frame with a lying payload_hash was written.
+            frozenset(_SECRET_KEY_EXACT),
+            frozenset(_SECRET_KEY_ALLOW),
+            _SECRET_KEY_MARKERS, _TOKEN_META,
+            dict(_CONFUSABLES), dict(_SMALL_CAPS), dict(_LEET),
+            _SECRET_VALUE_RE, _SECRET_VALUE_CI_RE, _ENCODED_RE,
+            _secret_value_hit, _dissent_error,
+            json.dumps, json.loads, hashlib.sha256,
+            hmac.compare_digest, hmac.new,
+            unicodedata.normalize, unicodedata.category,
+            copy.deepcopy,
+            dict(_path_locks), dict(_inode_locks))
 
     def _check_pins(self, pins_before) -> None:
         try:
@@ -1313,11 +1534,41 @@ class DeterministicJournal:
         global _canonical_key, _snapshot_data, payload_hash
         global encode_frame, fsync_dir, validate_state_path
         global json, hashlib, hmac
+        global _SECRET_KEY_MARKERS, _TOKEN_META
+        global _SECRET_VALUE_RE, _SECRET_VALUE_CI_RE
+        global _ENCODED_RE, _secret_value_hit, _dissent_error
         (MAGIC, _HEADER, _MAX_PAYLOAD, _ZERO_CHAIN, _CRC_LEN,
          _CHAIN_LEN, _is_secret_key, _skeleton, _canonical_key,
          _snapshot_data, payload_hash, encode_frame, fsync_dir,
          validate_state_path, json, hashlib,
          hmac) = pins_before[:17]
+        (exact_vocab, allow_vocab, _SECRET_KEY_MARKERS,
+         _TOKEN_META, confusables, small_caps, leet,
+         _SECRET_VALUE_RE, _SECRET_VALUE_CI_RE, _ENCODED_RE,
+         _secret_value_hit, _dissent_error, json_dumps,
+         json_loads, hashlib_sha256, hmac_compare, hmac_new,
+         uni_normalize, uni_category, copy_deepcopy,
+         path_locks, inode_locks) = pins_before[28:]
+        _SECRET_KEY_EXACT.clear()
+        _SECRET_KEY_EXACT.update(exact_vocab)
+        _SECRET_KEY_ALLOW.clear()
+        _SECRET_KEY_ALLOW.update(allow_vocab)
+        _CONFUSABLES.clear()
+        _CONFUSABLES.update(confusables)
+        _SMALL_CAPS.clear()
+        _SMALL_CAPS.update(small_caps)
+        _LEET.clear()
+        _LEET.update(leet)
+        _path_locks.clear()
+        _path_locks.update(path_locks)
+        _inode_locks.clear()
+        _inode_locks.update(inode_locks)
+        json.dumps, json.loads = json_dumps, json_loads
+        hashlib.sha256 = hashlib_sha256
+        hmac.compare_digest, hmac.new = hmac_compare, hmac_new
+        unicodedata.normalize = uni_normalize
+        unicodedata.category = uni_category
+        copy.deepcopy = copy_deepcopy
         (frames_obj, frames_copy, idem_obj, idem_copy,
          head_chain, file_size, fingerprint, tail_bytes,
          hasher, poisoned, dir_identity, pinned_path, path,
@@ -1430,6 +1681,9 @@ class DeterministicJournal:
                 # stored values, or the frame's payload_hash lies
                 # about its data.
                 item["data"] = _snapshot_data(item["data"])
+                if _dissent_error(item["data"]):
+                    raise TypeError(
+                        "record outcome voices contradict")
                 key = item.get("idempotency_key")
                 if key is not None:
                     item["idempotency_key"] = _canonical_key(key)

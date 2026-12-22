@@ -12,6 +12,7 @@ import collections
 import decimal
 import fractions
 import functools
+import html as _html
 import json
 import math
 import re
@@ -20,6 +21,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
+from urllib.parse import unquote as _unquote
 
 from ..live.preflight import (
     _canon,
@@ -112,6 +114,11 @@ _SMALL_CAPS = str.maketrans({
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
     "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
     "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᵃ": "a", "ᵇ": "b", "ᶜ": "c", "ᵈ": "d", "ᵉ": "e",
+    "ᶠ": "f", "ᵍ": "g", "ʰ": "h", "ⁱ": "i", "ʲ": "j",
+    "ᵏ": "k", "ˡ": "l", "ᵐ": "m", "ⁿ": "n", "ᵒ": "o",
+    "ᵖ": "p", "ʳ": "r", "ˢ": "s", "ᵗ": "t", "ᵘ": "u",
+    "ᵛ": "v", "ʷ": "w", "ˣ": "x", "ʸ": "y", "ᶻ": "z",
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
@@ -134,7 +141,16 @@ def _vocab_cached(stored: str) -> frozenset:
 
 
 def _vocab_uncached(stored: str) -> set:
-    text = _canon(stored.translate(
+    # Percent/entity dress, incl. double-encoded (jrnl11b:
+    # "%76erdict" / "%2576erdict" / "verdict"="%6coss" were
+    # new fields/values beside the exact claim).
+    decoded = stored
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(decoded))
+        if nxt == decoded:
+            break
+        decoded = nxt
+    text = _canon(decoded.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
     for variant in (text, text.replace("l", "i"),
@@ -152,10 +168,55 @@ def _vocab_uncached(stored: str) -> set:
 
 
 _WIN_VOCAB = {"win", "won", "winner", "profit", "profitable",
-              "gain", "green", "victory", "positive"}
+              "gain", "green", "victory", "positive",
+              "pass", "passed", "success", "successful"}
 _LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
                "red", "defeat", "defeated", "wiped",
-               "negative", "down"}
+               "negative", "down", "fail", "failed",
+               "failure", "unsuccessful"}
+_VERDICT_KEYS = {"outcome", "result", "status", "state",
+                 "verdict", "grade", "classification",
+                 "judgement", "judgment", "call", "rating",
+                 "assessment"}
+_FOREIGN_POP = {"backtest", "backtested", "simulated",
+                "simulation", "replay", "hypothetical",
+                "warmup", "offline", "historical"}
+_POP_KEYS = {"source", "mode", "environment", "population",
+             "origin", "venue", "book"}
+
+
+def _population_of(row: dict):
+    """Declared population category or None (jrnl11b):
+    live/paper/demo/backtest are different books; pooling
+    them mints a sample no single book earned."""
+    for key, value in row.items():
+        if not isinstance(key, str) or not isinstance(
+                value, str):
+            continue
+        if _vocab(key) & _POP_KEYS or _vocab(key) & {
+                "account"} and _vocab(key) & {
+                "type", "kind", "mode"}:
+            voc = _vocab(value)
+            if voc & _FOREIGN_POP:
+                return "foreign"
+            for cat in ("live", "real", "paper", "demo"):
+                if cat in voc:
+                    return "live" if cat == "real" else cat
+    return None
+
+
+def _foreign_population(row: dict) -> bool:
+    if "oos_trades" in row:
+        return False  # measured-OOS provenance is backtest
+    if _population_of(row) == "foreign":
+        return True
+    for key, value in row.items():
+        if isinstance(key, str) and _vocab(key) & {
+                "backtest", "simulated", "simulation",
+                "replay", "hypothetical"} \
+                and _flagged_value(value):
+            return True
+    return False
 
 
 def _foreign_money(row: dict) -> bool:
@@ -177,6 +238,28 @@ def _foreign_money(row: dict) -> bool:
         if key.endswith("scale") and value is not None \
                 and value not in (1, 1.0):
             return True
+    # Synonym keys (jrnl11b): denomination/ccy/quoted_in/
+    # price_currency and multiplier/fx/conversion dress
+    # graded foreign-scale money as USD.
+    for key, value in row.items():
+        if not isinstance(key, str) or value is None \
+                or value == "":
+            continue
+        voc = _vocab(key)
+        if voc & {"currency", "ccy", "denomination"} \
+                and key != "currency" and not (
+                isinstance(value, str) and str.__str__(
+                    value).strip().upper() == "USD"):
+            return True
+        if (voc & {"quoted"} or key == "money") \
+                and _vocab(value) & {
+                    "cent", "cents", "jpy", "eur", "gbp",
+                    "ngn", "micro", "mini"}:
+            return True
+        if voc & {"multiplier", "fx", "conversion"}:
+            num = _finite(value)
+            if num is None or num != 1.0:
+                return True
     return False
 
 
@@ -236,7 +319,7 @@ def _redact_secrets(text: str) -> str:
             re.sub(r"[^a-z0-9]", "", _canon(
                 words[i + 1]).translate(_LEET))
             if i + 1 < len(words) else "")
-        _parts = re.split(r"[—–/|]+", words[i])
+        _parts = re.split(r"[—–/|;,.()\[\]{}<>]+", words[i])
         if len(_parts) > 1 and _parts[0] and _parts[1] \
                 and _vocab(_parts[0].rstrip(":=_")) & \
                 _secret_vocab:
@@ -246,6 +329,9 @@ def _redact_secrets(text: str) -> str:
         _hit = squash in _SECRET_WORDS \
             or bool(_vocab(words[i].rstrip(":=_"))
                     & _secret_vocab)
+        if words[i][-1:] in (",", ".") and \
+                not re.search(r"[:=;()\[\]]", words[i]):
+            _hit = False  # prose punctuation, no value
         _pair_hit = pair in _SECRET_WORDS \
             or pair.rstrip("s") in _secret_vocab
         if _hit or _pair_hit:
@@ -320,7 +406,24 @@ def _finite(value) -> float | None:
             if isinstance(value, int) else float(value)
     except OverflowError:      # 10**400 is absent, never a crash
         return None
-    return v if math.isfinite(v) else None
+    if not math.isfinite(v):
+        return None
+    if type(value) in (decimal.Decimal, fractions.Fraction) \
+            and v != 0.0:
+        # Hair dress (jrnl11b): exact Decimal/Fraction just
+        # under the 0.005 win floor floated to exactly
+        # 0.005 and minted a win.  Step one ulp toward the
+        # exact value so thresholds judge the exact side.
+        exact = fractions.Fraction(value)
+        approx = fractions.Fraction(v)
+        if exact == fractions.Fraction(
+                decimal.Decimal(repr(v))):
+            pass  # exact decimal the float spells (0.005)
+        elif exact < approx:
+            v = math.nextafter(v, -math.inf)
+        elif exact > approx:
+            v = math.nextafter(v, math.inf)
+    return v
 
 
 #: Rendered magnitudes past this are corrupt, not numbers:
@@ -443,6 +546,33 @@ def _unbooked_row(row: dict) -> bool:
                     and abs(_pnl_main) >= 0.005
                     and (_twin > 0) != (_pnl_main > 0)):
                 return True
+    # Verdict synonym fields (jrnl11b): verdict/grade/
+    # classification/call beside exact outcome, in plural/
+    # reversed/small-caps/double-encoded dress, declaring
+    # the opposite result — unproven, never green.
+    if _foreign_population(row):
+        return True
+    _pnl_sign = _pnl_main if _pnl_main is not None \
+        and abs(_pnl_main) >= 0.005 else None
+    for _k, _v in row.items():
+        if not isinstance(_k, str) or not isinstance(
+                _v, (str, bytes, bytearray)):
+            continue
+        if not (_vocab(_k) & _VERDICT_KEYS):
+            continue
+        _declared = _vocab(
+            bytes(_v).decode("utf-8", "replace")
+            if isinstance(_v, (bytes, bytearray)) else _v)
+        if _declared & {"unknown", "unbooked", "void",
+                        "cancelled", "canceled", "pending",
+                        "open", "opened", "unclosed"}:
+            return True
+        _sign = _r_main if _r_main is not None \
+            and abs(_r_main) >= 0.005 else _pnl_sign
+        if _sign is not None and (
+                _declared & _WIN_VOCAB and _sign < 0
+                or _declared & _LOSS_VOCAB and _sign > 0):
+            return True
     for _key in ("outcome", "result", "status", "state"):
         _declared = _vocab(row.get(_key))
         if _r_main is not None and abs(_r_main) >= 0.005 \
@@ -528,8 +658,39 @@ def _unbooked_row(row: dict) -> bool:
                 _cur = _stack.pop()
                 if isinstance(_cur, dict) or type(
                         _cur) is MappingProxyType:
+                    # Nested wrapper claims (jrnl11b):
+                    # {"detail": {"verdict": "loss"}} /
+                    # currency / source dissent is a second
+                    # read of the trade.
+                    if _foreign_money(dict(_cur)) or \
+                            _foreign_population(dict(_cur)):
+                        return True
                     for _nk, _nv in dict.items(
                             dict(_cur)):
+                        if isinstance(_nk, str) \
+                                and isinstance(_nv, str) \
+                                and _vocab(_nk) & \
+                                _VERDICT_KEYS:
+                            _decl = _vocab(_nv)
+                            _sign = _r_main if \
+                                _r_main is not None and \
+                                abs(_r_main) >= 0.005 else \
+                                _pnl_main if _pnl_main \
+                                is not None and abs(
+                                    _pnl_main) >= 0.005 \
+                                else None
+                            if _decl & {
+                                    "unknown", "unbooked",
+                                    "void", "cancelled",
+                                    "canceled", "pending",
+                                    "open", "opened",
+                                    "unclosed"} or (
+                                    _sign is not None and (
+                                        _decl & _WIN_VOCAB
+                                        and _sign < 0
+                                        or _decl & _LOSS_VOCAB
+                                        and _sign > 0)):
+                                return True
                         if _nk == "r_net" and _nv is not None:
                             _twin = _finite(_nv)
                             if _twin is None or (
@@ -593,6 +754,34 @@ def _evil_flag(value) -> bool:
     return False
 
 
+def _deep_plain(value, depth=0):
+    """Bounded plain deep copy (jrnl11b TOCTOU): a nested
+    wrapper shared with the caller could be mutated after
+    the snapshot judged it."""
+    if depth > 8:
+        return None
+    if isinstance(value, dict) or type(
+            value) is MappingProxyType:
+        return {str.__str__(k): _deep_plain(v, depth + 1)
+                for k, v in dict.items(dict(value))
+                if isinstance(k, str)}
+    if isinstance(value, (list, tuple)):
+        items = list.__getitem__(value, slice(None)) \
+            if isinstance(value, list) else \
+            tuple.__getitem__(value, slice(None))
+        return [_deep_plain(v, depth + 1) for v in items]
+    if isinstance(value, (set, frozenset)):
+        return [_deep_plain(v, depth + 1) for v in value]
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    if isinstance(value, int) and not isinstance(
+            value, bool):
+        return int.__int__(value)
+    return value
+
+
 def _dict_rows(rows) -> list[dict]:
     """Trade rows only — a junk entry is not a trade and must
     not inflate the count or render as one.  A dict subclass
@@ -640,7 +829,7 @@ def _dict_rows(rows) -> list[dict]:
                 elif isinstance(v, int) \
                         and not isinstance(v, bool):
                     v = int.__int__(v)
-                plain[key] = v
+                plain[key] = _deep_plain(v)
             if _unbooked_row(plain) or _evil_flag(
                     plain.get("needs_review")):
                 # Economics unproven, never graded.
@@ -909,10 +1098,16 @@ def _trade_key(t: dict):
             r"([0-9]{1,19})(?:\.0*)?[eE]\+?0+", _ttext)
         _hex = re.fullmatch(r"0[xX]([0-9a-fA-F]{1,16})",
                             _ttext)
+        _bin = re.fullmatch(r"0[bB]([01]{1,60})", _ttext)
+        _oct = re.fullmatch(r"0[oO]([0-7]{1,20})", _ttext)
         if _sci:
             ticket = int(_sci.group(1))
         elif _hex:
             ticket = int(_hex.group(1), 16)
+        elif _bin:
+            ticket = int(_bin.group(1), 2)
+        elif _oct:
+            ticket = int(_oct.group(1), 8)
         else:
             try:  # ticket 1 respelled "1"/"%31" is one ticket
                 ticket = float(_canon_label(ticket))
@@ -940,7 +1135,7 @@ def _trade_key(t: dict):
         # Separator dress (jrnl10b): "a-1"/"a_1" is alert
         # a1 respelled, never a minted second sample.
         aid_key = re.sub(
-            r"[-_./\\]+", "",
+            r"[^a-z0-9]+", "",
             "".join(_canon_label(aid).split()))
         aid_key = re.sub(r"([a-z])0+([0-9])", r"\1\2",
                          aid_key)
@@ -1205,7 +1400,8 @@ def _is_history_row(row: dict) -> bool:
         # fabrication artifact, never a graded close (jrnl7b:
         # _parse_ts refused it and the row counted anyway).
         return raw_ts is None
-    return ts <= datetime.now(timezone.utc) + timedelta(days=1)
+    return ts <= datetime.now(timezone.utc) \
+        + timedelta(minutes=5)  # clock skew, not a day (jrnl11b)
 
 
 def _conflicting_identities(rows: list[dict]) -> int:
@@ -1276,6 +1472,11 @@ def _stats(rows: list[dict]) -> dict:
             1 for r in rows
             if _flagged_value(r.get("needs_review")))
         + _conflicting_identities(rows)
+        # Mixed declared populations pooled (jrnl11b):
+        # live + paper rows are not one book's sample.
+        + (1 if len({c for c in (
+            _population_of(r) for r in rows)
+            if c and c != "foreign"}) > 1 else 0)
         # PnL/R sign contradiction is unproven evidence,
         # never a clean win/loss (tg9c).
         + sum(1 for r in rows
@@ -1323,6 +1524,7 @@ class _Agg:
         self.r_unknown = 0; self.r_n = 0
         self.needs_review = 0
         self.overflow = False
+        self.populations = set()
 
     def _add_finite(self, field: str, value: float) -> None:
         total = getattr(self, field) + value
@@ -1334,6 +1536,10 @@ class _Agg:
 
     def add(self, t: dict) -> None:
         self.n += 1
+        if isinstance(t, dict):
+            _pop = _population_of(t)
+            if _pop and _pop != "foreign":
+                self.populations.add(_pop)
         if isinstance(t, dict) \
                 and _flagged_value(t.get("needs_review")):
             self.needs_review += 1
@@ -1378,7 +1584,8 @@ class _Agg:
                           if self.pnl_unknown < self.n else None),
             "pnl_unknown": self.pnl_unknown,
             "r_unknown": self.r_unknown,
-            "needs_review": self.needs_review,
+            "needs_review": self.needs_review
+            + (1 if len(self.populations) > 1 else 0),
         }
         if self.overflow:
             out["overflow"] = True
@@ -1426,6 +1633,14 @@ def _scan(journal, *, today: str | None = None,
             # both, never double-count the re-emit.
             if not _is_history_row(t):
                 continue
+            if _unbooked_row(t) or _unbooked_row(r) \
+                    or _evil_flag(t.get("needs_review")):
+                # Journal-stream dissent (jrnl11b): a
+                # verdict/population/foreign claim beside
+                # the booked economics is named unproven
+                # in the scan totals, never clean — and
+                # the booked loss still counts.
+                t = {**t, "needs_review": True}
             key = _trade_key(t)
             if key is not None:
                 if key in seen_trades:
@@ -1877,6 +2092,16 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
             status_txt = "status unproven (contradicts numbers)"
             pf_txt = "n/a"
         _ret_v = _bounded(row.get("oos_return_pct"))
+        # Verdict dissent beside PASS (jrnl11b):
+        # verdict="fail" under status="pass" is unproven.
+        for _vk, _vv in row.items():
+            if isinstance(_vk, str) and isinstance(
+                    _vv, str) and _vocab(_vk) & _VERDICT_KEYS \
+                    and _vk != "status" and (
+                    _vocab(_vv) & _LOSS_VOCAB):
+                status_txt = ("status unproven "
+                              "(contradicts numbers)")
+                pf_txt = "n/a"
         if _leet_squash(row.get("status") or "") in {
                 _leet_squash(v) for v in (
                     "pass", "passed", "promoted", "green",

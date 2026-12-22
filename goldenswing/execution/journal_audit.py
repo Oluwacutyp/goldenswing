@@ -43,6 +43,7 @@ carry so the renderer can print them truthfully:
 """
 from __future__ import annotations
 
+import base64
 import datetime
 import math
 import re
@@ -137,12 +138,28 @@ def _decode_encoded(text: str) -> str:
                        else int(body))
         except (ValueError, OverflowError):
             return m.group(0)
-    text = re.sub(r"%[0-9a-fA-F]{2}", pct, text)
-    text = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, text)
-    text = re.sub(r"\\u([0-9a-fA-F]{4})",
-                  lambda m: chr(int(m.group(1), 16)), text)
-    text = re.sub(r"\\x([0-9a-fA-F]{2})",
-                  lambda m: chr(int(m.group(1), 16)), text)
+    # Repeated passes (journal11a): a double/triple-encoded
+    # twin ("%2561pi_key", "&amp;#97;pi_key") decodes to the
+    # exact field downstream, while one pass left it a second
+    # identity beside the honest field.  Bounded; every pass
+    # that changes the text shortens it.
+    for _ in range(8):
+        if "%" not in text and "&" not in text \
+                and "\\" not in text:
+            break
+        decoded = text.replace("&amp;", "&").replace(
+            "&AMP;", "&")
+        decoded = re.sub(r"%[0-9a-fA-F]{2}", pct, decoded)
+        decoded = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, decoded)
+        decoded = re.sub(r"\\u([0-9a-fA-F]{4})",
+                         lambda m: chr(int(m.group(1), 16)),
+                         decoded)
+        decoded = re.sub(r"\\x([0-9a-fA-F]{2})",
+                         lambda m: chr(int(m.group(1), 16)),
+                         decoded)
+        if decoded == text:
+            break
+        text = decoded
     return text
 
 
@@ -161,6 +178,7 @@ _SECRET_KEY_EXACT = {
     "fencingtoken", "authorization", "credential", "credentials",
     "clientsecret", "sessionkey", "encryptionkey", "signingkey",
     "secretkey", "sharedsecret", "jwt", "cookie", "setcookie",
+    "seed", "pin", "recovery", "keyphrase",
 }
 # Compound shapes (journal9a): "api_key_value", "bearer_token"
 # and "client_secret_value" carry the secret marker mid-key,
@@ -179,7 +197,17 @@ _SECRET_KEY_MARKERS = (
     "signingkey", "encryptionkey", "sessionkey", "secretkey",
     "masterkey", "accesskey", "sharedkey", "hmackey",
     "recoverycode", "backupcode", "authcode",
-    "verificationcode", "logincode")
+    "verificationcode", "logincode",
+    # Plain-English synonyms (journal11a): seed / recovery /
+    # backup phrase and word compounds, key-phrase, and the
+    # sms/security/access/mfa code family carried plain values
+    # beside the exact fields they twin.
+    "recoveryphrase", "recoverywords", "recoverykey",
+    "backupphrase", "backupwords", "restorephrase",
+    "keyphrase", "privatewords", "seedwords", "seedvalue",
+    "pinvalue", "securitycode", "accesscode", "smscode",
+    "mfacode", "twofactorcode", "walletseed", "masterseed",
+    "privateseed")
 _SECRET_KEY_ALLOW = {
     "tokenversion", "tokencount", "tokentype", "tokenid",
     "tokenname", "secretnote", "passwordhint",
@@ -199,6 +227,154 @@ _SECRET_VALUE_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
     r"|://[^/\s:@]+:[^/\s@]+@"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+# Lowercase bearer/basic with a credential-shaped token
+# (journal11a): "bearer <token>" rode raw while the
+# capitalized spelling redacted; honest "basic structure"
+# prose (short, digit-free next word) stays.
+_SECRET_VALUE_CI_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+(?=\S{12,})"
+    r"(?=\S*[\d\-_./+=])\S+")
+
+
+def _secret_value_hit(text: str) -> bool:
+    """Secret VALUE dress (journal11a): percent/entity
+    encoded, small-caps/homoglyph, reversed bearer/basic,
+    and whole-string base64/hex encodings of a secret shape
+    are the secret, not a spelling variant of a note."""
+    decoded = _decode_encoded(text)
+    if decoded.isascii():
+        folded = decoded
+    else:
+        folded = "".join(
+            _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+            for c in unicodedata.normalize("NFKC", decoded))
+    variants = {text, decoded, folded}
+    stripped = text.strip()
+    if 16 <= len(stripped) <= 8192:
+        if len(stripped) % 4 == 0 and re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", stripped):
+            try:
+                variants.add(base64.b64decode(
+                    stripped, validate=True).decode("latin-1"))
+            except Exception:  # noqa: BLE001, S110 — not base64 dress
+                pass
+        if len(stripped) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", stripped):
+            try:
+                variants.add(bytes.fromhex(
+                    stripped).decode("latin-1"))
+            except Exception:  # noqa: BLE001, S110 — not hex dress
+                pass
+    if any(_SECRET_VALUE_RE.search(v)
+           or _SECRET_VALUE_CI_RE.search(v) for v in variants):
+        return True
+    # Reversed dress: only the bearer/basic shape reversed is
+    # unambiguous enough to refuse on.
+    return any(
+        re.search(r"(?:Bearer|Basic)\s+\S+", v)
+        or _SECRET_VALUE_CI_RE.search(v)
+        for v in (decoded[::-1], folded[::-1]))
+
+
+
+# Outcome-voice dissent (journal11a): outcome/result/verdict
+# synonyms, plurals, compounds and reversed spellings beside
+# the exact field are second voices for the same verdict; a
+# win twin beside an honest loss (or signed economics
+# contradicting the voice) mints a win / hides a loss in any
+# fold that reads the other voice.  Agreeing voices are
+# honest and pass identical.
+_OUTCOME_VOICE_KEYS = {
+    "outcome", "outcomes", "result", "results", "verdict",
+    "verdicts", "tradeoutcome", "finaloutcome",
+    "traderesult", "finalresult", "closingresult",
+    "tradeverdict", "finalverdict",
+}
+_WIN_WORDS = {
+    "win", "won", "winner", "profit", "profitable", "tp",
+    "takeprofit", "targethit", "success", "successful",
+    "positive", "gain", "gains",
+}
+_LOSS_WORDS = {
+    "loss", "lost", "loser", "sl", "stoploss", "stoppedout",
+    "failure", "failed", "negative", "losing",
+}
+_BE_WORDS = {
+    "breakeven", "be", "scratch", "flat", "neutral", "draw",
+    "tie",
+}
+_ECON_KEYS = {
+    "rmultiple", "rnet", "netr", "totalr", "pnl", "netpnl",
+    "profitloss", "pnlmoney", "netprofit",
+}
+_WRAPPER_KEYS = {
+    "record", "data", "payload", "entry", "trade", "close",
+    "closed", "wrapper",
+}
+
+
+def _voice_polarity(value):
+    if type(value) is not str:
+        return None
+    word = _skeleton(value)
+    if word in _WIN_WORDS:
+        return 1
+    if word in _LOSS_WORDS:
+        return -1
+    if word in _BE_WORDS:
+        return 0
+    return None
+
+
+def _econ_sign(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif type(value) is str and len(value) <= 32:
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(number):
+        return None
+    return (number > 0) - (number < 0)
+
+
+def _dissent_polarities(data):
+    """(voice polarities, economics signs) at the record
+    level and one nested wrapper level."""
+    levels = [data]
+    for key, value in data.items():
+        if _skeleton(key) in _WRAPPER_KEYS \
+                and isinstance(value, dict):
+            levels.append(value)
+    voices, econ = set(), set()
+    for level in levels:
+        for key, value in level.items():
+            skeleton = _skeleton(key)
+            if skeleton in _OUTCOME_VOICE_KEYS \
+                    or skeleton[::-1] in _OUTCOME_VOICE_KEYS:
+                polarity = _voice_polarity(value)
+                if polarity is not None:
+                    voices.add(polarity)
+            elif skeleton in _ECON_KEYS:
+                sign = _econ_sign(value)
+                if sign:
+                    econ.add(sign)
+    return voices, econ
+
+
+def _dissent_error(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    voices, econ = _dissent_polarities(data)
+    if len(voices) > 1:
+        return True
+    return bool(voices and econ and voices != econ)
 
 
 def _key_segments(key: str) -> list:
@@ -241,14 +417,31 @@ def _is_secret_key(key: str) -> bool:
             if nxt not in _TOKEN_META:
                 return True
         elif segment in ("auth", "auths", "bearer", "bearers",
-                         "otp", "totp"):
+                         "otp", "totp", "mfa", "2fa", "pins"):
             return True
-        elif segment == "pin":
-            # pin_bar is an honest pattern fact; only the
-            # credential compound is the secret.
+        elif segment in ("seed", "seeds"):
+            # Seed metadata stays honest; the seed itself and
+            # its compounds are the credential (journal11a).
             nxt = segments[idx + 1] \
                 if idx + 1 < len(segments) else None
-            if nxt in ("code", "number", "value"):
+            if nxt not in ("count", "type", "id", "name",
+                           "version", "index"):
+                return True
+        elif segment == "recovery":
+            # Market recovery_rate stays honest; recovery
+            # phrase/words/key and the bare word are not.
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in ("rate", "ratio", "pct", "percent",
+                           "time", "period", "factor", "count"):
+                return True
+        elif segment == "pin":
+            # pin_bar is an honest pattern fact; every other
+            # pin compound (login_pin, pin_codes, bare pin)
+            # is the credential (journal11a).
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in ("bar", "bars", "candle", "pattern"):
                 return True
     # Separator-free compounds ("mytoken", "mybearer") end in
     # the vocabulary word; tokenizer shapes stay honest.
@@ -442,8 +635,20 @@ def source_note(source) -> str | None:
 
 
 def _fact_pins():
+    # Vocabulary CONTENTS and module attributes too
+    # (journal11a): a frame-index callback adding "token"
+    # to the allow set the pinned checker reads leaked the
+    # next fact while the checker identity stayed clean.
     return (_SECRET_VALUE_RE, _is_secret_key, _skeleton,
-            _clean_text, _fact_key_ok)
+            _clean_text, _fact_key_ok,
+            frozenset(_SECRET_KEY_EXACT),
+            frozenset(_SECRET_KEY_ALLOW),
+            _SECRET_KEY_MARKERS, _TOKEN_META,
+            dict(_CONFUSABLES), dict(_SMALL_CAPS), dict(_LEET),
+            _SECRET_VALUE_CI_RE, _ENCODED_RE,
+            _secret_value_hit, _dissent_polarities,
+            math.isfinite, unicodedata.category,
+            unicodedata.normalize)
 
 
 def _restore_fact_pins(pins) -> None:
@@ -451,8 +656,28 @@ def _restore_fact_pins(pins) -> None:
     # for the next record (journal10a).
     global _SECRET_VALUE_RE, _is_secret_key, _skeleton
     global _clean_text, _fact_key_ok
+    global _SECRET_KEY_MARKERS, _TOKEN_META
+    global _SECRET_VALUE_CI_RE, _ENCODED_RE
+    global _secret_value_hit, _dissent_polarities
     (_SECRET_VALUE_RE, _is_secret_key, _skeleton,
-     _clean_text, _fact_key_ok) = pins
+     _clean_text, _fact_key_ok, exact_vocab, allow_vocab,
+     _SECRET_KEY_MARKERS, _TOKEN_META, confusables,
+     small_caps, leet, _SECRET_VALUE_CI_RE, _ENCODED_RE,
+     _secret_value_hit, _dissent_polarities, math_isfinite,
+     uni_category, uni_normalize) = pins
+    _SECRET_KEY_EXACT.clear()
+    _SECRET_KEY_EXACT.update(exact_vocab)
+    _SECRET_KEY_ALLOW.clear()
+    _SECRET_KEY_ALLOW.update(allow_vocab)
+    _CONFUSABLES.clear()
+    _CONFUSABLES.update(confusables)
+    _SMALL_CAPS.clear()
+    _SMALL_CAPS.update(small_caps)
+    _LEET.clear()
+    _LEET.update(leet)
+    math.isfinite = math_isfinite
+    unicodedata.category = uni_category
+    unicodedata.normalize = uni_normalize
 
 
 def _clean_facts(ctx, frame=None) -> dict:
@@ -518,7 +743,7 @@ def _clean_facts(ctx, frame=None) -> dict:
         elif isinstance(value, str):
             cleaned = _clean_text(value, 512)
             facts[key] = ("[redacted]"
-                          if _SECRET_VALUE_RE.search(cleaned)
+                          if _secret_value_hit(cleaned)
                           else cleaned)
         elif value is None:
             facts[key] = None
@@ -540,7 +765,7 @@ def _clean_facts(ctx, frame=None) -> dict:
                         else str(label), 512)
                     facts[key + "_ts"] = (
                         "[redacted]"
-                        if _SECRET_VALUE_RE.search(cleaned)
+                        if _secret_value_hit(cleaned)
                         else cleaned)
             except Exception:
                 pass
@@ -549,6 +774,25 @@ def _clean_facts(ctx, frame=None) -> dict:
                 # mid-clean (journal10a); facts fail closed.
                 _restore_fact_pins(pins_before)
                 return {}
+    # Dissenting voices (journal11a): keep the most
+    # pessimistic voice/economics, drop every brighter twin
+    # — a win fact beside a loss fact mints the win in any
+    # fold that reads it, and dropping the loss would hide it.
+    voices, econ = _dissent_polarities(facts)
+    signs = voices | econ
+    if len(signs) > 1 or (voices and econ and voices != econ):
+        floor = min(signs)
+        for key in list(facts):
+            skeleton = _skeleton(key)
+            if skeleton in _OUTCOME_VOICE_KEYS \
+                    or skeleton[::-1] in _OUTCOME_VOICE_KEYS:
+                polarity = _voice_polarity(facts[key])
+                if polarity is not None and polarity > floor:
+                    del facts[key]
+            elif skeleton in _ECON_KEYS:
+                sign = _econ_sign(facts[key])
+                if sign and sign > floor:
+                    del facts[key]
     return facts
 
 
@@ -611,7 +855,7 @@ def trigger_decision_block(*, route: str, source: str,
         # Secret dress in rendered identity text (journal10a)
         # rode the block raw while fact strings redacted.
         return ("[redacted]"
-                if _SECRET_VALUE_RE.search(cleaned) else cleaned)
+                if _secret_value_hit(cleaned) else cleaned)
 
     authority = ("none — scheduled scan: the scan observes, "
                  "journals and registers the candidate as a live "

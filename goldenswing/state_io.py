@@ -28,6 +28,9 @@ already did this right):
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import functools
 import json
 import math
 import os
@@ -722,6 +725,184 @@ def _check_wire_keys(value, seen=None) -> None:
             stack.extend(node)
 
 
+
+# ------------------------------------------------------ secret material
+# Synonym/encoded secret keys persisted verbatim through the
+# journal/state seam (journal11c): producers redacted the
+# spellings they knew, but a record carrying passphrase /
+# hmac_key / seed_phrase / otp_code / a base64 "password" key
+# reached disk whole and then rode every export.  The seam
+# itself refuses secret-bearing records, named, never echoed.
+# Honest trading vocabulary stays: a bare "session" label
+# (london), "author"/"authorized", "token_count" metrics and
+# an RNG "seed" are not credentials.
+_SECRET_TOKENS = frozenset({
+    "token", "secret", "password", "passwd", "passphrase",
+    "passcode", "credential", "credentials", "authorization",
+    "bearer", "cookie", "mnemonic", "keystore", "hmac",
+    "otp", "totp", "jwt", "pwd", "cvv",
+})
+_SECRET_COMPOUNDS = (
+    "apikey", "privatekey", "masterkey", "signingkey",
+    "walletkey", "seedphrase", "authcode", "accesscode",
+    "backupcode", "recoverycode", "verificationcode",
+    "sessionid", "sessionkey", "sessioncookie", "authkey",
+    "encryptionkey", "otpcode", "totpcode", "pincode",
+)
+_SECRET_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u0391": "a",
+    "\u0412": "b", "\u0395": "e", "\u039a": "k",
+    "\u039c": "m", "\u039d": "n", "\u039f": "o",
+    "\u03a1": "p", "\u03a4": "t", "\u03a7": "x",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+})
+_SECRET_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "@": "a", "$": "s", "!": "i",
+})
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:passphrase|passcode|password|"
+    r"passwd|pwd|hmac|mnemonic|seed[_\- ]?phrase|otp|totp|"
+    r"jwt|bearer|cookie|credential|authorization|"
+    r"private[_\- ]?key|api[_\- ]?key|master[_\- ]?key|"
+    r"signing[_\- ]?key|access[_\- ]?code|"
+    r"backup[_\- ]?code|recovery[_\- ]?code|authcode|"
+    r"keystore|token|secret)"
+    r"\s*(?:[:=]|\bis\b)\s*\S+"
+    r"|(?<![A-Za-z0-9])(?:session|auth|seed|pin)"
+    r"\s*(?:[:=]|\bis\b)\s*[A-Za-z0-9_\-]{12,}"
+    r"|(?:sk-live-|sk-proj-)[A-Za-z0-9_-]{6,}"
+    r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def _decode_key_alias(text: str) -> str | None:
+    """Whole-key encoded alias: percent/entity/unicode-escape/
+    quoted-printable/base64/hex spellings of a key are that
+    key (journal11c)."""
+    candidates = []
+    decoded = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16))
+        if not 0xD800 <= int(m.group(1), 16) <= 0xDFFF
+        else m.group(0), text)
+    decoded = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(r"%([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(r"&#x([0-9a-fA-F]+);",
+                     lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(r"&#([0-9]+);",
+                     lambda m: chr(int(m.group(1))), decoded)
+    if decoded != text:
+        candidates.append(decoded)
+    if "=" in text and re.search(r"=[0-9A-Fa-f]{2}", text):
+        candidates.append(re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), text))
+    if re.fullmatch(r"[0-9A-Fa-f]+", text) \
+            and len(text) % 2 == 0 and len(text) >= 4:
+        try:
+            candidates.append(
+                bytes.fromhex(text).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]+", text) \
+            and len(text) >= 4:
+        padded = text.rstrip("=")
+        padded += "=" * (-len(padded) % 4)
+        try:
+            candidates.append(base64.b64decode(
+                padded, altchars=b"-_", validate=False,
+            ).decode("utf-8"))
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            pass
+    for cand in candidates:
+        if cand and cand != text and cand.isprintable() \
+                and re.fullmatch(r"[A-Za-z0-9_ .\-/]+", cand):
+            return cand
+    return None
+
+
+@functools.lru_cache(maxsize=4096)
+def _secret_key_name(key: str) -> bool:
+    alias = _decode_key_alias(key)
+    if alias is not None and _secret_key_name(alias):
+        return True
+    folded = unicodedata.normalize("NFKD", key)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf")
+    folded = folded.translate(_SECRET_HOMOGLYPHS)
+    # CamelCase is a separator spelling (sessionCookie).
+    folded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", folded)
+    tokens = [t.translate(_SECRET_LEET)
+              for t in re.split(r"[^a-z0-9]+", folded.casefold())
+              if t]
+    compact = "".join(tokens)
+    if any(compound in compact
+           for compound in _SECRET_COMPOUNDS):
+        return True
+    if compact in ("pin", "seedphrase"):
+        return True
+    if compact in _SECRET_TOKENS:
+        return True
+    strong = [t for t in tokens if t in _SECRET_TOKENS]
+    if not strong:
+        return False
+    # Metric dress over a secret word is a count, not the
+    # credential itself (token_count / secret_usage).
+    metric_dress = tokens[-1] in (
+        "count", "usage", "limit", "budget", "total",
+        "rate") and len(strong) == 1
+    return not metric_dress
+
+
+def secret_bearing(value) -> bool:
+    """True when a record/state value carries secret material
+    under any synonym/encoded key or secret-dress text value,
+    at any depth.  Node-bounded; oversized counts as bearing
+    (fail closed, never a depth blind spot)."""
+    stack = [(value, 0)]
+    seen = set()
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > 100000 or depth > 64:
+            return True
+        if isinstance(node, dict):
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            for key, sub in dict.items(node):
+                if type(key) is str and _secret_key_name(key):
+                    return True
+                stack.append((sub, depth + 1))
+        elif isinstance(node, (list, tuple)):
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            items = list.__getitem__(node, slice(100000)) \
+                if isinstance(node, list) else \
+                list(tuple.__getitem__(node, slice(100000)))
+            stack.extend((item, depth + 1) for item in items)
+        elif type(node) is str and _SECRET_TEXT_RE.search(node):
+            return True
+    return False
+
+
 _append_locks: dict[str, threading.RLock] = {}
 _append_locks_guard = threading.Lock()
 
@@ -864,55 +1045,154 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
             delay = min(delay * 1.6, 0.4)
 
 
-def atomic_write_text(path: str | Path, text: str) -> None:
-    if not isinstance(text, str):
+def _parent_identity(path: Path):
+    """(dev, ino) of the parent dir, or None when absent."""
+    try:
+        st = path.parent.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISDIR(
+        st.st_mode) else False
+
+
+def _check_parent_unchanged(path: Path, before) -> None:
+    """A serializer callback (default= / exotic __str__) that
+    swaps the publish ancestor for a symlink mid-write must
+    not redirect the record into the link target
+    (journal11c): the directory identity captured before
+    serialization is the directory written, or refusal."""
+    if before is None:
+        if path.parent.is_symlink():
+            raise OSError(
+                "state parent became a symlink during "
+                f"serialization; refusing: {path}")
+        return
+    if _parent_identity(path) != before:
+        raise OSError(
+            "state parent changed identity during "
+            f"serialization; refusing: {path}")
+
+
+def _pin_parent_dir(path: Path) -> int | None:
+    """Parent directory pinned by fd (POSIX), so an ancestor
+    swapped after the checks cannot redirect the publish.
+    A pre-existing symlinked parent is the caller's named
+    tree and is followed once, at pin time."""
+    if os.name != "posix":
+        return None
+    return os.open(str(path.parent), os.O_RDONLY
+                   | getattr(os, "O_DIRECTORY", 0)
+                   | getattr(os, "O_NONBLOCK", 0))
+
+
+
+def atomic_write_text(path: str | Path, text: str,
+                      _parent_before=...) -> None:
+    if type(text) is not str:
         # str(b"...") persisted the repr "b'...'" as state —
         # junk type silently became a different record (win5c).
+        # A str subclass lying in encode() swapped the publish
+        # ancestor mid-write (journal11c): exact str only.
         raise TypeError(
             f"atomic_write_text text must be str, "
             f"got {type(text).__name__}")
+    path = validate_state_path(path)
+    parent_before = _parent_identity(path) \
+        if _parent_before is ... else _parent_before
+    _check_parent_unchanged(path, parent_before)
     # Bytes, surrogate-safe: a lone surrogate in state text
     # (a mangled broker string) degrades to U+FFFD instead
     # of crashing the write and losing the whole record.
-    # Encoded once (perf17c): the size check and the write
-    # share the same bytes.
-    data = text.encode("utf-8", "replace")
+    data = str.encode(text, "utf-8", "replace")
     if len(data) > MAX_STATE_BYTES:
         # Writer/reader asymmetry (win7c): minting a state file
         # past the reader cap creates state every load then
         # quarantines as oversized.  Refuse, old state intact.
         raise ValueError(
             f"state text oversized (> {MAX_STATE_BYTES} bytes)")
-    path = validate_state_path(path)
     # Serialize against append/quarantine/other writers on the
     # same path (conc4a): quarantine's link+unlink racing this
     # replace could unlink the fresh state just landed.
     with _lock_for(path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=safe_tmp_prefix(path.name),
-                                   suffix=".tmp",
-                                   dir=str(path.parent))
+        _check_parent_unchanged(path, parent_before)
+        dir_fd = _pin_parent_dir(path)
+        if dir_fd is None:
+            fd, tmp = tempfile.mkstemp(
+                prefix=safe_tmp_prefix(path.name),
+                suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _check_parent_unchanged(path, parent_before)
+                replace_with_retry(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            fsync_dir(path.parent)
+            return
+        tmp_name = None
         try:
+            for _attempt in range(100):
+                tmp_name = (f"{safe_tmp_prefix(path.name)}"
+                            f"{os.urandom(8).hex()}.tmp")
+                try:
+                    fd = os.open(
+                        tmp_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        0o600, dir_fd=dir_fd)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise OSError("cannot create state temp file")
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
-            replace_with_retry(tmp, path)
-        except BaseException:
+            # Publish inside the pinned directory: an ancestor
+            # swap cannot redirect the replace (journal11c).
+            os.replace(tmp_name, path.name,
+                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp_name = None
             try:
-                os.unlink(tmp)
+                os.fsync(dir_fd)
             except OSError:
                 pass
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
             raise
-        fsync_dir(path.parent)
+        finally:
+            os.close(dir_fd)
 
 
 def atomic_write_json(path: str | Path, obj, **kw) -> None:
-    """Atomic strict-JSON write: non-finite -> null, always."""
+    """Atomic strict-JSON write: non-finite -> null, always.
+    Secret-bearing state refuses at the seam (journal11c)."""
     kw.setdefault("allow_nan", False)
+    # Capture before any serializer callback can run
+    # (journal11c): a dict/str subclass swapping the parent
+    # during scan/sanitize must not redirect the publish.
+    parent_before = _parent_identity(
+        validate_state_path(path))
     _check_wire_keys(obj)
+    if secret_bearing(obj):
+        raise ValueError(
+            "state carries secret material; refusing to "
+            "persist it")
     atomic_write_text(
-        path, json.dumps(sanitize_finite(obj), **kw))
+        path, json.dumps(sanitize_finite(obj), **kw),
+        _parent_before=parent_before)
 
 
 def quarantine(path: str | Path) -> Path | None:
@@ -1023,7 +1303,8 @@ def _file_identity(path: Path) -> tuple[int, int]:
 
 def append_jsonl(path: str | Path, record: dict, *,
                  fsync: bool = False, default=None,
-                 _resolved: str | None = None) -> None:
+                 _resolved: str | None = None,
+                 _parent_before=...) -> None:
     """Append one strict-JSON record line, torn-tail safe.
 
     If the file does not end in a newline, a previous append
@@ -1038,8 +1319,15 @@ def append_jsonl(path: str | Path, record: dict, *,
         raise TypeError(
             f"append_jsonl record must be a dict, "
             f"got {type(record).__name__}")
-    _check_wire_keys(record)
     path = validate_state_path(path, what="journal path")
+    parent_before = _parent_identity(path) \
+        if _parent_before is ... else _parent_before
+    _check_wire_keys(record)
+    if secret_bearing(record):
+        raise ValueError(
+            "journal record carries secret material; "
+            "refusing to persist it")
+    _check_parent_unchanged(path, parent_before)
     # ensure_ascii: a surrogate that survived sanitization
     # (via ``default=str`` on an exotic value) is \uXXXX-escaped
     # on disk, never raw bytes a strict reader chokes on.
@@ -1050,8 +1338,20 @@ def append_jsonl(path: str | Path, record: dict, *,
     if len(line_bytes) > MAX_STATE_BYTES:
         raise ValueError(
             f"journal record oversized (> {MAX_STATE_BYTES} bytes)")
+    _check_parent_unchanged(path, parent_before)
     with _lock_for(path, _resolved=_resolved):
         path.parent.mkdir(parents=True, exist_ok=True)
+        _check_parent_unchanged(path, parent_before)
+        dir_fd = _pin_parent_dir(path)
+        try:
+            _append_jsonl_locked(
+                path, line_bytes, fsync=fsync, dir_fd=dir_fd)
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+
+
+def _append_jsonl_locked(path, line_bytes, *, fsync, dir_fd):
         # lstat FIRST (win6c): the torn-tail open ran before the
         # regular-file check, and a DANGLING symlink was appended
         # through, creating its target file wherever it pointed.
@@ -1061,14 +1361,17 @@ def append_jsonl(path: str | Path, record: dict, *,
         # the lstat, followed through a symlink by one stat,
         # is the same inode the re-stats named.
         try:
-            info = path.lstat()
+            info = os.stat(path.name, dir_fd=dir_fd,
+                           follow_symlinks=False) \
+                if dir_fd is not None else path.lstat()
             existed = True
         except FileNotFoundError:
             info = None
             existed = False
         if existed and stat.S_ISLNK(info.st_mode):
             try:
-                info = path.stat()
+                info = os.stat(path.name, dir_fd=dir_fd) \
+                    if dir_fd is not None else path.stat()
             except FileNotFoundError:
                 raise OSError(
                     f"journal path is a dangling symlink: {path}")
@@ -1085,7 +1388,10 @@ def append_jsonl(path: str | Path, record: dict, *,
                 f"journal path is hardlinked (write-through): {path}")
         prefix = ""
         if existed and info.st_size > 0:
-            with path.open("rb") as fh:
+            _rfd = os.open(path.name, os.O_RDONLY
+                           | getattr(os, "O_NONBLOCK", 0),
+                           dir_fd=dir_fd)
+            with os.fdopen(_rfd, "rb") as fh:
                 fh.seek(-1, os.SEEK_END)
                 if fh.read(1) != b"\n":
                     prefix = "\n"
@@ -1093,9 +1399,11 @@ def append_jsonl(path: str | Path, record: dict, *,
         # positions at the true end atomically, so a second
         # process appending concurrently cannot interleave
         # inside this record the way buffered text writes can.
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT
-                     | os.O_APPEND
-                     | getattr(os, "O_NONBLOCK", 0), 0o666)
+        fd = os.open(path.name if dir_fd is not None
+                     else str(path),
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_NONBLOCK", 0), 0o666,
+                     dir_fd=dir_fd)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise OSError(

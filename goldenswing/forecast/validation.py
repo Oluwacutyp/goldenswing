@@ -349,15 +349,24 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
         if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             raise OSError(
                 f"journal path is not a regular file: {path}")
+        if st.st_size > 64 * 1024 * 1024:
+            raise OSError(
+                f"journal oversized ({st.st_size} bytes) — "
+                "refusing to load it whole")
         chunks = []
+        total = 0
         while True:
             chunk = os.read(fd, 1 << 20)
             if not chunk:
                 break
+            total += len(chunk)
+            if total > 64 * 1024 * 1024:
+                raise OSError(
+                    "journal grew past the read cap — refused")
             chunks.append(chunk)
     finally:
         os.close(fd)
-    text = b"".join(chunks).decode("utf-8-sig", errors="replace")
+    raw_lines = b"".join(chunks).splitlines()
 
     _critical = {
         "type", "bartime", "generatedat", "close", "horizons",
@@ -391,21 +400,34 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
             raise ValueError("non-finite number in journal")
         return value
 
+    def _bounded_int(text_value):
+        # A 500-digit int loaded whole and crashed float()
+        # downstream (journal11c), the mirror of 1e999.
+        if len(text_value.lstrip("-")) > 400:
+            raise ValueError("integer token absurdly long")
+        value = int(text_value)
+        if value.bit_length() > 1024:
+            raise ValueError("integer past float magnitude")
+        return value
+
     def _reject_constant(name):
         raise ValueError(f"non-finite token {name} in journal")
 
     records: list[dict] = []
     malformed = 0
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+    for raw in raw_lines:
+        if not raw.strip():
             continue
         try:
+            # Invalid UTF-8 is malformed (journal11c), never
+            # replacement-mangled into an honest record.
+            line = raw.decode("utf-8-sig").strip()
             row = json.loads(
                 line, object_pairs_hook=_no_dupes,
                 parse_float=_finite_float,
+                parse_int=_bounded_int,
                 parse_constant=_reject_constant)
-        except ValueError:
+        except (ValueError, UnicodeDecodeError):
             malformed += 1
             continue
         if isinstance(row, dict):
