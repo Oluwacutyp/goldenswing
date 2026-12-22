@@ -109,10 +109,29 @@ def test_weights_roundtrip_str_keys_only():
     assert V.EvidenceWeights.from_dict(out).weight("structure") == 2.0
 
 
-def test_huge_counts_absent():
+def test_huge_counts_saturate_not_absent():
+    # Geo12c deliberate gate (b79c stale half): a huge
+    # count is dissent at the cap, never absent evidence —
+    # abstaining let 10**400 touches argue nothing.
     ctx = {"direction": 1, "touches": 10 ** 400,
            "bars_in_zone": 10 ** 400, "age_bars": 10 ** 400}
-    names = [e.name for e in V.gather_evidence(ctx)]
-    assert "zone_consumption" not in names
-    assert "absorption" not in names
-    assert "age" not in names
+    by_name = {e.name: e for e in V.gather_evidence(ctx)}
+    assert by_name["zone_consumption"].value == -0.9
+    assert by_name["absorption"].value == -0.9
+    assert by_name["age"].value == 0.0
+    # Saturated at the cap in the journaled detail too —
+    # the raw 10**400 never rides the record.
+    assert all("1000000000" in e.detail
+               for e in by_name.values())
+    # Junk counts still abstain; honest counts still read.
+    junk = [e.name for e in V.gather_evidence(
+        {"direction": 1, "touches": -1,
+         "bars_in_zone": "x", "age_bars": True})]
+    assert "zone_consumption" not in junk
+    assert "absorption" not in junk
+    assert "age" not in junk
+    honest = {e.name: e.value for e in V.gather_evidence(
+        {"direction": 1, "touches": 0, "bars_in_zone": 1,
+         "age_bars": 1})}
+    assert honest["zone_consumption"] == 0.0
+    assert honest["absorption"] < 0

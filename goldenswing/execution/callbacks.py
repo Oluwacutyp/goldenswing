@@ -1796,8 +1796,20 @@ class ExecutionCallbackHandler:
                         f"send: {_fresh_book[0]} slots used "
                         f"of {_cap_snapshot} — refused",
                         journal=journal)
+                # Battery79: an absent trade_mode is the
+                # legacy seam, not a flip — _read_account's
+                # absent sentinel is a fresh object() per
+                # read, so repr() of it differed every round
+                # and the fingerprint never stabilised,
+                # refusing every honest send from an executor
+                # that does not report trade_mode.  Absent
+                # fingerprints as a stable None; a mode that
+                # appears/disappears/flips still changes the
+                # fingerprint and must re-stabilise.
+                _tm_raw = fresh_values.get("trade_mode")
                 _fingerprint = (
-                    repr(fresh_values.get("trade_mode")),
+                    None if _tm_raw is fresh_values["_absent"]
+                    else repr(_tm_raw),
                     _sizing_float(fresh_values.get(
                         "balance")),
                     _sizing_float(fresh_values.get(

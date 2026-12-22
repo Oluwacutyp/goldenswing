@@ -373,3 +373,41 @@ def test_honest_secret_prose_survives(tmp_path):
 def test_registry_still_139():
     from goldenswing.execution.playbook_registry import PLAYBOOK_NAMES
     assert len(PLAYBOOK_NAMES) == 139
+
+
+# --------------------------------- battery79 absent-mode seam
+def test_absent_trade_mode_legacy_seam_places_once(tmp_path):
+    # Battery79 root: the stability fingerprint repr()'d
+    # _read_account's per-read absent sentinel, so an executor
+    # not reporting trade_mode (legacy stub seam: balance +
+    # currency only) never stabilised and every honest EXECUTE
+    # refused stale.  Absent is stable, not a flip.
+    ex = _Exec(NS(balance=10000.0, currency="USD"))
+    h = _handler(tmp_path, ex)
+    out = h.handle(AlertAction.EXECUTE, _alert())
+    assert len(ex.orders) == 1, out
+    out = h.handle(AlertAction.EXECUTE, _alert())
+    assert len(ex.orders) == 1, out
+
+
+def test_trade_mode_toggling_present_absent_refuses(tmp_path):
+    # The other half: a trade_mode appearing/disappearing on
+    # every read is a flip — the fingerprint must keep
+    # changing and the send must refuse, never place.
+    ex = _Exec()
+    reads = [0]
+
+    def account_state():
+        reads[0] += 1
+        if reads[0] % 2:
+            return NS(balance=10000.0, equity=10000.0,
+                      free_margin=10000.0, currency="USD",
+                      trade_mode=0)
+        return NS(balance=10000.0, equity=10000.0,
+                  free_margin=10000.0, currency="USD")
+
+    ex.account_state = account_state
+    h = _handler(tmp_path, ex)
+    out = h.handle(AlertAction.EXECUTE, _alert())
+    assert ex.orders == [], out
+    assert "refused" in out

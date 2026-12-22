@@ -441,6 +441,27 @@ def test_funnel_honest_stands():
     assert fn.decision_bucket(dec) == "ordered"
 
 
+def test_funnel_resolved_narration_vs_live_dissent():
+    # Battery79: resolved rejection narration beside exact
+    # fill facts stands; live dissent beside the same fill
+    # still refuses, including a second live phrase after a
+    # resolved one.
+    for note in ("order rejected earlier, then filled",
+                 "broker rejected previously, later placed",
+                 "order rejected initially, now executed"):
+        dec = {**_FILL, "retcode": 10009,
+               "filled_volume": 0.01, "note": note}
+        assert fn.decision_bucket(dec) == "ordered", note
+    for note in ("order rejected", "broker rejected it",
+                 "order was not filled",
+                 ("order rejected earlier, then filled; "
+                  "broker rejected it"),
+                 "order rejected earlier"):
+        dec = {**_FILL, "retcode": 10009,
+               "filled_volume": 0.01, "note": note}
+        assert fn.decision_bucket(dec) != "ordered", note
+
+
 @pytest.mark.parametrize("extra", [
     {"eligible": False}, {"approved": False},
     {"blocked": True}, {"veto": True}, {"stale": True},

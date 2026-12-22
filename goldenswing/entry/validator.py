@@ -597,6 +597,14 @@ def _choose_entry_type(setup_kind, validation) -> EntryType:
                 _nested = _v
         setup_kind = _nested
 
+    # Single-value kind wrapper (risk5b): ["sr_flip"] is
+    # the patient kind in container dress, like the dict
+    # wrapper above — unwrap one exact stored element and
+    # judge it by the same vocabulary.  Multi-value /
+    # junk containers stay corrupt (below), never limit.
+    if type(setup_kind) in (list, tuple) \
+            and len(setup_kind) == 1:
+        setup_kind = setup_kind[0]
     # Phrase dissent / corrupt kind (geo12c): "do not take
     # this" and a huge-int kind rested a limit through the
     # strong-validation default.  Never limit.

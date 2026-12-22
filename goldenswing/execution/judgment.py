@@ -1684,16 +1684,29 @@ def _confluence_votes(confluence, direction: int) -> int:
         # (judge12a: ob + ob_usd / usd_ob / ob2 / xau_ob
         # counted as two pieces and voted).
         if isinstance(a, str):
-            tokens = [_canon_label(t).strip("0123456789")
-                      .translate(_LEET)
-                      for t in re.split(
-                          r"[^A-Za-z0-9]+",
-                          _decode_encoded(
-                              str.__str__(a))) if t]
-            kept = [t.strip("0123456789") for t in tokens
-                    if t not in (
+            # Tokenise on Unicode word characters, never
+            # ASCII-only (b79c): "[^A-Za-z0-9]+" split a
+            # homoglyph piece ("оb", "fνg") into its ASCII
+            # remainder ("b", "fg") — a second piece that
+            # voted beside its own twin, and the non-ASCII
+            # guard below never saw it.  A trailing digit
+            # run is enumeration ("ob2" = "ob"); a leading
+            # or embedded digit is leet spelling ("0b" =
+            # "ob"), so strip suffixes before translating,
+            # never both ends.
+            kept = []
+            for t in re.findall(
+                    r"[^\W_]+",
+                    _decode_encoded(str.__str__(a)),
+                    flags=re.UNICODE):
+                core = _canon_label(t).rstrip("0123456789")
+                if not core or core.strip("0123456789") in (
                         "usd", "xau", "xauusd", "gold",
-                        "the", "eur", "gbp")]
+                        "the", "eur", "gbp"):
+                    continue
+                kept.append(
+                    core.translate(_LEET).lstrip("69"))
+            kept = [t for t in kept if t]
             if kept:
                 piece = "".join(kept)
         piece = piece.strip("0123456789") or piece

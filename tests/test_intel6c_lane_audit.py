@@ -76,6 +76,19 @@ def test_confluence_both_sides_homoglyph_no_vote():
         {"direction": 1, "score": 3,
          "pieces": ["ob", "fvg", "ema"],
          "against": [CYR_O + "b", "poc"]}, 1) == 0
+    # Honest half: disjoint against pieces do not block
+    # a real three-piece vote, and affix twins still
+    # count once beside the homoglyph/leet spellings.
+    assert _confluence_votes(
+        {"direction": 1, "score": 3,
+         "pieces": ["ob", "fvg", "ema"],
+         "against": ["poc"]}, 1) == 1
+    assert _confluence_votes(
+        {"direction": 1, "score": 2,
+         "pieces": ["ob", "ob_usd"]}, 1) == 0
+    assert _confluence_votes(
+        {"direction": 1, "score": 2,
+         "pieces": ["ob", "ob2"]}, 1) == 0
 
 
 # ---------------------------------------------------------- lying subclasses

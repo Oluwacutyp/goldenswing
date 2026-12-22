@@ -174,13 +174,27 @@ def test_validation_generator_set_records_score_nothing():
     assert rows == []
 
 
-def test_walkforward_labels_generator_set_refused():
+def test_walkforward_labels_generator_materializes_set_refused():
     from goldenswing.forecast.labels import build_labels
     from goldenswing.forecast.walkforward import make_folds
     assert make_folds(100, np.ones(100, bool), 12,
                       initial_train=50, step=10)
-    for known in [(True for _ in range(100)), {True},
-                  {i: True for i in range(100)}]:
+    # Round12 deliberate gate (b79c stale half): a generator
+    # mask states bar order and materializes once — the
+    # same folds as the stored mask, pinned in
+    # forecast12b.  A set/dict states no bar order and
+    # stays refused.
+    gen_folds = make_folds(
+        100, (True for _ in range(100)), 12,
+        initial_train=50, step=10)
+    stored_folds = make_folds(
+        100, np.ones(100, bool), 12,
+        initial_train=50, step=10)
+    assert [(f.train_idx.tolist(), f.test_idx.tolist())
+            for f in gen_folds] == [
+                (f.train_idx.tolist(), f.test_idx.tolist())
+                for f in stored_folds]
+    for known in [{True}, {i: True for i in range(100)}]:
         with pytest.raises(ValueError):
             make_folds(100, known, 12, initial_train=50,
                        step=10)

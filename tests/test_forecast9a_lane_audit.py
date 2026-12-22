@@ -339,6 +339,22 @@ def test_load_state_nested_claims_respelled_sample_secret(tmp_path):
     assert [p["bar_time"] for p in state["pending"]] == [
         "2026-01-04T00:00:00+00:00"]
     assert live_use_decision(state) == "blocked"
+    # The secret-note sample is kept with the note
+    # redacted (b79c): a credential in a note is not
+    # dissent against the resolved evidence.  A plain
+    # FAIL note still dissents and drops its sample.
+    assert state["samples"][0]["note"] == "<redacted>"
+    path.write_text(json.dumps({"samples": [
+        dict(sample, note="gate failed, do not trade"),
+        dict(sample, bar_time="2026-01-05T00:00:00+00:00",
+             meta={"note": SECRET},
+             session_label="london")]}), encoding="utf-8")
+    state, quarantined = load_state(path)
+    assert quarantined is False
+    assert [s["bar_time"] for s in state["samples"]] == [
+        "2026-01-05T00:00:00+00:00"]
+    assert SECRET not in json.dumps(state)
+    assert state["samples"][0]["session_label"] == "london"
 
 
 # ------------------------------------------- friction / evaluate

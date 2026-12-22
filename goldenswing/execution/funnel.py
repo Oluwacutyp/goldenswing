@@ -913,6 +913,36 @@ def _phrase_dissent(value) -> bool:
                             and tokens[i + n:i + n + 1] in (
                                 ["path"], ["block"]):
                         continue
+                    # Resolved narration (battery79):
+                    # "order rejected earlier, then filled"
+                    # beside exact fill facts is history,
+                    # not live dissent — a past marker right
+                    # after the phrase, then a sequence
+                    # marker, then an affirmative outcome.
+                    # Bare "order rejected" / "broker
+                    # rejected it" (no resolved sequence)
+                    # still dissents, and any further
+                    # dissent phrase in the segment is
+                    # scanned on its own.
+                    _tail = tokens[i + n:]
+                    if _tail[:1] and _tail[0] in (
+                            "earlier", "previously",
+                            "initially", "originally",
+                            "first"):
+                        _rest = _tail[1:]
+                        _seq = next(
+                            (j for j, t in enumerate(_rest)
+                             if t in ("then", "later",
+                                      "afterwards",
+                                      "subsequently",
+                                      "eventually", "now")),
+                            None)
+                        if _seq is not None and any(
+                                t in ("filled", "placed",
+                                      "executed", "taken",
+                                      "accepted", "ordered")
+                                for t in _rest[_seq + 1:]):
+                            continue
                     return True
     return False
 

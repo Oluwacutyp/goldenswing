@@ -3545,6 +3545,27 @@ class RiskGuards:
                     r"(?i)\b(loss|lost|losing|down|debit)\b",
                     _pnl_text):
                 dressed_loss = True
+        if dressed_loss:
+            # Corroboration (battery79, risk9a vs risk12a):
+            # dressed/container/generator money is not plain
+            # money — its loss sign counts toward the streak
+            # only when the plain account actually declined
+            # from the day anchor (balance or supplied
+            # equity below it).  A generator yielding -10
+            # beside an unchanged balance is unknown money
+            # (streak untouched, unknown counter books it);
+            # the same dress beside a declined balance is
+            # the corroborated loss risk12a pins.  Plain
+            # numeric losses are untouched by this leg.
+            _anchor = _plain_num(
+                st.get("day_start_balance"))
+            _declined = _anchor is not None \
+                and _anchor > 0 and any(
+                    _v is not None and 0 < _v < _anchor
+                    for _v in (_dressed_money(balance),
+                               _dressed_money(equity)))
+            if not _declined:
+                dressed_loss = False
         if pnl_money is not None and not _finite_num(pnl_money):
             # NaN/Inf P&L booked as-is poisoned day/week realized
             # forever and wrote non-strict-JSON state; bool True

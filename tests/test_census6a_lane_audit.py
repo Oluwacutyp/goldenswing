@@ -316,6 +316,16 @@ def test_taxonomy_direction_identity_and_junk_containers(
 
     monkeypatch.setattr(ce, "detect_named_patterns",
                         lambda f, window=10: BoomList())
+    # Census11b/12b deliberate gate (b79c stale half): a
+    # junk container is unavailable (None), never a
+    # recorded "no patterns" — BoomList yielded a
+    # shooting_star before raising, and [] would drop
+    # that dissent.  An honest empty roster is still [].
+    assert ce._taxonomy(frame) is None
+    assert ce.candles_snapshot(frame)["status"] == \
+        "unavailable"
+    monkeypatch.setattr(ce, "detect_named_patterns",
+                        lambda f, window=10: [])
     assert ce._taxonomy(frame) == []
 
     # Junk detector containers degrade, never raise.

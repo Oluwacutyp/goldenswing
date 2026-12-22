@@ -97,6 +97,16 @@ def test_choose_entry_type_fail_closed():
     assert choose_entry_type(["sr_flip"], strong) \
         is EntryType.LIMIT_AT_ZONE
     assert choose_entry_type(None, strong) is EntryType.LIMIT_AT_ZONE
+    # Wrapper halves (battery79): a wrapped aggressive kind
+    # and multi-value/junk containers never rest a limit.
+    assert choose_entry_type(["breakout"], strong) \
+        is EntryType.MARKET_ON_CONFIRM
+    assert choose_entry_type(["sr_flip", "breakout"], strong) \
+        is EntryType.MARKET_ON_CONFIRM
+    assert choose_entry_type([], strong) \
+        is EntryType.MARKET_ON_CONFIRM
+    assert choose_entry_type([10 ** 400], strong) \
+        is EntryType.MARKET_ON_CONFIRM
 
 
 def _frame(rows, index=None):

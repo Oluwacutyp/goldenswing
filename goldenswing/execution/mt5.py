@@ -4160,6 +4160,53 @@ class MT5Executor(Executor):
                     reason_code="order.invalid_stops")
         return None
 
+    def _enrich_atr_refusal(self, request, refusal):
+        """Name the broker stops level beside an ATR-floor
+        refusal (battery79): the shared guard's geometry
+        floor (order12b) fires in snapshot, before this
+        layer reads the tick — a stop also inside the
+        broker stops level was refused without ever naming
+        the broker constraint (orderpath2).  Refusal-only
+        probe on stored fields: it can only enrich an
+        already-decided refusal, never send, and any probe
+        failure returns the original named refusal."""
+        try:
+            if refusal.reason_code != "order.invalid_stops" \
+                    or "ATR floor" not in refusal.message:
+                return refusal
+            stored = _stored_dict(
+                object.__getattribute__(request, "__dict__"))
+            if stored is None:
+                return refusal
+            symbol = _symbol_of(stored.get("symbol"))
+            direction = _exact_int(stored.get("direction"))
+            kind = stored.get("order_kind", "market")
+            sl = _stored_num(stored.get("stop_loss"))
+            tp = _stored_num(stored.get("take_profit")) or 0.0
+            if symbol is None or direction not in (1, -1) \
+                    or kind not in (None, "market") \
+                    or sl is None or sl <= 0:
+                return refusal
+            tick, tick_refusal = self._select_and_tick(symbol)
+            if tick_refusal is not None or tick is None:
+                return refusal
+            ref = _stored_num(getattr(
+                tick, "bid" if direction == 1 else "ask",
+                None))
+            if ref is None or ref <= 0:
+                return refusal
+            stops = self._stops_level_refusal(
+                symbol, ref, sl, tp)
+            if stops is None:
+                return refusal
+            return OrderResult(
+                False,
+                message=f"{stops.message}; also "
+                        f"{refusal.message}",
+                reason_code="order.invalid_stops")
+        except Exception:  # noqa: BLE001 — original stands
+            return refusal
+
     def _trade_mode_refusal(self, symbol: str, direction: int,
                             kind: str = "market"
                             ) -> OrderResult | None:
@@ -4676,7 +4723,7 @@ class MT5Executor(Executor):
         # short/EURUSD/claimed-stop on the re-reads.
         snap = snapshot_order_request(request)
         if isinstance(snap, OrderResult):
-            return snap
+            return self._enrich_atr_refusal(request, snap)
         request = snap
         magic, refusal = self._magic_or_refusal(request)
         if refusal is not None:

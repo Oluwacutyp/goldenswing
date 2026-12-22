@@ -23,7 +23,8 @@ from goldenswing.execution.paper import PaperExecutor
 from goldenswing.execution.reporting import (build_report_file,
                                              iter_paper_trades,
                                              load_measured_oos,
-                                             paper_book_stats)
+                                             paper_book_stats,
+                                             render_report_markdown)
 
 
 OWNER = "12345"
@@ -240,6 +241,29 @@ def test_report_builds_fresh_file(router, ctx):
     # measured-OOS section comes from the versioned records, not code
     assert "measured_oos.json" in body
     assert "sweep_reversal" in body  # FAILED walk-forward row present
+    # The FAILED verdict itself rides verbatim (b79c: it
+    # collapsed to a "?" stand-in), and honest session
+    # prose in the KILLED row is not a credential.
+    assert "FAILED walk-forward" in body
+    assert "every session/regime/mode/side" in body
+    # Forged halves: a halt flag beside a PASS measured
+    # row marks it unproven (identity kept), a FAILED
+    # verdict beside winning numbers is unproven, and a
+    # slash credential still redacts.
+    forged = render_report_markdown({}, [
+        {"playbook": "pb", "variant": "v", "oos_trades": 60,
+         "oos_return_pct": 10.0, "oos_pf": 2.0,
+         "status": "pass", "source": "x", "halted": True},
+        {"playbook": "pb2", "variant": "v", "oos_trades": 60,
+         "oos_return_pct": 10.0, "oos_pf": 2.0,
+         "status": "FAILED walk-forward", "source": "x"},
+        {"playbook": "pb3", "variant": "v", "oos_trades": 60,
+         "oos_return_pct": -10.0, "oos_pf": 0.5,
+         "status": "token/hunter2xyz", "source": "x"}])
+    assert "**pb**" in forged and "status unproven" in forged
+    assert "**pb2**" in forged
+    assert forged.count("status unproven") >= 2
+    assert "hunter2xyz" not in forged
 
 
 # ------------------------------------------------------------ /status

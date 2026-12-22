@@ -75,10 +75,11 @@ from ._guard import (
     stored_str,
 )
 from .governance import (
+    _DISSENT_RE,
+    _VERDICT_KEYS,
     _dissent_shaped,
     _honest_key,
     _key_matches,
-    _nested_dissent,
     _secret_shaped,
 )
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
@@ -90,6 +91,53 @@ def _respells_field(key, known) -> bool:
     (round9, shared with the governance gate check)."""
     return type(key) is str and key not in known and _key_matches(
         key, {metric_norm(k) for k in known})
+
+
+def _phrase_dissent(value) -> bool:
+    """Plain-English verdict dissent only (b79c).  A
+    secret-shaped string beside a calibration sample /
+    pending entry / outcome is NOT a second statement of
+    the evidence: its remedy is redaction at strip time
+    (round9), and dropping the honest sample whole for a
+    secret in its note erased resolved evidence.  The
+    governance gate keeps the wider _dissent_shaped
+    (secret beside PASS facts blocks promotion); a FAIL /
+    blocked / shadow-only phrase here still dissents."""
+    return type(value) is str and \
+        _DISSENT_RE.search(value) is not None
+
+
+def _nested_phrase_dissent(value, known_norm, depth=0) -> bool:
+    """_nested_dissent with phrase-only scalar dissent:
+    verdict/metric keys in a wrapper still dissent, a
+    secret-shaped leaf is redacted, never dissent."""
+    if depth > 4:
+        return True
+    if isinstance(value, dict):
+        snap = stored_dict(value)
+        if snap is None:
+            return True
+        for key, item in snap.items():
+            if _honest_key(key) and not isinstance(
+                    item, (dict, list, tuple)):
+                if _phrase_dissent(item):
+                    return True
+                continue
+            if type(key) is str and (
+                    metric_norm(key) in _VERDICT_KEYS
+                    or _key_matches(key, known_norm)):
+                return True
+            if _nested_phrase_dissent(
+                    item, known_norm, depth + 1):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        items = stored_list(value)
+        if items is None or len(items) > 256:
+            return True
+        return any(_nested_phrase_dissent(
+            v, known_norm, depth + 1) for v in items)
+    return _phrase_dissent(value)
 
 
 def _block_dissent(block, known) -> bool:
@@ -110,13 +158,13 @@ def _block_dissent(block, known) -> bool:
             return True
         if _honest_key(key) and not isinstance(
                 value, (dict, list, tuple)):
-            if _dissent_shaped(value):
+            if _phrase_dissent(value):
                 return True
             continue
         if isinstance(value, (dict, list, tuple)):
-            if _nested_dissent(value, known_norm):
+            if _nested_phrase_dissent(value, known_norm):
                 return True
-        elif _dissent_shaped(value):
+        elif _phrase_dissent(value):
             return True
     return False
 

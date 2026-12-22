@@ -441,6 +441,18 @@ def _redact_secrets(text: str) -> str:
             _pair_squash(words[i + 1])
             if i + 1 < len(words) else "")
         _parts = re.split(r"[—–/|;,.()\[\]{}<>]+", words[i])
+        # Slash enumeration prose (b79c): "every
+        # session/regime/mode/side" is a list of market
+        # dimensions, not a session credential — eating it
+        # mangled the measured-OOS verdict it rode in.
+        # A two-part "session/<value>" still redacts.
+        _slash_parts = [p for p in _parts if p]
+        if "/" in words[i] and len(_slash_parts) >= 3 \
+                and _slash_parts[0].lower() == "session" \
+                and all(p.isalpha() for p in _slash_parts):
+            out.append(words[i])
+            i += 1
+            continue
         if len(_parts) > 1 and _parts[0] and _parts[1] \
                 and _vocab(_parts[0].rstrip(":=_")) & \
                 _secret_vocab:
@@ -1111,7 +1123,7 @@ _KNOWN_ROW_FIELDS = (
     "variant", "source")
 
 
-def _dict_rows(rows) -> list[dict]:
+def _dict_rows(rows, measured: bool = False) -> list[dict]:
     """Trade rows only — a junk entry is not a trade and must
     not inflate the count or render as one.  A dict subclass
     is materialised once into a plain dict (memoised by
@@ -1170,10 +1182,35 @@ def _dict_rows(rows) -> list[dict]:
                 plain[key] = v if type(v) in (
                     str, int, float, bool, type(None)) \
                     else _deep_plain(v)
-            if _unbooked_row(plain) or _evil_flag(
-                    plain.get("needs_review")):
+            if _evil_flag(plain.get("needs_review")):
                 # Economics unproven, never graded.
                 plain = _standin(plain)
+            elif _unbooked_row(plain):
+                if measured:
+                    # A measured-OOS row's status IS its
+                    # verdict (b79c): "FAILED walk-forward
+                    # — shadow only, frozen" collapsed to a
+                    # bare needs_review stand-in and the
+                    # report rendered the FAILED sleeve as
+                    # "?" — dissent erased, not named.  The
+                    # verdict text alone keeps the row (the
+                    # render loop judges PASS/FAIL against
+                    # the numbers); any OTHER unbooked
+                    # trigger (halted/booked=False/twins)
+                    # marks the status unproven while the
+                    # sleeve identity stays on the record.
+                    rest = {
+                        k: v for k, v in plain.items()
+                        if not (isinstance(k, str)
+                                and _vocab(k)
+                                & _VERDICT_KEYS)}
+                    if _unbooked_row(rest):
+                        plain = dict(plain)
+                        plain["status"] = (
+                            "status unproven "
+                            "(contradicts numbers)")
+                else:
+                    plain = _standin(plain)
             memo[id(r)] = plain
         except (Exception, SystemExit):  # noqa: BLE001
             memo[id(r)] = _standin(r)
@@ -2446,7 +2483,7 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         "From `data/measured_oos.json` — provenance on each row:",
         "",
     ]
-    measured = _dict_rows(measured_oos)
+    measured = _dict_rows(measured_oos, measured=True)
     seen_measured: set = set()
     shown_measured = 0
     for row in measured:
@@ -2527,6 +2564,15 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
                     and _ret_v is not None and _ret_v < 0)):
             # PASS beside losing numbers is a contradiction,
             # never a verdict (jrnl7b).
+            status_txt = "status unproven (contradicts numbers)"
+        if _vocab(row.get("status")) & {
+                "fail", "failed", "failure", "killed"} and (
+                (_ret_v is not None and _ret_v > 0)
+                or (total_r is not None and total_r > 0)):
+            # Mirror (b79c): a FAILED/KILLED verdict beside
+            # winning numbers is the same contradiction —
+            # the honest FAILED sleeve (negative return)
+            # keeps its verdict verbatim.
             status_txt = "status unproven (contradicts numbers)"
         lines.append(
             f"- **{_md(row.get('playbook', '?'))}** "
