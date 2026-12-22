@@ -97,7 +97,12 @@ def _fin(v) -> float | None:
     from decimal import Decimal
     from fractions import Fraction
     if type(v) is Decimal:
-        return float(v) if v.is_finite() else None
+        # A huge Decimal is finite yet float()s to inf
+        # (judge12c): inf is not a measured number.
+        if not v.is_finite():
+            return None
+        out = float(v)
+        return out if math.isfinite(out) else None
     if type(v) is Fraction:
         try:
             return float(v)
@@ -134,6 +139,24 @@ def _seq(v, cap):
             return None
         return [tuple.__getitem__(v, i)
                 for i in range(tuple.__len__(v))]
+    if isinstance(v, (set, frozenset)):
+        if len(v) > cap:
+            return None
+        return list(set.__iter__(v))
+    if v is not None and hasattr(v, "__next__") \
+            and hasattr(v, "__iter__"):
+        # An honest generator is consumed, bounded
+        # (judge12c): dissent inside it must not hide,
+        # and an endless one mints nothing.
+        rows = []
+        try:
+            for item in v:
+                rows.append(item)
+                if len(rows) > cap:
+                    return None
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        return rows
     return None
 
 
@@ -303,19 +326,72 @@ def _canon_label(v) -> str:
     return text[:512 - 17] + "~" + digest[:16]
 
 
+_AFFIX_JUNK = frozenset({
+    "x", "xx", "xxx", "1", "2", "3", "a", "b", "copy",
+    "dup", "duplicate", "twin", "alt", "extra", "second",
+    "other", "new", "old", "v2", "final", "rate", "rates",
+    "prob", "probability", "pct", "percent", "value"})
+
+
+def _leaf_values(v, _depth=0):
+    """Wrapper leaves (judge12c): a voice wrapped in a
+    list/tuple/set/generator or a {code/value/...} dict
+    is the voice it carries, never silence."""
+    if _depth > 8:
+        return []
+    rows = _seq(v, 64)
+    if rows is not None:
+        out = []
+        for item in rows:
+            out.extend(_leaf_values(item, _depth + 1))
+        return out
+    if isinstance(v, dict):
+        out = []
+        for key, item in _dict(v).items():
+            if _canon_label(key) in (
+                    "code", "value", "name", "result",
+                    "decision", "type", "word", "label"):
+                out.extend(_leaf_values(item, _depth + 1))
+        return out
+    return [v]
+
+
+def _unwrap_word(v):
+    leaves = [leaf for leaf in _leaf_values(v)
+              if isinstance(leaf, str)]
+    canon = {_canon_label(leaf) for leaf in leaves}
+    if len(canon) != 1:
+        return None
+    return leaves[0]
+
+
+def _affix_stripped(word: str) -> str:
+    """Closed-vocabulary affix twin (judge12c):
+    take_x / x_take / continuation_rate is the word it
+    affixes, never a second vocabulary."""
+    tokens = [t for t in re.split(r"[^a-z0-9]+", word) if t]
+    while len(tokens) > 1 and tokens[0] in _AFFIX_JUNK:
+        tokens.pop(0)
+    while len(tokens) > 1 and tokens[-1] in _AFFIX_JUNK:
+        tokens.pop()
+    return "".join(tokens)
+
+
 def _decision_word(v) -> str | None:
     """The judgment decision a plain-English word names
     (judge11c): takes/entering is take, passing/skipping
     is abstain -- never a third, uncounted decision."""
-    word = "".join(
-        ch for ch in _canon_label(v) if ch.isalnum())
+    word = _affix_stripped(_canon_label(_unwrap_word(v)))
     if word in ("take", "takes", "taking", "enter",
-                "entering", "entry", "go", "long", "buy"):
+                "entering", "entry", "go", "long", "buy",
+                "sell", "short", "execute", "executing",
+                "trade", "trading"):
         return "take"
     if word in ("abstain", "abstains", "abstaining", "pass",
                 "passing", "skip", "skipped", "skipping",
                 "notrade", "hold", "wait", "waiting",
-                "decline", "declined"):
+                "decline", "declined", "nogo", "standaside",
+                "sitout", "refuse", "refused", "refusing"):
         return "abstain"
     return None
 
@@ -325,15 +401,15 @@ def _type_word(v) -> str | None:
     plural / reversed-compound judgment and reconciliation
     types join the same candidate, never a second record
     the joins cannot see."""
-    word = "".join(
-        ch for ch in _canon_label(v) if ch.isalnum())
+    word = _affix_stripped(_canon_label(_unwrap_word(v)))
     if word in ("judgment", "judgments", "judgmentshadow",
                 "shadowjudgment", "judgmentrecord",
-                "judgmentsrecord"):
+                "judgmentsrecord", "shadow", "shadows"):
         return "judgment"
     if word in ("judgmentreconciliation",
                 "judgmentreconciliations", "reconciliation",
-                "reconciliations", "reconciledjudgment"):
+                "reconciliations", "reconciledjudgment",
+                "recon", "recons"):
         return "judgment_reconciliation"
     return None
 
@@ -345,10 +421,20 @@ def _type_word(v) -> str | None:
 _SECRET_TEXT = re.compile(
     r"(?i)(?:[a-z0-9]+[_\-])?"
     r"(token|secret|password|passwd|pwd|credential|"
-    r"api[_\- ]?key|authorization|bearer|private[_\-]?key|"
-    r"access[_\-]?key|terces|nekot|drowssap)"
-    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+    r"passphrase|pass[_\- ]?phrase|passcode|"
+    r"pass[_\- ]?code|auth[_\- ]?code|seed[_\- ]?phrase|"
+    r"mnemonic|api[_\- ]?key|authorization|bearer|"
+    r"private[_\- ]?key|access[_\- ]?key|"
+    r"secret[_\- ]?key|session[_\- ]?cookie|"
+    r"terces|nekot|drowssap)"
+    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh|cookie|phrase|code))*s?"
+    # Plain secret phrases (judge12c): "pin is ...",
+    # "otp is ...", "auth is ...", "the key is ..." and
+    # "login code is ..." are secret clauses; the bare
+    # honest names (pin_bar, token_count) are not.
     r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+    r"|\b(?:pin|otp|auth|key|code)\s+(?:is|was)\s+\S+"
+    r"|\b(?:pin|otp)\s*[:=]\s*\S+"
     # battery74: the separator is required — an
     # underscore-joined identifier (the session
     # family playbooks) is a name, not a clause.
@@ -365,9 +451,18 @@ _SECRET_TEXT = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
+
+_HONEST_NAME = re.compile(
+    r"(?i)(?:session(?:[_\-][a-z0-9]+)+|pin[_\-]bar"
+    r"(?:[_\-][a-z0-9]+)*|token[_\-]count|fencing[_\-]token|"
+    r"sweep[_\-]index|planned[_\-]targets)"
+    r"(?:[ :=]+-?\d+(?:\.\d+)?)?")
+
 def _secret_shaped(text) -> bool:
     text = _exact_str(text)
     if text is None:
+        return False
+    if _HONEST_NAME.fullmatch(text.strip()):
         return False
     decoded = _decode_encoded(text).translate(_CONFUSABLES)
     decoded = "".join(
@@ -672,9 +767,34 @@ def _category_of(shadow: dict) -> int | None:
         _hard_words = {"friction", "solvency", "maxposition",
                        "positioncap", "tradecap", "cooldown",
                        "killswitch", "sizingmode", "veto",
-                       "riskveto", "gateveto", "hardveto"}
+                       "riskveto", "gateveto", "hardveto",
+                       # Plain-English hard refusals
+                       # (judge12c) beside a fill.
+                       "blocked", "vetoed", "denied",
+                       "insolvent", "halted", "hardblock",
+                       "gateblocked", "frictiongate"}
+        _hard_phrases = (
+            "blockedbyrisk", "riskblock", "spreadtoowide",
+            "spreadblocked", "drawdownhalt",
+            "dailylosslimit", "maxloss", "positionlimit",
+            "exposurelimit", "marginblocked",
+            "insufficientmargin", "gatefriction",
+            "frictiongate")
+        # Affix twin (judge12c): gate_friction_x /
+        # x_gate_friction / friction_x is the code.
+        _variants = {skeleton}
+        for _v in tuple(_variants):
+            if _v.startswith("x") and len(_v) > 1:
+                _variants.add(_v[1:])
+            if _v.endswith("x") and len(_v) > 1:
+                _variants.add(_v[:-1])
+        if any(phrase in variant
+               for variant in _variants
+               for phrase in _hard_phrases):
+            return CATEGORY_HARD_RISK
         if _stems.intersection(_hard_words) or \
-                skeleton in _hard_words:
+                skeleton in _hard_words or \
+                _variants.intersection(_hard_words):
             return CATEGORY_HARD_RISK
         # A bare suffix word ("friction", "solvency",
         # "max_positions", "sizing_mode") names its code
@@ -702,8 +822,26 @@ def gate_class(shadow: dict) -> str:
     # {"gate_reason_code": 5, "Gate_Reason_Code": 8} carries
     # a hard-risk refusal whatever the first voice says.
     def _voices(name):
-        return [v for k, v in shadow.items()
-                if _skeleton(k) == name]
+        # Affix-twin keys are the same voice (judge12c):
+        # gate_reason_code_x beside a fill hid the code.
+        out = []
+        for k, v in shadow.items():
+            skel = _skeleton(k)
+            if skel == name or (
+                    skel.startswith(name)
+                    and skel[len(name):] in _AFFIX_JUNK) or (
+                    skel.endswith(name)
+                    and skel[:-len(name)] in _AFFIX_JUNK):
+                out.extend(_leaf_values(v))
+        # A nested gate block carries the same voices.
+        gate = _dict(shadow.get("gate"))
+        nested = {"gateorderresult": "orderresult",
+                  "gatereasoncode": "reasoncode",
+                  "gateresult": "result"}[name]
+        for k, v in gate.items():
+            if _skeleton(k) in (nested, name):
+                out.extend(_leaf_values(v))
+        return out
     orders = {_skeleton(v)
               for v in _voices("gateorderresult")}
     categories = {_category_of({"gate_reason_code": v})

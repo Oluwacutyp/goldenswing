@@ -159,12 +159,23 @@ def _direction_of(value):
             return 1.0
         if stated in ("-1", "-1.0"):
             return -1.0
+    if isinstance(value, dict):
+        value = _dict(value)
+        value = next((value[k] for k in (
+            "value", "direction", "side") if k in value),
+            None)
+        return _direction_of(value)
     word = _canon_word(value) if isinstance(value, str) else ""
     if word in ("long", "longs", "bullish", "bull", "up",
-                "upward", "rising", "north", "1"):
+                "upward", "rising", "north", "1",
+                # Plain dress (judge12b).
+                "net_long", "long_biased", "buy_side",
+                "bullish_bias", "upside", "northbound"):
         return 1.0
     if word in ("short", "shorts", "bearish", "bear",
-                "down", "downward", "falling", "south"):
+                "down", "downward", "falling", "south",
+                "net_short", "short_biased", "sell_side",
+                "bearish_bias", "downside", "southbound"):
         return -1.0
     return None
 
@@ -204,6 +215,20 @@ def _seq(value, cap):
             str(type(v)),
             str.__str__(v) if isinstance(v, str)
             else repr(v)))
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        # A generator is its yields (judge12b): streamed
+        # evidence groups read absent and the shared
+        # group funding both sides went uncited.
+        out = []
+        try:
+            for item in value:
+                out.append(item)
+                if len(out) > cap:
+                    return None
+        except Exception:  # noqa: BLE001 - junk stream
+            return None
+        return out
     return None
 
 
@@ -382,6 +407,34 @@ def _vocab_word(value, known) -> str:
             "conflicts": "conflict",
             "prepared": "ready", "armed": "ready",
             "takes": "take", "abstains": "abstain",
+            # Plain dress (judge12b): "at odds" /
+            # "clashing" pairs lone-took both sides.
+            "opposing_sides": "competing",
+            "at_odds": "competing",
+            "cannot_both_win": "competing",
+            "one_or_the_other": "competing",
+            "clashing": "competing",
+            "incompatible": "competing",
+            "contradicting": "competing",
+            "at_war": "competing",
+            "feuding": "competing",
+            "opposite_sides": "competing",
+            "rival_scenarios": "competing",
+            "either_one": "competing",
+            "only_one_can_win": "competing",
+            "face_to_face": "competing",
+            "versus_each_other": "competing",
+            "against_one_another": "competing",
+            "in_competition": "competing",
+            "competitive": "competing",
+            "contested": "competing",
+            "disputed": "competing",
+            "set_up": "ready", "all_set": "ready",
+            "good_to_go": "ready",
+            "approved": "take", "go": "take",
+            "enter": "take", "proceed": "take",
+            "pass": "abstain", "skip": "abstain",
+            "wait": "abstain", "flat": "abstain",
         }
         if _syn.get(word) in known:
             return _syn[word]
@@ -389,6 +442,8 @@ def _vocab_word(value, known) -> str:
                 word.removesuffix("s"),
                 word.removesuffix("_pair"),
                 word.removesuffix("_pairs"),
+                word.removesuffix("_scenarios"),
+                word.removesuffix("_sides"),
                 word.removeprefix("in_")):
             if _cand in known:
                 return _cand
@@ -435,6 +490,21 @@ def _canon_dup(body, names) -> bool:
         if canon in names:
             counts[canon] = counts.get(canon, 0) + 1
     return any(n > 1 for n in counts.values())
+
+
+def _affix_twin(body, names) -> bool:
+    """An affix twin of a load-bearing key (judge12b):
+    decision2 / xdecision / s1_2 / symbol2 dissenting
+    beside the key the book reads is ambiguous evidence
+    the first voice must not outvote."""
+    for key in _dict(body):
+        canon = _canon_word(key)
+        base = re.sub(r"_?\d+$", "", canon)
+        base = base[1:] if base.startswith("x") \
+            and base[1:] in names else base
+        if canon not in names and base in names:
+            return True
+    return False
 
 
 def _validated_fields(min_expected_r, min_confidence,
@@ -489,8 +559,16 @@ def _s1_view(scenario: dict) -> dict | None:
             or _canon_dup(scenario, {"s1"}):
         return None
     s1 = _dict(_dict(scenario).get("s1"))
+    # Nested dress (judge12b): {"s1": {"verdict": {...}}}.
+    for _wrap in ("verdict", "data", "record"):
+        _nested = _dict(s1.get(_wrap))
+        if _nested:
+            s1 = {**_nested, **{
+                k: v for k, v in s1.items() if k != _wrap}}
     if _canon_dup(s1, {"decision", "expected_r",
-                       "confidence"}):
+                       "confidence"}) \
+            or _affix_twin(s1, {"decision", "expected_r",
+                                "confidence"}):
         return None
     if not s1:
         return None
@@ -506,7 +584,12 @@ def _s1_view(scenario: dict) -> dict | None:
         # Beyond the geometry cap: forged.  Denormal-epsilon
         # expected_r is no evidence a bar can clear (journal7c).
         expected = None
-    decision = _vocab_word(s1.get("decision"),
+    _dec = s1.get("decision")
+    if isinstance(_dec, dict):
+        _dec = _dict(_dec)
+        _dec = next((_dec[k] for k in (
+            "value", "decision", "name") if k in _dec), None)
+    decision = _vocab_word(_dec,
                            {"take", "abstain"}) or None
     reason = _exact_str(s1.get("reason"))
     return {
@@ -525,11 +608,19 @@ _SECRET_TEXT = re.compile(
     # underscore compounds (accessToken, session_id,
     # private_key), and "password: is X" filler all rode
     # book records verbatim.
-    r"(?i)(?:(?<![A-Za-z0-9])(?:t[0o]ken|s3cret|"
+    r"(?i)(?:(?<![A-Za-z0-9])(?:t[0o]ken|"
+    r"s[e3]cr[e3]t(?:[_\- ]phrase)?|"
     r"p[a4]ssw[o0]rd|passwd|pwd|api[_\- ]?key|"
     r"authorization|bearer|credential|"
     r"session(?:[_\- ]?id)?|cookie|"
     r"csrf(?:[_\- ]?token)?|auth(?:[_\- ]?token)?|"
+    # Plain secret phrases (judge12b).
+    r"seed(?:[_\- ](?:phrase|words|key))?|"
+    r"recovery(?:[_\- ](?:phrase|words|key))?|"
+    r"mnemonic|passcode|iban|cvv|pin|otp|"
+    r"one[_\- ]time[_\- ](?:code|password)|"
+    r"card[_\- ]number|backup[_\- ]phrase|"
+    r"wallet[_\- ]seed|"
     r"(?:access|refresh|client|private|session|csrf)"
     r"[_\- ]?(?:token|secret|key|id))"
     # battery74: a real separator (:= / space / is)
@@ -537,7 +628,14 @@ _SECRET_TEXT = re.compile(
     # session family names are identifiers, and the
     # optional separator redacted them whole.
     r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
-    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:(?:is|are|was)\b\s*[:=]?\s*)?"
+    r"|\s+(?:(?:is|are|was)\b\s*[:=]?\s*)"
+    # Bare-space dress needs a secret-shaped value
+    # (judge12b): pin bar / token count / session
+    # high / seed candle are vocabulary.
+    r"|\s+(?=(?:[^\s]*\d)[A-Za-z0-9+/=_-]{6,}"
+    r"(?:\s|$|[,;])|[A-Za-z0-9+/=_-]{8,}"
+    r"(?:\s|$|[,;]))|[_\-]is[_\-])\S+"
     r"|\bbasic\s+[A-Za-z0-9+/=_-]{8,})"
     r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
@@ -739,14 +837,25 @@ def _unjudgeable(scenario) -> str | None:
     scenario = _dict(scenario)
     if _canon_dup(scenario, {"state", "direction",
                              "standing", "scenario_id",
-                             "thesis_invalidated"}):
+                             "thesis_invalidated"}) \
+            or _affix_twin(scenario, {
+                "state", "direction", "standing",
+                "scenario_id", "thesis_invalidated",
+                "s1", "symbol", "geometry"}):
         return "respelled duplicate load-bearing key"
     if _direction_of(scenario.get("direction")) not in (1.0, -1.0):
         return "direction is not exactly +/-1"
     # A scenario naming a foreign instrument beside the
-    # gold book never takes (judge11b).
-    for _key in ("symbol", "instrument", "ticker", "market"):
+    # gold book never takes (judge11b; judge12b
+    # pair/asset/underlying dress too).
+    for _key in ("symbol", "instrument", "ticker", "market",
+                 "pair", "asset", "underlying"):
         _sym = scenario.get(_key)
+        if isinstance(_sym, dict):
+            _sym = _dict(_sym)
+            _sym = next((_sym[k] for k in (
+                "name", "symbol", "value") if k in _sym),
+                None)
         if _sym is not None and _canon_word(_sym).replace(
                 "_", "") not in (
                 "xauusd", "xau", "gold", "gc", "xauusdm"):
@@ -770,17 +879,27 @@ def _unjudgeable(scenario) -> str | None:
                 and _peak < _p):
         return "assessor standing p/peak is impossible"
     geometry = _dict(scenario.get("geometry"))
+    # Nested dress (judge12b): {"geometry": {"prices":
+    # {...}}} hid foreign-scale geometry from the check.
+    for _wrap in ("prices", "levels", "data"):
+        _nested = _dict(geometry.get(_wrap))
+        if _nested:
+            geometry = {**_nested, **{
+                k: v for k, v in geometry.items()
+                if k != _wrap}}
     if geometry:
         # Insane geometry never takes (journal8c): a forged
         # live scenario with stop/target on the wrong side
         # of entry took on its S1 numbers alone.  Absent
         # geometry stays absent (older scenarios).
+        # Foreign-scale entry (judge12b): FX-scale 1.085
+        # geometry is not a gold scenario.
         direction = _direction_of(scenario.get("direction"))
         entry = _exact_f(geometry.get("entry"))
         stop = _exact_f(geometry.get("stop"))
         targets = _seq(geometry.get("targets"), 64)
         if entry is None or stop is None or not targets \
-                or entry <= 0 or stop <= 0 \
+                or entry < 50.0 or stop <= 0 \
                 or abs(entry - stop) <= entry * 1e-5 \
                 or (direction > 0 and stop >= entry) \
                 or (direction < 0 and stop <= entry):
@@ -849,6 +968,12 @@ def _pair_scale_incoherent(a, b) -> bool:
     entries = []
     for sc in (a, b):
         geometry = _dict(_dict(sc).get("geometry"))
+        for _wrap in ("prices", "levels", "data"):
+            _nested = _dict(geometry.get(_wrap))
+            if _nested:
+                geometry = {**_nested, **{
+                    k: v for k, v in geometry.items()
+                    if k != _wrap}}
         entry = _exact_f(geometry.get("entry")) \
             if geometry else None
         if entry is not None and entry > 0:
@@ -1154,6 +1279,14 @@ def configurations_of(situation: dict) -> list[dict]:
             situation, {"per_tf", "relationships"}):
         return []
     situation = _dict(situation)
+    # Wrapper dress (judge12b): {"situation": {...}}
+    # presented no configuration and hid the gap.
+    for _wrap in ("situation", "data", "record"):
+        _nested = _dict(situation.get(_wrap))
+        if _nested:
+            situation = {**_nested, **{
+                k: v for k, v in situation.items()
+                if k != _wrap}}
     per_tf = _dict(situation.get("per_tf"))
     # Respelled TF keys ("h1") are the same clock; the first
     # spelling of a clock wins (judge6b).
@@ -1176,6 +1309,13 @@ def configurations_of(situation: dict) -> list[dict]:
                 {"readiness", "bias", "structure_phase"}):
             continue
         state = _dict(per_tf_canon.get(tf))
+        # Nested dress (judge12b): {"H1": {"state": {...}}}.
+        for _wrap in ("state", "data", "record"):
+            _nested = _dict(state.get(_wrap))
+            if _nested:
+                state = {**_nested, **{
+                    k: v for k, v in state.items()
+                    if k != _wrap}}
         if not state \
                 or _vocab_word(state.get("readiness"),
                                {"ready"}) != "ready":
@@ -1197,13 +1337,26 @@ def configurations_of(situation: dict) -> list[dict]:
             continue
         phase = "_".join(
             _redact(_visible(
-                _decode_encoded(phase))).lower().split())
+                _decode_encoded(phase))).lower()
+            .replace("-", " ").split())
         # Phase synonyms are one configuration (judge11b:
         # "trending"/"trends" split persistence from
         # "trend" and hid the gap).
         phase = {"trending": "trend", "trends": "trend",
                  "ranging": "range", "sideways": "range",
-                 "consolidating": "consolidation"}.get(
+                 "consolidating": "consolidation",
+                 # Plain dress (judge12b).
+                 "trending_up": "trend",
+                 "trending_down": "trend",
+                 "range_bound": "range",
+                 "rangebound": "range",
+                 "boxed_in": "range",
+                 "going_sideways": "range",
+                 "turning_around": "reversal",
+                 "turnaround": "reversal",
+                 "breaking_out": "breakout",
+                 "trend_following": "trend",
+                 "coiling": "compression"}.get(
                      phase, phase)
         if not phase or len(phase) > 64:
             continue
@@ -1703,6 +1856,20 @@ def _plain_copy(value, _depth=0):
     if isinstance(value, (list, tuple, set, frozenset)):
         rows = _seq(value, 100000) or []
         return [_plain_copy(v, _depth + 1) for v in rows]
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        # Streamed dissent snapshotted at yield
+        # (judge12b): a generator mutating an
+        # already-yielded row rewrote the evidence.
+        out = []
+        try:
+            for item in value:
+                out.append(_plain_copy(item, _depth + 1))
+                if len(out) > 100000:
+                    return []
+        except Exception:  # noqa: BLE001 - junk stream
+            return []
+        return out
     try:
         return copy.deepcopy(value)
     except Exception:  # noqa: BLE001 - uncopyable leaf
@@ -1740,7 +1907,10 @@ def _relationship_rows(book, rels=None, _given=False):
             rels, (str, bytes)) and hasattr(rels, "__iter__"):
         try:
             for row in rels:
-                raw_rows.append(row)
+                # Snapshot at yield (judge12b): the
+                # generator rewrote its yielded row's
+                # kind to independent after the yield.
+                raw_rows.append(_plain_copy(row))
                 if len(raw_rows) > 10000:
                     return []
         except Exception:  # noqa: BLE001 - junk iterable
@@ -1768,7 +1938,10 @@ def _relationship_rows(book, rels=None, _given=False):
                 else:
                     continue
             one = _dict(one)
-            for wrap in ("relationship", "pairing"):
+            # Wrapper dress (judge12b): {"data"/"rel": {...}}
+            # hid the pair and both sides lone-took.
+            for wrap in ("relationship", "pairing", "data",
+                         "rel", "record", "item", "value"):
                 nested = _dict(one.get(wrap))
                 if nested:
                     one = {**nested, **{
@@ -1806,6 +1979,20 @@ def evaluate_book(book, *, ts, situation_id=None,
     if isinstance(_vars, dict) and "relationships" in _vars:
         _stored_rows = _relationship_rows(
             book, _vars["relationships"], _given=True)
+    # Callback vocabulary (judge12b): relationships
+    # delivered by a property/descriptor, not stored
+    # fields, flipped competing->independent inside
+    # live() and both sides lone-took.  Capturing it
+    # before live() would let it rewrite scenarios
+    # (judge8b), so a callback vocabulary can resolve
+    # pairs it names but can never clear dissent for a
+    # lone take.  The producer book stores the field.
+    _callback_vocab = not (
+        isinstance(_vars, dict)
+        and "relationships" in _vars) and any(
+        hasattr(vars(_klass).get("relationships"),
+                "__get__")
+        for _klass in type(book).__mro__)
     try:
         live_raw = book.live()
     except Exception:  # noqa: BLE001 - unreadable book
@@ -1898,7 +2085,12 @@ def evaluate_book(book, *, ts, situation_id=None,
                 "independent", "aligned", "nested",
                 "parent_child"})
             for k, v in rel.items()
-            if _canon_word(k) == "kind"}
+            # Affix twins (judge12b): kind2 / xkind /
+            # kind_2 competing beside kind independent.
+            if _canon_word(k) == "kind"
+            or re.sub(r"_?\d+$", "", _canon_word(k))
+            == "kind"
+            or _canon_word(k) == "xkind"}
         if not rel or not kinds.intersection(
                 {"competing", "competing_pair", "conflicting",
                  "opposing", "opposed", "contesting",
@@ -1923,16 +2115,29 @@ def evaluate_book(book, *, ts, situation_id=None,
                        "right_id", "two", "to", "second_id"}):
             values = []
             for k, v in rel.items():
-                if _canon_word(k) not in names:
+                # Affix endpoint twins (judge12b): a2=C
+                # beside a=A names a third dissenting
+                # side that must not lone-take.
+                if _canon_word(k) not in names \
+                        and re.sub(r"_?\d+$", "",
+                                   _canon_word(k)) \
+                        not in names:
                     continue
-                if isinstance(v, dict):
+                while isinstance(v, dict):
                     # Endpoint object names its scenario
-                    # (judge10b).
-                    v = next(
-                        (x for kk, x in _dict(v).items()
+                    # (judge10b; judge12b nested
+                    # {"scenario": {"id": "A"}} too).
+                    _vd = _dict(v)
+                    _next = next(
+                        (x for kk, x in _vd.items()
                          if _canon_word(kk) in (
                              "scenario_id", "id", "name",
-                             "sid")), None)
+                             "sid", "scenario", "data")),
+                        None)
+                    if _next is None or _next is v:
+                        v = None
+                        break
+                    v = _next
                 values.append(v)
             identities = {_identity_key(v) for v in values}
             identities.discard(None)
@@ -1951,6 +2156,15 @@ def evaluate_book(book, *, ts, situation_id=None,
                     listed = _seq(v, 10000)
                     if listed is not None and len(listed) == 2:
                         sides = list(listed)
+                        ambiguous.extend(
+                            x for x in (_identity_key(sides[0]),
+                                        _identity_key(sides[1]))
+                            if x is not None)
+                    elif isinstance(v, dict):
+                        # Pair object (judge12b):
+                        # {"pair": {"a": "A", "b": "B"}}.
+                        _vd = _dict(v)
+                        sides = [_vd.get("a"), _vd.get("b")]
                         ambiguous.extend(
                             x for x in (_identity_key(sides[0]),
                                         _identity_key(sides[1]))
@@ -2059,4 +2273,21 @@ def evaluate_book(book, *, ts, situation_id=None,
                         and 0 <= int.__int__(
                             clean_strongest.get("cycles"))
                         <= 10000 else 0)}
+    if _callback_vocab:
+        for record in records:
+            if record.get("scope") == "lone_triggered" \
+                    and record.get("verdict") == "take":
+                record["verdict"] = "abstain"
+                record["take_scenario_id"] = None
+                record["verdicts"] = {
+                    k: "abstain"
+                    for k in record.get("verdicts", {})}
+                record["reasons"] = list(
+                    record.get("reasons", [])) + [(
+                    "relationships vocabulary is "
+                    "callback-delivered, not stored: it "
+                    "cannot clear dissent for a lone "
+                    "take — abstain")]
+                counts["lone_taken"] -= 1
+                counts["lone_abstained"] += 1
     return records, extras

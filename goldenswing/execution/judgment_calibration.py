@@ -188,7 +188,12 @@ def _fin(v) -> float | None:
     from decimal import Decimal
     from fractions import Fraction
     if type(v) is Decimal:
-        return float(v) if v.is_finite() else None
+        # A huge Decimal is finite yet float()s to inf
+        # (judge12c): inf is not a measured number.
+        if not v.is_finite():
+            return None
+        out = float(v)
+        return out if math.isfinite(out) else None
     if type(v) is Fraction:
         try:
             return float(v)
@@ -226,6 +231,24 @@ def _seq(v, cap):
             return None
         return [tuple.__getitem__(v, i)
                 for i in range(tuple.__len__(v))]
+    if isinstance(v, (set, frozenset)):
+        if len(v) > cap:
+            return None
+        return list(set.__iter__(v))
+    if v is not None and hasattr(v, "__next__") \
+            and hasattr(v, "__iter__"):
+        # An honest generator is consumed, bounded
+        # (judge12c): dissent inside it must not hide,
+        # and an endless one mints nothing.
+        rows = []
+        try:
+            for item in v:
+                rows.append(item)
+                if len(rows) > cap:
+                    return None
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        return rows
     return None
 
 
@@ -305,10 +328,20 @@ def _encoded_word(text: str) -> str:
 _SECRET_TEXT = re.compile(
     r"(?i)(?:[a-z0-9]+[_\-])?"
     r"(token|secret|password|passwd|pwd|credential|"
-    r"api[_\- ]?key|authorization|bearer|private[_\-]?key|"
-    r"access[_\-]?key|terces|nekot|drowssap)"
-    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+    r"passphrase|pass[_\- ]?phrase|passcode|"
+    r"pass[_\- ]?code|auth[_\- ]?code|seed[_\- ]?phrase|"
+    r"mnemonic|api[_\- ]?key|authorization|bearer|"
+    r"private[_\- ]?key|access[_\- ]?key|"
+    r"secret[_\- ]?key|session[_\- ]?cookie|"
+    r"terces|nekot|drowssap)"
+    r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh|cookie|phrase|code))*s?"
+    # Plain secret phrases (judge12c): "pin is ...",
+    # "otp is ...", "auth is ...", "the key is ..." and
+    # "login code is ..." are secret clauses; the bare
+    # honest names (pin_bar, token_count) are not.
     r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+    r"|\b(?:pin|otp|auth|key|code)\s+(?:is|was)\s+\S+"
+    r"|\b(?:pin|otp)\s*[:=]\s*\S+"
     # battery74: the separator is required — an
     # underscore-joined identifier (the session
     # family playbooks) is a name, not a clause.
@@ -325,9 +358,18 @@ _SECRET_TEXT = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
+
+_HONEST_NAME = re.compile(
+    r"(?i)(?:session(?:[_\-][a-z0-9]+)+|pin[_\-]bar"
+    r"(?:[_\-][a-z0-9]+)*|token[_\-]count|fencing[_\-]token|"
+    r"sweep[_\-]index|planned[_\-]targets)"
+    r"(?:[ :=]+-?\d+(?:\.\d+)?)?")
+
 def _secret_shaped(value) -> bool:
     text = _exact_str(value)
     if text is None:
+        return False
+    if _HONEST_NAME.fullmatch(text.strip()):
         return False
     decoded = _decode_encoded(text).translate(_CONFUSABLES)
     decoded = "".join(
@@ -418,13 +460,57 @@ def _prob(v) -> float | None:
     return f if f is not None and 0.0 <= f <= 1.0 else None
 
 
+_AFFIX_JUNK = frozenset({
+    "x", "xx", "xxx", "1", "2", "3", "a", "b", "copy",
+    "dup", "duplicate", "twin", "alt", "extra", "second",
+    "other", "new", "old", "v2", "final", "rate", "rates",
+    "prob", "probability", "pct", "percent", "value"})
+
+
+def _leaf_values(v, _depth=0):
+    """Wrapper leaves (judge12c), as in validation."""
+    if _depth > 8:
+        return []
+    rows = _seq(v, 64)
+    if rows is not None:
+        out = []
+        for item in rows:
+            out.extend(_leaf_values(item, _depth + 1))
+        return out
+    if isinstance(v, dict):
+        out = []
+        for key, item in _dict(v).items():
+            if _canon_label(key) in (
+                    "code", "value", "name", "result",
+                    "decision", "type", "word", "label"):
+                out.extend(_leaf_values(item, _depth + 1))
+        return out
+    return [v]
+
+
+def _unwrap_word(v):
+    leaves = [leaf for leaf in _leaf_values(v)
+              if isinstance(leaf, str)]
+    if len({_canon_label(leaf) for leaf in leaves}) != 1:
+        return None
+    return leaves[0]
+
+
+def _affix_stripped(word: str) -> str:
+    tokens = [t for t in re.split(r"[^a-z0-9]+", word) if t]
+    while len(tokens) > 1 and tokens[0] in _AFFIX_JUNK:
+        tokens.pop(0)
+    while len(tokens) > 1 and tokens[-1] in _AFFIX_JUNK:
+        tokens.pop()
+    return "".join(tokens)
+
+
 def _outcome_word(v) -> str | None:
     """The outcome a plain-English word names (judge11c):
     continuations/continued, reversals/reversed and
     choppy/sideways are the outcomes they name, never a
     fourth unclassed voice."""
-    word = "".join(
-        ch for ch in _canon_label(v) if ch.isalnum())
+    word = _affix_stripped(_canon_label(_unwrap_word(v)))
     return {
         "continuation": "continuation",
         "continuations": "continuation",
@@ -519,15 +605,18 @@ def rel_direction(regime_direction, direction) -> str:
     """The pair's direction axis from two journaled facts:
     the judgment record's market direction word and the
     candidate's signed direction."""
-    _w = "".join(ch for ch in _canon_label(regime_direction)
-                 if ch.isalnum())
+    _w = _affix_stripped(
+        _canon_label(_unwrap_word(regime_direction)))
     word = {**{w: 1 for w in (
                 "up", "upward", "upwards", "bullish", "long",
-                "rising", "uptrend", "higher", "north")},
+                "rising", "uptrend", "higher", "north",
+                "buy", "buying", "bull", "ascending",
+                "climbing", "rallying")},
             **{w: -1 for w in (
                 "down", "downward", "downwards", "bearish",
                 "short", "falling", "downtrend", "lower",
-                "south")}}.get(_w)
+                "south", "sell", "selling", "bear",
+                "descending", "dropping", "tanked")}}.get(_w)
     _d = _fin(direction)
     sign = int(_d) if _d in (1.0, -1.0) else 0
     if word is None or sign not in (1, -1):
@@ -551,19 +640,29 @@ def cell_key(structure, rel_dir) -> str:
     "with_bias\\u200b") are the one cell, and a forged
     vocabulary word ("victim|with_bias") pools into
     unknown|no_bias, never a victim cell (intel5c)."""
-    s = _canon_label(structure)
+    s = _affix_stripped(
+        _canon_label(_unwrap_word(structure)))
     s = {"trending": "trend", "trends": "trend",
          "ranging": "range", "ranges": "range",
          "sideways": "range", "rangebound": "range",
+         "consolidating": "range",
+         "consolidation": "range",
+         "trendless": "range",
+         "directionless": "range",
+         "sidewaysmarket": "range",
+         "choppymarket": "choppy",
          "compressing": "compression",
          "compressed": "compression",
          "reversing": "reversal", "reversed": "reversal",
          "reversals": "reversal"}.get(s, s)
-    r = _canon_label(rel_dir)
+    r = _affix_stripped(_canon_label(_unwrap_word(rel_dir)))
     r = {"withbias": "with_bias", "aligned": "with_bias",
          "againstbias": "against_bias",
          "counterbias": "against_bias",
-         "nobias": "no_bias", "neutral": "no_bias"}.get(r, r)
+         "nobias": "no_bias", "neutral": "no_bias",
+         "with_bias": "with_bias",
+         "against_bias": "against_bias",
+         "no_bias": "no_bias"}.get(r, r)
     return (f"{s if s in _STRUCTURES else 'unknown'}|"
             f"{r if r in _REL_DIRS else 'no_bias'}")
 
@@ -708,20 +807,29 @@ def _scenarios_of(judgment: dict) -> dict:
     forged probabilities by duplication, judge4a)."""
     out: dict = {}
     seen: set = set()
-    raw = _seq(_dict(judgment).get("scenarios"), 64) or []
+    raw_scenarios = _dict(judgment).get("scenarios")
+    if isinstance(raw_scenarios, dict):
+        # Dict-form scenarios are the same probabilities
+        # (judge12c), duplicate twins included.
+        raw = [{"name": k, "p": v}
+               for k, v in _dict(raw_scenarios).items()]
+    else:
+        raw = _seq(raw_scenarios, 64) or []
     for raw_scen in raw:
         scen = _dict(raw_scen)
         # Respelled name/p voices are duplicates (judge8b).
         _ckeys = [_canon_label(k) for k in scen]
         if len(_ckeys) != len(set(_ckeys)):
             return {}
-        name = _exact_str(scen.get("name"))
+        name = _unwrap_word(scen.get("name"))
         if name is not None and _outcome_word(name) in OUTCOMES:
             name = _outcome_word(name)
             if name in seen:
                 return {}
             seen.add(name)
-            p = _prob(scen.get("p"))
+            p_leaves = _leaf_values(scen.get("p"))
+            p = _prob(p_leaves[0]) if len(p_leaves) == 1 \
+                else None
             if p is not None:
                 out[name] = p
     return out
@@ -801,7 +909,9 @@ def build_calibration_pairs(records: list[dict],
         market = _dict(judgment.get("market_state"))
         _dir = _fin(directions.get(key) if key else None)
         direction = int(_dir) if _dir in (1.0, -1.0) else None
-        structure = _word(market.get("structure"), 128) or "unknown"
+        structure = _word(
+            _unwrap_word(market.get("structure")), 128) \
+            or "unknown"
         rel = rel_direction(market.get("regime_direction"),
                             direction)
         scenarios = _scenarios_of(judgment)
@@ -810,7 +920,8 @@ def build_calibration_pairs(records: list[dict],
             "direction": direction,
             "structure": structure,
             "regime_direction": (
-                _word(market.get("regime_direction"), 32)
+                _word(_unwrap_word(
+                    market.get("regime_direction")), 32)
                 or None),
             "volatility": (_word(market.get("volatility"), 64)
                            or None),
@@ -1945,7 +2056,7 @@ def cycle(state: dict, records: list[dict], *, now=None,
     window degrades the cycle (counted, nothing folded)."""
     if not isinstance(state, dict):
         return []  # forged standing state: journal nothing
-    records = records if isinstance(records, (list, tuple)) else []
+    records = _seq(records, 1_000_000) or []
     for key, value in new_state().items():
         state.setdefault(key, value)
     # Any stated damage degrades the cycle: a string/float/

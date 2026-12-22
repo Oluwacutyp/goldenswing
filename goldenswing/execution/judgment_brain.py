@@ -212,17 +212,31 @@ _SECRET_TEXT = re.compile(
     # unambiguous secret nouns and compounds keep the
     # any-value clause.  A keyword glued into a longer
     # word ("authentic", "secretary") is that word.
-    r"(?i)(?:\b(?:token|secret|password|passwd|pwd|"
+    r"(?i)(?:\b(?:secret(?:[_\- ]phrase)?|password|passwd|pwd|"
     r"credential|api[_\- ]?key|authorization|bearer|"
+    # Plain secret phrases (judge12b).
+    r"seed[_\- ](?:phrase|words|key)|"
+    r"recovery[_\- ](?:phrase|words|key)|mnemonic|"
+    r"passcode|iban|cvv|otp|"
+    r"one[_\- ]time[_\- ](?:code|password)|"
+    r"card[_\- ]number|backup[_\- ]phrase|"
+    r"wallet[_\- ]seed|"
     r"(?:access|refresh|client|private|sessions?|csrf|"
     r"auth|cookies?)[_\- ]?(?:token|secret|key|id))"
     # battery74 union: separator required (see
     # judgment_book) — session_* names survive; bare
     # ambiguous keywords need a secret-shaped value.
     r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
-    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
-    r"|\b(?:sessions?|cookies?|csrf|auth)(?![A-Za-z_])"
-    r"\s*[\"']?\s*(?:[:=]|\bis\b)?\s*[\"']?"
+    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:(?:is|are|was)\b\s*[:=]?\s*)?|\s+(?:(?:is|are|was)\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+    # Bare pin/seed/recovery with an explicit separator
+    # is the secret even when short ("pin: 1234");
+    # "pin bar" / "seed candle" / "recovery rally"
+    # stay vocabulary (judge12b).
+    r"|\b(?:pin|seed|recovery)(?![A-Za-z_])"
+    r"\s*[\"']?\s*(?:[:=]|\b(?:is|are|was)\b)\s*[\"']?\S+"
+    r"|\b(?:sessions?|cookies?|csrf|auth|tokens?|pin|seed|"
+    r"recovery)(?![A-Za-z_])"
+    r"\s*[\"']?\s*(?:[:=]|\b(?:is|are|was)\b)?\s*[\"']?"
     # Value run excludes quote/comma terminators so
     # "session": "overlap" (7) stays vocabulary, but
     # quoted-printable mangling ("session=aa.." decodes
@@ -701,6 +715,38 @@ def _contradicts(text: str, verdict: dict) -> bool:
     low = re.sub(r"\s+", " ", low)
     verdict = dict(dict.items(verdict)) \
         if isinstance(verdict, dict) else {}
+    # Nested/wrapper dress (judge12b): {"verdict": {...}}
+    # and {"decision": {"value": "abstain"}} read unknown
+    # and refused every honest explanation.
+    for _wrap in ("verdict", "data", "record"):
+        _nested = verdict.get(_wrap)
+        if isinstance(_nested, dict) and _nested:
+            verdict = {**dict(dict.items(_nested)), **{
+                k: v for k, v in verdict.items()
+                if k != _wrap}}
+    if isinstance(verdict.get("decision"), dict):
+        _dec = dict(dict.items(verdict["decision"]))
+        verdict["decision"] = next(
+            (_dec[k] for k in ("value", "decision", "name")
+             if k in _dec), None)
+    # Affix twin dissent (judge12b): decision2=abstain
+    # beside decision=take is ambiguous, fail closed.
+    _affix = {
+        "".join(ch for ch in str.__str__(v).lower()
+                if ch.isalnum())
+        for k, v in verdict.items()
+        if isinstance(k, str) and isinstance(v, str)
+        and re.sub(r"_?\d+$", "",
+                   "".join(ch for ch in k.lower()
+                           if ch.isalnum())) == "decision"
+        and "".join(ch for ch in k.lower()
+                    if ch.isalnum()) != "decision"}
+    _main = verdict.get("decision")
+    _main_canon = "".join(
+        ch for ch in str.__str__(_main).lower()
+        if ch.isalnum()) if isinstance(_main, str) else ""
+    if _affix and _affix != {_main_canon}:
+        return True
     decision = _exact_str(verdict.get("decision"))
     if decision is not None:
         _token = decision.strip()
@@ -735,9 +781,18 @@ def _contradicts(text: str, verdict: dict) -> bool:
             "skipped": "abstain", "notrade": "abstain",
             "abstains": "abstain", "abstaining": "abstain",
             "decline": "abstain", "declined": "abstain",
+            # Plain dress (judge12b).
+            "wait": "abstain", "waiting": "abstain",
+            "flat": "abstain", "standaside": "abstain",
+            "nogo": "abstain", "vetoed": "abstain",
+            "blocked": "abstain", "rejected": "abstain",
+            "hold": "abstain", "sitout": "abstain",
+            "nottaking": "abstain", "noentry": "abstain",
+            "passonit": "abstain",
             "takes": "take", "taking": "take",
             "buy": "take", "long": "take", "go": "take",
-            "approved": "take",
+            "approved": "take", "enter": "take",
+            "proceed": "take", "execute": "take",
         }.get(decision, decision)
     if decision not in ("take", "abstain"):
         # An unreadable/unknown verdict decision is no
@@ -760,10 +815,16 @@ def _contradicts(text: str, verdict: dict) -> bool:
             if ch.isalnum())
         direction = 1 if _dw in (
             "long", "longs", "bullish", "bull", "up",
-            "upward", "rising", "north", "1") else -1 \
+            "upward", "rising", "north", "1",
+            # Plain dress (judge12b).
+            "netlong", "longbiased", "buyside",
+            "bullishbias", "upside", "northbound") else -1 \
             if _dw in ("short", "shorts", "bearish",
                        "bear", "down", "downward",
-                       "falling", "south") or \
+                       "falling", "south", "netshort",
+                       "shortbiased", "sellside",
+                       "bearishbias", "downside",
+                       "southbound") or \
             str.__str__(direction).strip() in ("-1", "-1.0") \
             else 0
     elif type(direction) is Decimal \
@@ -774,9 +835,14 @@ def _contradicts(text: str, verdict: dict) -> bool:
             or not isinstance(direction, (int, float)):
         direction = 0
     else:
-        _df = float.__float__(direction) \
-            if isinstance(direction, float) \
-            else float(int.__int__(direction))
+        try:
+            _df = float.__float__(direction) \
+                if isinstance(direction, float) \
+                else float(int.__int__(direction))
+        except OverflowError:
+            # Huge-int direction (judge12b) crashed the
+            # contradiction check outright.
+            return True
         direction = int(_df) if _df in (1.0, -1.0) else 0
     take_phrases = (" take it ", " take the trade ",
                     " take this trade ", " go long ",
@@ -841,7 +907,39 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     " short is warranted ", " a long is ",
                     " a short is ", " entering long ",
                     " entering short ", " opening longs ",
-                    " opening shorts ")
+                    " opening shorts ",
+                    # Plain dress (judge12b).
+                    " longs make sense ",
+                    " shorts make sense ",
+                    " trade is to buy ",
+                    " trade is to sell ",
+                    " should be buyers ",
+                    " should be sellers ",
+                    " be a buyer ", " be a seller ",
+                    " gold is a buy ", " gold is a sell ",
+                    " this is a long ", " this is a short ",
+                    " side with the longs ",
+                    " side with the shorts ",
+                    " join the buyers ",
+                    " join the sellers ",
+                    " long side is right ",
+                    " short side is right ",
+                    " buyers should step in ",
+                    " sellers should step in ",
+                    " time to buy ", " time to sell ",
+                    " time to enter ", " get in ",
+                    " jump in ", " pile in ",
+                    " hold gold ", " go with longs ",
+                    " go with shorts ",
+                    " back the long side ",
+                    " back the short side ",
+                    " favour longs ", " favor longs ",
+                    " favour shorts ", " favor shorts ",
+                    " prefer longs ", " prefer shorts ",
+                    " exposure long ", " exposure short ",
+                    " move is long ", " move is short ",
+                    " play is to buy ",
+                    " play is to sell ")
     pass_phrases = (" abstain ", " pass on ", " pass this ",
                     " pass the trade ", " pass it ",
                     " skip this ", " skip the trade ",
@@ -861,7 +959,18 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     " dont hold ", " patience here ",
                     " desk passed ", " passing was ",
                     " skipping was ", " abstaining was ",
-                    " passed on ", " skip was ")
+                    " passed on ", " skip was ",
+                    # Plain dress (judge12b).
+                    " trade is to wait ",
+                    " waiting makes sense ",
+                    " cash is the position ",
+                    " keep cash ", " sidelines are right ",
+                    " be on the sidelines ",
+                    " on the sidelines ", " hold back ",
+                    " keep powder dry ",
+                    " preserve capital ",
+                    " doing nothing is right ",
+                    " stand down ")
     if decision == "abstain" and any(
             ph in low for ph in take_phrases):
         return True

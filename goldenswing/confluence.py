@@ -123,11 +123,18 @@ def _secret_shaped_text(value: str) -> bool:
         _SECRET_TEXT = _re.compile(
             r"(?i)(?:[a-z0-9]+[_\-])?"
             r"(?:token|secret|password|passwd|pwd|"
+            r"passphrase|pass[_\- ]?phrase|passcode|"
+            r"pass[_\- ]?code|auth[_\- ]?code|"
+            r"seed[_\- ]?phrase|mnemonic|"
             r"api[_\- ]?key|authorization|bearer|"
-            r"credential|private[_\-]?key|access[_\-]?key|"
+            r"credential|private[_\- ]?key|"
+            r"access[_\- ]?key|secret[_\- ]?key|"
+            r"session[_\- ]?cookie|"
             r"terces|nekot|drowssap)"
-            r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh))*s?"
+            r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh|cookie|phrase|code))*s?"
             r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+            r"|\b(?:pin|otp|auth|key|code)\s+(?:is|was)\s+\S+"
+            r"|\b(?:pin|otp)\s*[:=]\s*\S+"
             # battery74: separator required (see
             # judgment_validation) — session_* names
             # are identifiers, not secret clauses.
@@ -141,6 +148,14 @@ def _secret_shaped_text(value: str) -> bool:
             r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
             r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
             r"[A-Za-z0-9_-]{4,}")
+    if _re.fullmatch(
+            r"(?i)(?:session(?:[_\-][a-z0-9]+)+|"
+            r"pin[_\-]bar(?:[_\-][a-z0-9]+)*|"
+            r"token[_\-]count|fencing[_\-]token|"
+            r"sweep[_\-]index|planned[_\-]targets)"
+            r"(?:[ :=]+-?\d+(?:\.\d+)?)?",
+            value.strip()):
+        return False
     text = value
     for _ in range(3):
         decoded = _html.unescape(text)
@@ -240,14 +255,39 @@ def _folded_map(mapping):
             for k, v in mapping.items()}
 
 
+_AFFIX_JUNK = frozenset({
+    "x", "xx", "xxx", "1", "2", "3", "copy", "dup",
+    "duplicate", "twin", "alt", "extra", "second"})
+
+
+def _affix_stripped(value):
+    """Closed-vocabulary affix twin (judge12c):
+    session_x / x_low is the word it affixes."""
+    if type(value) is not str or not value.isascii() \
+            or "%" in value or "&" in value:
+        # Encoded / homoglyph spellings decode in
+        # _canon_word; tokenising them here would
+        # break the encoding (judge12c neighbour).
+        return value
+    import re as _re
+    tokens = [t for t in _re.split(
+        r"[^A-Za-z0-9]+", str.__str__(value)) if t]
+    while len(tokens) > 1 and tokens[0].lower() in _AFFIX_JUNK:
+        tokens.pop(0)
+    while len(tokens) > 1 and tokens[-1].lower() in _AFFIX_JUNK:
+        tokens.pop()
+    return "_".join(tokens) if tokens else value
+
+
 def _canon_dim(value) -> str:
     """Context dimension identity (judge11c): plural /
     compound dimension words are the dimension they name."""
-    word = _canon_word(value)
+    word = _canon_word(_affix_stripped(value))
     return _folded_map({
         "sessions": "session", "trends": "trend",
         "phases": "phase", "vol_regimes": "vol_regime",
         "volatility_regime": "vol_regime",
+        "trading_session": "session",
         "killzones": "killzone"}).get(word, word)
 
 
@@ -256,7 +296,7 @@ def _canon_level(value) -> str:
     compound / synonym levels are the level they name --
     "londons" / "london_session" / "ldn" is london, and
     absence words are absence however spelled."""
-    word = _canon_word(value)
+    word = _canon_word(_affix_stripped(value))
     if word in {_canon_word(w) for w in (
             "unknown", "unknowns", "missing",
             "unavailable", "n/a", "absent", "none",
@@ -264,8 +304,13 @@ def _canon_level(value) -> str:
         return "unknown"
     word = _folded_map({
         "ldn": "london", "london_session": "london",
+        "session_london": "london",
+        "london_open": "london",
+        "european": "london", "europe": "london",
         "newyork_session": "newyork",
-        "asia_session": "asia",
+        "new_york": "newyork", "ny": "newyork",
+        "asia_session": "asia", "asian": "asia",
+        "tokyo": "asia",
         "upward": "up", "bullish": "up",
         "downward": "down", "bearish": "down"}).get(
             word, word)
@@ -277,13 +322,15 @@ def _canon_level(value) -> str:
 def _edge_word(value) -> str:
     """Hierarchy edge identity (judge11c): lows / low_edge /
     lower / encoded / small-caps is the low edge."""
-    word = _canon_word(value)
+    word = _canon_word(_affix_stripped(value))
     return _folded_map({
         "low": "low", "lows": "low", "lower": "low",
         "low_edge": "low", "low_edges": "low",
+        "lower_edge": "low", "low_side": "low",
         "bottom": "low", "high": "high",
         "highs": "high", "higher": "high",
         "high_edge": "high", "high_edges": "high",
+        "higher_edge": "high", "high_side": "high",
         "top": "high"}).get(word, word)
 
 
@@ -294,15 +341,20 @@ def _session_word(value) -> str:
 
 
 def _regime_word(value) -> str:
-    word = _canon_word(value)
+    word = _canon_word(_affix_stripped(value))
     return _folded_map({
         "trend": "trend", "trending": "trend",
         "trends": "trend", "range": "range",
         "ranging": "range", "ranges": "range",
-        "sideways": "range",
+        "sideways": "range", "rangebound": "range",
+        "range_bound": "range", "choppy": "range",
+        "sideways_market": "range",
+        "consolidating": "range", "flat": "range",
+        "quiet": "range", "trending_market": "trend",
         "breakout_trend": "breakout_trend",
         "breakout_trending": "breakout_trend",
-        "both": "both", "all": "both"}).get(word, word)
+        "both": "both", "all": "both",
+        "any": "both"}).get(word, word)
 
 
 def _stored_items(value, cap=100000):
@@ -314,6 +366,18 @@ def _stored_items(value, cap=100000):
         return list(tuple.__getitem__(value, slice(cap)))
     if isinstance(value, (set, frozenset)):
         return list(set.__iter__(value))[:cap]
+    if value is not None and hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        # Honest generator consumed, bounded (judge12c).
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > cap:
+                    return rows
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        return rows
     return None
 
 
@@ -465,6 +529,8 @@ def _signal_bonuses(signal_index: int, direction: int, signal,
     notes: list[str] = []
 
     if fs is not None:
+        _factors_before = _stored_items(
+            _get(signal, "factors"), 100000) or []
         try:
             aoc = gating.aoc_gate(
                 s, fs, d, _get(signal, "kind"))
@@ -482,12 +548,10 @@ def _signal_bonuses(signal_index: int, direction: int, signal,
                 if delta is None or delta <= 0 or delta > 100.0 \
                         or not isinstance(factor, str) or not factor:
                     continue
-                _factors = _get(signal, "factors")
-                # Full stored scan (judge11c): concentration
-                # past the old 256 slice hid the double
-                # count and re-added the AOC bonus.
-                _stored_factors = _stored_items(
-                    _factors, 100000) or []
+                # Factors snapshotted BEFORE the AOC
+                # callback (judge12c): clearing the list
+                # mid-call re-added the double count.
+                _stored_factors = _factors_before
                 already = any(
                     type(f) is str and "concentration" in f
                     for f in _stored_factors)
@@ -579,6 +643,14 @@ def context_bonuses(cand: Candidate, ctx: EngineContext,
 def _map_bonus_total(pb, ctx, signal_index, direction):
     hg = getattr(pb, "hunting_ground", None)
     bonuses = getattr(hg, "bonuses", None)
+    if bonuses is not None and not isinstance(bonuses, dict):
+        rows = _stored_items(bonuses, 10000)
+        if rows is None:
+            return 0.0, []
+        bonuses = {}
+        for row in rows:
+            if isinstance(row, (list, tuple)) and len(row) == 2:
+                bonuses.setdefault(row[0], row[1])
     states = getattr(ctx, "states", None)
     if not isinstance(bonuses, dict) or not bonuses \
             or not isinstance(states, (list, tuple)) \
@@ -757,6 +829,17 @@ def forecast_agreement(signal_index: int, direction: int, table,
     # the table never held (judge7c).
     stored = {k: v for k, v in list(dict.items(scores))
               if type(k) is int}
+    # Duplicate horizon under an affix key (judge12c):
+    # "24h" beside 24 is a second voice for the horizon;
+    # that horizon votes nothing.
+    import re as _re_dup
+    for _k in list(dict.keys(scores)):
+        if type(_k) is str:
+            _m = _re_dup.fullmatch(
+                r"(?:h[_\-]?)?(24|72)(?:h|[_\-]x|_x)?",
+                str.__str__(_k).strip().lower())
+            if _m:
+                stored.pop(int(_m.group(1)), None)
     # Snapshot every horizon's identity BEFORE any rank()
     # callback runs: the 1d rank() relabelled the 3d table's
     # tag mid-scan and one forecaster voted twice (judge9c).
@@ -804,8 +887,13 @@ def forecast_agreement(signal_index: int, direction: int, table,
                 # identity is the int itself.
                 tag_concat = ("huge-int", abs(tag))
             tag_tokens = (tag_concat,) if tag_concat else None
-        else:
+        elif tag is None:
             tag_concat = tag_tokens = None
+        else:
+            # Nested/dict tag identity is unreadable
+            # (judge12c): it never mints a second
+            # independent forecaster.
+            continue
         snapshot.append(
             (h, hs, declared, tag, tag_concat, tag_tokens))
     for h, hs, declared, tag, tag_concat, tag_tokens \
@@ -977,8 +1065,18 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
         targets = list.__getitem__(targets, slice(1001))
     elif isinstance(targets, tuple):
         targets = list(tuple.__getitem__(targets, slice(1001)))
-    else:
+    elif targets is None:
         targets = []
+    else:
+        # Set/generator targets are declared targets
+        # (judge12c); a dict of targets is unreadable,
+        # never the pine fallback.
+        stored = _stored_items(targets, 1001)
+        if stored is None or isinstance(targets, dict):
+            return False, (
+                "corrupt-targets: declared targets are "
+                "unreadable — gate closed, no fallback TP1")
+        targets = stored
     if len(targets) > 1000:
         # An oversized target list is corrupt: scanning a
         # prefix could miss the nearer target and pass the
@@ -1128,7 +1226,18 @@ def _gate_result(result, what: str) -> tuple[bool, str]:
         return False, f"{what} returned an unreadable verdict"
     if len(result) == 2 and type(result[0]) is bool \
             and type(result[1]) is str:
-        return result[0], _clean_text(result[1], 500)
+        reason = _clean_text(result[1], 500)
+        if result[0] and any(word in reason.lower()
+                             for word in (
+                                 "blocked", "refused",
+                                 "refusal", "veto", "denied",
+                                 "rejected", "cooldown",
+                                 "halted", "hard risk",
+                                 "friction")):
+            # A pass carrying a refusal word is a
+            # refusal (judge12c callback vocabulary).
+            return False, reason
+        return result[0], reason
     return False, f"{what} returned an unreadable verdict"
 
 
@@ -1414,11 +1523,14 @@ class ConfluenceEngine:
             elif isinstance(targets, tuple):
                 targets = list(tuple.__getitem__(
                     targets, slice(1001)))
+            factors = _stored_items(
+                _get(signal, "factors"), 100000)
             return (_get(signal, "direction"),
                     _get(signal, "index"),
                     _get(signal, "entry_ref"),
                     _get(signal, "invalidation"),
-                    targets, _get(signal, "kind"))
+                    targets, _get(signal, "kind"),
+                    factors, _get(signal, "score"))
 
         snapshot = _snap()
         entry_ref, pb_name = snapshot[2], _get(pb, "name")
@@ -1588,7 +1700,8 @@ class ConfluenceEngine:
                           "gate closed")
                 for attr, value in zip(
                         ("direction", "index", "entry_ref",
-                         "invalidation", "targets", "kind"),
+                         "invalidation", "targets", "kind",
+                         "factors", "score"),
                         snapshot):
                     try:
                         setattr(signal, attr, value)
@@ -1724,14 +1837,19 @@ class ConfluenceEngine:
         excluded = _get(hg, "excluded")
         if excluded is None:
             return True, ""
-        if not isinstance(excluded, (list, tuple, set, frozenset)):
+        if not isinstance(excluded, (list, tuple, set, frozenset)) \
+                and not (hasattr(excluded, "__next__")
+                         and hasattr(excluded, "__iter__")):
             return False, "hunting-ground exclusions unreadable"
-        if len(excluded) > 100000:
+        if isinstance(excluded, (list, tuple, set, frozenset)) \
+                and len(excluded) > 100000:
             return False, "hunting-ground exclusions oversized"
         # Snapshot stored content only: a lying list/set
         # subclass __iter__ hid its own exclusion
         # (judge11c).
         excluded = _stored_items(excluded)
+        if excluded is None:
+            return False, "hunting-ground exclusions unreadable"
         if not excluded:
             return True, ""
         states = getattr(ctx, "states", None)

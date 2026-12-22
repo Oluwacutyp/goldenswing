@@ -67,7 +67,10 @@ def _exact_f(value):
     from decimal import Decimal
     from fractions import Fraction
     if type(value) is Decimal:
-        return float(value) if value.is_finite() else None
+        if not value.is_finite():
+            return None
+        out = float(value)
+        return out if math.isfinite(out) else None
     if type(value) is Fraction:
         try:
             return float(value)
@@ -223,6 +226,21 @@ def _slot_fields(slot):
         canon = _SLOT_SYNONYMS.get(
             _canon_key(key) if isinstance(key, str) else "")
         if canon is None:
+            # Affix twin (judge12c): n_x / hits_x beside
+            # the real field is a second voice for it,
+            # never an ignored extra key.
+            if isinstance(key, str):
+                tokens = [t for t in re.split(
+                    r"[^a-z0-9]+",
+                    str.__str__(key).lower()) if t]
+                junk = {"x", "xx", "1", "2", "copy", "dup",
+                        "twin", "alt", "extra", "second"}
+                core = [t for t in tokens if t not in junk]
+                if len(core) < len(tokens) and core:
+                    twin = _SLOT_SYNONYMS.get(
+                        _canon_key("_".join(core)))
+                    if twin is not None:
+                        return None
             continue
         if canon in fields:
             return None
@@ -333,6 +351,11 @@ def band_for(confidence: float) -> str:
     bucketed as certainty ("1.00+") by comparison accident."""
     conf = _exact_f(confidence)
     if conf is None or not 0.0 <= conf <= 1.0:
+        return "invalid"
+    from decimal import Decimal as _Dec
+    if type(confidence) is _Dec and confidence > 1:
+        # A Decimal hair past 1.0 rounded onto it in
+        # float (judge12c) is past the band.
         return "invalid"
     # Exact band edge (judge11c): a Decimal a hair below
     # 0.75 rounded into the certainty band in float.
@@ -470,6 +493,14 @@ def calibration_view(buckets: dict) -> dict:
     for _k in dict.keys(buckets):
         if isinstance(_k, str):
             _c = _canon_key(_k)
+            # Affix band twin (judge12c): 0.75-1.01_x
+            # beside 0.75-1.01 is a second voice.
+            _tokens = [t for t in re.split(
+                r"[^a-z0-9.\-]+",
+                str.__str__(_k).lower()) if t]
+            if len(_tokens) > 1 and _tokens[-1] in (
+                    "x", "xx", "copy", "dup", "twin"):
+                _c = _canon_key("_".join(_tokens[:-1]))
             _band_voices[_c] = _band_voices.get(_c, 0) + 1
     _dup_bands = {c for c, n in _band_voices.items() if n > 1}
     for band, raw_slot in sorted(

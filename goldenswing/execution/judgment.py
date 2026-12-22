@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from itertools import islice as _islice
@@ -232,6 +233,16 @@ _DIRECTION_WORDS = {
     "long": 1, "buy": 1, "bullish": 1, "up": 1,
     "positive": 1, "short": -1, "sell": -1,
     "bearish": -1, "down": -1, "negative": -1,
+    # Plain-English phrases are the direction a reader
+    # sees (judge12a: "going down" / "short side" /
+    # "minus one" dissent dropped out of the vote).
+    "downward": -1, "downwards": -1, "goingdown": -1,
+    "bearishbias": -1, "shortside": -1, "sellside": -1,
+    "negativebias": -1, "minusone": -1, "oneshort": -1,
+    "below": -1, "upward": 1, "upwards": 1,
+    "goingup": 1, "bullishbias": 1, "longside": 1,
+    "buyside": 1, "positivebias": 1, "plusone": 1,
+    "onelong": 1, "above": 1,
 }
 
 
@@ -277,13 +288,42 @@ def _stated_direction(value) -> int:
     string, Decimal/Fraction/numpy ±1, or an epsilon hair
     either side of ±1.  Blocking / dissent checks only."""
     if isinstance(value, str):
-        word = _DIRECTION_WORDS.get(
-            str.__str__(value).strip().casefold())
+        text = str.__str__(value).strip().casefold()
+        word = _DIRECTION_WORDS.get(text) or \
+            _DIRECTION_WORDS.get(
+                "".join(ch for ch in text if ch.isalnum()))
         if word:
             return word
+        # A huge numeric string is a stated sign even
+        # when float() overflows it (judge12a).
+        if _NUMERIC_STR_RE.match(text):
+            try:
+                out = float(text)
+            except ValueError:
+                out = None
+            if out is not None and not math.isfinite(out):
+                return -1 if text.startswith("-") else 1
     f = _stated_f(value)
-    if f is not None and abs(abs(f) - 1.0) <= 1e-6:
+    if f is not None and abs(abs(f) - 1.0) <= 1e-4:
         return 1 if f > 0 else -1
+    # Huge-int / Decimal hair (judge12a): a stated
+    # magnitude float() cannot hold still states its
+    # sign; blocking/dissent checks only, never a mint.
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        raw = int.__int__(value)
+        return (1 if raw > 0 else -1) if abs(raw) >= 1 else 0
+    import numbers as _numbers
+    if isinstance(value, _numbers.Number) \
+            and not isinstance(value, complex):
+        try:
+            if value >= 1:
+                return 1
+            if value <= -1:
+                return -1
+        except Exception:  # noqa: BLE001 - unreadable dress
+            return 0
     return 0
 
 
@@ -354,6 +394,90 @@ def _dict(value) -> dict:
     return out
 
 
+#: Nested wrapper dicts (judge12a): a contradiction
+#: stated under meta/execution/geometry beside the
+#: top-level support was ignored and the support minted
+#: -- candidate direction/geometry, aggregate majority,
+#: chart bias, observed/snapshot bias.  A nested stated
+#: field that disagrees with (or cannot be read beside)
+#: the top level is unreadable evidence: it blocks the
+#: mint/vote, it never proves a dissent false, and an
+#: identical or empty wrapper is honest and survives.
+_WRAPPER_KEYS = ("meta", "execution", "geometry",
+                 "order", "trade", "candidate", "context",
+                 "detail", "details", "wrapper",
+                 "payload", "data")
+
+
+def _nested_dicts(value, _depth=0):
+    out = []
+    if _depth > 2 or not isinstance(value, dict):
+        return out
+    for key in _WRAPPER_KEYS:
+        inner = _dict(value).get(key)
+        if isinstance(inner, dict):
+            out.append(_dict(inner))
+            out.extend(_nested_dicts(inner, _depth + 1))
+    return out
+
+
+def _candidate_nested_bad(candidate) -> bool:
+    cand = _dict(candidate)
+    direction = _direction(cand.get("direction"))
+    for inner in _nested_dicts(cand):
+        if "direction" in inner and inner.get(
+                "direction") is not None:
+            stated = _stated_direction(inner.get("direction"))
+            if not stated or stated != direction:
+                return True
+        for key in ("entry", "stop"):
+            if key in inner and inner.get(key) is not None:
+                nested = _stated_f(inner.get(key))
+                top = _exact_f(cand.get(key))
+                if nested is None or top is None \
+                        or nested != top:
+                    return True
+    return False
+
+
+def _agg_nested_bad(agg, core_key, list_keys=()) -> bool:
+    agg = _dict(agg)
+    if not agg:
+        return False
+    core = _stated_direction(agg.get(core_key))
+    for inner in _nested_dicts(agg):
+        if core_key in inner and inner.get(
+                core_key) is not None:
+            stated = _stated_direction(inner.get(core_key))
+            if not stated or stated != core:
+                return True
+        if "score" in inner and inner.get("score") is not None:
+            nested = _stated_f(inner.get("score"))
+            top = _stated_f(agg.get("score"))
+            if nested is None or top is None \
+                    or nested != top:
+                return True
+        for key in list_keys:
+            if key in inner and inner.get(key) is not None:
+                def _canon_set(vals):
+                    if isinstance(vals, (set, frozenset)):
+                        rows = list(vals) if len(vals) <= 256 \
+                            else None
+                    else:
+                        rows = _seq_items(vals, 256)
+                    if rows is None:
+                        return None
+                    return {_canon_label(v) for v in rows
+                            if isinstance(v, str)}
+                nested_set = _canon_set(inner.get(key))
+                top_set = _canon_set(agg.get(key)) \
+                    if agg.get(key) is not None else set()
+                if nested_set is None or top_set is None \
+                        or nested_set != top_set:
+                    return True
+    return False
+
+
 def _snapshot_plain(value, _depth=0, _stack=None):
     """Deep plain snapshot of an input record, taken before
     any foreign callback (frame tail/iterrows, chart-read
@@ -397,6 +521,69 @@ def _snapshot_plain(value, _depth=0, _stack=None):
         return [_snapshot_plain(item, _depth + 1, _stack)
                 for item in rows]
     return None
+
+
+class _vocab_guard:
+    """Restore module vocabularies after a foreign
+    callback (judge12a): a chart-read to_dict / frame
+    tail that cleared _KNOWN_READ_BY_CANON, rebound
+    _DISP / DISP_MIN_ATR / _SECRET_RE, replaced a voting
+    helper, or poisoned _REDACT_CACHE rewrote the
+    evidence the verdict then read.  Snapshot this
+    module's (and the organs it calls) globals, mutable
+    contents included, and restore them whole when the
+    callback returns -- before any decision logic runs
+    on the callback's output."""
+
+    _MODULES = (
+        "goldenswing.execution.market_context",
+        "goldenswing.execution.census_reads",
+        "goldenswing.live.displacement",
+    )
+
+    def __enter__(self):
+        self._saved = []
+        mods = [sys.modules[__name__]]
+        mods += [sys.modules[name] for name in self._MODULES
+                 if name in sys.modules]
+        for mod in mods:
+            snap = {}
+            for key, value in list(mod.__dict__.items()):
+                if key == "__builtins__":
+                    continue
+                copied = None
+                if type(value) is dict:
+                    copied = dict(value)
+                elif type(value) is set:
+                    copied = set(value)
+                elif type(value) is list:
+                    copied = list(value)
+                snap[key] = (value, copied)
+            self._saved.append((mod, snap))
+        return self
+
+    def __exit__(self, *_exc):
+        for mod, snap in reversed(self._saved):
+            for key in list(mod.__dict__):
+                if key not in snap and key != "__builtins__":
+                    del mod.__dict__[key]
+            for key, (value, copied) in snap.items():
+                if copied is not None:
+                    try:
+                        value.clear()
+                        if type(value) in (dict, set):
+                            value.update(copied)
+                        else:
+                            value.extend(copied)
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                mod.__dict__[key] = value
+        return False
+
+
+def _snapshot_guarded(value):
+    with _vocab_guard():
+        return _snapshot_plain(value)
 
 
 #: Cyrillic/Greek/Armenian/small-cap glyphs that render as
@@ -576,14 +763,21 @@ _SECRET_KEY = (
     r"|(?:[s5][e3]t[_\-\s.+/]*)?c[o0][o0]k[i1][e3][s5]?"
     r"|jwt|[s5][i1]gn[a4]tur[e3]|k[e3]y"
     r"|y[e3]k[_\-\s.+]*[i1]p[a4]|drow[s5][s5][a4]p"
-    r"|n[e3]k[o0]t|t[e3]rc[e3][s5])")
+    r"|n[e3]k[o0]t|t[e3]rc[e3][s5]"
+    # judge12a plain-English secret labels.
+    r"|p[a4][s5][s5](?:[\s_-]*c[o0]d[e3])"
+    r"|t?[o0]tp|[o0]n[e3][\s_-]*t[i1]m[e3][\s_-]*c[o0]d[e3]"
+    r"|[s5][e3][e3]d[\s_-]*phr[a4][s5][e3]|mn[e3]m[o0]n[i1]c"
+    r"|r[e3]c[o0]v[e3]ry[\s_-]*(?:c[o0]d[e3]|phr[a4][s5][e3])"
+    r"|v[e3]r[i1]f[i1]c[a4]t[i1][o0]n[\s_-]*c[o0]d[e3]"
+    r"|[a4]uth[\s_-]*h[e3][a4]d[e3]r|p[i1]n|cvv)")
 _SECRET_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"',;]+)"""
 _SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(" + _SECRET_KEY + r")"
     # Plural and compound tails are the same key a reader
     # sees (judge11a: api_keys=, password_hash=,
     # api_key_id=, token_value= all journaled verbatim).
-    r"(?:e?[s5])?(?:[_\-\s.+]+[a-z0-9]+)*?"
+    r"(?:e?[s5])?(?:[_\-\s.+]+[a-z0-9]+)*"
     r"(?:\s*[\"']?\s*(?:[:=]|[_\-\s]*(?<![A-Za-z])is(?![A-Za-z])[_\-\s]*)"
     r"\s*(?:(?:bearer|basic)\s+)?|\s+)"
     + _SECRET_VALUE
@@ -653,8 +847,30 @@ def _redact_secrets(text: str) -> str:
     return _redact_secrets_uncached(text)
 
 
+#: Honest trading names are not credentials (judge12a,
+#: battery76/77 overreach lesson): a trading session, a
+#: token COUNT, a fencing token, a sweep index, planned
+#: targets and a pin bar journal verbatim.  Credential
+#: compounds (session_id/token/key/cookie) still redact.
+_HONEST_NAME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:"
+    r"session_(?!id(?:[^A-Za-z0-9]|$)|token(?:[^A-Za-z0-9]|$)"
+    r"|key(?:[^A-Za-z0-9]|$)|cookie(?:[^A-Za-z0-9]|$))"
+    r"[a-z][a-z0-9_]*|token_count|fencing_token"
+    r"|sweep_[a-z0-9_]*|planned_[a-z0-9_]*|pin_bar)"
+    r"\s*[:=]\s*[^\s\"',;]+")
+
+
 def _redact_secrets_uncached(text: str) -> str:
     text = _decode_encoded(text).translate(_CONFUSABLES)
+    text = text.replace("\x00", "")
+    _honest = []
+
+    def _protect(match):
+        _honest.append(match.group(0))
+        return f"\x00{len(_honest) - 1}\x00"
+
+    text = _HONEST_NAME_RE.sub(_protect, text)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
@@ -662,9 +878,12 @@ def _redact_secrets_uncached(text: str) -> str:
     text = _SECRET_RE.sub(
         lambda m: f"{m.group(1) or m.group(2)}=[redacted]"
         if m.group(1) or m.group(2) else "[redacted]", text)
-    return _BLOB_RE.sub(
+    text = _BLOB_RE.sub(
         lambda m: "[redacted]" if _blob_is_secret(m.group(0))
         else m.group(0), text)
+    for _i, _span in enumerate(_honest):
+        text = text.replace(f"\x00{_i}\x00", _span)
+    return text
 
 
 def _seq_items(value, cap):
@@ -762,6 +981,76 @@ for _variant, _name in (
     _KNOWN_READ_BY_CANON.setdefault(_variant, _name)
 del _name, _canon, _variant
 
+#: Phrase / affix / currency-twin spellings are the same
+#: read a reader sees (judge12a: "price displacement",
+#: "usd_displacement", "displacement2", "bias_htf" and
+#: "the acceptance read" dissent dropped out of the vote;
+#: the same spelling as support must dedupe, never mint
+#: a second vote).  Filler tokens strip, token order
+#: reverses, glued affixes strip -- an honest unknown
+#: name (session_range, pin_bar) maps to nothing.
+_READ_FILLER = frozenset((
+    "the", "a", "an", "price", "strong", "weak", "signal",
+    "read", "reads", "vote", "voice", "check", "scan",
+    "usd", "xau", "xauusd", "gold", "eur", "gbp", "jpy",
+    "pre", "post", "by", "closes", "close", "held",
+    "failed", "majority", "pieces", "piece", "x"))
+_READ_AFFIXES = (
+    "xauusd", "displacement", "usd", "xau", "gold",
+    "signal", "voice", "check", "scan", "read", "vote",
+    "price", "pre", "post", "the")
+
+
+def _read_name(value):
+    if not isinstance(value, str):
+        return None
+    canon = _canon_label(value).translate(_LEET)
+    hit = _KNOWN_READ_BY_CANON.get(canon) or \
+        _KNOWN_READ_BY_CANON.get(
+            _canon_label(value).strip("0123456789")
+            .translate(_LEET))
+    if hit:
+        return hit
+    text = _decode_encoded(str.__str__(value))
+    tokens = [t for t in re.split(r"[^A-Za-z0-9]+", text)
+              if t]
+    cores = [_canon_label(t).strip("0123456789")
+             .translate(_LEET) for t in tokens]
+    kept = [t for t in cores if t and t not in _READ_FILLER]
+    for cand in ("".join(kept), "".join(reversed(kept)),
+                 "".join(cores), "".join(reversed(cores))):
+        hit = _KNOWN_READ_BY_CANON.get(cand)
+        if hit:
+            return hit
+    # Glued affixes / digit twins: usddisplacement,
+    # displacementusd, displacement2, 2displacement.
+    work = _canon_label(value).strip("0123456789")
+    for _ in range(4):
+        stripped = work.strip("0123456789")
+        if stripped != work:
+            work = stripped
+            hit = _KNOWN_READ_BY_CANON.get(work)
+            if hit:
+                return hit
+        changed = False
+        for affix in _READ_AFFIXES:
+            if affix == "displacement":
+                continue
+            if work.startswith(affix) \
+                    and len(work) > len(affix):
+                work = work[len(affix):]
+                changed = True
+            elif work.endswith(affix) \
+                    and len(work) > len(affix):
+                work = work[:-len(affix)]
+                changed = True
+        hit = _KNOWN_READ_BY_CANON.get(work)
+        if hit:
+            return hit
+        if not changed:
+            break
+    return None
+
 
 def _bounded_f(value, lo: float, hi: float):
     """Exact finite number inside [lo, hi], else absent: a
@@ -797,19 +1086,65 @@ def _clean_reads(reads, against=0) -> list:
     dozen) — no evidence, never a scan that misses a late
     dissent."""
     rows = _seq_items(reads, 256)
+    # Container dress (generator/set/dict) is stated
+    # evidence only as dissent, never a mint (judge9a
+    # generator pin, judge12a dissent side).
+    _container_dress = rows is None
+    if rows is None and isinstance(reads, (set, frozenset)):
+        rows = list(reads) if len(reads) <= 256 else None
+    if rows is None and isinstance(reads, dict):
+        # {name: direction} is the same council stated as
+        # a mapping (judge12a dict-container dissent).
+        plain = _dict(reads)
+        rows = [(k, v, "") for k, v in plain.items()] \
+            if len(plain) <= 256 else None
+    if rows is None and reads is not None \
+            and not isinstance(reads, (str, bytes, dict)):
+        # A generator/iterator of reads is stated evidence
+        # (judge12a): materialise bounded, vocab-guarded
+        # (its __next__ is a foreign callback); oversized
+        # is forged outright, never a truncated scan.
+        try:
+            with _vocab_guard():
+                rows = list(_islice(iter(reads), 257))
+        except Exception:  # noqa: BLE001 - unreadable
+            rows = None
+        if rows is not None and len(rows) > 256:
+            rows = None
     if rows is None:
         return []
     out = {}
     contradicted = {}
     for r in rows:
-        parts = _seq_items(r, 3)
-        if parts is None or len(parts) != 3:
-            continue
+        _row_dress = _container_dress or isinstance(r, dict)
+        if isinstance(r, dict):
+            # Dict-row / wrapper-row reads (judge12a):
+            # {"name":..., "direction":...} and
+            # {"meta": {"name":..., "direction":...}}.
+            row = _dict(r)
+            for _wrap in ("meta", "execution", "geometry",
+                          "read", "detail", "details",
+                          "wrapper", "payload", "data"):
+                inner = _dict(row.get(_wrap))
+                if inner and not any(
+                        k in row for k in
+                        ("name", "read", "label")):
+                    row = inner
+                    break
+            name = row.get("name", row.get(
+                "read", row.get("label")))
+            d = row.get("direction", row.get(
+                "side", row.get("bias")))
+            note = row.get("note", row.get("reason", ""))
+            parts = (name, d, note)
+        else:
+            parts = _seq_items(r, 3)
+            if parts is None or len(parts) != 3:
+                continue
         name, d, note = parts
         if not isinstance(name, str):
             continue
-        name = _KNOWN_READ_BY_CANON.get(
-            _canon_label(name).translate(_LEET))
+        name = _read_name(name)
         if name is None:
             continue
         exact = _direction(d)
@@ -817,6 +1152,8 @@ def _clean_reads(reads, against=0) -> list:
                       if against
                       and _stated_direction(d) == against
                       else 0)
+        if _row_dress and not (against and d == against):
+            continue
         if not d:
             continue
         note = _exact_str(note)
@@ -919,7 +1256,33 @@ _TF_ALIASES = {
 }
 
 
+_TF_ALIASES.update({
+    "4HOUR": "H4", "FOURHOUR": "H4", "4HOURS": "H4",
+    "1HOUR": "H1", "ONEHOUR": "H1",
+    "1DAY": "D1", "ONEDAY": "D1",
+    "15MINUTE": "M15", "FIFTEENMINUTE": "M15",
+    "5MINUTE": "M5", "FIVEMINUTE": "M5",
+    "30MINUTE": "M30", "THIRTYMINUTE": "M30",
+    "1MINUTE": "M1", "ONEMINUTE": "M1",
+})
+_TF_FILLER = frozenset((
+    "THE", "CHART", "TIMEFRAME", "TF", "USD", "XAU",
+    "XAUUSD", "GOLD", "CLOCK", "READ"))
+
+
 def _canon_tf(value) -> str:
+    # Phrase / affix clocks are the same clock (judge12a:
+    # "daily chart", "the daily", "4 hour", "D1_usd"
+    # chart dissent dropped out of the aggregate check).
+    if isinstance(value, str):
+        tokens = [_canon_label(t).upper() for t in
+                  re.split(r"[^A-Za-z0-9]+",
+                           _decode_encoded(
+                               str.__str__(value))) if t]
+        kept = [t for t in tokens if t not in _TF_FILLER]
+        for cand in ("".join(kept), "".join(tokens)):
+            if cand in _TF_ALIASES:
+                return _TF_ALIASES[cand]
     canon = _canon_label(value).upper()
     return _TF_ALIASES.get(canon, canon)
 
@@ -973,7 +1336,7 @@ def _snapshot_chart_container(chart_reads) -> dict:
             for tf, read in _dict(chart_reads).items()}
 
 
-def _clean_chart_reads(chart_reads) -> dict:
+def _clean_chart_reads_inner(chart_reads) -> dict:
     """Per-TF chart reads as plain data: a forged read object
     whose to_dict raises / returns junk is absent evidence,
     never a crash and never an unjournalable record."""
@@ -1017,6 +1380,28 @@ def _clean_chart_reads(chart_reads) -> dict:
             plain_d = _dict(plain)
             new_stated = _stated_bias(plain_d.get("bias")) \
                 if "bias" in plain_d else (False, None)
+            # Nested wrapper bias (judge12a): stated only
+            # under meta/execution, or contradicting the
+            # top-level bias, is the chart's stated bias /
+            # a contradiction -- never absent beside a
+            # support aggregate.
+            for _inner in _nested_dicts(plain_d):
+                if "bias" not in _inner or _inner.get(
+                        "bias") is None:
+                    continue
+                _nested_stated = _stated_bias(
+                    _inner.get("bias"))
+                if not new_stated[0]:
+                    new_stated = _nested_stated
+                    plain = dict(plain_d)
+                    plain["bias"] = _nested_stated[1] \
+                        if _nested_stated[1] is not None \
+                        else "unreadable"
+                elif _nested_stated[1] != new_stated[1] \
+                        or _nested_stated[1] is None:
+                    new_stated = (True, None)
+                    plain = dict(plain_d)
+                    plain["bias"] = None
             if key not in out:
                 out[key] = _deep(plain)
                 stated_bias[key] = new_stated
@@ -1039,6 +1424,11 @@ def _clean_chart_reads(chart_reads) -> dict:
     return out
 
 
+def _clean_chart_reads(chart_reads) -> dict:
+    with _vocab_guard():
+        return _clean_chart_reads_inner(chart_reads)
+
+
 _PHASES = ("trend", "range", "compression", "choppy",
            "reversal", "unknown")
 _DISP = ("absent", "none", "weak", "strong")
@@ -1058,6 +1448,26 @@ def _enum(value, allowed, default):
         if canon in (state_canon, state_canon + "s",
                      state_canon + "es", state_canon[::-1]):
             return state
+    # Plain-English phrase states (judge12a: "failed
+    # follow through" erased a dissent read, "very
+    # strong" hid behind an absent displacement while
+    # its read voted on a weak leg).
+    if isinstance(value, str):
+        filler = {"very", "really", "followthrough",
+                  "follow", "through", "displacement",
+                  "acceptance", "by", "closes", "close",
+                  "at", "the", "level", "firm", "price"}
+        tokens = [_canon_label(t) for t in re.split(
+            r"[^A-Za-z0-9]+",
+            _decode_encoded(str.__str__(value))) if t]
+        kept = [t for t in tokens if t not in filler]
+        for token in kept:
+            for state in allowed:
+                state_canon = _canon_label(state)
+                if token in (state_canon, state_canon + "s",
+                             state_canon + "es",
+                             state_canon[::-1]):
+                    return state
     return default
 
 
@@ -1206,6 +1616,9 @@ def _tf_agreement_votes(tf_agreement, majority: int,
     if not isinstance(tf_agreement, dict) \
             or not majority or not direction:
         return False
+    if _agg_nested_bad(tf_agreement, "majority",
+                       ("agree", "conflict")):
+        return False
     tf_agreement = _dict(tf_agreement)
 
     def _side(key):
@@ -1249,6 +1662,9 @@ def _confluence_votes(confluence, direction: int) -> int:
     confluence.  An against vote needs >=2 UNIQUE against
     pieces and, when a score is stated, more against than
     for (the snapshot's symmetric rule)."""
+    if _agg_nested_bad(confluence, "direction",
+                       ("pieces", "against")):
+        return 0
     conf = _dict(confluence)
     conf_dir = _direction(conf.get("direction"))
     if not conf_dir:
@@ -1264,6 +1680,30 @@ def _confluence_votes(confluence, direction: int) -> int:
         return 0
     def _piece_canon(a):
         piece = _canon_label(a).translate(_LEET)
+        # Affix / currency twins are the same piece
+        # (judge12a: ob + ob_usd / usd_ob / ob2 / xau_ob
+        # counted as two pieces and voted).
+        if isinstance(a, str):
+            tokens = [_canon_label(t).strip("0123456789")
+                      .translate(_LEET)
+                      for t in re.split(
+                          r"[^A-Za-z0-9]+",
+                          _decode_encoded(
+                              str.__str__(a))) if t]
+            kept = [t.strip("0123456789") for t in tokens
+                    if t not in (
+                        "usd", "xau", "xauusd", "gold",
+                        "the", "eur", "gbp")]
+            if kept:
+                piece = "".join(kept)
+        piece = piece.strip("0123456789") or piece
+        for _affix in ("xauusd", "usd", "xau", "gold"):
+            if piece.startswith(_affix) \
+                    and len(piece) > len(_affix):
+                piece = piece[len(_affix):]
+            elif piece.endswith(_affix) \
+                    and len(piece) > len(_affix):
+                piece = piece[:-len(_affix)]
         # Plural / synonym spellings are the same piece a
         # reader sees (judge11a: "ob" + "obs", "ob" +
         # "order_block" counted as two pieces and voted).
@@ -1463,7 +1903,7 @@ def _chart_bars_fast(frame):
         return None
 
 
-def _chart_bars(frame) -> list[dict]:
+def _chart_bars_inner(frame) -> list[dict]:
     """The entry-clock frame's recent candles as plain data
     (most recent last): time, open, high, low, close.  The
     chart the record carries — the bars themselves, not just
@@ -1512,6 +1952,11 @@ def _chart_bars(frame) -> list[dict]:
         # reaction reads are absent with it, and the chart
         # is absent with them.
         return []
+
+
+def _chart_bars(frame) -> list[dict]:
+    with _vocab_guard():
+        return _chart_bars_inner(frame)
 
 
 def _stored_fields(structure) -> dict:
@@ -1792,9 +2237,11 @@ def measure_decision_structure(*, candidate: dict,
     # the surviving support bias minted the htf read).
     _chart_reads_raw = _snapshot_chart_container(
         _dict(reader).get("chart_reads"))
+    _orig_evidence = _dict(evidence)
     _orig_observed = _dict(_dict(evidence).get("observed"))
     _orig_mc = _dict(_dict(evidence).get("market_context"))
     _orig_reader = _dict(reader)
+    _candidate_nested = _candidate_nested_bad(candidate)
 
     def _agg_unreadable(agg, keys):
         agg = _dict(agg)
@@ -1824,14 +2271,14 @@ def measure_decision_structure(*, candidate: dict,
             _orig_mc.get("confluence"),
             ("pieces", "against"))
         or _score_dress(_orig_mc.get("confluence"))}
-    candidate = _snapshot_plain(candidate)
+    candidate = _snapshot_guarded(candidate)
     candidate = candidate if isinstance(candidate, dict) else {}
-    evidence = _snapshot_plain(evidence)
+    evidence = _snapshot_guarded(evidence)
     evidence = evidence if isinstance(evidence, dict) else {}
-    context = _snapshot_plain(context)
+    context = _snapshot_guarded(context)
     context = context if isinstance(context, dict) else {}
-    decision = _snapshot_plain(decision)
-    reader = _snapshot_plain(reader)
+    decision = _snapshot_guarded(decision)
+    reader = _snapshot_guarded(reader)
     reader = reader if isinstance(reader, dict) else {}
     reader["chart_reads"] = _chart_reads_raw
     # An aggregate whose stated lists arrive in an
@@ -1866,13 +2313,59 @@ def measure_decision_structure(*, candidate: dict,
                     if _agg == "tf_agreement" else
                     {"direction": _core, "score": 0,
                      "pieces": [], "against": []})
+    # Nested wrapper aggregate contradiction (judge12a):
+    # usable-but-non-voting, still masks the other source.
+    for _agg, _core_key, _lists in (
+            ("tf_agreement", "majority",
+             ("agree", "conflict")),
+            ("confluence", "direction",
+             ("pieces", "against"))):
+        _reader_nested_bad = _agg_nested_bad(
+            _orig_reader.get(_agg), _core_key, _lists) or any(
+            isinstance(_inner.get(_agg), dict)
+            and _agg_nested_bad(
+                {**_dict(_orig_reader.get(_agg)),
+                 "meta": _inner.get(_agg)},
+                _core_key, _lists)
+            for _inner in _nested_dicts(_orig_reader))
+        if _reader_nested_bad:
+            _core = _direction(_dict(
+                _orig_reader.get(_agg)).get(_core_key)) or 1
+            reader[_agg] = (
+                {"majority": _core, "agree": [],
+                 "conflict": []}
+                if _agg == "tf_agreement" else
+                {"direction": _core, "score": 0,
+                 "pieces": [], "against": []})
+        _mc_nested_bad = _agg_nested_bad(
+            _orig_mc.get(_agg), _core_key, _lists) or any(
+            isinstance(_inner.get(_agg), dict)
+            and _agg_nested_bad(
+                {**_dict(_orig_mc.get(_agg)),
+                 "meta": _inner.get(_agg)},
+                _core_key, _lists)
+            for _inner in _nested_dicts(_orig_mc))
+        if isinstance(evidence.get("market_context"), dict) \
+                and _mc_nested_bad:
+            _core = _direction(_dict(
+                _orig_mc.get(_agg)).get(_core_key)) or 1
+            evidence["market_context"][_agg] = (
+                {"majority": _core, "agree": [],
+                 "conflict": []}
+                if _agg == "tf_agreement" else
+                {"direction": _core, "score": 0,
+                 "pieces": [], "against": []})
     observed = _dict(evidence.get("observed"))
     inferred = _dict(evidence.get("inferred"))
     direction = _direction(candidate.get("direction"))
+    if _candidate_nested:
+        direction = 0
     # Geometry is exact-typed: "3900" is not a price the desk
     # measured (intel4c string-geometry take).
     entry = _exact_f(candidate.get("entry"))
     stop = _exact_f(candidate.get("stop"))
+    if _candidate_nested:
+        entry = stop = None
 
     regime = _parse_regime_label(context.get("regime"))
     phase = _structure_class(regime, inferred)
@@ -1970,6 +2463,28 @@ def measure_decision_structure(*, candidate: dict,
     _bias_mint_blocked = _d1_blocked or _h4_blocked or (
         bias_d1 is not None and not _d1_exact) or (
         bias_h4 is not None and not _h4_exact)
+    # Nested wrapper bias contradiction (judge12a):
+    # observed.meta / snapshot.meta / evidence.meta.*
+    # stating the opposite bias blocks the htf mint.
+    _nested_bias_sources = list(_nested_dicts(_orig_observed))
+    _nested_bias_sources += _nested_dicts(_orig_mc)
+    for _inner in _nested_dicts(_orig_evidence):
+        for _sub in ("observed", "market_context"):
+            if isinstance(_inner.get(_sub), dict):
+                _nested_bias_sources.append(
+                    _dict(_inner.get(_sub)))
+                _nested_bias_sources.extend(
+                    _nested_dicts(_inner.get(_sub)))
+        if any(k in _inner for k in ("bias_d1", "bias_h4")):
+            _nested_bias_sources.append(_inner)
+    for _inner in _nested_bias_sources:
+        for _key, _resolved in (("bias_d1", bias_d1),
+                                ("bias_h4", bias_h4)):
+            if _key in _inner and _inner.get(_key) is not None:
+                _present, _value = _stated_bias(
+                    _inner.get(_key))
+                if _value != _resolved:
+                    _bias_mint_blocked = True
 
     # The D1+H4 anchor (gs-core v0.3 port): the one cross-timeframe
     # rule the data supports, computed from the RESOLVED biases
@@ -1984,7 +2499,8 @@ def measure_decision_structure(*, candidate: dict,
         digest = _dict(per_tf.get(tf))
         return _f(digest.get("regime_confidence"))
 
-    anchor = compute_anchor(
+    with _vocab_guard():
+        anchor = compute_anchor(
         bias_d1=bias_d1, bias_h4=bias_h4,
         regime_conf_d1=_regime_conf("D1"),
         regime_conf_h4=_regime_conf("H4"),
@@ -2036,9 +2552,10 @@ def measure_decision_structure(*, candidate: dict,
         # profit side, no direction) is no trade to judge —
         # the reaction organ never measures it (judge5a).
         try:
-            reaction = _measure_reaction(
-                entry_frame, entry=entry, stop=stop,
-                direction=direction)
+            with _vocab_guard():
+                reaction = _measure_reaction(
+                    entry_frame, entry=entry, stop=stop,
+                    direction=direction)
         except (Exception, SystemExit):  # noqa: BLE001
             # A forged frame callback is absent reaction
             # evidence, never a process exit (judge9a).
@@ -2216,10 +2733,13 @@ def measure_decision_structure(*, candidate: dict,
     # reasons and `reads` is unchanged.  If a family re-earns
     # a read on fresh data, its reads join `reads` here like
     # the reader's aggregates do — evidence, never a veto.
-    census_reads, census_block = _census_reads(
-        evidence.get("census"), direction)
+    with _vocab_guard():
+        census_reads, census_block = _census_reads(
+            evidence.get("census"), direction)
     reads.extend(census_reads)
     structure.census = census_block
+    if _candidate_nested:
+        reads = []
     structure.reads = reads
     # The market-context record (audit P1): the snapshot digest
     # + which relationships were used / ignored / irrelevant for
@@ -2236,13 +2756,15 @@ def measure_decision_structure(*, candidate: dict,
                              if tf_agreement_source == "snapshot"
                              or confluence_source == "snapshot"
                              else "reader")
-        structure.market_context = {
-            **_deep(market_context),
-            "use": classify_context_use(
+        with _vocab_guard():
+            _use = classify_context_use(
                 _deep(market_context),
                 role_map=_deep(market_context.get("role_map")),
                 direction=direction,
-                aggregates_source=aggregates_source),
+                aggregates_source=aggregates_source)
+        structure.market_context = {
+            **_deep(market_context),
+            "use": _use,
             "tf_agreement_source": tf_agreement_source,
             "confluence_source": confluence_source,
             "bias_d1_source": bias_d1_source,
@@ -2337,7 +2859,7 @@ def verdict_from_structure(structure: DecisionStructure,
     supported scenario — a report for the audit's
     calibration, never a verdict input.  It decides nothing.
     """
-    candidate = _snapshot_plain(candidate)
+    candidate = _snapshot_guarded(candidate)
     candidate = candidate if isinstance(candidate, dict) else {}
     if not isinstance(structure, DecisionStructure):
         # A forged structure object is no measurement at all:
@@ -2406,8 +2928,16 @@ def verdict_from_structure(structure: DecisionStructure,
                     and _stated_direction(_parts[1]) == -direction:
                 _dress_dissent.append(
                     (_parts[0], -direction, _parts[2]))
-        structure.reads = _snapshot_plain(structure.reads) \
+        structure.reads = _snapshot_guarded(structure.reads) \
             + _dress_dissent
+    if not isinstance(structure.reads, (list, tuple)):
+        # Generator/set/dict council (judge12a):
+        # materialise through the same cleaning before
+        # chart callbacks run, so dissent stated in that
+        # container counts and callbacks cannot rewrite it.
+        structure.reads = _clean_reads(
+            structure.reads,
+            against=-direction if direction else 0)
     structure.chart_reads = _clean_chart_reads(
         structure.chart_reads)
     # A reversal candidate (PlaybookSpec.reversal, carried on the
@@ -2417,6 +2947,10 @@ def verdict_from_structure(structure: DecisionStructure,
     reversal = candidate.get("reversal") is True
     entry = _exact_f(candidate.get("entry"))
     stop = _exact_f(candidate.get("stop"))
+    if _candidate_nested_bad(candidate):
+        # Nested wrapper states a different trade
+        # (judge12a): no trade to judge.
+        entry = stop = None
     if entry is not None and stop is not None:
         stop_dist = abs(entry - stop)
     else:
@@ -2470,10 +3004,10 @@ def verdict_from_structure(structure: DecisionStructure,
                                 or not 0.0 <= _atr <= 1e4):
                 return False
             if state == "strong" and _atr is not None \
-                    and _atr < DISP_MIN_ATR - 0.001:
+                    and _atr < DISP_MIN_ATR - 1e-9:
                 return False
             if state == "weak" and _atr is not None \
-                    and _atr < DISP_WEAK_MIN_ATR - 0.001:
+                    and _atr < DISP_WEAK_MIN_ATR - 1e-9:
                 return False
         elif name == "acceptance":
             state = _enum(structure.acceptance, _ACC, "absent")
@@ -2536,10 +3070,10 @@ def verdict_from_structure(structure: DecisionStructure,
                         structure.follow_through_direction):
                 return False
             if state == "held" and _retr is not None \
-                    and _retr > 0.501:
+                    and _retr > 0.5 + 1e-9:
                 return False
             if state == "failed" and _retr is not None \
-                    and (_retr < 0.499 or _retr == 1.0):
+                    and (_retr < 0.5 - 1e-9 or _retr == 1.0):
                 # Failed retraces beyond half (past the
                 # entry, >1.0, is still failed); exactly
                 # 1.0 is "returned", which casts no vote.
@@ -2599,7 +3133,8 @@ def verdict_from_structure(structure: DecisionStructure,
                        for b in exact)
         if name == "tf_agreement":
             agg = _dict(structure.tf_agreement)
-            if not agg or _tf_agg_bad:
+            if not agg or _tf_agg_bad or _agg_nested_bad(
+                    agg, "majority", ("agree", "conflict")):
                 return False
             majority = _direction(agg.get("majority"))
             return bool(majority) and (
@@ -2607,7 +3142,9 @@ def verdict_from_structure(structure: DecisionStructure,
                     agg, majority, direction or d))
         if name == "confluence":
             conf = _dict(structure.confluence)
-            if not conf or _conf_agg_bad:
+            if not conf or _conf_agg_bad or _agg_nested_bad(
+                    conf, "direction",
+                    ("pieces", "against")):
                 return False
             conf_dir = _direction(conf.get("direction"))
             return bool(conf_dir) and _confluence_votes(
@@ -3036,12 +3573,12 @@ def evaluate_judgment(*, candidate: dict, decision: dict | None,
     # (chart-read to_dict, frame iterrows) runs: a callback
     # mutating the caller's decision dict rewrote the
     # journaled floor after measurement (judge9a TOCTOU).
-    decision = _snapshot_plain(decision)
+    decision = _snapshot_guarded(decision)
     # Candidate snapshot before any foreign callback
     # (judge10a): a chart/frame callback flipping the
     # caller's candidate direction/geometry mid-measure
     # had the verdict judge a trade never presented.
-    candidate = _snapshot_plain(candidate)
+    candidate = _snapshot_guarded(candidate)
     structure = measure_decision_structure(
         candidate=candidate, evidence=evidence,
         context=context, frames=frames, entry_tf=entry_tf,

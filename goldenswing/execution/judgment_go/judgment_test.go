@@ -329,6 +329,15 @@ func TestCensusReadsForeignScaleAndTwinKeys(t *testing.T) {
 	if strings.Contains(string(ojBytes(block)), "QWERTY") {
 		t.Errorf("secret reason rode block: %s", ojBytes(block))
 	}
+	// Plain secret phrase (judge12c) rides no further.
+	_, block = censusReads(map[string]any{
+		"status": "not_recorded",
+		"reason": "private key is QWERTYUIOPASDFGHJKLZ",
+	})
+	if strings.Contains(string(ojBytes(block)), "QWERTY") {
+		t.Errorf("plain secret reason rode block: %s",
+			ojBytes(block))
+	}
 }
 
 func TestCensusReadsAbsentAndComplements(t *testing.T) {

@@ -772,11 +772,20 @@ func censusReads(census map[string]any) ([]read, oj) {
 		// token riding the reason never renders.
 		lower := strings.ToLower(reason)
 		for _, label := range []string{
-			"passphrase", "passcode", "authcode",
-			"password", "secret", "token", "api_key",
-			"apikey", "credential", "nekot"} {
+			"passphrase", "pass phrase", "passcode",
+			"authcode", "auth code", "seed phrase",
+			"mnemonic", "private key", "access key",
+			"secret key", "session cookie", "otp",
+			"pin", "password", "secret", "token",
+			"api_key", "api key", "apikey",
+			"credential", "nekot"} {
+			// Plain secret phrases (judge12c):
+			// "passphrase is ..." renders no more
+			// than "passphrase=..." on either rung.
 			if strings.Contains(lower, label+"=") ||
-				strings.Contains(lower, label+":") {
+				strings.Contains(lower, label+":") ||
+				strings.Contains(lower, label+" is ") ||
+				strings.Contains(lower, label+" was ") {
 				reason = ""
 				break
 			}

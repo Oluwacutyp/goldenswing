@@ -71,7 +71,10 @@ def _seq(v, cap):
 def _fin(v):
     from decimal import Decimal
     if type(v) is Decimal:
-        return float(v) if v.is_finite() else None
+        if not v.is_finite():
+            return None
+        out = float(v)
+        return out if math.isfinite(out) else None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
@@ -561,8 +564,14 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
     # verdict, never evidence.
     _secret = re.compile(
         r"(?i)\b(token|secret|password|passwd|pwd|credential|"
-        r"api[_\- ]?key|authorization|bearer)\s*"
-        r"(?:[:=]|\bis\b)?\s*\S+"
+        r"passphrase|pass[_\- ]?phrase|passcode|"
+        r"pass[_\- ]?code|auth[_\- ]?code|seed[_\- ]?phrase|"
+        r"mnemonic|api[_\- ]?key|authorization|bearer|"
+        r"private[_\- ]?key|access[_\- ]?key|"
+        r"secret[_\- ]?key|session[_\- ]?cookie)"
+        r"\s*(?:[:=]|\bis\b)?\s*\S+"
+        r"|\b(?:pin|otp|auth|key|code)\s+(?:is|was)\s+\S+"
+        r"|\b(?:pin|otp)\s*[:=]\s*\S+"
         r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
         r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
         r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"

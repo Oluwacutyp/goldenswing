@@ -344,6 +344,9 @@ def _prob(v) -> float | None:
 
 
 def _price(v) -> float | None:
+    if isinstance(v, dict):
+        v = next((v[k] for k in ("price", "value", "level")
+                  if isinstance(v, dict) and k in v), None)
     f = _fin(v)
     return f if f is not None \
         and _PRICE_MIN <= f <= _PRICE_MAX else None
@@ -355,6 +358,11 @@ def _epoch(v) -> float | None:
 
 
 def _direction(v) -> int:
+    if isinstance(v, dict):
+        # Nested dress (judge12b): {"value": 1}.
+        v = _dict(v)
+        v = next((v[k] for k in ("value", "direction",
+                                  "side") if k in v), None)
     f = _fin(v)
     if f in (1.0, -1.0):
         return int(f)
@@ -366,10 +374,17 @@ def _direction(v) -> int:
         return -1
     word = _vocab(v) if isinstance(v, str) else ""
     if word in ("long", "longs", "bullish", "bull", "up",
-                "upward", "rising", "north", "1"):
+                "upward", "rising", "north", "1",
+                # Plain-English dress (judge12b).
+                "net_long", "long_biased", "buy_side",
+                "bullish_bias", "upside", "northbound",
+                "climbing", "advancing", "rallying"):
         return 1
     if word in ("short", "shorts", "bearish", "bear",
-                "down", "downward", "falling", "south"):
+                "down", "downward", "falling", "south",
+                "net_short", "short_biased", "sell_side",
+                "bearish_bias", "downside", "southbound",
+                "declining", "sinking", "downhill"):
         return -1
     return 0
 
@@ -518,7 +533,24 @@ _SECRET_KEY = (
     r"|c[o0][o0]k[i1][e3]"
     r"|c[s5]rf(?:[_\\-\\s.+]*t[o0]k[e3]n)?"
     r"|bearer(?:[_\\-\\s.+]*t[o0]k[e3]n)?"
-    r"|cr[e3]d[e3]nt[i1][a4]l[s5]?)")
+    r"|cr[e3]d[e3]nt[i1][a4]l[s5]?"
+    # Plain secret phrases (judge12b): seed/recovery/
+    # passcode/iban/cvv rode thesis text verbatim.
+    # Compounds first; bare seed/recovery/pin stay
+    # ambiguous (seed candle / recovery rally /
+    # pin bar are trading vocabulary).
+    r"|[s5][e3]cr[e3]t[_\-\s]+phr[a4][s5][e3]"
+    r"|[s5][e3][e3]d(?:[_\-\s]+(?:phr[a4][s5][e3]"
+    r"|w[o0]rd[s5]?|k[e3]y))?"
+    r"|r[e3]c[o0]v[e3]ry(?:[_\-\s]+(?:phr[a4][s5][e3]"
+    r"|w[o0]rd[s5]?|k[e3]y))?"
+    r"|mn[e3]m[o0]n[i1]c|p[a4][s5][s5]c[o0]d[e3]"
+    r"|[i1]b[a4]n|cvv|p[i1]n|[o0]tp"
+    r"|[o0]n[e3][_\-\s]+t[i1]m[e3][_\-\s]+"
+    r"(?:c[o0]d[e3]|p[a4][s5][s5]w[o0]rd)"
+    r"|c[a4]rd[_\-\s]+numb[e3]r"
+    r"|b[a4]ckup[_\-\s]+phr[a4][s5][e3]"
+    r"|w[a4]ll[e3]t[_\-\s]+[s5][e3][e3]d)")
 _SECRET_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"',;]+)"""
 _SECRET_RE = re.compile(
     # A plural s before the separator is the same key
@@ -530,9 +562,17 @@ _SECRET_RE = re.compile(
     # not the value (judge11b left X standing).
     # battery74: a real separator is required — the
     # all-optional tail ate session_* identifiers.
-    r"(?:\s*[\"']?\s*(?:[:=]\s*(?:\bis\b\s*[:=]?\s*)?"
-    r"|\bis\b\s*[:=]?\s*)"
-    r"(?:(?:bearer|basic)\s+)?|\s+|[_\-]is[_\-]"
+    r"(?:\s*[\"']?\s*(?:[:=]\s*"
+    r"(?:\b(?:is|are|was)\b\s*[:=]?\s*)?"
+    r"|\b(?:is|are|was)\b\s*[:=]?\s*)"
+    r"(?:(?:bearer|basic)\s+)?"
+    # Bare-space dress needs a secret-shaped value
+    # (judge12b): "pin bar" / "token count" /
+    # "session high" / "seed candle" are vocabulary,
+    # "session <18-char token>" is the secret.
+    r"|\s+(?=(?:[^\s]*\d)[A-Za-z0-9+/=_-]{6,}"
+    r"(?:\s|$|[,;])|[A-Za-z0-9+/=_-]{8,}"
+    r"(?:\s|$|[,;]))|[_\-]is[_\-]"
     r"|\s*[^A-Za-z0-9_\-\s]+\s*)"
     + _SECRET_VALUE
     + r"|(?<![A-Za-z0-9])(bearer|basic)"
@@ -783,12 +823,65 @@ def _plain_state(v, _depth=0, _stack=None):
     if rows is not None:
         _stack = _stack | {id(v)}
         return [_plain_state(x, _depth + 1, _stack) for x in rows]
+    if isinstance(v, (set, frozenset)):
+        # Underlying storage only (judge12b): a set of
+        # targets read absent and seeded a targetless
+        # plan; sorted for a deterministic plain copy.
+        _iter = set.__iter__ if isinstance(v, set) \
+            else frozenset.__iter__
+        _len = set.__len__ if isinstance(v, set) \
+            else frozenset.__len__
+        if _len(v) > 200000:
+            return None
+        _stack = _stack | {id(v)}
+        return [_plain_state(x, _depth + 1, _stack)
+                for x in sorted(_iter(v), key=repr)]
+    if hasattr(v, "__next__") and hasattr(v, "__iter__"):
+        # A generator is its yields, snapshotted at yield
+        # (judge12b): duplicate targets streamed past the
+        # duplicate check and seeded the plan.
+        _stack = _stack | {id(v)}
+        out = []
+        try:
+            for item in v:
+                out.append(_plain_state(
+                    item, _depth + 1, _stack))
+                if len(out) > 200000:
+                    return None
+        except Exception:  # noqa: BLE001 - junk stream
+            return None
+        return out
     return None
+
+
+def _regime_text(label):
+    """The regime label as text, nested dress included
+    (judge12b): {"label": "down/trend"},
+    {"direction": "down", "structure": "trend"} and
+    ["down", "trend"] read directionless and bypassed
+    invalidation.  Journaled inputs carry this text, so
+    the recompute validator reproduces it exactly."""
+    if isinstance(label, dict):
+        label = _dict(label)
+        for key in ("label", "regime", "value", "name"):
+            if isinstance(label.get(key), str):
+                return label[key]
+        parts = [label.get(k) for k in (
+            "direction", "structure", "volatility",
+            "phase", "session")]
+        parts = [p for p in parts if isinstance(p, str)]
+        return "/".join(parts) if parts else None
+    if isinstance(label, (list, tuple)):
+        rows = _seq(label, 16) or []
+        parts = [p for p in rows if isinstance(p, str)]
+        return "/".join(parts) if parts else None
+    return label if isinstance(label, str) else None
 
 
 def _parse_regime_label(label) -> dict:
     out = {"direction": None, "structure": None,
            "volatility": None, "phase": None, "session": None}
+    label = _regime_text(label)
     if not isinstance(label, str) or not label:
         return out
     # Separator / synonym respellings are the label a
@@ -814,6 +907,31 @@ def _parse_regime_label(label) -> dict:
         if not re.fullmatch(r"[A-Za-z0-9_/. =+-]+", decoded):
             break
         text = decoded.strip()
+    # Plain-English phrases are the label a reader sees
+    # (judge12b): "heading lower/trend" funded bullish
+    # on structure alone.  Phrases fold to one token
+    # before the positional split shifts every field.
+    for _phrase, _canon in (
+            ("sellers in control", "down"),
+            ("buyers in control", "up"),
+            ("heading lower", "down"),
+            ("heading higher", "up"),
+            ("pointing down", "down"),
+            ("pointing up", "up"),
+            ("going down", "down"), ("going up", "up"),
+            ("moving lower", "down"),
+            ("moving higher", "up"),
+            ("in decline", "down"), ("in ascent", "up"),
+            ("offer side", "down"), ("bid side", "up"),
+            ("going sideways", "range"),
+            ("range bound", "range"),
+            ("boxed in", "range"),
+            ("turning around", "reversal"),
+            ("breaking out", "breakout"),
+            ("trend following", "trend")):
+        text = re.sub(
+            r"(?i)(?<![A-Za-z])" + re.escape(_phrase)
+            + r"(?![A-Za-z])", _canon, text)
     parts = [p for p in re.split(r"[/|.\s]+", text) if p]
     for key, part in zip(out, parts):
         out[key] = _vocab(part) or None
@@ -828,6 +946,9 @@ def _parse_regime_label(label) -> dict:
         "higher": "up", "north": "up", "uptrend": "up",
         "up_trend": "up", "trend_up": "up",
         "trending_up": "up", "bid": "up",
+        "northbound": "up", "climbing": "up",
+        "advancing": "up", "rallying": "up",
+        "surging": "up",
         "down": "down", "downward": "down",
         "downwards": "down", "bearish": "down",
         "bear": "down", "bears": "down", "short": "down",
@@ -836,6 +957,12 @@ def _parse_regime_label(label) -> dict:
         "downtrend": "down", "down_trend": "down",
         "trend_down": "down", "trending_down": "down",
         "offered": "down",
+        # judge12b plain dress.
+        "downhill": "down", "sliding": "down",
+        "dropping": "down", "retreating": "down",
+        "declining": "down", "sinking": "down",
+        "tumbling": "down", "southbound": "down",
+        "downwardly": "down", "bearishly": "down",
     }
     _word_dir = out["direction"] or ""
     out["direction"] = _dirs.get(
@@ -847,9 +974,14 @@ def _parse_regime_label(label) -> dict:
         "ranging": "range", "sideways": "range",
         "consolidation": "range",
         "consolidating": "range", "chop": "range",
+        "rangebound": "range", "boxed": "range",
         "reversing": "reversal", "reverse": "reversal",
+        "turnaround": "reversal",
         "break_out": "breakout",
         "breaking_out": "breakout",
+        "coiling": "compression",
+        "contracting": "compression",
+        "directional": "trend",
     }.get(out["structure"] or "", out["structure"])
     out["phase"] = {
         "accumulating": "accumulation",
@@ -990,7 +1122,11 @@ def assess_market(*, context: dict | None,
         # "pseudo-divergence", "divergence is a myth" all
         # funded the needle they denied.
         "nope", "nah", "fictional", "myth", "hallucinated",
-        "pseudo", "un", "fabricated", "invented"}
+        "pseudo", "un", "fabricated", "invented",
+        # judge12b plain dress: "nowhere to be seen",
+        # "a mirage", "wishful thinking", "alleged".
+        "nowhere", "mirage", "wishful", "alleged",
+        "supposed", "imagined"}
     _NEG_BEFORE = {
         "no", "not", "never", "without", "isnt", "dont", "non",
         "none", "lack", "lacking", "absent", "missing", "fails",
@@ -1083,7 +1219,10 @@ def assess_market(*, context: dict | None,
                         or re.search(
                             r"(?<![0-9.])0(?![0-9.])",
                             raw_clauses[ci]) is not None
-                        or "n/a" in raw_clauses[ci])
+                        or "n/a" in raw_clauses[ci]
+                        # Plain dress (judge12b).
+                        or "so called" in " ".join(toks)
+                        or "in name only" in " ".join(toks))
                     # A pure negation-answer clause negates
                     # across ANY separator (judge7a:
                     # "divergence. No.", "divergence,
@@ -1136,10 +1275,14 @@ def assess_market(*, context: dict | None,
     # risk-off / risk_off / risk off are one posture.
     posture_joined = " ".join(_tokens(posture)).replace(
         "risk off", "riskoff").replace(
+        "risk is off", "riskoff").replace(
+        "de risking", "derisking").replace(
         "risk averse", "riskaverse")
     if _funded(posture_joined, (
             "defensive", "riskoff", "riskaverse",
-            "cautio", "protective", "defence", "defense")):
+            "cautio", "protective", "defence", "defense",
+            # Plain dress (judge12b).
+            "derisk", "preserv", "protecting")):
         evidence_lines += 1
         _fund(scores, why, "range", 0.3,
               f"posture is {posture}")
@@ -1220,7 +1363,8 @@ def assess_market(*, context: dict | None,
         "analytical_confidence": round(confidence, 4),
         "evidence_quality": round(quality, 4),
         "inputs": {
-            "regime": _word(context.get("regime"), 256),
+            "regime": _word(
+                _regime_text(context.get("regime")), 256),
             "posture": posture_input,
             "day_type": _word(context.get("day_type")),
             "adr_pct": adr_pct,
@@ -1346,6 +1490,29 @@ _ENTRY_CONDITIONS = {
 }
 
 
+def _unwrap_candidate(cand: dict) -> dict:
+    """Nested/wrapper candidate dress (judge12b):
+    {"candidate": {...}} and {"geometry"/"prices": {...}}
+    are the candidate/geometry they wrap; outer keys win
+    and a dissenting inner twin stays visible to the
+    affix check via the merged record."""
+    cand = dict(cand)
+    for wrap in ("candidate", "data", "record"):
+        nested = cand.get(wrap)
+        if isinstance(nested, dict) and nested:
+            cand = {**nested, **{
+                k: v for k, v in cand.items() if k != wrap}}
+    for wrap in ("geometry", "prices", "levels"):
+        nested = cand.get(wrap)
+        if isinstance(nested, dict) and nested:
+            for key, value in nested.items():
+                if key not in cand:
+                    cand[key] = value
+                elif cand[key] != value:
+                    cand[key + "2"] = value
+    return cand
+
+
 def _candidate_geometry(cand) -> tuple | None:
     """(entry, stop, targets) for a sound candidate, else
     None: exact direction, positive bounded prices, stop on
@@ -1354,11 +1521,33 @@ def _candidate_geometry(cand) -> tuple | None:
     cand = _plain_state(cand)
     if not isinstance(cand, dict):
         return None
+    cand = _unwrap_candidate(cand)
+    # Affix twins (judge12b): direction2 / symbol2 /
+    # entry2 dissenting beside the load-bearing key is
+    # ambiguous evidence, never the first voice alone.
+    for _key, _val in cand.items():
+        _canon = re.sub(
+            r"[^a-z0-9]+", "_",
+            str.__str__(_key).lower()).strip("_") \
+            if isinstance(_key, str) else ""
+        _base = re.sub(r"_?\d+$", "", _canon)
+        if _base != _canon and _base in (
+                "direction", "entry", "stop", "targets",
+                "symbol", "instrument", "ticker", "market",
+                "pair", "asset", "underlying") \
+                and _val != cand.get(_base):
+            return None
     # A candidate naming a foreign instrument beside the
     # gold thesis never seeds its plan/child (judge11b:
-    # BTCUSD geometry at 65000 seeded a gold plan).
-    for _key in ("symbol", "instrument", "ticker", "market"):
+    # BTCUSD geometry at 65000 seeded a gold plan;
+    # judge12b: pair/asset/underlying dress too).
+    for _key in ("symbol", "instrument", "ticker", "market",
+                 "pair", "asset", "underlying"):
         _sym = cand.get(_key)
+        if isinstance(_sym, dict):
+            _sym = next((_sym[k] for k in (
+                "name", "symbol", "value") if k in _sym),
+                None)
         if _sym is not None and _vocab(_sym).replace(
                 "_", "") not in (
                 "xauusd", "xau", "gold", "gc", "xauusdm"):
@@ -1366,6 +1555,11 @@ def _candidate_geometry(cand) -> tuple | None:
     direction = _direction(cand.get("direction"))
     entry, stop = _price(cand.get("entry")), _price(cand.get("stop"))
     if direction == 0 or entry is None or stop is None:
+        return None
+    if entry < 50.0:
+        # Foreign-scale geometry (judge12b): an FX-scale
+        # 1.085 entry is not a gold candidate, symbol
+        # named or not.
         return None
     if (entry - stop) * direction <= 0:
         return None
@@ -1424,7 +1618,8 @@ def build_plan(*, assessment: dict, candidate: dict | None,
         "basis": "scenario only — no aligned candidate this cycle",
     }
     cand = _plain_state(candidate)
-    cand = cand if isinstance(cand, dict) else {}
+    cand = _unwrap_candidate(cand) \
+        if isinstance(cand, dict) else {}
     geo = _candidate_geometry(cand)
     if geo is not None and _direction(cand.get("direction")) \
             == direction and direction != 0:
@@ -2784,6 +2979,8 @@ class ThesisKeeper:
         if isinstance(self.active, dict):
             self.active = _plain_state(self.active)
         candidate = _plain_state(candidate)
+        if isinstance(candidate, dict):
+            candidate = _unwrap_candidate(candidate)
         if not _active_ok(self.active) \
                 or not isinstance(candidate, dict) \
                 or _epoch(ts) is None \
