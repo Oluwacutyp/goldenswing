@@ -76,6 +76,7 @@ import re
 import socket
 import time
 import unicodedata
+from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
@@ -137,6 +138,32 @@ def _seq_snapshot(value, cap):
     return None
 
 
+def _seq_scan(value, cap):
+    """First ``cap`` items of a list/tuple/set/generator, or None.
+
+    A generator/set group read as empty (web11a): provider
+    dissent in an unlisted container shape silently became
+    "no swings / no levels".  Consume bounded — a hostile
+    generator gets ``cap`` pulls, never the thread — and a
+    set is read in repr order so the render is deterministic.
+    Arbitrary iterables stay refused: their __iter__ is a
+    callback claim, not stored items."""
+    snap = _seq_snapshot(value, cap)
+    if snap is not None:
+        return snap
+    if isinstance(value, (set, frozenset)):
+        try:
+            return sorted(value, key=repr)[:cap]
+        except Exception:  # noqa: BLE001 — mutated set
+            return None
+    if isinstance(value, Generator):
+        try:
+            return list(islice(value, cap))
+        except Exception:  # noqa: BLE001 — dying generator
+            return None
+    return None
+
+
 def _stored_len(value):
     if isinstance(value, list):
         return list.__len__(value)
@@ -155,28 +182,41 @@ def _finite_num(value):
     return exact_number(value)
 
 
+_SECRET_SEP = r"(?:\s+|%20|&#0*32;|&nbsp;|:\s+)+"
 _EXTRA_SECRET_RE = re.compile(
-    r"\b(pass[ _.-]*word|pass[ _.-]*phrase|token|secret|passwd|"
-    r"pwd|jwt|credentials?|api[ _.-]*keys?|"
-    r"session[ _.-]*(?:id|key|token))\s+"
-    r"(?:is|was|were)\s+\S+"
+    r"\b(?:[a-z0-9]+)?"
+    r"(pass[ _./|-]*words?|pass[ _.-]*phrases?|passcodes?"
+    r"|passwd|pwd|auth[ _.-]*code|recovery[ _.-]*code"
+    r"|verification[ _.-]*code"
+    r"|(?:access|secret|signing|private)[ _.-]*keys?"
+    r"|api[ _.-]*keys?|session[ _.-]*(?:id|key|token)"
+    r"|tokens?|secrets?|credentials?|otp|totp|jwt"
+    r"|drowssap|nekot|terces)"
+    + _SECRET_SEP
+    + r"(?:(?:is|was|were|are)(?:\s*:\s*|\s+)"
+    r"|:\s*(?:is|was|were|are)\s+|->\s+|-\s+)?\S+"
+    r"|\b(session|bearer)" + _SECRET_SEP
+    + r"(?:is|was|were|are)(?:\s*:\s*|\s+)\S+"
     r"|\b(jwt|auth)\s*[:=]\s*\S+"
     r"|\bBasic\s+[A-Za-z0-9+/=_-]{4,}"
     r"|\bauth\s+\S{8,}", re.IGNORECASE)
 
 
 def _redact_all(text):
-    """safe_json redaction plus dress it misses (web10a):
+    """safe_json redaction plus dress it misses (web10a/11a):
     "password was ...", "pass word is ...", bare Basic/auth/jwt
-    values rode _clean_text whole."""
-    return _EXTRA_SECRET_RE.sub(
-        lambda m: (m.group(0).split()[0] + " [redacted]"
-                   if " " in m.group(0)
-                   and "=" not in m.group(0)
-                   and ":" not in m.group(0)
-                   else m.group(0).split("=")[0].split(":")[0]
-                   + "=[redacted]"),
-        redact_secret_text(text))
+    values, and the plain-English synonyms/plurals/compounds/
+    encoded/reversed respells (otp was, passwords were,
+    secrets are, password is:/->, dashboardpassword, pass/word,
+    drowssap, password%20was%20) rode _clean_text whole.
+    Weak words (session/bearer) need the verb: "session
+    range" is a label, not a credential."""
+    # Extra dress first (web11a): safe_json redacting
+    # "verification code is" to "verification code
+    # [redacted]" left the secret standing after it.
+    return redact_secret_text(_EXTRA_SECRET_RE.sub(
+        lambda m: (m.group(1) or m.group(2) or "secret")
+        + " [redacted]", text))
 
 
 def _has_invisible(text):
@@ -237,7 +277,7 @@ def _clean_studies(raw):
     _nearby_raw = _dict_get(raw, "nearby")
     # Scan past the render cap (web10a): a conflicting row at
     # 51 was hidden by truncation and the first claim rendered.
-    _nearby_scan = _seq_snapshot(_nearby_raw, 10000) \
+    _nearby_scan = _seq_scan(_nearby_raw, 10000) \
         if _stored_len(_nearby_raw) <= 10000 else []
     for z in _nearby_scan or []:
         if not isinstance(z, dict):
@@ -247,6 +287,11 @@ def _clean_studies(raw):
             continue
         side = _stored_str(_dict_get(z, "side"))
         tier = _stored_str(_dict_get(z, "tier"))
+        # Case respells are the same claim (web11a):
+        # "Support"/"major" rendered side/tier-less, a level
+        # drawn without the side it was measured on.
+        side = side.strip().casefold() if side else ""
+        tier = tier.strip().upper() if tier else ""
         row = {"level": level,
                "side": side if side in (
                    "support", "resistance") else "",
@@ -293,7 +338,7 @@ def _clean_studies(raw):
         _seen_frac = {}
         _frac_conflict = set()
         _levels_raw = _dict_get(fib, "levels")
-        _levels_scan = _seq_snapshot(_levels_raw, 10000) \
+        _levels_scan = _seq_scan(_levels_raw, 10000) \
             if _stored_len(_levels_raw) <= 10000 else []
         for item in _levels_scan or []:
             pair = _seq_snapshot(item, 2)
@@ -329,7 +374,9 @@ _SENSITIVE_KEY_PARTS = {
     "token", "path", "secret", "password", "passwd", "credential",
     "credentials", "authorization", "cookie", "apikey", "privatekey",
     "auth", "bearer", "accesskey", "secretkey", "jwt", "pass",
-    "authkey", "signingkey", "mnemonic", "seedphrase", "private"}
+    "authkey", "signingkey", "mnemonic", "seedphrase", "private",
+    "pin", "authcode", "recoverycode", "wallet", "entropy",
+    "signing"}
 
 
 def _sensitive_key(key: str) -> bool:
@@ -424,10 +471,10 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
         except Exception:  # noqa: BLE001 — lying mapping
             return out
         return out
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, set, frozenset, Generator)):
         try:
             return [_bounded_payload(v, _depth + 1, _budget)
-                    for v in _seq_snapshot(value, 1000)]
+                    for v in _seq_scan(value, 1000) or []]
         except Exception:  # noqa: BLE001 — lying sequence
             return []
     return None
@@ -444,8 +491,11 @@ def filter_structure(structure, overlays) -> dict:
     still says so. Junk group shapes degrade to empty/None: the
     page iterates these, and one string group blanked it.
     """
-    wanted = set(overlays or ()) if isinstance(
-        overlays, (list, tuple, set, frozenset)) else set()
+    _overlay_scan = _seq_scan(overlays, 64)
+    wanted = {o for o in _overlay_scan
+              if isinstance(o, str)} \
+        if _overlay_scan is not None else set()
+    unreadable = []
     src = structure if isinstance(structure, dict) else {}
     # Whitelist: only the measured keys ride along. Copying the
     # whole dict passed any extra key a measure bug attached
@@ -456,18 +506,54 @@ def filter_structure(structure, overlays) -> dict:
            and 0 <= bars <= 10 ** 7 else 0}
     for key in ("swings", "breaks", "liquidity", "fvgs",
                 "session_levels"):
-        group = _seq_snapshot(_dict_get(src, key), 1000)
+        raw_group = _dict_get(src, key)
+        # Scan past the render cap (web11a): a conflicting row
+        # at 1001 was hidden by truncation and the first claim
+        # rendered; a generator/set group read as empty.
+        group = _seq_scan(raw_group, 10000) \
+            if _stored_len(raw_group) <= 10000 else None
+        if key in wanted and raw_group is not None \
+                and group is None:
+            unreadable.append(key)
         out[key] = [_bounded_payload(g) for g in group
                     if isinstance(g, dict)] \
             if group is not None and key in wanted else []
-    # Conflicting duplicates (web10a): two swings on one bar /
-    # two session-level claims under one label both rendered;
-    # neither is the measured claim. Exact repeats dedup.
+    # Conflicting duplicates (web10a/11a): two swings/breaks/
+    # liquidity rows on one bar, two fvgs on one created bar,
+    # or two session-level claims under one label (case twins
+    # included) both rendered; neither is the measured claim.
+    # Exact repeats dedup.  A bar identity that is not a
+    # number ("1", True) is not a bar the page can place.
     for group_key, identity_key in (
-            ("swings", "bar"), ("session_levels", "label")):
+            ("swings", "bar"), ("breaks", "bar"),
+            ("liquidity", "bar"), ("fvgs", "created_bar"),
+            ("session_levels", "label")):
         seen_rows, conflict_ids, kept = {}, set(), []
         for row in out[group_key]:
             ident = row.get(identity_key)
+            if identity_key == "label":
+                ident = ident.strip().casefold() \
+                    if isinstance(ident, str) and ident.strip() \
+                    else None
+            elif isinstance(ident, bool) \
+                    or not isinstance(ident, (int, float)):
+                # Corrupt bar dress ("1", True) still names
+                # its bar for conflict purposes (web11a):
+                # dropping only the corrupt row kept the
+                # claim it dissented from.
+                _dressed = None
+                if isinstance(ident, bool):
+                    _dressed = float(ident)
+                elif isinstance(ident, str) \
+                        and ident.strip().isascii() \
+                        and ident.strip().isdigit():
+                    _dressed = float(ident.strip())
+                if _dressed is not None \
+                        and _dressed in seen_rows:
+                    conflict_ids.add(_dressed)
+                elif _dressed is not None:
+                    seen_rows[_dressed] = row
+                continue
             if ident is None:
                 kept.append(row)
                 continue
@@ -478,8 +564,12 @@ def filter_structure(structure, overlays) -> dict:
             seen_rows[ident] = row
             kept.append(row)
         out[group_key] = [r for r in kept
-                          if r.get(identity_key)
-                          not in conflict_ids]
+                          if (r.get(identity_key).strip().casefold()
+                              if identity_key == "label"
+                              and isinstance(r.get(identity_key),
+                                             str)
+                              else r.get(identity_key))
+                          not in conflict_ids][:1000]
     rng = _dict_get(src, "session_range")
     if "session_range" in wanted and isinstance(rng, dict):
         out["session_range"] = {}
@@ -499,10 +589,45 @@ def filter_structure(structure, overlays) -> dict:
     out["expected_path"] = _bounded_payload(path) \
         if "expected_path" in wanted \
         and isinstance(path, dict) else None
-    missing = _seq_snapshot(_dict_get(src, "missing"), 50)
+    if isinstance(out["expected_path"], dict):
+        # One bar, two path prices (web11a): the drawn line
+        # claimed both; neither point is the measured path.
+        points = out["expected_path"].get("points")
+        if isinstance(points, list):
+            seen_pts, conflict_bars, kept_pts = {}, set(), []
+            for point in points:
+                bar = point.get("bar") \
+                    if isinstance(point, dict) else None
+                if isinstance(bar, bool) \
+                        or not isinstance(bar, (int, float)):
+                    kept_pts.append(point)
+                    continue
+                if bar in seen_pts:
+                    if seen_pts[bar] != point:
+                        conflict_bars.add(bar)
+                    continue
+                seen_pts[bar] = point
+                kept_pts.append(point)
+            out["expected_path"]["points"] = [
+                q for q in kept_pts
+                if not isinstance(q, dict)
+                or q.get("bar") not in conflict_bars]
+    missing_raw = _dict_get(src, "missing")
+    missing = _seq_scan(missing_raw, 1000)
     out["missing"] = [_bounded_payload(m) for m in missing
-                      if isinstance(m, dict)] \
+                      if isinstance(m, dict)][:50] \
         if missing is not None else []
+    # Truncation hiding dissent (web11a): unmeasured groups
+    # past the cap, and groups present in an unreadable
+    # shape, are named — never silently all-measured.
+    if missing is not None and (
+            len(missing) > 50 or _stored_len(missing_raw) > 50):
+        out["missing"].append(
+            {"what": "more unmeasured groups",
+             "reason": "truncated"})
+    for key in unreadable:
+        out["missing"].append(
+            {"what": key, "reason": "unreadable"})
     return out
 
 
@@ -1342,13 +1467,46 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             _proxy = {"forwarded", "x-forwarded-host",
                       "x-forwarded-for", "x-forwarded-proto",
                       "x-forwarded-port", "x-original-url",
-                      "x-rewrite-url", "x-real-ip", "te"}
+                      "x-rewrite-url", "x-real-ip", "te",
+                      "via", "cf-connecting-ip",
+                      "true-client-ip", "x-client-ip",
+                      "x-cluster-client-ip", "x-host",
+                      "x-original-host", "x-real-host",
+                      "x-proxy-host", "host-override",
+                      "x-http-host-override",
+                      "proxy-authorization",
+                      "proxy-connection", "x-authorization",
+                      "auth", "referrer", "upgrade"}
+
+            def _proxy_name(norm):
+                singular = norm.removesuffix("s")
+                return norm in _proxy or singular in _proxy \
+                    or norm.startswith((
+                        "x-forwarded", "forwarded-",
+                        "x-original-", "x-rewrite-",
+                        "x-proxy-", "proxy-",
+                        "sec-websocket-")) \
+                    or norm.endswith(
+                        ("-client-ip", "-host-override"))
+
             for name, _value in items:
                 norm = name.lower().replace("_", "-").strip("-")
                 singular = norm.removesuffix("s")
-                if norm in _proxy or singular in _proxy or (
+                # Compound/digit twins (web11a): ContentLength,
+                # SecFetchSite and Authorization2 are the
+                # singleton to other parsers, as are the
+                # proxy/credential synonyms above (Via,
+                # CF-Connecting-IP, Proxy-Authorization,
+                # Referrer, Upgrade/WebSocket framing).
+                compact = norm.replace("-", "").rstrip("0123456789")
+                compact_singular = compact.removesuffix("s")
+                canonical_compact = {
+                    n.replace("-", "") for n in _canonical}
+                if _proxy_name(norm) or (
                         (norm in _canonical
-                         or singular in _canonical)
+                         or singular in _canonical
+                         or compact in canonical_compact
+                         or compact_singular in canonical_compact)
                         and name.lower() not in _canonical):
                     return refuse(400, "bad header")
             # Chunked framing is never decoded here, on any
@@ -1374,7 +1532,14 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             for value in self.headers.get_all("Connection") or []:
                 tokens = {t.strip().lower().replace("_", "-")
                           for t in value.split(",") if t.strip()}
-                if tokens & _HOP_HEADERS:
+                # Plural/proxy hop tokens (web11a):
+                # content-lengths / hosts / TE / x-forwarded-*
+                # ask intermediaries to strip the very header
+                # this server reads.
+                if any(token in _HOP_HEADERS
+                       or token.removesuffix("s") in _HOP_HEADERS
+                       or _proxy_name(token)
+                       for token in tokens):
                     return refuse(400, "bad framing")
             if not _host_allowed(self.headers.get("Host"), bound_host):
                 return refuse(403, "host not allowed")

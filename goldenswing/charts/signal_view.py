@@ -86,6 +86,9 @@ _SECRET_TEXT = _re.compile(
     r"(?i)(pass[\s_-]*word|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|\bpwd\b|passphrase|mnemonic|seed[ _-]?phrase"
+    r"|pass[ _-]?codes?|seed[ _-]?words?|recovery[ _-]?phrase"
+    r"|verification[ _-]?code|2fa|wallet[ _-]?seed"
+    r"|private[ _-]?seed|login[ _-]?details|snekot|sterces"
     r"|\b(?:otp|totp)\b|signing[ _-]?keys?|access[ _-]?key"
     r"|passkeys?|(?:access|security|backup|one[ _-]?time)"
     r"[ _-]?code|(?:recovery|login|webhook)[ _-]?keys?"
@@ -101,7 +104,12 @@ _DRESSED_FORGED = frozenset({
     "take", "live", "signal", "verdict", "executed",
     "guaranteed", "token", "secret", "password", "passwd",
     "apikey", "bearer", "credential", "credentials",
-    "privatekey", "auth"})
+    "privatekey", "auth", "tokens", "secrets", "passwords",
+    "cookies", "passcode", "passcodes", "takeit", "buyitnow",
+    "signalnow", "enternow", "livetrade", "buysignal",
+    "sellsignal", "takethis", "openposition", "orderfilled",
+    "entryconfirmed", "seedwords", "executenow",
+    "strongbuy", "strongsell"})
 _DRESSED_SHAPE = _re.compile(
     r"(?i)(?:\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_"
     r"|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-|xai-)"
@@ -210,9 +218,54 @@ def _dressed_decoded(text: str) -> bool:
              if 65 <= int(t) <= 90 or 97 <= int(t) <= 122]
     if len(codes) >= 4:
         decoded.append("".join(chr(c) for c in codes))
-    toks = text.split()
-    if len(toks) >= 4 and all(t in _MORSE for t in toks):
-        decoded.append("".join(_MORSE[t] for t in toks))
+    # Morse run inside a sentence, mixed entities, partial /
+    # triple percent, dotted hex (web11b).
+    _run = []
+    for _t in text.replace("/", " ").split() + [""]:
+        if _t in _MORSE:
+            _run.append(_MORSE[_t])
+            continue
+        if len(_run) >= 4:
+            decoded.append("".join(_run))
+        _run = []
+    if "&#" in text:
+        try:
+            decoded.append(_re.sub(
+                r"&#x?[0-9a-fA-F]+;",
+                lambda m: chr(int(m.group(0)[3:-1], 16))
+                if m.group(0)[2] in "xX"
+                else chr(int(m.group(0)[2:-1])), text))
+        except (ValueError, OverflowError):
+            pass
+    _cur = text
+    for _ in range(4):
+        if not _re.search(r"%[0-9a-fA-F]{2}", _cur):
+            break
+        _cur = _re.sub(r"%([0-9a-fA-F]{2})",
+                       lambda m: chr(int(m.group(1), 16)), _cur)
+        decoded.append(_cur)
+    for run in _re.findall(
+            r"(?:[0-9a-fA-F]{2}\.){3,}[0-9a-fA-F]{2}", text):
+        try:
+            decoded.append(bytes.fromhex(
+                run.replace(".", "")).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    _alpha = _re.findall(r"[a-z]+", text.casefold())
+    _rot13 = str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "nopqrstuvwxyzabcdefghijklm")
+    _atbash = str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba")
+    for _w in (2, 3):
+        for _i in range(len(_alpha) - _w + 1):
+            _joined = "".join(_alpha[_i:_i + _w])
+            if _joined.translate(_rot13) in _DRESSED_FORGED \
+                    or _joined.translate(_atbash) \
+                    in _DRESSED_FORGED or _joined[::-1] in \
+                    _DRESSED_FORGED - {"live"}:
+                return True
     return any(w in d.casefold() for d in decoded
                for w in _DRESSED_FORGED)
 
@@ -234,7 +287,16 @@ _ROUND10_PHRASES = frozenset({
     ("verified", "trade"), ("proven", "signal"),
     ("winning", "signal"), ("approved", "trade"),
     ("approved", "signal"), ("guaranteed", "profit"),
-    ("guaranteed", "signal"), ("guaranteed", "trade")})
+    ("guaranteed", "signal"), ("guaranteed", "trade"),
+    ("execute", "now"), ("open", "trade"),
+    ("open", "position"), ("place", "order"),
+    ("strong", "buy"), ("strong", "sell"),
+    ("entry", "confirmed"), ("confirmed", "entry"),
+    ("order", "filled"), ("position", "open"),
+    ("no", "risk"), ("sure", "win"), ("certain", "win"),
+    ("enter", "this"), ("buy", "it"), ("sell", "it"),
+    ("close", "now"), ("real", "trade"),
+    ("certified", "winner"), ("verified", "winner")})
 
 
 def _round10_forged(text: str) -> bool:
@@ -298,6 +360,9 @@ def _round10_forged(text: str) -> bool:
                             for p in parts) >= 2:
             return True
         squash = "".join(parts)
+        if squash in _DRESSED_FORGED and squash not in (
+                "take", "live", "signal", "verdict"):
+            return True
         for word in _ROUND10_CLAIM:
             if squash.startswith(word) and squash[len(word):] \
                     in _ROUND10_CLAIM and squash != "takeprofit":
@@ -655,6 +720,19 @@ def _lc_events(lifecycle, name):
     return _plain_seq(getattr(lifecycle, name, None), 1000)
 
 
+def _lc_unreadable(lifecycle) -> bool:
+    """Generator/set/nested or over-cap lifecycle dissent
+    (web11b): dropped events beside a trusted fill/current
+    stop are unseen, so the lifecycle is absent whole."""
+    for name in ("stop_events", "partials"):
+        raw = getattr(lifecycle, name, None)
+        if raw is not None and (
+                not isinstance(raw, (list, tuple))
+                or len(raw) > 1000):
+            return True
+    return False
+
+
 def _epoch_or_none(x):
     v = _num(x)
     if v is None or not 0 <= v <= 4102444800:
@@ -687,9 +765,15 @@ def _sorted_events(lifecycle, name):
     _levels_by_ts = {}
     for e in events:
         _levels_by_ts.setdefault(e["ts"], set()).add(e["level"])
+    # Same stamp+level, contradictory reason (web11b).
+    _reasons: dict = {}
+    for e in events:
+        _reasons.setdefault(
+            (e["ts"], e["level"]), set()).add(e["reason"])
     _seen, _kept = set(), []
     for e in events:
-        if len(_levels_by_ts[e["ts"]]) > 1 or (
+        if len(_levels_by_ts[e["ts"]]) > 1 or len(
+                _reasons[(e["ts"], e["level"])]) > 1 or (
                 e["ts"], e["level"]) in _seen:
             continue
         _seen.add((e["ts"], e["level"]))
@@ -707,7 +791,21 @@ def _snapshot_partials(lifecycle):
                 and vol is not None and 0 < vol < 1e9:
             legs.append({"ts": ts, "price": price,
                          "volume": vol})
-    return sorted(legs, key=lambda leg: leg["ts"])
+    # Duplicate partials (web11b): an identical leg counted
+    # twice, and one stamp at two prices is a contradiction —
+    # neither spelling rides.
+    _claims: dict = {}
+    for leg in legs:
+        _claims.setdefault(leg["ts"], set()).add(
+            (leg["price"], leg["volume"]))
+    _seen, _kept = set(), []
+    for leg in legs:
+        key = (leg["ts"], leg["price"], leg["volume"])
+        if len(_claims[leg["ts"]]) > 1 or key in _seen:
+            continue
+        _seen.add(key)
+        _kept.append(leg)
+    return sorted(_kept, key=lambda leg: leg["ts"])
 
 
 def _lc_window(lifecycle):
@@ -744,6 +842,9 @@ def _lifecycle_lines(lifecycle) -> list[str]:
     and junk fields are absent rather than a crash."""
     if lifecycle is None:
         return []
+    if _lc_unreadable(lifecycle):
+        return [("Lifecycle evidence unreadable — events "
+                 "hidden in a wrapper are not judged here.")]
     fill, fill_ts, exit_price, _exit_ts, in_life = \
         _lc_window(lifecycle)
     lines: list[str] = []
@@ -783,7 +884,7 @@ def _lifecycle_lines(lifecycle) -> list[str]:
 
 
 def _lifecycle_payload(lifecycle):
-    if lifecycle is None:
+    if lifecycle is None or _lc_unreadable(lifecycle):
         return None
     fill, fill_ts, exit_price, _exit_ts, in_life = \
         _lc_window(lifecycle)
@@ -896,9 +997,13 @@ def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
                 lines.append(f"Nearest Fib retracement: {nf:.3f}.")
             if _get(fib_info, "at_fib") is True:
                 lines.append("Price is at a Fib level (within tolerance).")
-            if _get(fib_info, "in_ote_long") is True:
+            # Both OTE sides at once is a contradiction
+            # (web11b): neither read rides.
+            if _get(fib_info, "in_ote_long") is True and \
+                    _get(fib_info, "in_ote_short") is not True:
                 lines.append("Price is in the OTE band (long entry zone).")
-            if _get(fib_info, "in_ote_short") is True:
+            if _get(fib_info, "in_ote_short") is True and \
+                    _get(fib_info, "in_ote_long") is not True:
                 lines.append("Price is in the OTE band (short entry zone).")
         if not lines:
             lines.append("No H1 read recorded.")
@@ -1059,15 +1164,27 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
                    if 50.0 <= t <= 100000.0]
     elif _canon_inst.upper() in (
             "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
-            "USDCAD", "USDCHF"):
+            "USDCAD", "USDCHF") or _canon_inst.upper().endswith(
+            "JPY") or _canon_inst.upper() in (
+            "XAGUSD", "XAG", "SILVER", "USOIL", "WTIUSD",
+            "UKOIL", "BRENT"):
         # Gold-scale prices under a major-FX instrument are
         # the same wrong-symbol forgery in reverse (chart7b).
+        # Foreign-scale caps (web11b): gold geometry under a
+        # silver/JPY/oil instrument is another book.
+        _inst_up = _canon_inst.upper()
+        _cap = (500.0 if _inst_up in ("XAGUSD", "XAG", "SILVER")
+                else 1000.0 if _inst_up.endswith("JPY")
+                or _inst_up in ("USOIL", "WTIUSD", "UKOIL",
+                                "BRENT")
+                else 10.0)
+
         def _fx_price(v):
-            return v if v is not None and v <= 10.0 else None
+            return v if v is not None and v <= _cap else None
         entry, stop = _fx_price(entry), _fx_price(stop)
         broker_stop = _fx_price(broker_stop)
         fill_price = _fx_price(fill_price)
-        targets = [t for t in targets if t <= 10.0]
+        targets = [t for t in targets if t <= _cap]
     # Incoherent geometry is no plan (chart9b): a far-scale
     # stop/target, a missing entry anchor, no surviving stop
     # or no valid target rendered a LONG plan with a target
@@ -1095,7 +1212,14 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     # fraction, positive prices — a reversed/duplicated/junk
     # ladder is normalized or absent, never drawn as recorded.
     fib_clean = {}
-    if isinstance(fib_levels, (list, tuple)):
+    # Wrapped/truncated overlays (web11b): generator fib/nearby
+    # dissent dropped beside a proven-looking plan.
+    _overlay_unreadable = any(
+        raw is not None and (
+            not isinstance(raw, (list, tuple)) or len(raw) > 200)
+        for raw in (fib_levels, nearby_zones))
+    if isinstance(fib_levels, (list, tuple)) \
+            and len(fib_levels) <= 200:
         _fib_rows = []
         for item in _plain_seq(fib_levels, 200):
             if not isinstance(item, (list, tuple)):
@@ -1150,7 +1274,9 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
             and ote_band[1] <= fib_range[1]):
         ote_band = None  # OTE outside the dealing range is junk
     _nearby_rows = []
-    for z in _plain_seq(nearby_zones, 200):
+    for z in _plain_seq(nearby_zones, 200) \
+            if isinstance(nearby_zones, (list, tuple)) \
+            and len(nearby_zones) <= 200 else []:
         if not isinstance(z, dict):
             continue
         lvl = _price(_get(z, "level"))
@@ -1261,6 +1387,8 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
             zone_d = {"top": max(zt, zb), "bottom": min(zt, zb),
                       "kind": _safe_text(
                           _get(zone, "kind"), 64)}
+    if _overlay_unreadable:
+        _geometry_unproven = True
     header_lines = []
     amd = _safe_text(_get(v, "amd_phase"), 128)
     if amd not in ("", "?"):

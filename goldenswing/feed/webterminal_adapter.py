@@ -294,6 +294,24 @@ _LEET_KV_RE = re.compile(
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)\bAuthorization\s*[:=]\s*"
     r"(?:Basic|Bearer|Digest|Token|ApiKey)\b.*")
+# Plural / camelCase / generic-key / rot13 / reversed-plural
+# spellings (web11c): passwords, accessToken, deploy_key,
+# auth_code, recovery_phrase, sdrowssap and cnffjbeq rode the
+# detail verbatim past the plain keywords.
+_SECRET_KV2_RE = re.compile(
+    r"(?i)\b((?:[A-Za-z0-9]+[_-])*(?:passwords|tokens|secrets|"
+    r"api[_-]?keys|access[_-]?tokens|accesstoken|refreshtoken|"
+    r"clientsecret|secretkey|passwordhash|authtoken|bottoken|"
+    r"sessiontoken|auth[_-]?code|login[_-]?code|mfa[_-]?code|"
+    r"wallet[_-]?seed|recovery[_-]?phrase|seed[_-]?words|"
+    r"pass\s+phrase|authcode|connection[_-]?uri|keystore|"
+    r"sdrowssap|yek[_-]?ipa|nekot[_-]?ssecca|cnffjbeq|frperg|"
+    r"gbxra|ncvxrl|ornere|perqragvny|cnffcunenfr|cevingr|"
+    r"password|passwd|secret|token|credential|bearer|"
+    r"[A-Za-z0-9]+[_-]key|(?-i:[a-z]+Key))"
+    r"(?:[_-][A-Za-z0-9]+)*)"
+    r"(\s*(?::=|=>|->|[:=|~#@/]|\.[:=])\s*|\s+)"
+    r'("[^"]*"|' + "'[^']*'" + r'|\S+)')
 _PCT_LETTER_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 
 _HOMOGLYPHS = str.maketrans({
@@ -323,6 +341,16 @@ def _fold_secret_text(detail: str) -> str:
     fullwidth / combining-mark, percent/entity/escape-encoded
     and separator-split (pass-word) keys are the same claim
     as password=, and rode the detail verbatim."""
+    detail = detail.translate(str.maketrans({
+        "\u1d18": "p", "\u1d00": "a", "\ua731": "s",
+        "\u1d21": "w", "\u1d0f": "o", "\u0280": "r",
+        "\u1d05": "d", "\u1d1b": "t", "\u1d0b": "k",
+        "\u1d07": "e", "\u0274": "n", "\u1d04": "c",
+        "\u028f": "y", "\u1d22": "z", "\u0299": "b",
+        "\ua730": "f", "\u0262": "g", "\u029c": "h",
+        "\u026a": "i", "\u1d0a": "j", "\u029f": "l",
+        "\u1d0d": "m", "\u01b1": "s", "\u1d1c": "u",
+        "\u1d20": "v"}))
     detail = unicodedata.normalize("NFKD", detail).translate(
         _HOMOGLYPHS)
     detail = "".join(
@@ -387,12 +415,40 @@ def _safe_detail(exc) -> str:
     # leet pattern also matches plain "password" and ate
     # only the first quoted word, leaking the rest of a
     # quoted multi-word secret verbatim.
+    # KV2 first (web11c): "password ~ <v>" — the plain
+    # patterns ate "~" as the value and left <v> verbatim.
+    detail = _SECRET_KV2_RE.sub(r"\1\2<redacted>", detail)
     detail = _QUOTED_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _LEET_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _SESSION_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _BOT_TOKEN_RE.sub("<redacted>", detail)
     detail = _AWS_KEY_RE.sub("<redacted>", detail)
-    return _SECRET_KV_RE.sub(r"\1\2<redacted>", detail)
+    detail = _SECRET_KV_RE.sub(r"\1\2<redacted>", detail)
+    detail = _SECRET_KV2_RE.sub(r"\1\2<redacted>", detail)
+    # Whole-detail encoded secret (web11c): base64/hex of
+    # "password=<v>" is the credential in another alphabet.
+    import base64 as _b64
+    for _tok in set(re.findall(r"[A-Za-z0-9+/=_-]{16,}", detail)):
+        _decoded = []
+        try:
+            _decoded.append(_b64.b64decode(
+                _tok + "=" * (-len(_tok) % 4)).decode(
+                    "ascii", "ignore"))
+        except Exception:  # noqa: BLE001,S110
+            pass
+        if len(_tok) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", _tok):
+            try:
+                _decoded.append(
+                    bytes.fromhex(_tok).decode("ascii", "ignore"))
+            except ValueError:
+                pass
+        if any(re.search(
+                r"(?i)(password|secret|token|api[_-]?key|"
+                r"credential|bearer)\s*[:=]", d)
+                for d in _decoded):
+            detail = detail.replace(_tok, "<redacted>")
+    return detail
 
 
 _MISSING = object()
@@ -418,6 +474,19 @@ def _scale_ok(symbol, price) -> bool:
         return 10.0 <= price <= 1000.0
     if up.startswith("XAG"):
         return 2.0 <= price <= 500.0
+    # Index / JPY-cross names (web11c): gold-scale bars under
+    # NAS100/US30/DE40/GBPJPY served as that instrument.
+    if up.startswith(("NAS", "US100", "USTEC", "NDX")):
+        return 8000.0 <= price <= 60000.0
+    if up.startswith(("US30", "DOW", "DJ30")):
+        return 20000.0 <= price <= 90000.0
+    if up.startswith(("DE40", "DAX", "GER40", "UK100", "FTSE")):
+        return 5000.0 <= price <= 50000.0
+    if up.startswith(("GBPJPY", "EURJPY", "AUDJPY", "NZDJPY",
+                      "CHFJPY", "CADJPY")):
+        return 50.0 <= price <= 400.0
+    if up.startswith("EURGBP"):
+        return 0.4 <= price <= 2.0
     return True
 
 
@@ -446,7 +515,14 @@ _WT_KNOWN_NORM = frozenset(
         "lows", "close_price", "open_price", "high_price",
         "low_price", "forming", "is_closed", "closed",
         "complete", "is_complete", "side", "direction",
-        "type", "top_bid", "top_ask", "market_price"))
+        "type", "top_bid", "top_ask", "market_price",
+        # Identity/forming synonyms (web11c):
+        # instrumentName=EURUSD / isForming beside the wire
+        # record was ignored and the canonical record served.
+        "instrument_name", "symbol_name", "ticker_symbol",
+        "pair_name", "market_symbol", "underlying", "asset",
+        "forming_bar", "is_forming", "closed_bar",
+        "is_closed_bar", "bar_closed"))
 
 
 def _respelled_attr(obj) -> bool:
@@ -625,6 +701,31 @@ def _check_freshness(frame, tf: str, symbol: str) -> None:
             f"{frame.index[-1]} (dead feed, not fresh history)")
 
 
+class _Snap:
+    """Plain snapshot of a wire record's known fields."""
+
+
+def _snapshot_record(rec):
+    """Known fields read once, at arrival (web11c): a
+    generator mutating its own yielded candle mid-stream
+    rewrote the first bar into a foreign print and the feed
+    served the short remainder.  A respelled/synonym claim or
+    a raising property snapshots as a corrupt empty record."""
+    snap = _Snap()
+    try:
+        if _respelled_attr(rec):
+            return snap
+        for _name in _WT_KNOWN_ATTRS:
+            _val = getattr(rec, _name, _MISSING)
+            if _val is not _MISSING:
+                setattr(snap, _name, _val)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 — corrupt absent
+        return _Snap()
+    return snap
+
+
 def _candle_list(value) -> list | None:
     """Materialize a client candle reply, or None when the
     shape is not a record sequence (dict/str/DataFrame, a
@@ -637,15 +738,19 @@ def _candle_list(value) -> list | None:
     if isinstance(value, list):
         if list.__len__(value) > _MAX_CANDLES:
             return None
-        return [list.__getitem__(value, i)
+        return [_snapshot_record(list.__getitem__(value, i))
                 for i in range(list.__len__(value))]
     if isinstance(value, tuple):
         if tuple.__len__(value) > _MAX_CANDLES:
             return None
-        return [tuple.__getitem__(value, i)
+        return [_snapshot_record(tuple.__getitem__(value, i))
                 for i in range(tuple.__len__(value))]
     try:
-        items = list(islice(iter(value), _MAX_CANDLES + 1))
+        items = []
+        for _item in islice(iter(value), _MAX_CANDLES + 1):
+            # Snapshot at arrival, before the stream's next
+            # step can mutate the yielded record (web11c).
+            items.append(_snapshot_record(_item))
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:  # noqa: BLE001 — broken stream absent

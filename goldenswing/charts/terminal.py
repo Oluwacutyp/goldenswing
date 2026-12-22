@@ -191,7 +191,7 @@ function cleanBars(rows){const byT=new Map();const poisoned=new Set();
 function ov(id){return document.getElementById(id).checked}
 function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
   c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function sec(x){return String(x==null?'':x).slice(0,500).replace(/\\bpass[ _.-]*word\\s+(?:is\\s+|was\\s+)?\\S+/gi,'password [redacted]').replace(/\\bBasic\\s+[A-Za-z0-9+/=_-]{4,}/g,'Basic [redacted]').replace(/\\b(jwt|auth)\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\b(authorization|set-cookie|cookie)\\s*[: ]\\s*(?:(?:basic|bearer|digest|negotiate)\\s+)?\\S+/gi,'$1=[redacted]').replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|credentials?|passphrase|passcode|mnemonic|totp|otp|pin|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]').replace(/\\b(seed\\s+phrase|token|secret|password|passwd|pwd|auth|api[-_]?key|pin)\\s+(?:is\\s+|was\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g,'[redacted]').replace(/\\b\\d{6,}:[A-Za-z0-9_-]{15,}/g,'[redacted]');}
+function sec(x){return String(x==null?'':x).slice(0,500).replace(/\\b(?:[A-Za-z0-9]+)?(pass[ _./|-]*words?|pass[ _.-]*phrases?|passcodes?|auth[ _.-]*code|recovery[ _.-]*code|verification[ _.-]*code|(?:access|secret|signing|private)[ _.-]*key|tokens?|secrets?|credentials?|otp|totp|drowssap|nekot|terces)(?:\\s+|%20|&#0*32;|: +)+(?:(?:is|was|were|are)\\s*:?\\s+|:\\s*(?:is|was|were|are)\\s+|->\\s+|-\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\bpass[ _.-]*word\\s+(?:is\\s+|was\\s+)?\\S+/gi,'password [redacted]').replace(/\\bBasic\\s+[A-Za-z0-9+/=_-]{4,}/g,'Basic [redacted]').replace(/\\b(jwt|auth)\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\b(authorization|set-cookie|cookie)\\s*[: ]\\s*(?:(?:basic|bearer|digest|negotiate)\\s+)?\\S+/gi,'$1=[redacted]').replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|credentials?|passphrase|passcode|mnemonic|totp|otp|pin|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]').replace(/\\b(seed\\s+phrase|token|secret|password|passwd|pwd|auth|api[-_]?key|pin)\\s+(?:is\\s+|was\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g,'[redacted]').replace(/\\b\\d{6,}:[A-Za-z0-9_-]{15,}/g,'[redacted]').replace(/\\b(?:[A-Za-z0-9]+)?(pass[ _./|-]*words?|pass[ _.-]*phrases?|passcodes?|auth[ _.-]*code|recovery[ _.-]*code|verification[ _.-]*code|(?:access|secret|signing|private)[ _.-]*key|tokens?|secrets?|credentials?|otp|totp|drowssap|nekot|terces)(?:\\s+|%20|&#0*32;)+(?:(?:is|was|were|are)\\s*:?\\s+|:\\s*(?:is|was|were|are)\\s+|->\\s+|-\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(session|bearer)(?:\\s+|%20)+(?:is|was|were|are)\\s*:?\\s+\\S+/gi,'$1 [redacted]');}
 function arr(x,cap){return Array.isArray(x)?x.slice(0,cap||500):[];}
 function fin(x){return typeof x==='number'&&isFinite(x);}
 function nearBars(v){if(!fin(v)||!bars.length)return false;const c=bars[bars.length-1][4];return v>=c/2&&v<=c*2;}
@@ -517,14 +517,27 @@ loadTF('H1',false);poll();setInterval(poll,30000);
 
 
 _CLAIM_WORDS = ("take", "live", "hold", "secret", "token",
-                "password", "executed", "guaranteed")
+                "password", "executed", "guaranteed",
+                "long", "short", "enter", "approved",
+                "verified", "confirmed", "guarantee",
+                "execute", "cleared", "resolved",
+                "authorized", "authorised", "admin",
+                "signal", "alert", "profit")
+# Short verdict words checked exact/compound-prefix only
+# (web11a): a contains check would kill the honest RUSSELL
+# for the SELL inside it, while BUY/SELL/LONG-style verdicts
+# printed as the symbol mint the trade call.
+_CLAIM_EXACT = ("buy", "sell", "exit", "win", "owner", "root")
 
 
 def claim_instrument(clean: str) -> bool:
     """Claim/secret vocabulary dressed as a symbol (web10a):
     compound (LIVE-XAUUSD, TAKENOW), plural (TOKENS, HOLDS),
     reversed (EVIL, dloh) and digit-dressed (live1) respells
-    printed as the instrument, minting the verdict."""
+    printed as the instrument, minting the verdict.  Plain-
+    English verdict/authority synonyms (web11a: BUY, SELL,
+    LONG, APPROVED, GUARANTEE, ADMIN, BUYNOW, YUB) are the
+    same claim in other words."""
     base = re.sub(r"[0-9]+$", "", clean)
     fold = re.sub(r"[^a-z0-9]", "", base.casefold()).translate(
         str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",
@@ -532,9 +545,15 @@ def claim_instrument(clean: str) -> bool:
     singular = fold.removesuffix("s")
     parts = [p.removesuffix("s") for p in
              re.split(r"[^a-z0-9]+", base.casefold()) if p]
-    return any(word in fold or word in singular
-               or word in fold[::-1] or word in parts
-               for word in _CLAIM_WORDS)
+    if any(word in fold or word in singular
+           or word in fold[::-1] or word in parts
+           for word in _CLAIM_WORDS):
+        return True
+    return any(singular == word or fold == word[::-1]
+               or singular == word[::-1]
+               or word in parts or fold.startswith(word)
+               and len(fold) > len(word)
+               for word in _CLAIM_EXACT)
 
 
 def build_terminal_page(*, instrument: str = "XAUUSD") -> str:

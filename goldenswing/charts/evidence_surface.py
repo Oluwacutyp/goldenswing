@@ -139,12 +139,25 @@ def _state_of(row: dict) -> str:
             "RETRACTED", "DO NOT CITE", "0 TRADES",
             "N 0", "ZERO TRADES", "DO NOT USE",
             "NOT YET MEASURED", "PENDING MEASUREMENT",
-            "AWAITING REPLAY", "AWAITING MEASUREMENT")) or (
+            "AWAITING REPLAY", "AWAITING MEASUREMENT",
+            # Revoked synonyms (web11c): stale/archived/
+            # demoted/not-current beside MEASURED rendered
+            # Measured.  Superseded alone is a retraction;
+            # superseded BY a re-measure stays measured.
+            "NOT CURRENT", "NO LONGER VALID",
+            "DOESNT HOLD", "DOESN T HOLD", "DOES NOT HOLD")) or (
             # Whole words only: INVALIDATION / AVOID are
             # honest trading vocabulary, not dissent.
             {"REVOKED", "VOID", "OBSOLETE", "EXPIRED",
              "DEPRECATED", "CANCELLED", "CANCELED",
-             "INVALID"} & set(norm.split())):
+             "INVALID", "STALE", "ARCHIVED", "DISABLED",
+             "SUSPENDED", "QUARANTINED", "DEMOTED",
+             "RETIRED", "KILLED", "BLOCKED", "PAUSED",
+             "UNVERIFIED", "UNCONFIRMED", "PRELIMINARY",
+             "PROVISIONAL", "ESTIMATED", "FAILED"}
+            & set(norm.split())) or (
+            re.match(r"MEASURED (?:BUT )?SUPERSEDED\b(?! BY)",
+                     norm)):
         return "uncertain"
     # A halt beside MEASURED is dissent, not a measurement
     # headline (chart9b).
@@ -207,6 +220,22 @@ def _state_of(row: dict) -> str:
             (_pfs[0] < 1 and _signed_exp[0] > 0)
             or (_pfs[0] > 1 and _signed_exp[0] < 0)
             or (_pfs[0] == 0 and _signed_exp[0] != 0)):
+        return "uncertain"
+    # PF exactly 1 is breakeven: nonzero expectancy beside
+    # it, and a total R that is not exp*n, are jointly
+    # impossible (web11c).
+    if _pfs and _signed_exp and _pfs[0] == 1 \
+            and _signed_exp[0] != 0:
+        return "uncertain"
+    _total_r = [float(v) for v in re.findall(
+        r"([+-]?\d+(?:\.\d+)?)\s*R\b", notes)]
+    _book_cands = set(_ns) | {
+        int(v) for v in re.findall(
+            r"(?i)(\d+)\s+(?:finished\s+)?trades\b", notes)}
+    _book_n = _book_cands.pop() if len(_book_cands) == 1 else None
+    if _total_r and _signed_exp and _book_n and abs(
+            _total_r[0] - _signed_exp[0] * _book_n) > max(
+                0.06, 0.01 * _book_n):
         return "uncertain"
     _wins_n = [int(v) for v in re.findall(
         r"(?i)\bwins?\s*=\s*(-?\d+)", notes)]
@@ -342,6 +371,14 @@ _SECRET_TEXT = re.compile(
     r"[ _-]?code|(?:recovery|login|webhook)[ _-]?keys?"
     r"|connection[ _-]?string|drowssap|nekot|terces"
     r"|passphrase|passcode|mnemonic|seed[ _-]?phrase"
+    # Generic-key / code / phrase synonyms (web11c):
+    # deploy_key, auth_code, recovery_phrase, accessToken
+    # and passwords rendered verbatim in detector text.
+    r"|[A-Za-z0-9]+[_-]key\s*[:=]"
+    r"|(?:auth|login|mfa)[ _-]?code"
+    r"|(?:recovery|backup)[ _-]?phrase|wallet[ _-]?seed"
+    r"|accesstoken|refreshtoken|clientsecret|secretkey"
+    r"|passwords|connection[ _-]?uri|keystore"
     r"|session(?:id)?\s*[:=]|\bpwd\b"
     r"|\b(?:otp|totp)\b|pass[-_./|]word"
     # Compound/underscore/dotted dress (census10c).
@@ -771,7 +808,10 @@ def _text(value) -> str:
     folded = re.sub(r"\b(?:\w )+(\w)\b",
                     lambda m: m.group(0).replace(" ", ""),
                     folded)
-    if _dressed_forged(clean) \
+    if re.search(
+            r"(?i)\brisk[ _-]?free\b|\b100\s*%\s*win\b|"
+            r"\bwinners?\b", clean) \
+            or _dressed_forged(clean) \
             or _encoded_secret(clean) \
             or _SECRET_TEXT.search(clean) \
             or _SECRET_TEXT.search(folded) \

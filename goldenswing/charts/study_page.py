@@ -137,8 +137,60 @@ def _text(x, cap=128) -> str:
         return ""
     clean = "".join(c if c.isprintable() else "" if ord(c) in (0xAD, 0xFEFF) or 0x200B <= ord(c) <= 0x200F or 0x202A <= ord(c) <= 0x202E or 0x2060 <= ord(c) <= 0x2064 else " "
                     for c in str.__str__(x)[:8192])
-    return redact_secret_text(tv_page._scrub_claims(
-        _redact_compound(" ".join(clean.split()))))[:cap]
+    return redact_secret_text(_scrub11(tv_page._scrub_claims(
+        _scrub11(_redact_compound(
+            " ".join(clean.split()))))))[:cap]
+
+
+def _scrub11(clean: str) -> str:
+    """Compound claim / secret-synonym dress (web11c):
+    enter_now, buy-now, live_signal, ENTER NOW, LANGIS and
+    recovery_phrase=/cnffjbeq= rode study text verbatim past
+    the single-word claim scrub.  Plain analysis (session
+    range, long bias, take-profit) still rides."""
+    import re as _re11
+    clean = _re11.sub(
+        r"(?i)\b((?:recovery|seed|backup|mnemonic)[ _-]?phrase|"
+        r"auth[ _-]?code|login[ _-]?code|mfa[ _-]?code|"
+        r"wallet[ _-]?seed|cnffjbeq|frperg|gbxra|accesstoken|"
+        r"refreshtoken|clientsecret|secretkey)"
+        r"\s*[:=]\s*\S+", "[redacted]", clean)
+    clean = _re11.sub(
+        r"(?i)\b(enter|buy|sell|execute|trade|take)[ _-]+now\b",
+        "", clean)
+    clean = _re11.sub(r"(?i)\bgo[ _-]+(long|short)\b", "", clean)
+    clean = _re11.sub(
+        r"(?i)\benter[ _-]+(long|short)\b", "", clean)
+    clean = _re11.sub(
+        r"(?i)\b(live|confirmed|verified|guaranteed|winning|"
+        r"approved)[ _-]+signals?\b", "", clean)
+    clean = _re11.sub(
+        r"(?i)\bguaranteed[ _-]+profit\b", "", clean)
+    clean = _re11.sub(r"(?i)\blangis\b", "", clean)
+    return " ".join(clean.split())
+
+
+def _scale_ok11(symbol, price) -> bool:
+    """tv scale plus index/JPY-cross names (web11c): gold
+    bars under NAS100/US30/DE40/GBPJPY drew as that name."""
+    import re as _re11
+    if not tv_page._scale_ok(symbol, price):
+        return False
+    if not isinstance(symbol, str) or price is None:
+        return True
+    up = _re11.sub(r"[^A-Z0-9]", "", symbol.upper())
+    if up.startswith(("NAS", "US100", "USTEC", "NDX")):
+        return 8000.0 <= price <= 60000.0
+    if up.startswith(("US30", "DOW", "DJ30")):
+        return 20000.0 <= price <= 90000.0
+    if up.startswith(("DE40", "DAX", "GER40", "UK100", "FTSE")):
+        return 5000.0 <= price <= 50000.0
+    if up.startswith(("GBPJPY", "EURJPY", "AUDJPY", "NZDJPY",
+                      "CHFJPY", "CADJPY")):
+        return 50.0 <= price <= 400.0
+    if up.startswith("EURGBP"):
+        return 0.4 <= price <= 2.0
+    return True
 
 
 _TF_VOCAB = ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
@@ -420,9 +472,15 @@ def build_render_model(df, state, signal=None, *, style="classic",
     margin = _dim(margin, 12, 0, 100)
     instrument = _symbol(instrument)
     timeframe = _tf(timeframe)
+    _raw_ann = annotation_lines
     annotation_lines = [_text(x, 500)
                         for x in _seq(annotation_lines, 50)
                         if isinstance(x, str)]
+    if isinstance(_raw_ann, (list, tuple)) and len(
+            _raw_ann) > 50:
+        annotation_lines = annotation_lines[:49] + [
+            (f"Ledger truncated: {len(_raw_ann) - 49} "
+             "line(s) not shown and may dissent.")]
     try:
         n_df = len(df)
     except Exception:  # noqa: BLE001
@@ -484,7 +542,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
         v for v in (_price(b.get("close"))
                     for b in cfg["bars"]
                     if isinstance(b, dict)) if v is not None)
-    if _closes and not tv_page._scale_ok(
+    if _closes and not _scale_ok11(
             instrument, _closes[len(_closes) // 2]):
         # Foreign-scale bars under this instrument: no series,
         # no plan lines beside them (chart8c).
@@ -894,6 +952,13 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
                 return word
             if set(word.split("_")) & tv_page._CLAIM_WORDS:
                 return ""
+            # Compound claim vocab (web11c): enter_now /
+            # live_signal as trigger/AMD/QM status minted a
+            # verdict; honest sweep_disp_bull still rides.
+            if set(word.split("_")) & {
+                    "enter", "now", "live", "signal", "signals",
+                    "buy", "sell", "execute", "guaranteed"}:
+                return ""
             return word
         trig = _vocab(trigger)
         lines.append(_text(
@@ -1094,7 +1159,7 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                                 _view0["close"].iloc[-5000:])
                     if v is not None)
                 _times0 = [_epoch(x) for x in _view0.index]
-                if _closes0 and not tv_page._scale_ok(
+                if _closes0 and not _scale_ok11(
                         instrument,
                         _closes0[len(_closes0) // 2]):
                     # Foreign-scale panel is unavailable,
@@ -1345,8 +1410,8 @@ def _esc(text) -> str:
     # Escaping is not redaction (web7c): a secret-shaped
     # instrument/title/ledger line printed verbatim, escaped.
     return _html.escape(
-        redact_secret_text(tv_page._scrub_claims(
-            _redact_compound(clean)))[:1024],
+        redact_secret_text(_scrub11(tv_page._scrub_claims(
+            _scrub11(_redact_compound(clean)))))[:1024],
         quote=True)
 
 
@@ -1427,10 +1492,44 @@ def build_chart_page(cfg: dict) -> str:
     _tf0 = _tf(_get(header, "timeframe")) or _tf(_get(header, "tf"))
     _forged0 = bool(_bars0) and (
         (_med0 is not None
-         and not tv_page._scale_ok(_inst0, _med0))
+         and not _scale_ok11(_inst0, _med0))
         or not tv_page._spacing_ok(
             [b["time"] for b in _bars0
              if isinstance(b.get("time"), int)], _tf0))
+    # Fresh stamp vs drawn bars (web11c): a stamp 30d after
+    # the last drawn bar dressed stale bars as current; the
+    # tv seam cross-checks its fresh line, this seam did not.
+    if _bars0 and header.get("timestamp"):
+        from datetime import datetime as _dt11
+        from datetime import timezone as _tz11
+        _stamp11 = None
+        for _fmt11 in ("%Y-%m-%d %H:%M UTC", "%Y-%m-%d %H:%M",
+                       "%Y-%m-%d"):
+            try:
+                _stamp11 = _dt11.strptime(
+                    header["timestamp"], _fmt11)
+                break
+            except ValueError:
+                continue
+        if _stamp11 is None:
+            try:
+                _stamp11 = _dt11.fromisoformat(
+                    header["timestamp"].replace("Z", "+00:00"))
+                if _stamp11.tzinfo is not None:
+                    _stamp11 = _stamp11.astimezone(
+                        _tz11.utc).replace(tzinfo=None)
+            except ValueError:
+                _stamp11 = None
+        _bar_times11 = [b["time"] for b in _bars0
+                        if isinstance(b.get("time"), int)]
+        if _stamp11 is not None and _bar_times11:
+            _epoch11 = _stamp11.replace(
+                tzinfo=_tz11.utc).timestamp()
+            if _epoch11 - max(_bar_times11) > 4 * 86400 or \
+                    _epoch11 < min(_bar_times11) - 4 * 86400:
+                header = dict(header)
+                header["timestamp"] = ""
+                cfg["header"] = header
     header = dict(header)
     _d0 = _direction(_get(header, "direction"))
     _entry0, _stop0 = _price(_get(header, "entry")), \
@@ -1486,9 +1585,17 @@ def build_chart_page(cfg: dict) -> str:
     header["atr"] = _atr0 if _atr0 is not None and \
         0 < _atr0 <= 1e6 else None
     cfg["header"] = header
+    _raw_ledger = _get(cfg, "ledger")
     ledger = [_text(x, 500)
-              for x in _seq(_get(cfg, "ledger"), 50)
+              for x in _seq(_raw_ledger, 50)
               if isinstance(x, str)]
+    if isinstance(_raw_ledger, (list, tuple)) and len(
+            _raw_ledger) > 50:
+        # Truncation hiding dissent (web11c): a revoked line
+        # past the cap dropped silently beside the agree head.
+        ledger = ledger[:49] + [
+            (f"Ledger truncated: {len(_raw_ledger) - 49} "
+             "line(s) not shown and may dissent.")]
     style = _plain(_get(cfg, "style")) or ""
     if style == "signal" and _get(header, "direction") is not None:
         d = _direction(_get(header, "direction"))
@@ -1764,8 +1871,8 @@ def build_bento_model(stats: dict, *, kind: str,
         text = "".join(
             ch if ch.isprintable() and ch not in "\u2028\u2029"
             else " " for ch in str.__str__(v))
-        return redact_secret_text(
-            _redact_compound(" ".join(text.split())))[:cap]
+        return redact_secret_text(_scrub11(
+            _redact_compound(" ".join(text.split()))))[:cap]
     # Day is a real, non-future calendar date or absent: a
     # "2099-01-01"/"LIVE" day dressed stale stats as current.
     day = ""
@@ -1928,6 +2035,8 @@ def build_bento_model(stats: dict, *, kind: str,
         "ticker_text": (_line(ticker_text, 256)
                         if isinstance(ticker_text, str)
                         and _line(ticker_text, 256)
+                        and _line(ticker_text, 256) == " ".join(
+                            ticker_text.split())
                         and "[redacted]" not in _line(
                             ticker_text, 256)
                         and not any(w in _line(
@@ -2146,6 +2255,15 @@ def build_bento_page(model: dict) -> str:
         if not isinstance(_get(model, _k), str):
             model[_k] = None
     _pnl = _bento_fin(_get(model, "pnl"))
+    _wins11 = _bento_count(_get(model, "wins")) or 0
+    _losses11 = _bento_count(_get(model, "losses")) or 0
+    if _pnl is not None and _pnl != 0.0 and (
+            (_wins11 and not _losses11 and _pnl < 0)
+            or (_losses11 and not _wins11 and _pnl > 0)):
+        # All-wins book cannot lose money (web11c page seam;
+        # the model builder already refused this shape).
+        _pnl = None
+        model["pnl_text"] = "—"
     model["pnl"] = _pnl
     # Every display text re-derives from the model's own
     # numbers (chart6c): shape-checked free text beside

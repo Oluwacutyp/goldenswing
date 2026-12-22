@@ -226,6 +226,21 @@ def _label_uncached(value):
                 _compact_toks[i] + _compact_toks[i + 1] in _LABEL_VOCAB
                 for i in range(len(_compact_toks) - 1)):
             return None
+    # Separator claim pairs (web11b): buy-signal / live_trade
+    # respell the multiword claim; live_band / owner_method
+    # are identifiers and stay.
+    _parts = [p for p in re.split(
+        r"[^a-z0-9]+", folded) if p]
+    if any((_parts[i], _parts[i + 1]) in (
+            ("buy", "signal"), ("sell", "signal"),
+            ("live", "trade"), ("live", "signal"),
+            ("strong", "buy"), ("strong", "sell"),
+            ("entry", "confirmed"), ("order", "filled"),
+            ("open", "trade"), ("open", "position"),
+            ("place", "order"), ("execute", "now"),
+            ("seed", "words"), ("pass", "code"))
+            for i in range(len(_parts) - 1)):
+        return None
     words = [w.casefold() for w in label.split()]
     # Respelled verdicts fold (chart7b): fullwidth TAKE,
     # "t a k e", "t-a-k-e" and "TAKE!" forged the verdict as
@@ -287,8 +302,13 @@ _FORGED_WORDS = frozenset({
     "guarantees", "golden", "goldens", "owner",
     "approved", "authorized", "authorised", "funded",
     "token", "secret", "password", "passwd", "pwd", "bearer",
-    "credential", "credentials", "cookie", "authorization",
-    "auth", "apikey", "privatekey"})
+    "credential", "credentials", "cookie", "cookies",
+    "authorization", "auth", "apikey", "privatekey",
+    "tokens", "secrets", "passwords", "passcode", "passcodes",
+    "takeit", "buyitnow", "signalnow", "enternow", "livetrade",
+    "buysignal", "sellsignal", "takethis", "openposition",
+    "orderfilled", "entryconfirmed", "seedwords", "executenow",
+    "strongbuy", "strongsell"})
 
 # perf20c pure constants, rebuilt per _label call before
 # (morse/vocab dicts, rot13/atbash/leet translate tables,
@@ -316,8 +336,13 @@ _LABEL_VOCAB = frozenset({
     "takeprofit", "buynow", "sellnow",
     "token", "secret",
     "password", "passwd", "pwd", "bearer",
-    "credential", "credentials", "cookie",
-    "authorization", "auth", "apikey", "privatekey"})
+    "credential", "credentials", "cookie", "cookies",
+    "authorization", "auth", "apikey", "privatekey",
+    "tokens", "secrets", "passwords", "passcode", "passcodes",
+    "takeit", "buyitnow", "signalnow", "enternow", "livetrade",
+    "buysignal", "sellsignal", "takethis", "openposition",
+    "orderfilled", "entryconfirmed", "seedwords", "executenow",
+    "strongbuy", "strongsell"})
 _LABEL_LEET_TABLES = tuple(
     str.maketrans({**_LEET, "1": one or "i", "|": one})
     for one in ("i", "l", ""))
@@ -330,11 +355,11 @@ _LABEL_VARIANT_TABLES = tuple(str.maketrans(m) for m in (
 _GREEK_FOLD = str.maketrans({"\u03f9": "c", "\u03a3": "s"})
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
 _LABEL0_RE = re.compile('[_\\-.]')
-_LABEL1_RE = re.compile('(?i)(pass\\s*word|passwd|secret|token|bearer|api[ _-]?key|credential|cookie|authorization|private[ _-]?key|basic\\s+\\S*\\d|client\\s+id|auth\\s+header|yekipa|eikooc|redearb)')
+_LABEL1_RE = re.compile('(?i)(pass\\s*word|passwd|secret|token|bearer|api[ _-]?key|credential|cookie|authorization|private[ _-]?key|pass[ _-]?codes?|seed[ _-]?words?|recovery[ _-]?phrase|verification[ _-]?code|2fa|wallet[ _-]?seed|private[ _-]?seed|login[ _-]?details|basic\\s+\\S*\\d|client\\s+id|auth\\s+header|yekipa|eikooc|redearb|snekot|sterces)')
 _LABEL2_RE = re.compile('\\b(pass\\s*word|passwd|pwd|api\\s*key|secret|token|bearer|credential|cookie|authorization|private\\s*key|auth)\\b')
 _LABEL3_RE = re.compile('[A-Za-z]+')
 _LABEL4_RE = re.compile('(?i)(?:\\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-|xai-)[A-Za-z0-9_-]{3,}|\\bAKIA[0-9A-Z]{12,}|\\bAIza[A-Za-z0-9_-]{20,}|\\bSG\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}|\\bya29\\.[A-Za-z0-9_-]{10,}|(?<!\\d)\\d{5,}:[A-Za-z0-9_-]{20,}|\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}|\\b[\\w.+-]+@[\\w-]+\\.[\\w.-]+\\b|\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b|passphrase|mnemonic|seed[ _-]?phrase|signing[ _-]?key|access[ _-]?key|auth[ _-]?key|\\b(?:otp|totp)\\b|session(?:id)?\\s*[:=]|\\b(?:owner|mirror|chat|telegram)(?:[ _-]?id)?\\b[^0-9-]{0,4}-?(?:\\d[ ]?){5,}\\d|\\bmirror\\b[^0-9-]{0,4}-?\\d{7,}|(?:%[0-9a-fA-F]{2}){3,}|(?:%25[0-9a-fA-F]{2}){3,}|(?:&#x?[0-9a-fA-F]+;){3,}|(?:\\\\x[0-9a-fA-F]{2}|\\\\u[0-9a-fA-F]{4}){3,}|(?:[0-9a-fA-F]{2}[:\\- ]){3,}[0-9a-fA-F]{2})')
-_LABEL5_RE = re.compile('\\b(?:buy|sell|enter|exit|long|short)\\s+now\\b|\\bgo\\s+(?:long|short)\\b|\\brisk\\s+free\\b|\\breal\\s+money\\b|\\bnever\\s+loses\\b|\\bsure\\s+thing\\b|\\b100\\s*wins?\\b|\\bguarantees\\b|\\bgoldens\\b')
+_LABEL5_RE = re.compile('\\b(?:buy|sell|enter|exit|long|short|execute|close|open|act)\\s+now\\b|\\bgo\\s+(?:long|short)\\b|\\brisk\\s+free\\b|\\breal\\s+(?:money|trade)\\b|\\bnever\\s+loses\\b|\\bsure\\s+(?:thing|win)\\b|\\bcertain\\s+win\\b|\\bno\\s+risk\\b|\\b100\\s*wins?\\b|\\bguarantees\\b|\\bgoldens\\b|\\b(?:open\\s+(?:trade|position)|place\\s+order|strong\\s+(?:buy|sell)|entry\\s+confirmed|confirmed\\s+(?:entry|trade)|order\\s+filled|position\\s+open|certified\\s+winner|verified\\s+winner|(?:enter|buy|sell)\\s+(?:this|it))\\b')
 
 
 
@@ -614,10 +639,20 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         "participation_rate", "expectancy", "win_rate", "closed",
         "missed", "justified")}
     _split_truncated = False
+    _split_unreadable = False
     for _sk in ("by_risk_class", "by_playbook"):
         _split = dict.get(stats, _sk)
         _rows = {}
         _seen_rows = set()
+        # Unreadable split dissent (web11b): a generator/set/
+        # list split, or a non-dict row, dropped beside a
+        # trusted headline expectancy.
+        if _split is not None and not isinstance(_split, dict):
+            _split_unreadable = True
+        if isinstance(_split, dict) and any(
+                not isinstance(_v, dict)
+                for _k, _v in islice(dict.items(_split), 5000)):
+            _split_unreadable = True
         if isinstance(_split, dict):
             _items = list(islice(dict.items(_split), 5001))
             if len(_items) > 5000:
@@ -649,6 +684,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         contradictions.append(
             "split scan truncated at the cap — rows past it "
             "were not judged and may dissent")
+    if _split_unreadable:
+        contradictions.append(
+            "split rows unreadable — dissent may be hidden "
+            "in a wrapper this page cannot judge")
     evaluated = _count_or_none(stats.get("evaluated"))
     proposed = _count_or_none(stats.get("proposed"))
     missed = _count_or_none(stats.get("missed"))

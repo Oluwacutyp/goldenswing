@@ -330,8 +330,10 @@ def ticker_line(ticker: dict) -> str:
     if price is not None and not 0 < price <= _MAX_TICKER_PRICE:
         price = None
     if price is not None and symbol.upper().startswith(
-            ("XAU", "GOLD")) and not 50.0 <= price <= 100000.0:
-        # EURUSD-scale 1.08 is not a gold quote (chart6b).
+            ("XAU", "GOLD")) and not 500.0 <= price <= 20000.0:
+        # EURUSD-scale 1.08 is not a gold quote (chart6b);
+        # JPY-scale 155 and BTC-scale 65000 are not either
+        # on a live strip (web11b).
         price = None
     if symbol == "symbol":
         # An unattributed price is no quote (chart7b): a
@@ -345,6 +347,8 @@ def ticker_line(ticker: dict) -> str:
     # Foreign-scale quotes (web10b): gold's 2600 under a JPY
     # pair, silver, or oil is another instrument's price.
     _scale_caps = {"XAGUSD": 500.0, "XAG": 500.0,
+                   "SILVER": 500.0, "PLATINUM": 2000.0,
+                   "COPPER": 100.0,
                    "USOIL": 1000.0, "WTIUSD": 1000.0,
                    "UKOIL": 1000.0, "BRENT": 1000.0}
     _sym_up = symbol.upper().replace("/", "").replace("_", "")

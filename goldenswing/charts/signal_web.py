@@ -319,7 +319,10 @@ _SECRET_TEXT = re.compile(
     r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|basic\s+\S*\d|client\s+id|auth\s+header"
-    r"|yekipa|eikooc|redearb|scores?\s*[:=]?\s*\d{3,}"
+    r"|yekipa|eikooc|redearb|pass[ _-]?codes?|seed[ _-]?words?"
+    r"|recovery[ _-]?phrase|verification[ _-]?code|2fa"
+    r"|wallet[ _-]?seed|private[ _-]?seed|login[ _-]?details"
+    r"|scores?\s*[:=]?\s*\d{3,}"
     r"|\b\w+\s*=\s*\S|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|[A-Za-z]:\\\\"
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+"
@@ -365,8 +368,13 @@ _FORGED_WORDS = frozenset({
     "guarantees", "golden", "goldens", "owner",
     "approved", "authorized", "authorised", "funded",
     "token", "secret", "password", "passwd", "pwd", "bearer",
-    "credential", "credentials", "cookie", "authorization",
-    "auth", "apikey", "privatekey"})
+    "credential", "credentials", "cookie", "cookies",
+    "authorization", "auth", "apikey", "privatekey",
+    "tokens", "secrets", "passwords", "passcode", "passcodes",
+    "takeit", "buyitnow", "signalnow", "enternow", "livetrade",
+    "buysignal", "sellsignal", "takethis", "openposition",
+    "orderfilled", "entryconfirmed", "seedwords", "executenow",
+    "strongbuy", "strongsell"})
 
 # perf20c pure constants, rebuilt per call before.
 _ROT13 = str.maketrans(
@@ -398,7 +406,7 @@ _SAFE1_RE = re.compile('\\b(?:\\w )+(\\w)\\b')
 _SAFE2_RE = re.compile('\\b(take|live|signal|verdict|token|secret|password)\\b')
 _SAFE3_RE = re.compile('\\b(pass\\s*word|passwd|pwd|api\\s*key|secret|token|bearer|credential|cookie|authorization|private\\s*key|auth|passphrase|mnemonic|seed\\s*phrase|otp|totp|signing\\s*key|access\\s*key|auth\\s*key|session)\\b')
 _SAFE4_RE = re.compile('\\b(take|takes|live|signal|signals|verdict|verdicts|executed|guaranteed|guarantee|guarantees|golden|goldens|owner|approved|authorized|authorised|funded)\\b')
-_SAFE5_RE = re.compile('\\b(?:buy|sell|enter|exit|long|short)\\s+now\\b|\\bgo\\s+(?:long|short)\\b|\\brisk\\s+free\\b|\\breal\\s+money\\b|\\bnever\\s+loses\\b|\\bsure\\s+thing\\b|\\b(?:100|ioo|loo)\\s*wins?\\b|\\b(?:takenow|livefeed|livestream|takeprofit|buynow|sellnow)\\b')
+_SAFE5_RE = re.compile('\\b(?:buy|sell|enter|exit|long|short|execute|close|open|act)\\s+now\\b|\\bgo\\s+(?:long|short)\\b|\\brisk\\s+free\\b|\\breal\\s+(?:money|trade)\\b|\\bnever\\s+loses\\b|\\bsure\\s+(?:thing|win)\\b|\\bcertain\\s+win\\b|\\bno\\s+risk\\b|\\b(?:100|ioo|loo)\\s*wins?\\b|\\b(?:open\\s+(?:trade|position)|place\\s+order|strong\\s+(?:buy|sell)|entry\\s+confirmed|confirmed\\s+(?:entry|trade)|order\\s+filled|position\\s+open|certified\\s+winner|verified\\s+winner|(?:enter|buy|sell)\\s+(?:this|it))\\b|\\b(?:takenow|livefeed|livestream|takeprofit|buynow|sellnow|takeit|buyitnow|signalnow|enternow|livetrade|buysignal|sellsignal|takethis|openposition|orderfilled|entryconfirmed)\\b')
 _SAFE6_RE = re.compile('[a-z0-9]+')
 _SAFE7_RE = re.compile('[A-Za-z]+')
 _SAFE8_RE = re.compile('\\b\\d{2,3}\\b')
@@ -690,9 +698,52 @@ def _encoded_vocab(text: str) -> bool:
                 _SAFE14_RE.sub("", run)).decode("ascii"))
         except (ValueError, UnicodeDecodeError):
             pass
-    _toks = text.split()
-    if len(_toks) >= 4 and all(t in _MORSE for t in _toks):
-        decoded_texts.append("".join(_MORSE[t] for t in _toks))
+    # A morse run inside a sentence (web11b): "note - .- -.- ."
+    # is TAKE with a word beside it, not only a whole line.
+    _run = []
+    for _t in text.replace("/", " ").split() + [""]:
+        if _t in _MORSE:
+            _run.append(_MORSE[_t])
+            continue
+        if len(_run) >= 4:
+            decoded_texts.append("".join(_run))
+        _run = []
+    # Mixed entity / partial-percent spellings (web11b):
+    # "&#84;A&#75;E" and "TA%4BE" decode to the word they hide;
+    # triple percent-encoding decodes one layer at a time.
+    if "&#" in text:
+        try:
+            decoded_texts.append(_SAFE10_RE.sub(
+                lambda m: chr(int(m.group(0)[3:-1], 16))
+                if m.group(0)[2] in "xX"
+                else chr(int(m.group(0)[2:-1])), text))
+        except (ValueError, OverflowError):
+            pass
+    _cur = text
+    for _ in range(4):
+        if not re.search(r"%[0-9a-fA-F]{2}", _cur):
+            break
+        _cur = re.sub(r"%([0-9a-fA-F]{2})",
+                      lambda m: chr(int(m.group(1), 16)), _cur)
+        decoded_texts.append(_cur)
+    for run in re.findall(
+            r"(?:[0-9a-fA-F]{2}\.){3,}[0-9a-fA-F]{2}", text):
+        try:
+            decoded_texts.append(bytes.fromhex(
+                run.replace(".", "")).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    # Split rot13/atbash/reversed (web11b): "FVTA NY" joins to
+    # SIGNAL one decoding down.
+    _alpha = _SAFE7_RE.findall(text.casefold())
+    for _w in (2, 3):
+        for _i in range(len(_alpha) - _w + 1):
+            _joined = "".join(_alpha[_i:_i + _w])
+            if _joined.translate(_ROT13) in _FORGED_WORDS \
+                    or _joined.translate(_ATBASH) \
+                    in _FORGED_WORDS or _joined[::-1] in \
+                    _FORGED_WORDS - {"live"}:
+                return True
     return any(w in d.casefold() for d in decoded_texts
                for w in _FORGED_WORDS)
 
@@ -716,8 +767,13 @@ def _ident(value, cap=32):
                      "PASSWORD", "TOKEN", "TAKE", "TAKES", "HOLD",
                      "SIGNALS", "VERDICTS", "APPROVED", "FUNDED",
                      "GOLDEN", "GOLDENS", "GUARANTEE",
-                     "GUARANTEES", "AUTHHEADER",
+                     "GUARANTEES", "AUTHHEADER", "EXECUTE",
+                     "STRONG", "BUY", "SELL", "PASSCODE",
                      "SECRET", "HOME", "ETC", "ROOT", "OWNER"}:
+        return None
+    # Compound claim identifiers (web11b): BUYSIGNAL /
+    # EXECUTENOW / TAKEIT as a playbook forge the verdict.
+    if "".join(parts).casefold() in _FORGED_WORDS:
         return None
     # Leet / split spellings of the same words (web8b):
     # "T4KE" as a playbook, "TA-KE" as a symbol.
@@ -1222,6 +1278,9 @@ def _clean_levels(levels) -> list:
     level (negative price, huge label) is dropped, never drawn."""
     out, seen = [], set()
     _label_counts: dict = {}
+    if not isinstance(levels, (list, tuple)) \
+            or len(levels) > 20:
+        return []  # unseen dissent past the cap (web11b)
     for lv in _plain_seq(levels, 20):
         if isinstance(lv, dict):
             _pair = (_safe_text(_get(lv, "label_high"), 64),
@@ -1645,8 +1704,10 @@ def _clean_expected_path(path):
         return None
     target = _price(_get(path, "target_price"))
     raw_points = _get(path, "points")
-    if target is None or not isinstance(raw_points, (list, tuple)):
-        return None
+    if target is None or not isinstance(raw_points, (list, tuple)) \
+            or len(raw_points) > 20 or any(
+                not isinstance(pt, dict) for pt in raw_points):
+        return None  # dissent past the cap (web11b)
     points = []
     for pt in _plain_seq(raw_points, 20):
         if not isinstance(pt, dict):
@@ -2299,6 +2360,14 @@ def _normalized_groups(model) -> list:
 def _normalized_hub(model) -> list:
     hub, seen = [], set()
     _tf_counts: dict = {}
+    # Respelled/non-dict dissent (web11b): an "h1" down-quote
+    # dropped beside the H1 up-quote first-wins.
+    _raw_hub = _get(model, "hub")
+    _hub_poison = isinstance(_raw_hub, (list, tuple)) and any(
+        not isinstance(_h, dict)
+        or _text(_get(_h, "tf"), 16)
+        not in ("H1", "M15", "M30", "H4", "D1")
+        for _h in _plain_seq(_raw_hub, 5001))
     for _h in _rows(_get(model, "hub")):
         _t = _text(_get(_h, "tf"), 16)
         _tf_counts[_t] = _tf_counts.get(_t, 0) + 1
@@ -2308,7 +2377,7 @@ def _normalized_hub(model) -> list:
                 or tf in seen:
             continue
         seen.add(tf)
-        if _tf_counts.get(tf, 0) > 1:
+        if _hub_poison or _tf_counts.get(tf, 0) > 1:
             # Duplicate TF quote (web10b): neither spelling
             # is the measured one.
             hub.append({"tf": tf, "available": False,
@@ -2716,9 +2785,25 @@ def _clean_reader(reader, last_close=None):
                 "validity_line": None}
     # Withdrawn evidence / dissent past the cap or behind a
     # duplicate TF (chart10c), as reader_page.
-    _raw = _rows(_get(reader, "rows"))
+    _raw_rows = _get(reader, "rows")
+    _raw = _rows(_raw_rows)
     _tfs = [_text(_get(r, "tf"), 16) for r in _raw]
-    if len(_raw) > 20 or len(set(_tfs)) != len(_tfs) or any(
+    # Unreadable/respelled dissent (web11b): generator rows, a
+    # nested row list, a non-dict row, or an "h1" conflict twin
+    # dropped beside an "all agree" line.
+    _unreadable = (
+        not isinstance(_raw_rows, (list, tuple))
+        or len(_raw) != len(_raw_rows)
+        or any(tf not in _READER_TFS for tf in _tfs))
+    _revoked_extra = re.compile(
+        r"(?i)\b(obsolete|expires?|expiring|stale evidence|"
+        r"no longer valid|do not use|outdated)\b")
+    if _unreadable or len(_raw) > 20 \
+            or len(set(_tfs)) != len(_tfs) or any(
+            _revoked_extra.search(_text(_get(reader, k), 512)
+                                  or "")
+            for k in ("verdict_line", "confluence_line",
+                      "entry_line", "validity_line")) or any(
             evidence_revoked(_get(reader, k)) for k in (
                 "verdict_line", "confluence_line",
                 "entry_line", "validity_line")) or any(
@@ -2787,6 +2872,15 @@ def _clean_reader(reader, last_close=None):
 
 def _clean_coverage(cov):
     if not isinstance(cov, dict):
+        return None
+    # Unreadable/respelled dissent (web11b): generator sessions
+    # or a "London" loser row dropped beside "london" winners.
+    _raw_sessions = _get(cov, "sessions")
+    if not isinstance(_raw_sessions, (list, tuple)) or any(
+            not isinstance(_r, dict)
+            or _text(_get(_r, "session"), 32)
+            not in _SESSION_COLORS
+            for _r in _plain_seq(_raw_sessions, 5001)):
         return None
     sessions, seen = [], set()
     _sess_counts: dict = {}
@@ -2890,6 +2984,25 @@ def _clean_charts(model) -> dict:
         if not isinstance(entry, dict):
             continue
         bars = []
+        # Contradictory duplicate bars/RSI (web11b): one stamp
+        # at two prices is two series spliced; neither rides.
+        _bar_claims: dict = {}
+        _rsi_claims: dict = {}
+        for _b in _plain_seq(_get(entry, "bars"), 100000):
+            if isinstance(_b, dict):
+                _bar_claims.setdefault(
+                    repr(_get(_b, "time")), set()).add(tuple(
+                        _price(_get(_b, _k)) for _k in
+                        ("open", "high", "low", "close")))
+        for _p in _plain_seq(_get(entry, "rsi"), 5000):
+            if isinstance(_p, dict):
+                _rsi_claims.setdefault(
+                    repr(_get(_p, "time")), set()).add(
+                        _exact(_get(_p, "value")))
+        _bar_conflict = {_t for _t, _v in _bar_claims.items()
+                         if len(_v) > 1}
+        _rsi_conflict = {_t for _t, _v in _rsi_claims.items()
+                         if len(_v) > 1}
         _raw_bars = _get(entry, "bars")
         if isinstance(_raw_bars, list):
             _raw_bars = list.__getitem__(
@@ -2905,6 +3018,8 @@ def _clean_charts(model) -> dict:
             # epoch int (a day string crashed the future check
             # and LWC ordering), and a bar spanning >2x its own
             # low is corrupt for this instrument.
+            if repr(b.get("time")) in _bar_conflict:
+                continue
             if any(_price(b[k]) is None for k in
                    ("open", "high", "low", "close")):
                 continue
@@ -2937,6 +3052,8 @@ def _clean_charts(model) -> dict:
             t = int.__int__(raw_t) if isinstance(raw_t, int) \
                 and not isinstance(raw_t, bool) else None
             v = _exact(_get(point, "value"))
+            if repr(raw_t) in _rsi_conflict:
+                continue
             if t in times and t not in seen and v is not None \
                     and 0.0 <= v <= 100.0:
                 seen.add(t)
@@ -2946,6 +3063,62 @@ def _clean_charts(model) -> dict:
                    "last_close": bars[-1]["close"] if bars else None,
                    "last_time": bars[-1]["time"] if bars else None}
     return out
+
+
+def _book_unreadable(model) -> bool:
+    """Dissent the normalizer would silently drop (web11b): a
+    respelled/unknown group code, a generator/set/nested
+    candidate wrapper, a non-dict row, or groups past the scan
+    cap.  Any of these beside a claimed summary voids it —
+    unseen rows may dissent, so they never earn TAKE."""
+    raw = _get(model, "groups")
+    if raw is None:
+        return False
+    if not isinstance(raw, (list, tuple)):
+        return True
+    if len(raw) > 5001:
+        return True
+    for group in _plain_seq(raw, 5001):
+        if not isinstance(group, dict):
+            return True
+        if _text(_get(group, "code"), 32) not in OUTCOMES:
+            return True
+        cands = _get(group, "candidates")
+        if cands is None:
+            continue
+        if not isinstance(cands, (list, tuple)):
+            return True
+        if any(not isinstance(c, dict)
+               for c in _plain_seq(cands, 5001)):
+            return True
+    # Claim-instrument coherence (web11b): a gold-scale book
+    # under a silver/JPY/oil/major-FX symbol is another
+    # instrument's trades wearing this page's verdict.
+    symbol = (_text(_get(model, "symbol"), 32) or "").upper()
+    symbol = symbol.replace("/", "").replace("_", "")
+    _caps = {"XAGUSD": 500.0, "XAG": 500.0, "SILVER": 500.0,
+             "USOIL": 1000.0, "WTIUSD": 1000.0,
+             "UKOIL": 1000.0, "BRENT": 1000.0,
+             "EURUSD": 10.0, "GBPUSD": 10.0, "AUDUSD": 10.0,
+             "NZDUSD": 10.0, "USDCAD": 10.0, "USDCHF": 10.0}
+    cap = _caps.get(symbol)
+    if cap is None and symbol.endswith("JPY"):
+        cap = 1000.0
+    if cap is not None:
+        h1 = _get(model, "h1")
+        last = _price(_get(h1, "last_close")) \
+            if isinstance(h1, dict) else None
+        if last is not None and last > cap:
+            return True
+        for group in _plain_seq(raw, 5001):
+            if isinstance(group, dict):
+                for cand in _plain_seq(
+                        _get(group, "candidates"), 5001):
+                    entry = _price(_get(cand, "entry")) \
+                        if isinstance(cand, dict) else None
+                    if entry is not None and entry > cap:
+                        return True
+    return False
 
 
 def build_signal_web_page(model) -> str:
@@ -2964,6 +3137,11 @@ def build_signal_web_page(model) -> str:
     summary, summary_ok = _normalized_summary(model)
     as_of = _stamp(_get(model, "as_of")) or "unknown"
     groups = _normalized_groups(model)
+    if summary_ok and _book_unreadable(model):
+        summary_ok = False
+        summary = {"n": None, "wins": None, "expectancy": None,
+                   "total_r": None, "win_rate": None,
+                   "profit_factor": None}
     if summary_ok and not groups and summary["n"]:
         # A summary with no candidate book beneath it is a
         # claim, not a measurement (chart6b): TAKE needs the
@@ -3167,6 +3345,10 @@ def build_signal_web_page(model) -> str:
                 verdict_line):
             verdict_line = "No verdict measured on this replay."
     fib, _seen_frac = [], set()
+    _raw_fib = _get(model, "fib")
+    _fib_unreadable = _raw_fib is not None and (
+        not isinstance(_raw_fib, (list, tuple))
+        or len(_raw_fib) > len(FIB_FRACS) * 4)
     # Duplicate frac (web10b dissent, battery65): an identical
     # repeat is one level deduped; the same frac at two prices
     # is a contradiction — that frac is absent, never
@@ -3193,6 +3375,8 @@ def build_signal_web_page(model) -> str:
         _seen_frac.add(frac)
         fib.append({"frac": frac,
                     "price": _price(_get(f, "price"))})
+    if _fib_unreadable:
+        fib = []  # dissent past the scan cap (web11b)
     fib.sort(key=lambda f: f["frac"])
     _prices = [f["price"] for f in fib]
     if _prices and not (
@@ -3334,6 +3518,13 @@ def build_signal_web_page(model) -> str:
         if reader and reader.get("available") \
                 and reader.get("as_of") and _stamp_epoch(
                     reader["as_of"]) > _as_of_epoch + 3600:
+            reader = None
+        if reader and reader.get("available") \
+                and reader.get("as_of") and _stamp_epoch(
+                    reader["as_of"]) \
+                < _as_of_epoch - 30 * 86400:
+            # Expired evidence (web11b): a years-old read
+            # beside a fresh export is not current.
             reader = None
         if expected is not None and any(
                 not pt["projected"] and pt["ts"]

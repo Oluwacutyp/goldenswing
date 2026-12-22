@@ -50,9 +50,13 @@ import math
 import os
 import re
 import stat
+import sys
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from fractions import Fraction
 from itertools import islice
 
 from goldenswing.live.journal_lock import append_journal_record
@@ -248,10 +252,37 @@ _CREDENTIAL_TEXT_RE = re.compile(
     r"|refresh[_-]?token|auth[_-]?token|token|secret"
     r"|password|passwd|credential|passcode|passphrase"
     r"|private[_-]?key)\d*\s*[:=]\s*)\S+"
-    r"|(\b)eyj[a-z0-9_-]{8,}\.[a-z0-9_-]+\.[a-z0-9_-]+")
+    r"|(\b)eyj[a-z0-9_-]{8,}\.[a-z0-9_-]+\.[a-z0-9_-]+"
+    # Plain-English dress (web11a): "password was ...",
+    # "otp was ...", plurals, compounds and encoded spaces
+    # journaled/rode the core list whole; only the terminal
+    # seam knew these words.  Weak words need the verb.
+    r"|\b(?:[a-z0-9]+)?(pass[ _./|-]*words?"
+    r"|pass[ _.-]*phrases?|passcodes?|auth[ _.-]*code"
+    r"|recovery[ _.-]*code|verification[ _.-]*code"
+    r"|(?:access|secret|signing|private)[ _.-]*keys?"
+    r"|api[ _.-]*keys?|tokens?|secrets?|credentials?"
+    r"|otp|totp|drowssap|nekot|terces)"
+    r"(?:\s+|%20|&#0*32;|:\s+)+"
+    r"(?:(?:is|was|were|are)(?:\s*:\s*|\s+)"
+    r"|:\s*(?:is|was|were|are)\s+|->\s+|-\s+)?\S+"
+    r"|\b(session|bearer)(?:\s+|%20)+"
+    r"(?:is|was|were|are)(?:\s*:\s*|\s+)\S+")
 
 
-def _validate_str_field(name: str, value) -> str:
+def _has_invisible(text: str) -> bool:
+    """Invisible format chars (web11a): ZWSP/BOM/tag/soft-
+    hyphen provenance journaled through the core seam while
+    the terminal gate refused it — renders as a different
+    string than it stores."""
+    return any(unicodedata.category(c) in ("Cf", "Zl", "Zp")
+               or 0xFE00 <= ord(c) <= 0xFE0F
+               or 0xE0000 <= ord(c) <= 0xE01EF
+               or ord(c) in (0x00AD, 0x034F) for c in text)
+
+
+def _validate_str_field(name: str, value,
+                        *, _allow_invisible: bool = False) -> str:
     # Stored text only (web8a): strip()/__len__/__iter__ claims
     # let a subclass journal a different trade, a control-laden
     # 6000-char reason, or a fabricated actor. The read is
@@ -279,6 +310,15 @@ def _validate_str_field(name: str, value) -> str:
                 and c not in allowed) or c in _BIDI_CONTROLS:
             raise ValidationError(
                 f"field '{name}': control characters are not allowed")
+    if not _allow_invisible and _has_invisible(value):
+        raise ValidationError(
+            f"field '{name}': invisible characters are not allowed")
+    # A credential in provenance is journaled verbatim
+    # (web11a): the terminal gate refused it, the core/CLI
+    # seam — the one that actually writes — did not.
+    if _CREDENTIAL_TEXT_RE.search(value):
+        raise ValidationError(
+            f"field '{name}': credential-shaped text is not allowed")
     return value.strip()
 
 
@@ -402,7 +442,37 @@ def _record_seq(value) -> int | None:
                 and stored_f == int(stored_f) \
                 and 1 <= stored_f <= _MAX_SEQ:
             return int(stored_f)
+    text = _stored_str(value, 32)
+    if text is not None:
+        # Digit-string seq (web11a): "1" hid the opening
+        # record from list/CAS while the startup gate still
+        # blocked on it — unresolvable and invisible.
+        text = text.strip()
+        if text.isascii() and text.isdigit() and len(text) <= 19:
+            n = int(text)
+            if 1 <= n <= _MAX_SEQ:
+                return n
     return None
+
+
+def _needs_review(value) -> bool:
+    """An opening needs_review in any plain spelling (web11a):
+    1 / 1.0 / "true" / "yes" hid the divergence from the
+    dashboard while reconcile's startup gate (not-False)
+    still blocked entries on it.  Exact False and its
+    spellings stay closed."""
+    if value is True:
+        return True
+    if isinstance(value, bool):
+        return False
+    stored = _stored_int(value)
+    if stored is not None:
+        return stored == 1
+    if isinstance(value, float):
+        return float.__float__(value) == 1.0
+    text = _stored_str(value, 16)
+    return text is not None and text.strip().casefold() in (
+        "true", "yes")
 
 
 def _closes_active(rec: dict, active_seq: int | None) -> bool:
@@ -441,7 +511,7 @@ def _find_active_divergence_seq(journal_path: str, trade_id: str) -> int | None:
         if rec.get("trade_id") != trade_id:
             continue
         if rec.get("type") == "reconciliation" \
-                and rec.get("needs_review") is True:
+                and _needs_review(rec.get("needs_review")):
             seq = _record_seq(rec.get("seq"))
             if seq is not None:
                 active = seq
@@ -477,7 +547,11 @@ def list_active_divergences(journal_path: str) -> list[dict]:
             c if c.isprintable() or c in "\n\t" else "?"
             for c in value)
         text = _CREDENTIAL_TEXT_RE.sub(
-            lambda m: m.group(1) + "[redacted]", text)
+            lambda m: (m.group(1) or m.group(3)
+                       or m.group(4) or "secret")
+            + "[redacted]" if m.group(1) else
+            (m.group(3) or m.group(4) or "secret")
+            + " [redacted]", text)
         return text[:cap]
 
     def _detected(value):
@@ -490,7 +564,13 @@ def list_active_divergences(journal_path: str) -> list[dict]:
                 .replace("z", "+00:00"))
         except ValueError:
             return None
-        return text if 1900 <= parsed.year <= 2100 else None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        # Future provenance (web11a): a 2099 detected_at rode
+        # the core list; only the terminal seam dropped it.
+        return text if 2000 <= parsed.year and (
+            parsed - datetime.now(timezone.utc)
+        ).total_seconds() <= 2 * 86400 else None
 
     active: dict[str, dict] = {}
     for rec in _read_journal_records(journal_path):
@@ -498,12 +578,14 @@ def list_active_divergences(journal_path: str) -> list[dict]:
         if not isinstance(trade_id, str):
             continue
         try:
-            if _validate_str_field("trade_id", trade_id) != trade_id:
+            if _validate_str_field(
+                    "trade_id", trade_id,
+                    _allow_invisible=True) != trade_id:
                 continue  # padded id never matches the CAS lookup
         except ValidationError:
             continue  # unresolvable id: never rendered as a row
         if rec.get("type") == "reconciliation" \
-                and rec.get("needs_review") is True:
+                and _needs_review(rec.get("needs_review")):
             seq = _record_seq(rec.get("seq"))
             if seq is not None:
                 active[trade_id] = {
@@ -523,6 +605,14 @@ def list_active_divergences(journal_path: str) -> list[dict]:
     return sorted(active.values(), key=lambda r: r["divergence_seq"])
 
 
+_BROKER_SECRET_KEYS = frozenset({
+    "pin", "authcode", "recoverycode", "wallet", "entropy",
+    "signing", "token", "secret", "password", "passwd",
+    "credential", "credentials", "authorization", "cookie",
+    "apikey", "privatekey", "auth", "bearer", "jwt",
+    "passcode", "passphrase", "mnemonic", "seedphrase"})
+_BROKER_SECRET_SUFFIXES = ("token", "secret", "password",
+                           "apikey", "privatekey", "authcode")
 _BROKER_MAX_DEPTH = 8
 _BROKER_MAX_NODES = 10000
 _BROKER_MAX_STR = 2000
@@ -567,13 +657,49 @@ def _validate_broker_state(value) -> dict:
                 raise BrokerUnavailable(
                     "broker recheck payload has a non-finite number")
             return stored_f
+        # Honest numeric dress (web11a): a Decimal/Fraction/
+        # numpy price or ticket is the same measured number;
+        # refusing it wedged every resolve as a phantom
+        # outage.  Exact stored parts only, finite and
+        # bounded — a lying __float__ still decides nothing.
+        numeric = None
+        if isinstance(item, Decimal):
+            try:
+                numeric = float(item) if item.is_finite() else None
+            except (ValueError, OverflowError):
+                numeric = None
+        elif isinstance(item, Fraction):
+            try:
+                numeric = Fraction.numerator.fget(item) / \
+                    Fraction.denominator.fget(item)
+            except (ValueError, OverflowError, ZeroDivisionError):
+                numeric = None
+        else:
+            numpy = sys.modules.get("numpy")
+            if numpy is not None and isinstance(
+                    item, numpy.generic):
+                try:
+                    numeric = float(item)
+                except (ValueError, OverflowError):
+                    numeric = None
+        if numeric is not None:
+            if not math.isfinite(numeric) \
+                    or abs(numeric) > _MAX_SEQ:
+                raise BrokerUnavailable(
+                    "broker recheck payload has an absurd number")
+            return numeric
         stored_s = _stored_str(item, _BROKER_MAX_STR + 1)
         if stored_s is not None:
             if len(stored_s) > _BROKER_MAX_STR or any(
                     ord(c) < 32 or 127 <= ord(c) <= 159
                     or 0xD800 <= ord(c) <= 0xDFFF
                     or c in _BIDI_CONTROLS
-                    for c in stored_s):
+                    for c in stored_s) \
+                    or _has_invisible(stored_s) \
+                    or _CREDENTIAL_TEXT_RE.search(stored_s):
+                # Secret text in the recheck journaled verbatim
+                # (web11a): journal append redacts secret KEYS,
+                # never a "password was ..." value.
                 raise BrokerUnavailable(
                     "broker recheck payload has a corrupt string")
             return stored_s
@@ -607,6 +733,14 @@ def _validate_broker_state(value) -> dict:
                 if stored_k in out:
                     raise BrokerUnavailable(
                         "broker recheck payload has a duplicate key")
+                _key_fold = re.sub(
+                    r"[^a-z0-9]", "", stored_k.casefold())
+                if _key_fold in _BROKER_SECRET_KEYS or any(
+                        _key_fold.endswith(suffix)
+                        for suffix in _BROKER_SECRET_SUFFIXES):
+                    raise BrokerUnavailable(
+                        "broker recheck payload carries a "
+                        "credential field")
                 out[stored_k] = clean(v, depth + 1)
             return out
         raise BrokerUnavailable(
@@ -927,7 +1061,9 @@ def resolve_divergence_provenance(
         # journaled the stored ancient instant.
         plain_now = _plain_instant(now)
         if plain_now is None \
-                or not 2000 <= plain_now.year <= 2100:
+                or not 2000 <= plain_now.year <= 2100 \
+                or (plain_now - datetime.now(timezone.utc)
+                    ).total_seconds() > 2 * 86400:
             raise ValidationError(
                 "field 'now': must be a timezone-aware datetime "
                 f"in [2000, 2100], got {_safe_repr(now)}")
@@ -1079,15 +1215,18 @@ def resolve_divergence_provenance(
             "broker_state": broker,
         }
         journal_seq = append_journal_record(journal_path, record)
-        if _record_seq(journal_seq) is None \
-                or _record_seq(journal_seq) > 2 ** 53 - 1:
+        # Exact int only (web11a): _record_seq now reads a
+        # digit-string journal seq for visibility, but an
+        # append RETURNING "2" is still a forged outcome.
+        journal_seq = _stored_int(journal_seq)
+        if journal_seq is None \
+                or not 1 <= journal_seq <= 2 ** 53 - 1:
             # A junk append return ("2", True, a huge int)
             # forged the reported journal_seq (web9a). The
             # outcome is unknown: claim STAYS, retry decides
             # via idempotency.
             raise RuntimeError(
                 "journal append returned no valid seq")
-        journal_seq = _record_seq(journal_seq)
         claim.release(remove_claim=True)
         return {
             "status": "resolved",
@@ -1158,7 +1297,14 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
         # through timing on a network-facing compare.
         matched = None
         matches = 0
-        for configured, actor in dict.items(actor_from_token):
+        try:
+            entries = list(islice(
+                dict.items(actor_from_token), 4097))
+        except RuntimeError:
+            return None  # mutated mid-read: no credential
+        if len(entries) > 4096:
+            return None
+        for configured, actor in entries:
             configured = _stored_str(configured, 4097)
             if not configured or len(configured) > 4096:
                 continue
@@ -1220,7 +1366,15 @@ def handle_resolve_request(
         if not isinstance(body_json, dict):
             body_error = "field 'body': must be a JSON object"
         else:
-            for key, value in dict.items(body_json):
+            try:
+                _body_items = list(islice(
+                    dict.items(body_json), 65))
+            except RuntimeError:
+                _body_items = []
+                body_error = "field 'body': mutated during read"
+            if len(_body_items) > 64:
+                body_error = "field 'body': bad field name"
+            for key, value in _body_items:
                 stored_key = _stored_str(key, 65)
                 if stored_key is None or len(stored_key) > 64 \
                         or stored_key in body:
@@ -1232,7 +1386,15 @@ def handle_resolve_request(
         # second copy was accepted as the only credential.
         auth = _AUTH_ABSENT
         if isinstance(headers, dict):
-            for key, value in dict.items(headers):
+            try:
+                _header_items = list(islice(
+                    dict.items(headers), 129))
+            except RuntimeError:
+                _header_items = []
+            if len(_header_items) > 128:
+                return 401, {"status": "error",
+                             "error": "unauthorized"}
+            for key, value in _header_items:
                 key = _stored_str(key, 65)
                 if key is not None and len(key) <= 64 and \
                         key.lower() == "authorization":

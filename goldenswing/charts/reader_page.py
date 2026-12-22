@@ -90,7 +90,57 @@ def _text(value, cap=256):
     # Compound keys (web8c): client_secret=/refresh_token=
     # slipped the shared redactor's word boundary.
     clean = _redact_compound(" ".join(clean.split()))
-    return redact_secret_text(_scrub_claims(clean))[:cap]
+    return redact_secret_text(
+        _scrub11(_scrub_claims(_scrub11(clean))))[:cap]
+
+
+def _scrub11(clean: str) -> str:
+    """Compound claim / secret-synonym dress (web11c):
+    enter_now, buy-now, live_signal, ENTER NOW, LANGIS and
+    recovery_phrase=/cnffjbeq= rode reader text verbatim
+    past the single-word claim scrub.  Plain analysis
+    (session range, long bias, take-profit) still rides."""
+    clean = re.sub(
+        r"(?i)\b((?:recovery|seed|backup|mnemonic)[ _-]?phrase|"
+        r"auth[ _-]?code|login[ _-]?code|mfa[ _-]?code|"
+        r"wallet[ _-]?seed|cnffjbeq|frperg|gbxra|accesstoken|"
+        r"refreshtoken|clientsecret|secretkey)"
+        r"\s*[:=]\s*\S+", "[redacted]", clean)
+    clean = re.sub(
+        r"(?i)\b(enter|buy|sell|execute|trade|take)[ _-]+now\b",
+        "", clean)
+    clean = re.sub(r"(?i)\bgo[ _-]+(long|short)\b", "", clean)
+    clean = re.sub(
+        r"(?i)\benter[ _-]+(long|short)\b", "", clean)
+    clean = re.sub(
+        r"(?i)\b(live|confirmed|verified|guaranteed|winning|"
+        r"approved)[ _-]+signals?\b", "", clean)
+    clean = re.sub(
+        r"(?i)\bguaranteed[ _-]+profit\b", "", clean)
+    clean = re.sub(r"(?i)\blangis\b", "", clean)
+    return " ".join(clean.split())
+
+
+def _scale_ok11(symbol, price) -> bool:
+    """tv scale plus index/JPY-cross names (web11c): gold
+    bars under NAS100/US30/DE40/GBPJPY drew as that name."""
+    if not _scale_ok(symbol, price):
+        return False
+    if not isinstance(symbol, str) or price is None:
+        return True
+    up = re.sub(r"[^A-Z0-9]", "", symbol.upper())
+    if up.startswith(("NAS", "US100", "USTEC", "NDX")):
+        return 8000.0 <= price <= 60000.0
+    if up.startswith(("US30", "DOW", "DJ30")):
+        return 20000.0 <= price <= 90000.0
+    if up.startswith(("DE40", "DAX", "GER40", "UK100", "FTSE")):
+        return 5000.0 <= price <= 50000.0
+    if up.startswith(("GBPJPY", "EURJPY", "AUDJPY", "NZDJPY",
+                      "CHFJPY", "CADJPY")):
+        return 50.0 <= price <= 400.0
+    if up.startswith("EURGBP"):
+        return 0.4 <= price <= 2.0
+    return True
 
 
 def _symbol(value) -> str:
@@ -177,7 +227,26 @@ def _ts_of(index_value):
         4_102_444_800, int(time.time()) + 120) else None
 
 
-def _clean_reader(reader, anchor=None):
+_REVOKED11 = (
+    "stale", "archived", "disabled", "suspended",
+    "quarantined", "demoted", "retired", "killed",
+    "blocked", "paused", "not current", "no longer valid",
+    "unverified", "unconfirmed", "preliminary",
+    "provisional", "estimated")
+
+
+def _revoked11(value) -> bool:
+    plain = _plain(value)
+    if plain is None:
+        return False
+    folded = " ".join(re.sub(
+        r"[^a-z ]+", " ", plain.casefold()).split())
+    words = set(folded.split())
+    return bool(words & set(_REVOKED11)) or any(
+        phrase in folded for phrase in _REVOKED11 if " " in phrase)
+
+
+def _clean_reader(reader, anchor=None, last_bar=None):
     """Whitelisted reader surface model or None (web5b).
 
     The raw reader_model rode the page JSON whole — extra keys
@@ -208,8 +277,43 @@ def _clean_reader(reader, anchor=None):
                         or evidence_revoked(
                             _plain(_get(_r, "bias_word"))):
                     _overflow = True
-    if _overflow or _tf_dup or any(
-            evidence_revoked(_get(reader, k)) for k in (
+    # Revoked synonyms / forged as_of (web11c): "evidence
+    # stale" beside an agree verdict and as_of 2999-01-01
+    # presented dead evidence as current.
+    _as_of_raw = _plain(_get(reader, "as_of")) or ""
+    _as_of_bad = False
+    if _as_of_raw.strip():
+        from datetime import datetime as _dt11
+        from datetime import timezone as _tz11
+        _parsed11 = None
+        for _fmt11 in ("%Y-%m-%d %H:%M UTC", "%Y-%m-%d %H:%M",
+                       "%Y-%m-%d"):
+            try:
+                _parsed11 = _dt11.strptime(
+                    _as_of_raw.strip(), _fmt11)
+                break
+            except ValueError:
+                continue
+        if _parsed11 is None:
+            try:
+                _parsed11 = _dt11.fromisoformat(
+                    _as_of_raw.strip().replace("Z", "+00:00"))
+                if _parsed11.tzinfo is not None:
+                    _parsed11 = _parsed11.astimezone(
+                        _tz11.utc).replace(tzinfo=None)
+            except ValueError:
+                _parsed11 = None
+        if _parsed11 is not None:
+            _epoch11 = _parsed11.replace(
+                tzinfo=_tz11.utc).timestamp()
+            if _parsed11.year < 2000 or _epoch11 > (
+                    time.time() + 120) or (
+                    last_bar is not None
+                    and _epoch11 - last_bar > 4 * 86400):
+                _as_of_bad = True
+    if _overflow or _tf_dup or _as_of_bad or any(
+            evidence_revoked(_get(reader, k))
+            or _revoked11(_get(reader, k)) for k in (
                 "verdict_line", "confluence_line",
                 "entry_line", "validity_line")):
         return {
@@ -376,7 +480,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         _med = _closes[len(_closes) // 2]
         if (entry is not None
                 and not entry / 2 <= _med <= entry * 2) \
-                or not _scale_ok(_symbol(symbol), _med) \
+                or not _scale_ok11(_symbol(symbol), _med) \
                 or not _spacing_ok(
                     [b["time"] for b in bars],
                     _tf(entry_clock)):
@@ -555,7 +659,8 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         "reader": _clean_reader(
             reader_model,
             anchor=_anchor if _anchor is not None
-            else (0 if _forged_frame else None)),
+            else (0 if _forged_frame else None),
+            last_bar=times[-1] if times else None),
         "trendlines": trendlines, "levels": levels,
         "rsi": rsi, "markers": markers,
     }
@@ -637,7 +742,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
     _closes0 = sorted(b["close"] for b in _bars
                       if _price(b.get("close")) is not None)
     _forged = bool(_closes0) and (
-        not _scale_ok(_symbol(_get(model, "symbol")),
+        not _scale_ok11(_symbol(_get(model, "symbol")),
                       _closes0[len(_closes0) // 2])
         or not _spacing_ok(_bar_times, _tf(_get(model, "tf"))))
     if _forged:
@@ -716,6 +821,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                                "color": _color(_get(t, "color")),
                                "label": _text(_get(t, "label"), 64)})
     _levels, _seen_labels = [], set()
+    _level_groups = {}
     _homoglyphs = str.maketrans({
         "\u0430": "a", "\u0435": "e", "\u043e": "o",
         "\u0440": "p", "\u0441": "c", "\u0445": "x",
@@ -727,12 +833,37 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         _label = _text(_get(lv, "label"), 64)
         _folded = unicodedata.normalize(
             "NFKC", _label).casefold().translate(_homoglyphs)
+        # Synonym twins are one level (web11c): entries /
+        # entry_price / ENTRY. / stop_loss / tp1 beside entry
+        # at a divergent price drew a second plan line.
+        _canon = re.sub(r"[^a-z0-9]+", "", _folded)
+        _canon = {
+            "entries": "entry", "entryprice": "entry",
+            "entrylevel": "entry", "stoploss": "stop",
+            "zonetop": "zonetop", "zonebottom": "zonebottom",
+        }.get(_canon, _canon)
+        _tp = re.fullmatch(r"(?:target|tp)(\d+)", _canon)
+        if _tp:
+            _canon = "target" + _tp.group(1)
+        if _canon and _canon in _level_groups:
+            _prev_lv = _level_groups[_canon]
+            if _prev_lv is not None and abs(
+                    _prev_lv["price"]
+                    - _price(_get(lv, "price"))) > 1e-9:
+                # Divergent twin: neither print is trusted.
+                _levels = [x for x in _levels
+                           if x is not _prev_lv]
+                _level_groups[_canon] = None
+            continue
         if _folded and _folded in _seen_labels:
             continue  # respelled second "entry": forged
         _seen_labels.add(_folded)
-        _levels.append({"price": _price(_get(lv, "price")),
-                        "label": _label,
-                        "color": _color(_get(lv, "color"))})
+        _new_lv = {"price": _price(_get(lv, "price")),
+                   "label": _label,
+                   "color": _color(_get(lv, "color"))}
+        _levels.append(_new_lv)
+        if _canon:
+            _level_groups[_canon] = _new_lv
     # Stop and targets must sit on opposite sides of entry
     # (web8c): a direct page model drew stop above and
     # target below a long entry as the plan.  Same-side
@@ -810,7 +941,8 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         "reader": _clean_reader(
             _get(model, "reader"),
             anchor=_anchor if _anchor is not None
-            else (0 if _forged else None)),
+            else (0 if _forged else None),
+            last_bar=_bar_times[-1] if _bar_times else None),
         "trendlines": [] if _forged else _trend,
         "levels": [] if _forged else _levels,
         "rsi": [] if _forged else _rsi,
