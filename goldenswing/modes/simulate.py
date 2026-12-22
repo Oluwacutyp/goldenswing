@@ -241,6 +241,11 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
         if not valid[k]:
             return None  # corrupt bar in the walk voids the outcome
         o, h, lo = open_[k], high[k], low[k]
+        if not all(50.0 <= float(v) <= 1_000_000.0
+                   for v in (o, h, lo, close[k])):
+            # A foreign-scale print in the examined walk is a
+            # corrupt bar, never a stop/target fill (feed12b).
+            return None
         if d == 1:
             if lo <= stop:                # stop first — wins ties
                 exit_price = stop if o > stop else o

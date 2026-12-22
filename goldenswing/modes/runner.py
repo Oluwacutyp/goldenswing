@@ -14,6 +14,7 @@ their own 60-day caches via modes.data.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
@@ -171,6 +172,37 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
         _thr = _finite(_mode_thr)
         if _thr is None or not 1.0 <= _thr <= 100.0:
             return False
+    # Present-but-junk run fields likewise (feed12b): a duck
+    # mode claiming exit_style='live_trading', a 9999d interval,
+    # negative cost or zero horizon is not a configured mode.
+    # Absent fields keep the duck-filter shape.
+    _exit = getattr(mode, "exit_style", None)
+    if _exit is not None and (
+            str.__str__(_exit) if isinstance(_exit, str)
+            else _exit) not in ("swing_v2", "nearest_pool"):
+        return False
+    _interval = getattr(mode, "interval", None)
+    if _interval is not None:
+        _iv = str.__str__(_interval) \
+            if isinstance(_interval, str) else None
+        _m = None
+        if _iv is not None:
+            _m = re.fullmatch(r"([1-9][0-9]{0,3})(m|h|d)", _iv)
+        if _m is None or int(_m.group(1)) * {
+                "m": 1, "h": 60, "d": 1440}[_m.group(2)] \
+                > 31 * 24 * 60:
+            return False
+    _cost = getattr(mode, "cost_per_oz", None)
+    if _cost is not None:
+        _cost_f = _finite(_cost)
+        if _cost_f is None or _cost_f < 0 or _cost_f > 10_000.0 \
+                or 0.0 < _cost_f < 1e-9:
+            return False
+    _horizon = getattr(mode, "horizon", None)
+    if _horizon is not None:
+        _hz = _plain_int(_horizon)
+        if _hz is None or not 1 <= _hz <= 1_000_000:
+            return False
     killzone_only = _plain_bool(getattr(mode, "killzone_only", None))
     if killzone_only is None:
         # 1 / "true" on a duck-typed mode switched the filter OFF.
@@ -195,6 +227,13 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
         if not all(isinstance(k, str) for k in kinds):
             return False
         kinds = frozenset(str.__str__(k) for k in kinds)
+    if kinds is not None and (
+            not kinds or any(k not in ("continuation",
+                                       "sweep_reversal")
+                             for k in kinds)):
+        # A junk kind beside the honest one is a filter the
+        # detector vocabulary never issued (feed12b).
+        return False
     if kinds is not None and kind not in kinds:
         return False
     md = _finite(getattr(mode, "min_displacement", None))
@@ -266,18 +305,32 @@ def _own_peers(peers, gold):
     _peer_scale = {"silver": (5.0, 1_000.0),
                    "dollar": (20.0, 1_000.0)}
     def _peer_ok(k, v):
+        # Exact slot identity only (feed12b): a respelled or
+        # unknown slot ("Silver", "dxy", "moon") carrying a
+        # gold-scale frame read available with no scale claim
+        # judged.  The loader issues exactly silver/dollar.
         band = _peer_scale.get(k) if type(k) is str else None
-        if band is not None:
-            try:
-                closes = v["close"].to_numpy(dtype=float)
-                finite = closes[np.isfinite(closes)]
-            except (TypeError, ValueError, AttributeError,
-                    KeyError):
-                return False
-            if not len(finite) or not bool(
-                    ((finite >= band[0])
-                     & (finite <= band[1])).all()):
-                return False
+        if band is None:
+            return False
+        # A future/naive/duplicated peer clock is lookahead or
+        # fabricated alignment, however right the scale is.
+        if type(v.index) is not pd.DatetimeIndex \
+                or v.index.tz is None or v.index.hasnans \
+                or not v.index.is_monotonic_increasing \
+                or v.index.duplicated().any() \
+                or (len(v) and v.index.max()
+                    > pd.Timestamp.now(tz="UTC")):
+            return False
+        try:
+            closes = v["close"].to_numpy(dtype=float)
+            finite = closes[np.isfinite(closes)]
+        except (TypeError, ValueError, AttributeError,
+                KeyError):
+            return False
+        if not len(finite) or len(finite) < 0.9 * len(closes) \
+                or not bool(((finite >= band[0])
+                             & (finite <= band[1])).all()):
+            return False
         if isinstance(gold, pd.DataFrame) \
                 and type(v.index) is pd.DatetimeIndex \
                 and type(gold.index) is pd.DatetimeIndex \
@@ -313,6 +366,12 @@ def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
                          f"{_safe_repr(cost)}")
     # Stored exit_style: a lying __eq__ rerouted nearest_pool
     # signals into the swing simulator (modes6a).
+    _mode_name = getattr(mode, "name", None)
+    if _mode_name is not None and _authority_name(_mode_name):
+        # An authority-dressed duck mode minting outcomes is a
+        # tier claim the backtest never ran in (feed12b).
+        raise ValueError("mode name must not claim an authority "
+                         f"mode, got {_safe_repr(_mode_name)}")
     exit_style = getattr(mode, "exit_style", None)
     exit_style = str.__str__(exit_style) \
         if isinstance(exit_style, str) else exit_style
@@ -326,21 +385,31 @@ def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
     stop_buffer = getattr(mode, "stop_buffer_atr", None)
     # Foreign-scale tape (EURUSD/silver) in a gold mode refuses
     # whole, both simulator arms: modern gold never prints
-    # under $50 (modes9c).  An unjudgeable frame stays absent
-    # through the simulators themselves.
+    # under $50 (modes9c).  Judged by print share, not the
+    # median alone: a bimodal tape with a gold median and a
+    # foreign tail minted a -195R stop outcome (feed12b),
+    # while one corrupt print is a corrupt bar the simulators
+    # already void, not a foreign instrument.  An unjudgeable
+    # frame stays absent through the simulators themselves.
     try:
-        closes = df["close"].to_numpy(dtype=float) \
-            if type(df) is pd.DataFrame and "close" in df.columns \
-            else None
-        finite = closes[np.isfinite(closes)] \
-            if closes is not None else None
-        median = float(np.median(finite)) \
-            if finite is not None and len(finite) else None
+        _prints = _foreign_prints = 0
+        if type(df) is pd.DataFrame:
+            for _col in ("open", "high", "low", "close"):
+                if _col not in df.columns:
+                    continue
+                _values = df[_col].to_numpy(dtype=float)
+                _finite_vals = _values[np.isfinite(_values)]
+                _prints += len(_finite_vals)
+                _foreign_prints += int(((_finite_vals < 50.0)
+                                        | (_finite_vals
+                                           > 1_000_000.0)).sum())
+        _foreign = _prints > 0 and _foreign_prints > max(
+            4, 0.1 * _prints)
     except (TypeError, ValueError, AttributeError):
-        median = None
-    if median is not None and not 50.0 <= median <= 1_000_000.0:
+        _foreign = False
+    if _foreign:
         raise ValueError(
-            f"frame scale {median:g} is not gold — refusing "
+            "frame scale is not gold — refusing "
             "to simulate a foreign instrument as gold")
     # Snapshot the signal list: a getter growing the caller's
     # list mid-run must not mint extra outcomes (modes9c).
@@ -349,6 +418,12 @@ def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
     # (feed11b).
     _cap = max(64, (len(df) if isinstance(df, pd.DataFrame)
                     else 0) * 2 + 16)
+    if isinstance(signals, (str, bytes, dict, set, frozenset)):
+        # A dict silently simulated its keys to an empty book;
+        # a set has no scan order to book in (feed12b).
+        raise ValueError(  # noqa: TRY004 - refusal shape
+            "signals must be an ordered scan container, got "
+            f"{_safe_repr(signals)}")
     if isinstance(signals, list):
         signals = list.copy(signals)
     elif isinstance(signals, tuple):

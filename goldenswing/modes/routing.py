@@ -22,6 +22,8 @@ out-of-sample proof.  MODES.md says so, in those words.
 """
 from __future__ import annotations
 
+import base64 as _b64
+import codecs as _codecs
 import html as _html
 import math
 import re
@@ -157,6 +159,13 @@ def _fold_token(v):
     fullwidth, homoglyph, leet and zero-width dress is the same
     phase/playbook, never an escape from a measured mute
     (modes10b, feed11b).  Stored text only (modes6a)."""
+    if isinstance(v, (bytes, bytearray)):
+        # Bytes identity dress (feed12b): b"trend_up" escaped
+        # the measured mute as unknown phase.
+        try:
+            v = bytes(v).decode("utf-8")
+        except UnicodeDecodeError:
+            return v
     if not isinstance(v, str):
         return v
     folded = str.__str__(v)
@@ -182,8 +191,16 @@ def _fold_token(v):
 
 _PHASE_SYNONYMS = {
     "uptrend": "trend", "downtrend": "trend",
+    "up_trend": "trend", "down_trend": "trend",
+    "bull_trend": "trend", "bear_trend": "trend",
+    "bullish_trend": "trend", "bearish_trend": "trend",
+    "bullish": "trend", "bearish": "trend",
+    "bull_market": "trend", "bear_market": "trend",
     "trending": "trend", "ranging": "consolidation",
     "range": "consolidation", "sideways": "consolidation",
+    "range_bound": "consolidation", "rangebound": "consolidation",
+    "sideways_market": "consolidation", "chop": "consolidation",
+    "choppy": "consolidation",
     "accumulating": "accumulation",
     "distributing": "distribution",
     "manipulating": "manipulation",
@@ -205,7 +222,36 @@ for _group in PHASE_GROUPS:
     _PHASE_FOLDED[_fold_token(_group)] = _group
 
 
-def _fold_phase(v):
+def _encoded_candidates(v):
+    """Encoded spellings of an identity (feed12b): base64,
+    rot13, reversed and hex dress of trend_up/breakout escaped
+    a measured mute beside the plain label.  Candidates only
+    ever resolve against the known phase/playbook vocabulary,
+    so an honest junk token stays junk."""
+    if not isinstance(v, str):
+        return ()
+    raw = str.__str__(v).strip()
+    out = [raw[::-1]]
+    if raw.replace("_", "").isalpha():
+        out.append(_codecs.decode(raw, "rot_13"))
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) and len(raw) % 2 == 0:
+        try:
+            out.append(bytes.fromhex(raw).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw) and len(raw) >= 4:
+        try:
+            decoded = _b64.b64decode(
+                raw + "=" * (-len(raw) % 4),
+                validate=False).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            decoded = ""
+        if decoded and all(c.isalnum() or c == "_" for c in decoded):
+            out.append(decoded)
+    return tuple(out)
+
+
+def _fold_phase(v, _depth=0):
     folded = _fold_token(v)
     if isinstance(folded, str):
         for cand in (folded, _singular(folded)):
@@ -216,25 +262,49 @@ def _fold_phase(v):
             squashed = cand.replace("_", "")
             if squashed in _PHASE_FOLDED:
                 return _PHASE_FOLDED[squashed]
+        for encoded in _encoded_candidates(v) if not _depth else ():
+            hit = _fold_phase(encoded, 1) \
+                if encoded != v else None
+            if hit in PHASE_GROUPS:
+                return hit
     return _plain_str(v)
 
 
-def _fold_playbook(v):
+_PLAYBOOK_SYNONYMS = {
+    "continuation_trend": "trend_continuation",
+    "reversal_sweep": "sweep_reversal",
+    "liquidity_sweep": "sweep_reversal",
+    "stop_hunt": "sweep_reversal",
+    "sweep": "sweep_reversal",
+}
+
+
+def _fold_playbook(v, _depth=0):
     folded = _fold_token(v)
     if isinstance(folded, str):
         for cand in (folded, _singular(folded)):
             if cand in PLAYBOOKS:
                 return cand
+            if cand in _PLAYBOOK_SYNONYMS:
+                return _PLAYBOOK_SYNONYMS[cand]
             squashed = cand.replace("_", "")
             for pb in PLAYBOOKS:
                 if squashed == pb.replace("_", ""):
                     return pb
+            for syn, pb in _PLAYBOOK_SYNONYMS.items():
+                if squashed == syn.replace("_", ""):
+                    return pb
+        for encoded in _encoded_candidates(v) if not _depth else ():
+            hit = _fold_playbook(encoded, 1) \
+                if encoded != v else None
+            if hit in PLAYBOOKS:
+                return hit
     return _plain_str(v)
 
 
 def phase_group(raw: str | None) -> str:
     """Group a raw AMD phase label for the routing matrix."""
-    if not isinstance(raw, str):
+    if not isinstance(raw, (str, bytes, bytearray)):
         return "unknown"
     # Stored label: a lying __eq__/__hash__ must not group
     # "trend_up" as expansion (modes6a); respelled dress of a
@@ -440,7 +510,7 @@ def _plain_muted(muted):
         phase = _fold_phase(pair[0])
         playbook = _fold_playbook(pair[1])
         if phase not in PHASE_GROUPS \
-                or not isinstance(playbook, str) or not playbook:
+                or playbook not in PLAYBOOKS:
             return None
         plain.add((phase, playbook))
     return frozenset(plain)
@@ -503,7 +573,7 @@ class RouteTable:
             phase = _fold_phase(pair[0])
             playbook = _fold_playbook(pair[1])
             if phase not in PHASE_GROUPS \
-                    or not isinstance(playbook, str) or not playbook:
+                    or playbook not in PLAYBOOKS:
                 continue
             plain_key = (phase, playbook)
             if plain_key in plain_cells:
@@ -544,8 +614,7 @@ class RouteTable:
                 continue
             phase = _fold_phase(pair[0])
             playbook = _fold_playbook(pair[1])
-            if phase in PHASE_GROUPS \
-                    and isinstance(playbook, str) and playbook:
+            if phase in PHASE_GROUPS and playbook in PLAYBOOKS:
                 plain_entries.append((phase, playbook))
         # Junk entries drop (established doctrine, modes6a: a
         # lying-vocabulary entry is not a mute); only a forged
@@ -563,7 +632,15 @@ class RouteTable:
         # muting state caps, it never silently un-mutes
         # (modes9c).
         muted = _plain_muted(self.muted)
-        if muted is None or (phase_group(phase_raw), playbook) in muted:
+        # A bare "continuation" kind is either continuation
+        # playbook depending on BOS freshness the cap seam
+        # cannot see: ambiguous dress caps if either measured
+        # continuation cell is muted (feed12b).
+        _group = phase_group(phase_raw)
+        if muted is None or (_group, playbook) in muted or (
+                playbook == "continuation" and (
+                    (_group, "trend_continuation") in muted
+                    or (_group, "breakout") in muted)):
             # Re-validate at call time: a forged cap (object
             # __setattr__ past the frozen gate) must not un-mute.
             thr = _finite(self.golden_threshold)
@@ -598,7 +675,7 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
         phase = _fold_phase(pair[0])
         playbook = _fold_playbook(pair[1])
         if phase not in PHASE_GROUPS \
-                or not isinstance(playbook, str) or not playbook:
+                or playbook not in PLAYBOOKS:
             continue
         plain_key = (phase, playbook)
         if plain_key in seen:
@@ -622,7 +699,7 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
                 or (total_raw is not None and total is None):
             continue
         if n is not None and n >= min_n and avg is not None \
-                and avg < 0.0 \
+                and avg < -1e-9 \
                 and _cell_consistent(n, win, avg, total):
             muted.add(plain_key)
     muted -= ambiguous
@@ -646,8 +723,8 @@ def matrix_rows(cells: dict[tuple[str, str], CellStats]):
             continue
         phase = _fold_phase(pair[0])
         playbook = _fold_playbook(pair[1])
-        if not isinstance(phase, str) \
-                or not isinstance(playbook, str):
+        if phase not in PHASE_GROUPS \
+                or playbook not in PLAYBOOKS:
             continue
         plain_key = (phase, playbook)
         if plain_key in plain:

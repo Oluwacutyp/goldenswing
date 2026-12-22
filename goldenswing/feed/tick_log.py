@@ -195,7 +195,25 @@ def _norm_name(name) -> str:
                 if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
+    s = s.translate(_HOMOGLYPHS).casefold()
+    # Squared/regional letters and digit-flanked dress
+    # (feed12a audit): squared-BID / bid1 beside bid had
+    # no fold and served.  Strip flank digits BEFORE the
+    # leet fold turns 1 into i/l.
+    _squared = []
+    for ch in s:
+        _cp = ord(ch)
+        if 0x1F130 <= _cp <= 0x1F149:
+            _squared.append(chr(ord("a") + _cp - 0x1F130))
+        elif 0x1F170 <= _cp <= 0x1F189:
+            _squared.append(chr(ord("a") + _cp - 0x1F170))
+        elif 0x1F1E6 <= _cp <= 0x1F1FF:
+            _squared.append(chr(ord("a") + _cp - 0x1F1E6))
+        else:
+            _squared.append(ch)
+    s = "".join(_squared)
+    s = re.sub(r"^[0-9]+|[0-9]+$", "", s.strip("_-./ "))
+    s = s.translate(_LEET)
     return re.sub(r"[\s_\-./\\]+", "", s).replace("rn", "m")
 
 
@@ -213,7 +231,24 @@ _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS) | frozense
         "qty", "quantity", "volumes", "times", "symbols",
         "spreads", "mids", "flag", "side", "direction",
         "type", "top_bid", "top_ask", "current_bid",
-        "market_price", "spot_price"))
+        "market_price", "spot_price",
+        # Affix/abbrev/secret dress (feed12a audit):
+        # bid_usd / px / mark_price / token beside the
+        # exact tick keys was warehoused whole.
+        # session_* / pin_bar / token_count survive.
+        "px", "rate", "spot", "quote", "value", "amount",
+        "size", "mark_price", "index_price", "fair_price",
+        "reference_price", "prev_close", "settlement",
+        "hi", "lo", "last", "sym", "ccy", "ts", "dt",
+        "time_ms", "timestamp_ms", "epoch_ms",
+        "created_at", "opening_price", "closing_price",
+        "token", "session_id", "password", "api_key",
+        "secret", "pin", "otp", "cookie", "authorization",
+        "credential", "private_key", "seed_phrase",
+        "passphrase", "mnemonic", "bearer", "jwt",
+        "bid_usd", "usd_bid", "ask_usd", "usd_ask",
+        "xauusd_bid", "gold_bid", "price_usd",
+        "usd_price", "close_usd", "usd_close"))
 #: Row bound (data8b) for normalize_tick_frame.
 _MAX_NORMALIZE_ROWS = 20_000_000
 
@@ -338,6 +373,28 @@ def tick_csv_name(day: str) -> str:
     return f"mt5_ticks_{day}.csv"
 
 
+_OFFSET_TAIL_RE = re.compile(
+    r"([+-])([0-9]{2})(?::?([0-9]{2}))?(?::[0-9]{2})?$")
+
+
+def _fabricated_offset(text) -> bool:
+    """Fabricated UTC offset in a string clock (feed12a
+    audit): +15:00 / +13:60 / +00:99 / +1460 were
+    normalized by the parser into invented clocks.  Real
+    offsets run -12:00..+14:00 with minutes under 60."""
+    if not isinstance(text, str):
+        return False
+    match = _OFFSET_TAIL_RE.search(str.__str__(text).strip())
+    if match is None:
+        return False
+    sign = 1 if match.group(1) == "+" else -1
+    hours = int(match.group(2))
+    minutes = int(match.group(3) or 0)
+    if minutes >= 60:
+        return True
+    total = sign * (hours * 60 + minutes)
+    return total > 14 * 60 or total < -12 * 60
+
 def _tick_ts_key(ts, ts_txt: str):
     """Comparable UTC instant for a tick timestamp, or None when
     it cannot be parsed.  A date (object or date-only string) is
@@ -367,7 +424,7 @@ def _tick_ts_key(ts, ts_txt: str):
             return None
         else:
             txt = _plain_str(ts_txt).strip()
-            if ":" not in txt:
+            if ":" not in txt or _fabricated_offset(txt):
                 return None
             dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
         if dt.tzinfo is None:

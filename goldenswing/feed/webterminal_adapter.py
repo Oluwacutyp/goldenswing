@@ -225,12 +225,13 @@ _SECRET_KV_RE = re.compile(
     r"passkeys?|(?:access|security|backup|one[-_]?time)"
     r"[-_]?code|(?:recovery|login|webhook|signing)[-_]?keys?|"
     r"connection[-_]?string|drowssap|nekot|terces|"
-    r"mnemonic|totp|otp|pin|privkey|bearer|jwt|private|"
+    r"mnemonic|totp|otp|pin(?![_-]bar\b)|privkey|bearer|"
+    r"jwt|private|auth|authorization|"
     r"master[-_]?key|encryption[-_]?key|accountkey|"
     r"verification[-_]?code|recovery[-_]?code|"
-    r"password|passwd|pwd|secret|token)"
+    r"password|passwd|pwd|secret|token(?![_-]count\b))"
     r"(?:[_-][A-Za-z0-9]+)*)"
-    r"(\s*(?::=|=>|->|[:=|]|%3[dDaA]|&#0*61;|&#x0*3[dD];|"
+    r"(\s*(?::=|=>|->|[:=|;]|%3[dDaA]|&#0*61;|&#x0*3[dD];|"
     r"\bis\b)\s*|\s+)\S+")
 _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
 # Shapes beyond key=value (web6c): "password hunter2",
@@ -261,9 +262,15 @@ _TOKEN_SHAPE_RE = re.compile(
     r"|\bya29\.[A-Za-z0-9_-]{10,}\b"
     r"|\bsk-(?:ant|proj)-[A-Za-z0-9_-]{10,}\b"
     r"|\bxapp-[A-Za-z0-9-]{10,}\b"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*"
+    r"|\bBearer[A-Za-z0-9_\-]{8,}")
 _SESSION_KV_RE = re.compile(
-    r"(?i)\b(session|cookie|sessionid|csrf|xsrf)"
+    # session_* telemetry survives (feed12a audit);
+    # session_id / session= still redact.
+    r"(?i)\b(session(?![_-](?:open|close|high|low|"
+    r"volume|vwap|range|levels?|stats|count|bars|ticks|"
+    r"spread|mid|bid|ask|price|change|pnl|profit|"
+    r"trades)\b)|cookie|sessionid|csrf|xsrf)"
     r"(?:[_-][A-Za-z0-9]+)*"
     r"(\s*(?::=|=>|[:=]|%3[dD])\s*)\S+")
 _QUOTED_KV_RE = re.compile(
@@ -274,12 +281,13 @@ _QUOTED_KV_RE = re.compile(
     r"passkeys?|(?:access|security|backup|one[-_]?time)"
     r"[-_]?code|(?:recovery|login|webhook|signing)[-_]?keys?|"
     r"connection[-_]?string|drowssap|nekot|terces|"
-    r"mnemonic|totp|otp|pin|privkey|bearer|jwt|private|"
+    r"mnemonic|totp|otp|pin(?![_-]bar\b)|privkey|bearer|"
+    r"jwt|private|auth|authorization|"
     r"master[-_]?key|encryption[-_]?key|accountkey|"
     r"verification[-_]?code|recovery[-_]?code|"
-    r"password|passwd|pwd|secret|token)"
+    r"password|passwd|pwd|secret|token(?![_-]count\b))"
     r"(?:[_-][A-Za-z0-9]+)*)"
-    r"([\"']?\s*(?::=|=>|[:=]|%3[dDaA])\s*|\s+is\s+)"
+    r"([\"']?\s*(?::=|=>|[:=;]|%3[dDaA])\s*|\s+is\s+)"
     r"(\"[^\"]*\"|'[^']*')")
 _COOKIE_RE = re.compile(
     r"(?i)\b(set-cookie|cookie)(\s*[:=]\s*)"
@@ -305,9 +313,11 @@ _SECRET_KV2_RE = re.compile(
     r"sessiontoken|auth[_-]?code|login[_-]?code|mfa[_-]?code|"
     r"wallet[_-]?seed|recovery[_-]?phrase|seed[_-]?words|"
     r"pass\s+phrase|authcode|connection[_-]?uri|keystore|"
+    r"auth|authorization|pass|private|seed|phrase|2fa|"
     r"sdrowssap|yek[_-]?ipa|nekot[_-]?ssecca|cnffjbeq|frperg|"
     r"gbxra|ncvxrl|ornere|perqragvny|cnffcunenfr|cevingr|"
-    r"password|passwd|secret|token|credential|bearer|"
+    r"password|passwd|secret|token(?![_-]count\b)|"
+    r"credential|bearer|"
     r"[A-Za-z0-9]+[_-]key|(?-i:[a-z]+Key))"
     r"(?:[_-][A-Za-z0-9]+)*)"
     r"(\s*(?::=|=>|->|[:=|~#@/]|\.[:=])\s*|\s+)"
@@ -415,10 +425,13 @@ def _safe_detail(exc) -> str:
     # leet pattern also matches plain "password" and ate
     # only the first quoted word, leaking the rest of a
     # quoted multi-word secret verbatim.
-    # KV2 first (web11c): "password ~ <v>" — the plain
-    # patterns ate "~" as the value and left <v> verbatim.
-    detail = _SECRET_KV2_RE.sub(r"\1\2<redacted>", detail)
+    # Quoted before KV2 (feed12a audit): KV2 ate the bare
+    # "is" in "password is '<secret>'" as its value and
+    # left the quoted secret verbatim (broken at e5d719c).
+    # KV2 still precedes the plain patterns (web11c):
+    # "password ~ <v>" — the plain patterns ate "~".
     detail = _QUOTED_KV_RE.sub(r"\1\2<redacted>", detail)
+    detail = _SECRET_KV2_RE.sub(r"\1\2<redacted>", detail)
     detail = _LEET_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _SESSION_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _BOT_TOKEN_RE.sub("<redacted>", detail)
@@ -522,7 +535,26 @@ _WT_KNOWN_NORM = frozenset(
         "instrument_name", "symbol_name", "ticker_symbol",
         "pair_name", "market_symbol", "underlying", "asset",
         "forming_bar", "is_forming", "closed_bar",
-        "is_closed_bar", "bar_closed"))
+        "is_closed_bar", "bar_closed",
+        # Affix/abbrev/secret dress (feed12a audit):
+        # bid_usd / px / mark_price / token beside the
+        # wire record served whole.  session_* /
+        # pin_bar / token_count survive.
+        "px", "rate", "spot", "quote", "value", "amount",
+        "size", "mark_price", "index_price", "fair_price",
+        "reference_price", "prev_close", "settlement",
+        "hi", "lo", "last", "sym", "ccy", "ts", "dt",
+        "time_ms", "timestamp_ms", "epoch_ms",
+        "created_at", "opening_price", "closing_price",
+        "highest_price", "lowest_price", "token",
+        "session_id", "password", "api_key", "secret",
+        "pin", "otp", "cookie", "authorization",
+        "credential", "private_key", "seed_phrase",
+        "passphrase", "mnemonic", "bearer", "jwt",
+        "bid_usd", "usd_bid", "ask_usd", "usd_ask",
+        "xauusd_bid", "gold_bid", "price_usd",
+        "usd_price", "close_usd", "usd_close",
+        "open_usd", "high_usd", "low_usd"))
 
 
 def _respelled_attr(obj) -> bool:

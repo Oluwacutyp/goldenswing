@@ -242,20 +242,32 @@ _SECRET_PATTERNS = (
         r"(?i)\b(?:authorization|auth|token|password|passwd|"
         r"pwd)\s*[:=]\s*(?:bearer|basic|digest|token)\s+\S+"),
     re.compile(
+        # Bare pass/private/seed/phrase/2fa/totp/jwt and the
+        # semicolon separator (feed12a audit); session_*
+        # telemetry, pin_bar and token_count are honest
+        # names and survive — session_id/token/pin do not.
         r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
-        r"passphrase|passcode|token|secret|credentials?|"
+        r"pass|passphrase|passcode|private|seed|phrase|2fa|"
+        r"totp|jwt|token(?![_-]count\b)|secret|credentials?|"
         r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
         r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
-        r"secret[_-]?key|accountkey|session|cookie|otp|pin|"
+        r"secret[_-]?key|accountkey|"
+        r"session(?![_-](?:open|close|high|low|volume|"
+        r"vwap|range|levels?|stats|count|bars|ticks|spread|"
+        r"mid|bid|ask|price|change|pnl|profit|trades)\b)|"
+        r"cookie|otp|pin(?![_-]bar\b)|"
         r"mnemonic|seed[_-]?phrase|verification[_-]?code|"
         r"recovery[_-]?code|authorization|auth)"
-        r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=]|->|\|)\s*"
+        r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=;]|->|\|)\s*"
         r"(?:\"[^\"]*\"|'[^']*'|\S+)"),
     re.compile(
         r"(?i)\b(password|passwd|pwd|passphrase|token|secret)"
         r"\s+(?:is\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)"),
     re.compile(r"(?i)\bresponse\s*=\s*\S+"),
     re.compile(r"(?i)\b(?:bearer|basic)[\s:]+\S+"),
+    # Glued scheme (feed12a audit): Bearer<secret> with no
+    # separator rode verbatim.
+    re.compile(r"(?i)\bBearer[A-Za-z0-9_\-]{8,}"),
     re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bya29\.[A-Za-z0-9_-]{10,}\b"),
     re.compile(r"\bsk-(?:ant|proj)-[A-Za-z0-9_-]{10,}\b"),
@@ -290,6 +302,26 @@ def _safe_text(value, *, secrets=(), limit=240) -> str:
     except Exception:  # noqa: BLE001 - hostile __str__
         text = f"<{type(value).__name__}>"
     text = _plain_str(text) or ""
+    # Encoded/homoglyph key dress (feed12a audit):
+    # password%3DX, password&#61;X, p<cyrllic-a>ssword=X and
+    # passw<zwsp>ord=X rode past the key=value redactor.
+    text = "".join(
+        ch for ch in text
+        if ord(ch) not in (0x200b, 0x200c, 0x200d, 0xfeff,
+                           0x2060, 0x00ad))
+    import html as _html
+    for _ in range(3):
+        decoded = _html.unescape(text)
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16))
+            if 32 <= int(m.group(1), 16) < 127
+            else m.group(0),
+            decoded)
+        if decoded == text:
+            break
+        text = decoded
+    text = "".join(_HOMOGLYPHS.get(ch, ch) for ch in text)
     for secret in secrets or ():
         plain = _plain_str(secret)
         if not plain or len(plain) < 4:
@@ -343,6 +375,11 @@ def _safe_text(value, *, secrets=(), limit=240) -> str:
     text = re.sub(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
         r"-----END [A-Z ]*PRIVATE KEY-----",
+        "[redacted]", text, flags=re.DOTALL)
+    # Header + body with no END line (feed12a audit): the
+    # header pattern alone left the key body verbatim.
+    text = re.sub(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*",
         "[redacted]", text, flags=re.DOTALL)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub("[redacted]", text)
@@ -422,6 +459,8 @@ _HOMOGLYPHS = {
     "\u2092": "o", "\u209a": "p", "\u1d63": "r",
     "\u209b": "s", "\u209c": "t", "\u1d64": "u",
     "\u1d65": "v", "\u2093": "x",
+    # Dotless i (feed12a audit): b<dotless-i>d served.
+    "\u0131": "i", "\u017f": "s", "\u2113": "l",
 }
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "8": "b", "@": "a", "$": "s"}
@@ -485,6 +524,21 @@ def _key_variants(key) -> set:
             break
         plain = decoded
     norm = unicodedata.normalize("NFKC", plain).casefold()
+    # Squared / negative-squared / regional-indicator
+    # letters (feed12a audit): the squared-BID spelling
+    # had no fold and served beside bid.
+    _squared = []
+    for ch in norm:
+        _cp = ord(ch)
+        if 0x1F130 <= _cp <= 0x1F149:
+            _squared.append(chr(ord("a") + _cp - 0x1F130))
+        elif 0x1F170 <= _cp <= 0x1F189:
+            _squared.append(chr(ord("a") + _cp - 0x1F170))
+        elif 0x1F1E6 <= _cp <= 0x1F1FF:
+            _squared.append(chr(ord("a") + _cp - 0x1F1E6))
+        else:
+            _squared.append(ch)
+    norm = "".join(_squared)
     norm = "".join(
         _HOMOGLYPHS.get(ch, ch) for ch in norm
         if unicodedata.category(ch) not in ("Mn", "Me", "Cf")
@@ -496,7 +550,10 @@ def _key_variants(key) -> set:
         variants = {v.replace(ambiguous, repl)
                     for v in variants for repl in ("i", "l")}
     # balance1 / 1balance: a digit-flanked canonical spelling.
+    # Strip the PRE-leet norm too (feed12a audit): bid1 leet-
+    # folded 1->i/l first, so the strip never saw a digit.
     variants |= {v.strip("0123456789") for v in list(variants)}
+    variants.add(norm.strip("0123456789"))
     out = {v for v in variants if v}
     if _cache_key is not None:
         if len(_KEY_VARIANTS_CACHE) >= 4096:
@@ -523,7 +580,16 @@ def _respelled_key(keys, canonical) -> object:
             for key in keys:
                 if type(key) is str and key in canonical:
                     continue
-                if _key_variants(key) & _folded:
+                variants = _key_variants(key)
+                if variants & {"pinbar", "tokencount"}:
+                    continue
+                if any(v.startswith("session") and v not in (
+                        "sessionid", "sessiontoken",
+                        "sessionkey", "sessionsecret",
+                        "sessioncookie", "sessionauth")
+                        for v in variants):
+                    continue
+                if variants & _folded:
                     return key
             return None
     folded = set()
@@ -549,7 +615,8 @@ def _respelled_key(keys, canonical) -> object:
                 "marketbid", "spotbid", "quotebid",
                 "bidquote", "bidvalue", "bidrate",
                 "bidlevel", "bidamount", "buyprice", "pricebid",
-                "buyingprice"},
+                "buyingprice", "indicativebid", "firmbid",
+                "executablebid", "streamingbid"},
         "ask": {"askprice", "offer", "offerprice",
                 "bestask", "topask", "askpx", "pxask",
                 "currentask", "latestask", "marketask",
@@ -561,19 +628,30 @@ def _respelled_key(keys, canonical) -> object:
                  "lasttrade", "lastquote"},
         "mid": {"midprice", "midpx", "midpoint",
                 "midquote", "price", "marketprice",
-                "spotprice", "currentprice", "quoteprice"},
+                "spotprice", "currentprice", "quoteprice",
+                # Abbrev/synonym price claims (feed12a):
+                "px", "quote", "rate", "spot", "value",
+                "goldprice", "markprice", "indexprice",
+                "fairprice", "referenceprice",
+                "openingprice", "closingprice",
+                "highestprice", "lowestprice", "hi", "lo",
+                "prevclose", "previousclose", "settlement",
+                "settleprice"},
         "spread": {"spreadprice", "spreadpoints",
                    "spreadvalue", "spreadamount",
                    "quotedspread"},
         "symbol": {"symbolname", "instrument", "ticker",
                    "pair", "asset", "currencypair",
                    "symbolcode", "instrumentname",
-                   "instrumentcode", "tickersymbol"},
+                   "instrumentcode", "tickersymbol",
+                   "sym", "ccy"},
         "name": {"symbolname", "instrument", "ticker",
                  "pair", "symbolcode", "instrumentname"},
         "time": {"timestamp", "epoch", "datetime",
                  "datestamp", "tradetime", "ticktime",
-                 "bartime", "eventtime"},
+                 "bartime", "eventtime", "ts", "dt",
+                 "timems", "timestampms", "epochms",
+                 "createdat", "updatedat"},
         "time_msc": {"timems", "timestampms", "epochms",
                      "timemillis"},
         "time_update": {"updatetime", "updatedat",
@@ -581,7 +659,8 @@ def _respelled_key(keys, canonical) -> object:
         "balance": {"accountbalance", "balanceusd",
                     "balanceamount", "cash", "funds",
                     "accountcash", "cashbalance",
-                    "availablebalance", "totalbalance"},
+                    "availablebalance", "totalbalance",
+                    "nav", "netassetvalue", "bal"},
         "equity": {"accountequity", "equityvalue",
                    "netliquidation", "accountvalue",
                    "netequity", "totalequity",
@@ -603,19 +682,23 @@ def _respelled_key(keys, canonical) -> object:
                      "basecurrency", "denomination"},
         "leverage": {"accountleverage", "leverageratio"},
         "price_open": {"openprice", "entryprice",
-                       "openingprice", "openrate", "price"},
+                       "openingprice", "openrate", "price",
+                       "entry", "open", "rate", "px"},
         "price_current": {"currentprice", "marketprice",
                           "spotprice", "latestprice",
-                          "price"},
+                          "price", "rate", "px", "quote",
+                          "spot", "markprice"},
         "open": {"openprice", "openingprice", "openrate",
                  "firstprice"},
         "close": {"closeprice", "closingprice",
                   "closerate", "adjclose",
-                  "adjustedclose", "lastprice"},
+                  "adjustedclose", "lastprice",
+                  "prevclose", "previousclose",
+                  "settlement", "settleprice"},
         "high": {"highprice", "highestprice", "highrate",
-                 "sessionhigh", "dayhigh"},
+                 "dayhigh", "hi"},
         "low": {"lowprice", "lowestprice", "lowrate",
-                "sessionlow", "daylow"},
+                "daylow", "lo"},
         "sl": {"stoploss", "slprice", "stoplossprice",
                "stopprice", "stoplosslevel", "sllevel"},
         "tp": {"takeprofit", "tpprice",
@@ -623,7 +706,7 @@ def _respelled_key(keys, canonical) -> object:
                "takeprofitlevel", "tplevel"},
         "volume": {"volumelots", "lots", "qty",
                    "quantity", "vol", "tradevolume",
-                   "volumecount", "size", "amount"},
+                   "volumecount", "size", "amount", "amt"},
         "tick_volume": {"qty", "quantity", "vol"},
         "real_volume": {"qty", "quantity", "vol"},
         "volume_real": {"qty", "quantity", "vol"},
@@ -681,6 +764,31 @@ def _respelled_key(keys, canonical) -> object:
                 folded.add(_v[:-1] + "ies")
             if _v.endswith("s") and len(_v) > 2:
                 folded.add(_v[:-1])
+    # Currency/affix dress (feed12a audit): bid_usd /
+    # usd_bid / xauusd_bid / balance_usd beside the exact
+    # canonical key is the same second claim in currency
+    # dress — curated affixes, not affix-stripping, so
+    # honest companions (margin_level, tick_value) stand.
+    folded |= {affix + name for name in list(folded)
+               for affix in ("usd", "xauusd", "gold")}
+    folded |= {name + affix for name in list(folded)
+               for affix in ("usd", "xauusd")}
+    # Secret-named extras (feed12a audit): a token /
+    # session_id / password riding a tick, account or
+    # position record is warehoused, logged and exported
+    # as an ignorable extra — credential material has no
+    # honest place in a feed record, whatever the surface.
+    folded |= {
+        "token", "sessionid", "sessiontoken", "password",
+        "passwd", "pwd", "passphrase", "passcode",
+        "apikey", "secret", "clientsecret", "accesstoken",
+        "refreshtoken", "pin", "otp", "totp", "cookie",
+        "authorization", "credential", "credentials",
+        "privatekey", "seedphrase", "mnemonic", "bearer",
+        "jwt", "auth", "signingkey", "encryptionkey",
+        "masterkey", "verificationcode", "recoverycode",
+        "awssecretaccesskey", "sessionkey", "sessionsecret",
+        "sessioncookie", "sessionauth"}
     if _cache_key is not None:
         if len(_RESPELLED_FOLDED_CACHE) >= 512:
             _RESPELLED_FOLDED_CACHE.clear()
@@ -688,7 +796,18 @@ def _respelled_key(keys, canonical) -> object:
     for key in keys:
         if type(key) is str and key in canonical:
             continue
-        if _key_variants(key) & folded:
+        variants = _key_variants(key)
+        # Honest telemetry names survive (feed12a): session_*
+        # statistics, pin_bar and token_count are not a
+        # session credential, a PIN or a token.
+        if variants & {"pinbar", "tokencount"}:
+            continue
+        if any(v.startswith("session") and v not in (
+                "sessionid", "sessiontoken", "sessionkey",
+                "sessionsecret", "sessioncookie",
+                "sessionauth") for v in variants):
+            continue
+        if variants & folded:
             return key
     return None
 

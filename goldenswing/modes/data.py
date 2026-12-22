@@ -21,7 +21,7 @@ import re
 import stat
 import tempfile
 import unicodedata
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import unquote as _unquote
 
@@ -68,8 +68,9 @@ _INTERVAL_RE = re.compile(r"^([0-9]+)(m|h|d)\Z")
 # time-only, fullwidth digits and +99:99/+00:60 respellings
 # carried a "tz clock" suffix while naming no instant (data7b).
 _STAMP_RE = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
-    r"(:[0-9]{2}(\.[0-9]{1,9})?)?"
+    r"^(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})"
+    r"[T ](?P<h>[0-9]{2}):(?P<mi>[0-9]{2})"
+    r"(:(?P<sec>[0-9]{2})(\.[0-9]{1,9})?)?"
     r"\s*(Z|(?P<off>[+-][0-9]{2}:?[0-9]{2}))$")
 
 
@@ -94,6 +95,16 @@ def _has_tz_clock(index) -> bool:
             return False
         m = _STAMP_RE.match(str.__str__(v).strip())
         if not m:
+            return False
+        try:
+            # Impossible clock dress (99:99, 24:00, Feb 30)
+            # carried a tz suffix while naming no instant
+            # (feed12b).
+            datetime(int(m.group("y")), int(m.group("mo")),
+                     int(m.group("d")), int(m.group("h")),
+                     int(m.group("mi")),
+                     int(m.group("sec") or 0))
+        except ValueError:
             return False
         off = m.group("off")
         if off:
@@ -255,7 +266,10 @@ def _fold_header(name) -> str:
                 t in wrapper or t in _BAR_SYNONYMS
                 or t in canonical for t in folded_tokens):
             return identities[0]
-    for cand in (folded[::-1],
+    _atbash = folded.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba")) if folded.isalpha() else ""
+    for cand in (folded[::-1], _atbash,
                  _codecs.decode(folded, "rot_13")
                  if folded.isalpha() else ""):
         cand = cand.replace("i", "l")
@@ -271,6 +285,19 @@ def _fold_header(name) -> str:
         cand = cand.casefold().replace("i", "l")
         if cand in _known:
             return cand
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", raw) and len(raw) >= 7:
+        # Base32 twin (feed12b): N5YGK3Q= is "open" beside open.
+        # Honest pin_bar/token_count/session_* carry separators
+        # or lowercase and never reach this decode.
+        try:
+            decoded = _b64.b32decode(
+                raw + "=" * (-len(raw) % 8)).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            decoded = ""
+        if decoded.isalpha():
+            cand = decoded.casefold().replace("i", "l")
+            if cand in _known:
+                return cand
     if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw) \
             and len(raw) >= 4:
         try:

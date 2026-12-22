@@ -59,19 +59,30 @@ _SECRET_TEXT = re.compile(
     # AccountKey strings, and SG./ya29./sk-ant- shapes.
     r"(?i)\b(?:authorization|auth|token|password|passwd|pwd)"
     r"\s*[:=]\s*(?:bearer|basic|digest|token)\s+\S+"
-    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
-    r"passphrase|passcode|token|secret|credentials?|"
+    # Bare pass/private/seed/phrase/2fa/totp/jwt, semicolon
+    # separator, glued Bearer (feed12a audit); session_*
+    # telemetry, pin_bar and token_count survive whole.
+    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|pass|"
+    r"passphrase|passcode|private|seed|phrase|2fa|totp|"
+    r"jwt|token(?![_-]count\b)|secret|credentials?|"
     r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
     r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
-    r"secret[_-]?key|accountkey|session|cookie|otp|pin|"
+    r"secret[_-]?key|accountkey|"
+    r"session(?![_-](?:open|close|high|low|volume|vwap|"
+    r"range|levels?|stats|count|bars|ticks|spread|mid|"
+    r"bid|ask|price|change|pnl|profit|trades)\b)|"
+    r"cookie|otp|pin(?![_-]bar\b)|"
     r"mnemonic|seed[_-]?phrase|verification[_-]?code|"
     r"recovery[_-]?code|authorization|bearer|basic|auth|"
-    r"t[o0]k[e3]n|p[a@4]ssw[o0]rd|s[e3]cr[e3]t)"
-    r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=]|->|\|)\s*"
+    r"t[o0]k[e3]n(?![_-]count\b)|p[a@4]ssw[o0]rd|"
+    r"s[e3]cr[e3]t)"
+    r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=;]|->|\|)\s*"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
     r"|\b(password|passwd|pwd|passphrase|token|secret)"
     r"\s+(?:is\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)"
     r"|\b(?:bearer|basic)[\s:]+\S+"
+    r"|\bBearer[A-Za-z0-9_\-]{8,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*"
     r"|\bresponse\s*=\s*\S+"
     r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"
     r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
@@ -99,11 +110,20 @@ def _redact(text) -> str:
         c for c in plain
         if ord(c) not in (0x200b, 0x200c, 0x200d, 0xfeff,
                           0x2060, 0x00ad))
-    plain = re.sub(
-        r"%([0-9A-Fa-f]{2})",
-        lambda m: chr(int(m.group(1), 16))
-        if 32 <= int(m.group(1), 16) < 127 else m.group(0),
-        plain)
+    # Entity/homoglyph key dress (feed12a audit):
+    # password&#61;X and p<cyrllic-a>ssword=X rode past.
+    for _ in range(3):
+        decoded = html.unescape(plain)
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16))
+            if 32 <= int(m.group(1), 16) < 127
+            else m.group(0),
+            decoded)
+        if decoded == plain:
+            break
+        plain = decoded
+    plain = plain.translate(_HOMOGLYPHS)
     return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
 
@@ -296,7 +316,25 @@ def _norm_key_plain(plain: str) -> str:
                 if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
+    s = s.translate(_HOMOGLYPHS).casefold()
+    # Squared/regional letters and digit-flanked dress
+    # (feed12a audit): squared-BID / bid1 beside bid had
+    # no fold and served.  Strip flank digits BEFORE the
+    # leet fold turns 1 into i/l.
+    _squared = []
+    for ch in s:
+        _cp = ord(ch)
+        if 0x1F130 <= _cp <= 0x1F149:
+            _squared.append(chr(ord("a") + _cp - 0x1F130))
+        elif 0x1F170 <= _cp <= 0x1F189:
+            _squared.append(chr(ord("a") + _cp - 0x1F170))
+        elif 0x1F1E6 <= _cp <= 0x1F1FF:
+            _squared.append(chr(ord("a") + _cp - 0x1F1E6))
+        else:
+            _squared.append(ch)
+    s = "".join(_squared)
+    s = re.sub(r"^[0-9]+|[0-9]+$", "", s.strip("_-./ "))
+    s = s.translate(_LEET)
     return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
 
 
@@ -309,20 +347,29 @@ def _norm_key_plain(plain: str) -> str:
 _ALIAS_RAW = {
     "instrument": {"symbol", "ticker", "pair",
                    "instruments", "symbol_code",
-                   "instrument_name"},
+                   "instrument_name", "sym", "ccy"},
     "symbol": {"instrument", "ticker", "pair"},
     "granularity": {"timeframe", "tf", "interval",
                     "period", "granularities",
                     "bar_interval"},
     "candles": {"candle", "bars", "ohlc", "candle_list"},
     "time": {"timestamp", "epoch", "datetime",
-             "datestamp", "times"},
+             "datestamp", "times", "ts", "dt", "time_ms",
+             "timestamp_ms", "epoch_ms", "created_at",
+             "updated_at"},
     "complete": {"is_complete", "closed", "is_closed",
                  "forming", "is_forming", "final",
                  "completes", "completed", "is_final"},
     "mid": {"mid_price", "mids", "midpoint", "price",
-            "close_price", "last_price", "market_price"},
-    "volume": {"volumes", "qty", "quantity", "vol"},
+            "close_price", "last_price", "market_price",
+            # Abbrev/synonym price claims (feed12a):
+            "px", "quote", "rate", "spot", "value",
+            "mark_price", "index_price", "fair_price",
+            "reference_price", "prev_close",
+            "settlement", "hi", "lo", "last",
+            "opening_price", "closing_price"},
+    "volume": {"volumes", "qty", "quantity", "vol",
+               "amount", "size", "amt"},
     "tradeable": {"tradable", "can_trade", "halted",
                   "is_tradeable", "tradeability"},
     "bid": {"best_bid", "bid_price", "buy_price",
@@ -330,11 +377,17 @@ _ALIAS_RAW = {
     "ask": {"offer", "offer_price", "best_ask",
             "ask_price", "sell_price", "top_ask",
             "asks"},
-    "o": {"open", "opens", "open_price", "opening"},
-    "h": {"high", "highs", "high_price", "highest"},
-    "l": {"low", "lows", "low_price", "lowest"},
+    "o": {"open", "opens", "open_price", "opening",
+          "opening_price", "px"},
+    "h": {"high", "highs", "high_price", "highest",
+          "highest_price", "hi"},
+    "l": {"low", "lows", "low_price", "lowest",
+          "lowest_price", "lo"},
     "c": {"close", "closes", "close_price", "closing",
-          "bid", "ask", "best_bid", "offer"},
+          "bid", "ask", "best_bid", "offer",
+          "closing_price", "prev_close", "settlement",
+          "last", "px", "rate", "quote", "spot",
+          "mark_price", "token"},
     "prices": {"price", "quotes", "quote", "price_list"},
     "bids": {"bid", "best_bid", "bid_levels"},
     "asks": {"ask", "offer", "best_ask", "ask_levels"},
@@ -343,7 +396,8 @@ _ALIAS_RAW = {
     "closeoutBid": {"closeout_bid_price", "closeoutbid"},
     "closeoutAsk": {"closeout_ask_price", "closeoutask"},
     "price": {"prices", "quote_price", "level_price",
-              "mid_price"},
+              "mid_price", "px", "rate", "quote", "spot",
+              "mark_price"},
 }
 _ALIAS_NORM = {
     _norm_key(_k): {_norm_key(_a) for _a in _v}
@@ -360,6 +414,26 @@ def _respelled_keys(mapping, names) -> bool:
     for _n in names:
         _normed |= _ALIAS_NORM.get(_norm_key(_n), set())
         _normed.add(_norm_key(str(_n) + "s"))
+    # Currency/affix dress, secret-named extras and bare
+    # price claims (feed12a audit): bid_usd / px / token
+    # beside the exact vocabulary — at payload top level
+    # too, where no price field is canonical — served
+    # whole as ignorable extras.
+    _normed |= {_norm_key(_n) for _n in (
+        "bid", "ask", "px", "quote", "rate", "spot",
+        "mark_price", "prev_close", "settlement", "hi",
+        "lo", "last", "value", "amount", "size", "sym",
+        "ccy", "ts", "dt", "time_ms", "timestamp_ms",
+        "epoch_ms", "created_at",
+        "updated_at", "token",
+        "session_id", "password", "api_key", "secret",
+        "pin", "otp", "cookie", "authorization",
+        "credential", "private_key", "seed_phrase",
+        "passphrase", "mnemonic", "bearer", "jwt")}
+    _normed |= {affix + _n for _n in list(_normed)
+                for affix in ("usd", "xauusd", "gold")}
+    _normed |= {_n + affix for _n in list(_normed)
+                for affix in ("usd", "xauusd")}
     for k in mapping:
         _was_bytes = isinstance(k, (bytes, bytearray))
         if _was_bytes:
@@ -371,9 +445,18 @@ def _respelled_keys(mapping, names) -> bool:
             except UnicodeDecodeError:
                 continue
         if isinstance(k, str) and (
-                _was_bytes or str.__str__(k) not in names) \
-                and _norm_key(k) in _normed:
-            return True
+                _was_bytes or str.__str__(k) not in names):
+            _nk = _norm_key(k)
+            # Honest telemetry survives (feed12a):
+            # session_* / pin_bar / token_count.
+            if _nk in ("pinbar", "tokencount") or (
+                    _nk.startswith("session") and _nk not in (
+                        "sessionid", "sessiontoken",
+                        "sessionkey", "sessionsecret",
+                        "sessioncookie", "sessionauth")):
+                continue
+            if _nk in _normed:
+                return True
     return False
 
 
@@ -630,6 +713,28 @@ def _cfg_num(value, default, lo, hi):
     return num
 
 
+_OFFSET_TAIL_RE = re.compile(
+    r"([+-])([0-9]{2})(?::?([0-9]{2}))?(?::[0-9]{2})?$")
+
+
+def _fabricated_offset(text) -> bool:
+    """Fabricated UTC offset in a string clock (feed12a
+    audit): +15:00 / +13:60 / +00:99 / +1460 were
+    normalized by the parser into invented clocks.  Real
+    offsets run -12:00..+14:00 with minutes under 60."""
+    if not isinstance(text, str):
+        return False
+    match = _OFFSET_TAIL_RE.search(str.__str__(text).strip())
+    if match is None:
+        return False
+    sign = 1 if match.group(1) == "+" else -1
+    hours = int(match.group(2))
+    minutes = int(match.group(3) or 0)
+    if minutes >= 60:
+        return True
+    total = sign * (hours * 60 + minutes)
+    return total > 14 * 60 or total < -12 * 60
+
 def _stamp_or_none(since):
     """Only a real datetime / date string is a stamp: an int
     cursor fabricated epoch; junk/NaT is None."""
@@ -641,7 +746,8 @@ def _stamp_or_none(since):
         # (feed9b, poll data9b parity): a time-only cursor
         # ("00:01") parsed as today and minted freshness.
         since = str.__str__(since)
-        if not re.search(r"\d{4}", since):
+        if not re.search(r"\d{4}", since) \
+                or _fabricated_offset(since):
             return None
     try:
         ts = pd.Timestamp(since)
@@ -991,7 +1097,8 @@ def normalize_oanda_candles(payload: dict,
                 or not isinstance(
                 c.get("time"), str) \
                 or not _RFC3339_RE.match(
-                    str.__str__(c["time"]).strip()):
+                    str.__str__(c["time"]).strip()) \
+                or _fabricated_offset(c["time"]):
             # A date-only/naive stamp is not an instant:
             # midnight/UTC is never guessed for a candle open.
             continue

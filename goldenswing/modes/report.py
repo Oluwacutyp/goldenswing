@@ -12,6 +12,7 @@ import html as _html
 import json
 import math
 import os
+import sys
 import re
 import tempfile
 import unicodedata
@@ -175,7 +176,8 @@ _SECRET_WORDS = frozenset({
     "token", "secret", "password", "passwd", "pwd", "credential",
     "credentials", "authorization", "bearer", "auth", "apikey",
     "privatekey", "accesskey", "sessionkey", "session",
-    "cookie", "jwt", "private", "mnemonic"})
+    "cookie", "jwt", "private", "mnemonic", "pin", "otp",
+    "passcode", "passphrase"})
 _SECRET_TEXT_RES = (
     # Authorization: Bearer <value> — the old pattern redacted
     # only the word Bearer and leaked the credential (modes7a).
@@ -185,9 +187,18 @@ _SECRET_TEXT_RES = (
     re.compile(r"(?i)\b(token|secret|password|passwd|pwd|"
                r"api[_\- ]?key|private[_\- ]?key|credential|"
                r"authorization|cookie|session|jwt|private|"
-               r"seed[ _\-]?phrase|mnemonic|"
+               r"seed[ _\-]?phrase|mnemonic|pin|otp|passcode|"
+               r"passphrase|"
                r"t[_\.\- ]o[_\.\- ]k[_\.\- ]e[_\.\- ]n)"
                r"\b\s*(?:[:=]|is)\s*\S+"),
+    # Compound secret keys (feed12b): refresh_token=/secret_key=/
+    # session_id=/auth_code= leaked beside the bare pattern.
+    # Honest token_count=/session_open=/pin_bar= carry no secret
+    # suffix and survive verbatim.
+    re.compile(r"(?i)\b([A-Za-z][A-Za-z0-9]*"
+               r"(?:[_\-](?:token|secret|key|code|id|auth|"
+               r"credential|password|passwd))+)"
+               r"\s*(?:[:=]|is)\s*\S+"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
 )
@@ -238,6 +249,10 @@ _SECRET_EXTRA_RES = (
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
                 r"\.[A-Za-z0-9_\-]{4,}"), "<redacted>"),
     (re.compile(r"\b\d{6,}:[A-Za-z0-9_\-]{20,}"), "<redacted>"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}"), "<redacted>"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{8,}"), "<redacted>"),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{20,}"), "<redacted>"),
+    (re.compile(r"\bAIza[A-Za-z0-9_\-]{20,}"), "<redacted>"),
     # Leet/homoglyph secret words, assigned or bare before a
     # token-shaped value: t0ken=<v>, tоken=<v>, token <v>.
     (re.compile(r"(?i)\b(?:" + _SECRET_WORD_RX + r"|"
@@ -303,8 +318,21 @@ def _canon_key(key: str) -> str:
 
 def _secret_key(key: str) -> bool:
     canon = _canon_key(key)
-    words = re.split(r"[^a-z0-9]+", canon)
+    words = [w for w in re.split(r"[^a-z0-9]+", canon) if w]
     joined = "".join(words)
+    _suffix = {"token", "secret", "key", "code", "id", "auth",
+               "credential", "password", "passwd"}
+    # Honest compounds survive (feed12b): token_count,
+    # session_open/session_bars/session_high, pin_bar are
+    # measurements, not credentials -- the old substring match
+    # nulled them in strict JSON.  A secret suffix or a second
+    # secret word (session_open_token) is still a secret key.
+    if len(words) > 1 and words[0] in ("token", "session", "pin") \
+            and words[-1] not in _suffix \
+            and not any(w in _SECRET_WORDS for w in words[1:]):
+        return False
+    if len(words) > 1 and words[-1] in _suffix:
+        return True
     return any(w in _SECRET_WORDS for w in words) or any(
         w in joined for w in ("token", "secret", "password",
                               "passwd", "apikey", "privatekey",
@@ -423,6 +451,12 @@ def _book_row(label: str, b: dict, max_trades=None,
     if hold is not None and max_hold is not None \
             and hold > max_hold + 0.05:
         hold = None   # average hold beyond the exit horizon
+    if hold is not None and (hold < 1.0 or abs(
+            hold * trades - round(hold * trades))
+            > max(1e-6, trades * 0.005)):
+        # A mean of integer holds >= 1 (feed12b): avg_hold=0 or
+        # 1.05 over 10 trades is fabricated geometry.
+        hold = None
     return (f"| {_md(label)} | "
             f"{trades if trades is not None else 'n/a'} | "
             f"{_fmt_pct(win)} | "
@@ -570,7 +604,21 @@ def _mode_section(r: ModeRun) -> list[str]:
     m_interval = getattr(m, "interval", "?")
     m_killzone = getattr(m, "killzone_only", None)
     m_exit = getattr(m, "exit_style", "?")
-    m_threshold = _num({"v": getattr(m, "threshold", None)}, "v", 0.0)
+    m_threshold = _num({"v": getattr(m, "threshold", None)}, "v",
+                       1.0, 100.0)
+    # Present-but-junk mode fields render unknown, never as the
+    # configured run (feed12b): exit_style='live_trading', a
+    # 9999d interval, threshold 999/0, junk kinds, horizon 0,
+    # displacement/cost outside the config vocabulary.
+    _iv_m = re.fullmatch(r"([1-9][0-9]{0,3})(m|h|d)",
+                         str.__str__(m_interval)) \
+        if isinstance(m_interval, str) else None
+    interval_txt = _line(m_interval, 32) if _iv_m is not None \
+        and int(_iv_m.group(1)) * {"m": 1, "h": 60, "d": 1440}[
+            _iv_m.group(2)] <= 31 * 24 * 60 else "unknown"
+    exit_txt = _line(m_exit, 64) if (
+        str.__str__(m_exit) if isinstance(m_exit, str)
+        else m_exit) in ("swing_v2", "nearest_pool") else "unknown"
     bars = _count(getattr(r, "bars", None))
     years = _num({"y": getattr(r, "years", None)}, "y", 0.0)
     raw_start = getattr(r, "start", None)
@@ -603,7 +651,8 @@ def _mode_section(r: ModeRun) -> list[str]:
     if kinds is None:
         kinds_txt = "all"
     elif isinstance(kinds, str):
-        kinds_txt = _line(kinds, 64) or "unknown"
+        kinds_txt = _line(kinds, 64) if str.__str__(kinds) in (
+            "continuation", "sweep_reversal") else "unknown"
     elif isinstance(kinds, (set, frozenset, list, tuple)):
         # An empty kind set blocks EVERY kind — it rendered "all",
         # the exact opposite of the filter that ran.
@@ -615,15 +664,27 @@ def _mode_section(r: ModeRun) -> list[str]:
             kinds = frozenset.copy(kinds)
         else:
             kinds = set.copy(kinds)
-        kinds_txt = ("unknown" if len(kinds) > 64 else
+        kinds_txt = ("unknown" if len(kinds) > 64 or any(
+                         not isinstance(k, str)
+                         or str.__str__(k) not in (
+                             "continuation", "sweep_reversal")
+                         for k in kinds) else
                      ", ".join(sorted(_line(k, 64) for k in kinds
                                       if isinstance(k, str)))
                      or "none (every kind blocked)")
     else:
         kinds_txt = "unknown"
-    cost = _num({"c": getattr(m, "cost_per_oz", None)}, "c", 0.0)
+    cost = _num({"c": getattr(m, "cost_per_oz", None)}, "c", 0.0,
+                10_000.0)
+    if cost is not None and 0.0 < cost < 1e-9:
+        cost = None
     horizon = _count(getattr(m, "horizon", None))
-    disp = _num({"d": getattr(m, "min_displacement", None)}, "d", 0.0)
+    if horizon is not None and not 1 <= horizon <= 1_000_000:
+        horizon = None
+    disp = _num({"d": getattr(m, "min_displacement", None)}, "d",
+                0.0, 100.0)
+    if disp is not None and 0.0 < disp < 1e-9:
+        disp = None
     n_scan = _count(getattr(r, "n_scanned", None))
     n_filt = _count(getattr(r, "n_filtered", None))
     n_sim = _count(getattr(r, "n_simulated", None))
@@ -678,9 +739,9 @@ def _mode_section(r: ModeRun) -> list[str]:
     shadow_win, shadow_avg, shadow_pf = _shadow_stats(shadow)
     _s60_win, shadow60_avg, _s60_pf = _shadow_stats(shadow60)
     lines = [
-        f"## Mode: {_line(m_name, 64)} ({_line(m_interval, 32)})",
+        f"## Mode: {_line(m_name, 64)} ({interval_txt})",
         "",
-        f"**Data:** GC=F {_line(m_interval, 32)}, "
+        f"**Data:** GC=F {interval_txt}, "
         f"{f'{bars:,}' if bars is not None else 'n/a'} bars, "
         f"{start_txt} → {end_txt} "
         f"({_fmt(years, '{:.3f}')} years). RS peers at the same "
@@ -690,7 +751,7 @@ def _mode_section(r: ModeRun) -> list[str]:
         f"{m_killzone if isinstance(m_killzone, bool) else 'unknown'}, "
         f"allowed_kinds={kinds_txt}, "
         f"min_displacement={_fmt(disp)}, "
-        f"exit={_line(m_exit, 64)}, "
+        f"exit={exit_txt}, "
         f"horizon={_n(horizon)} bars, "
         f"cost=${_fmt(cost)}/oz.",
         "",
@@ -746,6 +807,14 @@ def _mode_section(r: ModeRun) -> list[str]:
         mix = _plain_dict(exit_mix_raw)
         if not _count(book.get("trades")) or len(mix) > 16:
             mix = {}   # no book trades, no exit mix measured
+        if any(not isinstance(k, str)
+               or str.__str__(k) not in ("target", "stop",
+                                         "timeout", "trail")
+               for k in mix):
+            # A junk exit reason is not a measured mix (feed12b).
+            lines.append("Book exit mix: unknown (exit reason "
+                         "outside the simulator vocabulary).")
+            mix = {}
         parts, shares = [], []
         for k in sorted(mix, key=str):
             v = _num({"v": mix[k]}, "v", 0.0, 100.0)
@@ -790,6 +859,13 @@ def _routing_section(st: RoutingStudy) -> list[str]:
     on50 = _plain_dict(getattr(st, "on_book50", None))
     off_shadow60 = _plain_dict(getattr(st, "off_shadow60", None))
     on_shadow60 = _plain_dict(getattr(st, "on_shadow60", None))
+    # The sample floor is doctrine (feed12b): a duck table
+    # claiming min_n=1 rendered "n >= 1" as the muting rule and
+    # labelled under-sampled cells MUTED.
+    _min_n_floor = _count(getattr(table, "min_n", None)) \
+        if table else None
+    min_n_render = max(30, _min_n_floor) \
+        if _min_n_floor is not None else 30
     lines = [
         "## Phase→playbook routing (swing mode)",
         "",
@@ -801,7 +877,7 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         f"(detector kind), **breakout** (continuation riding a fresh "
         f"BOS, age ≤ 5), **trend_continuation** (any other "
         f"continuation). Muting rule: avg R < 0 AND n ≥ "
-        f"{_n(getattr(table, 'min_n', None)) if table else 30} "
+        f"{min_n_render} "
         f"→ the playbook is capped at "
         f"{_fmt_gate(_cap_render(table)) if table else '59'} "
         f"in that phase.",
@@ -827,8 +903,7 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         for k in muted_raw
         if isinstance(k, (tuple, list)) and len(k) == 2
         and isinstance(k[0], str) and isinstance(k[1], str))
-    min_n = _count(getattr(table, "min_n", None)) \
-        if table else 30
+    min_n = min_n_render
     # Plain-key cell map: a lying-hash duplicate plain key is
     # ambiguous evidence, withheld whole (modes9c).
     plain_cells: dict = {}
@@ -838,7 +913,10 @@ def _routing_section(st: RoutingStudy) -> list[str]:
                 or not isinstance(k[0], str) \
                 or not isinstance(k[1], str):
             continue
-        plain_key = (str.__str__(k[0]), str.__str__(k[1]))
+        # Respelled cell keys fold like muted entries (feed12b):
+        # ("Trend", "Breakouts") was exported by the payload
+        # while the section rendered the cell unknown.
+        plain_key = (_fold_phase(k[0]), _fold_playbook(k[1]))
         if plain_key in plain_cells:
             cells_ambiguous = True
             continue
@@ -1121,13 +1199,13 @@ def _routing_payload(routing: RoutingStudy) -> dict:
         muted_raw = list(muted_raw)
     else:
         muted_raw = ()
-    muted = sorted(
+    muted = sorted({
         f"{_fold_phase(k[0])}|{_fold_playbook(k[1])}"
         for k in muted_raw
         if isinstance(k, (tuple, list)) and len(k) == 2
         and isinstance(k[0], str) and isinstance(k[1], str)
         and _fold_phase(k[0]) in PHASE_GROUPS
-        and _fold_playbook(k[1]) in PLAYBOOKS)
+        and _fold_playbook(k[1]) in PLAYBOOKS})
     return {
         "cells": cells, "muted": muted,
         "off_book60": _plain_dict(routing.off_book60),
@@ -1139,10 +1217,34 @@ def _routing_payload(routing: RoutingStudy) -> dict:
     }
 
 
+class _RedactedParser(argparse.ArgumentParser):
+    """Argv errors never echo a secret dress (feed12b):
+    --token=<v>, --refresh-data=<v> and bare positional values
+    were printed verbatim to stderr by argparse."""
+
+    _argv: list = []  # noqa: RUF012 - per-parse snapshot
+
+    def parse_args(self, args=None, namespace=None):
+        self._argv = list(sys.argv[1:] if args is None else args)
+        return super().parse_args(args, namespace)
+
+    def error(self, message):
+        for token in self._argv:
+            if token in ("--refresh-data", "-h", "--help"):
+                continue
+            if len(token) >= 4:
+                message = message.replace(token, "<redacted>")
+            if "=" in token:
+                message = message.replace(
+                    token.split("=", 1)[1], "<redacted>")
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: {_redact(message)}\n")
+
+
 def main5(argv: list[str] | None = None) -> None:
     # allow_abbrev=False: `--refresh` must not dispatch the
     # data-refresh run the operator did not type in full.
-    ap = argparse.ArgumentParser(
+    ap = _RedactedParser(
         description="GoldenSwing Phase-5 modes",
         allow_abbrev=False)
     ap.add_argument("--refresh-data", action="store_true")

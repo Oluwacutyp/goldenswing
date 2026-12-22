@@ -283,6 +283,10 @@ _CODE_ENV_NAMES = (
     "JAVA_HOME", "PERL5DB", "FPATH", "MODULEPATH", "IFS",
     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CURL_HOME",
     "GNUPGHOME", "WGETRC", "TZDIR",
+    # Proxy family (feed12c, mirror of run_mt5): implicit
+    # proxy env redirected child API traffic.
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY",
+    "NO_PROXY", "SOCKS_PROXY", "WS_PROXY", "WSS_PROXY",
 )
 _CODE_ENV_STEMS = frozenset(
     _fold_stem(n) for n in _CODE_ENV_NAMES)
@@ -400,6 +404,32 @@ _AUTHORITY_SYNONYMS = {
         ("REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
         ("ALLOW_REAL", "GS_MT5_ALLOW_LIVE"),
         ("TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
+        # Real/live-account + inverted demo-only vocab
+        # (feed12c, mirror of run_mt5).
+        ("GS_REAL_ACCOUNT", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_ACCOUNT", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_ACCOUNT", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_ACCOUNT", "GS_MT5_ALLOW_LIVE"),
+        ("GS_TRADE_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("GS_TRADE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_REAL_ACCOUNT_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_ACCOUNT_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_DEMO_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_DEMO_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("DEMO_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_FORCE_DEMO", "GS_MT5_ALLOW_LIVE"),
+        ("GS_DEMO_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_DEMO_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_PAPER_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_PAPER_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_SIMULATION_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_SIM_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_SANDBOX_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_NO_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_NEVER_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_DISABLE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_DISABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_NO_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
     )}
 
 
@@ -432,7 +462,8 @@ def _authority_alias_stem(stem: str):
     # Wrapper key around a synonym (config11c, mirror of
     # run_mt5): config.allow_live was inert in spawn env.
     if any(marker in stem for marker in
-           ("live", "real", "auto", "autostart")):
+           ("live", "real", "auto", "autostart", "demo",
+            "paper")):
         for syn, canon in _AUTHORITY_SYNONYMS_BY_LEN:
             if len(syn) >= 9 and syn in stem:
                 return canon
@@ -484,7 +515,11 @@ _PROFILE_ROOT_KEYS = frozenset({
     "programfiles", "programfiles(x86)", "programdata",
     "allusersprofile", "public", "commonprogramfiles",
     "commonprogramfiles(x86)", "programw6432", "homedrive",
-    "homepath", "systemdrive", "xdg_runtime_dir"})
+    "homepath", "systemdrive", "xdg_runtime_dir",
+    # Profile-root synonyms (feed12c, mirror of run_mt5).
+    "homeshare", "logonserver", "commonprogramw6432",
+    "driverdata", "onedrive", "onedriveconsumer",
+    "onedrivecommercial"})
 
 
 def _profile_root_ok(key, val) -> bool:
@@ -547,6 +582,46 @@ def _is_code_env_key(key, stems=None) -> bool:
         or canon.startswith(("pip_", "uv_"))
 
 
+#: Inverted authority alias stems (feed12c, mirror of
+#: run_mt5): demo-only spellings where truthy countermands.
+_INVERTED_AUTHORITY_STEMS = frozenset(_fold_stem(n) for n in (
+    "GS_DEMO_ONLY", "GS_MT5_DEMO_ONLY", "DEMO_ONLY",
+    "GS_FORCE_DEMO", "GS_DEMO_MODE", "GS_MT5_DEMO_MODE",
+    "GS_PAPER_ONLY", "GS_PAPER_MODE", "GS_SIMULATION_ONLY",
+    "GS_SIM_ONLY", "GS_SANDBOX_ONLY", "GS_NO_LIVE",
+    "GS_NEVER_LIVE", "GS_DISABLE_LIVE", "GS_LIVE_DISABLED",
+    "GS_NO_REAL_MONEY"))
+
+
+def _authority_value_for_stem(stem, val):
+    """Canonical conflict value for an alias row; inverted
+    demo-only rows flip (truthy -> safest "0", falsy ->
+    loose "1", junk -> a sentinel conflicting with either)."""
+    if stem not in _INVERTED_AUTHORITY_STEMS:
+        return val
+    tokens = set()
+    if type(val) is str:
+        for text in _decoded_texts(val.strip().strip("\"'")):
+            tokens.update(
+                tok.casefold() for tok in
+                re.split(r"[^A-Za-z0-9]+", text) if tok)
+    truthy = bool(tokens & {"1", "true", "yes", "on",
+                            "enabled", "enable", "permitted",
+                            "authorized", "allowed", "granted",
+                            "approved", "armed", "unlocked",
+                            "active", "affirmative", "demo",
+                            "paper", "simulation", "sim",
+                            "sandbox"})
+    falsy = bool(tokens & {"0", "false", "no", "off",
+                           "disabled", "disable", "never",
+                           "none", "live", "real"})
+    if truthy and not falsy:
+        return "0"
+    if falsy and not truthy:
+        return "1"
+    return "\x00inverted-junk"
+
+
 def _decoded_conflict_stems(rows: dict) -> set:
     """Stems where a respelled/encoded twin contradicts the
     exact row's value: neither side is picked (config9c)."""
@@ -561,7 +636,8 @@ def _decoded_conflict_stems(rows: dict) -> set:
             # exact authority row it names.
             canon = _authority_alias_stem(stem)
             if canon:
-                by_stem.setdefault(canon, set()).add(val)
+                by_stem.setdefault(canon, set()).add(
+                    _authority_value_for_stem(stem, val))
     return {s for s, vals in by_stem.items() if len(vals) > 1}
 
 
@@ -1223,6 +1299,18 @@ def _ps_env() -> dict:
         # countermand drops the exact row it contradicts.
         stems = _decoded_stems(key)
         authority = _authority_stems_of(stems)
+        # Credential env (feed12c): the PowerShell child
+        # registers/queries tasks and needs no MT5 password,
+        # bot/dashboard token or cloud secret — none of it
+        # rides, in any respelling.
+        if any(marker in stem for stem in stems
+               for marker in ("password", "passwd", "token",
+                              "secret", "credential",
+                              "apikey", "privatekey")) \
+                or _fold_stem(key) in (
+                    _fold_stem("GS_MT5_LOGIN"),
+                    _fold_stem("GS_TELEGRAM_OWNER_ID")):
+            continue
         if _is_code_env_key(key, stems) \
                 or authority & _AUTHORITY_ENV_STEMS \
                 or _is_authority_alias_key(key) \

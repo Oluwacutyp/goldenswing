@@ -22,10 +22,12 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 
 from ..backtest.ablation import P2_FLAGS
 from ..backtest.validation import COMBO_A
-from ..golden.detector import DetectorConfig
+from ..golden.detector import PLAYBOOKS, DetectorConfig
 
 #: Score a signal needs to be traded, in every mode (the Combo A book
 #: was built at this gate).
@@ -48,7 +50,16 @@ _SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|"
     r"private[_-]?key|credential|authorization|bearer|basic|"
     r"digest|cookie|session|jwt|private|seed[ _-]?phrase|"
-    r"mnemonic|t[_.\- ]o[_.\- ]k[_.\- ]e[_.\- ]n)"
+    r"mnemonic|pin|otp|passcode|passphrase|"
+    r"t[_.\- ]o[_.\- ]k[_.\- ]e[_.\- ]n)"
+    r"\s*(?:[:=]|is)\s*\S+"
+    # Compound secret keys (feed12b): refresh_token=/secret_key=/
+    # session_id=/auth_code= leaked beside the bare-word pattern,
+    # whose \b never fires after an underscore.  Honest compounds
+    # (token_count=, session_open=/session_bars=, pin_bar=) carry
+    # no secret suffix and survive verbatim.
+    r"|\b([A-Za-z][A-Za-z0-9]*(?:[_-](?:token|secret|key|code|"
+    r"id|auth|credential|password|passwd))+)"
     r"\s*(?:[:=]|is)\s*\S+")
 _SECRET_SHAPE_RE = re.compile(
     r"\b(?:sk|ghp|gho|ghu|ghs|ghr|xox[baprs])[-_]"
@@ -57,6 +68,8 @@ _SECRET_SHAPE_RE = re.compile(
     r"|\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
     r"\.[A-Za-z0-9_\-]{4,}"
     r"|\b\d{6,}:[A-Za-z0-9_\-]{20,}"
+    r"|\bhf_[A-Za-z0-9]{20,}|\bglpat-[A-Za-z0-9_\-]{8,}"
+    r"|\bnpm_[A-Za-z0-9]{20,}|\bAIza[A-Za-z0-9_\-]{20,}"
     r"|(://[^/\s:@]+:)[^/\s@]+(@)")
 
 
@@ -69,7 +82,8 @@ def _safe_repr(v) -> str:
     except Exception:  # noqa: BLE001 - refusal path
         text = f"<{type(v).__name__}>"
     text = _fold_secret_text(text)
-    text = _SECRET_ASSIGN_RE.sub(r"\1=<redacted>", text)
+    text = _SECRET_ASSIGN_RE.sub(
+        lambda m: (m.group(1) or m.group(2)) + "=<redacted>", text)
     text = _SECRET_SHAPE_RE.sub(
         lambda m: (m.group(1) + "<redacted>" + m.group(2)
                    if m.lastindex else "<redacted>"), text)
@@ -81,14 +95,18 @@ _AUTHORITY_WORDS = (
     "mainnet", "testnet", "shadow", "sim", "simulated",
     "simulation", "simulator", "sandbox", "virtual", "mock",
     "ghost", "phantom", "funded", "realtime", "actual",
-    "genuine")
+    "genuine", "cash", "money", "practice", "emulator",
+    "broker", "exchange", "prop", "challenge", "dryrun",
+    "forwardtest", "playmoney", "fakemoney", "propfirm")
 _AUTHORITY_SUFFIX = (
     "trading", "trade", "mode", "money", "account", "only",
     "feed", "desk", "book", "exec", "execution", "data",
     "stream", "signals", "signal", "market", "tape", "prices",
     "quotes", "engine", "bot", "system", "alerts", "cash",
-    "funds", "ed", "ing", "x", "go")
-_AUTHORITY_PREFIX = ("x", "go", "my", "the", "its")
+    "funds", "ed", "ing", "x", "go", "gold", "pro", "plus",
+    "max", "ultra", "prime", "elite", "vip")
+_AUTHORITY_PREFIX = ("x", "go", "my", "the", "its",
+                     "hyper", "super", "ultra", "mega")
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                        "5": "s", "7": "t"})
 
@@ -126,6 +144,48 @@ def _authority_name(v) -> bool:
         "0123456789").translate(_LEET)
     return any(_authority_claim(p) for p in parts) \
         or _authority_claim(squashed)
+
+
+def _cap_below(threshold: float) -> float:
+    if threshold <= 1.0:
+        return threshold / 2.0
+    cap = threshold - 1.0
+    return cap if cap < threshold else math.nextafter(threshold, 0.0)
+
+
+_JUNK_CAP = object()
+
+
+def _valid_cap(v, threshold: float):
+    """Plain cap inside [1e-9, threshold), None for no-cap, or
+    the _JUNK_CAP sentinel for junk: a duck route table
+    returning NaN/999/'59'/-5 un-muted, over-muted or crashed
+    the detector at cap time (feed12b).  Stored numeric value
+    only, exact Decimal/Fraction/numpy dress honest."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return _JUNK_CAP
+    try:
+        if isinstance(v, float):
+            f = float.__float__(v)
+        elif isinstance(v, int):
+            f = float(int.__int__(v))
+        elif type(v) in (Decimal, Fraction):
+            if type(v) is Decimal and not v.is_finite():
+                return _JUNK_CAP
+            f = float(v)
+        elif type(v).__module__ == "numpy" and type(v).__name__ in (
+                "float16", "float32", "float64", "longdouble",
+                "int8", "int16", "int32", "int64",
+                "uint8", "uint16", "uint32", "uint64"):
+            f = float(v)
+        else:
+            return _JUNK_CAP
+    except (OverflowError, ValueError):
+        return _JUNK_CAP
+    return f if math.isfinite(f) and 1e-9 <= f < threshold \
+        else _JUNK_CAP
 
 
 @dataclass(frozen=True)
@@ -390,17 +450,43 @@ class ModeConfig:
             except Exception:  # noqa: BLE001 - junk seam
                 stable = False
             if stable:
-                return DetectorConfig(
-                    emit_floor=35.0, golden_threshold=mode.threshold,
-                    feature_families=COMBO_A, route_table=route_table,
-                    **P2_FLAGS)
+                # Probe the canonical detector vocabulary: a
+                # stable duck returning junk caps (NaN un-mutes,
+                # 999 mutes nothing, '59' crashes score > cap)
+                # is wrapped in the validating shim; an honest
+                # table rides as the original object (feed12b).
+                try:
+                    junk = any(
+                        _valid_cap(cap_for(phase, pb),
+                                   mode.threshold) is _JUNK_CAP
+                        for phase in ("accumulation", "distribution",
+                                      "consolidation",
+                                      "manipulation", "expansion_up",
+                                      "expansion_down", "trend_up",
+                                      "trend_down", "unknown")
+                        for pb in PLAYBOOKS)
+                except Exception:  # noqa: BLE001 - junk seam
+                    junk = True
+                if not junk:
+                    return DetectorConfig(
+                        emit_floor=35.0,
+                        golden_threshold=mode.threshold,
+                        feature_families=COMBO_A,
+                        route_table=route_table, **P2_FLAGS)
             captured = cap_for
+            threshold = mode.threshold
 
             class _RouteShim:
                 __slots__ = ()
 
                 def cap_for(self, phase_raw, playbook):
-                    return captured(phase_raw, playbook)
+                    try:
+                        cap = _valid_cap(
+                            captured(phase_raw, playbook), threshold)
+                    except Exception:  # noqa: BLE001 - fail closed
+                        return _cap_below(threshold)
+                    return _cap_below(threshold) \
+                        if cap is _JUNK_CAP else cap
 
             route_table = _RouteShim()
         return DetectorConfig(

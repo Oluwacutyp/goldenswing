@@ -634,6 +634,37 @@ _AUTHORITY_SYNONYMS = {
         ("REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
         ("ALLOW_REAL", "GS_MT5_ALLOW_LIVE"),
         ("TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
+        # Real/live-account vocab (feed12c): a countermand
+        # spelled GS_REAL_ACCOUNT=0 / GS_TRADE_REAL=0 was
+        # inert beside the exact grant.
+        ("GS_REAL_ACCOUNT", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_ACCOUNT", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_ACCOUNT", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_ACCOUNT", "GS_MT5_ALLOW_LIVE"),
+        ("GS_TRADE_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("GS_TRADE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_REAL_ACCOUNT_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_ACCOUNT_TRADING", "GS_MT5_ALLOW_LIVE"),
+        # Inverted demo-only family (feed12c): truthy is the
+        # countermand (GS_DEMO_ONLY=1), falsy agrees with a
+        # grant; values are normalized in
+        # _authority_value_for_stem before any conflict read.
+        ("GS_DEMO_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_DEMO_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("DEMO_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_FORCE_DEMO", "GS_MT5_ALLOW_LIVE"),
+        ("GS_DEMO_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_DEMO_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_PAPER_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_PAPER_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_SIMULATION_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_SIM_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_SANDBOX_ONLY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_NO_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_NEVER_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_DISABLE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_DISABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_NO_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
     )}
 
 
@@ -675,7 +706,8 @@ def _authority_name_for_stem(stem: str):
     # were inert; a long synonym stem inside the key is
     # still that authority name.
     if any(marker in stem for marker in
-           ("live", "real", "auto", "autostart")):
+           ("live", "real", "auto", "autostart", "demo",
+            "paper")):
         for syn, name in _AUTHORITY_SYNONYMS_BY_LEN:
             if len(syn) >= 9 and syn in stem:
                 return name
@@ -771,13 +803,62 @@ def _value_is_loose(val, safest) -> bool:
                                              frozenset()))
 
 
+#: Inverted authority alias stems (feed12c): demo-only /
+#: no-live spellings where a TRUTHY value is the countermand.
+_INVERTED_AUTHORITY_STEMS = frozenset(_env_stem(n) for n in (
+    "GS_DEMO_ONLY", "GS_MT5_DEMO_ONLY", "DEMO_ONLY",
+    "GS_FORCE_DEMO", "GS_DEMO_MODE", "GS_MT5_DEMO_MODE",
+    "GS_PAPER_ONLY", "GS_PAPER_MODE", "GS_SIMULATION_ONLY",
+    "GS_SIM_ONLY", "GS_SANDBOX_ONLY", "GS_NO_LIVE",
+    "GS_NEVER_LIVE", "GS_DISABLE_LIVE", "GS_LIVE_DISABLED",
+    "GS_NO_REAL_MONEY"))
+
+
+def _authority_value_for_stem(stem, val):
+    """Value an alias row contributes to its canonical
+    authority conflict set.  Inverted (demo-only) rows flip:
+    truthy reads as the safest "0", falsy as the loose "1",
+    junk/ambiguous as a sentinel that conflicts with either
+    side — ambiguity beside a grant is safest, never armed."""
+    if stem not in _INVERTED_AUTHORITY_STEMS:
+        return val
+    tokens = _value_tokens(val)
+    truthy = bool(tokens & (_SAFEST_VALUE_SYNONYMS["1"]
+                            | {"demo", "paper", "simulation",
+                               "sim", "sandbox"}))
+    falsy = bool(tokens & ({"0", "false", "no", "off",
+                            "disabled", "disable", "never",
+                            "none", "live", "real"}))
+    if truthy and not falsy:
+        return "0"
+    if falsy and not truthy:
+        return "1"
+    return "\x00inverted-junk"
+
+
+def _dotenv_twin_value(key, val):
+    """Twin value for _poison: an inverted alias key's value
+    normalized, so GS_DEMO_ONLY=1 poisons like =0 and
+    GS_DEMO_ONLY=0 reads as a grant in dress (never blocks)."""
+    if type(key) is str:
+        for stem in _decoded_stems(key):
+            if stem in _INVERTED_AUTHORITY_STEMS:
+                return _authority_value_for_stem(stem, val)
+    return val
+
+
 _PROFILE_ROOT_KEYS = frozenset({
     "SYSTEMROOT", "WINDIR", "APPDATA", "LOCALAPPDATA",
     "USERPROFILE", "HOME", "TEMP", "TMP", "TMPDIR",
     "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
     "ALLUSERSPROFILE", "PUBLIC", "COMMONPROGRAMFILES",
     "COMMONPROGRAMFILES(X86)", "PROGRAMW6432", "HOMEDRIVE",
-    "HOMEPATH", "SYSTEMDRIVE", "XDG_RUNTIME_DIR"})
+    "HOMEPATH", "SYSTEMDRIVE", "XDG_RUNTIME_DIR",
+    # Profile-root synonyms (feed12c): HOMESHARE/LOGONSERVER
+    # UNC and relative OneDrive/DriverData rode spawns.
+    "HOMESHARE", "LOGONSERVER", "COMMONPROGRAMW6432",
+    "DRIVERDATA", "ONEDRIVE", "ONEDRIVECONSUMER",
+    "ONEDRIVECOMMERCIAL"})
 
 
 def _profile_root_ok(key, val) -> bool:
@@ -951,7 +1032,8 @@ def _load_dotenv() -> int:
             for _name in _decoded_authority_names(_pk):
                 if _dotenv_canonical(_pk) != _name:
                     _preset_canon.setdefault(
-                        _name, []).append(_pv)
+                        _name, []).append(
+                            _dotenv_twin_value(_pk, _pv))
         elif isinstance(_pk, (str, bytes)):
             # Lying str-subclass preset key (config9c): the
             # preset is unreadable, authority loosening from
@@ -973,7 +1055,8 @@ def _load_dotenv() -> int:
             if _pk.upper() != _key and _key not in \
                     _decoded_authority_names(_pk):
                 continue
-            if _value_is_safest(_pv, _safest):
+            if _value_is_safest(
+                    _dotenv_twin_value(_pk, _pv), _safest):
                 _counter = True
             elif _pk.upper() == _key and _pv.strip():
                 _loose = True
@@ -1236,7 +1319,7 @@ def _load_dotenv() -> int:
                      "encoded/respelled duplicate — line "
                      "skipped")
                 _poison(_enc[0], "has an encoded duplicate",
-                        twin_value=val)
+                        twin_value=_dotenv_twin_value(key, val))
             elif re.fullmatch(r"(?:GS|MT5)_[A-Z0-9_]+", canon):
                 _say(f"MT5 startup: .env key {canon} is "
                       "respelled (homoglyph/fullwidth/"
@@ -1256,7 +1339,7 @@ def _load_dotenv() -> int:
                      "encoded/respelled duplicate — line "
                      "skipped")
                 _poison(_enc[0], "has an encoded duplicate",
-                        twin_value=val)
+                        twin_value=_dotenv_twin_value(key, val))
                 continue
         if key not in loaded_keys and len(loaded_keys) >= 512:
             # Bulk .env (config9c): 20,000 distinct keys
@@ -1833,6 +1916,12 @@ _CODE_INJECTION_ENV = frozenset({
     "JAVA_HOME", "PERL5DB", "FPATH", "MODULEPATH", "IFS",
     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CURL_HOME",
     "GNUPGHOME", "WGETRC", "TZDIR",
+    # Proxy family (feed12c): requests/urllib honor proxy
+    # env implicitly — a session HTTPS_PROXY redirected the
+    # child's Telegram/API traffic through a foreign proxy
+    # (credential dress included) beside the CA-bundle scrub.
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY",
+    "NO_PROXY", "SOCKS_PROXY", "WS_PROXY", "WSS_PROXY",
 })
 _CODE_INJECTION_STEMS = frozenset(
     _env_stem(n) for n in _CODE_INJECTION_ENV)
@@ -1860,7 +1949,8 @@ def _sanitize_spawn_env(env) -> dict:
                 _alias = _authority_name_for_stem(_st)
                 if _alias:
                     _by_stem.setdefault(
-                        _env_stem(_alias), set()).add(_v)
+                        _env_stem(_alias), set()).add(
+                            _authority_value_for_stem(_st, _v))
     _conflicts = {st for st, vs in _by_stem.items()
                   if len(vs) > 1}
     # Internal fate keys: the spawner's exact marker wins
@@ -2431,9 +2521,19 @@ def _redact_text_secrets(line: str) -> str:
         r"(?i)\bsession"
         r"((?:[_-](?:id|key|token|secret|value|hash|code))*)"
         r"(\s*[:=]\s*|\s+)(\S+)", _session_sub, line)
+    # Telegram bot token, bare or in a bot<id>:<token> URL
+    # path (feed12c): the URL-userinfo rule never saw it.
+    line = re.sub(
+        r"\bbot\d{5,}:[A-Za-z0-9_-]{20,}", "bot***", line)
+    line = re.sub(
+        r"\b\d{5,}:[A-Za-z0-9_-]{30,}\b", "***", line)
+    # Bare JWT (feed12c).
+    line = re.sub(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+        r"\.[A-Za-z0-9_-]{8,}\b", "***", line)
     line = re.sub(
         r"(?i)(token|secret|password|passphrase|passkey"
-        r"|passwd|pwd|api[-_]?key|credential|private[-_]?key"
+        r"|passwd|pwd|api[-_ ]?key|credential|private[-_ ]?key"
         r"|access[-_]?(?:key|token)|cookie|auth|otp|mnemonic"
         r"|pin|pass[-_]?code|verification|recovery|backup"
         r"|login[-_]?code|security[-_]?code|2fa|mfa|totp|jwt"
@@ -2443,7 +2543,10 @@ def _redact_text_secrets(line: str) -> str:
         r"|mt5[-_]?account|bearer)"
         r"(?:[_-](?:id|key|token|secret|value|hash|code"
         r"|phrase|link|number))*"
-        r"(\s*[:=]\s*|\s+)\S+", r"\1=***", line)
+        # Copula dress (feed12c): "password is <secret>"
+        # redacted only the "is" and left the secret standing.
+        r"(\s*[:=]\s*|\s+(?:is|was|are|were|equals?)\s+"
+        r"|\s+)\S+", r"\1=***", line)
     line = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",
                   r"\1:***@", line)
     return line

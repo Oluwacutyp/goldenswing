@@ -40,19 +40,30 @@ _SECRET_TEXT = re.compile(
     # AccountKey strings, and SG./ya29./sk-ant- shapes.
     r"(?i)\b(?:authorization|auth|token|password|passwd|pwd)"
     r"\s*[:=]\s*(?:bearer|basic|digest|token)\s+\S+"
-    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
-    r"passphrase|passcode|token|secret|credentials?|"
+    # Bare pass/private/seed/phrase/2fa/totp/jwt, semicolon
+    # separator, glued Bearer (feed12a audit); session_*
+    # telemetry, pin_bar and token_count survive whole.
+    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|pass|"
+    r"passphrase|passcode|private|seed|phrase|2fa|totp|"
+    r"jwt|token(?![_-]count\b)|secret|credentials?|"
     r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
     r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
-    r"secret[_-]?key|accountkey|session|cookie|otp|pin|"
+    r"secret[_-]?key|accountkey|"
+    r"session(?![_-](?:open|close|high|low|volume|vwap|"
+    r"range|levels?|stats|count|bars|ticks|spread|mid|"
+    r"bid|ask|price|change|pnl|profit|trades)\b)|"
+    r"cookie|otp|pin(?![_-]bar\b)|"
     r"mnemonic|seed[_-]?phrase|verification[_-]?code|"
     r"recovery[_-]?code|authorization|bearer|basic|auth|"
-    r"t[o0]k[e3]n|p[a@4]ssw[o0]rd|s[e3]cr[e3]t)"
-    r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=]|->|\|)\s*"
+    r"t[o0]k[e3]n(?![_-]count\b)|p[a@4]ssw[o0]rd|"
+    r"s[e3]cr[e3]t)"
+    r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=;]|->|\|)\s*"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
     r"|\b(password|passwd|pwd|passphrase|token|secret)"
     r"\s+(?:is\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)"
     r"|\b(?:bearer|basic)[\s:]+\S+"
+    r"|\bBearer[A-Za-z0-9_\-]{8,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*"
     r"|\bresponse\s*=\s*\S+"
     r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"
     r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
@@ -80,11 +91,20 @@ def _redact(text) -> str:
         c for c in plain
         if ord(c) not in (0x200b, 0x200c, 0x200d, 0xfeff,
                           0x2060, 0x00ad))
-    plain = re.sub(
-        r"%([0-9A-Fa-f]{2})",
-        lambda m: chr(int(m.group(1), 16))
-        if 32 <= int(m.group(1), 16) < 127 else m.group(0),
-        plain)
+    # Entity/homoglyph key dress (feed12a audit):
+    # password&#61;X and p<cyrllic-a>ssword=X rode past.
+    for _ in range(3):
+        decoded = html.unescape(plain)
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16))
+            if 32 <= int(m.group(1), 16) < 127
+            else m.group(0),
+            decoded)
+        if decoded == plain:
+            break
+        plain = decoded
+    plain = plain.translate(_HOMOGLYPHS)
     return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
 
@@ -145,7 +165,25 @@ def _norm_name(name) -> str:
                 if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
+    s = s.translate(_HOMOGLYPHS).casefold()
+    # Squared/regional letters and digit-flanked dress
+    # (feed12a audit): squared-BID / bid1 beside bid had
+    # no fold and served.  Strip flank digits BEFORE the
+    # leet fold turns 1 into i/l.
+    _squared = []
+    for ch in s:
+        _cp = ord(ch)
+        if 0x1F130 <= _cp <= 0x1F149:
+            _squared.append(chr(ord("a") + _cp - 0x1F130))
+        elif 0x1F170 <= _cp <= 0x1F189:
+            _squared.append(chr(ord("a") + _cp - 0x1F170))
+        elif 0x1F1E6 <= _cp <= 0x1F1FF:
+            _squared.append(chr(ord("a") + _cp - 0x1F1E6))
+        else:
+            _squared.append(ch)
+    s = "".join(_squared)
+    s = re.sub(r"^[0-9]+|[0-9]+$", "", s.strip("_-./ "))
+    s = s.translate(_LEET)
     return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
 
 
@@ -461,6 +499,28 @@ def _cfg_attr(cfg, attr, default=None):
         return default
 
 
+_OFFSET_TAIL_RE = re.compile(
+    r"([+-])([0-9]{2})(?::?([0-9]{2}))?(?::[0-9]{2})?$")
+
+
+def _fabricated_offset(text) -> bool:
+    """Fabricated UTC offset in a string clock (feed12a
+    audit): +15:00 / +13:60 / +00:99 / +1460 were
+    normalized by the parser into invented clocks.  Real
+    offsets run -12:00..+14:00 with minutes under 60."""
+    if not isinstance(text, str):
+        return False
+    match = _OFFSET_TAIL_RE.search(str.__str__(text).strip())
+    if match is None:
+        return False
+    sign = 1 if match.group(1) == "+" else -1
+    hours = int(match.group(2))
+    minutes = int(match.group(3) or 0)
+    if minutes >= 60:
+        return True
+    total = sign * (hours * 60 + minutes)
+    return total > 14 * 60 or total < -12 * 60
+
 def _since_or_none(since):
     """Stamp seam: only a real datetime / date string is a
     stamp.  An int cursor (0) fabricated an epoch stamp and
@@ -473,7 +533,8 @@ def _since_or_none(since):
         # (data9b): a time-only cursor ("00:01") parsed as
         # today and minted a fresh cursor from a fragment.
         since = str.__str__(since)
-        if not re.search(r"\d{4}", since):
+        if not re.search(r"\d{4}", since) \
+                or _fabricated_offset(since):
             return None
     try:
         ts = pd.Timestamp(since)
@@ -555,7 +616,33 @@ def normalize_bars(raw: pd.DataFrame,
         "ticker", "pair", "volumes", "qty", "quantity",
         "timestamp", "epoch", "opens", "highs", "lows",
         "open_price", "high_price", "low_price",
-        "buy_price", "sell_price", "trade_price")}
+        "buy_price", "sell_price", "trade_price",
+        # Affix/abbrev/secret dress (feed12a audit):
+        # bid_usd / px / mark_price / token beside the
+        # canonical OHLC served whole.  session_* /
+        # pin_bar / token_count are honest companions
+        # and are deliberately absent here.
+        "px", "rate", "spot", "quote", "value", "amount",
+        "mark_price", "index_price", "fair_price",
+        "reference_price", "prev_close", "previous_close",
+        "settlement", "settle_price", "hi", "lo", "last",
+        "sym", "ccy", "ts", "dt", "time_ms",
+        "timestamp_ms", "epoch_ms", "created_at",
+        "opening_price", "closing_price", "highest_price",
+        "lowest_price", "token", "session_id", "password",
+        "api_key", "secret", "pin", "otp", "cookie",
+        "authorization", "credential", "private_key",
+        "seed_phrase", "passphrase", "mnemonic",
+        "bearer", "jwt")}
+    _synonym_norms |= {affix + _n
+                       for _n in list(_synonym_norms)
+                       for affix in ("usd", "xauusd", "gold")}
+    _synonym_norms |= {_n + affix
+                       for _n in list(_synonym_norms)
+                       for affix in ("usd", "xauusd")}
+    _synonym_norms |= {_norm_name(_c) for _c in (
+        "close_usd", "usd_close", "open_usd", "usd_open",
+        "high_usd", "low_usd", "volume_usd")}
     for _c in labels:
         _plain_c = _c
         if isinstance(_c, (bytes, bytearray)):
