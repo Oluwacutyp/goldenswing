@@ -246,6 +246,7 @@ from .source_snapshot import (capture_source_snapshot,
                              provenance_fields, save_source_snapshot)
 from .mt5 import MT5Executor, build_ladder, select_order_type
 from .mt5_isolated import NativeCallKilled, isolated_pair
+from . import funnel as _funnel
 from .funnel import (assessment_block as _assessment_block,
                      classify_reason as _funnel_classify,
                      decision_bucket as _decision_bucket,
@@ -994,6 +995,47 @@ def _fold_field_name(value) -> str:
         c for c in _norm_acct_key(text)
         if c not in "_-. \t\x00")
     return "".join(_LEET_FOLD.get(c, c) for c in folded)
+
+
+#: Vocabularies/helpers a callback must not rebind inside
+#: governing/announce dispatch (census12b): clearing the
+#: funnel dissent vocabulary or swapping the bucket/mirror
+#: helper forged a TAKE over a refused record.
+_CENSUS12_FUNNEL_NAMES = (
+    "_REFUSAL_TOKENS", "_DISSENT_FALSE_KEYS",
+    "_DISSENT_TRUE_KEYS", "_DISSENT_LABEL_KEYS",
+    "_DISSENT_CODE_KEYS", "_DISSENT_PROSE_KEYS",
+    "_SECRET_RE", "decision_bucket", "_phrase_dissent",
+    "_refusal_beside_fill", "_redact_secrets")
+_CENSUS12_RUNNER_NAMES = (
+    "_decision_bucket", "_render_assessment",
+    "_is_judgment_record")
+
+
+def _census12_vocab_snapshot():
+    from ..alerts import telegram as _tg
+    return {
+        "funnel": {n: getattr(_funnel, n, None)
+                   for n in _CENSUS12_FUNNEL_NAMES},
+        "runner": {n: globals().get(n)
+                   for n in _CENSUS12_RUNNER_NAMES},
+        "mirror": _tg.mirror_worthy,
+        "redact": globals().get("_redact_secret_dress"),
+        "redact_text": globals().get("_redact_text"),
+    }
+
+
+def _census12_vocab_restore(snap):
+    from ..alerts import telegram as _tg
+    for name, value in snap["funnel"].items():
+        setattr(_funnel, name, value)
+    for name, value in snap["runner"].items():
+        globals()[name] = value
+    _tg.mirror_worthy = snap["mirror"]
+    if snap["redact"] is not None:
+        globals()["_redact_secret_dress"] = snap["redact"]
+    if snap["redact_text"] is not None:
+        globals()["_redact_text"] = snap["redact_text"]
 
 
 def _respelled_stop_attr(obj, canonical, *, stop_value):
@@ -9624,6 +9666,10 @@ class MT5Runner:
         than through a separate authority table."""
         if self._judgment_mode() != "active":
             return None, None
+        # Callback snapshot/restore (census12b): the
+        # evaluate callback clearing/rebinding the dissent
+        # vocabulary forged a governing take.
+        _vocab = _census12_vocab_snapshot()
         try:
             # The order decision point is where the code verdict
             # governs: no brain is consulted, the verdict is
@@ -9635,6 +9681,7 @@ class MT5Runner:
                 playbook=playbook, role_map=role_map,
                 frames_override=frames_override)
         except Exception as exc:  # noqa: BLE001 - fail closed
+            _census12_vocab_restore(_vocab)
             return {"judgment": None, "forecast_evidence": None,
                     "reader": (reader_journal_block(reader)
                                if reader else
@@ -9643,14 +9690,21 @@ class MT5Runner:
                 "judgment core evaluation failed at the order "
                 f"decision point ({type(exc).__name__}: {exc}) — "
                 "fail closed: no core record, no order")
+        _census12_vocab_restore(_vocab)
         judgment = bundle["judgment"]
         # Stored exact take, no dissent beside it
         # (census11b): an abstain/veto flag riding a take
-        # verdict governed as a clean take before.
-        _dissent = isinstance(judgment, dict) and any(
-            _stored_get(judgment, k) is True
-            for k in ("abstain", "abstained", "veto",
-                      "blocked", "refused"))
+        # verdict governed as a clean take before.  Phrase/
+        # affix/container/huge dress (census12b) is the
+        # same dissent, judged by the funnel truth.
+        _dissent = isinstance(judgment, dict) and (
+            any(_stored_get(judgment, k) is True
+                for k in ("abstain", "abstained", "veto",
+                          "blocked", "refused"))
+            or _funnel._refusal_beside_fill({
+                "result": "accepted",
+                "order_result": "filled",
+                **dict(dict.items(judgment))}))
         if isinstance(judgment, dict) and not _dissent \
                 and type(_stored_get(
                     judgment, "decision")) is str \
@@ -11505,22 +11559,34 @@ class MT5Runner:
                         return
             text = _stored_get(record, "assessment_text")
             if not isinstance(text, str) or not text:
-                text = _render_assessment(
-                    record,
-                    symbol=getattr(self.cfg, "symbol", None))
+                # Callback snapshot/restore (census12b):
+                # the render callback rebinding the bucket/
+                # mirror/redact helpers forged a TAKE over
+                # a non-ordered record.
+                _vocab = _census12_vocab_snapshot()
+                try:
+                    text = _render_assessment(
+                        record,
+                        symbol=getattr(
+                            self.cfg, "symbol", None))
+                finally:
+                    _census12_vocab_restore(_vocab)
             if isinstance(text, str) and text:
                 # Stored plain text, secret dress redacted,
                 # and no forged TAKE headline mirroring to
                 # recipients over a non-ordered record
-                # (census11b).
-                text = _redact_text(
-                    _redact_secret_dress(str.__str__(text)))
+                # (census11b).  Phrase dissent in the text
+                # itself (census12b) never rides a TAKE.
+                text = _funnel._redact_secrets(_redact_text(
+                    _redact_secret_dress(str.__str__(text))))
                 from ..alerts.telegram import mirror_worthy
                 _dec = _stored_get(record, "decision")
-                if mirror_worthy(text) and not (
-                        isinstance(_dec, dict)
-                        and _decision_bucket(_dec)
-                        == "ordered"):
+                if mirror_worthy(text) and (
+                        _funnel._phrase_dissent(text)
+                        or not (
+                            isinstance(_dec, dict)
+                            and _decision_bucket(_dec)
+                            == "ordered")):
                     return
                 self._send_alert(text)
         except Exception as exc:
@@ -41171,6 +41237,7 @@ class MT5Runner:
                  "order.duplicate_working"),
                 ("invalidations", "order.invalid_geometry"),
                 ("invalidation", "order.invalid_geometry"),
+                ("broker_refused", "order.broker_rejected"),
                 ("gate_friction", "risk.friction"))}
         _syn_taken = {_fold_field_name(k) for k in (
             "fills", "filled", "executions", "execution",
@@ -41183,16 +41250,56 @@ class MT5Runner:
             _nested = _stored_get(stats, _nest_key)
             if isinstance(_nested, dict):
                 _syn_entries.extend(_stored_items(_nested))
+            elif _nested is not None:
+                # Container dress (census12b): counters in a
+                # generator/set/list flatten bounded; a
+                # taken counter inside is corrupt, never a
+                # TAKE, and overflow is counter_invalid.
+                _rows = []
+                try:
+                    for _row in _nested:
+                        _rows.append(_row)
+                        if len(_rows) > 2000:
+                            break
+                except Exception:  # noqa: BLE001
+                    _rows = []
+                    _invalid = True
+                if len(_rows) > 2000 or not _rows:
+                    _invalid = True
+                for _row in _rows[:2000]:
+                    if isinstance(_row, dict):
+                        _syn_entries.extend(
+                            _stored_items(_row))
+                    else:
+                        _invalid = True
         for _key, _value in _syn_entries:
             if not isinstance(_key, (str, bytes)):
                 continue
             if type(_key) is str and _key in (
                     "executed", "layer_fills",
-                    "gate_friction", "counters", "counter",
+                    "gate_friction", "broker_refused",
+                    "counters", "counter",
                     "counts") and _key in dict.keys(stats) \
                     and _value is _stored_get(stats, _key):
                 continue  # exact top-level counter, above
             _folded = _fold_field_name(_key)
+            # Affix/currency twins (census12b):
+            # gate_friction2 / usd_gate_friction name the
+            # refusal; executed2 / usd_executed are corrupt
+            # taken evidence, never a TAKE.
+            for _ in range(4):
+                _stripped = _folded.rstrip("0123456789")
+                for _affix in ("xauusd", "usd", "xau",
+                               "goid"):
+                    if _stripped.startswith(_affix) \
+                            and len(_stripped) > len(_affix):
+                        _stripped = _stripped[len(_affix):]
+                    if _stripped.endswith(_affix) \
+                            and len(_stripped) > len(_affix):
+                        _stripped = _stripped[:-len(_affix)]
+                if _stripped == _folded:
+                    break
+                _folded = _stripped
             _count = _counter_value(_value)
             if _count is None or _count <= 0:
                 continue
@@ -46147,9 +46254,16 @@ class MT5Runner:
         if not isinstance(text, str):
             return
         text = str.__str__(text)
+        # Plain-phrase secrets never ride owner or mirror
+        # text (census12b); phrase dissent under a TAKE
+        # headline never mirrors to recipients (signals/
+        # lifecycle only, no authority over a refusal).
+        text = _funnel._redact_secrets(
+            _redact_secret_dress(text))
         from ..alerts.telegram import mirror_worthy
         _mirror = mirror_worthy(
-            text, has_chart=bool(chart_png or chart_pngs))
+            text, has_chart=bool(chart_png or chart_pngs)) \
+            and not _funnel._phrase_dissent(text)
         for sender in list(self.senders):
             try:
                 if chart_pngs and hasattr(sender, "send_photo"):

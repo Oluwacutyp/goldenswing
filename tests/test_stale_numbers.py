@@ -81,7 +81,8 @@ _GAP_ADJ = (
     "pattern|evidence|unit|trading|gold|xauusd|shipped|"
     "deployed|operational|ready|working|proven|earned|"
     "winning|profitable|independent|complete|full|whole|"
-    "entire|known|declared|documented|published")
+    "entire|known|declared|documented|published|"
+    "usd|xau|xauusd|currency|dollar")
 # Count/noun separators (census10c): underscore, slash, pipe
 # and en/em dashes glue a claim exactly like a space/hyphen.
 _SEP = r"[\s\-_/|\u2013\u2014]+"
@@ -189,6 +190,10 @@ def _digit_claim(raw: str):
             "NFKC", _stripped.translate(_INVISIBLE)))
     if link:
         return _digit_claim(link.group(1))
+    # Huge-int dress (census12c): a 5000-digit claim crashed
+    # int() conversion; cap it as a respelled huge claim.
+    if len(raw) > 64 and sum(c.isdigit() for c in raw) > 18:
+        return 10 ** 19, True
     token = raw.strip(
         "(*`_\"'[]{}<>).;:!?\u201c\u201d\u2018\u2019")
     if not token:
@@ -573,6 +578,30 @@ _SYNONYM_NOUNS = (
     "modules", "components", "variants", "patterns",
     "rules", "signals", "bots", "traders", "methods")
 
+# Plain-phrase dissent (census12c): "all strategies are
+# shadow" / "none of the playbooks trade" carries no count
+# for the claim reader, yet denies the live registry the
+# count claims assert.  "no shadow tier" is the honest
+# negation and must not match: dissent names the roster
+# noun first, then the shadow/not-live verdict.
+_PHRASE_DISSENT_RE = re.compile(
+    r"\b(?:all|every|each)\s+(?:\d+\s+)?"
+    r"(?:playbooks?|strategies|strategy|setups|systems|entries|"
+    r"algorithms|models|detectors|variants|patterns|"
+    r"signals|bots|traders|methods)\s+(?:are|is)\s+"
+    r"(?:all\s+)?(?:shadow|recorded[- ]only|not\s+live|"
+    r"inactive|disabled)\b"
+    r"|\b(?:playbooks|strategies|setups|systems)\s+"
+    r"(?:are|is)\s+all\s+(?:shadow|recorded[- ]only|"
+    r"not\s+live|inactive|disabled)\b"
+    r"|\b(?:no|none\s+of\s+the|not\s+one)\s+"
+    r"(?:playbooks?|strategies|setups|systems|entries)\b"
+    r"[^.\n]{0,30}?\b(?:live|trade|trades|trading|"
+    r"vote|votes|voting)\b"
+    r"|\bplaybooks\b[^.\n]{0,20}?,\s*none\s+"
+    r"(?:live|trade|trading)\b",
+    re.IGNORECASE)
+
 
 _REGISTRY_VALUE_PAT = (r"((?:(?:" + _NUM_WORD + r")[\s-]+)+"
                        r"|[^\s.,;]+)")
@@ -621,6 +650,10 @@ def _readme_registry_errors(text, names):
     names = list(names)
     errors = _claim_errors(text, "playbooks", len(names),
                            "registry")
+    if _PHRASE_DISSENT_RE.search(_normalized(text)):
+        errors.append(
+            "registry: plain-phrase dissent denies the "
+            "live roster (all/none shadow or not live)")
     # Synonym roster nouns (census10c): "31 strategies /
     # setups / systems / entries" in the README is the
     # registry claim renamed.  Roster-scale or banned
@@ -749,11 +782,40 @@ def _count_test_functions(root):
                 value.func, ast.Name) \
                 and value.func.id == "type" \
                 and len(value.args) >= 3 and isinstance(
-                    value.args[2], ast.Dict):
+                    value.args[2], (ast.Dict, ast.DictComp)):
             # Dynamic class (census10c): type("TestB", (),
             # {"test_dyn": ...}) collects exactly like a
             # class statement; the counter missed it.
             methods, flag = set(), None
+            if isinstance(value.args[2], ast.DictComp):
+                # Dictcomp dress (census12c):
+                # {f'test_{i}': ... for i in range(2)}
+                # collects two methods; bounded expansion.
+                comp = value.args[2]
+                count = 0
+                for gen in comp.generators:
+                    if isinstance(gen.iter, ast.Call) and \
+                            isinstance(gen.iter.func,
+                                       ast.Name) and \
+                            gen.iter.func.id == "range" and \
+                            gen.iter.args and isinstance(
+                                gen.iter.args[0],
+                                ast.Constant) and type(
+                                gen.iter.args[0].value) is int:
+                        count = min(
+                            gen.iter.args[0].value, 1000)
+                key = comp.key
+                prefix = ""
+                if isinstance(key, ast.JoinedStr) and \
+                        key.values and isinstance(
+                            key.values[0], ast.Constant):
+                    prefix = str(key.values[0].value)
+                elif isinstance(key, ast.Constant):
+                    prefix = str(key.value)
+                if prefix.startswith("test_"):
+                    methods = {f"{prefix}{i}"
+                               for i in range(count)}
+                return ("dynclass", methods, None, [])
             for key, val in zip(value.args[2].keys,
                                 value.args[2].values):
                 if isinstance(key, ast.Constant) and isinstance(
@@ -813,6 +875,13 @@ def _count_test_functions(root):
                     targets, value = [node.target], node.value
                 if value is None:
                     continue
+                if isinstance(value, ast.NamedExpr) and \
+                        isinstance(value.target, ast.Name):
+                    # Walrus generation (census12c).
+                    ns[value.target.id] = _classify(
+                        value.value, ns, path,
+                        _name=value.target.id)
+                    value = value.value
                 for t in targets:
                     if isinstance(t, ast.Name):
                         ns[t.id] = _classify(
@@ -847,9 +916,62 @@ def _count_test_functions(root):
                         ns[t.slice.value] = _classify(
                             value, ns, path)
                     elif isinstance(t, (ast.Tuple, ast.List)):
-                        for elt in t.elts:
+                        # Tuple generation (census12c):
+                        # test_a, test_b = f, g collects both.
+                        vals = value.elts if isinstance(
+                            value, (ast.Tuple, ast.List)) \
+                            and len(value.elts) == len(
+                                t.elts) else [None] * len(
+                                    t.elts)
+                        for elt, val in zip(t.elts, vals):
                             if isinstance(elt, ast.Name):
-                                ns[elt.id] = ("other",)
+                                ns[elt.id] = _classify(
+                                    val, ns, path,
+                                    _name=elt.id) if val \
+                                    is not None else ("other",)
+            elif isinstance(node, ast.Expr) and isinstance(
+                    node.value, ast.NamedExpr) and \
+                    isinstance(node.value.target, ast.Name):
+                ns[node.value.target.id] = _classify(
+                    node.value.value, ns, path,
+                    _name=node.value.target.id)
+            elif isinstance(node, ast.Expr) and isinstance(
+                    node.value, ast.Call) and isinstance(
+                        node.value.func, ast.Attribute) and \
+                    isinstance(node.value.func.value,
+                               ast.Call) and isinstance(
+                        node.value.func.value.func,
+                        ast.Name) and \
+                    node.value.func.value.func.id in (
+                        "globals", "locals", "vars"):
+                # Callback clearing/rebinding (census12c):
+                # globals().clear()/pop() un-collects what
+                # a def minted; .update() mints like a def.
+                call = node.value
+                method = call.func.attr
+                if method == "clear":
+                    ns.clear()
+                elif method == "pop" and call.args and \
+                        isinstance(call.args[0],
+                                   ast.Constant):
+                    ns.pop(call.args[0].value, None)
+                elif method == "update":
+                    for kw in call.keywords:
+                        if kw.arg:
+                            ns[kw.arg] = _classify(
+                                kw.value, ns, path,
+                                _name=kw.arg)
+                    if call.args and isinstance(
+                            call.args[0], ast.Dict):
+                        for key, val in zip(
+                                call.args[0].keys,
+                                call.args[0].values):
+                            if isinstance(
+                                    key, ast.Constant) and \
+                                    isinstance(key.value, str):
+                                ns[key.value] = _classify(
+                                    val, ns, path,
+                                    _name=key.value)
             elif isinstance(node, ast.Expr) and isinstance(
                     node.value, ast.Call) and isinstance(
                         node.value.func, ast.Name):
@@ -889,6 +1011,15 @@ def _count_test_functions(root):
                 for t in node.targets:
                     if isinstance(t, ast.Name):
                         ns.pop(t.id, None)
+                    elif isinstance(t, ast.Subscript) and \
+                            isinstance(t.slice,
+                                       ast.Constant) and \
+                            isinstance(t.value, ast.Call) \
+                            and isinstance(
+                                t.value.func, ast.Name) and \
+                            t.value.func.id in (
+                                "globals", "locals", "vars"):
+                        ns.pop(t.slice.value, None)
             elif isinstance(node, ast.ImportFrom):
                 mod_name = (node.module or "").rsplit(
                     ".", 1)[-1]
@@ -940,10 +1071,69 @@ def _count_test_functions(root):
                 _walk(node.orelse, ns, path)
                 _walk(node.finalbody, ns, path)
             elif isinstance(node, (ast.With, ast.AsyncWith,
-                                   ast.For, ast.AsyncFor,
                                    ast.While)):
                 _walk(node.body, ns, path)
                 _walk(getattr(node, "orelse", []), ns, path)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                # Loop generation (census12c): a literal
+                # name list driving globals()[name] = ...
+                # or setattr(Class, name, ...) collects
+                # every named test; bounded by the list.
+                names = []
+                if isinstance(node.target, ast.Name) and \
+                        isinstance(node.iter,
+                                   (ast.List, ast.Tuple)):
+                    names = [e.value for e in node.iter.elts
+                             if isinstance(e, ast.Constant)
+                             and isinstance(e.value, str)]
+                expanded = False
+                if names and len(names) <= 1000:
+                    for stmt in node.body:
+                        if isinstance(stmt, ast.Assign) and \
+                                len(stmt.targets) == 1 and \
+                                isinstance(
+                                    stmt.targets[0],
+                                    ast.Subscript) and \
+                                isinstance(
+                                    stmt.targets[0].slice,
+                                    ast.Name) and \
+                                stmt.targets[0].slice.id == \
+                                node.target.id:
+                            for name in names:
+                                ns[name] = _classify(
+                                    stmt.value, ns, path,
+                                    _name=name)
+                            expanded = True
+                        elif isinstance(stmt, ast.Expr) and \
+                                isinstance(stmt.value,
+                                           ast.Call) and \
+                                isinstance(
+                                    stmt.value.func,
+                                    ast.Name) and \
+                                stmt.value.func.id == \
+                                "setattr" and \
+                                len(stmt.value.args) >= 3 and \
+                                isinstance(
+                                    stmt.value.args[1],
+                                    ast.Name) and \
+                                stmt.value.args[1].id == \
+                                node.target.id and \
+                                isinstance(
+                                    stmt.value.args[0],
+                                    ast.Name) and \
+                                ns.get(stmt.value.args[0].id,
+                                       (None,))[0] == "class":
+                            entry = ns[
+                                stmt.value.args[0].id]
+                            for name in names:
+                                if name.startswith("test_"):
+                                    _extra_methods.setdefault(
+                                        id(entry[1]),
+                                        set()).add(name)
+                            expanded = True
+                if not expanded:
+                    _walk(node.body, ns, path)
+                _walk(node.orelse, ns, path)
 
     def _namespace(path):
         if path not in _ns_cache:
@@ -1149,7 +1339,8 @@ def _readme_census_errors(text, recorded, voting):
     # families: 0" must not read as a total of zero.
     fam_text = re.sub(
         r"\b(?:voting\s+families|families\s+vot\w*)"
-        r"\s*:\s*\S+|\b\d+\s+families\s+vot\w*",
+        r"\s*:\s*\S+|\b\d+\s+families\s+vot\w*"
+        r"|\bzero\s+families\s+(?:carry|carries)\b[^.\n]*",
         "", text, flags=re.IGNORECASE)
     for value, raw, respelled in (
             _claims_before(fam_text, "families")
@@ -1182,7 +1373,23 @@ def _readme_census_errors(text, recorded, voting):
         r"|\bvoting\s+families\s*:\s*(?:none|zero|0)\b"
         r"|\bfamilies\s+vot\w*\s*:\s*(?:none|zero|0)\b"
         r"|\bfamilies\s+are\s+recorded[- ]only\b"
-        r"|\b0\s+families\s+vot\w*\b",
+        r"|\b0\s+families\s+vot\w*\b"
+        # Plain-phrase dress (census12c): every/all family
+        # recorded-only or shadow, never-vote, voting
+        # disabled, and no decision weight are the same
+        # none-votes claim in plain English.
+        r"|\b(?:every|all|each)\s+famil(?:y|ies)\s+"
+        r"(?:is|are)\s+(?:all\s+)?(?:recorded[- ]only|"
+        r"shadow|not\s+live|inactive|disabled)\b"
+        r"|\bfamilies\s+(?:are\s+all\s+)?(?:shadow|"
+        r"recorded[- ]only)\b"
+        r"|\bno\s+famil(?:y|ies)\s+(?:is|are)\s+live\b"
+        r"|\bfamil(?:y|ies)\s+never\s+vot\w*\b"
+        r"|\bvoting\s+is\s+(?:disabled|off)\b"
+        r"|\bno\s+(?:census\s+)?famil(?:y|ies)\s+"
+        r"(?:carries|carry)\s+(?:decision\s+)?weight\b"
+        r"|\bzero\s+families\s+(?:carry|carries)\s+"
+        r"(?:decision\s+)?weight\b",
         text, re.IGNORECASE))
     if voting and none_votes:
         errors.append(

@@ -657,8 +657,29 @@ def _secret_shaped_cached(value: str, _depth: int) -> bool:
     return _secret_shaped_uncached(value, _depth)
 
 
+#: Plain-phrase secrets (census12a): "recovery phrase
+#: alpha bravo", "otp 123456", "card cvv 123", "the iban
+#: DE89..." carry the credential with no assignment and
+#: no digit-mixed value, so the folded patterns missed
+#: them.  Judged on the plain text (the leet fold turns
+#: digits into letters).  Honest neighbours stand: pin
+#: bar, token_count=42, passcode pattern.
+_PLAIN_SECRET_RE = re.compile(
+    r"(?<![a-z0-9])(?:seed|recovery|mnemonic|backup)"
+    r"[_ -]phrase\s+"
+    r"(?!(?:pattern|setup|breakout|formation|structure)\b)"
+    r"[a-z]{3,}"
+    r"|(?<![a-z0-9])iban\s*[:=]?\s*[a-z]{2}[0-9]{2}"
+    r"[a-z0-9]{4,}"
+    r"|(?<![a-z0-9])(?:cvv|cvc)\s*[:=]?\s*[0-9]{3,4}\b"
+    r"|(?<![a-z0-9])(?:otp|passcode|pin(?:[_ -]code)?)"
+    r"\s*[:=]?\s*[0-9]{4,8}\b")
+
+
 def _secret_shaped_uncached(value, _depth=0,
                             _budget=None) -> bool:
+    if _PLAIN_SECRET_RE.search(value.casefold()):
+        return True
     if _SECRET_RE.search(_folded_for_secret(value)):
         return True
     # Triple/quadruple base64 (round12): depth 4 is the
@@ -757,11 +778,30 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
             raise
         except BaseException:  # noqa: BLE001 - evil facts
             return False
-        return all(
-            not secret_fact_key(k)
-            and secret_free_facts(k, _depth + 1, _budget)
-            and secret_free_facts(v, _depth + 1, _budget)
-            for k, v in items)
+        def _entry_ok(k, v):
+            # Honest counters stand (census12a):
+            # token_count / fencing_token / session_id_count
+            # wearing an exact bounded int is a counter,
+            # not credential material; the same key
+            # wearing a string is the credential.
+            norm = normalize_key(k)
+            if norm is not None and type(v) is int \
+                    and abs(v) <= 10 ** 15 and (
+                        norm in ("tokencount",
+                                 "fencingtoken")
+                        or (norm.endswith("count")
+                            and norm[:-5] in (
+                                "token", "sessionid",
+                                "session", "pin"))):
+                return secret_free_facts(
+                    k, _depth + 1, _budget)
+            return not secret_fact_key(k) \
+                and secret_free_facts(
+                    k, _depth + 1, _budget) \
+                and secret_free_facts(
+                    v, _depth + 1, _budget)
+
+        return all(_entry_ok(k, v) for k, v in items)
     if isinstance(value, (list, tuple, set, frozenset)):
         try:
             items = list(value)

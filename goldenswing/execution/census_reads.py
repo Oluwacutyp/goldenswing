@@ -260,13 +260,57 @@ def _exact_int(v):
 #: riding a census reason/detail rendered downstream.
 _SECRET_DRESS_RE = re.compile(
     r"(?i)(?<![a-z0-9])(passphrase|passcode|authcode"
+    r"|recovery[-_ ]?phrase|iban|cvv|otp|totp"
     r"|session[-_ ]?id|seed[-_ ]?(?:phrase|words)"
     r"|wallet[-_ ]?seed|passwords?|passwd|secrets?"
     r"|tokens?|api[-_ ]?key|apikey|credentials?"
     r"|private[-_ ]?key|bearer|cookie|mnemonic"
-    r"|nekot|terces|drowssap)"
+    r"|nekot|terces|drowssap"
+    # Plain-phrase secrets (census12b): recovery phrase /
+    # iban / cvv / otp rode a recorded census detail.
+    r"|recovery[-_ ]?(?:phrase|code)"
+    r"|backup[-_ ]?(?:phrase|code)"
+    r"|one[-_ ]?time[-_ ]?(?:code|password)"
+    r"|verification[-_ ]?code|pin[-_ ]?code"
+    r"|card[-_ ]?number|account[-_ ]?number"
+    r"|iban|cvv|otp)"
     r"((?:[-_][a-z]+)*\s*(?:[:=])\s*\S+"
-    r"|\s+(?:is\s+)?[A-Za-z0-9_+/\-]{8,})")
+    r"|\s+(?:is\s+)?\S+)")
+
+#: Phrase dissent in a census detail/reason (census12b):
+#: "order was not filled" recorded as a premium read.
+_PHRASE_DISSENT_RE = re.compile(
+    r"(?i)\b(?:not|never)\s+(?:filled|placed|taken|"
+    r"executed|submitted|qualified)\b"
+    r"|\bno\s+order\s+was\s+placed\b"
+    r"|\bdo\s+not\s+(?:take|trade)\b"
+    r"|\b(?:broker|order)\s+rejected\b"
+    r"|\bsetup\s+(?:is\s+)?dead\b"
+    r"|\bwe\s+abstained\b|\bfill\s+failed\b")
+
+
+#: Plain-phrase claim/dissent (census12c): a restored
+#: reason/detail stating the roster verdict in words
+#: ("all strategies are shadow", "every family votes",
+#: a number-word count) is a forged decision claim riding
+#: a recorded snapshot, exactly like a voting basis.
+_PHRASE_CLAIM_RE = re.compile(
+    r"(?i)\b(?:all|every|each|no|none)\b[^.]{0,40}?"
+    r"\b(?:playbooks?|strategies|families|family)\b"
+    r"[^.]{0,30}?\b(?:live|shadow|recorded|vote|votes|"
+    r"voting|trade|trading)\b"
+    r"|\b(?:playbooks?|strategies|families)\b[^.]{0,20}?"
+    r"\b(?:are|is)\s+(?:all\s+)?(?:shadow|live|"
+    r"recorded[- ]only)\b"
+    r"|\b(?:one|two|three|four|five|six|seven|eight|"
+    r"nine|ten|eleven|twelve|thirteen|fourteen|fifteen|"
+    r"sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
+    r"forty|fifty|sixty|seventy|eighty|ninety|hundred)"
+    r"(?:[\s-]+(?:and|one|two|three|four|five|six|seven|"
+    r"eight|nine|ten|eleven|twelve|thirteen|fourteen|"
+    r"fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+    r"thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+    r"hundred))*\s+(?:playbooks?|strategies|families)\b")
 
 
 def _clean_str(v, cap=200):
@@ -279,7 +323,9 @@ def _clean_str(v, cap=200):
                        and unicodedata.category(ch) != "Cf"
                        and ch not in "\u034f\u115f\u1160\uffa0"
                        for ch in v) \
-            or _SECRET_DRESS_RE.search(v):
+            or _SECRET_DRESS_RE.search(v) \
+            or _PHRASE_DISSENT_RE.search(v) \
+            or _PHRASE_CLAIM_RE.search(v):
         return None
     return v
 

@@ -173,7 +173,11 @@ _SECRET_WORDS = ("password", "passwd", "apikey", "secret",
                  "token", "t0ken", "bearer", "credential",
                  "cookie", "authorization", "privatekey",
                  "seedphrase", "mnemonic", "passphrase",
-                 "passcode", "otp")
+                 "passcode", "otp",
+                 # Plain-phrase secrets (census12b).
+                 "recoveryphrase", "iban", "cvv",
+                 "recoverycode", "backupcode",
+                 "onetimecode", "cardnumber")
 _SECRET_SHAPE = _re.compile(
     r"(://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|[A-Za-z]:\\\\|\\\\[\w.-]+\\"
@@ -982,6 +986,21 @@ def _census_table(record: dict) -> list[str]:
         reason = _clean_label(census.get("reason"),
                               "unavailable")
         return [f"Wired census evidence: not recorded — {reason}"]
+    # Affix twin beside the recorded snapshot (census12b:
+    # usd_status/premium_discount2) is a second identity
+    # claiming the census — not recorded, as census_reads.
+    from .funnel import _fold_key, _phrase_dissent, _strip_affixes
+    _top_known = {"status", "frame", "bar_ts", "basis",
+                  "reason", "chart_patterns",
+                  "premium_discount", "breaker_blocks",
+                  "mitigation_blocks", "relative_strength",
+                  "candles", "internal_external_structure"}
+    if any(isinstance(k, str) and k not in _top_known
+           and _strip_affixes(_fold_key(k) or "") in {
+               _fold_key(x) for x in _top_known}
+           for k in census):
+        return [("Wired census evidence: not recorded — "
+                 "unavailable")]
 
     def section(key):
         value = census.get(key)
@@ -1027,6 +1046,25 @@ def _census_table(record: dict) -> list[str]:
                       f"({_clean_label(ev_p.get('status'))}) "
                       "this bar")])
     pd_read = section("premium_discount")
+    # Phrase/secret detail or an affix key inside the
+    # section (census12b) is not a recorded premium read.
+    if pd_read and (
+            any(isinstance(k, str) and k not in (
+                "status", "zone", "eq", "range_high",
+                "range_low", "ote_low", "ote_high", "ote_50",
+                "allowed_direction", "detail", "reason")
+                and _strip_affixes(_fold_key(k) or "") in {
+                    _fold_key(x) for x in (
+                        "status", "zone", "eq", "range_high",
+                        "range_low", "ote_low", "ote_high",
+                        "ote_50", "allowed_direction",
+                        "detail", "reason")}
+                for k in pd_read)
+            or (isinstance(pd_read.get("detail"), str)
+                and (_phrase_dissent(pd_read.get("detail"))
+                     or _clean_text(
+                         pd_read.get("detail"), "") == ""))):
+        pd_read = None
     if pd_read and pd_read.get("status") == "recorded" \
             and direction(pd_read.get(
                 "allowed_direction")) is not None:
@@ -1337,7 +1375,17 @@ def _nested_dissent(node, depth=0) -> bool:
     only the canonical layers were read.  Scenario/evidence/
     marker subtrees state their own stances and are skipped;
     every other verdict/result/outcome/status/eligible/ok
-    read must agree with a takeable signal."""
+    read must agree with a takeable signal.  Phrase and
+    affix/currency dress (census12b: "order was not
+    filled" in prose, verdict2/usd_outcome refused,
+    eligible2 False, container/huge dress) is the same
+    dissent — one funnel truth for every surface."""
+    from .funnel import (
+        _dissent_key,
+        _dissent_scalar,
+        _is_dissent_label,
+        _phrase_dissent,
+    )
     if depth > 6:
         return False
     if isinstance(node, dict):
@@ -1346,12 +1394,39 @@ def _nested_dissent(node, depth=0) -> bool:
                 key, str) else ""
             if name in ("competing_scenarios",
                         "rejected_alternatives",
-                        "evidence_items",
+                        "evidence", "evidence_items",
+                        "supporting", "contradictory",
                         "supporting_evidence",
                         "contradictory_evidence",
                         "capability_markers", "census",
+                        "assessment_text",
                         "independent_evidence_groups"):
+                # Weighed evidence states its own stance: a
+                # contradictory item beside a signal is the
+                # judgment record explaining itself, not a
+                # veto (the decision bucket governs).
                 continue
+            if isinstance(value, str) \
+                    and _phrase_dissent(value):
+                return True
+            if _phrase_dissent(key) \
+                    and not _dissent_scalar(value)[0]:
+                return True
+            kind = _dissent_key(key)
+            if kind == "label" and _is_dissent_label(value):
+                return True
+            if kind == "false" \
+                    and _dissent_scalar(value)[0]:
+                return True
+            if kind == "true":
+                is_false, is_true = _dissent_scalar(value)
+                if is_true or (not is_false and (
+                        (isinstance(value, str)
+                         and value.strip())
+                        or (isinstance(
+                            value, (list, tuple, dict))
+                            and len(value) > 0))):
+                    return True
             if name in ("verdict", "result", "outcome",
                         "status", "decision") and isinstance(
                             value, str):
@@ -1366,7 +1441,7 @@ def _nested_dissent(node, depth=0) -> bool:
                 return True
     elif isinstance(node, (list, tuple)):
         return any(_nested_dissent(v, depth + 1)
-                   for v in node[:100])
+                   for v in node[:1000])
     return False
 
 

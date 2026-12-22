@@ -15,6 +15,7 @@ import functools
 import inspect
 import math
 import re
+import sys
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
@@ -78,50 +79,102 @@ _VOCAB_ATTRS = ("_SECRET_KEYS", "_SECRET_RE", "_CONFUSABLES",
                 "_GEOMETRY_SYNONYMS", "_WRAPPER_KEYS")
 
 
-def _vocab_snapshot():
+#: Registry / kill-switch / contextmap vocabularies a
+#: callback may never clear or rebind mid-seam
+#: (census12a): a check body clearing the kill index and
+#: DIMENSIONS approved its own signal and left every
+#: later playbook unkillable and ungated, while identity
+#: read clean.  "exact" entries restore identity and
+#: contents wholesale; "additive" indexes (declared
+#: specs/pins, which legitimately grow) restore removals
+#: and rewrites, and refuse planted entries for the
+#: caller's own identity.
+_REGISTRY_VOCAB_EXACT = (
+    "_SYNONYM_TOKENS", "_SEQUENCE_TOKENS", "_WRAPPER_TOKENS",
+    "_AFFIX_TOKENS", "_CLOCK_TOKENS", "_SMALL_CAPS", "_LEET",
+    "_RESERVED_VOCAB", "_RESERVED_SQUASH",
+    "RESERVED_PLAYBOOK_NAMES", "ROUTES", "KNOWN_TFS",
+    "CLOCK_ROLES", "CHART_STUDIES", "_ROUTE_CLOCKS",
+    "_TF_INDEX", "_NAME_RE", "_LEVEL_RE",
+    "_vocabulary_keys", "_canonical_tokens", "_stem_token",
+    "_known_stems",
+    "_leet_variants", "_leet_squash", "_clean_text",
+    "_phrase_dissent", "_validate_gate_attrs",
+    "_exact_name", "secret_shaped", "_pin_ok_class",
+    "_seam_is_wrapped", "_BY_NAME", "PLAYBOOK_REGISTRY",
+    "PLAYBOOK_NAMES", "MANAGEABLE_NAMES", "ROSTER_SPECS",
+    "NATIVE_SPECS", "VOL_SPECS", "TREND_SPECS",
+    "AUCTION_SPECS", "REVERSION_SPECS", "SESSION_SPECS",
+    "FLOOR_AUTHORITY", "CONNECTED_ORDER_ROUTES",
+    "MANAGEMENT_POLICIES", "POLICY_PARAMS",
+    "MANAGEMENT_HORIZONS", "_DECAY_EXEMPT_ROUTES",
+    "spec_for", "order_route_for", "decay_exempt")
+_REGISTRY_VOCAB_ADDITIVE = (
+    "_DECLARED_VOCAB", "_DECLARED_SQUASH", "_SPEC_PINS",
+    "_VALIDATING_SPECS")
+_KILL_VOCAB_EXACT = (
+    "_KILL_BY_VOCAB", "_KILL_BY_SQUASH", "_KILL_BY_LEET",
+    "ALL_PLAYBOOK_NAMES", "EXECUTE_PLAYBOOK_NAMES",
+    "_kill_names", "_vocabulary_keys", "canonical_token")
+_CONTEXTMAP_VOCAB_EXACT = (
+    "DIMENSIONS", "MIN_CELL_N", "EXCLUDE_MAX_AVG_R",
+    "PROVEN_EDGE_R", "BONUS_TIER_1", "BONUS_TIER_2",
+    "PROVEN_TIER2_EDGE_R")
+
+
+def _module_vocab_snapshot(specs):
+    """Snapshot (module, attr, mode) vocabularies.
+
+    Absence is snapshotted too: planting a forged
+    ``_BY_NAME`` during registry construction is the
+    same mint as rebinding the real one."""
     snap = []
-    modules = [_ss]
-    try:
-        from . import live_band as _lb
-        modules.append(_lb)
-    except BaseException:  # noqa: BLE001,S110 - vocab absent
-        pass
-    for module in modules:
-        for attr in _VOCAB_ATTRS:
-            if hasattr(module, attr):
-                value = getattr(module, attr)
-                # In-place mutation is the same poison as
-                # rebinding (a cleared _CONFUSABLES dict, a
-                # _SECRET_KEYS set emptied): snapshot the
-                # contents of mutable vocabularies too.
-                contents = dict(value) if type(value) is dict \
-                    else set(value) if type(value) is set \
-                    else None
-                snap.append((module, attr, value, contents))
-    for attr in ("_EXACT_NUMBERS", "_EXACT_INTS",
-                 "_TRIGGER_KNOWN_KEYS", "_PINNED_IDENTITY"):
-        if attr in globals():
-            value = globals()[attr]
-            contents = dict(value) if type(value) is dict \
-                else None
-            snap.append((None, attr, value, contents))
+    for module, attr, mode in specs:
+        if module is None:
+            continue
+        present = attr in vars(module)
+        value = vars(module).get(attr)
+        # In-place mutation is the same poison as
+        # rebinding (a cleared _CONFUSABLES dict, a
+        # kill index emptied): snapshot the contents
+        # of mutable vocabularies too.
+        contents = dict(value) if type(value) is dict \
+            else set(value) if type(value) is set else None
+        snap.append((module, attr, present, value,
+                     contents, mode))
     return snap
 
 
-def _vocab_changed_restore(snap) -> bool:
+def _module_vocab_restore(snap, own_keys=(),
+                          own_name=None) -> bool:
     changed = False
-    for module, attr, want, contents in snap:
+    for module, attr, present, want, contents, mode in snap:
         try:
-            current = getattr(module, attr, None) \
-                if module is not None \
-                else globals().get(attr)
-            if current is not want:
+            namespace = vars(module)
+            if not present:
+                if attr in namespace:
+                    changed = True
+                    del namespace[attr]
+                continue
+            if namespace.get(attr) is not want:
                 changed = True
-                if module is not None:
-                    setattr(module, attr, want)
-                else:
-                    globals()[attr] = want
-            if contents is not None and want != contents:
+                namespace[attr] = want
+            if contents is None:
+                continue
+            if mode == "additive" and type(want) is dict:
+                for key, value in contents.items():
+                    if key not in want \
+                            or want[key] is not value:
+                        changed = True
+                        want[key] = value
+                for key in list(want):
+                    if key not in contents and (
+                            key in own_keys
+                            or (own_name is not None
+                                and want[key] == own_name)):
+                        changed = True
+                        del want[key]
+            elif want != contents:
                 changed = True
                 if type(want) in (dict, set):
                     want.clear()
@@ -131,6 +184,51 @@ def _vocab_changed_restore(snap) -> bool:
         except BaseException:  # noqa: BLE001 - restore best effort
             changed = True
     return changed
+
+
+def _vocab_snapshot():
+    specs = []
+    modules = [_ss]
+    try:
+        from . import live_band as _lb
+        modules.append(_lb)
+    except BaseException:  # noqa: BLE001,S110 - vocab absent
+        pass
+    for module in modules:
+        specs.extend((module, attr, "exact")
+                     for attr in _VOCAB_ATTRS
+                     if hasattr(module, attr))
+    specs.extend(
+        (sys.modules[__name__], attr, "exact")
+        for attr in ("_EXACT_NUMBERS", "_EXACT_INTS",
+                     "_TRIGGER_KNOWN_KEYS",
+                     "_PINNED_IDENTITY")
+        if attr in globals())
+    # Only modules already loaded: importing the registry
+    # or kill switch from a playbook seam would cycle,
+    # and an unloaded module has no live vocabulary a
+    # callback could poison for the engine.
+    registry = sys.modules.get(
+        "goldenswing.execution.playbook_registry")
+    if registry is not None:
+        specs.extend((registry, attr, "exact")
+                     for attr in _REGISTRY_VOCAB_EXACT)
+        specs.extend((registry, attr, "additive")
+                     for attr in _REGISTRY_VOCAB_ADDITIVE)
+    kill = sys.modules.get(
+        "goldenswing.execution.mt5_config")
+    if kill is not None:
+        specs.extend((kill, attr, "exact")
+                     for attr in _KILL_VOCAB_EXACT)
+    contextmap = sys.modules.get("goldenswing.contextmap")
+    if contextmap is not None:
+        specs.extend((contextmap, attr, "exact")
+                     for attr in _CONTEXTMAP_VOCAB_EXACT)
+    return _module_vocab_snapshot(specs)
+
+
+def _vocab_changed_restore(snap) -> bool:
+    return _module_vocab_restore(snap)
 
 
 def _plain_copy(value, _seen=frozenset()):

@@ -344,11 +344,23 @@ _SECRET_RE = re.compile(
     # Synonym/plural/reversed labels (census11b):
     # "passphrase=X", "tokens=X", "nekot=X" and
     # "seed words X" leaked verbatim beside a fill.
-    r"|nekot|terces|drowssap)"
+    r"|nekot|terces|drowssap"
+    # Plain-phrase secrets (census12b): recovery phrase /
+    # iban / cvv / otp / one-time code leaked on roster
+    # and reporting text; short numeric values (cvv 987,
+    # otp 123456) are the secret, not prose.
+    r"|recovery[-_ ]?(?:phrase|code)"
+    r"|backup[-_ ]?(?:phrase|code)"
+    r"|one[-_ ]?time[-_ ]?(?:code|password)"
+    r"|verification[-_ ]?code|pin[-_ ]?code"
+    r"|card[-_ ]?number|account[-_ ]?number"
+    r"|iban|cvv|otp)"
     # Assigned dress redacts any value; space dress only a
     # secret-shaped one ("token expired" is prose, not a leak).
+    # Strong short labels redact any assigned/space value.
     r"((?:[-_][a-z]+)*\s*(?:[:=;()\[\]]|%3d|&#61;|\\u003d)\s*\S+"
-    r"|\s+(?:is\s+)?[A-Za-z0-9_+/\-]{8,})"
+    r"|\s+(?:is\s+)?[A-Za-z0-9_+/\-]{8,}"
+    r"|\s+(?:is\s+)?\S+)"
     r"|\b(?:sk-(?:proj-|live-)?|sk_live_|sk_test_"
     r"|ghp_|gho_|github_pat_|glpat-|xox[baprs]-)"
     r"[A-Za-z0-9_-]{8,}"
@@ -358,15 +370,56 @@ _SECRET_RE = re.compile(
     r"|/bot[^/\s]+/")
 
 
+_STRONG_SECRET_LABELS = frozenset({
+    "passphrase", "passcode", "authcode", "iban", "cvv",
+    "otp", "mnemonic", "nekot", "terces", "drowssap"})
+_PHRASE_SECRET_RE = re.compile(
+    r"(?i)\b(recovery|seed|backup)[-_ ]phrase\b"
+    r"\s*(?:is\s+|[:=]\s*)?[^\n.;]+")
+_HONEST_TOKEN_RE = re.compile(
+    r"(?i)\b(token_count|fencing_token)\s*=\s*"
+    r"[A-Za-z0-9]{1,10}\b")
+
+
 def _redact_secrets(text):
     """Secret shapes never ride a funnel record (size9c):
     sizing/margin text is rendered downstream, and a token
-    shape in a reason/evidence/overlay field is not fact."""
+    shape in a reason/evidence/overlay field is not fact.
+    Plain-phrase secrets (census12b) redact their whole
+    phrase tail; honest token_count/fencing_token counts
+    stand (a count is not a credential)."""
     if not isinstance(text, str):
         return text
-    return _SECRET_RE.sub(
-        lambda m: (f"{m.group(1)}=<redacted>"
-                   if m.group(1) else "<redacted>"), text)
+    held = []
+
+    def _hold(m):
+        held.append(m.group(0))
+        return f"\x00{len(held) - 1}\x00"
+
+    text = _HONEST_TOKEN_RE.sub(_hold, text)
+    text = _PHRASE_SECRET_RE.sub(
+        lambda m: f"{m.group(1)} phrase=<redacted>", text)
+
+    def _sub(m):
+        label = m.group(1)
+        if not label:
+            return "<redacted>"
+        tail = m.group(2) or ""
+        core = re.sub(r"[^a-z]", "", label.casefold())
+        assigned = bool(re.search(
+            r"[:=;()\[\]]|%3d|&#61;|\\u003d", tail))
+        value = tail.strip().split()[-1] if tail.strip() \
+            else ""
+        if assigned or core in _STRONG_SECRET_LABELS \
+                or "phrase" in core or "code" in core \
+                or "number" in core or len(value) >= 8:
+            return f"{label}=<redacted>"
+        return m.group(0)
+
+    text = _SECRET_RE.sub(_sub, text)
+    for i, original in enumerate(held):
+        text = text.replace(f"\x00{i}\x00", original)
+    return text
 
 
 #: Sizing/margin fields a decision/overlay may carry as fact,
@@ -757,6 +810,69 @@ def _is_refusal_uncached(v) -> bool:
     return False
 
 
+#: Plain-English phrase dissent (census12b): "order was not
+#: filled" / "broker rejected it" / "do not take this" /
+#: "setup is dead" riding in prose beside an exact fill
+#: minted ordered — the label vocabulary never saw a
+#: sentence.  Negations stand: "not refused", "never
+#: rejected", "setup is not dead" and "broker did not
+#: reject it" name no dissent (the patterns are the
+#: dissenting sentences themselves, never a bare word).
+_PHRASE_DISSENT = (
+    ("not", "filled"), ("never", "filled"),
+    ("not", "placed"), ("never", "placed"),
+    ("not", "taken"), ("never", "taken"),
+    ("not", "executed"), ("never", "executed"),
+    ("not", "submitted"), ("no", "order"),
+    ("no", "fill"), ("zero", "fill"),
+    ("do", "not", "take"), ("dont", "take"),
+    ("never", "take"), ("do", "not", "trade"),
+    ("did", "not", "take"), ("did", "not", "place"),
+    ("did", "not", "fill"), ("did", "not", "execute"),
+    ("cannot", "place"), ("cant", "place"),
+    ("unable", "to", "place"), ("failed", "to", "place"),
+    ("broker", "rejected"), ("order", "rejected"),
+    ("rejected", "by", "broker"),
+    ("rejected", "by", "the", "broker"),
+    ("setup", "is", "dead"), ("setup", "dead"),
+    ("trade", "is", "dead"), ("setup", "is", "invalid"),
+    ("fill", "failed"), ("execution", "failed"),
+    ("order", "failed"), ("placement", "failed"),
+    ("we", "abstained"), ("abstained", "from"),
+    ("not", "qualified"), ("no", "trade"),
+)
+
+
+def _phrase_dissent(value) -> bool:
+    """A plain-English dissenting sentence, or False."""
+    p = _plain(value)
+    if p is None or len(p) > 8192:
+        return False
+    text = unicodedata.normalize("NFKD", p).casefold()
+    text = text.replace("'", "").replace("’", "")
+    # Phrases live inside one sentence/line: tokenizing
+    # across boundaries read "_place_live_order)\nRejected
+    # alternative:" as "order rejected" on an honest card.
+    for segment in re.split(r"[.\n;:!?()\[\]]+", text):
+        tokens = re.findall(r"[a-z]+", segment)
+        token_set = set(tokens)
+        for phrase in _PHRASE_DISSENT:
+            if phrase[0] not in token_set:
+                continue
+            n = len(phrase)
+            for i in range(len(tokens) - n + 1):
+                if tuple(tokens[i:i + n]) == phrase:
+                    # "no order path" / "no trade path"
+                    # discuss routing, not this outcome.
+                    if phrase in (("no", "order"),
+                                  ("no", "trade")) \
+                            and tokens[i + n:i + n + 1] in (
+                                ["path"], ["block"]):
+                        continue
+                    return True
+    return False
+
+
 def terminal_decision(decision: dict | None) -> dict | None:
     """Normalize a decision block to TERMINAL semantics.
 
@@ -898,6 +1014,35 @@ _DISSENT_PROSE_KEYS = _dissent_keys(
     "competing_scenarios", "scenario")
 
 
+#: Currency/index affixes (census12b): usd_outcome,
+#: outcome_xau, verdict2 and gold_verdict beside the exact
+#: verdict blocks are the same verdict slot in dress — a
+#: refused affix twin minted ordered beside the fill.
+#: Honest compounds (session_*, pin_bar, token_count,
+#: fencing_token, sweep_index, planned_targets, margin_*,
+#: currency_*, stop_loss) strip to no dissent base and stand.
+_AFFIX_WORDS = ("xauusd", "usd", "xau", "gold", "goid",
+                "eur",
+                "gbp", "jpy")
+
+
+def _strip_affixes(folded):
+    out = folded
+    for _ in range(4):
+        stripped = out.rstrip("0123456789")
+        for word in _AFFIX_WORDS:
+            if stripped.startswith(word) \
+                    and len(stripped) > len(word):
+                stripped = stripped[len(word):]
+            if stripped.endswith(word) \
+                    and len(stripped) > len(word):
+                stripped = stripped[:-len(word)]
+        if stripped == out:
+            break
+        out = stripped
+    return out
+
+
 def _dissent_key(key):
     # "reasons" (a code list) folds onto "reason" (prose);
     # the raw spelling is the distinction (census11b).
@@ -907,7 +1052,8 @@ def _dissent_key(key):
     folded = _fold_key(key)
     if not folded:
         return None
-    for cand in (folded, folded[::-1]):
+    for cand in (folded, folded[::-1],
+                 _strip_affixes(folded)):
         if cand in _DISSENT_FALSE_KEYS:
             return "false"
         if cand in _DISSENT_TRUE_KEYS:
@@ -921,16 +1067,48 @@ def _dissent_key(key):
     return None
 
 
-def _dissent_scalar(value):
+def _dissent_scalar(value, depth=0):
     """(is_false_dress, is_true_dress) for a scalar value:
     type dress (0 / "false" / Decimal(0) / 1 / "yes") is
-    the boolean it dresses (census11b)."""
+    the boolean it dresses (census11b).  Container dress
+    (census12b: eligible={False}, a generator yielding
+    False) is judged by its elements, bounded — overflow
+    or an exhausted generator is unreadable dissent, never
+    clean eligibility; a huge int is unreadable dress,
+    never a clean boolean either way."""
     if value is False:
         return True, False
     if value is True:
         return False, True
     if isinstance(value, bool):
         return False, False
+    if depth <= 3 and isinstance(
+            value, (set, frozenset, list, tuple)):
+        rows = list(value)[:2001] \
+            if isinstance(value, (set, frozenset)) \
+            else _rows(value)[:2001]
+        if len(rows) > 2000:
+            return True, True
+        pairs = [_dissent_scalar(v, depth + 1) for v in rows]
+        return (any(p[0] for p in pairs),
+                any(p[1] for p in pairs))
+    if depth <= 3 and hasattr(value, "__next__"):
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > 2000:
+                    return True, True
+        except Exception:  # noqa: BLE001 - unreadable
+            return True, True
+        if not rows:
+            return True, True
+        pairs = [_dissent_scalar(v, depth + 1) for v in rows]
+        return (any(p[0] for p in pairs),
+                any(p[1] for p in pairs))
+    if isinstance(value, int) \
+            and abs(int.__int__(value)) > 10 ** 15:
+        return True, True
     num = None
     if isinstance(value, (int, float)):
         num = _num(value)
@@ -940,9 +1118,9 @@ def _dissent_scalar(value):
         try:
             num = float(value)
         except (ValueError, OverflowError):
-            num = None
+            return True, True
         if num is not None and not math.isfinite(num):
-            num = None
+            return True, True
     if num is not None:
         return num == 0, num != 0
     folded = _fold_label(value)
@@ -981,9 +1159,22 @@ def _is_dissent_label(value) -> bool:
         return any(_is_dissent_label(item)
                    for item in _rows(value))
     if isinstance(value, dict):
-        return any(_is_dissent_label(item)
-                   for item in _snap(value).values())
-    if _is_refusal_label(value):
+        # Discussion prose inside a verdict block (rejected
+        # alternatives naming an abstain they rejected) is
+        # not a label dissent (census12b live qm_m5 record).
+        return any(
+            _is_dissent_label(item)
+            for key, item in _snap(value).items()
+            if _dissent_key(key) != "prose"
+            and _fold_key(key) not in (
+                _fold_key("rejected_alternatives"),
+                _fold_key("competing_scenarios"),
+                _fold_key("scenario")))
+    if isinstance(value, int) \
+            and not isinstance(value, bool) \
+            and abs(int.__int__(value)) > 10 ** 15:
+        return True  # huge-int label dress (census12b)
+    if _is_refusal_label(value) or _phrase_dissent(value):
         return True
     folded = _fold_label(value)
     if not folded:
@@ -1022,6 +1213,24 @@ def _refusal_beside_fill(dec: dict) -> bool:
         if isinstance(node, dict):
             for key, value in _snap(node).items():
                 kind = _dissent_key(key)
+                # Plain-phrase dissent (census12b): a
+                # dissenting sentence in prose, under an
+                # unknown key, or as the key itself beside
+                # a fill is the refusal it states.  Rejected
+                # alternatives / scenarios discuss refusals
+                # on honest filled records and stand; a
+                # phrase key denied (False) stands too.
+                _key_fold = _fold_key(key)
+                if _key_fold not in (
+                        _fold_key("rejected_alternatives"),
+                        _fold_key("competing_scenarios"),
+                        _fold_key("scenario")):
+                    if isinstance(value, str) \
+                            and _phrase_dissent(value):
+                        return True
+                    if _phrase_dissent(key) \
+                            and not _dissent_scalar(value)[0]:
+                        return True
                 if kind == "prose" and isinstance(
                         value, str):
                     continue
@@ -1385,8 +1594,10 @@ def _marker_price(v):
 
 
 def _is_roster(v) -> bool:
-    return isinstance(v, (list, tuple)) or (
-        hasattr(v, "__next__") and hasattr(v, "__iter__"))
+    # Producer rows are a list (census12b): a set/generator
+    # roster is container dress judged by iteration order —
+    # census_reads already refuses it, markers must agree.
+    return isinstance(v, (list, tuple))
 
 
 _TF_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
@@ -1452,6 +1663,58 @@ def _census_markers(census: dict) -> dict:
         reason = _clean_text(census.get("reason"), 200) \
             or "census unavailable"
         return {k: f"not_recorded — {reason}" for k in keys}
+    # Affix twins / phrase-secret detail (census12b):
+    # usd_status or premium_discount2 beside the recorded
+    # snapshot, eq_usd/status2 inside a section, or a
+    # dissenting/secret detail sentence is a second
+    # identity claiming the census — census_reads refuses
+    # the whole snapshot, markers must not record it.
+    _top_known = {"status", "frame", "bar_ts", "basis",
+                  "reason", "chart_patterns",
+                  "premium_discount", "breaker_blocks",
+                  "mitigation_blocks", "relative_strength",
+                  "candles"}
+    _sec_known = {
+        "chart_patterns": {"status", "active", "event",
+                           "reason"},
+        "premium_discount": {"status", "zone", "eq",
+                             "range_high", "range_low",
+                             "ote_low", "ote_high", "ote_50",
+                             "allowed_direction", "detail",
+                             "reason"},
+        "breaker_blocks": {"status", "count", "freshest",
+                           "reason"},
+        "mitigation_blocks": {"status", "count",
+                              "freshest", "reason"},
+        "relative_strength": {"status", "frame", "dollar",
+                              "silver", "score", "reason"},
+        "candles": {"status", "engulfing", "taxonomy",
+                    "reason"}}
+
+    def _affix_twin(key, known):
+        if not isinstance(key, str) or key in known:
+            return False
+        folded = _fold_key(key)
+        return bool(folded) and _strip_affixes(folded) in {
+            _fold_key(k) for k in known}
+
+    if any(_affix_twin(k, _top_known) for k in census):
+        return {k: "not_recorded — census unavailable"
+                for k in keys}
+    census = dict(census)
+    for _sec_key, _known in _sec_known.items():
+        _sec = census.get(_sec_key)
+        if not isinstance(_sec, dict):
+            continue
+        _detail = _snap(_sec).get("detail")
+        if any(_affix_twin(k, _known) for k in _snap(_sec)) \
+                or (isinstance(_detail, str) and (
+                    _phrase_dissent(_detail)
+                    or _redact_secrets(_detail) != _detail)):
+            census[_sec_key] = {
+                "status": "unavailable",
+                "reason": f"{_sec_key} produced no usable "
+                          "read"}
     out: dict[str, str] = {}
     candles, candles_why = _census_section(census, "candles")
     if candles is None:
@@ -1821,9 +2084,12 @@ def assessment_block(*, outcome: str,
         # String / dict-item / nested-list evidence dress
         # (census11b): a bare-string dissent, an
         # {"item": ...} row and a nested list were dropped
-        # whole, erasing the contradiction.
+        # whole, erasing the contradiction.  Set/generator
+        # dress (census12b) flattens bounded the same way;
+        # overflow carries a sentinel so unreadable dissent
+        # fails closed instead of truncating away.
         if depth > 3:
-            return []
+            return ["\x00overflow"]
         if isinstance(value, str):
             return [value]
         if isinstance(value, dict):
@@ -1832,10 +2098,17 @@ def assessment_block(*, outcome: str,
                 if isinstance(snap.get(key), str):
                     return [snap[key]]
             return []
+        if isinstance(value, (set, frozenset)):
+            rows = sorted(value, key=repr)
+            if len(rows) > 10000:
+                return ["\x00overflow"]
+        else:
+            rows = _rows(value)
         out = []
-        for item in _rows(value):
+        for item in rows:
             out.extend(_flat_texts(item, depth + 1))
             if len(out) > 10000:
+                out.append("\x00overflow")
                 break
         return out
 
@@ -1883,6 +2156,14 @@ def assessment_block(*, outcome: str,
                 _collect(value, depth + 1)
 
     _collect(ev)
+    # Overflow sentinel (census12b) survives the collect cap:
+    # unreadable dissent cancels the supporting claim.
+    _contra_overflow = "\x00overflow" in contra_raw or \
+        len(contra_raw) >= 10000
+    contra_raw = [t for t in contra_raw
+                  if t != "\x00overflow"]
+    support_raw = [t for t in support_raw
+                   if t != "\x00overflow"]
     contradictory = _texts(contra_raw)
     # Truncation never hides dissent (census10b): the
     # rendered list caps at 100, but the dissent identity
@@ -1893,8 +2174,9 @@ def assessment_block(*, outcome: str,
         text = _clean_text(text, 1000)
         if text is not None:
             contra_folds |= _ident(text)
-    supporting = [t for t in _texts(support_raw)
-                  if not _ident(t) & contra_folds]
+    supporting = [] if _contra_overflow else [
+        t for t in _texts(support_raw)
+        if not _ident(t) & contra_folds]
     present = set()
     for t in supporting + contradictory:
         present |= _ident(t)
@@ -2167,6 +2449,17 @@ def classify_reason(reason: str) -> str:
     # Synonym prose (census11b): plain-English refusal
     # phrases classified gate.location — a solvency /
     # friction / floor death named as a location fact.
+    # Plain-phrase dissent (census12b) names its class:
+    # a dead setup, a do-not-take, an unfilled order.
+    if hit("setup is dead", "setup dead", "trade is dead"):
+        return "path.invalidated"
+    if hit("do not take", "did not take", "not taken",
+           "trade was not taken"):
+        return "judgment.abstain"
+    if hit("order was not filled", "not filled",
+           "no order was placed", "order not placed",
+           "did not place", "fill failed"):
+        return "order.broker_rejected"
     if hit("judgment abstain", "judgment abstained",
            "abstain", "abstained"):
         return "judgment.abstain"

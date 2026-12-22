@@ -34,12 +34,14 @@ import abc
 import codecs
 import copy
 import re
+import sys
 import threading
 import unicodedata
 import weakref
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from .. import contextmap as _contextmap
 from ..contextmap import BONUS_TIER_2, DIMENSIONS, HuntingGround
 from ..playbooks import (
     AbcdLooseBiasPlaybook,
@@ -183,7 +185,18 @@ from ..playbooks import (
     VwapHierM1Playbook,
     WilliamsHierM1Playbook,
 )
-from ..playbooks.base import _pin_ok_class, _seam_is_wrapped
+from ..playbooks import signal_sanity as _signal_sanity
+from ..playbooks.base import (
+    _CONTEXTMAP_VOCAB_EXACT,
+    _KILL_VOCAB_EXACT,
+    _REGISTRY_VOCAB_ADDITIVE,
+    _REGISTRY_VOCAB_EXACT,
+    _VOCAB_ATTRS,
+    _module_vocab_restore,
+    _module_vocab_snapshot,
+    _pin_ok_class,
+    _seam_is_wrapped,
+)
 from ..playbooks.signal_sanity import secret_shaped
 
 #: Route: evaluated inside the H1-clocked signal path (the roster).
@@ -314,7 +327,7 @@ _LEVEL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 #: The "_native" suffix is refused in PlaybookSpec for the
 #: same reason (it is the native order-route namespace).
 RESERVED_PLAYBOOK_NAMES: frozenset = frozenset(
-    {"hot_scalp", "arrival_zone",
+    {"hot_scalp", "arrival_zone", "arrival", "scalp",
      # Connected order-route LABELS, management policy ids
      # and trigger kinds are journal namespaces too: a
      # playbook named e.g. "resting_limit" shadows the
@@ -488,9 +501,57 @@ _SEQUENCE_TOKENS = {
 _WRAPPER_TOKENS = frozenset({
     "the", "a", "an", "playbook", "strategy", "setup",
     "system", "method"})
+#: Affix/currency twins (census12a): usd_qm_m5 /
+#: qm_m5_xau / gold_qm_m5 / qm_m5_2 / qm_m5_v2 /
+#: qm_m5_copy declared as second census entries and
+#: killed nothing — an instrument or copy/index affix
+#: distinguishes no shape on a single-instrument desk.
+#: Pure index tokens (2, v2) drop the same way; a clock
+#: token wearing an index digit (qm_m52) folds to its
+#: clock in _stem_token, and an alphabetic token wearing
+#: one (sweep_reversal2, entry2) folds to its stem.
+_AFFIX_TOKENS = frozenset({
+    "usd", "eur", "gbp", "jpy", "chf", "aud", "cad",
+    "nzd", "xau", "xag", "xauusd", "xagusd", "gold",
+    "copy", "clone", "alt"})
+_CLOCK_TOKEN_RE = re.compile(
+    r"(m1|m3|m5|m15|m30|h1|h2|h4|d1|w1|mn1)[0-9]+")
+_INDEX_TOKEN_RE = re.compile(r"v[0-9]+")
+_DIGIT_STEM_RE = re.compile(r"([a-z]{3,})[0-9]+")
 
 
-def _stem_token(token: str) -> str:
+_CLOCK_TOKENS = frozenset({
+    "m1", "m3", "m5", "m15", "m30", "h1", "h2", "h4",
+    "d1", "w1", "mn1"})
+
+
+def _known_stems() -> frozenset:
+    stems = set(_SYNONYM_TOKENS) \
+        | set(_SYNONYM_TOKENS.values()) \
+        | {t for n in RESERVED_PLAYBOOK_NAMES
+           for t in n.split("_")}
+    declared = globals().get("_DECLARED_VOCAB") or {}
+    stems |= {t for n in set(declared.values())
+              for t in n.split("_")}
+    return frozenset(stems)
+
+
+def _stem_token(token: str, last: bool = False) -> str:
+    if token in _CLOCK_TOKENS:
+        return token
+    clock = _CLOCK_TOKEN_RE.fullmatch(token)
+    if clock:
+        return clock.group(1)
+    # A declared synonym wearing digits (version1 -> v1)
+    # is that synonym, not its digit stem (version).  A
+    # digit stem folds only as the final token
+    # (sweep_reversal2, entry2) or over a known stem —
+    # census11_new_shape is not census10_new_shape.
+    if token not in _SYNONYM_TOKENS:
+        stem = _DIGIT_STEM_RE.fullmatch(token)
+        if stem and (last
+                     or stem.group(1) in _known_stems()):
+            token = stem.group(1)
     token = _SYNONYM_TOKENS.get(token, token)
     if len(token) > 6 and token.endswith("ing"):
         token = token[:-3]
@@ -520,8 +581,13 @@ def _canonical_tokens(raw: list) -> list:
         else:
             folded.append(raw[i])
             i += 1
-    return [t for t in (_stem_token(t) for t in folded)
-            if t not in _WRAPPER_TOKENS]
+    return [t for t in (
+        _stem_token(t, last=i == len(folded) - 1)
+        for i, t in enumerate(folded))
+            if t not in _WRAPPER_TOKENS
+            and t not in _AFFIX_TOKENS
+            and not t.isdigit()
+            and not _INDEX_TOKEN_RE.fullmatch(t)]
 
 
 def _vocabulary_keys(name) -> frozenset:
@@ -544,7 +610,9 @@ def _vocabulary_keys(name) -> frozenset:
     # Both readings claim identity: order_block is ob
     # (sequence) and limit_block (order synonym) — folding
     # only the sequence erased the older twin.
-    plain = [t for t in (_stem_token(t) for t in raw)
+    plain = [t for t in (
+        _stem_token(t, last=i == len(raw) - 1)
+        for i, t in enumerate(raw))
              if t not in _WRAPPER_TOKENS]
     return frozenset({
         folded,
@@ -573,19 +641,93 @@ _DECLARED_VOCAB: dict = {}
 _DECLARED_LOCK = threading.Lock()
 
 
+#: Plain-English phrase dissent (census12a): a live spec
+#: whose own prose says "this playbook is disabled" /
+#: "shadow only" / "do not route" is two truths about one
+#: playbook — the census counts it live and executing
+#: while its declaration says it must not trade.
+#: Negations stand: "not disabled" / "not shadow only"
+#: stays live, and honest shadow-probe prose carries no
+#: dissent phrase.
+_DISSENT_PHRASES = (
+    ("shadow", "only"), ("do", "not", "route"),
+    ("do", "not", "trade"), ("do", "not", "place"),
+    ("do", "not", "execute"), ("not", "allowed", "to",
+                               "trade"),
+    ("not", "allowed", "to", "route"),
+    ("is", "disabled"), ("playbook", "disabled"),
+    ("disabled", "playbook"), ("trading", "disabled"),
+    ("is", "not", "live"), ("never", "trade"),
+    ("never", "route"))
+_NEGATORS = frozenset({"not", "never", "no"})
+
+
+def _phrase_dissent(text) -> bool:
+    if type(text) is not str:
+        return False
+    words = re.findall(
+        r"[a-z0-9]+",
+        text.casefold().replace("n't", " not"))
+    if " ".join(words) in ("disabled", "shadow", "off",
+                           "killed", "halted"):
+        return True
+    for phrase in _DISSENT_PHRASES:
+        width = len(phrase)
+        for i in range(len(words) - width + 1):
+            if tuple(words[i:i + width]) != phrase:
+                continue
+            # A negated phrase is the opposite assertion
+            # ("not shadow only"); phrases carrying their
+            # own "not" are dissent as written.
+            if phrase[0] not in _NEGATORS and any(
+                    w in _NEGATORS
+                    for w in words[max(0, i - 3):i]):
+                continue
+            return True
+    return False
+
+
 def _clean_text(value, *, limit: int) -> bool:
     """Declared prose: exact text, bounded, no control chars
     (descriptions/premises are journalled and messaged
     verbatim — a newline/control sequence injects fake
     journal lines, and a credential wearing synonym /
     plural / compound / encoded dress leaks whole,
-    census10a)."""
+    census10a).  Phrase dissent beside the live flag is
+    refused the same way (census12a)."""
     return type(value) is str and bool(value.strip()) \
         and len(value) <= limit \
         and not secret_shaped(value) \
+        and not _phrase_dissent(value) \
         and all(32 <= ord(ch) != 127
                 and unicodedata.category(ch) not in
                 ("Cc", "Cf", "Zl", "Zp") for ch in value)
+
+
+def _flatten_bounded(value, cap: int):
+    """Container dress flattened bounded (census12a):
+    set/frozenset/generator declarations judged by
+    iteration order, or a generator exhausted by its
+    first reader, are not declarations.  Exact
+    containers and iterators flatten to a list; past
+    the cap, or on an unreadable iterator, None —
+    the caller refuses, never truncates.  Subclasses
+    stay junk: a list subclass whose __iter__ raises
+    crashed construction instead of refusing it."""
+    if type(value) in (list, tuple, set, frozenset):
+        return list(value) if len(value) <= cap else None
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        out = []
+        try:
+            for item in value:
+                out.append(item)
+                if len(out) > cap:
+                    return None
+        except Exception:  # noqa: BLE001 - unreadable dress
+            return None
+        return out
+    return None
 
 
 def _hunting_cell_ok(cell) -> bool:
@@ -705,6 +847,29 @@ _SPEC_PINS: dict = {}
 #: pinned spec or one being validated; an unpinned object
 #: wearing a forged __dict__ answers nothing.
 _VALIDATING_SPECS: dict = {}
+
+
+def _declaration_vocab_snapshot():
+    """Every vocabulary a declaration reads (census12a):
+    this module's exact/additive indexes, the contextmap
+    dimensions, the secret scanner's keys, and the kill
+    index when the config module is already loaded."""
+    own = sys.modules[__name__]
+    specs = [(own, attr, "exact")
+             for attr in _REGISTRY_VOCAB_EXACT]
+    specs.extend((own, attr, "additive")
+                 for attr in _REGISTRY_VOCAB_ADDITIVE)
+    specs.extend((_contextmap, attr, "exact")
+                 for attr in _CONTEXTMAP_VOCAB_EXACT)
+    specs.extend((_signal_sanity, attr, "exact")
+                 for attr in _VOCAB_ATTRS
+                 if hasattr(_signal_sanity, attr))
+    kill = sys.modules.get(
+        "goldenswing.execution.mt5_config")
+    if kill is not None:
+        specs.extend((kill, attr, "exact")
+                     for attr in _KILL_VOCAB_EXACT)
+    return _module_vocab_snapshot(specs)
 
 
 def _register_spec_pin(spec) -> None:
@@ -952,6 +1117,15 @@ class PlaybookSpec:
         string, or a str subclass respelling a name, is a
         forged identity, not a declaration.
         """
+        # Vocabulary authority (census12a): construction
+        # runs the playbook's __init__, and a body clearing
+        # the synonym/declared vocabularies (or planting a
+        # fake declared entry for its own twin keys, or
+        # rebinding a helper / the registry itself) minted
+        # the twin the checks below exist to refuse.
+        # Snapshot every vocabulary the declaration reads;
+        # restore and refuse on any change.
+        vocab_snap = _declaration_vocab_snapshot()
         if type(self) is not PlaybookSpec:
             # A spec subclass with a flipping route/name
             # property registers one route and executes
@@ -1121,8 +1295,18 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: flip_premise must be bounded "
                 f"single-line text")
-        studies = self.chart_studies
-        if type(studies) in (list, tuple):
+        unordered = type(self.chart_studies) in (
+            set, frozenset) or hasattr(
+                self.chart_studies, "__next__")
+        studies = _flatten_bounded(self.chart_studies, 64)
+        if studies is not None:
+            # Deterministic order: a set/generator
+            # declaration is the same declaration in any
+            # iteration order; a declared tuple's order
+            # is the declaration and stands.
+            if unordered and all(
+                    type(x) is str for x in studies):
+                studies = sorted(studies)
             studies = tuple(studies)
             object.__setattr__(self, "chart_studies", studies)
         if type(studies) is not tuple or len(studies) > 64 \
@@ -1137,13 +1321,18 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: chart_studies must be a tuple of "
                 f"study names")
-        clocks = self.clocks
-        if type(clocks) in (list, tuple):
-            # Exact containers only: a list subclass whose
-            # __iter__ raises crashed spec construction with a
-            # RuntimeError instead of refusing the declaration.
-            clocks = tuple(tuple(pair) if type(pair) in (list, tuple)
-                           else pair for pair in clocks)
+        unordered = type(self.clocks) in (
+            set, frozenset) or hasattr(self.clocks, "__next__")
+        clocks = _flatten_bounded(self.clocks, 16)
+        if clocks is not None:
+            clocks = [tuple(pair) if type(pair) in (list, tuple)
+                      else pair for pair in clocks]
+            if unordered and all(
+                    type(pair) is tuple and len(pair) == 2
+                    and type(pair[0]) is str
+                    for pair in clocks):
+                clocks = sorted(clocks)
+            clocks = tuple(clocks)
             object.__setattr__(self, "clocks", clocks)
         if type(clocks) is not tuple or any(
                 type(pair) is not tuple or len(pair) != 2
@@ -1286,6 +1475,15 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: construction restamped the "
                 f"pinned identity/seams")
+        if _module_vocab_restore(
+                vocab_snap,
+                own_keys=(_vocabulary_keys(self.name)
+                          | set(_leet_variants(self.name))
+                          | {id(self)}),
+                own_name=self.name):
+            raise ValueError(
+                f"{self.name}: construction rewrote the "
+                f"registry vocabularies")
         # A registered name redeclared with different facts
         # (census10a) is the pickle forge through the front
         # door: constructor / dataclasses.replace rerouting

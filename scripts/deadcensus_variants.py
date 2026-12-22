@@ -433,6 +433,11 @@ def _dedupe_rows(rows):
     direction respellings fold; a NaN stop/price row is junk
     and never counted at all."""
     seen, out = [], []
+    if isinstance(rows, (set, frozenset)):
+        # Set dress (census12c): order is not evidence;
+        # sort so which duplicate spelling survives is
+        # deterministic, never hash-order judged.
+        rows = sorted(rows, key=repr)
     for row in rows or []:
         if not isinstance(row, (list, tuple)) or len(row) < 4:
             continue
@@ -497,10 +502,13 @@ def _report_errors(out):
                     for k, v in funnel.items())):
             errors.append(f"{shape}: funnel not counts")
         producer = entry.get("_producer")
+        # Producer allowlist (census12c): the producer
+        # writes cands/gated/present only; currency-affix
+        # twins (usd_votes, votes_xau, gated_usd, count2)
+        # minted counters / bypassed the gated check.
         if producer is not None and (
                 type(producer) is not dict or any(
-                    type(k) is not str
-                    or not k.replace("_", "").isalpha()
+                    k not in ("cands", "gated", "present")
                     or not (type(v) is bool
                             or (type(v) is int
                                 and 0 <= v <= 10 ** 7))
@@ -560,8 +568,10 @@ def _report_errors(out):
                         "past setups")
                 continue
             def _ok(v, cap=1e6):
+                # Huge-int dress (census12c):
+                # isfinite(10**400) raised, not refused.
                 return type(v) in (int, float) \
-                    and _isfinite(v) and abs(v) <= cap
+                    and abs(v) <= cap and _isfinite(v)
             if not (_ok(exp) and _ok(total, 1e9)):
                 errors.append(
                     f"{shape}/{variant}: expectancy/total not "
@@ -579,6 +589,7 @@ def _report_errors(out):
             def _precise(v, places):
                 return v is None or (
                     type(v) in (int, float)
+                    and abs(v) <= 1e12
                     and abs(v - round(v, places)) <= 1e-9)
             if not (_precise(exp, 4) and _precise(total, 2)
                     and _precise(row.get("h1"), 4)

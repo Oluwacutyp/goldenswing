@@ -75,6 +75,7 @@ _SECRET_SHAPED_RE = re.compile(
     r"Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}"
     r"|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|(?:seed|recovery)[_\- ]?phrase\s+\S+"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
@@ -756,6 +757,7 @@ _SECRET_COMPOUNDS = (
     "authvalue", "authdata", "pwdvalue", "otpvalue",
     "jwtvalue", "hmacvalue", "pinvalue", "seedvalue",
     "securityanswer", "recoverywords", "backupphrase",
+    "recoveryphrase",
     "keychain", "truststore", "dotenv", "nekot",
 )
 _SECRET_HOMOGLYPHS = str.maketrans({
@@ -788,12 +790,13 @@ _SECRET_PLACEHOLDER = (
     r"[\"']?(?![A-Za-z0-9])")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:passphrase|passcode|password|"
-    r"passwd|pwd|hmac|mnemonic|seed[_\- ]?phrase|otp|totp|"
+    r"passwd|pwd|hmac|mnemonic|seed[_\- ]?phrase|"
+    r"recovery[_\- ]?phrase|iban|cvv|otp|totp|"
     r"jwt|bearer|cookie|credentials?|authorization|"
     r"private[_\- ]?key|api[_\- ]?key|master[_\- ]?key|"
     r"signing[_\- ]?key|secret[_\- ]?key|access[_\- ]?code|"
     r"backup[_\- ]?code|recovery[_\- ]?code|authcode|"
-    r"keystore|token|secret)"
+    r"keystore|(?<!fencing_)token|secret)"
     r"\s*(?:[:=]|\b(?:is|was|are|were)\b\s*:?)\s*"
     r"(?:" + _SECRET_PLACEHOLDER
     + r"\s+(?=\S*\d)[A-Za-z0-9_\-]{12,}"
@@ -811,6 +814,7 @@ _SECRET_TEXT_RE = re.compile(
     r"|xox[baprs]-[A-Za-z0-9-]{8,}"
     r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
     r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b"
+    r"|(?:seed|recovery)[_\- ]?phrase\s+\S+"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
@@ -924,6 +928,10 @@ def secret_bearing(value) -> bool:
             if dict.__len__(node) > 100000:
                 return True
             for key, sub in dict.items(node):
+                if isinstance(key, str) and type(key) is not str:
+                    # Str-subclass key (census12c): stored
+                    # spelling, not a lying __str__.
+                    key = str.__str__(key)
                 # Exemptions (battery77): a secret key carrying
                 # only the redaction placeholder carries no
                 # material; SetupStore's claim fencing_token is
@@ -942,15 +950,28 @@ def secret_bearing(value) -> bool:
                                  and 0 <= sub <= 10 ** 12):
                     return True
                 stack.append(sub)
-        elif isinstance(node, (list, tuple)):
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            # Set dress (census12c): a secret in a set
+            # persisted verbatim, unscanned.
             if id(node) in seen:
                 continue
             seen.add(id(node))
-            items = list.__getitem__(node, slice(100000)) \
-                if isinstance(node, list) else \
-                list(tuple.__getitem__(node, slice(100000)))
+            if isinstance(node, (set, frozenset)):
+                items = list(node)[:100000]
+                if len(node) > 100000:
+                    return True
+            else:
+                items = list.__getitem__(node, slice(100000)) \
+                    if isinstance(node, list) else \
+                    list(tuple.__getitem__(
+                        node, slice(100000)))
             stack.extend(items)
-        elif type(node) is str and _SECRET_TEXT_RE.search(node):
+        elif hasattr(node, "__next__"):
+            # Generator dress (census12c): cannot scan
+            # without consuming it — fail closed.
+            return True
+        elif isinstance(node, str) and _SECRET_TEXT_RE.search(
+                str.__str__(node)):
             return True
     return False
 

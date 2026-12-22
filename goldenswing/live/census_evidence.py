@@ -166,9 +166,27 @@ _SECRET_DRESS_RE = re.compile(
     r"|wallet[-_ ]?seed|passwords?|passwd|secrets?"
     r"|tokens?|api[-_ ]?key|apikey|credentials?"
     r"|private[-_ ]?key|bearer|cookie|mnemonic"
-    r"|nekot|terces|drowssap)"
+    r"|nekot|terces|drowssap"
+    # Plain-phrase secrets (census12b): recovery phrase /
+    # iban / cvv / otp rode a detector detail.
+    r"|recovery[-_ ]?(?:phrase|code)"
+    r"|backup[-_ ]?(?:phrase|code)"
+    r"|one[-_ ]?time[-_ ]?(?:code|password)"
+    r"|verification[-_ ]?code|pin[-_ ]?code"
+    r"|card[-_ ]?number|account[-_ ]?number"
+    r"|iban|cvv|otp)"
     r"((?:[-_][a-z]+)*\s*(?:[:=])\s*\S+"
-    r"|\s+(?:is\s+)?[A-Za-z0-9_+/\-]{8,})")
+    r"|\s+(?:is\s+)?\S+)")
+
+#: Phrase dissent in a detector detail (census12b).
+_PHRASE_DISSENT_RE = re.compile(
+    r"(?i)\b(?:not|never)\s+(?:filled|placed|taken|"
+    r"executed|submitted|qualified)\b"
+    r"|\bno\s+order\s+was\s+placed\b"
+    r"|\bdo\s+not\s+(?:take|trade)\b"
+    r"|\b(?:broker|order)\s+rejected\b"
+    r"|\bsetup\s+(?:is\s+)?dead\b"
+    r"|\bwe\s+abstained\b|\bfill\s+failed\b")
 
 
 def _str_or_none(v):
@@ -181,7 +199,8 @@ def _str_or_none(v):
             ch.isprintable()
             and unicodedata.category(ch) != "Cf"
             and ch not in "\u034f\u115f\u1160\uffa0"
-            for ch in v) or _SECRET_DRESS_RE.search(v):
+            for ch in v) or _SECRET_DRESS_RE.search(v) \
+            or _PHRASE_DISSENT_RE.search(v):
         return None
     return v
 
@@ -678,7 +697,9 @@ def _taxonomy(frame):
         detect_named_patterns(frame, window=_TAXONOMY_WINDOW),
         512)
     if hits is None:
-        return []
+        # Set/junk container dress (census12b): unavailable,
+        # never a recorded "no patterns" dropping dissent.
+        return None
     if len(hits) > 512:
         return None
     out, seen, claimed = [], set(), 0
@@ -738,6 +759,42 @@ def _taxonomy(frame):
     return out
 
 
+#: Vocabularies/helpers a detector callback must not
+#: rebind for its siblings (census12b): clearing the
+#: taxonomy directions or swapping the detector forged a
+#: recorded junk pattern in the next section.
+_VOCAB_NAMES = (
+    "_TAXONOMY_DIRECTIONS", "_KNOWN_TFS", "_SECRET_DRESS_RE",
+    "_PHRASE_DISSENT_RE", "detect_named_patterns",
+    "_has_engulfing", "_sound_frame", "_section",
+    "_str_or_none", "_num", "_exact_int", "_materialize",
+    "_taxonomy", "_unavailable", "_plain_dict",
+    "chart_patterns_snapshot", "premium_discount_snapshot",
+    "blocks_snapshot", "relative_strength_snapshot",
+    "candles_snapshot", "MarketReader")
+_LIVE_DETECTORS = ("premium_discount", "breaker_blocks",
+                   "mitigation_blocks")
+
+
+def _vocab_snapshot():
+    snap = {name: globals().get(name) for name in _VOCAB_NAMES}
+    snap["__live__"] = {
+        name: getattr(_live_patterns, name, None)
+        for name in _LIVE_DETECTORS}
+    snap["__feat__"] = getattr(_feat_patterns, "compute", None)
+    snap["__rs__"] = getattr(_relstrength, "compute", None)
+    return snap
+
+
+def _vocab_restore(snap):
+    for name in _VOCAB_NAMES:
+        globals()[name] = snap[name]
+    for name, value in snap["__live__"].items():
+        setattr(_live_patterns, name, value)
+    _feat_patterns.compute = snap["__feat__"]
+    _relstrength.compute = snap["__rs__"]
+
+
 def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
                     h1_frame: pd.DataFrame | None = None,
                     dxy_frame: pd.DataFrame | None = None,
@@ -761,8 +818,20 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
     # callback mutating the shared frame's index to 2099
     # poisoned every sibling section while bar_ts kept the
     # honest stamp — recorded evidence from a future frame.
+    _vocab = _vocab_snapshot()
+
+    def _guarded(fn, *args):
+        # Snapshot/restore (census12b): a detector callback
+        # rebinding vocabularies/helpers is judged and
+        # left exactly as found, sibling sections clean.
+        try:
+            return fn(*args)
+        finally:
+            _vocab_restore(_vocab)
+
     try:
-        breakers, mitigation = blocks_snapshot(frame.copy())
+        breakers, mitigation = _guarded(
+            blocks_snapshot, frame.copy())
     except Exception as exc:  # noqa: BLE001 — section fails alone
         un = _unavailable(
             f"detector failed ({_exc_name(exc)})")
@@ -787,18 +856,20 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
                  "time; recorded evidence only — no census "
                  "family carries decision weight "
                  "(execution/census_reads.py, measured)",
-        "chart_patterns": _section(
-            chart_patterns_snapshot, frame.copy(),
+        "chart_patterns": _guarded(
+            _section, chart_patterns_snapshot, frame.copy(),
             dataclasses.replace(cfg)),
-        "premium_discount": _section(
-            premium_discount_snapshot, frame.copy()),
+        "premium_discount": _guarded(
+            _section, premium_discount_snapshot,
+            frame.copy()),
         "breaker_blocks": breakers,
         "mitigation_blocks": mitigation,
-        "relative_strength": _section(
-            relative_strength_snapshot,
+        "relative_strength": _guarded(
+            _section, relative_strength_snapshot,
             _peer(h1_frame), _peer(dxy_frame),
             dataclasses.replace(cfg)),
-        "candles": _section(candles_snapshot, frame.copy())}
+        "candles": _guarded(
+            _section, candles_snapshot, frame.copy())}
 
 
 def census_unavailable(reason: str) -> dict:

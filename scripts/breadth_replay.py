@@ -49,13 +49,16 @@ def _json_safe(obj, _seen=None, _depth=0):
             "float64", "float32", "int64", "int32"):
         v = obj.item()
         return _json_safe(v, _seen, _depth + 1)
-    if type(obj) is dict:
+    if isinstance(obj, dict):
+        # Container dress (census12c): a dict subclass
+        # flattened via dict.items (stored pairs only,
+        # no lying callback), never dropped to None.
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
         _seen.add(id(obj))
         out = {}
-        for k, v in obj.items():
+        for k, v in dict.items(obj):
             # Split dress (census11c): {"sk-": "proj-..."}
             # joins to the secret across the pair.
             if type(k) is str and type(v) is str \
@@ -67,23 +70,55 @@ def _json_safe(obj, _seen=None, _depth=0):
             if key is not None and _secret_shaped(key):
                 # A secret-shaped KEY leaks exactly like a
                 # value (census10c): row names are JSON keys.
+                # Its value is the credential (census12c):
+                # redacting only the key left it verbatim.
                 key = "[redacted]"
+                v = "[redacted]"
             if key is None or key in out:
+                continue
+            if key == "fencing_token" and type(v) is not int:
+                # Exact-int counter only (census12c); a
+                # string fencing_token is a credential.
+                out[key] = "[redacted]"
                 continue
             out[key] = _json_safe(v, _seen, _depth + 1)
         _seen.discard(id(obj))
         return out
-    if type(obj) in (list, tuple):
+    if isinstance(obj, (list, tuple, set, frozenset)) \
+            or hasattr(obj, "__next__"):
+        # Generator/set dress (census12c): flatten
+        # bounded, overflow fail-closed with a marker —
+        # dissent in a set/generator was dropped to None.
+        # Sets sort by repr: order is not evidence.
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
         _seen.add(id(obj))
-        out = [_json_safe(v, _seen, _depth + 1) for v in obj]
+        if isinstance(obj, (set, frozenset)):
+            items = sorted(obj, key=repr)
+            overflow = len(items) > 10000
+            items = items[:10000]
+        elif hasattr(obj, "__next__") and not isinstance(
+                obj, (list, tuple)):
+            items, overflow = [], False
+            for v in obj:
+                if len(items) >= 10000:
+                    overflow = True
+                    break
+                items.append(v)
+        else:
+            items = list(obj)[:10000]
+            overflow = len(obj) > 10000
+        out = [_json_safe(v, _seen, _depth + 1)
+               for v in items]
+        if overflow:
+            out.append("[redacted]")
         # Split dress across neighbouring strings.
-        for i in range(len(obj) - 1):
-            if type(obj[i]) is str \
-                    and type(obj[i + 1]) is str \
-                    and _secret_shaped(obj[i] + obj[i + 1]):
+        for i in range(len(items) - 1):
+            if type(items[i]) is str \
+                    and type(items[i + 1]) is str \
+                    and _secret_shaped(
+                        items[i] + items[i + 1]):
                 out[i] = out[i + 1] = "[redacted]"
         _seen.discard(id(obj))
         return out
@@ -91,7 +126,9 @@ def _json_safe(obj, _seen=None, _depth=0):
 
 
 _SECRET_SHAPE = re.compile(
-    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|"
+    r"(?i)(pass\s*word|passwd|passcode|"
+    r"(?:recovery|seed)[ _-]?phrase|\biban\b|\bcvv\b|"
+    r"\botp\b|\btotp\b|api[ _-]?key|secret|token|"
     r"bearer|credential|cookie|authorization"
     # Compound/underscore/dotted dress (census10c):
     # "xsk-proj-...", "sk_proj_...", "sk.proj...." carry
@@ -186,7 +223,18 @@ def _secret_fold(text):
             *_decoded_tokens(text))
 
 
+_HONEST_KEY_RE = re.compile(
+    r"(?i)^(?:token_count|fencing_token|session_[a-z]+|"
+    r"pin_bar|sweep_index|planned_targets|margin_[a-z]+|"
+    r"currency_[a-z]+|stop_loss)(?:\s*[:=]\s*\d+)?$")
+
+
 def _secret_shaped(text):
+    # Honest vocabulary (census12c): token_count /
+    # fencing_token / session_* counters are not
+    # credentials and must not be redacted.
+    if _HONEST_KEY_RE.fullmatch(text.strip()):
+        return False
     if any(_SECRET_SHAPE.search(variant)
            for variant in (text,) + _secret_fold(text)):
         return True
@@ -235,8 +283,10 @@ def _row_sound(s):
             and n1 + n2 == n and n <= 10 ** 7):
         return False
     def fin(v, cap):
-        return type(v) in (int, float) and math.isfinite(v) \
-            and abs(v) <= cap
+        # Huge-int dress (census12c): isfinite(10**400)
+        # raised OverflowError instead of refusing.
+        return type(v) in (int, float) and abs(v) <= cap \
+            and math.isfinite(v)
     if n == 0:
         # An n=0 row carrying a forged exp/total/pf is not a
         # measurement (census8c); stats([]) carries none.
@@ -261,7 +311,10 @@ def _row_sound(s):
     # exp/halves 3dp, total 1dp, pf 2dp; a restored row
     # carrying more digits was not measured here.
     def _precise(v, places):
-        return v is None or abs(v - round(v, places)) <= 1e-9
+        return v is None or (type(v) in (int, float)
+                             and abs(v) <= 1e12
+                             and abs(v - round(v, places))
+                             <= 1e-9)
     if not (_precise(exp, 3) and _precise(total, 1)
             and _precise(s.get("h1"), 3)
             and _precise(s.get("h2"), 3)
@@ -362,6 +415,16 @@ def _label_ident(name, label):
         if ident.endswith(suffix) and len(ident) > len(suffix):
             ident = ident[:-len(suffix)]
             break
+    # Currency-affix twins (census12c): flag_usd /
+    # usd_flag / flag_xau / xauusd_flag / flagusd are
+    # the flag earner renamed, not independent earners.
+    for affix in ("xauusd", "usd", "xau"):
+        if ident.startswith(affix) \
+                and len(ident) > len(affix):
+            ident = ident[len(affix):]
+        if ident.endswith(affix) \
+                and len(ident) > len(affix):
+            ident = ident[:-len(affix)]
     ident = re.sub(r"v[0-9]+$", "", ident) or ident
     if ident.endswith("ged") and len(ident) > 4:
         ident = ident[:-3]

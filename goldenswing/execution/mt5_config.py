@@ -1028,13 +1028,87 @@ for _name in ALL_PLAYBOOK_NAMES:
                 *_KILL_BY_VOCAB.get(_key, ()), _name)
 
 
-def _kill_names(entry) -> tuple[str, ...]:
+#: Plain-English phrase kill entries (census12a):
+#: "qm_m5 is disabled" / "do not route qm_m5" dropped
+#: the kill whole.  Marker words name the dissent; the
+#: remaining words are the playbook it respells.
+#: Negated dissent ("qm_m5 is not disabled", "never
+#: disable qm_m5") kills nobody — the negation stands.
+_KILL_PHRASE_MARKERS = frozenset({
+    "disabled", "disable", "disables", "kill", "halt",
+    "stop", "off"})
+_KILL_PHRASE_STOP = frozenset({
+    "is", "are", "was", "were", "disabled", "disable",
+    "disables", "shadow", "only", "do", "not", "route",
+    "trade", "place", "execute", "allowed", "to",
+    "never", "playbook", "this", "the", "please",
+    "kill", "halt", "stop", "off", "on"})
+
+
+def _kill_phrase_names(entry: str) -> tuple[str, ...] | None:
+    """Kill names for a phrase entry, None when the entry
+    is not a dissent phrase at all."""
+    words = re.findall(
+        r"[a-z0-9]+",
+        entry.casefold().replace("n't", " not"))
+    if len(words) < 2:
+        return None
+    for i, word in enumerate(words[:-1]):
+        if word in ("not", "never", "no") and words[i + 1] \
+                in ("disabled", "disable", "shadow", "off",
+                    "killed", "halted"):
+            return ()
+    marker = any(w in _KILL_PHRASE_MARKERS for w in words) \
+        or ("shadow" in words and "only" in words) \
+        or words[:3] in (["do", "not", "route"],
+                         ["do", "not", "trade"],
+                         ["do", "not", "place"]) \
+        or ("not" in words and "allowed" in words)
+    if not marker:
+        return None
+    rest = [w for w in words if w not in _KILL_PHRASE_STOP]
+    if not rest:
+        return ()
+    return _kill_names("_".join(rest))
+
+
+def _kill_names(entry, _depth: int = 0) -> tuple[str, ...]:
     """Playbooks a kill entry names, respelling-insensitively:
     combining-mark / separator / affix / uppercase-homoglyph
     spellings still kill — dropping one re-enabled the
     playbook the file tried to switch off.  An ambiguous
     squash (``qm_m1``/``qm_m5``) kills every candidate:
-    killing extra is the fail-closed side (config6a)."""
+    killing extra is the fail-closed side (config6a).
+
+    Container dress (census12a) flattens bounded and
+    order-free — a set/generator entry killed nobody —
+    and overflow, unreadable or over-deep containers
+    kill every playbook: a kill beyond the scan cannot
+    be proven absent."""
+    if type(entry) in (list, tuple, set, frozenset, dict) \
+            or (hasattr(entry, "__next__")
+                and hasattr(entry, "__iter__")):
+        if _depth > 3:
+            return ALL_PLAYBOOK_NAMES
+        if type(entry) is dict:
+            items = list(dict.keys(entry))
+        elif type(entry) in (list, tuple, set, frozenset):
+            items = list(entry)
+        else:
+            items = []
+            try:
+                for item in entry:
+                    items.append(item)
+                    if len(items) > 256:
+                        return ALL_PLAYBOOK_NAMES
+            except Exception:  # noqa: BLE001 - forged container
+                return ALL_PLAYBOOK_NAMES
+        if len(items) > 256:
+            return ALL_PLAYBOOK_NAMES
+        killed = {name for item in items
+                  for name in _kill_names(item, _depth + 1)}
+        return tuple(name for name in ALL_PLAYBOOK_NAMES
+                     if name in killed)
     if isinstance(entry, (bytes, bytearray)):
         if len(entry) > 256:
             return ()
@@ -1049,14 +1123,16 @@ def _kill_names(entry) -> tuple[str, ...]:
     canon = canonical_token(entry)
     if canon in ALL_PLAYBOOK_NAMES:
         return (canon,)
-    squashed = _squash(canon)
-    plain = _KILL_BY_SQUASH.get(squashed, ())
-    if plain:
-        return plain
-    for variant in _leet_variants(canon):
-        leet = _KILL_BY_LEET.get(variant, ())
-        if leet:
-            return leet
+    if isinstance(entry, str):
+        phrase = _kill_phrase_names(entry)
+        if phrase is not None:
+            return phrase
+    # Vocabulary before squash/leet (census12a): qm_m5_2
+    # is the affix twin of qm_m5 exactly, while its
+    # squash also grazed qm_m15 — the precise identity
+    # wins.  A genuinely ambiguous entry (qm_m1) claims
+    # no vocabulary identity and still kills every
+    # squash candidate below.
     vocab: tuple[str, ...] = ()
     for key in _vocabulary_keys(
             entry if isinstance(entry, str) else canon):
@@ -1065,6 +1141,14 @@ def _kill_names(entry) -> tuple[str, ...]:
                 vocab = (*vocab, found_name)
     if vocab:
         return vocab
+    squashed = _squash(canon)
+    plain = _KILL_BY_SQUASH.get(squashed, ())
+    if plain:
+        return plain
+    for variant in _leet_variants(canon):
+        leet = _KILL_BY_LEET.get(variant, ())
+        if leet:
+            return leet
     # Encoded kill entry (config9a): percent/entity/base64/
     # hex/rot13/reversed spelling of a playbook still kills.
     for candidate in _encoded_variants(entry):

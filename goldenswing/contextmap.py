@@ -120,6 +120,47 @@ def _stored(seq, cap: int) -> list:
     return []
 
 
+def _flatten_bounded(value, cap: int):
+    """Container dress flattened bounded (census12a):
+    set/generator exclusions and outcomes dropped
+    whole — the dissent/losses they carried vanished
+    and the playbook fired in its excluded cell.
+    Exact containers and iterators flatten; past the
+    cap or unreadable, None (caller fails closed,
+    never truncates)."""
+    if type(value) in (list, tuple, set, frozenset):
+        return list(value) if len(value) <= cap else None
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        out = []
+        try:
+            for item in value:
+                out.append(item)
+                if len(out) > cap:
+                    return None
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - forged container
+            return None
+        return out
+    return None
+
+
+def _dimensions_snapshot():
+    return dict(DIMENSIONS)
+
+
+def _dimensions_restore(snap) -> bool:
+    """A state-property callback clearing DIMENSIONS
+    mid-measure (census12a) left every later level
+    unknown and every exclusion unmatched."""
+    if DIMENSIONS == snap:
+        return False
+    DIMENSIONS.clear()
+    DIMENSIONS.update(snap)
+    return True
+
+
 def _phase_of(state) -> str:
     feats = _get(state, "features")
     ph = _get(feats, "phase") if feats is not None else None
@@ -191,13 +232,18 @@ def measure_map(outcomes: list, states: list) -> dict[str, dict[str, dict]]:
     Returns ``{dim: {level: cell_dict}}``.  Halves split by signal-bar
     order (first half vs second half of the window).
     """
-    if isinstance(outcomes, (list, tuple)) \
-            and len(outcomes) > 1000000:
+    snap = _dimensions_snapshot()
+    # Container dress (census12a): generator/set outcomes
+    # and states measured as an empty map, dropping the
+    # losing tail and every exclusion it would derive.
+    outcome_list = _flatten_bounded(outcomes, 1000000)
+    state_list = _flatten_bounded(states, 10 ** 7)
+    if outcome_list is None or state_list is None:
         # Truncating the outcome list could drop the losing
         # tail and mint a proven cell from the winners
         # (judge9c container truncation): no map at all.
-        return {dim: {} for dim in DIMENSIONS}
-    state_list = _stored(states, 10 ** 7)
+        _dimensions_restore(snap)
+        return {dim: {} for dim in snap}
     # Sound outcomes only, one identity per trade: the same
     # outcome object listed 30x minted a 30-sample proven cell
     # from one trade, a copied outcome (same bar/entry/exit/
@@ -207,7 +253,7 @@ def measure_map(outcomes: list, states: list) -> dict[str, dict[str, dict]]:
     sound = []
     seen_ids: set = set()
     seen_trades: set = set()
-    for o in _stored(outcomes, 1000000):
+    for o in outcome_list:
         if id(o) in seen_ids:
             continue
         seen_ids.add(id(o))
@@ -241,13 +287,17 @@ def measure_map(outcomes: list, states: list) -> dict[str, dict[str, dict]]:
             except BaseException:  # noqa: BLE001
                 levels[dim] = "unknown"
         sound.append((index, direction, r_net, levels))
+    if _dimensions_restore(snap):
+        # Measured under a cleared/rebound dimension
+        # vocabulary: no map, never a partial one.
+        return {dim: {} for dim in snap}
     sound.sort(key=lambda row: row[0])
     half_cut = len(sound) // 2
     result: dict[str, dict[str, CellStats]] = {
-        dim: {} for dim in DIMENSIONS}
+        dim: {} for dim in snap}
     for i, (index, direction, r_net, levels) in enumerate(sound):
         half = 0 if i < half_cut else 1
-        for dim in DIMENSIONS:
+        for dim in snap:
             level = levels[dim]
             cell = result[dim].setdefault(level, CellStats())
             cell.n += 1
@@ -274,15 +324,31 @@ class HuntingGround:
     bonuses: dict[tuple[str, str], float] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        raw_excluded = self.excluded if isinstance(
-            self.excluded, (set, frozenset, list, tuple)) else []
+        # Container dress (census12a): generator exclusions
+        # persisted as none.  Flatten bounded; overflow
+        # refuses loudly instead of dropping dissent.
+        raw_excluded = _flatten_bounded(
+            self.excluded, 1000000)
+        if raw_excluded is None:
+            if isinstance(self.excluded,
+                          (set, frozenset, list, tuple)) \
+                    or hasattr(self.excluded, "__next__"):
+                raise ValueError(
+                    "hunting-ground exclusions unreadable "
+                    "or unbounded")
+            raw_excluded = []
         excluded = sorted({
             f"{d}:{l}" for d, l in raw_excluded
             if type(d) is str and type(l) is str
             and d in DIMENSIONS and _level_word(l) == l})
         bonuses = {}
-        if isinstance(self.bonuses, dict):
-            for key, bonus in list(dict.items(self.bonuses)):
+        raw_bonuses = list(dict.items(self.bonuses)) \
+            if isinstance(self.bonuses, dict) \
+            else _flatten_bounded(self.bonuses, 1000000)
+        for pair in raw_bonuses or []:
+            if isinstance(pair, (list, tuple)) \
+                    and len(pair) == 2:
+                key, bonus = pair
                 if isinstance(key, tuple) and len(key) == 2:
                     dim, lvl = key
                     value = _finite_r(bonus)
@@ -306,9 +372,22 @@ class HuntingGround:
         # Scan every stored exclusion: truncating at 4096
         # junk entries hid a real exclusion past the slice
         # and the playbook fired there (judge9c).
-        raw_excluded = stored.get("excluded")
-        for item in raw_excluded if isinstance(
-                raw_excluded, (list, tuple)) else []:
+        # Container dress (census12a): set/generator
+        # exclusions restored as none and the playbook
+        # fired in its excluded cell.  Flatten bounded;
+        # overflow refuses loudly, never truncates.
+        raw_excluded = _flatten_bounded(
+            stored.get("excluded"), 1000000)
+        if raw_excluded is None:
+            if isinstance(stored.get("excluded"),
+                          (set, frozenset, list, tuple)) \
+                    or hasattr(stored.get("excluded"),
+                               "__next__"):
+                raise ValueError(
+                    "hunting-ground exclusions unreadable "
+                    "or unbounded")
+            raw_excluded = []
+        for item in raw_excluded:
             if type(item) is not str or len(item) > 128:
                 continue
             dim, sep, lvl = item.partition(":")
@@ -316,17 +395,23 @@ class HuntingGround:
                     and _level_word(lvl) == lvl:
                 hg.excluded.add((dim, lvl))
         raw_bonuses = stored.get("bonuses")
-        if isinstance(raw_bonuses, dict):
-            for key, bonus in list(dict.items(raw_bonuses)):
-                if type(key) is not str or len(key) > 128:
-                    continue
-                dim, sep, lvl = key.partition(":")
-                value = _finite_r(bonus)
-                if sep and dim in DIMENSIONS \
-                        and _level_word(lvl) == lvl \
-                        and value is not None \
-                        and 0.0 <= value <= 100.0:
-                    hg.bonuses[(dim, lvl)] = value
+        bonus_pairs = list(dict.items(raw_bonuses)) \
+            if isinstance(raw_bonuses, dict) \
+            else _flatten_bounded(raw_bonuses, 1000000)
+        for pair in bonus_pairs or []:
+            if not isinstance(pair, (list, tuple)) \
+                    or len(pair) != 2:
+                continue
+            key, bonus = pair
+            if type(key) is not str or len(key) > 128:
+                continue
+            dim, sep, lvl = key.partition(":")
+            value = _finite_r(bonus)
+            if sep and dim in DIMENSIONS \
+                    and _level_word(lvl) == lvl \
+                    and value is not None \
+                    and 0.0 <= value <= 100.0:
+                hg.bonuses[(dim, lvl)] = value
         return hg
 
 
@@ -352,9 +437,15 @@ def derive_hunting_ground(map_data: dict[str, dict[str, dict]],
             avg = _finite_r(cell.get("avg_r"))
             half1_n = _exact_int(cell.get("half1_n"))
             half2_n = _exact_int(cell.get("half2_n"))
+            # Huge-int counts (census12a) crashed the
+            # weighted-average float conversion instead
+            # of refusing the cell; a measured cell cannot
+            # exceed the outcome scan cap.
             if n is None or avg is None or half1_n is None \
                     or half2_n is None or n < MIN_CELL_N \
-                    or half1_n < 0 or half2_n < 0 \
+                    or n > 1000000 or half1_n < 0 \
+                    or half2_n < 0 or half1_n > n \
+                    or half2_n > n \
                     or half1_n + half2_n != n:
                 continue
             # Contradictory cell (judge9c): avg_r claiming
@@ -401,24 +492,46 @@ def context_levels(states: list, signal_index: int,
     """The context levels of one signal bar, for hunting-ground
     checks and bonus lookup.  Missing state -> empty (no bonuses,
     no exclusions)."""
+    snap = _dimensions_snapshot()
     index = _exact_int(signal_index)
-    state_list = _stored(
-        states, (index + 1) if index is not None
-        and 0 <= index <= 10 ** 7 else 0)
+    # Container dress (census12a): generator states read
+    # as missing, so no exclusion ever matched.  Only
+    # the prefix through the signal bar is read.
+    want = (index + 1) if index is not None \
+        and 0 <= index <= 10 ** 7 else 0
+    if type(states) in (list, tuple):
+        state_list = list(states[:want])
+    elif hasattr(states, "__next__") \
+            and hasattr(states, "__iter__"):
+        state_list = []
+        try:
+            for item in states:
+                state_list.append(item)
+                if len(state_list) >= want:
+                    break
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - forged container
+            state_list = []
+    else:
+        state_list = _stored(states, want)
     d = _exact_int(direction)
     # A negative index wrapped to the LAST (future) state and
     # a float index crashed the gate (judge8c).
     if index is None or d not in (1, -1) \
             or not 0 <= index < len(state_list) \
             or state_list[index] is None:
+        _dimensions_restore(snap)
         return {}
     s = state_list[index]
     out: dict[str, str] = {}
-    for dim, fn in DIMENSIONS.items():
+    for dim, fn in snap.items():
         try:
             out[dim] = _level_word(fn(s, d))
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001 - corrupt state
             out[dim] = "unknown"
+    if _dimensions_restore(snap):
+        return {dim: "unknown" for dim in snap}
     return out
