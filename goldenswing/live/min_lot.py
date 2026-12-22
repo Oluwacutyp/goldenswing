@@ -105,7 +105,23 @@ _SECRET_RE = re.compile(
     r"|://[^\s/:@]+:[^\s/@]+@"
     r"|(?:api[_\- ]?key|token|password|passwd|secret)"
     r"\s*[:=]\s*\S+"
-    r"|(?:api[_\- ]?key|token|password|secret)\s+\S{8,})")
+    r"|(?:api[_\- ]?key|token|password|secret)\s+\S{8,}"
+    # Plain-phrase dress (size12a): recovery/seed phrase,
+    # mnemonic, passcode/auth code, glued otp/cvv, iban and
+    # quoted "password is '...'" leaked whole through the
+    # describe log line.  Honest pin_bar/token_count carry
+    # no digit claim and survive.
+    r"|(?:recovery|seed)\s+phrase\s*(?:is|:|=)\s*\S+"
+    r"(?:\s+\S+)*"
+    r"|mnemonic(?:\s+words)?\s*(?:is|:|=)?\s*\S+"
+    r"(?:\s+\S+)*"
+    r"|(?:password|passwd|passcode|secret|token)\s+is\s+"
+    r"(?:'[^']*'|\"[^\"]*\"|\S+)"
+    r"|\b(?:passcode|auth\s+code|otp|cvv|pin)\s*[:=#]?\s*"
+    r"\d{3,}"
+    r"|\b(?:otp|cvv|pin)\d{3,}"
+    r"|\biban\s*[:=]?\s*[A-Za-z]{2}\d{2}[A-Za-z0-9]{4,}"
+    r"|-----BEGIN[^-]*PRIVATE KEY-----[\s\S]*)")
 
 
 def _redact(text: str) -> str:
@@ -455,6 +471,74 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
                     f"0.01 lots per the 2026-10-24 ruling")}
 
 
+# Nested/plain dissent vocabulary for describe (size12a):
+# honest telemetry extras abstain whole; secret-named extras
+# render n/a; plain phrases judge against the verdict.
+_DESCRIBE_HONEST = ("pin_bar", "token_count", "sweep_index",
+                    "planned_targets")
+_DESCRIBE_SECRET = (
+    "token", "session_id", "password", "passwd", "api_key",
+    "apikey", "secret", "pin", "otp", "cookie",
+    "authorization", "credential", "credentials",
+    "private_key", "seed_phrase", "recovery_phrase",
+    "passcode", "cvv", "iban", "auth_code", "mnemonic")
+_DESCRIBE_NEGATIVE = re.compile(
+    r"\b(insufficient margin|margin insufficient|"
+    r"not enough margin|no money|margin call|"
+    r"trading disabled|trade disabled|market closed|"
+    r"not tradable|do not trade|don'?t trade|"
+    r"skip(?:ped)? (?:this|the) trade|declin\w+|"
+    r"reject\w+|real account|live account|"
+    r"not (?:a )?demo|"
+    r"(?:decision|verdict|status|outcome|state)\s*"
+    r"(?:is|=|:)\s*(?:skip|declin\w+|reject\w+|disabled|"
+    r"closed))\b|^\s*(?:skip|declined|rejected|disabled)"
+    r"\s*$")
+_DESCRIBE_POSITIVE = re.compile(
+    r"\b(accept(?:ed|ing)? (?:the|this|0\.01)|"
+    r"trade placed|position opened|fill confirmed|"
+    r"order accepted|order filled|"
+    r"(?:decision|verdict|status|outcome|state)\s*"
+    r"(?:is|=|:)\s*(?:accept\w*|ok|filled|executed))\b")
+_DESCRIBE_NUMERIC = (
+    ("lots", r"lots?"),
+    ("min_risk", r"(?:min(?:imum)? risk|min lot risk)"),
+    ("target_risk", r"target risk"),
+)
+
+
+def _describe_stored(obj):
+    """Stored items of a nested object, no descriptors."""
+    items = {}
+    stored = getattr(obj, "__dict__", None)
+    if isinstance(stored, dict):
+        if dict.__len__(stored) > 512:
+            return None
+        for k in dict.keys(stored):
+            if isinstance(k, str) and len(str.__str__(k)) <= 128:
+                items[str.__str__(k)] = dict.__getitem__(
+                    stored, k)
+    for cls in type(obj).__mro__:
+        for k, v in vars(cls).items():
+            if k not in items and not k.startswith("_") \
+                    and not callable(v) \
+                    and not hasattr(v, "__get__"):
+                items.setdefault(k, v)
+        slots = vars(cls).get("__slots__")
+        if isinstance(slots, str):
+            slots = (slots,)
+        if isinstance(slots, (list, tuple)):
+            for k in slots:
+                if isinstance(k, str) and k not in items \
+                        and not k.startswith("_"):
+                    try:
+                        items[k] = object.__getattribute__(
+                            obj, k)
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+    return items
+
+
 def describe_min_lot(decision: dict, *, equity: float) -> str:
     """One /status line for the min-lot decision.  A forged or
     partial decision dict (persisted status state) renders
@@ -548,6 +632,207 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
                 isinstance(w, str) and len(str.__str__(w)) <= 500
                 for w in warns):
             return "Risk: min lot n/a"
+    # Nested/wrapped/plain dissent (size12a): detail=
+    # {"decision": "skip"}, NS/list/set/generator wrappers,
+    # affix/abbreviation twins (lots_usd, vol), secret-named
+    # extras and plain-English log/warning claims rendered
+    # accept beside the exact decision.  Bounded walker;
+    # honest extras (session_*, pin_bar, token_count,
+    # sweep_index, planned_targets) abstain whole.
+    _verdict0 = _get("decision")
+    _verdict0 = str.__str__(_verdict0) \
+        if isinstance(_verdict0, str) else None
+    _exact_claims = {
+        "decision": _verdict0,
+        "lots": _get("lots"),
+        "min_risk": _get("min_risk"),
+        "target_risk": _get("target_risk"),
+        "mode": _get("mode"),
+        "exceeds_halt_allowance":
+            _get("exceeds_halt_allowance"),
+        "is_demo": True, "account_type": "demo",
+        "max_trades": 1, "no_layering": True,
+        "no_scaling_in": True, "margin_shield": True,
+    }
+    _claim_names = {}
+    for _field, _names in (
+            ("decision", ("decision", "verdict", "status",
+                          "outcome", "state")),
+            ("lots", ("lots", "volume", "quantity", "lot",
+                      "vol", "qty")),
+            ("min_risk", ("min_risk", "minimum_risk", "risk")),
+            ("target_risk", ("target_risk", "target")),
+            ("mode", ("mode", "sizing_mode")),
+            ("exceeds_halt_allowance",
+             ("exceeds_halt_allowance", "exceeds_halt",
+              "halt_exceeded")),
+            ("is_demo", ("is_demo", "demo")),
+            ("account_type", ("account_type",)),
+            ("max_trades", ("max_trades",)),
+            ("no_layering", ("no_layering",)),
+            ("no_scaling_in", ("no_scaling_in",)),
+            ("margin_shield", ("margin_shield",))):
+        for _name in _names:
+            for _dressed in (_name, _name + "s",
+                             "usd_" + _name,
+                             "xauusd_" + _name,
+                             "gold_" + _name,
+                             _name + "_usd",
+                             _name + "_xauusd"):
+                _claim_names[_key_canon(_dressed)] = _field
+    _honest_canons = {_key_canon(n) for n in _DESCRIBE_HONEST}
+    _secret_canons = {_key_canon(n) for n in _DESCRIBE_SECRET}
+
+    def _claim_agrees(field, raw):
+        exact = _exact_claims[field]
+        if field in ("decision", "account_type"):
+            return isinstance(raw, str) and _key_canon(
+                str.__str__(raw)) == _key_canon(exact or "")
+        if field == "mode":
+            return isinstance(raw, str) and isinstance(
+                exact, str) and _canon_mode(raw) \
+                == _canon_mode(exact)
+        if isinstance(exact, bool):
+            return type(raw) is bool and raw == exact
+        if exact is None:
+            return raw is None
+        _a, _b = _plain(exact), _plain(raw)
+        return _a is not None and _a == _b
+
+    def _phrase_dissent(text):
+        flat = re.sub(r"[_\-]+", " ", text.lower()[:2000])
+        if _verdict0 == "accept" \
+                and _DESCRIBE_NEGATIVE.search(flat):
+            return True
+        if _verdict0 == "skip" \
+                and _DESCRIBE_POSITIVE.search(flat):
+            return True
+        for _field, _pattern in _DESCRIBE_NUMERIC:
+            for _m in re.finditer(
+                    _pattern + r"\s*(?:is|are|=|:)?\s*\$?\s*"
+                    r"([0-9]+(?:\.[0-9]+)?)", flat):
+                if not _claim_agrees(
+                        _field, float(_m.group(1))):
+                    return True
+        if _verdict0 == "accept":
+            for _m in re.finditer(
+                    r"([0-9]+(?:\.[0-9]+)?)\s*lots?\b", flat):
+                if not _claim_agrees(
+                        "lots", float(_m.group(1))):
+                    return True
+        return False
+
+    _budget = [512]
+    _stack: set = set()
+    _done: set = set()
+
+    def _walk_items(pairs, depth, top):
+        for _k, _raw in pairs:
+            _budget[0] -= 1
+            if _budget[0] <= 0:
+                return False
+            if isinstance(_k, bytes):
+                _k = _k.decode("utf-8", "ignore")
+            if not isinstance(_k, str) \
+                    or len(str.__str__(_k)) > 128:
+                if not _walk_value(_raw, depth + 1):
+                    return False
+                continue
+            _k = str.__str__(_k)
+            if _k.startswith("__") and _k.endswith("__"):
+                continue
+            if top and _k in _known and _k not in (
+                    "log", "warnings"):
+                continue
+            _canons = {_key_canon(_k),
+                       _key_canon(unquote(_k)),
+                       _key_canon(html.unescape(_k))}
+            if _canons & _secret_canons or (
+                    any(c.endswith(s) for c in _canons
+                        for s in ("token", "password",
+                                  "secret", "apikey",
+                                  "sessionid", "cookie",
+                                  "credential"))
+                    and not _canons & _honest_canons):
+                return False
+            if _canons & _honest_canons or any(
+                    c.startswith("session") for c in _canons):
+                continue
+            _field = next((_claim_names[c] for c in _canons
+                           if c in _claim_names), None)
+            if _field is not None and not top:
+                if not _claim_agrees(_field, _raw):
+                    return False
+                continue
+            if _field is not None and _k not in _known:
+                if not _claim_agrees(_field, _raw):
+                    return False
+                continue
+            if callable(_raw):
+                continue
+            if not _walk_value(_raw, depth + 1):
+                return False
+        return True
+
+    def _walk_value(raw, depth):
+        if depth > 5:
+            return False
+        if isinstance(raw, str):
+            return not _phrase_dissent(str.__str__(raw))
+        if isinstance(raw, bytes):
+            return not _phrase_dissent(
+                raw.decode("utf-8", "ignore"))
+        if raw is None or isinstance(
+                raw, (bool, int, float, Decimal, Fraction)):
+            return True
+        if isinstance(raw, dict):
+            if dict.__len__(raw) > 512:
+                return False
+            return _walk_container(raw, depth, lambda: [
+                (k, dict.__getitem__(raw, k))
+                for k in dict.keys(raw)])
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            if len(raw) > 512:
+                return False
+            _els = (list.__iter__(raw)
+                    if isinstance(raw, list) else
+                    tuple.__iter__(raw)
+                    if isinstance(raw, tuple) else
+                    set.__iter__(raw)
+                    if isinstance(raw, set) else
+                    frozenset.__iter__(raw))
+            return _walk_container(
+                raw, depth, lambda: [(None, v) for v in _els])
+        if hasattr(type(raw), "__next__") \
+                or hasattr(type(raw), "__iter__"):
+            return False
+        _nested = _describe_stored(raw)
+        if _nested is None:
+            return False
+        if not _nested:
+            return True
+        return _walk_container(
+            raw, depth, lambda: list(_nested.items()))
+
+    def _walk_container(raw, depth, pairs_fn):
+        _ident = id(raw)
+        if _ident in _stack:
+            return False
+        if _ident in _done:
+            return True
+        _stack.add(_ident)
+        try:
+            _ok = _walk_items(pairs_fn(), depth, False)
+        finally:
+            _stack.discard(_ident)
+        if _ok:
+            _done.add(_ident)
+        return _ok
+
+    if not _walk_items(
+            [(k, dict.__getitem__(decision, k))
+             for k in dict.keys(decision)], 0, True):
+        return "Risk: min lot n/a"
     verdict = _get("decision")
     verdict = str.__str__(verdict) if isinstance(verdict, str) \
         else None
