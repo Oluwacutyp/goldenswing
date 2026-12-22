@@ -85,20 +85,7 @@ _TF_MINUTES = {"H4": 240, "D1": 1440}
 
 
 _SECRET_RE = re.compile(
-    # Compound/leet/JSON-quoted shapes too (exec10c):
-    # client_secret= and {"password": "..."} rode verbatim
-    # because \bsecret\b never matches after an underscore
-    # and the quote broke the [:=] leg.  Synonyms (exec11c):
-    # pwd/passphrase/session/secret key/password-is/Basic/
-    # URL-userinfo rode the verdict headline.
-    r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
-    r"|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|"
-    r"pwd|secret(?:\s*key)?|token|api[_-]?key|"
-    r"private[_-]?key|credential\w*|cookie|session|"
-    r"authorization)[\"']?\s*(?:[:=]|\bis\b)"
-    r"\s*[\"']?[^\s\"']+"
-    r"|\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
-    r"|\b(?:bearer|basic)\s+\S+"
+    r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)(?:\s+token)?\s+\S+|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pass[\s_-]?code|pwd|secret(?:[\s_-]?(?:key|phrase))?|token|api[\s_-]?key|private[\s_-]?(?:key|phrase)|credentials?|cookie(?:\s+value)?|session(?:[\s_-]?(?:id|cookie|token|key))?|authorization|pin(?:[\s_-]?code)?|otp|cvv|cvc|iban|seed(?:[\s_-]?phrase)?|recovery[\s_-]?(?:phrase|code)|one[\s_-]?time[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|access[\s_-]?code|auth[\s_-]?code|login[\s_-]?(?:code|details)|card[\s_-]?number|(?:bank[\s_-]?)?account[\s_-]?number|routing[\s_-]?number|sort[\s_-]?code|two[\s_-]?factor(?:[\s_-]?code)?|2fa(?:[\s_-]?code)?|wallet[\s_-]?seed)(?:\s+for\s+(?:the\s+)?[\w-]+)?[\"']?\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b|\bvalue\b\s*(?:[:=]|\bis\b)?|-)\s*[\"']?[^\s\"']+|\b(?:password|passwd|pwd|passcode|card[\s_-]?number|iban|sort[\s_-]?code|wallet[\s_-]?seed|two[\s_-]?factor[\s_-]?code)\s+[^\s\"']+|\b(?:pin|otp|cvv|cvc)\s+(?=[^\s\"']*\d)[^\s\"']+|\b(?:bearer|basic)(?:\s+token)?\s+\S+"
     r"|(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)"
     r"|\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b")
 
@@ -131,7 +118,9 @@ def _redact(text: str) -> str:
         core = re.sub(r"[^a-z]", "", label.lower())
         strong = any(word in core for word in (
             "password", "passwd", "passphrase", "seedphrase",
-            "privatekey", "credential", "drowssap"))
+            "privatekey", "credential", "drowssap", "pin",
+            "otp", "cvv", "iban", "passcode", "recoverycode",
+            "recoveryphrase", "seed"))
         shaped = len(value) >= 8 and (
             any(c.isdigit() for c in value)
             and any(c.isalpha() for c in value)
@@ -146,8 +135,17 @@ def _redact(text: str) -> str:
         r"passphrase|pass[_ \-]phrase|seed[_ \-]phrase|"
         r"private[_ \-]key|credentials?|tokens?|secrets?|"
         r"api[_\-]?key|auth|cookie|session|drowssap|"
-        r"nekot|terces)(?:[_\-][A-Za-z0-9]+)*)"
-        r"(\s*(?:[:=]|\bis\b|\bare\b)\s*['\"]?)(\S+)",
+        r"nekot|terces|pin|otp|cvv|cvc|iban|seed|"
+        r"pass[_ \-]?code|recovery[_ \-]?(?:code|phrase)|"
+        r"one[_ \-]?time[_ \-]?code|"
+        r"verification[_ \-]?code|security[_ \-]?code|"
+        r"access[_ \-]?code|auth[_ \-]?code|"
+        r"login[_ \-]?(?:code|details)|"
+        r"card[_ \-]?number|account[_ \-]?number|"
+        r"routing[_ \-]?number|sort[_ \-]?code|"
+        r"wallet[_ \-]?seed)(?:[_\-][A-Za-z0-9]+)*)"
+        r"(\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b)"
+        r"\s*['\"]?)(\S+)",
         _label11, folded)
     folded = re.sub(
         r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
@@ -443,6 +441,22 @@ def _scan_journal_tail(path: Path,
         # Exec6c respelled keys/type: a near-miss "Ticket"/
         # "cl\u200bose" is close truth in costume; counting
         # it as a note PASSed a broker-open divergence.
+        # Nested/plain vocab (exec12c): a nested close record
+        # or details naming close beside an open vanished.
+        _nested_bad = any(
+            isinstance(v, dict) and any(
+                _norm_token(nk) in (
+                    "type", "event", "kind", "action",
+                    "eventtype")
+                and _norm_token(nv) in (
+                    "open", "close", "closed", "exit",
+                    "liquidation", "forcedliquidation",
+                    "positionclosed")
+                for nk, nv in list(dict.items(v))[:64])
+            for v in rec.values())
+        if _nested_bad:
+            scan.bad_lines += 1
+            continue
         _near = [k for k in rec
                  if (_norm_token(k) in ("type", "ticket")
                      or _norm_token(k).replace("l", "i")
@@ -471,15 +485,19 @@ def _scan_journal_tail(path: Path,
             _syn_values = {
                 "open", "close", "closed", "exit", "liquidation",
                 "liquidated", "settled", "filled", "executed",
-                "stopout", "stopoutblowup", "margincall"}
+                "stopout", "stopoutblowup", "margincall",
+                "forcedliquidation", "marginliquidation",
+                "positionclosed", "forcedclose",
+                "emergencyclose", "brokerclose"}
             _syn = any(
                 _norm_token(k) in ("event", "kind", "action",
-                                   "recordtype")
+                                   "recordtype", "eventtype")
                 and _norm_token(v) in _syn_values
                 for k, v in rec.items())
             if _syn or ("type" in rec and (
                     not isinstance(_type_raw, str)
                     or "close" in _type or "open" in _type
+                    or "liquidat" in _type
                     or _type in _syn_values)):
                 scan.bad_lines += 1
             continue
@@ -818,6 +836,53 @@ def _parse_gap_stamp(value, now: datetime) -> datetime | None:
     return ts
 
 
+def _label_names_live(value) -> bool:
+    """Server label naming real/live (exec12c): RealServer
+    evaded the word-boundary regex.  Tokenise camel humps."""
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ",
+                  str.__str__(value))
+    return any(t.casefold() in ("real", "live")
+               for t in re.split(r"[^A-Za-z]+", text))
+
+
+def _live_dissent(raw, _depth=0) -> bool:
+    """Plain-English / nested live identity (exec12c):
+    account_kind=live, environment=production, practice=
+    False, nested account/details naming live beside
+    trade_mode 0 PASSed as proven demo."""
+    if _depth > 3 or not isinstance(raw, dict):
+        return False
+    for key, value in list(dict.items(raw))[:64]:
+        if isinstance(value, dict) and _live_dissent(
+                value, _depth + 1):
+            return True
+        if not isinstance(key, str):
+            continue
+        norm = _norm_token(key)
+        if norm in ("isdemo", "demo", "practice", "paper",
+                    "sandbox") and value is False:
+            return True
+        if norm in ("live", "islive", "real", "isreal") \
+                and value is True:
+            return True
+        if norm in ("accountkind", "kind", "accounttype",
+                    "environment", "env", "mode",
+                    "accountmode", "tradingmode") \
+                and isinstance(value, str) \
+                and value.strip().casefold() not in (
+                    "demo", "test", "trial", "paper",
+                    "sandbox", "practice"):
+            return True
+        if norm == "server" and _label_names_live(value):
+            return True
+        if norm == "trademode" and _depth > 0 \
+                and not (type(value) is int and value == 0):
+            return True
+    return False
+
+
 def _demo_proof(executor):
     """(why-not-demo, login) for the executor's account.
 
@@ -841,6 +906,11 @@ def _demo_proof(executor):
     if not callable(fn):
         return "demo proof unreadable: account_state not callable", None
     acct = fn()
+    _raw_acct = dict(dict.items(acct)) if isinstance(acct, dict) \
+        else getattr(acct, "__dict__", None)
+    if isinstance(_raw_acct, dict) and _live_dissent(_raw_acct):
+        return ("demo proof failed: plain/nested identity "
+                "names a live account — entries blocked"), None
     _fields = ("trade_mode", "login", "connected", "balance",
                "equity", "free_margin", "margin_free",
                "margin", "currency", "server", "company",
@@ -1011,9 +1081,7 @@ def _demo_proof(executor):
             return (f"demo proof failed: account {_label} "
                     "unreadable — identity unproven"), None
     _server = extra.get("server")
-    if isinstance(_server, str) and re.search(
-            r"(?i)(?<![a-z])(real|live)(?![a-z])"
-            r"|(?<=[a-z])(Real|Live)(?![a-z])", _server):
+    if _label_names_live(_server):
         return ("demo proof failed: server names a real/live "
                 "account beside trade_mode 0 — identity "
                 "incoherent, entries blocked"), None
@@ -1296,6 +1364,27 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                            for k in _keys)
 
             for p in _all:
+                # Nested/status dissent (exec12c): details
+                # naming a foreign entry, or status=closed,
+                # beside an open row PASSed the gate.
+                _stored_p = getattr(p, "__dict__", {})
+                if isinstance(_stored_p, dict) and (
+                        any(isinstance(v, dict)
+                            for v in _stored_p.values())
+                        or (isinstance(
+                                _stored_p.get("status"), str)
+                            and _stored_p["status"].strip()
+                            .casefold()
+                            not in ("open", "active", ""))
+                        or (isinstance(
+                                _stored_p.get("state"), str)
+                            and _stored_p["state"].strip()
+                            .casefold()
+                            not in ("open", "active", ""))):
+                    raise TypeError(
+                        "broker position nested/status "
+                        "dissent — geometry unproven, "
+                        "entries blocked")
                 if _row_twin(p):
                     raise TypeError(
                         "broker position carries a respelled "

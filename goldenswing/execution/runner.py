@@ -834,6 +834,87 @@ def _connect_msg(result) -> str:
         f"MT5 connect failed: {detail!r}")
 
 
+def _plain_dissent(obj, direction) -> bool:
+    """Plain-English/nested dissent beside a signal/result
+    identity (exec12b): side/action/bias opposite the
+    direction, eligibility synonyms denying execution, and
+    identity wrappers carrying either placed/emitted beside
+    the exact row.  Agreeing synonyms stand."""
+    try:
+        stored = object.__getattribute__(obj, "__dict__")
+    except Exception:  # noqa: BLE001 - no stored fields
+        return False
+    if type(stored) is not dict:
+        return False
+    return _plain_dissent_fields(
+        dict(dict.items(stored)), direction, 0)
+
+
+def _plain_dissent_fields(fields, direction, depth) -> bool:
+    if depth > 3 or not isinstance(fields, dict):
+        return False
+    for key, value in fields.items():
+        if type(key) is not str or value is None:
+            continue
+        if key in ("side", "action", "trade_side", "bias",
+                   "long_short", "buy_sell",
+                   "session_direction") or (
+                key == "direction" and depth > 0):
+            claim = None
+            if type(value) is int and value in (1, -1):
+                claim = value
+            elif isinstance(value, str):
+                word = "".join(
+                    c for c in str.__str__(value).casefold()
+                    if c.isalnum())
+                if word in ("buy", "long", "bullish", "up"):
+                    claim = 1
+                elif word in ("sell", "short", "bearish",
+                              "down"):
+                    claim = -1
+            if claim is not None and claim != direction:
+                return True
+        elif key in ("eligible", "is_eligible",
+                     "can_execute", "execution_allowed",
+                     "tradable", "tradeable", "valid",
+                     "is_valid", "ok", "placed", "success",
+                     "executed", "submitted"):
+            if value is False:
+                return True
+        elif key in ("stale", "expired", "warmup",
+                     "historical", "replay"):
+            if value is True:
+                return True
+        elif key == "status":
+            if isinstance(value, str) and str.__str__(
+                    value).strip().casefold() in (
+                        "refused", "rejected", "declined",
+                        "failed", "blocked", "denied"):
+                return True
+        elif key in ("nested", "signal", "candidate",
+                     "order", "execution",
+                     "execution_intent", "details", "meta",
+                     "wrapper", "payload"):
+            sub = None
+            if isinstance(value, dict):
+                sub = dict(dict.items(value))
+            else:
+                try:
+                    raw = object.__getattribute__(
+                        value, "__dict__")
+                except Exception:  # noqa: BLE001
+                    raw = None
+                if type(raw) is dict:
+                    sub = dict(dict.items(raw))
+            if sub is not None:
+                if sub.get("handled") is False:
+                    return True
+                if _plain_dissent_fields(
+                        sub, direction, depth + 1):
+                    return True
+    return False
+
+
 def _signal_ok(signal, *, bar_t: int | None = None,
                n_bars: int | None = None) -> bool:
     """Signal identity gate before emit/execute (order4a):
@@ -866,6 +947,8 @@ def _signal_ok(signal, *, bar_t: int | None = None,
         return False
     if direction not in (1, -1) or score is None or index is None:
         return False
+    if _plain_dissent(signal, direction):
+        return False
     if index < 0:
         return False
     if bar_t is not None and index != bar_t:
@@ -889,6 +972,10 @@ def _dispatch_ok(result) -> bool:
     # Order10a: a respelled twin beside handled/message is
     # ambiguous dispatch evidence, never a placed fill.
     if _twin_fields(result, ("handled", "message")):
+        return False
+    # Exec12b: status/ok/placed/success dissent and nested
+    # handled=False beside a placed message counted fills.
+    if _plain_dissent(result, 0):
         return False
     text = str.__str__(message)
     # Order9a: a bare icon, or an icon riding a refusal
@@ -951,7 +1038,18 @@ def _dispatch_ok(result) -> bool:
                 "locked", "willexecute", "notopened",
                 "neverfilled", "nomoney",
                 "autotradingdisabled", "clientdisabled",
-                "unexecuted")):
+                "unexecuted",
+                # Exec12b plain-English refusal family.
+                "willnotplace", "cannotplace", "cantplace",
+                "unabletoplace", "notrade", "nottraded",
+                "notenoughmoney", "marketisclosed",
+                "suspended", "withdrawn", "annulled",
+                "rescinded", "neversent", "didnotplace",
+                "didntplace", "wontplace", "refusing",
+                "rejection", "denial", "paperonly",
+                "testonly", "mock", "pretend",
+                "hypothetical", "wouldplace", "shouldplace",
+                "intendstoplace", "notgoingthrough")):
         return False
     # Order10a: placed facts must be broker-possible — a
     # ticket "?", ticket 0, 0.00 lots @ 0.0, negative or

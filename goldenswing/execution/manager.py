@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -216,6 +217,18 @@ _CLOSE_REASON_SYNONYMS = {
     "margin_call": "stop_out_blowup",
     "blowup": "stop_out_blowup",
     "blown": "stop_out_blowup",
+    # Plain-English dress (exec12c): forced/margin liquidation
+    # and broker/emergency closes left the book open unmanaged.
+    "forced_liquidation": "stop_out_blowup",
+    "margin_liquidation": "stop_out_blowup",
+    "forced_close": "stop_out_blowup",
+    "emergency_close": "stop_out_blowup",
+    "broker_close": "stop_out_blowup",
+    "position_closed": "manual",
+    "manual_close": "manual",
+    "closed_manually": "manual",
+    "equity_stop_out": "stop_out_blowup",
+    "account_blowup": "stop_out_blowup",
 }
 
 
@@ -391,7 +404,17 @@ class ExitStepper:
         # Size5c envelope (executor shape): sub-minimum volume,
         # epsilon / >50%-of-entry stop distance and sub-envelope
         # prices are corrupt geometry, not a managed position.
-        if tkt is None or tkt <= 0 or d is None or fill is None \
+        # Foreign-scale gold (exec12c): a 10.0 entry under an
+        # XAUUSD identity booked beside a 4000 book; gold has
+        # not printed under 100 in the traded era, and the
+        # synthetic 100.0 geometry stays honest.
+        _gold_foreign = isinstance(symbol, str) and bool(
+            re.fullmatch(
+                r"XAUUSD([A-Za-z]|[._-][A-Za-z0-9]{1,3})?",
+                str.__str__(symbol))) and fill is not None \
+            and fill < 100.0
+        if _gold_foreign or tkt is None or tkt <= 0 \
+                or tkt >= 2 ** 63 or d is None or fill is None \
                 or not 1e-4 <= fill <= 1e7 or stop_loss is None \
                 or not 1e-4 <= stop_loss <= 1e7 or volume is None \
                 or not 0.001 <= volume <= 100.0 or ebar is None \
@@ -530,6 +553,22 @@ class ExitStepper:
                     _pos_fin(_v))
         if any(len(v) > 1 for v in _fields.values()):
             _respelled = True
+        # Nested wrapper dissent (exec12c): meta/details/quote
+        # naming another high/low beside the exact bar banked a
+        # partial on ambiguous truth.  Protective adverse still
+        # reads the exact extreme; partial/trail need one truth.
+        # Honest pattern facts (sweep_index/session_*/pin_bar)
+        # are scalars and never trip this.
+        for _k, _v in list(dict.items(bar))[:64]:
+            if isinstance(_v, dict):
+                if any(_bar_key(_nk) in (
+                        "open", "hlgh", "low", "close",
+                        "bld", "ask", "prlce", "last")
+                       for _nk in list(dict.keys(_v))[:64]):
+                    _respelled = True
+            elif _bar_key(_k) == "ohlc" and isinstance(
+                    _v, (list, tuple)):
+                _respelled = True
 
         def _field(name, pick=None):
             vals = [v for v in _fields.get(name, [])

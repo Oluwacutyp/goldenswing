@@ -66,7 +66,13 @@ _SECRET_KEY_NORMS = frozenset((
     "password", "passwd", "passphrase", "pwd", "secret",
     "token", "apitoken", "apikey", "credential",
     "credentials", "auth", "authorization", "session",
-    "private", "seedphrase", "mnemonic"))
+    "private", "seedphrase", "mnemonic", "pin", "pincode", "otp",
+    "cvv", "cvc", "iban", "seed", "recoverycode",
+    "recoveryphrase", "passcode", "accesscode",
+    "authcode", "verificationcode", "securitycode",
+    "cardnumber", "accountnumber", "routingnumber",
+    "sortcode", "logincode", "walletseed",
+    "onetimecode", "twofactor", "2fa", "cookie"))
 
 
 def _key_norm(key) -> str:
@@ -99,22 +105,31 @@ def _key_norm(key) -> str:
 
 
 def _is_secret_key(key) -> bool:
-    """Compound secret keys too (exec10c): access_token /
-    client_secret / private_key / session_cookie rode
-    verbatim because only the bare nouns were listed."""
+    """Compound/plain secret keys (exec10c/12c): access_token /
+    pin / otp / recovery_code rode verbatim; honest
+    session_open/pin_bar stand."""
     if not isinstance(key, str):
         return False
     norm = _key_norm(key)
     if norm.endswith("s") and len(norm) > 3:
         norm = norm[:-1]
-    return norm in _SECRET_KEY_NORMS or norm.endswith((
-        "token", "secret", "password", "passwd", "passphrase",
+    # Honest facts (exec12c): session_*/pin_bar/sweep_index/
+    # token_count are market/pattern facts, never secrets --
+    # the old session/private/auth prefixes redacted them.
+    if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
+        return False
+    return norm in _SECRET_KEY_NORMS or norm.endswith(
+        ("token", "secret", "password", "passwd", "passphrase",
         "apikey", "privatekey", "cookie", "credential",
-        "credentials", "session", "authorization",
-        "secretkey")) \
-        or norm.startswith((
-            "secret", "session", "authorization", "private",
-            "seedphrase"))
+        "credentials", "authorization", "secretkey",
+        "pincode", "passcode", "accesscode", "authcode",
+        "verificationcode", "securitycode", "logincode",
+        "recoverycode", "recoveryphrase", "otp", "cvv",
+        "iban", "walletseed", "seedphrase")) \
+        or norm.startswith(("secretkey", "secretphrase", "sessionid", "sessioncookie",
+            "sessiontoken", "sessionkey", "authorization",
+            "privatekey", "privatephrase", "seedphrase",
+            "recoverycode", "recoveryphrase"))
 
 
 def _scrub_error(text: str, known_pw) -> str:
@@ -128,14 +143,7 @@ def _scrub_error(text: str, known_pw) -> str:
         r"(?i)(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)",
         r"\1<redacted>\2", text)
     return _re.sub(
-        r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
-    r"|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|"
-        r"passphrase|pwd|secret(?:\s*key)?|token|"
-        r"api[_-]?key|private[_-]?key|credential\w*|cookie|"
-        r"session|authorization)[\"']?\s*(?:[:=]|\bis\b)"
-        r"\s*[\"']?[^\s\"']+"
-        r"|\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
-    r"|\b(?:bearer|basic)\s+\S+",
+        r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)(?:\s+token)?\s+\S+|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pass[\s_-]?code|pwd|secret(?:[\s_-]?(?:key|phrase))?|token|api[\s_-]?key|private[\s_-]?(?:key|phrase)|credentials?|cookie(?:\s+value)?|session(?:[\s_-]?(?:id|cookie|token|key))?|authorization|pin(?:[\s_-]?code)?|otp|cvv|cvc|iban|seed(?:[\s_-]?phrase)?|recovery[\s_-]?(?:phrase|code)|one[\s_-]?time[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|access[\s_-]?code|auth[\s_-]?code|login[\s_-]?(?:code|details)|card[\s_-]?number|(?:bank[\s_-]?)?account[\s_-]?number|routing[\s_-]?number|sort[\s_-]?code|two[\s_-]?factor(?:[\s_-]?code)?|2fa(?:[\s_-]?code)?|wallet[\s_-]?seed)(?:\s+for\s+(?:the\s+)?[\w-]+)?[\"']?\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b|\bvalue\b\s*(?:[:=]|\bis\b)?|-)\s*[\"']?[^\s\"']+|\b(?:password|passwd|pwd|passcode|card[\s_-]?number|iban|sort[\s_-]?code|wallet[\s_-]?seed|two[\s_-]?factor[\s_-]?code)\s+[^\s\"']+|\b(?:pin|otp|cvv|cvc)\s+(?=[^\s\"']*\d)[^\s\"']+|\b(?:bearer|basic)(?:\s+token)?\s+\S+",
         "<redacted>", text)
 
 
@@ -289,8 +297,13 @@ def _feed_cfg(data) -> MT5FeedConfig:
     # silently to attach-to-whatever-terminal; a corrupt hello
     # must refuse, never connect a different account shape.
     def _bad(field, ok):
-        if field in d and d[field] is not None and not ok(d[field]):
-            raise ValueError(f"feed cfg {field} is junk")
+        if field in d and d[field] is not None:
+            try:
+                good = ok(d[field])
+            except (OverflowError, ValueError, TypeError):
+                good = False    # huge int (exec12c) crashed float()
+            if not good:
+                raise ValueError(f"feed cfg {field} is junk")
     _bad("login", lambda v: type(v) is int
          and 0 < v <= 999_999_999_999)
     for _f in ("password", "server", "terminal_path",

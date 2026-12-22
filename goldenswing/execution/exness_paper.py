@@ -88,8 +88,11 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
             return None
         # Underlying stored value (size6b): a lying __float__
         # leverage minted near-zero margin.
-        f = float.__float__(v) if isinstance(v, float) \
-            else float(int.__int__(v))
+        try:
+            f = float.__float__(v) if isinstance(v, float) \
+                else float(int.__int__(v))
+        except OverflowError:
+            return None     # huge int (exec12c) crashed margin
         return f if math.isfinite(f) and f > 0 else None
     # Stored leverage only (size7b): a float subclass stored
     # 2000 claiming inf minted $0 margin, and stored -inf
@@ -189,11 +192,14 @@ class ExnessPaperExecutor(PaperExecutor):
                  on_close=None, on_fill=None):
         # Underlying stored value (size6b): a lying __float__
         # leverage was stored at its hook's number.
-        _lev = float.__float__(leverage) \
-            if isinstance(leverage, float) \
-            else float(int.__int__(leverage)) \
-            if isinstance(leverage, int) \
-            and not isinstance(leverage, bool) else leverage
+        try:
+            _lev = float.__float__(leverage) \
+                if isinstance(leverage, float) \
+                else float(int.__int__(leverage)) \
+                if isinstance(leverage, int) \
+                and not isinstance(leverage, bool) else leverage
+        except OverflowError:
+            _lev = float("nan")  # huge leverage: unmeasurable
         if _lev is None or (isinstance(_lev, float)
                             and math.isinf(_lev)):
             self._leverage = float("inf")
@@ -451,6 +457,8 @@ class ExnessPaperExecutor(PaperExecutor):
         # exec3: same hardened pump as the base — corrupt bar is
         # absent, pending work consumed before callbacks, fills
         # re-validated and fill-through-stop closed immediately.
+        if isinstance(bar, dict):
+            bar = dict(dict.items(bar))  # callback snapshot
         valid = _valid_bar(bar)
         if valid is not None and not self._bar_scale_ok(
                 valid[1], valid[4]):

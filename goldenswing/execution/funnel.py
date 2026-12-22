@@ -852,13 +852,19 @@ def _dissent_keys(*names):
 
 _DISSENT_FALSE_KEYS = _dissent_keys(
     "eligible", "eligibility", "execution_eligible",
-    "qualified", "take", "taken", "ordered", "filled")
+    "qualified", "take", "taken", "ordered", "filled",
+    # Exec12b plain-English eligibility/outcome synonyms.
+    "can_execute", "execution_allowed", "tradable",
+    "tradeable", "valid", "is_valid", "is_eligible", "ok",
+    "success", "placed", "executed", "submitted")
 _DISSENT_TRUE_KEYS = _dissent_keys(
     "veto", "vetoes", "blocked", "blocked_by", "denied",
     "declined", "rejected", "ineligible", "not_eligible",
     "abstain", "abstained", "no_order", "not_taken",
     "refusal", "refusals", "dissent", "contradictory",
-    "contradictions")
+    "contradictions",
+    # Exec12b stale/warmup provenance beside a fill.
+    "stale", "expired", "warmup", "historical", "replay")
 _DISSENT_LABEL_KEYS = _dissent_keys(
     "verdict", "verdicts", "outcome", "outcomes",
     "status", "statuses", "decision", "decisions",
@@ -935,6 +941,26 @@ def _dissent_scalar(value):
 
 
 def _is_dissent_label(value) -> bool:
+    # Exec12b: set/generator dissent labels beside a fill
+    # read clean (only list/tuple/dict scanned).
+    if isinstance(value, (set, frozenset)):
+        return any(_is_dissent_label(item)
+                   for item in list(value)[:2000]) \
+            or len(value) > 2000
+    if hasattr(value, "__next__"):
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > 2000:
+                    return True
+        except Exception:  # noqa: BLE001 - unreadable dissent
+            return True
+        # An exhausted/empty generator label claim beside a
+        # fill is unreadable dissent, never a clean label
+        # (the first reader consumed the refusal).
+        return not rows or any(
+            _is_dissent_label(item) for item in rows)
     if isinstance(value, (list, tuple)):
         return any(_is_dissent_label(item)
                    for item in _rows(value))
@@ -989,8 +1015,11 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                  and value.strip())
                                 or (isinstance(
                                     value, (list, tuple,
-                                            dict))
-                                    and len(value) > 0))):
+                                            dict, set,
+                                            frozenset))
+                                    and len(value) > 0)
+                                or hasattr(value,
+                                           "__next__"))):
                         return True
                 if kind == "label" \
                         and _is_dissent_label(value):
@@ -1023,6 +1052,18 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                     _code(code))
                                 != CATEGORY_ACCEPTED):
                             return True
+                if isinstance(value, (set, frozenset)):
+                    value = list(value)[:2001]
+                elif hasattr(value, "__next__"):
+                    _gen_rows = []
+                    try:
+                        for _item in value:
+                            _gen_rows.append(_item)
+                            if len(_gen_rows) > 2000:
+                                break
+                    except Exception:  # noqa: BLE001
+                        return True
+                    value = _gen_rows
                 if isinstance(value, (dict, list, tuple)) \
                         and scan(
                             value, depth + 1,

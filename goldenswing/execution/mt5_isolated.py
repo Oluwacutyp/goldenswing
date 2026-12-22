@@ -85,7 +85,13 @@ _SECRET_KEY_NORMS = frozenset((
     "password", "passwd", "passphrase", "pwd", "secret",
     "token", "apitoken", "apikey", "credential",
     "credentials", "auth", "authorization", "session",
-    "private", "seedphrase", "mnemonic"))
+    "private", "seedphrase", "mnemonic", "pin", "pincode", "otp",
+    "cvv", "cvc", "iban", "seed", "recoverycode",
+    "recoveryphrase", "passcode", "accesscode",
+    "authcode", "verificationcode", "securitycode",
+    "cardnumber", "accountnumber", "routingnumber",
+    "sortcode", "logincode", "walletseed",
+    "onetimecode", "twofactor", "2fa", "cookie"))
 
 
 def _redact_args(value, _depth=0):
@@ -111,16 +117,12 @@ def _redact_args(value, _depth=0):
             r"(?i)(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)",
             r"\1<redacted>\2", str.__str__(value))
         return re.sub(
-            r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
-            r"|[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|"
-            r"pwd|secret(?:\s*key)?|token|api[_-]?key|"
-            r"private[_-]?key|credential\w*|cookie|session|"
-            r"authorization)[\"']?\s*(?:[:=]|\bis\b)"
-            r"\s*[\"']?[^\s\"']+"
-            r"|\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
-    r"|\b(?:bearer|basic)\s+\S+",
+            r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)(?:\s+token)?\s+\S+|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pass[\s_-]?code|pwd|secret(?:[\s_-]?(?:key|phrase))?|token|api[\s_-]?key|private[\s_-]?(?:key|phrase)|credentials?|cookie(?:\s+value)?|session(?:[\s_-]?(?:id|cookie|token|key))?|authorization|pin(?:[\s_-]?code)?|otp|cvv|cvc|iban|seed(?:[\s_-]?phrase)?|recovery[\s_-]?(?:phrase|code)|one[\s_-]?time[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|access[\s_-]?code|auth[\s_-]?code|login[\s_-]?(?:code|details)|card[\s_-]?number|(?:bank[\s_-]?)?account[\s_-]?number|routing[\s_-]?number|sort[\s_-]?code|two[\s_-]?factor(?:[\s_-]?code)?|2fa(?:[\s_-]?code)?|wallet[\s_-]?seed)(?:\s+for\s+(?:the\s+)?[\w-]+)?[\"']?\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b|\bvalue\b\s*(?:[:=]|\bis\b)?|-)\s*[\"']?[^\s\"']+|\b(?:password|passwd|pwd|passcode|card[\s_-]?number|iban|sort[\s_-]?code|wallet[\s_-]?seed|two[\s_-]?factor[\s_-]?code)\s+[^\s\"']+|\b(?:pin|otp|cvv|cvc)\s+(?=[^\s\"']*\d)[^\s\"']+|\b(?:bearer|basic)(?:\s+token)?\s+\S+",
             "<redacted>", text)[:200]
-    if value is None or isinstance(value, (bool, int, float)):
+    if isinstance(value, int) and not isinstance(value, bool):
+        stored = int.__int__(value)
+        return stored if -2 ** 63 < stored < 2 ** 63 else "<...>"
+    if value is None or isinstance(value, (bool, float)):
         return value
     # Sets/bytes/objects (exec11c) rode verbatim into kill
     # reports; unknown shapes are placeholders, never reprs.
@@ -203,21 +205,31 @@ def _key_norm(key) -> str:
 
 
 def _is_secret_key(key) -> bool:
-    """Compound/leet secret keys (exec10c): access_token /
-    client_secret / p4ssword leaked through kill reports."""
+    """Compound/plain secret keys (exec10c/12c): pin / otp /
+    recovery_code leaked through kill reports; honest
+    session_open/pin_bar stand."""
     if not isinstance(key, str):
         return False
     norm = _key_norm(key)
     if norm.endswith("s") and len(norm) > 3:
         norm = norm[:-1]
-    return norm in _SECRET_KEY_NORMS or norm.endswith((
-        "token", "secret", "password", "passwd", "passphrase",
+    # Honest facts (exec12c): session_*/pin_bar/sweep_index/
+    # token_count are market/pattern facts, never secrets --
+    # the old session/private/auth prefixes redacted them.
+    if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
+        return False
+    return norm in _SECRET_KEY_NORMS or norm.endswith(
+        ("token", "secret", "password", "passwd", "passphrase",
         "apikey", "privatekey", "cookie", "credential",
-        "credentials", "session", "authorization",
-        "secretkey")) \
-        or norm.startswith((
-            "secret", "session", "authorization", "private",
-            "seedphrase"))
+        "credentials", "authorization", "secretkey",
+        "pincode", "passcode", "accesscode", "authcode",
+        "verificationcode", "securitycode", "logincode",
+        "recoverycode", "recoveryphrase", "otp", "cvv",
+        "iban", "walletseed", "seedphrase")) \
+        or norm.startswith(("secretkey", "secretphrase", "sessionid", "sessioncookie",
+            "sessiontoken", "sessionkey", "authorization",
+            "privatekey", "privatephrase", "seedphrase",
+            "recoverycode", "recoveryphrase"))
 
 
 def _plain_dict(value) -> dict | None:
@@ -240,6 +252,61 @@ def _ticket_int(value) -> int | None:
         stored = int.__int__(value)
         return stored if 0 < stored < 2 ** 63 else None
     return None
+
+
+def _label_names_live(value) -> bool:
+    """Server label naming real/live (exec12c): RealServer
+    evaded the word-boundary regex (case-insensitive [a-z]
+    swallowed the camel hump).  Tokenise camel/digit humps."""
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ",
+                  str.__str__(value))
+    tokens = re.split(r"[^A-Za-z]+", text)
+    return any(t.casefold() in ("real", "live") for t in tokens)
+
+
+def _live_dissent(raw, _depth=0) -> bool:
+    """Plain-English / nested live identity (exec12c):
+    account_kind=live, environment=production, practice=
+    False, or a nested account/details dict naming live
+    beside trade_mode 0 served as proven demo."""
+    if _depth > 3 or not isinstance(raw, dict):
+        return False
+    for key, value in list(dict.items(raw))[:64]:
+        if isinstance(value, dict) and _live_dissent(
+                value, _depth + 1):
+            return True
+        if not isinstance(key, str):
+            continue
+        norm = _key_norm(key)
+        if norm in ("isdemo", "demo", "practice", "paper",
+                    "sandbox") and value is False:
+            return True
+        if norm in ("live", "islive", "real", "isreal") \
+                and value is True:
+            return True
+        if norm in ("accountkind", "kind", "accounttype",
+                    "environment", "env", "mode",
+                    "accountmode", "tradingmode") \
+                and isinstance(value, str) \
+                and value.strip().casefold() not in (
+                    "demo", "test", "trial", "paper",
+                    "sandbox", "practice"):
+            return True
+        if norm == "server" and _label_names_live(value):
+            return True
+        if norm == "trademode" and _depth > 0 \
+                and not (type(value) is int and value == 0):
+            return True
+    return False
+
+
+def _gold_foreign(symbol, price) -> bool:
+    return isinstance(symbol, str) and price is not None \
+        and price < 100.0 and bool(re.fullmatch(
+            r"XAUUSD([A-Za-z]|[._-][A-Za-z0-9]{1,3})?",
+            str.__str__(symbol)))
 
 
 class _WorkerClient:
@@ -716,6 +783,12 @@ def _frame_from_wire(data) -> pd.DataFrame:
             raise RuntimeError(
                 "worker dataframe reply corrupt — bars unknown, "
                 "never fabricated")
+        # Huge-int cells (exec12c) crashed float conversion
+        # raw instead of the named corrupt-frame refusal.
+        if any(type(cell) is int and abs(cell) >= 2 ** 63
+               for row in rows for cell in row):
+            raise RuntimeError(
+                "worker dataframe cell corrupt — bars unknown")
         try:
             idx = pd.DatetimeIndex(
                 [pd.Timestamp(v) if v is not None else pd.NaT
@@ -976,6 +1049,23 @@ def _tick_from_wire(data, symbol=None):
             _v = _num(plain.get(_syn))
             if _v is None or _truth is None or _v != _truth:
                 return None
+    # Nested/synonym dissent (exec12c): quote/data dicts or
+    # last/price naming another market beside bid/ask, and
+    # negative volume, priced management on ambiguous truth.
+    # Honest scalar facts (session_*/sweep_index/pin_bar) stand.
+    if any(isinstance(v, (dict, list, tuple, set))
+           for v in plain.values()):
+        return None
+    for _syn in ("last", "price"):
+        if _syn in plain:
+            _v = _num(plain.get(_syn))
+            if _v is None or bid is None or ask is None \
+                    or not bid * 0.98 <= _v <= ask * 1.02:
+                return None
+    if "volume" in plain:
+        _vol = _num(plain.get("volume"))
+        if _vol is None or not 0 <= _vol <= 1e15:
+            return None
     # mid/spread are derived below, never trusted from the
     # wire (exec9b pinned): dissent there is overwritten.
     # Spread/age bounds mirror the direct executor (exec7a):
@@ -985,7 +1075,9 @@ def _tick_from_wire(data, symbol=None):
     # fill can honour (direct feed refuses it); foreign
     # symbol print relabelled gold; extra keys rode verbatim.
     if bid is None or ask is None or bid < 1e-4 or ask <= bid \
-            or ask > 1e7 or ask - bid > 0.02 * bid:
+            or ask > 1e7 or ask - bid > 0.02 * bid \
+            or _gold_foreign(symbol, bid) \
+            or _gold_foreign(plain.get("symbol"), bid):
         return None
     tick_symbol = plain.get("symbol")
     if tick_symbol is not None and (
@@ -1391,7 +1483,7 @@ class IsolatedMT5Feed:
         # served as proven demo; negative money served as
         # sizing truth.
         _server = raw_acct.get("server")
-        _dissent = (
+        _dissent = _live_dissent(raw_acct) or (
             raw_acct.get("is_demo") is False
             or raw_acct.get("demo") is False
             or raw_acct.get("live") is True
@@ -1449,7 +1541,10 @@ class IsolatedMT5Feed:
         # gate.  Real modes stand as reported.
         if acct["trade_mode"] == 0 and not acct["login"]:
             acct["trade_mode"] = -1
-        if _dissent:
+        if _dissent or (acct["trade_mode"] == 0
+                        and not coherent):
+            # Incoherent/huge money (exec12c) beside
+            # trade_mode 0 is not proven demo either.
             acct["trade_mode"] = -1
         return acct
 
@@ -1504,6 +1599,15 @@ class IsolatedMT5Feed:
                                     d.get("open_time"), str)
                                 and len(d.get("open_time"))
                                 <= 64)) \
+                    or _gold_foreign(psymbol, entry) \
+                    or any(isinstance(v, (dict, list, set))
+                           for v in d.values()) \
+                    or (isinstance(d.get("status"), str)
+                        and d["status"].strip().casefold()
+                        not in ("open", "active", "")) \
+                    or (isinstance(d.get("state"), str)
+                        and d["state"].strip().casefold()
+                        not in ("open", "active", "")) \
                     or _respelled_keys(d, (
                         "ticket", "symbol", "direction", "volume",
                         "entry_price", "sl", "tp", "magic",
@@ -1785,9 +1889,8 @@ class IsolatedMT5Executor:
             return v[:128] if isinstance(v, str) and v \
                 and all(c.isprintable() for c in v) else None
         _server = _label(result.get("server"))
-        _server_real = bool(_server and re.search(
-            r"(?i)(?<![a-z])(real|live)(?![a-z])"
-            r"|(?<=[a-z])(Real|Live)(?![a-z])", _server))
+        _server_real = _label_names_live(_server) \
+            or _live_dissent(result)
         leverage = _num(result.get("leverage"))
         if leverage is None or not 0 < leverage <= 1_000_000:
             leverage = None
@@ -1852,6 +1955,15 @@ class IsolatedMT5Executor:
                          or not 0 <= open_time
                          <= time.time() + 2 * 86400)) \
                 or risk is None or not 0 <= risk <= 1e15 \
+                or _gold_foreign(psymbol, entry) \
+                or any(isinstance(v, (dict, list, set))
+                       for v in d.values()) \
+                or (isinstance(d.get("status"), str)
+                    and d["status"].strip().casefold()
+                    not in ("open", "active", "")) \
+                or (isinstance(d.get("state"), str)
+                    and d["state"].strip().casefold()
+                    not in ("open", "active", "")) \
                 or _respelled_keys(d, (
                     "ticket", "symbol", "direction", "volume",
                     "entry_price", "sl", "tp", "magic",

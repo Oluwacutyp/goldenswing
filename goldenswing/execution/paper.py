@@ -137,36 +137,61 @@ def _alert_identity(value) -> str:
 
 
 
-_SECRET_KEY_WORDS = (
-    "password", "passwd", "passphrase", "pwd", "secret",
-    "token", "apikey", "privatekey", "private", "cookie",
-    "credential", "credentials", "session", "authorization",
-    "seedphrase", "mnemonic", "auth")
+_SECRET_KEY_NORMS = frozenset(
+    _bar_key(w) for w in (
+        "password", "passwd", "passphrase", "pwd", "secret",
+        "token", "apikey", "privatekey", "private", "cookie",
+        "credential", "credentials", "session", "authorization",
+        "seedphrase", "mnemonic", "auth", "pin", "pincode",
+        "otp", "cvv", "cvc", "iban", "seed", "recoverycode",
+        "recoveryphrase", "passcode", "accesscode", "authcode",
+        "verificationcode", "securitycode", "cardnumber",
+        "accountnumber", "routingnumber", "sortcode",
+        "logincode", "walletseed", "onetimecode", "twofactor",
+        "2fa"))
+_SECRET_HONEST = frozenset(_bar_key(w) for w in (
+    "sweepindex", "pinbar", "tokencount", "secretary",
+    "author", "authority", "privateer"))
+_SECRET_HONEST_PREFIX = tuple(_bar_key(w) for w in (
+    "sessionopen", "sessionhigh", "sessionlow", "sessionclose",
+    "sessionname", "sessionopening", "sessionrange", "pinbar"))
+_SECRET_SUFFIX = tuple(_bar_key(w) for w in (
+    "token", "secret", "password", "passwd", "passphrase",
+    "apikey", "privatekey", "cookie", "credential",
+    "credentials", "authorization", "secretkey", "pincode",
+    "passcode", "accesscode", "authcode", "verificationcode",
+    "securitycode", "logincode", "recoverycode",
+    "recoveryphrase", "otp", "cvv", "iban", "walletseed",
+    "seedphrase"))
+_SECRET_PREFIX = tuple(_bar_key(w) for w in (
+    "secretkey", "secretphrase", "sessionid", "sessioncookie",
+    "sessiontoken", "sessionkey", "authorization",
+    "privatekey", "privatephrase", "seedphrase",
+    "recoverycode", "recoveryphrase"))
 
 
 def _is_secret_key(value) -> bool:
-    """Secret key synonyms (exec11c): pwd / passphrase /
-    session_id / authorization / secret_key / seed_phrase
-    rode imported banked legs into export verbatim."""
+    """Secret key synonyms (exec11c/12c): pwd / pin / otp /
+    recovery_code rode imported banked legs into export;
+    honest session_*/pin_bar/sweep_index stand."""
     if not isinstance(value, str):
         return False
     norm = _bar_key(value)
     if norm.endswith("s") and len(norm) > 3:
         norm = norm[:-1]
-    return any(norm == _bar_key(w)
-               or norm.endswith(_bar_key(w))
-               or norm.startswith(_bar_key(w))
-               for w in _SECRET_KEY_WORDS)
+    if norm in _SECRET_HONEST or norm.startswith(
+            _SECRET_HONEST_PREFIX):
+        return False
+    return norm in _SECRET_KEY_NORMS or norm.endswith(
+        _SECRET_SUFFIX) or norm.startswith(_SECRET_PREFIX)
 
 
+# Plain-English secret dress (exec12c): "the password for the
+# account is X" / "pass code is X" / "card number X" leaked;
+# honest session_open/pin_bar labels stand (no separator
+# after the secret noun).
 _SECRET_TEXT_RE = re.compile(
-    r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
-            r"|[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pwd|"
-    r"secret(?:\s*key)?|token|api[_-]?key|private[_-]?key|"
-    r"credential\w*|cookie|session|authorization)"
-    r"[\"']?\s*(?:[:=]|\bis\b)\s*[\"']?[^\s\"']+"
-    r"|\bauthorization\s*[:=]\s*(?:basic|bearer)\s+\S+"
-    r"|\b(?:bearer|basic)\s+\S+"
+    r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)(?:\s+token)?\s+\S+|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pass[\s_-]?code|pwd|secret(?:[\s_-]?(?:key|phrase))?|token|api[\s_-]?key|private[\s_-]?(?:key|phrase)|credentials?|cookie(?:\s+value)?|session(?:[\s_-]?(?:id|cookie|token|key))?|authorization|pin(?:[\s_-]?code)?|otp|cvv|cvc|iban|seed(?:[\s_-]?phrase)?|recovery[\s_-]?(?:phrase|code)|one[\s_-]?time[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|access[\s_-]?code|auth[\s_-]?code|login[\s_-]?(?:code|details)|card[\s_-]?number|(?:bank[\s_-]?)?account[\s_-]?number|routing[\s_-]?number|sort[\s_-]?code|two[\s_-]?factor(?:[\s_-]?code)?|2fa(?:[\s_-]?code)?|wallet[\s_-]?seed)(?:\s+for\s+(?:the\s+)?[\w-]+)?[\"']?\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b|\bvalue\b\s*(?:[:=]|\bis\b)?|-)\s*[\"']?[^\s\"']+|\b(?:password|passwd|pwd|passcode|card[\s_-]?number|iban|sort[\s_-]?code|wallet[\s_-]?seed|two[\s_-]?factor[\s_-]?code)\s+[^\s\"']+|\b(?:pin|otp|cvv|cvc)\s+(?=[^\s\"']*\d)[^\s\"']+|\b(?:bearer|basic)(?:\s+token)?\s+\S+"
     r"|(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)")
 
 
@@ -386,6 +411,20 @@ def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] 
             "index", "time", "open", "high", "low", "close",
             "volume", "symbol")):
         return None
+    # Nested wrapper dissent (exec12c): meta/details/quote/
+    # data naming another open/low beside the exact bar
+    # filled on ambiguous truth.  Protective-only; honest
+    # scalar facts (sweep_index/session_*/pin_bar) stand.
+    for _k, _v in list(dict.items(bar)):
+        if isinstance(_v, dict):
+            if any(_bar_key(_nk) in (
+                    "open", "hlgh", "low", "close", "bld",
+                    "ask", "prlce", "last")
+                   for _nk in list(dict.keys(_v))[:64]):
+                return None
+        elif _bar_key(_k) == "ohlc" and isinstance(
+                _v, (list, tuple)):
+            return None
     if dict.get(bar, "time") is not None:
         # Future/junk bar stamp (exec11c): a bar dated a day
         # ahead filled now and poisoned the replay cursor so
@@ -961,6 +1000,12 @@ class PaperExecutor(Executor):
         through the bar.  Returns event dicts (fills/partials/closes).
         A corrupt bar is absent: no fills, closes, or last_close.
         """
+        # Callback TOCTOU (exec12c): an on_fill callback
+        # rewriting the caller's bar dict mid-advance forced
+        # a same-bar stop close on a bar that never printed
+        # it.  The pump judges one snapshot.
+        if isinstance(bar, dict):
+            bar = dict(dict.items(bar))
         valid = _valid_bar(bar, self._book_symbol())
         if valid is None:
             # Exec6c: a corrupt bar is absent for fills/closes,
@@ -1211,6 +1256,12 @@ class PaperExecutor(Executor):
     # ------------------------------------------------------------- pricing
     def _price_event(self, pos: TrackedPosition, ev: ExitEvent,
                      bar: dict, events: list[dict]) -> None:
+        # Callback TOCTOU (exec12c): an on_fill callback
+        # rewriting the caller's bar dict mid-advance forced
+        # a same-bar stop close on a bar that never printed
+        # it.  The pump judges one snapshot.
+        if isinstance(bar, dict):
+            bar = dict(dict.items(bar))
         valid = _valid_bar(bar, self._book_symbol())
         if valid is None:
             return
@@ -1589,6 +1640,20 @@ class PaperExecutor(Executor):
         if _has_respelled_twin(
                 raw, {f.name for f in _dc_fields(TrackedPosition)}):
             return None
+        # Nested/plain dissent (exec12c): details naming a
+        # foreign entry, or a live account_kind, beside the
+        # exact tracked row restored ambiguous exposure.
+        for _k, _v in list(dict.items(raw)):
+            if isinstance(_v, dict) and _k != "banked_legs" \
+                    and any(_bar_key(_nk) in (
+                        "entryprlce", "volume", "symbol",
+                        "dlrectlon", "stop0", "lnvalldatlon")
+                        for _nk in list(dict.keys(_v))[:64]):
+                return None
+        _kind = raw.get("account_kind") or raw.get("environment")
+        if isinstance(_kind, str) and _kind.strip().casefold() \
+                not in ("demo", "test", "trial", "paper"):
+            return None
         d = _direction(raw.get("direction"))
         volume = _pos_fin(raw.get("volume"))
         orig = _pos_fin(raw.get("orig_volume")) or volume
@@ -1623,6 +1688,8 @@ class PaperExecutor(Executor):
             # never relabelled as this book's instrument.
             return None
         symbol = self._book_symbol()
+        if _is_gold_symbol(symbol) and entry < 100.0:
+            return None     # foreign-scale gold (exec12c)
         # Exec6c: wrong-side targets are not targets; a
         # partial price that is not one of the declared pools
         # (101 against a 110 target) banked early on import;

@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import functools
 import math
+import re
 import threading
 import time
 import unicodedata
@@ -1140,8 +1141,14 @@ class TickManager:
         volume = min(_vol_raw, _VOLUME_MAX) \
             if _vol_raw is not None else None
         symbol = getattr(request, "symbol", None)
-        if tkt is None or d is None or volume is None \
-                or not _symbol_ok(symbol):
+        _fill_px = _pos_fin(fill_price)
+        _gold_foreign = isinstance(symbol, str) \
+            and _fill_px is not None and _fill_px < 100.0 \
+            and bool(re.fullmatch(
+                r"XAUUSD([A-Za-z]|[._-][A-Za-z0-9]{1,3})?",
+                str.__str__(symbol)))
+        if _gold_foreign or tkt is None or d is None \
+                or volume is None or not _symbol_ok(symbol):
             # No honest identity/direction/size to manage: the
             # degenerate-marked position is returned unbooked.
             # Size5c: oversize/sub-minimum volume used to be
@@ -1652,7 +1659,12 @@ class TickManager:
         # row still raises and the closed record stands.
         vol, entry = _volume(volume), _price(entry_price)
         bar = -1 if entry_bar is None else _integral(entry_bar)
-        if tkt is None or tkt >= 2 ** 63 \
+        _gold_foreign = isinstance(symbol, str) and entry \
+            is not None and entry < 100.0 and bool(
+                re.fullmatch(
+                    r"XAUUSD([A-Za-z]|[._-][A-Za-z0-9]{1,3})?",
+                    str.__str__(symbol)))
+        if _gold_foreign or tkt is None or tkt >= 2 ** 63 \
                 or _direction(direction) is None \
                 or vol is None or entry is None \
                 or not _symbol_ok(symbol) \
@@ -1662,10 +1674,15 @@ class TickManager:
             # coerced into a fabricated age.  Geo4b: entry/volume
             # outside the executor envelope (1e308 lots, a
             # 1e-300 price universe) is the same corrupt row.
+            # Bounded message (exec12c): a huge-int ticket
+            # printed 400 digits into every journal/log line.
             raise ValueError(
-                f"degenerate adopted position ticket {ticket}: "
-                f"direction={direction} volume={volume} "
-                f"entry={entry_price} entry_bar={entry_bar}")
+                "degenerate adopted position "
+                f"ticket={str(ticket)[:24]} "
+                f"direction={str(direction)[:24]} "
+                f"volume={str(volume)[:24]} "
+                f"entry={str(entry_price)[:24]} "
+                f"entry_bar={str(entry_bar)[:24]}")
         volume, entry_price = vol, entry
         # Junk SL/TP is no stop/target at all, never a crash.
         # Geo4b envelope: sl=1e308 governed as a real stop —

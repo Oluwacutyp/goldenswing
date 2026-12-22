@@ -353,6 +353,31 @@ _LOCK_CREATE_GUARD = threading.Lock()
 # clear thread-local state; the send lock still serialises
 # across threads.
 _SEND_INFLIGHT_LOCAL = threading.local()
+# Exec12b: dispatch in-flight registry, thread-local — a desk
+# callback rebinding the dispatch lock attributes (and
+# clearing the active flags) nested a second dispatch inside
+# the first and placed twice for one trigger.  Attribute
+# flips cannot clear thread-local state.
+_DISPATCH_INFLIGHT_LOCAL = threading.local()
+
+
+def _dispatch_lane(runner):
+    lanes = getattr(_DISPATCH_INFLIGHT_LOCAL, "lanes", None)
+    return lanes.get(id(runner)) if type(lanes) is dict else None
+
+
+def _dispatch_mark(runner, lane):
+    lanes = getattr(_DISPATCH_INFLIGHT_LOCAL, "lanes", None)
+    if type(lanes) is not dict:
+        lanes = {}
+        _DISPATCH_INFLIGHT_LOCAL.lanes = lanes
+    lanes[id(runner)] = lane
+
+
+def _dispatch_clear(runner, lane):
+    lanes = getattr(_DISPATCH_INFLIGHT_LOCAL, "lanes", None)
+    if type(lanes) is dict and lanes.get(id(runner)) == lane:
+        del lanes[id(runner)]
 
 
 class _CommandRWLock:
@@ -622,6 +647,10 @@ def _is_proven_demo(acct) -> bool:
                     in ("demo", "test", "trial")) \
                     and not _mode_proven_demo(_value):
                 return False
+    # Exec12b plain-English/nested account dissent at
+    # startup too (environment/paper/funded, wrappers).
+    if _acct_plain_dissent(dict(dict.items(acct))):
+        return False
     if dict.__contains__(acct, "currency"):
         _cur = dict.get(acct, "currency")
         if _cur is not None and not (
@@ -1013,7 +1042,18 @@ _ACCT_SYNONYM_FIELDS = (
     "allow_trade", "trading_disabled", "trade_disabled",
     "online", "is_connected", "disconnected", "offline",
     "available_margin", "usable_margin", "name", "company",
-    "leverage", "margin_level", "margin_mode")
+    "leverage", "margin_level", "margin_mode",
+    # Exec12b plain-English account vocabulary: an
+    # environment/paper/funded claim beside trade_mode 0
+    # placed on a live-dissenting account read.
+    "environment", "env", "account_env", "broker_env",
+    "account_kind", "kind", "type", "classification",
+    "funding", "funded", "is_funded", "mainnet",
+    "production", "is_production", "paper", "is_paper",
+    "simulated", "is_simulated", "virtual", "practice",
+    "sandbox", "test_account", "stop_out", "is_stop_out",
+    "account", "data", "result", "state", "details",
+    "payload", "wrapper")
 
 #: Honest producer fields (battery76 slice A): exact names a
 #: real producer stamps, pinned so the risk11b compound match
@@ -1071,7 +1111,7 @@ def _twin_fold_match(key, canon) -> bool:
                for c in canon)
 
 
-def _respelled_acct_keys(acct, known) -> list:
+def _respelled_acct_keys(acct, known, honest=None) -> list:
     """Stored keys that respell a known account field (risk6b):
     a "Trade_Mode": 2 beside (or instead of) trade_mode hid a
     real account from the demo re-check, and an "Equity": 8000
@@ -1083,14 +1123,17 @@ def _respelled_acct_keys(acct, known) -> list:
     out = []
     for key in dict.keys(acct):
         if type(key) is str and (key in known
-                                 or key in _HONEST_TWIN_FIELDS):
+                                 or key in (
+                                     _HONEST_TWIN_FIELDS
+                                     if honest is None
+                                     else honest)):
             continue
         if _twin_fold_match(key, _known_fold):
             out.append(key)
     return out
 
 
-def _respelled_twin_fields(obj, known) -> list:
+def _respelled_twin_fields(obj, known, honest=None) -> list:
     """Stored/class keys respelling a known field (exec10b).
 
     A ``dirеction`` / ``d1rection`` / ``direction%00`` twin
@@ -1140,12 +1183,309 @@ def _respelled_twin_fields(obj, known) -> list:
     out = []
     for key in keys:
         if type(key) is str and (key in known
-                                 or key in _HONEST_TWIN_FIELDS
-                                 or key in schema_fields):
+                                 or key in (
+                                     _HONEST_TWIN_FIELDS
+                                     if honest is None
+                                     else honest)
+                                 or key in schema_fields
+                                 # Exec12b honest descriptive
+                                 # families (battery76 shape):
+                                 # session_score / pin_bar_score
+                                 # compound-match score and
+                                 # session_direction matches
+                                 # direction, so honest session /
+                                 # pin-bar stamps refused every
+                                 # candidate.  The prefix families
+                                 # are descriptive; a dissenting
+                                 # session_direction still refuses
+                                 # semantically at dispatch.
+                                 or key.startswith(
+                                     ("session_", "pin_bar"))
+                                 # Protocol dunders are not
+                                 # identity twins (__getstate__
+                                 # compound-matched the exec12b
+                                 # account "state" synonym).
+                                 or key in ("__getstate__",
+                                            "__setstate__")):
             continue
         if _twin_fold_match(key, folds) and key not in out:
             out.append(key)
     return out
+
+
+def _direction_claim(value):
+    """+1/-1 direction claim, 0 junk claim, None no claim
+    (exec12b): plain-English side/action/bias words and
+    exact ints claim a direction; descriptive text does not."""
+    if type(value) is int:
+        return value if value in (1, -1) else 0
+    if isinstance(value, str):
+        word = "".join(
+            c for c in str.__str__(value).strip().casefold()
+            if c.isalnum())
+        if word in ("buy", "long", "bullish", "bull", "up",
+                    "buylimit", "buystop", "longonly"):
+            return 1
+        if word in ("sell", "short", "bearish", "bear",
+                    "down", "selllimit", "sellstop",
+                    "shortonly"):
+            return -1
+    return None
+
+
+def _false_claim(value) -> bool:
+    return value is False or (type(value) is int
+                              and value == 0) or (
+        isinstance(value, str)
+        and str.__str__(value).strip().casefold()
+        in ("false", "no", "off", "0"))
+
+
+def _true_claim(value) -> bool:
+    return value is True or (type(value) is int
+                             and value == 1) or (
+        isinstance(value, str)
+        and str.__str__(value).strip().casefold()
+        in ("true", "yes", "on", "1"))
+
+
+def _live_text_claim(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    word = "".join(
+        c for c in str.__str__(value).strip().casefold()
+        if c.isalnum())
+    return word in (
+        "live", "real", "realmoney", "production", "prod",
+        "mainnet", "funded", "livetrading", "realaccount",
+        "liveaccount", "fundedaccount")
+
+
+def _stored_fields(obj):
+    """Stored field dict of a dict/object, else None."""
+    if isinstance(obj, dict):
+        return dict(dict.items(obj))
+    try:
+        stored = object.__getattribute__(obj, "__dict__")
+    except Exception:  # noqa: BLE001 - no stored fields
+        return None
+    return dict(dict.items(stored)) \
+        if type(stored) is dict else None
+
+
+def _identity_dissent(fields, direction, symbol, magic,
+                      entry=None, invalidation=None,
+                      depth=0):
+    """Plain-English/nested dissent field name or None
+    (exec12b): side/action/bias opposite the judged
+    direction, eligibility synonyms denying execution,
+    symbol/magic synonyms naming another identity, demo/live
+    synonyms, wrong-side stop/target synonyms, and identity
+    wrappers (signal/candidate/order/execution/...) carrying
+    any of those one level down all placed beside the exact
+    judged identity.  Agreeing synonyms and evidence context
+    (live_context/factors) stand."""
+    if not isinstance(fields, dict) or depth > 3:
+        return None
+    for key, value in fields.items():
+        if type(key) is not str or value is None:
+            continue
+        if key in ("side", "action", "trade_side", "bias",
+                   "long_short", "buy_sell",
+                   "session_direction", "direction", "kind",
+                   "setup_type", "intent"):
+            claim = _direction_claim(value)
+            if claim is not None and claim != direction:
+                return key
+        elif key in ("eligible", "is_eligible",
+                     "can_execute", "execution_allowed",
+                     "tradable", "tradeable", "valid",
+                     "is_valid", "demo", "is_demo", "paper",
+                     "is_paper", "simulated", "test_account"):
+            if _false_claim(value):
+                return key
+        elif key in ("stale", "expired", "warmup",
+                     "historical", "replay", "live",
+                     "is_live", "real", "is_real", "funded",
+                     "is_funded", "production", "mainnet"):
+            if _true_claim(value):
+                return key
+        elif key in ("symbol", "instrument", "pair",
+                     "ticker"):
+            if not isinstance(value, str) or "".join(
+                    c for c in str.__str__(value).upper()
+                    if c.isalnum()) != "".join(
+                        c for c in str(symbol or "").upper()
+                        if c.isalnum()):
+                return key
+        elif key in ("magic", "magic_number"):
+            if type(value) is not int or value != magic:
+                return key
+        elif key in ("environment", "env", "account_env",
+                     "account", "account_kind"):
+            if _live_text_claim(value):
+                return key
+        elif key in ("stop_loss", "sl") \
+                and entry is not None \
+                and invalidation is not None:
+            price = _strict_price(value)
+            if price is None or direction * (
+                    entry - price) <= 0 or abs(
+                        price - invalidation) > 0.5 * abs(
+                            entry - invalidation) + 1e-9:
+                return key
+        elif key in ("take_profit", "tp") \
+                and entry is not None:
+            price = _strict_price(value)
+            if price is None or direction * (
+                    price - entry) <= 0:
+                return key
+        elif key in ("nested", "signal", "candidate",
+                     "order", "execution",
+                     "execution_intent", "details", "meta",
+                     "wrapper", "payload", "data", "result",
+                     "state"):
+            sub = _stored_fields(value)
+            if sub is not None and _identity_dissent(
+                    sub, direction, symbol, magic, entry,
+                    invalidation, depth + 1):
+                return key
+    return None
+
+
+def _candidate_dissent(sig, direction, symbol, magic,
+                       entry, invalidation):
+    fields = _stored_fields(sig)
+    if fields is None:
+        return None
+    # The judged identity itself is not dissent.
+    fields.pop("direction", None)
+    return _identity_dissent(
+        fields, direction, symbol, magic, entry,
+        invalidation)
+
+
+def _feed_dissent(feed, symbol):
+    """Feed plain-English dissent (exec12b): a disconnected /
+    closed / foreign-symbol / live feed beside a healthy
+    health vocabulary placed.  Stored attrs only; a legacy
+    feed without the attrs makes no claim."""
+    fields = _stored_fields(feed)
+    if fields is None:
+        return None
+    for key, value in fields.items():
+        if value is None:
+            continue
+        if key in ("connected", "is_connected", "open",
+                   "is_open", "trading_allowed", "can_trade",
+                   "demo", "is_demo"):
+            if _false_claim(value):
+                return key
+        elif key in ("market_status", "state", "status"):
+            if isinstance(value, str) and str.__str__(
+                    value).strip().casefold() in (
+                        "closed", "offline", "disconnected",
+                        "halted", "suspended", "stale"):
+                return key
+        elif key == "symbol":
+            if isinstance(value, str) and "".join(
+                    c for c in str.__str__(value).upper()
+                    if c.isalnum()) != "".join(
+                        c for c in str(symbol or "").upper()
+                        if c.isalnum()):
+                return key
+        elif key in ("is_live", "live", "stale"):
+            if _true_claim(value):
+                return key
+        elif key in ("environment", "env") \
+                and _live_text_claim(value):
+            return key
+    return None
+
+
+def _tick_dissent(tick, symbol):
+    if not isinstance(tick, dict):
+        return None
+    fields = dict(dict.items(tick))
+    for key in ("stale", "closed"):
+        if _true_claim(fields.get(key)):
+            return key
+    value = fields.get("symbol")
+    if isinstance(value, str) and "".join(
+            c for c in str.__str__(value).upper()
+            if c.isalnum()) != "".join(
+                c for c in str(symbol or "").upper()
+                if c.isalnum()):
+        return "symbol"
+    return None
+
+
+def _acct_plain_dissent(fields) -> bool:
+    """Plain-English/nested account dissent (exec12b):
+    environment/paper/funded vocabulary and nested account
+    wrappers beside trade_mode 0 placed on a live-dissenting
+    read; junk leverage/margin_level sized on money facts
+    nobody judged.  Honest demo vocabulary stands."""
+    if not isinstance(fields, dict):
+        return True
+    for key, value in fields.items():
+        if value is None:
+            continue
+        if key in ("environment", "env", "account_env",
+                   "broker_env", "account_kind", "kind",
+                   "type", "classification"):
+            if not (isinstance(value, str)
+                    and str.__str__(value).strip().casefold()
+                    in ("demo", "test", "trial", "paper",
+                        "simulated", "virtual", "practice",
+                        "sandbox")) \
+                    and not _mode_proven_demo(value):
+                return True
+        elif key == "funding":
+            if _live_text_claim(value) or (
+                    isinstance(value, str)
+                    and "real" in str.__str__(
+                        value).casefold()):
+                return True
+        elif key in ("paper", "is_paper", "simulated",
+                     "is_simulated", "virtual", "practice",
+                     "sandbox", "test_account"):
+            if value is not True:
+                return True
+        elif key in ("funded", "is_funded", "mainnet",
+                     "production", "is_production",
+                     "stop_out", "is_stop_out"):
+            if value is not False:
+                return True
+        elif key == "leverage":
+            lev = _layer_num(value)
+            if lev is None or not 1.0 <= lev <= 10000.0:
+                return True
+        elif key == "margin_level":
+            level = _layer_num(value)
+            if level is None or not 0.0 <= level <= 1e7:
+                return True
+        elif key in ("account", "data", "result", "state",
+                     "details", "payload", "wrapper"):
+            sub = _stored_fields(value)
+            if sub is not None:
+                mode = sub.get("trade_mode")
+                if mode is not None \
+                        and not _mode_proven_demo(mode):
+                    return True
+                if _acct_plain_dissent(sub):
+                    return True
+                for flag in ("demo", "is_demo", "paper",
+                             "simulated"):
+                    if flag in sub and sub[flag] is not None \
+                            and sub[flag] is not True:
+                        return True
+                for flag in ("live", "is_live", "real",
+                             "is_real", "funded"):
+                    if flag in sub and sub[flag] is not None \
+                            and sub[flag] is not False:
+                        return True
+    return False
 
 
 _SECRET_RUN_RE = re.compile(
@@ -29257,7 +29597,8 @@ class MT5Runner:
                 f"mt5: dispatch refused {pb_name}: stats "
                 "container unreadable — no order placed")
             return "refused"
-        if getattr(self, "_layer_mutation_active", False) \
+        if _dispatch_lane(self) is not None \
+                or getattr(self, "_layer_mutation_active", False) \
                 is not False \
                 or getattr(self, "_layer_dispatch_active",
                            False) is not False \
@@ -29337,8 +29678,9 @@ class MT5Runner:
             if type(_layer_lock) is not type(threading.Lock()):
                 _layer_lock = threading.Lock()
                 self._layer_dispatch_lock = _layer_lock
-            if getattr(self, "_layer_dispatch_active", False) \
-                    is not False \
+            if _dispatch_lane(self) is not None \
+                    or getattr(self, "_layer_dispatch_active",
+                               False) is not False \
                     or getattr(self, "_layer_mutation_active",
                                False) is not False \
                     or getattr(self, "_order_dispatch_active",
@@ -29353,12 +29695,14 @@ class MT5Runner:
                     "trigger); exactly one booking per trigger")
                 return
             self._layer_dispatch_active = True
+            _dispatch_mark(self, "layer")
             try:
                 return self._try_layer_locked(
                     pb, sig, stats, verdict=verdict,
                     entry_bar=entry_bar, score=score,
                     funding=funding, zone_d=zone_d)
             finally:
+                _dispatch_clear(self, "layer")
                 self._layer_dispatch_active = False
                 _layer_lock.release()
 
@@ -32283,6 +32627,12 @@ class MT5Runner:
         # both reads demo.
         _seen_identity: dict = {}
         _seen_money: list = []
+        # Exec12b: vocabulary snapshot BEFORE any account/
+        # book callback — a callback rebinding the module
+        # synonym/honest tuples to empty judged its own
+        # live-dissenting account with the rebound vocab.
+        _acct_vocab = tuple(_ACCT_SYNONYM_FIELDS)
+        _honest_vocab = frozenset(_HONEST_TWIN_FIELDS)
 
         def _refusal():
             # Risk8b: an exception inside the risk check itself
@@ -32396,7 +32746,8 @@ class MT5Runner:
                             "margin_free", "margin",
                             "profit", "credit", "bonus",
                             "trade_allowed", "trade_expert")
-                            + _ACCT_SYNONYM_FIELDS):
+                            + _acct_vocab,
+                            honest=_honest_vocab):
                         _demo_unknown = True
                         _money_unknown.append(
                             "respelled account field")
@@ -32421,8 +32772,10 @@ class MT5Runner:
                         "server", "free_margin", "margin_free",
                         "margin", "profit", "credit", "bonus",
                         "trade_allowed", "trade_expert") \
-                        + _ACCT_SYNONYM_FIELDS
-                    if _respelled_twin_fields(state, _known):
+                        + _acct_vocab
+                    if _respelled_twin_fields(
+                            state, _known,
+                            honest=_honest_vocab):
                         _demo_unknown = True
                         _money_unknown.append(
                             "respelled account field")
@@ -32501,6 +32854,18 @@ class MT5Runner:
                                 _flag_value):
                         _demo_unknown = True
                         _money_unknown.append(_flag)
+                # Exec12b plain-English/nested dissent binds
+                # at send (environment/paper/funded/wrappers,
+                # junk leverage/margin_level).
+                _plain_fields = {}
+                for _pk in _acct_vocab:
+                    _pv = _get(_pk)
+                    if _pv is not _absent:
+                        _plain_fields[_pk] = _pv
+                if _acct_plain_dissent(_plain_fields):
+                    _demo_unknown = True
+                    _money_unknown.append(
+                        "plain account dissent")
                 _currency = _get("currency")
                 if _currency is not _absent \
                         and _currency is not None:
@@ -32986,7 +33351,17 @@ class MT5Runner:
                         if _r_px is _missing:
                             _r_px = getattr(
                                 _row, "price", _missing)
-                        if (_r_sl is not _missing and (
+                        _r_fields = _stored_fields(_row) or {}
+                        _r_fields.pop("direction", None)
+                        _r_dissent = _r_dir in (1, -1) and (
+                            _identity_dissent(
+                                _r_fields, _r_dir,
+                                getattr(self.cfg, "symbol",
+                                        None),
+                                _r_fields.get("magic"))
+                            is not None)
+                        if _r_dissent or (
+                                _r_sl is not _missing and (
                                 _layer_num(_r_sl) is None
                                 or _layer_num(_r_sl) <= 0)) or (
                                 _r_dir is not _missing and (
@@ -33511,9 +33886,14 @@ class MT5Runner:
                 self._order_dispatch_lock = _order_lock
             _layer_active = getattr(
                 self, "_layer_dispatch_active", False) is not False
-            if getattr(self, "_order_dispatch_active",
-                       False) is not False \
-                    or (_layer_active and not _is_layer) \
+            _lane_before = _dispatch_lane(self)
+            _lane_ok = _lane_before is None or (
+                _lane_before == "layer" and _is_layer)
+            if not _lane_ok \
+                    or getattr(self, "_order_dispatch_active",
+                               False) is not False \
+                    or (_layer_active and not _is_layer
+                        and _lane_before != "layer") \
                     or not _order_lock.acquire(blocking=False):
                 if type(stats) is dict:
                     dict.__setitem__(
@@ -33534,10 +33914,16 @@ class MT5Runner:
                     pass  # down; stats + _last_layer_refusal stand
                 return None
             self._order_dispatch_active = True
+            _lane_marked = "layer_place" \
+                if _lane_before == "layer" else "base"
+            _dispatch_mark(self, _lane_marked)
             try:
                 return self._place_live_order_guarded(
                     pb, sig, stats, **kwargs)
             finally:
+                _dispatch_clear(self, _lane_marked)
+                if _lane_before is not None:
+                    _dispatch_mark(self, _lane_before)
                 self._order_dispatch_active = False
                 _order_lock.release()
 
@@ -33616,7 +34002,8 @@ class MT5Runner:
         if type(stats) is not dict or type(is_layer) is not bool \
                 or (entry_bar is not None
                     and (type(entry_bar) is not int
-                         or entry_bar < 0)):
+                         or not 0 <= entry_bar
+                         <= 1_000_000_000)):
             try:
                 self.journal.log_note(
                     f"mt5: order refused {_pb_name(pb)}: dispatch "
@@ -33810,6 +34197,28 @@ class MT5Runner:
                 f"mt5: order refused {_pb_name(pb)}: candidate "
                 "targets/atr unreadable — no order placed")
             return
+        # Exec12b plain-English/nested dissent beside the
+        # judged identity (side/action/bias, eligibility and
+        # symbol/magic synonyms, identity wrappers) placed
+        # the exact row while another spelling carried the
+        # opposite trade.  Agreeing synonyms stand.
+        _dissent = _candidate_dissent(
+            sig, _cand_dir, getattr(self.cfg, "symbol", None),
+            getattr(self.cfg, "magic", None), _cand_entry,
+            _cand_inv)
+        if _dissent is not None:
+            dict.__setitem__(
+                stats, "gate_geometry",
+                (_counter_value(dict.get(
+                    stats, "gate_geometry", 0)) or 0) + 1)
+            self._record_blocked(
+                "risk_geometry: candidate dissent field "
+                f"{_dissent} beside the judged identity — "
+                "ambiguous candidate refused", _cand_pb)
+            self.journal.log_note(
+                f"mt5: order refused {_cand_pb}: candidate "
+                f"dissent field {_dissent} — no order placed")
+            return
         # Exec10b candidate TOCTOU checkpoint: identity was
         # judged above; every callback seam below (desk, news,
         # entry gate, spec/account, risk, margin, selection)
@@ -33823,6 +34232,9 @@ class MT5Runner:
         _cand_eligible = getattr(
             sig, "execution_eligible", None) \
             if hasattr(sig, "execution_eligible") else None
+        _cand_sig_score = _finite_float(
+            getattr(sig, "score", None))
+        _cand_kind = _stored_str(getattr(sig, "kind", None))
         # Exec11b runner-identity pin: the candidate was
         # judged on THIS cfg/executor/feed/guards/book.  A
         # desk/gate callback flipping cfg.symbol sent an
@@ -33849,6 +34261,28 @@ class MT5Runner:
                 getattr(self, "tick_manager", None),
                 getattr(self, "entry_gate", None),
                 getattr(self, "news", None),
+                # Exec12b: journal/desk/health/book/locks and
+                # cfg authority fields rebind in a callback
+                # sent on identity nobody judged.
+                getattr(self, "journal", None),
+                getattr(self, "_desk", None),
+                getattr(self, "_health", None),
+                getattr(self, "_pending_orders", None),
+                getattr(self, "_foreign_positions", None),
+                getattr(self, "_order_dispatch_lock", None),
+                getattr(self, "_layer_dispatch_lock", None),
+                getattr(self, "_layer_mutation_lock", None),
+                getattr(self, "_mutation_lock", None),
+                tuple(getattr(cfg, _f, None) for _f in (
+                    "max_positions", "layer_max_layers",
+                    "layer_min_profit_r",
+                    "layer_max_total_risk_mult",
+                    "entry_gates_enabled",
+                    "news_pause_enabled",
+                    "disabled_playbooks",
+                    "margin_buffer_pct", "margin_shield_pct",
+                    "friday_close_hour", "friday_close_action",
+                    "pending_expiry_bars")),
             )
 
         _cand_runner_identity = _runner_identity()
@@ -33880,6 +34314,15 @@ class MT5Runner:
                 or (hasattr(sig, "execution_eligible")
                     and getattr(sig, "execution_eligible", None)
                     is not _cand_eligible)
+                or _finite_float(getattr(sig, "score", None))
+                != _cand_sig_score
+                or _stored_str(getattr(sig, "kind", None))
+                != _cand_kind
+                or _candidate_dissent(
+                    sig, _cand_dir,
+                    getattr(self.cfg, "symbol", None),
+                    getattr(self.cfg, "magic", None),
+                    _cand_entry, _cand_inv) is not None
                 or bool(_respelled_twin_fields(sig, (
                     "direction", "entry_ref", "invalidation",
                     "index", "score", "targets", "atr",
@@ -33893,13 +34336,17 @@ class MT5Runner:
             now = _runner_identity()
             before = _cand_runner_identity
             if any(now[i] is not before[i]
-                   for i in (0, 5, 6, 7, 8, 9, 10)):
+                   for i in range(len(now) - 1)
+                   if i not in (1, 2, 3, 4)):
                 return True
             return now[1] != before[1] \
                 or type(now[2]) is not type(before[2]) \
                 or now[2] != before[2] \
                 or now[3] is not before[3] \
-                or now[4] is not before[4]
+                or now[4] is not before[4] \
+                or now[-1] != before[-1] \
+                or [type(v) for v in now[-1]] \
+                != [type(v) for v in before[-1]]
 
         def _refuse_mutated() -> bool:
             if not _candidate_mutated():
@@ -33940,6 +34387,29 @@ class MT5Runner:
                 f"mt5: order refused {_cand_pb}: "
                 f"{_degraded_reason} (feed.stale) — no submission "
                 "while degraded")
+            return
+        # Exec12b feed/tick plain-English dissent: a
+        # disconnected/closed/foreign/live feed or a stale/
+        # foreign tick beside a healthy health vocabulary
+        # placed on a seam nobody judged.
+        _feed_bad = _feed_dissent(
+            getattr(self, "feed", None),
+            getattr(self.cfg, "symbol", None)) \
+            or _tick_dissent(
+                getattr(self, "_last_tick", None),
+                getattr(self.cfg, "symbol", None))
+        if _feed_bad is not None:
+            dict.__setitem__(
+                stats, "gate_geometry",
+                (_counter_value(dict.get(
+                    stats, "gate_geometry", 0)) or 0) + 1)
+            self._record_blocked(
+                f"feed: dissent field {_feed_bad} at dispatch "
+                "(feed.stale) — no submission on a "
+                "dissenting feed/tick", _cand_pb)
+            self.journal.log_note(
+                f"mt5: order refused {_cand_pb}: feed/tick "
+                f"dissent field {_feed_bad} — no order placed")
             return
         # Startup gate block: the gate judged journal/broker state
         # unsafe for sizing new entries (divergence, lost state,
@@ -34167,7 +34637,17 @@ class MT5Runner:
                 _w_dir = _strict_direction(
                     getattr(_w, "direction", None))
                 _w_level = _strict_price(getattr(_w, "level", None))
-                if _w_dir is None or _w_level is None:
+                # Exec12b: a resting row dissenting from its
+                # own direction in plain English / a wrapper
+                # is a corrupt book, never a clean non-twin.
+                _w_fields = _stored_fields(_w) or {}
+                _w_fields.pop("direction", None)
+                if _w_dir is None or _w_level is None or (
+                        _identity_dissent(
+                            _w_fields, _w_dir,
+                            getattr(self.cfg, "symbol", None),
+                            _w_fields.get("magic"))
+                        is not None):
                     # Order8a: a corrupt resting-book entry
                     # crashed the duplicate guard unnamed; an
                     # unreadable book cannot prove this is not
@@ -35729,7 +36209,8 @@ class MT5Runner:
         if type(stats) is not dict or type(is_layer) is not bool \
                 or (entry_bar is not None
                     and (type(entry_bar) is not int
-                         or entry_bar < 0)):
+                         or not 0 <= entry_bar
+                         <= 1_000_000_000)):
             try:
                 self.journal.log_note(
                     f"mt5: pending refused {_pb_name(pb)}: "

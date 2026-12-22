@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from .risk import SymbolSpec
 
@@ -242,7 +243,8 @@ _CONFUSE = {
     "\u1d65": "v", "\u02b3": "r", "\u02e3": "x"}
 
 
-def _fold_field_name(text) -> str:
+def _fold_field_name(text, _confuse=MappingProxyType(
+        dict(_CONFUSE))) -> str:
     """Canonical fold of a field name (exec10a): percent-
     decoding (repeated), NFKC (fullwidth), casefold, homoglyph
     and leet substitution, then alphanumerics only — so
@@ -273,7 +275,7 @@ def _fold_field_name(text) -> str:
         text = decoded
     text = _ud.normalize("NFKC", text).casefold()
     return "".join(
-        _CONFUSE.get(c, c) for c in text
+        _confuse.get(c, c) for c in text
         if c.isalnum() and _ud.category(c)
         not in ("Cf", "Mn", "Me", "Zl", "Zp"))
 
@@ -432,16 +434,94 @@ _SYNONYM_NEG_WORDS = {
     "autotradingdisabled", "nomoney", "nofill",
     "neverfilled", "notopened", "unexecuted", "orderchanged",
     "locked", "frozen", "noconnection", "notplaced",
-    "neverplaced"}
+    "neverplaced", "closed", "disabled", "halted",
+    "suspended", "notexecuted", "noposition",
+    "notrade", "unsuccessful", "stale"}
 _SYNONYM_POS_WORDS = {
     "filled", "executed", "done", "placed", "success",
     "successful", "completed", "partial", "partiallyfilled",
     "fullyfilled", "complete", "donedeal",
     "successfullyexecuted", "ok", "accepted", "opened",
-    "pending"}
+    "pending", "open", "confirmed", "resting", "working",
+    "active", "enabled", "full"}
 
 
-def _synonym_claims(obj):
+_SYNONYM_VOCAB = (
+    frozenset(_SYNONYM_WORD_FIELDS),
+    frozenset(_SYNONYM_POS_BOOL),
+    frozenset(_SYNONYM_NEG_BOOL),
+    frozenset(_SYNONYM_FACT_FIELDS),
+    frozenset(_SYNONYM_NEG_WORDS),
+    frozenset(_SYNONYM_POS_WORDS))
+
+
+def _phrase_claims(text):
+    """(negative, positive) plain-English execution claims in
+    broker wording (exec12a): "not executed" / "no position
+    opened" beside DONE and "fill confirmed" beside a refusal
+    booked clean either way — the single-word vocabularies
+    never saw the phrase.  Caller strips its own retry
+    narration first where that applies."""
+    import re as _re
+    msg = _stored_str(text)
+    if not msg:
+        return False, False
+    msg = msg.lower()
+    negative = _re.search(
+        r"\b(rejected|cancelled|canceled|denied|refused|"
+        r"expired|unfilled|not filled|no fill|not done|"
+        r"not executed|not opened|not placed|no position|"
+        r"no trade|nothing (?:was )?(?:filled|executed|opened)|"
+        r"(?:did not|didn't|never) "
+        r"(?:fill|execute|open|place|go through)|"
+        r"execution failed|failed to (?:fill|execute|open|place)|"
+        r"order failed|unsuccessful|trade disabled|"
+        r"market closed)\b", msg) is not None
+    positive = _re.search(
+        r"\b(filled successfully|order filled|"
+        r"order executed|executed successfully|"
+        r"partially filled|done|position opened|"
+        r"trade opened|trade is open|position is open|"
+        r"fill confirmed|successfully "
+        r"(?:filled|placed|opened|executed)|"
+        r"order accepted|order confirmed)\b",
+        msg) is not None
+    return negative, positive
+
+
+# Exec12a extra claim fields beyond the synonym table: plain
+# demo/trade dissent beside the canonical fields.
+_DEMO_BOOL_FIELDS = {"isdemo", "demo"}
+_LIVE_BOOL_FIELDS = {"livemode", "realaccount", "isreal",
+                     "islive", "realmoney"}
+_ACCOUNT_TYPE_FIELDS = {"accounttype", "tradetype",
+                        "accountmode"}
+_FLAG_FIELDS = {"tradeallowed", "tradeexpert", "connected",
+                "visible", "select"}
+_DETAIL_FIELDS = {"detail", "details", "info", "extra",
+                  "meta", "note", "notes", "message",
+                  "comment", "description", "remark"}
+_CANONICAL_SKIP = {
+    "retcode", "order", "deal", "price", "volume", "bid",
+    "ask", "requestid", "retcodeexternal", "ticket", "ok",
+    "reasoncode", "balance", "equity", "margin",
+    "marginfree", "currency", "login", "leverage",
+    "server", "company", "name", "credit", "profit",
+    "marginlevel", "marginmode", "digits", "point",
+    "fillingmode", "volumemin", "volumemax", "volumestep",
+    "tradetickvalue", "tradeticksize", "tradestopslevel",
+    "tradefreezelevel", "tradecontractsize", "time",
+    "timemsc", "last", "flags", "volumereal", "symbol",
+    "type", "magic", "priceopen", "sl", "tp",
+    "volumecurrent", "volumeinitial", "pricecurrent",
+    "swap", "identifier", "timeupdate", "positionid",
+    "entry", "commission", "fee", "build", "path",
+    "datapath", "commondata", "commondataPath".lower(),
+    "language", "dllsallowed"}
+
+
+def _synonym_claims(obj, context="result",
+                    _vocab=_SYNONYM_VOCAB):
     """(negative, positive, junk) synonym/state claims on a
     broker struct (exec11a): the canonical retcode was judged
     while a state=rejected / executed=False / small-caps or
@@ -450,7 +530,23 @@ def _synonym_claims(obj):
     Stored dict + class attributes, folded names; a present
     synonym with an unreadable/unknown value is junk evidence,
     never ignored.  Absent synonyms abstain (the real result
-    struct carries none)."""
+    struct carries none).
+
+    Exec12a: the same dissent nested/wrapped under an innocent
+    extra field (detail={"state": "rejected"}, a set/generator
+    of dissent words, a plain-English detail note), plain demo
+    dissent (is_demo=False, account_type="real") and stale/
+    disabled claims at the account/symbol/tick/book seams all
+    rode past the top-level scan.  A bounded walker judges
+    nested containers/objects; honest extras (sweep_index,
+    planned_targets, session_*, pin_bar) carry no dissent
+    claim and abstain.  Vocabularies are captured in the
+    default argument at import: a callback inside order_send
+    clearing/rebinding the module vocabularies cannot
+    re-judge the answer it just produced."""
+    (word_fields, pos_bool, neg_bool, fact_fields,
+     neg_words, pos_words) = _vocab
+    fields = word_fields | pos_bool | neg_bool | fact_fields
     negative = positive = junk = False
     items = []
     try:
@@ -491,7 +587,8 @@ def _synonym_claims(obj):
             "execution", "executed", "filled", "success",
             "rejected", "cancelled", "failed", "expired",
             "is_filled", "was_rejected", "done", "deal",
-            "deal_ticket", "fill_price")
+            "deal_ticket", "fill_price", "is_demo",
+            "account_type", "detail")
         for _pname in _probe_names:
             if _fold_field_name(_pname) in seen:
                 continue
@@ -507,36 +604,92 @@ def _synonym_claims(obj):
                     break
                 items.append((_variant, _value))
                 break
-    for key, value in items:
-        if not isinstance(key, (str, bytes)):
-            continue
-        name = _fold_field_name(key)
-        if name not in _SYNONYM_FIELDS:
-            continue
-        if name in _SYNONYM_POS_BOOL:
+
+    def judge(name, value):
+        nonlocal negative, positive, junk
+        if name in pos_bool:
             if value is True:
                 positive = True
             elif value is False:
                 negative = True
             else:
                 junk = True
-        elif name in _SYNONYM_NEG_BOOL:
+        elif name in neg_bool:
             if value is True:
                 negative = True
             elif value is not False:
                 junk = True
-        elif name in _SYNONYM_FACT_FIELDS:
+        elif name in fact_fields:
             _fact = _num(value)
             if value is None or _fact == 0:
-                continue
+                return
             if _fact is not None and _fact > 0:
                 positive = True
             else:
                 junk = True
+        elif name in _DEMO_BOOL_FIELDS:
+            if value is True:
+                positive = True
+            elif value is False:
+                negative = True
+            else:
+                junk = True
+        elif name in _LIVE_BOOL_FIELDS:
+            if value is True:
+                negative = True
+            elif value is not False:
+                junk = True
+        elif name in _ACCOUNT_TYPE_FIELDS:
+            word = _fold_field_name(value) \
+                if isinstance(value, str) else ""
+            if word == "demo":
+                positive = True
+            elif word in ("real", "live", "contest"):
+                negative = True
+            else:
+                junk = True
+        elif name in _FLAG_FIELDS:
+            if value is False:
+                negative = True
+            elif value is not True:
+                junk = True
+        elif name == "stale":
+            if value is True:
+                negative = True
+            elif value is not False:
+                junk = True
+        elif name in ("tradestatus", "symbolstatus",
+                      "marketstatus"):
+            word = _fold_field_name(value) \
+                if isinstance(value, str) else ""
+            if word in ("disabled", "closed", "halted",
+                        "suspended", "closeonly"):
+                negative = True
+            elif word not in ("open", "full", "enabled",
+                              "active"):
+                junk = True
+        elif name == "trademode":
+            # Context decides (exec12a): account 0=demo,
+            # symbol 0=disabled/4=full.  Only nested/top
+            # extra claims reach here; canonical top-level
+            # trade_mode is judged by its own gate.
+            mode = value if type(value) is int else None
+            if context == "account":
+                if mode == 0:
+                    positive = True
+                elif mode in (1, 2):
+                    negative = True
+                else:
+                    junk = True
+            elif context == "symbol":
+                if mode in (0, 3):
+                    negative = True
+                elif mode not in (1, 2, 4):
+                    junk = True
+            else:
+                junk = True
         elif type(value) is int:
             if value >= 10000:
-                # A retcode riding an outcome/result field:
-                # DONE family executes, the rest refuse.
                 if value in (10008, 10009, 10010):
                     positive = True
                 elif 10004 <= value <= 10046:
@@ -545,10 +698,6 @@ def _synonym_claims(obj):
                     junk = True
             elif name in ("state", "status", "orderstate",
                           "dealstate", "orderstatus"):
-                # ORDER_STATE_*: 1 placed, 3 partial, 4 filled
-                # are execution claims; 2 canceled, 5 rejected,
-                # 6 expired, 9 request-cancel are refusals;
-                # 0/7/8 beside a terminal answer is ambiguous.
                 if value in (1, 3, 4):
                     positive = True
                 elif value in (2, 5, 6, 9):
@@ -559,15 +708,180 @@ def _synonym_claims(obj):
                 junk = True
         elif isinstance(value, str):
             word = _fold_field_name(value)
-            if word in _SYNONYM_NEG_WORDS:
+            if word in neg_words:
                 negative = True
-            elif word in _SYNONYM_POS_WORDS:
-                positive = True
+            elif word in pos_words:
+                # A filled/executed claim on a RESTING row
+                # is dissent, not a positive (exec12a).
+                if context == "pending" and word in (
+                        "filled", "executed", "done",
+                        "partiallyfilled", "fullyfilled"):
+                    negative = True
+                else:
+                    positive = True
             else:
-                junk = True
+                _neg, _pos = _phrase_claims(value)
+                if _neg:
+                    negative = True
+                elif _pos:
+                    positive = True
+                else:
+                    junk = True
         else:
             junk = True
+
+    _claim_names = fields | _DEMO_BOOL_FIELDS \
+        | _LIVE_BOOL_FIELDS | _ACCOUNT_TYPE_FIELDS \
+        | _FLAG_FIELDS | {"stale", "tradestatus",
+                          "symbolstatus", "marketstatus"}
+    _budget = [200]
+
+    def walk(value, depth):
+        nonlocal negative, positive, junk
+        if depth > 3 or _budget[0] <= 0:
+            junk = True
+            return
+        _budget[0] -= 1
+        if isinstance(value, dict):
+            if context == "tick" and {"bid", "ask"} <= {
+                    _fold_field_name(k)
+                    for k in dict.keys(value)
+                    if isinstance(k, (str, bytes))}:
+                # A second nested quote beside the tick is
+                # ambiguous pricing evidence (exec12a).
+                junk = True
+            for k in dict.keys(value):
+                _budget[0] -= 1
+                if _budget[0] <= 0:
+                    junk = True
+                    return
+                v = dict.__getitem__(value, k)
+                if not isinstance(k, (str, bytes)):
+                    walk(v, depth + 1)
+                    continue
+                _ktext = k.decode("utf-8", "ignore") \
+                    if isinstance(k, bytes) else str.__str__(k)
+                if _ktext.startswith("__") and \
+                        _ktext.endswith("__"):
+                    continue
+                if callable(v):
+                    continue
+                name = _fold_field_name(k)
+                if name in _claim_names or \
+                        name == "trademode":
+                    judge(name, v)
+                elif name in neg_words and v is True:
+                    negative = True
+                elif name in pos_words and v is True:
+                    positive = True
+                elif name in _DETAIL_FIELDS and \
+                        isinstance(v, str):
+                    _neg, _pos = _phrase_claims(v)
+                    negative = negative or _neg
+                    positive = positive or _pos
+                elif name.startswith("session"):
+                    continue
+                else:
+                    walk(v, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for v in _stored_items(value) or []:
+                _budget[0] -= 1
+                if _budget[0] <= 0:
+                    junk = True
+                    return
+                if isinstance(v, str):
+                    word = _fold_field_name(v)
+                    if word in neg_words:
+                        negative = True
+                    elif word in pos_words:
+                        positive = True
+                    else:
+                        _neg, _pos = _phrase_claims(v)
+                        negative = negative or _neg
+                        positive = positive or _pos
+                else:
+                    walk(v, depth + 1)
+        elif isinstance(value, (set, frozenset)):
+            for v in value:
+                _budget[0] -= 1
+                if _budget[0] <= 0:
+                    junk = True
+                    return
+                if isinstance(v, str):
+                    word = _fold_field_name(v)
+                    if word in neg_words:
+                        negative = True
+                    elif word in pos_words:
+                        positive = True
+                else:
+                    walk(v, depth + 1)
+        elif hasattr(value, "__next__") and \
+                hasattr(value, "__iter__"):
+            # A generator/iterator extra is a corrupt broker
+            # shape (the _rows_of precedent): its dissent
+            # cannot be proven absent without consuming a
+            # one-shot stream nobody owns.
+            junk = True
+        elif value is None or isinstance(
+                value, (bool, int, float, str, bytes)):
+            return
+        else:
+            try:
+                attrs = vars(value)
+            except Exception:  # noqa: BLE001 - no __dict__
+                return
+            if isinstance(attrs, dict):
+                walk(attrs, depth + 1)
+
+    for key, value in items:
+        if not isinstance(key, (str, bytes)):
+            continue
+        _ktext = key.decode("utf-8", "ignore") \
+            if isinstance(key, bytes) else str.__str__(key)
+        if _ktext.startswith("__") and _ktext.endswith("__"):
+            continue
+        if callable(value):
+            continue
+        name = _fold_field_name(key)
+        if name in _FLAG_FIELDS and context != "result":
+            # Canonical flag at its own seam (account
+            # trade_allowed, symbol visible): its gate names
+            # the refusal; nested flags still judge below.
+            continue
+        if name in _claim_names:
+            judge(name, value)
+        elif name in _DETAIL_FIELDS and isinstance(value, str):
+            _neg, _pos = _phrase_claims(value)
+            negative = negative or _neg
+            positive = positive or _pos
+        elif name in _CANONICAL_SKIP or \
+                name.startswith("session") or name in (
+                    "sweepindex", "plannedtargets", "pinbar",
+                    "trademode", "state", "typefilling",
+                    "typetime", "timeexpiration",
+                    "pricestoplimit", "timedone", "externalid",
+                    "reason", "spread", "spreadfloat",
+                    "currencybase", "currencyprofit",
+                    "currencymargin", "swaplong", "swapshort",
+                    "tradetickvalueprofit",
+                    "tradetickvalueloss", "visible", "select",
+                    "tradecalcmode", "tradeexpirationmode",
+                    "tradeordermode", "currencydigits",
+                    "fifoclose", "marginsocall",
+                    "marginsomode", "assets", "liabilities",
+                    "commissionblocked", "margininitial",
+                    "marginmaintenance"):
+            # Canonical fields are judged by their own gates;
+            # state/type_* on book rows likewise.  A container
+            # hiding under a canonical name is still walked.
+            if isinstance(value, (dict, list, tuple, set,
+                                  frozenset)):
+                walk(value, 1)
+            continue
+        else:
+            walk(value, 1)
     return negative, positive, junk
+
 
 
 _SECRET_RE = None
@@ -590,6 +904,7 @@ _REDACT_TRIGGERS = (
     "cookie", "credential", "private", "seed", "mnemonic",
     "pass", "otp", "pin", "verification", "one-time",
     "one time", "onetime", "response", "access", "eyj",
+    "recovery", "passcode", "cvv", "iban", "mnemonic",
     "-----", ":", "=", "%", "&", "\\", "＝", "：", "\x00")
 
 
@@ -627,14 +942,17 @@ def _redact_message(text: str) -> str:
         import re as _re
         _SECRET_RE = _re.compile(
             r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|"
-            r"auth)\b(\s*[:=]\s*)([^\s,;]+)"
+            r"auth|passcode|cvv|iban|recovery phrase|seed phrase|"
+            r"mnemonic(?: words)?|auth code)\b(\s*[:=]\s*)([^\s,;]+)"
             # Order11a: the bare-space leg ate ordinary wording
             # ("password check failed" -> "password <redacted>
             # failed"); a bare value redacts only when secret-
             # shaped (digit-bearing or long), assignments stay
             # aggressive.
             r"|\b(password|passwd|pwd|token|secret|api[_-]?key|"
-            r"auth)\b(\s+)([^\s,;]*\d[^\s,;]*|[A-Za-z]{10,})"
+            r"auth|passcode|cvv|iban|recovery phrase|seed phrase|"
+            r"mnemonic(?: words)?|auth code)\b(\s+)"
+            r"([^\s,;]*\d[^\s,;]*|[A-Za-z]{10,})"
             r"|\b(login|account)\b(\s*[:=]\s*)([^\s,;]+)"
             r"|\b(login|account)\b(\s+)([^\s,;]*\d[^\s,;]*)"
             r"|\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
@@ -731,7 +1049,9 @@ def _redact_message(text: str) -> str:
                          r"|[A-Za-z0-9_-]{12,})")
         _SECRET_RE4 = _re.compile(
             r"(?i)(?P<prefix>(?:"
-            r"\b(?:seed\s+phrase\s+|mnemonic\s+"
+            r"\b(?:seed\s+phrase\s+(?:is\s+)?"
+            r"|recovery\s+phrase\s+(?:is\s+)?"
+            r"|mnemonic\s+(?:words\s+)?(?:is\s+)?"
             r"|pass\s+word\s+is\s+"
             r"|credentials?\s+(?:are|is)\s+"
             r"|(?:secret|access|private)\s+key"
@@ -742,7 +1062,8 @@ def _redact_message(text: str) -> str:
             r"|response\s*=\s*)"
             r"|-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY-----\s*))"
             r"(?P<value>" + _secret_value + r")"
-            r"|(?P<otp>\b(?:otp|pin|verification\s+code"
+            r"|(?P<otp>\b(?:otp|pin|cvv|auth\s+code|passcode"
+            r"|verification\s+code"
             r"|one[- ]time\s+code)\b\s*(?:is\s*)?[:=]?\s*)"
             r"(?P<otpvalue>\d{4,8})\b"
             r"|(?P<jwt>\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
@@ -1360,7 +1681,7 @@ class OrderResult:
         # volume 5e-324 booked as a real fill.
         price = _num(self.price)
         self.price = price if price is not None \
-            and (price == 0 or _PRICE_MIN <= price <= _PRICE_MAX) \
+            and (price == 0 or 1e-4 <= price <= 1e7) \
             else 0.0
         volume = _num(self.volume)
         self.volume = volume if volume is not None \
@@ -1394,7 +1715,7 @@ class OrderResult:
         for name in ("bid", "ask"):
             v = _num(getattr(self, name))
             setattr(self, name, v if v is not None
-                    and _PRICE_MIN <= v <= _PRICE_MAX else None)
+                    and 1e-4 <= v <= 1e7 else None)
         # Contradictory result (order7a): ok=True riding a
         # reject retcode (10006/10016/...) or a refusal
         # reason_code booked a phantom tracked fill.  The two
@@ -1467,14 +1788,7 @@ class OrderResult:
             r"; resent once with (?:minimal comment 'gs'|"
             r"conservative deviation 20)",
             " ", self.message.lower())
-        _neg_msg = _re2.search(
-            r"\b(rejected|cancelled|canceled|denied|refused|"
-            r"expired|unfilled|not filled|no fill|not done|"
-            r"execution failed|failed to fill)\b", _msg)
-        _pos_msg = _re2.search(
-            r"\b(filled successfully|order filled|"
-            r"order executed|executed successfully|"
-            r"partially filled|done)\b", _msg)
+        _neg_msg, _pos_msg = _phrase_claims(_msg)
         if (self.ok and _neg_msg) or (
                 not self.ok and _pos_msg and not _neg_msg
                 and self.reason_code != "order.unknown_broker"):
@@ -1634,7 +1948,7 @@ def normalize_order_result(res) -> OrderResult:
         ticket=ticket if ticket is not None
         and 0 < ticket < 2 ** 63 else None,
         price=price if price is not None
-        and 0 <= price <= _PRICE_MAX else 0.0,
+        and 0 <= price <= 1e7 else 0.0,
         volume=volume if volume is not None
         and 0 <= volume <= 10_000 else 0.0,
         message=(message or "")[:10_000],
@@ -1643,9 +1957,9 @@ def normalize_order_result(res) -> OrderResult:
         # OrderResult contradiction check.
         retcode=_retcode_raw,
         reason_code=_reason_raw,
-        bid=bid if bid is not None and 0 < bid <= _PRICE_MAX
+        bid=bid if bid is not None and 0 < bid <= 1e7
         else None,
-        ask=ask if ask is not None and 0 < ask <= _PRICE_MAX
+        ask=ask if ask is not None and 0 < ask <= 1e7
         else None)
 
 

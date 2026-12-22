@@ -27,6 +27,7 @@ from __future__ import annotations
 import math
 from decimal import ROUND_FLOOR, Decimal
 from fractions import Fraction
+from types import MappingProxyType
 
 from .executor import (
     AccountState,
@@ -197,11 +198,21 @@ def _secret_shaped(text: str) -> bool:
     folded = folded.translate(str.maketrans(
         {"@": "a", "0": "o", "1": "i", "3": "e", "4": "a",
          "5": "s", "7": "t", "$": "s"}))
+    # cvv/otp/iban digit dress (exec12a): the leet fold above
+    # turns digits into letters, so judge the raw lower text
+    # for the digit-bearing shapes too.
+    if re.search(r"(cvv|otp)[_=: \-]?[0-9]{3,}"
+                 r"|iban[_=: \-]?[a-z]{2}[0-9]{2}",
+                 text.casefold()):
+        return True
     return re.search(
         r"(password|passwd|pwd|token|secret|api[_-]?key|"
         r"auth|bearer|private[_-]?key|login|account|session|"
-        r"cookie|credential|secret[_-]?key|"
-        r"access[_-]?token)[_=:\- ]?[a-z0-9]{4,}",
+        r"cookie|credential|secret[_-]?key|passcode|recovery|"
+        r"seedphrase|mnemonic|"
+        r"access[_-]?token)[_=:\- ]?[a-z0-9]{4,}"
+        r"|(cvv|otp)[_=:\- ]?[0-9]{3,}"
+        r"|iban[_=:\- ]?[a-z]{2}[0-9]{2}",
         folded) is not None
 
 
@@ -264,14 +275,16 @@ def safe_order_comment(raw) -> str:
     return f"{cleaned[:17].rstrip('_')}_{digest[:6]}"
 
 
-def broker_reason_code(retcode) -> str:
+def broker_reason_code(
+        retcode,
+        _map=MappingProxyType(dict(_RETCODE_TO_REASON))) -> str:
     """Stable reason code for a failed broker send.  Total: a
     corrupt retcode (NaN/str/bool/huge) is unknown, never a raise
     into the caller after the send."""
     code = _integral(retcode)
     if code is None or not 0 <= code < 2 ** 31:
         return "order.unknown_broker"
-    return _RETCODE_TO_REASON.get(code, "order.broker_rejected")
+    return _map.get(code, "order.broker_rejected")
 
 
 def _retcode_of(res) -> int | None:
@@ -306,8 +319,8 @@ def _identity_int(value) -> int | None:
 
 def _ticket_of(value) -> int | None:
     ticket = _identity_int(value)
-    return ticket if ticket is not None and 0 < ticket < _MAX_ID \
-        else None
+    return ticket if ticket is not None \
+        and 0 < ticket < 2 ** 63 else None
 
 
 def _strict_num(value) -> float | None:
@@ -383,13 +396,13 @@ def _exact_int(value) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     stored = int.__int__(value)
-    return stored if -_MAX_ID < stored < _MAX_ID else None
+    return stored if -2 ** 63 < stored < 2 ** 63 else None
 
 
 def _magic_of(value) -> int | None:
     magic = _identity_int(value)
-    return magic if magic is not None and 0 <= magic < _MAX_ID \
-        else None
+    return magic if magic is not None \
+        and 0 <= magic < 2 ** 63 else None
 
 
 def _symbol_of(value) -> str | None:
@@ -698,8 +711,10 @@ def _local_invalid(mt5, res, request) -> tuple[str, str] | None:
     return None
 
 
-def _local_invalid_reason(field: str) -> str:
-    return _INVALID_FIELD_REASON.get(field, "order.invalid_request")
+def _local_invalid_reason(
+        field: str,
+        _map=MappingProxyType(dict(_INVALID_FIELD_REASON))) -> str:
+    return _map.get(field, "order.invalid_request")
 
 
 def _res_comment(res) -> str:
@@ -2018,6 +2033,49 @@ class MT5Executor(Executor):
         if info is None or not _info_matches(info, symbol):
             raise MT5Unavailable(f"symbol_info({symbol}) returned nothing — "
                                  "symbol unknown to the terminal")
+        # Nested/plain dissent + present-but-junk canonical
+        # extras (exec12a): a disabled claim nested under
+        # modes, trade_status="disabled", or junk spread/
+        # currency/swap/session fields priced sizing as clean.
+        _sneg, _spos, _sjunk = _synonym_claims(
+            info, context="symbol")
+        _absent_s = object()
+        _extras_ok = not (_sneg or _sjunk)
+        for _nf, _lo, _hi in (
+                ("swap_long", -1e7, 1e7),
+                ("swap_short", -1e7, 1e7),
+                ("trade_tick_value_profit", 0.0, 1e7),
+                ("trade_tick_value_loss", 0.0, 1e7)):
+            _raw = getattr(info, _nf, _absent_s)
+            if _raw is not _absent_s:
+                _v = _strict_num(_raw)
+                if _v is None or not _lo <= _v <= _hi or (
+                        _nf.startswith("trade_tick")
+                        and _v <= 0):
+                    _extras_ok = False
+        for _cf in ("currency_base", "currency_profit",
+                    "currency_margin"):
+            _raw = getattr(info, _cf, _absent_s)
+            if _raw is not _absent_s:
+                _t = _stored_str(_raw)
+                if _t is None or len(_t) != 3 \
+                        or not _t.isascii() or not _t.isalpha():
+                    _extras_ok = False
+        for _inf in ("spread", "session_deals",
+                     "session_buy_orders",
+                     "session_sell_orders"):
+            _raw = getattr(info, _inf, _absent_s)
+            if _raw is not _absent_s:
+                _v = _exact_int(_raw)
+                if _v is None or not 0 <= _v <= 10 ** 12:
+                    _extras_ok = False
+        _sf = getattr(info, "spread_float", _absent_s)
+        if _sf is not _absent_s and not isinstance(_sf, bool):
+            _extras_ok = False
+        if not _extras_ok:
+            raise MT5Unavailable(
+                f"symbol_info({symbol}) carries dissent/junk "
+                "extras — sizing on it would be fabricated")
         digits = _exact_int(getattr(info, "digits", None))
         spec = SymbolSpec(
             name=symbol,
@@ -2321,6 +2379,14 @@ class MT5Executor(Executor):
                 False,
                 message="account shape carries a respelled "
                         "twin field — refused pre-send",
+                reason_code="order.not_demo")
+        _dneg, _dpos, _djunk = _synonym_claims(
+            acct, context="account")
+        if _dneg or _djunk:
+            return OrderResult(
+                False,
+                message="account shape carries plain/nested "
+                        "demo dissent — refused pre-send",
                 reason_code="order.not_demo")
         if getattr(acct, "connected", None) is not True:
             return OrderResult(
@@ -2658,7 +2724,8 @@ class MT5Executor(Executor):
         return None, second_id
 
     @staticmethod
-    def _const(mt5, name: str) -> int:
+    def _const(mt5, name: str,
+               _canon=MappingProxyType(dict(_CANONICAL_CONSTS))) -> int:
         """A required MT5 constant at its EXACT canonical MQL5
         value (order4 audit): missing, non-int (0.0/True/"0") or
         shifted (BUY=99, SELL=0) is MT5Unavailable before any
@@ -2666,10 +2733,10 @@ class MT5Executor(Executor):
         or a silently wrong action/type in the request."""
         value = getattr(mt5, name, None)
         if type(value) is not int \
-                or _CANONICAL_CONSTS.get(name) != value:
+                or _canon.get(name) != value:
             raise MT5Unavailable(
                 f"MetaTrader5.{name} is {_safe_repr(value)}, not the "
-                f"canonical {_safe_repr(_CANONICAL_CONSTS.get(name))}")
+                f"canonical {_safe_repr(_canon.get(name))}")
         return value
 
     #: The constants this executor actually builds requests /
@@ -2739,6 +2806,16 @@ class MT5Executor(Executor):
         if info is None:
             raise MT5Unavailable(
                 f"account_info failed: {_last_error(mt5)}")
+        # Plain/nested demo dissent (exec12a): is_demo=False
+        # / account_type="real" / a nested real trade_mode
+        # beside proven-demo canonical fields sent anyway.
+        _aneg, _apos, _ajunk = _synonym_claims(
+            info, context="account")
+        if _aneg or _ajunk:
+            raise MT5Unavailable(
+                "account_info corrupt: plain/nested dissent "
+                "beside the canonical account fields — "
+                "ambiguous demo identity")
         _twin = _respelled_account_attr(info)
         if _twin is not None:
             raise MT5Unavailable(
@@ -2806,6 +2883,33 @@ class MT5Executor(Executor):
                 if abs(_level - _expected) > max(
                         0.1, abs(_expected) * 1e-6):
                     _extra_ok = False
+        # Present-but-junk canonical account extras
+        # (exec12a): currency_digits/fifo_close/margin-so/
+        # assets/liabilities/commission_blocked were never
+        # read; the struct that cannot state them is corrupt.
+        for _nf in ("margin_so_call", "assets", "liabilities",
+                    "commission_blocked", "margin_initial",
+                    "margin_maintenance"):
+            _raw = getattr(info, _nf, _absent)
+            if _raw is not _absent:
+                _v = _stored_num(_raw)
+                if _v is None or abs(_v) > 1e15 or (
+                        _nf in ("margin_so_call", "assets",
+                                "liabilities",
+                                "commission_blocked")
+                        and _v < 0):
+                    _extra_ok = False
+        _cd = getattr(info, "currency_digits", _absent)
+        if _cd is not _absent and (
+                _exact_int(_cd) is None
+                or not 0 <= _exact_int(_cd) <= 8):
+            _extra_ok = False
+        _fc = getattr(info, "fifo_close", _absent)
+        if _fc is not _absent and not isinstance(_fc, bool):
+            _extra_ok = False
+        _msm = getattr(info, "margin_so_mode", _absent)
+        if _msm is not _absent and _exact_int(_msm) not in (0, 1):
+            _extra_ok = False
         _mmode_raw = getattr(info, "margin_mode", _absent)
         _mmode = _exact_int(_mmode_raw) \
             if _mmode_raw is not _absent else None
@@ -2945,6 +3049,21 @@ class MT5Executor(Executor):
                             and not _PRICE_MIN <= _nv
                             <= _PRICE_MAX):
                         _extras_ok = False
+            _pneg, _ppos, _pjunk = _synonym_claims(
+                p, context="position")
+            if _pneg or _pjunk:
+                _extras_ok = False
+            _reason_raw = getattr(p, "reason", _absent)
+            if _reason_raw is not _absent and (
+                    _exact_int(_reason_raw) is None
+                    or not 0 <= _exact_int(_reason_raw) <= 8):
+                _extras_ok = False
+            _ext_raw = getattr(p, "external_id", _absent)
+            if _ext_raw is not _absent:
+                _ext = _stored_str(_ext_raw)
+                if _ext is None or len(_ext) > 128 or any(
+                        not 32 <= ord(c) <= 126 for c in _ext):
+                    _extras_ok = False
             for _idf in ("identifier", "time_update"):
                 _id_raw = getattr(p, _idf, _absent)
                 if _id_raw is not _absent:
@@ -3192,7 +3311,10 @@ class MT5Executor(Executor):
                 if type(value) not in (int, float):
                     refuse(key, f"{_safe_repr(value)} is not "
                                 f"a plain number")
-                num = float(value)
+                try:
+                    num = float(value)
+                except OverflowError:
+                    refuse(key, "is not finite")
                 if not math.isfinite(num):
                     refuse(key, "is not finite")
                 out[key] = num
@@ -3251,7 +3373,7 @@ class MT5Executor(Executor):
             if action == 1:
                 if out["type"] not in (0, 1):
                     refuse("type", "DEAL type is not BUY/SELL")
-                if not 0 <= out["deviation"] <= _DEVIATION_CAP:
+                if not 0 <= out["deviation"] <= 100_000:
                     refuse("deviation", "outside sane points")
             else:
                 if out["type"] not in (2, 3, 4, 5):
@@ -3261,15 +3383,15 @@ class MT5Executor(Executor):
                     refuse("type_filling",
                            "pending accepts RETURN only")
             if "position" in out:
-                if not 0 < out["position"] < _MAX_ID:
+                if not 0 < out["position"] < 2 ** 63:
                     refuse("position", "is not a ticket")
-                if not 0 <= out["magic"] < _MAX_ID:
+                if not 0 <= out["magic"] < 2 ** 63:
                     refuse("magic", "outside MT5 range")
-            elif not 0 < out["magic"] < _MAX_ID:
+            elif not 0 < out["magic"] < 2 ** 63:
                 refuse("magic", "open under manual/foreign "
                                 "identity 0 or corrupt")
         elif action == 6:
-            if not 0 < out["position"] < _MAX_ID:
+            if not 0 < out["position"] < 2 ** 63:
                 refuse("position", "is not a ticket")
             if _symbol_of(out["symbol"]) is None:
                 refuse("symbol", "is not a usable name")
@@ -3280,7 +3402,7 @@ class MT5Executor(Executor):
                     or _PRICE_MIN <= out["tp"] <= _PRICE_MAX):
                 refuse("tp", "outside sane price envelope")
         else:
-            if not 0 < out["order"] < _MAX_ID:
+            if not 0 < out["order"] < 2 ** 63:
                 refuse("order", "is not a ticket")
         return out
 
@@ -4065,6 +4187,14 @@ class MT5Executor(Executor):
         if tick is not None and _respelled_attr(
                 tick, _TICK_FIELDS) is not None:
             tick = None
+        if tick is not None:
+            # Plain/nested tick dissent (exec12a): stale=True,
+            # a nested foreign quote or a closed-state detail
+            # priced orders beside a sane bid/ask.
+            _tneg, _tpos, _tjunk = _synonym_claims(
+                tick, context="tick")
+            if _tneg or _tjunk:
+                tick = None
         bid = _strict_num(getattr(tick, "bid", None)) \
             if tick is not None else None
         ask = _strict_num(getattr(tick, "ask", None)) \
@@ -4815,6 +4945,10 @@ class MT5Executor(Executor):
                 _stoplimit is not None
                 and (_stoplimit == 0
                      or _PRICE_MIN <= _stoplimit <= _PRICE_MAX))
+            _oneg, _opos, _ojunk = _synonym_claims(
+                o, context="pending")
+            if _oneg or _ojunk:
+                _state_ok = False
             # Envelope + stop/target side vs the resting price
             # (exec6a): 1e308 price/volume and a buy-limit whose
             # SL sits above its price were booked as resting risk.
@@ -5287,6 +5421,12 @@ class MT5Executor(Executor):
         import time as _time
         for d in deals:
             if _respelled_attr(d, _DEAL_FIELDS) is not None:
+                return None
+            # Nested/plain dissent (exec12a): a rejected-state
+            # detail beside an OUT deal priced the exit.
+            _dneg, _dpos, _djunk = _synonym_claims(
+                d, context="deal")
+            if _dneg or _djunk:
                 return None
             if _exact_int(getattr(d, "entry", None)) not in (1, 2, 3):
                 continue

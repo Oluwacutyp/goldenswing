@@ -923,8 +923,9 @@ class _FrozenConstants:
 def _dir(v):
     if type(v) is str:
         # Plain direction synonyms (geo11c).
-        return {"long": 1, "buy": 1, "short": -1,
-                "sell": -1}.get(_canonical_name(v))
+        return {"long": 1, "buy": 1, "bullish": 1, "up": 1,
+                "short": -1, "sell": -1, "bearish": -1,
+                "down": -1}.get(_canonical_name(v))
     f = _fin(v)
     return int(f) if f in (1.0, -1.0) else None
 
@@ -1086,6 +1087,16 @@ class Evidence:
             dress = _dress_num(self.force)
             f = dress if dress is not None and dress < 0 \
                 else None
+        # Exec12b huge-int kill dress: a breach force/value
+        # past float range neutralized and the setup survived
+        # its own kill claim.  Dead direction only, clamped;
+        # huge support stays junk.
+        if v is None and type(self.value) is int \
+                and self.value < 0:
+            v = -1.0
+        if f is None and type(self.force) is int \
+                and self.force < 0:
+            f = -_FORCE_MAX
         object.__setattr__(
             self, "value",
             0.0 if name == "age" else
@@ -3045,6 +3056,38 @@ def gather_evidence(ctx: dict) -> list:
             "invalidation_breach", -1.0,
             "duplicate canonical context keys — corrupt record",
             force=-4.0)]
+    # Exec12b plain-English/nested direction dissent: side/
+    # action/bias opposite the judged direction (or an
+    # identity wrapper carrying it) argued support for the
+    # opposite trade.  Agreeing synonyms stand.
+    _ctx_dir = _dir(ctx.get("direction"))
+    if _ctx_dir is not None:
+        _dissent = False
+        for _k in ("side", "action", "trade_side", "bias",
+                   "long_short", "buy_sell",
+                   "session_direction"):
+            _claim = _dir(ctx.get(_k))
+            if _claim is not None and _claim != _ctx_dir:
+                _dissent = True
+        for _wrap in ("nested", "signal", "candidate",
+                      "meta", "details", "wrapper",
+                      "payload"):
+            _wv = ctx.get(_wrap)
+            _sub = _wv if isinstance(_wv, dict) \
+                else _stored_namespace(_wv)
+            if isinstance(_sub, dict):
+                for _k in ("direction", "side", "action",
+                           "bias"):
+                    _claim = _dir(_sub.get(_k))
+                    if _claim is not None \
+                            and _claim != _ctx_dir:
+                        _dissent = True
+        if _dissent:
+            return [Evidence(
+                "geometry_incoherence", -1.0,
+                "incoherent setup geometry: plain-English "
+                "direction dissent beside the judged "
+                "direction", force=-4.0)]
     breach = _dress_breach(ctx)
     if breach is not None:
         return [breach]
