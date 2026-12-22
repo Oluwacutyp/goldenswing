@@ -132,11 +132,102 @@ _SECRET_RE = re.compile(
     r"authorization|credentials?|secret|token|bearer|cookie|"
     r"session(?:[_-]?id)?|chat[_-]?id|owner[_-]?id|"
     r"account[_-]?id)\b\s*(?:[:=]|\s+is\s+|\s+)\s*\S+")
-_SECRET_KEY_PARTS = (
-    "password", "passwd", "apikey", "accesstoken", "authtoken",
-    "bottoken", "privatekey", "authorization", "credential",
-    "secret", "token", "cookie", "session", "chatid",
-    "ownerid", "accountid")
+
+_NUMBER_WORDS = {
+    "zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3,
+    "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+    "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
+    "ninety": 90}
+
+
+def _plain_number_canon(text: str) -> str:
+    """Identity with plain-English numbers folded (order12c:
+    "hs-one" and "hs-1" armed twice; "fill one"/"fill 1"
+    adopted twice).  Whole tokens only — registry names
+    carrying "one" as a substring never fold."""
+    tokens = re.findall(r"[a-z]+|[0-9]+", text)
+    out, i = [], 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _NUMBER_WORDS:
+            value = _NUMBER_WORDS[tok]
+            if value >= 20 and i + 1 < len(tokens) \
+                    and _NUMBER_WORDS.get(tokens[i + 1], 99) < 10:
+                value += _NUMBER_WORDS[tokens[i + 1]]
+                i += 1
+            out.append(str(value))
+        elif tok.isdigit():
+            out.append(str(int(tok)))
+        else:
+            out.append(tok)
+        i += 1
+    return "".join(out)
+
+_HONEST_KEYS = frozenset({
+    "tokencount", "fencingtoken", "sweepindex",
+    "plannedtargets", "pinbar"})
+_STRONG_SECRET_PARTS = (
+    "password", "passwd", "passphrase", "apikey",
+    "accesstoken", "authtoken", "bottoken", "privatekey",
+    "authorization", "credential", "secret", "cookie",
+    "sessionid", "chatid", "ownerid", "mirrorid",
+    "accountid")
+_WEAK_SECRET_SEGMENTS = frozenset({
+    "pwd", "auth", "bearer", "token", "session", "passwd"})
+
+
+def _is_secret_key(key: str) -> bool:
+    """Secret key dress without eating honest names
+    (order12c: pass_phrase/pwd/auth/bearer persisted
+    verbatim while token_count/fencing_token/session_*
+    registry names were redacted/dropped)."""
+    canon = re.sub(r"[^a-z0-9]", "", key.lower())
+    if canon in _HONEST_KEYS:
+        return False
+    segments = [s for s in re.split(
+        r"[^a-z0-9]+|(?<=[a-z])(?=[A-Z])", key) if s]
+    segments = [s.lower() for s in segments]
+    if segments and segments[0] == "session" and not (
+            set(segments[1:]) & _WEAK_SECRET_SEGMENTS
+            or any(part in canon
+                   for part in _STRONG_SECRET_PARTS)):
+        return False  # session_london / session_range names
+    if any(part in canon for part in _STRONG_SECRET_PARTS):
+        return True
+    if canon in _WEAK_SECRET_SEGMENTS:
+        return True
+    if set(segments) & _WEAK_SECRET_SEGMENTS:
+        return True
+    return canon.startswith(("pwd", "bearer")) or canon.endswith(
+        ("token", "secret", "password", "passwd", "cookie"))
+
+
+_HONEST_PHRASES = re.compile(
+    r"(?i)\b(token count|fencing token|pin bar|sweep index|"
+    r"planned targets|session (?:london|new york|asia|"
+    r"tokyo|open|range|drive|scope|opening))\b")
+
+
+def _protect_honest(text, redact):
+    """Redact secret dress, keep honest bigrams (order12c:
+    "token count 5" / "session london" read as credentials)."""
+    if "\ue000" in text:
+        return redact(text)
+    held = []
+
+    def _hold(m):
+        held.append(m.group(0))
+        return f"\ue000{len(held) - 1}\ue001"
+
+    out = redact(_HONEST_PHRASES.sub(_hold, text))
+    for i, phrase in enumerate(held):
+        out = out.replace(f"\ue000{i}\ue001", phrase)
+    return out
+
 _HOMOGLYPHS = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
@@ -160,17 +251,13 @@ def _identity_canon(value) -> str:
     text = "".join(c for c in text
                    if not unicodedata.category(c).startswith("M")
                    and unicodedata.category(c) != "Cf")
-    return re.sub(r"[^a-z0-9]", "",
-                  text.translate(_HOMOGLYPHS).casefold())
+    return _plain_number_canon(
+        text.translate(_HOMOGLYPHS).casefold())
 
 
 def _redact_text(value: str) -> str:
-    return _SECRET_RE.sub(r"\1=<redacted>", value)
-
-
-def _is_secret_key(key: str) -> bool:
-    canon = re.sub(r"[^a-z0-9]", "", key.lower())
-    return any(part in canon for part in _SECRET_KEY_PARTS)
+    return _protect_honest(
+        value, lambda t: _SECRET_RE.sub(r"\1=<redacted>", t))
 
 
 def _scrub_secrets(value, depth=0):

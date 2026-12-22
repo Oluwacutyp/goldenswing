@@ -29,6 +29,7 @@ from decimal import ROUND_FLOOR, Decimal
 from fractions import Fraction
 from types import MappingProxyType
 
+from . import executor as _executor_module
 from .executor import (
     AccountState,
     Executor,
@@ -176,13 +177,14 @@ _RETCODE_TO_REASON = {
 _COMMENT_MAX = 24
 
 
-def _secret_shaped(text: str) -> bool:
+def _secret_shaped(text: str,
+                   _redact_fn=_redact_message) -> bool:
     """Secret-shaped identity text (exec10a): an alert_id like
     ``password=<secret>`` cleaned to ``GS_password_<secret>``
     and rode readable into the broker comment, journal and
     mirror.  Redaction-changing text, or a secret key joined
     to a value by comment separators, is secret-shaped."""
-    if _redact_message(text) != text:
+    if _redact_fn(text) != text:
         return True
     import re
     import unicodedata
@@ -201,9 +203,18 @@ def _secret_shaped(text: str) -> bool:
     # cvv/otp/iban digit dress (exec12a): the leet fold above
     # turns digits into letters, so judge the raw lower text
     # for the digit-bearing shapes too.
-    if re.search(r"(cvv|otp)[_=: \-]?[0-9]{3,}"
+    if re.search(r"(cvv|otp|pin)[_=: \-]?[0-9]{3,}"
                  r"|iban[_=: \-]?[a-z]{2}[0-9]{2}",
                  text.casefold()):
+        return True
+    # Plain-phrase dress (order12a): pin_1234 / seed_<value> /
+    # passphrase_<value> / recovery_<value> rode readable in
+    # the broker comment; pin_bar and session_* stand (a
+    # digit/value tail is required, never the bare word).
+    if re.search(
+            r"(passphrase|pass[_-]?phrase|secret[_-]?phrase|"
+            r"seed|recovery)[_-]?[a-z0-9]{8,}",
+            folded):
         return True
     return re.search(
         r"(password|passwd|pwd|token|secret|api[_-]?key|"
@@ -227,7 +238,9 @@ def _exc_text(exc) -> str:
     return _redact_message(text[:500])
 
 
-def safe_order_comment(raw) -> str:
+def safe_order_comment(raw, _secret_fn=_secret_shaped,
+                       _stored_fn=_stored_str,
+                       _max=_COMMENT_MAX) -> str:
     """MT5 comment, strictest terminal-safe shape: <=24 chars,
     [A-Za-z0-9_] only, deterministic.
 
@@ -239,10 +252,10 @@ def safe_order_comment(raw) -> str:
     the full alert_id mapping)."""
     # A non-string comment (bytes/dict/…) is a corrupt shape, not
     # text to stringify into the broker request.
-    raw = _stored_str(raw)
+    raw = _stored_fn(raw)
     if not raw:
         return "GS"
-    if _secret_shaped(raw):
+    if _secret_fn(raw):
         # Identity survives as hash only (exec10a): the secret
         # value never reaches the broker comment readable.
         import hashlib
@@ -263,9 +276,9 @@ def safe_order_comment(raw) -> str:
     # hash of the raw identity keeps distinct ids distinct.
     import hashlib
     lossy = cleaned != raw.replace("GS:", "GS_", 1)
-    if len(cleaned) <= _COMMENT_MAX and not lossy:
+    if len(cleaned) <= _max and not lossy:
         return cleaned
-    if lossy and len(cleaned) <= _COMMENT_MAX - 7:
+    if lossy and len(cleaned) <= _max - 7:
         # surrogatepass (order7a): "replace" folded distinct
         # surrogate identities onto one comment hash.
         digest = hashlib.sha1(
@@ -277,11 +290,12 @@ def safe_order_comment(raw) -> str:
 
 def broker_reason_code(
         retcode,
-        _map=MappingProxyType(dict(_RETCODE_TO_REASON))) -> str:
+        _map=MappingProxyType(dict(_RETCODE_TO_REASON)),
+        _integral_fn=_integral) -> str:
     """Stable reason code for a failed broker send.  Total: a
     corrupt retcode (NaN/str/bool/huge) is unknown, never a raise
     into the caller after the send."""
-    code = _integral(retcode)
+    code = _integral_fn(retcode)
     if code is None or not 0 <= code < 2 ** 31:
         return "order.unknown_broker"
     return _map.get(code, "order.broker_rejected")
@@ -1699,6 +1713,47 @@ def _pin_entry(executor, *, create: bool = False):
             return entry
     except Exception:  # noqa: BLE001 - unhashable legacy shape
         return None
+
+
+def _snapshot_module_globals():
+    """Snapshot executor+mt5 module globals (order12a): a
+    callback inside order_send clearing vocabularies,
+    rebinding phrase/synonym/redact/ticket helpers, growing
+    _MAX_ID/_COMMENT_MAX or rewriting the retcode map /
+    canonical constants re-judged the answer it had just
+    produced.  Restored before any judging of the reply."""
+    import sys as _sys
+    snap = []
+    for _mod in (_executor_module, _sys.modules[__name__]):
+        _items = {}
+        for _k, _v in list(vars(_mod).items()):
+            if isinstance(_v, dict):
+                _items[_k] = (_v, dict(_v))
+            elif isinstance(_v, set):
+                _items[_k] = (_v, set(_v))
+            elif isinstance(_v, list):
+                _items[_k] = (_v, list(_v))
+            else:
+                _items[_k] = (_v, None)
+        snap.append((_mod, _items))
+    return snap
+
+
+def _restore_module_globals(snap) -> None:
+    for _mod, _items in snap:
+        _globals = vars(_mod)
+        for _k in list(_globals):
+            if _k not in _items:
+                del _globals[_k]
+        for _k, (_v, _copy) in _items.items():
+            if _copy is not None:
+                if isinstance(_v, (dict, set)):
+                    _v.clear()
+                    _v.update(_copy)
+                else:
+                    _v[:] = _copy
+            if _globals.get(_k) is not _v:
+                _globals[_k] = _v
 
 
 class MT5Executor(Executor):
@@ -3210,7 +3265,13 @@ class MT5Executor(Executor):
 
 
     @staticmethod
-    def _result_snapshot(res):
+    def _result_snapshot(
+            res, _twin_fn=_respelled_attr,
+            _retcode_fn=_retcode_of,
+            _identity_fn=_identity_int,
+            _strict_fn=_strict_num, _comment_fn=_res_comment,
+            _synonym_fn=_synonym_claims,
+            _fields=frozenset(_RESULT_FIELDS)):
         """Fill facts ONCE (exec7a TOCTOU): a flipping result
         validated DONE/7001/2000.3 and booked 9999/1500.0 on
         the re-reads.  Raising properties propagate to the
@@ -3219,28 +3280,29 @@ class MT5Executor(Executor):
 
         def _snap_id(name):
             raw_id = getattr(res, name, None)
-            ident = _identity_int(raw_id)
+            ident = _identity_fn(raw_id)
             if ident is not None:
                 return ident
             # Present-but-corrupt id stays corrupt
             # (sentinel), never absent-with-fallback.
             return None if raw_id is None else -1
 
-        _twin = _respelled_attr(res, _RESULT_FIELDS)
+        _twin = _twin_fn(res, _fields)
         return _NS(
             retcode=None if _twin is not None
-            else _retcode_of(res),
+            else _retcode_fn(res),
             order=_snap_id("order"),
             deal=_snap_id("deal"),
-            price=_strict_num(getattr(res, "price", None)),
-            volume=_strict_num(getattr(res, "volume", None)),
-            comment=_res_comment(res),
+            price=_strict_fn(getattr(res, "price", None)),
+            volume=_strict_fn(getattr(res, "volume", None)),
+            comment=_comment_fn(res),
             # Synonym/state claims (exec11a), read once with
             # the fill facts they may contradict.
-            synonym=_synonym_claims(res))
+            synonym=_synonym_fn(res))
 
     @staticmethod
-    def _wire_snapshot(request) -> dict:
+    def _wire_snapshot(request,
+                       _secret_fn=_secret_shaped) -> dict:
         """The exact dict that may reach order_send (exec9a):
         plain stored keys/values only, per-action key set,
         exact int/float/str types, sane ranges, GTC only,
@@ -3348,7 +3410,7 @@ class MT5Executor(Executor):
                                  out["comment"]):
                 refuse("comment", "is not strict alnum+underscore "
                                   "<=24")
-            if _secret_shaped(out["comment"]):
+            if _secret_fn(out["comment"]):
                 refuse("comment", "is secret-shaped — never "
                                   "sent readable to the broker")
             # Wire geometry (exec10a): a pending/open dict with
@@ -3426,8 +3488,20 @@ class MT5Executor(Executor):
         current = self._wire_snapshot(request)
         for _attempt in range(3):
             sent_snapshot = dict(current)
+            # Callback TOCTOU (order12a): module vocabularies /
+            # retcode maps / constants / judging helpers are
+            # snapshotted before the external call and restored
+            # before the reply is judged — a terminal callback
+            # clearing _DETAIL_FIELDS or rebinding the phrase /
+            # synonym / redact helpers cannot forge done_ok.
+            _globals_snap = _snapshot_module_globals()
             try:
                 res = mt5.order_send(current)
+            except BaseException as exc:  # noqa: BLE001
+                _restore_module_globals(_globals_snap)
+                return None, "; ".join(notes), exc
+            _restore_module_globals(_globals_snap)
+            try:
                 if res is not None:
                     res = self._result_snapshot(res)
             except BaseException as exc:  # noqa: BLE001
@@ -3445,7 +3519,9 @@ class MT5Executor(Executor):
             # + field in request): a non-None corrupt retcode
             # beside a stale -2 was resent — a duplicate order
             # if the first send had executed (order4 audit).
+            _globals_snap = _snapshot_module_globals()
             parsed = _local_invalid(mt5, res, sent_snapshot)
+            _restore_module_globals(_globals_snap)
             if parsed is None:
                 return res, "; ".join(notes), None
             field, err = parsed
@@ -3459,9 +3535,11 @@ class MT5Executor(Executor):
             # on the local rejection rode the stale gate.
             if field in ("comment", "deviation") \
                     and pre_resend is not None:
+                _globals_snap = _snapshot_module_globals()
                 try:
                     _guard = pre_resend()
                 except BaseException as exc:
+                    _restore_module_globals(_globals_snap)
                     # Guard died before the resend (exec9a):
                     # first send proven not executed, so this
                     # is a named pre-send refusal, never a
@@ -3474,6 +3552,7 @@ class MT5Executor(Executor):
                                 f"resend refused pre-send",
                         reason_code="order.unclassified")) \
                         from exc
+                _restore_module_globals(_globals_snap)
                 if _guard is not None:
                     raise _PreSendRefusal(_guard)
             if field == "comment" \

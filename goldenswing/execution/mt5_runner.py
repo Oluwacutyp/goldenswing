@@ -236,6 +236,7 @@ from .entry_gates import (
     DEFAULT_SESSION_MULTIPLIERS, EntryGate, EntryGateConfig,
     is_friday_close, session_multiplier, signal_fingerprint)
 from .executor import (OrderRequest, OrderResult, PendingOrder,
+                       _phrase_claims, _synonym_claims,
                        normalize_order_result,
                        snapshot_order_request)
 from .startup_gate import run_startup_gate
@@ -1206,7 +1207,20 @@ def _respelled_twin_fields(obj, known, honest=None) -> list:
                                  # compound-matched the exec12b
                                  # account "state" synonym).
                                  or key in ("__getstate__",
-                                            "__setstate__")):
+                                            "__setstate__",
+                                            # Order12b: the
+                                            # exec12b account
+                                            # "data" synonym
+                                            # compound-matched
+                                            # dataclass
+                                            # dunders on
+                                            # AccountState and
+                                            # the demo gate
+                                            # refused every
+                                            # MT5Executor send.
+                                            "__dataclass_fields__",
+                                            "__dataclass_params__",
+                                            "__match_args__")):
             continue
         if _twin_fold_match(key, folds) and key not in out:
             out.append(key)
@@ -1293,7 +1307,10 @@ def _identity_dissent(fields, direction, symbol, magic,
         if key in ("side", "action", "trade_side", "bias",
                    "long_short", "buy_sell",
                    "session_direction", "direction", "kind",
-                   "setup_type", "intent"):
+                   "setup_type", "intent",
+                   # Order12b side synonyms.
+                   "order_side", "position_side",
+                   "entry_side"):
             claim = _direction_claim(value)
             if claim is not None and claim != direction:
                 return key
@@ -1301,29 +1318,75 @@ def _identity_dissent(fields, direction, symbol, magic,
                      "can_execute", "execution_allowed",
                      "tradable", "tradeable", "valid",
                      "is_valid", "demo", "is_demo", "paper",
-                     "is_paper", "simulated", "test_account"):
+                     "is_paper", "simulated", "test_account",
+                     # Order12b eligibility synonyms.
+                     "approved", "allowed", "enabled",
+                     "ready", "qualified", "gate_passed",
+                     "connected", "feed_connected"):
             if _false_claim(value):
                 return key
         elif key in ("stale", "expired", "warmup",
                      "historical", "replay", "live",
                      "is_live", "real", "is_real", "funded",
-                     "is_funded", "production", "mainnet"):
+                     "is_funded", "production", "mainnet",
+                     # Order12b veto/provenance synonyms.
+                     "is_stale", "blocked", "veto",
+                     "halted", "paused", "disabled",
+                     "do_not_trade", "no_trade", "skip",
+                     "watch_only", "observe_only",
+                     "monitor_only", "shadow",
+                     "paper_only", "test_only", "dry_run",
+                     "real_money", "live_account",
+                     "disconnected", "offline"):
             if _true_claim(value):
                 return key
+        elif key in ("error", "outcome", "state",
+                     "status", "feed_status"):
+            if isinstance(value, str) and str.__str__(
+                    value).strip().casefold() in (
+                        "rejected", "refused", "declined",
+                        "denied", "failed", "blocked",
+                        "closed", "disconnected", "offline",
+                        "stale", "not accepted",
+                        "zero fill", "no execution",
+                        "unfilled", "cancelled", "canceled"):
+                return key
+            sub = _stored_fields(value)
+            if sub is not None and _identity_dissent(
+                    sub, direction, symbol, magic, entry,
+                    invalidation, depth + 1):
+                return key
+        elif key in ("flags", "tags"):
+            if isinstance(value, (list, tuple, set,
+                                  frozenset)) and any(
+                    isinstance(v, str) and str.__str__(
+                        v).strip().casefold() in (
+                        "rejected", "refused", "blocked",
+                        "declined", "denied", "failed")
+                    for v in value):
+                return key
         elif key in ("symbol", "instrument", "pair",
-                     "ticker"):
+                     "ticker", "symbol_name",
+                     "instrument_name"):
             if not isinstance(value, str) or "".join(
                     c for c in str.__str__(value).upper()
                     if c.isalnum()) != "".join(
                         c for c in str(symbol or "").upper()
                         if c.isalnum()):
                 return key
-        elif key in ("magic", "magic_number"):
+        elif key in ("magic", "magic_number", "magic_id",
+                     "ea_magic", "expert_magic"):
             if type(value) is not int or value != magic:
                 return key
         elif key in ("environment", "env", "account_env",
-                     "account", "account_kind"):
+                     "account", "account_kind",
+                     "account_type"):
             if _live_text_claim(value):
+                return key
+            sub = _stored_fields(value)
+            if sub is not None and _identity_dissent(
+                    sub, direction, symbol, magic, entry,
+                    invalidation, depth + 1):
                 return key
         elif key in ("stop_loss", "sl") \
                 and entry is not None \
@@ -1344,7 +1407,7 @@ def _identity_dissent(fields, direction, symbol, magic,
                      "order", "execution",
                      "execution_intent", "details", "meta",
                      "wrapper", "payload", "data", "result",
-                     "state"):
+                     "detail", "feed"):
             sub = _stored_fields(value)
             if sub is not None and _identity_dissent(
                     sub, direction, symbol, magic, entry,
@@ -1373,33 +1436,60 @@ def _feed_dissent(feed, symbol):
     fields = _stored_fields(feed)
     if fields is None:
         return None
+    return _feed_dissent_fields(fields, symbol)
+
+
+def _feed_dissent_fields(fields, symbol, depth=0):
+    if depth > 3 or not isinstance(fields, dict):
+        return None
     for key, value in fields.items():
         if value is None:
             continue
         if key in ("connected", "is_connected", "open",
                    "is_open", "trading_allowed", "can_trade",
-                   "demo", "is_demo"):
+                   "demo", "is_demo",
+                   # Order12b feed synonyms.
+                   "market_open", "trading_enabled",
+                   "enabled", "feed_connected"):
             if _false_claim(value):
                 return key
-        elif key in ("market_status", "state", "status"):
+        elif key in ("market_status", "state", "status",
+                     "feed_status", "error", "outcome"):
             if isinstance(value, str) and str.__str__(
                     value).strip().casefold() in (
                         "closed", "offline", "disconnected",
-                        "halted", "suspended", "stale"):
+                        "halted", "suspended", "stale",
+                        "rejected", "refused", "declined",
+                        "failed", "blocked", "denied"):
                 return key
-        elif key == "symbol":
+            sub = _stored_fields(value)
+            if sub is not None and _feed_dissent_fields(
+                    sub, symbol, depth + 1):
+                return key
+        elif key in ("symbol", "symbol_name", "ticker",
+                     "instrument", "instrument_name"):
             if isinstance(value, str) and "".join(
                     c for c in str.__str__(value).upper()
                     if c.isalnum()) != "".join(
                         c for c in str(symbol or "").upper()
                         if c.isalnum()):
                 return key
-        elif key in ("is_live", "live", "stale"):
+        elif key in ("is_live", "live", "stale",
+                     # Order12b feed synonyms.
+                     "is_stale", "halted", "paused",
+                     "disconnected", "offline",
+                     "real_money", "live_account"):
             if _true_claim(value):
                 return key
-        elif key in ("environment", "env") \
+        elif key in ("environment", "env", "account_type") \
                 and _live_text_claim(value):
             return key
+        elif key in ("nested", "detail", "details",
+                     "wrapper", "payload", "data", "meta"):
+            sub = _stored_fields(value)
+            if sub is not None and _feed_dissent_fields(
+                    sub, symbol, depth + 1):
+                return key
     return None
 
 
@@ -1407,8 +1497,23 @@ def _tick_dissent(tick, symbol):
     if not isinstance(tick, dict):
         return None
     fields = dict(dict.items(tick))
-    for key in ("stale", "closed"):
+    for key in ("stale", "closed", "is_stale",
+                "disconnected", "offline", "halted"):
         if _true_claim(fields.get(key)):
+            return key
+    for key in ("connected", "is_connected",
+                "feed_connected", "market_open"):
+        if key in fields and _false_claim(fields.get(key)):
+            return key
+    for key in ("feed_status", "market_status", "error",
+                "outcome", "environment", "account_type"):
+        value = fields.get(key)
+        if isinstance(value, str) and str.__str__(
+                value).strip().casefold() in (
+                    "closed", "disconnected", "offline",
+                    "stale", "rejected", "refused",
+                    "live", "real", "production",
+                    "mainnet", "funded"):
             return key
     value = fields.get("symbol")
     if isinstance(value, str) and "".join(
@@ -1433,7 +1538,8 @@ def _acct_plain_dissent(fields) -> bool:
             continue
         if key in ("environment", "env", "account_env",
                    "broker_env", "account_kind", "kind",
-                   "type", "classification"):
+                   "type", "classification",
+                   "account_type"):
             if not (isinstance(value, str)
                     and str.__str__(value).strip().casefold()
                     in ("demo", "test", "trial", "paper",
@@ -1454,7 +1560,8 @@ def _acct_plain_dissent(fields) -> bool:
                 return True
         elif key in ("funded", "is_funded", "mainnet",
                      "production", "is_production",
-                     "stop_out", "is_stop_out"):
+                     "stop_out", "is_stop_out",
+                     "real_money", "live_account"):
             if value is not False:
                 return True
         elif key == "leverage":
@@ -33304,6 +33411,7 @@ class MT5Runner:
                 # Union by ticket with the tracked book; an
                 # unreadable broker book is full, never room.
                 _broker_tickets = None
+                _broker_position_tickets = set()
                 _broker_unknown = False
                 _book_naked = False
                 for _fn_name in ("positions",
@@ -33334,6 +33442,8 @@ class MT5Runner:
                             _broker_unknown = True
                         else:
                             _broker_tickets.add(_t)
+                            if _fn_name == "positions":
+                                _broker_position_tickets.add(_t)
                         # Risk11b naked book at send: a manual
                         # position/pending with no stop (or a
                         # wrong-side stop) is unknowable
@@ -33353,6 +33463,41 @@ class MT5Runner:
                                 _row, "price", _missing)
                         _r_fields = _stored_fields(_row) or {}
                         _r_fields.pop("direction", None)
+                        # Order12c: a row carrying direction +
+                        # entry but NO sl attribute (or only a
+                        # synonym stop, wrong-side or not) is
+                        # naked/ambiguous book — it rode free
+                        # of the unstopped gate because absent
+                        # attrs read as the legacy seam.  The
+                        # legacy seam is a row with no geometry
+                        # claims at all.
+                        _syn_sl = [v for k, v in
+                                   _r_fields.items()
+                                   if _fold_field_name(k) in {
+                                       _fold_field_name(a)
+                                       for a in (
+                                           "stop_loss",
+                                           "stoploss",
+                                           "stop_price",
+                                           "protective_stop",
+                                           "sl_price", "sl_level",
+                                           "stop_level", "stop",
+                                           "sl_value",
+                                           "stop_value",
+                                           "stop_loss_price")}]
+                        if _r_sl is _missing and (
+                                _r_dir is not _missing
+                                or _r_px is not _missing
+                                or _syn_sl):
+                            _book_naked = True
+                        if _syn_sl and (
+                                _r_sl is _missing
+                                or any(
+                                    _layer_num(v) is None
+                                    or _layer_num(v)
+                                    != _layer_num(_r_sl)
+                                    for v in _syn_sl)):
+                            _book_naked = True
                         _r_dissent = _r_dir in (1, -1) and (
                             _identity_dissent(
                                 _r_fields, _r_dir,
@@ -33393,7 +33538,15 @@ class MT5Runner:
                             _snap_layers = getattr(
                                 self, "_slot_layer_snapshot",
                                 None)
-                            if _held and type(
+                            # Order12c: the free layer rides a
+                            # parent held as a broker POSITION;
+                            # a merely tracked parent (or one
+                            # present only as a pending) frees
+                            # no slot.
+                            if _held and (
+                                    _held
+                                    & _broker_position_tickets) \
+                                    and type(
                                     _snap_layers) is dict \
                                     and any(
                                         t not in _held and v
@@ -33428,9 +33581,12 @@ class MT5Runner:
                     if _held_parent \
                             and _broker_tickets is not None \
                             and not _broker_unknown:
+                        # Order12c: held means a broker
+                        # POSITION; the parent ticket resting
+                        # as a pending is not a held parent.
                         _held_parent = bool(
                             set(_held_tickets)
-                            & _broker_tickets)
+                            & _broker_position_tickets)
                 except Exception:  # noqa: BLE001 — no parent
                     _held_parent = False
                 if _book_naked:
@@ -33795,6 +33951,18 @@ class MT5Runner:
         # be live.  Both book unknown, never re-arm.
         _fill_facts = _strict_volume(
             getattr(res, "volume", None)) is not None
+        # Order12b: filled-volume / position-ticket /
+        # outcome-filled / submitted-resting facts beside a
+        # clean refusal booked NOT TAKEN and re-armed beside
+        # a possible live fill/pending.
+        try:
+            _sneg, _spos, _sjunk = _synonym_claims(res)
+        except Exception:  # noqa: BLE001 - unreadable res
+            _spos = _sjunk = True
+        _mneg, _mpos = _phrase_claims(
+            getattr(res, "message", ""))
+        if _spos or _sjunk or (_mpos and not _mneg):
+            _fill_facts = True
         if not force and not _fill_facts and _code not in (
                 "order.unknown_broker", "order.send_unknown",
                 "order.result_unreadable", "native.killed",
@@ -37481,7 +37649,15 @@ class MT5Runner:
                 "quantity", "side", "position_id", "deal_id",
                 "order_id", "magic_number", "expert_id",
                 "volume_lots", "initial_volume",
-                "current_volume", "instrument")}
+                "current_volume", "instrument",
+                # Order12c: further owner-leg synonyms read
+                # as a naked row and computed geometry
+                # replaced the leg he actually set.
+                "stop_price", "protective_stop",
+                "profit_target", "target_level", "sl_value",
+                "tp_value", "stop_value", "target_value",
+                "stop_loss_price", "take_profit_price",
+                "exit_stop", "bracket_sl", "bracket_tp")}
             for key in dict.keys(stored):
                 if type(key) is str and key not in twins \
                         and _fold_field_name(key) \
@@ -37587,9 +37763,16 @@ class MT5Runner:
         # stays the distinct type it is, never folded.
         _tokens = [t for t in re.split(
             r"[^A-Za-z]+", "".join(folded).lower()) if t]
+        # Order12c: time-in-force / state filler ("ioc
+        # limit", "at limit", "limit price order", "open
+        # limit") orphaned the resting order the same way.
         _filler = {"order", "pending", "gtc", "day", "good",
                    "till", "cancelled", "canceled", "working",
-                   "resting"}
+                   "resting", "ioc", "fok", "at", "price",
+                   "open", "active", "live", "valid", "until",
+                   "expiry", "expiration"}
+        _tokens = ["limit" if t == "lmt" else t
+                   for t in _tokens]
         if len(_tokens) > 1:
             _tokens = [t for t in _tokens if t not in _filler]
         kind = "".join(_tokens) if _tokens else "".join(

@@ -3088,6 +3088,69 @@ def gather_evidence(ctx: dict) -> list:
                 "incoherent setup geometry: plain-English "
                 "direction dissent beside the judged "
                 "direction", force=-4.0)]
+    # Order12b absolute dissent beside the judged setup:
+    # eligibility/veto/stale/live/feed/error synonyms argued
+    # support for a setup its own record disowns.  Agreeing
+    # synonyms and honest descriptive fields stand.
+    def _abs_dissent(fields, depth=0):
+        if depth > 3 or not isinstance(fields, dict):
+            return False
+        for _k, _v in fields.items():
+            if _k in ("eligible", "is_eligible", "approved",
+                      "allowed", "enabled", "ready",
+                      "qualified", "valid", "is_valid",
+                      "can_execute", "execution_allowed",
+                      "tradable", "demo", "is_demo",
+                      "connected", "feed_connected"):
+                if _v is False:
+                    return True
+            elif _k in ("blocked", "veto", "halted",
+                        "paused", "disabled", "stale",
+                        "is_stale", "expired", "replay",
+                        "historical", "warmup",
+                        "watch_only", "observe_only",
+                        "shadow", "paper_only", "dry_run",
+                        "do_not_trade", "is_live", "live",
+                        "real_money", "disconnected",
+                        "offline"):
+                if _v is True:
+                    return True
+            elif _k in ("error", "outcome", "state",
+                        "status", "feed_status"):
+                if isinstance(_v, str) and str.__str__(
+                        _v).strip().casefold() in (
+                            "rejected", "refused",
+                            "declined", "denied", "failed",
+                            "blocked", "closed",
+                            "disconnected", "offline",
+                            "stale", "not accepted",
+                            "zero fill", "no execution",
+                            "unfilled", "cancelled"):
+                    return True
+            elif _k in ("environment", "env",
+                        "account_type"):
+                if isinstance(_v, str) and str.__str__(
+                        _v).strip().casefold() in (
+                            "live", "real", "production",
+                            "prod", "mainnet", "funded",
+                            "real money"):
+                    return True
+            elif _k in ("nested", "signal", "candidate",
+                        "meta", "details", "detail",
+                        "wrapper", "payload", "data"):
+                _sub = _v if isinstance(_v, dict) \
+                    else _stored_namespace(_v)
+                if isinstance(_sub, dict) and \
+                        _abs_dissent(_sub, depth + 1):
+                    return True
+        return False
+
+    if _abs_dissent(ctx):
+        return [Evidence(
+            "geometry_incoherence", -1.0,
+            "incoherent setup geometry: eligibility/feed/"
+            "live dissent beside the judged setup",
+            force=-4.0)]
     breach = _dress_breach(ctx)
     if breach is not None:
         return [breach]

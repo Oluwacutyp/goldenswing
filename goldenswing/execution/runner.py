@@ -878,23 +878,89 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                      "can_execute", "execution_allowed",
                      "tradable", "tradeable", "valid",
                      "is_valid", "ok", "placed", "success",
-                     "executed", "submitted"):
+                     "executed", "submitted",
+                     # Order12b eligibility synonyms.
+                     "approved", "allowed", "enabled",
+                     "ready", "qualified", "gate_passed",
+                     "connected", "feed_connected", "demo",
+                     "is_demo"):
             if value is False:
                 return True
+        elif key in ("is_filled", "filled"):
+            # Dispatch record only: a candidate honestly
+            # is not filled yet.
+            if value is False and direction == 0:
+                return True
         elif key in ("stale", "expired", "warmup",
-                     "historical", "replay"):
+                     "historical", "replay",
+                     # Order12b provenance/veto synonyms.
+                     "is_stale", "blocked", "veto",
+                     "halted", "paused", "disabled",
+                     "do_not_trade", "no_trade", "skip",
+                     "watch_only", "observe_only",
+                     "monitor_only", "shadow",
+                     "paper_only", "test_only", "dry_run",
+                     "disconnected", "offline", "is_live",
+                     "live", "real_money"):
             if value is True:
                 return True
-        elif key == "status":
-            if isinstance(value, str) and str.__str__(
+        elif key in ("status", "state", "outcome",
+                     "error", "reason", "feed_status"):
+            if not isinstance(value, str):
+                sub = None
+                if isinstance(value, dict):
+                    sub = dict(dict.items(value))
+                else:
+                    try:
+                        raw = object.__getattribute__(
+                            value, "__dict__")
+                    except Exception:  # noqa: BLE001
+                        raw = None
+                    if type(raw) is dict:
+                        sub = dict(dict.items(raw))
+                if sub is not None and _plain_dissent_fields(
+                        sub, direction, depth + 1):
+                    return True
+            elif str.__str__(
                     value).strip().casefold() in (
                         "refused", "rejected", "declined",
-                        "failed", "blocked", "denied"):
+                        "failed", "blocked", "denied",
+                        "closed", "disconnected", "offline",
+                        "stale", "not accepted",
+                        "zero fill", "no execution",
+                        "unfilled", "cancelled", "canceled"):
+                return True
+        elif key in ("environment", "env", "account_type"):
+            if isinstance(value, str) and str.__str__(
+                    value).strip().casefold() in (
+                        "live", "real", "production", "prod",
+                        "mainnet", "funded", "real money"):
+                return True
+        elif key in ("error_code", "return_code",
+                     "broker_code"):
+            if type(value) is int and value not in (
+                    0, 10008, 10009, 10010):
+                return True
+        elif key in ("filled_volume", "executed_volume"):
+            if type(value) in (int, float) and value == 0 \
+                    and depth == 0 and direction == 0:
+                # Dispatch record only (direction 0): a
+                # filled claim with zero filled volume.
+                return True
+        elif key in ("flags", "tags"):
+            if isinstance(value, (list, tuple, set,
+                                  frozenset)) and any(
+                    isinstance(v, str) and str.__str__(
+                        v).strip().casefold() in (
+                        "rejected", "refused", "blocked",
+                        "declined", "denied", "failed")
+                    for v in value):
                 return True
         elif key in ("nested", "signal", "candidate",
                      "order", "execution",
                      "execution_intent", "details", "meta",
-                     "wrapper", "payload"):
+                     "wrapper", "payload", "detail", "data",
+                     "result", "state", "account", "feed"):
             sub = None
             if isinstance(value, dict):
                 sub = dict(dict.items(value))
@@ -1001,6 +1067,29 @@ def _dispatch_ok(result) -> bool:
     scan = re.sub(
         r"journallogopenfailed.*?orderisplaced", "", scan)
     scan = scan.replace("logopenfailed", "")
+    # Registry-name overreach (order12b): honest playbook
+    # names carry refusal vocabulary (vol_failed_expansion,
+    # auction_value_rejection, session_opening_failure) —
+    # a dispatch message naming the playbook refused as a
+    # refusal.  Strip exact registry names (folded) before
+    # the scan; refusal wording beside the name still
+    # refuses.  Lazy cached import: the registry is heavy
+    # and runner must not pay it at import time.
+    global _REGISTRY_FOLDED_NAMES
+    try:
+        _names = _REGISTRY_FOLDED_NAMES
+    except NameError:
+        try:
+            from .playbook_registry import PLAYBOOK_NAMES
+            _names = tuple(
+                "".join(c for c in name if c.isalnum())
+                for name in PLAYBOOK_NAMES)
+        except Exception:  # noqa: BLE001 - fail closed
+            _names = ()
+        _REGISTRY_FOLDED_NAMES = _names
+    for _name in _names:
+        if _name and _name in scan:
+            scan = scan.replace(_name, "")
     # Exec11b: the next synonym family counted as fills —
     # failed/declined/expired/unconfirmed/not executed/
     # skipped/blocked/voided/queued/simulated/dry run/
@@ -1049,7 +1138,20 @@ def _dispatch_ok(result) -> bool:
                 "rejection", "denial", "paperonly",
                 "testonly", "mock", "pretend",
                 "hypothetical", "wouldplace", "shouldplace",
-                "intendstoplace", "notgoingthrough")):
+                "intendstoplace", "notgoingthrough",
+                # Order12b plain-English refusal family.
+                "notaccepted", "unaccepted", "zerofill",
+                "noexecution", "killed", "dropped",
+                "submittedonly", "intransit",
+                "brokersaidno", "orderdied",
+                "neverwentthrough", "didnotgothrough",
+                "didntgothrough", "fillzero",
+                "positionnotfound", "papertrade",
+                "testorder", "wouldhavefilled",
+                "pendingapproval", "requiresapproval",
+                "onhold", "tradecontextbusy",
+                "contextbusy", "serverbusy",
+                "connectionlost", "deviationexceeded")):
         return False
     # Order10a: placed facts must be broker-possible — a
     # ticket "?", ticket 0, 0.00 lots @ 0.0, negative or

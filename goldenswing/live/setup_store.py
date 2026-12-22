@@ -45,15 +45,109 @@ _CORE_KEYS = ("setup_id", "symbol", "strategy", "direction",
               "context_direction", "atr_m5", "description",
               "parent_setup_id", "zone", "cost_viability",
               "target_hierarchy", "updated_at")
-_SECRET_KEY_PARTS = (
-    "password", "passwd", "apikey", "accesstoken", "authtoken",
-    "bottoken", "privatekey", "authorization", "credential",
-    "secret", "token", "cookie", "sessionid", "chatid",
-    "ownerid", "mirrorid", "accountid")
+
+_NUMBER_WORDS = {
+    "zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3,
+    "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+    "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
+    "ninety": 90}
+
+
+def _plain_number_canon(text: str) -> str:
+    """Identity with plain-English numbers folded (order12c:
+    "hs-one" and "hs-1" armed twice; "fill one"/"fill 1"
+    adopted twice).  Whole tokens only — registry names
+    carrying "one" as a substring never fold."""
+    tokens = re.findall(r"[a-z]+|[0-9]+", text)
+    out, i = [], 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _NUMBER_WORDS:
+            value = _NUMBER_WORDS[tok]
+            if value >= 20 and i + 1 < len(tokens) \
+                    and _NUMBER_WORDS.get(tokens[i + 1], 99) < 10:
+                value += _NUMBER_WORDS[tokens[i + 1]]
+                i += 1
+            out.append(str(value))
+        elif tok.isdigit():
+            out.append(str(int(tok)))
+        else:
+            out.append(tok)
+        i += 1
+    return "".join(out)
+
+_HONEST_KEYS = frozenset({
+    "tokencount", "fencingtoken", "sweepindex",
+    "plannedtargets", "pinbar"})
+_STRONG_SECRET_PARTS = (
+    "password", "passwd", "passphrase", "apikey",
+    "accesstoken", "authtoken", "bottoken", "privatekey",
+    "authorization", "credential", "secret", "cookie",
+    "sessionid", "chatid", "ownerid", "mirrorid",
+    "accountid")
+_WEAK_SECRET_SEGMENTS = frozenset({
+    "pwd", "auth", "bearer", "token", "session", "passwd"})
+
+
+def _is_secret_key(key: str) -> bool:
+    """Secret key dress without eating honest names
+    (order12c: pass_phrase/pwd/auth/bearer persisted
+    verbatim while token_count/fencing_token/session_*
+    registry names were redacted/dropped)."""
+    canon = re.sub(r"[^a-z0-9]", "", key.lower())
+    if canon in _HONEST_KEYS:
+        return False
+    segments = [s for s in re.split(
+        r"[^a-z0-9]+|(?<=[a-z])(?=[A-Z])", key) if s]
+    segments = [s.lower() for s in segments]
+    if segments and segments[0] == "session" and not (
+            set(segments[1:]) & _WEAK_SECRET_SEGMENTS
+            or any(part in canon
+                   for part in _STRONG_SECRET_PARTS)):
+        return False  # session_london / session_range names
+    if any(part in canon for part in _STRONG_SECRET_PARTS):
+        return True
+    if canon in _WEAK_SECRET_SEGMENTS:
+        return True
+    if set(segments) & _WEAK_SECRET_SEGMENTS:
+        return True
+    return canon.startswith(("pwd", "bearer")) or canon.endswith(
+        ("token", "secret", "password", "passwd", "cookie"))
+
+
+_HONEST_PHRASES = re.compile(
+    r"(?i)\b(token count|fencing token|pin bar|sweep index|"
+    r"planned targets|session (?:london|new york|asia|"
+    r"tokyo|open|range|drive|scope|opening))\b")
+
+
+def _protect_honest(text, redact):
+    """Redact secret dress, keep honest bigrams (order12c:
+    "token count 5" / "session london" read as credentials)."""
+    if "\ue000" in text:
+        return redact(text)
+    held = []
+
+    def _hold(m):
+        held.append(m.group(0))
+        return f"\ue000{len(held) - 1}\ue001"
+
+    out = redact(_HONEST_PHRASES.sub(_hold, text))
+    for i, phrase in enumerate(held):
+        out = out.replace(f"\ue000{i}\ue001", phrase)
+    return out
 
 
 def _identity_canon(value: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", _canon(value))
+    return _plain_number_canon(_canon(value))
+
+
+def _redact_honest(value: str) -> str:
+    return _protect_honest(value, _redact)
 
 
 def _clean_identity(value, what="setup_id") -> str:
@@ -61,7 +155,7 @@ def _clean_identity(value, what="setup_id") -> str:
             or value != value.strip() or len(value) > 128 \
             or any(unicodedata.category(c) in ("Cc", "Cf")
                    for c in value) \
-            or _redact(value) != value:
+            or _redact_honest(value) != value:
         raise ValueError(f"{what} is not an identity")
     return value
 
@@ -71,7 +165,7 @@ def _clean_name(value, what) -> str:
             or value != value.strip() or len(value) > 64 \
             or any(unicodedata.category(c) in ("Cc", "Cf")
                    for c in value) \
-            or _redact(value) != value:
+            or _redact_honest(value) != value:
         raise ValueError(f"{what} is not a name")
     return value
 
@@ -85,7 +179,7 @@ def _parse_ts(value, what="timestamp") -> datetime:
     if isinstance(value, datetime):
         dt = value
     elif type(value) is str and value.strip() \
-            and _redact(value) == value:
+            and _redact_honest(value) == value:
         try:
             dt = datetime.fromisoformat(
                 value.strip().replace("Z", "+00:00"))
@@ -126,7 +220,7 @@ def _scrub(value, depth=0, budget=None):
     if type(value) is str:
         if len(value) > 10000:
             raise ValueError("payload string is oversized")
-        return _redact(value)
+        return _redact_honest(value)
     if isinstance(value, datetime):
         return _parse_ts(value).isoformat()
     if type(value) in (list, tuple):
@@ -146,7 +240,7 @@ def _scrub(value, depth=0, budget=None):
                 raise ValueError(
                     "payload has respelled duplicate keys")
             seen.add(canon)
-            if any(part in canon for part in _SECRET_KEY_PARTS):
+            if _is_secret_key(key):
                 out[key] = "<redacted>"
             else:
                 out[key] = _scrub(item, depth + 1, budget)
@@ -161,6 +255,40 @@ def _price(value, what) -> float:
             or not 1e-4 <= float(value) <= 1e7:
         raise ValueError(f"{what} is not a price")
     return float(value)
+
+
+_TERMINAL_WORDS = frozenset({
+    "filled", "invalidated", "blocked", "order_reconciled",
+    "rejected", "expired", "cancelled", "canceled", "closed",
+    "claimed", "touched"})
+
+
+def _nested_status_refusal(setup: dict) -> None:
+    """A nested/synonym terminal status must not resurrect
+    as armed (order12c: payload status/stage/state=filled,
+    zone.state=filled and setup.status=filled all hid
+    behind an armed row in active()).  The honest zone
+    object carries state="armed"; anything terminal — or a
+    top-level status disagreeing with armed — refuses."""
+    for key in ("status", "stage", "state"):
+        value = setup.get(key)
+        if value is not None and not (
+                type(value) is str
+                and value.strip().lower() == "armed"):
+            raise ValueError(
+                f"setup {key} disagrees with an armed setup")
+    zone = setup.get("zone")
+    if type(zone) is dict:
+        for key in ("status", "stage", "state"):
+            value = zone.get(key)
+            if value is not None and not (
+                    type(value) is str
+                    and value.strip().lower() == "armed"):
+                raise ValueError(
+                    "setup zone state disagrees with armed")
+    nested = setup.get("setup")
+    if type(nested) is dict:
+        _nested_status_refusal(nested)
 
 
 def _validate_geometry(setup: dict, direction: int) -> None:
@@ -319,13 +447,15 @@ class SetupStore:
                     raise ValueError(
                         f"payload {key} disagrees with its row")
             _validate_geometry(payload, item["direction"])
+            if item["status"] in ("armed", "touched"):
+                _nested_status_refusal(payload)
         except (ValueError, TypeError) as exc:
             raise SetupStoreError(
                 f"restored setup row is corrupt: {exc}") from exc
         item["payload"] = payload
         for key in ("claimed_by", "terminal_reason"):
             if type(item.get(key)) is str:
-                item[key] = _redact(item[key])[:2000]
+                item[key] = _redact_honest(item[key])[:2000]
         return item
 
     def arm(self, setup: dict) -> dict:
@@ -350,6 +480,7 @@ class SetupStore:
         if formed > armed or formed > expires:
             raise ValueError("setup times are incoherent")
         _validate_geometry(setup, direction)
+        _nested_status_refusal(setup)
         payload = _scrub(setup)
         payload.update({
             "setup_id": setup_id, "symbol": symbol,
@@ -388,11 +519,18 @@ class SetupStore:
                     core_new = (
                         symbol, strategy, direction,
                         formed.isoformat(), expires.isoformat())
+                    # Order12c: omitting the geometry /
+                    # parent / structure first armed is a
+                    # divergent re-arm, not the honest rescan
+                    # (which may freshen clock/atr/description
+                    # /cost estimate only).
                     geometry_diverges = any(
-                        key in old and key in payload
-                        and old[key] != payload[key]
+                        old.get(key) != payload.get(key)
                         for key in ("level", "stop", "zone_low",
-                                    "zone_high"))
+                                    "zone_high",
+                                    "parent_setup_id",
+                                    "structure_ts",
+                                    "context_direction"))
                     if core_old != core_new or geometry_diverges:
                         raise SetupStoreError(
                             "setup_id already armed for a "
@@ -503,7 +641,7 @@ class SetupStore:
         setup_id = _clean_identity(setup_id)
         if type(reason) is not str or len(reason) > 2000:
             raise ValueError("terminal reason is corrupt")
-        reason = _redact(reason)
+        reason = _redact_honest(reason)
         now_text = self._now_text(now)
         try:
             with self._connect() as con:

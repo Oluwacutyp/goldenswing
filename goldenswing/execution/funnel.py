@@ -856,7 +856,11 @@ _DISSENT_FALSE_KEYS = _dissent_keys(
     # Exec12b plain-English eligibility/outcome synonyms.
     "can_execute", "execution_allowed", "tradable",
     "tradeable", "valid", "is_valid", "is_eligible", "ok",
-    "success", "placed", "executed", "submitted")
+    "success", "placed", "executed", "submitted",
+    # Order12b eligibility/feed/demo synonyms beside a fill.
+    "is_filled", "approved", "allowed", "enabled",
+    "ready", "gate_passed", "connected",
+    "feed_connected", "demo", "is_demo")
 _DISSENT_TRUE_KEYS = _dissent_keys(
     "veto", "vetoes", "blocked", "blocked_by", "denied",
     "declined", "rejected", "ineligible", "not_eligible",
@@ -864,15 +868,27 @@ _DISSENT_TRUE_KEYS = _dissent_keys(
     "refusal", "refusals", "dissent", "contradictory",
     "contradictions",
     # Exec12b stale/warmup provenance beside a fill.
-    "stale", "expired", "warmup", "historical", "replay")
+    "stale", "expired", "warmup", "historical", "replay",
+    # Order12b veto/provenance synonyms beside a fill.
+    "halted", "paused", "disabled", "do_not_trade",
+    "no_trade", "skip", "watch_only", "observe_only",
+    "monitor_only", "shadow", "paper_only", "test_only",
+    "dry_run", "is_live", "is_stale", "disconnected",
+    "offline", "real_money")
 _DISSENT_LABEL_KEYS = _dissent_keys(
     "verdict", "verdicts", "outcome", "outcomes",
     "status", "statuses", "decision", "decisions",
     "result", "results", "order_result", "floor_result",
-    "gate", "gates", "state", "states")
+    "gate", "gates", "state", "states",
+    # Order12b error/environment label dissent.
+    "error", "environment", "account_type",
+    "feed_status")
 _DISSENT_CODE_KEYS = _dissent_keys(
     "reason_code", "refusal_code", "reason_codes",
-    "refusal_codes")
+    "refusal_codes",
+    # Order12b numeric code dissent beside a fill.
+    "error_code", "return_code", "broker_code",
+    "response_code", "retcode")
 #: Prose fields are not verdicts: rejected alternatives and
 #: the reason sentence name refusals they discuss, on honest
 #: filled records too.
@@ -976,7 +992,12 @@ def _is_dissent_label(value) -> bool:
     canon = {(_fold_label(name) or "").replace(".", "")
              for name in ("notqualified", "ineligible",
                           "noteligible", "noorder",
-                          "unqualified", "disqualified")}
+                          "unqualified", "disqualified",
+                          # Order12b not-accepted family.
+                          "notaccepted", "unaccepted",
+                          "zerofill", "noexecution",
+                          "notfilled", "neverfilled",
+                          "notexecuted", "notplaced")}
     return word in canon or any(
         name in word for name in canon
         if len(name) >= 11)
@@ -1001,8 +1022,30 @@ def _refusal_beside_fill(dec: dict) -> bool:
         if isinstance(node, dict):
             for key, value in _snap(node).items():
                 kind = _dissent_key(key)
-                if kind == "prose":
+                if kind == "prose" and isinstance(
+                        value, str):
                     continue
+                # Order12b: a prose container hiding a
+                # verdict dict (detail={"outcome":
+                # "rejected"}) is not prose; scan it.
+                # Environment/account-type live vocabulary
+                # beside a fill is demo-gate dissent.
+                if isinstance(key, str) and str.__str__(
+                        key).strip().casefold() in (
+                        "environment", "account_type",
+                        "env") and isinstance(value, str) \
+                        and str.__str__(
+                            value).strip().casefold() in (
+                            "live", "real", "production",
+                            "prod", "mainnet", "funded",
+                            "real money"):
+                    return True
+                if isinstance(key, str) and str.__str__(
+                        key).strip().casefold() in (
+                        "filled_volume",
+                        "executed_volume") and type(value) \
+                        in (int, float) and value == 0:
+                    return True
                 if kind == "false" \
                         and _dissent_scalar(value)[0]:
                     return True
@@ -1028,6 +1071,14 @@ def _refusal_beside_fill(dec: dict) -> bool:
                     codes = value if isinstance(
                         value, (list, tuple)) else [value]
                     for code in codes:
+                        # Order12b numeric retcode/error-code
+                        # dissent: DONE codes and 0 stand,
+                        # a reject code beside a fill does not.
+                        if type(code) is int:
+                            if code in (0, 10008, 10009,
+                                        10010):
+                                continue
+                            return True
                         # Honest floor evidence (battery76
                         # slice A): the producer's exact
                         # floor_verdict block with verdict
