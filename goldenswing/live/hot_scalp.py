@@ -390,9 +390,140 @@ def _clock_minutes(value):
     return count * per if count > 0 else None
 
 
+
+# Affix/currency twins + phrase dissent (geo12b).
+_AFFIX_TOKENS = frozenset({
+    "usd", "xau", "xag", "gold", "silver", "eur", "gbp",
+    "jpy", "aud", "cad", "chf", "nzd"})
+_HONEST_KEYS = frozenset({
+    "session_open", "pin_bar", "token_count",
+    "fencing_token", "sweep_index", "planned_targets",
+    "stop_loss", "margin_free", "currency_usd"})
+_DIRECTION_CORES = frozenset({
+    "direction", "side", "bias", "trade_direction",
+    "signal_direction", "order_side", "dir", "position",
+    "long_short"})
+_LEVEL_CORES = frozenset({
+    "entry", "entry_price", "limit", "limit_price",
+    "trigger", "trigger_price", "retest", "retest_level",
+    "chase", "chase_level"})
+_VERDICT_CORES = frozenset({
+    "decision", "verdict", "status", "state", "confirmation"})
+_HS_PINNED = (
+    "_num", "_price", "_exact_frac", "_stored_dict",
+    "_stored_items", "_cfg_field", "_fold_kind",
+    "_clock_minutes", "_secret_shaped", "_affix_core",
+    "_phrase_dissent", "_direction", "HotScalpConfig",
+    "_MAX_HIERARCHY", "_PRICE_MIN", "_PRICE_MAX",
+    "_RISK_REL_MIN")
+
+
+def _affix_core(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    folded = "_".join(
+        part for part in "".join(
+            ch if ch.isalnum() else "_"
+            for ch in str.__str__(key).lower()).split("_")
+        if part)
+    if folded in _HONEST_KEYS or folded.startswith(
+            ("session_", "margin_", "currency_")):
+        return folded
+    tokens = []
+    for tok in folded.split("_"):
+        core = tok.rstrip("0123456789")
+        if len(core) >= 3:
+            tok = core
+        if tok and tok not in _AFFIX_TOKENS:
+            tokens.append(tok)
+    return "_".join(tokens)
+
+
+def _pin_snapshot(names):
+    import copy as _copy
+
+    snap = {}
+    for name in names:
+        if name in globals():
+            value = globals()[name]
+            copied = _copy.deepcopy(value) if isinstance(
+                value, (dict, set, list)) else None
+            snap[name] = (value, copied)
+    return snap
+
+
+def _pin_restore(snap) -> None:
+    import copy as _copy
+
+    for name, (value, copied) in snap.items():
+        if copied is not None:
+            try:
+                value.clear()
+                value.update(_copy.deepcopy(copied))
+            except Exception:  # noqa: BLE001,S110 - rebind below
+                pass
+        globals()[name] = value
+
+
+def _phrase_dissent(raw) -> bool:
+    if not isinstance(raw, str):
+        return False
+    tokens = []
+    for tok in str.__str__(raw).lower().replace(
+            "-", "_").replace(" ", "_").replace(
+            "'", "_").split("_"):
+        if not tok:
+            continue
+        tok = tok.rstrip("s") if len(tok) > 3 else tok
+        tokens.append({
+            "waiting": "wait", "holding": "hold",
+            "chasing": "chase", "chased": "chase",
+            "needs": "need", "needed": "need",
+            "don": "do"}.get(tok, tok))
+    tokens = [t for t in tokens if t != "t"]
+    ts = set(tokens)
+    if any(tok in ("missed", "late", "stale", "invalid",
+                   "gone") and any(
+                prev in ("not", "no", "never")
+                for prev in tokens[max(0, i - 2):i])
+            for i, tok in enumerate(tokens)) and not (
+            ts & {"chase", "enter", "confirmation",
+                  "confirm", "confirmed", "candle"}):
+        return False
+    if ts & {"missed", "mitigated", "stale", "invalid",
+             "complex", "wait", "awaiting", "pending",
+             "expired", "dead", "cancelled", "canceled",
+             "filled", "runaway", "gone", "unconfirmed",
+             "chase", "skip"}:
+        return True
+    if {"too", "late"} <= ts or {"too", "far"} <= ts:
+        return True
+    if "far" in ts and ts & {"entry", "enter", "price",
+                             "move"}:
+        return True
+    if "left" in ts and ts & {"without", "behind", "us"}:
+        return True
+    if ts & {"do", "never", "not", "no"} and ts & {
+            "enter", "entry", "confirmation", "confirm",
+            "confirmed", "candle", "trigger", "signal"}:
+        return True
+    if ts & {"missing", "lacking", "without"} and ts & {
+            "confirmation", "confirm", "confirmed",
+            "candle", "trigger", "signal"}:
+        return True
+    if ts & {"wait", "await", "hold", "need"} and ts & {
+            "retest", "pullback", "confirmation", "candle",
+            "confirm", "structure", "fvg", "retracement"}:
+        return True
+    return {"stand", "aside"} <= ts or {"sit", "out"} <= ts \
+        or {"stay", "out"} <= ts or {"no", "trade"} <= ts
+
 def _secret_shaped(text) -> bool:
     import re as _re
 
+    if isinstance(text, str) and _re.fullmatch(
+            r"(?i:\s*(session_(?:open|close|high|low|volume|score|label|name|range)|margin_(?:free|used|level|required)|currency_(?:usd|eur|gbp|jpy|code|pair)|pin_bar\w*|token_count|fencing_token|sweep_index|planned_targets|stop_loss|<redacted>)\s*([:=]\s*[\w.+-]+)?\s*)", text):
+        return False
     return isinstance(text, str) and bool(_re.search(
         r"(?i)(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|"
         r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
@@ -406,7 +537,7 @@ def _secret_shaped(text) -> bool:
         r"credential|authorization|passphrase|passcode|otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
         r"\b(password|passwd|pwd|token|secret|"
         r"api[_-]?key|private[_-]?key|session|cookie|"
-        r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+)", text))
+        r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+|\b(recovery|seed|secret|pass)\s+phrase\b\s*(is\s+)?\S+|\b(passcode|otp|cvv|cvc|iban|pin)\b\s*(code\s+)?(is\s+|[:=]\s*)?\S+|\b(private|api|secret|access)\s+key\s+(is\s+)?\S+|\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b)", text))
 
 
 def _snapshot_frame(frame, keep_extra=False):
@@ -1260,7 +1391,7 @@ def _target_hierarchy(m5: pd.DataFrame, direction: int,
     return objectives
 
 
-def _plan_targets(*, hierarchy_prices: list[float], direction: int,
+def _plan_targets_impl(*, hierarchy_prices: list[float], direction: int,
                   entry_mid: float, spread: float, stop: float,
                   cfg: HotScalpConfig,
                   leg_kinds: list[str] | None = None,
@@ -1334,6 +1465,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     # epsilon geometry, a negative spread, a corrupt config
     # or a forged HTF anchor never plan — the plan blocks
     # with the defect on the legs, never coerces.
+    _pin = _pin_snapshot(_HS_PINNED)
     d = _direction(direction)
     mid = _price(entry_mid)
     stop_f = _price(stop)
@@ -1400,9 +1532,8 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     # unconfirmed confirmation candle beside the anchor
     # planned on the anchor as if it agreed.
     if htf_objective is not None:
-        for _k in ("side", "bias", "trade_direction",
-                   "signal_direction", "order_side"):
-            if _k in _anchor_src0:
+        for _k in list(_anchor_src0):
+            if _affix_core(_k) in _DIRECTION_CORES:
                 _av = _anchor_src0.get(_k)
                 _aw = _direction(_av)
                 if _aw == 0 and isinstance(_av, str):
@@ -1411,18 +1542,27 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                            "bearish": -1}.get(
                                str.__str__(_av).strip().lower(),
                                0)
-                if _aw != 0 and _aw != d:
+                if (_aw != 0 and _aw != d) or (
+                        _aw == 0 and _num(_av) not in (None, 0.0)):
                     corrupt = True
-        for _k in ("entry_price", "trigger_price",
-                   "limit_price", "retest_level"):
-            if _k in _anchor_src0:
-                _lv = _price(_anchor_src0.get(_k))
+        for _k, _v in _anchor_src0.items():
+            if _affix_core(_k) in _LEVEL_CORES:
+                _lv = _price(_v)
                 if _lv is None or _anchor_snap["price"] is None \
                         or _lv != _anchor_snap["price"]:
                     corrupt = True
-        if _anchor_src0.get("confirmation_candle") is False \
-                or _anchor_src0.get("confirmed") is False:
-            corrupt = True
+            if _affix_core(_k) in (
+                    "confirmation_candle", "confirmed") \
+                    and _v is False:
+                corrupt = True
+            if _affix_core(_k) in _VERDICT_CORES and (
+                    _phrase_dissent(_v) or (
+                        isinstance(_v, (list, tuple, set,
+                                        frozenset))
+                        and any(_phrase_dissent(x)
+                                for x in _v))):
+                corrupt = True
+        _pin_restore(_pin)
     # Hierarchy: bounded consumption, each element snapshot
     # AT YIELD (geo10b) — an element yielded sub-floor then
     # mutated to a clearing price selected on the claim.
@@ -1440,6 +1580,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     else:
         try:
             for _v in iter(hierarchy_prices):
+                _pin_restore(_pin)
                 _price_snap.append((_price(_v), _exact_frac(_v)))
                 if len(_price_snap) > _MAX_HIERARCHY:
                     corrupt = True
@@ -1481,6 +1622,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         try:
             stored_kinds = []
             for _k in iter(leg_kinds):
+                _pin_restore(_pin)
                 stored_kinds.append(
                     str.__str__(_k) if isinstance(_k, str)
                     else _k)
@@ -1507,6 +1649,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         # evidence is corrupt, never an M5-only licence for
         # the near leg to select over the HTF objective.
         corrupt = True
+    _pin_restore(_pin)
     pairs = [(price, kind, exact)
              for (price, exact), kind
              in zip(raw_prices, kinds)]
@@ -1708,6 +1851,24 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         "htf_status": htf_status,
         "htf_reason": htf_reason,
     }
+
+
+def _plan_targets(*, hierarchy_prices: list[float], direction: int,
+                  entry_mid: float, spread: float, stop: float,
+                  cfg: HotScalpConfig,
+                  leg_kinds: list[str] | None = None,
+                  htf_objective: dict | None = None) -> dict:
+    """Public planner: globals pinned (geo12b) against
+    callback rebinding mid-judgement."""
+    pin = _pin_snapshot(_HS_PINNED)
+    try:
+        return _plan_targets_impl(
+            hierarchy_prices=hierarchy_prices,
+            direction=direction, entry_mid=entry_mid,
+            spread=spread, stop=stop, cfg=cfg,
+            leg_kinds=leg_kinds, htf_objective=htf_objective)
+    finally:
+        _pin_restore(pin)
 
 
 class HotScalpResearchEngine:

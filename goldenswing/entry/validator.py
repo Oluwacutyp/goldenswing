@@ -17,6 +17,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from decimal import Decimal
 from enum import Enum
 from fractions import Fraction
 
@@ -50,9 +51,19 @@ class CandleValidation:
         strength = _strict_num(self.strength)
         # Hair boundary (geo10c): exact Fraction strength
         # a hair over 1 rounded onto 1.0 and validated.
-        if type(self.strength) is Fraction and not (
-                0 < self.strength <= 1):
-            strength = None
+        # Geo12c: Decimal strength is the same exact
+        # arithmetic — a hair below 0.7 must not rest a
+        # limit, exactly 0.7 may.
+        if type(self.strength) in (Fraction, Decimal):
+            try:
+                _exact_strength = Fraction(self.strength)
+            except (ValueError, OverflowError):
+                _exact_strength = None
+            if _exact_strength is None or not (
+                    0 < _exact_strength <= 1):
+                strength = None
+            else:
+                strength = float(_exact_strength)
         if self.valid is not True \
                 or type(self.pattern) is not str \
                 or not self.pattern or self.pattern == "none" \
@@ -66,8 +77,9 @@ class CandleValidation:
             # Exact Fraction strength sidecar (geo10c hair
             # boundary at the 0.7 limit threshold; the
             # stored strength stays the float contract).
-            if type(_orig_strength) is Fraction:
-                self._exact_strength = _orig_strength
+            if type(_orig_strength) in (Fraction, Decimal):
+                self._exact_strength = Fraction(
+                    _orig_strength)
         self.detail = _clean_detail(self.detail)
 
 
@@ -89,15 +101,31 @@ _NP_SCALARS = frozenset({
 
 
 _SECRET_RE = re.compile(
-    # Geo10c compound dress (see validity._SECRET_RE).
-    r"(?i:api[\s_-]?key|password|passwd|secret|token|"
-    r"bearer|session(?:id)?|cookie|authorization|"
-    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token|"
-    r"passphrase|private[\s_-]?key|seed[\s_-]?phrase|"
-    r"mnemonic|access[\s_-]?key|refresh[\s_-]?token)"
-    r"(?:\s+is|\s*[:=])?\s*\S+"
-    r"|(?i:\b(?:otp|pin|account[\s_-]?number)"
-    r"(?:\s+is|\s*[:=])\s*\S+)"
+    # Geo12c plain-phrase secrets journaled whole, honest
+    # compounds (token_count / fencing_token /
+    # session_london / api_key_count) redacted: a secret
+    # keyword must stand as its own word (see validity).
+    r"(?i:(?<![a-z0-9_])(?:recovery|seed|wallet|secret|"
+    r"private)[\s_-]?phrase|(?<![a-z0-9_])mnemonic)"
+    r"(?:\s+is|\s*[:=])?\s+.*"
+    r"|(?i:(?:password|passphrase|passcode|secret|token|"
+    r"api[\s_-]?key|private[\s_-]?key|access[\s_-]?key|"
+    r"session(?:[\s_-]?id)?)[\s_-]+is[\s_-]+\S+)"
+    r"|(?i:(?<![a-z0-9_])(?:api[\s_-]?key|password|passwd|"
+    r"passphrase|passcode|secret|token|bearer|"
+    r"session(?:[\s_-]?id)?|cookie|authorization|"
+    r"client[\s_-]?secret|secret[\s_-]?key|"
+    r"auth[\s_-]?token|private[\s_-]?key|"
+    r"access[\s_-]?key|refresh[\s_-]?token)"
+    r"(?![a-z0-9_]))(?:\s+is\s+|\s*[:=]\s*|\s+)\S+"
+    r"|(?i:(?<![a-z0-9_])(?:otp|totp|2fa|one[\s_-]?time|"
+    r"verification|security|auth|login|backup)"
+    r"(?:[\s_-]?code)?|"
+    r"cvv|cvc|iban|card[\s_-]?number|sort[\s_-]?code|"
+    r"bank[\s_-]?account|routing[\s_-]?number|"
+    r"account[\s_-]?number|pin)(?![a-z0-9_])"
+    r"(?:\s+is\s+|\s*[:=]\s*|\s+)[A-Za-z0-9][A-Za-z0-9-]*"
+    r"(?: [A-Za-z0-9][A-Za-z0-9-]*)*"
     r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{8,})"
     r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
     r"|\b[0-9a-fA-F]{32,}\b"
@@ -105,6 +133,84 @@ _SECRET_RE = re.compile(
     r"|(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={1,2}"
     r"(?![A-Za-z0-9+/=])"
     r"|-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[^-]*")
+
+
+# Plain-English phrase dissent (geo12c, see validity):
+# "do not take this" / "setup is dead" as a kind or in the
+# validation detail rested a limit on strong validation.
+_PHRASE_TRIGGERS = frozenset({
+    "dead", "invalid", "invalidated", "hit", "reached",
+    "through", "take", "longer", "breached", "gone",
+    "valid"})
+
+
+def _phrase_dead(text):
+    if type(text) is not str:
+        return None
+    raw = text.lower().replace("n't", " not")
+    name = _fold_kind(raw)
+    tokens = name.split("_")
+    if not _PHRASE_TRIGGERS.intersection(tokens):
+        return None
+    joined = "_" + name + "_"
+
+    def _has(*phrases):
+        return any(f"_{phrase}_" in joined
+                   for phrase in phrases)
+
+    if _has("do_not_take", "do_not_trade", "do_not_enter",
+            "never_take", "never_trade", "not_take_this",
+            "no_longer_valid", "no_longer_alive",
+            "not_valid_anymore", "is_not_valid",
+            "not_valid", "setup_is_dead", "trade_is_dead",
+            "thesis_is_dead", "position_is_dead",
+            "setup_dead", "trade_dead", "thesis_is_invalid",
+            "setup_is_invalid", "already_invalidated",
+            "was_invalidated", "has_been_invalidated",
+            "already_breached"):
+        return "dead"
+    for subject in ("invalidation", "stop_loss", "stop",
+                    "target", "tp"):
+        for verb in ("hit", "reached", "breached",
+                     "triggered", "taken"):
+            if _has(f"{subject}_{verb}",
+                    f"{subject}_already_{verb}",
+                    f"{subject}_was_{verb}",
+                    f"{subject}_has_been_{verb}",
+                    f"{subject}_is_{verb}",
+                    f"already_{verb}_{subject}",
+                    f"{verb}_{subject}"):
+                return "dead"
+    if "through" in tokens:
+        idx = tokens.index("through")
+        before, after = tokens[:idx], tokens[idx + 1:]
+        if not {"not", "never", "no"}.intersection(before) \
+                and {"went", "gone", "passed", "moved",
+                     "closed", "already", "price"} \
+                .intersection(before) \
+                and {"invalidation", "stop", "target"} \
+                .intersection(after[:3]):
+            return "dead"
+    return None
+
+
+def _affix_canon(name):
+    """Affix/currency twin fold (geo12c): close_usd /
+    usd_close / momentum_entry2 are the column/kind they
+    twin; honest compounds never fold."""
+    if type(name) is not str:
+        return name
+    cand = name
+    for _ in range(3):
+        stripped = cand
+        for pre in ("usd_", "dollar_", "dollars_"):
+            stripped = stripped.removeprefix(pre)
+        for suf in ("_usd", "_dollar", "_dollars"):
+            stripped = stripped.removesuffix(suf)
+        if stripped == cand:
+            break
+        cand = stripped
+    return cand
 
 
 def _clean_detail(v) -> str:
@@ -452,6 +558,11 @@ def validate_bullish_rejection(open_: float, high: float, low: float,
 
 
 def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryType:
+    with _FrozenConstants():
+        return _choose_entry_type(setup_kind, validation)
+
+
+def _choose_entry_type(setup_kind, validation) -> EntryType:
     """Route to limit or market based on setup and validation.
 
     - S/R flip, OB retest: LIMIT at the zone (patient, price comes to you)
@@ -486,6 +597,14 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
                 _nested = _v
         setup_kind = _nested
 
+    # Phrase dissent / corrupt kind (geo12c): "do not take
+    # this" and a huge-int kind rested a limit through the
+    # strong-validation default.  Never limit.
+    if _phrase_dead(setup_kind):
+        return EntryType.MARKET_ON_CONFIRM
+    if setup_kind is not None \
+            and type(setup_kind) is not str:
+        return EntryType.MARKET_ON_CONFIRM
     # Exact kind vocabulary (geo6c): a str subclass stored
     # "breakout" claiming "sr_flip" through __eq__ rested a
     # limit, and a respelled patient kind is an attempted
@@ -505,7 +624,17 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
         # "s r flip", "srflip" rested a limit through the
         # strong-validation default); any non-ASCII kind
         # fails closed to market.
-        canon = _canonical_kind(setup_kind)
+        canon = _affix_canon(_canonical_kind(setup_kind))
+        # Affix twin of a known kind (geo12c):
+        # momentum_entry2 / breakout_usd attempted the
+        # aggressive kind; a patient twin is attempted too
+        # and fails closed to market, never limit.
+        _digit = re.sub(r"[0-9]+$", "", canon)
+        if _digit in (patient_kinds | aggressive_kinds
+                      | patient_synonyms
+                      | aggressive_synonyms) \
+                or canon in aggressive_synonyms:
+            return EntryType.MARKET_ON_CONFIRM
         compact = canon.replace("_", "")
         known_compact = {k.replace("_", "")
                          for k in patient_kinds | aggressive_kinds}
@@ -530,6 +659,10 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
     if isinstance(validation, CandleValidation):
         fields = _real_fields(validation, CandleValidation)
         if fields is None:
+            return EntryType.MARKET_ON_CONFIRM
+        # Phrase dissent in the detail (geo12c) never
+        # rests a limit.
+        if _phrase_dead(fields.get("detail")):
             return EntryType.MARKET_ON_CONFIRM
         checked = CandleValidation(fields.get("valid"),
                                    fields.get("pattern"),
@@ -704,15 +837,34 @@ _FVG_MAX_AGE_BARS = FVG_MAX_AGE_BARS
 
 _FROZEN_GLOBALS = (
     "_PRICE_MIN", "_PRICE_MAX", "_NP_SCALARS",
-    "_SECRET_RE", "_KNOWN_KINDS", "_LEET", "_ROT13",
-    "_CONFUSABLES", "SHAPE_PRIORITY", "_SHAPE_PRIORITY",
-    "DISPLACEMENT_BODY_ATR", "_DISPLACEMENT_BODY_ATR",
-    "VOLUME_SPIKE_MULT", "_VOLUME_SPIKE_MULT",
-    "VOLUME_LOOKBACK", "_VOLUME_LOOKBACK",
-    "VOLUME_MIN_PRIOR", "_VOLUME_MIN_PRIOR",
-    "SWEEP_RECLAIM_WINDOW", "_SWEEP_RECLAIM_WINDOW",
-    "SWING_N", "_SWING_N", "ATR_N", "FVG_MAX_AGE_BARS",
-    "_FVG_MAX_AGE_BARS")
+    "_SECRET_RE", "_PHRASE_TRIGGERS", "_KNOWN_KINDS",
+    "_LEET", "_ROT13", "_CONFUSABLES", "SHAPE_PRIORITY",
+    "_SHAPE_PRIORITY", "DISPLACEMENT_BODY_ATR",
+    "_DISPLACEMENT_BODY_ATR", "VOLUME_SPIKE_MULT",
+    "_VOLUME_SPIKE_MULT", "VOLUME_LOOKBACK",
+    "_VOLUME_LOOKBACK", "VOLUME_MIN_PRIOR",
+    "_VOLUME_MIN_PRIOR", "SWEEP_RECLAIM_WINDOW",
+    "_SWEEP_RECLAIM_WINDOW", "SWING_N", "_SWING_N",
+    "ATR_N", "FVG_MAX_AGE_BARS", "_FVG_MAX_AGE_BARS",
+    # Helpers/classes/modules a frame callback rebinding
+    # mid-judgement minted/broke confirmations (geo12c).
+    "EntryType", "CandleValidation", "POIConfirmation",
+    "_clean_detail", "_phrase_dead", "_affix_canon",
+    "_fold_kind", "_singular", "_canonical_kind",
+    "_stored_seq", "_strict_num", "_direction", "_price",
+    "_bar_snapshot", "_valid_bar", "_level_atr_snapshot",
+    "_valid_level_atr", "validate_bearish_rejection",
+    "validate_bullish_rejection", "choose_entry_type",
+    "_choose_entry_type", "_real_fields",
+    "_sound_bar_label", "_atr14", "_confirmed_swings",
+    "_is_rejection", "_is_engulfing", "_is_pin_bar",
+    "_star_shape", "_tweezer_shape",
+    "_is_inside_bar_breakout", "_soldiers_shape",
+    "_finite", "_sound_label", "_candle_hits",
+    "_lookback_hits", "_extract_arrays", "confirm_at_poi",
+    "_confirm_at_poi", "base64", "math", "re",
+    "unicodedata", "dataclass", "field", "Enum",
+    "Fraction", "Decimal", "np")
 
 
 class _FrozenConstants:
@@ -723,9 +875,17 @@ class _FrozenConstants:
 
     def __enter__(self):
         g = globals()
-        self._saved = {name: g[name]
-                       for name in _FROZEN_GLOBALS
-                       if name in g}
+        self._saved = {}
+        for name in _FROZEN_GLOBALS:
+            if name in g:
+                value = g[name]
+                if isinstance(value, dict):
+                    value = dict(value)
+                elif isinstance(value, list):
+                    value = list(value)
+                elif isinstance(value, (set, frozenset)):
+                    value = type(value)(value)
+                self._saved[name] = value
         return self
 
     def __exit__(self, *exc):
@@ -740,7 +900,9 @@ def _sound_bar_label(v) -> bool:
         # Secret-shaped / unbounded labels never journal
         # (geo9c).
         return len(v) <= 128 and not _SECRET_RE.search(v)
-    return type(v) is int or (
+    # Huge-int label (geo12c) crashes strict encoders
+    # downstream (int->str digit limit); bounded or none.
+    return (type(v) is int and abs(v) <= 10 ** 18) or (
         type(v) is float and math.isfinite(v)) or \
         type(v).__name__ in ("Timestamp", "datetime", "date")
 
@@ -780,6 +942,22 @@ class POIConfirmation:
             self.bar_indices = {}
             return
         stored_shapes = _stored_seq(self.shapes)
+        if stored_shapes is None and isinstance(
+                self.shapes, (set, frozenset)):
+            get = set.__iter__ if isinstance(
+                self.shapes, set) else frozenset.__iter__
+            stored_shapes = list(get(self.shapes))[:10000]
+        if stored_shapes is None and hasattr(
+                self.shapes, "__next__"):
+            # Generator shapes (geo12c) read bounded.
+            stored_shapes = []
+            try:
+                for _shape in self.shapes:
+                    stored_shapes.append(_shape)
+                    if len(stored_shapes) > 10000:
+                        break
+            except Exception:  # noqa: BLE001,S110
+                pass
         seen: list = []
         if stored_shapes is not None:
             for shape in stored_shapes:
@@ -1286,6 +1464,8 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
 
 def _extract_arrays(df):
     """(open, high, low, close, volume|None, labels) or None."""
+    _canon_fn = _canonical_kind
+    _affix_fn = _affix_canon
     try:
         cols = df.columns
         # Numeric-string / bool columns coerce silently through
@@ -1307,7 +1487,7 @@ def _extract_arrays(df):
                 except (ValueError, UnicodeDecodeError):
                     text = None
             if isinstance(text, str):
-                canon = _canonical_kind(text)
+                canon = _affix_fn(_canon_fn(text))
                 canon = {"o": "open", "h": "high", "l": "low",
                          "c": "close", "vol": "volume",
                          "v": "volume",
@@ -1353,6 +1533,13 @@ def _extract_arrays(df):
 
 def confirm_at_poi(frame, direction: int, poi_bottom: float,
                    poi_top: float, context=None) -> POIConfirmation:
+    with _FrozenConstants():
+        return _confirm_at_poi(
+            frame, direction, poi_bottom, poi_top, context)
+
+
+def _confirm_at_poi(frame, direction, poi_bottom, poi_top,
+                    context=None) -> POIConfirmation:
     """Scan for POI confirmation across the full shape family.
 
     ``frame`` is the composing window (entry-TF bars at the POI);

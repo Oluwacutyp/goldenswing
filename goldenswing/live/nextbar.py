@@ -223,6 +223,147 @@ def _stored_dict(value) -> dict | None:
         return None
 
 
+
+# Affix/currency twins + phrase dissent (geo12b):
+# usd_entry / chase2 / xau_chase and "chasing the move"
+# dissent like the plain keys/verdicts; honest telemetry
+# names keep their full name.
+_AFFIX_TOKENS = frozenset({
+    "usd", "xau", "xag", "gold", "silver", "eur", "gbp",
+    "jpy", "aud", "cad", "chf", "nzd"})
+_HONEST_KEYS = frozenset({
+    "session_open", "pin_bar", "token_count",
+    "fencing_token", "sweep_index", "planned_targets",
+    "stop_loss", "margin_free", "currency_usd"})
+_DIRECTION_CORES = frozenset({
+    "direction", "side", "bias", "trade_direction",
+    "signal_direction", "order_side", "dir", "position",
+    "long_short"})
+_LEVEL_CORES = frozenset({
+    "entry", "entry_price", "limit", "limit_price",
+    "trigger", "trigger_price", "retest", "retest_level",
+    "chase", "chase_level"})
+_VERDICT_CORES = frozenset({
+    "decision", "verdict", "status", "state", "confirmation"})
+_NB_PINNED = (
+    "_strict_num", "_exact_frac", "_exact_int", "_price",
+    "_stored_dict", "_affix_core", "_phrase_dissent",
+    "_cap_ceiling", "_cap_floor", "_cap_ceiling_exact",
+    "_cap_floor_exact", "_body_wick", "_is_doji",
+    "NEXT_CLOSE_BEYOND_ATR", "NEXT_BODY_WICK_MIN",
+    "NEXT_VOLUME_MIN", "RETAIL_VOLUME_MAX",
+    "DOJI_BODY_WICK_MAX", "DOJI_RANGE_ATR", "MISSED_FVG_ATR",
+    "HIGH_VOL_ATR_MULT", "VOTE_ADJUST", "_TS_KEYS")
+
+
+def _affix_core(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    folded = "_".join(
+        part for part in "".join(
+            ch if ch.isalnum() else "_"
+            for ch in str.__str__(key).lower()).split("_")
+        if part)
+    if folded in _HONEST_KEYS or folded.startswith(
+            ("session_", "margin_", "currency_")):
+        return folded
+    tokens = []
+    for tok in folded.split("_"):
+        core = tok.rstrip("0123456789")
+        if len(core) >= 3:
+            tok = core
+        if tok and tok not in _AFFIX_TOKENS:
+            tokens.append(tok)
+    return "_".join(tokens)
+
+
+def _pin_snapshot(names):
+    import copy as _copy
+
+    snap = {}
+    for name in names:
+        if name in globals():
+            value = globals()[name]
+            copied = _copy.deepcopy(value) if isinstance(
+                value, (dict, set, list)) else None
+            snap[name] = (value, copied)
+    return snap
+
+
+def _pin_restore(snap) -> None:
+    import copy as _copy
+
+    for name, (value, copied) in snap.items():
+        if copied is not None:
+            try:
+                value.clear()
+                value.update(_copy.deepcopy(copied))
+            except Exception:  # noqa: BLE001,S110 - rebind below
+                pass
+        globals()[name] = value
+
+
+def _phrase_dissent(raw: str) -> bool:
+    tokens = []
+    for tok in raw.lower().replace("-", "_").replace(
+            " ", "_").replace("'", "_").split("_"):
+        if not tok:
+            continue
+        tok = tok.rstrip("s") if len(tok) > 3 else tok
+        tokens.append({
+            "waiting": "wait", "holding": "hold",
+            "chasing": "chase", "chased": "chase",
+            "needs": "need", "needed": "need",
+            "don": "do"}.get(tok, tok))
+    if "t" in tokens:
+        tokens = [t for t in tokens if t != "t"]
+    ts = set(tokens)
+    # Negated protective verdict is honest.
+    if any(tok in ("missed", "late", "stale", "invalid",
+                   "gone") and any(
+                prev in ("not", "no", "never")
+                for prev in tokens[max(0, i - 2):i])
+            for i, tok in enumerate(tokens)) and not (
+            ts & {"chase", "enter", "confirmation",
+                  "confirm", "confirmed", "candle"}):
+        return False
+    if ts & {"missed", "mitigated", "stale", "invalid",
+             "complex", "wait", "awaiting", "pending",
+             "expired", "dead", "cancelled", "canceled",
+             "filled", "runaway", "gone", "unconfirmed",
+             "chase", "skip"}:
+        return True
+    if {"too", "late"} <= ts or {"too", "far"} <= ts:
+        return True
+    if "far" in ts and ts & {"entry", "enter", "price",
+                             "move"}:
+        return True
+    if "left" in ts and ts & {"without", "behind", "us"}:
+        return True
+    if "already" in ts and ts & {"ran", "run", "running",
+                                 "moved", "gone", "left"}:
+        return True
+    if ts & {"do", "never", "not", "no"} and ts & {
+            "enter", "entry"}:
+        return True
+    if ts & {"missing", "lacking", "without"} and ts & {
+            "confirmation", "confirm", "confirmed",
+            "candle", "trigger", "signal"}:
+        return True
+    if ts & {"no", "not", "never"} and ts & {
+            "confirmation", "confirm", "confirmed",
+            "candle", "trigger", "signal"}:
+        return True
+    if ts & {"wait", "await", "hold", "need"} and ts & {
+            "retest", "pullback", "confirmation", "candle",
+            "confirm", "structure", "fvg", "retracement"}:
+        return True
+    if "retest" in ts and ts & {"need", "pending", "yet",
+                                "no", "not"}:
+        return True
+    return {"stand", "aside"} <= ts or {"sit", "out"} <= ts \
+        or {"stay", "out"} <= ts or {"no", "trade"} <= ts
+
 def _price(value) -> float | None:
     out = _strict_num(value)
     return out if out is not None and 1e-4 <= out <= 1e7 else None
@@ -344,7 +485,7 @@ def is_high_vol(atr: float, atr_avg: float, *,
             HIGH_VOL_ATR_MULT, 1.5, 10.0) * avg_v
 
 
-def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
+def _decide_next_bar_impl(attempt: dict, next_bar: dict, *, edge: float,
                     breakout_dir: int, atr: float,
                     zone_low: float | None = None,
                     zone_high: float | None = None,
@@ -362,6 +503,7 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
     indecisive / mixed bar INVALIDATES — max 2 bars total,
     never a 3rd.
     """
+    _pin = _pin_snapshot(_NB_PINNED)
     out = NextBarDecision()
     # Degenerate inputs invalidate named (geo5b): inf/NaN ATR
     # read dist 0 and waited/institutionalised past a runaway,
@@ -397,9 +539,8 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
     def _side_dissents(snap):
         if not isinstance(snap, dict) or _dir0 not in (1, -1):
             return False
-        for k in ("side", "bias", "trade_direction",
-                  "signal_direction", "order_side"):
-            if k not in snap:
+        for k in list(snap):
+            if _affix_core(k) not in _DIRECTION_CORES:
                 continue
             v = snap.get(k)
             w = _exact_int(v)
@@ -414,21 +555,24 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
     if attempt_s is not None:
         if _side_dissents(attempt_s) or _side_dissents(bar_s):
             return _dissent_out()
-        if attempt_s.get("confirmation_candle") is False \
-                or attempt_s.get("confirmed") is False:
+        if any(v is False for k, v in attempt_s.items()
+               if _affix_core(k) in (
+                   "confirmation_candle", "confirmed")):
             return _dissent_out()
         _edge0, _atr0 = _price(edge), _strict_num(atr)
-        for _k in ("entry_price", "trigger_price",
-                   "limit_price", "retest_level"):
-            if _k in attempt_s:
-                _lv = _price(attempt_s.get(_k))
+        for _k, _v in attempt_s.items():
+            if _affix_core(_k) in _LEVEL_CORES:
+                _lv = _price(_v)
+                # A bare chase/entry twin may carry a small
+                # distance or a dissenting side, not a level:
+                # anything not a same-scale level dissents.
                 if _lv is None or _edge0 is None or not \
                         _edge0 * 0.5 <= _lv <= _edge0 * 2.0:
                     return _dissent_out()
-        if "chase_distance" in attempt_s:
-            _cd = _strict_num(attempt_s.get("chase_distance"))
-            if _cd is None or _atr0 is None or _cd > _atr0:
-                return _dissent_out()
+            if _affix_core(_k) == "chase_distance":
+                _cd = _strict_num(_v)
+                if _cd is None or _atr0 is None or _cd > _atr0:
+                    return _dissent_out()
         def _verdict_texts(v, depth=0):
             if depth > 4:
                 return []
@@ -438,8 +582,7 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
                 snap = _stored_dict(v) or {}
                 out_t = []
                 for kk, vv in snap.items():
-                    if kk in ("decision", "verdict", "status",
-                              "state"):
+                    if _affix_core(kk) in _VERDICT_CORES:
                         out_t += _verdict_texts(vv, depth + 1)
                 return out_t
             if isinstance(v, (list, tuple, set, frozenset)):
@@ -447,20 +590,32 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
                 for item in v:
                     out_t += _verdict_texts(item, depth + 1)
                 return out_t
+            if v is not None and not isinstance(
+                    v, (bool, int, float, bytes)):
+                try:
+                    iterator = iter(v)
+                except Exception:  # noqa: BLE001
+                    return []
+                out_t = []
+                for _ in range(101):
+                    try:
+                        item = next(iterator)
+                    except StopIteration:
+                        break
+                    except Exception:  # noqa: BLE001
+                        out_t.append("invalid")
+                        break
+                    _pin_restore(_pin)
+                    out_t += _verdict_texts(item, depth + 1)
+                return out_t
             return []
 
-        for _key in ("decision", "verdict", "status", "state"):
-            for _raw in _verdict_texts(attempt_s.get(_key)):
-                _tokens = {x.rstrip("s") for x in
-                           _raw.lower().replace("-", "_")
-                           .replace(" ", "_").split("_") if x}
-                if _tokens & {"missed", "mitigated", "stale",
-                              "invalid", "complex", "wait",
-                              "awaiting", "pending", "expired",
-                              "dead", "cancelled", "canceled",
-                              "filled", "runaway",
-                              "gone", "unconfirmed"} \
-                        or {"too", "late"} <= _tokens:
+        for _key, _val in attempt_s.items():
+            if _affix_core(_key) not in _VERDICT_CORES:
+                continue
+            for _raw in _verdict_texts(_val):
+                _pin_restore(_pin)
+                if _phrase_dissent(_raw):
                     return _dissent_out()
     # Bar close spelled two ways dissenting (geo11b).
     if bar_s is not None:
@@ -719,6 +874,27 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
         out.log = "next bar undecided, waiting one more bar " \
             "(max 2 total)"
     return out
+
+
+def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
+                    breakout_dir: int, atr: float,
+                    zone_low: float | None = None,
+                    zone_high: float | None = None,
+                    swing_level: float | None = None,
+                    fvg: dict | None = None,
+                    waits_used: int = 0) -> NextBarDecision:
+    """Public decisive test: globals pinned (geo12b)
+    against callback rebinding mid-judgement."""
+    pin = _pin_snapshot(_NB_PINNED)
+    try:
+        return _decide_next_bar_impl(
+            attempt, next_bar, edge=edge,
+            breakout_dir=breakout_dir, atr=atr,
+            zone_low=zone_low, zone_high=zone_high,
+            swing_level=swing_level, fvg=fvg,
+            waits_used=waits_used)
+    finally:
+        _pin_restore(pin)
 
 
 _TS_KEYS = ("ts", "time", "timestamp", "bar_time",

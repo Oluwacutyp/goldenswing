@@ -108,7 +108,8 @@ _R_MAX = 100.0
 _DIST_MAX_REL = 0.5
 
 
-def _num(value) -> float | None:
+def _num(value, _numbers=numbers, _Fraction=Fraction,
+         _math=math) -> float | None:
     """Finite real number or None, judged on the STORED value.
 
     Bool is not a price and a numeric string is a corrupt
@@ -123,15 +124,15 @@ def _num(value) -> float | None:
     Honest numpy scalars convert through numpy's own generic
     base, found in the MRO (no numpy import in this module)."""
     if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+            or not isinstance(value, _numbers.Real):
         return None
     try:
         if isinstance(value, float):
             out = float.__float__(value)
         elif isinstance(value, int):
             out = float(int.__int__(value))
-        elif isinstance(value, Fraction):
-            out = Fraction.__float__(value)
+        elif isinstance(value, _Fraction):
+            out = _Fraction.__float__(value)
         else:
             out = None
             for base in type(value).__mro__[1:]:
@@ -143,7 +144,7 @@ def _num(value) -> float | None:
                 return None
     except (TypeError, ValueError, OverflowError):
         return None
-    return out if math.isfinite(out) else None
+    return out if _math.isfinite(out) else None
 
 
 def _stored_str(value) -> str | None:
@@ -174,12 +175,19 @@ _SECRET_RE = re.compile(
     r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
     r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
     r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
-    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|client[_-]?(?:secret|id)|"
-    r"private[_-]?key|secret[_-]?key|"
-    r"aws[_-]?secret[_-]?access[_-]?key|"
+    # Geo12: plain-phrase labels (passcode / iban / cvv /
+    # recovery code / backup code / verification code) and
+    # spaced key phrases (private key / api key) join.
+    r"(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|"
+    r"auth[ _-]?(?:token|code)|client[ _-]?(?:secret|id)|"
+    r"private[ _-]?key|secret[ _-]?key|"
+    r"aws[ _-]?secret[ _-]?access[ _-]?key|"
     r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
     r"one[ _-]?time[ _-]?(?:code|password)|otp|pin|"
+    r"pass[ _-]?code|cvv|cvc|iban|"
+    r"recovery[ _-]?code|backup[ _-]?code|"
+    r"seed[ _-]?words|verification[ _-]?code|"
+    r"security[ _-]?code|"
     r"credentials?|mnemonic|passphrase|seed|"
     r"authorization|auth|password|passwd|secret|token)"
     r"\s*(?:[:=]\s*\S+|\s+is\s+\S+|\s+(?=\S*\d)\S{6,})|"
@@ -226,6 +234,26 @@ _DISSENT_RE = re.compile(
     r"\b(?:refused|refuse|rejected|denied|no order|"
     r"no trade|do not trade|expired|cancelled|canceled|"
     r"invalidated|stale|void|superseded|abandoned)\b|"
+    # Geo12 plain-English phrase dissent: a geometry/cost
+    # verdict in ordinary words ("target too close", "not
+    # enough reward", "geometry is invalid") is a second
+    # verdict beside a pass, exactly like "verdict: refused".
+    r"\b(?:do not trade this|don'?t trade|"
+    r"skip this(?: trade| setup)?|stand aside|stay out|"
+    r"not worth (?:it|the risk)|no room(?: to target)?|"
+    r"not enough (?:room|reward|upside|space)|"
+    r"insufficient (?:room|reward|upside)|"
+    r"inadequate (?:room|reward|upside)|"
+    r"geometry (?:is )?(?:invalid|broken|bad|poor|weak|"
+    r"degenerate)|reward (?:is )?too (?:small|low|thin)|"
+    r"reward does not pay|"
+    r"risk (?:is )?too (?:high|large|big)|"
+    r"(?:target|tp|take profit|stop|invalidation|spread|"
+    r"entry)(?:s| is)? too "
+    r"(?:close|near|tight|small|wide|low)|"
+    r"too close to (?:the )?target|"
+    r"(?:target|stop) (?:is )?(?:inside|within) "
+    r"(?:the )?noise)\b|"
     r"\bthesis\s+(?:dead|broken|invalid)\b)")
 
 
@@ -234,21 +262,28 @@ def _dissent_text(text, _re=_DISSENT_RE) -> bool:
     (geo10): "verdict: refused" beside a pass, or a
     "census refuse" extension source, is a second verdict
     contradicting the first — fail closed."""
-    return isinstance(text, str) \
-        and _re.search(str.__str__(text)) is not None
+    # Geo12: hyphen/underscore/apostrophe dress is the
+    # same phrase ("target-too-close", "spread's too wide").
+    return isinstance(text, str) and _re.search(
+        str.__str__(text).translate(
+            {45: " ", 95: " ", 39: None, 8217: None})
+    ) is not None
 
 
-def _exact_typed(value) -> bool:
+def _exact_typed(value, _Fraction=Fraction,
+                 _Decimal=Decimal) -> bool:
     """An exact-typed number whose float64 reading can round
     across a floor (geo10): Fraction, Decimal, or a numpy
     longdouble wider than float64."""
-    if isinstance(value, (Fraction, Decimal)):
+    if isinstance(value, (_Fraction, _Decimal)):
         return True
     return type(value).__module__ == "numpy" \
         and type(value).__name__ in ("longdouble", "float128")
 
 
-def _exact(value, allow_decimal: bool = False):
+def _exact(value, allow_decimal: bool = False,
+           _Fraction=Fraction, _Decimal=Decimal,
+           _numbers=numbers, _math=math):
     """The stored value as an exact Fraction, or None.
 
     Same acceptance as ``_num`` (bool/string/custom Real
@@ -257,29 +292,29 @@ def _exact(value, allow_decimal: bool = False):
     under a floor stays under it.  Decimal only where the
     caller already accepts it (friction's sizing shape);
     elsewhere it stays refused, as ``_num`` refuses it."""
-    if type(value) is Decimal:
+    if type(value) is _Decimal:
         if not allow_decimal or not value.is_finite() \
                 or abs(value.adjusted()) > 400:
             return None
-        return Fraction(value)
+        return _Fraction(value)
     if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+            or not isinstance(value, _numbers.Real):
         return None
     try:
-        if isinstance(value, Fraction):
-            num, den = Fraction.as_integer_ratio(value)
+        if isinstance(value, _Fraction):
+            num, den = _Fraction.as_integer_ratio(value)
             if num.bit_length() > 8192 \
                     or den.bit_length() > 8192:
                 return None
-            return Fraction(num, den)
+            return _Fraction(num, den)
         if isinstance(value, float):
             num, den = float.as_integer_ratio(value)
-            return Fraction(num, den)
+            return _Fraction(num, den)
         if isinstance(value, int):
             raw_int = int.__int__(value)
             if raw_int.bit_length() > 8192:
                 return None
-            return Fraction(raw_int)
+            return _Fraction(raw_int)
         for base in type(value).__mro__[1:]:
             if base.__module__ == "numpy" \
                     and base.__name__ == "generic":
@@ -288,19 +323,20 @@ def _exact(value, allow_decimal: bool = False):
                     return _longdouble_exact(raw)
                 if type(value).__name__.startswith(
                         ("int", "uint")):
-                    return Fraction(
+                    return _Fraction(
                         base.__dict__["__int__"](value))
                 out = base.__dict__["__float__"](value)
-                if not math.isfinite(out):
+                if not _math.isfinite(out):
                     return None
                 num, den = float.as_integer_ratio(out)
-                return Fraction(num, den)
+                return _Fraction(num, den)
     except Exception:  # noqa: BLE001 - hostile conversion
         return None
     return None
 
 
-def _longdouble_exact(raw: bytes):
+def _longdouble_exact(raw: bytes,
+                      _Fraction=Fraction):
     """Exact Fraction of an x86 80-bit longdouble stored in
     16 bytes (geo10), or None for inf/NaN/a foreign layout
     (fail closed — an unparseable wide float never rounds
@@ -313,25 +349,27 @@ def _longdouble_exact(raw: bytes):
     if exponent == 0x7FFF:
         return None
     if exponent == 0:
-        value = Fraction(mantissa, 1 << 63) \
-            * Fraction(2) ** -16382
+        value = _Fraction(mantissa, 1 << 63) \
+            * _Fraction(2) ** -16382
     else:
         if not mantissa >> 63:
             return None
-        value = Fraction(mantissa, 1 << 63) \
-            * Fraction(2) ** (exponent - 16383)
+        value = _Fraction(mantissa, 1 << 63) \
+            * _Fraction(2) ** (exponent - 16383)
     return -value if sign_exp >> 15 else value
 
 
-def _frac_text(value: Fraction, places: int = 2) -> str:
+def _frac_text(value, places: int = 2,
+               _Fraction=Fraction, _Decimal=Decimal,
+               _localcontext=localcontext) -> str:
     """Exact rendering (geo10): a hair-under-floor Fraction
     must not print as the floor beside the refusal."""
     out = float(value)
-    if Fraction(out) == value:
+    if _Fraction(out) == value:
         return _num_text(out, places)
-    with localcontext() as ctx:
+    with _localcontext() as ctx:
         ctx.prec = 30
-        dec = Decimal(value.numerator) / Decimal(value.denominator)
+        dec = _Decimal(value.numerator) / _Decimal(value.denominator)
     text = format(dec.normalize(), "f")
     if "." in text:
         whole, frac = text.split(".")
@@ -362,13 +400,13 @@ def _num_text(value: float, places: int = 2,
         text = whole + "." + frac.ljust(places, "0")
     return text
 
-def _price(value) -> float | None:
+def _price(value, _num=_num) -> float | None:
     out = _num(value)
     return out if out is not None \
         and 1e-4 <= out <= 1e7 else None
 
 
-def _direction(value) -> int:
+def _direction(value, _num=_num) -> int:
     """Exactly +1/-1 on the stored value; True/1.9/"1"/2/-2/
     "long" and a lying int subclass are corrupt, never
     truncated or believed."""
@@ -380,7 +418,7 @@ def _direction(value) -> int:
     return 0
 
 
-def _stored_iter(values):
+def _stored_iter(values, _deque=deque, _array=array):
     """Iterator over a stored container's own items, read
     through the base class — or None when ``values`` is not a
     stored container.  Geo6/7: a list/tuple/set/deque/array/
@@ -390,7 +428,8 @@ def _stored_iter(values):
     rung stays masked (geo6).  No user code runs here."""
     for base, kind in ((list, list), (tuple, tuple),
                        (frozenset, frozenset), (set, set),
-                       (deque, deque), (array.array, array.array)):
+                       (_deque, _deque),
+                       (_array.array, _array.array)):
         if isinstance(values, kind):
             return base.__iter__(values)
     masked = None
@@ -405,7 +444,9 @@ def _stored_iter(values):
     return None
 
 
-def _bounded_seq(values, cap=64):
+def _bounded_seq(values, cap=64,
+                 _stored_iter=_stored_iter,
+                 _itertools=itertools):
     """At most ``cap + 1`` items of an iterable, or None when
     the container is corrupt / hostile / over the cap.  A
     scalar is one item; None is [].  Never drains unbounded."""
@@ -421,7 +462,7 @@ def _bounded_seq(values, cap=64):
         it = _stored_iter(values)
         if it is None:
             it = iter(values)
-        seq = list(itertools.islice(it, cap + 1))
+        seq = list(_itertools.islice(it, cap + 1))
     except TypeError:
         return [values]
     except Exception:  # noqa: BLE001 - hostile iterable
@@ -429,7 +470,9 @@ def _bounded_seq(values, cap=64):
     return seq if len(seq) <= cap else None
 
 
-def _bounded_seqs(containers) -> list:
+def _bounded_seqs(containers,
+                  _stored_iter=_stored_iter,
+                  _bounded_seq=_bounded_seq) -> list:
     """Bounded snapshots of several containers, stored
     containers first (geo7): a generator consumed first must
     not forge — by appending to or mutating — a stored
@@ -449,14 +492,15 @@ def _bounded_seqs(containers) -> list:
     return seqs
 
 
-def _prices_from_seq(seq) -> list[float] | None:
+def _prices_from_seq(seq, _price=_price) -> list[float] | None:
     if seq is None:
         return None
     out = [_price(v) for v in seq]
     return None if any(v is None for v in out) else out
 
 
-def _price_list(values) -> list[float] | None:
+def _price_list(values, _bounded_seq=_bounded_seq,
+                _prices_from_seq=_prices_from_seq) -> list[float] | None:
     """Declared prices as a list, or None when the container or
     any element is corrupt.  A string iterates characters and a
     dict iterates labels — neither is a target list.  A scalar
@@ -469,7 +513,11 @@ def _price_list(values) -> list[float] | None:
 _JUNK = object()
 
 
-def _snapshot_value(value, registry=None):
+def _snapshot_value(value, registry=None,
+                    _stored_iter=_stored_iter,
+                    _itertools=itertools,
+                    _Fraction=Fraction,
+                    _Decimal=Decimal):
     """A deep copy of a nested container value (geo7).
 
     Two phases: every stored container is copied first, with
@@ -505,8 +553,25 @@ def _snapshot_value(value, registry=None):
                               out.__setitem__(k, junk))
             return out
         it = _stored_iter(v)
+        if it is None and not isinstance(
+                v, (str, bytes, bytearray, dict, memoryview,
+                    bool, int, float, _Fraction, _Decimal,
+                    type(None))) and (
+                hasattr(v, "__next__")
+                or hasattr(v, "__iter__")):
+            # Geo12: a generator / custom iterable carrying
+            # dissent beside list support is snapshotted
+            # bounded, exactly like a list — never waved
+            # through as an opaque scalar.
+            try:
+                it = iter(v)
+            except Exception:  # noqa: BLE001 - hostile
+                return _JUNK
         if it is not None:
-            seq = list(itertools.islice(it, 64 + 1))
+            try:
+                seq = list(_itertools.islice(it, 64 + 1))
+            except Exception:  # noqa: BLE001 - hostile
+                return _JUNK
             if len(seq) > 64:
                 return _JUNK
             out = [None] * len(seq)
@@ -514,6 +579,15 @@ def _snapshot_value(value, registry=None):
                 out[i] = snap(item, depth + 1,
                               lambda junk, out=out, i=i:
                               out.__setitem__(i, junk))
+            if isinstance(v, (set, frozenset)):
+                # Preserve unordered shape (geo12): a set of
+                # leg prices agrees as a set, however its
+                # iteration order falls; unhashable snapped
+                # items keep the list (patchable) shape.
+                try:
+                    return type(v)(out)
+                except Exception:  # noqa: BLE001
+                    return out
             return out
         return v
 
@@ -532,14 +606,19 @@ def _snapshot_value(value, registry=None):
         root[0] if root[0] is not None else copied
 
 
-def _run_snapshot_checks(registry):
+def _run_snapshot_checks(registry,
+                         _dict_get_agrees=None):
+    agrees = _dict_get_agrees or globals()[
+        "_dict_get_agrees"]
     for original, items, setter in registry:
         if original is not None \
-                and not _dict_get_agrees(original, items):
+                and not agrees(original, items):
             setter(_JUNK)
 
 
-def _snapshot_values(values, registry=None):
+def _snapshot_values(values, registry=None,
+                     _snapshot_value=_snapshot_value,
+                     _run_snapshot_checks=_run_snapshot_checks):
     """Deep snapshots of several values, ALL copied before
     ANY get callback fires (see ``_snapshot_value``).  With a
     shared ``registry`` the checks are the caller's to run
@@ -585,7 +664,8 @@ def _machinery_snapshot():
         "_resolve_roots", "_machinery_snapshot", "_net_r",
         "_net_r_exact", "_dict_stored", "_dict_get_agrees",
         "_dict_snapshot", "_dict_snapshots", "_canonical_key",
-        "_twin_semantic", "_twin_agrees", "_twins_agree",
+        "_twin_semantic", "_twin_seq", "_twin_agrees",
+        "_twins_agree",
         "_prepare_extensions", "_extension_levels",
         "assess_r_floor", "assess_tp1_qualification",
         "_valid_legs", "_valid_legs_exact", "_ladder_ctx",
@@ -597,59 +677,88 @@ def _machinery_snapshot():
         # mid-judgment fails closed.
         "_SECRET_RE", "_SECRET_FOLD", "_DISSENT_RE",
         "_nested_agrees", "_clean_geometry",
+        # Geo12: every constant, vocabulary table, remaining
+        # helper and the imported machinery itself — a
+        # callback rebinding R_FLOOR / _NESTED_HONEST /
+        # Fraction / a helper mid-judgement fails closed,
+        # exactly like clearing the twin vocabulary.
+        # Exported constants stay out (geo8): judgement
+        # reads literals, so rebinding R_FLOOR et al. is
+        # harmless and honest geometry still passes.
+        "_TWIN_RAW", "_NESTED_HONEST",
+        "hold_policy_decision", "resolve_reentry_anchor",
+        "_resolve_reentry_anchor_inner", "_anchor_from_band",
+        "_stored_dict", "_safe_attr",
+        "resolve_decision_geometry",
+        "Fraction", "Decimal", "math", "numbers", "re",
+        "html", "unicodedata", "itertools", "deque", "array",
+        "localcontext",
     )
     module_globals = globals()
     snapshot = tuple(module_globals.get(name) for name in names)
     # Geo11: CONTENTS too — a callback clearing the twin
     # vocabulary dict in place keeps its identity while
     # deleting every contradiction check that follows.
-    def _twin_contents():
-        twin = module_globals.get("_TWIN_KEYS")
-        try:
-            return frozenset(twin.items()) \
-                if isinstance(twin, dict) else None
-        except Exception:  # noqa: BLE001 - hostile dict
-            return None
+    # Geo12: every vocabulary/fold table's contents, not
+    # only _TWIN_KEYS (_NESTED_HONEST cleared in place let a
+    # nested {"tp1": ...} wrapper bank).
+    _content_names = ("_TWIN_KEYS", "_NESTED_HONEST",
+                      "_TWIN_RAW", "_HOMOGLYPHS",
+                      "_SECRET_FOLD")
 
-    twin_snapshot = _twin_contents()
+    def _contents():
+        out = []
+        for name in _content_names:
+            table = module_globals.get(name)
+            try:
+                out.append(frozenset(table.items())
+                           if isinstance(table, dict)
+                           else None)
+            except Exception:  # noqa: BLE001 - hostile
+                out.append(None)
+        return tuple(out)
+
+    contents_snapshot = _contents()
 
     def unchanged() -> bool:
         return tuple(module_globals.get(name)
                      for name in names) == snapshot \
-            and _twin_contents() == twin_snapshot
+            and _contents() == contents_snapshot
 
     return unchanged
 
 
 # ------------------------------------------------------- 1. R floor
 def _net_r(*, attainable: float, stop: float, target: float,
-           direction: int, spread: float) -> float:
+           direction: int, spread: float,
+           _math=math) -> float:
     """Net R of one target, on the hot_scalp planner's math
     (``live/hot_scalp.py`` ``_plan_targets``): risk from the
     attainable entry to the structural stop; the exit
     half-spread comes off the leg's reward."""
     risk = (attainable - stop) * direction
-    if not math.isfinite(risk) or risk <= 0:
+    if not _math.isfinite(risk) or risk <= 0:
         return 0.0
     gross = (target - attainable) * direction
     net = (gross - float(spread) / 2.0) / risk
-    return net if math.isfinite(net) else 0.0
+    return net if _math.isfinite(net) else 0.0
 
 
-def _net_r_exact(*, attainable: Fraction, stop: Fraction,
-                 target: Fraction, direction: int,
-                 spread: Fraction) -> Fraction:
+def _net_r_exact(*, attainable, stop, target,
+                 direction: int, spread,
+                 _Fraction=Fraction):
     """_net_r in exact arithmetic (geo10): a target a hair
     under the floor in Fraction/longdouble dress stays
     under it, however float64 rounds it."""
     risk = (attainable - stop) * direction
     if risk <= 0:
-        return Fraction(0)
+        return _Fraction(0)
     gross = (target - attainable) * direction
     return (gross - spread / 2) / risk
 
 
-def _dict_stored(mapping, registry=None):
+def _dict_stored(mapping, registry=None,
+                 _snapshot_values=_snapshot_values):
     """(deep snapshot, original items) of a dict's STORED
     content, read with no user callback, or None.  Geo6: a
     dict subclass whose ``get`` claims a valid leg/ladder
@@ -693,7 +802,8 @@ def _dict_get_agrees(mapping, items) -> bool:
     return True
 
 
-def _dict_snapshot(mapping) -> dict | None:
+def _dict_snapshot(mapping, _dict_stored=_dict_stored,
+                   _dict_get_agrees=_dict_get_agrees) -> dict | None:
     """A dict's STORED items as a plain dict, read once, or
     None (see ``_dict_stored``)."""
     stored = _dict_stored(mapping)
@@ -703,7 +813,8 @@ def _dict_snapshot(mapping) -> dict | None:
     return snapshot if _dict_get_agrees(mapping, items) else None
 
 
-def _dict_snapshots(seq) -> list:
+def _dict_snapshots(seq, _dict_stored=_dict_stored,
+                    _dict_get_agrees=_dict_get_agrees) -> list:
     """Snapshots of every dict in ``seq`` (None elsewhere),
     ALL stored content copied before ANY ``get`` callback
     fires (geo7): leg 1's callback mutating leg 2's dict in
@@ -731,7 +842,8 @@ _HOMOGLYPHS = str.maketrans({
 })
 
 
-def _canonical_key(key: str) -> str:
+def _canonical_key(key: str, _html=html, _re=re,
+                   _unicodedata=unicodedata) -> str:
     """A field name with every respelling folded away (geo9):
     percent/entity/literal-escape decoding, fullwidth and
     circled forms (NFKC), homoglyphs, combining marks and
@@ -744,17 +856,17 @@ def _canonical_key(key: str) -> str:
     # decode all the way; small-caps and sub/superscript
     # digits fold to the plain field too.
     for _ in range(8):
-        decoded = html.unescape(re.sub(
+        decoded = _html.unescape(_re.sub(
             r"%([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), folded))
-        decoded = re.sub(
+        decoded = _re.sub(
             r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1) or m.group(2), 16)),
             decoded)
         if decoded == folded:
             break
         folded = decoded
-    folded = unicodedata.normalize("NFKD", folded) \
+    folded = _unicodedata.normalize("NFKD", folded) \
         .translate(str.maketrans({
             "а": "a", "е": "e", "о": "o", "р": "p",
             "с": "c", "у": "y", "х": "x", "А": "A",
@@ -783,7 +895,7 @@ def _canonical_key(key: str) -> str:
     return "".join(
         ch for ch in folded.translate(leet)
         if ch.isalnum()
-        and not unicodedata.category(ch).startswith("M"))
+        and not _unicodedata.category(ch).startswith("M"))
 
 
 # Vocabulary twins (geo10): compound / synonym / plural /
@@ -799,7 +911,7 @@ _TWIN_RAW = {
                "target_one", "take_profit_1",
                "take_profit_one", "profit_target_1",
                "primary_target", "tp1s", "1_tp", "one_tp",
-               "first_tp", "tp_1st"),
+               "first_tp", "tp_1st", "target_price"),
     "price1": ("tp_two", "second_target", "target2",
                "target_two", "take_profit_2",
                "take_profit_two", "profit_target_2",
@@ -827,13 +939,16 @@ _TWIN_RAW = {
     "entry": ("entry_price", "entry_fill", "fill_price",
               "entry_level", "open_price", "entry_ref",
               "fill_level", "entry_point", "average_entry",
-              "avg_entry", "entry_avg", "fill"),
+              "avg_entry", "entry_avg", "fill",
+              # Geo12 numbered twin.
+              "entry2", "entry_2", "second_entry",
+              "entry_two"),
     "stop": ("stop_loss", "stop_price", "stop_level",
              "invalidation", "invalidation_price",
              "protective_stop", "sl_price", "sl",
              "stop_loss_price", "invalidation_level",
              "invalidation_point", "protective_stop_price",
-             "exit_stop"),
+             "exit_stop", "stop2", "second_stop"),
     "direction": ("direction", "side", "trade_direction",
                   "bias", "position_side", "order_side",
                   "trade_side", "position_direction",
@@ -878,7 +993,12 @@ _TWIN_RAW = {
                "wallet_seed", "passphrase", "pass_phrase",
                "otp", "pin", "credentials", "credential",
                "password", "api_key", "private_key",
-               "secret", "token", "session_id"),
+               "secret", "token", "session_id",
+               # Geo12 plain-phrase credential fields.
+               "passcode", "iban", "cvv", "cvc",
+               "recovery_code", "backup_code", "seed_words",
+               "verification_code", "security_code",
+               "auth_code", "api_secret", "client_secret"),
 }
 _TWIN_KEYS = {}
 for _semantic, _raws in _TWIN_RAW.items():
@@ -894,22 +1014,66 @@ for _honest, _semantic in (("tp1", "price0"), ("tp2", "price1"),
     # rennur) are twins; the honest spelling itself is not.
     _TWIN_KEYS.setdefault(
         _canonical_key(_honest[::-1]), _semantic)
-del _semantic, _raws, _raw, _honest
+# Geo12 affix/currency twins: usd_target / target_usd /
+# tp1_xau / xauusd_entry / gold_stop name the same geometry
+# with a currency/instrument affix.  Generated for the
+# geometry semantics only — honest session_* / margin_* /
+# currency_* / planned_targets / token_count names are not
+# affixes of a geometry field and survive untouched.
+_AFFIX_BASES = {
+    "price0": ("tp1", "target"), "price1": ("tp2",),
+    "price2": ("runner",), "entry": ("entry",),
+    "stop": ("stop",), "targets": ("targets",),
+    "legs": ("legs",), "fractions": ("fractions",),
+    "cost": ("spread",), "atr": ("atr",),
+    "risk": ("risk",), "direction": ("direction", "side"),
+}
+for _semantic in ("price0", "price1", "price2", "legs",
+                  "targets", "fractions", "entry", "stop",
+                  "direction", "risk", "r0", "mults", "cost",
+                  "friction_ratio", "atr"):
+    for _raw in _TWIN_RAW[_semantic] + _AFFIX_BASES.get(
+            _semantic, ()):
+        for _affix in ("usd", "xau", "xauusd", "gold"):
+            for _name in (f"{_affix}_{_raw}",
+                          f"{_raw}_{_affix}"):
+                _TWIN_KEYS.setdefault(
+                    _canonical_key(_name), _semantic)
+                _TWIN_KEYS.setdefault(
+                    _canonical_key(_name[::-1]), _semantic)
+del _semantic, _raws, _raw, _honest, _affix, _name
 
 
-def _twin_semantic(key):
+def _twin_semantic(key, _twin_keys=_TWIN_KEYS,
+                   _canonical_key=_canonical_key):
     if type(key) is not str:
         return None
-    return _TWIN_KEYS.get(_canonical_key(key))
+    return _twin_keys.get(_canonical_key(key))
 
 
-def _close(value, expected) -> bool:
+def _close(value, expected, _num=_num) -> bool:
     out = _num(value)
     return out is not None and expected is not None \
         and abs(out - expected) <= 1e-9 * max(1.0, abs(expected))
 
 
-def _twin_agrees(semantic, value, ctx, key=None) -> bool:
+def _twin_seq(value, cap=64, _bounded_seq=_bounded_seq):
+    """(seq, unordered) for a list-valued twin in any
+    container dress (geo12): list/tuple/set/frozenset/
+    generator/deque beside list support.  A scalar, string,
+    dict or hostile/over-cap container is (None, False)."""
+    if value is None or isinstance(
+            value, (str, bytes, bytearray, dict, memoryview,
+                    bool, int, float, Fraction, Decimal)):
+        return None, False
+    seq = _bounded_seq(value, cap=cap)
+    return seq, isinstance(value, (set, frozenset))
+
+
+def _twin_agrees(semantic, value, ctx, key=None,
+                 _canonical_key=_canonical_key,
+                 _stored_str=_stored_str, _num=_num,
+                 _close=_close, _twin_seq=_twin_seq) -> bool:
     """One vocabulary twin against the honest geometry in
     ``ctx`` (prices/fractions/entry/stop/direction/risk/
     mults, any may be absent).  A twin with no honest
@@ -960,15 +1124,18 @@ def _twin_agrees(semantic, value, ctx, key=None) -> bool:
         return idx < len(targets) and _close(value, targets[idx])
     if semantic in ("legs", "targets"):
         prices = ctx.get("prices") or ctx.get("targets") or []
-        if not prices or not isinstance(value, (list, tuple)):
+        if not prices:
             return False
-        seq = _bounded_seq(value, cap=64)
+        seq, unordered = _twin_seq(value, cap=64)
         if seq is None:
             return False
         vals = [_num(v) for v in seq]
         if any(v is None for v in vals):
             return False
         if semantic == "legs":
+            if unordered:
+                vals = sorted(vals)
+                prices = sorted(prices)
             return len(vals) == len(prices) and all(
                 _close(v, p) for v, p in zip(vals, prices))
         # Declared targets may carry extra levels around the
@@ -978,20 +1145,34 @@ def _twin_agrees(semantic, value, ctx, key=None) -> bool:
                    for p in prices)
     if semantic == "fractions":
         expected = ctx.get("fractions") or [0.50, 0.25, 0.25]
-        if not isinstance(value, (list, tuple)):
+        seq, unordered = _twin_seq(value, cap=8)
+        if seq is None:
             return False
-        seq = _bounded_seq(value, cap=8)
-        return seq is not None and len(seq) == len(expected) \
-            and all(_close(v, e) for v, e in zip(seq, expected))
+        vals = [_num(v) for v in seq]
+        if any(v is None for v in vals):
+            return False
+        if unordered:
+            vals = sorted(vals)
+            expected = sorted(expected)
+        return len(vals) == len(expected) \
+            and all(_close(v, e) for v, e in zip(vals, expected))
     if semantic in ("entry", "stop", "risk", "r0"):
         return _close(value, ctx.get(semantic))
     if semantic == "mults":
         mults = ctx.get("mults") or []
-        if not mults or not isinstance(value, (list, tuple)):
+        if not mults:
             return False
-        seq = _bounded_seq(value, cap=8)
-        return seq is not None and len(seq) == len(mults) \
-            and all(_close(v, m) for v, m in zip(seq, mults))
+        seq, unordered = _twin_seq(value, cap=8)
+        if seq is None:
+            return False
+        vals = [_num(v) for v in seq]
+        if any(v is None for v in vals):
+            return False
+        if unordered:
+            vals = sorted(vals)
+            mults = sorted(mults)
+        return len(vals) == len(mults) \
+            and all(_close(v, m) for v, m in zip(vals, mults))
     if semantic == "secret" or semantic == "unit_points":
         # A credential field riding the record, or a
         # points/pips-denominated claim with no point size
@@ -1077,7 +1258,16 @@ _NESTED_HONEST = {
 
 
 def _nested_agrees(value, ctx, depth=0,
-                   scrub_strings=False) -> bool:
+                   scrub_strings=False,
+                   _nested_honest=_NESTED_HONEST,
+                   _twin_semantic=_twin_semantic,
+                   _twin_agrees=_twin_agrees,
+                   _has_secret=_has_secret,
+                   _dissent_text=_dissent_text,
+                   _stored_iter=_stored_iter,
+                   _bounded_seq=_bounded_seq,
+                   _itertools=itertools,
+                   _self=None) -> bool:
     """A nested dict/list wrapper beside the honest fields
     carries no contradicting geometry, verdict dissent or
     credential (geo11).  List-valued twins judged as a
@@ -1085,6 +1275,19 @@ def _nested_agrees(value, ctx, depth=0,
     item — a leg's own r_multiple is not the TP1 multiple."""
     if depth > 6:
         return False
+
+    def _recurse(item, next_depth):
+        return (_self or _nested_agrees)(
+            item, ctx, next_depth, scrub_strings,
+            _nested_honest=_nested_honest,
+            _twin_semantic=_twin_semantic,
+            _twin_agrees=_twin_agrees,
+            _has_secret=_has_secret,
+            _dissent_text=_dissent_text,
+            _stored_iter=_stored_iter,
+            _bounded_seq=_bounded_seq,
+            _itertools=_itertools,
+            _self=_self or _nested_agrees)
     if isinstance(value, dict):
         try:
             items = list(dict.items(value))
@@ -1095,39 +1298,57 @@ def _nested_agrees(value, ctx, depth=0,
         for key, item in items:
             if type(key) is not str:
                 return False
-            semantic = _NESTED_HONEST.get(key) \
+            semantic = _nested_honest.get(key) \
                 or _twin_semantic(key)
             if semantic is not None:
                 if not _twin_agrees(semantic, item, ctx, key):
                     return False
                 continue
-            if isinstance(item, str) and not scrub_strings \
-                    and (_has_secret(item)
-                         or _dissent_text(item)):
+            # Geo12: secret strings scrub-and-keep in
+            # geometry cleaning; dissent strings drop the
+            # node either way — a second verdict is not
+            # metadata.
+            if isinstance(item, str) and (
+                    _dissent_text(item)
+                    or not scrub_strings
+                    and _has_secret(item)):
                 return False
-            if not _nested_agrees(item, ctx, depth + 1,
-                                  scrub_strings):
+            if not _recurse(item, depth + 1):
                 return False
         return True
     it = _stored_iter(value)
     if it is not None:
-        seq = list(itertools.islice(it, 64 + 1))
+        seq = list(_itertools.islice(it, 64 + 1))
         return len(seq) <= 64 and all(
-            _nested_agrees(item, ctx, depth + 1,
-                           scrub_strings)
-            for item in seq)
+            _recurse(item, depth + 1) for item in seq)
+    if not isinstance(
+            value, (str, bytes, bytearray, dict, memoryview,
+                    bool, int, float, Fraction, Decimal,
+                    type(None))) and (
+            hasattr(value, "__next__")
+            or hasattr(value, "__iter__")):
+        # Geo12: a generator / custom iterable carrying
+        # dissent is read bounded, like a list — never
+        # waved through as an opaque scalar.
+        seq = _bounded_seq(value, cap=64)
+        return seq is not None and all(
+            _recurse(item, depth + 1) for item in seq)
     if isinstance(value, str):
         # Geometry cleaning scrubs secret strings and keeps
         # the record (geo9 contract); a banking journal
         # carrying one is forged (geo11).
-        return scrub_strings or (
-            not _has_secret(value)
-            and not _dissent_text(value))
+        return not _dissent_text(value) and (
+            scrub_strings or not _has_secret(value))
     return True
 
 
 def _twins_agree(record: dict, ctx, honest=(),
-                 scrub_strings=False) -> bool:
+                 scrub_strings=False,
+                 _twin_semantic=_twin_semantic,
+                 _twin_agrees=_twin_agrees,
+                 _nested_agrees=_nested_agrees,
+                 _has_secret=_has_secret,
+                 _dissent_text=_dissent_text) -> bool:
     """Every vocabulary twin in ``record`` agrees with the
     honest geometry; honest keys themselves are skipped.
     Geo11: a secret/dissent string under any extra key, and
@@ -1141,17 +1362,22 @@ def _twins_agree(record: dict, ctx, honest=(),
             if not _twin_agrees(semantic, value, ctx, key):
                 return False
             continue
-        if isinstance(value, str) and not scrub_strings \
-                and (_has_secret(value)
-                     or _dissent_text(value)):
+        if isinstance(value, str) and (
+                _dissent_text(value)
+                or not scrub_strings
+                and _has_secret(value)):
             return False
         if not _nested_agrees(value, ctx,
-                              scrub_strings=scrub_strings):
+                              scrub_strings=scrub_strings,
+                              _self=_nested_agrees):
             return False
     return True
 
 
-def _prepare_extensions(values):
+def _prepare_extensions(values,
+                        _bounded_seq=_bounded_seq,
+                        _dict_stored=_dict_stored,
+                        _snapshot_value=_snapshot_value):
     """Extension entries snapshotted with no user callback,
     or None when the container is corrupt.  Geo7: a stored
     container is prepared BEFORE a generator of declared
@@ -1180,7 +1406,18 @@ def _prepare_extensions(values):
 
 
 def _extension_levels(values=None, prepared=_JUNK,
-                      _junk=_JUNK) -> list:
+                      _junk=_JUNK,
+                      _prepare_extensions=_prepare_extensions,
+                      _run_snapshot_checks=_run_snapshot_checks,
+                      _resolve_roots=_resolve_roots,
+                      _dict_get_agrees=_dict_get_agrees,
+                      _bounded_seq=_bounded_seq,
+                      _price=_price,
+                      _stored_str=_stored_str,
+                      _has_secret=_has_secret,
+                      _dissent_text=_dissent_text,
+                      _exact=_exact,
+                      _exact_typed=_exact_typed) -> list:
     """Real levels beyond the declared targets, with provenance.
 
     Each entry is ``(price, source)`` or a dict carrying
@@ -1718,7 +1955,14 @@ def assess_tp1_qualification(*, entry: float, stop: float,
 
 # ------------------------------------------------- 2. TP ladder
 
-def _valid_legs_exact(raw, direction: int = 0):
+def _valid_legs_exact(raw, direction: int = 0,
+                      _Fraction=Fraction,
+                      _bounded_seq=_bounded_seq,
+                      _dict_snapshots=_dict_snapshots,
+                      _stored_str=_stored_str,
+                      _price=_price, _num=_num,
+                      _exact=_exact,
+                      _exact_typed=_exact_typed):
     """A complete declared ladder's legs, cleaned — or None.
 
     Geo5: a forged/partial ladder banked real fractions (a
@@ -1801,10 +2045,10 @@ def _valid_legs_exact(raw, direction: int = 0):
         exact_fracs = [_exact(r[1]) for r in exact_raws]
         if any(v is None for v in exact_prices + exact_mults
                + exact_fracs) \
-                or exact_fracs != [Fraction(1, 2),
-                                   Fraction(1, 4),
-                                   Fraction(1, 4)] \
-                or exact_mults[0] < Fraction(3, 2) \
+                or exact_fracs != [_Fraction(1, 2),
+                                   _Fraction(1, 4),
+                                   _Fraction(1, 4)] \
+                or exact_mults[0] < _Fraction(3, 2) \
                 or exact_mults[2] > 100 \
                 or exact_mults[1] - exact_mults[0] < 1 \
                 or exact_mults[2] - exact_mults[1] < 1:
@@ -1817,11 +2061,11 @@ def _valid_legs_exact(raw, direction: int = 0):
                                - exact_mults[i])
                    for i, gap in enumerate(gaps_x)]
         if abs(risks_x[0] - risks_x[1]) \
-                > Fraction(1, 1000000) * max(risks_x):
+                > _Fraction(1, 1000000) * max(risks_x):
             return None
         entry_x = exact_prices[0] \
             - d * exact_mults[0] * risks_x[0]
-        if entry_x < Fraction(1, 10000) or entry_x > 10**7 \
+        if entry_x < _Fraction(1, 10000) or entry_x > 10**7 \
                 or risks_x[0] <= entry_x / 100000 \
                 or risks_x[0] > entry_x / 2 \
                 or exact_mults[2] * risks_x[0] > entry_x / 2:
@@ -1831,7 +2075,8 @@ def _valid_legs_exact(raw, direction: int = 0):
     return legs, exact_prices, exact_mults
 
 
-def _valid_legs(raw, direction: int = 0) -> list | None:
+def _valid_legs(raw, direction: int = 0,
+                _valid_legs_exact=_valid_legs_exact) -> list | None:
     out = _valid_legs_exact(raw, direction)
     return out[0] if out is not None else None
 
@@ -1927,7 +2172,7 @@ class LadderDeclaration:
                 stored, name, [] if name == "legs" else None)
         return object.__getattribute__(self, name)
 
-    def journal(self) -> dict:
+    def journal(self, _Fraction=Fraction) -> dict:
         """JSON-safe record for the management block / journal.
 
         Complete-or-empty (geo5): a forged/partial/mutated
@@ -1956,7 +2201,7 @@ class LadderDeclaration:
             raw_tp = dict.get(stored, name)
             if (_exact_typed(raw_tp)
                     or exact_price is not None
-                    and Fraction(leg["price"]) != exact_price)                     and _exact(raw_tp) != exact_price:
+                    and _Fraction(leg["price"]) != exact_price)                     and _exact(raw_tp) != exact_price:
                 return empty
         # Vocabulary twins riding the declaration as extra
         # attributes (geo10) must agree with the ladder.
@@ -2137,7 +2382,8 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
 _JOURNAL_KEYS = ("tp1", "tp2", "runner", "legs", "fractions")
 
 
-def _ladder_legs(ladder, direction: int = 0) -> list | None:
+def _ladder_legs(ladder, direction: int = 0,
+                 _Fraction=Fraction) -> list | None:
     unchanged = _machinery_snapshot()
     if type(ladder) is LadderDeclaration:
         stored = object.__getattribute__(ladder, "__dict__")
@@ -2156,7 +2402,7 @@ def _ladder_legs(ladder, direction: int = 0) -> list | None:
             raw_tp = dict.get(stored, name)
             if (_exact_typed(raw_tp)
                     or exact_price is not None
-                    and Fraction(leg["price"]) != exact_price) \
+                    and _Fraction(leg["price"]) != exact_price) \
                     and _exact(raw_tp) != exact_price:
                 return None
         extra = {k: v for k, v in dict.items(stored)
@@ -2209,14 +2455,14 @@ def _ladder_legs(ladder, direction: int = 0) -> list | None:
                 return None
             if (_exact_typed(snap[name])
                     or exact_price is not None
-                    and Fraction(leg["price"]) != exact_price) \
+                    and _Fraction(leg["price"]) != exact_price) \
                     and _exact(snap[name]) != exact_price:
                 return None
         fracs = _bounded_seq(snap["fractions"], cap=3)
         if fracs is None or [_num(f) for f in fracs] \
                 != [0.50, 0.25, 0.25] \
                 or any(_exact_typed(f)
-                       and _exact(f) != Fraction(e).limit_denominator(4)
+                       and _exact(f) != _Fraction(e).limit_denominator(4)
                        for f, e in zip(fracs,
                                        (0.50, 0.25, 0.25))):
             return None
@@ -2403,6 +2649,18 @@ def _safe_attr(obj, name):
 
 def resolve_reentry_anchor(*, playbook, signal=None, ctx=None,
                            direction: int = 1) -> dict | None:
+    # Geo12: a signal-property callback rebinding the
+    # judging machinery mid-resolve anchors nothing.
+    unchanged = _machinery_snapshot()
+    out = _resolve_reentry_anchor_inner(
+        playbook=playbook, signal=signal, ctx=ctx,
+        direction=direction)
+    return out if unchanged() else None
+
+
+def _resolve_reentry_anchor_inner(*, playbook, signal=None,
+                                  ctx=None,
+                                  direction: int = 1) -> dict | None:
     """The structural anchor a non-zone setup DOES carry, in
     place of ``zone_d`` for re-entry (and for the shared hold).
 
@@ -2601,6 +2859,19 @@ def _clean_geometry(value, depth=0):
         if len(items) > 64:
             return None
         return [_clean_geometry(v, depth + 1) for v in items]
+    if not isinstance(
+            value, (str, bytes, bytearray, dict, memoryview,
+                    bool, int, float, Fraction, Decimal,
+                    type(None))) and (
+            hasattr(value, "__next__")
+            or hasattr(value, "__iter__")):
+        # Geo12: generator/custom-iterable dress cleans as
+        # the list it carries (bounded), never as junk that
+        # hides a contradicting node from the twins check.
+        items = _bounded_seq(value, cap=64)
+        if items is None:
+            return None
+        return [_clean_geometry(v, depth + 1) for v in items]
     if isinstance(value, str):
         text = _stored_str(value)
         return _scrub_text(text[:10000])[:500] \
@@ -2630,8 +2901,15 @@ def resolve_decision_geometry(*, trigger_geometry,
     one marked as the decision geometry.  Records are deep
     plain snapshots (geo9), never aliased caller containers.
     """
-    return {"decision_geometry": "executed",
-            "decision": _clean_geometry(executed_geometry)
-            if isinstance(executed_geometry, dict) else {},
-            "evidence": _clean_geometry(trigger_geometry)
-            if isinstance(trigger_geometry, dict) else {}}
+    # Geo12: a generator/property callback rebinding the
+    # judging machinery mid-clean journals no geometry.
+    unchanged = _machinery_snapshot()
+    out = {"decision_geometry": "executed",
+           "decision": _clean_geometry(executed_geometry)
+           if isinstance(executed_geometry, dict) else {},
+           "evidence": _clean_geometry(trigger_geometry)
+           if isinstance(trigger_geometry, dict) else {}}
+    if not unchanged():
+        return {"decision_geometry": "executed",
+                "decision": {}, "evidence": {}}
+    return out

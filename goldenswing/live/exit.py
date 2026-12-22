@@ -216,6 +216,11 @@ def _canonical_reason(v) -> str:
                 if "1" in name else variant
             if alt in _KNOWN_WORDS:
                 return alt
+    # Affix/currency twin (geo12c): usd_stop_hit /
+    # stop_usd / alive2 are the known word they twin.
+    variant = _affix_variant(name)
+    if variant is not None and variant in _KNOWN_WORDS:
+        return variant
     return name
 
 
@@ -232,7 +237,8 @@ _KNOWN_WORDS = frozenset(_EXIT_REASONS) | frozenset(_ALIASES) \
         "short", "partials", "exit_reason", "realized_r",
         "still_valid", "is_valid", "validity", "setup",
         "geometry", "plan", "trade", "breached",
-        "invalidation_breached", "is_expired"})
+        "invalidation_breached", "is_expired", "alive",
+        "valid", "expired", "note", "status", "verdict"})
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
@@ -241,15 +247,31 @@ _ROT13 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyz",
     "nopqrstuvwxyzabcdefghijklm")
 _SECRET_RE = re.compile(
-    # Geo10c compound dress (see validity._SECRET_RE).
-    r"(?i:api[\s_-]?key|password|passwd|secret|token|"
-    r"bearer|session(?:id)?|cookie|authorization|"
-    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token|"
-    r"passphrase|private[\s_-]?key|seed[\s_-]?phrase|"
-    r"mnemonic|access[\s_-]?key|refresh[\s_-]?token)"
-    r"(?:\s+is|\s*[:=])?\s*\S+"
-    r"|(?i:\b(?:otp|pin|account[\s_-]?number)"
-    r"(?:\s+is|\s*[:=])\s*\S+)"
+    # Geo12c plain-phrase secrets journaled whole, honest
+    # compounds (token_count / fencing_token /
+    # session_london / api_key_count) redacted: a secret
+    # keyword must stand as its own word (see validity).
+    r"(?i:(?<![a-z0-9_])(?:recovery|seed|wallet|secret|"
+    r"private)[\s_-]?phrase|(?<![a-z0-9_])mnemonic)"
+    r"(?:\s+is|\s*[:=])?\s+.*"
+    r"|(?i:(?:password|passphrase|passcode|secret|token|"
+    r"api[\s_-]?key|private[\s_-]?key|access[\s_-]?key|"
+    r"session(?:[\s_-]?id)?)[\s_-]+is[\s_-]+\S+)"
+    r"|(?i:(?<![a-z0-9_])(?:api[\s_-]?key|password|passwd|"
+    r"passphrase|passcode|secret|token|bearer|"
+    r"session(?:[\s_-]?id)?|cookie|authorization|"
+    r"client[\s_-]?secret|secret[\s_-]?key|"
+    r"auth[\s_-]?token|private[\s_-]?key|"
+    r"access[\s_-]?key|refresh[\s_-]?token)"
+    r"(?![a-z0-9_]))(?:\s+is\s+|\s*[:=]\s*|\s+)\S+"
+    r"|(?i:(?<![a-z0-9_])(?:otp|totp|2fa|one[\s_-]?time|"
+    r"verification|security|auth|login|backup)"
+    r"(?:[\s_-]?code)?|"
+    r"cvv|cvc|iban|card[\s_-]?number|sort[\s_-]?code|"
+    r"bank[\s_-]?account|routing[\s_-]?number|"
+    r"account[\s_-]?number|pin)(?![a-z0-9_])"
+    r"(?:\s+is\s+|\s*[:=]\s*|\s+)[A-Za-z0-9][A-Za-z0-9-]*"
+    r"(?: [A-Za-z0-9][A-Za-z0-9-]*)*"
     r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{8,})"
     r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
     r"|\b[0-9a-fA-F]{32,}\b"
@@ -258,6 +280,119 @@ _SECRET_RE = re.compile(
     r"(?![A-Za-z0-9+/=])"
     r"|-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[^-]*"
     r"|^[A-Za-z0-9-]{40,}$")
+
+
+# Plain-English phrase dissent (geo12c, see validity).
+_PHRASE_TRIGGERS = frozenset({
+    "dead", "invalid", "invalidated", "hit", "reached",
+    "through", "take", "longer", "breached", "gone",
+    "valid"})
+
+
+def _phrase_dead(text):
+    """Category or None: invalidation / sl / tp / dead /
+    veto.  Negations stand; expiry phrases are clock."""
+    if type(text) is not str:
+        return None
+    raw = text.lower().replace("n't", " not")
+    name = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
+    tokens = name.split("_")
+    if not _PHRASE_TRIGGERS.intersection(tokens):
+        return None
+    joined = "_" + name + "_"
+
+    def _has(*phrases):
+        return any(f"_{phrase}_" in joined
+                   for phrase in phrases)
+
+    if _has("do_not_take", "do_not_trade", "do_not_enter",
+            "never_take", "never_trade", "not_take_this"):
+        return "veto"
+    if _has("no_longer_valid", "no_longer_alive",
+            "not_valid_anymore", "is_not_valid",
+            "not_valid", "setup_is_dead", "trade_is_dead",
+            "thesis_is_dead", "position_is_dead",
+            "setup_dead", "trade_dead", "thesis_is_invalid",
+            "setup_is_invalid", "already_invalidated",
+            "was_invalidated", "has_been_invalidated",
+            "already_breached"):
+        return "dead"
+    for subject, category in (
+            ("invalidation", "invalidation"),
+            ("stop_loss", "sl"), ("stop", "sl"),
+            ("target", "tp"), ("tp", "tp")):
+        for verb in ("hit", "reached", "breached",
+                     "triggered", "taken"):
+            if _has(f"{subject}_{verb}",
+                    f"{subject}_already_{verb}",
+                    f"{subject}_was_{verb}",
+                    f"{subject}_has_been_{verb}",
+                    f"{subject}_is_{verb}",
+                    f"already_{verb}_{subject}",
+                    f"{verb}_{subject}"):
+                return category
+    if "through" in tokens:
+        idx = tokens.index("through")
+        before, after = tokens[:idx], tokens[idx + 1:]
+        if not {"not", "never", "no"}.intersection(before) \
+                and {"went", "gone", "passed", "moved",
+                     "closed", "already", "price"} \
+                .intersection(before):
+            for subject, category in (
+                    ("invalidation", "invalidation"),
+                    ("stop", "sl"), ("target", "tp")):
+                if subject in after[:3]:
+                    return category
+    return None
+
+
+def _secret_name(name: str) -> bool:
+    """Secret-shaped journal key (geo12c): honest
+    compounds (token_count, session_london) stand."""
+    tokens = name.split("_")
+    pairs = {("recovery", "phrase"), ("seed", "phrase"),
+             ("wallet", "phrase"), ("secret", "phrase"),
+             ("api", "key"), ("private", "key"),
+             ("access", "key"), ("session", "id")}
+    for pair in pairs:
+        for i in range(len(tokens) - 1):
+            if tuple(tokens[i:i + 2]) == pair \
+                    and len(tokens) > 2:
+                return True
+    if "is" in tokens:
+        before = tokens[:tokens.index("is")]
+        if {"password", "passphrase", "passcode", "iban",
+            "cvv", "otp", "totp", "mnemonic", "cookie",
+            "bearer", "token", "secret", "pin"} \
+                .intersection(before):
+            return True
+    return False
+
+
+def _affix_variant(name: str):
+    """Affix/currency twin variant (geo12c): usd_stop_hit /
+    stop_usd / alive2 fold to the word they twin, only
+    when the result is known vocabulary."""
+    cand = name
+    for _ in range(3):
+        stripped = cand
+        tokens = [t for t in stripped.split("_")
+                  if t not in ("usd", "dollar", "dollars")]
+        stripped = "_".join(tokens)
+        m = re.fullmatch(r"(.+?)([0-9]+)", stripped)
+        if m and m.group(1) in (
+                "invalidation", "stop_loss", "stop",
+                "target", "price", "level", "entry",
+                "alive", "valid", "still_valid",
+                "is_valid", "bottom", "top", "close",
+                "open", "high", "low", "entry_price",
+                "target_price", "stop_price",
+                "take_profit"):
+            stripped = m.group(1)
+        if stripped == cand:
+            break
+        cand = stripped
+    return cand if cand != name else None
 
 
 def _decoded_known(name: str):
@@ -315,7 +450,18 @@ def _decoded_known(name: str):
 _FROZEN_GLOBALS = (
     "EXIT_REASONS", "_EXIT_REASONS", "_ALIASES",
     "_ALIASES_FROZEN", "_CONFUSABLES", "_KNOWN_WORDS",
-    "_LEET", "_ROT13", "_SECRET_RE")
+    "_LEET", "_ROT13", "_SECRET_RE", "_PHRASE_TRIGGERS",
+    # Helpers/classes/modules a payload/generator callback
+    # rebinding mid-journal relabelled exits (geo12c).
+    "_canonical_reason", "_phrase_dead", "_secret_name",
+    "_affix_variant", "_decoded_known", "_num",
+    "_direction", "_stored_seq", "_stored_items",
+    "normalize_exit_reason", "partial_r", "realized_r",
+    "_realized_r", "_clean_narrative",
+    "build_journal_entry", "_build_journal_entry",
+    "_flatten_partials", "sanitize_finite",
+    "base64", "math", "re", "unicodedata", "Fraction",
+    "MappingProxyType")
 
 
 class _FrozenConstants:
@@ -331,6 +477,10 @@ class _FrozenConstants:
                 value = g[name]
                 if isinstance(value, dict):
                     value = dict(value)
+                elif isinstance(value, list):
+                    value = list(value)
+                elif isinstance(value, (set, frozenset)):
+                    value = type(value)(value)
                 self._saved[name] = value
         return self
 
@@ -415,6 +565,19 @@ def normalize_exit_reason(reason: str) -> str:
     r = _canonical_reason(reason)
     if not r:
         return "unknown"
+    if r in _EXIT_REASONS:
+        return r
+    if r in _ALIASES_FROZEN:
+        return _ALIASES_FROZEN[r]
+    # Phrase exit (geo12c): "price already went through
+    # the stop" split the journal vocabulary whole.  Exact
+    # aliases win first (breakeven_stop_hit is not sl).
+    phrase = _phrase_dead(reason)
+    if phrase is not None:
+        return {"invalidation": "invalidation",
+                "sl": "sl", "tp": "tp3",
+                "dead": "invalidation",
+                "veto": "unknown"}[phrase]
     # Digit-dressed target/stop (geo9c: "tp_1", "tp01",
     # "sl1" were fresh vocabulary).
     m = re.fullmatch(r"tp0*([123])", r.replace("_", ""))
@@ -422,10 +585,6 @@ def normalize_exit_reason(reason: str) -> str:
         return f"tp{m.group(1)}"
     if re.fullmatch(r"sl[0-9]*", r):
         return "sl"
-    if r in _EXIT_REASONS:
-        return r
-    if r in _ALIASES_FROZEN:
-        return _ALIASES_FROZEN[r]
     # Composite of known reasons ("sl/tp1", "sl sl") is
     # ambiguous, never a fresh journal vocabulary word.
     parts = r.split("_")
@@ -504,11 +663,75 @@ def partial_r(*, entry_price: float, stop: float, direction: int,
     # Absurd R is corrupt geometry, not expectancy (geo7c:
     # risk a hair above the epsilon floor minted 1.57M R;
     # realized_r already refuses |R| beyond 1e6).
-    return out if math.isfinite(out) and abs(out) <= 1e6 \
-        else 0.0
+    if not math.isfinite(out) or abs(out) > 1e6:
+        return 0.0
+    # Exact hair (geo12c): Fraction geometry a hair below
+    # 1.50R rounded onto it in float and minted the TP1
+    # floor.  Conservative: never report R past exact.
+    if all(v is not None for v in _exact):
+        exact_risk = (_exact[0] - _exact[1]) * direction
+        if exact_risk > 0:
+            exact_out = (_exact[2] - _exact[0]) \
+                * direction / exact_risk
+            while out > 0 and Fraction(out) > exact_out:
+                out = math.nextafter(out, -math.inf)
+    return out
+
+
+def _flatten_partials(partials):
+    """Partial dicts from nested containers (geo12c): a
+    generator/set of partials beside list partials hid
+    over-banking.  (items, corrupt?) bounded."""
+    items = []
+    corrupt = False
+    stack = [partials]
+    steps = 0
+    while stack:
+        steps += 1
+        if steps > 200000:
+            return items, True
+        item = stack.pop()
+        if isinstance(item, dict):
+            items.append(item)
+        elif isinstance(item, (list, tuple)):
+            stored = _stored_seq(item, 10001)
+            if stored is None:
+                corrupt = True
+                continue
+            if len(stored) > 10000:
+                corrupt = True
+            stack.extend(reversed(stored[:10000]))
+        elif isinstance(item, (set, frozenset)):
+            get = set.__iter__ if isinstance(item, set) \
+                else frozenset.__iter__
+            stack.extend(list(get(item))[:10000])
+        elif isinstance(item, (str, bytes)) or item is None:
+            corrupt = True
+        elif hasattr(item, "__next__") or \
+                hasattr(item, "__iter__"):
+            yielded = []
+            try:
+                for sub in item:
+                    yielded.append(sub)
+                    if len(yielded) > 10000:
+                        corrupt = True
+                        break
+            except Exception:  # noqa: BLE001
+                corrupt = True
+            stack.extend(reversed(yielded))
+        else:
+            items.append(item)
+        if len(items) > 10000:
+            return items, True
+    return items, corrupt
 
 
 def realized_r(partials, final_r: float) -> float:
+    with _FrozenConstants():
+        return _realized_r(partials, final_r)
+
+
+def _realized_r(partials, final_r: float) -> float:
     """Volume-weighted realized R.
 
     ``partials`` is a list of ``{"fraction": f, "r": r}`` (fraction
@@ -523,36 +746,17 @@ def realized_r(partials, final_r: float) -> float:
     is corrupt, never expectancy."""
     if partials is None:
         items = []
+    elif isinstance(partials, (str, bytes, dict)):
+        raise TypeError(
+            f"partials is not a list: {partials!r}")
     else:
-        # Never truncate (geo8c: partial 10001 carrying the
-        # over-banking was silently dropped).
-        if isinstance(partials, (list, tuple)) and (
-                list.__len__(partials)
-                if isinstance(partials, list)
-                else tuple.__len__(partials)) > 10000:
+        # Nested generator/set partials (geo12c) flatten
+        # bounded under frozen constants; overflow or a
+        # broken stream is corrupt, never truncated.
+        with _FrozenConstants():
+            items, _corrupt = _flatten_partials(partials)
+        if _corrupt or len(items) > 10000:
             raise ValueError("too many partials")
-        items = _stored_seq(partials)
-        if items is None:
-            # Generator/set partials (geo10c): a stream is
-            # a real snapshot shape — refusing it hid the
-            # banking; consume bounded, never truncate.
-            if isinstance(partials, (str, bytes, dict)):
-                raise TypeError(
-                    f"partials is not a list: {partials!r}")
-            items = []
-            try:
-                with _FrozenConstants():
-                    for _item in partials:
-                        items.append(_item)
-                        if len(items) > 10000:
-                            raise ValueError(
-                                "too many partials")
-            except (ValueError, TypeError):
-                raise
-            except Exception as exc:
-                raise TypeError(
-                    f"partials is not a list: {partials!r}"
-                ) from exc
     total_frac = 0.0
     exact_frac = Fraction(0)
     exact_claimed = False
@@ -613,25 +817,50 @@ def realized_r(partials, final_r: float) -> float:
 
 def _clean_narrative(narrative) -> list:
     """Narrative items bounded/cleaned (geo8c: a 10000-char
-    string and 1e308 journaled verbatim)."""
+    string and 1e308 journaled verbatim).  Nested
+    generator/set/list narrative (geo12c) flattens bounded;
+    secret dress never journals."""
     from ..finite import _clean_str
-    out = []
-    stored = _stored_seq(narrative, 200)
-    if stored is None:
-        # Generator/set narrative (geo10c) reads bounded;
-        # secret dress never journals (geo10c).
-        stored = []
-        if narrative is not None and not isinstance(
-                narrative, (str, bytes, dict)):
+    flat = []
+    stack = [narrative]
+    steps = 0
+    while stack and len(flat) < 200:
+        steps += 1
+        if steps > 100000:
+            break
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(
+                v for _k, v in reversed(
+                    _stored_items(item, 64)))
+        elif isinstance(item, (list, tuple)):
+            stored = _stored_seq(item, 200)
+            if stored is not None:
+                stack.extend(reversed(stored))
+        elif isinstance(item, (set, frozenset)):
+            get = set.__iter__ if isinstance(item, set) \
+                else frozenset.__iter__
+            stack.extend(list(get(item))[:200])
+        elif isinstance(item, (str, bytes)) \
+                or item is None or type(item) is bool \
+                or isinstance(item, (int, float)) \
+                or type(item) is Fraction:
+            if item is not narrative:
+                flat.append(item)
+        elif hasattr(item, "__next__") or \
+                hasattr(item, "__iter__"):
+            yielded = []
             try:
                 with _FrozenConstants():
-                    for _item in narrative:
-                        stored.append(_item)
-                        if len(stored) >= 200:
+                    for sub in item:
+                        yielded.append(sub)
+                        if len(yielded) >= 200:
                             break
             except Exception:  # noqa: BLE001,S110
                 pass
-    for x in stored:
+            stack.extend(reversed(yielded))
+    out = []
+    for x in flat[:200]:
         if x is None or type(x) is bool:
             out.append(x)
         elif isinstance(x, str):
@@ -650,6 +879,16 @@ def build_journal_entry(state_payload: dict, *, reason: str,
                         pnl_dollars: float | None = None,
                         exit_price: float | None = None,
                         partials: list | None = None) -> dict:
+    with _FrozenConstants():
+        return _build_journal_entry(
+            state_payload, reason=reason, realized=realized,
+            pnl_dollars=pnl_dollars, exit_price=exit_price,
+            partials=partials)
+
+
+def _build_journal_entry(state_payload, *, reason, realized,
+                         pnl_dollars=None, exit_price=None,
+                         partials=None) -> dict:
     """Journal entry for one exited setup.
 
     ``state_payload`` is ``NarrativeState.payload()`` (duck-typed:
@@ -693,33 +932,16 @@ def build_journal_entry(state_payload: dict, *, reason: str,
     partials_snap = []
     partials_corrupt = False
     if partials is not None:
-        if isinstance(partials, (list, tuple)) and (
-                list.__len__(partials)
-                if isinstance(partials, list)
-                else tuple.__len__(partials)) > 10000:
+        if isinstance(partials, (str, bytes, dict)):
             partials_corrupt = True
-        stored_parts = _stored_seq(partials)
-        if stored_parts is None:
-            # Generator/set partials (geo10c) consume
-            # bounded under frozen constants; overflow or
-            # a broken stream is corrupt, never truncated.
             stored_parts = []
-            if isinstance(partials, (str, bytes, dict)):
-                partials_corrupt = True
-            else:
-                try:
-                    with _FrozenConstants():
-                        for _part in partials:
-                            stored_parts.append(_part)
-                            if len(stored_parts) > 10000:
-                                partials_corrupt = True
-                                break
-                except Exception:  # noqa: BLE001
-                    partials_corrupt = True
+        else:
+            with _FrozenConstants():
+                stored_parts, _corrupt = \
+                    _flatten_partials(partials)
+            partials_corrupt = _corrupt
         for part in stored_parts:
             if isinstance(part, dict):
-                # Never truncate (geo9c: fraction/r past the
-                # 1000th junk key silently dropped banking).
                 if dict.__len__(part) > 10000:
                     partials_corrupt = True
                 partials_snap.append(
@@ -744,7 +966,7 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         "still_valid", "is_valid", "validity", "setup",
         "geometry", "plan", "trade", "breached",
         "invalidation_breached", "is_expired", "alive",
-        "valid", "expired"}
+        "valid", "expired", "note", "status", "verdict"}
     payload: dict = {}
     payload_corrupt = False
     if isinstance(raw_payload, dict):
@@ -806,6 +1028,12 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             _canonical_reason(payload["validity"]) in (
                 "dead", "invalid", "expired", "false"):
         payload_corrupt = True
+    # Phrase dissent (geo12c): "setup is dead" / "do not
+    # take this" in note/status journaled a claimed win.
+    for _pk in ("note", "status", "verdict", "validity"):
+        if _phrase_dead(payload.get(_pk)) in (
+                "dead", "veto"):
+            payload_corrupt = True
 
     def _clean_value(v, depth=0):
         # Stored scalars only: sanitize_finite would journal a
@@ -827,8 +1055,16 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             out = {}
             for k, val in _stored_items(v, 64):
                 if isinstance(k, str):
+                    canon_key = _canonical_reason(k) \
+                        or str.__str__(k)
+                    # Secret-shaped key (geo12c) never
+                    # journals; honest compounds stand.
+                    if _secret_name(canon_key) or \
+                            _SECRET_RE.search(
+                                str.__str__(k)):
+                        continue
                     out.setdefault(
-                        _canonical_reason(k) or str.__str__(k),
+                        canon_key,
                         _clean_value(val, depth + 1))
             return out
         seq = _stored_seq(v, 200)

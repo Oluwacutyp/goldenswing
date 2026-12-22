@@ -1005,6 +1005,77 @@ def _bounded_cap_exact(value, canonical: float) -> Fraction:
     return min(exact, canon)
 
 
+
+# Affix/currency twins (geo12b): usd_entry / chase2 /
+# xau_chase dissent like the plain synonym level; honest
+# telemetry names keep their full name.
+_AFFIX_TOKENS = frozenset({
+    "usd", "xau", "xag", "gold", "silver", "eur", "gbp",
+    "jpy", "aud", "cad", "chf", "nzd"})
+_HONEST_KEYS = frozenset({
+    "session_open", "pin_bar", "token_count",
+    "fencing_token", "sweep_index", "planned_targets",
+    "stop_loss", "margin_free", "currency_usd"})
+_LEVEL_CORES = frozenset({
+    "entry", "entry_price", "limit", "limit_price",
+    "trigger", "trigger_price", "retest", "retest_level",
+    "chase", "chase_level"})
+_MT5_PINNED = (
+    "_chase_num", "_chase_exact", "_chase_direction",
+    "_stored_dict", "_envelope_price", "_bounded_cap",
+    "_bounded_cap_exact", "_safe_chase_repr", "_affix_core",
+    "_atr_measurable", "_chase_capped", "_finite_positive",
+    "_MARKET_CHASE_CAP_ATR", "_AT_LEVEL_ATR",
+    "_PRICE_MIN", "_PRICE_MAX")
+
+
+def _affix_core(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    folded = "_".join(
+        part for part in "".join(
+            ch if ch.isalnum() else "_"
+            for ch in str.__str__(key).lower()).split("_")
+        if part)
+    if folded in _HONEST_KEYS or folded.startswith(
+            ("session_", "margin_", "currency_")):
+        return folded
+    tokens = []
+    for tok in folded.split("_"):
+        core = tok.rstrip("0123456789")
+        if len(core) >= 3:
+            tok = core
+        if tok and tok not in _AFFIX_TOKENS:
+            tokens.append(tok)
+    return "_".join(tokens)
+
+
+def _pin_snapshot(names):
+    import copy as _copy
+
+    snap = {}
+    for name in names:
+        if name in globals():
+            value = globals()[name]
+            copied = _copy.deepcopy(value) if isinstance(
+                value, (dict, set, list)) else None
+            snap[name] = (value, copied)
+    return snap
+
+
+def _pin_restore(snap) -> None:
+    import copy as _copy
+
+    for name, (value, copied) in snap.items():
+        if copied is not None:
+            try:
+                value.clear()
+                value.update(_copy.deepcopy(copied))
+            except Exception:  # noqa: BLE001,S110 - rebind below
+                pass
+        globals()[name] = value
+
+
 def _safe_chase_repr(value) -> str:
     """Reason repr with secret shapes redacted (geo9b): a
     secret-shaped corrupt input rode verbatim into the
@@ -1012,6 +1083,9 @@ def _safe_chase_repr(value) -> str:
     import re as _re
 
     text = _safe_repr(value)
+    if _re.fullmatch(
+            r"['\"]?(?i:\s*(session_(?:open|close|high|low|volume|score|label|name|range)|margin_(?:free|used|level|required)|currency_(?:usd|eur|gbp|jpy|code|pair)|pin_bar\w*|token_count|fencing_token|sweep_index|planned_targets|stop_loss|<redacted>)\s*([:=]\s*[\w.+-]+)?\s*)['\"]?", text):
+        return text
     if _re.search(
             r"(?i)(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|"
             r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
@@ -1025,7 +1099,7 @@ def _safe_chase_repr(value) -> str:
             r"credential|authorization|passphrase|passcode|otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
             r"\b(password|passwd|pwd|token|secret|"
             r"api[_-]?key|private[_-]?key|session|cookie|"
-            r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+)", text):
+            r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+|\b(recovery|seed|secret|pass)\s+phrase\b\s*(is\s+)?\S+|\b(passcode|otp|cvv|cvc|iban|pin)\b\s*(code\s+)?(is\s+|[:=]\s*)?\S+|\b(private|api|secret|access)\s+key\s+(is\s+)?\S+|\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b)", text):
         return "'<redacted>'"
     return text
 
@@ -1090,7 +1164,7 @@ def _chase_capped(direction, price, entry_ref, atr,
         * measurable
 
 
-def select_order_type(*, direction: int, price: float,
+def _select_order_type_impl(*, direction: int, price: float,
                       entry_ref: float,
                       zone: dict | None = None,
                       atr: float = 0.0,
@@ -1161,6 +1235,7 @@ def select_order_type(*, direction: int, price: float,
     # "market" each marketed past the level on the claim.
     # Respelled intent ("market\u200b", fullwidth, case) is
     # corrupt, never canonicalized into a market thesis.
+    _pin = _pin_snapshot(_MT5_PINNED)
     dir_v = _chase_direction(direction)
     price_v = _envelope_price(price)
     if dir_v is None or price_v is None:
@@ -1265,9 +1340,8 @@ def select_order_type(*, direction: int, price: float,
         # Synonym entry level beside the band (geo11b):
         # entry_price=/retest_level= dissenting from
         # entry_ref is corrupt geometry, no order blind.
-        for _k in ("entry_price", "limit_price",
-                   "trigger_price", "retest_level"):
-            if _k in zone_s:
+        for _k in list(zone_s):
+            if _affix_core(_k) in _LEVEL_CORES:
                 _lv = _chase_num(zone_s.get(_k))
                 if _lv is None or abs(_lv - entry_ref) > tol:
                     return ("invalid", 0.0,
@@ -1358,6 +1432,10 @@ def select_order_type(*, direction: int, price: float,
             profile_s = _stored_dict(profile)
             poc_raw = profile_s.get("poc") \
                 if profile_s is not None else None
+            if poc_raw is None and profile_s is not None:
+                poc_raw = next(
+                    (v for k, v in profile_s.items()
+                     if _affix_core(k) == "poc"), None)
             # Exact urgency (geo8b): a hair under 70 in dress
             # rounded onto 70 in float and skipped the
             # downgrade; ==70 honest market stands.
@@ -1381,25 +1459,31 @@ def select_order_type(*, direction: int, price: float,
                 # poc_price=/nodes=/profile={...} thickness
                 # evidence was ignored into a market fill.
                 _nested = _stored_dict(profile_s.get("profile"))
-                _syn_pocs = [profile_s.get(k) for k in
-                             ("poc_price", "point_of_control",
-                              "retest_level")
-                             if profile_s.get(k) is not None]
+                _poc_cores = ("poc", "poc_price",
+                              "point_of_control")
+                _node_cores = ("high_vol_nodes", "nodes",
+                               "high_volume_nodes",
+                               "volume_nodes")
+                _syn_pocs = [
+                    v for k, v in profile_s.items()
+                    if v is not None and (
+                        _affix_core(k) in _poc_cores
+                        or _affix_core(k) in _LEVEL_CORES)]
                 if _nested is not None:
-                    _syn_pocs += [_nested.get(k) for k in
-                                  ("poc", "poc_price",
-                                   "point_of_control")
-                                  if _nested.get(k) is not None]
+                    _syn_pocs += [
+                        v for k, v in _nested.items()
+                        if v is not None and (
+                            _affix_core(k) in _poc_cores
+                            or _affix_core(k) in _LEVEL_CORES)]
                 _node_containers = [
-                    profile_s.get(k) for k in
-                    ("high_vol_nodes", "nodes",
-                     "high_volume_nodes", "volume_nodes")
-                    if profile_s.get(k) is not None]
+                    v for k, v in profile_s.items()
+                    if v is not None
+                    and _affix_core(k) in _node_cores]
                 if _nested is not None:
                     _node_containers += [
-                        _nested.get(k) for k in
-                        ("high_vol_nodes", "nodes")
-                        if _nested.get(k) is not None]
+                        v for k, v in _nested.items()
+                        if v is not None
+                        and _affix_core(k) in _node_cores]
                 raw_nodes = _node_containers[0] \
                     if _node_containers else None
                 # Snapshot POC before the container runs and
@@ -1426,6 +1510,7 @@ def select_order_type(*, direction: int, price: float,
                              if isinstance(raw_nodes, set)
                              else frozenset.__iter__(raw_nodes))
                     for _v in _iter:
+                        _pin_restore(_pin)
                         _nodes_snap.append(
                             (_chase_num(_v), _chase_exact(_v)))
                         if len(_nodes_snap) > 10000:
@@ -1436,6 +1521,7 @@ def select_order_type(*, direction: int, price: float,
                 else:
                     try:
                         for _v in iter(raw_nodes):
+                            _pin_restore(_pin)
                             _nodes_snap.append(
                                 (_chase_num(_v),
                                  _chase_exact(_v)))
@@ -1450,6 +1536,7 @@ def select_order_type(*, direction: int, price: float,
                         continue
                     try:
                         for _v in iter(_extra):
+                            _pin_restore(_pin)
                             _nodes_snap.append(
                                 (_chase_num(_v),
                                  _chase_exact(_v)))
@@ -1555,6 +1642,30 @@ def select_order_type(*, direction: int, price: float,
     return ("stop", float(entry_ref),
             f"breakout: entry {entry_ref:.2f} below price "
             f"{price:.2f} — stop beyond level")
+
+
+def select_order_type(*, direction: int, price: float,
+                      entry_ref: float,
+                      zone: dict | None = None,
+                      atr: float = 0.0,
+                      urgency: float | None = None,
+                      profile: dict | None = None,
+                      intent_family: str | None = None,
+                      chase_skip_atr: float = 0.0
+                      ) -> tuple[str, float, str]:
+    """Public selection: globals pinned (geo12b) against
+    callback rebinding mid-judgement; chase >0.5xATR rests
+    the named retest limit, never a market conversion."""
+    pin = _pin_snapshot(_MT5_PINNED)
+    try:
+        return _select_order_type_impl(
+            direction=direction, price=price,
+            entry_ref=entry_ref, zone=zone, atr=atr,
+            urgency=urgency, profile=profile,
+            intent_family=intent_family,
+            chase_skip_atr=chase_skip_atr)
+    finally:
+        _pin_restore(pin)
 
 
 def build_ladder(*, direction: int, entry_ref: float,

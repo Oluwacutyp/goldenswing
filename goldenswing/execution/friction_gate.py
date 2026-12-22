@@ -106,6 +106,26 @@ class FrictionAssessment:
         # lying dict subclass installed as __dict__
         # claims a pass its stored content denies.
         stored = object.__getattribute__(self, "__dict__")
+        try:
+            self._validate(stored)
+        except Exception:  # noqa: BLE001 - tampered machinery
+            # Geo12: a helper rebound mid-judgement to a
+            # raising callable must not crash the refusal
+            # it is trying to mint a pass around.
+            dict.__setitem__(stored, "refused", True)
+            detail = dict.get(stored, "detail")
+            dict.__setitem__(
+                stored, "detail",
+                detail[:500] if type(detail) is str
+                and detail.isascii()
+                and all(32 <= ord(c) < 127 for c in detail)
+                and not any(w in detail.lower() for w in (
+                    "password", "passcode", "secret", "token",
+                    "seed", "mnemonic", "iban", "cvv", "otp"))
+                else "gate: judging machinery tampered — "
+                     "fail closed, no order")
+
+    def _validate(self, stored):
         # Exact pass check BEFORE normalization (geo10):
         # float-normalizing a Fraction/longdouble hair
         # would launder it across the floor.
@@ -220,12 +240,19 @@ _SECRET_RE = re.compile(
     r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
     r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
     r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
-    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|client[_-]?(?:secret|id)|"
-    r"private[_-]?key|secret[_-]?key|"
-    r"aws[_-]?secret[_-]?access[_-]?key|"
+    # Geo12: plain-phrase labels (passcode / iban / cvv /
+    # recovery code / backup code / verification code) and
+    # spaced key phrases (private key / api key) join.
+    r"(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|"
+    r"auth[ _-]?(?:token|code)|client[ _-]?(?:secret|id)|"
+    r"private[ _-]?key|secret[ _-]?key|"
+    r"aws[ _-]?secret[ _-]?access[ _-]?key|"
     r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
     r"one[ _-]?time[ _-]?(?:code|password)|otp|pin|"
+    r"pass[ _-]?code|cvv|cvc|iban|"
+    r"recovery[ _-]?code|backup[ _-]?code|"
+    r"seed[ _-]?words|verification[ _-]?code|"
+    r"security[ _-]?code|"
     r"credentials?|mnemonic|passphrase|seed|"
     r"authorization|auth|password|passwd|secret|token)"
     r"\s*(?:[:=]\s*\S+|\s+is\s+\S+|\s+(?=\S*\d)\S{6,})|"
@@ -264,7 +291,10 @@ _SECRET_TRIGGERS = (
     "basic", "api", "access", "refresh", "auth", "client",
     "private", "secret", "aws", "session", "cookie", "otp",
     "pin", "credential", "passwd", "password", "token",
-    "one time", "one_time", "one-time", "onetime")
+    "one time", "one_time", "one-time", "onetime",
+    # Geo12 plain-phrase labels.
+    "passcode", "pass code", "cvv", "cvc", "iban", "backup",
+    "verification", "security")
 
 
 def _secret_free(text: str) -> bool:
@@ -300,19 +330,21 @@ def _secret_free(text: str) -> bool:
 
 
 def _scrub_text(text: str, _re=_SECRET_RE,
-                _fold=_SECRET_FOLD) -> str:
+                _fold=_SECRET_FOLD,
+                _free=_secret_free) -> str:
     """Secret-shaped substrings never ride a journaled
     reason/detail/label (geo9/10/11): a forged detail or
     extension source carrying a credential shape is
     redacted, the verdict itself unchanged."""
-    if _secret_free(text):
+    if _free(text):
         return text
     return _re.sub("[redacted]", text.translate(_fold))
 
 
 def _has_secret(text: str, _re=_SECRET_RE,
-                _fold=_SECRET_FOLD) -> bool:
-    if _secret_free(text):
+                _fold=_SECRET_FOLD,
+                _free=_secret_free) -> bool:
+    if _free(text):
         return False
     return _re.search(text.translate(_fold)) is not None
 
@@ -324,6 +356,26 @@ _DISSENT_RE = re.compile(
     r"\b(?:refused|refuse|rejected|denied|no order|"
     r"no trade|do not trade|expired|cancelled|canceled|"
     r"invalidated|stale|void|superseded|abandoned)\b|"
+    # Geo12 plain-English phrase dissent: a geometry/cost
+    # verdict in ordinary words ("target too close", "not
+    # enough reward", "geometry is invalid") is a second
+    # verdict beside a pass, exactly like "verdict: refused".
+    r"\b(?:do not trade this|don'?t trade|"
+    r"skip this(?: trade| setup)?|stand aside|stay out|"
+    r"not worth (?:it|the risk)|no room(?: to target)?|"
+    r"not enough (?:room|reward|upside|space)|"
+    r"insufficient (?:room|reward|upside)|"
+    r"inadequate (?:room|reward|upside)|"
+    r"geometry (?:is )?(?:invalid|broken|bad|poor|weak|"
+    r"degenerate)|reward (?:is )?too (?:small|low|thin)|"
+    r"reward does not pay|"
+    r"risk (?:is )?too (?:high|large|big)|"
+    r"(?:target|tp|take profit|stop|invalidation|spread|"
+    r"entry)(?:s| is)? too "
+    r"(?:close|near|tight|small|wide|low)|"
+    r"too close to (?:the )?target|"
+    r"(?:target|stop) (?:is )?(?:inside|within) "
+    r"(?:the )?noise)\b|"
     r"\bthesis\s+(?:dead|broken|invalid)\b)")
 
 
@@ -337,38 +389,51 @@ _DISSENT_TRIGGERS = (
     "blocked", "failed", "skip", "expired", "cancel",
     "invalidated", "stale", "void", "superseded",
     "abandoned", "thesis", "no order", "no trade",
-    "no-trade", "no_trade", "do not trade")
+    "no-trade", "no_trade", "do not trade",
+    # Geo12 phrase dissent triggers.
+    "too close", "too tight", "too wide", "too small",
+    "too near", "too low", "too high", "not enough",
+    "insufficient", "inadequate", "geometry", "dont trade",
+    "skip this", "stand aside", "stay out", "not worth",
+    "no room", "noise",
+    "does not pay", "reward")
 
 
-def _dissent_text(text, _re=_DISSENT_RE) -> bool:
+def _dissent_text(text, _re=_DISSENT_RE,
+                  _triggers=_DISSENT_TRIGGERS) -> bool:
     """A verdict/decision dissent riding a label/detail
     (geo10): "verdict: refused" beside a pass, or a
     "census refuse" extension source, is a second verdict
     contradicting the first — fail closed."""
     if not isinstance(text, str):
         return False
-    plain = str.__str__(text)
+    # Geo12 separator dress folds to the plain phrase.
+    plain = str.__str__(text).translate(
+        {45: " ", 95: " ", 39: None, 8217: None})
     lower = plain.lower()
     if all(trigger not in lower
-           for trigger in _DISSENT_TRIGGERS):
+           for trigger in _triggers):
         return False
     return _re.search(plain) is not None
 
 
-def _exact_typed(value) -> bool:
+def _exact_typed(value, _Fraction=Fraction,
+                 _Decimal=Decimal) -> bool:
     """An exact-typed number whose float64 reading can round
     across a floor (geo10): Fraction, Decimal, or a numpy
     longdouble wider than float64."""
     # perf21c: exact plain shapes are never exact-typed.
     if type(value) in (float, int, bool, str, type(None)):
         return False
-    if isinstance(value, (Fraction, Decimal)):
+    if isinstance(value, (_Fraction, _Decimal)):
         return True
     return type(value).__module__ == "numpy" \
         and type(value).__name__ in ("longdouble", "float128")
 
 
-def _exact(value, allow_decimal: bool = False):
+def _exact(value, allow_decimal: bool = False,
+           _Fraction=Fraction, _Decimal=Decimal,
+           _numbers=numbers, _math=math):
     """The stored value as an exact Fraction, or None.
 
     Same acceptance as ``_num`` (bool/string/custom Real
@@ -377,29 +442,29 @@ def _exact(value, allow_decimal: bool = False):
     under a floor stays under it.  Decimal only where the
     caller already accepts it (friction's sizing shape);
     elsewhere it stays refused, as ``_num`` refuses it."""
-    if type(value) is Decimal:
+    if type(value) is _Decimal:
         if not allow_decimal or not value.is_finite() \
                 or abs(value.adjusted()) > 400:
             return None
-        return Fraction(value)
+        return _Fraction(value)
     if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+            or not isinstance(value, _numbers.Real):
         return None
     try:
-        if isinstance(value, Fraction):
-            num, den = Fraction.as_integer_ratio(value)
+        if isinstance(value, _Fraction):
+            num, den = _Fraction.as_integer_ratio(value)
             if num.bit_length() > 8192 \
                     or den.bit_length() > 8192:
                 return None
-            return Fraction(num, den)
+            return _Fraction(num, den)
         if isinstance(value, float):
             num, den = float.as_integer_ratio(value)
-            return Fraction(num, den)
+            return _Fraction(num, den)
         if isinstance(value, int):
             raw_int = int.__int__(value)
             if raw_int.bit_length() > 8192:
                 return None
-            return Fraction(raw_int)
+            return _Fraction(raw_int)
         for base in type(value).__mro__[1:]:
             if base.__module__ == "numpy" \
                     and base.__name__ == "generic":
@@ -408,19 +473,20 @@ def _exact(value, allow_decimal: bool = False):
                     return _longdouble_exact(raw)
                 if type(value).__name__.startswith(
                         ("int", "uint")):
-                    return Fraction(
+                    return _Fraction(
                         base.__dict__["__int__"](value))
                 out = base.__dict__["__float__"](value)
-                if not math.isfinite(out):
+                if not _math.isfinite(out):
                     return None
                 num, den = float.as_integer_ratio(out)
-                return Fraction(num, den)
+                return _Fraction(num, den)
     except Exception:  # noqa: BLE001 - hostile conversion
         return None
     return None
 
 
-def _longdouble_exact(raw: bytes):
+def _longdouble_exact(raw: bytes,
+                      _Fraction=Fraction):
     """Exact Fraction of an x86 80-bit longdouble stored in
     16 bytes (geo10), or None for inf/NaN/a foreign layout
     (fail closed — an unparseable wide float never rounds
@@ -433,25 +499,27 @@ def _longdouble_exact(raw: bytes):
     if exponent == 0x7FFF:
         return None
     if exponent == 0:
-        value = Fraction(mantissa, 1 << 63) \
-            * Fraction(2) ** -16382
+        value = _Fraction(mantissa, 1 << 63) \
+            * _Fraction(2) ** -16382
     else:
         if not mantissa >> 63:
             return None
-        value = Fraction(mantissa, 1 << 63) \
-            * Fraction(2) ** (exponent - 16383)
+        value = _Fraction(mantissa, 1 << 63) \
+            * _Fraction(2) ** (exponent - 16383)
     return -value if sign_exp >> 15 else value
 
 
-def _frac_text(value: Fraction, places: int = 2) -> str:
+def _frac_text(value, places: int = 2,
+               _Fraction=Fraction, _Decimal=Decimal,
+               _localcontext=localcontext) -> str:
     """Exact rendering (geo10): a hair-under-floor Fraction
     must not print as the floor beside the refusal."""
     out = float(value)
-    if Fraction(out) == value:
+    if _Fraction(out) == value:
         return _num_text(out, places)
-    with localcontext() as ctx:
+    with _localcontext() as ctx:
         ctx.prec = 30
-        dec = Decimal(value.numerator) / Decimal(value.denominator)
+        dec = _Decimal(value.numerator) / _Decimal(value.denominator)
     text = format(dec.normalize(), "f")
     if "." in text:
         whole, frac = text.split(".")
@@ -486,7 +554,8 @@ def _num_text(value: float, places: int = 2,
         text = whole + "." + frac.ljust(places, "0")
     return text
 
-def _finite(value) -> float | None:
+def _finite(value, _math=math, _numbers=numbers,
+            _Fraction=Fraction, _Decimal=Decimal) -> float | None:
     """float(value) when it is a real, finite number, else None.
 
     Bool is not a price (True == 1.0 minted a 1.0 entry) and a
@@ -503,14 +572,14 @@ def _finite(value) -> float | None:
     # perf21c exact-type fast path (subclasses and dress
     # keep the stored-value path below).
     if type(value) is float:
-        return value if math.isfinite(value) else None
+        return value if _math.isfinite(value) else None
     if type(value) is int:
         try:
             out = float(value)
         except OverflowError:
             return None
-        return out if math.isfinite(out) else None
-    if type(value) is Decimal:
+        return out if _math.isfinite(out) else None
+    if type(value) is _Decimal:
         # Exact Decimal is the sizing path's own number shape
         # (exec9c, the tick-tier precedent): refusing it
         # refused every Decimal-dressed entry unmeasured.  A
@@ -521,17 +590,17 @@ def _finite(value) -> float | None:
         # Decimal('1E+999999') is finite as a Decimal and
         # overflows to inf as a float (geo9): never journal
         # or compare an infinite spread/entry.
-        return out if math.isfinite(out) else None
+        return out if _math.isfinite(out) else None
     if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+            or not isinstance(value, _numbers.Real):
         return None
     try:
         if isinstance(value, float):
             out = float.__float__(value)
         elif isinstance(value, int):
             out = float(int.__int__(value))
-        elif isinstance(value, Fraction):
-            out = Fraction.__float__(value)
+        elif isinstance(value, _Fraction):
+            out = _Fraction.__float__(value)
         else:
             out = None
             for base in type(value).__mro__[1:]:
@@ -543,7 +612,7 @@ def _finite(value) -> float | None:
                 return None
     except Exception:  # noqa: BLE001 - hostile conversion
         return None
-    return out if math.isfinite(out) else None
+    return out if _math.isfinite(out) else None
 
 
 def _safe_repr(value) -> str:
@@ -561,7 +630,63 @@ def _safe_repr(value) -> str:
     return f"<{type(value).__name__}>"
 
 
+def _machinery_snapshot():
+    """Identity snapshot of the judging machinery (geo12,
+    geometry_floor shape): a callback replacing a helper,
+    constant, pattern or import mid-judgment fails closed."""
+    names = (
+        "_finite", "_scrub_text", "_num_text", "_has_secret",
+        "_dissent_text", "_exact_typed", "_exact",
+        "_longdouble_exact", "_frac_text", "_safe_repr",
+        "_pass_consistent", "_machinery_snapshot",
+        "_secret_free", "FrictionAssessment",
+        "assess_entry_friction",
+        # Exported constants stay out (geo8 literals rule).
+        "_SECRET_RE", "_SECRET_FOLD", "_DISSENT_RE",
+        "_SECRET_TRIGGERS", "_DISSENT_TRIGGERS",
+        "Fraction", "Decimal", "math", "numbers", "re",
+        "localcontext",
+    )
+    module_globals = globals()
+    snapshot = tuple(module_globals.get(name) for name in names)
+
+    def _fold_contents():
+        fold = module_globals.get("_SECRET_FOLD")
+        try:
+            return frozenset(fold.items()) \
+                if isinstance(fold, dict) else None
+        except Exception:  # noqa: BLE001 - hostile dict
+            return None
+
+    fold_snapshot = _fold_contents()
+
+    def unchanged() -> bool:
+        return tuple(module_globals.get(name)
+                     for name in names) == snapshot \
+            and _fold_contents() == fold_snapshot
+
+    return unchanged
+
+
 def assess_entry_friction(*, entry, stop, spread_price=None,
+                          spread_points=None, point=None
+                          ) -> FrictionAssessment:
+    unchanged = _machinery_snapshot()
+    _Fric = FrictionAssessment
+    out = _assess_entry_friction_inner(
+        entry=entry, stop=stop, spread_price=spread_price,
+        spread_points=spread_points, point=point)
+    if not unchanged():
+        return _Fric(
+            refused=True,
+            detail="friction gate: judging machinery "
+                   "replaced mid-read — fail closed, "
+                   "no order")
+    return out
+
+
+def _assess_entry_friction_inner(*, entry, stop,
+                                 spread_price=None,
                           spread_points=None, point=None
                           ) -> FrictionAssessment:
     """Assess one proposed entry against the friction bound.

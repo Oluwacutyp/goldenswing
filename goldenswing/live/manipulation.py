@@ -408,6 +408,10 @@ def _lookback_bars(tf: str) -> int:
             "five-min": "M5", "fifteen-min": "M15",
             "thirty-min": "M30",
             "one_hour": "H1", "four_hours": "H4",
+            "five minutes": "M5", "fifteen minutes": "M15",
+            "thirty minutes": "M30", "one hour": "H1",
+            "four hours": "H4", "quarter hour": "M15",
+            "half hour": "M30",
             "day": "D1", "daily": "D1", "week": "W1",
             "weekly": "W1", "month": "MN", "monthly": "MN",
         }.get(folded.strip())
@@ -471,6 +475,41 @@ def _lookback_bars(tf: str) -> int:
     return max(1, round(lookback * 60.0 / minutes))
 
 
+
+_MAN_PINNED = (
+    "_strict_num", "_exact_frac", "_stored_frame",
+    "_exact_direction", "_cap_ceiling", "_cap_floor",
+    "_cap_ceiling_exact", "_key_levels", "_latest_test",
+    "_lookback_bars", "_safe_repr", "CHASE_TOLERANCE_ATR",
+    "LOOKBACK_BARS", "TF_MINUTES")
+
+
+def _pin_snapshot(names):
+    import copy as _copy
+
+    snap = {}
+    for name in names:
+        if name in globals():
+            value = globals()[name]
+            copied = _copy.deepcopy(value) if isinstance(
+                value, (dict, set, list)) else None
+            snap[name] = (value, copied)
+    return snap
+
+
+def _pin_restore(snap) -> None:
+    import copy as _copy
+
+    for name, (value, copied) in snap.items():
+        if copied is not None:
+            try:
+                value.clear()
+                value.update(_copy.deepcopy(copied))
+            except Exception:  # noqa: BLE001,S110 - rebind below
+                pass
+        globals()[name] = value
+
+
 def _safe_repr(value) -> str:
     """Reason repr with secret shapes redacted (geo10b):
     a secret-shaped direction/entry rode verbatim into
@@ -478,6 +517,9 @@ def _safe_repr(value) -> str:
     import re as _re
 
     text = repr(value)[:200]
+    if _re.fullmatch(
+            r"['\"]?(?i:\s*(session_(?:open|close|high|low|volume|score|label|name|range)|margin_(?:free|used|level|required)|currency_(?:usd|eur|gbp|jpy|code|pair)|pin_bar\w*|token_count|fencing_token|sweep_index|planned_targets|stop_loss|<redacted>)\s*([:=]\s*[\w.+-]+)?\s*)['\"]?", text):
+        return text
     if _re.search(
             r"(?i)(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|"
             r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
@@ -489,12 +531,12 @@ def _safe_repr(value) -> str:
             r"credential|authorization|passphrase|passcode|otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
             r"\b(password|passwd|pwd|token|secret|"
             r"api[_-]?key|private[_-]?key|session|cookie|"
-            r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+)", text):
+            r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+|\b(recovery|seed|secret|pass)\s+phrase\b\s*(is\s+)?\S+|\b(passcode|otp|cvv|cvc|iban|pin)\b\s*(code\s+)?(is\s+|[:=]\s*)?\S+|\b(private|api|secret|access)\s+key\s+(is\s+)?\S+|\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b)", text):
         return "'<redacted>'"
     return text
 
 
-def chase_blocked(df, direction: int, entry_ref: float,
+def _chase_blocked_impl(df, direction: int, entry_ref: float,
                   atr_value: float, tf: str = "H1"
                   ) -> tuple[bool, str]:
     """Is this signal chasing a manipulation push past a failed test?
@@ -512,6 +554,7 @@ def chase_blocked(df, direction: int, entry_ref: float,
     # the tolerance infinite, string ATR/entry crashed, junk
     # direction read as "opposite" and passed, NaN bars made
     # every test comparison False and passed.
+    _pin = _pin_snapshot(_MAN_PINNED)
     try:
         n_bars = pd.DataFrame.__len__(df) \
             if isinstance(df, pd.DataFrame) else 0
@@ -559,7 +602,9 @@ def chase_blocked(df, direction: int, entry_ref: float,
                 or not np.all(h >= np.maximum(o, c)) \
                 or not np.all(low <= np.minimum(o, c)):
             raise ValueError("corrupt OHLC bars")
+        _pin_restore(_pin)
         levels = _key_levels(o, h, low, c, index)
+        _pin_restore(_pin)
         # Foreign-scale entry (geo9b): an entry a factor-100
         # off the frame's price scale sat nowhere near any
         # level and slipped the chase check unblocked.
@@ -611,3 +656,16 @@ def chase_blocked(df, direction: int, entry_ref: float,
                 f"entry {entry_ref:.1f} chases past it — waiting for "
                 f"the retest / real leg")
     return False, ""
+
+
+def chase_blocked(df, direction: int, entry_ref: float,
+                  atr_value: float, tf: str = "H1"
+                  ) -> tuple[bool, str]:
+    """Public chase gate: globals pinned (geo12b) against
+    callback rebinding mid-judgement."""
+    pin = _pin_snapshot(_MAN_PINNED)
+    try:
+        return _chase_blocked_impl(
+            df, direction, entry_ref, atr_value, tf=tf)
+    finally:
+        _pin_restore(pin)

@@ -581,6 +581,17 @@ def _canon_vocab(folded: str) -> str:
     if joined in _VOCAB_SYNONYMS:
         return _VOCAB_SYNONYMS[joined]
     token_set = set(tokens)
+    # Negated protective verdict (geo12b) is honest English:
+    # "not missed" / "not too late" never bind as dissent.
+    if any(tok in ("missed", "late", "stale", "invalid",
+                   "gone") and any(
+                prev in ("not", "no", "never")
+                for prev in tokens[max(0, i - 2):i])
+            for i, tok in enumerate(tokens)) and not (
+            token_set & {"chase", "chasing", "enter",
+                         "confirmation", "confirm",
+                         "confirmed", "candle"}):
+        return joined
     if "missed" in token_set:
         return "missed"
     if token_set & {"mitigated", "filled", "mitigation"}:
@@ -593,6 +604,77 @@ def _canon_vocab(folded: str) -> str:
     if "complex" in token_set or (
             "abc" in token_set and "pullback" in token_set):
         return "complex_pullback"
+
+    # Plain-English phrase dissent (geo12b): "chasing the
+    # move" / "entry is too far" / "missing confirmation
+    # candle" / negations proceeded as unknown text.
+    _norm = []
+    for _t in tokens:
+        if _t == "don":
+            _norm.append("do")
+        elif _t in ("waiting",):
+            _norm.append("wait")
+        elif _t in ("holding",):
+            _norm.append("hold")
+        elif _t in ("chasing", "chased"):
+            _norm.append("chase")
+        elif _t in ("needs", "needed", "needing"):
+            _norm.append("need")
+        elif _t == "t" and _norm and _norm[-1] == "do":
+            continue
+        else:
+            _norm.append(_t)
+    tokens, token_set = _norm, set(_norm)
+    # Negated protective verdict is honest English, not
+    # dissent: "not missed" / "not too late" proceed.
+    if any(a in ("not", "no", "never") and b in (
+            "missed", "late", "stale", "invalid", "gone")
+            for a, b in zip(tokens, tokens[1:])) and not (  # noqa: RUF007
+            token_set & {"chase", "enter", "confirmation",
+                         "confirm", "confirmed", "candle"}):
+        return joined
+    if "chase" in token_set:
+        return "missed"
+    if {"too", "far"} <= token_set or (
+            "far" in token_set and token_set
+            & {"entry", "enter", "price", "move"}):
+        return "missed"
+    if "already" in token_set and token_set & {
+            "ran", "run", "running", "moved", "gone", "left"}:
+        return "missed"
+    if "left" in token_set and token_set & {
+            "without", "behind", "us"}:
+        return "missed"
+    if token_set & {"do", "never", "not", "no"} and \
+            token_set & {"enter", "entry"}:
+        return "missed"
+    if token_set & {"missing", "lacking", "without"} and \
+            token_set & {"confirmation", "confirm",
+                         "confirmed", "candle", "trigger",
+                         "signal"}:
+        return "invalid"
+    if token_set & {"no", "not", "never"} and token_set & {
+            "confirmation", "confirm", "confirmed"}:
+        return "invalid"
+    if token_set & {"no", "not"} and token_set & {
+            "candle", "trigger", "signal"}:
+        return "invalid"
+    if token_set & {"wait", "await", "awaiting", "hold",
+                    "need"} and token_set & {
+            "retest", "pullback", "confirmation", "candle",
+            "confirm", "structure", "fvg", "retracement"}:
+        return "wait_structure"
+    if "retest" in token_set and token_set & {
+            "need", "pending", "yet", "no", "not"}:
+        return "wait_structure"
+    if {"confirmation", "pending"} <= token_set:
+        return "wait_structure"
+    if {"stand", "aside"} <= token_set or {
+            "sit", "out"} <= token_set or {
+            "stay", "out"} <= token_set or \
+            "skip" in token_set or {
+            "no", "trade"} <= token_set:
+        return "wait_structure"
     # Plain-English token combos (geo11b).
     if {"too", "late"} <= token_set or "gone" in token_set \
             or ("away" in token_set
@@ -671,11 +753,84 @@ _DIRECTION_KEYS = ("direction", "side", "bias",
 
 
 def _carried_dissent(snap, direction: int) -> bool:
-    """Any direction evidence in a stored dict dissents."""
+    """Any direction evidence in a stored dict dissents,
+    affix/currency twins included (geo12b)."""
     if not isinstance(snap, dict):
         return False
-    return any(_direction_dissent(snap.get(k), direction)
-               for k in _DIRECTION_KEYS if k in snap)
+    return any(
+        _direction_dissent(value, direction)
+        for key, value in snap.items()
+        if _affix_core(key) in _DIRECTION_CORES)
+
+
+#: Affix/currency twins (geo12b): usd_entry / entry_usd /
+#: chase2 / xau_chase carry the dissent their core names;
+#: honest telemetry names keep their full name.
+_AFFIX_TOKENS = frozenset({
+    "usd", "xau", "xag", "gold", "silver", "eur", "gbp",
+    "jpy", "aud", "cad", "chf", "nzd"})
+_HONEST_KEYS = frozenset({
+    "session_open", "pin_bar", "token_count",
+    "fencing_token", "sweep_index", "planned_targets",
+    "stop_loss", "margin_free", "currency_usd"})
+
+
+def _affix_core(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    folded = _fold_plain(str.__str__(key))
+    if folded in _HONEST_KEYS or folded.startswith(
+            ("session_", "margin_", "currency_")):
+        return folded
+    tokens = []
+    for tok in folded.split("_"):
+        core = tok.rstrip("0123456789")
+        if len(core) >= 3:
+            tok = core
+        if tok and tok not in _AFFIX_TOKENS:
+            tokens.append(tok)
+    return "_".join(tokens)
+
+
+_DIRECTION_CORES = frozenset({
+    "direction", "side", "bias", "trade_direction",
+    "signal_direction", "order_side", "dir", "position",
+    "long_short"})
+_LEVEL_CORES = frozenset({
+    "entry", "entry_price", "limit", "limit_price",
+    "trigger", "trigger_price", "retest", "retest_level",
+    "chase", "chase_distance", "chase_level"})
+_VERDICT_CORES = frozenset({
+    "decision", "verdict", "status", "state", "confirmation"})
+
+
+def _pin_snapshot(names):
+    """Module globals pinned at judgement entry (geo12b): a
+    callback rebinding helpers/constants/vocabularies
+    mid-judgement re-judges nothing; snapshot restores."""
+    import copy as _copy
+
+    snap = {}
+    for name in names:
+        if name in globals():
+            value = globals()[name]
+            copied = _copy.deepcopy(value) if isinstance(
+                value, (dict, set, list)) else None
+            snap[name] = (value, copied)
+    return snap
+
+
+def _pin_restore(snap) -> None:
+    import copy as _copy
+
+    for name, (value, copied) in snap.items():
+        if copied is not None:
+            try:
+                value.clear()
+                value.update(_copy.deepcopy(copied))
+            except Exception:  # noqa: BLE001,S110 - rebind below
+                pass
+        globals()[name] = value
 
 
 def _decode_vocab_text(text: str) -> str:
@@ -829,13 +984,83 @@ def _exact_direction(value) -> int | None:
     return stored if stored in (1, -1) else None
 
 
+_ENTRY_PINNED = (
+    "_fold_vocab", "_canon_vocab", "_fold_plain",
+    "_VOCAB_SYNONYMS", "_KNOWN_VOCAB", "_DIRECTION_WORDS",
+    "_strict_num", "_exact_frac", "_stored_dict",
+    "_stored_items", "_stored_frame", "_carried_dissent",
+    "_affix_core", "_safe_label", "_invalidate",
+    "_cap_ceiling", "_cap_floor", "_cap_ceiling_exact",
+    "TIER_SPECS", "STOP_EDGE_BUFFER_ATR", "NO_CHASE_ATR",
+    "MARKET_EDGE_MAX_ATR", "SL_BUFFER_ATR", "SL_MIN_ATR",
+    "SL_MAX_ATR", "MINOR_SIZE_MULT", "COMPLEX_SIZE_MULT",
+    "LATE_CONFIRM_SIZE_MULT", "SMT_FAIL_SIZE_MULT",
+    "LIMIT_EXPIRY_H1_BARS", "XAUUSD_OZ_PER_LOT")
+
+
+def _verdict_texts(value, depth=0):
+    """Raw verdict texts from nested/generator/set wrappers
+    (geo12b), bounded; dying wrapper reads invalid."""
+    if depth > 4:
+        return []
+    if isinstance(value, str):
+        return [str.__str__(value)]
+    if isinstance(value, dict):
+        snap = _stored_dict(value) or {}
+        out = []
+        for k, v in snap.items():
+            if _affix_core(k) in _VERDICT_CORES:
+                out += _verdict_texts(v, depth + 1)
+            else:
+                out.append(k)
+        return out[:101]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = _stored_items(value) or []
+        out = []
+        for item in items[:101]:
+            out += _verdict_texts(item, depth + 1)
+        return out[:101]
+    if value is not None and not isinstance(
+            value, (bool, int, float, bytes)):
+        try:
+            iterator = iter(value)
+        except Exception:  # noqa: BLE001 - not a wrapper
+            return []
+        out = []
+        for _ in range(101):
+            try:
+                item = next(iterator)
+            except StopIteration:
+                break
+            except Exception:  # noqa: BLE001 - dying wrap
+                out.append("invalid")
+                break
+            out += _verdict_texts(item, depth + 1)
+        return out[:101]
+    return []
+
+
 def _canonical_decision(value) -> str:
     """STATE 4 decision from stored text (geo6b): stored
     "missed" claiming "wait_retracement" via __eq__, and
-    respellings (zero-width/fullwidth/case/padding), bind as
-    the decision they store — never a market plan minted
-    from a do-not-chase verdict."""
-    return _fold_vocab(value)
+    respellings bind as the decision they store — never a
+    market plan minted from a do-not-chase verdict.
+    Generator/set wrappers (geo12b) carry their verdict."""
+    if isinstance(value, str):
+        return _fold_vocab(value)
+    pin = _pin_snapshot(_ENTRY_PINNED)
+    try:
+        texts = _verdict_texts(value)
+    finally:
+        _pin_restore(pin)
+    found = [_fold_vocab(t) for t in texts]
+    for group in (("missed", "stale", "mitigated", "invalid"),
+                  ("wait_retracement", "wait_structure",
+                   "wait_fvg", "complex_pullback")):
+        for item in found:
+            if item in group:
+                return item
+    return found[0] if found else ""
 
 
 def _stored_dict(value) -> dict | None:
@@ -932,6 +1157,13 @@ def _safe_label(value) -> str:
 
     text = str.__str__(value) if isinstance(value, str) \
         else "?"
+    # Honest telemetry labels survive (geo12b).
+    if _re.fullmatch(
+            r"(?i:\s*(session_(?:open|close|high|low|volume|score|label|name|range)|margin_(?:free|used|level|required)|currency_(?:usd|eur|gbp|jpy|code|pair)|"
+            r"pin_bar\w*|token_count|fencing_token|"
+            r"sweep_index|planned_targets|stop_loss|"
+            r"<redacted>)\s*([:=]\s*[\w.+-]+)?\s*)", text):
+        return text[:64]
     if _re.search(
             r"(?i)(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|"
             r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
@@ -945,7 +1177,12 @@ def _safe_label(value) -> str:
             r"credential|authorization|passphrase|passcode|otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
             r"\b(password|passwd|pwd|token|secret|"
             r"api[_-]?key|private[_-]?key|session|cookie|"
-            r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+)", text):
+            r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+|"
+            # Plain-phrase secrets (geo12b) leaked verbatim.
+            r"\b(recovery|seed|secret|pass)\s+phrase\b\s*(is\s+)?\S+|"
+            r"\b(passcode|otp|cvv|cvc|iban|pin)\b\s*(code\s+)?(is\s+|[:=]\s*)?\S+|"
+            r"\b(private|api|secret|access)\s+key\s+(is\s+)?\S+|"
+            r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b)", text):
         return "<redacted>"
     return text[:64]
 
@@ -964,7 +1201,7 @@ def _invalidate(plan: EntryPlan, reason: str, log: str) -> EntryPlan:
     return plan
 
 
-def evaluate_entry(frame_m15, *, confirmation, displacement,
+def _evaluate_entry_impl(frame_m15, *, confirmation, displacement,
                    sweep, direction: int, atr: float,
                    zone=None, opposite_levels=None,
                    dxy_frame=None, silver_frame=None,
@@ -985,6 +1222,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     YELLOW / RED entry-zone tier — size is min(confirm,
     tier); tiering never gates.
     """
+    _pin = _pin_snapshot(_ENTRY_PINNED)
     plan = EntryPlan()
     _atr_dress = _is_dress(atr)
     _breakout_dress = _is_dress(breakout_edge)
@@ -1116,8 +1354,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # Zone side is honest support/resistance vocabulary;
     # only a recognised opposite side dissents there.
     if _zone_s0 is not None:
-        for _k in _DIRECTION_KEYS:
-            if _k not in _zone_s0:
+        for _k in list(_zone_s0):
+            if _affix_core(_k) not in _DIRECTION_CORES:
                 continue
             _zv = _zone_s0.get(_k)
             _zw = {"support": 1, "resistance": -1}.get(
@@ -1129,22 +1367,27 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                     and _zn != 0.0):
                 _dissent = True
     _verdict_raws = [conf_kind_raw]
-    if conf_s is not None:
-        _verdict_raws += [conf_s.get(k) for k in
-                          ("verdict", "status", "state")]
-    if _disp_s0 is not None:
-        _verdict_raws += [_disp_s0.get(k) for k in
-                          ("decision", "verdict", "status",
-                           "state")]
-    if any(_fold_vocab(v) in _protective
-           for v in _verdict_raws if isinstance(v, str)):
+    for _snap_v in (conf_s, _disp_s0):
+        if _snap_v is not None:
+            _verdict_raws += [
+                v for k, v in _snap_v.items()
+                if _affix_core(k) in _VERDICT_CORES
+                and k != "decision" or (
+                    _snap_v is _disp_s0
+                    and _affix_core(k) in _VERDICT_CORES)]
+    _pin_restore(_pin)
+    if any(_fold_vocab(t) in _protective
+           for v in _verdict_raws
+           for t in _verdict_texts(v)):
         _dissent = True
+    _pin_restore(_pin)
     # Sweep synonym anchors snapshot (geo11b).
     _sweep_syn = {}
     if _sweep_s0 is not None:
-        for _k in ("extreme", "low", "high", "sweep"):
-            if _k in _sweep_s0:
-                _sweep_syn[_k] = _strict_num(_sweep_s0.get(_k))
+        for _k, _v in _sweep_s0.items():
+            if _affix_core(_k) in ("extreme", "low", "high",
+                                   "sweep"):
+                _sweep_syn[_k] = _strict_num(_v)
     _breakout_snap = _snap_scalar(breakout_edge) \
         if breakout_edge is not None else None
     _risk_amount_snap = _strict_num(risk_amount)
@@ -1186,6 +1429,22 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 _arrays0["open"], _arrays0["close"]))
             else None)
 
+    # Affix level twins (geo12b): usd_entry=9999 beside the
+    # judged geometry is foreign dissent, never ignored.
+    if _last_close_snap:
+        for _snap_l in (conf_s, _disp_s0, _sweep_s0):
+            if _snap_l is None:
+                continue
+            for _k, _v in _snap_l.items():
+                if _affix_core(_k) in _LEVEL_CORES and \
+                        _affix_core(_k) != "chase_distance":
+                    _lv = _strict_num(_v)
+                    if _lv is None or not (
+                            _last_close_snap * 0.5 <= _lv
+                            <= _last_close_snap * 2.0):
+                        _dissent = True
+    _pin_restore(_pin)
+
     def _plain_frame(frame):
         if frame is None:
             return None
@@ -1209,11 +1468,10 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 if items else v
         if isinstance(v, dict):
             snap = _stored_dict(v) or {}
-            for k in ("price", "level", "entry_price",
-                      "limit_price", "trigger_price",
-                      "retest_level"):
-                if k in snap:
-                    return _unwrap_level(snap[k], depth + 1)
+            for k, item in snap.items():
+                if _affix_core(k) in _LEVEL_CORES or \
+                        _affix_core(k) in ("price", "level"):
+                    return _unwrap_level(item, depth + 1)
         return v
 
     _opp_snap = None
@@ -1234,6 +1492,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 raise TypeError("container dress")
             _opp_snap = []
             for _v in iter(opposite_levels):
+                _pin_restore(_pin)
                 _opp_snap.append(
                     _snap_scalar(_unwrap_level(_v)))
                 if len(_opp_snap) > 10000:
@@ -1289,9 +1548,15 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                                    frozenset)):
                 out += _flatten_flags(
                     _stored_items(item) or [], depth + 1)
+            elif item is not None and not isinstance(
+                    item, (bool, int, float, bytes)):
+                out += _flatten_flags(
+                    _verdict_texts(item), depth + 1)
         return out
 
+    _pin_restore(_pin)
     _flags_flat = _flatten_flags(flags_items)
+    _pin_restore(_pin)
     complex_pullback = flags_truncated or any(
         _fold_vocab(f) == "complex_pullback"
         for f in _flags_flat)
@@ -1348,10 +1613,9 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                                "STATE 5: breakout edge unreadable "
                                "— no entry")
     if fvg and ("top" not in fvg or "bottom" not in fvg) \
-            and set(fvg) & {"high", "low", "upper", "lower",
-                            "mid", "midpoint", "fvg",
-                            "entry_price", "limit_price",
-                            "trigger_price", "retest_level"}:
+            and ({_affix_core(k) for k in fvg} & {
+                "high", "low", "upper", "lower", "mid",
+                "midpoint", "fvg"} | _LEVEL_CORES):
         # Synonym/nested FVG spelling (geo11b) planned a
         # degenerate band at the close and marketed.
         return _invalidate(plan, "corrupt FVG geometry",
@@ -1383,9 +1647,9 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             return _invalidate(plan, "corrupt FVG CE",
                                "STATE 5: FVG CE outside the zone "
                                "— no entry")
-        for _k in ("entry_price", "limit_price",
-                   "trigger_price", "retest_level"):
-            if _k in fvg:
+        for _k in list(fvg):
+            if _affix_core(_k) in _LEVEL_CORES and \
+                    _affix_core(_k) != "chase_distance":
                 _lv = _strict_num(fvg.get(_k))
                 if _lv is None or not fvg_bottom <= _lv \
                         <= fvg_top:
@@ -1831,3 +2095,39 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         + (f"lots {plan.lots}" if plan.lots is not None else "")
         + (f" -> {nested_txt}" if nested_txt else ""))
     return plan
+
+
+def evaluate_entry(frame_m15, *, confirmation, displacement,
+                   sweep, direction: int, atr: float,
+                   zone=None, opposite_levels=None,
+                   dxy_frame=None, silver_frame=None,
+                   m5_frame=None, m1_frame=None,
+                   risk_amount: float | None = None,
+                   breakout_edge: float | None = None,
+                   late_confirm: bool = False,
+                   risk_tier: str | None = None,
+                   equity: float | None = None,
+                   mode: str = "PERCENT",
+                   free_margin: float | None = None,
+                   margin_required: float | None = None,
+                   open_trades: int = 0) -> EntryPlan:
+    """Public STATE 5: globals pinned (geo12b) against
+    callback rebinding mid-judgement."""
+    pin = _pin_snapshot(_ENTRY_PINNED)
+    try:
+        return _evaluate_entry_impl(
+            frame_m15, confirmation=confirmation,
+            displacement=displacement, sweep=sweep,
+            direction=direction, atr=atr, zone=zone,
+            opposite_levels=opposite_levels,
+            dxy_frame=dxy_frame, silver_frame=silver_frame,
+            m5_frame=m5_frame, m1_frame=m1_frame,
+            risk_amount=risk_amount,
+            breakout_edge=breakout_edge,
+            late_confirm=late_confirm, risk_tier=risk_tier,
+            equity=equity, mode=mode,
+            free_margin=free_margin,
+            margin_required=margin_required,
+            open_trades=open_trades)
+    finally:
+        _pin_restore(pin)

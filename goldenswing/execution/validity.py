@@ -150,7 +150,11 @@ _AGE_NAMES = frozenset({
     "holding_time", "wait_time", "duration", "lifetime",
     # Geo11c plain clock spellings argued with force.
     "expiration", "validity_period", "bars_since_entry",
-    "time_since_entry", "minutes_since_placement"})
+    "time_since_entry", "minutes_since_placement",
+    # Geo12c plain clock spellings argued with force.
+    "valid_for_bars", "validity_window", "grace_period",
+    "rest_period", "bars_held", "held_bars", "minutes_held",
+    "setup_maturity", "tenure_bars", "window_bars"})
 # Clock tokens (geo8c): any producer name carrying one as a
 # whole token is the clock voice ("setup_age", "elapsed_bars",
 # "age1" argued with force as fresh producers); a name merely
@@ -165,7 +169,7 @@ _AGE_TOKENS = frozenset({
     "dwell", "survival", "oldness", "senescence",
     "clock", "timer", "deadline", "time", "life",
     "old", "resting", "until", "holding", "expiration",
-    "since"})
+    "since", "held", "maturity", "tenure"})
 # Known vocabulary for leet/encoded respelling folds (geo9c):
 # "4g3"/"YWdl" argued as fresh clock voices, "structur3"
 # voted twice, "a1ive": false restored alive, "b0ttom" hid
@@ -217,6 +221,10 @@ _KNOWN_NAMES = frozenset({
     "invalidation_breached", "expired_at", "setup",
     "geometry", "plan", "trade", "position", "bounds",
     "range", "band", "value", "last",
+    # Geo12c affix/currency twins + phrase vocabulary.
+    "usd_stop", "stop_usd", "invalidation2", "note",
+    "currency_pair", "margin_level", "planned_targets",
+    "token_count", "fencing_token", "sweep_index",
 }) | _AGE_NAMES | _AGE_TOKENS
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
@@ -417,7 +425,8 @@ def _canonical_values(record, name):
     were ignored and the dead marker never capped."""
     return [v for k, v in record.items()
             if _key_text(k) is not None
-            and _canonical_name(_key_text(k)) == name]
+            and _affix_canon(
+                _canonical_name(_key_text(k))) == name]
 
 
 def _pos(v):
@@ -588,6 +597,8 @@ def _canonical_name_plain(v: str) -> str:
               for t in name.split("_")]
     if any(t in _AGE_TOKENS for t in tokens):
         return "age"
+    if _secret_name(name):
+        return "unknown"
     if name in _KNOWN_NAMES:
         return name
     # Plural / reversed respelling of a known word is that
@@ -686,15 +697,33 @@ _SECRET_RE = re.compile(
     # Geo10c compound dress: "password is X" redacted only
     # "password is" and journaled X; session/cookie/Basic/
     # base64/JWT dress journaled whole.
-    r"(?i:api[\s_-]?key|password|passwd|secret|token|"
-    r"bearer|session(?:id)?|cookie|authorization|"
-    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token|"
-    # Geo11c secret synonyms journaled whole.
-    r"passphrase|private[\s_-]?key|seed[\s_-]?phrase|"
-    r"mnemonic|access[\s_-]?key|refresh[\s_-]?token)"
-    r"(?:\s+is|\s*[:=])?\s*\S+"
-    r"|(?i:\b(?:otp|pin|account[\s_-]?number)"
-    r"(?:\s+is|\s*[:=])\s*\S+)"
+    # Geo12c plain-phrase secrets (recovery phrase /
+    # passcode / iban / cvv / otp code ...) journaled whole,
+    # while honest compounds (token_count, fencing_token,
+    # session_london, api_key_count) were redacted: a secret
+    # keyword must stand as its own word, never as part of
+    # an honest snake_case name.
+    r"(?i:(?<![a-z0-9_])(?:recovery|seed|wallet|secret|"
+    r"private)[\s_-]?phrase|(?<![a-z0-9_])mnemonic)"
+    r"(?:\s+is|\s*[:=])?\s+.*"
+    r"|(?i:(?:password|passphrase|passcode|secret|token|"
+    r"api[\s_-]?key|private[\s_-]?key|access[\s_-]?key|"
+    r"session(?:[\s_-]?id)?)[\s_-]+is[\s_-]+\S+)"
+    r"|(?i:(?<![a-z0-9_])(?:api[\s_-]?key|password|passwd|"
+    r"passphrase|passcode|secret|token|bearer|"
+    r"session(?:[\s_-]?id)?|cookie|authorization|"
+    r"client[\s_-]?secret|secret[\s_-]?key|"
+    r"auth[\s_-]?token|private[\s_-]?key|"
+    r"access[\s_-]?key|refresh[\s_-]?token)"
+    r"(?![a-z0-9_]))(?:\s+is\s+|\s*[:=]\s*|\s+)\S+"
+    r"|(?i:(?<![a-z0-9_])(?:otp|totp|2fa|one[\s_-]?time|"
+    r"verification|security|auth|login|backup)"
+    r"(?:[\s_-]?code)?|"
+    r"cvv|cvc|iban|card[\s_-]?number|sort[\s_-]?code|"
+    r"bank[\s_-]?account|routing[\s_-]?number|"
+    r"account[\s_-]?number|pin)(?![a-z0-9_])"
+    r"(?:\s+is\s+|\s*[:=]\s*|\s+)[A-Za-z0-9][A-Za-z0-9-]*"
+    r"(?: [A-Za-z0-9][A-Za-z0-9-]*)*"
     r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{8,})"
     r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
     r"|\b[0-9a-fA-F]{32,}\b"
@@ -718,7 +747,11 @@ _SECRET_TRIGGERS = (
     "bearer", "session", "cookie", "auth", "basic",
     "sk-", "ghp_", "github_pat_", "akia", "xox", "eyj",
     "begin", "passphrase", "private", "seed", "mnemonic",
-    "access", "otp", "pin", "account")
+    "access", "otp", "pin", "account",
+    # Geo12c plain-phrase secret triggers.
+    "recovery", "wallet", "passcode", "iban", "cvv", "cvc",
+    "totp", "2fa", "code", "card", "sort", "bank",
+    "routing", "phrase")
 
 
 #: perf21a: QM re-judges the same constant details every
@@ -787,6 +820,149 @@ def _detail(v) -> str:
         _SECRET_RE.sub("[redacted]", v[:_MAX_DETAIL]))
 
 
+
+# Plain-English phrase dissent (geo12c): "setup is dead" /
+# "invalidation already hit" / "price already went through
+# the stop" / "do not take this" beside a supportive reading
+# argued support.  Negations stand ("invalidation not hit",
+# "setup is still valid"); a bare expiry phrase is clock,
+# never dissent — validity by conviction, never clock.
+_PHRASE_TRIGGERS = frozenset({
+    "dead", "invalid", "invalidated", "hit", "reached",
+    "through", "take", "longer", "breached", "gone", "valid"})
+
+
+def _phrase_dead(text):
+    """Phrase-dissent category or None: "invalidation" /
+    "sl" / "tp" / "dead" / "veto".  Token-sequence match on
+    the canonical spelling, so respellings fold; a negation
+    between subject and verb breaks the sequence and the
+    honest reading stands."""
+    if type(text) is not str:
+        return None
+    raw = text.lower().replace("n't", " not")
+    name = _canonical_name(raw)
+    tokens = name.split("_")
+    if not _PHRASE_TRIGGERS.intersection(tokens):
+        return None
+    joined = "_" + name + "_"
+
+    def _has(*phrases):
+        return any(f"_{phrase}_" in joined
+                   for phrase in phrases)
+
+    if _has("do_not_take", "do_not_trade", "do_not_enter",
+            "never_take", "never_trade", "not_take_this"):
+        return "veto"
+    if _has("no_longer_valid", "no_longer_alive",
+            "not_valid_anymore", "is_not_valid",
+            "not_valid", "setup_is_dead", "trade_is_dead",
+            "thesis_is_dead", "position_is_dead",
+            "setup_dead", "trade_dead", "thesis_is_invalid",
+            "setup_is_invalid", "already_invalidated",
+            "was_invalidated", "has_been_invalidated",
+            "already_breached"):
+        return "dead"
+    # Subject-verb adjacency: "invalidation not hit" and
+    # "target was not reached" never match.
+    for subject, category in (
+            ("invalidation", "invalidation"),
+            ("stop_loss", "sl"), ("stop", "sl"),
+            ("target", "tp"), ("tp", "tp")):
+        for verb in ("hit", "reached", "breached",
+                     "triggered", "taken"):
+            if _has(f"{subject}_{verb}",
+                    f"{subject}_already_{verb}",
+                    f"{subject}_was_{verb}",
+                    f"{subject}_has_been_{verb}",
+                    f"{subject}_is_{verb}",
+                    f"already_{verb}_{subject}",
+                    f"{verb}_{subject}"):
+                return category
+    # "price already went through the stop": a negation
+    # before "through" ("has not gone through") stands.
+    if "through" in tokens:
+        idx = tokens.index("through")
+        before = tokens[:idx]
+        after = tokens[idx + 1:]
+        if not {"not", "never", "no"}.intersection(before) \
+                and {"went", "gone", "passed", "moved",
+                     "closed", "already", "price"} \
+                .intersection(before):
+            for subject, category in (
+                    ("invalidation", "invalidation"),
+                    ("stop", "sl"), ("target", "tp")):
+                if subject in after[:3]:
+                    return category
+    return None
+
+
+def _secret_name(name: str) -> bool:
+    """Secret-shaped producer name (geo12c):
+    "recovery_phrase_is_alpha" / "api_key_is_hunter"
+    journaled the secret as the evidence name.  Honest
+    compounds (token_count, fencing_token, session_london,
+    pin_bar) are names, not secrets."""
+    tokens = name.split("_")
+    pairs = {("recovery", "phrase"), ("seed", "phrase"),
+             ("wallet", "phrase"), ("secret", "phrase"),
+             ("api", "key"), ("private", "key"),
+             ("access", "key"), ("session", "id")}
+    for pair in pairs:
+        for i in range(len(tokens) - 1):
+            if tuple(tokens[i:i + 2]) == pair \
+                    and len(tokens) > 2:
+                return True
+    secret_tokens = {
+        "password", "passphrase", "passcode", "iban",
+        "cvv", "otp", "totp", "mnemonic", "cookie",
+        "bearer"}
+    if "is" in tokens:
+        before = tokens[:tokens.index("is")]
+        if secret_tokens.intersection(before) or \
+                {"token", "secret", "pin"} \
+                .intersection(before):
+            return True
+    return False
+
+
+# Affix/currency twins (geo12c): usd_stop / stop_usd /
+# invalidation2 beside the canonical geometry were ignored
+# whole.  Only currency affixes and a trailing digit on a
+# geometry base fold; honest compounds (margin_level,
+# currency_pair, planned_targets, tp2) never do.
+_AFFIX_BASES = frozenset({
+    "invalidation", "stop_loss", "stop", "target",
+    "price", "level", "entry", "alive", "valid",
+    "still_valid", "is_valid", "zone_bottom", "zone_top",
+    "bottom", "top", "close", "open", "high", "low",
+    "entry_price", "target_price", "stop_price",
+    "invalidation_level", "take_profit", "bid", "ask",
+    "spot", "mid", "market_price", "spot_price",
+    "mid_price", "bid_price", "ask_price"})
+
+
+def _affix_canon(name):
+    if type(name) is not str:
+        return name
+    cand = name
+    for _ in range(3):
+        stripped = cand
+        for pre in ("usd_", "dollar_", "dollars_"):
+            stripped = stripped.removeprefix(pre)
+        for suf in ("_usd", "_dollar", "_dollars"):
+            stripped = stripped.removesuffix(suf)
+        m = re.fullmatch(r"(.+?)([0-9]+)", stripped)
+        if m and m.group(1) in _AFFIX_BASES:
+            stripped = m.group(1)
+        if stripped == cand:
+            break
+        cand = stripped
+    if cand != name and cand in _AFFIX_BASES:
+        return cand
+    return name
+
+
 def _evidence_items(evidence) -> list:
     """Evidence as a bounded list.  A generator is a real
     snapshot shape — silently dropping it kept a setup alive
@@ -795,103 +971,139 @@ def _evidence_items(evidence) -> list:
     old ``list(evidence)[:10000]`` drained an endless stream
     before slicing), and a stream that dies mid-snapshot
     keeps the readings it already yielded — a yielded
-    breach fact is not un-yielded by the crash after it."""
+    breach fact is not un-yielded by the crash after it.
+
+    Geo11c/12c: dissent wrapped in a dict, nested list, set
+    or generator beside list support ([support, gen(kill)])
+    was dropped whole.  Flatten every container shape
+    bounded, stored payloads only, copies at yield."""
     if isinstance(evidence, (str, bytes)) \
             or evidence is None:
         return []
-    # Dict / nested containers (geo11c): a kill reading
-    # wrapped in {"structure": kill} or [[kill]] was
-    # dropped whole and the setup stayed alive.  Flatten
-    # bounded, stored payloads only.
-    if isinstance(evidence, dict) or (
-            isinstance(evidence, (list, tuple, set, frozenset))
-            and any(isinstance(x, (dict, list, tuple, set,
-                                   frozenset))
-                    for x in (
-                        _stored_seq(evidence, 10001)
-                        if isinstance(evidence, (list, tuple))
-                        else list(evidence)[:10001]))):
-        flat = []
-        stack = [evidence]
-        seen_depth = 0
-        while stack and len(flat) <= _MAX_EVIDENCE:
-            seen_depth += 1
-            if seen_depth > 100000:
-                break
-            item = stack.pop()
-            if isinstance(item, Evidence):
-                flat.append(_copy_evidence(item))
-            elif isinstance(item, dict):
-                stack.extend(
-                    v for _k, v in _stored_items(item, 10000))
-            elif isinstance(item, (list, tuple)):
-                stored = _stored_seq(item, _MAX_EVIDENCE + 1)
-                if stored is not None:
-                    if len(stored) > _MAX_EVIDENCE:
-                        flat.append(Evidence(
-                            "evidence_overflow", -1.0,
-                            "evidence snapshot overflow — "
-                            "dissent cannot be truncated",
-                            force=-4.0))
-                    stack.extend(reversed(
-                        stored[:_MAX_EVIDENCE]))
-            elif isinstance(item, (set, frozenset)):
-                get = set.__iter__ if isinstance(item, set) \
-                    else frozenset.__iter__
-                stack.extend(list(get(item))[:10000])
+    flat: list = []
+    overflow = False
+    _copy = _copy_evidence
+    _Evidence = Evidence
+    _items_of = _stored_items
+    _seq_of = _stored_seq
+    # Stack of items to visit, in order (reversed pushes).
+    stack = [evidence]
+    steps = 0
+    while stack:
+        steps += 1
+        if steps > 200000:
+            overflow = True
+            break
+        item = stack.pop()
+        if isinstance(item, Evidence):
+            flat.append(_copy(item))
+        elif isinstance(item, dict):
+            stack.extend(
+                v for _k, v in reversed(
+                    _items_of(item, 10000)))
+        elif isinstance(item, (list, tuple)):
+            stored = _seq_of(item, _MAX_EVIDENCE + 1)
+            if stored is None:
+                continue
+            if len(stored) > _MAX_EVIDENCE:
+                overflow = True
+            stack.extend(reversed(stored[:_MAX_EVIDENCE]))
+        elif isinstance(item, (set, frozenset)):
+            get = set.__iter__ if isinstance(item, set) \
+                else frozenset.__iter__
+            stack.extend(list(get(item))[:10000])
+        elif isinstance(item, (str, bytes)) or item is None:
+            if item is not evidence:
+                flat.append(item)
+        elif hasattr(item, "__next__") or \
+                hasattr(item, "__iter__"):
+            # Generator/iterable container: consume bounded,
+            # copy at yield (a generator mutating the reading
+            # it just yielded flipped a kill to support).
+            yielded = []
+            try:
+                for sub in item:
+                    yielded.append(
+                        _copy(sub)
+                        if isinstance(sub, Evidence) else sub)
+                    if len(yielded) >= _MAX_EVIDENCE:
+                        # Bounded consumption pin: never
+                        # pull item 10001 from the stream.
+                        overflow = True
+                        break
+            except Exception:  # noqa: BLE001,S110 — broken
+                pass  # stream: keep what it yielded
+            stack.extend(reversed(yielded))
+        else:
+            flat.append(item)
         if len(flat) > _MAX_EVIDENCE:
-            flat.append(Evidence(
-                "evidence_overflow", -1.0,
-                "evidence snapshot overflow — dissent "
-                "cannot be truncated", force=-4.0))
-        return flat
-    stored = _stored_seq(evidence, _MAX_EVIDENCE + 1)
-    if stored is not None:
-        # Copies (geo9c): the caller's Evidence object forged
-        # after the snapshot must not rewrite the reading.
-        items = [_copy_evidence(x) if isinstance(x, Evidence)
-                 else x for x in stored[:_MAX_EVIDENCE]]
-        if len(stored) > _MAX_EVIDENCE:
-            # Never truncate (geo10c: the breach at position
-            # 10001 was silently dropped).  Overflow is a
-            # corrupt snapshot and argues dead.
-            items.append(Evidence(
-                "evidence_overflow", -1.0,
-                "evidence snapshot overflow — dissent "
-                "cannot be truncated", force=-4.0))
-        return items
-    out = []
-    try:
-        for item in evidence:
-            # Copy AT YIELD (geo9c): a generator mutating the
-            # reading it just yielded flipped a kill to support
-            # before the judge read the collected list.
-            out.append(_copy_evidence(item)
-                       if isinstance(item, Evidence) else item)
-            if len(out) >= _MAX_EVIDENCE:
-                # At the cap completeness cannot be proven
-                # without consuming past it (bounded
-                # consumption pin) — fail closed.
-                out.append(Evidence(
-                    "evidence_overflow", -1.0,
-                    "evidence stream overflow — dissent "
-                    "cannot be truncated", force=-4.0))
-                break
-    except Exception:  # noqa: BLE001 — broken stream: keep
-        return out      # what it yielded, never crash
-    return out
+            overflow = True
+            break
+    if overflow:
+        # Never truncate: dissent past the cap is a corrupt
+        # snapshot and argues dead.
+        flat = flat[:_MAX_EVIDENCE]
+        flat.append(_Evidence(
+            "evidence_overflow", -1.0,
+            "evidence snapshot overflow — dissent "
+            "cannot be truncated", force=-4.0))
+    return flat
 
 
 _FROZEN_GLOBALS = (
-    "_KILL_CONVICTION", "_DECAY", "_GAIN", "_WEIGHT_MIN",
-    "_WEIGHT_MAX", "_LEARN_LR", "_FORCE_MAX",
-    "_POS_MOVE_MAX", "_LOG_ODDS_MAX", "_MAX_EVIDENCE",
-    "_MAX_BARS", "_MAX_NAME", "_MAX_DETAIL", "_AGE_NAMES",
-    "_AGE_TOKENS", "_KNOWN_NAMES", "_LEET", "_ROT13",
-    "_CONFUSABLES", "_SECRET_RE", "_DEFAULT_WEIGHTS",
-    "_PRODUCERS", "_CTX_KEYS", "_FRAME_COLS",
-    "_CLOCK_ALIASES", "_COL_ALIASES", "DEFAULT_WEIGHTS",
-    "_CTX_SYNONYMS", "_ZONE_SYNONYMS")
+    "_KILL_CONVICTION", "KILL_CONVICTION", "_DECAY", "DECAY",
+    "_GAIN", "GAIN", "_WEIGHT_MIN", "WEIGHT_MIN",
+    "_WEIGHT_MAX", "WEIGHT_MAX", "_LEARN_LR", "LEARN_LR",
+    "_FORCE_MAX", "FORCE_MAX", "_POS_MOVE_MAX",
+    "POS_MOVE_MAX", "_LOG_ODDS_MAX", "LOG_ODDS_MAX",
+    "_MAX_EVIDENCE", "_MAX_BARS", "_MAX_NAME", "_MAX_DETAIL",
+    "_AGE_NAMES", "_AGE_TOKENS", "_KNOWN_NAMES", "_LEET",
+    "_ROT13", "_CONFUSABLES", "_SECRET_RE",
+    "_SECRET_TRIGGERS", "_SECRET_FREE_CACHE",
+    "_SECRET_FREE_CACHE_MAX", "_SNAKE_NAME_RE",
+    "_PHRASE_TRIGGERS", "_AFFIX_BASES", "_DEFAULT_WEIGHTS",
+    "DEFAULT_WEIGHTS", "_SOUND_NAMES", "_PRODUCERS",
+    "_SHIPPED_PRODUCERS", "_CTX_KEYS", "_FRAME_COLS",
+    "_CLOCK_ALIASES", "_COL_ALIASES", "_CTX_SYNONYMS",
+    "_ZONE_SYNONYMS", "_CORRUPT_RECORD", "_NOT_PLAIN",
+    "_WMAP_CACHE", "_WMAP_CACHE_MAX",
+    # Helpers/classes/modules a callback rebinding
+    # mid-judgement resurrected a dead setup (geo12c:
+    # a ctx generator rebinding _pos, a producer rebinding
+    # _SECRET_TRIGGERS/_SOUND_NAMES, an evidence generator
+    # rebinding _sigmoid/_sound_evidence).
+    "_leet_variants", "_fin", "_dress_num", "_stored_items",
+    "_stored_seq", "_real_fields", "_load_record",
+    "_canonical_values", "_pos", "_clean_text",
+    "_canonical_name", "_decoded_known", "_singular",
+    "_canonical_name_plain", "_canonical_name_slow",
+    "_weight_key", "_secret_free", "_secret_free_uncached",
+    "_clean_identity", "_detail", "_phrase_dead",
+    "_secret_name", "_affix_canon", "_evidence_items",
+    "_dir", "_count", "_atr", "_scaled", "_prior",
+    "_sigmoid", "_logit", "_evidence_fields_sound",
+    "Evidence", "_sound_evidence", "EvidenceWeights",
+    "_copy_evidence", "_copy_plain", "ValidityState",
+    "_sound_movers", "Verdict", "_copy_plain_exact",
+    "_evidence_copy", "_wmap_cached", "_wmap_store",
+    "_rejudge_exact", "rejudge", "register_producer",
+    "_copy_ctx_value", "_ctx_snapshot", "_registry",
+    "producers", "_key_text", "_clock_name", "_col_name",
+    "_stored_namespace", "_verdict_dead", "_canonical_ctx",
+    "_geometry_kill", "_zone_bounds_dress", "_dress_breach",
+    "_zone_corrupt", "_unwrap_zone", "_zone_bounds",
+    "gather_evidence", "_gather_evidence",
+    "_rejudge_slow", "_arr", "_frame_arrays", "_frames",
+    "_entry_tf", "_entry_arrays", "_entry_last_close",
+    "_kind", "_ema", "_bias_alignment", "_structure",
+    "_opposing_displacement", "_invalidation_breach",
+    "_level_integrity", "_zone_consumption",
+    "_distance_approach", "_session", "_volatility",
+    "_rescore", "_regime", "_absorption",
+    "_candle_patterns", "_age",
+    "base64", "json", "math", "re", "unicodedata",
+    "dataclass", "field", "Decimal", "Fraction",
+    "lru_cache", "islice", "MappingProxyType")
 
 
 class _FrozenConstants:
@@ -912,6 +1124,8 @@ class _FrozenConstants:
                     value = dict(value)
                 elif isinstance(value, list):
                     value = list(value)
+                elif isinstance(value, (set, frozenset)):
+                    value = type(value)(value)
                 self._saved[name] = value
         return self
 
@@ -948,7 +1162,12 @@ def _count(v):
         v = int(v.item())
     else:
         return None
-    return v if 0 <= v <= 10 ** 9 else None
+    # Huge-int count (geo12c): touches/bars_in_zone at
+    # 10**400 abstained the dissent instead of saturating
+    # it; a count past the cap is the cap, never absent.
+    if v < 0:
+        return None
+    return min(v, 10 ** 9)
 
 
 def _atr(ctx):
@@ -1008,6 +1227,8 @@ def _evidence_fields_sound(name, value, detail, force) -> bool:
     # memo and ascii-clean verdict read inline (identical
     # predicates — _secret_free/_clean_identity remain the
     # authority on a cache miss / non-ascii detail).
+    if type(detail) is str and _phrase_dead(detail):
+        return False
     if type(name) is not str or name not in _SOUND_NAMES \
             or type(value) is not float \
             or not -1.0 <= value <= 1.0 \
@@ -1108,7 +1329,13 @@ class Evidence:
             if f is not None else 0.0)
 
 
-def _sound_evidence(ev) -> Evidence:
+def _sound_evidence(ev, _Evidence=Evidence,
+                    _fields_sound=_evidence_fields_sound,
+                    _phrase=_phrase_dead,
+                    _canon=_canonical_name,
+                    _secret=_SECRET_RE,
+                    _clean=_clean_text,
+                    _real=_real_fields) -> Evidence:
     """Revalidate an Evidence at the judging boundary: the
     frozen dataclass can be forged after construction
     (``object.__setattr__`` NaN value / inf force pinned
@@ -1116,27 +1343,36 @@ def _sound_evidence(ev) -> Evidence:
     properties.  A sound reading passes through identical
     (identity preserved); anything else is rebuilt from its
     stored fields through the validating constructor."""
-    if type(ev) is Evidence and _evidence_fields_sound(
+    if type(ev) is _Evidence and _fields_sound(
             ev.name, ev.value, ev.detail, ev.force):
         return ev
-    if type(ev) is Evidence \
+    if type(ev) is _Evidence \
+            and not _phrase(ev.detail) \
             and type(ev.name) is str \
-            and ev.name == _canonical_name(ev.name) \
+            and ev.name == _canon(ev.name) \
             and type(ev.detail) is str \
             and len(ev.detail) <= _MAX_DETAIL \
-            and not _SECRET_RE.search(ev.detail) \
-            and ev.detail == _clean_text(ev.detail) \
-            and ev.name == _clean_text(ev.name) \
+            and not _secret.search(ev.detail) \
+            and ev.detail == _clean(ev.detail) \
+            and ev.name == _clean(ev.name) \
             and type(ev.value) is float \
             and -1.0 <= ev.value <= 1.0 \
             and type(ev.force) is float \
             and -_FORCE_MAX <= ev.force <= _FORCE_MAX \
             and not (ev.name == "age" and (ev.value or ev.force)):
         return ev
-    fields = _real_fields(ev, Evidence)
+    fields = _real(ev, _Evidence)
     if fields is None:
-        return Evidence("unknown", 0.0)
-    return Evidence(fields.get("name"), fields.get("value"),
+        return _Evidence("unknown", 0.0)
+    # Phrase dissent in the detail (geo12c): a supportive
+    # reading journaling "setup is dead" is the dead fact,
+    # not support.
+    if _phrase(fields.get("detail")):
+        return _Evidence(
+            "invalidation_breach", -1.0,
+            "plain-English phrase dissent in evidence "
+            "detail", force=-4.0)
+    return _Evidence(fields.get("name"), fields.get("value"),
                     fields.get("detail"), fields.get("force"))
 
 
@@ -1392,13 +1628,14 @@ class EvidenceWeights:
         return cls(weights=w,
                    outcomes=min(outcomes) if outcomes else 0)
 
-def _copy_evidence(ev) -> Evidence:
+def _copy_evidence(ev, _sound=_sound_evidence,
+                   _Evidence=Evidence) -> Evidence:
     """A fresh Evidence with the sound fields: state/verdict
     must not alias the caller's object, which can be forged
     after the judgment (object.__setattr__ value/force)."""
-    sound = _sound_evidence(ev)
-    return Evidence(sound.name, sound.value, sound.detail,
-                    sound.force)
+    sound = _sound(ev)
+    return _Evidence(sound.name, sound.value, sound.detail,
+                     sound.force)
 
 
 def _copy_plain(v, depth: int = 0):
@@ -1419,7 +1656,10 @@ def _copy_plain(v, depth: int = 0):
     if isinstance(v, str):
         return _clean_text(str.__str__(v))
     if isinstance(v, int):
-        return int.__int__(v)
+        # Huge-int journal value (geo12c) crashes strict
+        # encoders downstream; bounded or absent.
+        iv = int.__int__(v)
+        return iv if abs(iv) <= 10 ** 18 else None
     if type(v) is float:
         return v if math.isfinite(v) else None
     return None
@@ -1477,6 +1717,12 @@ class ValidityState:
             return
         self.prior = _prior(self.prior)
         lo = _fin(self.log_odds)
+        if lo is None and isinstance(self.log_odds, int) \
+                and not isinstance(self.log_odds, bool):
+            # Huge-int log-odds (geo12c): -10**400 overflowed
+            # _fin and the dead state restored at the prior.
+            lo = (_LOG_ODDS_MAX if int.__int__(self.log_odds)
+                  > 0 else -_LOG_ODDS_MAX)
         self.log_odds = (
             max(-_LOG_ODDS_MAX, min(_LOG_ODDS_MAX, lo))
             if lo is not None else _logit(self.prior))
@@ -1531,6 +1777,11 @@ class ValidityState:
 
     @classmethod
     def from_dict(cls, d) -> ValidityState:
+        with _FrozenConstants():
+            return cls._from_dict_record(d)
+
+    @classmethod
+    def _from_dict_record(cls, d) -> ValidityState:
         """Restore a persisted record, fail-closed.
 
         The record's own conviction/alive are part of the
@@ -1644,6 +1895,8 @@ class ValidityState:
                 return True
             if type(v) in (int, float) and v == 0:
                 return True
+            if _phrase_dead(v):
+                return True
             if isinstance(v, str) and _canonical_name(v) in (
                     "false", "no", "dead", "off", "killed",
                     "inactive", "closed", "0", "deceased",
@@ -1673,6 +1926,11 @@ class ValidityState:
                       "still_valid", "is_valid", "validity")
         if any(_dead_marker(v) for key in _dead_keys
                for v in _canonical_values(record, key)):
+            caps.append(_logit(_KILL_CONVICTION) - 0.01)
+        # Phrase dissent under any record key (geo12c):
+        # {"note": "setup is dead"} restored alive.  A bare
+        # expiry phrase is clock and never caps.
+        if any(_phrase_dead(v) for v in record.values()):
             caps.append(_logit(_KILL_CONVICTION) - 0.01)
         # Nested wrapper verdicts (geo11c): setup/state/
         # verdict={"alive": false} restored alive.  A bare
@@ -2200,6 +2458,11 @@ def rejudge(state: ValidityState, evidence: list,
     exact = _rejudge_exact(state, evidence, weights)
     if exact is not None:
         return exact
+    with _FrozenConstants():
+        return _rejudge_slow(state, evidence, weights)
+
+
+def _rejudge_slow(state, evidence, weights):
     # One producer, one voice: duplicate readings of the same
     # name (producer + caller extra, double gather) average
     # into a single reading instead of amplifying.
@@ -2553,7 +2816,7 @@ def _col_name(k):
     text = _key_text(k)
     if text is None:
         return None
-    name = _canonical_name(text)
+    name = _affix_canon(_canonical_name(text))
     return _COL_ALIASES.get(name, name)
 
 
@@ -2590,6 +2853,10 @@ def _verdict_dead(key, v) -> bool:
     expired=true / breached=true in ctx argued nothing.
     A bare expiry timestamp is not a verdict — age weight
     is exactly 0 and expiry alone never kills."""
+    # Phrase dissent under any key (geo12c).
+    if _phrase_dead(v):
+        return True
+    key = _affix_canon(key)
     if key in ("still_valid", "is_valid", "valid",
                "alive", "is_alive", "living", "active"):
         if v is False or (type(v) in (int, float)
@@ -2639,6 +2906,14 @@ def _canonical_ctx(ctx):
         text = _key_text(k)
         canon = _canonical_name(text) if text is not None \
             else None
+        # Phrase key asserted true (geo12c):
+        # {"setup is dead": True} argued nothing; asserted
+        # false is the negation and stands.
+        if canon is not None and _phrase_dead(canon) \
+                and (v is True or (type(v) in (int, float)
+                                   and v == 1)):
+            corrupt = True
+        canon = _affix_canon(canon)
         canon = _CTX_SYNONYMS.get(canon, canon)
         if canon in _CTX_KEYS:
             _put(out, canon, v)
@@ -2661,6 +2936,7 @@ def _canonical_ctx(ctx):
             canon = _canonical_name(text)
             if _verdict_dead(canon, v):
                 corrupt = True
+            canon = _affix_canon(canon)
             canon = _CTX_SYNONYMS.get(canon, canon)
             if canon in _CTX_KEYS:
                 _put(out, canon, v)
@@ -2679,7 +2955,7 @@ def _canonical_ctx(ctx):
                 text = _key_text(k)
                 if text is None:
                     continue
-                canon = _canonical_name(text)
+                canon = _affix_canon(_canonical_name(text))
                 canon = _CTX_SYNONYMS.get(canon, canon)
                 if canon in ("value", "price", "level",
                              "last", "current", _key):
@@ -2696,9 +2972,11 @@ def _canonical_ctx(ctx):
     # Keys may have been stored under original spelling.
     for _k in list(out):
         _t = _key_text(_k)
-        if _t is not None and _canonical_name(_t) in (
+        if _t is not None and _affix_canon(
+                _canonical_name(_t)) in (
                 "zone_bottom", "zone_top"):
-            if _canonical_name(_t) == "zone_bottom":
+            if _affix_canon(
+                    _canonical_name(_t)) == "zone_bottom":
                 _zb = out.pop(_k)
             else:
                 _zt = out.pop(_k)
@@ -2722,7 +3000,7 @@ def _canonical_ctx(ctx):
         _t = _key_text(_k)
         if _t is None:
             continue
-        _canon = _canonical_name(_t)
+        _canon = _affix_canon(_canonical_name(_t))
         if _canon in ("market_price", "spot_price",
                       "mid_price", "bid", "ask",
                       "bid_price", "ask_price", "spot",
@@ -2907,8 +3185,8 @@ def _zone_bounds_dress(zone):
             text = _key_text(k)
             if text is not None:
                 name = _ZONE_SYNONYMS.get(
-                    _canonical_name(text),
-                    _canonical_name(text))
+                    _affix_canon(_canonical_name(text)),
+                    _affix_canon(_canonical_name(text)))
                 vals[name] = v
         raw = (vals.get("bottom"), vals.get("top"))
     else:
@@ -2916,12 +3194,25 @@ def _zone_bounds_dress(zone):
         raw = tuple(stored) if stored is not None \
             and len(stored) == 2 else (None, None)
     out = []
-    for v in raw:
+    for i, v in enumerate(raw):
         f = _pos(v)
         if f is None:
             dress = _dress_num(v)
             f = dress if dress is not None and dress > 0 \
                 else None
+        # Exact hair (geo12c): a Decimal far edge a hair
+        # past its float rounding hid the penetration.
+        if f is not None and type(v) in (Decimal, Fraction):
+            try:
+                exact = Fraction(v)
+            except (ValueError, OverflowError):
+                exact = None
+            if exact is not None and i == 0 \
+                    and exact > Fraction(f):
+                f = math.nextafter(f, math.inf)
+            elif exact is not None and i == 1 \
+                    and exact < Fraction(f):
+                f = math.nextafter(f, -math.inf)
         out.append(f)
     return out[0], out[1]
 
@@ -2935,6 +3226,34 @@ def _dress_breach(ctx):
     if d is None:
         return None
     price_raw, inv_raw = ctx.get("price"), ctx.get("invalidation")
+    # Exact hair (geo12c): Decimal/Fraction price a hair
+    # through invalidation rounded onto it in float and
+    # abstained; exactly-at is not through and stands.
+    if type(price_raw) in (Decimal, Fraction) or \
+            type(inv_raw) in (Decimal, Fraction):
+        def _exact(v):
+            if type(v) in (Decimal, Fraction):
+                try:
+                    return Fraction(v)
+                except (ValueError, OverflowError):
+                    return None
+            f = _pos(v)
+            return Fraction(f) if f is not None else None
+
+        exact_price, exact_inv = _exact(price_raw), \
+            _exact(inv_raw)
+        if exact_price is not None and exact_inv is not None \
+                and exact_price > 0 and exact_inv > 0:
+            level = _pos(ctx.get("level"))
+            if level is not None and \
+                    (Fraction(level) - exact_inv) * d <= 0:
+                return None
+            if (exact_inv - exact_price) * d > 0:
+                return Evidence(
+                    "invalidation_breach", -1.0,
+                    "close through invalidation "
+                    "(exact dress read)", force=-4.0)
+            return None
     price, inv = _pos(price_raw), _pos(inv_raw)
     dress = False
     if price is None:
@@ -2971,7 +3290,8 @@ def _zone_corrupt(zone) -> bool:
         if text is None:
             continue
         name = _ZONE_SYNONYMS.get(
-            _canonical_name(text), _canonical_name(text))
+            _affix_canon(_canonical_name(text)),
+            _affix_canon(_canonical_name(text)))
         if name in ("bottom", "top"):
             if name in seen and seen[name] is not v:
                 try:
@@ -2996,7 +3316,8 @@ def _unwrap_zone(zone, depth=0):
         for k, v in _stored_items(sub, 10000):
             text = _key_text(k)
             if text is not None:
-                vals[_canonical_name(text)] = v
+                vals[_affix_canon(
+                    _canonical_name(text))] = v
         if not any(_ZONE_SYNONYMS.get(k, k) in
                    ("bottom", "top") for k in vals):
             for key in ("zone", "bounds", "range", "band"):
@@ -3027,8 +3348,8 @@ def _zone_bounds(zone):
             text = _key_text(k)
             if text is not None:
                 name = _ZONE_SYNONYMS.get(
-                    _canonical_name(text),
-                    _canonical_name(text))
+                    _affix_canon(_canonical_name(text)),
+                    _affix_canon(_canonical_name(text)))
                 vals[name] = v
         return _pos(vals.get("bottom")), _pos(vals.get("top"))
     stored = _stored_seq(zone, 4)
@@ -3040,7 +3361,14 @@ def _zone_bounds(zone):
 def gather_evidence(ctx: dict) -> list:
     """Every registered producer reads the current context.
     A producer that crashes abstains — a failed read is not
-    evidence against the setup."""
+    evidence against the setup.  The whole judgement runs
+    under frozen globals (geo12c): a callback rebinding a
+    helper/constant mid-gather is restored, never obeyed."""
+    with _FrozenConstants():
+        return _gather_evidence(ctx)
+
+
+def _gather_evidence(ctx: dict) -> list:
     if not isinstance(ctx, dict):
         # Namespace ctx (geo11c): stored fields are the
         # context; a lying getter never runs.
