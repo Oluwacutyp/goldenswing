@@ -85,6 +85,9 @@ def _restored_spike(p) -> dict | None:
     restored verbatim bricked live."""
     if not isinstance(p, dict):
         return None
+    from .signal_sanity import facts_keys_ok
+    if not facts_keys_ok(p, ("direction", "spike_idx", "extreme", "mid", "expiry")):
+        return None  # contradictory twin fact (round12)
     d = direction_of(p.get("direction"))
     extreme, mid = fin_pos(p.get("extreme")), fin_pos(p.get("mid"))
     spike = bar_index(p.get("spike_idx"))

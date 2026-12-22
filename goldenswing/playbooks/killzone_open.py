@@ -113,12 +113,13 @@ from .common import (FLOOR_MIN_INVALIDATION_ATR, MAX_HOLD_BARS,
                      STOP_BUFFER_ATR, TARGET_R, confirmed_swings,
                      SPREAD, floor_aware_invalidation, simulate_exit)
 from ..live.atr import FrameAtr
-from .live_band import facts_secret_free
 from .signal_sanity import (
     bar_index, context_of, facts_keys_ok, facts_match_signal, fin,
     fin_pos, geometry_facts_ok, instrument_ok, signal_sane,
     snapshot_signal)
-from .sweep_reversal import strict_band_ok
+from .live_band import frame_spacing_ok
+from .sweep_reversal import (
+    facts_bound_r12, facts_clean_r12, strict_band_ok)
 
 import math
 
@@ -140,7 +141,10 @@ def _fin(x) -> float | None:
     exact producer scalar types are numbers here."""
     if type(x) not in _EXACT_NUMBERS:
         return None
-    v = float(x)
+    try:
+        v = float(x)
+    except OverflowError:  # huge int is absent (round12)
+        return None
     return v if math.isfinite(v) else None
 
 
@@ -293,7 +297,7 @@ def declare_nina_ladder(*, entry: float, stop: float, direction: int,
         return LadderDeclaration(None, None, None, [])
     entry, stop = entry_f, stop_f
     risk = (entry - stop) * direction
-    if risk <= entry * 1e-9 or risk > entry * 0.05:
+    if risk < entry * 1e-5 or risk > entry * 0.05:
         return LadderDeclaration(None, None, None, [])
     if type(levels_ahead) not in (list, tuple) \
             or len(levels_ahead) > 1000:
@@ -367,13 +371,13 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
             or not isinstance(start_idx, (int, np.integer)) \
             or isinstance(max_hold, bool) \
             or not isinstance(max_hold, (int, np.integer)) \
-            or max_hold < 1 or start_idx < 0:
+            or not 1 <= max_hold <= 100000 \
+            or not 0 <= start_idx <= 10000000:
         return None
     entry, stop, invalidation = _fin(entry), _fin(stop), \
         _fin(invalidation)
     risk = (entry - stop) * direction
-    if risk <= max(1e-7, abs(entry) * 1e-10) \
-            or risk > entry * 0.05 \
+    if risk < entry * 1e-5 or risk > entry * 0.05 \
             or (entry - invalidation) * direction <= 0:
         return None
     # Legs strict (geo4): a declared tp1/tp2 leg that is corrupt,
@@ -393,7 +397,7 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
     for leg in raw_legs:
         if type(leg) is not dict or not facts_keys_ok(
                 leg, ("role", "price", "fraction")) \
-                or not facts_secret_free(leg):
+                or not facts_clean_r12(leg):
             return None
         role = leg.get("role")
         if role == "runner":
@@ -407,7 +411,7 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
         price, frac = _fin(leg.get("price")), _fin(leg.get("fraction"))
         if price is None or price <= 0 or frac is None \
                 or not 0 < frac <= 1 \
-                or (price - entry) * direction <= 0:
+                or (price - entry) * direction < entry * 1e-5:
             return None
         legs.append({"role": role, "price": price, "fraction": frac})
     legs.sort(key=lambda leg: (leg["price"] - entry) * direction)
@@ -512,7 +516,8 @@ def absorption_read(o, h, l, c, v, t: int, level: float,
     close_f = _fin(c[t])
     if level_f is None or close_f is None \
             or not close_f * 0.5 <= level_f <= close_f * 2.0 \
-            or a is None or a <= 0 or a > close_f * 0.05:
+            or a is None or a < close_f * 1e-5 \
+            or a > close_f * 0.05:
         # A foreign level / forged ATR scale is no absorption
         # read at this level (round10).
         return unavailable
@@ -535,6 +540,11 @@ def absorption_read(o, h, l, c, v, t: int, level: float,
             med = float(np.median(vols))
             if med > 0:
                 volume_ratio = vt / med
+    if not (math.isfinite(rejection) and math.isfinite(body)
+            and abs(rejection) <= 100.0 and abs(body) <= 100.0) \
+            or (volume_ratio is not None
+                and not 0.0 <= volume_ratio <= 10000.0):
+        return unavailable
     if volume_ratio is None:
         return {"volume_ratio": None, "rejection_atr": rejection,
                 "body_atr": body, "score": None,
@@ -551,6 +561,104 @@ def absorption_read(o, h, l, c, v, t: int, level: float,
 
 
 
+def nested_facts_ok(c, d, entry, stop, target=None) -> bool:
+    """Ladder/absorption/floor-repair nested facts describe
+    this trade (round12): a forged ladder at price 1.0 or an
+    absorption read of 1e9 ATR beside honest geometry is a
+    second, contradictory setup in the journal."""
+    if type(c) is not dict or d not in (1, -1) \
+            or entry is None or stop is None:
+        return False
+    risk = (entry - stop) * d
+    if not entry * 1e-5 <= risk <= entry * 0.05:
+        return False
+    ladder = c.get("ladder")
+    if ladder is not None:
+        if type(ladder) is not dict or not set(ladder) <= {
+                "tp1", "tp2", "runner", "legs", "fractions"}:
+            return False
+        legs = ladder.get("legs")
+        if type(legs) not in (list, tuple) or len(legs) > 3 \
+                or ladder.get("fractions") not in (
+                    [0.5, 0.25, 0.25], (0.5, 0.25, 0.25)):
+            return False
+        seen = {}
+        for leg in legs:
+            if type(leg) is not dict or not set(leg) <= {
+                    "role", "price", "fraction", "r_multiple",
+                    "source"}:
+                return False
+            role = leg.get("role")
+            price, frac = _fin(leg.get("price")), _fin(
+                leg.get("fraction"))
+            mult = _fin(leg.get("r_multiple"))
+            if role not in ("tp1", "tp2", "runner") \
+                    or role in seen or price is None \
+                    or frac is None or mult is None \
+                    or not 0 < frac <= 1 \
+                    or (price - entry) * d < entry * 1e-5 \
+                    or not entry * 0.5 <= price <= entry * 2.0 \
+                    or abs(mult - (price - entry) * d / risk) \
+                    > 0.01:
+                return False
+            seen[role] = price
+        for role in ("tp1", "tp2", "runner"):
+            value = ladder.get(role)
+            if value is None:
+                if role in seen:
+                    return False
+            elif _fin(value) is None or seen.get(role) != _fin(
+                    value):
+                return False
+        ordered = [seen[r] for r in ("tp1", "tp2", "runner")
+                   if r in seen]
+        if ordered != sorted(ordered, reverse=d < 0):
+            return False
+    absorption = c.get("absorption")
+    if absorption is not None:
+        if type(absorption) is not dict \
+                or not set(absorption) <= {
+                    "volume_ratio", "rejection_atr", "body_atr",
+                    "score", "read"}:
+            return False
+        vol = absorption.get("volume_ratio")
+        rej = _fin(absorption.get("rejection_atr"))
+        body = _fin(absorption.get("body_atr"))
+        score = absorption.get("score")
+        read = absorption.get("read")
+        if (vol is not None and (_fin(vol) is None
+                or not 0.0 <= _fin(vol) <= 10000.0)) \
+                or rej is None or body is None \
+                or abs(rej) > 100.0 or abs(body) > 100.0 \
+                or score not in (None, 0, 1, 2) \
+                or type(score) is float \
+                or read != {None: "unavailable", 0: "none",
+                            1: "partial", 2: "absorbed"}.get(
+                                score):
+            return False
+    repair = c.get("floor_repair")
+    if repair is not None:
+        if type(repair) is not dict or not set(repair) <= {
+                "invalidation_orig", "invalidation_orig_atr",
+                "invalidation_structural",
+                "invalidation_structural_atr", "source"} \
+                or repair.get("source") != "structural_level":
+            return False
+        orig = _fin(repair.get("invalidation_orig"))
+        structural = _fin(repair.get("invalidation_structural"))
+        if orig is None or structural is None \
+                or not entry * 0.9 <= orig <= entry * 1.1 \
+                or not entry * 0.9 <= structural <= entry * 1.1 \
+                or structural != _fin(c.get("invalidation")):
+            return False
+        for key in ("invalidation_orig_atr",
+                    "invalidation_structural_atr"):
+            value = _fin(repair.get(key))
+            if value is None or not -10.0 <= value <= 10.0:
+                return False
+    return True
+
+
 def _restored_armed(arm, block_session) -> dict | None:
     """A restored armed setup, coherent or absent (geo5c).
 
@@ -564,7 +672,7 @@ def _restored_armed(arm, block_session) -> dict | None:
             "breakout", "pullback"} or not facts_keys_ok(
             arm, ("session", "pre_low", "pre_high", "armed_idx",
                   "breakout", "pullback")) \
-            or not facts_secret_free(arm):
+            or not facts_clean_r12(arm):
         return None
     if arm.get("session") not in OPEN_SESSIONS \
             or arm.get("session") != block_session:
@@ -808,23 +916,28 @@ class _Engine:
         if type(state) is not dict or not facts_keys_ok(
                 state, ("block_session", "block_high", "block_low",
                         "armed", "last_epoch")) \
-                or not facts_secret_free(state):
+                or not facts_clean_r12(state):
             return eng
         sess = state.get("block_session")
         eng.block_session = sess if sess in (
             "asia", "london", "overlap", "newyork", "off") else None
         bh, bl = _fin(state.get("block_high")), _fin(state.get("block_low"))
         if bh is not None and bl is not None and bh > bl > 0 \
-                and bh - bl <= bh * 0.10:
+                and bh <= 1e7 and bh - bl <= bh * 0.10:
             eng.block_high, eng.block_low = bh, bl
-        elif bh is not None and bl is None and bh > 0:
+        elif bh is not None and bl is None and 0 < bh <= 1e7 \
+                and state.get("block_low") in (
+                    None, float("inf")):
             eng.block_high = bh
-        elif bl is not None and bh is None and bl > 0:
+        elif bl is not None and bh is None and 0 < bl <= 1e7 \
+                and state.get("block_high") in (
+                    None, float("-inf")):
             eng.block_low = bl
         # Inverted/zero-width block extremes are absent, never a
         # pre-range waiting to arm.
         le = _fin(state.get("last_epoch"))
-        eng._last_epoch = le if le is not None and le > 0 else None
+        eng._last_epoch = le if le is not None \
+            and 946684800.0 <= le <= 4102444800.0 else None
         arm = state.get("armed")
         eng.armed = _restored_armed(arm, eng.block_session)
         if eng.armed is not None:
@@ -939,16 +1052,18 @@ class KillzoneOpenPlaybook(Playbook):
             raise ValueError(
                 f"killzone_open: exit_mode must be 'control' or "
                 f"'ladder', got {mode!r}")
-        if not _clock_ok(ctx.df):
+        df = getattr(ctx, "df", None)
+        if not _clock_ok(df) or (len(df) >= 2
+                and not frame_spacing_ok(df, 60)):
             return []
-        o, h, l, c = _arrays(ctx.df)
+        o, h, l, c = _arrays(df)
         v = _volumes(ctx.df)
         eng = _Engine()
         out: list[Candidate] = []
         for t in range(len(o)):
             for setup in eng.process(o, h, l, c, t, collect=True,
-                                     ts=ctx.df.index, v=v):
-                sig = _to_signal(setup, ctx.df.index[t],
+                                     ts=df.index, v=v):
+                sig = _to_signal(setup, df.index[t],
                                  exit_mode=mode)
                 if mode == "ladder":
                     lad = LadderDeclaration(
@@ -1020,7 +1135,8 @@ class KillzoneOpenPlaybook(Playbook):
                 or fin(snap["score"]) != SLEEVE_BASE_SCORE:
             return False, "signal is not a killzone_open setup"
         c = context_of(signal, context)
-        if not facts_secret_free(c):
+        if not facts_clean_r12(c) \
+                or not facts_bound_r12(c, snap):
             return False, "setup facts carry a secret label"
         need = ("session", "breakout_idx", "retest_idx", "direction",
                 "pre_low", "pre_high", "entry", "stop",
@@ -1046,16 +1162,16 @@ class KillzoneOpenPlaybook(Playbook):
             return False, "retest must come strictly after breakout"
         if retest - breakout > RETEST_BARS:
             return False, "retest outside the 6-bar validity window"
-        if retest != signal.index:
+        if retest != bar_index(snap["index"]):
             return False, "retest bar != signal bar"
         # Entry IS the broken pre-range edge (geo5c, owner live:
         # SHORT entry 3719.9 vs zone 3667.9-3671.5 was a resting
         # limit dressed as taken).  A far entry rests as a named
         # limit; it never verifies as a market entry at the edge.
-        d = 1 if signal.direction == 1 else -1
+        d = 1 if snap["direction"] == 1 else -1
         edge = pre_high if d == 1 else pre_low
         for label, value in (("entry fact", c.get("entry")),
-                             ("signal entry", signal.entry_ref)):
+                             ("signal entry", snap["entry_ref"])):
             v = fin_pos(value) if value is not None else None
             if value is not None and (
                     v is None or abs(v - edge) > max(1e-9, edge * 1e-9)):
@@ -1063,7 +1179,7 @@ class KillzoneOpenPlaybook(Playbook):
                     f"{label} {value!r} is not the broken "
                     f"pre-range edge {edge} (far entry rests as a "
                     f"limit, never a taken market entry)")
-        zone = getattr(signal, "entry_zone", None)
+        zone = snap["entry_zone"]
         if zone is not None and (
                 not isinstance(zone, (list, tuple)) or len(zone) != 2
                 or fin_pos(zone[0]) is None
@@ -1074,17 +1190,17 @@ class KillzoneOpenPlaybook(Playbook):
                 "not contain the broken pre-range edge")
         # The signal bar's own session is the fact session: a
         # london-open fact on an off-session bar verifies nothing.
-        epoch = _stamp_epoch(getattr(signal, "timestamp", None))
+        epoch = _stamp_epoch(snap["timestamp"])
         if epoch is None:
             return False, "signal timestamp unreadable (session unknown)"
-        if session_of(signal.timestamp)[0] != c["session"]:
+        if session_of(snap["timestamp"])[0] != c["session"]:
             return False, "signal bar session != setup session fact"
         # Owner band after the session fact: a session-mismatch
         # refusal must name the session, not the bar stamp.
         ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
-        ok, reason = geometry_facts_ok(c, signal.direction)
+        ok, reason = geometry_facts_ok(c, d)
         if not ok:
             return False, reason
         entry_f = fin_pos(c["entry"])
@@ -1101,7 +1217,12 @@ class KillzoneOpenPlaybook(Playbook):
                        - TARGET_R * (entry_f - stop_f) * d) \
                 > entry_f * 1e-6:
             return False, "setup facts do not describe this trade"
+        if not nested_facts_ok(c, d, entry_f, stop_f, target_f):
+            return False, "nested setup facts incoherent"
         df = getattr(ctx, "df", None)
+        if df is not None and len(df) >= 2 \
+                and not frame_spacing_ok(df, 60):
+            return False, "signal frame is not the H1 clock"
         try:
             cols = list(df.columns)
             bars = {k: [fin_pos(df[k].iloc[i])
@@ -1127,7 +1248,8 @@ class KillzoneOpenPlaybook(Playbook):
     def live_signal(self, states: list, t: int, df=None) -> list:
         if df is None or isinstance(t, bool) \
                 or not isinstance(t, (int, np.integer)) or t < 0 \
-                or not _clock_ok(df):
+                or not _clock_ok(df) or (len(df) >= 2
+                    and not frame_spacing_ok(df, 60)):
             return []
         o, h, l, c = _arrays(df)
         v = _volumes(df)
@@ -1157,3 +1279,12 @@ class KillzoneOpenPlaybook(Playbook):
         self._processed = _proc if type(_proc) is int \
             and -1 <= _proc <= 10 ** 7 else -1
         self._engine = _Engine.from_dict(state.get("engine"))
+        arm = self._engine.armed
+        if arm is not None and (
+                arm["armed_idx"] > self._processed
+                or (arm["breakout"] is not None
+                    and arm["breakout"]["idx"]
+                    > self._processed)):
+            # Restored arm ahead of the processed cursor is a
+            # setup from bars this machine never processed.
+            self._engine.armed = None

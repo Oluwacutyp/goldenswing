@@ -71,7 +71,10 @@ _EXACT_NUM = (int, float, np.int64, np.int32, np.float64, np.float32)
 def _exact_num(v) -> float | None:
     if type(v) not in _EXACT_NUM:
         return None
-    out = float(v)
+    try:
+        out = float(v)
+    except (OverflowError, ValueError):
+        return None  # huge exact int: absent, never a crash
     return out if np.isfinite(out) else None
 
 
@@ -125,6 +128,15 @@ def _setup_ok(setup, n_bars: int) -> dict | None:
     future formed minted R in simulate/breaker/evaluate)."""
     if type(setup) is not dict:
         return None
+    # Fact twins (round12): a respelled duplicate of a known
+    # key ("Direction", "Top") is a second contradictory
+    # fact the exact readers would ignore.  Honest extra
+    # facts (sweep_index, session_*, pin_bar) survive.
+    from .signal_sanity import facts_keys_ok
+    if not facts_keys_ok(setup, (
+            "direction", "top", "bottom", "mid", "atr",
+            "formed", "ob_bar", "pos", "evidence", "kind")):
+        return None
     d = _exact_int(setup.get("direction"))
     top = _exact_num(setup.get("top"))
     bottom = _exact_num(setup.get("bottom"))
@@ -148,9 +160,16 @@ def _setup_ok(setup, n_bars: int) -> dict | None:
     ev = setup.get("evidence", {})
     if type(ev) is not dict:
         return None
+    # Evidence keys are the declared criteria only, and kind
+    # is ob/breaker/absent (round12): a secret-shaped kind
+    # or evidence key journalled verbatim through evaluate.
+    if setup.get("kind") not in (None, "ob", "breaker"):
+        return None
     clean_ev = {}
     for k, v in ev.items():
-        if type(k) is not str or _exact_int(v) not in (0, 1):
+        if k not in CRITERIA and k != "first_touch":
+            return None
+        if _exact_int(v) not in (0, 1):
             return None
         clean_ev[k] = int(v)
     return {"direction": d, "top": top, "bottom": bottom,
@@ -159,19 +178,90 @@ def _setup_ok(setup, n_bars: int) -> dict | None:
             "kind": setup.get("kind")}
 
 
+_TF_MIN = {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}
+
+
 def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
-    # Validated timeframe/root (round10): an unvalidated tf
-    # traversed out of the export root and read arbitrary
-    # CSV-shaped files; the refusal names no forged value.
-    if type(tf) is not str or tf not in (
-            "M5", "M15", "H1", "H4", "D1") \
+    # Same escape discipline as strategy_breadth.load
+    # (round12): a URL root fetched remote content, ~other
+    # expanded into another home, a symlinked CSV escaped
+    # the root, and foreign-scale / mislabelled-clock frames
+    # loaded as gold.  The file must resolve inside the
+    # resolved root, be fd-pinned against a mid-read swap,
+    # and be a sound frame on the labelled clock.
+    if type(tf) is not str or tf not in _TF_MIN \
             or type(root) is not str or not root \
-            or any(ord(ch) < 32 for ch in root) \
+            or len(root) > 512 \
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in root) \
+            or "://" in root \
             or ".." in root.replace("\\", "/").split("/"):
         raise ValueError("unknown timeframe or root")
     import os
-    p = os.path.expanduser(f"{root}/mt5-{tf}-20251201-20261211.csv")
-    return pd.read_csv(p, parse_dates=["time"])
+    import stat as _stat
+    from pathlib import Path
+    expanded = os.path.expanduser(root)
+    if expanded == root and root.startswith("~"):
+        raise ValueError("unknown timeframe or root")
+    root_path = Path(expanded).resolve()
+    p = root_path / f"mt5-{tf}-20251201-20261211.csv"
+    resolved = p.resolve()
+    if resolved.parent != root_path or not resolved.is_file():
+        raise ValueError("export file escapes root")
+    try:
+        fd = os.open(resolved,
+                     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise ValueError("export file escapes root") from None
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("export file escapes root")
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            df = pd.read_csv(fh, parse_dates=["time"])
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if not _load_frame_ok(df, tf):
+        raise ValueError("export frame is not sound OHLC")
+    return df
+
+
+def _load_frame_ok(df, tf: str) -> bool:
+    """Sound gold frame on the labelled clock (round12).
+
+    Full OHLC exports must be sound OHLC on the labelled
+    clock.  The legacy time+close research shape still
+    loads (downstream _frame_ok refuses to trade on it),
+    but only at gold scale and, when it has enough bars
+    to judge, on the labelled clock."""
+    try:
+        if list(df.columns).count("time") != 1 \
+                or not pd.api.types.is_datetime64_any_dtype(
+                    df["time"]) or len(df) == 0:
+            return False
+        times = pd.DatetimeIndex(df["time"])
+        if times.hasnans or not times.is_monotonic_increasing \
+                or times.has_duplicates:
+            return False
+        if len(df) >= 3:
+            diffs = np.diff(times.asi8) / 60e9
+            want = float(_TF_MIN[tf])
+            if not (0.98 * want <= np.median(diffs)
+                    <= 1.02 * want
+                    and diffs.min() >= 0.5 * want):
+                return False
+        if all(c in df.columns for c in
+               ("open", "high", "low", "close")):
+            from .base import sound_ohlc_frame
+            return bool(sound_ohlc_frame(df) and len(df) >= 3)
+        if list(df.columns).count("close") != 1 \
+                or df["close"].dtype.kind not in "fiu":
+            return False
+        close = df["close"].to_numpy(dtype=float)
+        return bool(np.all(np.isfinite(close))
+                    and np.median(close) >= 100.0)
+    except Exception:  # noqa: BLE001 - corrupt is absent
+        return False
 
 
 def wilder_atr(df: pd.DataFrame, period: int = 14) -> np.ndarray:
@@ -548,6 +638,9 @@ def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
     r = None
     exit_bar = min(len(df), entry_bar + horizon)
     for k in range(entry_bar, exit_bar):
+        if k > entry_bar and not (
+                0.5 * entry_price <= opn[k] <= 2.0 * entry_price):
+            return None  # foreign-scale gap bar (round12)
         exit_at = k
         # Stop-first; entry bar itself can stop out (limit fill
         # inside a bar that continues through).
@@ -563,7 +656,11 @@ def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
                 r = (entry_price - fill) / risk - cost; break
             if lo[k] <= target:
                 r = (entry_price - target) / risk - cost; break
-    if r is None:  # horizon mark-to-market, labelled in record
+    if r is None:
+        if entry_bar + horizon > len(df):
+            # Truncated horizon is unmeasured (round12),
+            # never a mark-to-market booking at data end.
+            return {"r": None, "touch": touch, "died": False}
         r = d * (c[exit_bar - 1] - entry_price) / risk - cost
     return {"r": float(r), "touch": touch, "entry_bar": entry_bar,
             "exit_bar": int(exit_at), "risk": float(risk),
@@ -589,7 +686,7 @@ def breaker_setups(df, ob_setups):
     lo_idx, lo_px = _swing_arrays(lows)
     out = []
     seen = set()
-    for raw in ob_setups:
+    for raw in ob_setups[:100_000]:
         s = _setup_ok(raw, len(df))
         if s is None:
             continue
@@ -663,7 +760,7 @@ def evaluate(df, setups, *, entry_mode="proximal", m5=None, rr=2.0,
     if not _sim_frame_ok(df) or type(setups) not in (list, tuple):
         return []
     clean, seen = [], set()
-    for raw in setups:
+    for raw in setups[:100_000]:
         s = _setup_ok(raw, len(df))
         if s is None or any(k not in s["evidence"]
                             for k in CRITERIA if k != "first_touch"):
@@ -701,13 +798,29 @@ def evaluate(df, setups, *, entry_mode="proximal", m5=None, rr=2.0,
 def summarize(df, trades):
     if not _sim_frame_ok(df) or type(trades) not in (list, tuple):
         return {"all": {"n": 0}}
-    trades = [t for t in trades if type(t) is dict
-              and _exact_int(t.get("bar")) is not None
-              and _exact_int(t.get("score")) is not None
-              and _exact_int(t.get("touch")) is not None
-              and type(t.get("evidence")) is dict
-              and all(_exact_int(t["evidence"].get(k)) in (0, 1)
-                      for k in CRITERIA)]
+    clean, seen_t = [], set()
+    for t in trades[:100_000]:
+        if type(t) is not dict:
+            continue
+        bar = _exact_int(t.get("bar"))
+        score = _exact_int(t.get("score"))
+        touch_n = _exact_int(t.get("touch"))
+        r_v = _exact_num(t.get("r"))
+        if bar is None or not 0 <= bar < len(df) \
+                or score is None or not 0 <= score <= 7 \
+                or touch_n is None or not 0 <= touch_n <= 1000 \
+                or r_v is None or abs(r_v) > 1e6 \
+                or type(t.get("evidence")) is not dict \
+                or not all(
+                    _exact_int(t["evidence"].get(k)) in (0, 1)
+                    for k in CRITERIA):
+            continue  # future/impossible/missing-R: absent
+        key = (bar, score, touch_n, r_v)
+        if key in seen_t:
+            continue  # twin trade counted once (round12)
+        seen_t.add(key)
+        clean.append(t)
+    trades = clean
     half = len(df) // 2
     out = {"all": stats([t["r"] for t in trades])}
     out["h1"] = stats([t["r"] for t in trades if t["bar"] < half])

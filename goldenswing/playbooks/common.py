@@ -420,7 +420,8 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
     """
     if not isinstance(summary, dict):
         return False, "no readable summary"
-    from .signal_sanity import facts_keys_ok, secret_free_facts
+    from .signal_sanity import (  # noqa: I001
+        facts_keys_ok, normalize_key, secret_free_facts)
     if not secret_free_facts(summary):
         return False, "summary carries a credential"
     if not facts_keys_ok(
@@ -439,6 +440,30 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
         raise
     except BaseException:  # noqa: BLE001 - evil dict unreadable
         return False, "no readable summary"
+    # Synonym/wrapper summary twins (round12): a
+    # trade_count/profit_factor or meta={trades:...} beside
+    # the exact summary is a second, contradictory reading
+    # of the same book, however clean the exact fields look.
+    _summary_synonyms = {
+        "tradecount": "trades", "tradescount": "trades",
+        "profitfactor": "pf",
+        "pfvalue": "pf", "winratevalue": "win_rate",
+        "avgrvalue": "avg_r", "sedart": "trades",
+        "fp": "pf"}
+    for _key, _value in summary.items():
+        if type(_key) is not str:
+            continue
+        _norm = normalize_key(_key)
+        if _norm in _summary_synonyms:
+            return False, "summary carries respelled facts"
+        if _norm in ("meta", "geometry", "execution") \
+                and isinstance(_value, dict) and any(
+                    type(k) is str and normalize_key(k) in (
+                        "trades", "totalr", "pf", "wins",
+                        "losses", "winrate", "avgr",
+                        *_summary_synonyms)
+                    for k in _value):
+            return False, "summary carries respelled facts"
     trades = summary.get("trades")
     total_r = summary.get("total_r")
     pf = summary.get("pf")

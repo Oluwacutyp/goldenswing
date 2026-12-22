@@ -280,6 +280,9 @@ class _Pivot:
         # restored verbatim into the streaming machine.
         if not isinstance(d, dict):
             return None
+        from .signal_sanity import facts_keys_ok
+        if not facts_keys_ok(d, ("index", "price", "side")):
+            return None  # contradictory twin fact (round12)
         index = bar_index(d.get("index"))
         price = fin_pos(d.get("price"))
         side = direction_of(d.get("side"))
@@ -320,6 +323,11 @@ class _Triple:
     def from_dict(cls, d: dict) -> _Triple | None:
         if not isinstance(d, dict):
             return None
+        from .signal_sanity import facts_keys_ok
+        if not facts_keys_ok(d, (
+                "direction", "p0", "p1", "p2", "sweep_head",
+                "validity_log_odds", "validity_bars")):
+            return None
         direction = direction_of(d.get("direction"))
         p0 = _Pivot.from_dict(d.get("p0"))
         p1 = _Pivot.from_dict(d.get("p1"))
@@ -328,6 +336,8 @@ class _Triple:
         log_odds = d.get("validity_log_odds")
         bars = bar_index(d.get("validity_bars", 0))
         if direction == 0 or None in (p0, p1, p2) \
+                or max(p0.price, p1.price, p2.price) \
+                > 2.0 * min(p0.price, p1.price, p2.price) \
                 or not isinstance(sweep, bool) or bars is None \
                 or (log_odds is not None and fin(log_odds) is None) \
                 or not p0.index < p1.index < p2.index \
@@ -379,6 +389,11 @@ class _Broken:
     @classmethod
     def from_dict(cls, d: dict) -> _Broken | None:
         if not isinstance(d, dict):
+            return None
+        from .signal_sanity import facts_keys_ok
+        if not facts_keys_ok(d, (
+                "triple", "break_index", "displacement",
+                "validity_log_odds", "validity_bars")):
             return None
         triple = _Triple.from_dict(d.get("triple"))
         break_index = bar_index(d.get("break_index"))
@@ -584,6 +599,18 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
     a gap through a ladder leg fills at the open — live fills,
     never the level the market jumped over.
     """
+    # Exact numeric arrays only (round12): string/masked/
+    # lying bars coerced or crashed the walk.
+    try:
+        raw = [np.asarray(a) for a in (o, h, l, c)]
+    except (TypeError, ValueError):
+        return None
+    if any(isinstance(a, np.ma.MaskedArray)
+           for a in (o, h, l, c)) or any(
+            a.dtype.kind not in "fiu" or a.ndim != 1
+            for a in raw):
+        return None
+    o, h, l, c = [a.astype(float) for a in raw]
     n = len(c)
     # Forged touch / corrupt walk fabricates R (play7b).
     if touch.direction not in (1, -1) \
@@ -598,7 +625,10 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
             or fin(touch.min_target_r) is None \
             or touch.min_target_r <= 0 \
             or fin(touch.stop_buffer_atr) is None \
-            or touch.stop_buffer_atr < 0:
+            or touch.stop_buffer_atr < 0 \
+            or type(getattr(touch, "max_hold_bars", None)) \
+            is not int \
+            or not 1 <= touch.max_hold_bars <= 100_000:
         return None
     if touch.risk <= 0 or touch.target_r < touch.min_target_r:
         return None
@@ -630,8 +660,13 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
         if not (math.isfinite(o[k]) and math.isfinite(h[k])
                 and math.isfinite(l[k])
                 and math.isfinite(c[k])) \
-                or min(o[k], h[k], l[k], c[k]) <= 0:
-            return None  # corrupt bar in the walk: unmeasured
+                or min(o[k], h[k], l[k], c[k]) <= 0 \
+                or h[k] < max(o[k], c[k]) \
+                or l[k] > min(o[k], c[k]) \
+                or not 0.5 * entry <= o[k] <= 2.0 * entry:
+            # Corrupt/inverted/foreign-scale bar in the
+            # walk: unmeasured, never a gap booking.
+            return None
         if d == 1:
             if l[k] <= stop:
                 fill = min(float(o[k]), stop)

@@ -27,6 +27,12 @@ Adoption is NOT decided by this lane; see the lane record
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import codecs
+import html
+import re
+import urllib.parse
 from types import SimpleNamespace
 
 from ..backtest.harness import ExitConfig, simulate_signal_v2
@@ -34,16 +40,395 @@ from ..backtest.validation import COMBO_A
 from ..contextmap import HuntingGround
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from .base import Candidate, EngineContext, Playbook
-from .live_band import facts_secret_free, kind_ok, live_band_ok
+from .live_band import kind_ok, live_band_ok
+from .live_band import secret_text as _secret_text_floor
 from .signal_sanity import (
     bar_index,
+    context_of,
     direction_of,
     fin,
     fin_pos,
     instrument_ok,
+    normalize_key,
+    secret_shaped,
     signal_sane,
     snapshot_signal,
 )
+
+# ------------------------------------------------ round12 vocabulary
+#: Plain-English credential vocabulary (round12): seed /
+#: recovery / backup / verification / security / auth / login /
+#: one-time codes, pass phrases, plurals, compounds and the
+#: same words in reversed order are the credential they name.
+#: A label needs a value: assignment dress, a digit-bearing
+#: token, or (phrase labels) plain value words that are not
+#: honest prose connectives — "pin bar", "seed of the move"
+#: and "recovery toward value" stay honest.
+_R12_STOP = frozenset({
+    "of", "the", "was", "is", "at", "in", "on", "to", "a", "an",
+    "toward", "towards", "below", "above", "level", "bar",
+    "close", "open", "zone", "value", "area", "high", "low",
+    "frame", "alignment", "through", "inside", "outside",
+    "structure", "intact", "held", "swept", "reclaimed",
+    "rejection", "session", "move", "setup", "and", "or",
+    "for", "with", "from", "into", "back", "are", "were"})
+_R12_PHRASE_LABEL = (
+    r"(?:seed[\s_-]?phrases?|recovery[\s_-]?phrases?|"
+    r"secret[\s_-]?phrases?|key[\s_-]?phrases?|"
+    r"code[\s_-]?phrases?|pass[\s_-]?phrases?|passphrases?|"
+    r"mnemonics?(?:[\s_-]?phrases?)?|private[\s_-]?seed|"
+    r"wallet[\s_-]?seed|phrases?[\s_-]?(?:seed|pass|recovery)|"
+    r"seeds?)")
+_R12_CODE_LABEL = (
+    r"(?:recovery|backup|verification|security|auth|login|"
+    r"one[\s_-]?time|access|entry|two[\s_-]?factor|2fa|mfa|"
+    r"authenticator)[\s_-]?codes?|"
+    r"codes?[\s_-]?(?:pin|otp|recovery|backup|verification|"
+    r"security|auth|login)|"
+    r"pin[\s_-]?(?:codes?|numbers?)?|pins|"
+    r"otp[\s_-]?(?:codes?|numbers?)?|otps|totp|"
+    r"numbers?[\s_-]?(?:pin|otp)|recovery|"
+    r"api[\s_-]?keys?|access[\s_-]?keys?|secret[\s_-]?keys?|"
+    r"private[\s_-]?keys?|keys?[\s_-]?(?:api|private|access|"
+    r"secret)|tokens?[\s_-]?(?:access|auth|api)|passwords?|"
+    r"credentials?(?:\s+(?:are|is))?|"
+    r"dees|nip|pto|yrevocer|esahpssap|nekot|drowssap|terces")
+_R12_LABEL = rf"(?:{_R12_PHRASE_LABEL}|{_R12_CODE_LABEL})"
+_R12_ASSIGN_RE = re.compile(
+    rf"(?<![a-z0-9])[\"']?{_R12_LABEL}[\"']?\s*[:=]\s*"
+    rf"[\"']?[^\s\"',}}]{{2,}}", re.IGNORECASE)
+_R12_DIGIT_RE = re.compile(
+    rf"(?<![a-z0-9]){_R12_LABEL}\s+"
+    rf"(?=[^\s]*\d)[a-z0-9._~+/=-]{{4,}}", re.IGNORECASE)
+_R12_PHRASE_RE = re.compile(
+    rf"(?<![a-z0-9]){_R12_PHRASE_LABEL}[\s,]+"
+    rf"([a-z]{{2,}})(?:[\s,]+([a-z]{{2,}}))?", re.IGNORECASE)
+_R12_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
+
+
+def _r12_decoded(text: str):
+    """One decoding layer: percent/entity/rot13 dress and
+    canonical base64/hex blobs (round12 triple encoding is
+    judged by recursing this, bounded)."""
+    out = []
+    for cand in (urllib.parse.unquote(text), html.unescape(text)):
+        if cand != text:
+            out.append(cand)
+    if text.isascii():
+        out.append(codecs.encode(text, "rot_13"))
+    for blob in _R12_BLOB_RE.findall(text)[:32]:
+        core = blob.rstrip("=")
+        if len(core) % 4 != 1:
+            padded = core + "=" * (-len(core) % 4)
+            for decoder, encoder in (
+                    (base64.b64decode, base64.b64encode),
+                    (base64.urlsafe_b64decode,
+                     base64.urlsafe_b64encode)):
+                try:
+                    raw = decoder(padded)
+                    decoded = raw.decode("ascii", "strict")
+                except (binascii.Error, UnicodeDecodeError,
+                        ValueError):
+                    continue
+                if encoder(raw).decode().rstrip("=") == core \
+                        and decoded.isprintable():
+                    out.append(decoded)
+                    break
+        if len(blob) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", blob):
+            try:
+                decoded = bytes.fromhex(blob).decode(
+                    "ascii", "strict")
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if decoded.isprintable():
+                out.append(decoded)
+    return out
+
+
+def secret_text_r12(value, _depth=0) -> bool:
+    """Credential-shaped text, round12 vocabulary: synonyms,
+    plurals, compounds, reversed order/strings, wrapper JSON
+    and up to six encoding layers over the shared floor."""
+    if type(value) is not str or len(value) > 10000:
+        return type(value) is str and len(value) > 10000
+    if _secret_text_floor(value) or secret_shaped(value):
+        return True
+    if _R12_ASSIGN_RE.search(value) \
+            or _R12_DIGIT_RE.search(value):
+        return True
+    for match in _R12_PHRASE_RE.finditer(value):
+        words = [w.casefold() for w in match.groups() if w]
+        if words and all(w not in _R12_STOP for w in words) \
+                and (len(words) == 2
+                     or match.group(0).rstrip().endswith(
+                         (":", "=", ","))):
+            return True
+        if len(words) == 2 and words[0] not in _R12_STOP \
+                and words[1] not in _R12_STOP:
+            return True
+    if _depth >= 6:
+        return False
+    return any(secret_text_r12(decoded, _depth + 1)
+               for decoded in _r12_decoded(value)
+               if decoded != value)
+
+
+_R12_SECRET_KEYS = frozenset({
+    "seed", "seeds", "seedphrase", "seedphrases", "seedvalue",
+    "walletseed", "privateseed", "recovery", "recoverycode",
+    "recoverycodes", "recoveryphrase", "backupcode",
+    "backupcodes", "verificationcode", "securitycode",
+    "authcode", "logincode", "onetimecode", "onetimepassword",
+    "accesscode", "entrycode", "twofactorcode", "2facode",
+    "mfacode", "authenticatorcode", "passphrase",
+    "passphrases", "passphrasevalue", "pin", "pins",
+    "pincode", "pinnumber", "otp", "otps", "otpcode",
+    "otpnumber", "totp", "totpcode", "mnemonic", "mnemonics",
+    "mnemonicphrase", "secretphrase", "keyphrase",
+    "codephrase", "phrase", "sessionkey", "encryptionkey",
+    "signingsecret", "webhooktoken", "bearervalue",
+    "dees", "nip", "pto", "yrevocer", "esahpssap",
+    "apikey", "accesstoken", "authtoken", "token", "tokenid",
+    "refreshtoken", "sessiontoken", "apitoken", "bearertoken",
+    "password", "passwd", "privatekey", "clientsecret",
+    "authorization", "credential", "credentials",
+    "credentialid", "secret", "secretkey", "secretid",
+    "signingkey", "accesskey", "authkey", "cookie",
+    "sessionid", "sessioncookie", "pwd", "passcode",
+})
+_R12_SECRET_AFFIX = (
+    "seedphrase", "recoverycode", "recoveryphrase",
+    "backupcode", "verificationcode", "securitycode",
+    "authcode", "logincode", "onetimecode", "passphrase",
+    "secretphrase", "keyphrase", "mnemonic", "pincode",
+    "otpcode", "totpcode", "seed", "recovery", "token",
+    "secret", "password", "credential", "credentials",
+    "cookie", "privatekey", "apikey")
+#: Synonym/compound twins of an exact fact key (round12):
+#: beside the exact key they are a second, contradictory
+#: fact the exact readers ignore.  Alone they are readable
+#: (battery76: sweep_index/session_* honest fields).
+_R12_TWINS = {
+    "entry": {"entries", "entryprice", "priceentry",
+              "entrylevel", "levelentry", "entrypoint"},
+    "stop": {"stops", "stoploss", "stopprice", "pricestop"},
+    "target": {"targets", "targetprice", "pricetarget"},
+    "direction": {"directions", "dir"},
+    "score": {"scores"},
+    "atr": {"atrs"},
+    "index": {"indexes", "indices", "barindex"},
+    "timestamp": {"timestamps"},
+    "session": {"sessions"},
+    "sweepindex": {"sweep", "sweepidx"},
+    "sweepidx": {"sweep", "sweepindex"},
+    "triggeridx": {"triggerindex"},
+    "confirmidx": {"confirmindex"},
+    "retestidx": {"retestindex"},
+    "breakoutidx": {"breakoutindex"},
+    "level": {"levels"},
+    "poc": {"pocs"},
+    "day": {"days"},
+    "family": {"families"},
+    "hypothesis": {"hypotheses"},
+    "value": {"values"},
+    "probe": {"probes"},
+    "range": {"ranges"},
+    "asia": {"asias"},
+    "zone": {"zones"},
+    "narrative": {"narratives"},
+}
+
+
+def _r12_key_secret(norm) -> bool:
+    if norm is None:
+        return False
+    if norm in _R12_SECRET_KEYS:
+        return True
+    if norm == "secretary":
+        return False
+    return norm.startswith(_R12_SECRET_AFFIX) \
+        or norm.endswith(_R12_SECRET_AFFIX)
+
+
+def facts_clean_r12(value, _budget=None, _depth=0,
+                    twins: bool = True) -> bool:
+    """Setup facts, round12: no secret synonym/plural/
+    compound/reversed key or text anywhere (nested/wrapper
+    dicts included), no plural/synonym/compound/reversed
+    twin beside an exact fact key, no huge-int or unbounded
+    payload.  The shared scanner is the floor."""
+    if _depth > 12:
+        return False
+    if _budget is None:
+        _budget = [5000]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        return False
+    if type(value) is str:
+        return not secret_text_r12(value)
+    if type(value) in (bytes, bytearray):
+        try:
+            decoded = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return False
+        return not secret_text_r12(decoded)
+    if type(value) is int:
+        return abs(value) <= 10 ** 15
+    if isinstance(value, dict):
+        if len(value) > 512:
+            return False
+        try:
+            items = list(value.items())
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil facts
+            return False
+        norms = {}
+        for k, _v in items:
+            norm = normalize_key(k) if type(k) is str else None
+            if norm is not None:
+                if norm in norms:
+                    return False
+                norms[norm] = k
+                if _r12_key_secret(norm) \
+                        or secret_text_r12(k):
+                    return False
+        if twins:
+            for norm, key in norms.items():
+                twins_of = _R12_TWINS.get(norm, set())
+                if twins_of & set(norms):
+                    return False
+                # Generic plural twin beside the exact key.
+                if norm + "s" in norms or norm + "es" in norms:
+                    return False
+                # Reversed compound twin (price_entry beside
+                # entry_price): same tokens, opposite order.
+                if type(key) is str and "_" in key:
+                    rev = normalize_key(
+                        "_".join(reversed(key.split("_"))))
+                    if rev != norm and rev in norms:
+                        return False
+        return all(
+            facts_clean_r12(k, _budget, _depth + 1, twins)
+            and facts_clean_r12(v, _budget, _depth + 1, twins)
+            for k, v in items)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        try:
+            items = list(value)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil container
+            return False
+        return len(items) <= 512 and all(
+            facts_clean_r12(v, _budget, _depth + 1, twins)
+            for v in items)
+    return True
+
+
+def facts_bound_r12(facts, snap) -> bool:
+    """Declared score/index/timestamp/atr/entry/target/stop
+    facts describe THIS signal (round12 gate fields never
+    read): a stapled score-999/index-0/future-stamp fact
+    beside honest geometry verifies nothing."""
+    if type(facts) is not dict or type(snap) is not dict:
+        return False
+    entry = fin_pos(snap.get("entry_ref"))
+    d = direction_of(snap.get("direction"))
+    if "score" in facts and fin(facts["score"]) != fin(
+            snap.get("score")):
+        return False
+    if "index" in facts and bar_index(facts["index"]) != \
+            bar_index(snap.get("index")):
+        return False
+    if "atr" in facts and fin_pos(facts["atr"]) != fin_pos(
+            snap.get("atr")):
+        return False
+    if "timestamp" in facts:
+        stamp = snap.get("timestamp")
+        fact = facts["timestamp"]
+        ok = fact == stamp or (
+            type(fact) is str and stamp is not None and fact in (
+                str(stamp),
+                getattr(stamp, "isoformat", lambda: "")()))
+        if not ok:
+            return False
+    if "entry" in facts and fin_pos(facts["entry"]) != entry:
+        return False
+    targets = snap.get("targets") or []
+    if "target" in facts and targets and fin_pos(
+            facts["target"]) != fin_pos(targets[0]):
+        return False
+    if "stop" in facts:
+        stop = fin_pos(facts["stop"])
+        if stop is None or entry is None or d == 0 or not (
+                entry * 1e-5 <= (entry - stop) * d
+                <= entry * 0.05):
+            return False
+    return True
+
+
+def stamp_window_ok_r12(value, stamp, max_age_days=7) -> bool:
+    """A fact stamp/day_key bound to the signal clock
+    (round12): parseable, never future, never stale beyond
+    the family's day-bound window.  Junk text is absent."""
+    import datetime as _dt
+
+    import pandas as _pd
+
+    if stamp is None:
+        return False
+    try:
+        ref = _pd.Timestamp(stamp)
+        if _pd.isna(ref):
+            return False
+        if ref.tzinfo is None:
+            ref = ref.tz_localize("UTC")
+        if isinstance(value, _dt.datetime) or (
+                type(value) is str and 1 <= len(value) <= 64):
+            when = _pd.Timestamp(value)
+        else:
+            return False
+        if _pd.isna(when):
+            return False
+        if when.tzinfo is None:
+            when = when.tz_localize("UTC")
+    except Exception:  # noqa: BLE001 - junk stamp absent
+        return False
+    age = (ref - when).total_seconds()
+    return -86400.0 <= age <= max_age_days * 86400.0
+
+
+_R12_LEVEL_KEYS = frozenset({
+    "level", "price", "poc", "vah", "val", "wick", "edge",
+    "high", "low", "mid", "top", "bottom", "extreme_price"})
+
+
+def nested_levels_ok_r12(value, entry, _depth=0) -> bool:
+    """Nested level/price facts at the entry's own scale
+    (round12): a foreign level stapled inside migration/ref/
+    zone/sweep dicts is a different instrument's geometry.
+    Delta/shift keys are not levels and stay readable."""
+    if entry is None or _depth > 8:
+        return False
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is str and (
+                    key in _R12_LEVEL_KEYS
+                    or key.endswith(("_level", "_price"))) \
+                    and type(item) in (int, float):
+                level = fin_pos(item)
+                if level is None or not entry * 0.5 <= level \
+                        <= entry * 2.0:
+                    return False
+            if not nested_levels_ok_r12(item, entry, _depth + 1):
+                return False
+        return True
+    if type(value) in (list, tuple):
+        return len(value) <= 512 and all(
+            nested_levels_ok_r12(v, entry, _depth + 1)
+            for v in value)
+    return True
 
 #: The validated anchor configuration.  Do not touch without a new
 #: experiment — the confluence book's canary depends on it.
@@ -95,6 +480,16 @@ def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
         return ok, reason
     if not kind_ok(snap["kind"]):
         return False, "signal kind unreadable"
+    # Round12 vocabulary in factors/live facts: seed/recovery/
+    # pin/otp synonyms and triple encoding are credentials in
+    # any sleeve's journal (twins stay owner-gate business).
+    factors = snap["factors"]
+    if factors is not None and type(factors) in (list, tuple) \
+            and any(type(f) is str and secret_text_r12(f)
+                    for f in factors):
+        return False, "signal factors carry a secret label"
+    if not facts_clean_r12(snap["live_context"], twins=False):
+        return False, "signal facts carry a secret label"
     # A missing timestamp stays readable: some producers
     # (fvg_midline candidates) legitimately carry None and
     # the round5/6 contract passes them; a PRESENT stamp
@@ -106,7 +501,8 @@ def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
     if d == 0 or entry is None or invalidation is None \
             or atr is None:
         return False, "signal geometry unmeasured"
-    if atr > entry * MAX_SCALE_FRAC:
+    if atr > entry * MAX_SCALE_FRAC \
+            or atr < entry * MIN_GEOMETRY_FRAC:
         return False, "signal ATR beyond price scale"
     risk = (entry - invalidation) * d
     if risk > entry * MAX_SCALE_FRAC:
@@ -218,7 +614,9 @@ class SweepReversalPlaybook(Playbook):
                 return False, "sweep bar outside confirmation window"
         elif sweep is not None:
             return False, "non-sweep kind carries a sweep bar"
-        if context is not None and not facts_secret_free(context):
+        facts = context_of(signal, context)
+        if not facts_clean_r12(facts) \
+                or not facts_bound_r12(facts, snap):
             return False, "setup facts carry a secret label"
         return True, ""
 

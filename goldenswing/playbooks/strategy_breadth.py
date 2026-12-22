@@ -143,6 +143,55 @@ def _asof_age_ok(htf, tf: str, times) -> np.ndarray:
     return (idx >= 0) & (age <= _TF_MIN[tf] + 96 * 60)
 
 
+# Plain-English secret vocabulary (round12): login code /
+# one-time code / card + account number / authvalue and
+# kin, plurals/compounds/reversed, plus encoded dress.
+# The shared secret gate (signal_sanity, another slice)
+# does not know these synonyms yet, so text this module
+# journals is checked locally until the root learns them.
+# Honest facts (sweep_index, session_*, pin_bar, pinned,
+# keyboard, author) normalize to none of these compounds.
+_SECRET_SYNONYMS = frozenset({
+    "logincode", "onetimecode", "recoverycode",
+    "securitycode", "verificationpin", "cardnumber",
+    "accountnumber", "routingnumber", "socialsecurity",
+    "socialsecuritynumber", "dateofbirth", "passportnumber",
+    "driverslicense", "keyvalue", "authvalue", "authdata",
+    "keydata", "pwdvalue", "otpvalue", "jwtvalue",
+    "hmacvalue", "hmacdata", "pinvalue", "seedvalue",
+    "seeddata", "securityanswer", "recoverywords",
+    "backupphrase", "keychain", "keyring", "truststore",
+    "dotenv", "keyfile", "keypair", "csrf", "xsrf",
+    "cvv", "cvc", "iban", "ssn", "cred", "creds",
+    "nekot", "terces", "drowssap", "sklive",
+})
+
+
+def _secret_synonym_text(value, _depth=0) -> bool:
+    if type(value) is not str or _depth > 3:
+        return False
+    norm = "".join(ch for ch in value.lower() if ch.isalnum())
+    if any(word in norm for word in _SECRET_SYNONYMS):
+        return True
+    if norm == "login" or value.strip().lower().startswith(
+            ("login:", "login =")):
+        return True
+    if _depth == 3 or len(value) > 4096:
+        return False
+    import base64
+    import codecs
+    blobs = [value[::-1], codecs.encode(value, "rot13")]
+    compact = "".join(value.split())
+    for decoder in (base64.b64decode, base64.b32decode):
+        try:
+            blobs.append(decoder(
+                compact + "=" * (-len(compact) % 8)).decode(
+                    "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not encoding
+            pass
+    return any(_secret_synonym_text(b, _depth + 1)
+               for b in blobs if b != value)
+
 
 def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
     """Load one MT5 export CSV from ``root``.
@@ -170,7 +219,25 @@ def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
     resolved = p.resolve()
     if resolved.parent != root_path or not resolved.is_file():
         raise ValueError("export file escapes root")
-    df = pd.read_csv(resolved, parse_dates=["time"])
+    # Fd-pin (round12): swapping the CSV name for an outside
+    # symlink between resolve and read must neither publish
+    # the attacker inode nor read it.  Open the resolved
+    # file itself with O_NOFOLLOW and read that descriptor.
+    import stat as _stat
+    try:
+        fd = os.open(resolved,
+                     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise ValueError("export file escapes root") from None
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("export file escapes root")
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            df = pd.read_csv(fh, parse_dates=["time"])
+    finally:
+        if fd is not None:
+            os.close(fd)
     if not _frame_ok(df, tf):
         raise ValueError("export frame is not sound OHLC")
     return df
@@ -240,6 +307,7 @@ def run_trades(df, trades, timeout=96):
             continue
         if type(i) not in _EXACT_INTS \
                 or not clean_text(tag) \
+                or _secret_synonym_text(tag) \
                 or _exact_dir(d) == 0 \
                 or _finite_pos(stop) is None:
             continue

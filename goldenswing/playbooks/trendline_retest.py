@@ -164,19 +164,36 @@ def trendline_verdict(df, states, cfg: FeatureConfig | None = None,
                 "nearest_line": None, "retest_signals": [],
                 "n_signals": 0, "n_lines": 0,
                 "source": "shadow"}
-    line_states = build_lines(df, states, cfg, "shadow")
-    signals = scan_retests(df, states, line_states, det)
+    # Future states are not this frame's read (round12):
+    # only the frame's own bars may vote.
+    states = states[:n]
+    try:
+        line_states = build_lines(df, states, cfg, "shadow")
+        signals = scan_retests(df, states, line_states, det)
+    except Exception:  # noqa: BLE001 - degenerate absent
+        # A huge-int state crashed the experiment guard
+        # (round12); the verdict abstains, never crashes.
+        return {"asof": n - 1, "active_lines": [],
+                "nearest_line": None, "retest_signals": [],
+                "n_signals": 0, "n_lines": 0,
+                "source": "shadow"}
     asof = n - 1
     atr = getattr(states[asof], "atr", None) if asof >= 0 else None
     close = getattr(states[asof], "close", None) \
         if asof >= 0 else None
-    if not (isinstance(atr, (int, float))
-            and math.isfinite(float(atr)) and float(atr) > 0):
-        atr = None
-    if not (isinstance(close, (int, float))
-            and math.isfinite(float(close))
-            and float(close) > 0):
-        close = None
+    # Exact bounded numbers (round12): a huge-int atr/close
+    # crashed float() out of the verdict.
+    def _bounded(v):
+        if type(v) not in (int, float):
+            return None
+        try:
+            out = float(v)
+        except (OverflowError, ValueError):
+            return None
+        return out if math.isfinite(out) and 0 < out <= 1e7 \
+            else None
+    atr = _bounded(atr)
+    close = _bounded(close)
     lines = []
     for tl in (line_states[asof].active if asof >= 0 else ()):
         try:
@@ -186,6 +203,31 @@ def trendline_verdict(df, states, cfg: FeatureConfig | None = None,
             continue
         if not math.isfinite(price_at) or price_at <= 0 \
                 or isinstance(tl.direction, bool) or tl.direction not in (1, -1):
+            continue
+        # Geometry coherence (round12): anchors in causal
+        # order inside the frame, slope IS the anchors' slope
+        # and agrees with direction, touches a real count.
+        _a1i, _a2i = tl.anchor1_index, tl.anchor2_index
+        _a1p = _bounded(tl.anchor1_price)
+        _a2p = _bounded(tl.anchor2_price)
+        _slope = tl.slope
+        if type(_a1i) is not int or type(_a2i) is not int \
+                or not 0 <= _a1i < _a2i <= asof \
+                or _a1p is None or _a2p is None \
+                or type(_slope) not in (int, float) \
+                or type(tl.touches) is not int \
+                or not 0 <= tl.touches <= 10000:
+            continue
+        try:
+            _slope_f = float(_slope)
+        except (OverflowError, ValueError):
+            continue
+        _want_slope = (_a2p - _a1p) / (_a2i - _a1i)
+        if not math.isfinite(_slope_f) \
+                or abs(_slope_f - _want_slope) \
+                > 1e-6 * max(1.0, abs(_want_slope)) \
+                or (_slope_f > 0) != (tl.direction > 0) \
+                and _slope_f != 0:
             continue
         dist_atr = None
         if atr and close is not None:

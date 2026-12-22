@@ -113,14 +113,20 @@ _MM_ABLATES = ("", "no_bias", "no_premium_discount",
 def _exact_dir(value) -> int:
     if type(value) not in _EXACT_NUMBERS:
         return 0
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:  # huge int absent (round12)
+        return 0
     return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value):
     if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
     return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
         else None
 
@@ -173,7 +179,7 @@ def _snapshot_pools(pools, n: int):
     except Exception:  # noqa: BLE001 - evil roster absent
         return []
     out, seen = [], {}
-    for pl in presented[:100_000]:
+    for pl in presented[:10000]:
         side = _exact_dir(getattr(pl, "side", None))
         level = _finite_pos(getattr(pl, "level", None))
         avail = getattr(pl, "avail", None)
@@ -246,7 +252,15 @@ def asof_series(htf: pd.DataFrame, values: np.ndarray, tf: str,
     idx = np.searchsorted(end, q, side="right") - 1
     out = np.full(len(times), np.nan)
     ok = idx >= 0
-    out[ok] = values[idx[ok]]
+    if ok.any():
+        # Stale HTF evidence (round12): the last completed
+        # bar carried across a gap beyond a long weekend is
+        # history wearing a bias label.
+        age = (q[ok] - end[idx[ok]]).astype(
+            "timedelta64[s]").astype(float)
+        fresh = age <= max(4 * DUR[tf] * 60, 4 * 24 * 3600)
+        chosen = np.flatnonzero(ok)[fresh]
+        out[chosen] = values[idx[chosen]]
     return out
 
 
@@ -264,13 +278,17 @@ class Context:
         # keylevels and bool BOS buckets are not evidence.
         try:
             for arr in (self.bias, self.bias_htf):
-                a = np.asarray(arr)
+                if type(arr) is not np.ndarray:
+                    return False
+                a = arr
                 if a.ndim != 1 or a.dtype == bool or not \
                         np.issubdtype(a.dtype, np.integer) \
                         or not set(np.unique(a).tolist()) \
                         <= {-1, 0, 1}:
                     return False
-            key = np.asarray(self.keylevel)
+            if type(self.keylevel) is not np.ndarray:
+                return False
+            key = self.keylevel
             if key.ndim != 1 or key.dtype != bool:
                 return False
             # One frame's state (round11): mismatched array
@@ -283,11 +301,21 @@ class Context:
                     or type(self.struct) is not dict:
                 return False
             if self.dealing_mid is not None:
-                mid = np.asarray(self.dealing_mid, dtype=float)
-                if mid.ndim != 1 or len(mid) != n \
-                        or np.isinf(mid).any():
+                if type(self.dealing_mid) is not np.ndarray:
                     return False
-            if type(self.bos_by_bar) is not dict:
+                mid = self.dealing_mid
+                if mid.ndim != 1 or len(mid) != n \
+                        or mid.dtype == bool \
+                        or not np.issubdtype(
+                            mid.dtype, np.floating) \
+                        or np.isinf(mid).any() \
+                        or bool((np.isfinite(mid)
+                                 & ((mid <= 0)
+                                    | (mid > 1e7))).any()):
+                    return False
+            if type(self.bos_by_bar) is not dict \
+                    or len(self.bos_by_bar) > 100000 \
+                    or len(self.struct) > 100000:
                 return False
             for k, bucket in self.bos_by_bar.items():
                 if type(k) not in _EXACT_INTS \
@@ -484,6 +512,13 @@ def build_context(m15, m5, h1, h4) -> Context:
 def gen_triggers(m15) -> list[Trigger]:
     if not sound_ohlc_frame(m15):
         return []
+    # Mislabelled clock (round12): hourly bars are not M15
+    # triggers.  A clockless plain frame stays readable.
+    if len(m15) >= 2 and (
+            isinstance(m15.index, pd.DatetimeIndex)
+            or "time" in m15.columns) \
+            and not frame_spacing_ok(m15, 15):
+        return []
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
     atr = atr_series(h, lo, c)
@@ -495,7 +530,9 @@ def gen_triggers(m15) -> list[Trigger]:
                 or atr[i] <= 0:
             return
         risk = abs(c[i] - stop)
-        if risk < 0.2 * atr[i] or (stop - c[i]) * d >= 0:
+        if risk < 0.2 * atr[i] or risk < c[i] * 1e-5 \
+                or risk > c[i] * 0.05 \
+                or (stop - c[i]) * d >= 0:
             return
         trig.append(Trigger(kind, i, d, float(c[i]), float(stop),
                             float(c[i] + d * 1.5 * risk)))
@@ -654,10 +691,10 @@ def run_cell(m15, triggers, spread=0.24):
     """Non-overlap one-at-a-time; returns (stats, trades).
     Junk triggers/spread are absent, never a crash or a
     fabricated R (round9)."""
+    spread_f = _finite_pos(spread) if spread != 0 else 0.0
     if not sound_ohlc_frame(m15) \
             or type(spread) not in _EXACT_NUMBERS \
-            or not math.isfinite(float(spread)) \
-            or not 0 <= float(spread) <= 100:
+            or spread_f is None or spread_f > 100:
         return {"n": 0}, []
     try:
         presented = list(triggers) if triggers is not None else []
@@ -667,7 +704,7 @@ def run_cell(m15, triggers, spread=0.24):
     atr = atr_series(m15["high"].to_numpy(float),
                      m15["low"].to_numpy(float), closes)
     clean = []
-    for raw in presented[:100_000]:
+    for raw in presented[:10000]:
         kind = getattr(raw, "kind", None)
         index = getattr(raw, "index", None)
         d = _exact_dir(getattr(raw, "direction", None))
@@ -690,8 +727,9 @@ def run_cell(m15, triggers, spread=0.24):
                 or not np.isfinite(atr[int(index)]) \
                 or atr[int(index)] <= 0 \
                 or (entry - stop) * d < 0.2 * atr[int(index)] \
-                or not entry * 1e-9 < (entry - stop) * d <= entry \
-                or not entry * 1e-9 < (target - entry) * d \
+                or not entry * 1e-5 <= (entry - stop) * d \
+                <= entry * 0.05 \
+                or not entry * 1e-5 <= (target - entry) * d \
                 <= entry:
             continue
         clean.append(Trigger(kind, int(index), d, entry, stop,
@@ -702,7 +740,7 @@ def run_cell(m15, triggers, spread=0.24):
                     key=lambda x: x.index):
         if t.index <= busy_until:
             continue
-        r = simulate(m15, t, spread=spread)
+        r = simulate(m15, t, spread=spread_f)
         if r is None:
             continue
         trades.append((t, r))
@@ -716,12 +754,16 @@ def stats(rs):
     except Exception:  # noqa: BLE001 - evil roster absent
         return {"n": 0}
     clean = []
-    for v in presented[:100_000]:
-        if type(v) not in _EXACT_NUMBERS \
-                or not math.isfinite(float(v)) \
-                or abs(float(v)) > 1e6:
+    for v in presented[:10000]:
+        if type(v) not in _EXACT_NUMBERS:
             return {"n": 0}
-        clean.append(float(v))
+        try:
+            fv = float(v)
+        except OverflowError:
+            return {"n": 0}
+        if not math.isfinite(fv) or abs(fv) > 1e6:
+            return {"n": 0}
+        clean.append(fv)
     if not clean:
         return {"n": 0}
     a = np.array(clean, float)
@@ -783,7 +825,10 @@ def gen_pools(m15, d1, any_swing=False) -> list[Pool]:
     q = times.to_numpy()
     for n in range(len(d1)):
         k = int(np.searchsorted(q, day_end[n], side="left"))
-        if k < len(m15):
+        if k < len(m15) and len(q) and (
+                q[k] - day_end[n]).astype(
+                    "timedelta64[s]").astype(float) \
+                <= 4 * 24 * 3600:
             pools.append(Pool(float(d1["high"].iloc[n]), 1, k, "pdh"))
             pools.append(Pool(float(d1["low"].iloc[n]), -1, k, "pdl"))
     # session extremes, available at session end
@@ -876,7 +921,9 @@ def mm_triggers(m15, ctx: Context, pools: list[Pool],
 
             def emit(bar, entry, d=d, stop=stop):
                 risk = abs(entry - stop)
-                if risk < 0.2 * atr[bar]:
+                if risk < 0.2 * atr[bar] \
+                        or risk < entry * 1e-5 \
+                        or risk > entry * 0.05:
                     return
                 target = entry + d * 1.5 * risk
                 if ablate != "fixed_target":

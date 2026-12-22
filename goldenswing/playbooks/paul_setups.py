@@ -36,7 +36,6 @@ import pandas as pd
 
 from ..live.atr import atr_series
 from .hierarchy import _frame_sound, _HierarchyBase
-from .live_band import facts_secret_free, secret_text
 from .owner_method import swings
 from .signal_sanity import (
     bar_index,
@@ -45,6 +44,7 @@ from .signal_sanity import (
     fin_pos,
     snapshot_signal,
 )
+from .sweep_reversal import facts_bound_r12, facts_clean_r12, secret_text_r12
 
 
 def _sound(f, want_tf=None) -> bool:
@@ -67,22 +67,31 @@ _EXACT_NUMBERS = (int, float, np.float16, np.float32,
 def _setup_ok(end, d, stop, price) -> bool:
     if type(end) is not pd.Timestamp or pd.isna(end) \
             or end.tzinfo is None \
-            or type(d) not in _EXACT_NUMBERS \
-            or float(d) not in (1.0, -1.0):
+            or type(d) not in _EXACT_NUMBERS:
         return False
-    d = int(float(d))
+    try:
+        d_f = float(d)
+    except OverflowError:  # huge int absent (round12)
+        return False
+    if d_f not in (1.0, -1.0):
+        return False
+    d = int(d_f)
     vals = []
     for v in (stop, price):
-        if type(v) not in _EXACT_NUMBERS \
-                or not math.isfinite(float(v)) \
-                or not 0 < float(v) <= 10 ** 7:
+        if type(v) not in _EXACT_NUMBERS:
             return False
-        vals.append(float(v))
+        try:
+            fv = float(v)
+        except OverflowError:
+            return False
+        if not math.isfinite(fv) or not 0 < fv <= 10 ** 7:
+            return False
+        vals.append(fv)
     # Gold-scale, bounded stop distance (round10): a
     # foreign-scale price or a stop at 1.0 under a 4000
     # entry fabricated the setup geometry.
     return bool(vals[0] and vals[1] >= 100.0
-                and (vals[1] - vals[0]) * d > vals[1] * 1e-9
+                and (vals[1] - vals[0]) * d >= vals[1] * 1e-5
                 and abs(vals[1] - vals[0]) <= vals[1] * 0.2)
 
 
@@ -367,11 +376,11 @@ class _PaulBase(_HierarchyBase):
         factors = snap["factors"]
         zone = snap["entry_zone"]
         if entry is None or atr is None or index is None \
-                or atr > entry * 0.05 or atr <= entry * 1e-9 \
+                or atr > entry * 0.05 or atr < entry * 1e-5 \
                 or snap["timestamp"] is None \
                 or type(factors) not in (list, tuple) \
                 or len(factors) > 32 or any(
-                    type(f) is not str or secret_text(f)
+                    type(f) is not str or secret_text_r12(f)
                     for f in factors) \
                 or type(zone) not in (list, tuple) \
                 or len(zone) != 2 \
@@ -388,7 +397,8 @@ class _PaulBase(_HierarchyBase):
             except Exception:  # noqa: BLE001 - unreadable chart
                 return False, "paul signal bar unreadable"
         facts = context_of(signal, context)
-        if not facts_secret_free(facts):
+        if not facts_clean_r12(facts) \
+                or not facts_bound_r12(facts, snap):
             return False, "paul setup facts carry a secret/twin"
         if "score" in facts and fin(facts["score"]) != 60.0:
             return False, "paul score fact != sleeve score"

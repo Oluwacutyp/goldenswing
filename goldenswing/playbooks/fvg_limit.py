@@ -261,8 +261,9 @@ def _simulate(zone: FVGZone, touch_idx: int,
     cost_r = SPREAD / risk
     r, exit_idx, reason = None, None, None
     for k in range(touch_idx + 1, min(touch_idx + MAX_HOLD_BARS + 1, n)):
-        if not _bar_sound(o, h, l, c, k):
-            return None  # corrupt bar in the walk: unmeasured
+        if not _bar_sound(o, h, l, c, k) \
+                or not 0.5 * entry <= float(o[k]) <= 2.0 * entry:
+            return None  # corrupt/foreign bar: unmeasured
         if d == 1:
             if l[k] <= stop:
                 fill = min(float(o[k]), stop)
@@ -444,8 +445,9 @@ def _simulate_ladder(zone: FVGZone, touch_idx: int,
     r_net = exit_idx = reason = None
     last = min(touch_idx + MAX_HOLD_BARS, n - 1)
     for k in range(touch_idx + 1, last + 1):
-        if not _bar_sound(o, h, l, c, k):
-            return None  # corrupt bar in the walk: unmeasured
+        if not _bar_sound(o, h, l, c, k) \
+                or not 0.5 * entry <= float(o[k]) <= 2.0 * entry:
+            return None  # corrupt/foreign bar: unmeasured
         mfe = max(mfe, (h[k] - entry) * d / risk)
         mae = min(mae, (l[k] - entry) * d / risk)
         banked_r = sum(banked.values())

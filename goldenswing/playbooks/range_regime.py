@@ -227,8 +227,9 @@ def attainable_r_to_target(*, entry_fill: float, stop: float,
     if entry is None or stop_v is None or target_v is None:
         return 0.0
     risk = (entry - stop_v) * direction
-    if risk <= 0:
-        return 0.0
+    if risk <= 0 or not 0.5 * entry <= target_v <= 2.0 * entry \
+            or not 0.5 * entry <= stop_v <= 2.0 * entry:
+        return 0.0  # foreign-scale geometry (round12)
     return direction * (target_v - entry) / risk
 
 
@@ -407,8 +408,9 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
     for k in range(t + 1, last + 1):
         if any(_fin_pos(arr[k]) is None
-               for arr in (open_, high, low, close)):
-            return None  # corrupt bar in the walk: unmeasured,
+               for arr in (open_, high, low, close)) \
+                or not 0.5 * entry <= open_[k] <= 2.0 * entry:
+            return None  # corrupt/foreign bar: unmeasured,
             # never skipped so a later bar banks through it
         active_stop = stop0
         stop_is_trail = False

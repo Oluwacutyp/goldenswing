@@ -90,6 +90,7 @@ from .signal_sanity import (
     clean_text,
     facts_keys_ok,
     frame_scale_ok,
+    geometry_fact_twins_ok,
     safe_echo,
     safe_error_text,
     secret_free_facts,
@@ -194,6 +195,12 @@ def _setup_facts(context, signal, name):
         raise
     except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return None, "setup facts unreadable"
+    if not geometry_fact_twins_ok(
+            c, direction=_exact_direction(c.get("direction")),
+            entry=_finite_number(c.get("entry")),
+            invalidation=_finite_number(c.get("stop")),
+            target=_finite_number(c.get("target"))):
+        return None, "setup facts carry twin geometry"
     need = ("entry", "stop", "target", "direction", name)
     missing = [k for k in need if k not in c]
     if missing:

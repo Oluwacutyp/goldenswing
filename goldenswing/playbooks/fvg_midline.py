@@ -146,6 +146,14 @@ def simulate_ladder_trade(df, fill: SleeveFill, pools=(),
     s = fill.setup
     d = s.direction
     entry, stop, risk = fill.entry, s.stop, s.risk
+    # Exact coherent geometry (round12): forged fill/setup
+    # prices booked R from a trade that never existed.
+    from .signal_sanity import direction_of, fin_pos
+    if direction_of(d) == 0 or fin_pos(entry) is None \
+            or fin_pos(stop) is None or fin_pos(risk) is None \
+            or abs(risk - abs(entry - stop)) > 1e-6 * entry \
+            or (entry - stop) * d <= 0:
+        return None
     n = len(df)
     low = df["low"].to_numpy(dtype=float)
     high = df["high"].to_numpy(dtype=float)
@@ -177,6 +185,12 @@ def simulate_ladder_trade(df, fill: SleeveFill, pools=(),
     mfe, mae = 0.0, 0.0
     exit_price, exit_idx, reason = close[last], last, "timeout"
     for k in range(f + 1, last + 1):
+        if not all(np.isfinite(v) and v > 0 for v in (
+                open_[k], high[k], low[k], close[k])) \
+                or high[k] < max(open_[k], close[k]) \
+                or low[k] > min(open_[k], close[k]) \
+                or not 0.5 * entry <= open_[k] <= 2.0 * entry:
+            return None  # corrupt/foreign bar: unmeasured
         mfe = max(mfe, (high[k] - entry) * d / risk)
         mae = min(mae, (low[k] - entry) * d / risk)
         if d == 1:
@@ -200,6 +214,8 @@ def simulate_ladder_trade(df, fill: SleeveFill, pools=(),
                        if leg["role"] == role)
             banked[role] = frac * leg["r_multiple"]
             banked_roles.append(role)
+    if reason == "timeout" and last < f + TRADE_HORIZON:
+        return None  # truncated horizon: unmeasured
     if reason == "stop":
         # Remaining fraction exits at the stop price (adverse open
         # on a gap through it — the control's rule, per leg).
@@ -383,7 +399,10 @@ class FVGMidlinePlaybook(Playbook):
             d = setup.direction
             if LADDER_ADOPTED:
                 pools = midline_pools(ctx.df, ctx.states, fill)
-                oc, metrics = simulate_ladder_trade(ctx.df, fill, pools)
+                _sim = simulate_ladder_trade(ctx.df, fill, pools)
+                if _sim is None:
+                    continue  # unmeasured: corrupt/foreign walk
+                oc, metrics = _sim
                 first_target = metrics["tp1_price"]
                 exit_note = (
                     f"ladder TP1 {metrics['tp1_price']:.1f} / TP2 "

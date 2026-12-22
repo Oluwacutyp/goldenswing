@@ -65,7 +65,10 @@ def _ema(x: np.ndarray, n: int) -> np.ndarray:
 def _exact_num(v) -> float | None:
     if type(v) not in (int, float, np.int64, np.float64):
         return None
-    out = float(v)
+    try:
+        out = float(v)
+    except OverflowError:  # huge int absent (round12)
+        return None
     return out if np.isfinite(out) else None
 
 
@@ -166,13 +169,18 @@ def detect(m15: pd.DataFrame, h1: pd.DataFrame | None = None, *,
     n = len(m15)
     # H1 EMA200 bias, last completed H1 candle only.
     h1_bias = np.zeros(n, dtype=int)
-    if h1 is not None and len(h1) and "time" in m15 and "time" in h1:
+    if h1 is not None and len(h1) and (
+            ("time" in m15 and "time" in h1)
+            or (isinstance(m15.index, pd.DatetimeIndex)
+                and isinstance(h1.index, pd.DatetimeIndex))):
         try:
             hc = h1["close"].to_numpy(float)
             he = _ema(hc, 200)
-            avail = (pd.to_datetime(h1["time"], utc=True)
+            h1_times = h1.get("time", h1.index)
+            m15_times = m15.get("time", m15.index)
+            avail = (pd.to_datetime(h1_times, utc=True)
                      + pd.Timedelta(hours=1)).to_numpy()
-            t = pd.to_datetime(m15["time"], utc=True).to_numpy()
+            t = pd.to_datetime(m15_times, utc=True).to_numpy()
             # Junk/NaT/unsorted clocks cannot align causally:
             # bias stays zero, which fails the bias gate closed
             # rather than crashing or reading a future H1 bar.
@@ -183,8 +191,16 @@ def detect(m15: pd.DataFrame, h1: pd.DataFrame | None = None, *,
                         and bool((t[1:] < t[:-1]).any()))):
                 idx = np.searchsorted(avail, t, side="right") - 1
                 ok = idx >= 0
-                h1_bias[ok] = np.sign(
-                    hc[idx[ok]] - he[idx[ok]]).astype(int)
+                if ok.any():
+                    # Stale bias (round12): last completed H1
+                    # bar days before the reclaim is history.
+                    age = (t[ok] - avail[idx[ok]]).astype(
+                        "timedelta64[s]").astype(float)
+                    fresh = age <= 4 * 24 * 3600
+                    chosen = np.flatnonzero(ok)[fresh]
+                    h1_bias[chosen] = np.sign(
+                        hc[idx[chosen]]
+                        - he[idx[chosen]]).astype(int)
         except Exception:  # noqa: BLE001 - unreadable clock, no bias
             h1_bias = np.zeros(n, dtype=int)
     # Confirmed pivots: (confirm_index, price, side) side +1 high.
@@ -271,6 +287,10 @@ def detect(m15: pd.DataFrame, h1: pd.DataFrame | None = None, *,
                 if score < min_score:
                     continue
                 entry = float(c[i])
+                if stop_atr * atr[i] < entry * 1e-5 \
+                        or stop_atr * atr[i] > entry * 0.05 \
+                        or atr[i] < entry * 1e-5:
+                    continue
                 stop = entry - direction * stop_atr * atr[i]
                 target = entry + direction * target_r * abs(entry - stop)
                 signals.append(ReclaimSignal(

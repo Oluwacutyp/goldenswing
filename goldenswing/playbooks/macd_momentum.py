@@ -539,10 +539,13 @@ def _target_score(value: np.ndarray, target: float,
 
 
 def _exact_score(score) -> float | None:
-    if type(score) not in (int, float) \
-            or not math.isfinite(float(score)):
+    if type(score) not in (int, float):
         return None
-    return float(score)
+    try:
+        out = float(score)
+    except (OverflowError, ValueError):
+        return None  # huge exact int: absent, never a crash
+    return out if math.isfinite(out) else None
 
 
 def grade_of(score: float) -> str:
@@ -581,14 +584,20 @@ def compute_indicators(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     # truncated to a fabricated prefix.  Junk reads as an
     # empty frame (every series NaN/absent downstream).
     try:
-        raw = [np.asarray(a) for a in (o, h, l, c)]
+        # Masked bars are absent bars (round12): asarray
+        # drops the mask and the hidden value votes.
+        raw = [] if any(isinstance(a, np.ma.MaskedArray)
+                        for a in (o, h, l, c)) else [
+            np.asarray(a) for a in (o, h, l, c)]
     except (TypeError, ValueError):
         raw = []
     if len(raw) != 4 or any(
             a.dtype.kind not in "fiu" or a.ndim != 1
             for a in raw) or len({len(a) for a in raw}) != 1:
         n_hint = max((len(a) for a in raw if a.ndim >= 1),
-                     default=0)
+                     default=max(
+                         (len(a) for a in (o, h, l, c)
+                          if hasattr(a, "__len__")), default=0))
         o = h = l = c = np.full(n_hint, np.nan)
     else:
         o, h, l, c = [a.astype(float).copy() for a in raw]
@@ -888,14 +897,20 @@ def run_machine(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     # truncated to a fabricated prefix.  Junk reads as an
     # empty frame (every series NaN/absent downstream).
     try:
-        raw = [np.asarray(a) for a in (o, h, l, c)]
+        # Masked bars are absent bars (round12): asarray
+        # drops the mask and the hidden value votes.
+        raw = [] if any(isinstance(a, np.ma.MaskedArray)
+                        for a in (o, h, l, c)) else [
+            np.asarray(a) for a in (o, h, l, c)]
     except (TypeError, ValueError):
         raw = []
     if len(raw) != 4 or any(
             a.dtype.kind not in "fiu" or a.ndim != 1
             for a in raw) or len({len(a) for a in raw}) != 1:
         n_hint = max((len(a) for a in raw if a.ndim >= 1),
-                     default=0)
+                     default=max(
+                         (len(a) for a in (o, h, l, c)
+                          if hasattr(a, "__len__")), default=0))
         o = h = l = c = np.full(n_hint, np.nan)
     else:
         o, h, l, c = [a.astype(float).copy() for a in raw]
@@ -1268,12 +1283,12 @@ def _ema200_side(df: pd.DataFrame, period_minutes: int,
     once it has closed (open + period <= entry bar close) — the
     confirmed-values rule, no lookahead."""
     out_len = len(entry_close_times)
-    if isinstance(period_minutes, bool) \
-            or not isinstance(period_minutes, (int, float)) \
-            or not math.isfinite(float(period_minutes)) \
-            or period_minutes <= 0:
+    if type(period_minutes) not in (int, float) \
+            or not 0 < period_minutes <= 1440:
         return np.zeros(out_len, dtype=int)
     try:
+        if df["close"].dtype.kind not in "fiu":
+            return np.zeros(out_len, dtype=int)
         close = df["close"].to_numpy(dtype=float).copy()
         index = df.index
     except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
@@ -1308,10 +1323,25 @@ def bias_series(entry_df: pd.DataFrame, h1_df: pd.DataFrame,
                 entry_minutes: int = 1) -> np.ndarray:
     """+1 when H1 AND M15 last completed candles are both above
     their EMA200, -1 when both below, else 0 (no direction)."""
-    if isinstance(entry_minutes, bool) \
-            or not isinstance(entry_minutes, (int, float)) \
-            or not math.isfinite(float(entry_minutes)) \
-            or entry_minutes <= 0:
+    if type(entry_minutes) not in (int, float) \
+            or not 0 < entry_minutes <= 1440:
+        return np.zeros(len(entry_df), dtype=int)
+    # Foreign-scale bias frames never vote (round12): an FX
+    # H1 beside gold entry bars is not this market's bias.
+    try:
+        def _med(df):
+            if df["close"].dtype.kind not in "fiu":
+                return None
+            vals = df["close"].to_numpy(dtype=float)
+            vals = vals[np.isfinite(vals) & (vals > 0)]
+            return float(np.median(vals)) if len(vals) else None
+        entry_med = _med(entry_df)
+        for bias_df in (h1_df, m15_df):
+            med = _med(bias_df)
+            if entry_med is None or med is None \
+                    or not 0.5 * entry_med <= med <= 2.0 * entry_med:
+                return np.zeros(len(entry_df), dtype=int)
+    except Exception:  # noqa: BLE001 - degenerate absent
         return np.zeros(len(entry_df), dtype=int)
     entry_close = entry_df.index + pd.Timedelta(
         minutes=float(entry_minutes))
@@ -1335,10 +1365,23 @@ def retest_series(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     tolerance_atr * ATR) and bar t closes back above EMA200 —
     the pullback touched the line and held.  Short mirror.
     Returns (retest_long, retest_short) bool arrays."""
-    c = np.asarray(c, dtype=float).copy()
-    h = np.asarray(h, dtype=float)
-    l = np.asarray(l, dtype=float)
-    atr = np.asarray(atr, dtype=float)
+    if any(isinstance(a, np.ma.MaskedArray)
+           for a in (o, h, l, c, atr)):
+        n0 = min((len(a) for a in (h, l, c, atr)
+                  if hasattr(a, "__len__")), default=0)
+        return (np.zeros(n0, dtype=bool),
+                np.zeros(n0, dtype=bool))
+    try:
+        raw = [np.asarray(a) for a in (h, l, c, atr)]
+    except (TypeError, ValueError):
+        raw = []
+    if len(raw) != 4 or any(a.dtype.kind not in "fiu"
+                            or a.ndim != 1 for a in raw):
+        n0 = max((len(a) for a in raw if a.ndim >= 1),
+                 default=0)
+        return (np.zeros(n0, dtype=bool),
+                np.zeros(n0, dtype=bool))
+    h, l, c, atr = [a.astype(float).copy() for a in raw]
     n = min(len(c), len(h), len(l), len(atr))
     c, h, l, atr = c[:n], h[:n], l[:n], atr[:n]
     if isinstance(window, bool) \

@@ -342,9 +342,9 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
             or type(index) not in _EXACT_INTS \
             or type(timeout) not in _EXACT_INTS \
             or not 1 <= int(timeout) <= 1_000_000 \
+            or (_finite_pos(spread) is None and spread != 0) \
+            or (_finite_pos(spread) or 0) > 100 \
             or type(spread) not in _EXACT_NUMBERS \
-            or not math.isfinite(float(spread)) \
-            or not 0 <= float(spread) <= 100 \
             or type(getattr(t, "kind", None)) is not str:
         return None
     timeout = int(timeout)
@@ -485,6 +485,14 @@ def key_level(h4: pd.DataFrame, times: pd.Series,
 
 
 def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
+    # Gold scale only (round12): foreign-scale frames that
+    # are internally sound minted owner triggers.
+    try:
+        _med = float(m15["close"].median())
+    except Exception:  # noqa: BLE001 - junk absent
+        return [], {}
+    if not math.isfinite(_med) or _med < 100.0:
+        return [], {}
     if not sound_ohlc_frame(m15) or not sound_ohlc_frame(m5) \
             or list(m15.columns).count("time") != 1 \
             or list(m5.columns).count("time") != 1:
@@ -659,15 +667,19 @@ def stats(rows: list[dict]) -> dict:
         presented = list(rows) if rows is not None else []
     except TypeError:
         presented = []
-    clean = []
+    clean, seen_ids = [], set()
     for x in presented[:100_000]:
-        if type(x) is not dict:
-            continue
+        if type(x) is not dict or id(x) in seen_ids:
+            continue  # aliased twin row counted once
+        seen_ids.add(id(x))
         r = x.get("r")
-        if type(r) in _EXACT_NUMBERS \
-                and math.isfinite(float(r)) \
-                and abs(float(r)) <= 1e6:
-            clean.append({"r": float(r)})
+        if type(r) in _EXACT_NUMBERS:
+            try:
+                rv = float(r)
+            except (OverflowError, ValueError):
+                continue  # huge exact int: absent, no crash
+            if math.isfinite(rv) and abs(rv) <= 1e6:
+                clean.append({"r": rv})
     rows = clean
     if not rows:
         return {"n": 0}

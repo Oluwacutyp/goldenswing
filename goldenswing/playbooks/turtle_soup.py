@@ -90,13 +90,14 @@ from ..v2_confluence.fvg import FVGTracker
 from .base import Candidate, EngineContext, Playbook
 from .common import (STOP_BUFFER_ATR, TARGET_R, simulate_exit)
 from ..live.atr import FrameAtr
-from .live_band import facts_secret_free
 from .signal_sanity import (
     append_unique_setup, bar_index, context_of, direction_of,
     facts_keys_ok, facts_match_signal, fin, fin_pos,
     geometry_facts_ok, instrument_ok, signal_sane,
     snapshot_signal)
-from .sweep_reversal import strict_band_ok
+from .live_band import frame_spacing_ok
+from .sweep_reversal import (
+    facts_bound_r12, facts_clean_r12, strict_band_ok)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -160,7 +161,9 @@ def asia_pool_context(df) -> tuple[list, list]:
         if not sound_ohlc_frame(df) \
                 or not isinstance(df.index, pd.DatetimeIndex) \
                 or df.index.has_duplicates \
-                or not df.index.is_monotonic_increasing:
+                or not df.index.is_monotonic_increasing \
+                or (len(df) >= 2
+                    and not frame_spacing_ok(df, 60)):
             return [None] * (len(df) if hasattr(df, "__len__") else 0), \
                 [None] * (len(df) if hasattr(df, "__len__") else 0)
     except Exception:  # noqa: BLE001 - corrupt is absent
@@ -173,7 +176,13 @@ def asia_pool_context(df) -> tuple[list, list]:
     cur_lo: float | None = None
     frozen: tuple[float, float] | None = None
     asia_session: str | None = None
+    frozen_at = None
     for t in range(len(df)):
+        if frozen is not None and frozen_at is not None \
+                and (df.index[t] - frozen_at).total_seconds() \
+                > 4 * 24 * 3600:
+            frozen = None  # stale Asia pool, days old
+            frozen_at = None
         sess = session_of(df.index[t])[0]
         if sess == "asia":
             if asia_session != "asia":
@@ -185,6 +194,7 @@ def asia_pool_context(df) -> tuple[list, list]:
                 cur_lo = min(cur_lo, float(l[t]))
         elif sess == "london" and asia_session == "asia":
             frozen = (cur_hi, cur_lo)
+            frozen_at = df.index[t]
             asia_session = "london"
         elif sess not in ("asia", "london") and asia_session == "london":
             asia_session = sess  # London over; frozen range kept
@@ -212,7 +222,9 @@ def h4_swing_levels(df) -> list[tuple[int, float]]:
                 or not isinstance(df.index, pd.DatetimeIndex) \
                 or df.index.hasnans \
                 or not df.index.is_monotonic_increasing \
-                or df.index.has_duplicates:
+                or df.index.has_duplicates \
+                or (len(df) >= 2
+                    and not frame_spacing_ok(df, 60)):
             return []
     except Exception:  # noqa: BLE001 - corrupt is absent
         return []
@@ -262,17 +274,16 @@ def level_gate(setup: dict, asia_high, asia_low,
             or mode not in ("session", "htf", "either") \
             or not facts_keys_ok(
                 setup, ("fvg_top", "fvg_bottom", "confirm_idx")) \
-            or not facts_secret_free(setup):
+            or not facts_clean_r12(setup):
         return False
-    top, bottom = setup.get("fvg_top"), setup.get("fvg_bottom")
+    top, bottom = fin_pos(setup.get("fvg_top")), fin_pos(
+        setup.get("fvg_bottom"))
     confirm = setup.get("confirm_idx")
-    if type(top) not in (int, float) \
-            or type(bottom) not in (int, float) \
-            or type(confirm) is not int or confirm < 0 \
-            or type(atr) not in (int, float) \
-            or not np.isfinite([top, bottom, atr]).all():
+    a = fin_pos(atr)
+    if top is None or bottom is None or a is None \
+            or type(confirm) is not int \
+            or not 0 <= confirm <= 10 ** 7:
         return False
-    top, bottom, a = float(top), float(bottom), float(atr)
     if a <= 0 or a > bottom * 0.05 or not 0 < bottom <= top \
             or top - bottom < bottom * 1e-6 \
             or top - bottom > bottom * 0.10:
@@ -281,10 +292,9 @@ def level_gate(setup: dict, asia_high, asia_low,
 
     def _at_session() -> bool:
         for level in (asia_high, asia_low):
-            if type(level) not in (int, float) \
-                    or not np.isfinite(level) or level <= 0:
+            lv = fin_pos(level)
+            if lv is None:
                 continue
-            lv = float(level)
             if bottom * 0.5 <= lv <= top * 2.0 \
                     and _band_distance(bottom, top, lv) <= tol:
                 return True
@@ -293,20 +303,20 @@ def level_gate(setup: dict, asia_high, asia_low,
     def _at_htf() -> bool:
         if type(swings) not in (list, tuple):
             return False
-        for item in swings:
+        for item in swings[:10000]:
             if type(item) not in (list, tuple) or len(item) != 2:
                 continue
             avail, price = item
+            price = fin_pos(price)
             if type(avail) is not int or avail < 0 \
-                    or type(price) not in (int, float) \
-                    or not np.isfinite(price) or price <= 0:
+                    or price is None:
                 continue
             if avail > confirm:
                 continue
             if confirm - avail > HTF_ZONE_FRESH_BARS:
                 continue
-            if bottom * 0.5 <= float(price) <= top * 2.0 \
-                    and _band_distance(bottom, top, float(price)) <= tol:
+            if bottom * 0.5 <= price <= top * 2.0 \
+                    and _band_distance(bottom, top, price) <= tol:
                 return True
         return False
 
@@ -359,7 +369,7 @@ class SweepRecord:
         if type(d) is not dict or not set(d) <= set(
                 cls.__dataclass_fields__) or not facts_keys_ok(
                 d, tuple(cls.__dataclass_fields__)) \
-                or not facts_secret_free(d):
+                or not facts_clean_r12(d):
             raise TypeError("sweep record is not plain facts")
         rec = cls(**{k: v for k, v in d.items()
                      if k in cls.__dataclass_fields__})
@@ -471,6 +481,9 @@ class SweepRecord:
                     > rec.entry * 1e-6 \
                     or rec.expiry_bar != rec.confirm_idx + ARMED_BARS \
                     or rec.atr > rec.entry * 0.05 \
+                    or rec.atr < rec.entry * 1e-5 \
+                    or (rec.entry - rec.stop) * d \
+                    < rec.entry * 1e-5 \
                     or (rec.entry - rec.stop) * d \
                     > rec.entry * 0.05:
                 raise ValueError("armed record geometry degenerate")
@@ -601,7 +614,10 @@ class _Engine:
         rec.stop = float(rec.sweep_extreme + (-d) * STOP_BUFFER_ATR * a)
         rec.invalidation = float(z.top) if d == -1 else float(z.bottom)
         risk = (rec.entry - rec.stop) * d
-        if risk <= 0:
+        if not np.isfinite(a) or a < rec.entry * 1e-5 \
+                or a > rec.entry * 0.05 \
+                or risk < rec.entry * 1e-5 \
+                or risk > rec.entry * 0.05:
             return None
         rec.target = float(rec.entry + TARGET_R * risk * d)
         rec.atr = float(a)
@@ -637,10 +653,10 @@ class _Engine:
         eng = cls()
         if type(state) is not dict or not facts_keys_ok(
                 state, ("pending", "tracker")) \
-                or not facts_secret_free(state):
+                or not facts_clean_r12(state):
             return eng
         pending = state.get("pending")
-        if type(pending) is dict and len(pending) <= 10000:
+        if type(pending) is dict and len(pending) <= 64:
             for k, v in pending.items():
                 try:
                     if type(k) is not str or str(int(k)) != k:
@@ -731,12 +747,16 @@ class TurtleSoupPlaybook(Playbook):
 
     # ------------------------------------------------------- batch path
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
-        o, h, l, c = _arrays(ctx.df)
+        df = getattr(ctx, "df", None)
+        if df is not None and len(df) >= 2 \
+                and not frame_spacing_ok(df, 60):
+            return []
+        o, h, l, c = _arrays(df)
         eng = _Engine()
         out: list[Candidate] = []
         for t in range(len(o)):
             for setup in eng.process(o, h, l, c, t, collect=True):
-                sig = _to_signal(setup, ctx.df.index[t])
+                sig = _to_signal(setup, df.index[t])
                 sim = simulate_exit(
                     setup["direction"], setup["entry"], setup["stop"],
                     setup["invalidation"], setup["target"],
@@ -782,7 +802,8 @@ class TurtleSoupPlaybook(Playbook):
                 or fin(snap["score"]) != SLEEVE_BASE_SCORE:
             return False, "signal is not a turtle_soup setup"
         c = context_of(signal, context)
-        if not facts_secret_free(c):
+        if not facts_clean_r12(c) \
+                or not facts_bound_r12(c, snap):
             return False, "setup facts carry a secret label"
         need = ("sweep_idx", "trigger_idx", "confirm_idx", "retest_idx",
                 "direction", "fvg_formed_idx", "entry", "stop",
@@ -811,12 +832,12 @@ class TurtleSoupPlaybook(Playbook):
         if not (idx["sweep_idx"] < idx["fvg_formed_idx"]
                 <= idx["confirm_idx"]):
             return False, "FVG must form after the sweep, by confirmation"
-        if idx["retest_idx"] != signal.index:
+        if idx["retest_idx"] != bar_index(snap["index"]):
             return False, "retest bar != signal bar"
-        ok, reason = geometry_facts_ok(c, signal.direction)
+        ok, reason = geometry_facts_ok(c, snap["direction"])
         if not ok:
             return ok, reason
-        d = signal.direction
+        d = snap["direction"]
         top, bottom = fin_pos(c["fvg_top"]), fin_pos(c["fvg_bottom"])
         entry_f, stop_f = fin_pos(c["entry"]), fin_pos(c["stop"])
         inv_f, target_f = fin_pos(c["invalidation"]), \
@@ -843,6 +864,9 @@ class TurtleSoupPlaybook(Playbook):
                 > entry_f * 1e-6:
             return False, "FVG facts do not describe this trade"
         df = getattr(ctx, "df", None)
+        if df is not None and len(df) >= 2 \
+                and not frame_spacing_ok(df, 60):
+            return False, "signal frame is not the H1 clock"
         order = [idx["sweep_idx"], idx["trigger_idx"],
                  idx["confirm_idx"], idx["retest_idx"]]
         try:
@@ -886,7 +910,9 @@ class TurtleSoupPlaybook(Playbook):
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or type(t) is not int or t < 0:
+        if df is None or type(t) is not int or t < 0 \
+                or (len(df) >= 2
+                    and not frame_spacing_ok(df, 60)):
             return []
         o, h, l, c = _arrays(df)
         if t >= len(o):
@@ -914,3 +940,7 @@ class TurtleSoupPlaybook(Playbook):
         self._processed = _proc if type(_proc) is int \
             and -1 <= _proc <= 10 ** 7 else -1
         self._engine = _Engine.from_dict(state.get("engine"))
+        self._engine.pending = {
+            k: rec for k, rec in self._engine.pending.items()
+            if rec.sweep_idx <= self._processed
+            and rec.expiry_bar >= self._processed - 22}

@@ -117,10 +117,11 @@ from .killzone_open import (
     _stamp_epoch,
     absorption_read,
     declare_nina_ladder,
+    nested_facts_ok,
     simulate_ladder_exit,
     structural_levels_ahead,
 )
-from .live_band import facts_secret_free
+from .live_band import frame_spacing_ok
 from .signal_sanity import (
     append_unique_setup,
     bar_index,
@@ -135,7 +136,7 @@ from .signal_sanity import (
     signal_sane,
     snapshot_signal,
 )
-from .sweep_reversal import strict_band_ok
+from .sweep_reversal import facts_bound_r12, facts_clean_r12, strict_band_ok
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -196,7 +197,7 @@ class SweepRecord:
         if type(d) is not dict or not set(d) <= set(
                 cls.__dataclass_fields__) or not facts_keys_ok(
                 d, tuple(cls.__dataclass_fields__)) \
-                or not facts_secret_free(d):
+                or not facts_clean_r12(d):
             raise TypeError("sweep record is not plain facts")
         rec = cls(**{k: v for k, v in d.items()
                      if k in cls.__dataclass_fields__})
@@ -297,6 +298,9 @@ class SweepRecord:
                            - TARGET_R * (rec.entry - rec.stop) * d) \
                     > rec.entry * 1e-6 \
                     or rec.atr > rec.entry * 0.05 \
+                    or rec.atr < rec.entry * 1e-5 \
+                    or (rec.entry - rec.stop) * d \
+                    < rec.entry * 1e-5 \
                     or (rec.entry - rec.stop) * d \
                     > rec.entry * 0.05:
                 raise ValueError("armed record geometry degenerate")
@@ -457,8 +461,12 @@ class _Engine:
         rec.invalidation = float(rec.sweep_extreme)
         risk = (rec.entry - rec.stop) * d
         rec.target = float(rec.entry + TARGET_R * risk * d)
-        if not math.isfinite(risk) or risk <= 0 \
-                or not math.isfinite(a) or a <= 0:
+        if not math.isfinite(risk) \
+                or risk < rec.entry * 1e-5 \
+                or risk > rec.entry * 0.05 \
+                or not math.isfinite(a) \
+                or a < rec.entry * 1e-5 \
+                or a > rec.entry * 0.05:
             rec.phase = "triggered"
             return
         rec.atr = float(a)
@@ -519,10 +527,10 @@ class _Engine:
                 state, ("pending", "asia_high", "asia_low",
                         "asia_session", "frozen_asia",
                         "last_epoch")) \
-                or not facts_secret_free(state):
+                or not facts_clean_r12(state):
             return eng
         pending = state.get("pending")
-        if isinstance(pending, dict) and len(pending) <= 10000:
+        if isinstance(pending, dict) and len(pending) <= 64:
             for k, v in pending.items():
                 try:
                     if type(k) is not str or str(int(k)) != k:
@@ -555,7 +563,8 @@ class _Engine:
             # (round11): it freezes as the swept level.
             eng.asia_high = eng.asia_low = None
         le = _fin(state.get("last_epoch"))
-        eng._last_epoch = le if le is not None and le > 0 else None
+        eng._last_epoch = le if le is not None \
+            and 946684800.0 <= le <= 4102444800.0 else None
         sess = state.get("asia_session")
         eng.asia_session = sess if sess in (
             "asia", "london", "overlap", "newyork", "off") else None
@@ -564,7 +573,23 @@ class _Engine:
             fh, fl = _fin(frozen[0]), _fin(frozen[1])
             eng.frozen_asia = (fh, fl) if fh is not None \
                 and fl is not None and fh > fl > 0 \
-                and fh - fl <= fh * 0.10 else None
+                and fh <= 1e7 and fh - fl <= fh * 0.10 else None
+        # Restored ranges coherent with each other and with
+        # pending sweeps (round12): a foreign frozen Asia
+        # beside honest pending/asia ranges sweeps a level
+        # this instrument never printed.
+        ranges = [(eng.asia_high, eng.asia_low),
+                  eng.frozen_asia or (None, None)]
+        levels = [v for pair in ranges for v in pair
+                  if v is not None]
+        levels += [rec.sweep_level for rec in eng.pending.values()]
+        if levels and max(levels) > min(levels) * 1.2:
+            eng.asia_high = eng.asia_low = None
+            eng.frozen_asia = None
+            eng.pending = {}
+        if eng.asia_session is None:
+            eng.asia_high = eng.asia_low = None
+            eng.frozen_asia = None
         return eng
 
 
@@ -678,16 +703,18 @@ class JudasSwingPlaybook(Playbook):
             raise ValueError(
                 f"judas_swing: exit_mode must be 'control' or "
                 f"'ladder', got {mode!r}")
-        if not _clock_ok(ctx.df):
+        df = getattr(ctx, "df", None)
+        if not _clock_ok(df) or (len(df) >= 2
+                and not frame_spacing_ok(df, 60)):
             return []
-        o, h, l, c = _arrays(ctx.df)
+        o, h, l, c = _arrays(df)
         v = _volumes(ctx.df)
         eng = _Engine()
         out: list[Candidate] = []
         for t in range(len(o)):
             for setup in eng.process(o, h, l, c, t, collect=True,
-                                     ts=ctx.df.index, v=v):
-                sig = _to_signal(setup, ctx.df.index[t],
+                                     ts=df.index, v=v):
+                sig = _to_signal(setup, df.index[t],
                                  exit_mode=mode)
                 if mode == "ladder":
                     lad = LadderDeclaration(
@@ -758,7 +785,8 @@ class JudasSwingPlaybook(Playbook):
                 or fin(snap["score"]) != SLEEVE_BASE_SCORE:
             return False, "signal is not a judas_swing setup"
         c = context_of(signal, context)
-        if not facts_secret_free(c):
+        if not facts_clean_r12(c) \
+                or not facts_bound_r12(c, snap):
             return False, "setup facts carry a secret label"
         need = ("sweep_idx", "trigger_idx", "confirm_idx", "retest_idx",
                 "direction", "sweep_session", "sweep_level",
@@ -791,23 +819,23 @@ class JudasSwingPlaybook(Playbook):
             return False, "confirmation outside the 10-bar window"
         if idx["retest_idx"] - idx["confirm_idx"] > ARMED_BARS:
             return False, "retest outside the 12-bar armed window"
-        if idx["retest_idx"] != signal.index:
+        if idx["retest_idx"] != bar_index(snap["index"]):
             return False, "retest bar != signal bar"
         if fin_pos(c["entry"]) != fin_pos(c["sweep_level"]):
             return False, "entry must be the swept Asia level"
         # The sweep extreme sits beyond the swept level on the
         # adverse side; a same-side extreme is not a sweep.
         if (fin_pos(c["entry"]) - fin_pos(c["sweep_extreme"])) \
-                * signal.direction <= 0:
+                * snap["direction"] <= 0:
             return False, "sweep extreme on the wrong side"
-        ok, reason = geometry_facts_ok(c, signal.direction)
+        ok, reason = geometry_facts_ok(c, snap["direction"])
         if not ok:
             return ok, reason
         # Facts bound to signal + bars (round10): invalidation
         # is the sweep extreme, stop beyond it, target the
         # frozen 1.5R, ATR the signal's own; the named bars
         # show sweep/trigger/confirm/holding-retest.
-        d = signal.direction
+        d = snap["direction"]
         entry_f, stop_f = fin_pos(c["entry"]), fin_pos(c["stop"])
         inv_f, target_f = fin_pos(c["invalidation"]), \
             fin_pos(c["target"])
@@ -822,7 +850,12 @@ class JudasSwingPlaybook(Playbook):
                        - TARGET_R * (entry_f - stop_f) * d) \
                 > entry_f * 1e-6:
             return False, "setup facts do not describe this trade"
+        if not nested_facts_ok(c, d, entry_f, stop_f, target_f):
+            return False, "nested setup facts incoherent"
         df = getattr(ctx, "df", None)
+        if df is not None and len(df) >= 2 \
+                and not frame_spacing_ok(df, 60):
+            return False, "signal frame is not the H1 clock"
         order = [idx["sweep_idx"], idx["trigger_idx"],
                  idx["confirm_idx"], idx["retest_idx"]]
         try:
@@ -855,7 +888,8 @@ class JudasSwingPlaybook(Playbook):
     def live_signal(self, states: list, t: int, df=None) -> list:
         if df is None or isinstance(t, bool) \
                 or not isinstance(t, (int, np.integer)) or t < 0 \
-                or not _clock_ok(df):
+                or not _clock_ok(df) or (len(df) >= 2
+                    and not frame_spacing_ok(df, 60)):
             return []
         o, h, l, c = _arrays(df)
         v = _volumes(df)
@@ -885,3 +919,7 @@ class JudasSwingPlaybook(Playbook):
         self._processed = _proc if type(_proc) is int \
             and -1 <= _proc <= 10 ** 7 else -1
         self._engine = _Engine.from_dict(state.get("engine"))
+        self._engine.pending = {
+            k: rec for k, rec in self._engine.pending.items()
+            if rec.sweep_idx <= self._processed
+            and rec.expiry_bar >= self._processed - 22}

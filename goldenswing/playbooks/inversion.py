@@ -98,7 +98,8 @@ from .common import (
     floor_aware_invalidation,
     simulate_exit,
 )
-from .live_band import facts_secret_free
+from .killzone_open import nested_facts_ok
+from .live_band import frame_spacing_ok
 from .signal_sanity import (
     append_unique_setup,
     bar_index,
@@ -113,7 +114,7 @@ from .signal_sanity import (
     signal_sane,
     snapshot_signal,
 )
-from .sweep_reversal import strict_band_ok
+from .sweep_reversal import facts_bound_r12, facts_clean_r12, strict_band_ok
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -151,7 +152,7 @@ def _restored_zone(key, v) -> dict | None:
             "inversion_idx"} or not facts_keys_ok(
             v, ("top", "bottom", "direction", "formed_idx",
                 "state", "inversion_idx")) \
-            or not facts_secret_free(v):
+            or not facts_clean_r12(v):
         return None
     formed = bar_index(v.get("formed_idx"))
     try:
@@ -212,6 +213,8 @@ class _Engine:
         for key in list(self.registry):
             if t - self.registry[key]["formed_idx"] > ZONE_MAX_AGE:
                 del self.registry[key]
+        self.consumed = {k for k in self.consumed
+                         if t - k <= ZONE_MAX_AGE}
         a = self._frame_atr.at(h, l, c, t)
         if a <= 0:
             return out
@@ -287,6 +290,11 @@ class _Engine:
             invalidation = structural
         stop = invalidation - direction * STOP_BUFFER_ATR * a
         risk = (entry - stop) * direction
+        if not np.isfinite(a) or a < entry * 1e-5 \
+                or a > entry * 0.05 \
+                or risk < entry * 1e-5 \
+                or risk > entry * 0.05:
+            return None
         return {
             "direction": direction, "entry": float(entry),
             "stop": float(stop), "invalidation": float(invalidation),
@@ -309,11 +317,11 @@ class _Engine:
         eng = cls()
         if type(state) is not dict or not facts_keys_ok(
                 state, ("registry", "consumed", "tracker")) \
-                or not facts_secret_free(state):
+                or not facts_clean_r12(state):
             return eng
         raw = state.get("registry", {})
         eng.registry = {}
-        if type(raw) is dict and len(raw) <= 10000:
+        if type(raw) is dict and len(raw) <= 512:
             for k, v in raw.items():
                 rec = _restored_zone(k, v)
                 if rec is None:
@@ -333,7 +341,7 @@ class _Engine:
         eng.consumed = {i for i in map(bar_index, consumed)
                         if i is not None} \
             if type(consumed) in (list, tuple, set) \
-            and len(consumed) <= 100000 else set()
+            and len(consumed) <= 512 else set()
         tracker_state = state.get("tracker")
         if tracker_state is not None:
             try:
@@ -404,7 +412,8 @@ def _htf_bias_series(df, rule: str) -> np.ndarray:
             or not isinstance(df.index, pd.DatetimeIndex) \
             or df.index.has_duplicates \
             or not df.index.is_monotonic_increasing \
-            or df.index.hasnans:
+            or df.index.hasnans \
+            or (len(df) >= 2 and not frame_spacing_ok(df, 60)):
         return np.zeros(0, dtype=int)
     closes = df["close"].resample(rule).last()
     # Calendar gaps (weekends: no H1 bars) resample to NaN HTF closes;
@@ -417,7 +426,17 @@ def _htf_bias_series(df, rule: str) -> np.ndarray:
         lambda x: 1 if x > 0 else (-1 if x < 0 else 0))
     bias = bias.shift(1)  # completed bars only
     aligned = bias.reindex(df.index, method="ffill")
-    return aligned.fillna(0).to_numpy(dtype=int)
+    out = aligned.fillna(0).to_numpy(dtype=int)
+    # Stale bias (round12): a gap beyond a long weekend means
+    # the last completed HTF bar is history, not bias — bars
+    # after the gap read 0 until a fresh HTF bar completes.
+    if len(df) >= 2:
+        gaps = df.index[1:] - df.index[:-1]
+        stale = np.flatnonzero(
+            gaps > pd.Timedelta(days=4)) + 1
+        for start in stale:
+            out[start:start + 24] = 0
+    return out
 
 
 def htf_bias_context(df) -> tuple[np.ndarray, np.ndarray]:
@@ -461,7 +480,7 @@ def htf_gate(setup: dict, d1_bias: int, h4_bias: int,
             or not facts_keys_ok(
                 setup, ("direction", "zone_formed_idx",
                         "inversion_idx")) \
-            or not facts_secret_free(setup):
+            or not facts_clean_r12(setup):
         return False
     d = setup.get("direction")
     _ints = (int, np.int64, np.int32)
@@ -483,7 +502,7 @@ def htf_gate(setup: dict, d1_bias: int, h4_bias: int,
     if type(formed) not in _ints or type(inv) not in _ints \
             or formed < 0 or inv < 0:
         return False
-    fresh = 0 <= inv - formed <= HTF_FRESH_BARS
+    fresh = 0 < inv - formed <= HTF_FRESH_BARS
     if mode == "fresh":
         return fresh
     return fresh and biases_ok and d1_bias == d and h4_bias == d
@@ -515,24 +534,21 @@ def family_measurement(df, candidates: list) -> dict:
     if type(candidates) not in (list, tuple):
         candidates = []
     seen_ids, seen_keys = set(), set()
-    for cand in candidates[:100000]:
+    for cand in candidates[:10000]:
         if id(cand) in seen_ids:
             continue  # aliased candidate is one trade
         seen_ids.add(id(cand))
         s = getattr(cand, "context", None)
-        if type(s) is not dict or not facts_secret_free(s):
+        if type(s) is not dict or not facts_clean_r12(s):
             continue
-        entry, stop, d = s.get("entry"), s.get("stop"), \
-            s.get("direction")
-        if type(entry) not in (int, float) \
-                or type(stop) not in (int, float) \
-                or type(d) is not int or d not in (1, -1) \
-                or not np.isfinite([entry, stop]).all() \
-                or entry <= 0 or stop <= 0:
+        entry, stop = fin_pos(s.get("entry")), fin_pos(
+            s.get("stop"))
+        d = s.get("direction")
+        if entry is None or stop is None \
+                or type(d) is not int or d not in (1, -1):
             continue
-        entry, stop = float(entry), float(stop)
         risk = (entry - stop) * d
-        if risk <= 0 or risk > entry * 0.05:
+        if risk < entry * 1e-5 or risk > entry * 0.05:
             continue
         t = getattr(cand, "entry_index", None)
         e = getattr(cand, "exit_index", None)
@@ -602,12 +618,16 @@ class InversionPlaybook(Playbook):
 
     # ------------------------------------------------------- batch path
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
-        o, h, l, c = _arrays(ctx.df)
+        df = getattr(ctx, "df", None)
+        if df is not None and len(df) >= 2 \
+                and not frame_spacing_ok(df, 60):
+            return []
+        o, h, l, c = _arrays(df)
         eng = _Engine()
         out: list[Candidate] = []
         for t in range(len(o)):
             for setup in eng.process(o, h, l, c, t, collect=True):
-                sig = _to_signal(setup, ctx.df.index[t])
+                sig = _to_signal(setup, df.index[t])
                 sim = simulate_exit(
                     setup["direction"], setup["entry"], setup["stop"],
                     setup["invalidation"], setup["target"],
@@ -650,7 +670,8 @@ class InversionPlaybook(Playbook):
                 or fin(snap["score"]) != SLEEVE_BASE_SCORE:
             return False, "signal is not an inversion setup"
         c = context_of(signal, context)
-        if not facts_secret_free(c):
+        if not facts_clean_r12(c) \
+                or not facts_bound_r12(c, snap):
             return False, "setup facts carry a secret label"
         need = ("zone_formed_idx", "inversion_idx", "retest_idx",
                 "direction", "zone_top", "zone_bottom", "entry",
@@ -674,9 +695,9 @@ class InversionPlaybook(Playbook):
                 or inversion - formed > ZONE_MAX_AGE \
                 or retest - formed > ZONE_MAX_AGE:
             return False, "zone < inversion < retest ordering"
-        if retest != signal.index:
+        if retest != bar_index(snap["index"]):
             return False, "retest bar != signal bar"
-        ok, reason = geometry_facts_ok(c, signal.direction)
+        ok, reason = geometry_facts_ok(c, snap["direction"])
         if not ok:
             return ok, reason
         # Zone facts bound to signal + bars (round10): entry
@@ -684,7 +705,7 @@ class InversionPlaybook(Playbook):
         # stop beyond it, target 1.5R, ATR the signal's own;
         # inversion bar closed through, retest touched the
         # near edge without reclaiming the far.
-        d = signal.direction
+        d = snap["direction"]
         top, bottom = fin_pos(c["zone_top"]), fin_pos(c["zone_bottom"])
         entry_f, stop_f = fin_pos(c["entry"]), fin_pos(c["stop"])
         inv_f, target_f = fin_pos(c["invalidation"]), \
@@ -705,7 +726,12 @@ class InversionPlaybook(Playbook):
                        - TARGET_R * (entry_f - stop_f) * d) \
                 > entry_f * 1e-6:
             return False, "zone facts do not describe this trade"
+        if not nested_facts_ok(c, d, entry_f, stop_f, target_f):
+            return False, "nested setup facts incoherent"
         df = getattr(ctx, "df", None)
+        if df is not None and len(df) >= 2 \
+                and not frame_spacing_ok(df, 60):
+            return False, "signal frame is not the H1 clock"
         try:
             cols = list(df.columns)
             bars = {k: [fin_pos(df[k].iloc[i])
@@ -726,7 +752,9 @@ class InversionPlaybook(Playbook):
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or type(t) is not int or t < 0:
+        if df is None or type(t) is not int or t < 0 \
+                or (len(df) >= 2
+                    and not frame_spacing_ok(df, 60)):
             return []
         o, h, l, c = _arrays(df)
         if t >= len(o):
@@ -754,3 +782,13 @@ class InversionPlaybook(Playbook):
         self._processed = _proc if type(_proc) is int \
             and -1 <= _proc <= 10 ** 7 else -1
         self._engine = _Engine.from_dict(state.get("engine"))
+        self._engine.registry = {
+            k: rec for k, rec in self._engine.registry.items()
+            if rec["formed_idx"] <= self._processed
+            and (rec["inversion_idx"] is None
+                 or rec["inversion_idx"] <= self._processed)
+            and self._processed - rec["formed_idx"]
+            <= ZONE_MAX_AGE}
+        self._engine.consumed = {
+            k for k in self._engine.consumed
+            if k <= self._processed}

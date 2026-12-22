@@ -89,6 +89,8 @@ from __future__ import annotations
 
 import math
 
+import pandas as pd
+
 from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
@@ -100,11 +102,7 @@ from ..live.shared_mechanisms import (
 )
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
-from .live_band import (
-    facts_secret_free,
-    frame_spacing_ok,
-    secret_text,
-)
+from .live_band import frame_spacing_ok
 from .signal_sanity import (
     context_of,
     fin,
@@ -113,7 +111,14 @@ from .signal_sanity import (
     signal_sane,
     snapshot_signal,
 )
-from .sweep_reversal import strict_band_ok
+from .sweep_reversal import (
+    facts_bound_r12,
+    facts_clean_r12,
+    nested_levels_ok_r12,
+    secret_text_r12,
+    stamp_window_ok_r12,
+    strict_band_ok,
+)
 
 FAMILY = "session_range"
 
@@ -156,13 +161,16 @@ _OPENING_TYPES = ("open_drive", "open_test_drive",
 def _fin(v):
     if type(v) not in _EXACT_NUMBERS:
         return None
-    v = float(v)
+    try:
+        v = float(v)
+    except OverflowError:  # huge int absent (round12)
+        return None
     return v if math.isfinite(v) else None
 
 
 def _clean_id(v):
     if type(v) is not str or not 1 <= len(v) <= 128 \
-            or secret_text(v) or any(ch.isspace() for ch in v):
+            or secret_text_r12(v) or any(ch.isspace() for ch in v):
         return None
     return v
 
@@ -179,13 +187,13 @@ def _band(high, low, width, mid):
 
 
 def _range_block(ib: dict | None) -> dict | None:
-    if type(ib) is not dict or not facts_secret_free(ib):
+    if type(ib) is not dict or not facts_clean_r12(ib):
         return None
     band = _band(ib.get("high"), ib.get("low"), ib.get("width"),
                  ib.get("mid"))
     ts = ib.get("ts", ib.get("bar_ts"))
     if band is None or type(ts) is not str or not ts \
-            or len(ts) > 64 or secret_text(ts):
+            or len(ts) > 64 or secret_text_r12(ts):
         return None
     high, low, width, mid = band
     return {"high": high, "low": low, "width": width,
@@ -193,13 +201,13 @@ def _range_block(ib: dict | None) -> dict | None:
 
 
 def _asia_block(asia: dict | None) -> dict | None:
-    if type(asia) is not dict or not facts_secret_free(asia):
+    if type(asia) is not dict or not facts_clean_r12(asia):
         return None
     band = _band(asia.get("high"), asia.get("low"),
                  asia.get("width"), asia.get("mid"))
     bars = asia.get("bars")
     if band is None or type(bars) is not int \
-            or not 1 <= bars <= 100000:
+            or not 1 <= bars <= 48:
         return None
     high, low, width, mid = band
     return {"high": high, "low": low, "mid": mid,
@@ -261,7 +269,8 @@ class _SessionRangeBase(Playbook):
         c = context_of(signal, context)
         entry = fin_pos(snap["entry_ref"])
         day = c.get("day") if type(c) is dict else None
-        if not facts_secret_free(c) \
+        if not facts_clean_r12(c) \
+                or not facts_bound_r12(c, snap) \
                 or c.get("family") != FAMILY \
                 or c.get("hypothesis") != hypothesis \
                 or c.get("formation_tf") != FORMATION_TF \
@@ -298,8 +307,18 @@ class _SessionRangeBase(Playbook):
                        for b in blocks) \
                 or type(terms) not in (list, tuple) \
                 or len(terms) > 32 or any(
-                    type(t) is not str or secret_text(t)
-                    for t in terms):
+                    type(t) is not str or secret_text_r12(t)
+                    for t in terms) \
+                or not stamp_window_ok_r12(
+                    day.get("day_key"), snap["timestamp"]) \
+                or (type(day.get("range")) is dict
+                    and not stamp_window_ok_r12(
+                        day["range"].get("bar_ts"),
+                        snap["timestamp"])) \
+                or day.get("opened_outside_value") not in (
+                    None, True, False) \
+                or not nested_levels_ok_r12(
+                    day.get("prior_value"), entry):
             return False, "session facts foreign/incoherent"
         return True, ""
 
@@ -453,8 +472,10 @@ class _SessionRangeBase(Playbook):
         research path).  Abstentions carry the flag
         but journal regardless — they are the family's
         refusals, and Pass 9 grades refusals."""
-        if df is None or self._formation_frame is None \
-                or len(df) < 2:
+        if type(df) is not pd.DataFrame \
+                or self._formation_frame is None \
+                or len(df) < 2 \
+                or not frame_spacing_ok(df, 15):
             return None
         m = len(df) - 1
         prep = _sr.PreparedSession(self._formation_frame)
@@ -572,6 +593,9 @@ class _SessionRangeBase(Playbook):
         raise NotImplementedError
 
     def _scan(self, df, start: int, end: int):
+        if type(df) is not pd.DataFrame or (
+                len(df) >= 2 and not frame_spacing_ok(df, 15)):
+            return
         """Yield (m, signal) for trigger bars start..end.
         One causal code path for live_signal and
         candidates: each trigger bar's read sees
@@ -635,15 +659,14 @@ class _SessionRangeBase(Playbook):
             raise ValueError(
                 f"{self.name}: exit_mode must be 'control' or "
                 f"'ladder', got {mode!r}")
-        if cost is not None and (isinstance(cost, bool)
-                                 or not isinstance(cost, (int, float))
-                                 or not math.isfinite(float(cost))
-                                 or not 0 <= float(cost) <= 100.0):
+        if cost is not None and (type(cost) not in (int, float)
+                                 or _fin(cost) is None
+                                 or not 0 <= _fin(cost) <= 100.0):
             raise ValueError(
                 f"{self.name}: cost must be finite and >= 0, "
                 f"got {cost!r}")
-        df = ctx.df
-        if df is None or len(df) < 30 \
+        df = getattr(ctx, "df", None)
+        if type(df) is not pd.DataFrame or len(df) < 30 \
                 or self._formation_frame is None \
                 or not {"open", "high", "low", "close"} <= set(
                     getattr(df, "columns", [])):
@@ -747,8 +770,10 @@ class _SessionRangeBase(Playbook):
                 "prior_value": day.get("prior_value")},
             "invalidation_terms": list(terms),
         }
-        if type(extra) is dict and facts_secret_free(extra):
-            ctx.update(extra)
+        if type(extra) is dict and facts_clean_r12(extra):
+            for key, value in extra.items():
+                if key not in ctx:
+                    ctx[key] = value
         # Slice S6: the S1 wiring rides the signal — the
         # R-floor assessment on the entry reference, the
         # declared TP ladder (TP1/TP2 at the playbook's own
@@ -787,14 +812,14 @@ class _SessionRangeBase(Playbook):
                 or not isinstance(timestamp, _dt.datetime) \
                 or type(factors) not in (list, tuple) \
                 or len(factors) > 32 or any(
-                    type(f) is not str or secret_text(f)
+                    type(f) is not str or secret_text_r12(f)
                     for f in factors) \
                 or type(entry_zone) not in (list, tuple) \
                 or len(entry_zone) != 2 \
                 or type(targets) not in (list, tuple) \
                 or not 1 <= len(targets) <= 32 \
                 or type(context) is not dict \
-                or not facts_secret_free(context):
+                or not facts_clean_r12(context):
             return None
         vals = [_fin(x) for x in
                 (entry_ref, entry_zone[0], entry_zone[1],
@@ -806,12 +831,14 @@ class _SessionRangeBase(Playbook):
         risk = (entry_f - inv_f) * direction
         if min(entry_f, inv_f, atr_f) <= 0 \
                 or not 62.0 <= score_f <= 68.0 \
+                or atr_f < entry_f * 1e-5 \
                 or atr_f > entry_f * 0.05 \
                 or not entry_f * 1e-5 <= risk <= entry_f * 0.05 \
                 or not zlo <= entry_f <= zhi \
                 or zhi - zlo > entry_f \
                 or any(t <= 0
-                       or (t - entry_f) * direction <= 0
+                       or (t - entry_f) * direction
+                       < entry_f * 1e-5
                        or abs(t - entry_f) > entry_f
                        for t in target_vals):
             return None

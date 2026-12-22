@@ -107,6 +107,9 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
     # finite price arrays.  Junk abstains, never raises.
     abstain = {"conviction": 0.0, "evidence": {},
                "wait_bars": 0, "session": None, "rejection": False}
+    if any(isinstance(x, np.ma.MaskedArray)
+           for x in (o, h, l, c)):
+        return abstain  # masked bars are absent (round12)
     try:
         arrays = [np.asarray(x) for x in (o, h, l, c)]
     except (TypeError, ValueError):
@@ -137,11 +140,9 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
     if d == 0 or type(ti) is not int or type(bi) is not int \
             or not -100000 <= bi < ti < len(c) \
             or type(qm_level) not in (int, float) \
-            or not np.isfinite(qm_level) or qm_level <= 0 \
+            or not 0 < qm_level <= 10 ** 7 \
             or type(target_r) not in (int, float) \
-            or not np.isfinite(target_r) \
             or not 0 <= target_r <= 100.0 \
-            or qm_level > 10 ** 7 \
             or not 0.5 * c[ti] <= qm_level <= 2.0 * c[ti]:
         # A foreign-scale QM level beside gold bars is not
         # this touch's level (round10).

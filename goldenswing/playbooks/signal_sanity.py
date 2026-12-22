@@ -94,7 +94,10 @@ def _decoded_text(plain: str) -> str:
     "directi%6fn", "directi&#111;n" and r"directi\\u006fn"
     are "direction" wearing an encoding (round10)."""
     text = plain
-    for _ in range(4):
+    # Quintuple percent/entity dress (round12): bounded
+    # rounds past the quadruple encoding sibling organs
+    # proved, stable text breaks out immediately.
+    for _ in range(8):
         nxt = unquote(html.unescape(text))
         nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
                      lambda m: chr(int(m.group(1), 16)), nxt)
@@ -195,6 +198,273 @@ def facts_keys_ok(context: dict, known) -> bool:
     return True
 
 
+
+#: Curated geometry synonym vocabulary (round12): plain-
+#: English synonym/plural/compound/reversed twins of the
+#: exact fact keys.  Curated exact names only — a generic
+#: prefix/suffix match dead-lives honest producer fields
+#: (first_target is validated for agreement below, but
+#: target_r / entry_score / invalidation_atr / sweep_index /
+#: planned_targets / session_* / pin_bar are honest shapes
+#: with their own semantics, battery76).  A synonym twin
+#: must AGREE with the trade it rides beside (or sit on its
+#: scale/side where the honest field legitimately differs,
+#: e.g. a buffered stop_loss); a contradictory or
+#: foreign-scale twin refuses the whole fact set.
+_GEOMETRY_SYNONYMS = {
+    "directions": "direction", "directionvalue": "direction",
+    "directionlabel": "direction", "side": "direction",
+    "tradedirection": "direction",
+    "orderdirection": "direction",
+    "signaldirection": "direction",
+    "accountdirection": "direction",
+    "mydirection": "direction",
+    "entryprice": "entry", "entryvalue": "entry",
+    "entries": "entry", "entryref": "entry",
+    "entrylevel": "entry", "fillprice": "entry",
+    "openprice": "entry_scale",
+    "stoploss": "stop", "stopprice": "stop",
+    "stops": "stop", "sl": "stop", "brokerstop": "stop",
+    "stoplevel": "stop", "stopvalue": "stop",
+    "invalidations": "invalidation",
+    "invalidationprice": "invalidation",
+    "invalidationlevel": "invalidation",
+    "takeprofit": "target", "targetprice": "target",
+    "tp": "target", "tp1": "target", "tp1price": "target",
+    "firsttarget": "target", "targetvalue": "target",
+    "targetss": "targets", "takeprofits": "targets",
+    "plannedtargets": "planned_targets",
+    "scores": "score", "scorevalue": "score",
+    "signalindex": "index", "barindex": "index",
+    "indexes": "index", "indices": "index",
+    "entryzone": "zone", "zones": "zone",
+}
+# Reversed dress is the same twin (noitcerid / yrtne / pots).
+_GEOMETRY_SYNONYMS.update({
+    name[::-1]: canon
+    for name, canon in list(_GEOMETRY_SYNONYMS.items())})
+_GEOMETRY_SYNONYMS.update({
+    "noitcerid": "direction", "yrtne": "entry",
+    "pots": "stop", "tegrat": "target",
+    "stegrat": "targets", "erocs": "score",
+    "xedni": "index", "enoz": "zone",
+    "noitadilavni": "invalidation"})
+_GEOMETRY_CANON = frozenset({
+    "direction", "entry", "stop", "invalidation", "target",
+    "targets", "score", "index", "zone"})
+_WRAPPER_KEYS = frozenset({
+    "meta", "geometry", "execution", "setup", "signal",
+    "trade", "order", "facts", "details"})
+
+
+def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
+                           invalidation=None, stop=None,
+                           target=None, targets=None,
+                           score=None, index=None) -> bool:
+    """No synonym/plural/compound/reversed or nested-wrapper
+    geometry twin contradicts the trade (round12).
+
+    Top-level exact keys are the caller's own validation;
+    synonym twins beside them and canonical/synonym facts
+    inside wrapper dicts (meta/geometry/execution={...})
+    must agree with the declared direction/entry/stop/
+    target/score/index.  A generic nested dict is scanned
+    only when it carries two or more geometry facts (a
+    lone nested leg direction is honest evidence; a nested
+    direction+entry pair is a second trade description).
+    Honest pins: sweep_index (causal, <= index), planned
+    targets (ordered, ahead, on scale — the order path may
+    plan a ladder the signal did not stamp), pin_bar and
+    session_* names (not geometry vocabulary at all)."""
+    if not isinstance(facts, dict):
+        return False
+    d = direction_of(direction) if direction else 0
+    entry_f = fin_pos(entry) if entry is not None else None
+    inv_f = fin_pos(invalidation) \
+        if invalidation is not None else None
+    _ = stop  # stop twins judge side/scale, not equality
+    target_f = fin_pos(target) if target is not None else None
+    if target_f is None and type(targets) in (list, tuple) \
+            and targets:
+        target_f = fin_pos(targets[0])
+    target_list = None
+    if type(targets) in (list, tuple):
+        target_list = [fin_pos(t) for t in targets]
+        if any(t is None for t in target_list):
+            target_list = None
+    score_f = fin(score) if score is not None else None
+    index_i = bar_index(index) if index is not None else None
+    # Declared facts inside the payload itself anchor twins
+    # when the caller has no signal geometry (geometry_facts_ok).
+    if entry_f is None and "entry" in facts:
+        entry_f = fin_pos(facts.get("entry"))
+    if d == 0 and "direction" in facts:
+        d = direction_of(facts.get("direction"))
+
+    def _close(got, want):
+        return got is not None and want is not None and \
+            abs(got - want) <= 1e-6 * max(1.0, abs(want))
+
+    def _on_scale(price):
+        return price is not None and (entry_f is None or
+                                      0.5 * entry_f <= price
+                                      <= 2.0 * entry_f)
+
+    def _value_ok(canon, value, strict=True):
+        if canon == "direction":
+            if type(value) is str:
+                text = value.strip().casefold()
+                want = {"long": 1, "buy": 1, "short": -1,
+                        "sell": -1}.get(text)
+                return want is not None and (d == 0
+                                             or want == d)
+            got = direction_of(value)
+            return got != 0 and (d == 0 or got == d)
+        if canon == "entry":
+            got = fin_pos(value)
+            return _on_scale(got) and (
+                entry_f is None or _close(got, entry_f))
+        if canon == "entry_scale":
+            return _on_scale(fin_pos(value))
+        if canon == "stop":
+            got = fin_pos(value)
+            return _on_scale(got) and (
+                entry_f is None or d == 0 or
+                entry_f * 1e-9 < (entry_f - got) * d
+                <= entry_f)
+        if canon == "invalidation":
+            got = fin_pos(value)
+            if not _on_scale(got):
+                return False
+            if inv_f is not None:
+                return _close(got, inv_f)
+            return entry_f is None or d == 0 or \
+                entry_f * 1e-9 < (entry_f - got) * d \
+                <= entry_f
+        if canon == "target":
+            got = fin_pos(value)
+            if not _on_scale(got):
+                return False
+            if target_f is not None:
+                return _close(got, target_f)
+            return entry_f is None or d == 0 or \
+                entry_f * 1e-9 < (got - entry_f) * d \
+                <= entry_f
+        if canon in ("targets", "planned_targets"):
+            if type(value) not in (list, tuple) \
+                    or len(value) > 32:
+                return False
+            vals = [fin_pos(v) for v in value]
+            if any(v is None or not _on_scale(v)
+                   for v in vals):
+                return False
+            if entry_f is not None and d:
+                dists = [(v - entry_f) * d for v in vals]
+                if any(v <= entry_f * 1e-9 or v > entry_f
+                       for v in dists) or \
+                        dists != sorted(dists) or \
+                        len(set(dists)) != len(dists):
+                    return False
+            if canon == "targets" and target_list:
+                return len(vals) == len(target_list) and \
+                    all(_close(g, w) for g, w in
+                        zip(vals, target_list))
+            return True
+        if canon == "score":
+            got = fin(value)
+            return got is not None and 0 <= got <= 100 and (
+                not strict or score_f is None
+                or _close(got, score_f))
+        if canon == "index":
+            got = bar_index(value)
+            return got is not None and (
+                not strict or index_i is None
+                or got == index_i)
+        if canon == "zone":
+            if isinstance(value, dict):
+                # Honest producer zone dict (narrative
+                # {"level": ...}): price values on entry
+                # scale stand, a foreign level refuses.
+                prices = [fin_pos(v) for v in value.values()
+                          if type(v) in _EXACT_NUMBERS]
+                return bool(prices) and all(
+                    _on_scale(v) for v in prices)
+            if type(value) not in (list, tuple) \
+                    or len(value) != 2:
+                return False
+            zlo, zhi = fin_pos(value[0]), fin_pos(value[1])
+            return zlo is not None and zhi is not None \
+                and zlo <= zhi and _on_scale(zlo) \
+                and _on_scale(zhi)
+        return True
+
+    def _scan(mapping, wrapper, depth, budget, top=False):
+        if depth > 8 or budget[0] < 0:
+            return False
+        try:
+            items = list(mapping.items())
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil facts
+            return False
+        if len(items) > 512:
+            return False
+        # Single pass (perf): normalize each key once.
+        normed = []
+        geo_keys = 0
+        interesting = wrapper
+        for key, value in items:
+            norm = normalize_key(key) \
+                if type(key) is str else None
+            normed.append((norm, value))
+            if norm in _GEOMETRY_CANON or \
+                    norm in _GEOMETRY_SYNONYMS:
+                geo_keys += 1
+            if norm in _GEOMETRY_SYNONYMS or \
+                    norm in _WRAPPER_KEYS or norm == "zone" \
+                    or norm == "sweepindex" or \
+                    isinstance(value, (dict, list, tuple)):
+                interesting = True
+        validate_here = wrapper or (geo_keys >= 2
+                                    and not top)
+        if not interesting and not validate_here:
+            return True
+        for norm, value in normed:
+            budget[0] -= 1
+            if budget[0] < 0:
+                return False
+            if norm is None:
+                continue
+            if norm == "sweepindex":
+                got = bar_index(value) \
+                    if value is not None else None
+                if value is not None and (got is None or
+                                          (index_i is not None
+                                           and got > index_i)):
+                    return False
+                continue
+            canon = _GEOMETRY_SYNONYMS.get(norm)
+            strict = canon is not None or wrapper
+            if canon is None and norm in _GEOMETRY_CANON \
+                    and (validate_here or norm == "zone"):
+                canon = norm
+            if canon is not None and not _value_ok(
+                    canon, value, strict=strict):
+                return False
+            if isinstance(value, dict):
+                if not _scan(value, norm in _WRAPPER_KEYS,
+                             depth + 1, budget):
+                    return False
+            elif type(value) in (list, tuple):
+                for item in value[:512]:
+                    if isinstance(item, dict) and not _scan(
+                            item, norm in _WRAPPER_KEYS,
+                            depth + 1, budget):
+                        return False
+        return True
+
+    return _scan(facts, False, 0, [2000], top=True)
+
 #: Credential-shaped text must never ride a thesis/kind/
 #: reason/context fact into the journal, or leak back out
 #: through last_error and gate reasons (round10).  Detection
@@ -217,6 +487,21 @@ _SECRET_KEYS = frozenset({
     "pin", "pincode", "otp", "otpcode", "totp",
     "sessioncookie", "cookievalue", "privatekeyvalue",
     "seedphrasevalue", "mnemonicphrase",
+    # Plain-English synonyms (round12): seed/recovery/cvv/
+    # iban/passphrase-plural family leaked through thesis,
+    # facts and last_error while token/password reset.
+    # Honest neighbours stand: pin_bar, seedling, pinned,
+    # card, account and recovery_gap are not in this set
+    # and no generic seed/recovery prefix match is used.
+    "seed", "seeds", "seedvalue", "seeddata", "seedwords",
+    "recovery", "recoverycode", "recoveryphrase",
+    "recoverywords", "backupphrase", "backupcode",
+    "cvv", "cvc", "iban", "ssn", "cardnumber",
+    "accountnumber", "securitycode", "verificationcode",
+    "verificationpin", "logincode", "onetimecode",
+    "authcode", "accesscode", "jwt", "jwtvalue", "hmac",
+    "hmacvalue", "hmacdata", "passphrases", "passcodes",
+    "pincodes", "pinvalue", "otpvalue", "totpvalue",
 })
 _SECRET_RE = re.compile(
     # JSON/quoted/arrow/spaced-compound dress (play11a):
@@ -225,7 +510,7 @@ _SECRET_RE = re.compile(
     # assignment they dress as.
     r"(?<![a-z0-9])[\"\']?(?:[a-z]+[_ -])?(?:tokens?|"
     r"api[_ -]?(?:key|token)|secrets?(?:[_ -]?key)?|"
-    r"passwords?|passphrase|passcode|passwd|pwd|"
+    r"passwords?|passphrases?|passcodes?|passwd|pwd|"
     r"auth(?:[_ -]?token)?|credentials?|"
     r"private[_ -]?key|access[_ -]?(?:key|token)|"
     r"session[_ -]?(?:token|id|cookie)|"
@@ -234,10 +519,16 @@ _SECRET_RE = re.compile(
     r"seed[_ -]?phrase|"
     r"client[_ -]?secret|otp(?:[_ -]?code)?|totp|"
     r"pin(?:[_ -]?code)?|one[_ -]?time[_ -]?password|"
+    r"seed(?:[_ -]?(?:phrase|words|value|data))?|"
+    r"recovery(?:[_ -]?(?:code|phrase|words))?|"
+    r"backup[_ -]?(?:phrase|code)|cvv|cvc|iban|ssn|jwt|"
+    r"hmac|card[_ -]?number|account[_ -]?number|"
+    r"(?:login|verification|security|access|auth|"
+    r"one[_ -]?time)[_ -]?code|"
     r"webhook[_ -]?secret)"
     r"(?:[_ -]?(?:value|key|token))?[\"\']?"
     r"\s*(?:=>|->|[:=;|>]|\s+(?:is|was)\s+)\s*[\"\']?"
-    r"(?:bearer\s+|basic\s+)?[^\s\"\',}]{4,}"
+    r"(?:bearer\s+|basic\s+)?[^\s\"\',}]{3,}"
     # Space-separated compound dress (census11a): "login
     # credentials X", "private key X", "seed phrase X",
     # "session cookie X", "pin code X" — honest prose
@@ -247,7 +538,11 @@ _SECRET_RE = re.compile(
     r"private[_ -]?key|seed[_ -]?phrase|"
     r"mnemonic(?:[_ -]?phrase)?|"
     r"session[_ -]?cookie|pin[_ -]?code|otp[_ -]?code|"
-    r"one[_ -]?time[_ -]?password)"
+    r"seed[_ -]?words|recovery[_ -]?(?:code|phrase|words)|"
+    r"backup[_ -]?phrase|login[_ -]?code|"
+    r"verification[_ -]?code|security[_ -]?code|"
+    r"card[_ -]?number|account[_ -]?number|"
+    r"one[_ -]?time[_ -]?(?:password|code))"
     r"\s+(?=[^\s]*\d)[a-z0-9._~+/=-]{6,}"
     # Split-token dress (census11a): to-ken= / tok_en= /
     # t o k e n = / pass-word= / secret-phrase= are the
@@ -263,12 +558,14 @@ _SECRET_RE = re.compile(
     r"(?=[a-z0-9._~+/=-]*\d)(?=[a-z0-9._~+/=-]*[a-z])"
     r"[a-z0-9._~+/=-]{12,}"
     # Reversed key dress (census10a): nekot=... is token=...
-    r"|(?<![a-z0-9])(?:nekot|drowssap|terces|esaphssap)"
+    r"|(?<![a-z0-9])(?:nekot|drowssap|terces|esaphssap|"
+    r"dees|yrevocer|vvc|nabi|laitnederc|cinomenm|eikooc)"
     r"\s*[:=]\s*[^\s\"\',}]{4,}"
     # Space-separated value with a digit in it: honest
     # prose ("token resistance") carries no digit value.
     r"|(?<![a-z0-9])(?:token|password|secret|passphrase|"
-    r"passcode)\s+(?=[^\s]*\d)[a-z0-9._~+/=-]{8,}"
+    r"passcode|seed|recovery|cvv|iban|jwt|hmac)"
+    r"\s+(?=[^\s]*\d)[a-z0-9._~+/=-]{6,}"
     r"|(?<![a-z0-9])bearer\s+[a-z0-9._~+/=-]{4,}"
     r"|-----begin [a-z ]*private key-----"
     r"|\bgh[pousr]_[a-z0-9]{20,}\b"
@@ -360,13 +657,26 @@ def _secret_shaped_cached(value: str, _depth: int) -> bool:
     return _secret_shaped_uncached(value, _depth)
 
 
-def _secret_shaped_uncached(value, _depth=0) -> bool:
+def _secret_shaped_uncached(value, _depth=0,
+                            _budget=None) -> bool:
     if _SECRET_RE.search(_folded_for_secret(value)):
         return True
-    if _depth >= 2 or len(value) > 10000:
+    # Triple/quadruple base64 (round12): depth 4 is the
+    # plain text under four encodings.  A shared node
+    # budget bounds the decode tree: a flood of nested
+    # blobs is refused, never an exponential scan.
+    if _depth >= 4 or len(value) > 10000:
         return False
-    return any(secret_shaped(decoded, _depth + 1)
-               for decoded in _decoded_blobs(value))
+    if _budget is None:
+        _budget = [128]
+    for decoded in _decoded_blobs(value):
+        _budget[0] -= 1
+        if _budget[0] < 0:
+            return True
+        if _secret_shaped_uncached(decoded, _depth + 1,
+                                   _budget):
+            return True
+    return False
 
 
 def secret_fact_key(key) -> bool:
@@ -395,12 +705,23 @@ def _secret_fact_key_uncached(key) -> bool:
                            "credentials", "cookie",
                            "privatekey", "seedphrase",
                            "mnemonic", "pincode",
-                           "otpcode"))
+                           "otpcode", "seedvalue",
+                           "seeddata", "recoverycode",
+                           "recoveryphrase", "cvv",
+                           "iban", "jwtvalue",
+                           "hmacvalue", "pinvalue",
+                           "otpvalue"))
             or norm.startswith(("token", "secret",
                                 "password", "passphrase",
                                 "privatekey", "seedphrase",
                                 "mnemonic", "sessioncookie",
-                                "pincode", "otpcode"))):
+                                "pincode", "otpcode",
+                                "seedvalue", "seeddata",
+                                "recoverycode",
+                                "recoveryphrase",
+                                "backupphrase",
+                                "verificationcode",
+                                "logincode"))):
         return True
     # Reversed / rot13 / encoded key dress.
     plain = str.__str__(key) if isinstance(key, str) else ""
@@ -749,6 +1070,28 @@ def snapshot_signal(signal) -> dict | None:
                         or isinstance(descr, property):
                     return None
                 break
+    # Twin attrs beside the gate attrs (round12): a stored
+    # directions/side/entry_price/noitcerid is a second
+    # trade identity downstream readers may route on, while
+    # the gate reads only the exact fields.  Honest stamps
+    # stand exact (battery76): sweep_index, planned_targets,
+    # pin_bar, session_* registry names and the order-path
+    # stamps are producer fields, not twins.
+    try:
+        stored = list(vars(signal))
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - no vars, no twins
+        stored = []
+    for attr in stored:
+        if type(attr) is not str or attr in _SIGNAL_ATTRS:
+            continue
+        norm = normalize_key(attr)
+        if norm in ("plannedtargets", "sweepindex",
+                    "pinbar") or norm.startswith("session"):
+            continue
+        if norm in _GEOMETRY_SYNONYMS:
+            return None
     snap = {}
     try:
         for attr in _SIGNAL_ATTRS:
@@ -999,6 +1342,13 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
                            "invalidation", "target",
                            "targets")):
             return False, "signal live facts degenerate"
+        if not geometry_fact_twins_ok(
+                live, direction=d, entry=entry,
+                invalidation=invalidation,
+                targets=targets if type(targets)
+                in (list, tuple) else None,
+                score=score, index=index):
+            return False, "signal live facts twin geometry"
         try:
             live = _plain_copy(live)
         except (KeyboardInterrupt, GeneratorExit):
@@ -1068,6 +1418,16 @@ def facts_match_signal(signal, context: dict,
     if not facts_keys_ok(context, (direction_key,)):
         return False, "setup facts carry a respelled direction"
     try:
+        _sig_d = direction_of(getattr(signal, "direction", None))
+        _sig_entry = fin_pos(getattr(signal, "entry_ref", None))
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil signal
+        return False, "setup facts direction != signal direction"
+    if not geometry_fact_twins_ok(
+            context, direction=_sig_d, entry=_sig_entry):
+        return False, "setup facts carry twin geometry"
+    try:
         context = _plain_copy(context)
     except (KeyboardInterrupt, GeneratorExit):
         raise
@@ -1121,6 +1481,16 @@ def geometry_facts_ok(context: dict, direction: int
         # A stop/target with no entry fact has no verifiable
         # side: wrong-side geometry verified clean (round8).
         return False, "geometry facts carry no entry"
+    if not geometry_fact_twins_ok(
+            context, direction=d, entry=entry,
+            invalidation=fin_pos(context.get("invalidation"))
+            if "invalidation" in context else None,
+            target=fin_pos(context.get("target"))
+            if "target" in context else None,
+            targets=context.get("targets")
+            if type(context.get("targets"))
+            in (list, tuple) else None):
+        return False, "setup facts carry twin geometry"
     for key in ("stop", "invalidation"):
         if key in context:
             value = fin_pos(context.get(key))
@@ -1180,17 +1550,38 @@ def append_unique_setup(out: list, setup: dict) -> bool:
         raise
     except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return False
-    key = (direction_of(setup.get("direction")),
-           fin_pos(setup.get("entry")))
+    if not geometry_fact_twins_ok(
+            setup,
+            direction=direction_of(setup.get("direction")),
+            entry=fin_pos(setup.get("entry")),
+            invalidation=fin_pos(setup.get("invalidation"))
+            if "invalidation" in setup else None,
+            target=fin_pos(setup.get("target"))
+            if "target" in setup else None,
+            targets=setup.get("targets")
+            if type(setup.get("targets"))
+            in (list, tuple) else None):
+        return False
+    # Distinct stop/target/kind is a distinct trade, not a
+    # duplicate vote (round12, mirroring emission dedupe);
+    # exact duplicates still dedupe to first.
+    def _setup_key(item):
+        return (direction_of(item.get("direction")),
+                fin_pos(item.get("entry")),
+                fin_pos(item.get("stop"))
+                if "stop" in item else None,
+                fin_pos(item.get("target"))
+                if "target" in item else None,
+                item.get("kind")
+                if type(item.get("kind")) is str else None)
+    key = _setup_key(setup)
     if key[0] == 0 or key[1] is None:
         return False
     for existing in out:
         if not isinstance(existing, dict):
             continue
         try:
-            existing_key = (
-                direction_of(existing.get("direction")),
-                fin_pos(existing.get("entry")))
+            existing_key = _setup_key(existing)
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001 - evil record refuses

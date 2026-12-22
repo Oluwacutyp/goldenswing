@@ -128,6 +128,55 @@ def _finite_pos(value) -> float | None:
     return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
         else None
 
+# Plain-English secret vocabulary (round12): login code /
+# one-time code / card + account number / authvalue and
+# kin, plurals/compounds/reversed, plus encoded dress.
+# The shared secret gate (signal_sanity, another slice)
+# does not know these synonyms yet, so text this module
+# journals is checked locally until the root learns them.
+# Honest facts (sweep_index, session_*, pin_bar, pinned,
+# keyboard, author) normalize to none of these compounds.
+_SECRET_SYNONYMS = frozenset({
+    "logincode", "onetimecode", "recoverycode",
+    "securitycode", "verificationpin", "cardnumber",
+    "accountnumber", "routingnumber", "socialsecurity",
+    "socialsecuritynumber", "dateofbirth", "passportnumber",
+    "driverslicense", "keyvalue", "authvalue", "authdata",
+    "keydata", "pwdvalue", "otpvalue", "jwtvalue",
+    "hmacvalue", "hmacdata", "pinvalue", "seedvalue",
+    "seeddata", "securityanswer", "recoverywords",
+    "backupphrase", "keychain", "keyring", "truststore",
+    "dotenv", "keyfile", "keypair", "csrf", "xsrf",
+    "cvv", "cvc", "iban", "ssn", "cred", "creds",
+    "nekot", "terces", "drowssap", "sklive",
+})
+
+
+def _secret_synonym_text(value, _depth=0) -> bool:
+    if type(value) is not str or _depth > 3:
+        return False
+    norm = "".join(ch for ch in value.lower() if ch.isalnum())
+    if any(word in norm for word in _SECRET_SYNONYMS):
+        return True
+    if norm == "login" or value.strip().lower().startswith(
+            ("login:", "login =")):
+        return True
+    if _depth == 3 or len(value) > 4096:
+        return False
+    import base64
+    import codecs
+    blobs = [value[::-1], codecs.encode(value, "rot13")]
+    compact = "".join(value.split())
+    for decoder in (base64.b64decode, base64.b32decode):
+        try:
+            blobs.append(decoder(
+                compact + "=" * (-len(compact) % 8)).decode(
+                    "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not encoding
+            pass
+    return any(_secret_synonym_text(b, _depth + 1)
+               for b in blobs if b != value)
+
 
 def _snapshot_trigger(tr, n: int, closes=None):
     """Plain Trigger snapshot or None: exact side, in-frame
@@ -148,7 +197,8 @@ def _snapshot_trigger(tr, n: int, closes=None):
         return None
     # Kind is journalled attribution: newline/huge/
     # whitespace kinds inject fake journal lines (round9).
-    if not clean_text(kind) or d == 0 \
+    if not clean_text(kind) or _secret_synonym_text(kind) \
+            or d == 0 \
             or entry is None or stop is None or target is None \
             or type(index) not in _EXACT_INTS \
             or not 0 <= int(index) < n \
@@ -196,12 +246,15 @@ def _dedupe_triggers(triggers, n: int, closes=None):
         if tr is None:
             continue
         # Kind is a label, not identity: the same geometry
-        # respelled is one vote (play6b).
-        key = (tr.index, tr.direction, tr.entry, tr.stop,
-               tr.target)
-        if key in seen:
+        # respelled is one vote (play6b).  Jitter within a
+        # tick is the same setup respelled (round12), not a
+        # second independent entry.
+        if any(oi == tr.index and od == tr.direction
+               and abs(oe - tr.entry) <= 0.05
+               and abs(os_ - tr.stop) <= 0.05
+               for oi, od, oe, os_ in seen):
             continue
-        seen.add(key)
+        seen.add((tr.index, tr.direction, tr.entry, tr.stop))
         out.append(tr)
     return out
 

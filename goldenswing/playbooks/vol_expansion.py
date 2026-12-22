@@ -61,6 +61,78 @@ def _ts(frame, k):
         return None
 
 
+
+# Plain-English secret vocabulary (round12): login code /
+# one-time code / card + account number / authvalue and
+# kin, plurals/compounds/reversed, plus encoded dress.
+# The shared secret gate (signal_sanity, another slice)
+# does not know these synonyms yet, so text this module
+# journals is checked locally until the root learns them.
+# Honest facts (sweep_index, session_*, pin_bar, pinned,
+# keyboard, author) normalize to none of these compounds.
+_SECRET_SYNONYMS = frozenset({
+    "logincode", "onetimecode", "recoverycode",
+    "securitycode", "verificationpin", "cardnumber",
+    "accountnumber", "routingnumber", "socialsecurity",
+    "socialsecuritynumber", "dateofbirth", "passportnumber",
+    "driverslicense", "keyvalue", "authvalue", "authdata",
+    "keydata", "pwdvalue", "otpvalue", "jwtvalue",
+    "hmacvalue", "hmacdata", "pinvalue", "seedvalue",
+    "seeddata", "securityanswer", "recoverywords",
+    "backupphrase", "keychain", "keyring", "truststore",
+    "dotenv", "keyfile", "keypair", "csrf", "xsrf",
+    "cvv", "cvc", "iban", "ssn", "cred", "creds",
+    "nekot", "terces", "drowssap", "sklive",
+})
+
+
+def _secret_synonym_text(value, _depth=0) -> bool:
+    if type(value) is not str or _depth > 3:
+        return False
+    norm = "".join(ch for ch in value.lower() if ch.isalnum())
+    if any(word in norm for word in _SECRET_SYNONYMS):
+        return True
+    if norm == "login" or value.strip().lower().startswith(
+            ("login:", "login =")):
+        return True
+    if _depth == 3 or len(value) > 4096:
+        return False
+    import base64
+    import codecs
+    blobs = [value[::-1], codecs.encode(value, "rot13")]
+    compact = "".join(value.split())
+    for decoder in (base64.b64decode, base64.b32decode):
+        try:
+            blobs.append(decoder(
+                compact + "=" * (-len(compact) % 8)).decode(
+                    "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not encoding
+            pass
+    return any(_secret_synonym_text(b, _depth + 1)
+               for b in blobs if b != value)
+
+
+
+def _secret_synonym_facts(value, _depth=0) -> bool:
+    """Nested/wrapper secret facts (round12): a secret key
+    or synonym/encoded value anywhere in the snapshot."""
+    if _depth > 12:
+        return True
+    if isinstance(value, dict):
+        return any(
+            (type(k) is not str or _secret_synonym_text(k))
+            or _secret_synonym_facts(v, _depth + 1)
+            for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_secret_synonym_facts(v, _depth + 1)
+                   for v in value)
+    if type(value) is str:
+        return _secret_synonym_text(value)
+    if isinstance(value, (bytes, bytearray)):
+        return _secret_synonym_text(
+            bytes(value).decode("utf-8", "ignore"))
+    return False
+
 class _VolExpansionBase(Playbook):
     """Shared coil-sequence plumbing for the two
     hypotheses.  Subclasses name the resolution phase they
@@ -118,7 +190,16 @@ class _VolExpansionBase(Playbook):
         if not isinstance(snapshot, dict):
             self._situation = None
             return
+        # Secret facts never thread (round12): plain-English
+        # synonyms, wrapper/nested dicts and triple-encoded
+        # values stored verbatim and journalled downstream.
+        # Honest sweep_index/session_*/pin_bar facts survive.
         try:
+            from .signal_sanity import secret_free_facts
+            if _secret_synonym_facts(snapshot) \
+                    or not secret_free_facts(snapshot):
+                self._situation = None
+                return
             self._situation = _plain_copy(snapshot)
         except (KeyboardInterrupt, GeneratorExit):
             raise

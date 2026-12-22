@@ -771,6 +771,13 @@ def _touch_from_dict(d: dict) -> _Touch | None:
     completed touch that never formed."""
     if not isinstance(d, dict):
         return None
+    from .signal_sanity import facts_keys_ok
+    if not facts_keys_ok(d, (
+            "direction", "touch_index", "qm_level", "head",
+            "neckline", "break_index", "p0_index", "p1_index",
+            "p2_index", "atr", "tags", "stop_buffer_atr",
+            "max_hold_bars", "min_target_r")):
+        return None  # contradictory twin fact (round12)
     direction = direction_of(d.get("direction"))
     idx = {k: bar_index(d.get(k)) for k in
            ("touch_index", "break_index", "p0_index", "p1_index",
@@ -787,8 +794,7 @@ def _touch_from_dict(d: dict) -> _Touch | None:
     if direction == 0 or None in idx.values() \
             or None in price.values() \
             or type(tags) not in (list, tuple) or len(tags) > 16 \
-            or not all(type(t) is str and t and len(t) <= 64
-                       and all(ord(ch) >= 32 for ch in t)
+            or not all(t in ("sweep_head", "displacement_break")
                        for t in tags) \
             or len(set(tags)) != len(tags) \
             or price["qm_level"] < 100.0 \

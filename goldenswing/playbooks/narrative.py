@@ -61,7 +61,7 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.narrative import ENTRY, NarrativeState, advance, chain_check
 from .base import Candidate, EngineContext, Playbook
-from .live_band import facts_secret_free, secret_text
+from .live_band import frame_spacing_ok
 from .signal_sanity import (
     context_of,
     fin,
@@ -70,7 +70,14 @@ from .signal_sanity import (
     signal_sane,
     snapshot_signal,
 )
-from .sweep_reversal import strict_band_ok
+from .sweep_reversal import (
+    facts_bound_r12,
+    facts_clean_r12,
+    nested_levels_ok_r12,
+    secret_text_r12,
+    stamp_window_ok_r12,
+    strict_band_ok,
+)
 
 MIN_CHAIN_SCORE = 60.0
 
@@ -203,6 +210,8 @@ def _valid_frame(frame, *, ohlc: bool = True) -> bool:
 
 _KNOWN_TFS = {"M1", "M5", "M15", "M30", "H1", "H4", "D1",
               "W1", "MN1", "DXY", "SILVER"}
+_TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30,
+               "H1": 60, "H4": 240, "D1": 1440, "W1": 10080}
 
 
 def _clean_frames(frames) -> dict:
@@ -271,14 +280,16 @@ def chain_score(state: NarrativeState) -> float:
         return 0.0
     links = 0
     zone = state.zone if type(state.zone) is dict else {}
-    if zone and facts_secret_free(zone) \
-            and (_num(zone.get("level")) or 0) > 0:
+    _level = _num(zone.get("level"))
+    if zone and facts_clean_r12(zone) and _level is not None \
+            and 0 < _level <= 1e7 \
+            and nested_levels_ok_r12(zone, _level):
         links += 1
     sweep = state.sweep if type(state.sweep) is dict else {}
     _sd = state.direction if type(state.direction) is int \
         and state.direction in (1, -1) else 0
     _wick, _edge = _num(sweep.get("wick")), _num(sweep.get("edge"))
-    if sweep and facts_secret_free(sweep) and _sd != 0 and (
+    if sweep and facts_clean_r12(sweep) and _sd != 0 and (
             sweep.get("direction") is None
             or sweep.get("direction") == _sd) and (
             (type(sweep.get("direction")) is int
@@ -291,7 +302,7 @@ def chain_score(state: NarrativeState) -> float:
         if type(state.displacement) is dict else {}
     move = _num(disp.get("move_atr"))
     if move is None or not 0.0 <= move <= 10.0 \
-            or not facts_secret_free(disp):
+            or not facts_clean_r12(disp):
         move = 0.0
     elif disp.get("valid") is True:
         # The LINK counts only on exact True; the measured
@@ -301,14 +312,14 @@ def chain_score(state: NarrativeState) -> float:
         links += 1
     confirm = state.confirm \
         if type(state.confirm) is dict else {}
-    if facts_secret_free(confirm) and confirm.get("decision") in (
+    if facts_clean_r12(confirm) and confirm.get("decision") in (
             "confirm", "wait_retracement", "complex_pullback"):
         links += 1
     freshness = state.freshness \
         if type(state.freshness) is dict else {}
     fresh = _num(freshness.get("effective_score"))
     if fresh is None or not 0.0 <= fresh <= 100.0 \
-            or not facts_secret_free(freshness):
+            or not facts_clean_r12(freshness):
         fresh = 0.0
     score = (10.0 * links + 20.0 * (fresh / 100.0)
              + 20.0 * min(move / 3.0, 1.0))
@@ -381,7 +392,8 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
         return None
     inv = stop
     risk = (entry - stop) * d
-    if not math.isfinite(risk) or risk <= 0:
+    if not math.isfinite(risk) or risk < entry * 1e-5 \
+            or risk > entry * 0.05:
         return None
     raw_targets = getattr(sig, "targets", None)
     if not isinstance(raw_targets, (list, tuple)):
@@ -390,7 +402,8 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
     if len(targets) != 3 or any(x is None for x in targets):
         return None
     tp1, tp2, tp3 = targets[0], targets[1], targets[2]
-    if not all((tp - entry) * d > 0 for tp in (tp1, tp2, tp3)):
+    if not all((tp - entry) * d >= entry * 1e-5
+               for tp in (tp1, tp2, tp3)):
         return None
     if not ((tp2 - tp1) * d > 0 and (tp3 - tp2) * d > 0):
         return None
@@ -472,12 +485,42 @@ def _entry_frame(frames: dict):
     return None
 
 
+def _clock_clean(frames: dict) -> dict:
+    """Mislabelled clocks absent (round12): M15 bars wearing
+    an H4 label are not an HTF leg.  MN1/DXY/SILVER have no
+    fixed minute spacing and stay label-trusted."""
+    out = {}
+    for tf, frame in frames.items():
+        minutes = _TF_MINUTES.get(tf)
+        if minutes is not None and len(frame) >= 2 \
+                and not frame_spacing_ok(frame, minutes):
+            continue
+        out[tf] = frame
+    return out
+
+
 def _frames_from(df, states=None, threaded: dict | None = None) -> dict:
-    frames = _clean_frames(threaded)
+    frames = _clock_clean(_clean_frames(threaded))
     if isinstance(df, pd.DataFrame):
+        # Producer-attached stack (df.attrs) labels are the
+        # producer's contract — the roster pins one series
+        # attached as H1+H4+M15; untrusted threaded/tactical
+        # labels above are clock-checked (round12).
         frames.update(_attached_frames(df))
-        if "H1" not in frames and _valid_frame(df):
+        if "H1" not in frames and _valid_frame(df) \
+                and (len(df) < 2 or frame_spacing_ok(df, 60)):
             frames["H1"] = df
+    # Foreign-scale legs (round12): a silver-scale H4 beside
+    # a gold H1 is a different instrument's zone leg.
+    ref = frames.get("H1")
+    if ref is not None and len(ref):
+        med = float(np.median(ref["close"].to_numpy(float)))
+        if med > 0:
+            frames = {
+                tf: frame for tf, frame in frames.items()
+                if tf in ("DXY", "SILVER") or not len(frame)
+                or med * 0.5 <= float(np.median(
+                    frame["close"].to_numpy(float))) <= med * 2.0}
     return frames
 
 
@@ -524,12 +567,12 @@ def _entry_geometry(state) -> tuple | None:
             or state.direction not in (1, -1):
         return None
     if type(state.entry) is not dict or not state.entry \
-            or not facts_secret_free(state.entry):
+            or not facts_clean_r12(state.entry):
         return None
     for sub in (state.zone, state.sweep, state.displacement,
                 state.confirm):
         if type(sub) is not dict or not sub \
-                or not facts_secret_free(sub):
+                or not facts_clean_r12(sub):
             return None
     zone_level = _num(state.zone.get("level"))
     if zone_level is None or zone_level <= 0:
@@ -560,8 +603,11 @@ def _entry_geometry(state) -> tuple | None:
         targets.append(value)
     if not targets:
         return None
-    if any((t - price) * state.direction <= 0
+    if any((t - price) * state.direction < price * 1e-5
            or abs(t - price) > price for t in targets):
+        return None
+    if not nested_levels_ok_r12(state.zone, price) \
+            or not nested_levels_ok_r12(state.sweep, price):
         return None
     if any((targets[i + 1] - targets[i]) * state.direction <= 0
            for i in range(len(targets) - 1)):
@@ -582,13 +628,14 @@ def _signal_from_state(state: NarrativeState, entry_frame,
     bar = len(entry_frame) - 1 if index is None else index
     close_bar = _num(entry_frame["close"].iloc[bar])
     score = chain_score(state)
-    if atr is None or atr <= 0 or atr > entry_price * 0.05 \
+    if atr is None or atr < entry_price * 1e-5 \
+            or atr > entry_price * 0.05 \
             or close_bar is None \
             or abs(entry_price - close_bar) > close_bar * 0.05 \
             or score < MIN_CHAIN_SCORE:
         return None
     describe = state.describe()
-    if type(describe) is not str or secret_text(describe):
+    if type(describe) is not str or secret_text_r12(describe):
         return None
     sig = GoldenSignal(
         index=bar,
@@ -612,7 +659,7 @@ def _signal_from_state(state: NarrativeState, entry_frame,
         "displacement": _copy.deepcopy(state.displacement),
         "confirm": _copy.deepcopy(state.confirm),
     }
-    if not facts_secret_free(sig.live_context):
+    if not facts_clean_r12(sig.live_context):
         return None
     return sig
 
@@ -694,10 +741,24 @@ class NarrativePlaybook(Playbook):
                 and entry * 0.9 <= wick <= entry * 1.1
                 and entry * 0.9 <= edge <= entry * 1.1
                 and (edge - wick) * d > 0))
-        if not facts_secret_free(c) or d == 0 \
+        stamps_ok = all(
+            stamp_window_ok_r12(
+                sub.get(key), snap["timestamp"],
+                max_age_days=370)
+            for sub in (zone, sweep)
+            if type(sub) is dict
+            for key in sub
+            if key in ("ts", "timestamp", "time", "date")
+            or key.endswith(("_ts", "_timestamp")))
+        if not facts_clean_r12(c) \
+                or not facts_bound_r12(c, snap) \
+                or not stamps_ok \
+                or not nested_levels_ok_r12(zone, entry) \
+                or not nested_levels_ok_r12(sweep, entry) \
+                or d == 0 \
                 or type(c.get("narrative_state")) is not int \
                 or c.get("narrative_state") != ENTRY \
-                or type(text) is not str or secret_text(text) \
+                or type(text) is not str or secret_text_r12(text) \
                 or "ENTRY" not in words \
                 or ("SHORT" if d == 1 else "LONG") in words \
                 or level is None or entry is None \
@@ -875,7 +936,7 @@ class NarrativePlaybook(Playbook):
         if not _exact_int(direction) or direction not in (1, -1):
             return None
         if isinstance(bars, dict):
-            frames = _clean_frames(bars)
+            frames = _clock_clean(_clean_frames(bars))
             if _is_degraded(frames=frames):
                 return None
         elif isinstance(bars, pd.DataFrame):

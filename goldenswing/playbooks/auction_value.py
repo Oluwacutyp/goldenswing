@@ -71,11 +71,7 @@ from ..live.shared_mechanisms import (
     declare_ladder,
 )
 from .base import Candidate, EngineContext, Playbook
-from .live_band import (
-    facts_secret_free,
-    frame_spacing_ok,
-    secret_text,
-)
+from .live_band import frame_spacing_ok
 from .signal_sanity import (
     context_of,
     fin,
@@ -84,7 +80,14 @@ from .signal_sanity import (
     signal_sane,
     snapshot_signal,
 )
-from .sweep_reversal import strict_band_ok
+from .sweep_reversal import (
+    facts_bound_r12,
+    facts_clean_r12,
+    nested_levels_ok_r12,
+    secret_text_r12,
+    stamp_window_ok_r12,
+    strict_band_ok,
+)
 
 FAMILY = "auction_value"
 
@@ -121,13 +124,16 @@ def _fin(v) -> float | None:
     (round10)."""
     if type(v) not in _EXACT_NUMBERS:
         return None
-    v = float(v)
+    try:
+        v = float(v)
+    except OverflowError:  # huge int absent (round12)
+        return None
     return v if math.isfinite(v) else None
 
 
 def _clean_id(v):
     if type(v) is not str or not 1 <= len(v) <= 128 \
-            or secret_text(v) or any(
+            or secret_text_r12(v) or any(
                 ch.isspace() for ch in v):
         return None
     return v
@@ -205,7 +211,7 @@ def _value_block(state: dict | None) -> dict | None:
     volume basis, named on every record (tick volume,
     never dressed as traded volume)."""
     if type(state) is not dict or state.get("status") != "ok" \
-            or not facts_secret_free(state):
+            or not facts_clean_r12(state):
         return None
     poc, vah, val = (_fin(state.get("poc")), _fin(state.get("vah")),
                      _fin(state.get("val")))
@@ -214,7 +220,7 @@ def _value_block(state: dict | None) -> dict | None:
             or not val <= poc <= vah \
             or vah - val > val \
             or _clean_id(state.get("day_key")) is None \
-            or type(bars) is not int or not 0 <= bars <= 100000 \
+            or type(bars) is not int or not 0 <= bars <= 48 \
             or state.get("volume_basis") != "tick_volume" \
             or not (state.get("migration") is None
                     or type(state.get("migration")) in (str, dict)):
@@ -278,7 +284,8 @@ class _AuctionValueBase(Playbook):
         entry = fin_pos(snap["entry_ref"])
         value = c.get("value") if type(c) is dict else None
         probe = c.get("probe") if type(c) is dict else None
-        if not facts_secret_free(c) \
+        if not facts_clean_r12(c) \
+                or not facts_bound_r12(c, snap) \
                 or c.get("family") != FAMILY \
                 or c.get("hypothesis") != hypothesis \
                 or c.get("formation_tf") != FORMATION_TF \
@@ -312,12 +319,20 @@ class _AuctionValueBase(Playbook):
                 or type(probe.get("probe_ts")) is not str \
                 or not probe.get("probe_ts") \
                 or len(probe.get("probe_ts")) > 64 \
-                or secret_text(probe.get("probe_ts")) \
+                or secret_text_r12(probe.get("probe_ts")) \
                 or type(probe.get("ref")) is not dict \
                 or type(terms) not in (list, tuple) \
                 or len(terms) > 32 or any(
-                    type(t) is not str or secret_text(t)
-                    for t in terms):
+                    type(t) is not str or secret_text_r12(t)
+                    for t in terms) \
+                or not stamp_window_ok_r12(
+                    probe.get("probe_ts"), snap["timestamp"]) \
+                or not stamp_window_ok_r12(
+                    block["day_key"], snap["timestamp"]) \
+                or not nested_levels_ok_r12(
+                    value.get("migration"), entry) \
+                or not nested_levels_ok_r12(
+                    probe.get("ref"), entry):
             return False, "auction facts foreign/incoherent"
         return True, ""
 
@@ -465,9 +480,10 @@ class _AuctionValueBase(Playbook):
         (the scans' no_setup records carry the unarmed
         reads).  With no snapshot threaded the frame read
         stands alone (the research path)."""
-        if not isinstance(df, pd.DataFrame) \
+        if type(df) is not pd.DataFrame \
                 or self._formation_frame is None \
-                or len(df) < 2:
+                or len(df) < 2 \
+                or not frame_spacing_ok(df, 15):
             return None
         m = len(df) - 1
         prep = _av.PreparedAuction(self._formation_frame)
@@ -531,7 +547,9 @@ class _AuctionValueBase(Playbook):
         # each _detect_at used to re-extract the whole
         # trigger frame's columns through pandas per bar.
         arrays = _trigger_arrays(df)
-        if self._formation_frame is None or arrays is None:
+        if self._formation_frame is None or arrays is None \
+                or (len(df) >= 2
+                    and not frame_spacing_ok(df, 15)):
             return
         prep = _av.PreparedAuction(self._formation_frame)
         for m in range(start, end + 1):
@@ -670,8 +688,10 @@ class _AuctionValueBase(Playbook):
                 "outside_closes": seq["outside_closes"]},
             "invalidation_terms": list(terms),
         }
-        if type(extra) is dict and facts_secret_free(extra):
-            ctx.update(extra)
+        if type(extra) is dict and facts_clean_r12(extra):
+            for key, value in extra.items():
+                if key not in ctx:
+                    ctx[key] = value
         return ctx
 
     def _signal(self, *, index, timestamp, direction, score,
@@ -688,14 +708,14 @@ class _AuctionValueBase(Playbook):
                                               pd.Timestamp)) \
                 or type(factors) not in (list, tuple) \
                 or len(factors) > 32 or any(
-                    type(f) is not str or secret_text(f)
+                    type(f) is not str or secret_text_r12(f)
                     for f in factors) \
                 or type(entry_zone) not in (list, tuple) \
                 or len(entry_zone) != 2 \
                 or type(targets) not in (list, tuple) \
                 or not 1 <= len(targets) <= 32 \
                 or type(context) is not dict \
-                or not facts_secret_free(context):
+                or not facts_clean_r12(context):
             return None
         direction = int(direction)
         levels = [_fin(entry_ref), _fin(invalidation),
@@ -710,11 +730,14 @@ class _AuctionValueBase(Playbook):
         risk = (entry_f - inv_f) * direction
         if min(entry_f, inv_f, atr_f) <= 0 \
                 or not 62.0 <= score_f <= 68.0 \
+                or atr_f < entry_f * 1e-5 \
                 or atr_f > entry_f * 0.05 \
                 or not entry_f * 1e-5 <= risk <= entry_f * 0.05 \
                 or not zlo <= entry_f <= zhi \
                 or zhi - zlo > entry_f \
-                or any(t <= 0 or (t - entry_f) * direction <= 0
+                or any(t <= 0
+                       or (t - entry_f) * direction
+                       < entry_f * 1e-5
                        or abs(t - entry_f) > entry_f
                        for t in targets):
             return None

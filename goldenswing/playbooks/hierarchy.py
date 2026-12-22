@@ -276,7 +276,11 @@ class _F:
 
     def __init__(self, tf, df):
         self.tf = tf
-        self.df = df
+        # Own snapshot (round12): the prep is cached/shared,
+        # so aliasing the caller's frame let a later in-place
+        # edit rewrite df under stale arrays/EMA/HA.
+        self.df = df.copy(deep=True)
+        df = self.df
         self.end = (df["time"]
                     + pd.Timedelta(minutes=TF_MIN[tf])).to_numpy(
                         copy=True)
@@ -324,6 +328,14 @@ class _F:
         self.ema200 = pd.Series(self.c).ewm(
             span=200, adjust=False).mean().to_numpy()
         self.ha = heikin_ashi(df)
+        # Frozen (round12): cached prep arrays are shared
+        # across earners; one caller's in-place edit must
+        # not poison every later scan.
+        for _arr in (self.o, self.h, self.lo, self.c,
+                     self.ema200, self.end, self.end_ns,
+                     *(self.ha or ())):
+            if isinstance(_arr, np.ndarray):
+                _arr.setflags(write=False)
 
     def closed_idx(self, t):
         stamp = _stamp_ns(t)
@@ -428,14 +440,16 @@ def _prep_bos(f: _F, fk=None):
     # still keys as its mutated content (cache-identity).
     if fk is None:
         fk = _frame_key(f.tf, f.df)
-    return _cached(("bos", fk), lambda: bos_events(f.df))
+    # Copy out (round12): mutating the returned list must
+    # not poison the shared cache.
+    return list(_cached(("bos", fk), lambda: bos_events(f.df)))
 
 
 def _prep_bos_levels(f: _F, fk=None):
     if fk is None:
         fk = _frame_key(f.tf, f.df)
-    return _cached(("bos_levels", fk),
-                   lambda: bos_events_levels(f.df))
+    return list(_cached(("bos_levels", fk),
+                        lambda: bos_events_levels(f.df)))
 
 
 def _end_eq(tf, times, end):

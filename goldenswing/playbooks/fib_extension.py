@@ -191,6 +191,9 @@ def simulate_ladder(high, low, close, t: Trigger, t2: float,
                     and (open_v is None or open_v <= 0)):
             return None  # corrupt bar in the walk: unmeasured
         hh, ll, cc = vals
+        if open_v is not None and not (
+                0.5 * entry <= open_v <= 2.0 * entry):
+            return None  # foreign-scale gap bar (round12)
         body_hi = max(cc, open_v) if open_v is not None else cc
         body_lo = min(cc, open_v) if open_v is not None else cc
         if hh < body_hi or ll > body_lo:
@@ -258,8 +261,10 @@ def excursions(high, low, t: Trigger, exit_idx: int) -> tuple[float, float]:
     seg_l = l_arr.astype(float)[int(idx) + 1:int(exit_idx) + 1]
     if not (np.isfinite(seg_h).all() and np.isfinite(seg_l).all()
             and (seg_h > 0).all() and (seg_l > 0).all()
-            and (seg_h >= seg_l).all()):
-        return 0.0, 0.0
+            and (seg_h >= seg_l).all()
+            and (seg_l >= 0.5 * entry).all()
+            and (seg_h <= 2.0 * entry).all()):
+        return 0.0, 0.0  # foreign-scale segment (round12)
     if len(seg_h) == 0 or risk <= 0:
         return 0.0, 0.0
     if d > 0:
@@ -304,7 +309,9 @@ def variant_stats(rows: list[dict]) -> dict:
                     or not 0 <= vals["tgt_r"] <= 1000.0 \
                     or not 0 <= vals["mae_r"] <= 1000.0 \
                     or not 0 <= vals["mfe_r"] <= 1000.0 \
-                    or type(x.get("session")) is not str \
+                    or x.get("session") not in (
+                        "asia", "london", "overlap",
+                        "newyork", "off") \
                     or type(why) is not str or not why \
                     or len(why) > 64 \
                     or any(ord(ch) < 32 for ch in why):

@@ -38,8 +38,11 @@ from .signal_sanity import (
     direction_of,
     fin,
     fin_pos,
+    geometry_fact_twins_ok,
     normalize_key,
+    secret_fact_key,
     secret_free_facts,
+    secret_shaped,
     snapshot_signal,
     stamp_in_frame,
 )
@@ -98,8 +101,13 @@ def kind_ok(value) -> bool:
 
 
 def secret_text(value) -> bool:
-    """True when text carries a credential-shaped label."""
-    return type(value) is str and bool(_SECRET_RE.search(value))
+    """True when text carries a credential-shaped label.
+    The shared scanner is the strength floor (round12):
+    seed/recovery/cvv/iban synonyms and encoded dress
+    refuse here exactly as at emission."""
+    return type(value) is str and (
+        bool(_SECRET_RE.search(value))
+        or secret_shaped(value))
 
 
 def facts_secret_free(value, _budget=None, _depth=0) -> bool:
@@ -148,7 +156,8 @@ def facts_secret_free(value, _budget=None, _depth=0) -> bool:
                 if norm in seen_norm:
                     return False
                 seen_norm.add(norm)
-            if norm in _SECRET_KEYS or secret_text(k) \
+            if norm in _SECRET_KEYS or secret_fact_key(k) \
+                    or secret_text(k) \
                     or not facts_secret_free(
                         k, _budget, _depth + 1) \
                     or not facts_secret_free(
@@ -200,6 +209,18 @@ def live_band_ok(signal, ctx) -> tuple[bool, str]:
         return False, "signal factors degenerate"
     if not facts_secret_free(snap["live_context"]):
         return False, "signal facts carry a secret label"
+    if isinstance(snap["live_context"], dict) and not \
+            geometry_fact_twins_ok(
+                snap["live_context"],
+                direction=direction_of(snap["direction"]),
+                entry=fin_pos(snap["entry_ref"]),
+                invalidation=fin_pos(snap["invalidation"]),
+                targets=snap["targets"]
+                if type(snap["targets"])
+                in (list, tuple) else None,
+                score=score,
+                index=bar_index(snap["index"])):
+        return False, "signal facts carry twin geometry"
     d = direction_of(snap["direction"])
     entry = fin_pos(snap["entry_ref"])
     invalidation = fin_pos(snap["invalidation"])

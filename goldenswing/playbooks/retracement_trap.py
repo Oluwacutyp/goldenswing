@@ -89,6 +89,10 @@ def _restored_trap(p) -> dict | None:
     side of the level.  Junk restored verbatim bricked live."""
     if not isinstance(p, dict):
         return None
+    from .signal_sanity import facts_keys_ok
+    if not facts_keys_ok(p, ("direction", "level", "extreme", "swing_idx",
+            "break_idx", "deadline")):
+        return None  # contradictory twin fact (round12)
     d = direction_of(p.get("direction"))
     level, extreme = fin_pos(p.get("level")), fin_pos(p.get("extreme"))
     swing = bar_index(p.get("swing_idx"))

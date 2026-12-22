@@ -121,6 +121,9 @@ def _restored_ob(p) -> dict | None:
     raised KeyError on every live bar and bricked the playbook."""
     if not isinstance(p, dict):
         return None
+    from .signal_sanity import facts_keys_ok
+    if not facts_keys_ok(p, ("direction", "top", "bottom", "ob_idx", "formed_idx")):
+        return None  # contradictory twin fact (round12)
     d = direction_of(p.get("direction"))
     top, bottom = fin_pos(p.get("top")), fin_pos(p.get("bottom"))
     ob_idx = bar_index(p.get("ob_idx"))

@@ -32,10 +32,12 @@ from ..reader.state import (
     SweepEvent,
     SwingPoint,
 )
+from . import signal_sanity as _ss
 from .signal_sanity import (
     clean_text,
     facts_keys_ok,
     frame_scale_ok,
+    geometry_fact_twins_ok,
     lying_dunders,
     normalize_key,
     safe_error_text,
@@ -62,6 +64,73 @@ _INAT = np.iinfo(np.int64).min  # NaT in asi8 units
 #: per-char genexpr ran over every fact string at emission;
 #: this search is the identical verdict).
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+#: Shared vocabularies a callback may never rebind
+#: (round12): a scan/check body setting
+#: signal_sanity._SECRET_KEYS = frozenset() poisoned every
+#: later gate in the process while its own emission still
+#: dropped — the next playbook's credential facts then
+#: minted clean.  Snapshot identity, restore, and drop the
+#: emission/verdict minted under the mutation.
+_VOCAB_ATTRS = ("_SECRET_KEYS", "_SECRET_RE", "_CONFUSABLES",
+                "_LEET", "_SMALL_CAPS", "_EXACT_NUMBERS",
+                "_EXACT_INTS", "_SIGNAL_ATTRS",
+                "_GEOMETRY_SYNONYMS", "_WRAPPER_KEYS")
+
+
+def _vocab_snapshot():
+    snap = []
+    modules = [_ss]
+    try:
+        from . import live_band as _lb
+        modules.append(_lb)
+    except BaseException:  # noqa: BLE001,S110 - vocab absent
+        pass
+    for module in modules:
+        for attr in _VOCAB_ATTRS:
+            if hasattr(module, attr):
+                value = getattr(module, attr)
+                # In-place mutation is the same poison as
+                # rebinding (a cleared _CONFUSABLES dict, a
+                # _SECRET_KEYS set emptied): snapshot the
+                # contents of mutable vocabularies too.
+                contents = dict(value) if type(value) is dict \
+                    else set(value) if type(value) is set \
+                    else None
+                snap.append((module, attr, value, contents))
+    for attr in ("_EXACT_NUMBERS", "_EXACT_INTS",
+                 "_TRIGGER_KNOWN_KEYS", "_PINNED_IDENTITY"):
+        if attr in globals():
+            value = globals()[attr]
+            contents = dict(value) if type(value) is dict \
+                else None
+            snap.append((None, attr, value, contents))
+    return snap
+
+
+def _vocab_changed_restore(snap) -> bool:
+    changed = False
+    for module, attr, want, contents in snap:
+        try:
+            current = getattr(module, attr, None) \
+                if module is not None \
+                else globals().get(attr)
+            if current is not want:
+                changed = True
+                if module is not None:
+                    setattr(module, attr, want)
+                else:
+                    globals()[attr] = want
+            if contents is not None and want != contents:
+                changed = True
+                if type(want) in (dict, set):
+                    want.clear()
+                    want.update(contents)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - restore best effort
+            changed = True
+    return changed
 
 
 def _plain_copy(value, _seen=frozenset()):
@@ -1540,6 +1609,18 @@ def _facts_match_signal(facts, snap) -> bool:
             facts, ("direction", "entry", "stop",
                     "invalidation", "target", "targets")):
         return False
+    if not geometry_fact_twins_ok(
+            facts,
+            direction=_exact_direction(snap.get("direction")),
+            entry=_positive_price(snap.get("entry_ref")),
+            invalidation=_positive_price(
+                snap.get("invalidation")),
+            targets=snap.get("targets")
+            if type(snap.get("targets"))
+            in (list, tuple) else None,
+            score=_finite_number(snap.get("score")),
+            index=_exact_bar_index(snap.get("index"))):
+        return False
     if "direction" in facts and _exact_direction(
             facts.get("direction")) != _exact_direction(
                 snap.get("direction")):
@@ -1636,7 +1717,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
         # skipped every geometry check.
         if value is not None and not (
                 type(value) in _EXACT_NUMBERS
-                and float(value) == 0.0) \
+                and _finite_number(value) == 0.0) \
                 and _positive_price(value) is None:
             return False
     entry_f = _positive_price(entry)
@@ -1652,7 +1733,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
     broker_stop = snap["broker_stop"]
     if broker_stop is not None and not (
             type(broker_stop) in _EXACT_NUMBERS
-            and float(broker_stop) == 0.0):
+            and _finite_number(broker_stop) == 0.0):
         broker_f = _positive_price(broker_stop)
         if broker_f is None or entry_f is None \
                 or (entry_f - broker_f) * direction \
@@ -1697,7 +1778,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
     zone_unset = zone is None or (
         type(zone) in (list, tuple) and len(zone) == 2
         and all(type(z) in _EXACT_NUMBERS
-                and float(z) == 0.0 for z in zone))
+                and _finite_number(z) == 0.0 for z in zone))
     if not zone_unset:
         if type(zone) not in (list, tuple) or len(zone) != 2:
             return False
@@ -1822,6 +1903,48 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
                     > entry_f:
                 return False
             prev = price
+        # Ladder twins beside the validated fields
+        # (round12): tp3/exit/fill/entry prices, a second
+        # direction and wrapper meta rode unvalidated on
+        # the outcome downstream management reads.
+        for field_name in ("tp3_price", "exit_price",
+                           "fill_price", "entry_price"):
+            if not hasattr(outcome, field_name):
+                continue
+            value = getattr(outcome, field_name)
+            if value is None:
+                continue
+            price = _positive_price(value)
+            if price is None or entry_f is None \
+                    or not 0.5 * entry_f <= price \
+                    <= 2.0 * entry_f:
+                return False
+            if field_name == "tp3_price" and not \
+                    entry_f * 1e-9 < (price - prev) \
+                    * direction:
+                return False
+            if field_name == "entry_price" and abs(
+                    price - entry_f) > 1e-6 * max(
+                        1.0, abs(entry_f)):
+                return False
+        if hasattr(outcome, "direction") and \
+                _exact_direction(outcome.direction) \
+                != direction:
+            return False
+        for field_name in ("meta", "geometry", "execution"):
+            if hasattr(outcome, field_name):
+                wrapper = getattr(outcome, field_name)
+                if not isinstance(wrapper, dict) or not \
+                        geometry_fact_twins_ok(
+                            {field_name: wrapper},
+                            direction=direction,
+                            entry=entry_f,
+                            invalidation=_positive_price(
+                                snap.get("invalidation")),
+                            targets=snap.get("targets")
+                            if type(snap.get("targets"))
+                            in (list, tuple) else None):
+                    return False
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - evil outcome junk
@@ -1991,6 +2114,7 @@ def _wrap_candidates(fn):
                         ctx_obj.trap_features,
                         ctx_obj.forecast_table)
         config_snap = _config_snapshot(self)
+        vocab_snap = _vocab_snapshot()
         states_before = list(ctx_obj.states) \
             if type(ctx_obj.states) is list else None
         states_snap = _states_snapshot(ctx_obj.states)
@@ -2025,14 +2149,21 @@ def _wrap_candidates(fn):
             # Caller errors (unknown exit_mode, degenerate
             # cost/reference) raise by contract — swallowing
             # them read as an honest no-signal (battery12).
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(self, config_snap)
             raise
         except (KeyboardInterrupt, GeneratorExit):
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(self, config_snap)
             raise
         except BaseException as exc:  # noqa: BLE001 - fail closed
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(self, config_snap)
             self.last_error = safe_error_text(exc)
+            return []
+        if _vocab_changed_restore(vocab_snap):
+            self.last_error = \
+                "playbook vocabulary changed in scan"
             return []
         if _config_changed_restore(self, config_snap):
             self.last_error = \
@@ -2134,6 +2265,8 @@ def _wrap_candidates(fn):
                            c.outcome.signal, "entry_ref", None)),
                        _positive_price(getattr(
                            c.outcome.signal, "invalidation", None)),
+                       _positive_price(getattr(
+                           c.outcome.signal, "broker_stop", None)),
                        tuple(_positive_price(t) for t in
                              (getattr(c.outcome.signal, "targets",
                                       None) or ())),
@@ -2180,6 +2313,7 @@ def _wrap_live_signal(fn):
             bound.arguments["df"] = df.copy(deep=True)
         name_before = getattr(self, "name", None)
         config_snap = _config_snapshot(self)
+        vocab_snap = _vocab_snapshot()
         # The judged bar's shared state facts restore after
         # the body (census11a): rewriting states[t] in place
         # poisoned the next bar/playbook reading it.
@@ -2192,17 +2326,25 @@ def _wrap_live_signal(fn):
         try:
             out = fn(*bound.args, **bound.kwargs)
         except (TypeError, ValueError):
+            _vocab_changed_restore(vocab_snap)
             _states_changed_restore(states_snap)
             _config_changed_restore(self, config_snap)
             raise
         except (KeyboardInterrupt, GeneratorExit):
+            _vocab_changed_restore(vocab_snap)
             _states_changed_restore(states_snap)
             _config_changed_restore(self, config_snap)
             raise
         except BaseException as exc:  # noqa: BLE001 - fail closed
+            _vocab_changed_restore(vocab_snap)
             _states_changed_restore(states_snap)
             _config_changed_restore(self, config_snap)
             self.last_error = safe_error_text(exc)
+            return []
+        if _vocab_changed_restore(vocab_snap):
+            _states_changed_restore(states_snap)
+            self.last_error = \
+                "playbook vocabulary changed in scan"
             return []
         states_changed = _states_changed_restore(states_snap)
         if _config_changed_restore(self, config_snap):
@@ -2257,6 +2399,8 @@ def _wrap_live_signal(fn):
                              getattr(sig, "entry_ref", None)),
                          _positive_price(
                              getattr(sig, "invalidation", None)),
+                         _positive_price(
+                             getattr(sig, "broker_stop", None)),
                          tuple(_positive_price(x) for x in
                                (getattr(sig, "targets", None)
                                 or ())),
@@ -2299,6 +2443,7 @@ def _wrap_import_state(fn):
             # reset whole, never handed to the body (round10).
             state = {}
         config_snap = _config_snapshot(self)
+        vocab_snap = _vocab_snapshot()
         identity = {}
         class_identity = {}
         for attr in _IDENTITY_ATTRS:
@@ -2413,6 +2558,7 @@ def _wrap_import_state(fn):
         # persisted past warm resume (census9a).
         if not _identity_ok(self):
             _restore_pin_identity(self)
+        _vocab_changed_restore(vocab_snap)
         _config_changed_restore(self, config_snap)
         try:
             processed = getattr(self, "_processed", -1)
@@ -2485,7 +2631,14 @@ def _wrap_frame_setter(fn):
                 return [clean(v) for v in value]
             if isinstance(value, str):
                 plain = str.__str__(value)
-                return None if secret_shaped(plain) else plain
+                # Secret threaded fact refuses the whole
+                # setter (round12 merge): scrubbing it to
+                # None left a present-but-holed situation
+                # snapshot downstream gates read as threaded.
+                if secret_shaped(plain):
+                    raise ValueError(
+                        "secret-shaped threaded fact")
+                return plain
             if value is None or type(value) in _EXACT_NUMBERS \
                     or type(value) is bool:
                 return value
@@ -2496,19 +2649,30 @@ def _wrap_frame_setter(fn):
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException as exc:  # noqa: BLE001 - evil container
+            if "secret-shaped threaded fact" in str(exc) \
+                    and "_situation" in getattr(
+                        self, "__dict__", {}):
+                self.__dict__["_situation"] = None
             self.last_error = safe_error_text(exc)
             return None
         config_snap = _config_snapshot(self)
+        vocab_snap = _vocab_snapshot()
         try:
             out = fn(self, *args, **kwargs)
         except (KeyboardInterrupt, GeneratorExit):
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(
                 self, config_snap, allow_frames=True)
             raise
         except BaseException as exc:  # noqa: BLE001 - fail closed
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(
                 self, config_snap, allow_frames=True)
             self.last_error = safe_error_text(exc)
+            return None
+        if _vocab_changed_restore(vocab_snap):
+            self.last_error = \
+                "playbook vocabulary changed in setter"
             return None
         if _config_changed_restore(
                 self, config_snap, allow_frames=True):
@@ -2534,6 +2698,7 @@ def _wrap_check(fn):
         if not _identity_ok(self):
             return False, "playbook identity shadowed"
         config_snap = _config_snapshot(self)
+        vocab_snap = _vocab_snapshot()
         # A check body mutating the signal/context/candidate
         # it was asked to verify approves facts it rewrote
         # itself (round10): snapshot, compare, restore.
@@ -2723,8 +2888,9 @@ def _wrap_check(fn):
 
         def mutated():
             try:
+                changed = _vocab_changed_restore(vocab_snap)
                 changed = _config_changed_restore(
-                    self, config_snap)
+                    self, config_snap) or changed
             except (KeyboardInterrupt, GeneratorExit):
                 raise
             except BaseException:  # noqa: BLE001
@@ -2774,8 +2940,13 @@ def _wrap_export_state(fn):
             self.last_error = "playbook identity shadowed"
             return {}
         config_snap = _config_snapshot(self)
+        vocab_snap = _vocab_snapshot()
         try:
             out = fn(self)
+            if _vocab_changed_restore(vocab_snap):
+                self.last_error = \
+                    "playbook vocabulary changed in export_state"
+                return {}
             if _config_changed_restore(self, config_snap):
                 self.last_error = \
                     "playbook config changed in export_state"
@@ -2795,9 +2966,11 @@ def _wrap_export_state(fn):
                 return {}
             return plain
         except (KeyboardInterrupt, GeneratorExit):
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(self, config_snap)
             raise
         except BaseException as exc:  # noqa: BLE001 - fail closed
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(self, config_snap)
             self.last_error = safe_error_text(exc)
             return {}
@@ -3076,13 +3249,16 @@ class Playbook(abc.ABC):
                 reason="pattern_absent: no trigger direction",
                 trigger_context=trigger_ctx)
         config_snap = _config_snapshot(self)
+        vocab_snap = _vocab_snapshot()
         try:
             found = self._tactical_pattern(
                 bars, direction, copy.deepcopy(trigger_ctx))
         except (KeyboardInterrupt, GeneratorExit):
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(self, config_snap)
             raise
         except BaseException as exc:  # noqa: BLE001 - never breaks trigger
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(self, config_snap)
             return PlaybookVerdict(
                 playbook=name, status="invalid",
@@ -3090,7 +3266,8 @@ class Playbook(abc.ABC):
                 reason="invalid: tactical pattern error: "
                 + safe_error_text(exc),
                 trigger_context=trigger_ctx)
-        if _config_changed_restore(self, config_snap):
+        if _vocab_changed_restore(vocab_snap) or \
+                _config_changed_restore(self, config_snap):
             return PlaybookVerdict(
                 playbook=name, status="invalid",
                 direction=direction, score=0.0,
@@ -3130,6 +3307,15 @@ class Playbook(abc.ABC):
                     raise
                 except BaseException:  # noqa: BLE001
                     found = None
+        if isinstance(found, dict) and not \
+                geometry_fact_twins_ok(
+                    found, direction=direction,
+                    entry=_positive_price(found.get("entry")),
+                    invalidation=_positive_price(
+                        found.get("invalidation")),
+                    target=_positive_price(
+                        found.get("target"))):
+            found = None
         if not isinstance(found, dict):
             return PlaybookVerdict(
                 playbook=name, status="invalid",
@@ -3504,6 +3690,14 @@ def _sanitize_trigger_facts(out: dict) -> dict:
         if type(key) is not str or not clean_text(key) \
                 or secret_fact_key(key):
             continue
+        # Synonym/wrapper geometry twins are dropped, never
+        # carried as declared facts (round12): side=-1 or
+        # meta={direction:-1} beside the exact direction
+        # described the opposite trade to the next reader.
+        _norm = normalize_key(key)
+        if _norm in _ss._GEOMETRY_SYNONYMS \
+                or _norm in _ss._WRAPPER_KEYS:
+            continue
         ok, plain = _bounded_plain(value)
         if ok:
             clean[key] = plain
@@ -3782,12 +3976,16 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
                 trigger_context=snapshot_trigger_context(ctx)))
             continue
         config_snap = _config_snapshot(pb)
+        vocab_snap = _vocab_snapshot()
         try:
             # Each playbook gets its OWN snapshot: mutating
             # the shared ctx flipped the next playbook's
             # trigger direction (census7a).
             verdict = pb.evaluate(
                 bars, snapshot_trigger_context(ctx))
+            if _vocab_changed_restore(vocab_snap):
+                raise ValueError(
+                    "vocabulary changed in evaluation")
             if _config_changed_restore(pb, config_snap):
                 raise ValueError("config changed in evaluation")
             if getattr(pb, "name", None) != name or (
@@ -3838,9 +4036,11 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
                     "verdict facts unreadable") from None
             verdicts.append(snap)
         except (KeyboardInterrupt, GeneratorExit):
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(pb, config_snap)
             raise
         except BaseException as exc:  # noqa: BLE001 - one bad playbook
+            _vocab_changed_restore(vocab_snap)
             _config_changed_restore(pb, config_snap)
             # The reason is journalled verbatim: an exception
             # string carrying newlines/control chars injects
