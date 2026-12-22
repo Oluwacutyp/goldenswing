@@ -38,6 +38,7 @@ from enum import Enum
 from ..state_io import (atomic_write_json, loads_state_json,
                         read_state_text)
 from .preflight import (
+    _authority_fields,
     _canon,
     _clean_text,
     _contradiction_fields,
@@ -579,6 +580,13 @@ def _snapshot_usable(snap: dict, journal_len: int) -> bool:
                     return False
     if any(v > journal_len for v in counts.values()):
         return False
+    if snap.get("trades_with_exec_data", 0) < 0:
+        return False
+    # Phrase/authority dissent in snapshot records
+    # (risk12c) is a forged projection, never usable.
+    if any(_contradiction_fields(r)
+           or _authority_fields(r) for r in records):
+        return False
     exec_n = snap.get("trades_with_exec_data", 0)
     exec_cost = _finite(snap.get("total_execution_cost_r", 0.0))
     if exec_cost is None or (exec_n == 0 and exec_cost != 0) \
@@ -958,7 +966,33 @@ class DivergenceMonitor:
                         total_r - (gross_win + gross_loss))
                         > 0.011):
                 return True
+            # All-wins beside a gross-loss leg (or no wins
+            # beside gross wins) is incoherent (risk12c).
+            if live.trades > 0 and (
+                    (live.wins == live.trades
+                     and gross_loss < 0)
+                    or (live.wins == 0 and gross_win > 0)):
+                return True
             recent = getattr(live, "recent_rs", [])
+            # Set/generator/tuple recent_rs was dropped
+            # into NOMINAL (risk12c): wrong container is
+            # corrupt evidence, never absent evidence.
+            if type(recent) is not list:
+                return True
+            _records = getattr(live, "recent_records", [])
+            if type(_records) is not list or any(
+                    type(r) is not dict
+                    or _contradiction_fields(r)
+                    or _authority_fields(r)
+                    for r in _records):
+                return True
+            _counts = getattr(live, "field_counts", {})
+            if type(_counts) is not dict or any(
+                    type(k) is not str
+                    or _exact_int(v) is None
+                    or not 0 <= v <= 10_000_000
+                    for k, v in _counts.items()):
+                return True
             if type(recent) is list and recent:
                 if len(recent) > live.trades or any(
                         _finite(r) is None for r in recent):

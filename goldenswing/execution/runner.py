@@ -834,6 +834,140 @@ def _connect_msg(result) -> str:
         f"MT5 connect failed: {detail!r}")
 
 
+# Risk12b plain-English phrase dissent: "account is real" /
+# "not a demo" / "halted" / "do not trade" / "kill switch
+# on" in a note/message/status beside proven demo fields
+# placed at every send boundary; nested meta/detail/account
+# wrappers and generator/set flags carrying the same claim
+# were dropped unread.  Honest labels (name/server/company)
+# and negated phrases (kill switch off, not halted) stand.
+_PHRASE_SAFE = ("kill switch off", "killswitch off",
+                "not halted", "no halt", "not paused",
+                "not live", "not real", "not blocked",
+                "not stopped")
+_PHRASE_DISSENT = (
+    "account is real", "real account", "real money",
+    "live account", "live trading", "not a demo",
+    "not demo", "non demo", "not a test account",
+    "halted", "do not trade", "dont trade", "no trading",
+    "kill switch on", "kill switch active",
+    "kill switch engaged", "killswitch", "stop trading",
+    "trading stopped", "trading paused",
+    "trading disabled", "account blocked",
+    "account disconnected", "account offline",
+    "margin call", "stop out", "stand down",
+    "emergency stop", "trading halted")
+_HALT_CLAIM_FIELDS = (
+    "halted", "is_halted", "trading_halted",
+    "do_not_trade", "no_trade", "kill_switch",
+    "kill_switch_on", "killswitch", "paused",
+    "is_paused", "trading_paused", "stopped", "blocked")
+_CCY_CLAIM_FIELDS = ("currencies", "ccy", "account_ccy",
+                     "base_currency")
+_PHRASE_EXEMPT = ("name", "server", "company", "symbol",
+                  "instrument", "playbook", "session")
+
+
+def _phrase_dissent_text(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"[^a-z0-9]+", " ",
+                  str.__str__(value).casefold()
+                  .replace("'", "")).strip()
+    padded = f" {text} "
+    for safe in _PHRASE_SAFE:
+        padded = padded.replace(f" {safe} ", " ")
+    return any(f" {phrase} " in padded
+               for phrase in _PHRASE_DISSENT)
+
+
+def _true_claim12(value) -> bool:
+    return value is True or (type(value) is int
+                             and value == 1) or (
+        isinstance(value, str)
+        and str.__str__(value).strip().casefold() in (
+            "true", "yes", "on", "1", "active", "engaged"))
+
+
+def _acct_phrase_dissent(fields, depth=0) -> bool:
+    """Phrase/nested/generator dissent in stored account
+    fields (risk12b).  Bounded; a flood is unreadable."""
+    if depth > 4 or not isinstance(fields, dict):
+        return False
+    if len(fields) > 10000:
+        return True
+    for key, value in fields.items():
+        if value is None or key in _PHRASE_EXEMPT:
+            continue
+        if key in _HALT_CLAIM_FIELDS \
+                and _true_claim12(value):
+            return True
+        if depth > 0 and key == "trade_mode" and not (
+                type(value) is int and value == 0):
+            return True
+        if depth > 0 and key == "currency" and not (
+                isinstance(value, str)
+                and str.__str__(value).strip().casefold()
+                == "usd"):
+            return True
+        if key in _CCY_CLAIM_FIELDS and not (
+                isinstance(value, str)
+                and str.__str__(value).strip().casefold()
+                == "usd"):
+            return True
+        if key in ("is_demo", "demo", "paper", "is_paper",
+                   "simulated", "practice", "sandbox") \
+                and value is False:
+            return True
+        if key in ("live", "is_live", "real", "is_real",
+                   "funded", "is_funded", "production",
+                   "mainnet") and value is True:
+            return True
+        if isinstance(value, str):
+            if _phrase_dissent_text(value):
+                return True
+        elif isinstance(value, dict):
+            if _acct_phrase_dissent(
+                    dict(dict.items(value)), depth + 1):
+                return True
+        elif isinstance(value, (list, tuple, set,
+                                frozenset)) or (
+                hasattr(value, "__next__")
+                and hasattr(value, "__iter__")):
+            seen = 0
+            try:
+                for item in value:
+                    seen += 1
+                    if seen > 64:
+                        return True
+                    if isinstance(item, str) and \
+                            _phrase_dissent_text(item):
+                        return True
+                    if isinstance(item, dict) and \
+                            _acct_phrase_dissent(
+                                dict(dict.items(item)),
+                                depth + 1):
+                        return True
+            except Exception:  # noqa: BLE001 - unreadable
+                return True
+        elif key in ("meta", "detail", "details",
+                     "account", "wrapper", "data",
+                     "result", "payload", "state",
+                     "info", "context"):
+            try:
+                stored = object.__getattribute__(
+                    value, "__dict__")
+            except Exception:  # noqa: BLE001
+                stored = None
+            if type(stored) is dict and \
+                    _acct_phrase_dissent(
+                        dict(dict.items(stored)),
+                        depth + 1):
+                return True
+    return False
+
+
+
 def _plain_dissent(obj, direction) -> bool:
     """Plain-English/nested dissent beside a signal/result
     identity (exec12b): side/action/bias opposite the
@@ -904,8 +1038,14 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                      "live", "real_money"):
             if value is True:
                 return True
+        elif key in ("note", "message", "warning"):
+            # Risk12b phrase dissent beside the identity.
+            if _phrase_dissent_text(value):
+                return True
         elif key in ("status", "state", "outcome",
                      "error", "reason", "feed_status"):
+            if _phrase_dissent_text(value):
+                return True
             if not isinstance(value, str):
                 sub = None
                 if isinstance(value, dict):
@@ -948,6 +1088,10 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                 # filled claim with zero filled volume.
                 return True
         elif key in ("flags", "tags"):
+            # Risk12b generator/set phrase dissent was
+            # dropped unread.
+            if _acct_phrase_dissent({key: value}):
+                return True
             if isinstance(value, (list, tuple, set,
                                   frozenset)) and any(
                     isinstance(v, str) and str.__str__(

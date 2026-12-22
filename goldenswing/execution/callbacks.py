@@ -198,7 +198,21 @@ _ACCT_FIELDS = ("balance", "equity", "free_margin",
                 "margin_so_call", "margin_so_so",
                 "margin_initial", "margin_maintenance",
                 "assets", "liabilities",
-                "commission_blocked")
+                "commission_blocked",
+                # Risk12b phrase/nested/halt/currency
+                # claim fields: present claims bind.
+                "note", "message", "warning", "status",
+                "state", "detail", "details", "meta",
+                "wrapper", "flags", "tags", "halted",
+                "is_halted", "trading_halted",
+                "do_not_trade", "no_trade", "kill_switch",
+                "kill_switch_on", "paused", "blocked",
+                "currencies", "ccy", "account_ccy",
+                "base_currency", "environment", "env",
+                "paper", "is_paper", "funded", "is_funded",
+                "production", "mainnet", "simulated",
+                "practice", "sandbox", "account", "data",
+                "result", "payload", "info", "context")
 _SMALLCAPS = str.maketrans({
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
@@ -273,11 +287,151 @@ def _twin_fold_match(key, canon) -> bool:
                for c in canon)
 
 
+# Risk12b plain-English phrase dissent: "account is real" /
+# "not a demo" / "halted" / "do not trade" / "kill switch
+# on" in a note/message/status beside proven demo fields
+# placed at every send boundary; nested meta/detail/account
+# wrappers and generator/set flags carrying the same claim
+# were dropped unread.  Honest labels (name/server/company)
+# and negated phrases (kill switch off, not halted) stand.
+_PHRASE_SAFE = ("kill switch off", "killswitch off",
+                "not halted", "no halt", "not paused",
+                "not live", "not real", "not blocked",
+                "not stopped")
+_PHRASE_DISSENT = (
+    "account is real", "real account", "real money",
+    "live account", "live trading", "not a demo",
+    "not demo", "non demo", "not a test account",
+    "halted", "do not trade", "dont trade", "no trading",
+    "kill switch on", "kill switch active",
+    "kill switch engaged", "killswitch", "stop trading",
+    "trading stopped", "trading paused",
+    "trading disabled", "account blocked",
+    "account disconnected", "account offline",
+    "margin call", "stop out", "stand down",
+    "emergency stop", "trading halted")
+_HALT_CLAIM_FIELDS = (
+    "halted", "is_halted", "trading_halted",
+    "do_not_trade", "no_trade", "kill_switch",
+    "kill_switch_on", "killswitch", "paused",
+    "is_paused", "trading_paused", "stopped", "blocked")
+_CCY_CLAIM_FIELDS = ("currencies", "ccy", "account_ccy",
+                     "base_currency")
+_PHRASE_EXEMPT = ("name", "server", "company", "symbol",
+                  "instrument", "playbook", "session")
+
+
+def _phrase_dissent_text(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"[^a-z0-9]+", " ",
+                  str.__str__(value).casefold()
+                  .replace("'", "")).strip()
+    padded = f" {text} "
+    for safe in _PHRASE_SAFE:
+        padded = padded.replace(f" {safe} ", " ")
+    return any(f" {phrase} " in padded
+               for phrase in _PHRASE_DISSENT)
+
+
+def _true_claim12(value) -> bool:
+    return value is True or (type(value) is int
+                             and value == 1) or (
+        isinstance(value, str)
+        and str.__str__(value).strip().casefold() in (
+            "true", "yes", "on", "1", "active", "engaged"))
+
+
+def _acct_phrase_dissent(fields, depth=0) -> bool:
+    """Phrase/nested/generator dissent in stored account
+    fields (risk12b).  Bounded; a flood is unreadable."""
+    if depth > 4 or not isinstance(fields, dict):
+        return False
+    if len(fields) > 10000:
+        return True
+    for key, value in fields.items():
+        if value is None or key in _PHRASE_EXEMPT:
+            continue
+        if key in _HALT_CLAIM_FIELDS \
+                and _true_claim12(value):
+            return True
+        if depth > 0 and key == "trade_mode" and not (
+                type(value) is int and value == 0):
+            return True
+        if depth > 0 and key == "currency" and not (
+                isinstance(value, str)
+                and str.__str__(value).strip().casefold()
+                == "usd"):
+            return True
+        if key in _CCY_CLAIM_FIELDS and not (
+                isinstance(value, str)
+                and str.__str__(value).strip().casefold()
+                == "usd"):
+            return True
+        if key in ("is_demo", "demo", "paper", "is_paper",
+                   "simulated", "practice", "sandbox") \
+                and value is False:
+            return True
+        if key in ("live", "is_live", "real", "is_real",
+                   "funded", "is_funded", "production",
+                   "mainnet") and value is True:
+            return True
+        if isinstance(value, str):
+            if _phrase_dissent_text(value):
+                return True
+        elif isinstance(value, dict):
+            if _acct_phrase_dissent(
+                    dict(dict.items(value)), depth + 1):
+                return True
+        elif isinstance(value, (list, tuple, set,
+                                frozenset)) or (
+                hasattr(value, "__next__")
+                and hasattr(value, "__iter__")):
+            seen = 0
+            try:
+                for item in value:
+                    seen += 1
+                    if seen > 64:
+                        return True
+                    if isinstance(item, str) and \
+                            _phrase_dissent_text(item):
+                        return True
+                    if isinstance(item, dict) and \
+                            _acct_phrase_dissent(
+                                dict(dict.items(item)),
+                                depth + 1):
+                        return True
+            except Exception:  # noqa: BLE001 - unreadable
+                return True
+        elif key in ("meta", "detail", "details",
+                     "account", "wrapper", "data",
+                     "result", "payload", "state",
+                     "info", "context"):
+            try:
+                stored = object.__getattribute__(
+                    value, "__dict__")
+            except Exception:  # noqa: BLE001
+                stored = None
+            if type(stored) is dict and \
+                    _acct_phrase_dissent(
+                        dict(dict.items(stored)),
+                        depth + 1):
+                return True
+    return False
+
+
 _KILL_STEMS = ("kill", "stop", "halt", "pause", "kills",
                "llik", "kill_switch", "killswitch",
                "emergency_stop", "stop_trading",
                "do_not_trade", "no_trade", "mt5_kill",
-               "mt5_stop", "mt5_halt")
+               "mt5_stop", "mt5_halt",
+               # Risk12b plain phrases.
+               "kill_switch_on", "halt_trading",
+               "stop_now", "emergency", "no_trading",
+               "trading_halted", "do_not_trade_now",
+               "stop_trading_now", "killswitch_on",
+               "halted", "paused", "freeze", "stand_down",
+               "abort")
 _KILL_PROBE_NAMES = tuple(
     prefix + stem + ext
     for stem in ("KILL", "STOP", "HALT", "PAUSE", "KILLS",
@@ -285,7 +439,18 @@ _KILL_PROBE_NAMES = tuple(
                  "emergency_stop", "stop_trading",
                  "do_not_trade", "no_trade", "mt5_KILL",
                  "mt5_STOP", "mt5_HALT", "kill", "stop",
-                 "halt", "pause")
+                 "halt", "pause",
+                 # Risk12b phrase dress, probed past
+                 # any scan bound.
+                 "kill switch on", "halt trading",
+                 "STOP NOW", "emergency", "no trading",
+                 "trading halted", "DO_NOT_TRADE_NOW",
+                 "stop-trading-now", "killswitch_on",
+                 "halted", "paused", "freeze",
+                 "stand down", "abort", "kill_switch_on",
+                 "halt_trading", "stop_now", "no_trading",
+                 "trading_halted", "do_not_trade_now",
+                 "stop_trading_now", "stand_down")
     for prefix in ("", ".")
     for ext in ("", ".txt", ".bak", ".txt.bak"))
 
@@ -392,6 +557,12 @@ def _read_account(acct):
         return {}, "account row flood — state unproven"
     canon = {_fold_name(f) for f in _ACCT_FIELDS}
     for key in keys:
+        # Protocol dunders are not twins (risk12b:
+        # __getstate__ compound-matches the new "state"
+        # claim field and refused every honest send).
+        if type(key) is str and key.startswith("__") \
+                and key.endswith("__"):
+            continue
         if key not in _ACCT_FIELDS \
                 and _twin_fold_match(key, canon):
             return {}, ("respelled account field twin — "
@@ -419,6 +590,34 @@ def _execute_account_proof(values):
     def present(field):
         return values.get(field, absent) is not absent \
             and values.get(field) is not None
+
+    # Risk12b phrase/nested/generator dissent binds.
+    _phrase_fields = {
+        k: v for k, v in values.items()
+        if v is not absent and v is not None
+        and not k.endswith("_junk") and k != "_absent"}
+    if _acct_phrase_dissent(_phrase_fields):
+        return ("account plain-English/nested dissent "
+                "names a live/halted account — refused")
+    for field in ("environment", "env"):
+        if present(field):
+            raw = values[field]
+            word = str.__str__(raw).strip().casefold() \
+                if isinstance(raw, str) else None
+            if word not in ("demo", "test", "trial",
+                            "paper", "simulated",
+                            "virtual", "practice",
+                            "sandbox") \
+                    and not _mode_proven_demo(raw):
+                return (f"account {field} not proven demo "
+                        "— demo-only, order refused")
+    for field, lo, hi in (("leverage", 1.0, 10000.0),
+                          ("margin_level", 0.0, 1e7)):
+        if present(field):
+            num = _sizing_float(values[field])
+            if num is None or not lo <= num <= hi:
+                return (f"account {field} unreadable "
+                        "— refused")
 
     if present("trade_mode") and not _mode_proven_demo(
             values["trade_mode"]):
@@ -525,6 +724,13 @@ def _execute_account_proof(values):
 #: a duplicate tap placed twice.
 _SNAPSHOT_TOKEN = object()
 
+_SECRET_PHRASE_RE = re.compile(
+    r"(?i)\b(password|pass[ _-]?code|pass[ _-]?phrase|"
+    r"secret(?:[ _-](?:phrase|key))?|seed[ _-]phrase|"
+    r"recovery[ _-]phrase|private[ _-](?:key|phrase)|"
+    r"mnemonic(?:[ _-]phrase)?|access[ _-]code|"
+    r"auth[ _-]code|login[ _-]credential|credentials?)"
+    r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+")
 _SECRET_LABEL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
     r"((?:[A-Za-z0-9]+[_\-])*(?:passwords?|passwd|"
@@ -573,12 +779,18 @@ def _redact_secret_dress(text: str) -> str:
             return f"{label}{sep}<redacted>"
         return m.group(0)
 
+    # Risk12b multiword plain phrase: only the first
+    # word redacted, the tail rode verbatim.
+    _phrase_folded = _SECRET_PHRASE_RE.sub(
+        r"\1 is <redacted>", folded)
+    _phrase_hit = _phrase_folded != folded
+    folded = _phrase_folded
     redacted = _SECRET_LABEL_RE.sub(_label_sub, folded)
     # Bare secret-shaped runs / chunked groups.
     redacted = re.sub(
         r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
         r"[A-Za-z0-9]{16,}\b", "<redacted>", redacted)
-    if redacted != folded:
+    if redacted != folded or _phrase_hit:
         return _redact_text(redacted)
     # Honest identifiers survive the shared redactor.
     protected = {}
@@ -1432,6 +1644,16 @@ class ExecutionCallbackHandler:
                 return (slots, pend_risk, pend_unstopped,
                         pos_risk, pos_unstopped)
 
+            # Risk12b cap snapshot: a callback loosening
+            # max_positions 1->3 during the book read
+            # placed over the judged cap.  The cap as
+            # judged binds the send (clamped 1..3).
+            _cap_raw = getattr(
+                getattr(guards, "cfg", None),
+                "max_positions", None)
+            _cap_snapshot = _cap_raw \
+                if type(_cap_raw) is int \
+                and 1 <= _cap_raw <= 3 else 3
             book = _book_state()
             if open_risk is None or open_risk < 0 \
                     or unstopped is None or unstopped < 0 \
@@ -1516,49 +1738,83 @@ class ExecutionCallbackHandler:
                     "open book changed during the guard "
                     "check — stale snapshot, refused",
                     journal=journal)
-            # Risk11b second round: a flip DURING the fresh
-            # book read (account to real, open-risk
-            # exploding) rode the first re-judge, whose
-            # account leg had already passed.  Re-prove
-            # account + open-risk + book once more.
-            fresh_values, fresh_error = _read_account(
-                executor.account_state())
-            if fresh_error is not None:
-                return self._refuse(alert, label, fresh_error,
-                                    journal=journal)
-            proof_error = _execute_account_proof(fresh_values)
-            if proof_error is not None:
-                return self._refuse(alert, label, proof_error,
-                                    journal=journal)
-            raw_risk = executor.open_risk(spec)
-            if isinstance(raw_risk, tuple):
-                raw_risk = tuple.__getitem__(
-                    raw_risk, slice(None))
-            elif isinstance(raw_risk, list):
-                raw_risk = list.__getitem__(
-                    raw_risk, slice(None))
+            # Risk12b stability rounds: a flip during
+            # the LAST book read (account to real, free
+            # collapse) rode the risk11b second round,
+            # whose account leg had already passed.
+            # Re-prove account + open-risk + book until
+            # two consecutive rounds agree; a perpetual
+            # flip refuses stale, never sends.
+            _prev_fingerprint = None
+            for _round in range(3):
+                fresh_values, fresh_error = _read_account(
+                    executor.account_state())
+                if fresh_error is not None:
+                    return self._refuse(
+                        alert, label, fresh_error,
+                        journal=journal)
+                proof_error = _execute_account_proof(
+                    fresh_values)
+                if proof_error is not None:
+                    return self._refuse(
+                        alert, label, proof_error,
+                        journal=journal)
+                raw_risk = executor.open_risk(spec)
+                if isinstance(raw_risk, tuple):
+                    raw_risk = tuple.__getitem__(
+                        raw_risk, slice(None))
+                elif isinstance(raw_risk, list):
+                    raw_risk = list.__getitem__(
+                        raw_risk, slice(None))
+                else:
+                    raw_risk = ()
+                fresh_risk = _exact_float(raw_risk[0]) \
+                    if len(raw_risk) == 2 else None
+                fresh_unstopped = _exact_int(raw_risk[1]) \
+                    if len(raw_risk) == 2 else None
+                if fresh_risk is None or fresh_risk < 0 \
+                        or fresh_risk > open_risk + 1e-9 \
+                        or fresh_unstopped is None \
+                        or fresh_unstopped < 0 \
+                        or fresh_unstopped > unstopped:
+                    return self._refuse(
+                        alert, label,
+                        "open risk changed during the guard "
+                        "check — stale snapshot, refused",
+                        journal=journal)
+                _fresh_book = _book_state()
+                if _book_changed(_fresh_book):
+                    return self._refuse(
+                        alert, label,
+                        "open book changed during the guard "
+                        "check — stale snapshot, refused",
+                        journal=journal)
+                if _fresh_book[0] >= _cap_snapshot:
+                    return self._refuse(
+                        alert, label,
+                        "max_positions re-check at broker "
+                        f"send: {_fresh_book[0]} slots used "
+                        f"of {_cap_snapshot} — refused",
+                        journal=journal)
+                _fingerprint = (
+                    repr(fresh_values.get("trade_mode")),
+                    _sizing_float(fresh_values.get(
+                        "balance")),
+                    _sizing_float(fresh_values.get(
+                        "equity")),
+                    _sizing_float(fresh_values.get(
+                        "free_margin")),
+                    fresh_risk, fresh_unstopped,
+                    _fresh_book)
+                if _fingerprint == _prev_fingerprint:
+                    break
+                _prev_fingerprint = _fingerprint
             else:
-                raw_risk = ()
-            fresh_risk = _exact_float(raw_risk[0]) \
-                if len(raw_risk) == 2 else None
-            fresh_unstopped = _exact_int(raw_risk[1]) \
-                if len(raw_risk) == 2 else None
-            if fresh_risk is None or fresh_risk < 0 \
-                    or fresh_risk > open_risk + 1e-9 \
-                    or fresh_unstopped is None \
-                    or fresh_unstopped < 0 \
-                    or fresh_unstopped > unstopped:
                 return self._refuse(
                     alert, label,
-                    "open risk changed during the guard "
-                    "check — stale snapshot, refused",
-                    journal=journal)
-            if _book_changed(_book_state()):
-                return self._refuse(
-                    alert, label,
-                    "open book changed during the guard "
-                    "check — stale snapshot, refused",
-                    journal=journal)
+                    "account/book never stabilised during "
+                    "the send re-check — stale snapshot, "
+                    "refused", journal=journal)
             if _kill_sibling_present(getattr(
                     guards, "kill_switch_path", None)) \
                     or getattr(guards, "halted", False) \

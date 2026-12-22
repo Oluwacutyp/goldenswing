@@ -68,9 +68,15 @@ from ..state_io import atomic_write_json, loads_state_json, quarantine, read_sta
 
 _PATH_LOCKS: dict = {}
 _PATH_LOCKS_GUARD = threading.Lock()
+# Operator-code mark shared across instances (risk12a):
+# consuming a generator argument runs operator code just
+# like today_fn/sanitized, so a generator callback calling
+# reset_halt mid-record must hit the same reentry refusal.
+_CALLBACK_TLS = threading.local()
 
 
-def _path_lock(path: Path) -> threading.RLock:
+def _path_lock(path: Path, _locks=_PATH_LOCKS,
+               _guard=_PATH_LOCKS_GUARD) -> threading.RLock:
     """One RLock per state file, shared by every instance on
     it (risk8a): two live instances on one file (preflight +
     engine) serialise against each other, not just against
@@ -79,8 +85,11 @@ def _path_lock(path: Path) -> threading.RLock:
         key = str(path.resolve())
     except Exception:  # noqa: BLE001 - unresolvable = literal
         key = str(path.absolute())
-    with _PATH_LOCKS_GUARD:
-        return _PATH_LOCKS.setdefault(key, threading.RLock())
+    # Captured defaults (risk12a): a callback clearing /
+    # rebinding the module lock registry must not mint a
+    # second lock for the same state file.
+    with _guard:
+        return _locks.setdefault(key, threading.RLock())
 
 
 def _concrete_path(v) -> bool:
@@ -118,6 +127,8 @@ def _locked(fn):
             # then allowed past and overwrote on save.
             if depth == 0 and not getattr(
                     self._local, "callback_depth", 0) \
+                    and not getattr(
+                        _CALLBACK_TLS, "depth", 0) \
                     and not getattr(fn, "_risk_snapshotted", False) \
                     and getattr(self, "_state", None) is not None:
                 self._reload_external()
@@ -140,7 +151,8 @@ def _reentry_guard(blocked):
     def deco(fn):
         @functools.wraps(fn)
         def wrapper(self, *args, **kwargs):
-            if getattr(self._local, "callback_depth", 0):
+            if getattr(self._local, "callback_depth", 0) \
+                    or getattr(_CALLBACK_TLS, "depth", 0):
                 return blocked()
             return fn(self, *args, **kwargs)
         return wrapper
@@ -274,25 +286,155 @@ def _numpy_item(v):
 _DRESSED_NUM_RE = re.compile(
     r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
+_CONTAINER_KEYS = frozenset({
+    "value", "count", "pnl", "amount", "total", "pct",
+    "percent", "limit", "positions", "open_count",
+    "balance", "equity", "money", "risk", "result",
+    "outcome"})
 
-def _parse_dressed_text(text: str) -> Decimal | None:
+
+def _unwrap_container(v, _depth=0):
+    """Single-value container dress unwrapped (risk12a):
+    [2] / (2,) / {2} / {"value": 2} / a one-shot generator
+    yielding 2 all dropped a tighter config limit, a loss
+    and an open count on the floor — the container was
+    unreadable, so the looser default / unknown governed.
+    Exact container types only (no lying subclass
+    iteration); multi-value containers stay unreadable.
+    Generator consumption is operator code: it runs under
+    the shared callback mark, so it cannot reset a halt
+    or reenter a guard mid-parse."""
+    if _depth > 4:
+        return v
+    if type(v) in (list, tuple, set, frozenset):
+        if len(v) == 1:
+            return _unwrap_container(
+                next(iter(v)), _depth + 1)
+        return v
+    if type(v) is dict:
+        if len(v) == 1:
+            return _unwrap_container(
+                next(iter(v.values())), _depth + 1)
+        known = [v[k] for k in v
+                 if type(k) is str and k in _CONTAINER_KEYS]
+        if len(known) == 1:
+            return _unwrap_container(known[0], _depth + 1)
+        return v
+    if getattr(type(v), "__next__", None) is not None:
+        items = []
+        depth = getattr(_CALLBACK_TLS, "depth", 0)
+        _CALLBACK_TLS.depth = depth + 1
+        try:
+            for item in v:
+                items.append(item)
+                if len(items) > 1:
+                    break
+        except Exception:  # noqa: BLE001 - unreadable dress
+            return v
+        finally:
+            _CALLBACK_TLS.depth = depth
+        if len(items) == 1:
+            return _unwrap_container(items[0], _depth + 1)
+    return v
+
+
+_WORD_NUMS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+    "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+_WORD_SCALES = {"hundred": 100, "thousand": 1_000,
+                "million": 1_000_000, "billion": 1_000_000_000}
+_CURRENCY_WORDS = (
+    r"usd|eur|gbp|ngn|zar|jpy|cny|dollars?|pounds?|euros?|"
+    r"naira|rand|yen|yuan|francs?")
+_CURRENCY_SYMS = "$\u20ac\u00a3\u00a5\u20a6\u20b9\u20bd\u20a9\u20ba"
+
+
+def _word_number(text: str) -> Decimal | None:
+    """Plain-English number words as Decimal (risk12a):
+    "eight thousand" balance dress read as absent and the
+    -20% day never latched.  Bounded vocabulary only."""
+    tokens = [t for t in re.split(r"[\s-]+", text.lower())
+              if t and t != "and"]
+    if not tokens or any(
+            t not in _WORD_NUMS and t not in _WORD_SCALES
+            for t in tokens):
+        return None
+    total = current = 0
+    for tok in tokens:
+        if tok in _WORD_NUMS:
+            current += _WORD_NUMS[tok]
+        elif tok == "hundred":
+            current = max(current, 1) * 100
+        else:
+            total += max(current, 1) * _WORD_SCALES[tok]
+            current = 0
+    return Decimal(total + current)
+
+
+def _parse_dressed_text(text: str,
+                        _num_re=_DRESSED_NUM_RE) -> Decimal | None:
     """Foreign/plain-English numeric dress as Decimal
-    (risk11a): accounting parentheses "($100)", currency
-    marks ("-$100", "-100 USD"), decimal comma ("-100,00"),
-    thousands separators and digit underscores all read as
-    the number they plainly are — a dressed loss in any of
-    these shapes never counted toward the streak.  Bounded
-    and exact-shape only; anything else stays unreadable."""
-    text = text.strip()
+    (risk11a, widened risk12a): accounting parentheses
+    "($100)", currency marks/codes affixed either side
+    ("-$100", "USD8000", "8000 NGN", "8000 naira"),
+    decimal comma, thousands separators, digit
+    underscores, unicode minus / fullwidth digits,
+    trailing minus / DR, percent ("80%", "-20%"),
+    fraction ("4/5") and number words ("eight thousand")
+    all read as the number they plainly are — a dressed
+    loss/breach in any of these shapes never counted.
+    Bounded and exact-shape only; anything else stays
+    unreadable.  The numeric regex is a captured default:
+    a callback rebinding it cannot blind the parse."""
+    text = unicodedata.normalize("NFKC", text.strip())
+    text = text.replace("\u2212", "-").replace("\u2013", "-")
     negative = False
+    divisor = Decimal(1)
     if len(text) >= 2 and text[0] == "(" and text[-1] == ")":
         negative = True
         text = text[1:-1].strip()
-    text = re.sub(r"(?i)\s*(?:usd|eur|gbp|dollars?|pounds?|"
-                  r"euros?)\s*$", "", text)
-    text = text.strip().strip("$\u20ac\u00a3\u00a5").strip()
-    text = re.sub(r"^([+-])[$\u20ac\u00a3\u00a5]\s*",
+    word = re.match(r"(?i)^(minus|negative|plus)\s+(.+)$", text)
+    if word:
+        negative = word.group(1).lower() != "plus"
+        text = word.group(2).strip()
+    if text.endswith("%"):
+        divisor = Decimal(100)
+        text = text[:-1].strip()
+    if re.search(r"(?i)(?:\s|^)dr$", text) or \
+            re.search(r"(?i)\ddr$", text):
+        negative = True
+        text = re.sub(r"(?i)\s*dr$", "", text).strip()
+    elif re.search(r"(?i)(?:\s|^)cr$", text) or \
+            re.search(r"(?i)\dcr$", text):
+        text = re.sub(r"(?i)\s*cr$", "", text).strip()
+    if len(text) > 1 and text.endswith("-"):
+        negative = True
+        text = text[:-1].strip()
+    text = re.sub(r"(?i)\s*(?:" + _CURRENCY_WORDS + r")\s*$",
+                  "", text)
+    text = re.sub(r"(?i)^\s*(?:" + _CURRENCY_WORDS + r")\s*",
+                  "", text)
+    text = text.strip().strip(_CURRENCY_SYMS).strip()
+    text = re.sub(r"^([+-])[" + _CURRENCY_SYMS + r"]\s*",
                   r"\1", text)
+    if "/" in text and text.count("/") == 1:
+        num, den = (_parse_dressed_text(part)
+                    for part in text.split("/"))
+        if num is None or not den:
+            return None
+        with localcontext() as ctx:
+            ctx.prec = 50
+            out = num / den / divisor
+        return -abs(out) if negative else out
+    words = _word_number(text)
+    if words is not None:
+        out = words / divisor
+        return -abs(out) if negative else out
     text = re.sub(r"(?<=\d)_(?=\d)", "", text)
     if "," in text and "." in text:
         if text.rfind(",") > text.rfind("."):
@@ -306,10 +448,10 @@ def _parse_dressed_text(text: str) -> Decimal | None:
             text = text.replace(",", ".")
         else:
             return None
-    if not _DRESSED_NUM_RE.fullmatch(text):
+    if not _num_re.fullmatch(text):
         return None
     try:
-        out = Decimal(text)
+        out = Decimal(text) / divisor
     except Exception:  # noqa: BLE001 - unreadable dress
         return None
     if negative:
@@ -325,10 +467,32 @@ def _dressed_decimal(v) -> Decimal | None:
     never counted toward the streak — dress is honoured
     only in the fail-closed direction by every caller.
     Subclasses refuse: type must be exact, so no lying
-    __str__/__float__ is ever dispatched."""
+    __str__/__float__ is ever dispatched.  Single-value
+    containers unwrap first (risk12a); a huge exact int
+    reads at a capped magnitude with its sign (a
+    -10**400 loss never counted), and a huge Fraction
+    reads by magnitude class, never a giant conversion."""
+    v = _unwrap_container(v)
+    if type(v) is float:
+        # Plain float inside a container is dress (risk12a);
+        # a bare plain float never reaches here as dress —
+        # every caller reads _plain_num first.
+        return Decimal(str(v)) if math.isfinite(v) else None
     if type(v) is Decimal:
         return v if v.is_finite() else None
+    if type(v) is int:
+        if abs(v) <= 10 ** 30:
+            return Decimal(v)
+        return Decimal(10 ** 30) if v > 0 \
+            else Decimal(-(10 ** 30))
     if type(v) is Fraction:
+        if v.numerator.bit_length() > 4096 or \
+                v.denominator.bit_length() > 4096:
+            exp = (v.numerator.bit_length()
+                   - v.denominator.bit_length()) * 30103 // 100000
+            exp = max(-999999, min(999999, exp))
+            mag = Decimal(10) ** exp
+            return mag if v.numerator >= 0 else -mag
         with localcontext() as ctx:
             ctx.prec = 50
             return Decimal(v.numerator) / Decimal(v.denominator)
@@ -376,7 +540,7 @@ def _count_dressed(v):
     """Exact count, plain or dressed (risk11a): a numpy /
     Decimal open_count of 3 refused as "unreadable" rather
     than by the cap, and an honest 0 was taxed the same."""
-    count = _count_value(v)
+    count = _count_value(_unwrap_container(v))
     if count is not None:
         return count
     dressed = _dressed_decimal(v)
@@ -428,6 +592,12 @@ def _config_num(v, default: float) -> float | None:
     if not math.isfinite(out) or not 0 < dressed \
             <= Decimal(str(default)):
         return None
+    if out == 0.0 and dressed > 0:
+        # Underflow dress (risk12a): Decimal("1e-999999") /
+        # "1/1e999999" float()s to 0.0 — the DISABLE value —
+        # so the tighter limit switched the guard off.
+        # Bind the smallest positive float instead.
+        out = math.nextafter(0.0, 1.0)
     if out >= default and dressed < Decimal(str(default)):
         # Hair-tighter Decimal limit (risk11a): float()
         # rounded 0.149999999999999999 up to exactly the
@@ -454,6 +624,12 @@ def _config_count(v, default: int):
 
 
 def _config_bool(v):
+    unwrapped = _unwrap_container(v)
+    if unwrapped is not v:
+        # Container dress honoured only fail-closed
+        # (risk12a): [True] binds, [False] binds the
+        # default True, never off.
+        return True if unwrapped is True else None
     if isinstance(v, bool):
         return int.__int__(v) != 0
     if type(v) in (str, bytes) and len(v) <= 16:
@@ -590,10 +766,48 @@ _SECRET_PATTERNS = (
                 r"\.[A-Za-z0-9_-]+"), "<redacted>"),
     (re.compile(r"-----BEGIN[^-]*PRIVATE KEY-----.*?"
                 r"-----END[^-]*PRIVATE KEY-----"), "<redacted>"),
+    # Plain-phrase secrets (risk12a): recovery/seed phrase
+    # and mnemonic values are multi-word — redact to the
+    # end; "recovery phrase required" (no value separator)
+    # stays honest text.
+    (re.compile(
+        r"(?i)\b(recovery phrase|seed phrase|mnemonic"
+        r"(?: phrase)?)(\s*[:=]\s*|\s+(?:is|are)[:]?\s+).+"),
+     r"\1\2<redacted>"),
+    (re.compile(
+        r"(?i)\b(passcode|pass code)"
+        r"(\s*[:=]\s*|\s+(?:is|are)[:]?\s+|\s+)"
+        r"(?!(?:required|policy|on|is|are)\b)\S+"),
+     r"\1\2<redacted>"),
+    (re.compile(
+        r"(?i)\b(iban)(\s*[:=]\s*|\s+(?:is\s+)?)"
+        r"(?!(?:on|required)\b)[A-Za-z]{2}\d{2}[A-Za-z0-9]{4,}"),
+     r"\1\2<redacted>"),
+    (re.compile(
+        r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,}\b"),
+     "<redacted>"),
+    (re.compile(
+        r"(?i)\b(cvv|cvc)(\s*[:=]\s*|\s+(?:is\s+)?)\d{3,4}\b"),
+     r"\1\2<redacted>"),
+    (re.compile(
+        r"(?i)\b((?:verification|security|one[- ]time|"
+        r"confirmation|authentication) code)"
+        r"(\s*[:=]\s*|\s+(?:is\s+)?)\d{3,8}\b"),
+     r"\1\2<redacted>"),
+    (re.compile(
+        r"(?i)\b((?:card|account) number)"
+        r"(\s*[:=]\s*|\s+(?:is\s+)?)"
+        r"(?!(?:on|required)\b)\S+"),
+     r"\1\2<redacted>"),
+    (re.compile(
+        r"(?i)\b(sort code)(\s*[:=]\s*|\s+(?:is\s+)?)"
+        r"\d{2}-\d{2}-\d{2}\b"),
+     r"\1\2<redacted>"),
 )
 
 
-def _clean_display(text, cap: int = 2000) -> str:
+def _clean_display(text, cap: int = 2000,
+                   _patterns=_SECRET_PATTERNS) -> str:
     """Display text safe to persist and render (risk9a).
 
     A forged halt_reason carried a secret-shaped token, ANSI
@@ -625,7 +839,11 @@ def _clean_display(text, cap: int = 2000) -> str:
                 "whsec", "shpat", "dop_v1", "ya29", "sg.",
                 "hf_", "npm_", "pypi-", "ghp_", "gho_",
                 "ghu_", "ghs_", "ghr_", "github", "xox",
-                "akia", "aiza", "eyj", "begin", "://")) \
+                "akia", "aiza", "eyj", "begin", "://",
+                "recovery", "seed", "mnemonic", "passcode",
+                "iban", "cvv", "cvc", "verification",
+                "security", "card", "account", "sort",
+                "one-time", "one time", "code")) \
                 and all(len(_tok) < 30
                         for _tok in text.split()):
             return text
@@ -639,8 +857,25 @@ def _clean_display(text, cap: int = 2000) -> str:
         c for c in text
         if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
     out = " ".join(out.split())
-    for pattern, replacement in _SECRET_PATTERNS:
+    # Honest vocabulary protection (risk12a): pin_bar and
+    # fencing_token are registry/desk words, not a PIN or
+    # a credential — "pin_bar is live" and
+    # "fencing_token=abc" redacted on base (overreach).
+    # Shield the separator through the pattern pass; the
+    # captured pattern tuple means a callback rebinding
+    # _SECRET_PATTERNS cannot unredact a secret.
+    _honest = []
+
+    def _shield(m):
+        _honest.append(m.group(0))
+        return f"\x01{len(_honest) - 1}\x01"
+
+    out = re.sub(r"(?i)\b(?:fencing[_-]token|pin[_-]bar)\b",
+                 _shield, out)
+    for pattern, replacement in _patterns:
         out = pattern.sub(replacement, out)
+    for i, word in enumerate(_honest):
+        out = out.replace(f"\x01{i}\x01", word)
     return out[:cap]
 
 
@@ -687,7 +922,7 @@ _HOMOGLYPHS = str.maketrans({
     "\u028f": "y", "\u1d22": "z"})
 
 
-def _norm_vocab(v) -> str:
+def _norm_vocab(v, _homo=dict(_HOMOGLYPHS)) -> str:  # noqa: B006 - captured copy, never mutated
     """Respelling-proof vocabulary key (risk6a, widened risk7a):
     NFKC (fullwidth), combining marks and every non-alphanumeric
     erased (variation selectors, punctuation-dotting, zero-width
@@ -711,7 +946,10 @@ def _norm_vocab(v) -> str:
     out = unicodedata.normalize("NFKC", v)
     out = "".join(c for c in out
                   if unicodedata.category(c) not in ("Mn", "Me"))
-    out = out.casefold().translate(_HOMOGLYPHS)
+    # Captured copy (risk12a): a clock callback clearing
+    # the module homoglyph dict loaded a respelled
+    # critical key as an unknown extra and opened.
+    out = out.casefold().translate(_homo)
     return "".join(c for c in out if c.isalnum())
 
 
@@ -735,7 +973,8 @@ def _decoded_key_text(raw: bytes):
     return None
 
 
-def _key_text_variants(key: str) -> set:
+def _key_text_variants(key: str,
+                       _rot13=dict(_ROT13)) -> set:  # noqa: B006 - captured copy
     """Every text an encoded key could be hiding (risk9a,
     recursive risk10a): percent-encoding, HTML entities,
     literal \\uXXXX / \\xXX escapes, rot13, reversal,
@@ -762,7 +1001,7 @@ def _key_text_variants(key: str) -> set:
             step = re.sub(
                 r"\\x([0-9a-fA-F]{2})",
                 lambda m: chr(int(m.group(1), 16)), step)
-            candidates = [step, text.translate(_ROT13),
+            candidates = [step, text.translate(_rot13),
                           text[::-1]]
             # Quoted-printable dress (risk11a): "=68alted".
             qp = re.sub(
@@ -872,7 +1111,9 @@ _CRITICAL_TOKEN_SETS = tuple(
     for key in _CRITICAL_KEYS)
 
 
-def _key_matches_critical(key, critical_norms) -> bool:
+def _key_matches_critical(
+        key, critical_norms,
+        _token_sets=_CRITICAL_TOKEN_SETS) -> bool:
     """A key naming a critical field in any dress (risk10a,
     widened risk11a): exact respelling/encoding, compound
     containing the critical norm, a short critical token
@@ -901,7 +1142,7 @@ def _key_matches_critical(key, critical_norms) -> bool:
             return True
         if len(tokens) >= 2 and any(
                 tokens <= crit or crit <= tokens
-                for crit in _CRITICAL_TOKEN_SETS):
+                for crit in _token_sets):
             return True
     return False
 
@@ -943,9 +1184,13 @@ _DEMO_PHRASES = tuple(frozenset(
         "demo mode", "demo account", "paper account"))
 
 
-def _phrase_matches(tokens, phrases) -> bool:
+def _phrase_matches(tokens, phrases,
+                    _filler=_FILLER_TOKENS) -> bool:
+    # Captured vocabularies (risk12a): a callback clearing
+    # / rebinding the module synonym sets mid-check loaded
+    # a dissenting state fresh-open.
     return any(phrase <= tokens
-               and tokens - phrase <= _FILLER_TOKENS
+               and tokens - phrase <= _filler
                for phrase in phrases)
 
 
@@ -971,7 +1216,10 @@ def _value_claims_on(v):
     return None
 
 
-def _key_contradiction(key, value) -> bool:
+def _key_contradiction(key, value,
+                       _halt=_HALT_SYNONYMS,
+                       _live=_LIVE_PHRASES,
+                       _demo=_DEMO_PHRASES) -> bool:
     """Synonym/mode key contradicting an open demo guard."""
     if not isinstance(key, str):
         return False
@@ -979,11 +1227,11 @@ def _key_contradiction(key, value) -> bool:
     for text in _key_text_variants(key):
         tokens = {_stem_token(tok)
                   for tok in _key_tokens(text)}
-        if _phrase_matches(tokens, _HALT_SYNONYMS):
+        if _phrase_matches(tokens, _halt):
             return claims is not False
-        if _phrase_matches(tokens, _LIVE_PHRASES):
+        if _phrase_matches(tokens, _live):
             return claims is not False
-        if _phrase_matches(tokens, _DEMO_PHRASES):
+        if _phrase_matches(tokens, _demo):
             return claims is not True
         # Mode-value facts (risk11a): {"mode": "live"} /
         # {"environment": "production"} beside halted=false
@@ -997,6 +1245,67 @@ def _key_contradiction(key, value) -> bool:
                     "live", "real", "production", "prod",
                     "realmoney", "livetrading")}:
                 return True
+    return False
+
+
+_PHRASE_DISSENT = (
+    "halted for drawdown", "trading stopped",
+    "trading is halted", "trading halted", "account blown",
+    "not allowed to trade", "do not trade",
+    "drawdown limit hit", "max drawdown breached",
+    "drawdown breached", "six consecutive losses",
+    "consecutive losses limit", "account suspended",
+    "trading suspended", "kill switch active",
+    "account halted", "halted", "suspended", "blown")
+_PHRASE_HONEST = (
+    "not halted", "no halt", "halt cleared", "cleared",
+    "recovered", "resumed", "not blown", "not suspended",
+    "trading open", "back to trading", "halt lifted")
+
+
+def _phrase_dissent(text) -> bool:
+    """Plain-English halt phrase as a VALUE (risk12a):
+    {"note": "halted for drawdown"} / {"meta": {"status":
+    "trading stopped"}} beside halted=false loaded
+    fresh-open — the key scan never read string values.
+    Negated/recovered phrases and honest registry text
+    ("session_opening_breakout is live") stay open: the
+    honest check runs first, and dissent needs a whole
+    phrase, never a lone desk word like "stop"."""
+    if not isinstance(text, str) or len(text) > 256:
+        return False
+    norm = " ".join(re.split(
+        r"[^a-z0-9]+", text.lower())).strip()
+    if not norm or any(h in norm for h in _PHRASE_HONEST):
+        return False
+    return any(f" {d} " in f" {norm} "
+               for d in _PHRASE_DISSENT)
+
+
+def _exposure_dissent(key, value) -> bool:
+    """Extra state claiming exposure at/over the hard
+    caps (risk12a): {"open_positions": 3} (also nested,
+    dressed "3", or a [1, 1, 1] list) and
+    {"unstopped_positions": 1} beside an open guard
+    loaded open.  Honest neighbours (planned_targets,
+    stop_loss, sweep_index) name different facts."""
+    if not isinstance(key, str):
+        return False
+    norm = _norm_vocab(key)
+    count = _count_dressed(value)
+    if count is None and type(value) in (list, tuple) \
+            and len(value) <= 64:
+        count = len(value)
+    if count is None:
+        return False
+    if norm in {_norm_vocab(k) for k in (
+            "open_positions", "positions_open", "open_count",
+            "positions_count", "open_position_count")}:
+        return count >= 3
+    if norm in {_norm_vocab(k) for k in (
+            "unstopped_positions", "unstopped",
+            "positions_without_stop", "no_stop_positions")}:
+        return count >= 1
     return False
 
 
@@ -1345,7 +1654,13 @@ _CONFIG_FIELDS = (
 )
 
 
-def _config_from_stored(stored: dict) -> RiskConfig:
+def _config_from_stored(
+        stored: dict,
+        _fields=tuple(
+            (name, default, kind,
+             tuple(frozenset(alias) for alias in aliases))
+            for name, default, kind, aliases
+            in _CONFIG_FIELDS)) -> RiskConfig:
     """Sanitized config from stored fields (risk10a).
 
     Exact fields keep their documented semantics.  A
@@ -1364,7 +1679,7 @@ def _config_from_stored(stored: dict) -> RiskConfig:
         max_total_risk_pct=stored.get(
             "max_total_risk_pct", 0.03),
         require_stops=stored.get("require_stops", True))
-    exact = {name for name, *_ in _CONFIG_FIELDS}
+    exact = {name for name, *_ in _fields}
     for key, value in stored.items():
         if key in exact:
             continue
@@ -1373,7 +1688,7 @@ def _config_from_stored(stored: dict) -> RiskConfig:
         for text in _key_text_variants(key):
             tokens |= {_stem_token(tok)
                        for tok in _key_tokens(text)}
-        for name, default, kind, aliases in _CONFIG_FIELDS:
+        for name, default, kind, aliases in _fields:
             field_norm = _norm_vocab(name)
             alias_sets = [{_stem_token(_norm_vocab(t))
                            for t in alias}
@@ -1864,7 +2179,7 @@ class RiskGuards:
             "trades_today": 0,
         }
 
-    def _load(self) -> dict:
+    def _load(self, _critical_keys=_CRITICAL_KEYS) -> dict:
         """Load + VALIDATE persisted state field by field.
 
         A state file is untrusted input after a crash, a torn
@@ -1927,7 +2242,6 @@ class RiskGuards:
         # outcomes from the anchorless-day guard, and leet /
         # encoded spellings ("h4lt3d", "%68alted", base64,
         # rot13) slipped the round-6 fold entirely.
-        _critical_keys = _CRITICAL_KEYS
         _critical_norm = {_norm_vocab(k) for k in _critical_keys}
         critical: list[str] = []
         if len(raw) > 64 or any(len(k) > 128 for k in raw):
@@ -1951,6 +2265,11 @@ class RiskGuards:
                     critical.append("respelled_critical_key")
                 elif _key_contradiction(key, value):
                     critical.append("contradiction_key")
+                # Phrase/exposure dissent in VALUES (risk12a).
+                if _phrase_dissent(value):
+                    critical.append("phrase_dissent")
+                if _exposure_dissent(key, value):
+                    critical.append("exposure_dissent")
                 if depth >= 10:
                     return
                 if isinstance(value, dict):
@@ -1968,6 +2287,9 @@ class RiskGuards:
                             return
                         if isinstance(item, str):
                             _scan_extra(item, True, depth + 1)
+                            if _phrase_dissent(item):
+                                critical.append(
+                                    "phrase_dissent")
                         elif isinstance(item, (dict, list)):
                             _scan_extra("", item, depth + 1)
 
@@ -2123,6 +2445,19 @@ class RiskGuards:
                         state["halt_reason"] = (
                             "halt causes unreadable at load — "
                             "fail closed")
+        _last_raw = _dressed_money(raw.get("last_equity"))
+        if not state["halted"] and anchor_plain is not None \
+                and anchor_plain > 0 and _last_raw is not None \
+                and _last_raw > 0 and _dd_decimal(
+                    anchor_plain, _last_raw) >= Decimal("0.15"):
+            # Exact-field contradiction (risk12a): a
+            # last_equity at/past the 15% daily drawdown
+            # beside halted=false (plain or dressed) is a
+            # torn/forged file — note_equity would have
+            # latched that read.  Unknown halt status
+            # fails closed; a recovered equity read is
+            # the honest shape and stays open.
+            critical.append("last_equity_drawdown")
         if not state["halted"] \
                 and "state_corrupt" in state["halt_causes"]:
             # A corrupt-state cause on record with the halt flag
@@ -3193,6 +3528,23 @@ class RiskGuards:
             and not _finite_num(pnl_money) else None
         dressed_loss = dressed is not None \
             and dressed <= Decimal("-0.000001")
+        if not dressed_loss and pnl_money is not None \
+                and not _finite_num(pnl_money):
+            # Loss synonyms (risk12a): "loss" / "lost 100" /
+            # "100 loss" / "down 100" / "one hundred loss"
+            # booked UNKNOWN and never counted toward the
+            # streak.  The sign is plainly stated; a win
+            # synonym still never resets (below).
+            _pnl_text = _unwrap_container(pnl_money)
+            if type(_pnl_text) is bytes:
+                try:
+                    _pnl_text = _pnl_text.decode("utf-8")
+                except UnicodeDecodeError:
+                    _pnl_text = ""
+            if isinstance(_pnl_text, str) and re.search(
+                    r"(?i)\b(loss|lost|losing|down|debit)\b",
+                    _pnl_text):
+                dressed_loss = True
         if pnl_money is not None and not _finite_num(pnl_money):
             # NaN/Inf P&L booked as-is poisoned day/week realized
             # forever and wrote non-strict-JSON state; bool True

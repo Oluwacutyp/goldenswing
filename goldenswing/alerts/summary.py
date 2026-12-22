@@ -18,6 +18,7 @@ from urllib.parse import unquote as _unquote
 
 from ..live.market_hours import trading_day
 from ..live.preflight import (
+    _authority_fields,
     _canon,
     _contradiction_fields,
     _pct_text,
@@ -81,7 +82,14 @@ _SECRET_VOCAB = frozenset({
     "accesstoken", "bottoken", "authtoken", "auth",
     "bearer", "cookie", "session", "sessionid", "chatid",
     "accountid", "ownerid", "mirrorid", "credential",
-    "privatekey", "authorization"})
+    "privatekey", "authorization",
+    # Synonym/plain-phrase secrets (risk12c).
+    "passphrase", "passcode", "accesskey", "secretkey",
+    "seedphrase", "mnemonic", "recoveryphrase",
+    "privatephrase", "iban", "cvv", "cvv2", "otp",
+    "onetimecode", "onetimepasscode", "backupcode",
+    "authenticatorcode", "pincode", "sortcode",
+    "accountnumber", "routingnumber"})
 
 
 _SMALL_CAPS = str.maketrans({
@@ -159,6 +167,13 @@ def _pair_squash(word: str) -> str:
                   _canon(word).translate(_LEET))
 
 
+_HONEST_COMPOUND_RE = re.compile(
+    r"(?i)(?:token_count|pin_bar|fencing_token|"
+    r"sweep_index|planned_targets|session_(?:open|close|"
+    r"opening|closing|range|high|low|id_count)|"
+    r"margin_\w+|currency_\w+)(?:[:=].*)?$")
+
+
 def _redact_secrets(text: str) -> str:
     """Space/leet/homoglyph secret spellings (jrnl8b: halt
     reason "token X" rode the summary verbatim)."""
@@ -188,6 +203,9 @@ def _redact_secrets(text: str) -> str:
         _hit = squash in _SECRET_WORDS \
             or bool(_vocab(words[i].rstrip(":=_"))
                     & _secret_vocab)
+        if _HONEST_COMPOUND_RE.match(
+                words[i].rstrip(":=_")):
+            _hit = False  # honest counters/clocks (risk12c)
         if words[i][-1:] in (",", ".") and \
                 not re.search(r"[:=;()\[\]]", words[i]):
             _hit = False  # prose punctuation, no value
@@ -337,7 +355,8 @@ _VERDICT_KEYS = {"outcome", "result", "status", "state",
 _WIN_VOCAB = {"win", "won", "winner", "profit", "gain",
               "green", "pass", "passed", "success"}
 _LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
-               "red", "defeat", "fail", "failed", "failure"}
+               "red", "defeat", "fail", "failed", "failure",
+               "blown", "wiped", "negative"}
 _FOREIGN_POP = {"backtest", "backtested", "simulated",
                 "simulation", "replay", "hypothetical",
                 "warmup", "offline", "historical"}
@@ -611,8 +630,14 @@ def build_daily_summary(*, day: str | None = None,
                 return {exact_str(k) if isinstance(k, str)
                         else k: _deep(v, depth + 1)
                         for k, v in dict.items(value)}
-            if isinstance(value, (list, tuple)):
-                return [_deep(v, depth + 1) for v in value]
+            if isinstance(value, (list, tuple, set,
+                                  frozenset)) or \
+                    type(value).__name__ == "generator":
+                try:
+                    items = list(value)[:1001]
+                except (Exception, SystemExit):  # noqa: BLE001
+                    return [{"needs_review": True}]
+                return [_deep(v, depth + 1) for v in items]
             if isinstance(value, str):
                 return exact_str(value)
             return value
@@ -883,6 +908,9 @@ def build_daily_summary(*, day: str | None = None,
              # (jrnl7b): halt evidence under another name is
              # unresolved divergence, same as needs_review.
              or _contradiction_fields(r)
+             # Mirror-as-owner / callback-reset record
+             # (risk12c) is unresolved authority evidence.
+             or _authority_fields(r)
              or _unbooked_close(r))
         and (_day_of(r) == day or _day_of(r) is None))
     _pops = {c for c in (_population_of(r) for r in todays
@@ -961,6 +989,9 @@ def build_daily_summary(*, day: str | None = None,
                  or not 0.0 <= _drawdown0 <= 1.0))
         or (_drawdown0 is not None and _drawdown0 >= 0.14)
         or _count(open_positions) is None
+        # Past max_positions=3 (risk12c): 4 open positions
+        # rendered plain beside a green net.
+        or (_count(open_positions) or 0) > 3
         or _count(alerts_sent) is None)
     # Partial or breakeven nets never wear the green/red verdict.
     # Breakeven-only drift (0W green / 0L red) is no verdict.
@@ -1006,6 +1037,11 @@ def build_daily_summary(*, day: str | None = None,
         lines.append("Open positions: unknown")
     elif positions_count:
         lines.append(f"Open positions: {positions_count}")
+        if positions_count > 3:
+            lines.append(
+                f"⚠️ Open positions {positions_count} past "
+                "the max_positions 3 cap — guard state "
+                "inconsistent, halt state unproven")
     if balance is not None:
         # Present-but-corrupt balance was silently omitted
         # beside a healthy-looking recap (risk6c); a negative

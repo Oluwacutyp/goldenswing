@@ -524,7 +524,10 @@ _CONTRA_FLAG_TOKENS = frozenset({
     "blacklisted", "vetoed", "ceased", "decommissioned",
     "stoppages", "suspensions", "suspension", "lockdowns",
     "lockdown", "freezes", "disputed", "unreconciled",
-    "inactive", "denied"})
+    "inactive", "denied",
+    # Plain-English affix claims (risk12c): account_blown /
+    # panic_stop beside halted=False read PASS.
+    "blown", "wiped", "panic"})
 # Verb forms are halt claims only in compound with the
 # thing they stop (risk11c): "stop_trading"/"pause_entries"
 # beside halted=False read PASS, while an honest numeric
@@ -535,7 +538,8 @@ _CONTRA_VERB_TOKENS = frozenset({
     "suspend", "freeze", "lock", "terminate", "deactivate"})
 _CONTRA_VERB_TARGETS = frozenset({
     "entries", "entry", "trading", "risk", "engine",
-    "system", "new", "switch", "master"})
+    "system", "new", "switch", "master", "trades",
+    "trade"})
 _CONTRA_FLAG_SUBSTRINGS = (
     "halt", "paused", "blocked", "killswitch", "needsreview",
     "manualreview", "emergencystop", "circuitbreaker",
@@ -543,10 +547,20 @@ _CONTRA_FLAG_SUBSTRINGS = (
     "sidelined", "shutdown", "quarantined", "deactivated",
     "blacklisted", "mothballed", "stoppages", "lockdowns",
     "entriesoff", "tradingoff", "noentries", "turnedoff",
-    "switchedoff", "powereddown")
+    "switchedoff", "powereddown",
+    # Affix/plural twins (risk12c).
+    "accountblown", "blownaccount", "nomoretrades",
+    "panicstop", "hardstophit", "losslimithit",
+    "ddlimithit", "maxddhit", "drawdownbreached",
+    "losslimitbreached")
 _CONTRA_TEXT_KEYS = frozenset({
     "reason", "note", "message", "comment", "detail",
-    "description", "explanation"})
+    "description", "explanation",
+    # Dissent sentences ride any prose slot (risk12c:
+    # summary/report/verdict/health="halted" read PASS).
+    "summary", "report", "verdict", "health", "assessment",
+    "observation", "headline", "text", "alert", "warning",
+    "memo", "log", "diagnosis", "info", "state", "status"})
 _HALT_TEXT_RE = re.compile(
     r"\b(halt\w*|paused|blocked|kill switch|needs review|"
     r"manual review|no new trades|entries stopped|"
@@ -554,7 +568,16 @@ _HALT_TEXT_RE = re.compile(
     r"shutdown|shut down|quarantined|barred|banned|"
     r"forbidden|prohibited|deactivated|grounded|"
     r"benched|dormant|entries off|trading off|"
-    r"turned off|switched off)\b")
+    r"turned off|switched off|"
+    # Plain-English dissent (risk12c): "account blown" /
+    # "loss limit hit" / "six losses in a row" beside
+    # halted=False read PASS in every prose slot.
+    r"account blown|blown account|loss limit hit|"
+    r"max drawdown exceeded|drawdown exceeded|"
+    r"equity wiped|wiped out|trading has stopped|"
+    r"has stopped|six (?:consecutive )?losses|"
+    r"6 losses|losses in a row|panic stop|"
+    r"no more trades|breached|blown|wiped)\b")
 
 
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -603,7 +626,10 @@ _STATE_BAD_TOKENS = frozenset({
     "forbidden", "prohibited", "disallowed", "revoked",
     "terminated", "dormant", "inert", "quarantined",
     "grounded", "benched", "deactivated", "inactive",
-    "denied", "disputed", "unreconciled"})
+    "denied", "disputed", "unreconciled",
+    # Phrase states (risk12c): status="drawdown breached"
+    # / "account blown" read PASS.
+    "breached", "blown", "wiped", "exceeded"})
 _REASON_KEYS = frozenset({"haltreason", "haltcauses", "error"})
 
 
@@ -627,7 +653,11 @@ def _contra_key_verdict(key: str):
                 and tokens & _CONTRA_VERB_TARGETS) \
         or bool("review" in tokens and tokens & {
             "flag", "pending", "required", "needs",
-            "manual"})
+            "manual"}) \
+        or bool(tokens & {"dd", "drawdown", "limit", "limits"}
+                and tokens & {"hit", "breached", "exceeded"}) \
+        or bool({"no", "more"} <= tokens
+                and tokens & {"trades", "trade", "entries"})
     state = bool(names & _CONTRA_STATE_KEYS) or bool(
         tokens & _STATE_TOKENS)
     enable = bool(names & _CONTRA_ENABLE_KEYS) or (
@@ -719,6 +749,24 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                 else:
                     stack.append((v, depth + 1,
                                   f"{label}." if label else ""))
+            if k is None and isinstance(
+                    v, (str, bytes, bytearray)):
+                # Scalar evidence in a set/list/generator
+                # (risk12c: detail={"halted"} read PASS — the
+                # member was dropped for having no key).
+                _scalar = (bytes(v).decode("utf-8", "replace")
+                           if isinstance(v, (bytes, bytearray))
+                           else str.__str__(v))
+                _canon_scalar = re.sub(
+                    r"\b(?:not|no|never)\s+(?:halted|halt|"
+                    r"blocked|paused|blown|breached|stopped)\b|"
+                    r"\bhalt cleared\b|\bno halt\b", " ",
+                    _canon(_scalar))
+                if _HALT_TEXT_RE.search(re.sub(
+                        r"[^a-z0-9]+", " ", _canon_scalar)):
+                    out.append(
+                        f"{prefix}{_scalar[:40]}" or "?")
+                continue
             if not isinstance(k, str):
                 continue
             key = str.__str__(k)
@@ -744,7 +792,14 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                             & _CONTRA_VERB_TARGETS) \
                     or bool("review" in tokens and tokens & {
                         "flag", "pending", "required",
-                        "needs", "manual"})
+                        "needs", "manual"}) \
+                    or bool(tokens & {"dd", "drawdown", "limit",
+                                          "limits"}
+                            and tokens & {"hit", "breached",
+                                          "exceeded"}) \
+                    or bool({"no", "more"} <= tokens
+                            and tokens & {"trades", "trade",
+                                          "entries"})
                 state = bool(names & _CONTRA_STATE_KEYS) \
                     or bool(tokens & _STATE_TOKENS)
                 enable = bool(names & _CONTRA_ENABLE_KEYS) or (
@@ -787,15 +842,19 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                     _key_canons(value) & _CONTRA_STATE_VALUES
                     or vtokens & _STATE_BAD_TOKENS
                     or any(sub in vsquash for sub in
-                           _CONTRA_FLAG_SUBSTRINGS))
+                           _CONTRA_FLAG_SUBSTRINGS)
+                    or any(sub in vsquash for sub in (
+                        "losslimithit", "sixlosses",
+                        "lossesinrow", "equitywiped",
+                        "tradinghasstopped")))
             text_bad = False
             if _text_key and \
                     isinstance(v, str):
                 canon = _canon(str.__str__(v))
                 canon = re.sub(
                     r"\b(?:not|no|never)\s+(?:halted|halt|"
-                    r"blocked|paused)\b|\bhalt cleared\b|"
-                    r"\bno halt\b", " ", canon)
+                    r"blocked|paused|blown|breached|stopped)\b|"
+                    r"\bhalt cleared\b|\bno halt\b", " ", canon)
                 variants = _leet_variants(canon) + [
                     canon[::-1]] + [
                     _canon(x) for x in
@@ -814,6 +873,8 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                     or text_bad:
                 out.append(label)
             elif (tokens & {"streak", "row"}
+                  or tokens <= {"losses", "loss", "count"}
+                  and tokens & {"losses", "loss"}
                   or {"consecutive", "loss"} <= tokens
                   or {"consecutive", "losses"} <= tokens
                   or {"straight", "losses"} <= tokens
@@ -883,7 +944,13 @@ _SECRET_KEYWORDS = (
     # access_key / seed phrase / "nekot" rode verbatim).
     "passphrase", "passcode", "accesskey", "secretkey",
     "seedphrase", "mnemonic", "nekot", "terces",
-    "drowssap", "esahpssap")
+    "drowssap", "esahpssap",
+    # Plain-phrase secrets (risk12c): recovery phrase /
+    # iban / cvv / otp rode reports verbatim.
+    "recoveryphrase", "privatephrase", "iban", "cvv",
+    "cvv2", "otp", "onetimecode", "onetimepasscode",
+    "backupcode", "authenticatorcode", "pincode",
+    "sortcode", "accountnumber", "routingnumber")
 _SECRET_FILLER = (
     r"(?:(?:the\s+)?value\s+is\s+|is\s+|are\s+|was\s+|"
     r"equals\s+)?")
@@ -891,7 +958,12 @@ _SECRET_VALUE_RE = re.compile(
     r"(?i)\b(" + "|".join(
         _secret_keyword(w) for w in sorted(
             _SECRET_KEYWORDS, key=len, reverse=True))
-    + r")s?[\"']?\s*"
+    # Honest compounds are not secret material (risk12c:
+    # token_count / session_open / session_id_count were
+    # redacted as if the count/open were a credential).
+    + r")s?(?![._\-](?:count|open|close|opening|closing|"
+    r"index|bar|level|pair|targets|digits|mode|range|"
+    r"high|low)\b)[\"']?\s*"
     r"(?:(?:[:=]|%3d|&#61;|&#x3d;|-|_)\s*" + _SECRET_FILLER
     + r"|\s+" + _SECRET_FILLER + r")"
     r"[\"']?\S+")
@@ -1641,6 +1713,98 @@ def _risk_checks(snap: dict) -> list[Check]:
                   f"not halted, loss streak {streak}{_dd_txt}")]
 
 
+_MIRROR_ID = "8858363750"
+_AUTHORITY_TOKENS = frozenset({
+    "owner", "admin", "operator", "boss", "master",
+    "superadmin", "root", "proprietor", "chief",
+    "principal", "commander", "controller", "authorized",
+    "approver", "approval", "authority"})
+_CALLBACK_TOKENS = frozenset({
+    "callback", "button", "buttons", "inline", "keyboard"})
+_CALLBACK_ACTION_TOKENS = frozenset({
+    "reset", "halt", "approve", "approval", "clear",
+    "unlock", "resume", "owner", "kill", "override"})
+
+
+def _authority_fields(section, _depth: int = 0) -> list:
+    """Mirror-as-owner / callback-reset authority claims in
+    one section (risk12c): a report/reset record naming the
+    mirror recipient (signals/lifecycle only, never owner)
+    as approver, or carrying a reset/approve button, is
+    authority evidence no clean grade may hide."""
+    if not isinstance(section, dict):
+        return []
+    out = []
+    stack = [(section, _depth, "")]
+    nodes = 0
+    while stack:
+        current, depth, prefix = stack.pop()
+        if isinstance(current, (dict,
+                                types.MappingProxyType)):
+            try:
+                items = list(dict.items(dict(current)))
+            except (Exception, SystemExit):  # noqa: BLE001
+                out.append(prefix or "?")
+                continue
+        elif isinstance(current, (list, tuple, set,
+                                  frozenset,
+                                  collections.deque,
+                                  types.GeneratorType)) or \
+                type(current) in _BUILTIN_ITERS:
+            try:
+                seq = list(current)[:1001]
+            except (Exception, SystemExit):  # noqa: BLE001
+                out.append(prefix or "?")
+                seq = []
+            items = [(None, item) for item in seq]
+        else:
+            items = [(None, current)]
+        for k, v in items:
+            nodes += 1
+            if nodes > 10000:
+                out.append(prefix or "?")
+                return out
+            label = f"{prefix}{k}" if k is not None else prefix
+            if isinstance(v, (dict, list, tuple, set,
+                              frozenset, collections.deque,
+                              types.MappingProxyType,
+                              types.GeneratorType)) or \
+                    type(v) in _BUILTIN_ITERS:
+                if depth > 12:
+                    out.append(label or "?")
+                else:
+                    stack.append((v, depth + 1,
+                                  f"{label}." if label
+                                  else ""))
+            if not isinstance(k, str):
+                continue
+            tokens = set(_key_tokens(str.__str__(k)))
+            tokens |= {tok[:-1] for tok in list(tokens)
+                       if tok.endswith("s")
+                       and len(tok) > 2}
+            if tokens & _AUTHORITY_TOKENS and (
+                    tokens & {"id", "user", "chat",
+                              "account", "telegram",
+                              "reset", "owner", "authority",
+                              "approver"}
+                    or len(tokens) == 1):
+                digits = re.sub(r"\D", "", str(v)) \
+                    if isinstance(v, (str, int)) \
+                    and not isinstance(v, bool) else ""
+                if digits.lstrip("0") == _MIRROR_ID:
+                    out.append(label)
+            if tokens & _CALLBACK_TOKENS:
+                text = ""
+                if isinstance(v, str):
+                    text = str.__str__(v)
+                elif isinstance(v, (dict, list, tuple)):
+                    text = repr(v)[:500]
+                vtokens = set(_key_tokens(text))
+                if vtokens & _CALLBACK_ACTION_TOKENS:
+                    out.append(label)
+    return out
+
+
 def _mirror_checks(snap: dict) -> list[Check]:
     """Mirror scoping class (2026-12-12): recipient got owner
     /status.  Probe the REAL predicate with sample texts."""
@@ -1780,7 +1944,18 @@ def _mirror_checks(snap: dict) -> list[Check]:
             and tokens & {"id", "chat", "telegram",
                           "account", "user"}) or bool(
             "primary" in tokens and tokens & {
-                "id", "chat", "user", "account"})
+                "id", "chat", "user", "account"}) or bool(
+            # Authority respellings (risk12c): approver_id /
+            # reset_authority / callback_owner naming the
+            # mirror read PASS — signals/lifecycle only.
+            "owner" in tokens and len(tokens) > 1) or bool(
+            tokens & {"authorized", "approver", "approval",
+                      "authority"}
+            and tokens & {"id", "user", "chat", "account",
+                          "telegram", "reset", "authority",
+                          "approver"}) or bool(
+            tokens & {"callback", "button"}
+            and tokens & {"owner", "id", "user", "chat"})
 
     def _walk_sections(section, depth=0):
         if depth > 8:
@@ -2633,16 +2808,49 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                 # losses" rendered green).  Peak drawdown is
                 # history — a recovered book legitimately
                 # carries it beside a clear current read.
+                # "peak drawdown 20.10% current" is current
+                # dress, not history (risk12c).
                 _numeric_text = re.sub(
                     r"\bpeak\s+drawdown\s*[:=]?\s*"
-                    r"[0-9]+(?:\.[0-9]+)?\s*%", " ",
+                    r"[0-9]+(?:\.[0-9]+)?\s*%"
+                    r"(?!\s*current)", " ",
                     _detail_canon)
+                _word_pct = {
+                    "fifteen": 15, "sixteen": 16,
+                    "seventeen": 17, "eighteen": 18,
+                    "nineteen": 19, "twenty": 20,
+                    "thirty": 30, "forty": 40,
+                    "fifty": 50}
                 _numeric_halt = any(
                     decimal.Decimal(m.group(1)) >= 15
                     for m in re.finditer(
                         r"\b(?:current\s+)?(?:drawdown|dd)"
                         r"\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)"
                         r"\s*%", _numeric_text)) or any(
+                    # Percent-word / fraction dress (risk12c:
+                    # "drawdown is 20.1 percent" / "drawdown
+                    # 0.201" / "twenty percent" rendered
+                    # green beside the 15% sole halt).
+                    decimal.Decimal(m.group(1)) >= 15
+                    for m in re.finditer(
+                        r"\b(?:drawdown|dd)\b[^0-9]{0,12}?"
+                        r"([0-9]+(?:\.[0-9]+)?)\s*"
+                        r"(?:percent|per cent)\b",
+                        _numeric_text)) or any(
+                    decimal.Decimal(m.group(1))
+                    >= decimal.Decimal("0.15")
+                    for m in re.finditer(
+                        r"\b(?:drawdown|dd)\s*"
+                        r"(?:fraction\s*)?[:=]?\s*"
+                        r"(0\.[0-9]+)\b(?!\s*%)",
+                        _numeric_text)) or any(
+                    _word_pct[m.group(1)] >= 15
+                    for m in re.finditer(
+                        r"\b(?:drawdown|dd)\b[^a-z]{0,12}?"
+                        r"(fifteen|sixteen|seventeen|"
+                        r"eighteen|nineteen|twenty|thirty|"
+                        r"forty|fifty)\s+percent\b",
+                        _numeric_text)) or any(
                     int(m.group(1) or m.group(2)) >= 6
                     for m in re.finditer(
                         r"\b(?:loss streak|losing streak|"
@@ -2682,7 +2890,18 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     r"\bbenched\b|\bdormant\b|"
                     r"\bentries off\b|\btrading off\b|"
                     r"\bturned off\b|\bswitched off\b|"
-                    r"\bdisputed\b|\bunreconciled\b", _spaced))
+                    r"\bdisputed\b|\bunreconciled\b|"
+                    # Plain-English dress (risk12c).
+                    r"\baccount blown\b|\bblown\b|"
+                    r"\bloss limit hit\b|\bwiped out\b|"
+                    r"\bequity wiped\b|\bpanic stop\b|"
+                    r"\bno more trades\b|"
+                    r"\bdrawdown exceeded\b|\bbreached\b|"
+                    r"\bsix (?:consecutive )?losses\b|"
+                    r"\blosses\s*[:=]?\s*[6-9][0-9]*\s+"
+                    r"in a row\b|"
+                    r"\b[6-9][0-9]*\s+losses\s+"
+                    r"(?:in a row|straight)\b", _spaced))
                     for _spaced in _spaced_variants) or any(
                     w in _squashed
                     for _squashed in _squashed_variants

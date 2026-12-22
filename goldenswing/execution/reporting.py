@@ -24,6 +24,7 @@ from types import MappingProxyType
 from urllib.parse import unquote as _unquote
 
 from ..live.preflight import (
+    _authority_fields,
     _canon,
     _contradiction_fields,
     _encoded_variants,
@@ -184,7 +185,10 @@ _WIN_VOCAB = {"win", "won", "winner", "profit", "profitable",
 _LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
                "red", "defeat", "defeated", "wiped",
                "negative", "down", "fail", "failed",
-               "failure", "unsuccessful"}
+               "failure", "unsuccessful",
+               # Phrase loss (risk12c): outcome="blown"
+               # graded a clean win.
+               "blown", "wipedout"}
 _VERDICT_KEYS = {"outcome", "result", "status", "state",
                  "verdict", "grade", "classification",
                  "judgement", "judgment", "call", "rating",
@@ -302,13 +306,25 @@ _REDACT_SECRET_VOCAB = frozenset({
     "accountid", "ownerid", "mirrorid", "credential",
     "privatekey", "authorization", "passphrase",
     "passcode", "accesskey", "secretkey", "seedphrase",
-    "mnemonic", "nekot", "terces", "drowssap"})
+    "mnemonic", "nekot", "terces", "drowssap",
+    # Plain-phrase secrets (risk12c).
+    "recoveryphrase", "privatephrase", "iban", "cvv",
+    "cvv2", "otp", "onetimecode", "onetimepasscode",
+    "backupcode", "authenticatorcode", "pincode",
+    "sortcode", "accountnumber", "routingnumber"})
 
 
 @functools.lru_cache(maxsize=8192)
 def _pair_squash(word: str) -> str:
     return re.sub(r"[^a-z0-9]", "",
                   _canon(word).translate(_LEET))
+
+
+_HONEST_COMPOUND_RE = re.compile(
+    r"(?i)(?:token_count|pin_bar|fencing_token|"
+    r"sweep_index|planned_targets|session_(?:open|close|"
+    r"opening|closing|range|high|low|id_count)|"
+    r"margin_\w+|currency_\w+)(?:[:=].*)?$")
 
 
 def _redact_secrets(text: str) -> str:
@@ -352,6 +368,12 @@ def _redact_secrets(text: str) -> str:
         _hit = squash in _SECRET_WORDS \
             or bool(_vocab(words[i].rstrip(":=_"))
                     & _secret_vocab)
+        if _HONEST_COMPOUND_RE.match(
+                words[i].rstrip(":=_")):
+            # Honest vocabulary (risk12c): token_count /
+            # session_open / fencing_token are counters and
+            # clocks, never credentials to eat.
+            _hit = False
         if words[i][-1:] in (",", ".") and \
                 not re.search(r"[:=;()\[\]]", words[i]):
             _hit = False  # prose punctuation, no value
@@ -584,6 +606,49 @@ def _unbooked_row(row: dict) -> bool:
             return True  # evil __eq__ (risk9c): unproven
         if flagged:
             return True
+    # Corrupt economics (risk12c): r_net={"value": -5} /
+    # r_net=10**400 / pnl_money=10**400 graded clean with
+    # the corrupt leg silently dropped from the totals.
+    for _key in ("r_net", "pnl_money"):
+        _econ = row.get(_key)
+        if isinstance(_econ, (dict, list, tuple, set,
+                              frozenset, collections.deque,
+                              MappingProxyType)) or \
+                type(_econ).__name__ == "generator" or \
+                (type(_econ) is int
+                 and abs(_econ) > 10 ** 15) or \
+                (type(_econ) in (decimal.Decimal,
+                                 fractions.Fraction)
+                 and _finite(_econ) is None):
+            return True
+    # Mirror-as-owner / callback-reset authority in a
+    # trade row (risk12c) is never a clean grade.
+    # Phrase dissent (risk12c): note="account blown" /
+    # reason="lost money" / losses=6 beside a graded win.
+    # Contradiction first: it materialises generator
+    # evidence the authority walk would otherwise consume.
+    if _contradiction_fields(row):
+        return True
+    if _authority_fields(row):
+        return True
+    for _k, _v in row.items():
+        if isinstance(_k, str) and isinstance(_v, str) \
+                and _vocab(_k) & {
+                    "note", "reason", "detail", "summary",
+                    "report", "comment", "message",
+                    "headline", "text"}:
+            _text = _canon(str.__str__(_v))
+            if re.search(
+                    r"\b(?:actually a loss|lost money|"
+                    r"account blown|wiped out|"
+                    r"loss limit hit)\b", _text):
+                return True
+            for _m in re.finditer(
+                    r"\b(?:drawdown|dd)\b[^0-9]{0,12}?"
+                    r"([0-9]+(?:\.[0-9]+)?)\s*"
+                    r"(?:%|percent\b|per cent\b)", _text):
+                if float(_m.group(1)) >= 15:
+                    return True
     # Economics twins (jrnl9b): "pnl"/"r_multiple" twins
     # contradicting pnl_money/r_net are a second read.
     _pnl_main = _finite(row.get("pnl_money"))
@@ -724,9 +789,14 @@ def _unbooked_row(row: dict) -> bool:
                 return True
         if isinstance(_v, (dict, list, tuple, set,
                            frozenset, collections.deque,
-                           MappingProxyType)):
+                           MappingProxyType)) or \
+                type(_v).__name__ == "generator":
+            # Generator/set detail (risk12c) was dropped
+            # for being the wrong container shape.
             if _contradiction_fields({_k: _v}):
                 return True
+            if type(_v).__name__ == "generator":
+                continue
             _stack = [_v]
             _seen = 0
             while _stack:
@@ -843,8 +913,17 @@ def _deep_plain(value, depth=0):
             if isinstance(value, list) else \
             tuple.__getitem__(value, slice(None))
         return [_deep_plain(v, depth + 1) for v in items]
-    if isinstance(value, (set, frozenset)):
-        return [_deep_plain(v, depth + 1) for v in value]
+    if isinstance(value, (set, frozenset,
+                          collections.deque)) or \
+            type(value).__name__ == "generator":
+        # Generator evidence materialised once (risk12c),
+        # never consumed by the first scan and empty for
+        # the second.
+        try:
+            items = list(value)[:1001]
+        except (Exception, SystemExit):  # noqa: BLE001
+            return [{"needs_review": True}]
+        return [_deep_plain(v, depth + 1) for v in items]
     if isinstance(value, str):
         return str.__str__(value)
     if isinstance(value, float):

@@ -180,6 +180,27 @@ def main(argv: list[str] | None = None) -> int:
         print("--reason is secret-shaped; refusing, "
               "nothing cleared")
         return 2
+    # Non-human authority (risk12c): a reason naming the
+    # mirror recipient / a callback/button / auto/system
+    # as the approver cleared a latched halt — the mirror
+    # is signals/lifecycle only, and streak/drawdown halts
+    # clear by human reset only.  A stated human operator
+    # in the same reason is the authority, not the claim.
+    _canon_reason = _clean(reason).lower()
+    _authority_claim = bool(re.search(
+        r"\b(?:mirror|callback|button|auto|system|bot)\b"
+        r"[^.]{0,40}\b(?:approved|approve|reset|cleared|"
+        r"pressed|authori[sz]ed)\b|"
+        r"\b8858363750\b", _canon_reason))
+    _human_claim = bool(re.search(
+        r"\b(?:operator|human|owner|manual|i reviewed|"
+        r"reviewed by me)\b", _canon_reason))
+    if _authority_claim and not _human_claim:
+        print("--reason names a non-human authority "
+              "(mirror/callback/auto — signals/lifecycle "
+              "only, never reset authority); refusing, "
+              "nothing cleared")
+        return 2
     if not reason:
         # A blank rationale defeats the journaled-reason contract.
         print("--reason must say why the halt is being cleared")
@@ -337,8 +358,9 @@ def main(argv: list[str] | None = None) -> int:
         # Refuse before constructing RiskGuards — its load
         # could latch/void/save over the evidence — name
         # the exact guard and numbers, file untouched.
-        from goldenswing.live.preflight import _contradiction_fields
-        _evidence = _contradiction_fields(raw_state)
+        from goldenswing.live.preflight import _authority_fields, _contradiction_fields
+        _evidence = _contradiction_fields(raw_state) \
+            + _authority_fields(raw_state)
         _cfg = RiskConfig()
         _start = raw_state.get("day_start_balance")
         _equity = raw_state.get("last_equity")

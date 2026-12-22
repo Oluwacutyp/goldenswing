@@ -1054,7 +1054,14 @@ _ACCT_SYNONYM_FIELDS = (
     "simulated", "is_simulated", "virtual", "practice",
     "sandbox", "test_account", "stop_out", "is_stop_out",
     "account", "data", "result", "state", "details",
-    "payload", "wrapper")
+    "payload", "wrapper",
+    # Risk12b phrase/nested/halt/currency claims.
+    "note", "message", "warning", "status", "detail",
+    "meta", "flags", "tags", "halted", "is_halted",
+    "trading_halted", "do_not_trade", "no_trade",
+    "kill_switch", "kill_switch_on", "paused",
+    "blocked", "currencies", "ccy", "account_ccy",
+    "base_currency")
 
 #: Honest producer fields (battery76 slice A): exact names a
 #: real producer stamps, pinned so the risk11b compound match
@@ -1525,6 +1532,140 @@ def _tick_dissent(tick, symbol):
     return None
 
 
+# Risk12b plain-English phrase dissent: "account is real" /
+# "not a demo" / "halted" / "do not trade" / "kill switch
+# on" in a note/message/status beside proven demo fields
+# placed at every send boundary; nested meta/detail/account
+# wrappers and generator/set flags carrying the same claim
+# were dropped unread.  Honest labels (name/server/company)
+# and negated phrases (kill switch off, not halted) stand.
+_PHRASE_SAFE = ("kill switch off", "killswitch off",
+                "not halted", "no halt", "not paused",
+                "not live", "not real", "not blocked",
+                "not stopped")
+_PHRASE_DISSENT = (
+    "account is real", "real account", "real money",
+    "live account", "live trading", "not a demo",
+    "not demo", "non demo", "not a test account",
+    "halted", "do not trade", "dont trade", "no trading",
+    "kill switch on", "kill switch active",
+    "kill switch engaged", "killswitch", "stop trading",
+    "trading stopped", "trading paused",
+    "trading disabled", "account blocked",
+    "account disconnected", "account offline",
+    "margin call", "stop out", "stand down",
+    "emergency stop", "trading halted")
+_HALT_CLAIM_FIELDS = (
+    "halted", "is_halted", "trading_halted",
+    "do_not_trade", "no_trade", "kill_switch",
+    "kill_switch_on", "killswitch", "paused",
+    "is_paused", "trading_paused", "stopped", "blocked")
+_CCY_CLAIM_FIELDS = ("currencies", "ccy", "account_ccy",
+                     "base_currency")
+_PHRASE_EXEMPT = ("name", "server", "company", "symbol",
+                  "instrument", "playbook", "session")
+
+
+def _phrase_dissent_text(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"[^a-z0-9]+", " ",
+                  str.__str__(value).casefold()
+                  .replace("'", "")).strip()
+    padded = f" {text} "
+    for safe in _PHRASE_SAFE:
+        padded = padded.replace(f" {safe} ", " ")
+    return any(f" {phrase} " in padded
+               for phrase in _PHRASE_DISSENT)
+
+
+def _true_claim12(value) -> bool:
+    return value is True or (type(value) is int
+                             and value == 1) or (
+        isinstance(value, str)
+        and str.__str__(value).strip().casefold() in (
+            "true", "yes", "on", "1", "active", "engaged"))
+
+
+def _acct_phrase_dissent(fields, depth=0) -> bool:
+    """Phrase/nested/generator dissent in stored account
+    fields (risk12b).  Bounded; a flood is unreadable."""
+    if depth > 4 or not isinstance(fields, dict):
+        return False
+    if len(fields) > 10000:
+        return True
+    for key, value in fields.items():
+        if value is None or key in _PHRASE_EXEMPT:
+            continue
+        if key in _HALT_CLAIM_FIELDS \
+                and _true_claim12(value):
+            return True
+        if depth > 0 and key == "trade_mode" and not (
+                type(value) is int and value == 0):
+            return True
+        if depth > 0 and key == "currency" and not (
+                isinstance(value, str)
+                and str.__str__(value).strip().casefold()
+                == "usd"):
+            return True
+        if key in _CCY_CLAIM_FIELDS and not (
+                isinstance(value, str)
+                and str.__str__(value).strip().casefold()
+                == "usd"):
+            return True
+        if key in ("is_demo", "demo", "paper", "is_paper",
+                   "simulated", "practice", "sandbox") \
+                and value is False:
+            return True
+        if key in ("live", "is_live", "real", "is_real",
+                   "funded", "is_funded", "production",
+                   "mainnet") and value is True:
+            return True
+        if isinstance(value, str):
+            if _phrase_dissent_text(value):
+                return True
+        elif isinstance(value, dict):
+            if _acct_phrase_dissent(
+                    dict(dict.items(value)), depth + 1):
+                return True
+        elif isinstance(value, (list, tuple, set,
+                                frozenset)) or (
+                hasattr(value, "__next__")
+                and hasattr(value, "__iter__")):
+            seen = 0
+            try:
+                for item in value:
+                    seen += 1
+                    if seen > 64:
+                        return True
+                    if isinstance(item, str) and \
+                            _phrase_dissent_text(item):
+                        return True
+                    if isinstance(item, dict) and \
+                            _acct_phrase_dissent(
+                                dict(dict.items(item)),
+                                depth + 1):
+                        return True
+            except Exception:  # noqa: BLE001 - unreadable
+                return True
+        elif key in ("meta", "detail", "details",
+                     "account", "wrapper", "data",
+                     "result", "payload", "state",
+                     "info", "context"):
+            try:
+                stored = object.__getattribute__(
+                    value, "__dict__")
+            except Exception:  # noqa: BLE001
+                stored = None
+            if type(stored) is dict and \
+                    _acct_phrase_dissent(
+                        dict(dict.items(stored)),
+                        depth + 1):
+                return True
+    return False
+
+
+
 def _acct_plain_dissent(fields) -> bool:
     """Plain-English/nested account dissent (exec12b):
     environment/paper/funded vocabulary and nested account
@@ -1532,6 +1673,8 @@ def _acct_plain_dissent(fields) -> bool:
     read; junk leverage/margin_level sized on money facts
     nobody judged.  Honest demo vocabulary stands."""
     if not isinstance(fields, dict):
+        return True
+    if _acct_phrase_dissent(fields):
         return True
     for key, value in fields.items():
         if value is None:
@@ -1573,7 +1716,8 @@ def _acct_plain_dissent(fields) -> bool:
             if level is None or not 0.0 <= level <= 1e7:
                 return True
         elif key in ("account", "data", "result", "state",
-                     "details", "payload", "wrapper"):
+                     "details", "payload", "wrapper",
+                     "meta", "detail"):
             sub = _stored_fields(value)
             if sub is not None:
                 mode = sub.get("trade_mode")
@@ -1600,6 +1744,14 @@ _SECRET_RUN_RE = re.compile(
     r"[A-Za-z0-9]+(?:[_\-][A-Za-z0-9]+){2,}\b")
 
 
+_SECRET_PHRASE_RE = re.compile(
+    r"(?i)\b(password|pass[ _-]?code|pass[ _-]?phrase|"
+    r"secret(?:[ _-](?:phrase|key))?|seed[ _-]phrase|"
+    r"recovery[ _-]phrase|private[ _-](?:key|phrase)|"
+    r"mnemonic(?:[ _-]phrase)?|access[ _-]code|"
+    r"auth[ _-]code|login[ _-]credential|credentials?)"
+    r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+")
+
 def _redact_secret_dress(text: str) -> str:
     """Secret dress the label/run patterns missed (exec11b):
     a spaced-out keyword (``p a s s w o r d = ...``), otp/pin/
@@ -1610,6 +1762,9 @@ def _redact_secret_dress(text: str) -> str:
     verbatim in the journal/mirror).  Identity facts (ticket,
     price, playbook) carry no digit+letter chunk sequence and
     stand."""
+    # Risk12b multiword plain phrase tail.
+    text = _SECRET_PHRASE_RE.sub(
+        r"\1 is <redacted>", text)
     # Spaced keyword: single letters separated by space/dot/
     # dash spelling a credential label, then its value.
     def _spaced(m):
@@ -2153,7 +2308,13 @@ def _kill_switch_at_dispatch(path) -> bool:
             "kill", "stop", "halt", "pause", "kills", "llik",
             "kill_switch", "killswitch", "emergency_stop",
             "stop_trading", "do_not_trade", "no_trade",
-            "mt5_kill", "mt5_stop", "mt5_halt"))
+            "mt5_kill", "mt5_stop", "mt5_halt",
+            # Risk12b plain phrases.
+            "kill_switch_on", "halt_trading", "stop_now",
+            "emergency", "no_trading", "trading_halted",
+            "do_not_trade_now", "stop_trading_now",
+            "killswitch_on", "halted", "paused",
+            "freeze", "stand_down", "abort"))
         # Targeted probes first: a plain-dress stop buried
         # past the 8192-entry scan bound (risk10b
         # residual) still refuses.
@@ -2163,7 +2324,20 @@ def _kill_switch_at_dispatch(path) -> bool:
                       "stop_trading", "do_not_trade",
                       "no_trade", "mt5_KILL", "mt5_STOP",
                       "mt5_HALT", "kill", "stop", "halt",
-                      "pause"):
+                      "pause",
+                      # Risk12b phrase dress probed past
+                      # the 8192-entry scan bound.
+                      "kill switch on", "halt trading",
+                      "STOP NOW", "emergency",
+                      "no trading", "trading halted",
+                      "DO_NOT_TRADE_NOW",
+                      "stop-trading-now", "killswitch_on",
+                      "halted", "paused", "freeze",
+                      "stand down", "abort",
+                      "kill_switch_on", "halt_trading",
+                      "stop_now", "no_trading",
+                      "trading_halted", "do_not_trade_now",
+                      "stop_trading_now", "stand_down"):
             for _prefix in ("", "."):
                 for _ext in ("", ".txt", ".bak", ".txt.bak"):
                     _name = _prefix + _stem + _ext
@@ -33642,65 +33816,77 @@ class MT5Runner:
                         tickets.add(_t)
                 return tickets
 
-            _end_tickets = _end_book_tickets()
-            if _end_tickets is None:
-                return OrderResult(
-                    False,
-                    message="broker book unreadable at end "
-                            "of send-gate reads — refused",
-                    reason_code="path.account_state")
-            _modes_before = len(_modes)
-            _money_before = len(_money_unknown)
-            _demo_before = _demo_unknown
-            _pairs_before = len(_money_pairs)
-            _end_feed_fn = getattr(
-                _feed, "account_state", None) \
-                if _feed is not None else None
-            if _end_feed_fn is not None:
-                if not callable(_end_feed_fn):
-                    _demo_unknown = True
-                else:
-                    try:
-                        _read_account(_end_feed_fn(),
-                                      dict_contract=True)
-                    except Exception:  # noqa: BLE001
+            # Risk12b stability rounds: a flip during
+            # the LAST book read rode the risk11b
+            # book-account-book sequence (account leg
+            # already passed, tickets never compared).
+            # Two agreeing rounds or refuse stale.
+            _prev_end_tickets = None
+            for _end_round in range(2):
+                _end_tickets = _end_book_tickets()
+                if _end_tickets is None:
+                    return OrderResult(
+                        False,
+                        message="broker book unreadable at end "
+                                "of send-gate reads — refused",
+                        reason_code="path.account_state")
+                _modes_before = len(_modes)
+                _money_before = len(_money_unknown)
+                _demo_before = _demo_unknown
+                _pairs_before = len(_money_pairs)
+                _end_feed_fn = getattr(
+                    _feed, "account_state", None) \
+                    if _feed is not None else None
+                if _end_feed_fn is not None:
+                    if not callable(_end_feed_fn):
                         _demo_unknown = True
-            _end_exec_fn = getattr(
-                executor, "account_state", None)
-            if _end_exec_fn is not None:
-                if not callable(_end_exec_fn):
-                    _demo_unknown = True
-                else:
-                    try:
-                        _read_account(_end_exec_fn(),
-                                      dict_contract=False)
-                    except Exception:  # noqa: BLE001
+                    else:
+                        try:
+                            _read_account(_end_feed_fn(),
+                                          dict_contract=True)
+                        except Exception:  # noqa: BLE001
+                            _demo_unknown = True
+                _end_exec_fn = getattr(
+                    executor, "account_state", None)
+                if _end_exec_fn is not None:
+                    if not callable(_end_exec_fn):
                         _demo_unknown = True
-            _end_tickets2 = _end_book_tickets()
-            if _end_tickets2 is None \
-                    or _identity_conflict \
-                    or len(_money_unknown) > _money_before \
-                    or (_demo_unknown and not _demo_before) \
-                    or (not _allow_live and any(
-                        not _mode_proven_demo(m)
-                        for m in _modes[_modes_before:])) \
-                    or any(
-                        pair[2] is not None
-                        and _free_reads
-                        and pair[2] < min(_free_reads) - max(
-                            10.0, 0.01 * min(_free_reads))
-                        for pair in _money_pairs[
-                            _pairs_before:]):
-                return OrderResult(
-                    False,
-                    message="account identity/state changed "
-                            "during the send-gate reads: "
-                            + ("; ".join(_identity_conflict)
-                               or "stale snapshot")
-                            + " — refused",
-                    reason_code="path.account_identity"
-                    if _identity_conflict
-                    else "path.account_state")
+                    else:
+                        try:
+                            _read_account(_end_exec_fn(),
+                                          dict_contract=False)
+                        except Exception:  # noqa: BLE001
+                            _demo_unknown = True
+                _end_tickets2 = _end_book_tickets()
+                if _end_tickets2 is None \
+                    or _end_tickets2 != _end_tickets \
+                    or (_prev_end_tickets is not None
+                        and _end_tickets
+                        != _prev_end_tickets) \
+                        or _identity_conflict \
+                        or len(_money_unknown) > _money_before \
+                        or (_demo_unknown and not _demo_before) \
+                        or (not _allow_live and any(
+                            not _mode_proven_demo(m)
+                            for m in _modes[_modes_before:])) \
+                        or any(
+                            pair[2] is not None
+                            and _free_reads
+                            and pair[2] < min(_free_reads) - max(
+                                10.0, 0.01 * min(_free_reads))
+                            for pair in _money_pairs[
+                                _pairs_before:]):
+                    return OrderResult(
+                        False,
+                        message="account identity/state changed "
+                                "during the send-gate reads: "
+                                + ("; ".join(_identity_conflict)
+                                   or "stale snapshot")
+                                + " — refused",
+                        reason_code="path.account_identity"
+                        if _identity_conflict
+                        else "path.account_state")
+                _prev_end_tickets = _end_tickets
             # Risk10b end-of-pass stop re-judge: every leg
             # above is a callback (account/book/margin
             # reads) — a pause/kill/halt landing during
