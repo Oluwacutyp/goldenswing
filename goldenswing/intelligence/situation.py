@@ -37,6 +37,8 @@ from .data import (
     plain_dict,
     plain_str,
     plain_tf,
+    symbol_scale_ok,
+    tape_coherent,
     to_utc,
 )
 
@@ -123,8 +125,13 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
             continue
         _dropped, corrupt_recent = dropped_closed(
             raw, frame, tf, as_of)
+        foreign = any(
+            not symbol_scale_ok("XAUUSD", v)
+            for c in ("open", "high", "low", "close")
+            for v in frame[c].tolist()) \
+            or not tape_coherent(frame, "XAUUSD")
         if len(frame) < 30 or grid_defects(frame, tf) \
-                or corrupt_recent:
+                or corrupt_recent or foreign:
             # Too few bars, bars off/sparse on this clock's
             # grid, or a corrupt bar dropped in the recent
             # window (time compressed — a "contracting" read

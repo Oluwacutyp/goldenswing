@@ -21,7 +21,6 @@ from __future__ import annotations
 import decimal as _decimal
 import fractions as _fractions
 import math as _math
-import numbers as _numbers
 import sys as _sys
 from dataclasses import dataclass, field
 
@@ -58,13 +57,24 @@ def _plain_float(v):
             fv = float(int.__int__(v))
         except Exception:  # noqa: BLE001
             return None
-    elif isinstance(v, _numbers.Real):
+    elif isinstance(v, float):
+        # Stored value wins: a float subclass __float__ claim
+        # (stored 1.0, claims the close scale) is dress.
+        fv = float.__float__(v)
+    else:
+        # numpy floating scalars only (stored wins over a
+        # subclass __float__); a registered Real with no stored
+        # value is absent, never a minted price.
+        numpy = _sys.modules.get("numpy")
+        if numpy is None or not isinstance(
+                v, (numpy.floating, numpy.integer)):
+            return None
         try:
-            fv = float(v)
+            fv = float(numpy.floating.__float__(v)) \
+                if isinstance(v, numpy.floating) \
+                else float(numpy.integer.__int__(v))
         except Exception:  # noqa: BLE001
             return None
-    else:
-        return None
     return fv if _math.isfinite(fv) else None
 
 
@@ -92,8 +102,11 @@ def _plain_int(v):
             return _fractions.Fraction.numerator.__get__(v)
         if isinstance(v, int):
             return int.__int__(v)
-        if isinstance(v, _numbers.Integral):
-            return int(v)
+        numpy = _sys.modules.get("numpy")
+        if numpy is not None and isinstance(v, numpy.integer):
+            # Stored wins over a subclass __int__ claim; a
+            # registered Integral with no stored value is absent.
+            return numpy.integer.__int__(v)
     except Exception:  # noqa: BLE001
         return None
     return None
@@ -562,22 +575,9 @@ class FairValueGap:
         # for finite bounds near float max.  Junk bounds are
         # absent (NaN), never a crash: a huge-int bound
         # overflowed math.isfinite, np.int64 bounds read NaN.
-        import math
-        import numbers
-
-        def _f(v):
-            if isinstance(v, bool) or not isinstance(v, numbers.Real):
-                return None
-            try:
-                # Int stored wins; float claim canonicalizes.
-                fv = float(int.__int__(v)) if isinstance(v, int) \
-                    else float(v)
-            except Exception:  # noqa: BLE001
-                return None
-            return fv if math.isfinite(fv) else None
-
-        top = _f(_stored(self, FairValueGap, "top"))
-        bottom = _f(_stored(self, FairValueGap, "bottom"))
+        # Stored values win over wrapper __float__ claims.
+        top = _plain_float(_stored(self, FairValueGap, "top"))
+        bottom = _plain_float(_stored(self, FairValueGap, "bottom"))
         # Inverted/flat/off-scale bounds are absent: an inverted
         # gap minted a plausible midpoint, 1e308 bounds a
         # foreign-scale one.
@@ -761,7 +761,8 @@ def _plain_evidence(item, cls):
 _STATE_EVIDENCE_FIELDS = (
     ("recent_swing_highs", "swing_high"),
     ("recent_swing_lows", "swing_low"),
-    ("pools_above", "pool"), ("pools_below", "pool"),
+    ("pools_above", "pool_above"),
+    ("pools_below", "pool_below"),
     ("active_fvgs", "fvg"), ("active_obs", "ob"),
     ("active_flips", "flip"))
 
@@ -770,6 +771,8 @@ _EVIDENCE_SPEC = {
     "swing_high": (SwingPoint, "high"),
     "swing_low": (SwingPoint, "low"),
     "pool": (LiquidityPool, None),
+    "pool_above": (LiquidityPool, None),
+    "pool_below": (LiquidityPool, None),
     "fvg": (FairValueGap, None),
     "ob": (OrderBlock, None),
     "flip": (FlipLevel, None),
@@ -777,8 +780,8 @@ _EVIDENCE_SPEC = {
 
 
 def _exact_evidence_verdict(item, kind, want_kind, index,
-                            band):
-    """(ok, dedup key) for an exact-class item whose
+                            band, close=None):
+    """(ok, dedup key, signature) for an exact-class item whose
     fields pass the _exact_evidence gate, else None to
     reconstruct whole.  perf21a: gate, activity and key
     in one field pass with the close band precomputed —
@@ -802,8 +805,8 @@ def _exact_evidence_verdict(item, kind, want_kind, index,
                 and 0 <= idx <= confirmed <= index
                 and (band is None
                      or band[0] <= price <= band[1]),
-                (kind, idx))
-    if kind == "pool":
+                (kind, idx), (price, confirmed))
+    if kind.startswith("pool"):
         price, side = item.price, item.side
         strength, created = item.strength, item.created_at
         swept, cleared = item.swept_at, item.cleared_at
@@ -818,12 +821,30 @@ def _exact_evidence_verdict(item, kind, want_kind, index,
                 and _exact_stamp(swept)
                 and _exact_stamp(cleared)):
             return None
+        # Partition coherence (reader seam): bsl rests above
+        # the close, ssl below; a pool filed in the wrong
+        # partition / wrong side is contradictory evidence.
+        if close is not None and _exact_price(close):
+            if kind == "pool_above":
+                partition = price >= close and (
+                    side == "bsl"
+                    or price <= close * (1 + 1e-12))
+            elif kind == "pool":
+                partition = True
+            else:
+                partition = price <= close and (
+                    side == "ssl"
+                    or price >= close * (1 - 1e-12))
+        else:
+            partition = True
         return (1 <= strength <= min(1_000_000, index + 1)
                 and created <= index
                 and swept is None and cleared is None
+                and partition
                 and (band is None
                      or band[0] <= price <= band[1]),
-                (kind, round(price, 6), side, created))
+                ("pool", round(price, 6), created),
+                (side, strength))
     if kind == "fvg" or kind == "ob":
         top, bottom = item.top, item.bottom
         direction, created = item.direction, item.created_at
@@ -850,7 +871,9 @@ def _exact_evidence_verdict(item, kind, want_kind, index,
                 return None
             ok = ok and candle >= 0
         return (ok, (kind, round(top, 6), round(bottom, 6),
-                     created))
+                     created),
+                (direction,
+                 item.candle_index if kind == "ob" else None))
     # flip
     price, direction = item.price, item.direction
     broken, swing, active = (item.broken_at,
@@ -866,7 +889,8 @@ def _exact_evidence_verdict(item, kind, want_kind, index,
     return (active is True and broken <= index
             and (band is None
                  or band[0] <= price <= band[1]),
-            (kind, round(price, 6), broken))
+            (kind, round(price, 6), broken),
+            (direction, swing))
 
 
 def _evidence_list(items, kind, index, close=None, seen=None):
@@ -884,7 +908,29 @@ def _evidence_list(items, kind, index, close=None, seen=None):
         return []
     out = []
     if seen is None:
-        seen = set()
+        seen = {}
+
+    def _admit(key, signature, item, ok, dissent=True):
+        # Duplicate dissent cancels BOTH voices for pools
+        # and OBs: first-wins hid the contradiction (one
+        # pool claimed on both sides, opposite-direction OB
+        # twins).  Swing/FVG/flip twins keep the pinned
+        # one-voice first-wins (reader11b).  An exact
+        # duplicate is one voice; a dissenting pool/OB twin
+        # poisons the key even when its filing is incoherent.
+        prior = seen.get(key)
+        if prior is not None:
+            if dissent and prior[0] != signature \
+                    and (kind.startswith("pool")
+                         or kind == "ob"):
+                if prior[2] is not None:
+                    prior[1][:] = [x for x in prior[1]
+                                   if x is not prior[2]]
+                seen[key] = (signature, out, None)
+            return
+        if ok:
+            seen[key] = (signature, out, item)
+            out.append(item)
     # _near_close's band, once: an absent/non-exact close
     # judges no scale (band None = always near).
     band = (close / 5.0, close * 5.0) \
@@ -893,15 +939,12 @@ def _evidence_list(items, kind, index, close=None, seen=None):
         if type(raw) is cls:
             try:
                 verdict = _exact_evidence_verdict(
-                    raw, kind, want_kind, index, band)
+                    raw, kind, want_kind, index, band, close)
             except AttributeError:
                 verdict = None
             if verdict is not None:
-                ok, key = verdict
-                if not ok or key in seen:
-                    continue
-                seen.add(key)
-                out.append(raw)
+                ok, key, signature = verdict
+                _admit(key, signature, raw, ok)
                 continue
         item = _plain_evidence(raw, cls)
         if item is None:
@@ -914,7 +957,10 @@ def _evidence_list(items, kind, index, close=None, seen=None):
             # One swing per bar+kind: the same index dressed
             # with another price is one voice, not two.
             key = (kind, item.index)
-        elif kind == "pool":
+            signature = (item.price, item.confirmed_at)
+            dissent = item.kind == want_kind \
+                and not _math.isnan(item.price)
+        elif kind.startswith("pool"):
             ok = item.side in ("bsl", "ssl") \
                 and 1 <= item.strength <= min(1_000_000, index + 1) \
                 and 0 <= item.created_at <= index \
@@ -922,9 +968,24 @@ def _evidence_list(items, kind, index, close=None, seen=None):
                 and item.cleared_at is None \
                 and not _math.isnan(item.price) \
                 and _near_close(item.price, close)
-            key = (kind, round(item.price, 6)
+            if ok and close is not None and _exact_price(close):
+                if kind == "pool_above":
+                    ok = item.price >= close and (
+                        item.side == "bsl"
+                        or item.price <= close * (1 + 1e-12))
+                elif kind == "pool":
+                    pass
+                else:
+                    ok = item.price <= close and (
+                        item.side == "ssl"
+                        or item.price >= close * (1 - 1e-12))
+            key = ("pool", round(item.price, 6)
                    if not _math.isnan(item.price) else None,
-                   item.side, item.created_at)
+                   item.created_at)
+            signature = (item.side, item.strength)
+            dissent = item.side in ("bsl", "ssl") \
+                and item.strength >= 1 \
+                and not _math.isnan(item.price)
         elif kind in ("fvg", "ob"):
             ok = item.direction in (1, -1) \
                 and 0 <= item.created_at <= index \
@@ -944,6 +1005,10 @@ def _evidence_list(items, kind, index, close=None, seen=None):
                    round(item.bottom, 6)
                    if not _math.isnan(item.bottom) else None,
                    item.created_at)
+            signature = (item.direction,
+                         item.candle_index
+                         if kind == "ob" else None)
+            dissent = item.direction in (1, -1)
         else:  # flip
             ok = item.active is True \
                 and item.direction in (1, -1) \
@@ -953,10 +1018,9 @@ def _evidence_list(items, kind, index, close=None, seen=None):
             key = (kind, round(item.price, 6)
                    if not _math.isnan(item.price) else None,
                    item.broken_at)
-        if not ok or key in seen:
-            continue
-        seen.add(key)
-        out.append(item)
+            signature = (item.direction, item.swing_index)
+            dissent = item.direction in (1, -1)
+        _admit(key, signature, item, ok, dissent)
     return out
 
 
@@ -995,7 +1059,9 @@ def _clean_timestamp(value):
     from datetime import date, datetime
 
     if type(value).__name__ == "Timestamp" and \
-            type(value).__module__.startswith("pandas"):
+            (type(value).__module__ == "pandas"
+             or type(value).__module__.startswith("pandas.")) \
+            and isinstance(value, datetime):
         tz = getattr(value, "tzinfo", None)
         return value if _trusted_tz_state(tz) else None
     if isinstance(value, datetime):
@@ -1012,6 +1078,155 @@ def _clean_timestamp(value):
     if type(value) is date:
         return value
     return None
+
+
+def _session_clock(value):
+    """(session, killzone) the timestamp itself proves, or
+    None when there is no clock.  A session/killzone claim
+    contradicting its own timestamp (23:00 UTC filed as
+    London killzone) is a forged clock: the timestamp wins.
+    DST-aware wall clocks, mirroring session_timeframes;
+    naive is UTC, a date has no clock (off, no killzone), a
+    DST-gap wall stamp never occurred (off, no killzone)."""
+    if value is None:
+        return None
+    from datetime import date, datetime, time, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    if type(value) is date:
+        return "off", False
+    if not isinstance(value, datetime):
+        return None
+    g = lambda name: getattr(datetime, name).__get__(value)
+    try:
+        ts = datetime(g("year"), g("month"), g("day"), g("hour"),
+                      g("minute"), g("second"), g("microsecond"),
+                      tzinfo=g("tzinfo"), fold=g("fold"))
+        if ts.tzinfo is None:
+            now = ts.replace(tzinfo=timezone.utc)
+        else:
+            if not _trusted_tz_state(ts.tzinfo):
+                return "off", False
+            back = ts.astimezone(timezone.utc).astimezone(ts.tzinfo)
+            if any(getattr(back, f) != getattr(ts, f) for f in
+                   ("year", "month", "day", "hour", "minute",
+                    "second", "microsecond")):
+                return "off", False
+            now = ts.astimezone(timezone.utc)
+        if (now.hour, now.minute, now.second,
+                now.microsecond) == (0, 0, 0, 0):
+            # Midnight UTC is the date-stamp placeholder
+            # shape snapshot helpers pin (session claim is
+            # the only evidence); a real clock outranks it.
+            return None
+
+        def latest(zone, wall):
+            local = now.astimezone(zone).date()
+            cand = datetime.combine(local, wall, tzinfo=zone)
+            if cand > now:
+                cand = datetime.combine(
+                    local - timedelta(days=1), wall, tzinfo=zone)
+            return cand.astimezone(timezone.utc)
+
+        boundaries = [
+            ("asia", latest(ZoneInfo("Asia/Tokyo"), time(9, 0))),
+            ("london", latest(ZoneInfo("Europe/London"),
+                              time(7, 0))),
+            ("overlap", latest(ZoneInfo("America/New_York"),
+                               time(7, 0))),
+            ("newyork", latest(ZoneInfo("Europe/London"),
+                               time(16, 0))),
+            ("off", latest(ZoneInfo("America/New_York"),
+                           time(16, 0))),
+        ]
+        session = max(boundaries, key=lambda kv: kv[1])[0]
+        ny_wall = now.astimezone(
+            ZoneInfo("America/New_York")).time()
+        killzone = time(2, 0) <= ny_wall < time(5, 0) \
+            or time(7, 0) <= ny_wall < time(10, 0)
+        return session, killzone
+    except Exception:  # noqa: BLE001
+        return "off", False
+
+
+def _clean_features(value):
+    """FeatureSet or None: a junk/secret object filed as
+    features must not ride into judgment surfaces.  The
+    engine attaches a real FeatureSet post-read; a
+    constructor claim must be that exact type shape."""
+    if value is None:
+        return None
+    cls = type(value)
+    if cls.__name__ == "FeatureSet" and (
+            cls.__module__ == "goldenswing.features"
+            or cls.__module__.startswith("goldenswing.features.")):
+        return value
+    return None
+
+
+# UTC-hour union of the DST session buckets (fast gate): a
+# claim outside every DST state's bucket for its timestamp
+# hour falls through to exact re-derivation in __post_init__.
+_SESSION_HOURS = {
+    "asia": range(7), "london": range(6, 12),
+    "overlap": range(11, 16), "newyork": range(15, 21),
+    "off": (20, 21, 22, 23),
+}
+_KZ_HOURS = (6, 7, 8, 9, 11, 12, 13, 14)
+
+
+def _coherent_claims(state) -> bool:
+    """Derived-fact coherence for the exact-plain fast path:
+    zone follows eq, vol follows percentile, eq follows a
+    valid range/close, session/killzone are possible at the
+    timestamp's UTC hour, features is a real FeatureSet."""
+    eq = state.eq_position
+    if state.zone != ("premium" if eq > 0.62 else
+                      "discount" if eq < 0.38
+                      else "equilibrium"):
+        return False
+    pct = state.atr_percentile
+    if state.vol_regime != ("compressed" if pct < 30 else
+                            "expanded" if pct > 72
+                            else "normal"):
+        return False
+    hi, lo, close = (state.range_high, state.range_low,
+                     state.close)
+    if _exact_price(hi) and _exact_price(lo) and hi > lo \
+            and _exact_price(close):
+        want = min(1.0, max(0.0, (close - lo) / (hi - lo)))
+        if abs(eq - want) > 1e-9:
+            return False
+    if _clean_features(state.features) is not state.features:
+        return False
+    ts = state.timestamp
+    if ts is None:
+        return True
+    from datetime import date, datetime, timezone
+
+    if type(ts) is date:
+        return state.session == "off" and not state.killzone
+    if not isinstance(ts, datetime):
+        return True  # junk clock cleans to None in slow path
+    g = lambda name: getattr(datetime, name).__get__(ts)
+    tz = g("tzinfo")
+    if tz is None:
+        hour = g("hour")
+    elif _trusted_tz_state(tz):
+        try:
+            plain = datetime(g("year"), g("month"), g("day"),
+                             g("hour"), g("minute"), g("second"),
+                             tzinfo=tz, fold=g("fold"))
+            hour = plain.astimezone(timezone.utc).hour
+        except Exception:  # noqa: BLE001
+            return False
+    else:
+        return False
+    if hour == 0 and g("minute") == 0 and tz is not None:
+        return True  # midnight date-stamp placeholder
+    if hour not in _SESSION_HOURS[state.session]:
+        return False
+    return not state.killzone or hour in _KZ_HOURS
 
 
 @dataclass(slots=True)
@@ -1205,7 +1420,7 @@ class MarketState:
                             or (_dl is None
                                 and _exact_price(_dh)
                                 and _near_close(_dh, self.close)))
-                    if _pairs_ok:
+                    if _pairs_ok and _coherent_claims(self):
                         _lists = (self.recent_swing_highs,
                                   self.recent_swing_lows,
                                   self.pools_above,
@@ -1214,7 +1429,7 @@ class MarketState:
                                   self.active_obs,
                                   self.active_flips)
                         if all(type(_v) is list for _v in _lists):
-                            _pool_seen = set()
+                            _pool_seen = {}
                             for (_name, _kind), _v in zip(
                                     _STATE_EVIDENCE_FIELDS,
                                     _lists):
@@ -1227,7 +1442,7 @@ class MarketState:
                                         _v, _kind, t,
                                         self.close,
                                         _pool_seen
-                                        if _kind == "pool"
+                                        if _kind.startswith("pool")
                                         else None))
                             _ev, _ev_age = _clean_event(
                                 self.last_structure_event,
@@ -1286,16 +1501,18 @@ class MarketState:
         put("daily_trend", daily_trend)
         put("daily_bias", daily_bias)
         put("ema_stack", _bias(get("ema_stack")))
-        _pool_seen = set()
+        _pool_seen = {}
         for name, kind in (
                 ("recent_swing_highs", "swing_high"),
                 ("recent_swing_lows", "swing_low"),
-                ("pools_above", "pool"), ("pools_below", "pool"),
+                ("pools_above", "pool_above"),
+                ("pools_below", "pool_below"),
                 ("active_fvgs", "fvg"), ("active_obs", "ob"),
                 ("active_flips", "flip")):
             put(name, _evidence_list(
                 _copy_list(get(name)), kind, index, close,
-                _pool_seen if kind == "pool" else None))
+                _pool_seen if kind.startswith("pool")
+                else None))
         _ev, _ev_age = _clean_event(get("last_structure_event"),
                                  StructureEvent, index, close)
         put("last_structure_event", _ev)
@@ -1304,11 +1521,13 @@ class MarketState:
                                   SweepEvent, index, close)
         put("last_sweep", _sw)
         put("sweep_age", _sage)
-        put("timestamp", _clean_timestamp(get("timestamp")))
+        _ts = _clean_timestamp(get("timestamp"))
+        put("timestamp", _ts)
         for name in ("bull_disp_age", "bear_disp_age",
                      "bull_disp_fvg_age", "bear_disp_fvg_age"):
             put(name, _age(get(name), index))
         put("trend_since", _age(get("trend_since"), index))
+        _range_pair = (float("nan"), float("nan"))
         for hi_name, lo_name in (("range_high", "range_low"),
                                  ("session_high", "session_low")):
             hi, lo = _price(get(hi_name)), _price(get(lo_name))
@@ -1316,6 +1535,8 @@ class MarketState:
                     or not _near_close(hi, close) \
                     or not _near_close(lo, close):
                 hi = lo = float("nan")
+            if hi_name == "range_high":
+                _range_pair = (hi, lo)
             put(hi_name, hi)
             put(lo_name, lo)
         d_hi, d_lo = get("daily_swing_high"), get("daily_swing_low")
@@ -1331,24 +1552,39 @@ class MarketState:
             d_hi = d_lo = None
         put("daily_swing_high", d_hi)
         put("daily_swing_low", d_lo)
-        put("zone", _enum(get("zone"),
-                          ("premium", "discount", "equilibrium"),
-                          "equilibrium"))
-        put("eq_position", _unit(get("eq_position"), 0.0, 1.0, 0.5))
-        put("atr_percentile",
-            _unit(get("atr_percentile"), 0.0, 100.0, 50.0))
-        put("vol_regime", _enum(get("vol_regime"),
-                                ("compressed", "normal", "expanded"),
-                                "normal"))
+        # eq/zone/vol are derived facts (reader seam): a
+        # claim contradicting its own range/close/percentile
+        # (eq 0.99 in discount, 99th percentile compressed)
+        # is re-derived, never minted.
+        _r_hi, _r_lo = _range_pair
+        if _exact_price(_r_hi) and _exact_price(_r_lo) \
+                and _r_hi > _r_lo and _exact_price(close):
+            eq = min(1.0, max(0.0,
+                              (close - _r_lo) / (_r_hi - _r_lo)))
+        else:
+            eq = _unit(get("eq_position"), 0.0, 1.0, 0.5)
+        put("eq_position", eq)
+        put("zone", "premium" if eq > 0.62
+            else "discount" if eq < 0.38 else "equilibrium")
+        atr_pct = _unit(get("atr_percentile"), 0.0, 100.0, 50.0)
+        put("atr_percentile", atr_pct)
+        put("vol_regime", "compressed" if atr_pct < 30
+            else "expanded" if atr_pct > 72 else "normal")
         session = _enum(get("session"),
                         ("asia", "london", "overlap",
                          "newyork", "off"), "off")
-        put("session", session)
         # Killzones live in asia/london (London KZ, incl. DST
         # gap weeks) and overlap (NY KZ); off/newyork plus a
-        # killzone flag is a forged clock.
-        put("killzone", _plain_bool(get("killzone"))
-            and session not in ("off", "newyork"))
+        # killzone flag is a forged clock.  A real timestamp
+        # outranks both claims.
+        killzone = _plain_bool(get("killzone")) \
+            and session not in ("off", "newyork")
+        _clock = _session_clock(_ts)
+        if _clock is not None:
+            session, killzone = _clock
+        put("session", session)
+        put("killzone", killzone)
+        put("features", _clean_features(get("features")))
         put("momentum", _signed(get("momentum")))
         put("body_ratio", _signed(get("body_ratio")))
         put("bull_disp_3", _magnitude(get("bull_disp_3")))
@@ -1356,76 +1592,51 @@ class MarketState:
 
     def _nearest_zone(self, items, direction, kind):
         """Nearest ACTIVE zone in ``direction``; mitigated zones
-        and junk entries (missing/boom/bool/non-finite bounds,
-        missing mitigation state) are absent, never a match or
-        a crash.  Direction/close/bounds are canonicalized
-        once: a lying EvilInt(999) == 1 or a huge-int close
-        must not fabricate a match or overflow.  A zone created
-        after this state (future lookahead), with off-scale
-        bounds, or an OB candle after its creation is absent.
-        Non-plain zones materialize as validated plain objects:
-        a TOCTOU property cannot rewrite the returned zone.
-        An exact plain honest zone keeps identity."""
-        import math
-        import numbers
-
-        def _int(v):
-            if isinstance(v, bool) \
-                    or not isinstance(v, numbers.Integral):
-                return None
-            try:
-                return int.__int__(v) if isinstance(v, int) \
-                    else int(v)
-            except Exception:  # noqa: BLE001
-                return None
+        and junk entries are absent, never a match or a crash.
+        Only real FairValueGap/OrderBlock stored slots speak:
+        a duck-typed namespace or a subclass property claim
+        (callback appending a nearer zone mid-scan) cannot
+        mint a zone.  The scan snapshots and caps the list
+        first.  An exact plain honest zone keeps identity;
+        anything else materializes as a validated plain zone."""
+        cls = FairValueGap if kind == "fvg" else OrderBlock
 
         def _float(v):
-            if isinstance(v, bool):
-                return None
-            if not isinstance(v, numbers.Real):
-                fv = _plain_float(v)  # Decimal dress, stored ratio
-                return fv if fv is not None \
-                    and 1e-12 <= fv <= 1e12 else None
-            try:
-                fv = float(int.__int__(v)) if isinstance(v, int) \
-                    else float(v)
-            except Exception:  # noqa: BLE001
-                return None
-            return fv if math.isfinite(fv) \
+            fv = _plain_float(v)
+            return fv if fv is not None \
                 and 1e-12 <= fv <= 1e12 else None
 
-        direction = _int(direction)
-        # Stored slots win over subclass property claims.
+        direction = _plain_int(direction)
         close = _float(_stored(self, MarketState, "close"))
-        index = _int(_stored(self, MarketState, "index"))
+        index = _plain_int(_stored(self, MarketState, "index"))
         if direction not in (1, -1) or close is None \
                 or index is None or index < 0:
             return None
-        if type(items) not in (list, tuple):
-            if not isinstance(items, (list, tuple)):
-                return None
-            try:
-                # Stored zones win: a subclass __iter__ claiming
-                # other zones (or never ending) is ignored.
-                seq = list.__iter__(items) \
-                    if isinstance(items, list) \
-                    else tuple.__iter__(items)
-                items = list(seq)
-            except Exception:  # noqa: BLE001
-                return None
+        if not isinstance(items, (list, tuple)):
+            return None
+        try:
+            seq = list.__iter__(items) \
+                if isinstance(items, list) \
+                else tuple.__iter__(items)
+            snapshot = []
+            for _n, _item in enumerate(seq):
+                if _n >= 512:
+                    break
+                snapshot.append(_item)
+        except Exception:  # noqa: BLE001
+            return None
         best = None
         best_dist = float("inf")
-        for g in items:
-            try:
-                d = _int(getattr(g, "direction", None))
-                mitigated = getattr(g, "mitigated_at", "junk")
-                top = _float(getattr(g, "top", None))
-                bottom = _float(getattr(g, "bottom", None))
-                created = _int(getattr(g, "created_at", None))
-                candle = _int(getattr(g, "candle_index", None)) \
-                    if kind == "ob" else None
-            except Exception:  # noqa: BLE001, S112
+        for g in snapshot:
+            if not isinstance(g, cls):
                 continue
+            d = _plain_int(_stored(g, cls, "direction"))
+            mitigated = _stored(g, cls, "mitigated_at")
+            top = _float(_stored(g, cls, "top"))
+            bottom = _float(_stored(g, cls, "bottom"))
+            created = _plain_int(_stored(g, cls, "created_at"))
+            candle = _plain_int(_stored(g, cls, "candle_index")) \
+                if kind == "ob" else None
             if d != direction or mitigated is not None \
                     or top is None or bottom is None or top < bottom \
                     or not _near_close(top, close) \
@@ -1444,16 +1655,14 @@ class MarketState:
             else:
                 dist = 0.0
             if dist < best_dist:
-                # Exact plain honest zone: identity.  Anything
-                # else: validated plain materialization.
-                exact = (type(g) is FairValueGap and kind == "fvg") \
-                    or (type(g) is OrderBlock and kind == "ob")
-                if exact and type(g.top) is float \
-                        and type(g.bottom) is float \
-                        and type(g.direction) is int \
-                        and type(g.created_at) is int \
-                        and (kind == "fvg"
-                             or type(g.candle_index) is int):
+                exact = type(g) is cls \
+                    and type(_stored(g, cls, "top")) is float \
+                    and type(_stored(g, cls, "bottom")) is float \
+                    and type(_stored(g, cls, "direction")) is int \
+                    and type(_stored(g, cls, "created_at")) is int \
+                    and (kind == "fvg" or type(
+                        _stored(g, cls, "candle_index")) is int)
+                if exact:
                     best = g
                 elif kind == "ob":
                     best = OrderBlock(top, bottom, direction,

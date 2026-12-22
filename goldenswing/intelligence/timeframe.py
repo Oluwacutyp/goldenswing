@@ -45,6 +45,7 @@ from .data import (
     safe_text,
     sound_bars,
     symbol_scale_ok,
+    tape_coherent,
     to_utc,
 )
 
@@ -649,12 +650,17 @@ def get_timeframe_snapshot(
     # (M5 at :03, 1-minute bars filed as M5): a gap read,
     # never ok.
     defects = grid_defects(frame, timeframe)
-    _closes = frame["close"].tolist()
-    # Any foreign-scale close (an FX tail on a gold frame)
-    # poisons the read; the median alone dressed it ok
-    # while last_close printed 1.08 (reader11c).
-    foreign = any(not symbol_scale_ok(symbol, c)
-                  for c in _closes)
+    # Any foreign-scale print (an FX tail, or a foreign
+    # high/low/open beside gold closes) poisons the read;
+    # the median alone dressed it ok while last_close
+    # printed 1.08 (reader11c), and close-only checks let a
+    # BTC-scale high mint ATR 96075 as an ok read, as did a
+    # mid-tape scale splice inside the gold band (reader12c).
+    foreign = any(
+        not symbol_scale_ok(symbol, v)
+        for c in ("open", "high", "low", "close")
+        for v in frame[c].tolist()) \
+        or not tape_coherent(frame, symbol)
     gap = corrupt_recent > 0 or defects > 0 or foreign
     provenance = (f"atr14, pivot-window 3, structure from own swings; "
                   f"bars {len(frame)}, source {SOURCE_BY_TF[timeframe]}"

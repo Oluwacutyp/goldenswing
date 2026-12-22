@@ -54,6 +54,7 @@ from .data import (
     plain_tf,
     sound_bars,
     symbol_scale_ok,
+    tape_coherent,
     to_utc,
 )
 from .setup import copy_setup, validate_setup
@@ -930,6 +931,20 @@ class ChartSpec:
                     "spec candles sparse/omitted for "
                     f"{self.timeframe} (median gap "
                     f"{median_gap:.0f}s)")
+        # One tape, not a splice (reader12c): a candle whose
+        # range spans half its price, or adjacent closes
+        # jumping >50%, is two instruments filed as one
+        # chart — the builder already drops such frames,
+        # direct construction must refuse them too.
+        for _i in range(len(normalized) - 1):
+            prev_c, cur_c = normalized[_i], normalized[_i + 1]
+            if cur_c["close"] > prev_c["close"] * 1.5 \
+                    or cur_c["close"] < prev_c["close"] / 1.5:
+                raise ValueError(
+                    "spec candles splice two price scales")
+        if any(c["high"] > c["low"] * 1.5 for c in normalized):
+            raise ValueError(
+                "spec candle range spans a foreign scale")
         self.candles = normalized
         _closes = sorted(c["close"] for c in normalized)
         _anchor = _closes[len(_closes) // 2] if _closes else None
@@ -1117,8 +1132,12 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
             if v is not None)
     except Exception:  # noqa: BLE001 — junk frame, no scale
         _closes0 = []
-    if _closes0 and not _scale_ok(
-            symbol, _closes0[len(_closes0) // 2]):
+    if _closes0 and (not _scale_ok(
+            symbol, _closes0[len(_closes0) // 2])
+            or any(not symbol_scale_ok(symbol, v)
+                   for c in ("open", "high", "low", "close")
+                   for v in view[c].tolist())
+            or not tape_coherent(view, symbol)):
         # Foreign-scale frame under this symbol: no honest
         # candles to draw, overlays dropped with them, spec
         # stale-flagged below (chart8c).

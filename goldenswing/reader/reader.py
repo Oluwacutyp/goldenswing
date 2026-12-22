@@ -107,8 +107,9 @@ def _canon_int(v):
         # Integral Decimal dress only; stored wins over a
         # lying __int__/__eq__ subclass claim.
         try:
-            if not Decimal.is_finite(v):
-                return None
+            if not Decimal.is_finite(v) \
+                    or abs(Decimal.adjusted(v)) > 30:
+                return None  # huge exponent: no giant int
             iv = Decimal.__int__(v)
             return iv if Decimal.__eq__(v, Decimal(iv)) else None
         except Exception:  # noqa: BLE001
@@ -1062,7 +1063,19 @@ class MarketReader:
                     if not _s.isascii() \
                             or not _STRING_CLOCK.match(_s):
                         return []
-                    _aware = bool(_OFFSET_CLOCK.search(_s))
+                    _off = _OFFSET_CLOCK.search(_s)
+                    if _off and _off.group(1)[0] in "+-":
+                        _dig = _off.group(1)[1:].replace(":", "")
+                        _oh, _om = int(_dig[:2]), int(_dig[2:])
+                        # No real zone sits past +14/-12 or
+                        # carries 60+ offset minutes: pandas
+                        # normalized +13:60 into a fabricated
+                        # clock (reader-12a).
+                        if _om >= 60 or _oh * 60 + _om > (
+                                14 * 60 if _off.group(1)[0] == "+"
+                                else 12 * 60):
+                            return []
+                    _aware = bool(_off)
                     _aware_seen = _aware_seen or _aware
                     _naive_seen = _naive_seen or not _aware
                     _canon.append(_s)
@@ -1603,6 +1616,21 @@ class MarketReader:
                 or (bar_day.tz is not None
                     and not _trusted_tz(bar_day.tz)):
             return {}
+        if isinstance(df.index, pd.DatetimeIndex):
+            # Day keys must belong to the bars' own clock: a
+            # foreign (2030) key sequence over 2026 bars minted
+            # daily bias under invented days (reader-12a).
+            # Trading-day keys sit within ~a day of the bar.
+            try:
+                _bd = bar_day.tz_convert("UTC") \
+                    if bar_day.tz is not None else bar_day
+                _ix = df.index.tz_convert("UTC") \
+                    if df.index.tz is not None else df.index
+                if (np.abs(_bd.asi8 - _ix.asi8)
+                        > 2 * 86_400_000_000_000).any():
+                    return {}
+            except Exception:  # noqa: BLE001
+                return {}
         # Header identity + position extraction, as read()
         # (reader-9a): respelled duplicates are ambiguous.
         _positions = _header_positions(df.columns) \
@@ -1641,9 +1669,21 @@ class MarketReader:
         # writable arrays, so the Copy-on-Write read-only
         # to_numpy trap (owner live 2026-12-17) cannot bite;
         # input columns are never mutated.
-        _h = df["high"].to_numpy(dtype=float)
-        _l = df["low"].to_numpy(dtype=float)
-        _c = df["close"].to_numpy(dtype=float)
+        _h = df["high"].to_numpy(dtype=float).copy()
+        _l = df["low"].to_numpy(dtype=float).copy()
+        _c = df["close"].to_numpy(dtype=float).copy()
+        _o = df["open"].to_numpy(dtype=float)
+        # Full-bar geometry (reader-12a): an open/close outside
+        # [low, high] is a corrupt bar; it must not aggregate
+        # into a daily swing/bias from its surviving columns.
+        _bad_bar = ~(np.isfinite(_o) & np.isfinite(_h)
+                     & np.isfinite(_l) & np.isfinite(_c)
+                     & (_l <= _o) & (_o <= _h)
+                     & (_l <= _c) & (_c <= _h))
+        if _bad_bar.any():
+            _h[_bad_bar] = np.nan
+            _l[_bad_bar] = np.nan
+            _c[_bad_bar] = np.nan
         _keys = bar_day.asi8
         _starts = np.flatnonzero(np.concatenate(
             ([True], _keys[1:] != _keys[:-1])))
@@ -1883,8 +1923,17 @@ class MarketReader:
             except Exception:  # noqa: BLE001
                 return None
         t = _canon_t(t)
+        try:
+            _ev_idx = _canon_int(getattr(event, "index", None))
+            _ev_level = _price_fin(getattr(event, "level", None))
+        except Exception:  # noqa: BLE001
+            return None
+        # The event must be THIS bar's break at a real level
+        # (reader-12a): an old/foreign-scale event minted an
+        # OB from a leg it never broke.
         if d not in (1, -1) or kind not in ("BOS", "CHOCH") \
-                or t is None or t < 0:
+                or t is None or t < 0 or _ev_idx != t \
+                or _ev_level is None:
             return None
         # perf17: an exact float64 1-D array is read in place
         # (this function never mutates its arrays; _float_array
@@ -1965,6 +2014,9 @@ class MarketReader:
                     and top <= _ABS_PRICE_MAX
                     and top >= max(open_[j], close[j])
                     and bottom <= min(open_[j], close[j])):
+                continue
+            if not (_near_ref(top, _ev_level)
+                    and _near_ref(bottom, _ev_level)):
                 continue
             if d == 1 and close[j] < open_[j]:
                 return OrderBlock(top=top, bottom=bottom,
@@ -2114,6 +2166,8 @@ class MarketReader:
             body = body or 0.0
         else:
             body = _ratio(body)
+        _bull_fin = _fin(bull_disp) is not None
+        _bear_fin = _fin(bear_disp) is not None
         if type(bull_disp) is float:
             bull_disp = max(0.0, min(1e6, bull_disp)) \
                 if math.isfinite(bull_disp) else 0.0
@@ -2124,6 +2178,13 @@ class MarketReader:
                 if math.isfinite(bear_disp) else 0.0
         else:
             bear_disp = max(0.0, _ratio(bear_disp))
+        # Displacement is the 3-bar max including this bar: a
+        # body stronger than its own displacement window is
+        # dissenting evidence (reader-12a).
+        if _bull_fin:
+            bull_disp = max(bull_disp, body)
+        if _bear_fin:
+            bear_disp = max(bear_disp, -body)
         if type(sess_hi) is float:
             sess_hi_f = sess_hi if _ABS_PRICE_MIN <= sess_hi \
                 <= _ABS_PRICE_MAX else None
@@ -2695,10 +2756,16 @@ class MarketReader:
                     if math.isfinite(momentum) else 0.0) or 0.0
         body = (max(-1e6, min(1e6, body))
                 if math.isfinite(body) else 0.0) or 0.0
+        _bull_fin = math.isfinite(bull_disp)
+        _bear_fin = math.isfinite(bear_disp)
         bull_disp = max(0.0, min(1e6, bull_disp)) \
-            if math.isfinite(bull_disp) else 0.0
+            if _bull_fin else 0.0
         bear_disp = max(0.0, min(1e6, bear_disp)) \
-            if math.isfinite(bear_disp) else 0.0
+            if _bear_fin else 0.0
+        if _bull_fin:
+            bull_disp = max(bull_disp, body)
+        if _bear_fin:
+            bear_disp = max(bear_disp, -body)
         _shi = sess_hi if _ABS_PRICE_MIN <= sess_hi \
             <= _ABS_PRICE_MAX else None
         _slo = sess_lo if _ABS_PRICE_MIN <= sess_lo \

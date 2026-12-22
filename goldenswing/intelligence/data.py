@@ -203,19 +203,41 @@ _SECRET_KEYS = (
     # keys, AWS secret-access-key and pwd/otp leaked plainly.
     "account key", "shared access key", "secret access key",
     "api token", "session token", "connection string",
-    "pwd", "otp")
+    "pwd", "otp",
+    # Synonym/plain-English credential keys (reader12c):
+    # seed/pin/recovery/otp-code dress leaked plainly while
+    # the chart scrub already knew these words.
+    "seed words", "mnemonic phrase", "wallet seed", "seed",
+    "pin code", "pin", "recovery code", "recovery key",
+    "recovery phrase", "recovery", "backup code",
+    "one time code", "one time pin", "verification code",
+    "security code", "access code", "login code",
+    "reset code", "auth code", "2fa code", "totp",
+    "otp code", "sessionid", "webhook url", "webhook")
 _SECRET_SEP = (r"(?:\s*[:=;|>]\s*|\uff1a\s*"
                r"|%(?:25)*3[da]"
                r"|&#0*(?:61|58);|&#x0*3[da];|&equals;|&colon;"
+               # Double-entity dress (reader12c):
+               # "token&amp;#61;<v>" decodes twice to "=".
+               r"|&(?:amp;)+#0*(?:61|58);"
+               r"|&(?:amp;)+(?:equals|colon);"
                r"|\t+|\s*\n\s*|\s+(?:is|was)\s+"
+               r"|\s+(?:is|was)\s*[:=]\s*"
+               # Plain-English dress (reader12c): "token
+               # value is <v>", "the password for the
+               # account is <v>", "password -- <v>".
+               r"|\s+value\s*(?:is|was|[:=])\s*"
+               r"|\s+for\s+(?:the\s+|my\s+|your\s+|this\s+)?"
+               r"[A-Za-z0-9_-]+\s+(?:is|was)\s+"
+               r"|\s+--\s+"
                r"|\s+[-\u2013\u2014]\s+|\s*->\s*)")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
-    r"([\"']?(?:"
+    r"((?:\\?[\"'])?(?:"
     + "|".join(_flex_key(k) for k in _SECRET_KEYS)
-    + r")s?[\"']?" + _SECRET_SEP
+    + r")s?(?:\\?[\"'])?" + _SECRET_SEP
     + r"(?:basic|bearer|token)?\s*)"
-    + r"(?:\"[^\"]*\"|'[^']*'|[\"']?[^\s\"',}]+)"
+    + r"(?:\\?\"[^\"]*\\?\"|'[^']*'|[\"']?[^\s\"',}]+)"
     r"|(?<![A-Za-z0-9_])(" + _flex_key("bearer")
     + r"(?:\s*[:=]\s*|\s+))[A-Za-z0-9._~+/=-]{4,}"
     r"|(-----BEGIN [A-Z ]*PRIVATE KEY-----)"
@@ -247,6 +269,13 @@ _SECRET_TEXT_RE = re.compile(
     r"|(?<![A-Za-z0-9_])([\"']?(?:"
     + "|".join(_flex_key(k) for k in _SECRET_KEYS)
     + r")s?[\"']?\s*[,/\\(_]\s*)[^\s\"',}]{8,}"
+    # Bare-space dress (reader12c): "token <v>" / "here is
+    # the token <v>" with a credential-length mixed value;
+    # the length+digit floor keeps honest prose intact.
+    r"|(?<![A-Za-z0-9_])((?:\\?[\"'])?(?:"
+    + "|".join(_flex_key(k) for k in _SECRET_KEYS)
+    + r")s?(?:\\?[\"'])?\s+)"
+    + r"(?=[^\s]*\d)(?=[^\s]*[A-Za-z])[^\s\"',}]{16,}"
     # URL-embedded credentials and webhook URLs carry the
     # secret in the address itself (reader11c).
     r"|\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s]+"
@@ -548,7 +577,73 @@ def symbol_scale_ok(symbol, price) -> bool:
         return 5.0 <= price <= 300.0
     if up.startswith(("US30", "DJ30", "NAS100", "USTEC")):
         return 5000.0 <= price <= 200000.0
+    # Gold-scale prices under a metal-ETF / index-ETF / altcoin
+    # symbol are another series (reader12c): GLD trades near a
+    # tenth of an ounce, IAU near a hundredth, SPY/QQQ in the
+    # hundreds, SOL/XRP/ADA/DOGE far below gold.
+    if up.startswith("GLD"):
+        return 20.0 <= price <= 3000.0
+    if up.startswith("IAU"):
+        return 5.0 <= price <= 600.0
+    if up.startswith(("SLV", "USO")):
+        return 2.0 <= price <= 500.0
+    if up.startswith(("SPY", "IWM")):
+        return 20.0 <= price <= 2000.0
+    if up.startswith(("QQQ", "DIA")):
+        return 50.0 <= price <= 3000.0
+    if up.startswith(("SOL", "LTC")):
+        return 1.0 <= price <= 2000.0
+    if up.startswith(("XRP", "ADA")):
+        return 0.01 <= price <= 50.0
+    if up.startswith("DOGE"):
+        return 0.001 <= price <= 20.0
     return True
+
+
+def tape_coherent(frame, symbol="XAUUSD") -> bool:
+    """One tape, not a splice: no bar whose range spans more
+    than half its price and no adjacent close jumping more
+    than 50% (reader12c).  A foreign extreme (high at BTC
+    scale, low at FX scale, closes gold) or a mid-tape scale
+    splice inside the gold band (390 -> 3900, 1950 -> 3900)
+    passed every close-scale check and minted ATR/structure/
+    contracting reads from two instruments.  Gold/FX/oil/
+    index/ETF tapes never move 50% in one bar at any slice
+    clock; crypto/unknown families are not judged here.
+    Junk/empty frames are coherent (absence is judged by the
+    caller's own gates)."""
+    if not isinstance(symbol, str):
+        return True
+    up = re.sub(r"[^A-Z0-9]", "", plain_str(symbol).upper())
+    judged = up.startswith((
+        "XAU", "GOLD", "GC", "XAG", "GLD", "IAU", "SLV",
+        "SPY", "QQQ", "IWM", "DIA", "USOIL", "XTI", "WTI",
+        "BRENT", "UKOIL", "US30", "DJ30", "NAS100", "USTEC",
+        *_MAJOR_FX)) or up.endswith("JPY")
+    if not judged or not isinstance(frame, pd.DataFrame) \
+            or not len(frame) \
+            or not {"open", "high", "low", "close"} <= {
+                plain_str(c) for c in frame.columns
+                if isinstance(c, str)}:
+        return True
+    try:
+        cols = {c: frame[c].to_numpy(dtype="float64")
+                for c in ("open", "high", "low", "close")}
+    except Exception:  # noqa: BLE001 - junk judged elsewhere
+        return True
+    lo = np.minimum(np.minimum(cols["open"], cols["close"]),
+                    cols["low"])
+    hi = np.maximum(np.maximum(cols["open"], cols["close"]),
+                    cols["high"])
+    if not (np.isfinite(lo).all() and np.isfinite(hi).all()
+            and (lo > 0).all()):
+        return True  # sound_bars owns corrupt-bar absence
+    if bool((hi > lo * 1.5).any()):
+        return False
+    closes = cols["close"]
+    return not (len(closes) > 1 and bool(
+        ((closes[1:] > closes[:-1] * 1.5)
+         | (closes[1:] < closes[:-1] / 1.5)).any()))
 
 
 def finite_number(v) -> float | None:

@@ -396,9 +396,21 @@ def explain_relationships(
 
     def _copied(a_tf, a, b_tf, b):
         tol = min(TF_MINUTES[a_tf], TF_MINUTES[b_tf]) * 60
-        for name in ("swings", "levels"):
-            left = list(getattr(a, name))
-            right = list(getattr(b, name))
+        # Swings copied as levels (high->resistance,
+        # low->support) are the same pivots wearing the
+        # other list's kinds (reader12c): compare the
+        # kind-mapped lists across names too.
+        _kind_map = {"high": "resistance", "low": "support",
+                     "resistance": "high", "support": "low"}
+        pairs = [("swings", "swings"), ("levels", "levels"),
+                 ("swings", "levels"), ("levels", "swings")]
+        for name_a, name_b in pairs:
+            left = list(getattr(a, name_a))
+            right = [{**i, "kind": _kind_map.get(
+                i["kind"], i["kind"])}
+                for i in getattr(b, name_b)] \
+                if name_a != name_b else list(
+                    getattr(b, name_b))
             if not left or not right:
                 continue
             exact = sorted(

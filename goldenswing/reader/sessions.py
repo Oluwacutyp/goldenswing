@@ -149,9 +149,17 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
                 return names, kzs
         # Vectorised hour buckets (perf3): session_of's exact
         # UTC-hour partition; NaT is absent ("off", False).
-        import numpy as np
-
         idx = index
+        from datetime import timezone as _tz
+        from zoneinfo import ZoneInfo as _ZI
+
+        if idx.tz is not None and not (
+                type(idx.tz) is _tz or type(idx.tz) is _ZI
+                or _real_tzlib(idx.tz)):
+            # Forged zone: vector conversion trusted its lying
+            # offset (23:00 read as asia); scalar absent.
+            return [session_of(ts)[0] for ts in index], \
+                [session_of(ts)[1] for ts in index]
         if idx.tz is not None:
             from datetime import timezone
 
@@ -172,7 +180,30 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
             | ((hours >= 12) & (hours < 15))
         kz = kz & ~nat
         return names_arr.tolist(), kz.tolist()
-    if isinstance(index, (list, tuple)):
+    stored_items = None
+    if isinstance(index, pd.Series):
+        # Stored stamps win over a lying subclass __iter__.
+        try:
+            if type(index) is not pd.Series:
+                mgr = object.__getattribute__(index, "_mgr")
+                index = pd.Series._from_mgr(mgr, axes=mgr.axes)
+            stored_items = pd.Series.tolist(index) \
+                if len(index) <= 1_000_000 else []
+        except Exception:  # noqa: BLE001
+            stored_items = []
+    elif isinstance(index, pd.Index):
+        stored_items = pd.Index.tolist(index) \
+            if len(index) <= 1_000_000 else []
+    elif isinstance(index, np.ndarray):
+        if index.ndim != 1 or len(index) > 1_000_000:
+            stored_items = []
+        elif isinstance(index, np.ma.MaskedArray):
+            stored_items = np.ma.MaskedArray.tolist(index)
+        else:
+            stored_items = np.ndarray.tolist(index)
+    if stored_items is not None:
+        iterator = iter(stored_items)
+    elif isinstance(index, (list, tuple)):
         seq = list.__iter__(index) if isinstance(index, list) \
             else tuple.__iter__(index)
         iterator = iter(seq)

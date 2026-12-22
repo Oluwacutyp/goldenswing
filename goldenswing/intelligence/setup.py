@@ -27,10 +27,18 @@ from .data import (
     plain_dict,
     plain_list,
     plain_str,
+    redact_secrets,
     safe_text,
     to_utc,
 )
 from .roles import TimeframeRoleMap
+
+
+def _redact_text(v):
+    # Both redactors: the chart one and data's synonym/
+    # plain-English one (reader12c seed/pin/recovery dress
+    # rode setup identity/history reasons verbatim).
+    return redact_secret_text(redact_secrets(v))
 
 LIFECYCLE = (
     "observed", "formed", "refined", "armed", "triggered", "candidate",
@@ -120,7 +128,7 @@ def validate_setup(setup) -> None:
         # is not qm_m5); a secret-shaped identity is forgery
         # past construction, which redacts at storage.
         if v is None or not v.strip() or v != v.strip() \
-                or redact_secret_text(v) != v \
+                or _redact_text(v) != v \
                 or safe_text(v, 128) is None \
                 or not v.isascii():
             # Homoglyph identity (Cyrillic м in qm_m5) renders
@@ -162,7 +170,7 @@ def validate_setup(setup) -> None:
         if h["state"] not in LIFECYCLE or h["reason"] is None \
                 or not h["reason"].strip() \
                 or safe_text(h["reason"], 1024) is None \
-                or redact_secret_text(h["reason"]) != h["reason"]:
+                or _redact_text(h["reason"]) != h["reason"]:
             # A secret/markdown history reason forged past
             # construction (which redacts at storage) must not
             # validate as an auditable lifecycle record.
@@ -231,7 +239,7 @@ class Setup:
                 # Redact at storage like thesis/reason: the
                 # attribute itself must not carry a secret to
                 # every consumer that prints it directly.
-                setattr(self, name, redact_secret_text(plain))
+                setattr(self, name, _redact_text(plain))
         raw_history = plain_list(self.history)
         if raw_history is None:
             raise ValueError("setup history must be a list")
@@ -240,7 +248,7 @@ class Setup:
         # rewrite the setup's auditable lifecycle.
         self.history = [
             ({"state": plain_str(h.get("state")), "ts": h.get("ts"),
-              "reason": redact_secret_text(
+              "reason": _redact_text(
                   clean_text(h.get("reason"), 1024) or "") or None}
              if (h := plain_dict(raw)) is not None else raw)
             for raw in raw_history]
@@ -273,7 +281,7 @@ class Setup:
             raise ValueError(f"unknown lifecycle state {new_state!r}")
         reason = clean_text(reason, 1024)
         if reason is not None:
-            reason = redact_secret_text(reason)
+            reason = _redact_text(reason)
         if reason is None or not reason.strip() \
                 or safe_text(reason, 1024) is None:
             raise ValueError(
@@ -311,12 +319,12 @@ class Setup:
         # history reason must not ride bundle JSON).
         snap = copy_setup(self)
         role = snap.role_map.as_dict()
-        role["expected_horizon"] = redact_secret_text(
+        role["expected_horizon"] = _redact_text(
             role["expected_horizon"])
         return {
-            "setup_id": redact_secret_text(snap.setup_id),
-            "playbook": redact_secret_text(snap.playbook),
-            "playbook_version": redact_secret_text(
+            "setup_id": _redact_text(snap.setup_id),
+            "playbook": _redact_text(snap.playbook),
+            "playbook_version": _redact_text(
                 snap.playbook_version),
             "direction": snap.direction,
             "entry": snap.entry,
@@ -329,7 +337,7 @@ class Setup:
                 {"state": h["state"],
                  "ts": h["ts"] if isinstance(h["ts"], str)
                  else to_utc(h["ts"]).isoformat(),
-                 "reason": redact_secret_text(h["reason"])}
+                 "reason": _redact_text(h["reason"])}
                 for h in snap.history],
         }
 
@@ -344,7 +352,7 @@ def copy_setup(setup) -> Setup:
         {"state": plain_str(h["state"]),
          "ts": h["ts"] if isinstance(h["ts"], str)
          else to_utc(h["ts"]).isoformat(),
-         "reason": redact_secret_text(
+         "reason": _redact_text(
              clean_text(h["reason"], 1024) or "")}
         for h in (plain_dict(x) for x in plain_list(setup.history))]
     snap = Setup(

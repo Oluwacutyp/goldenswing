@@ -37,12 +37,42 @@ _CONFUSABLES = str.maketrans({
     "\u207f": "n", "\u1d52": "o", "\u02e2": "s",
     "\u1d49": "e", "\u1da9": "c", "\u0259": "e",
     "\u0275": "o", "\u014b": "n", "\u01a5": "p",
-    "\u03f1": "p", "\u0269": "i", "\u0196": "i"})
+    "\u03f1": "p", "\u0269": "i", "\u0196": "i",
+    # Cherokee lookalikes (reader-12a).
+    "\u13df": "c", "\u13de": "l", "\u13be": "o",
+    "\u13da": "s", "\u13ac": "e"})
 _SYMBOL_LEET = {"$": "s", "@": "a", "!": "i", "+": "t",
                 "\u00a2": "c", "\u20ac": "e", "|": "li"}
 _LEET = {"0": "o", "1": "li", "3": "e", "4": "a", "5": "s",
          "6": "g", "7": "t", "8": "b", "9": "g"}
 _OHLC = ("open", "high", "low", "close")
+# Plain-English / wrapper twins (reader-12a): a "closing",
+# "close price", "hi" or "close/USD" column beside the honest
+# one is a second voice for the same price, as respelled dress.
+_SYNONYMS = {"opening": "open", "closing": "close",
+             "highest": "high", "lowest": "low",
+             "hi": "high", "lo": "low", "last": "close"}
+_CCY = ("usd", "eur", "gbp", "jpy", "xau", "aud", "cad", "chf")
+
+
+def _canon_folded(folded):
+    if folded in _OHLC:
+        return folded
+    if folded in _SYNONYMS:
+        return _SYNONYMS[folded]
+    m = _re.fullmatch(
+        r"(open|high|low|close|opening|closing|highest|lowest)"
+        r"\d+", folded)
+    if m:  # pandas dedup dress: close.1 / close_1 / close2
+        return _SYNONYMS.get(m.group(1), m.group(1))
+    for ccy in _CCY:  # close/USD, USD close wrappers
+        for stem in (folded.removesuffix(ccy),
+                     folded.removeprefix(ccy)):
+            if stem != folded:
+                got = _canon_folded(stem)
+                if got is not None:
+                    return got
+    return None
 _PCT_ENC = _re.compile(r"(?:%[0-9a-fA-F]{2})+")
 _PCT_U_ENC = _re.compile(r"%u([0-9a-fA-F]{4})")
 _BS_ENC = _re.compile(
@@ -60,7 +90,7 @@ def _decode_label(s: str) -> str:
     cover \\U00000063, \\u{63}, \\x{63} and octal \\143."""
     import html as _html
 
-    for _ in range(3):
+    for _ in range(8):  # quadruple+ encoding (reader-12a)
         def _pct(m):
             raw = bytes.fromhex(m.group(0).replace("%", ""))
             try:
@@ -99,18 +129,29 @@ def _fold_variants(name: str):
     folded = folded.replace("()", "o")  # cl()se dress
     folded = "".join(c for c in folded
                      if c.isalnum() or c in _SYMBOL_LEET)
-    if len(folded) not in (3, 4, 5, 6):
-        return [folded]
-    variants = [""]
-    for c in folded:
-        if c in _SYMBOL_LEET:
-            # Leet letter or punctuation dressing: "h!gh"
-            # and "close!" are both respellings.
-            opts = tuple(_SYMBOL_LEET[c]) + ("",)
+    out = []
+    # "lovv" is "low" in vv-dress; i/l are interchangeable
+    # lookalikes ("cIose" reads close).
+    for base in {folded, folded.replace("vv", "w")}:
+        if len(base) not in (3, 4, 5, 6):
+            variants = [base]
         else:
-            opts = _LEET.get(c, c)
-        variants = [v + o for v in variants for o in opts][:128]
-    return variants
+            variants = [""]
+            for c in base:
+                if c in _SYMBOL_LEET:
+                    opts = tuple(_SYMBOL_LEET[c]) + ("",)
+                elif c in "il":
+                    opts = ("i", "l")
+                else:
+                    opts = _LEET.get(c, c)
+                variants = [v + o for v in variants
+                            for o in opts][:128]
+        out.extend(variants)
+        for v in variants + [base]:
+            canon = _canon_folded(v)
+            if canon is not None and canon not in out:
+                out.append(canon)
+    return out
 
 
 def _label_texts(label):
@@ -119,7 +160,7 @@ def _label_texts(label):
         return [str.__str__(label)]
     if isinstance(label, (bytes, bytearray)):
         return [bytes(label).decode("utf-8", "ignore")]
-    if isinstance(label, (tuple, list)):
+    if isinstance(label, (tuple, list, set, frozenset)):
         texts = []
         for part in label:
             texts.extend(_label_texts(part))
@@ -218,7 +259,11 @@ def _price_value(v) -> float:
         elif isinstance(v, np.integer):
             fv = float(np.integer.__int__(v))
         elif isinstance(v, _dec.Decimal):
-            # Stored ratio wins over a lying __float__ claim.
+            # Stored ratio wins over a lying __float__ claim;
+            # a huge exponent must not allocate a giant int.
+            if not _dec.Decimal.is_finite(v) \
+                    or abs(_dec.Decimal.adjusted(v)) > 400:
+                return float("nan")
             num, den = _dec.Decimal.as_integer_ratio(v)
             fv = num / den
         elif isinstance(v, _frac.Fraction):
@@ -499,6 +544,9 @@ def _period(period, default: int) -> int:
             # Decimal is not numbers.Real, so an honest
             # Decimal(14) config silently became the default
             # window.  Stored ratio wins over subclass claims.
+            if not decimal.Decimal.is_finite(period) \
+                    or abs(decimal.Decimal.adjusted(period)) > 18:
+                return default
             num, den = decimal.Decimal.as_integer_ratio(period)
             if den != 1:
                 return default
@@ -704,12 +752,19 @@ def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
     # Full-bar geometry: open/close outside [low, high] (or
     # missing high/low) is a corrupt bar — its body minted
     # -2855 ATRs from an open the bar never contained.
+    # Each present bound judges alone too (reader-12a): a
+    # close above the only high the frame carries is corrupt
+    # even with no low column to complete the geometry.
+    _geom = np.ones(len(body), dtype=bool)
+    if _present(df, "high"):
+        _geom &= (np.isfinite(high) & (high <= 1e12)
+                  & (open_ <= high) & (close <= high))
+    if _present(df, "low"):
+        _geom &= (np.isfinite(low) & (low >= 1e-12)
+                  & (open_ >= low) & (close >= low))
     if _present(df, "high") and _present(df, "low"):
-        _geom = (np.isfinite(high) & np.isfinite(low)
-                 & (high <= 1e12) & (low >= 1e-12) & (high >= low)
-                 & (open_ >= low) & (open_ <= high)
-                 & (close >= low) & (close <= high))
-        body = np.where(_geom, body, np.nan)
+        _geom &= high >= low
+    body = np.where(_geom, body, np.nan)
     a = _float_array(atr_s)
     if len(a) != len(body):
         return np.full(len(body), np.nan)

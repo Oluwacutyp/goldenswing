@@ -75,14 +75,22 @@ from .data import (
     plain_list,
     plain_str,
     plain_tf,
+    redact_secrets,
     safe_text,
     sound_bars,
     symbol_scale_ok,
+    tape_coherent,
     to_utc,
 )
 from .roles import TimeframeRoleMap
 from .setup import Setup, copy_setup
 from .situation import situation_from_slice
+
+
+def _redact_text(v):
+    # Both redactors (reader12c): data's synonym/plain-
+    # English dress rode reasons/theses verbatim.
+    return redact_secret_text(redact_secrets(v))
 
 #: Playbooks whose scan path requires featurized MarketState
 #: objects (``needs_states = True`` on the class) — the migration
@@ -220,8 +228,14 @@ def _frame_health(raw, closed, tf, as_of) -> str | None:
     # honest absence of candidates (reader11c).
     closes = closed["close"].tolist()
     median = sorted(closes)[len(closes) // 2]
-    if not symbol_scale_ok("XAUUSD", median) or \
-            not symbol_scale_ok("XAUUSD", closes[-1]):
+    # Any foreign print, not only median/last close: a
+    # foreign segment or extreme mid-tape (closes gold)
+    # was scanned as gold, as was a scale splice inside
+    # the gold band (reader12c).
+    if any(not symbol_scale_ok("XAUUSD", v)
+           for c in ("open", "high", "low", "close")
+           for v in closed[c].tolist()) \
+            or not tape_coherent(closed, "XAUUSD"):
         return (f"foreign-scale {tf} bars for XAUUSD "
                 f"(median close {median}) — not gold tape")
     defects = grid_defects(closed, tf)
@@ -318,7 +332,7 @@ def _clean_thesis(v) -> str:
     bounded clean text (the bundle Thesis cap), never a
     megabyte/control-bearing string from a candidate object."""
     plain = safe_text(v, 4000, allow_empty=True, multiline=True)
-    return redact_secret_text(plain) if plain is not None else ""
+    return _redact_text(plain) if plain is not None else ""
 
 
 def _clean_reason(v) -> str:
@@ -345,7 +359,7 @@ def _clean_reason(v) -> str:
                      cleaned)
     cleaned = re.sub(r"<https?://[^>]*>", "", cleaned)
     cleaned = re.sub(r"<[a-zA-Z/!][^>]*>", " ", cleaned)
-    cleaned = redact_secret_text(cleaned)
+    cleaned = _redact_text(cleaned)
     if len(cleaned) > 20000:
         cleaned = cleaned[:20000] + "…[truncated]"
     return cleaned
@@ -374,7 +388,7 @@ class PlaybookResult:
         # Redact at storage like setup identity; a homoglyph /
         # markdown name renders as one playbook and compares
         # as another (or injects into record consumers).
-        self.name = redact_secret_text(self.name)
+        self.name = _redact_text(self.name)
         if not self.name.isascii() \
                 or safe_text(self.name, 128) is None:
             raise ValueError(
@@ -455,7 +469,7 @@ class PlaybookResult:
         if safe_text(thesis, 4000, allow_empty=True,
                      multiline=True) is None:
             thesis = ""  # markdown thesis is absent, never live
-        self.thesis = redact_secret_text(thesis)
+        self.thesis = _redact_text(thesis)
         # Per-clock records are validated like the top level: a
         # fabricated evaluated clock (junk setup, invented
         # count/phases) is not a vol record (intel6a).
@@ -580,7 +594,7 @@ class PlaybookResult:
             clean = None
         if clean is not None:
             return {
-                "playbook": redact_secret_text(clean.name),
+                "playbook": _redact_text(clean.name),
                 "status": clean.status,
                 "role_map": (clean.role_map.as_dict()
                              if clean.role_map is not None
@@ -643,7 +657,7 @@ class PlaybookResult:
                 "reason": _clean_reason(rec.get("reason"))}
         name = plain_str(getattr(self, "name", None))
         return {
-            "playbook": redact_secret_text(
+            "playbook": _redact_text(
                 name if name is not None
                 else repr(getattr(self, "name", None))[:128]),
             "status": "error",
@@ -697,27 +711,45 @@ def _distinct_candidates(cands, trig_frame) -> list:
     the same signal facts) repeated is ONE candidate, never
     many earners inflating the count.  Unreadable signals key
     by identity only — they are skipped downstream anyway."""
-    seen = set()
+    seen_ids = set()
+    seen_facts = []
     out = []
     for cand in cands:
-        key = ("id", id(cand))
+        facts = None
         try:
             sig = cand.outcome.signal
             ts = _candidate_ts(cand, trig_frame)
             targets = plain_list(sig.targets) \
                 if sig.targets is not None else []
-            facts = (ts, exact_int(sig.direction, -1, 1),
-                     finite_number(sig.entry_ref),
-                     finite_number(sig.invalidation),
-                     tuple(finite_number(t) for t in targets)
-                     if targets is not None else None)
-            if ts is not None and None not in facts[1:]:
-                key = ("sig", facts)
+            raw = (ts, exact_int(sig.direction, -1, 1),
+                   finite_number(sig.entry_ref),
+                   finite_number(sig.invalidation),
+                   tuple(finite_number(t) for t in targets)
+                   if targets is not None else None)
+            if ts is not None and None not in raw[1:] \
+                    and raw[4] is not None and all(
+                        t is not None for t in raw[4]):
+                facts = raw
         except Exception:  # noqa: BLE001 - identity key stands
-            key = ("id", id(cand))
-        if key in seen:
-            continue
-        seen.add(key)
+            facts = None
+        if facts is None:
+            if id(cand) in seen_ids:
+                continue
+            seen_ids.add(id(cand))
+        else:
+            # Sub-tick twins (entry +0.001) are one
+            # candidate stated twice, never two votes
+            # inflating the count (reader12c).
+            if any(f[0] == facts[0] and f[1] == facts[1]
+                   and abs(f[2] - facts[2]) <= 0.01
+                   and abs(f[3] - facts[3]) <= 0.01
+                   and len(f[4]) == len(facts[4])
+                   and all(abs(a - b) <= 0.01 for a, b
+                           in zip(f[4], facts[4],
+                                  strict=True))
+                   for f in seen_facts):
+                continue
+            seen_facts.append(facts)
         out.append(cand)
     return out
 
@@ -1238,7 +1270,7 @@ def migration_status(results: dict[str, PlaybookResult]) -> dict:
         raw_key = plain_str(name) if isinstance(name, str) \
             else repr(name)
         # A secret-shaped key never rides the record verbatim.
-        key = redact_secret_text(raw_key[:128])
+        key = _redact_text(raw_key[:128])
         status = plain_str(getattr(result, "status", None))
         setup = getattr(result, "setup", None)
         # Honest = a REGISTERED playbook, filed under its exact

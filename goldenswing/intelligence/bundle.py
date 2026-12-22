@@ -56,6 +56,7 @@ from .data import (
     feed_snapshot_id,
     finite_number,
     fold_key,
+    grid_defects,
     is_stale,
     plain_dict,
     plain_list,
@@ -65,6 +66,7 @@ from .data import (
     safe_text,
     sound_bars,
     symbol_scale_ok,
+    tape_coherent,
     to_utc,
 )
 from .relationships import (
@@ -264,7 +266,18 @@ def _clean_record_value(value, depth=0, budget=None):
                         "session", "jwt", "signingkey",
                         "encryptionkey", "masterkey",
                         "seedphrase", "mnemonic", "passphrase",
-                        "csrf", "xsrf")):
+                        "csrf", "xsrf")) \
+                    or folded_key in (
+                        "seed", "pin", "otp", "totp",
+                        "recovery", "recoverycode",
+                        "recoverykey", "recoveryphrase",
+                        "backupcode", "verificationcode",
+                        "securitycode", "accesscode",
+                        "logincode", "resetcode", "authcode",
+                        "seedwords", "walletseed",
+                        "mnemonicphrase", "onetimecode",
+                        "onetimepin", "pincode", "sessionid",
+                        "webhook", "webhookurl"):
                 # Respelled shadow keys and credential keys
                 # (any stem, leet/homoglyph-folded: "t0ken",
                 # "client_secret", "session_id") are a
@@ -503,7 +516,22 @@ class Bundle:
                         or str(df.index.tz) != "UTC" \
                         or len(sound) != len(df) \
                         or set(sound.columns) != set(plain_cols) \
-                        or df.index.max() > as_of:
+                        or df.index.max() > as_of \
+                        or df.index.max() + pd.Timedelta(
+                            minutes=TF_MINUTES[tf]) > as_of \
+                        or grid_defects(df, tf) \
+                        or any(not symbol_scale_ok(
+                            snap["symbol"], v)
+                            for c in ("open", "high", "low",
+                                      "close")
+                            for v in df[c].tolist()) \
+                        or not tape_coherent(
+                            df, snap["symbol"]):
+                    # Forming (opens before as_of, closes
+                    # after), off-grid/sparse, foreign-print
+                    # and scale-spliced frames are lookahead
+                    # or another instrument riding the
+                    # record (reader12c).
                     raise ValueError(
                         f"bundle frame {tf} not sound closed "
                         "bars of its clock")
@@ -515,7 +543,22 @@ class Bundle:
                        if isinstance(df, pd.DataFrame) and len(df)]
         for i, (tf_a, df_a) in enumerate(frame_items):
             for tf_b, df_b in frame_items[i + 1:]:
-                if df_a is df_b or df_a.equals(df_b):
+                aliased = df_a is df_b or df_a.equals(df_b)
+                if not aliased and len(df_a) == len(df_b) \
+                        and df_a.index.equals(df_b.index) \
+                        and set(df_a.columns) == set(
+                            df_b.columns):
+                    # Epsilon-perturbed copy: the same bars
+                    # wearing 1e-9 of noise are one sample
+                    # (reader12c; situation already knew).
+                    try:
+                        aliased = bool((
+                            (df_a.sort_index(axis=1)
+                             - df_b.sort_index(axis=1))
+                            .abs() <= 1e-6).all().all())
+                    except Exception:  # noqa: BLE001
+                        aliased = False
+                if aliased:
                     raise ValueError(
                         f"bundle frames aliased: {tf_a}/{tf_b} "
                         "are one sample")
@@ -601,7 +644,7 @@ class Bundle:
                       "outcome", "page", "r_net"}
         seen_playbooks = set()
         seen_setup_ids = set()
-        seen_geometry = set()
+        seen_geometry = []
         clean_setups = []
         for raw_rec in setups:
             rec = plain_dict(raw_rec)
@@ -748,17 +791,27 @@ class Bundle:
                 # (intel8b aliased agreement); an epsilon
                 # respelling of the prices is the same
                 # geometry (intel9b).
-                geo_key = (rec["direction"],
-                           round(rec["entry"], 6),
-                           round(rec["stop"], 6),
-                           tuple(round(t, 6) for t in
-                                 rec.get("targets", [])),
-                           rec.get("formed_ts"),
-                           str(rec.get("role_map")))
-                if geo_key in seen_geometry:
+                geo = (rec["direction"], rec["entry"],
+                       rec["stop"],
+                       tuple(rec.get("targets", [])),
+                       rec.get("formed_ts"),
+                       str(rec.get("role_map")))
+
+                # Sub-tick respelling (entry +0.001) is the
+                # same geometry stated twice, not a second
+                # evaluated setup (reader12c).
+                if any(g[0] == geo[0]
+                       and abs(g[1] - geo[1]) <= 0.01
+                       and abs(g[2] - geo[2]) <= 0.01
+                       and len(g[3]) == len(geo[3])
+                       and all(abs(a - b) <= 0.01 for a, b
+                               in zip(g[3], geo[3],
+                                      strict=True))
+                       and g[4] == geo[4] and g[5] == geo[5]
+                       for g in seen_geometry):
                     raise ValueError(
                         "bundle setup record aliased geometry")
-                seen_geometry.add(geo_key)
+                seen_geometry.append(geo)
                 if fold_key(rec.get("setup_id") or "") \
                         == fold_key(setup_dict["setup_id"]) \
                         and rec.get("setup_id") is not None \

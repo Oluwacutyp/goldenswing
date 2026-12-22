@@ -415,9 +415,13 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
         # inside a gold replay filled and stopped the setup
         # at -389R while the frame extremes looked gold
         # (reader11c).
-        mixed = len(window) and bool(
-            ((window["close"] < entry / 5)
-             | (window["close"] > entry * 5)).any())
+        # Every print, not only closes: a foreign low/high
+        # beside gold closes filled/stopped/targeted the
+        # setup at fabricated R (reader12c).
+        mixed = len(window) and bool(any(
+            ((window[c] < entry / 5)
+             | (window[c] > entry * 5)).any()
+            for c in ("open", "high", "low", "close")))
         if mixed or hi < entry / 5 or lo > entry * 5:
             raise ValueError(
                 "replay bars are at a foreign scale vs the "
