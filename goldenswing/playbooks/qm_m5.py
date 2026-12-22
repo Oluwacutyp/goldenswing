@@ -488,6 +488,85 @@ def _clamp(x: float) -> float:
     return clamp_finite(x, -1.0, 1.0, 0.0)
 
 
+#: perf22a: QM's own evidence vocabulary + detail templates.
+#: Every name is canonical/clean in the validity organ and
+#: every detail below is a QM literal or numeric f-string —
+#: secret-free, clean, phrase-dissent-free — so the
+#: validating Evidence constructor is the identity on these
+#: fields (pinned field-for-field in test_perf22a).  Minting
+#: directly skips re-proving that per alive setup per bar
+#: (240k constructions / 10k M5 scan); anything outside the
+#: whitelist takes the constructor whole.
+_QM_EVIDENCE_NAMES = frozenset({
+    "age", "level_integrity", "invalidation_breach",
+    "distance_approach", "structure",
+    "opposing_displacement", "rescore"})
+_QM_DETAIL_HEADS = (
+    "close beyond head", "close back beyond QM level",
+    "head/QM structure intact", "neckline ",
+    "bar body vs setup direction",
+    "close beyond QM level before touch",
+    "retracement structure intact", "QM level ",
+    "displacement against retracement",
+    "displacement toward QM level",
+    "bar body vs retracement direction",
+    "bar body vs trade direction", "unrealized ")
+
+
+def _evidence(cls, name, value, detail, force=0.0):
+    if cls.__module__ == "goldenswing.execution.validity" \
+            and cls.__name__ == "Evidence" \
+            and name in _QM_EVIDENCE_NAMES \
+            and type(value) is float \
+            and -1.0 <= value <= 1.0 \
+            and type(force) is float \
+            and -4.0 <= force <= 0.0 \
+            and not (name == "age" and (value or force)) \
+            and type(detail) is str and len(detail) <= 80 \
+            and "=" not in detail \
+            and (detail[0].isdigit()
+                 or detail.startswith(_QM_DETAIL_HEADS)):
+        ev = object.__new__(cls)
+        object.__setattr__(ev, "name", name)
+        object.__setattr__(ev, "value", value)
+        object.__setattr__(ev, "detail", detail)
+        object.__setattr__(ev, "force", force)
+        return ev
+    return cls(name, value, detail, force)
+
+
+def _validity_state(cls, prior, log_odds=None, bars_judged=0):
+    """ValidityState mint for the exact QM shape (perf22a):
+    prior already inside the organ's clamp band, log-odds
+    absent or already inside its cap, bars in range — the
+    constructor's sanitizers are the identity there (the
+    absent-log-odds logit is its exact expression).
+    Anything else takes the constructor whole."""
+    if cls.__module__ == "goldenswing.execution.validity" \
+            and cls.__name__ == "ValidityState" \
+            and type(prior) is float \
+            and 0.05 <= prior <= 0.95 \
+            and (log_odds is None
+                 or (type(log_odds) is float
+                     and math.isfinite(log_odds)
+                     and -3.0 <= log_odds <= 3.0)) \
+            and type(bars_judged) is int \
+            and 0 <= bars_judged <= 10 ** 9:
+        state = object.__new__(cls)
+        object.__setattr__(state, "prior", prior)
+        object.__setattr__(
+            state, "log_odds",
+            math.log(prior / (1.0 - prior))
+            if log_odds is None else log_odds)
+        object.__setattr__(state, "bars_judged", bars_judged)
+        object.__setattr__(state, "last_evidence", [])
+        object.__setattr__(state, "last_movers", [])
+        object.__setattr__(state, "history", [])
+        return state
+    return cls(prior=prior, log_odds=log_odds,
+               bars_judged=bars_judged)
+
+
 def _rejudge_setup(holder, prior: float, evidence: list,
                    weights) -> object:
     """One bar's re-judgment for a pending/broken QM setup.
@@ -495,9 +574,10 @@ def _rejudge_setup(holder, prior: float, evidence: list,
     ``holder`` carries validity_log_odds/validity_bars/movers;
     the verdict's movers are journaled on the holder."""
     _, _, ValidityState, rejudge = _validity()
-    state = ValidityState(prior=prior,
-                          log_odds=holder.validity_log_odds,
-                          bars_judged=holder.validity_bars)
+    state = _validity_state(
+        ValidityState, prior,
+        log_odds=holder.validity_log_odds,
+        bars_judged=holder.validity_bars)
     verdict = rejudge(state, evidence, weights)
     holder.validity_log_odds = float(state.log_odds)
     holder.validity_bars = int(state.bars_judged)
@@ -508,27 +588,27 @@ def _rejudge_setup(holder, prior: float, evidence: list,
 def _pending_evidence(tr: _Triple, o, c, t: int, atr: float) -> list:
     Evidence, _, _, _ = _validity()
     d, close = tr.direction, float(c[t])
-    ev = [Evidence("age", 0.0,
+    ev = [_evidence(Evidence, "age", 0.0,
                    f"{t - tr.p0.index} bars since head "
                    f"(evidence only)")]
     beyond_head = close > tr.head if d == -1 else close < tr.head
     beyond_qm = close > tr.qm_level if d == -1 else close < tr.qm_level
     if beyond_head:
-        ev.append(Evidence("level_integrity", -1.0,
+        ev.append(_evidence(Evidence, "level_integrity", -1.0,
                            "close beyond head — structure dead",
                            force=-4.0))
     elif beyond_qm:
-        ev.append(Evidence("level_integrity", -0.7,
+        ev.append(_evidence(Evidence, "level_integrity", -0.7,
                            "close back beyond QM level"))
     else:
-        ev.append(Evidence("level_integrity", 0.2,
+        ev.append(_evidence(Evidence, "level_integrity", 0.2,
                            "head/QM structure intact"))
     if atr > 0:
         dist_atr = -d * (close - tr.neckline) / atr
-        ev.append(Evidence(
+        ev.append(_evidence(Evidence,
             "distance_approach", _clamp(1.0 - dist_atr / 2.0),
             f"neckline {dist_atr:.2f} ATR away"))
-        ev.append(Evidence(
+        ev.append(_evidence(Evidence,
             "structure",
             _clamp(d * (close - float(o[t])) / atr) * 0.7,
             "bar body vs setup direction"))
@@ -539,35 +619,35 @@ def _broken_evidence(br: _Broken, o, c, t: int, atr: float) -> list:
     Evidence, _, _, _ = _validity()
     tr = br.triple
     d, close = tr.direction, float(c[t])
-    ev = [Evidence("age", 0.0,
+    ev = [_evidence(Evidence, "age", 0.0,
                    f"{t - br.break_index} bars since break "
                    f"(evidence only)")]
     beyond_head = close > tr.head if d == -1 else close < tr.head
     beyond_qm = close > tr.qm_level if d == -1 else close < tr.qm_level
     if beyond_head:
-        ev.append(Evidence("invalidation_breach", -1.0,
+        ev.append(_evidence(Evidence, "invalidation_breach", -1.0,
                            "close beyond head — pattern dead",
                            force=-4.0))
     elif beyond_qm:
-        ev.append(Evidence("level_integrity", -0.8,
+        ev.append(_evidence(Evidence, "level_integrity", -0.8,
                            "close beyond QM level before touch"))
     else:
-        ev.append(Evidence("level_integrity", 0.2,
+        ev.append(_evidence(Evidence, "level_integrity", 0.2,
                            "retracement structure intact"))
     if atr > 0:
         dist_atr = -d * (tr.qm_level - close) / atr
-        ev.append(Evidence(
+        ev.append(_evidence(Evidence,
             "distance_approach", _clamp(1.0 - dist_atr / 2.0),
             f"QM level {dist_atr:.2f} ATR away"))
         against = -d * (close - float(o[t])) / atr
         if against >= 1.0:
-            ev.append(Evidence("opposing_displacement", -0.9,
+            ev.append(_evidence(Evidence, "opposing_displacement", -0.9,
                                "displacement against retracement"))
         elif against <= -1.0:
-            ev.append(Evidence("opposing_displacement", 0.4,
+            ev.append(_evidence(Evidence, "opposing_displacement", 0.4,
                                "displacement toward QM level"))
         else:
-            ev.append(Evidence(
+            ev.append(_evidence(Evidence,
                 "structure", _clamp(-against) * 0.5,
                 "bar body vs retracement direction"))
     return ev
@@ -652,7 +732,7 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
     last = (min(touch.touch_index + touch.max_hold_bars, n - 1)
             if touch.clock_expiry else n - 1)
     Evidence, EvidenceWeights, ValidityState, rejudge = _validity()
-    hold_state = ValidityState(prior=0.62)
+    hold_state = _validity_state(ValidityState, 0.62)
     hold_weights = EvidenceWeights()
     for k in range(touch.touch_index + 1, last + 1):
         # perf20b: scalar finite checks, identical verdict
@@ -713,13 +793,13 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
             # structure.  Conviction collapse exits at the close
             # with the movers as the reason — whenever it happens.
             r_now = d * (c[k] - entry) / touch.risk
-            ev = [Evidence("age", 0.0,
+            ev = [_evidence(Evidence, "age", 0.0,
                            f"{k - touch.touch_index} bars held "
                            f"(evidence only)"),
-                  Evidence("rescore", _clamp(r_now),
+                  _evidence(Evidence, "rescore", _clamp(r_now),
                            f"unrealized {r_now:+.2f}R")]
             if touch.atr > 0:
-                ev.append(Evidence(
+                ev.append(_evidence(Evidence,
                     "structure",
                     _clamp(d * (c[k] - o[k]) / touch.atr) * 0.7,
                     "bar body vs trade direction"))

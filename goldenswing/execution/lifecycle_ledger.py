@@ -133,6 +133,16 @@ _KNOWN_SQ_CACHE: dict = {}
 
 def _known_sq(known):
     """(leet-squash set, exact-spelling set) for known."""
+    # perf22b: the module field tuple is the hot caller;
+    # its verdict was recomputed (21 type checks) per record.
+    if known is globals().get("_KNOWN_FIELDS"):
+        cached = _KNOWN_SQ_CACHE.get(known)
+        if cached is None:
+            cached = (frozenset(_leet_squash(k)
+                                 for k in known),
+                      frozenset(known))
+            _KNOWN_SQ_CACHE[known] = cached
+        return cached
     if type(known) is tuple and all(type(k) is str
                                      for k in known):
         cached = _KNOWN_SQ_CACHE.get(known)
@@ -150,10 +160,17 @@ def _leet_respelled_keys(rec: dict, known) -> bool:
     """A key whose leet-squashed spelling is a known field
     ("r_n3t" beside r_net) is a respelled twin."""
     known_sq, known_set = _known_sq(known)
-    return any(isinstance(k, str)
-               and str.__str__(k) not in known_set
-               and _leet_squash(str.__str__(k)) in known_sq
-               for k in rec)
+    for k in rec:
+        if type(k) is str:
+            if k not in known_set \
+                    and _leet_squash(k) in known_sq:
+                return True
+        elif isinstance(k, str):
+            stored = str.__str__(k)
+            if stored not in known_set \
+                    and _leet_squash(stored) in known_sq:
+                return True
+    return False
 
 
 _SMALL_CAPS = str.maketrans({
@@ -271,9 +288,23 @@ _ECON_SQUASH = frozenset(_leet_squash(_k) for _k in ("rnet", "rmultiple", "netr"
 _IDENTITY_SQUASH = frozenset(_leet_squash(_k) for _k in
                              ("ticket", "alertid",
                               "tradeid", "seq"))
+# perf22b: union was rebuilt per key per record.
+_ALL_SQUASH = _VOICE_SQUASH | _ECON_SQUASH | _IDENTITY_SQUASH
 
 
 def _strip_affixes(squash: str) -> str:
+    # perf22b: key squashes repeat per record; pure memo.
+    if type(squash) is str and len(squash) <= 128:
+        return _strip_affixes_cached(squash)
+    return _strip_affixes_uncached(squash)
+
+
+@functools.lru_cache(maxsize=8192)
+def _strip_affixes_cached(squash: str) -> str:
+    return _strip_affixes_uncached(squash)
+
+
+def _strip_affixes_uncached(squash: str) -> str:
     out = squash
     for _ in range(4):
         stripped = out.rstrip("0123456789")
@@ -294,8 +325,26 @@ def _phrase_polarities(text) -> set:
     if not isinstance(text, str):
         return set()
     stored = str.__str__(text)[:8192]
-    folded = unicodedata.normalize(
-        "NFKC", stored.translate(_SMALL_CAPS))
+    # perf22b: keys/labels repeat per record (538k calls in
+    # the 20k fold profile); pure memo, copy on return so a
+    # caller mutating its set cannot poison the cache.  The
+    # phrase tuples ride the key: a rebind misses, exactly.
+    if len(stored) <= 256:
+        return set(_phrase_polarities_cached(
+            stored, _PHRASE_LOSS, _PHRASE_WIN))
+    return _phrase_polarities_uncached(stored)
+
+
+@functools.lru_cache(maxsize=8192)
+def _phrase_polarities_cached(stored, loss, win):
+    return frozenset(_phrase_polarities_uncached(stored))
+
+
+def _phrase_polarities_uncached(stored) -> set:
+    # NFKC + small-caps translate are identity on ASCII.
+    folded = stored if stored.isascii() else \
+        unicodedata.normalize(
+            "NFKC", stored.translate(_SMALL_CAPS))
     folded = folded.casefold().replace("n't", " not") \
         .replace("’", "'").replace("'", "")
     found = set()
@@ -376,12 +425,8 @@ def _record_dissent(rec: dict) -> bool:
                     phrases.update(_phrase_polarities(key))
                     squash = _leet_squash(str.__str__(key))
                     stripped = _strip_affixes(squash)
-                    if stripped not in (_VOICE_SQUASH
-                                        | _ECON_SQUASH
-                                        | _IDENTITY_SQUASH) \
-                            and stripped[:-1] in (
-                                _VOICE_SQUASH | _ECON_SQUASH
-                                | _IDENTITY_SQUASH):
+                    if stripped not in _ALL_SQUASH \
+                            and stripped[:-1] in _ALL_SQUASH:
                         stripped = stripped[:-1]
                     if value is not None \
                             and squash not in _IDENTITY_SQUASH \

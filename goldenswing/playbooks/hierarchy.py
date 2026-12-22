@@ -378,6 +378,9 @@ _PREP_CACHE_BUDGETS = {
     # perf20b: per-frame spacing verdicts (median of up to
     # 30k diffs, re-run by every earner every close).
     "spacing": 64,
+    # perf22a: _frame_sound verdicts (EMA200 + HA + sound
+    # re-derivation per collector call, cache hits included).
+    "frame_sound": 64,
 }
 
 
@@ -502,7 +505,71 @@ def _end_eq(tf, times, end):
         return None
 
 
+def _frame_sound_key(f, want_tf):
+    """Exact content key for a _frame_sound verdict, or None
+    to judge fresh (perf22a).  Every input the verdict reads
+    rides the key: tf/want_tf, the df whole (index, column
+    names/dtypes/values — aux included, sound_ohlc reads
+    them), raw bytes+dtype+shape of o/h/lo/c/ema200/ha/
+    end_ns, and the end clock.  Only an exact _F earns a
+    key — a subclass property could answer differently per
+    read — and any junk shape computes fresh, never a
+    shared fallback.  A mutation of any input changes the
+    hash and misses, so a forged EMA/HA/df beside a warm
+    verdict still refuses."""
+    if type(f) is not _F or type(want_tf) not in (str, type(None)) \
+            or type(f.tf) is not str:
+        return None
+    try:
+        arrays = [f.o, f.h, f.lo, f.c, f.ema200]
+        ha = f.ha
+        if ha is None:
+            ha_marker = None
+        elif type(ha) in (tuple, list) and len(ha) == 4:
+            ha_marker = 4
+            arrays.extend(ha)
+        else:
+            return None
+        end_ns = f.end_ns
+        if end_ns is not None:
+            arrays.append(end_ns)
+        digest = hashlib.blake2b(digest_size=16)
+        for arr in arrays:
+            if type(arr) is not np.ndarray \
+                    or arr.dtype.kind not in "fiu":
+                return None
+            digest.update(
+                f"{arr.dtype}:{arr.shape}:".encode())
+            digest.update(np.ascontiguousarray(arr).tobytes())
+        df_key = frame_content_key(f.df)
+        end_key = _end_content_key(f.end)
+        if df_key is None or end_key is None:
+            return None
+        # want_tf None and want_tf == tf judge identically
+        # (the label check passes both ways); one entry.
+        return (None if want_tf in (None, f.tf) else want_tf,
+                f.tf, df_key, end_key, ha_marker,
+                end_ns is not None, digest.hexdigest())
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unhashable: fresh
+        return None
+
+
 def _frame_sound(f, want_tf=None) -> bool:
+    # perf22a: the verdict is a pure function of the exact
+    # content keyed above, so a hit is the verdict the full
+    # re-derivation would give — EMA200/HA/sound/spacing
+    # were recomputed on every collector call (~0.1s per
+    # M15 frame), including indicator/candle cache hits.
+    key = _frame_sound_key(f, want_tf)
+    if key is None:
+        return _frame_sound_uncached(f, want_tf)
+    return _cached(("frame_sound", key),
+                   lambda: _frame_sound_uncached(f, want_tf))
+
+
+def _frame_sound_uncached(f, want_tf=None) -> bool:
     """Collector input guard: finite positive possible bars
     that ARE the frame's df bars, on the labelled clock.
     A forged _F whose arrays disagreed with its df minted

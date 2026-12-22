@@ -414,10 +414,16 @@ _AFTER_SPELLED_RE = re.compile(
 _AFTER_ROMAN_RE = re.compile(r"([IVXLCDM]{2,}|[ivxlcdm]{3,})\b")
 
 
-def _claims_before_once(text: str, noun: str):
+def _claims_before_once(text: str, noun: str, spans=None):
     claims = []
-    for m in _noun_re(noun).finditer(text):
-        tail = text[max(0, m.start() - 120):m.start()]
+    # perf22b: noun spans may be precomputed once per
+    # (variant, noun) and shared with the after pass —
+    # same occurrences, same order, same claims.
+    if spans is None:
+        spans = [(m.start(), m.end())
+                 for m in _noun_re(noun).finditer(text)]
+    for start, _end in spans:
+        tail = text[max(0, start - 120):start]
         # Direct claim, then the same claim behind gap
         # adjectives ("31 live playbooks", census9c/10c).
         # The separator is optional: "31playbooks" is glued,
@@ -475,10 +481,13 @@ def _claims_before(text: str, noun: str):
         for variant in _variants(text)))
 
 
-def _claims_after_once(text: str, noun: str):
+def _claims_after_once(text: str, noun: str, spans=None):
     claims = []
-    for m in _noun_re(noun).finditer(text):
-        head = text[m.end():m.end() + 80]
+    if spans is None:
+        spans = [(m.start(), m.end())
+                 for m in _noun_re(noun).finditer(text)]
+    for _start, end in spans:
+        head = text[end:end + 80]
         # Reversed/compound dress (census10c): "playbooks
         # total 31", "playbook count: 31", "playbooks -> 31",
         # "playbooks [31]", "playbooks #31", a bare digit
@@ -547,11 +556,33 @@ def _all_claims(text, noun):
     """Before, after, singular-adjective ("31-playbook
     roster"), singular-after ("playbook count: 31") and
     reversed claims for a plural noun."""
-    claims = _claims_before(text, noun) + _claims_after(
-        text, noun) + _claims_reversed(text, noun)
+    # perf22b: variants and noun occurrences computed once
+    # per noun form and shared by the before/after passes
+    # (five full-text noun scans became two); claim order
+    # and merge dedupe are unchanged.
+    variants = _variants(text)
+    claims = []
+    forms = [noun] + ([noun[:-1]] if noun.endswith("s")
+                      else [])
+    # Original order: plural before, plural after,
+    # reversed, singular before, singular after.
+    per_form = {}
+    for form in forms:
+        before, after = [], []
+        for variant in variants:
+            spans = [(m.start(), m.end()) for m in
+                     _noun_re(form).finditer(variant)]
+            before.append(_claims_before_once(
+                variant, form, spans))
+            after.append(_claims_after_once(
+                variant, form, spans))
+        per_form[form] = (_merge_claims(*before),
+                          _merge_claims(*after))
+    claims += per_form[noun][0] + per_form[noun][1]
+    claims += _claims_reversed(text, noun)
     if noun.endswith("s"):
-        claims += _claims_before(text, noun[:-1])
-        claims += _claims_after(text, noun[:-1])
+        claims += per_form[noun[:-1]][0]
+        claims += per_form[noun[:-1]][1]
     return _merge_claims(claims)
 
 

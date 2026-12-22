@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from operator import attrgetter
+from zoneinfo import ZoneInfo as _ZoneInfo
 
 _POOL_PRICE = attrgetter("price")
 # String clocks must spell a full date AND time (reader-11a):
@@ -186,6 +187,8 @@ from .session_timeframes import _trusted_tz
 from .session_timeframes import tag_sessions as _dst_tag_sessions
 from .session_timeframes import trading_day_keys as _trading_day_keys
 from .state import (
+    _KZ_HOURS,
+    _SESSION_HOURS,
     FairValueGap,
     FlipLevel,
     LiquidityPool,
@@ -879,6 +882,71 @@ class ReaderConfig:
             daily_min_days=_int(_get('daily_min_days'), d.daily_min_days, 0, 100_000),
             flip_max_age=_int(_get('flip_max_age'), d.flip_max_age, 0),
         )
+
+
+def _mint(cls, names, values):
+    """Exact-structure copy without the validating
+    constructor (perf22a): _snapshot_trusted already proved
+    every field exact/sound, so the constructor is the
+    identity on them; the copy still cannot be rewritten
+    by later mutation of the running structure."""
+    obj = object.__new__(cls)
+    for name, value in zip(names, values):
+        object.__setattr__(obj, name, value)
+    return obj
+
+
+_POOL_FIELDS = ("price", "side", "strength", "created_at",
+                "swept_at", "cleared_at")
+_FVG_FIELDS = ("top", "bottom", "direction", "created_at",
+               "mitigated_at")
+_OB_FIELDS = ("top", "bottom", "direction", "created_at",
+              "candle_index", "mitigated_at")
+_FLIP_FIELDS = ("price", "broken_at", "direction",
+                "swing_index", "active")
+
+
+def _pair_ok(hi, lo, close, blo, bhi) -> bool:
+    """Range/session pair as __post_init__'s fast path
+    accepts it: both NaN, or exact hi >= lo near the close
+    (an absent close judges no scale)."""
+    return (math.isnan(hi) and math.isnan(lo)) or (
+        _ABS_PRICE_MIN <= hi <= _ABS_PRICE_MAX
+        and _ABS_PRICE_MIN <= lo <= _ABS_PRICE_MAX
+        and hi >= lo
+        and (not math.isfinite(close)
+             or (blo <= hi <= bhi and blo <= lo <= bhi)))
+
+
+def _session_clock_coherent(ts, session, killzone) -> bool:
+    """state._coherent_claims' session leg, exact (perf22a):
+    the claim must be possible at the timestamp's UTC hour.
+    Only no-clock / naive / fixed-offset / ZoneInfo clocks
+    earn the trusted mint; any other tz constructs normally
+    (its _clean_timestamp verdict is the constructor's)."""
+    if ts is None:
+        return True
+    tz = ts.tzinfo
+    if tz is None or tz is _datetime.timezone.utc or (
+            type(tz) is _ZoneInfo
+            and tz.key in ("UTC", "Etc/UTC")):
+        hour = ts.hour
+    elif type(tz) is _datetime.timezone \
+            or type(tz) is _ZoneInfo:
+        try:
+            plain = _datetime.datetime(
+                ts.year, ts.month, ts.day, ts.hour, ts.minute,
+                ts.second, tzinfo=tz, fold=ts.fold)
+            hour = plain.astimezone(
+                _datetime.timezone.utc).hour
+        except Exception:  # noqa: BLE001 - constructor decides
+            return False
+    else:
+        return False
+    if hour == 0 and ts.minute == 0 and tz is not None:
+        return True  # midnight date-stamp placeholder
+    return hour in _SESSION_HOURS[session] and (
+        not killzone or hour in _KZ_HOURS)
 
 
 class MarketReader:
@@ -2781,12 +2849,23 @@ class MarketReader:
             trend_since = None
         atr_pct = min(100.0, max(0.0, atr_pct)) \
             if math.isfinite(atr_pct) else 50.0
-        above = [LiquidityPool(_x[2].price, _x[2].side,
-                               _x[2].strength, _x[2].created_at)
-                 for _x in heapq.nsmallest(6, _above_c)]
-        below = [LiquidityPool(_x[2].price, _x[2].side,
-                               _x[2].strength, _x[2].created_at)
-                 for _x in heapq.nsmallest(6, _below_c)]
+        # perf22a: small partitions sort faster than
+        # nsmallest; identical stable top-6 either way
+        # (seq breaks every price tie).
+        _top_above = sorted(_above_c)[:6] \
+            if len(_above_c) <= 12 \
+            else heapq.nsmallest(6, _above_c)
+        _top_below = sorted(_below_c)[:6] \
+            if len(_below_c) <= 12 \
+            else heapq.nsmallest(6, _below_c)
+        above = [_mint(LiquidityPool, _POOL_FIELDS,
+                       (_x[2].price, _x[2].side, _x[2].strength,
+                        _x[2].created_at, None, None))
+                 for _x in _top_above]
+        below = [_mint(LiquidityPool, _POOL_FIELDS,
+                       (_x[2].price, _x[2].side, _x[2].strength,
+                        _x[2].created_at, None, None))
+                 for _x in _top_below]
         r_hi = r_lo = None
         if _range is not None:
             _a, _b = _range
@@ -2823,23 +2902,73 @@ class MarketReader:
             "discount" if eq < 0.38 else "equilibrium"
         vol = "compressed" if atr_pct < 30 else \
             "expanded" if atr_pct > 72 else "normal"
+        fvg_out = [_mint(FairValueGap, _FVG_FIELDS,
+                         (_g.top, _g.bottom, _g.direction,
+                          _g.created_at, None))
+                   for _g in reversed(fvgs[-8:])]
+        ob_out = [_mint(OrderBlock, _OB_FIELDS,
+                        (_o.top, _o.bottom, _o.direction,
+                         _o.created_at, _o.candle_index, None))
+                  for _o in reversed(obs[-8:])]
+        flip_out = [_mint(FlipLevel, _FLIP_FIELDS,
+                          (_f.price, _f.broken_at, _f.direction,
+                           _f.swing_index, True))
+                    for _f in flips]
+        bias = 1 if trend == "up" else \
+            -1 if trend == "down" else 0
+        # perf22a trusted mint: everything above already
+        # validated/clamped exactly as MarketState.__post_init__
+        # would (its fast path then re-judged every structure
+        # through _evidence_list/_coherent_claims — half the
+        # read).  Mint directly ONLY where that re-judgment is
+        # provably the identity: coherent session clock (else
+        # the slow path re-derives it), range/session pairs
+        # exact-or-both-NaN with hi >= lo near the close, pool
+        # evidence keys unique across partitions with strength
+        # the bar count allows (else _evidence_list drops or
+        # dissent-cancels a voice), flips inside its 512 cap.
+        # Swing/FVG/OB/flip keys are unique by the gates above
+        # (index/created/broken stamps), events already sound
+        # or absent, scalars clamped into the fast-path bands.
+        # Any miss constructs normally, defenses whole.
+        _pool_keys = set()
+        _pools_ok = len(flips) <= 512
+        if _pools_ok:
+            for _p in above + below:
+                _key = (round(_p.price, 6), _p.created_at)
+                if _key in _pool_keys \
+                        or _p.strength > t + 1:
+                    _pools_ok = False
+                    break
+                _pool_keys.add(_key)
+        if _pools_ok and _pair_ok(r_hi, r_lo, close, _blo, _bhi) \
+                and _pair_ok(sess_hi, sess_lo, close, _blo, _bhi) \
+                and not (killzone
+                         and session in ("off", "newyork")) \
+                and _session_clock_coherent(
+                    ts, session, killzone):
+            return MarketState._trusted(
+                t, ts, close, atr, trend, bias,
+                sh, sl, ev, (t - ev.index) if ev else None,
+                above, below, sw,
+                (t - sw.index) if sw else None,
+                fvg_out, ob_out,
+                r_hi, r_lo, eq, zone, atr_pct, vol,
+                momentum, body, bull_disp, bear_disp,
+                bull_disp_age, bear_disp_age,
+                bull_disp_fvg_age, bear_disp_fvg_age,
+                trend_since, daily_trend, daily_bias,
+                daily_swing_high, daily_swing_low, ema_stack,
+                flip_out, session, killzone, sess_hi, sess_lo)
         return MarketState(
-            t, ts, close, atr, trend,
-            1 if trend == "up" else -1 if trend == "down" else 0,
+            t, ts, close, atr, trend, bias,
             sh, sl, ev, (t - ev.index) if ev else None,
             above, below, sw, (t - sw.index) if sw else None,
-            [FairValueGap(_g.top, _g.bottom, _g.direction,
-                          _g.created_at)
-             for _g in reversed(fvgs[-8:])],
-            [OrderBlock(_o.top, _o.bottom, _o.direction,
-                        _o.created_at, _o.candle_index)
-             for _o in reversed(obs[-8:])],
+            fvg_out, ob_out,
             r_hi, r_lo, eq, zone, atr_pct, vol,
             momentum, body, bull_disp, bear_disp,
             bull_disp_age, bear_disp_age,
             bull_disp_fvg_age, bear_disp_fvg_age, trend_since,
             daily_trend, daily_bias,
             daily_swing_high, daily_swing_low, ema_stack,
-            [FlipLevel(_f.price, _f.broken_at, _f.direction,
-                       _f.swing_index, True) for _f in flips],
-            session, killzone, sess_hi, sess_lo)
+            flip_out, session, killzone, sess_hi, sess_lo)

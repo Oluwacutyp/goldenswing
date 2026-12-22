@@ -544,6 +544,18 @@ _AFFIX_WORDS = ("xauusd", "usd", "xau", "gold", "eur",
 
 
 def _strip_affixes(skeleton: str) -> str:
+    # perf22b: key skeletons repeat per frame; pure memo.
+    if type(skeleton) is str and len(skeleton) <= 128:
+        return _strip_affixes_cached(skeleton)
+    return _strip_affixes_uncached(skeleton)
+
+
+@functools.lru_cache(maxsize=8192)
+def _strip_affixes_cached(skeleton: str) -> str:
+    return _strip_affixes_uncached(skeleton)
+
+
+def _strip_affixes_uncached(skeleton: str) -> str:
     out = skeleton
     for _ in range(4):
         stripped = out.rstrip("0123456789")
@@ -580,12 +592,30 @@ def _phrase_polarities(text) -> set:
     if not isinstance(text, str):
         return set()
     stored = str.__str__(text)[:8192]
+    # perf22b: keys/labels repeat per frame; pure memo,
+    # copy on return.  Phrase tuples ride the key so a
+    # rebind (pin/restore path) can never ride a stale hit.
+    if len(stored) <= 256:
+        return set(_phrase_polarities_cached(
+            stored, _PHRASE_LOSS, _PHRASE_WIN))
+    return _phrase_polarities_uncached(stored)
+
+
+@functools.lru_cache(maxsize=8192)
+def _phrase_polarities_cached(stored, loss, win):
+    return frozenset(_phrase_polarities_uncached(stored))
+
+
+def _phrase_polarities_uncached(stored) -> set:
     decoded = _decode_encoded(stored)
     folded = decoded if decoded.isascii() else \
         unicodedata.normalize("NFKC", decoded)
-    folded = "".join(
-        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
-        for c in folded)
+    if not folded.isascii():
+        # Confusable/small-caps tables key only non-ASCII;
+        # the per-char join is the identity on ASCII.
+        folded = "".join(
+            _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+            for c in folded)
     folded = folded.casefold().replace("n't", " not") \
         .replace("’", "'").replace("'", "")
     found = set()
@@ -1031,8 +1061,10 @@ def _freeze_data(value, _depth: int = 0,
                 raise TypeError(
                     "payload keys must be exact str, got "
                     f"{type(key).__name__}")
-            if _has_format_char(key) or _has_confusable(key) \
-                    or _has_small_caps(key):
+            if _has_format_char(key) or (
+                    not key.isascii() and (
+                        _has_confusable(key)
+                        or _has_small_caps(key))):
                 raise TypeError(
                     "payload keys must not carry format/control "
                     "or homoglyph characters")
@@ -1067,6 +1099,8 @@ def _freeze_data(value, _depth: int = 0,
                           datetime.date, datetime.time)) \
             or type(value) is fractions.Fraction \
             or type(value).__module__ == "numpy":
+        if len(_budget) > 1:
+            _budget[1] = True
         return _Leaf(value)
     raise TypeError(
         f"payload value of type {type(value).__name__} "
@@ -1146,9 +1180,14 @@ def _snapshot_data(value, _depth: int = 0,
                    _seen: frozenset = frozenset(),
                    _budget: list | None = None):
     if _budget is None:
-        _budget = [0]
-    return _thaw_data(
-        _freeze_data(value, _depth, _seen, _budget), _budget)
+        _budget = [0, False]
+    frozen = _freeze_data(value, _depth, _seen, _budget)
+    # perf22b: thaw only converts _Leaf nodes; with none
+    # frozen, the frozen structure IS the snapshot (it is
+    # already a fresh plain copy), byte-identical.
+    if len(_budget) > 1 and not _budget[1]:
+        return frozen
+    return _thaw_data(frozen, _budget)
 
 
 def payload_hash(payload: dict) -> str:
@@ -1211,7 +1250,8 @@ def _parse_payload(raw: bytes) -> dict:
     if set(payload) - {"data", "payload_hash", "idempotency_key"}:
         # Unsigned extra fields rode a forged frame clean.
         raise CorruptionError("frame payload has extra fields")
-    if any(key != unicodedata.normalize("NFC", key)
+    if any((not key.isascii()
+            and key != unicodedata.normalize("NFC", key))
            or _has_format_char(key) for key in payload["data"]):
         # This journal writes NFC plain keys only; a stored NFD /
         # zero-width key is a forged respelling (journal7a).
@@ -1267,8 +1307,9 @@ def _parse_payload(raw: bytes) -> dict:
             payload["idempotency_key"], sort_keys=True,
             separators=(",", ":"), allow_nan=False)
            if "idempotency_key" in payload else "")
-        + ',"payload_hash":' + json.dumps(actual_hash)
-        + "}").encode("utf-8")
+        # actual_hash is a hexdigest: quoting it is dumps.
+        + ',"payload_hash":"' + actual_hash + '"}'
+        ).encode("utf-8")
     if canonical != raw:
         raise CorruptionError(
             "frame payload is not stored canonical")

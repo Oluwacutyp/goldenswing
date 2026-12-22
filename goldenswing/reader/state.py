@@ -766,6 +766,23 @@ _STATE_EVIDENCE_FIELDS = (
     ("active_fvgs", "fvg"), ("active_obs", "ob"),
     ("active_flips", "flip"))
 
+#: perf22a: MarketState field order for the trusted mint
+#: (features excluded — always absent there).  Pinned
+#: against dataclasses.fields in test_perf22a.
+_MARKET_STATE_FIELDS = (
+    "index", "timestamp", "close", "atr", "trend", "bias",
+    "recent_swing_highs", "recent_swing_lows",
+    "last_structure_event", "structure_event_age",
+    "pools_above", "pools_below", "last_sweep", "sweep_age",
+    "active_fvgs", "active_obs", "range_high", "range_low",
+    "eq_position", "zone", "atr_percentile", "vol_regime",
+    "momentum", "body_ratio", "bull_disp_3", "bear_disp_3",
+    "bull_disp_age", "bear_disp_age", "bull_disp_fvg_age",
+    "bear_disp_fvg_age", "trend_since", "daily_trend",
+    "daily_bias", "daily_swing_high", "daily_swing_low",
+    "ema_stack", "active_flips", "session", "killzone",
+    "session_high", "session_low")
+
 #: perf20b: built once, not per snapshot list (7 per state).
 _EVIDENCE_SPEC = {
     "swing_high": (SwingPoint, "high"),
@@ -1315,6 +1332,26 @@ class MarketState:
 
     def __setstate__(self, state):
         _restore(self, MarketState, state)
+
+    @classmethod
+    def _trusted(cls, *values):
+        """Reader-private mint (perf22a): slots set directly,
+        features absent.  ONLY _snapshot_trusted calls this,
+        under a gate proving __post_init__ would be the
+        identity on these exact values (coherent scalars,
+        evidence lists already deduplicated/active/near,
+        session clock coherent); anything else constructs
+        normally and every forged-input defense runs.
+        Direct construction is unchanged."""
+        if len(values) != len(_MARKET_STATE_FIELDS):
+            raise TypeError(
+                f"_trusted takes {len(_MARKET_STATE_FIELDS)} "
+                f"values, got {len(values)}")
+        obj = object.__new__(cls)
+        for name, value in zip(_MARKET_STATE_FIELDS, values):
+            object.__setattr__(obj, name, value)
+        object.__setattr__(obj, "features", None)
+        return obj
 
     def __post_init__(self):
         # perf19 exact-plain fast path (see _exact_price):

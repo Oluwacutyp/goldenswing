@@ -81,6 +81,15 @@ def _restore_canonical() -> None:
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
+    # perf22b: clean check as one C tuple compare (identity
+    # shortcut per element; equal-but-rebound stays clean,
+    # exactly the poisoned rule below).  Only a mismatch
+    # pays the Python scan that names the poisoned globals.
+    _items = globals().get("_CANONICAL_ITEMS")
+    if _items is not None and _items[0] is canonical:
+        _g = globals()
+        if tuple(map(_g.get, _items[1])) == _items[2]:
+            return
     poisoned = [name for name, value in canonical.items()
                 if globals().get(name) is not value
                 and globals().get(name) != value]
@@ -91,7 +100,9 @@ def _restore_canonical() -> None:
         globals()[name] = dict(_value) \
             if type(_value) is dict else _value
     for _fn in (_fold_label_cached, _token_ok, _code_ok,
-                _is_refusal_cached):
+                _is_refusal_cached, _fold_key_cached,
+                _strip_affixes_cached, _dissent_key_cached,
+                _phrase_dissent_cached, _ts_parse_cached):
         _fn.cache_clear()
 _CODE_RE = re.compile(
     r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*\Z")
@@ -405,6 +416,20 @@ _HONEST_TOKEN_RE = re.compile(
     r"[A-Za-z0-9]{1,10}\b")
 
 
+# perf22b: every substitution in _redact_secrets needs one
+# of these triggers (a secret label/shape word, a spaced
+# IBAN head, or a bot-token colon shape); no trigger means
+# every sub below is the identity, exactly.
+_REDACT_TRIGGER_RE = re.compile(
+    r"(?i)token|api|passphrase|passcode|auth|session|seed"
+    r"|wallet|password|passwd|secret|cookie|credential"
+    r"|private|client|refresh|access|bearer|mnemonic|t0ken"
+    r"|\uff54\uff4f\uff4b\uff45\uff4e|nekot|terces|drowssap"
+    r"|recovery|backup|one|verification|pin|card|account"
+    r"|iban|cvv|otp|phrase|sk[-_]|ghp_|gho_|github|glpat"
+    r"|xox|akia|begin|/bot|\d{5,}:|(?-i:[A-Z]{2}\d{2})")
+
+
 def _redact_secrets(text):
     """Secret shapes never ride a funnel record (size9c):
     sizing/margin text is rendered downstream, and a token
@@ -413,6 +438,8 @@ def _redact_secrets(text):
     phrase tail; honest token_count/fencing_token counts
     stand (a count is not a credential)."""
     if not isinstance(text, str):
+        return text
+    if not _REDACT_TRIGGER_RE.search(text):
         return text
     held = []
 
@@ -476,6 +503,17 @@ _VERDICT_KEYS = frozenset({
 
 
 def _fold_key(key):
+    # perf22b: key names repeat per record; pure memo.
+    if type(key) is str and len(key) <= 128:
+        return _fold_key_cached(key)
+    folded = _fold_label(key)
+    if folded is None:
+        return None
+    return "".join(ch for ch in folded if ch.isalnum())
+
+
+@functools.lru_cache(maxsize=8192)
+def _fold_key_cached(key: str):
     folded = _fold_label(key)
     if folded is None:
         return None
@@ -553,6 +591,13 @@ def _num(v):
 
 
 def _exact_int(v, lo=None, hi=None):
+    if type(v) is int:
+        # perf22b: exact-int fast path, same bounds rule.
+        if lo is not None and v < lo:
+            return None
+        if hi is not None and v > hi:
+            return None
+        return v
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
@@ -892,6 +937,18 @@ def _phrase_dissent(value) -> bool:
     p = _plain(value)
     if p is None or len(p) > 8192:
         return False
+    # perf22b: labels/keys repeat per record; pure memo.
+    if len(p) <= 256:
+        return _phrase_dissent_cached(p)
+    return _phrase_dissent_uncached(p)
+
+
+@functools.lru_cache(maxsize=8192)
+def _phrase_dissent_cached(p: str) -> bool:
+    return _phrase_dissent_uncached(p)
+
+
+def _phrase_dissent_uncached(p: str) -> bool:
     text = unicodedata.normalize("NFKD", p).casefold()
     text = text.replace("'", "").replace("’", "")
     # Phrases live inside one sentence/line: tokenizing
@@ -1101,6 +1158,18 @@ _AFFIX_WORDS = ("xauusd", "usd", "xau", "gold", "goid",
 
 
 def _strip_affixes(folded):
+    # perf22b: folded key names repeat per record; pure memo.
+    if type(folded) is str and len(folded) <= 128:
+        return _strip_affixes_cached(folded)
+    return _strip_affixes_uncached(folded)
+
+
+@functools.lru_cache(maxsize=8192)
+def _strip_affixes_cached(folded: str):
+    return _strip_affixes_uncached(folded)
+
+
+def _strip_affixes_uncached(folded):
     out = folded
     for _ in range(4):
         stripped = out.rstrip("0123456789")
@@ -1118,6 +1187,18 @@ def _strip_affixes(folded):
 
 
 def _dissent_key(key):
+    # perf22b: key names repeat per record; pure memo.
+    if type(key) is str and len(key) <= 128:
+        return _dissent_key_cached(key)
+    return _dissent_key_uncached(key)
+
+
+@functools.lru_cache(maxsize=8192)
+def _dissent_key_cached(key: str):
+    return _dissent_key_uncached(key)
+
+
+def _dissent_key_uncached(key):
     # "reasons" (a code list) folds onto "reason" (prose);
     # the raw spelling is the distinction (census11b).
     if isinstance(key, str) and str.__str__(key).strip(
@@ -1240,10 +1321,7 @@ def _is_dissent_label(value) -> bool:
             _is_dissent_label(item)
             for key, item in _snap(value).items()
             if _dissent_key(key) != "prose"
-            and _fold_key(key) not in (
-                _fold_key("rejected_alternatives"),
-                _fold_key("competing_scenarios"),
-                _fold_key("scenario")))
+            and _fold_key(key) not in _DISCUSS_FOLDS)
     if isinstance(value, int) \
             and not isinstance(value, bool) \
             and abs(int.__int__(value)) > 10 ** 15:
@@ -1254,21 +1332,10 @@ def _is_dissent_label(value) -> bool:
     if not folded:
         return False
     word = folded.replace(".", "")
-    canon = {(_fold_label(name) or "").replace(".", "")
-             for name in ("notqualified", "ineligible",
-                          "noteligible", "noorder",
-                          "unqualified", "disqualified",
-                          # Order12b not-accepted family.
-                          "notaccepted", "unaccepted",
-                          "zerofill", "noexecution",
-                          "notfilled", "neverfilled",
-                          "notexecuted", "notplaced",
-                          # Journal12b: verdict_usd="loss" /
-                          # outcome_xau="loss" beside a fill.
-                          "loss", "lost", "lose", "loser",
-                          "losing", "defeat", "defeated")}
-    return word in canon or any(
-        name in word for name in canon
+    # perf22b: canon set hoisted to _DISSENT_LABEL_CANON
+    # (Order12b not-accepted + Journal12b loss families).
+    return word in _DISSENT_LABEL_CANON or any(
+        name in word for name in _DISSENT_LABEL_CANON
         if len(name) >= 11)
 
 
@@ -1303,10 +1370,7 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 # on honest filled records and stand; a
                 # phrase key denied (False) stands too.
                 _key_fold = _fold_key(key)
-                if _key_fold not in (
-                        _fold_key("rejected_alternatives"),
-                        _fold_key("competing_scenarios"),
-                        _fold_key("scenario")):
+                if _key_fold not in _DISCUSS_FOLDS:
                     if isinstance(value, str) \
                             and _phrase_dissent(value):
                         return True
@@ -1359,9 +1423,7 @@ def _refusal_beside_fill(dec: dict) -> bool:
                         and _dissent_scalar(value)[0]:
                     return True
                 if kind == "true" and not (
-                        _key_fold in (
-                            _fold_key("contradictory"),
-                            _fold_key("contradictions"))
+                        _key_fold in _CONTRADICTORY_FOLDS
                         and type(value) in (list, tuple)
                         and len(value) <= 2000
                         and all(type(item) is str
@@ -1450,12 +1512,8 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 if isinstance(value, (dict, list, tuple)) \
                         and scan(
                             value, depth + 1,
-                            discuss=discuss or _key_fold in (
-                                _fold_key(
-                                    "rejected_alternatives"),
-                                _fold_key(
-                                    "competing_scenarios"),
-                                _fold_key("scenario")),
+                            discuss=discuss or _key_fold
+                            in _DISCUSS_FOLDS,
                             floor_evidence=(
                                 type(key) is str
                                 and key == "floor_verdict"
@@ -1480,6 +1538,26 @@ def _refusal_beside_fill(dec: dict) -> bool:
         return False
 
     return scan(dec, 0)
+
+
+# perf22b: constant folds hoisted (re-folded per key per
+# record before); values identical to the inline calls.
+_DISCUSS_FOLDS = frozenset((
+    _fold_key("rejected_alternatives"),
+    _fold_key("competing_scenarios"), _fold_key("scenario")))
+_CONTRADICTORY_FOLDS = frozenset((
+    _fold_key("contradictory"), _fold_key("contradictions")))
+_DISSENT_LABEL_CANON = frozenset(
+    (_fold_label(_name) or "").replace(".", "")
+    for _name in ("notqualified", "ineligible",
+                  "noteligible", "noorder",
+                  "unqualified", "disqualified",
+                  "notaccepted", "unaccepted",
+                  "zerofill", "noexecution",
+                  "notfilled", "neverfilled",
+                  "notexecuted", "notplaced",
+                  "loss", "lost", "lose", "loser",
+                  "losing", "defeat", "defeated"))
 
 def decision_bucket(decision: dict | None) -> str:
     """The ONE terminal bucket a candidate's decision falls in.
@@ -2770,6 +2848,14 @@ def _count_map(value, *, key_ok) -> dict | None:
     return out
 
 
+def _token_or_q(k: str) -> bool:
+    return k == "?" or _token_ok(k)
+
+
+def _code_or_nocode(k: str) -> bool:
+    return k == "no_code_recorded" or _code_ok(k)
+
+
 def _repair_slot(slot) -> dict:
     """A funnel slot that reconciles, or a fresh slot: a
     prefilled slot with impossible counts (negative,
@@ -2785,18 +2871,16 @@ def _repair_slot(slot) -> dict:
     qualified = _exact_int(slot.get("qualified"), 0, 10 ** 12)
     reached = _exact_int(slot.get("reached_execution"),
                          0, 10 ** 12)
-    by_clock = _count_map(
-        slot.get("by_clock"),
-        key_ok=lambda k: k == "?" or _token(k) is not None)
-    outcomes = _count_map(
-        slot.get("outcomes"),
-        key_ok=lambda k: k == "?" or _token(k) is not None)
-    refusals = _count_map(
-        slot.get("refusals_by_code"),
-        key_ok=lambda k: _code(k) is not None)
-    orders = _count_map(
-        slot.get("orders"),
-        key_ok=lambda k: _token(k) is not None)
+    # perf22b: _count_map keys here are exact strings, so
+    # _token/_code verdicts are _token_ok/_code_ok directly.
+    by_clock = _count_map(slot.get("by_clock"),
+                          key_ok=_token_or_q)
+    outcomes = _count_map(slot.get("outcomes"),
+                          key_ok=_token_or_q)
+    refusals = _count_map(slot.get("refusals_by_code"),
+                          key_ok=_code_ok)
+    orders = _count_map(slot.get("orders"),
+                        key_ok=_token_ok)
     terminal_raw = _snap(slot.get("terminal"))
     terminal = {}
     for bucket in ("ordered", "refused", "ineligible",
@@ -2805,17 +2889,14 @@ def _repair_slot(slot) -> dict:
         if n is None:
             return _new_funnel_slot()
         terminal[bucket] = n
-    if set(terminal_raw) - set(terminal):
+    if any(k not in terminal for k in terminal_raw):
         return _new_funnel_slot()
     by_code_raw = _snap(slot.get("terminal_by_code"))
     terminal_by_code = {}
     for bucket, codes in by_code_raw.items():
         if bucket not in terminal:
             return _new_funnel_slot()
-        cmap = _count_map(
-            codes,
-            key_ok=lambda k: k == "no_code_recorded"
-            or _code(k) is not None)
+        cmap = _count_map(codes, key_ok=_code_or_nocode)
         if cmap is None \
                 or sum(cmap.values()) != terminal[bucket]:
             return _new_funnel_slot()
@@ -2863,6 +2944,24 @@ def _repair_slot(slot) -> dict:
 #: Last route-key tuple proven clean by funnel_fold_record.
 _VALIDATED_ROUTE_KEYS: list = [()]
 
+# perf22b: foreign-population folds were re-folded (36
+# _fold_label calls) on every record; constant vocabulary.
+_SOURCE_KEYS = ("evaluation_source", "source", "mode",
+                "population", "environment", "origin")
+_FOREIGN_POP_FOLDS = frozenset(
+    _fold_label(_w) for _w in (
+        "backtest", "backtested", "simulated",
+        "simulation", "hypothetical", "offline"))
+
+
+@functools.lru_cache(maxsize=4096)
+def _ts_parse_cached(text: str):
+    try:
+        return datetime.fromisoformat(
+            text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
 
 def funnel_fold_record(by_playbook: dict, state: dict,
                        rec: dict) -> None:
@@ -2889,14 +2988,26 @@ def funnel_fold_record(by_playbook: dict, state: dict,
             or not isinstance(state, dict):
         return
     # Repair shared state in place (stored-value writes).
-    frame = _exact_int(dict.get(state, "frame_mismatches"),
-                       0, 10 ** 12)
-    dict.__setitem__(state, "frame_mismatches",
-                     frame if frame is not None else 0)
-    events = _count_map(
-        dict.get(state, "trigger_events"),
-        key_ok=lambda k: k == "?" or k in TRIGGER_STAGES)
-    dict.__setitem__(state, "trigger_events", events or {})
+    _frame_raw = dict.get(state, "frame_mismatches")
+    if type(_frame_raw) is int \
+            and 0 <= _frame_raw <= 10 ** 12:
+        frame = _frame_raw
+    else:
+        frame = _exact_int(_frame_raw, 0, 10 ** 12)
+        dict.__setitem__(state, "frame_mismatches",
+                         frame if frame is not None else 0)
+    _events_raw = dict.get(state, "trigger_events")
+    if type(_events_raw) is dict and not _events_raw:
+        # perf22b: _count_map({}) is {} — stored fresh,
+        # exactly as the general path stores it.
+        dict.__setitem__(state, "trigger_events", {})
+    else:
+        events = _count_map(
+            _events_raw,
+            key_ok=lambda k: k == "?"
+            or k in TRIGGER_STAGES)
+        dict.__setitem__(state, "trigger_events",
+                         events or {})
     # Drop respelled/junk/duplicate-stored playbook keys
     # already in the fold: only the exact-string slot counts,
     # an evil twin slot's forged counts never total.
@@ -2910,9 +3021,10 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     _validated = _VALIDATED_ROUTE_KEYS[0]
     # Identity-safe compare: an evil str subclass key whose
     # __eq__ claims equality must never ride the cache.
-    if len(_keys) != len(_validated) or any(
-            type(k) is not str or k != v
-            for k, v in zip(_keys, _validated)):
+    # perf22b: exact-str type set + C tuple equality is the
+    # same verdict as the per-key genexpr.
+    if _keys != _validated or (
+            _keys and set(map(type, _keys)) != {str}):
         for key in _keys:
             if type(key) is not str or (
                     _plain(key) != "?"
@@ -3026,24 +3138,23 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     # of now, never mints ordered/qualified in the live
     # funnel.  Warmup/replay census rows stay counted.
     _foreign_pop = False
-    for _src_key in ("evaluation_source", "source", "mode",
-                     "population", "environment", "origin"):
+    for _src_key in _SOURCE_KEYS:
         _src_fold = _fold_label(rec.get(_src_key)) or ""
-        if set(_src_fold.split(".")) & {
-                _fold_label(_w) for _w in (
-                    "backtest", "backtested", "simulated",
-                    "simulation", "hypothetical",
-                    "offline")}:
+        if set(_src_fold.split(".")) & _FOREIGN_POP_FOLDS:
             _foreign_pop = True
+            break
     _future = False
     _ts_text = _plain(rec.get("ts")) or _plain(
         rec.get("timestamp"))
     if _ts_text:
-        try:
-            _parsed = datetime.fromisoformat(
-                _ts_text.replace("Z", "+00:00"))
-        except ValueError:
-            _parsed = None
+        _parsed = _ts_parse_cached(_ts_text) \
+            if len(_ts_text) <= 64 else None
+        if len(_ts_text) > 64:
+            try:
+                _parsed = datetime.fromisoformat(
+                    _ts_text.replace("Z", "+00:00"))
+            except ValueError:
+                _parsed = None
         if _parsed is not None:
             if _parsed.tzinfo is None:
                 _parsed = _parsed.replace(
@@ -3215,3 +3326,9 @@ _CANONICAL_GLOBALS = {
                          frozenset, re.Pattern, dict)
     and _name != "_VALIDATED_ROUTE_KEYS"
     and not _name.startswith("__")}
+# perf22b: (canonical dict, names, values) for the C-level
+# clean check in _restore_canonical; runtime state, not
+# vocabulary, captured after the snapshot above.
+_CANONICAL_ITEMS = (_CANONICAL_GLOBALS,
+                    tuple(_CANONICAL_GLOBALS),
+                    tuple(_CANONICAL_GLOBALS.values()))

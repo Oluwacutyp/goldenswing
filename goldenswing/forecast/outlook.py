@@ -61,6 +61,9 @@ no order path reads this block — forecasts stay research/shadow.
 from __future__ import annotations
 
 import copy
+import math
+import re
+import unicodedata
 from typing import Any
 
 import numpy as np
@@ -117,10 +120,24 @@ def _exact_scalar(value: Any) -> bool:
 
 
 def _f(value: Any) -> float | None:
+    # perf22c: exact float/int inline (guard.fin's own
+    # exact paths); dress keeps the guarded read.
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if type(value) is int:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     return _fin2(value) if _exact_scalar(value) else None
 
 
 def _unit(value: Any) -> float | None:
+    if type(value) is float:
+        return value if 0.0 <= value <= 1.0 else None
+    if type(value) is int:
+        return float(value) if value in (0, 1) else None
     # Longdouble hair past 1 rounds back to 1.0 in float64:
     # the bound is judged in the stated precision (round11).
     if type(value) is np.longdouble \
@@ -130,6 +147,10 @@ def _unit(value: Any) -> float | None:
 
 
 def _rank100(value: Any) -> float | None:
+    if type(value) is float:
+        return value if 0.0 <= value <= 100.0 else None
+    if type(value) is int:
+        return float(value) if 0 <= value <= 100 else None
     if type(value) is np.longdouble \
             and not 0.0 <= value <= 100.0:
         return None
@@ -137,6 +158,8 @@ def _rank100(value: Any) -> float | None:
 
 
 def _count(value: Any) -> int | None:
+    if type(value) is int:
+        return value if 0 <= value <= 10 ** 9 else None
     return _count_g(value) if _exact_scalar(value) else None
 
 
@@ -176,13 +199,58 @@ _PHRASE_DISSENT = {
     "largedown", "largeup2", "directiondown", "directionup"}
 
 
+#: perf22c: ASCII compact is one translate (NFKC and the
+#: small-caps fold are identity on ASCII; lower+alnum is
+#: the table).  Keys repeat per sample/pool, so exact
+#: short keys cache bounded — a pure function of the key.
+_COMPACT_ASCII = {i: None for i in range(128)
+                  if not chr(i).isalnum()}
+_COMPACT_ASCII.update({i: chr(i + 32) for i in range(65, 91)})
+_COMPACT_CACHE: dict = {}
+
+
 def _compact_key(key: Any) -> str:
     if type(key) is not str:
         return ""
-    import unicodedata as _ud
-    norm = _ud.normalize("NFKC", key).translate(_SMALLCAPS) \
-        if "_SMALLCAPS" in globals() else key
-    return "".join(c for c in norm.lower() if c.isalnum())
+    if len(key) <= 64:
+        cached = _COMPACT_CACHE.get(key)
+        if cached is not None:
+            return cached
+    if key.isascii():
+        out = key.translate(_COMPACT_ASCII)
+    else:
+        norm = unicodedata.normalize("NFKC", key).translate(
+            _SMALLCAPS) if "_SMALLCAPS" in globals() else key
+        out = "".join(c for c in norm.lower() if c.isalnum())
+    if len(key) <= 64:
+        if len(_COMPACT_CACHE) >= 4096:
+            _COMPACT_CACHE.clear()
+        _COMPACT_CACHE[key] = out
+    return out
+
+
+_DISSENT_KEY_RE = re.compile(
+    r"(usd|xau|gold|rank)?(up|dn|down|long|short|bull|bear"
+    r"|bullish|bearish)(usd|pct|rank|side|s|2|ward|wards)?")
+
+#: perf22c: known-vocabulary frozensets by tuple identity
+#: (call sites pass literal tuples); the stored reference
+#: pins the id.  Only all-exact-str vocabularies cache.
+_KNOWN_SET_CACHE: dict = {}
+
+
+def _known_frozen(known: Any):
+    hit = _KNOWN_SET_CACHE.get(id(known))
+    if hit is not None and hit[0] is known:
+        return hit[1]
+    if type(known) is tuple and all(
+            type(k) is str for k in known):
+        frozen = frozenset(known)
+        if len(_KNOWN_SET_CACHE) >= 64:
+            _KNOWN_SET_CACHE.clear()
+        _KNOWN_SET_CACHE[id(known)] = (known, frozen)
+        return frozen
+    return None
 
 
 def _dissent_key(key: Any, value: Any = None,
@@ -194,7 +262,10 @@ def _dissent_key(key: Any, value: Any = None,
     canonical read rendered. Honest names (session_high,
     pin_bar, token_count, fencing_token, sweep_index,
     planned_targets) are not dissent."""
-    if type(key) is not str or key in known:
+    if type(key) is not str:
+        return False
+    frozen = _known_frozen(known)
+    if key in (frozen if frozen is not None else known):
         return False
     compact = _compact_key(key)
     if not compact or compact in _HONEST_COMPACT:
@@ -203,11 +274,7 @@ def _dissent_key(key: Any, value: Any = None,
         return True
     if compact in _PHRASE_DISSENT:
         return True
-    import re as _re
-    if _re.fullmatch(
-            r"(usd|xau|gold|rank)?(up|dn|down|long|short|bull|bear"
-            r"|bullish|bearish)(usd|pct|rank|side|s|2|ward|wards)?",
-            compact):
+    if _DISSENT_KEY_RE.fullmatch(compact):
         return True
     for k in known:
         kc = _compact_key(k)
@@ -219,6 +286,14 @@ def _dissent_key(key: Any, value: Any = None,
 
 
 def _has_dissent(mapping: Any, known: Any = ()) -> bool:
+    # perf22c: an exact dict whose stored keys are all
+    # known vocabulary states no dissent — one C subset
+    # check instead of a _dissent_key call per sample key
+    # (the snapshot scan runs it per resolved sample).
+    if type(mapping) is dict:
+        frozen = _known_frozen(known)
+        if frozen is not None and mapping.keys() <= frozen:
+            return False
     return isinstance(mapping, dict) and any(
         _dissent_key(k, v, known) for k, v in mapping.items())
 
@@ -747,9 +822,17 @@ def _pool_arrays(pool: list[dict]) -> dict:
     # ret/run_up/run_dn are all real (ret > -100%, runs >= 0).
     rows = []
     for s in pool:
-        ret, up, dn = (_f(s.get("ret_pct")), _f(s.get("run_up")),
-                       _f(s.get("run_dn")))
+        ret, up, dn = (s.get("ret_pct"), s.get("run_up"),
+                       s.get("run_dn"))
+        # perf22c: exact-float rows (the journaled shape)
+        # skip three _f calls; dress keeps _f whole.
+        if type(ret) is not float or type(up) is not float \
+                or type(dn) is not float:
+            ret, up, dn = _f(ret), _f(up), _f(dn)
         if ret is None or up is None or dn is None \
+                or not (math.isfinite(ret)
+                        and math.isfinite(up)
+                        and math.isfinite(dn)) \
                 or ret <= -100.0 or abs(ret) > 1e6 \
                 or up < 0 or dn < 0 or up > 1e6 or dn > 1e6:
             continue
@@ -1360,8 +1443,11 @@ def _probabilities(cond_pool: list[dict],
         for s_ in pool or []:
             if not isinstance(s_, dict):
                 continue
-            v = _f(s_.get("ret_pct"))
-            if v is None or v <= -100.0 or abs(v) > 1e6:
+            v = s_.get("ret_pct")
+            if type(v) is not float:
+                v = _f(v)
+            if v is None or not math.isfinite(v) \
+                    or v <= -100.0 or abs(v) > 1e6:
                 continue
             rows.append((v, s_))
         return rows
@@ -1394,8 +1480,17 @@ def _probabilities(cond_pool: list[dict],
         # from BOTH counts, not counted in each (round8).
         ups, dns = [], []
         for _v, s_ in rows:
-            yu, yd = label01(s_.get("y_up")), label01(
-                s_.get("y_dn"))
+            yu, yd = s_.get("y_up"), s_.get("y_dn")
+            # perf22c: exact-int labels inline (label01's
+            # own exact path); dress keeps label01 whole.
+            if type(yu) is int:
+                yu = yu if yu in (0, 1) else None
+            else:
+                yu = label01(yu)
+            if type(yd) is int:
+                yd = yd if yd in (0, 1) else None
+            else:
+                yd = label01(yd)
             if yu == 1 and yd == 1:
                 continue
             if yu is not None:

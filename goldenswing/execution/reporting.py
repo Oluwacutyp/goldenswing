@@ -48,6 +48,13 @@ def _restore_canonical() -> None:
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
+    # perf22b: clean check as one C tuple compare (see
+    # funnel._restore_canonical); mismatch pays the scan.
+    _items = globals().get("_CANONICAL_ITEMS")
+    if _items is not None and _items[0] is canonical:
+        _g = globals()
+        if tuple(map(_g.get, _items[1])) == _items[2]:
+            return
     poisoned = [name for name, value in canonical.items()
                 if globals().get(name) is not value
                 and globals().get(name) != value]
@@ -62,7 +69,8 @@ def _restore_canonical() -> None:
                 _pair_squash, _canon_label_cached,
                 _one_line_cached, _key_tokens_set,
                 _key_squash, _canon_ts_cached,
-                _parse_ts_cached):
+                _parse_ts_cached, _phrase_dissent_cached,
+                _alpha_squash_cached):
         _fn.cache_clear()
 
 
@@ -119,8 +127,10 @@ _KNOWN_SQ_CACHE: dict = {}
 
 def _leet_respelled(row: dict, known) -> bool:
     # perf20a: known squash set was rebuilt per row.
-    if type(known) is tuple and all(type(k) is str
-                                     for k in known):
+    # perf22b: the module field tuple skips the type scan.
+    if known is globals().get("_KNOWN_ROW_FIELDS") \
+            or (type(known) is tuple and all(
+                type(k) is str for k in known)):
         cached = _KNOWN_SQ_CACHE.get(known)
         if cached is None:
             if len(_KNOWN_SQ_CACHE) >= 512:
@@ -157,6 +167,9 @@ def _vocab(value) -> frozenset:
     plural / reversed / small-caps dress — "loser",
     "still_open", "nepo", "ᴏᴘᴇɴ" are the claim they name,
     never a new field beside the honest economics."""
+    if type(value) is str and len(value) <= 128:
+        # perf22b: exact-str hot path (keys repeat per row).
+        return _vocab_cached(value)
     if not isinstance(value, str):
         return frozenset()
     stored = str.__str__(value)
@@ -238,6 +251,17 @@ _FOREIGN_POP = frozenset({"backtest", "backtested", "simulated",
                 "warmup", "offline", "historical"})
 _POP_KEYS = frozenset({"source", "mode", "environment", "population",
              "origin", "venue", "book"})
+# perf22b: constant vocab sets hoisted (rebuilt per key).
+_ACCOUNT_VOCAB = frozenset({"account"})
+_TYPE_KIND_MODE_VOCAB = frozenset({"type", "kind", "mode"})
+_FOREIGN_FLAG_VOCAB = frozenset({
+    "backtest", "simulated", "simulation", "replay",
+    "hypothetical"})
+_FOREIGN_UNIT_VOCAB = frozenset({
+    "cent", "cents", "jpy", "eur", "gbp", "ngn", "micro",
+    "mini"})
+_CURRENCY_VOCAB = frozenset({"currency", "ccy", "denomination"})
+_FX_VOCAB = frozenset({"multiplier", "fx", "conversion"})
 
 
 # Plain-English phrase dissent (jrnl12b): "order was not
@@ -264,8 +288,20 @@ _PHRASE_DISSENT_RE = re.compile(
 def _phrase_dissent(value) -> bool:
     if not isinstance(value, str):
         return False
-    text = _canon(str.__str__(value)).replace("'", "")
+    stored = str.__str__(value)
+    # perf22b: row values repeat per row; pure memo.  The
+    # pattern object rides the key: a rebind misses exactly.
+    if len(stored) <= 256:
+        return _phrase_dissent_cached(
+            stored, _PHRASE_DISSENT_RE)
+    text = _canon(stored).replace("'", "")
     return bool(_PHRASE_DISSENT_RE.search(text))
+
+
+@functools.lru_cache(maxsize=8192)
+def _phrase_dissent_cached(stored, pattern) -> bool:
+    return bool(pattern.search(
+        _canon(stored).replace("'", "")))
 
 
 def _population_of(row: dict):
@@ -295,9 +331,8 @@ def _foreign_population(row: dict) -> bool:
     if _population_of(row) == "foreign":
         return True
     for key, value in row.items():
-        if isinstance(key, str) and _vocab(key) & {
-                "backtest", "simulated", "simulation",
-                "replay", "hypothetical"} \
+        if isinstance(key, str) \
+                and _vocab(key) & _FOREIGN_FLAG_VOCAB \
                 and _flagged_value(value):
             return True
     return False
@@ -315,9 +350,7 @@ def _foreign_money(row: dict) -> bool:
                 "money_scale", "pnl_scale"):
         value = row.get(key)
         if value is not None and value != "" \
-                and _vocab(value) & {
-                    "cent", "cents", "jpy", "eur", "gbp",
-                    "ngn", "micro", "mini"}:
+                and _vocab(value) & _FOREIGN_UNIT_VOCAB:
             return True
         if key.endswith("scale") and value is not None \
                 and value not in (1, 1.0):
@@ -330,18 +363,16 @@ def _foreign_money(row: dict) -> bool:
                 or value == "":
             continue
         voc = _vocab(key)
-        if voc & {"currency", "ccy", "denomination"} \
+        if voc & _CURRENCY_VOCAB \
                 and key != "currency" and not (
                 isinstance(value, str) and str.__str__(
                     value).strip().upper() in (
                         "USD", "XAUUSD", "GOLD", "XAU")):
             return True
-        if (voc & {"quoted"} or key == "money") \
-                and _vocab(value) & {
-                    "cent", "cents", "jpy", "eur", "gbp",
-                    "ngn", "micro", "mini"}:
+        if ("quoted" in voc or key == "money") \
+                and _vocab(value) & _FOREIGN_UNIT_VOCAB:
             return True
-        if voc & {"multiplier", "fx", "conversion"}:
+        if voc & _FX_VOCAB:
             num = _finite(value)
             if num is None or num != 1.0:
                 return True
@@ -552,6 +583,14 @@ def _finite(value) -> float | None:
     Stored numerics only: bool is not 1.0, a string is not a
     number a journal ever wrote, and a lying subclass's
     __float__ never dresses a loss as a win."""
+    if type(value) is float:
+        # perf22b: exact-float hot path, same finite rule.
+        return value if math.isfinite(value) else None
+    if type(value) is int:
+        try:
+            return float(value)
+        except OverflowError:
+            return None
     if isinstance(value, bool) or not isinstance(
             value, (int, float, decimal.Decimal,
                     fractions.Fraction)):
@@ -689,6 +728,18 @@ def _key_squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", _canon(text))
 
 
+@functools.lru_cache(maxsize=8192)
+def _alpha_squash_cached(key: str) -> str:
+    return re.sub(r"[^a-z]", "", key.lower())
+
+
+_LOSS_ALPHA = frozenset({
+    "loss", "losses", "lossusd", "lossescount", "losscount"})
+_WIN_ALPHA = frozenset({
+    "win", "wins", "winusd", "winsusd", "winscount",
+    "wincount"})
+
+
 def _unbooked_row(row: dict) -> bool:
     """A trade row declaring itself unbooked/unknown, or
     whose declared outcome contradicts its R sign (risk8c:
@@ -819,14 +870,13 @@ def _unbooked_row(row: dict) -> bool:
                     _num - (100.0 if _sign0 > 0 else 0.0)
             ) > 0.51:
                 return True
-            if re.sub(r"[^a-z]", "", _k.lower()) in (
-                    "loss", "losses", "lossusd",
-                    "lossescount", "losscount") \
+            _alpha = _alpha_squash_cached(_k) \
+                if len(_k) <= 128 else re.sub(
+                    r"[^a-z]", "", _k.lower())
+            if _alpha in _LOSS_ALPHA \
                     and _num != (0 if _sign0 > 0 else 1):
                 return True
-            if re.sub(r"[^a-z]", "", _k.lower()) in (
-                    "win", "wins", "winusd", "winsusd",
-                    "winscount", "wincount") \
+            if _alpha in _WIN_ALPHA \
                     and _num != (1 if _sign0 > 0 else 0):
                 return True
     # Verdict synonym fields (jrnl11b): verdict/grade/
@@ -1158,15 +1208,19 @@ def _dict_rows(rows, measured: bool = False) -> list[dict]:
         try:
             plain = {}
             _known = _KNOWN_ROW_FIELDS
-            if _respelled_keys(dict.copy(r), _known) \
-                    or _leet_respelled(dict.copy(r), _known):
+            # perf22b: one stored-items copy serves both
+            # respelling scans and the snapshot loop (the
+            # scans only read keys; identical verdicts).
+            _stored = dict.copy(r)
+            if _respelled_keys(_stored, _known) \
+                    or _leet_respelled(_stored, _known):
                 # A respelled twin field ("r_nеt"=-5 beside
                 # r_net=+1) is a second read of the row
                 # (risk7c): economics unknown, never graded
                 # on the exact spelling alone.
                 memo[id(r)] = _standin(r)
                 return memo[id(r)]
-            for k, v in dict.copy(r).items():
+            for k, v in _stored.items():
                 if not isinstance(k, str):
                     continue
                 key = str.__str__(k)
@@ -1876,6 +1930,25 @@ def _stats(rows: list[dict]) -> dict:
     # dedupe rule), never triple-counted totals (size5b).
     rows = [r for r in _dedupe_trades(_dict_rows(rows))
             if _is_history_row(r)]
+    return _stats_aggregate(rows)
+
+
+def _stats_snapshotted(rows: list[dict]) -> dict:
+    """_stats for rows already through _dict_rows +
+    _dedupe_trades + _is_history_row (the recap pipeline).
+
+    perf22b: re-snapshotting those rows is the identity —
+    dedupe keys/aliases are already unique, a plain
+    snapshot re-snapshots to an equal plain row (the
+    unbooked verdict is deterministic), a needs-review
+    stand-in re-stand-ins equal, and the history verdict
+    only moves toward inclusion as time passes.  Recap
+    paid three full snapshot passes per row before."""
+    _restore_canonical()
+    return _stats_aggregate(list(rows))
+
+
+def _stats_aggregate(rows: list[dict]) -> dict:
     n = len(rows)
     if n == 0:
         return {"trades": 0}
@@ -2744,7 +2817,7 @@ def render_recap_markdown(trades: list[dict], *, title: str,
             "rows are not closed trades, never counted "
             "in totals")
         lines.append("")
-    stats = _stats(trades)
+    stats = _stats_snapshotted(trades)
     if stats["trades"] == 0:
         lines.append("(no closed trades in this window)")
         lines.append("")
@@ -2782,7 +2855,7 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         _pb_display.setdefault(_key, _label)
         by_pb[_pb_display[_key]].append(t)
     for pb, rows in sorted(by_pb.items()):
-        s = _stats(rows)
+        s = _stats_snapshotted(rows)
         lines.append(
             f"| {_md(pb)} | {s['trades']} | "
             f"{_win_fmt(s['win_rate'])} | "
@@ -3283,3 +3356,8 @@ _CANONICAL_GLOBALS = {
 _CANONICAL_GLOBALS = {
     _name: (dict(_value) if type(_value) is dict else _value)
     for _name, _value in _CANONICAL_GLOBALS.items()}
+# perf22b: (canonical dict, names, values) for the C-level
+# clean check in _restore_canonical.
+_CANONICAL_ITEMS = (_CANONICAL_GLOBALS,
+                    tuple(_CANONICAL_GLOBALS),
+                    tuple(_CANONICAL_GLOBALS.values()))

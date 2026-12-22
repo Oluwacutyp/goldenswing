@@ -129,10 +129,12 @@ class FrictionAssessment:
         # Exact pass check BEFORE normalization (geo10):
         # float-normalizing a Fraction/longdouble hair
         # would launder it across the floor.
-        if dict.get(stored, "refused") is False and (
-                _dissent_text(dict.get(stored, "detail"))
-                or not _pass_consistent(stored)):
-            dict.__setitem__(stored, "refused", True)
+        _detail_before = dict.get(stored, "detail")
+        _dissent_before = None
+        if dict.get(stored, "refused") is False:
+            _dissent_before = _dissent_text(_detail_before)
+            if _dissent_before or not _pass_consistent(stored):
+                dict.__setitem__(stored, "refused", True)
         for name in ("spread_price", "stop_distance", "ratio"):
             dict.__setitem__(stored, name,
                              _finite(dict.get(stored, name)))
@@ -144,8 +146,16 @@ class FrictionAssessment:
         # Verdict dissent in the detail (geo10): a pass
         # carrying "verdict: refused" is two verdicts —
         # fail closed.
-        if dict.get(stored, "refused") is False \
-                and _dissent_text(dict.get(stored, "detail")):
+        # perf22c: scrub-identical detail was already read
+        # for dissent above; a changed/truncated detail is
+        # read again whole.
+        _detail_after = dict.get(stored, "detail")
+        if dict.get(stored, "refused") is False and (
+                _dissent_before is not False
+                or type(_detail_after) is not str
+                or type(_detail_before) is not str
+                or _detail_after != _detail_before) \
+                and _dissent_text(_detail_after):
             dict.__setitem__(stored, "refused", True)
         if dict.get(stored, "refused") is not True \
                 and not _pass_consistent(stored):
@@ -189,16 +199,20 @@ def _pass_consistent(stored: dict) -> bool:
     # Exact layer (geo10): a Decimal/Fraction/longdouble
     # spread a hair over 0.10 of the stop stays over it;
     # the derived ratio keeps float-noise tolerance only.
-    _names = ("spread_price", "stop_distance", "ratio")
-    if any(_exact_typed(dict.get(stored, n)) for n in _names):
+    spread_raw = dict.get(stored, "spread_price")
+    stop_raw = dict.get(stored, "stop_distance")
+    ratio_raw = dict.get(stored, "ratio")
+    if not (type(spread_raw) is float
+            and type(stop_raw) is float
+            and type(ratio_raw) is float) and (
+            _exact_typed(spread_raw)
+            or _exact_typed(stop_raw)
+            or _exact_typed(ratio_raw)):
         if dict.get(stored, "refused") is not False:
             return False
-        spread_x = _exact(dict.get(stored, "spread_price"),
-                          allow_decimal=True)
-        stop_x = _exact(dict.get(stored, "stop_distance"),
-                        allow_decimal=True)
-        ratio_x = _exact(dict.get(stored, "ratio"),
-                         allow_decimal=True)
+        spread_x = _exact(spread_raw, allow_decimal=True)
+        stop_x = _exact(stop_raw, allow_decimal=True)
+        ratio_x = _exact(ratio_raw, allow_decimal=True)
         return spread_x is not None and stop_x is not None \
             and ratio_x is not None \
             and spread_x > Fraction(1, 100) \
@@ -208,9 +222,12 @@ def _pass_consistent(stored: dict) -> bool:
             and 0 < ratio_x \
             and abs(ratio_x - spread_x / stop_x) \
             <= Fraction(1, 10**12) * max(Fraction(1), ratio_x)
-    spread = _finite(dict.get(stored, "spread_price"))
-    stop = _finite(dict.get(stored, "stop_distance"))
-    ratio = _finite(dict.get(stored, "ratio"))
+    spread = spread_raw if type(spread_raw) is float \
+        and math.isfinite(spread_raw) else _finite(spread_raw)
+    stop = stop_raw if type(stop_raw) is float \
+        and math.isfinite(stop_raw) else _finite(stop_raw)
+    ratio = ratio_raw if type(ratio_raw) is float \
+        and math.isfinite(ratio_raw) else _finite(ratio_raw)
     return dict.get(stored, "refused") is False \
         and spread is not None and stop is not None \
         and ratio is not None \
@@ -284,16 +301,21 @@ _SECRET_FOLD = str.maketrans({
 #: itself), and every bare-blob alternative needs a
 #: whitespace token of 12+ chars.  Text proven free here is
 #: its own scrub; anything else runs the full regex.
+# perf22c: redundant triggers dropped (wallet/seed,
+# authorization/auth, refresh/token, aws/secret) and the
+# pass_code/pass-code spellings added — the regex's
+# pass[ _-]?code leg had no trigger for them.
 _SECRET_TRIGGERS = (
-    "mnemonic", "seed", "recovery", "wallet", "passphrase",
+    "mnemonic", "seed", "recovery", "passphrase",
     "pass phrase", "pass_phrase", "pass-phrase", "eyj", "sk",
-    "ghp", "github", "akia", "authorization", "bearer",
-    "basic", "api", "access", "refresh", "auth", "client",
-    "private", "secret", "aws", "session", "cookie", "otp",
+    "ghp", "github", "akia", "bearer",
+    "basic", "api", "access", "auth", "client",
+    "private", "secret", "session", "cookie", "otp",
     "pin", "credential", "passwd", "password", "token",
     "one time", "one_time", "one-time", "onetime",
     # Geo12 plain-phrase labels.
-    "passcode", "pass code", "cvv", "cvc", "iban", "backup",
+    "passcode", "pass code", "pass_code", "pass-code",
+    "cvv", "cvc", "iban", "backup",
     "verification", "security")
 
 
@@ -383,20 +405,31 @@ _DISSENT_RE = re.compile(
 #: _DISSENT_RE: every alternative contains one of these
 #: substrings case-insensitively (the bare "no" leg needs a
 #: verdict/gate word beside it, itself a trigger).
+# perf22c: phrase-refined triggers — bare "geometry" /
+# "reward" sent every honest gate detail ("geometry ok:
+# ...") into the full dissent regex.  The geometry leg
+# needs geometry + invalid/broken/bad/poor/weak/
+# degenerate (geometry i/b/p/w/d), the reward legs need
+# reward too/does (reward t/d); "too large"/"too big"
+# close the risk leg, which had no trigger at all.
+# Separator-folded duplicates (no-trade, skip this,
+# does not pay) dropped.
 _DISSENT_TRIGGERS = (
     "verdict", "decision", "outcome", "result", "status",
     "approval", "gate", "refus", "reject", "denied", "deny",
     "blocked", "failed", "skip", "expired", "cancel",
     "invalidated", "stale", "void", "superseded",
     "abandoned", "thesis", "no order", "no trade",
-    "no-trade", "no_trade", "do not trade",
+    "do not trade",
     # Geo12 phrase dissent triggers.
     "too close", "too tight", "too wide", "too small",
-    "too near", "too low", "too high", "not enough",
-    "insufficient", "inadequate", "geometry", "dont trade",
-    "skip this", "stand aside", "stay out", "not worth",
+    "too near", "too low", "too high", "too large",
+    "too big", "not enough",
+    "insufficient", "inadequate", "dont trade",
+    "stand aside", "stay out", "not worth",
     "no room", "noise",
-    "does not pay", "reward")
+    "geometry i", "geometry b", "geometry p",
+    "geometry w", "geometry d", "reward t", "reward d")
 
 
 def _dissent_text(text, _re=_DISSENT_RE,
@@ -648,7 +681,8 @@ def _machinery_snapshot():
         "localcontext",
     )
     module_globals = globals()
-    snapshot = tuple(module_globals.get(name) for name in names)
+    _get = module_globals.get
+    snapshot = tuple(map(_get, names))
 
     def _fold_contents():
         fold = module_globals.get("_SECRET_FOLD")
@@ -661,8 +695,7 @@ def _machinery_snapshot():
     fold_snapshot = _fold_contents()
 
     def unchanged() -> bool:
-        return tuple(module_globals.get(name)
-                     for name in names) == snapshot \
+        return tuple(map(_get, names)) == snapshot \
             and _fold_contents() == fold_snapshot
 
     return unchanged
@@ -796,8 +829,15 @@ def _assess_entry_friction_inner(*, entry, stop,
     # inputs judged exact both ways — spread a hair over
     # 0.10 of the stop refuses however float64 rounds it,
     # an exact 0.10 passes.
-    if any(_exact_typed(v) for v in (
-            entry, stop, spread_price, spread_points, point)):
+    if not (type(entry) is float and type(stop) is float
+            and (type(spread_price) is float
+                 or spread_price is None)
+            and (type(spread_points) is float
+                 or spread_points is None)
+            and (type(point) is float or point is None)) \
+            and any(_exact_typed(v) for v in (
+                entry, stop, spread_price, spread_points,
+                point)):
         entry_x = _exact(entry, allow_decimal=True)
         stop_x = _exact(stop, allow_decimal=True)
         if spread_price is not None:

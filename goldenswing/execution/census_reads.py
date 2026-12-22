@@ -63,6 +63,7 @@ ports this function byte-for-byte
 """
 from __future__ import annotations
 
+import functools
 import math
 import re
 import unicodedata
@@ -212,6 +213,17 @@ def _plain_dict(v, known_keys, exact=False) -> bool:
     spell; a zero-width twin splits one identity in two."""
     if type(v) is not dict or len(v) > 128:
         return False
+    # perf22b: for the module's own key sets the allowlist
+    # check below already ran before the canon fold, dict
+    # keys cannot duplicate, and canon is injective on
+    # those sets (pinned in tests) — so exact-str +
+    # allowlist IS the whole verdict.  Any other known set
+    # takes the original canon path unchanged.
+    if known_keys is _TOP_KEYS or known_keys is _ROW_KEYS \
+            or any(known_keys is _ks
+                   for _ks in _SECTION_KEYS.values()):
+        return all(type(key) is str and key in known_keys
+                   for key in v)
     seen = set()
     for key in v:
         if type(key) is not str:
@@ -313,17 +325,27 @@ _PHRASE_CLAIM_RE = re.compile(
     r"hundred))*\s+(?:playbooks?|strategies|families)\b")
 
 
+_ASCII_PRINTABLE_RE = re.compile(r"[!-~ ]+")
+
+
 def _clean_str(v, cap=200):
     # Format chars (Cf: bidi controls, word joiner, grapheme
     # joiner) are printable to isprintable yet invisible in
     # render — line-injection dress (census7b).
     if type(v) is not str or not v or len(v) > cap \
-            or v != v.strip() \
-            or not all(ch.isprintable()
-                       and unicodedata.category(ch) != "Cf"
-                       and ch not in "\u034f\u115f\u1160\uffa0"
-                       for ch in v) \
-            or _SECRET_DRESS_RE.search(v) \
+            or v != v.strip():
+        return None
+    # perf22b: ASCII printable is exactly [!-~ ] (the
+    # isprintable space exception); Cf/specials non-ASCII.
+    if v.isascii():
+        if not _ASCII_PRINTABLE_RE.fullmatch(v):
+            return None
+    elif not all(ch.isprintable()
+                 and unicodedata.category(ch) != "Cf"
+                 and ch not in "\u034f\u115f\u1160\uffa0"
+                 for ch in v):
+        return None
+    if _SECRET_DRESS_RE.search(v) \
             or _PHRASE_DISSENT_RE.search(v) \
             or _PHRASE_CLAIM_RE.search(v):
         return None
@@ -341,6 +363,24 @@ def _parse_ts(v):
     if type(v) is not str or not v or len(v) > 64 \
             or ":" not in v or not v.isascii():
         return None
+    # perf22b: parse/era/awareness memoised (bar stamps
+    # repeat across sections); the future check below
+    # stays per call, exactly.
+    parsed = _parse_ts_cached(v)
+    if parsed is None:
+        return None
+    out, aware = parsed
+    # No future bar (census8b): a 2099 stamp recorded a
+    # census that has not happened; +2d covers broker
+    # server-clock lead over UTC.
+    if out > datetime.now(timezone.utc).replace(tzinfo=None) \
+            + timedelta(days=2):
+        return None
+    return out, aware
+
+
+@functools.lru_cache(maxsize=4096)
+def _parse_ts_cached(v: str):
     try:
         out = datetime.fromisoformat(v.replace("Z", "+00:00"))
     except ValueError:
@@ -350,12 +390,6 @@ def _parse_ts(v):
     aware = out.tzinfo is not None
     if aware:
         out = out.astimezone(timezone.utc).replace(tzinfo=None)
-    # No future bar (census8b): a 2099 stamp recorded a
-    # census that has not happened; +2d covers broker
-    # server-clock lead over UTC.
-    if out > datetime.now(timezone.utc).replace(tzinfo=None) \
-            + timedelta(days=2):
-        return None
     return out, aware
 
 

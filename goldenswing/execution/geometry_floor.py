@@ -173,10 +173,12 @@ class GeometryAssessment:
         # Exact pass check BEFORE normalization (geo10):
         # float-normalizing a Fraction/longdouble hair
         # would launder it across the floor.
-        if dict.get(stored, "refused") is False and (
-                _dissent_text(dict.get(stored, "detail"))
-                or not _pass_consistent(stored)):
-            dict.__setitem__(stored, "refused", True)
+        _detail_before = dict.get(stored, "detail")
+        _dissent_before = None
+        if dict.get(stored, "refused") is False:
+            _dissent_before = _dissent_text(_detail_before)
+            if _dissent_before or not _pass_consistent(stored):
+                dict.__setitem__(stored, "refused", True)
         for name in ("inv_distance", "tgt_distance",
                      "range_distance", "atr", "inv_x", "tgt_x",
                      "range_x"):
@@ -190,8 +192,16 @@ class GeometryAssessment:
         # Verdict dissent in the detail (geo10): a pass
         # carrying "verdict: refused" is two verdicts —
         # fail closed.
-        if dict.get(stored, "refused") is False \
-                and _dissent_text(dict.get(stored, "detail")):
+        # perf22c: scrub-identical detail was already read
+        # for dissent above; a changed/truncated detail is
+        # read again whole.
+        _detail_after = dict.get(stored, "detail")
+        if dict.get(stored, "refused") is False and (
+                _dissent_before is not False
+                or type(_detail_after) is not str
+                or type(_detail_before) is not str
+                or _detail_after != _detail_before) \
+                and _dissent_text(_detail_after):
             dict.__setitem__(stored, "refused", True)
         if dict.get(stored, "refused") is not True \
                 and not _pass_consistent(stored):
@@ -237,10 +247,18 @@ def _pass_consistent(stored: dict) -> bool:
     # keep float-noise consistency tolerance only.
     _names = ("atr", "inv_distance", "inv_x", "tgt_distance",
               "tgt_x", "range_distance", "range_x")
-    if any(_exact_typed(dict.get(stored, n)) for n in _names):
+    _raw = (dict.get(stored, "atr"),
+            dict.get(stored, "inv_distance"),
+            dict.get(stored, "inv_x"),
+            dict.get(stored, "tgt_distance"),
+            dict.get(stored, "tgt_x"),
+            dict.get(stored, "range_distance"),
+            dict.get(stored, "range_x"))
+    if not all(type(v) is float or v is None for v in _raw) \
+            and any(_exact_typed(v) for v in _raw):
         if dict.get(stored, "refused") is not False:
             return False
-        vals = {n: _exact(dict.get(stored, n)) for n in _names}
+        vals = {n: _exact(v) for n, v in zip(_names, _raw)}
         atr_x, inv_d_x = vals["atr"], vals["inv_distance"]
         if atr_x is None or inv_d_x is None \
                 or not Fraction(37, 1000) < atr_x <= 10**7 \
@@ -275,13 +293,9 @@ def _pass_consistent(stored: dict) -> bool:
             <= tol * max(Fraction(1), rng_d_x) \
             and abs(rng_x_x - (inv_x_x + tgt_x_x)) \
             <= tol * max(Fraction(1), rng_x_x)
-    atr = _finite(dict.get(stored, "atr"))
-    inv_d = _finite(dict.get(stored, "inv_distance"))
-    inv_x = _finite(dict.get(stored, "inv_x"))
-    tgt_d = _finite(dict.get(stored, "tgt_distance"))
-    tgt_x = _finite(dict.get(stored, "tgt_x"))
-    rng_d = _finite(dict.get(stored, "range_distance"))
-    rng_x = _finite(dict.get(stored, "range_x"))
+    atr, inv_d, inv_x, tgt_d, tgt_x, rng_d, rng_x = (
+        v if type(v) is float and math.isfinite(v)
+        else _finite(v) for v in _raw)
     if dict.get(stored, "refused") is not False or atr is None \
             or not 0.037 < atr <= 1e7 \
             or inv_d is None or inv_x is None \
@@ -373,16 +387,21 @@ _SECRET_FOLD = str.maketrans({
 #: itself), and every bare-blob alternative needs a
 #: whitespace token of 12+ chars.  Text proven free here is
 #: its own scrub; anything else runs the full regex.
+# perf22c: redundant triggers dropped (wallet/seed,
+# authorization/auth, refresh/token, aws/secret) and the
+# pass_code/pass-code spellings added — the regex's
+# pass[ _-]?code leg had no trigger for them.
 _SECRET_TRIGGERS = (
-    "mnemonic", "seed", "recovery", "wallet", "passphrase",
+    "mnemonic", "seed", "recovery", "passphrase",
     "pass phrase", "pass_phrase", "pass-phrase", "eyj", "sk",
-    "ghp", "github", "akia", "authorization", "bearer",
-    "basic", "api", "access", "refresh", "auth", "client",
-    "private", "secret", "aws", "session", "cookie", "otp",
+    "ghp", "github", "akia", "bearer",
+    "basic", "api", "access", "auth", "client",
+    "private", "secret", "session", "cookie", "otp",
     "pin", "credential", "passwd", "password", "token",
     "one time", "one_time", "one-time", "onetime",
     # Geo12 plain-phrase labels.
-    "passcode", "pass code", "cvv", "cvc", "iban", "backup",
+    "passcode", "pass code", "pass_code", "pass-code",
+    "cvv", "cvc", "iban", "backup",
     "verification", "security")
 
 
@@ -472,20 +491,31 @@ _DISSENT_RE = re.compile(
 #: _DISSENT_RE: every alternative contains one of these
 #: substrings case-insensitively (the bare "no" leg needs a
 #: verdict/gate word beside it, itself a trigger).
+# perf22c: phrase-refined triggers — bare "geometry" /
+# "reward" sent every honest gate detail ("geometry ok:
+# ...") into the full dissent regex.  The geometry leg
+# needs geometry + invalid/broken/bad/poor/weak/
+# degenerate (geometry i/b/p/w/d), the reward legs need
+# reward too/does (reward t/d); "too large"/"too big"
+# close the risk leg, which had no trigger at all.
+# Separator-folded duplicates (no-trade, skip this,
+# does not pay) dropped.
 _DISSENT_TRIGGERS = (
     "verdict", "decision", "outcome", "result", "status",
     "approval", "gate", "refus", "reject", "denied", "deny",
     "blocked", "failed", "skip", "expired", "cancel",
     "invalidated", "stale", "void", "superseded",
     "abandoned", "thesis", "no order", "no trade",
-    "no-trade", "no_trade", "do not trade",
+    "do not trade",
     # Geo12 phrase dissent triggers.
     "too close", "too tight", "too wide", "too small",
-    "too near", "too low", "too high", "not enough",
-    "insufficient", "inadequate", "geometry", "dont trade",
-    "skip this", "stand aside", "stay out", "not worth",
+    "too near", "too low", "too high", "too large",
+    "too big", "not enough",
+    "insufficient", "inadequate", "dont trade",
+    "stand aside", "stay out", "not worth",
     "no room", "noise",
-    "does not pay", "reward")
+    "geometry i", "geometry b", "geometry p",
+    "geometry w", "geometry d", "reward t", "reward d")
 
 
 def _dissent_text(text, _re=_DISSENT_RE,
@@ -819,7 +849,8 @@ def _machinery_snapshot():
         "localcontext",
     )
     module_globals = globals()
-    snapshot = tuple(module_globals.get(name) for name in names)
+    _get = module_globals.get
+    snapshot = tuple(map(_get, names))
 
     def _fold_contents():
         fold = module_globals.get("_SECRET_FOLD")
@@ -832,8 +863,7 @@ def _machinery_snapshot():
     fold_snapshot = _fold_contents()
 
     def unchanged() -> bool:
-        return tuple(module_globals.get(name)
-                     for name in names) == snapshot \
+        return tuple(map(_get, names)) == snapshot \
             and _fold_contents() == fold_snapshot
 
     return unchanged
@@ -942,7 +972,11 @@ def assess_geometry(*, entry, invalidation, targets=None,
     # judged exact both ways — hair-under the 0.30/1.00
     # floors refuses however float64 rounds it, and an
     # exact pass is not refused by float division noise.
-    if any(_exact_typed(v) for v in (entry, invalidation, atr)) \
+    if (not (type(entry) is float
+             and type(invalidation) is float
+             and type(atr) is float)
+            and any(_exact_typed(v)
+                    for v in (entry, invalidation, atr))) \
             or any(_exact_typed(v) for v in raw_targets):
         entry_x, inv_x_raw, atr_x = _exact(entry), \
             _exact(invalidation), _exact(atr)

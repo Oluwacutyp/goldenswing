@@ -354,6 +354,7 @@ def _stated_bias(value):
 
 
 _DROP_KEY = object()
+_STR_ONLY = frozenset((str,))
 
 
 def _plain_key(key):
@@ -362,14 +363,17 @@ def _plain_key(key):
     while its stored text is "xirection" funded a take on
     a field the record never carried (judge7a evil keys).
     Non-scalar keys (a tuple subclass claiming a string
-    identity) are dropped outright."""
-    if isinstance(key, str):
+    identity) are dropped outright.  perf22c: type-based
+    subclass checks — isinstance() invokes a __class__
+    property spoof on a foreign key object."""
+    kind = type(key)
+    if kind is str or issubclass(kind, str):
         return str.__str__(key)
-    if isinstance(key, bool) or key is None:
+    if kind is bool or key is None:
         return key
-    if isinstance(key, int):
+    if kind is int or issubclass(kind, int):
         return int.__int__(key)
-    if isinstance(key, float):
+    if kind is float or issubclass(kind, float):
         return float.__float__(key)
     return _DROP_KEY
 
@@ -386,6 +390,11 @@ def _dict(value) -> dict:
     # that could drop a dissent.
     if not isinstance(value, dict) or dict.__len__(value) > 10000:
         return {}
+    # perf22c: exact dict, exact str keys — normalisation
+    # is the identity and no collision can occur.
+    if type(value) is dict and \
+            {type(k) for k in value} <= _STR_ONLY:
+        return dict(value)
     out = {}
     for key, item in dict.items(value):
         plain = _plain_key(key)
@@ -413,8 +422,9 @@ def _nested_dicts(value, _depth=0):
     out = []
     if _depth > 2 or not isinstance(value, dict):
         return out
+    plain = _dict(value)
     for key in _WRAPPER_KEYS:
-        inner = _dict(value).get(key)
+        inner = plain.get(key)
         if isinstance(inner, dict):
             out.append(_dict(inner))
             out.extend(_nested_dicts(inner, _depth + 1))
@@ -487,20 +497,26 @@ def _snapshot_plain(value, _depth=0, _stack=None):
     Scalars keep their stored values, containers become
     plain dicts/lists with normalised first-wins keys,
     unknown objects are absent."""
-    if value is None or isinstance(value, bool):
+    # perf22c: type-based dispatch only — isinstance()
+    # invokes a __class__ property spoof, so the snapshot
+    # was not the callback-free read it claimed to be.
+    kind = type(value)
+    if value is None or kind is bool:
         return value
-    if isinstance(value, str):
+    if kind is str or kind is int or kind is float:
+        return value
+    if issubclass(kind, str):
         return str.__str__(value)
-    if isinstance(value, int):
+    if issubclass(kind, int):
         return int.__int__(value)
-    if isinstance(value, float):
+    if issubclass(kind, float):
         return float.__float__(value)
     if _depth > 32:
         return None
     _stack = set() if _stack is None else _stack
     if id(value) in _stack:
         return None
-    if isinstance(value, dict):
+    if kind is dict or issubclass(kind, dict):
         if dict.__len__(value) > 10000:
             return {}
         _stack = _stack | {id(value)}
@@ -512,10 +528,18 @@ def _snapshot_plain(value, _depth=0, _stack=None):
                     item, _depth + 1, _stack)
         return out
     rows = None
-    if isinstance(value, (list, tuple)):
+    if kind is list or kind is tuple \
+            or issubclass(kind, (list, tuple)):
         rows = _seq_items(value, 10000)
-    elif isinstance(value, (set, frozenset)):
-        rows = list(value) if len(value) <= 10000 else None
+    elif kind is frozenset or issubclass(kind, frozenset):
+        # Stored contents through the base type: a set
+        # subclass __iter__/__len__ forged the snapshot
+        # (and was the snapshot's only foreign callback).
+        rows = list(frozenset.__iter__(value)) \
+            if frozenset.__len__(value) <= 10000 else None
+    elif kind is set or issubclass(kind, set):
+        rows = list(set.__iter__(value)) \
+            if set.__len__(value) <= 10000 else None
     if rows is not None:
         _stack = _stack | {id(value)}
         return [_snapshot_plain(item, _depth + 1, _stack)
@@ -582,8 +606,14 @@ class _vocab_guard:
 
 
 def _snapshot_guarded(value):
-    with _vocab_guard():
-        return _snapshot_plain(value)
+    # perf22c: the snapshot now runs no foreign code at
+    # all (stored reads, type-based dispatch — see
+    # _snapshot_plain), so the vocab guard's whole-module
+    # snapshot/restore around it (~8x per judgment) was
+    # pure overhead.  Guards remain where callbacks
+    # actually run: chart to_dict, frame tail/iterrows,
+    # generator reads, census/market-context organs.
+    return _snapshot_plain(value)
 
 
 #: Cyrillic/Greek/Armenian/small-cap glyphs that render as
@@ -889,12 +919,13 @@ def _redact_secrets_uncached(text: str) -> str:
 def _seq_items(value, cap):
     """Underlying items of a list/tuple, or None: a lying
     list subclass __iter__/__len__ never forges evidence."""
-    if isinstance(value, list):
+    kind = type(value)
+    if kind is list or issubclass(kind, list):
         n = list.__len__(value)
         if n > cap:
             return None
         return [list.__getitem__(value, i) for i in range(n)]
-    if isinstance(value, tuple):
+    if kind is tuple or issubclass(kind, tuple):
         n = tuple.__len__(value)
         if n > cap:
             return None
@@ -989,6 +1020,15 @@ del _name, _canon, _variant
 #: a second vote).  Filler tokens strip, token order
 #: reverses, glued affixes strip -- an honest unknown
 #: name (session_range, pin_bar) maps to nothing.
+#: perf22c: exact read names whose first-hit lookup is
+#: themselves — the common case skips the canon folds.
+_EXACT_READ_NAMES = frozenset(
+    name for name in _KNOWN_READ_NAMES
+    if (_KNOWN_READ_BY_CANON.get(
+        _canon_label(name).translate(_LEET))
+        or _KNOWN_READ_BY_CANON.get(
+            _canon_label(name).strip("0123456789")
+            .translate(_LEET))) == name)
 _READ_FILLER = frozenset((
     "the", "a", "an", "price", "strong", "weak", "signal",
     "read", "reads", "vote", "voice", "check", "scan",
@@ -1002,6 +1042,8 @@ _READ_AFFIXES = (
 
 
 def _read_name(value):
+    if type(value) is str and value in _EXACT_READ_NAMES:
+        return value
     if not isinstance(value, str):
         return None
     canon = _canon_label(value).translate(_LEET)
@@ -1274,6 +1316,11 @@ def _canon_tf(value) -> str:
     # Phrase / affix clocks are the same clock (judge12a:
     # "daily chart", "the daily", "4 hour", "D1_usd"
     # chart dissent dropped out of the aggregate check).
+    # perf22c: an exact uppercase-alnum alias key is its
+    # own single token, canon-upper is itself.
+    if type(value) is str and value.isalnum() \
+            and value.isupper() and value in _TF_ALIASES:
+        return _TF_ALIASES[value]
     if isinstance(value, str):
         tokens = [_canon_label(t).upper() for t in
                   re.split(r"[^A-Za-z0-9]+",
@@ -1442,6 +1489,12 @@ def _enum(value, allowed, default):
     # while its read voted.  Plural and reversed spellings
     # are the same state too (judge11a: "faileds" erased a
     # follow-through dissent read).
+    # perf22c: an exact state of a known vocabulary is
+    # its own first match (pinned per state in tests).
+    if type(value) is str and value in allowed and (
+            allowed is _DISP or allowed is _ACC
+            or allowed is _FT or allowed is _PHASES):
+        return value
     canon = _canon_label(value)
     for state in allowed:
         state_canon = _canon_label(state)

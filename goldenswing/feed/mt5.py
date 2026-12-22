@@ -472,6 +472,12 @@ _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
 #: text / frozenset; a miss computes the original fold whole.
 _KEY_VARIANTS_CACHE: dict = {}
 _RESPELLED_FOLDED_CACHE: dict = {}
+#: perf22c: folded sets by canonical-frozenset identity
+#: (the tick path passes one constant frozenset); the
+#: stored reference pins the id, frozenset is immutable,
+#: and only all-exact-str canonical sets are stored.
+_RESPELLED_ID_CACHE: dict = {}
+_HONEST_TELEMETRY = frozenset(("pinbar", "tokencount"))
 
 
 def _key_variants(key) -> set:
@@ -568,6 +574,12 @@ def _respelled_key(keys, canonical) -> object:
     canonical key is honest; any other key folding to it
     (case/separator/homoglyph/leet/bytes/fullwidth) makes
     the payload ambiguous — which print is the truth?"""
+
+    if type(canonical) is frozenset:
+        _hit = _RESPELLED_ID_CACHE.get(id(canonical))
+        if _hit is not None and _hit[0] is canonical:
+            return _respelled_scan(keys, canonical, _hit[1])
+    _orig_canonical = canonical
     canonical = set(canonical)
     # perf21c: the folded twin set is a pure function of the
     # exact canonical names (every call site passes literals);
@@ -577,21 +589,12 @@ def _respelled_key(keys, canonical) -> object:
     if _cache_key is not None:
         _folded = _RESPELLED_FOLDED_CACHE.get(_cache_key)
         if _folded is not None:
-            for key in keys:
-                if type(key) is str and key in canonical:
-                    continue
-                variants = _key_variants(key)
-                if variants & {"pinbar", "tokencount"}:
-                    continue
-                if any(v.startswith("session") and v not in (
-                        "sessionid", "sessiontoken",
-                        "sessionkey", "sessionsecret",
-                        "sessioncookie", "sessionauth")
-                        for v in variants):
-                    continue
-                if variants & _folded:
-                    return key
-            return None
+            if type(_orig_canonical) is frozenset:
+                if len(_RESPELLED_ID_CACHE) >= 512:
+                    _RESPELLED_ID_CACHE.clear()
+                _RESPELLED_ID_CACHE[id(_orig_canonical)] = (
+                    _orig_canonical, _folded)
+            return _respelled_scan(keys, canonical, _folded)
     folded = set()
     for name in canonical:
         folded |= _key_variants(name)
@@ -793,6 +796,15 @@ def _respelled_key(keys, canonical) -> object:
         if len(_RESPELLED_FOLDED_CACHE) >= 512:
             _RESPELLED_FOLDED_CACHE.clear()
         _RESPELLED_FOLDED_CACHE[_cache_key] = frozenset(folded)
+        if type(_orig_canonical) is frozenset:
+            if len(_RESPELLED_ID_CACHE) >= 512:
+                _RESPELLED_ID_CACHE.clear()
+            _RESPELLED_ID_CACHE[id(_orig_canonical)] = (
+                _orig_canonical, frozenset(folded))
+    return _respelled_scan(keys, canonical, folded)
+
+
+def _respelled_scan(keys, canonical, folded):
     for key in keys:
         if type(key) is str and key in canonical:
             continue
@@ -800,7 +812,7 @@ def _respelled_key(keys, canonical) -> object:
         # Honest telemetry names survive (feed12a): session_*
         # statistics, pin_bar and token_count are not a
         # session credential, a PIN or a token.
-        if variants & {"pinbar", "tokencount"}:
+        if variants & _HONEST_TELEMETRY:
             continue
         if any(v.startswith("session") and v not in (
                 "sessionid", "sessiontoken", "sessionkey",
@@ -5357,6 +5369,12 @@ class MT5Feed:
         minutes = TF_MINUTES[tf]
         return ts.floor(f"{int(minutes)}min")
 
+_TICK_CANONICAL = frozenset({
+    "symbol", "bid", "ask", "mid", "spread", "time",
+    "tick_volume", "real_volume", "volume",
+    "volume_real", "flags", "last", "type"})
+
+
 def _valid_tick(tick, expected_symbol=None) -> bool:
     """Deliverable-tick floor (feed4a audit): bid/ask alone
     are not enough — a NaN/inconsistent mid, negative or
@@ -5367,21 +5385,14 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
         return False
     # Underlying values only (feed6r audit): a dict subclass
     # whose get() lies validated good values while [] — what
-    # handlers read — carried junk.
-    def _get(key):
-        return dict.get(tick, key)
-
-    def _has(key):
-        return dict.__contains__(tick, key)
-
+    # handlers read — carried junk.  perf22c: dict.get /
+    # dict.__contains__ inline (no per-tick closures).
     # Respelled twins beside canonical keys (feed9a audit):
     # Symbol=EURUSD beside symbol=XAUUSD validated gold.
-    if _respelled_key(dict.keys(tick), {
-            "symbol", "bid", "ask", "mid", "spread", "time",
-            "tick_volume", "real_volume", "volume",
-            "volume_real", "flags", "last", "type"}) is not None:
+    if _respelled_key(dict.keys(tick),
+                      _TICK_CANONICAL) is not None:
         return False
-    ts = _get("time")
+    ts = dict.get(tick, "time")
     # pd.NaT is a datetime subclass: check NaT first, or the
     # corrupt print passes and redelivers every spin.  Exact
     # numeric epoch stamps stay legal (generic pump feeds).
@@ -5412,59 +5423,64 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
     if stamp is None or stamp > now_s + _FUTURE_SKEW_S \
             or stamp < now_s - _MAX_TICK_AGE_S:
         return False
-    bid, ask = _fin(_get("bid")), _fin(_get("ask"))
+    bid, ask = _fin(dict.get(tick, "bid")), _fin(dict.get(tick, "ask"))
     # Locked bid==ask is a degenerate spread (data5b audit).
     if bid is None or ask is None or bid < _MIN_PRICE \
             or ask <= bid or ask > _MAX_PRICE \
             or _spread_degenerate(bid, ask):
         return False
-    if _has("mid") and _get("mid") is not None:
-        mid = _fin(_get("mid"))
+    if dict.__contains__(tick, "mid") and dict.get(tick, "mid") is not None:
+        mid = _fin(dict.get(tick, "mid"))
         # Midpoint, not merely inside the spread (feed10a
         # audit): mid=bid claimed zero-friction mid pricing.
         if mid is None or abs(
                 mid - (bid + (ask - bid) / 2.0)) > max(
                     1e-9, 1e-9 * ask):
             return False
-    if _has("last") and _get("last") is not None:
-        last = _fin(_get("last"))
+    if dict.__contains__(tick, "last") and dict.get(tick, "last") is not None:
+        last = _fin(dict.get(tick, "last"))
         mid = bid + (ask - bid) / 2.0
         if last is None or last < 0 or last > _MAX_PRICE \
                 or (last > 0 and abs(last - mid)
                     > _MAX_TICK_JUMP_FRACTION * mid):
             return False
-    if _has("flags") and _get("flags") is not None:
-        flags = _exact_int(_get("flags"))
+    if dict.__contains__(tick, "flags") and dict.get(tick, "flags") is not None:
+        flags = _exact_int(dict.get(tick, "flags"))
         if flags is None or not 0 <= flags <= 2 ** 31:
             return False
-    if _has("spread") and _get("spread") is not None:
-        spread = _fin(_get("spread"))
+    if dict.__contains__(tick, "spread") and dict.get(tick, "spread") is not None:
+        spread = _fin(dict.get(tick, "spread"))
         if spread is None or spread < 0 or abs(
                 spread - (ask - bid)) > max(
                     1e-9, 1e-9 * ask):
             return False
+    _vols = {}
     for name in ("tick_volume", "real_volume", "volume",
                  "volume_real"):
-        if _has(name) and _get(name) is not None:
-            vol = _fin(_get(name))
+        if dict.__contains__(tick, name) \
+                and dict.get(tick, name) is not None:
+            vol = _fin(dict.get(tick, name))
             if vol is None or not 0 <= vol <= _MAX_VOLUME \
                     or vol % 1 != 0:
                 return False
+            _vols[name] = vol
     # Alias pairs must agree (feed10a audit): tick_volume=10
     # beside volume=999 validated both claims at once.
+    # perf22c: compare the already-validated _fin values.
     for a, b in (("tick_volume", "volume"),
                  ("real_volume", "volume_real")):
-        if _has(a) and _has(b) and _get(a) is not None \
-                and _get(b) is not None \
-                and _fin(_get(a)) != _fin(_get(b)):
+        if a in _vols and b in _vols and _vols[a] != _vols[b]:
             return False
-    if _has("symbol") and _get("symbol") is not None:
-        symbol = _plain_str(_get("symbol"))
-        if not symbol or not symbol.strip() \
-                or _junk_symbol_text(symbol):
+    if dict.__contains__(tick, "symbol") and dict.get(tick, "symbol") is not None:
+        symbol = _plain_str(dict.get(tick, "symbol"))
+        # An all-whitespace symbol is junk dress (isspace),
+        # so the strip() read is subsumed by the junk check.
+        if not symbol or _junk_symbol_text(symbol):
             return False
-        if expected_symbol is not None \
-                and symbol != _plain_str(expected_symbol):
+        if expected_symbol is not None and symbol != (
+                expected_symbol
+                if type(expected_symbol) is str
+                else _plain_str(expected_symbol)):
             return False
     return True
 

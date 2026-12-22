@@ -21,6 +21,8 @@ from typing import Any
 
 import numpy as np
 
+_STR_ONLY = frozenset((str,))
+
 
 def stored_int(value: Any) -> int | None:
     """The int a value STORES, never the one its hooks claim.
@@ -129,8 +131,8 @@ def stored_dict(value: Any) -> dict | None:
         return None
     # perf21c: exact dict with exact str keys normalizes to
     # itself — no key can collide after normalization.
-    if type(value) is dict and all(
-            type(key) is str for key in value):
+    if type(value) is dict and \
+            {type(key) for key in value} <= _STR_ONLY:
         return dict(value)
     out: dict = {}
     for key, item in dict.items(value):
