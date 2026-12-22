@@ -316,7 +316,7 @@ def _text(value, cap=128):
 
 
 _SECRET_TEXT = re.compile(
-    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"(?i)(pass[\s_-]*word|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|basic\s+\S*\d|client\s+id|auth\s+header"
     r"|yekipa|eikooc|redearb|pass[ _-]?codes?|seed[ _-]?words?"
@@ -457,7 +457,12 @@ _SECRET_PLAIN = frozenset({
 _SECRET_COMPOUNDS = frozenset({
     "recoveryphrase", "seedphrase", "seedwords",
     "passcode", "backupphrase", "verificationcode",
-    "privatekey", "apikey", "iban", "cvv", "otp"})
+    "privatekey", "apikey", "iban", "cvv", "otp",
+    # Split-label joins (battery80): pass_word / pass_code /
+    # one_time_code / card_number are the joined label.
+    "password", "passphrase", "mnemonic", "onetimecode",
+    "authcode", "logincode", "securitycode", "backupcode",
+    "cardnumber", "accountnumber"})
 _CLAIM_PAIRS = frozenset({
     ("buy", "signal"), ("sell", "signal"),
     ("live", "trade"), ("live", "signal"),
@@ -549,11 +554,30 @@ def _honest_ident_token(tok):
     if any(len(part) > 16 or sum(
             c.isdigit() for c in part) > 2 for part in parts):
         return False
+    if any(part in _SECRET_PARTS for part in parts):
+        return False
+    # Provider-token dress (chart8b): ghp_<value> masked as
+    # a registry ident hid the token shape from the scan;
+    # a long digit-bearing part is an opaque value, not a
+    # name component (registry parts are short/clock-like).
+    if parts[0] in ("ghp", "gho", "ghu", "ghs", "ghr",
+                    "glpat", "hf", "npm", "pypi", "xai",
+                    "sk", "github") \
+            or any(len(part) >= 12
+                   and any(c.isdigit() for c in part)
+                   for part in parts):
+        return False
     if parts[0] in ("session", "margin", "currency") and \
             parts[-1] not in ("id", "key", "token", "secret",
                               "cookie"):
         return True
-    if any(part in _SECRET_PARTS for part in parts):
+    # Split-label join (battery80): pass_word/pass_code
+    # parts are innocent alone, joined they are the label
+    # — masking them hid "pass_word <value>" from the scan.
+    if any("".join(parts[i:j]) in _SECRET_PARTS
+           or "".join(parts[i:j]) in _SECRET_COMPOUNDS
+           for i in range(len(parts))
+           for j in range(i + 2, len(parts) + 1)):
         return False
     if parts[-1] in ("id", "key", "cookie"):
         return False

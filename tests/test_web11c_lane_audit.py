@@ -322,7 +322,12 @@ def test_reader_divergent_synonym_level_twins_absent():
                  "rsi": [], "markers": []},
                 path=Path(td) / "p.html")
             page = out.read_text()
-        assert "4400" not in page, labels
+        # Price form, not bare digits (battery80): epoch bar
+        # times now contain the substring "4400", so the
+        # bare check false-fired on honest pages.  Neither
+        # divergent twin draws.
+        assert '"price":4400' not in page, labels
+        assert '"price":4300.0,"label"' not in page, labels
     # One honest entry level still draws.
     with tempfile.TemporaryDirectory() as td:
         out = build_reader_chart_page(
@@ -333,7 +338,8 @@ def test_reader_divergent_synonym_level_twins_absent():
                          "color": "#26a69a"}],
              "rsi": [], "markers": []},
             path=Path(td) / "p.html")
-        assert "4300" in out.read_text()
+        assert '"price":4300.0,"label":"entry"' \
+            in out.read_text()
 
 
 def test_study_fresh_stamp_off_drawn_bars_and_ledger_truncation():

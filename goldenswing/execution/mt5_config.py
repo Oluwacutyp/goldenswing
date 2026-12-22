@@ -552,6 +552,10 @@ def _leet_variants(canon: str) -> tuple[str, ...]:
 
 _B64_RE = re.compile(r"[A-Za-z0-9+/=_-]+")
 _HEX_RE = re.compile(r"[0-9a-fA-F]+")
+_SECRET_SEP_RE = re.compile(r"[:=\s]")
+_ASCII_DIGIT_RE = re.compile(r"[0-9]")
+_ASCII_UPPER_RE = re.compile(r"[A-Z]")
+_ASCII_LOWER_RE = re.compile(r"[a-z]")
 _SECRET_KEYWORD_RE = re.compile(
     r"(?i:password|passwd|passphrase|secret|token|"
     r"session|cookie|authorization|api[_-]?key|"
@@ -958,7 +962,11 @@ def _secret_shaped(text: str) -> bool:
     # Bulk bound (config12a): the widened keyword regex
     # over a 200k-char key blew the startup bound; a
     # credential label rides the head of the string.
-    if _SECRET_KEYWORD_RE_FROZEN.search(text[:2048]):
+    # The keyword pattern needs a : / = / whitespace
+    # separator (battery80), so a separator-free head
+    # skips the keyword scan entirely.
+    if _SECRET_SEP_RE.search(text[:2048]) \
+            and _SECRET_KEYWORD_RE_FROZEN.search(text[:2048]):
         return True
     if len(text) < 12:
         return False
@@ -971,11 +979,18 @@ def _secret_shaped(text: str) -> bool:
     # keyword plus a value is a credential whatever the
     # value's alphabet.  A bare keyword name (session_id,
     # unknown_session) carries no value and still echoes.
-    if _SECRET_KEYWORD_RE_FROZEN.search(text[:2048]):
-        return True
-    has_digit = any(c.isdigit() for c in text)
-    mixed_case = any(c.isupper() for c in text) \
-        and any(c.islower() for c in text)
+    # (The keyword search above already judged keyword
+    # dress; it ran twice per call before battery80.)
+    # ASCII fast path: regex classes are exact there;
+    # non-ASCII keeps the Unicode char predicates.
+    if text.isascii():
+        has_digit = _ASCII_DIGIT_RE.search(text) is not None
+        mixed_case = _ASCII_UPPER_RE.search(text) is not None \
+            and _ASCII_LOWER_RE.search(text) is not None
+    else:
+        has_digit = any(c.isdigit() for c in text)
+        mixed_case = any(c.isupper() for c in text) \
+            and any(c.islower() for c in text)
     if has_digit and ("-" in text or mixed_case
                       or len(text) >= 20):
         return True

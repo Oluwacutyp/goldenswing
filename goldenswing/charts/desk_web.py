@@ -238,11 +238,19 @@ def _label_uncached(value):
                 _HOMOGLYPHS).translate(_SMALL_CAPS).translate(
                     _leet_table))
             for tok in label.split()]
-        if any(t in _LABEL_VOCAB or any(
-                t.translate(m) in _LABEL_VOCAB
-                for m in _LABEL_VARIANT_TABLES)
+        # Length guard (battery80): translate preserves
+        # length, so a compact token longer than every vocab
+        # word cannot match it or a variant of it.
+        if any(len(t) <= _LABEL_VOCAB_MAXLEN and (
+                t in _LABEL_VOCAB or any(
+                    t.translate(m) in _LABEL_VOCAB
+                    for m in _LABEL_VARIANT_TABLES))
                 for t in _compact_toks) or any(
-                _compact_toks[i] + _compact_toks[i + 1] in _LABEL_VOCAB
+                len(_compact_toks[i])
+                + len(_compact_toks[i + 1])
+                <= _LABEL_VOCAB_MAXLEN
+                and _compact_toks[i] + _compact_toks[i + 1]
+                in _LABEL_VOCAB
                 for i in range(len(_compact_toks) - 1)):
             return None
     # Separator claim pairs (web11b): buy-signal / live_trade
@@ -343,6 +351,8 @@ _FORGED_WORDS = frozenset({
     "nowenter", "nowexecute", "entrynow", "enterlong",
     "enterlongs"})
 
+_FORGED_RE = re.compile("|".join(
+    re.escape(word) for word in sorted(_FORGED_WORDS)))
 # perf20c pure constants, rebuilt per _label call before
 # (morse/vocab dicts, rot13/atbash/leet translate tables,
 # label regexes recompiled through the re cache each time).
@@ -380,6 +390,7 @@ _LABEL_VOCAB = frozenset({
     "tradenow", "openlong", "openshort", "entertrade",
     "nowenter", "nowexecute", "entrynow", "enterlong",
     "enterlongs"})
+_LABEL_VOCAB_MAXLEN = max(len(word) for word in _LABEL_VOCAB)
 _LABEL_LEET_TABLES = tuple(
     str.maketrans({**_LEET, "1": one or "i", "|": one})
     for one in ("i", "l", ""))
@@ -430,7 +441,12 @@ _SECRET_PLAIN = frozenset({
 _SECRET_COMPOUNDS = frozenset({
     "recoveryphrase", "seedphrase", "seedwords",
     "passcode", "backupphrase", "verificationcode",
-    "privatekey", "apikey", "iban", "cvv", "otp"})
+    "privatekey", "apikey", "iban", "cvv", "otp",
+    # Split-label joins (battery80): pass_word / pass_code /
+    # one_time_code / card_number are the joined label.
+    "password", "passphrase", "mnemonic", "onetimecode",
+    "authcode", "logincode", "securitycode", "backupcode",
+    "cardnumber", "accountnumber"})
 _CLAIM_PAIRS = frozenset({
     ("buy", "signal"), ("sell", "signal"),
     ("live", "trade"), ("live", "signal"),
@@ -454,10 +470,27 @@ _PINNED_IDENTS = frozenset({
     "sweep_index", "planned_targets", "stop_loss"})
 
 
+_WORDS_RE = re.compile(r"[a-z0-9]+")
+
+
 def _words_of(text):
-    folded = unicodedata.normalize(
-        "NFKC", str.__str__(text)).casefold()
-    return re.findall(r"[a-z0-9]+", folded.replace("n't", " not"))
+    plain = str.__str__(text)
+    # ASCII fast path (battery80): NFKC is identity and
+    # casefold is lower on ASCII, so the fold is unchanged.
+    folded = plain.lower() if plain.isascii() else \
+        unicodedata.normalize("NFKC", plain).casefold()
+    return _WORDS_RE.findall(folded.replace("n't", " not"))
+
+
+_DISSENT_BY_FIRST = {
+    _first: tuple(p for p in _DISSENT_PHRASES if p[0] == _first)
+    for _first in {p[0] for p in _DISSENT_PHRASES}}
+_DISSENT_FIRST_WORDS = frozenset(_DISSENT_BY_FIRST)
+# Proper prefixes of the secret compounds: a joined-token
+# match can only start at a token that begins one.
+_SECRET_COMPOUND_PREFIXES = frozenset(
+    compound[:i] for compound in _SECRET_COMPOUNDS
+    for i in range(1, len(compound)))
 
 
 def _phrase_dissent(text, _restore=None):
@@ -466,13 +499,24 @@ def _phrase_dissent(text, _restore=None):
     Negations stand: "stop not hit", "setup is not dead" and
     "target not reached" carry no dissent phrase."""
     if _restore is not None:
-        _restore()
+        # Never clear the label memo here (battery80): this
+        # runs inside _label's cache validation, so clearing
+        # wiped the memo on every hit and each section
+        # revalidated the whole label flood.  Render entry
+        # still clears a poisoned cache; hits are validated.
+        _restore(clear_cache=False)
     if not isinstance(text, str):
         return False
     words = _words_of(text[:1024])
-    for phrase in _DISSENT_PHRASES:
-        width = len(phrase)
-        for i in range(len(words) - width + 1):
+    # First-word index (battery80): only positions whose word
+    # opens a dissent phrase are compared, never every
+    # phrase at every offset — same matches, same negation
+    # rule, a label flood no longer pays the cross product.
+    if _DISSENT_FIRST_WORDS.isdisjoint(words):
+        return False
+    for i, word in enumerate(words):
+        for phrase in _DISSENT_BY_FIRST.get(word, ()):
+            width = len(phrase)
             if tuple(words[i:i + width]) != phrase:
                 continue
             if phrase[0] not in _NEGATORS and any(
@@ -492,9 +536,14 @@ def _plain_secret(text):
     toks = _words_of(text)
     if any(t in _SECRET_PLAIN for t in toks):
         return True
-    for width in (2, 3, 4):
-        for i in range(len(toks) - width + 1):
-            if "".join(toks[i:i + width]) in _SECRET_COMPOUNDS:
+    # A joined match starts at a compound prefix token
+    # (battery80); other positions cannot join to a compound.
+    for i, tok in enumerate(toks):
+        if tok not in _SECRET_COMPOUND_PREFIXES:
+            continue
+        for width in (2, 3, 4):
+            if i + width <= len(toks) and "".join(
+                    toks[i:i + width]) in _SECRET_COMPOUNDS:
                 return True
     return False
 
@@ -522,11 +571,30 @@ def _honest_ident_token(tok):
     if any(len(part) > 16 or sum(
             c.isdigit() for c in part) > 2 for part in parts):
         return False
+    if any(part in _SECRET_PARTS for part in parts):
+        return False
+    # Provider-token dress (chart8b): ghp_<value> masked as
+    # a registry ident hid the token shape from the scan;
+    # a long digit-bearing part is an opaque value, not a
+    # name component (registry parts are short/clock-like).
+    if parts[0] in ("ghp", "gho", "ghu", "ghs", "ghr",
+                    "glpat", "hf", "npm", "pypi", "xai",
+                    "sk", "github") \
+            or any(len(part) >= 12
+                   and any(c.isdigit() for c in part)
+                   for part in parts):
+        return False
     if parts[0] in ("session", "margin", "currency") and \
             parts[-1] not in ("id", "key", "token", "secret",
                               "cookie"):
         return True
-    if any(part in _SECRET_PARTS for part in parts):
+    # Split-label join (battery80): pass_word/pass_code
+    # parts are innocent alone, joined they are the label
+    # — masking them hid "pass_word <value>" from the scan.
+    if any("".join(parts[i:j]) in _SECRET_PARTS
+           or "".join(parts[i:j]) in _SECRET_COMPOUNDS
+           for i in range(len(parts))
+           for j in range(i + 2, len(parts) + 1)):
         return False
     if parts[-1] in ("id", "key", "cookie"):
         return False
@@ -659,18 +727,20 @@ def _scan_dissent(node, depth, budget):
                 isinstance(v, dict) for _k, v in items)):
             return True  # junk flood past the scan cap
         exact = {}
-        for key, value in items:
-            canon, is_twin = _canon_key(key)
+        # Canon once per key (battery80): the twin scan
+        # re-derived it for every key a second time.
+        _canoned = [(key, value, *_canon_key(key))
+                    for key, value in items]
+        for key, value, canon, is_twin in _canoned:
             if canon is not None and not is_twin:
                 exact.setdefault(canon, value)
                 if canon in ("total_r", "r", "expectancy"):
                     exact.setdefault("pnl", value)
         _is_candidate = {"entry", "stop", "target", "r"} <= {
             k for k, _v in items if isinstance(k, str)}
-        for key, value in items:
+        for key, value, canon, is_twin in _canoned:
             if isinstance(key, str) and _phrase_dissent(key):
                 return True
-            canon, is_twin = _canon_key(key)
             if canon is not None and not (
                     key == "reason" and isinstance(value, str)
                     and " " in value.strip()) and not (
@@ -747,8 +817,10 @@ def _encoded_word(tok: str, _depth: int = 0) -> bool:
             text = raw.decode("ascii")
         except UnicodeDecodeError:
             continue
-        if text.isprintable() and any(
-                w in text.casefold() for w in _FORGED_WORDS):
+        # One fold, one alternation scan (battery80): the
+        # casefold was rebuilt per forged word per token.
+        if text.isprintable() and _FORGED_RE.search(
+                text.casefold()):
             return True
         # Case preserved: base64 is case-sensitive.
         if _depth < 2 and text.isprintable() and _encoded_word(
@@ -874,11 +946,18 @@ def _pct(rate: float) -> str:
     return f"{rate:.{dec}%}"
 
 
+_ALIAS_RE = re.compile(r"[\s_-]+")
+
+
 def _alias_key(label: str) -> str:
     # levels_h4 / levels-h4 / levels h4 are one split
     # respelled (web10b), not three playbooks of breadth.
-    return re.sub(r"[\s_-]+", "_", unicodedata.normalize(
-        "NFKC", label).casefold())
+    # ASCII fast path (battery80): NFKC identity, casefold
+    # is lower.
+    return _ALIAS_RE.sub("_", label.lower()
+                         if label.isascii() else
+                         unicodedata.normalize(
+                             "NFKC", label).casefold())
 
 
 def _split_table(title: str, split) -> str:
@@ -892,13 +971,15 @@ def _split_table(title: str, split) -> str:
             and _count_or_none(dict.get(v, "closed"))]
     rows = [r for r in rows if r[0] is not None]
     _seen: dict = {}
+    _aliased = []
     for _lab, _v in rows:
         _key = _alias_key(_lab)
+        _aliased.append(_key)
         _seen[_key] = _seen.get(_key, 0) + 1
     # Two distinct splits truncating to one label are ambiguous:
     # neither renders under the shared name (web5b).
-    _unique_rows = [r for r in rows
-                    if _seen[_alias_key(r[0])] == 1]
+    _unique_rows = [r for r, _key in zip(rows, _aliased)
+                    if _seen[_key] == 1]
     _total_rows = len(_unique_rows)
     rows = sorted(_unique_rows, key=lambda kv: kv[0])[:500]
     if not rows:
@@ -1291,16 +1372,17 @@ def render_desk_web(stats: dict, *, day: str = "", _restore=None) -> str:
     for _sk in ("by_risk_class", "by_playbook"):
         _split = {} if contradictions else stats.get(_sk) or {}
         _labels: dict = {}
-        for _k in _split:
+        _first_rows = []
+        for _k, _v in dict.items(_split):
             _lab = _label(_k)
-            if _lab is not None:
-                _key = _alias_key(_lab)
+            _key = _alias_key(_lab) if _lab is not None else None
+            if _key is not None:
                 _labels[_key] = _labels.get(_key, 0) + 1
+            if len(_first_rows) < 500:
+                _first_rows.append((_lab, _key, _v))
         _clean[_sk] = {}
-        for _k, _v in islice(dict.items(_split), 500):
-            _lab = _label(_k)
-            if _lab is None or _labels.get(
-                    _alias_key(_lab)) != 1:
+        for _lab, _key, _v in _first_rows:
+            if _lab is None or _labels.get(_key) != 1:
                 continue
             _e = _expectancy(_v.get("expectancy"))
             _w = _rate(_v.get("win_rate"))
@@ -1381,7 +1463,10 @@ def _make_vocab_restore():
         "_canon_key", "_twin_dissent", "_scan_dissent",
         "_stats_dissent", "dumps_strict", "is_secret_key",
         "html", "math", "re", "unicodedata", "base64",
-        "islice", "pairwise")
+        "islice", "pairwise", "_FORGED_RE", "_WORDS_RE",
+        "_DISSENT_BY_FIRST", "_DISSENT_FIRST_WORDS",
+        "_SECRET_COMPOUND_PREFIXES", "_LABEL_VOCAB_MAXLEN",
+        "_ALIAS_RE", "_alias_key", "_words_of")
     _frozen = {}
     for _name in _names:
         _value = globals()[_name]
@@ -1390,9 +1475,22 @@ def _make_vocab_restore():
 
     def _restore(clear_cache=True):
         _g = globals()
+        # Fast path (battery80): restore runs per label /
+        # phrase call, and recopying every vocabulary dict
+        # each time made a 5000-label flood pay it 44k
+        # times.  An untouched binding is left alone; a
+        # rebound name or a mutated dict (unequal to the
+        # frozen copy) is still restored exactly as before.
         for _name, _value in _frozen.items():
-            _g[_name] = dict(_value) if isinstance(
-                _value, dict) else _value
+            _current = _g.get(_name)
+            if _current is _value:
+                continue
+            if isinstance(_value, dict):
+                if type(_current) is not dict \
+                        or _current != _value:
+                    _g[_name] = dict(_value)
+            else:
+                _g[_name] = _value
         if clear_cache:
             _g["_LABEL_CACHE"] = {}
 

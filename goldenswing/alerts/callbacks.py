@@ -457,18 +457,26 @@ def _redact_text(text: str) -> str:
     exact strings memoize in a bounded cache; plain ASCII
     with no dress characters (%, &, \\) folds to itself
     (NFKD/mark/invisible/homoglyph/small-caps folds are all
-    identity on ASCII), so one raw pass decides."""
+    identity on ASCII), so one raw pass decides.  Long
+    exact text memoizes in the same cache (battery80: one
+    reply redacted the same 16k text repeatedly at full
+    regex cost; long entries stop at 512 cache entries,
+    and dispatch's vocab snapshot/restore covers the dict
+    whole, poisoned long entries included)."""
     text = _exact_text(text)
     if text is None:
         return ""
-    if len(text) <= 128:
+    if len(text) <= 65536:
         hit = _REDACT_CACHE.get(text)
         if hit is not None:
             return hit
         result = _redact_text_uncached(text)
-        if len(_REDACT_CACHE) >= 4096:
-            _REDACT_CACHE.clear()
-        _REDACT_CACHE[text] = result
+        if len(text) <= 128:
+            if len(_REDACT_CACHE) >= 4096:
+                _REDACT_CACHE.clear()
+            _REDACT_CACHE[text] = result
+        elif len(_REDACT_CACHE) < 512:
+            _REDACT_CACHE[text] = result
         return result
     return _redact_text_uncached(text)
 
@@ -484,9 +492,14 @@ def _redact_text_uncached(text: str) -> str:
         # Double-encoded dress + small-caps keys (tg10a).
         folded = _decode_dress(folded).translate(_SMALLCAPS)
     folded = unicodedata.normalize("NFKD", folded)
-    folded = "".join(
-        ch for ch in folded
-        if not unicodedata.category(ch).startswith("M"))
+    # Distinct-char mark strip (battery80): category is a
+    # per-character property, so deleting the distinct
+    # M-category chars present is exact — and a 16k status
+    # text no longer pays a Python check per character.
+    _marks = {ord(ch): None for ch in set(folded)
+              if unicodedata.category(ch).startswith("M")}
+    if _marks:
+        folded = folded.translate(_marks)
     folded = _INVISIBLE_RE.sub("", folded).translate(_HOMOGLYPHS)
     redacted_folded = _redact_raw(folded)
     if redacted_folded != folded:

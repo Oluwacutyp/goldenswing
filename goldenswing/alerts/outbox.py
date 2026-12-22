@@ -1337,7 +1337,14 @@ def _unlink_confined(path: Path) -> None:
 
 def write_alert(outbox_dir: str | Path, alert: Alert,
                 channel: str,
-                _build=_build_payloads) -> list[Path]:
+                _build=None) -> list[Path]:
+    # Seam resolved at call time (battery80 slice C): the
+    # def-time default captured the original function, so
+    # patching the module seam (the tg4/tg4b fault-injection
+    # shape) silently never ran — the partial-write rollback
+    # went unproven while looking wired.
+    if _build is None:
+        _build = _build_payloads
     out = _usable_path(outbox_dir)
     if out is None:
         raise ValueError(f"outbox dir {outbox_dir!r} is not a usable path")
@@ -1367,7 +1374,9 @@ def _read_capped(path: Path, limit: int) -> bytes:
 
 
 def _write_alert_locked(out, safe_id, safe_channel, payloads,
-                        _atomic=_atomic_write):
+                        _atomic=None):
+    if _atomic is None:
+        _atomic = _atomic_write  # call-time seam, see write_alert
     meta, meta_bytes, txt_bytes, chart, text = payloads
     # tg7b: a symlinked outbox dir redirects every write to
     # wherever it points — refused, like symlink targets.

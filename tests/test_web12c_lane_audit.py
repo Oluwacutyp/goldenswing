@@ -525,7 +525,14 @@ def test_reader_study_container_dress():
     page = _reader_page(levels=(lv for lv in [
         {"price": 4300, "label": "entry", "color": "#26a69a"},
         {"price": 4400, "label": "entry", "color": "#26a69a"}]))
-    assert "4400" not in page
+    # Price form, not bare digits (battery80): epoch bar
+    # times now contain the substring "4400".  Neither
+    # divergent twin draws; one honest generator level does.
+    assert '"price":4400' not in page
+    assert '"price":4300.0,"label"' not in page
+    page = _reader_page(levels=(lv for lv in [
+        {"price": 4300, "label": "entry", "color": "#26a69a"}]))
+    assert '"price":4300.0,"label":"entry"' in page
     # Junk flood past the level cap names truncation.
     levels = [{"price": 4300, "label": "entry",
                "color": "#26a69a"}] + [

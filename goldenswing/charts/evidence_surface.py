@@ -524,7 +524,7 @@ def _rows(value):
 
 
 _SECRET_TEXT = re.compile(
-    r"(?i)(pass[\s_-]*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"(?i)(pass[\s_-]*word|pass[\s_-]*codes?|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+"

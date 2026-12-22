@@ -1358,7 +1358,26 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 if kind == "false" \
                         and _dissent_scalar(value)[0]:
                     return True
-                if kind == "true":
+                if kind == "true" and not (
+                        _key_fold in (
+                            _fold_key("contradictory"),
+                            _fold_key("contradictions"))
+                        and type(value) in (list, tuple)
+                        and len(value) <= 2000
+                        and all(type(item) is str
+                                for item in value)):
+                    # Weighed contradictory evidence
+                    # (battery80 slice C): the producer's
+                    # evidence.contradictory is a list of
+                    # evidence sentences weighed against the
+                    # setup, never a veto (phase2: counter-D1
+                    # bias beside a placed order) — the list
+                    # itself is not a true-flag claim.  Its
+                    # strings still ride the container scan
+                    # below (phrase/label dissent inside an
+                    # item still dissents), and a scalar
+                    # true/"yes" or a verdict dict under the
+                    # same key still dissents here.
                     is_false, is_true = _dissent_scalar(
                         value)
                     if is_true or (
@@ -3060,9 +3079,21 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     if outcome == "candidate_emitted":
         slot["candidates"] += 1
         dec = terminal_decision(rec.get("decision")) or {}
-        bucket = "unresolved" if (
-            outcome_ambiguous or _dissent) \
-            else decision_bucket(dec)
+        bucket = decision_bucket(dec)
+        if outcome_ambiguous or (
+                _dissent and bucket != "refused"):
+            # Dissent demotes a mint (ordered/shelf/
+            # ineligible/no_order -> unresolved), never
+            # erases a refusal (battery80 slice C): the
+            # honest friction-refused record carries
+            # assessment.verdict="rejected" AGREEING with
+            # its terminal refusal, and the blanket
+            # override bucketed it unresolved with its
+            # risk.friction code lost from
+            # refusals_by_code.  Refusal is terminal
+            # (decision_bucket); an ambiguous outcome
+            # still resolves to nothing.
+            bucket = "unresolved"
         slot["terminal"][bucket] += 1
         code = _code(dec.get("reason_code")) \
             or _code(rec.get("reason_code")) \

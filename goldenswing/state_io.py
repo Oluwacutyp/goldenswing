@@ -830,8 +830,9 @@ _SECRET_TEXT_RE = re.compile(
     # "card cvv 123" persisted and packed verbatim; the
     # <redacted> placeholder still stands (purge save).
     r"|(?<![A-Za-z0-9])(?:pass[_\- ]?(?:word|code)|iban|"
-    r"cvv|cvc)\s+(?:(?:is|was)\s+)?(?!" + _SECRET_PLACEHOLDER
-    + r")\S+"
+    r"cvv|cvc)\s+(?:(?:is|was)\b\s*:?\s*)?"
+    r"(?!(?:is|was)\b)(?!" + _SECRET_PLACEHOLDER
+    + r"|:?\s*" + _SECRET_PLACEHOLDER + r")\S+"
     # Spaced IBAN shape, labelled or bare (journal12c).
     r"|\b[A-Z]{2}\d{2}(?:[ ]\d{4}){3,}(?:[ ]\d{1,3})?\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")

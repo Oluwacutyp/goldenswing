@@ -373,7 +373,7 @@ def test_bundle_png_ancillary_inconsistency_refused(tmp_path, png):
 
 
 def test_bundle_out_dir_swap_mid_build_cannot_redirect(
-        tmp_path, monkeypatch):
+        tmp_path):
     out = tmp_path / "out"
     out.mkdir()
     victim = tmp_path / "victim"
@@ -386,10 +386,13 @@ def test_bundle_out_dir_swap_mid_build_cannot_redirect(
         out.symlink_to(victim, target_is_directory=True)
         return real_manifest(*args, **kwargs)
 
-    monkeypatch.setattr(
-        desk_bundle, "bundle_manifest_bytes", swap)
+    # Inject through the _manifest seam (battery80): the
+    # default binds the real manifest at definition time, so
+    # monkeypatching the module global never ran the swap
+    # and the pinning went unexercised.  Both halves stand:
+    # victim stays empty, the zip lands in the pinned dir.
     build_desk_bundle(out_dir=out, day=_today(), png=_png(),
-                      caption="Gold desk today")
+                      caption="Gold desk today", _manifest=swap)
     assert list(victim.iterdir()) == []
     assert len(list((tmp_path / "moved").glob("*.zip"))) == 1
 

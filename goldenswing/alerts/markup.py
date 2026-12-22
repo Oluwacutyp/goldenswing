@@ -311,17 +311,25 @@ def _clean_text(text) -> str:
     """Memoized seam (battery65): button labels/callbacks
     and status lines repeat across every live page and
     reply (~977 calls per /status details); short exact
-    strings memoize in a bounded cache, longer text and
-    non-str go straight through.  Pure function — the
-    cached value is the computed value."""
-    if type(text) is str and len(text) <= 256:
+    strings memoize in a bounded cache.  Long exact text
+    memoizes too (battery80): one /status details reply
+    cleaned the same 16k text three times, and the memo
+    cap at 256 chars left every repeat at full regex cost.
+    Long entries share the same bounded cache (a flood of
+    distinct long texts stops memoizing at 512 entries,
+    never grows it), non-str goes straight through.  Pure
+    function — the cached value is the computed value."""
+    if type(text) is str and len(text) <= 65536:
         hit = _CLEAN_CACHE.get(text)
         if hit is not None:
             return hit
         result = _clean_text_uncached(text)
-        if len(_CLEAN_CACHE) >= 8192:
-            _CLEAN_CACHE.clear()
-        _CLEAN_CACHE[text] = result
+        if len(text) <= 256:
+            if len(_CLEAN_CACHE) >= 8192:
+                _CLEAN_CACHE.clear()
+            _CLEAN_CACHE[text] = result
+        elif len(_CLEAN_CACHE) < 512:
+            _CLEAN_CACHE[text] = result
         return result
     return _clean_text_uncached(text)
 

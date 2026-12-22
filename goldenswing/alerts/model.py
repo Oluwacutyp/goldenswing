@@ -490,43 +490,79 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                 continue
         if ":" in word or "=" in word:
             labelled = _LABEL_SEP_RE.split(word, maxsplit=1)
-            if len(labelled) > 1 and labelled[1] and \
-                    not _honest_compound(
-                        _skeleton_word(labelled[0])) and (
-                        _skeleton_word(labelled[0]) in _labels
+            if len(labelled) > 1 and labelled[1]:
+                _head_skel = _skeleton_word(labelled[0])
+                if not _honest_compound(_head_skel) and (
+                        _head_skel in _labels
                         or any(
-                            _skeleton_word(part) in _labels
-                            or _skeleton_word(part).rstrip("s")
-                            in _labels
-                            for part in re.split(
-                                r"[._-]", labelled[0]))):
-                redact.add(i)
-                continue
+                            _skel in _labels
+                            or _skel.rstrip("s") in _labels
+                            for _skel in (
+                                _skeleton_word(part)
+                                for part in re.split(
+                                    r"[._-]", labelled[0])))):
+                    redact.add(i)
+                    continue
         # Affix dress (tg12c: "passcode-<value>",
         # "passcode_<value>", "my_passcode" beside a value):
         # a secret label as one component of a compound word
         # carrying a value component redacts the whole word,
         # unless the compound is an honest fact above.
+        # Separator guard + skeleton-once (battery80): the
+        # split and per-part skeletons ran for every word of
+        # a 16k status text, most carrying no separator.
         _parts = [part for part in re.split(r"[._-]", word)
-                  if part]
+                  if part] \
+            if ("." in word or "_" in word or "-" in word) \
+            else [word]
+        # A filename extension or label-completer component
+        # is not a value component (battery80):
+        # "passphrase.png" / "cvv.txt" / "seed_phrase.png"
+        # name a secret file — redacting the name erased
+        # the label the mirror/bundle filename judges read,
+        # so the file mirrored/packed under a neutral name.
+        # The label itself stays for those judges; a real
+        # value component ("passcode-hunter2") still redacts.
+        _ext = word.rsplit(".", 1)[-1].casefold() \
+            if "." in word else ""
+        _part_skels = [_skeleton_word(part)
+                       for part in _parts] \
+            if len(_parts) > 1 else []
+        _value_parts = [
+            part for _idx, (part, _skel) in enumerate(
+                zip(_parts, _part_skels))
+            if _skel not in _labels
+            and _skel.rstrip("s") not in _labels
+            and part.casefold() not in (
+                "phrase", "words", "code", "key", "number")
+            and not (_idx == len(_parts) - 1
+                     and part.casefold() == _ext
+                     and _ext in (
+                         "txt", "png", "jpg", "jpeg", "gif",
+                         "json", "jsonl", "db", "log", "md",
+                         "csv", "html", "pdf", "zip", "bin",
+                         "dat", "ini", "cfg", "conf", "yaml",
+                         "yml", "toml", "xml", "mp4", "wav",
+                         "mp3"))]
         if len(_parts) > 1 and not _honest_compound(
                 _skeleton_word(word.split("=")[0]
                                .split(":")[0])) and any(
-                _skeleton_word(part) in _labels
-                or _skeleton_word(part).rstrip("s") in _labels
-                for part in _parts) and (
+                _skel in _labels
+                or _skel.rstrip("s") in _labels
+                for _skel in _part_skels) and (
                 # A strong label affix redacts with any value
                 # component; a weak label (session/token in
                 # a registry name like
                 # session_opening_breakout) needs a
                 # secret-shaped value component.
-                any(_skeleton_word(part) in _strong
-                    for part in _parts)
+                (any(_skel in _strong
+                     for _skel in _part_skels) and _value_parts)
                 or any(
                     len(part) >= 8
                     and any(ch.isdigit() for ch in part)
-                    and _skeleton_word(part) not in _labels
-                    for part in _parts)):
+                    and _skel not in _labels
+                    for part, _skel in zip(
+                        _parts, _part_skels))):
             redact.add(i)
             # config12b affix label beside a spaced value
             # ("cvv_2 X", "passcode_usd X"): the value token
@@ -547,7 +583,10 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
         # config11b: recovery/backup/... code, seed words;
         # tg12c: pass/pin/security/authenticator code,
         # account/card/routing number, sort code).
-        if _skeleton_word(word) in (
+        # One skeleton per word (battery80), not one per
+        # judge below.
+        _skel = _skeleton_word(word)
+        if _skel in (
                 "seed", "recovery", "backup", "verification",
                 "security", "login", "wallet", "pass", "pin",
                 "account", "card", "sort", "routing",
@@ -582,7 +621,7 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                 else:
                     redact.add(_j)
             continue
-        if _skeleton_word(word) == "one" \
+        if _skel == "one" \
                 and i + 3 < len(words) and _skeleton_word(
                     words[i + 1].group(0)) == "time" \
                 and _skeleton_word(
@@ -590,13 +629,13 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                         "code", "passcode", "password"):
             redact.add(i + 3)
             continue
-        if _skeleton_word(word).rstrip("s") in _labels \
-                and _skeleton_word(word) not in _labels:
+        if _skel.rstrip("s") in _labels \
+                and _skel not in _labels:
             # Plural dress ("passcodes <value>").
             if i + 1 < len(words):
                 redact.add(i + 1)
             continue
-        if _skeleton_word(word) not in _labels:
+        if _skel not in _labels:
             continue
         explicit = word.rstrip().endswith((":", "="))
         j = i + 1
@@ -623,7 +662,7 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
         secretish = len(value) >= 12 or (
             len(value) >= 8 and any(
                 ch.isdigit() for ch in value))
-        if _skeleton_word(word) in _strong and len(value) >= 3 \
+        if _skel in _strong and len(value) >= 3 \
                 and value.casefold() not in (
                     "check", "format", "valid", "expired",
                     "required", "missing", "entry", "code"):

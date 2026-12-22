@@ -38,7 +38,7 @@ def _is_np_bool(x):
 
 
 _SECRET_TEXT = _re.compile(
-    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"(?i)(pass[\s_-]*word|pass[\s_-]*codes?|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|\bpwd\b|passphrase|mnemonic|seed[ _-]?phrase"
     r"|\b(?:otp|totp)\b|signing[ _-]?keys?|access[ _-]?key"

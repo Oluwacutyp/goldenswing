@@ -1829,9 +1829,22 @@ def _dispatch_snapshot(router):
     vocab = {name: globals().get(name)
              for name in _DISPATCH_VOCAB}
     stores = []
-    for store in (COMMANDS,
-                  getattr(router, "registry", None),
-                  getattr(router, "aliases", None)):
+
+    def _store(attr):
+        # Evil getattr (tg7a, battery80 slice C): the attrs
+        # loop below already reads unreadable slots as None,
+        # but this stores loop read registry/aliases bare —
+        # an aliases property that raises crashed dispatch
+        # after the handler gate, on the plain owner command
+        # that must still run.  Unreadable store = no store
+        # to snapshot/restore, never a crash.
+        try:
+            return getattr(router, attr)
+        except BaseException:  # noqa: BLE001 — evil getattr
+            return None
+
+    for store in (COMMANDS, _store("registry"),
+                  _store("aliases")):
         if type(store) is dict and len(store) <= 4096:
             stores.append((store, dict(store)))
     attrs = {}
@@ -3401,7 +3414,8 @@ def _export_redact(text: str) -> str:
     text = re.sub(
         r"(?i)(?<![A-Za-z0-9])(pass[_\- ]?(?:word|code)|"
         r"recovery[_\- ]?phrase|seed[_\- ]?phrase|iban|cvv|cvc)"
-        r"(\s+(?:is\s+)?)(?!<redacted>)\S+",
+        r"(\s+(?:(?:is|was)\b\s*:?\s*)?)"
+        r"(?!(?:is|was)\b)(?!:?\s*<redacted>)\S+",
         r"\1\2<redacted>", text)
     text = _EXPORT_SECRET_KV_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_SHAPE_RE.sub("<redacted>", text)
