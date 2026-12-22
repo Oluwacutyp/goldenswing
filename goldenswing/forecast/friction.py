@@ -65,6 +65,132 @@ from .governance import GATES
 #: XAUUSDm quotes 3 decimals; MT5 bar spread is in points.
 POINT = 0.001
 
+# Round12 plain-English / nested-wrapper dissent + plain-
+# phrase secrets.  Honest names (session_*, pin_bar,
+# token_count, fencing_token, sweep_index, planned_targets,
+# <redacted>) survive; a second live/pass/blocked statement
+# in an extra meta/execution/detail wrapper does not.
+_CLAIM_ROOTS12 = (
+    "live", "pass", "verdict", "shadow", "blocked", "failed",
+    "failure", "refused", "refusal", "rejected", "veto",
+    "abstain", "untrusted", "trusted", "weighed", "graduat",
+    "approved", "cleared", "promot", "placement", "tradable",
+    "tradeable", "donottrade", "donotplace", "donotweigh",
+    "anticalibrated", "unblocked", "enabled")
+_HONEST12 = frozenset({
+    "sessionid", "sessionopen", "sessionclose",
+    "sessionstart", "sessionend", "sessiondate",
+    "sessionindex", "sessioncount", "pinbar", "tokencount",
+    "fencingtoken", "sweepindex", "plannedtargets",
+    "redacted"})
+_SECRET12 = (
+    "recoveryphrase", "seedphrase", "mnemonicphrase",
+    "passcode", "passphrase", "password", "privatekey",
+    "apikey", "secretkey", "iban", "cvv", "cardnumber",
+    "bearertoken")
+
+
+def _norm12(text) -> str:
+    if type(text) is not str:
+        return ""
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
+def _secret12(text) -> bool:
+    compact = _norm12(text)
+    return bool(compact) and compact != "redacted" and any(
+        root in compact for root in _SECRET12)
+
+
+def _phrase_dissent12(text) -> bool:
+    if type(text) is not str:
+        return False
+    if _secret12(text):
+        return True
+    import re as _re
+    import unicodedata as _ud
+    words = _re.findall(
+        r"[a-z0-9]+",
+        _ud.normalize("NFKC", text).casefold())
+    joined = " ".join(words)
+    if joined in ("pass", "passed", "live", "trusted",
+                  "approved", "cleared", "graduated",
+                  "weighed", "blocked", "failed", "fail"):
+        return True
+    if any(p in joined for p in (
+            "gate failed", "gate passed", "do not trade",
+            "do not place", "do not weigh", "do not use",
+            "not live", "live blocked", "live allowed",
+            "shadow only", "placement refused",
+            "placement denied", "anti calibrated",
+            "not trusted", "no vote", "vote withheld")):
+        return True
+    return any(w in words for w in (
+        "failed", "failure", "blocked", "refused",
+        "rejected", "veto", "abstain", "untrusted"))
+
+
+def _claim_key12(key) -> bool:
+    norm = _norm12(key)
+    if not norm or norm in _HONEST12:
+        return False
+    if norm.startswith("session") and norm[7:] in (
+            "id", "open", "close", "start", "end", "date",
+            "index", "count"):
+        return False
+    return any(root in norm for root in _CLAIM_ROOTS12)
+
+
+def _dissent12(node, _depth=0, _seen=None) -> bool:
+    if _depth > 6:
+        return True
+    if type(node) is str:
+        return _phrase_dissent12(node)
+    if node is None or type(node) in (bool, int, float):
+        return False
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        return True
+    if type(node) is dict:
+        _seen = _seen if _seen is not None else set()
+        if id(node) in _seen:
+            return True
+        _seen = _seen | {id(node)}
+        for key, value in node.items():
+            if type(key) is str and _norm12(key) in (
+                    "meta", "detail", "execution", "note"):
+                # A nested wrapper carrying a False leaf is
+                # dissent even when its inner keys are plain
+                # ("execution": {"place": False}).
+                def _false_leaf(v, _d=0):
+                    if v is False:
+                        return True
+                    if _d > 6:
+                        return True
+                    if type(v) is dict:
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v.values())
+                    if type(v) in (list, tuple, set,
+                                   frozenset):
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v)
+                    return False
+                if _false_leaf(value):
+                    return True
+            if type(key) is str and (
+                    _secret12(key) or _claim_key12(key)
+                    or _phrase_dissent12(key)):
+                return True
+            if _dissent12(value, _depth + 1, _seen):
+                return True
+        return False
+    if type(node) in (list, tuple, set, frozenset):
+        return any(_dissent12(v, _depth + 1, _seen)
+                   for v in node)
+    return False
+
+
 
 def load_bar_spreads(path: str | Path) -> pd.Series:
     """Per-hour spread in dollars from an MT5 H1 bar export.
@@ -78,11 +204,52 @@ def load_bar_spreads(path: str | Path) -> pd.Series:
     """
     from pathlib import Path as _Path
 
-    if not _Path(path).is_file():
+    # Round12: junk/huge/generator paths refuse as ValueError
+    # (never a TypeError crash), plain-phrase secret paths
+    # never echo, and a symlinked export is not followed.
+    if type(path) is not str and not (
+            isinstance(path, _Path)
+            and type(path).__module__ == "pathlib"):
+        raise ValueError("no bar spread file")
+    _shown = "<redacted>" if _secret12(str(path)) else str(path)
+    _p = _Path(path)
+    if _p.is_symlink() or any(
+            a.is_symlink() for a in _p.absolute().parents):
+        raise ValueError("bar spread file is a link — refused")
+    if not _p.is_file():
         # A FIFO/device blocks read_csv forever; a directory is
         # not a bar export. Absent, named.
-        raise ValueError(f"no bar spread file at {path}")
-    bars = pd.read_csv(path, usecols=["time", "spread"])
+        raise ValueError(f"no bar spread file at {_shown}")
+    import os as _os
+    import stat as _stat
+    try:
+        _fd = _os.open(_p, _os.O_RDONLY
+                       | getattr(_os, "O_NOFOLLOW", 0)
+                       | getattr(_os, "O_NONBLOCK", 0))
+    except OSError:
+        raise ValueError(f"no bar spread file at {_shown}")
+    try:
+        _st = _os.fstat(_fd)
+        if not _stat.S_ISREG(_st.st_mode) or _st.st_nlink > 1:
+            raise ValueError(
+                "bar spread file is a link — refused")
+        with _os.fdopen(_os.dup(_fd), "rb") as _fh:
+            _all = pd.read_csv(_fh)
+    finally:
+        _os.close(_fd)
+    # Dissent in an extra CSV column beside time/spread was
+    # dropped by usecols while coverage still minted.
+    for _col in _all.columns:
+        if _col in ("time", "spread"):
+            continue
+        if _claim_key12(_col) or _phrase_dissent12(
+                _col if type(_col) is str else "") or any(
+                type(v) is str and _phrase_dissent12(v)
+                for v in _all[_col].tolist()):
+            raise ValueError("bar spread file carries dissent")
+    if not {"time", "spread"} <= set(_all.columns):
+        raise ValueError(f"no bar spreads in {_shown}")
+    bars = _all[["time", "spread"]].copy()
     # Parse every respelling to the same instant: a tz-aware
     # and a naive spelling of one hour are ONE bar, and
     # conflicting duplicates drop the hour (round6).
@@ -108,11 +275,11 @@ def load_bar_spreads(path: str | Path) -> pd.Series:
     bars = bars.drop_duplicates(subset="time", keep="first")
     spreads = bars.set_index("time")["spread"].sort_index() * POINT
     if len(spreads) == 0:
-        raise ValueError(f"no bar spreads in {path}")
+        raise ValueError(f"no bar spreads in {_shown}")
     median = float(spreads.median())
     if not 0.0 < median < 2.0:
         raise ValueError(
-            f"bar spread median {median} dollars in {path} is not "
+            f"bar spread median {median} dollars in {_shown} is not "
             "plausible XAUUSD spread in points — refusing to "
             "guess the units")
     return spreads
@@ -124,6 +291,15 @@ def merge_spread_coverage(tick_spreads: pd.Series,
     bar spread. Both are real measurements of the same hour; the
     tick median is the finer one and wins overlaps."""
     def _clean(series):
+        if type(series) is pd.Series and (
+                _phrase_dissent12(
+                    series.name if type(series.name) is str
+                    else "")
+                or _dissent12(getattr(series, "attrs", None))):
+            # Dissent in the series name/attrs wrapper beside
+            # the exact spreads is no coverage (round12);
+            # a session_* name survives.
+            return pd.Series(dtype=float)
         if type(series) is not pd.Series \
                 or series.dtype.kind not in "fiu":
             # Bool/string spreads coerce under to_numeric
@@ -149,6 +325,15 @@ def merge_spread_coverage(tick_spreads: pd.Series,
         nunique = vals.groupby(level=0).nunique()
         vals = vals[vals.index.isin(nunique[nunique == 1].index)]
         return vals[~vals.index.duplicated(keep="first")]
+    def _series_dissent(series):
+        return type(series) is pd.Series and (
+            _phrase_dissent12(
+                series.name if type(series.name) is str
+                else "")
+            or _dissent12(getattr(series, "attrs", None)))
+    if _series_dissent(tick_spreads) \
+            or _series_dissent(bar_spreads):
+        return pd.Series(dtype=float)
     merged = _clean(bar_spreads)
     tick = _clean(tick_spreads)
     if len(tick) == 0:
@@ -177,14 +362,25 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     # The friction limit is predeclared and pinned before
     # any label parsing callback can run (round10 TOCTOU):
     # a replaced/loosened GATES object cannot widen it.
-    _ratio = fin(getattr(GATES, "friction_max_ratio", None))
+    _fin12, _unit12 = fin, _unit
+    _prob12, _label12 = prob_array, label_array
+    _numeric12, _point12 = _numeric_array, POINT
+    _ratio = _fin12(getattr(GATES, "friction_max_ratio", None))
     max_ratio = _ratio if _ratio is not None \
         and 0.0 <= _ratio <= 0.10 else 0.10
-    p_up = prob_array(_unmasked(p_up))
-    p_dn = prob_array(_unmasked(p_dn))
-    y_up = label_array(_unmasked(y_up))
-    y_dn = label_array(_unmasked(y_dn))
-    atr = _numeric_array(_unmasked(atr))
+    if type(spreads) is pd.Series and (
+            _phrase_dissent12(
+                spreads.name if type(spreads.name) is str
+                else "")
+            or _dissent12(getattr(spreads, "attrs", None))):
+        return {"n_fired": 0, "n_signals": 0,
+                "n_dropped_no_coverage": 0, "n_refused": 0,
+                "hit_rate": None}
+    p_up = _prob12(_unmasked(p_up))
+    p_dn = _prob12(_unmasked(p_dn))
+    y_up = _label12(_unmasked(y_up))
+    y_dn = _label12(_unmasked(y_dn))
+    atr = _numeric12(_unmasked(atr))
     # Stored snapshot only (round7): a generator/set/dict of
     # times crashed on len()/indexing instead of stating no
     # signals, and a flipping iterable stated one set of
@@ -202,7 +398,7 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
         times = list(times)
     else:
         times = None
-    th = _unit(threshold)
+    th = _unit12(threshold)
     if type(spreads) is not pd.Series:
         spreads = pd.Series(dtype=float)
 
@@ -233,7 +429,7 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
         ns = _instant_ns(label)
         if ns is None:
             continue
-        spread_f = fin(value)
+        spread_f = _fin12(value)
         if ns in spread_map:
             if spread_map[ns] != spread_f:
                 spread_map[ns] = None  # ambiguous hour
@@ -272,7 +468,7 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
         # Bool/string spread is absent coverage, and a zero
         # spread is a corrupt quote, not free execution.
         spread_f = spread_map.get(tkey)
-        if spread_f is None or spread_f < POINT \
+        if spread_f is None or spread_f < _point12 \
                 or not np.isfinite(atr[i]) or atr[i] <= 0 \
                 or not np.isfinite(
                     y_up[i] if direction_up[i] else y_dn[i]):

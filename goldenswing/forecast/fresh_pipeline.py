@@ -51,9 +51,22 @@ import itertools
 import numpy as np
 import pandas as pd
 
-from ._guard import _numeric_array, label_array, pos_int, prob_array
+from ._guard import (
+    _numeric_array,
+    label_array,
+    pos_int,
+    prob_array,
+    restore_modules,
+    snapshot_modules,
+)
 from ._guard import unit as _unit
-from .governance import GATE_SET_VERSION, GATES, evaluate_gates
+from .governance import (
+    GATE_SET_VERSION,
+    GATES,
+    _dissent_shaped,
+    _honest_key,
+    evaluate_gates,
+)
 
 FRESH_START = pd.Timestamp("2026-12-12", tz="UTC")
 BLOCK_BARS = 168          # one trading week of H1 rows
@@ -208,6 +221,30 @@ def _synonym_extra(block, known=()) -> bool:
         not (type(k) is str and k in known)
         and _synonym_key(k)
         for k in block)
+
+
+_SYNONYM_NORMS_FROZEN = set(_SYNONYM_NORMS)
+_SYNONYM_ROOTS_FROZEN = tuple(_SYNONYM_ROOTS)
+
+
+def _vocab_intact() -> bool:
+    return _SYNONYM_NORMS == _SYNONYM_NORMS_FROZEN \
+        and tuple(_SYNONYM_ROOTS) == _SYNONYM_ROOTS_FROZEN
+
+
+def _honest_scalar(key, value) -> bool:
+    """Honest bookkeeping extra (round12): session label /
+    pin bar / token count / fencing token / sweep index /
+    planned targets as scalars — never a nested wrapper
+    hiding a verdict, never a dissent/secret statement."""
+    if not _honest_key(key) or _dissent_shaped(value):
+        return False
+    if type(value) in (str, bool, int, float) or value is None:
+        return True
+    return type(value) in (list, tuple) and all(
+        type(v) in (str, bool, int, float) or v is None
+        for v in value) and not any(
+            _dissent_shaped(v) for v in value)
 
 # ------------------------------------------------------------ regimes
 
@@ -370,8 +407,7 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
             and type(block_bars).__module__ == "numpy") else None
     if bb is None:
         raise ValueError(
-            f"plan_blocks: block_bars {block_bars!r} is not a "
-            "positive bar count")
+            "plan_blocks: block_bars is not a positive bar count")
     block_bars = bb
     if isinstance(fresh_start, (bool, int, float, np.bool_,
                                 np.integer, np.floating)) \
@@ -662,6 +698,9 @@ def _payload_clean(state) -> bool:
             if allowed is None:
                 return False
             for k, v in value.items():
+                if type(k) is str and k not in allowed \
+                        and _honest_scalar(k, v):
+                    continue
                 if type(k) is not str or k not in allowed:
                     return False
                 nxt = child_context(context, k)
@@ -1028,7 +1067,7 @@ def select_live(variants: dict) -> str | None:
     A verdict carrying blockers has not passed, whatever its
     live_allowed/status claim — blockers are part of the
     verdict, not decoration beside it."""
-    if type(variants) is not dict:
+    if type(variants) is not dict or not _vocab_intact():
         return None
     for spec in VARIANTS:
         entry = variants.get(spec["name"])
@@ -1043,16 +1082,20 @@ def select_live(variants: dict) -> str | None:
                 "fired", "fired_up", "fired_dn", "hit_rate",
                 "base_up", "base_dn", "verdict"}):
             continue
-        if set(entry) - {
+        if any(k not in {
                 "n_scored", "abstained", "fit_failures",
                 "auc_up", "auc_dn", "ece_up", "ece_dn",
                 "fired", "fired_up", "fired_dn", "hit_rate",
-                "base_up", "base_dn", "refused", "verdict"}:
+                "base_up", "base_dn", "refused", "verdict"}
+                and not _honest_scalar(k, entry[k])
+                for k in entry):
             continue
         verdict = entry.get("verdict") or {}
-        if type(verdict) is dict and set(verdict) - {
-                "live_allowed", "status", "blockers", "gates",
-                "gate_set_version", "system"}:
+        if type(verdict) is dict and any(
+                k not in {"live_allowed", "status", "blockers",
+                          "gates", "gate_set_version", "system"}
+                and not _honest_scalar(k, verdict[k])
+                for k in verdict):
             continue
         if type(verdict) is dict and _synonym_extra(
                 verdict, {"live_allowed", "status",
@@ -1182,6 +1225,9 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
     """Prequential cumulative verdict over complete fresh
     blocks. ``fit_predict(Xv, y_up, y_dn, train_mask, rows)``
     returns (p_up, p_dn, p_up_calibrated) for ``rows``."""
+    if not _vocab_intact():
+        raise ValueError(
+            "evaluate_fresh: verdict vocabulary is not intact")
     if type(X) is not pd.DataFrame or len(X.columns) == 0 \
             or any(type(c) is not str for c in X.columns) \
             or X.columns.duplicated().any() \
@@ -1293,6 +1339,15 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                 if train.sum() < MIN_TRAIN_ROWS:
                     abstained += len(rows)
                     continue
+                # Callback dress (round12): fit_predict is
+                # external code; clearing/rebinding a forecast
+                # vocabulary, threshold or gate function
+                # during it must not change the verdict
+                # stated after it.  Snapshot and restore.
+                import sys as _sys
+                _snap = snapshot_modules([
+                    name for name in _sys.modules
+                    if name.startswith("goldenswing.forecast")])
                 try:
                     # Copies (round9): a scorer mutating its
                     # inputs rewrote the caller's labels and
@@ -1320,6 +1375,8 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                     abstained += len(rows)
                     fit_failures += 1
                     continue
+                finally:
+                    restore_modules(_snap)
                 # A scorer emitting inf / >1 / wrong-length
                 # probs states nothing on those rows.
                 up, dn, cal = (_exact_prob_array(up),

@@ -40,6 +40,131 @@ from .labels import HORIZONS, spec_for
 
 DEFAULT_BUNDLE = REPO_ROOT / "data" / "forecast_models.joblib"
 
+# Round12 plain-English / nested-wrapper dissent + plain-
+# phrase secrets.  Honest names (session_*, pin_bar,
+# token_count, fencing_token, sweep_index, planned_targets,
+# <redacted>) survive; a second live/pass/blocked statement
+# in an extra meta/execution/detail wrapper does not.
+_CLAIM_ROOTS12 = (
+    "live", "pass", "verdict", "shadow", "blocked", "failed",
+    "failure", "refused", "refusal", "rejected", "veto",
+    "abstain", "untrusted", "trusted", "weighed", "graduat",
+    "approved", "cleared", "promot", "placement", "tradable",
+    "tradeable", "donottrade", "donotplace", "donotweigh",
+    "anticalibrated", "unblocked", "enabled")
+_HONEST12 = frozenset({
+    "sessionid", "sessionopen", "sessionclose",
+    "sessionstart", "sessionend", "sessiondate",
+    "sessionindex", "sessioncount", "pinbar", "tokencount",
+    "fencingtoken", "sweepindex", "plannedtargets",
+    "redacted"})
+_SECRET12 = (
+    "recoveryphrase", "seedphrase", "mnemonicphrase",
+    "passcode", "passphrase", "password", "privatekey",
+    "apikey", "secretkey", "iban", "cvv", "cardnumber",
+    "bearertoken")
+
+
+def _norm12(text) -> str:
+    if type(text) is not str:
+        return ""
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
+def _secret12(text) -> bool:
+    compact = _norm12(text)
+    return bool(compact) and compact != "redacted" and any(
+        root in compact for root in _SECRET12)
+
+
+def _phrase_dissent12(text) -> bool:
+    if type(text) is not str:
+        return False
+    if _secret12(text):
+        return True
+    import re as _re
+    import unicodedata as _ud
+    words = _re.findall(
+        r"[a-z0-9]+",
+        _ud.normalize("NFKC", text).casefold())
+    joined = " ".join(words)
+    if joined in ("pass", "passed", "live", "trusted",
+                  "approved", "cleared", "graduated",
+                  "weighed", "blocked", "failed", "fail"):
+        return True
+    if any(p in joined for p in (
+            "gate failed", "gate passed", "do not trade",
+            "do not place", "do not weigh", "do not use",
+            "not live", "live blocked", "live allowed",
+            "shadow only", "placement refused",
+            "placement denied", "anti calibrated",
+            "not trusted", "no vote", "vote withheld")):
+        return True
+    return any(w in words for w in (
+        "failed", "failure", "blocked", "refused",
+        "rejected", "veto", "abstain", "untrusted"))
+
+
+def _claim_key12(key) -> bool:
+    norm = _norm12(key)
+    if not norm or norm in _HONEST12:
+        return False
+    if norm.startswith("session") and norm[7:] in (
+            "id", "open", "close", "start", "end", "date",
+            "index", "count"):
+        return False
+    return any(root in norm for root in _CLAIM_ROOTS12)
+
+
+def _dissent12(node, _depth=0, _seen=None) -> bool:
+    if _depth > 6:
+        return True
+    if type(node) is str:
+        return _phrase_dissent12(node)
+    if node is None or type(node) in (bool, int, float):
+        return False
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        return True
+    if type(node) is dict:
+        _seen = _seen if _seen is not None else set()
+        if id(node) in _seen:
+            return True
+        _seen = _seen | {id(node)}
+        for key, value in node.items():
+            if type(key) is str and _norm12(key) in (
+                    "meta", "detail", "execution", "note"):
+                # A nested wrapper carrying a False leaf is
+                # dissent even when its inner keys are plain
+                # ("execution": {"place": False}).
+                def _false_leaf(v, _d=0):
+                    if v is False:
+                        return True
+                    if _d > 6:
+                        return True
+                    if type(v) is dict:
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v.values())
+                    if type(v) in (list, tuple, set,
+                                   frozenset):
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v)
+                    return False
+                if _false_leaf(value):
+                    return True
+            if type(key) is str and (
+                    _secret12(key) or _claim_key12(key)
+                    or _phrase_dissent12(key)):
+                return True
+            if _dissent12(value, _depth + 1, _seen):
+                return True
+        return False
+    if type(node) in (list, tuple, set, frozenset):
+        return any(_dissent12(v, _depth + 1, _seen)
+                   for v in node)
+    return False
+
 
 def _exact_int(value) -> bool:
     return type(value) is int or (
@@ -113,8 +238,14 @@ class HorizonScores:
     def __post_init__(self):
         # Copy arrays in: mutating the caller's arrays after
         # construction must not rewrite the scored table.
-        if not _exact_int(self.horizon):
+        if not _exact_int(self.horizon) \
+                or not 0 < int(self.horizon) <= 10 ** 9:
+            # A huge-int horizon crashed int->str conversion
+            # instead of refusing cleanly (round12).
             raise ValueError("HorizonScores horizon not exact int")
+        if type(self.tag) is not str or _secret12(self.tag) \
+                or _phrase_dissent12(self.tag):
+            self.tag = "—"
         lengths = set()
         for name in ("prob_up", "prob_dn", "rank_up", "rank_dn"):
             v = getattr(self, name)
@@ -199,6 +330,12 @@ class ForecastTable:
         # as @1d) is dropped, never relabelled (round7).
         snap = stored_dict(self.scores) \
             if isinstance(self.scores, dict) else None
+        # Round12: dissent in a non-horizon wrapper beside
+        # the scores voids the table; honest extras survive.
+        if snap and any(
+                _dissent12({k: v}) for k, v in snap.items()
+                if not (type(k) is int and k in HORIZONS)):
+            snap = {}
         self.scores = {}
         for h, hs in (snap or {}).items():
             if not (isinstance(hs, HorizonScores)
@@ -260,6 +397,12 @@ class MultiHorizonScorer:
     (None, reason), never an exception."""
 
     def __init__(self, bundle: dict, states):
+        # Snapshot helpers before any model callback
+        # (round12): predict_proba rebinding rank_series /
+        # HorizonScores / ForecastTable forged the table.
+        _rank_series12 = rank_series
+        _scores12, _table12 = HorizonScores, ForecastTable
+        _spec12 = spec_for
         from .features import build_feature_frame
         X = build_feature_frame(states)
         if type(bundle) is not dict \
@@ -272,6 +415,50 @@ class MultiHorizonScorer:
             raise ValueError("bundle has no clean feature list")
         if any(type(k) is not str for k in bundle):
             raise ValueError("bundle keys malformed")
+        # Round12: dissent in an extra bundle wrapper beside
+        # the exact features/models refuses the bundle;
+        # honest producer/honest-name extras survive.
+        _bundle_known = {
+            "features", "horizons", "models", "version",
+            "feature_set", "symbol", "trained_at",
+            "trained_through", "train_bars", "train_rows",
+            "validation", "ref_quantiles", "labelled_bars",
+            "skipped_horizons"}
+        def _bundle_dissent():
+            if any(_dissent12({k: v})
+                   for k, v in bundle.items()
+                   if k not in _bundle_known):
+                return True
+            _entries = []
+            if type(bundle.get("horizons")) is dict:
+                _entries = list(bundle["horizons"].values())
+            if "models" in bundle:
+                _entries.append({"models": bundle["models"]})
+            for _entry in _entries:
+                if type(_entry) is not dict:
+                    continue
+                if any(_dissent12({k: v})
+                       for k, v in _entry.items()
+                       if k not in ("models", "base_rates",
+                                    "labelled_bars")):
+                    return True
+                _models = _entry.get("models")
+                if type(_models) is dict:
+                    if any(_dissent12({k: v})
+                           for k, v in _models.items()
+                           if k not in ("up", "dn")):
+                        return True
+                    for _side in _models.values():
+                        if type(_side) is dict and any(
+                                _claim_key12(k)
+                                or _dissent12(v)
+                                for k, v in _side.items()
+                                if type(v) is dict):
+                            return True
+            return False
+        if _bundle_dissent() or any(
+                _secret12(c) for c in bundle["features"]):
+            raise ValueError("bundle carries dissent")
         cols = list(bundle["features"])
         for c in cols:
             if c not in X.columns or X[c].dtype.kind not in "fiu":
@@ -387,15 +574,19 @@ class MultiHorizonScorer:
                 else:
                     probs[dname] = np.full(len(Xv), np.nan)
             try:
-                tag = spec_for(h).tag
+                tag = _spec12(h).tag
             except KeyError:
                 tag = f"{h}b"
-            self.table_scores[h] = HorizonScores(
+            self.table_scores[h] = _scores12(
                 horizon=h, tag=tag,
                 prob_up=probs["up"], prob_dn=probs["dn"],
-                rank_up=rank_series(probs["up"]),
-                rank_dn=rank_series(probs["dn"]))
-        self._table = ForecastTable(scores=self.table_scores)
+                rank_up=_rank_series12(probs["up"]),
+                rank_dn=_rank_series12(probs["dn"]))
+        if _bundle_dissent():
+            # A model callback planting dissent mid-scoring
+            # voids the table it just scored (round12).
+            raise ValueError("bundle carries dissent")
+        self._table = _table12(scores=self.table_scores)
 
     @classmethod
     def try_load(cls, path, states
@@ -408,9 +599,13 @@ class MultiHorizonScorer:
             path = Path(path)
         except (TypeError, ValueError):
             return None, "no forecaster bundle configured"
+        # Plain-phrase secret in the path never echoes in a
+        # reason; session_*/<redacted> paths state plainly.
+        _shown = "<redacted>" if _secret12(str(path)) \
+            else str(path)
         if not path.is_file():
             # FIFO/device would block joblib.load forever.
-            return None, f"no forecaster bundle at {path}"
+            return None, f"no forecaster bundle at {_shown}"
         try:
             import joblib
         except ImportError:
@@ -422,11 +617,14 @@ class MultiHorizonScorer:
                     or "features" not in bundle \
                     or ("models" not in bundle
                         and "horizons" not in bundle):
-                return None, f"bundle at {path} has an unexpected shape"
+                return None, \
+                    f"bundle at {_shown} has an unexpected shape"
             return cls(bundle, states), \
-                f"multi-horizon bundle loaded ({path})"
+                f"multi-horizon bundle loaded ({_shown})"
         except Exception as exc:  # unpickle needs sklearn; say so
-            return None, f"forecaster bundle could not be loaded: {exc}"
+            # Type only: exception text can carry a secret path.
+            return None, ("forecaster bundle could not be "
+                          f"loaded: {type(exc).__name__}")
 
     def table(self) -> ForecastTable:
         return self._table
@@ -436,6 +634,9 @@ class MultiHorizonScorer:
         the top-decile citation when any horizon qualifies, else the
         single best horizon — always a true statement about ranks."""
         from ..charts import ForecastNote
+        if any(_dissent12(getattr(signal, attr, None))
+               for attr in ("meta", "detail", "execution")):
+            return None
         direction = getattr(signal, "direction", None)
         index = getattr(signal, "index", None)
         line = self._table.line(direction, index)
@@ -460,6 +661,10 @@ def forecast(df: pd.DataFrame, peers: dict | None = None,
     need the reason should use ``MultiHorizonScorer.try_load``."""
     if not isinstance(df, pd.DataFrame) \
             or (peers is not None and type(peers) is not dict):
+        return None
+    if type(peers) is dict and any(
+            _dissent12({k: v}) for k, v in peers.items()
+            if type(v) is not pd.DataFrame):
         return None
     from ..features import FeatureEngine
     from ..reader.reader import MarketReader

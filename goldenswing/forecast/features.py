@@ -177,8 +177,15 @@ def _nearest_dist_atr(state: MarketState, direction: int, which: str,
     if items is None:
         items = state.active_fvgs if which == "fvg" \
             else state.active_obs
-    if not isinstance(items, (list, tuple)):
-        items = []
+    if isinstance(items, (set, frozenset)):
+        items = list(items)
+    elif not isinstance(items, (list, tuple)):
+        # Generator zones materialize once (round12): the
+        # dissenting zone was dropped beside list support.
+        try:
+            items = list(items) if items is not None else []
+        except TypeError:
+            items = []
     else:
         items = list(items)  # snapshot: flipping list TOCTOU
     state_idx = _fin(state_idx_raw if state_idx_raw is not None
@@ -208,6 +215,14 @@ def _nearest_pool(pools, close_v, side):
     """Nearest pool actually ON its named side: a "pool above"
     priced below close read -6 ATR (saturated wrong-side
     distance), and [0] trusted list order over price."""
+    if isinstance(pools, (set, frozenset)):
+        pools = list(pools)
+    elif not isinstance(pools, (list, tuple)) \
+            and pools is not None:
+        try:
+            pools = list(pools)
+        except TypeError:
+            return None
     if close_v is None or not isinstance(pools, (list, tuple)) \
             or not pools:
         return None
@@ -395,6 +410,19 @@ def build_feature_frame(states: list[MarketState],
 
         # ---- reader: ICT level proximity
         fvgs_raw, obs_raw = s.active_fvgs, s.active_obs
+        # Generator zone containers materialize ONCE per row
+        # (round12): four reads exhausted it after the first.
+        for _name in ("fvgs_raw", "obs_raw"):
+            _v = locals()[_name]
+            if not isinstance(_v, (list, tuple)) and _v is not None:
+                try:
+                    _v = list(_v)
+                except TypeError:
+                    _v = []
+                if _name == "fvgs_raw":
+                    fvgs_raw = _v
+                else:
+                    obs_raw = _v
         r["fvg_up_dist"] = _nearest_dist_atr(s, 1, "fvg", close_raw=close_raw, atr_raw=atr, items=fvgs_raw, state_idx_raw=s_idx)
         r["fvg_dn_dist"] = _nearest_dist_atr(s, -1, "fvg", close_raw=close_raw, atr_raw=atr, items=fvgs_raw, state_idx_raw=s_idx)
         r["ob_up_dist"] = _nearest_dist_atr(s, 1, "ob", close_raw=close_raw, atr_raw=atr, items=obs_raw, state_idx_raw=s_idx)

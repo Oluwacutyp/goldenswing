@@ -63,6 +63,15 @@ SWING_RANGE_COLS = ("swing_range_pos_120", "swing_range_pos_240",
 
 
 def _exact_indices(indices, count=None):
+    # Generator indices materialize once (round12); a set
+    # states no column order and stays refused.
+    if not isinstance(indices, (list, tuple, set, frozenset,
+                                str, bytes, dict)) \
+            and indices is not None:
+        try:
+            indices = list(indices)
+        except TypeError:
+            return None
     if isinstance(indices, list):
         indices = [list.__getitem__(indices, i)
                    for i in range(list.__len__(indices))]
@@ -172,6 +181,16 @@ def structure_member(direction: str, feature_names):
     (an older frame: the ensemble is just the 3 learned models)."""
     if type(direction) is not str or direction not in ("up", "dn"):
         return None
+    # Generator feature names materialize once, in order
+    # (round12); a set states no column order.
+    if not isinstance(feature_names, (list, tuple, set,
+                                      frozenset, str, bytes,
+                                      dict)) \
+            and feature_names is not None:
+        try:
+            feature_names = list(feature_names)
+        except TypeError:
+            return None
     if type(feature_names) not in (list, tuple) \
             or not all(type(n) is str for n in feature_names) \
             or len(set(feature_names)) != len(feature_names):
@@ -248,6 +267,16 @@ def chop_member(direction: str, feature_names):
     swing-range columns (an older frame: no chop member)."""
     if type(direction) is not str or direction not in ("up", "dn"):
         return None
+    # Generator feature names materialize once, in order
+    # (round12); a set states no column order.
+    if not isinstance(feature_names, (list, tuple, set,
+                                      frozenset, str, bytes,
+                                      dict)) \
+            and feature_names is not None:
+        try:
+            feature_names = list(feature_names)
+        except TypeError:
+            return None
     if type(feature_names) not in (list, tuple) \
             or not all(type(n) is str for n in feature_names) \
             or len(set(feature_names)) != len(feature_names):

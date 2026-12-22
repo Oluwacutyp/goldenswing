@@ -104,8 +104,11 @@ def spec_for(horizon: int) -> HorizonSpec:
     agreed barrier geometry and must not be labelled ad hoc).
     A bool/float/str horizon is unregistered, not truncated."""
     h = pos_int(horizon)
-    if h is None:
-        raise KeyError(horizon)
+    if h is None or h not in HORIZON_SPECS:
+        # Never carry a huge-int/Decimal horizon in the
+        # exception: str(exc) crashed on the digit limit
+        # instead of naming the refusal (round12).
+        raise KeyError("unregistered horizon")
     return HORIZON_SPECS[h]
 
 

@@ -49,6 +49,130 @@ from ..forecast.fresh_pipeline import fresh_gate_live as _fresh_gate_live
 
 GROUP = "forecast_ensemble"
 
+# Round12 plain-English / nested-wrapper dissent + plain-
+# phrase secrets.  Honest names (session_*, pin_bar,
+# token_count, fencing_token, sweep_index, planned_targets,
+# <redacted>) survive.
+_CLAIM_ROOTS12 = (
+    "live", "pass", "verdict", "shadow", "blocked", "failed",
+    "failure", "refused", "refusal", "rejected", "veto",
+    "abstain", "untrusted", "trusted", "weighed", "graduat",
+    "approved", "cleared", "promot", "placement", "tradable",
+    "tradeable", "donottrade", "donotplace", "donotweigh",
+    "anticalibrated", "unblocked", "enabled")
+_HONEST12 = frozenset({
+    "sessionid", "sessionopen", "sessionclose",
+    "sessionstart", "sessionend", "sessiondate",
+    "sessionindex", "sessioncount", "pinbar", "tokencount",
+    "fencingtoken", "sweepindex", "plannedtargets",
+    "redacted"})
+_SECRET12 = (
+    "recoveryphrase", "seedphrase", "mnemonicphrase",
+    "passcode", "passphrase", "password", "privatekey",
+    "apikey", "secretkey", "iban", "cvv", "cardnumber",
+    "bearertoken")
+
+
+def _norm12(text) -> str:
+    if type(text) is not str:
+        return ""
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
+def _secret12(text) -> bool:
+    compact = _norm12(text)
+    return bool(compact) and compact != "redacted" and any(
+        root in compact for root in _SECRET12)
+
+
+def _phrase_dissent12(text) -> bool:
+    if type(text) is not str:
+        return False
+    if _secret12(text):
+        return True
+    words = re.findall(
+        r"[a-z0-9]+",
+        __import__("unicodedata").normalize(
+            "NFKC", text).casefold())
+    joined = " ".join(words)
+    if joined in ("pass", "passed", "live", "trusted",
+                  "approved", "cleared", "graduated",
+                  "weighed", "blocked", "failed", "fail"):
+        return True
+    if any(p in joined for p in (
+            "gate failed", "gate passed", "do not trade",
+            "do not place", "do not weigh", "do not use",
+            "not live", "live blocked", "live allowed",
+            "shadow only", "placement refused",
+            "placement denied", "anti calibrated",
+            "not trusted", "no vote", "vote withheld")):
+        return True
+    return any(w in words for w in (
+        "failed", "failure", "blocked", "refused",
+        "rejected", "veto", "abstain", "untrusted"))
+
+
+def _claim_key12(key) -> bool:
+    norm = _norm12(key)
+    if not norm or norm in _HONEST12:
+        return False
+    if norm.startswith("session") and norm[7:] in (
+            "id", "open", "close", "start", "end", "date",
+            "index", "count"):
+        return False
+    return any(root in norm for root in _CLAIM_ROOTS12)
+
+
+def _dissent12(node, _depth=0, _seen=None) -> bool:
+    if _depth > 6:
+        return True
+    if type(node) is str:
+        return _phrase_dissent12(node)
+    if node is None or type(node) in (bool, int, float):
+        return False
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        return True
+    if type(node) is dict:
+        _seen = _seen if _seen is not None else set()
+        if id(node) in _seen:
+            return True
+        _seen = _seen | {id(node)}
+        for key, value in node.items():
+            if type(key) is str and _norm12(key) in (
+                    "meta", "detail", "execution", "note"):
+                # A nested wrapper carrying a False leaf is
+                # dissent even when its inner keys are plain
+                # ("execution": {"place": False}).
+                def _false_leaf(v, _d=0):
+                    if v is False:
+                        return True
+                    if _d > 6:
+                        return True
+                    if type(v) is dict:
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v.values())
+                    if type(v) in (list, tuple, set,
+                                   frozenset):
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v)
+                    return False
+                if _false_leaf(value):
+                    return True
+            if type(key) is str and (
+                    _secret12(key) or _claim_key12(key)
+                    or _phrase_dissent12(key)):
+                return True
+            if _dissent12(value, _depth + 1, _seen):
+                return True
+        return False
+    if type(node) in (list, tuple, set, frozenset):
+        return any(_dissent12(v, _depth + 1, _seen)
+                   for v in node)
+    return False
+
+
 STANCE_MIN_RANK = 65.0
 STANCE_MIN_LEAD = 10.0
 TRUST_MIN_N = 20
@@ -67,15 +191,20 @@ _BAND_SPAN = {"0-50": (0.0, 50.0), "50-65": (50.0, 65.0),
 HORIZON_BY_TF = {"M5": 12, "M15": 12, "M30": 24, "H1": 24,
                  "H4": 72, "D1": 72}
 DEFAULT_HORIZON = 24
+_HORIZON_ITEMS12 = tuple(HORIZON_BY_TF.items())
+_HORIZON_VALUES12 = tuple(HORIZON_BY_TF.values())
+_BAND_SPAN_ITEMS12 = tuple(_BAND_SPAN.items())
 
 
-def horizon_for_tf(intended_tf: str | None) -> int:
+def horizon_for_tf(intended_tf: str | None,
+                   _map=_HORIZON_ITEMS12,
+                   _default=DEFAULT_HORIZON) -> int:
     if type(intended_tf) is not str:
-        return DEFAULT_HORIZON
+        return _default
     # Exact vocabulary only (intel6c): a respelled timeframe
     # ("m5", " M5 ", zero-width/fullwidth) is not the clock it
     # imitates — it reads the default horizon, never dispatches.
-    return HORIZON_BY_TF.get(intended_tf, DEFAULT_HORIZON)
+    return dict(_map).get(intended_tf, _default)
 
 
 def _f(value: Any) -> float | None:
@@ -146,7 +275,14 @@ def _rounded4(value: Any) -> float | None:
 
 
 def trust_state(book_view: dict | None, horizon: int,
-                direction_word: str) -> dict:
+                direction_word: str,
+                _min_n=TRUST_MIN_N, _lift=TRUST_LIFT,
+                _anti=ANTI_LIFT, _trust_bands12=TRUST_BANDS,
+                _registered=REGISTERED_HORIZONS,
+                _span=_BAND_SPAN_ITEMS12) -> dict:
+    # Captured constants (round12): a rank/deepcopy callback
+    # rebinding the trust constants cannot mint trust.
+    _band_span = dict(_span)
     """The E3 trust evaluation as DATA (completion-04) for one
     horizon + direction: the verdict ``trust_for`` returns, the
     pooled top-band evidence behind it (n per trust band, the
@@ -165,19 +301,19 @@ def trust_state(book_view: dict | None, horizon: int,
     state: dict[str, Any] = {
         "state": "unproven",
         "horizon": horizon if type(horizon) is int
-        and horizon in REGISTERED_HORIZONS else 0,
+        and horizon in _registered else 0,
         "direction": direction_word
         if type(direction_word) is str
         and direction_word in ("up", "dn") else None,
         "base_rate": None,
         "n_pool": 0, "pool_rate": None, "lift": None,
-        "bands": [], "min_n": TRUST_MIN_N,
-        "trust_lift": TRUST_LIFT, "anti_lift": ANTI_LIFT}
+        "bands": [], "min_n": _min_n,
+        "trust_lift": _lift, "anti_lift": _anti}
     if type(book_view) is not dict \
             or type(direction_word) is not str \
             or direction_word not in ("up", "dn") \
             or type(horizon) is not int \
-            or horizon not in REGISTERED_HORIZONS:
+            or horizon not in _registered:
         return state
     # Closed book shape (round11): extra/twin keys anywhere
     # in the view ("trusted" beside the bands, an int or
@@ -193,9 +329,9 @@ def trust_state(book_view: dict | None, horizon: int,
                 return state
             _norm = _ud.normalize("NFKC", _k).strip()
             if _norm.lstrip("0") in {
-                    str(h) for h in REGISTERED_HORIZONS} \
+                    str(h) for h in _registered} \
                     and _k not in {
-                        str(h) for h in REGISTERED_HORIZONS}:
+                        str(h) for h in _registered}:
                 return state
     entry = horizons.get(str(horizon)) \
         if type(horizons) is dict else None
@@ -243,7 +379,7 @@ def trust_state(book_view: dict | None, horizon: int,
         # always carries a real count and rate.
         if type(band) is not dict \
                 or type(band.get("band")) is not str \
-                or band.get("band") not in _BAND_SPAN \
+                or band.get("band") not in _band_span \
                 or band.get("band") in seen_bands:
             return state
         seen_bands.add(band["band"])
@@ -255,7 +391,7 @@ def trust_state(book_view: dict | None, horizon: int,
         mean_rank = band.get("mean_rank")
         if mean_rank is not None:
             mr = _rank(mean_rank)
-            lo, hi = _BAND_SPAN[band["band"]]
+            lo, hi = _band_span[band["band"]]
             if mr is None or not lo - 0.05 <= mr <= hi + 0.05 \
                     or (hi < 100.0 and mr >= hi + 0.05):
                 return state
@@ -268,7 +404,7 @@ def trust_state(book_view: dict | None, horizon: int,
                 return state
         n_all += n_v
         hits_all += rate_v * n_v
-        if band["band"] not in TRUST_BANDS:
+        if band["band"] not in _trust_bands12:
             continue
         n_pool += n_v
         hits_pool += rate_v * n_v
@@ -303,14 +439,14 @@ def trust_state(book_view: dict | None, horizon: int,
     state["pool_rate"] = round(hits_pool / n_pool, 4)
     lift = (hits_pool / n_pool) / base_rate
     state["lift"] = round(lift, 4)
-    if n_pool < TRUST_MIN_N:
+    if n_pool < _min_n:
         return state
     # The verdict compares the RAW lift (the rounded value is
     # display only) — trust_for's historical boundary behavior
     # is unchanged by this refactor.
-    if lift >= TRUST_LIFT:
+    if lift >= _lift:
         state["state"] = "trusted"
-    elif lift < ANTI_LIFT:
+    elif lift < _anti:
         state["state"] = "anti_calibrated"
     return state
 
@@ -370,12 +506,18 @@ def render_trust_lines(book_view: dict | None) -> list[str]:
 def forecast_block(*, ranks: Any, direction: int,
                    horizon: int, fresh: bool,
                    book_view: dict | None = None,
-                   fresh_gate: dict | None = None) -> dict:
+                   fresh_gate: dict | None = None,
+                   _stance_rank=STANCE_MIN_RANK,
+                   _stance_lead=STANCE_MIN_LEAD,
+                   _horizons=_HORIZON_VALUES12,
+                   _default=DEFAULT_HORIZON) -> dict:
     """The journaled feed block for one candidate.
 
     ``ranks`` is a ForecastRanks (``.rank(h, word)`` /
     ``.bar_time``) or None.  The block is always returned —
     absence is a stated fact inside it, never a missing key."""
+    _gate_live12 = _fresh_gate_live
+    _trust12, _rank12 = trust_for, _rank
     block: dict[str, Any] = {
         "group": GROUP, "horizon": horizon,
         "bar_time": None, "dir_rank": None, "opp_rank": None,
@@ -393,13 +535,13 @@ def forecast_block(*, ranks: Any, direction: int,
         # (all variants, four PASS gates, honest counts) —
         # a shallow forged {"live_allowed": true, ...}
         # state is corrupt or forged, never a PASS.
-        "fresh_gate": ("live" if _fresh_gate_live(fresh_gate)
+        "fresh_gate": ("live" if _gate_live12(fresh_gate)
                        else "blocked"),
         # Only a live gate's predeclared variant is journaled:
         # an arbitrary string in a blocked/forged payload
         # (a token, an injection) never reaches the record.
         "fresh_gate_variant": fresh_gate.get("live_variant")
-        if _fresh_gate_live(fresh_gate)
+        if _gate_live12(fresh_gate)
         else None,
     }
     # Exact direction/horizon/ranks shape: True == 1 and 1.0
@@ -408,11 +550,14 @@ def forecast_block(*, ranks: Any, direction: int,
     if ranks is None or type(direction) is not int \
             or direction not in (1, -1) \
             or type(horizon) is not int \
-            or horizon not in HORIZON_BY_TF.values() \
-            or not callable(getattr(ranks, "rank", None)):
+            or horizon not in _horizons \
+            or not callable(getattr(ranks, "rank", None)) \
+            or any(_dissent12(getattr(ranks, attr, None))
+                   for attr in ("meta", "detail",
+                                "execution", "model_probs")):
         # Journal a plain horizon even for a junk caller.
         block["horizon"] = horizon if type(horizon) is int \
-            else DEFAULT_HORIZON
+            else _default
         return block
     word = "up" if direction == 1 else "dn"
     opp = "dn" if direction == 1 else "up"
@@ -421,14 +566,14 @@ def forecast_block(*, ranks: Any, direction: int,
     # that mutates the gate/book mid-read (TOCTOU, intel7c)
     # must not mint a vote from state that was revoked or
     # forged during the read.
-    trust_snapshot = trust_for(book_view, horizon, word)
+    trust_snapshot = _trust12(book_view, horizon, word)
     # Stamp snapshot BEFORE rank reads (round11): rank()
     # flipping bar_time announced a fresh bar for stale
     # ranks.
     _bt_raw = getattr(ranks, "bar_time", None)
     try:
-        dir_rank = _rank(ranks.rank(horizon, word))
-        opp_rank = _rank(ranks.rank(horizon, opp))
+        dir_rank = _rank12(ranks.rank(horizon, word))
+        opp_rank = _rank12(ranks.rank(horizon, opp))
     except Exception:  # noqa: BLE001 — absent, stated in block
         return block
     _bt = _bt_raw if type(_bt_raw) is str else ""
@@ -445,18 +590,18 @@ def forecast_block(*, ranks: Any, direction: int,
         block["lean"] = round(dir_rank - opp_rank, 2)
     stance = "neutral"
     if dir_rank is not None and opp_rank is not None:
-        if dir_rank >= STANCE_MIN_RANK \
-                and dir_rank - opp_rank >= STANCE_MIN_LEAD:
+        if dir_rank >= _stance_rank \
+                and dir_rank - opp_rank >= _stance_lead:
             stance = "supporting"
-        elif opp_rank >= STANCE_MIN_RANK \
-                and opp_rank - dir_rank >= STANCE_MIN_LEAD:
+        elif opp_rank >= _stance_rank \
+                and opp_rank - dir_rank >= _stance_lead:
             stance = "contradictory"
     block["stance"] = stance
-    if not _fresh_gate_live(fresh_gate):
+    if not _gate_live12(fresh_gate):
         block["fresh_gate"] = "blocked"
         block["fresh_gate_variant"] = None
     block["trust"] = trust_snapshot \
-        if trust_for(book_view, horizon, word) \
+        if _trust12(book_view, horizon, word) \
         == trust_snapshot else "unproven"
     if stance in ("supporting", "contradictory") \
             and block["bar_time"] is not None \
@@ -480,7 +625,11 @@ _TEXT_RE = re.compile(
 
 
 def merge_into_evidence(evidence: dict | None,
-                        block: dict) -> dict:
+                        block: dict,
+                        _stance_rank=STANCE_MIN_RANK,
+                        _stance_lead=STANCE_MIN_LEAD,
+                        _horizons=_HORIZON_VALUES12,
+                        _text_re=_TEXT_RE) -> dict:
     """A copy of ``evidence`` with the forecast group merged in
     when the block weighed.  Unweighed blocks (recorded-only,
     neutral, stale, absent) return the evidence unchanged — the
@@ -500,6 +649,26 @@ def merge_into_evidence(evidence: dict | None,
         except Exception:  # noqa: BLE001 - uncopyable
             return {}
 
+    # Round12: dissent beside the evidence (extra wrapper,
+    # opposite-side phrase, forecast-group phrase) refuses
+    # the merge; honest session/token/planned extras merge.
+    if type(evidence) is dict:
+        _ev_dissent = any(
+            _dissent12({k: v}) for k, v in evidence.items()
+            if k in ("meta", "detail", "execution"))
+        _groups = evidence.get("evidence_groups")
+        if type(_groups) is dict and _dissent12(
+                _groups.get(GROUP)):
+            _ev_dissent = True
+        for _side in ("supporting", "contradictory"):
+            _items = evidence.get(_side)
+            if type(_items) is list and any(
+                    type(x) is str and _phrase_dissent12(x)
+                    and "forecast" in x.casefold()
+                    for x in _items):
+                _ev_dissent = True
+        if _ev_dissent:
+            return _evidence_copy()
     if type(block) is not dict or set(block) - {
             "group", "horizon", "bar_time", "dir_rank",
             "opp_rank", "move_pressure", "lean", "stance",
@@ -532,11 +701,11 @@ def merge_into_evidence(evidence: dict | None,
     if dir_rank is None or opp_rank is None:
         return _evidence_copy()
     if block["stance"] == "supporting":
-        stance_ok = dir_rank >= STANCE_MIN_RANK \
-            and dir_rank - opp_rank >= STANCE_MIN_LEAD
+        stance_ok = dir_rank >= _stance_rank \
+            and dir_rank - opp_rank >= _stance_lead
     else:
-        stance_ok = opp_rank >= STANCE_MIN_RANK \
-            and opp_rank - dir_rank >= STANCE_MIN_LEAD
+        stance_ok = opp_rank >= _stance_rank \
+            and opp_rank - dir_rank >= _stance_lead
     pressure = _rank(block.get("move_pressure"))
     lean = _f(block.get("lean"))
     if not stance_ok or pressure != max(dir_rank, opp_rank) \
@@ -544,7 +713,7 @@ def merge_into_evidence(evidence: dict | None,
             or lean is None \
             or abs(lean - round(dir_rank - opp_rank, 2)) > 1e-9:
         return _evidence_copy()
-    match = _TEXT_RE.fullmatch(block["text"])
+    match = _text_re.fullmatch(block["text"])
     if match is None:
         return _evidence_copy()
     word, h_s, dir_s, opp, opp_s, pressure_s = match.groups()

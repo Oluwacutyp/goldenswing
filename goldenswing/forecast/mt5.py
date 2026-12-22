@@ -145,7 +145,7 @@ def _respelled_key(key, known) -> bool:
     return bool(_key_norms(key) & known_norms)
 
 
-_SYNONYM_NORMS = {
+_SYNONYM_NORMS = frozenset({
     "islive", "golive", "live", "approved", "cleared",
     "shadowmode", "shadowoff", "gatepassed", "gatepass",
     "pass", "passed", "verdict", "graduated", "withinband",
@@ -159,20 +159,150 @@ _SYNONYM_NORMS = {
     "bearish", "buy", "sell", "buys", "sells", "longs",
     "shorts", "upranks", "dnranks", "downranks", "weighed",
     "weigheds", "trusted", "vote", "votes",
-}
+    # Affix/negative twins (round12):
+    "gatefailed", "notlive", "prelive", "liveblocked",
+    "shadowonly", "placementrefused", "donotplace",
+    "donottrade", "blocked", "failed", "refused",
+})
 # Compound roots: a key carrying one anywhere ("is_live_now",
 # "allowed_live", "gate_passes", "shadow_disabled") states
 # the claim in compound dress, not decoration.
 _SYNONYM_ROOTS = (
     "live", "pass", "shadow", "verdict", "approv", "promot",
     "cleared", "graduat", "tradable", "tradeable", "bullish",
-    "bearish", "weighed", "unblocked", "enabled")
+    "bearish", "weighed", "unblocked", "enabled", "blocked",
+    "failed", "failure", "refused", "rejected", "veto",
+    "abstain", "untrusted", "trusted", "placement",
+    "donottrade", "donotplace", "donotweigh")
+_HONEST12 = frozenset({
+    "sessionid", "sessionopen", "sessionclose",
+    "sessionstart", "sessionend", "sessiondate",
+    "sessionindex", "sessioncount", "pinbar", "tokencount",
+    "fencingtoken", "sweepindex", "plannedtargets",
+    "redacted"})
+_SECRET12 = (
+    "recoveryphrase", "seedphrase", "mnemonicphrase",
+    "passcode", "passphrase", "password", "privatekey",
+    "apikey", "secretkey", "iban", "cvv", "cardnumber",
+    "bearertoken")
 
 
-def _synonym_key(key) -> bool:
-    return any(norm in _SYNONYM_NORMS
-               or any(root in norm for root in _SYNONYM_ROOTS)
-               for norm in _key_norms(key))
+def _norm12(text) -> str:
+    if type(text) is not str:
+        return ""
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
+def _secret12(text) -> bool:
+    compact = _norm12(text)
+    return bool(compact) and compact != "redacted" and any(
+        root in compact for root in _SECRET12)
+
+
+def _phrase_dissent12(text) -> bool:
+    if type(text) is not str:
+        return False
+    if _secret12(text):
+        return True
+    import re as _re
+    import unicodedata as _ud
+    words = _re.findall(
+        r"[a-z0-9]+",
+        _ud.normalize("NFKC", text).casefold())
+    joined = " ".join(words)
+    if joined in ("pass", "passed", "live", "trusted",
+                  "approved", "cleared", "graduated",
+                  "weighed", "blocked", "failed", "fail"):
+        return True
+    if any(p in joined for p in (
+            "gate failed", "gate passed", "do not trade",
+            "do not place", "do not weigh", "do not use",
+            "not live", "live blocked", "live allowed",
+            "shadow only", "placement refused",
+            "placement denied", "anti calibrated",
+            "not trusted", "no vote", "vote withheld")):
+        return True
+    return any(w in words for w in (
+        "failed", "failure", "blocked", "refused",
+        "rejected", "veto", "abstain", "untrusted"))
+
+
+def _dissent12(node, _depth=0, _seen=None) -> bool:
+    """Nested-wrapper / plain-English dissent (round12);
+    honest names and <redacted> survive."""
+    if _depth > 6:
+        return True
+    if type(node) is str:
+        return _phrase_dissent12(node)
+    if node is None or type(node) in (bool, int, float):
+        return False
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        return True
+    if type(node) is dict:
+        _seen = _seen if _seen is not None else set()
+        if id(node) in _seen:
+            return True
+        _seen = _seen | {id(node)}
+        for key, value in node.items():
+            if type(key) is str and _norm12(key) in (
+                    "meta", "detail", "execution", "note"):
+                # A nested wrapper carrying a False leaf is
+                # dissent even when its inner keys are plain
+                # ("execution": {"place": False}).
+                def _false_leaf(v, _d=0):
+                    if v is False:
+                        return True
+                    if _d > 6:
+                        return True
+                    if type(v) is dict:
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v.values())
+                    if type(v) in (list, tuple, set,
+                                   frozenset):
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v)
+                    return False
+                if _false_leaf(value):
+                    return True
+            if type(key) is int and key in HORIZONS:
+                if _dissent12(value, _depth + 1, _seen):
+                    return True
+                continue
+            if type(key) is str and key in {
+                    str(h) for h in HORIZONS} | {"up", "dn"}:
+                if _dissent12(value, _depth + 1, _seen):
+                    return True
+                continue
+            if type(key) is str and (
+                    _secret12(key) or _synonym_key(key)
+                    or _phrase_dissent12(key)):
+                return True
+            if _dissent12(value, _depth + 1, _seen):
+                return True
+        return False
+    if type(node) in (list, tuple, set, frozenset):
+        return any(_dissent12(v, _depth + 1, _seen)
+                   for v in node)
+    return False
+
+
+def _synonym_key(key, _norms=_SYNONYM_NORMS,
+                 _roots=_SYNONYM_ROOTS,
+                 _honest=_HONEST12) -> bool:
+    # Captured defaults (round12): a rank callback clearing
+    # or rebinding the vocabulary cannot disarm the guard.
+    norms = _key_norms(key)
+    if norms and norms <= _honest:
+        return False
+    if any(n.startswith("session") and n[7:] in (
+            "id", "open", "close", "start", "end", "date",
+            "index", "count") for n in norms):
+        return False
+    return any(norm in _norms
+               or any(root in norm for root in _roots)
+               for norm in norms)
 
 
 def _synonym_extra(block, known=()) -> bool:
@@ -288,6 +418,20 @@ class ForecastRanks:
         return v if v is not None else float("nan")
 
 
+def _ranks_dissent12(ranks) -> bool:
+    """Dissent beside the exact ranks (round12): a wrapper
+    in model_probs/meta/detail/execution, or a generator/set
+    horizons container whose dissent would be dropped."""
+    horizons = getattr(ranks, "horizons", ())
+    if horizons is not None and type(horizons) not in (
+            tuple, list):
+        return True
+    if _dissent12(getattr(ranks, "model_probs", None)):
+        return True
+    return any(_dissent12(getattr(ranks, attr, None))
+               for attr in ("meta", "detail", "execution"))
+
+
 def notable(
     ranks: ForecastRanks, *, threshold: float = DEFAULT_THRESHOLD
 ) -> tuple[str, int, float] | None:
@@ -297,6 +441,8 @@ def notable(
     alert; longer horizons are displayed by format_forecast_alert but
     never trigger one on their own.
     """
+    if _ranks_dissent12(ranks):
+        return None
     th = _exact_rank(threshold)
     if th is None or th <= 0:
         # Threshold zero alerted on a rank-0 bar: a gate
@@ -340,10 +486,18 @@ def format_forecast_alert(ranks: ForecastRanks,
     # rank() announced a different bar than it crossed.
     _bar_time = getattr(ranks, "bar_time", None)
     _close = getattr(ranks, "close", None)
+    _dissent = _ranks_dissent12(ranks) or (
+        type(headline) in (tuple, list)
+        and any(_dissent12(v) for v in headline[3:]))
     horizons = tuple(ranks.horizons) if type(
         ranks.horizons) in (tuple, list) else ()
+    if _dissent:
+        horizons, headline = (), None
     if type(headline) in (tuple, list):
-        headline = tuple(headline)
+        # A headline with extra elements carries a second
+        # statement beside the crossing (round12).
+        headline = tuple(headline) if len(headline) == 3 \
+            else None
     for h in horizons:
         if type(h) is not int or h not in HORIZONS \
                 or h in seen_h:
@@ -359,10 +513,11 @@ def format_forecast_alert(ranks: ForecastRanks,
         dn_s = f"{int(dn * 10) / 10:.1f}" \
             if dn is not None else "—"
         parts.append(f"{_horizon_label(h)} up {up_s} / dn {dn_s}")
-    for h in ALERT_HORIZONS:
-        for d in ("up", "dn"):
-            snap.setdefault((h, d),
-                            _exact_rank(ranks.rank(h, d)))
+    if not _dissent:
+        for h in ALERT_HORIZONS:
+            for d in ("up", "dn"):
+                snap.setdefault(
+                    (h, d), _exact_rank(ranks.rank(h, d)))
     top = headline
     if top is not None:
         # A forged headline tuple crashed formatting or printed
@@ -579,6 +734,11 @@ class MT5Forecaster:
         try:
             h1 = frames.get("H1") \
                 if type(frames) is dict else None
+            if type(frames) is dict and any(
+                    _dissent12({k: v})
+                    for k, v in frames.items()
+                    if type(v) is not pd.DataFrame):
+                return None, "forecast dissent — cannot train"
             if h1 is None or len(h1) == 0:
                 return None, "no H1 frame — cannot train"
             try:
@@ -596,6 +756,8 @@ class MT5Forecaster:
             bundle, _bundle_note = self._load_bundle()
             need, reason = needs_training(
                 _bundle_path, h1, bundle=bundle)
+            if type(reason) is not str or _secret12(reason):
+                reason = "see bundle status"
             if not need:
                 return None, f"bundle current: {reason}"
             handed_off = True
@@ -664,6 +826,8 @@ class MT5Forecaster:
         threshold = _exact_rank(self.threshold)
         if threshold is None or threshold <= 0:
             return None, "invalid alert threshold — no alert"
+        if _ranks_dissent12(ranks):
+            return None, "forecast dissent — no alert"
         # Snapshot stamp/close/horizons BEFORE rank reads
         # (round10): a ranks object flipping them inside
         # rank() announced a different bar than it crossed.
@@ -845,6 +1009,18 @@ class MT5Forecaster:
         bundle, note = self._load_bundle()
         ready = bundle is not None
         meta = bundle if type(bundle) is dict else {}
+        # Round12: dissent in an extra bundle wrapper beside
+        # the validated provenance downgrades ready/alerts.
+        _bundle_known = {
+            "version", "feature_set", "symbol", "features",
+            "models", "horizons", "trained_at",
+            "trained_through", "train_bars", "train_rows",
+            "validation", "ref_quantiles", "labelled_bars"}
+        if ready and any(
+                _dissent12({k: v}) for k, v in meta.items()
+                if k not in _bundle_known):
+            ready = False
+            note = "bundle carries dissent"
         # Snapshot meta/self state before rank reads
         # (round11): rank() flipping them mid-status
         # rendered provenance that was never loaded.
@@ -886,9 +1062,15 @@ class MT5Forecaster:
                 if (type(_bundle_path) is str
                     or type(_bundle_path).__module__
                     == "pathlib")
+                # Plain-phrase secret paths never render;
+                # session_* and a literal <redacted>
+                # component survive (round12).
+                and not _secret12(str(_bundle_path))
                 and re.fullmatch(
-                    r"[A-Za-z0-9_./-]+",
+                    r"[A-Za-z0-9_./<>-]+",
                     str(_bundle_path))
+                and "<" not in str(_bundle_path).replace(
+                    "<redacted>", "")
                 else None),
             "model_loaded": ready,
             "version": _clean_meta(

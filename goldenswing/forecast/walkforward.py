@@ -141,6 +141,19 @@ def make_folds(n: int, label_known: np.ndarray, horizon: int,
             out.append(bool(lab))
         return np.asarray(out, dtype=bool)
 
+    # Generator mask materializes once (round12); a set
+    # states no bar order and stays refused below.
+    if not isinstance(label_known, (list, tuple, set, frozenset,
+                                    str, bytes, dict)) \
+            and not isinstance(label_known, np.ndarray) \
+            and type(label_known) is not pd.Series \
+            and label_known is not None:
+        try:
+            label_known = list(label_known)
+        except TypeError:
+            raise ValueError(
+                "make_folds: label_known is not a stored "
+                "bool/0-1 mask") from None
     snap = stored_list(label_known)
     if snap is not None:
         known = _known_from_items(snap)
@@ -227,6 +240,16 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
         raise ValueError(
             "run_walk_forward: feature columns are not "
             "producer identifiers")
+    # Affix/currency/plural twins (round12): displacement
+    # beside usd_displacement / displacement2 is one feature
+    # stated twice. Honest names survive.
+    _cols = set(X.columns)
+    for _c in X.columns:
+        if any(_t in _cols for _t in (
+                "usd_" + _c, _c + "_usd", _c + "2", _c + "s",
+                "xau_" + _c, "gold_" + _c)):
+            raise ValueError(
+                "run_walk_forward: feature twin columns")
     if not {"y_up", "y_dn"} <= set(labels.columns):
         raise ValueError("run_walk_forward: labels need y_up/y_dn")
     if X.shape[1] == 0 or len(X) == 0:

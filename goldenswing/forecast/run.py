@@ -21,6 +21,132 @@ from .features import build_feature_frame, combo_a_config, detector_opinions
 from .labels import HORIZON, build_labels
 from .walkforward import run_walk_forward
 
+# Round12 plain-English / nested-wrapper dissent + plain-
+# phrase secrets.  Honest names (session_*, pin_bar,
+# token_count, fencing_token, sweep_index, planned_targets,
+# <redacted>) survive; a second live/pass/blocked statement
+# in an extra meta/execution/detail wrapper does not.
+_CLAIM_ROOTS12 = (
+    "live", "pass", "verdict", "shadow", "blocked", "failed",
+    "failure", "refused", "refusal", "rejected", "veto",
+    "abstain", "untrusted", "trusted", "weighed", "graduat",
+    "approved", "cleared", "promot", "placement", "tradable",
+    "tradeable", "donottrade", "donotplace", "donotweigh",
+    "anticalibrated", "unblocked", "enabled")
+_HONEST12 = frozenset({
+    "sessionid", "sessionopen", "sessionclose",
+    "sessionstart", "sessionend", "sessiondate",
+    "sessionindex", "sessioncount", "pinbar", "tokencount",
+    "fencingtoken", "sweepindex", "plannedtargets",
+    "redacted"})
+_SECRET12 = (
+    "recoveryphrase", "seedphrase", "mnemonicphrase",
+    "passcode", "passphrase", "password", "privatekey",
+    "apikey", "secretkey", "iban", "cvv", "cardnumber",
+    "bearertoken")
+
+
+def _norm12(text) -> str:
+    if type(text) is not str:
+        return ""
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
+def _secret12(text) -> bool:
+    compact = _norm12(text)
+    return bool(compact) and compact != "redacted" and any(
+        root in compact for root in _SECRET12)
+
+
+def _phrase_dissent12(text) -> bool:
+    if type(text) is not str:
+        return False
+    if _secret12(text):
+        return True
+    import re as _re
+    import unicodedata as _ud
+    words = _re.findall(
+        r"[a-z0-9]+",
+        _ud.normalize("NFKC", text).casefold())
+    joined = " ".join(words)
+    if joined in ("pass", "passed", "live", "trusted",
+                  "approved", "cleared", "graduated",
+                  "weighed", "blocked", "failed", "fail"):
+        return True
+    if any(p in joined for p in (
+            "gate failed", "gate passed", "do not trade",
+            "do not place", "do not weigh", "do not use",
+            "not live", "live blocked", "live allowed",
+            "shadow only", "placement refused",
+            "placement denied", "anti calibrated",
+            "not trusted", "no vote", "vote withheld")):
+        return True
+    return any(w in words for w in (
+        "failed", "failure", "blocked", "refused",
+        "rejected", "veto", "abstain", "untrusted"))
+
+
+def _claim_key12(key) -> bool:
+    norm = _norm12(key)
+    if not norm or norm in _HONEST12:
+        return False
+    if norm.startswith("session") and norm[7:] in (
+            "id", "open", "close", "start", "end", "date",
+            "index", "count"):
+        return False
+    return any(root in norm for root in _CLAIM_ROOTS12)
+
+
+def _dissent12(node, _depth=0, _seen=None) -> bool:
+    if _depth > 6:
+        return True
+    if type(node) is str:
+        return _phrase_dissent12(node)
+    if node is None or type(node) in (bool, int, float):
+        return False
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        return True
+    if type(node) is dict:
+        _seen = _seen if _seen is not None else set()
+        if id(node) in _seen:
+            return True
+        _seen = _seen | {id(node)}
+        for key, value in node.items():
+            if type(key) is str and _norm12(key) in (
+                    "meta", "detail", "execution", "note"):
+                # A nested wrapper carrying a False leaf is
+                # dissent even when its inner keys are plain
+                # ("execution": {"place": False}).
+                def _false_leaf(v, _d=0):
+                    if v is False:
+                        return True
+                    if _d > 6:
+                        return True
+                    if type(v) is dict:
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v.values())
+                    if type(v) in (list, tuple, set,
+                                   frozenset):
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v)
+                    return False
+                if _false_leaf(value):
+                    return True
+            if type(key) is str and (
+                    _secret12(key) or _claim_key12(key)
+                    or _phrase_dissent12(key)):
+                return True
+            if _dissent12(value, _depth + 1, _seen):
+                return True
+        return False
+    if type(node) in (list, tuple, set, frozenset):
+        return any(_dissent12(v, _depth + 1, _seen)
+                   for v in node)
+    return False
+
+
 
 @dataclass
 class ForecastRun:
@@ -99,6 +225,8 @@ def run(df: pd.DataFrame | None = None,
 def _num(value):
     if type(value) not in (int, float):
         return None
+    if type(value) is int and value.bit_length() > 63:
+        return None  # huge int crashed float conversion
     import math
     return float(value) if math.isfinite(value) else None
 
@@ -116,6 +244,13 @@ def _book_row(name: str, b: dict) -> str:
     # or an injected name must not mint a book row.
     if type(b) is not dict:
         b = {}
+    # Round12: dissent in an extra book wrapper suppresses
+    # the row; honest planned_targets/session extras survive.
+    if any(_dissent12({k: v}) for k, v in b.items()
+           if k not in ("trades", "win_rate", "pf",
+                        "return_pct", "max_dd_pct", "sharpe",
+                        "avg_r", "avg_hold")):
+        b = {}
     vals = {
         "trades": _bounded(b.get("trades"), 0, 10 ** 9),
         "win_rate": _bounded(b.get("win_rate"), 0, 100),
@@ -126,7 +261,8 @@ def _book_row(name: str, b: dict) -> str:
         "sharpe": _bounded(b.get("sharpe"), -1e6, 1e6),
         "avg_r": _bounded(b.get("avg_r"), -1e6, 1e6)}
     label = name if type(name) is str and name.isprintable() \
-        and len(name) <= 64 else "book"
+        and len(name) <= 64 and not _secret12(name) \
+        and not _phrase_dissent12(name) else "book"
     if any(v is None for v in vals.values()) or (
             vals["trades"] == 0 and any(
                 vals[k] != 0 for k in (
@@ -176,6 +312,22 @@ def _txt(value, allowed=()):
 def _rows(frame):
     if type(frame) is not pd.DataFrame:
         return []
+    # Round12: dissent in an extra frame column / attrs
+    # wrapper suppresses the table; honest columns survive.
+    if _dissent12(getattr(frame, "attrs", None)):
+        return []
+    _known = {"direction", "model", "auc", "n", "threshold",
+              "alerts", "alert_rate_pct", "precision",
+              "recall", "base_rate", "mean_pred", "empirical"}
+    for col in frame.columns:
+        if col in _known:
+            continue
+        if _claim_key12(col) or _phrase_dissent12(
+                col if type(col) is str else ""):
+            return []
+        if any(type(v) is str and _phrase_dissent12(v)
+               for v in frame[col].tolist()):
+            return []
     return [row for _i, row in frame.iterrows()]
 
 
@@ -184,6 +336,37 @@ def build_report(r: ForecastRun) -> str:
     # exceed the bars they came from, base rates are
     # mutually exclusive, and a reversed window is no
     # window — dressed numbers render as absent.
+    # Round12: snapshot gate/standalone/control before any
+    # frame read, and dissent in an extra wrapper beside
+    # them suppresses their books.  Honest extras survive.
+    import copy as _copy
+    def _snap(value):
+        try:
+            return _copy.deepcopy(value) \
+                if type(value) is dict else {}
+        except Exception:  # noqa: BLE001
+            return {}
+    _gate_in = _snap(getattr(r, "gate", None))
+    _standalone_in = _snap(getattr(r, "standalone", None))
+    _control_in = _snap(getattr(r, "control", None))
+    if any(_dissent12(getattr(r, attr, None))
+           for attr in ("meta", "detail", "execution")):
+        _gate_in = _standalone_in = _control_in = {}
+    if any(_dissent12({k: v}) for k, v in _gate_in.items()
+           if k not in ("full_book", "oof_signals",
+                        "plain_oof_book", "plain_oof_shadow",
+                        "gated")):
+        _gate_in = {}
+    if any(_dissent12({k: v})
+           for k, v in _standalone_in.items()
+           if _num(k) is None):
+        _standalone_in = {}
+    if any(_dissent12({k: v}) for k, v in _control_in.items()
+           if k not in ("threshold", "seeds",
+                        "book_return_mean", "book_return_min",
+                        "book_return_max", "book_pf_mean",
+                        "shadow_avg_r_mean")):
+        _control_in = {}
     _bars = _count(r.bars)
     _oof = _count(r.oof_bars)
     _oof_start = _count(r.oof_start_bar)
@@ -320,7 +503,7 @@ def build_report(r: ForecastRun) -> str:
             continue
         L.append(f"| {n_v} | {mp:.3f} | {emp:.3f} |")
 
-    g = r.gate if type(r.gate) is dict else {}
+    g = _gate_in
     L += ["", "## Trading test 1 — forecaster as a GATE on the detector", "",
           "Full-window plain Combo-A book (reproduction anchor; "
           "VALIDATION.md says 199 trades, PF 1.22, +25.62%):", "",
@@ -339,6 +522,10 @@ def build_report(r: ForecastRun) -> str:
     for th in sorted(k for k in gated
                      if _num(k) is not None and 0 < _num(k) <= 1):
         gt = gated[th] if type(gated[th]) is dict else {}
+        if any(_dissent12({k: v}) for k, v in gt.items()
+               if k not in ("kept", "dropped", "book",
+                            "shadow", "dropped_shadow")):
+            continue
         kept = _count(gt.get("kept")) or 0
         dropped = _count(gt.get("dropped")) or 0
         _signals = _count(g.get("oof_signals"))
@@ -368,12 +555,15 @@ def build_report(r: ForecastRun) -> str:
           "the Phase-2 v2 exit machinery:", "",
           "| Threshold | Alerts | Simulated | Shadow avg R | Book trades | Book return | Book PF |",
           "|---|---|---|---|---|---|---|"]
-    standalone = r.standalone \
-        if type(r.standalone) is dict else {}
+    standalone = _standalone_in
     for th in sorted(k for k in standalone
                      if _num(k) is not None and 0 < _num(k) <= 1):
         st = standalone[th] \
             if type(standalone[th]) is dict else {}
+        if any(_dissent12({k: v}) for k, v in st.items()
+               if k not in ("alerts", "simulated", "shadow",
+                            "book")):
+            continue
         shadow = st.get("shadow") \
             if type(st.get("shadow")) is dict else {}
         book = st.get("book") \
@@ -389,7 +579,7 @@ def build_report(r: ForecastRun) -> str:
             f"{vals[0]:+.3f} (n={_count(shadow.get('n')) or 0}) | "
             f"{_count(book.get('trades')) or 0} | "
             f"{vals[1]:+.2f}% | {vals[2]:.2f} |")
-    c = r.control if type(r.control) is dict else {}
+    c = _control_in
     c_vals = {
         "threshold": _bounded(c.get("threshold"), 0, 1),
         "book_return_mean": _bounded(
@@ -427,6 +617,13 @@ def build_report(r: ForecastRun) -> str:
 
 
 def main() -> None:
+    # CLI argv degenerate (round12): unknown flags (an
+    # --allow-live / secret phrase) were silently ignored
+    # while the report ran and wrote.  No arguments are
+    # defined; any argument refuses, naming none of it.
+    import sys
+    if len(sys.argv) > 1:
+        raise SystemExit("usage: forecast run (no arguments)")
     r = run()
     report = build_report(r)
     out = REPO_ROOT / "FORECAST.md"

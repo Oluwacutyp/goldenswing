@@ -44,6 +44,22 @@ from ._guard import stored_list as _stored_list
 GATE_SET_VERSION = "p5-gates-v1"
 
 
+def _huge_exact(raw) -> bool:
+    """A Decimal/Fraction whose exact form is an allocation
+    (round12): Decimal('1e999999') converted to Fraction
+    materialises a million-digit int instead of failing
+    closed.  Gate values live in [0, 1] at human precision;
+    anything past these bounds is absent, never converted."""
+    if type(raw) is Decimal:
+        return not raw.is_finite() \
+            or abs(raw.adjusted()) > 400 \
+            or len(raw.as_tuple().digits) > 400
+    if type(raw) is Fraction:
+        return raw.numerator.bit_length() > 4096 \
+            or raw.denominator.bit_length() > 4096
+    return False
+
+
 @dataclass(frozen=True)
 class GateSet:
     """The predeclared contract. Frozen: the thresholds are
@@ -80,10 +96,11 @@ class GateSet:
             # Exact numerics compare exact (round10): a
             # Decimal a hair under the floor rounded to the
             # floor in float and loosened the contract.
-            if type(raw) in (Decimal, Fraction) and not (
-                    Fraction(Decimal(str(floor)))
-                    <= Fraction(raw)
-                    <= Fraction(Decimal(str(ceiling)))):
+            if type(raw) in (Decimal, Fraction) and (
+                    _huge_exact(raw) or not (
+                        Fraction(Decimal(str(floor)))
+                        <= Fraction(raw)
+                        <= Fraction(Decimal(str(ceiling))))):
                 v = None
             if v is None or not floor <= v <= ceiling:
                 raise ValueError(
@@ -143,7 +160,21 @@ _SECRET_RE = re.compile(
     r"api[-_ ]?key)\s+is\s+\S+"
     r"|\b(?:drowssap|esarhpssap|terces|nekot)\s*[:=]\s*\S+"
     r"|\b(?:Basic|Bearer)\s+[A-Za-z0-9+/=_-]{4,}"
-    r"|\b[0-9a-fA-F]{48,}\b)")
+    r"|\b[0-9a-fA-F]{48,}\b"
+    # Plain-English credential phrases (round12): the noun
+    # spelled out is the same statement as api_key=.
+    r"|\b(?:recovery|seed|backup)[-_ ]phrase\s*(?:is\b|[:=])\s*\S+"
+    r"|\bmnemonic(?:[-_ ]phrase)?\s*(?:is\b|[:=])\s*\S+"
+    r"|\bpasscode\s*(?:is\b|[:=])\s*\S+"
+    r"|\biban\s*(?:is\b|[:=])\s*[A-Z]{2}[0-9A-Z ]{10,}"
+    r"|\b(?:cvv|cvc|otp)\s*(?:is\b|[:=])\s*\S+"
+    r"|\bcard[-_ ]number\s*(?:is\b|[:=])\s*[\d -]{12,}"
+    r"|\baccount[-_ ]number\s*(?:is\b|[:=])\s*\S+"
+    r"|\bsort[-_ ]code\s*(?:is\b|[:=])\s*\S+"
+    r"|\bone[-_ ]time[-_ ]code\s*(?:is\b|[:=])\s*\S+"
+    r"|\b(?:verification|auth|security)[-_ ]code\s*"
+    r"(?:is\b|[:=])\s*\S+"
+    r"|(?<![\w-])pin(?![\w-])\s*(?:is\b|[:=])\s*\S+)")
 
 
 def _secret_shaped(value) -> bool:
@@ -189,7 +220,9 @@ def _secret_shaped(value) -> bool:
         compact = re.sub(r"[\s\-_]+", "", text.lower())
         if re.search(
                 r"(?:password|passphrase|privatekey|"
-                r"accesskey|apikey|clientsecret)"
+                r"accesskey|apikey|clientsecret|recoveryphrase|"
+                r"seedphrase|passcode|mnemonic|cardnumber|"
+                r"accountnumber|onetimecode)"
                 r"(?:is|:|=)\S+", compact):
             return True
     # Encoded dress (round10): a base64/hex token that
@@ -285,7 +318,7 @@ def _split_n(n) -> int:
         # arange over a forged row count is an allocation
         # attack, not a split; real frames are thousands.
         raise ValueError(
-            f"cannot split: {n} rows is not a frame")
+            "cannot split: row count is not a frame")
     return n
 
 
@@ -471,7 +504,7 @@ def _exact_below(raw, value, threshold) -> bool:
     """value < threshold, exact for Decimal/Fraction
     (round10): float conversion rounded a hair-under AUC
     up to the floor and minted live."""
-    if value is None:
+    if value is None or _huge_exact(raw):
         return True
     if type(raw) in (Decimal, Fraction):
         return Fraction(raw) < Fraction(
@@ -480,7 +513,7 @@ def _exact_below(raw, value, threshold) -> bool:
 
 
 def _exact_above(raw, value, threshold) -> bool:
-    if value is None:
+    if value is None or _huge_exact(raw):
         return True
     if type(raw) in (Decimal, Fraction):
         return Fraction(raw) > Fraction(
@@ -598,12 +631,17 @@ _TOKEN_SYNONYM = {
     "ensemble": "ens", "auroc": "auc",
     "win": "hit", "success": "hit", "strike": "hit",
     "rejection": "refused",
+    # Plain-English rate dress (round12).
+    "percent": "rate", "percentage": "rate",
+    "share": "ratio", "proportion": "ratio",
+    "fraction": "ratio",
 }
 _TOKEN_FILLER = {
     "value", "rank", "score", "metric", "measured",
     "measurement", "total", "overall", "gate", "stability",
     "calibration", "friction", "label", "outcome",
-    "probability", "prob",
+    "probability", "prob", "the", "of", "for", "in",
+    "per", "a", "an",
 }
 _PHRASE_SYNONYM = {
     "expectedcalibrationerror": "ece",
@@ -642,6 +680,11 @@ _PHRASE_EXPANSIONS = {
     "nobservations": {"nholdout", "n", "nsignals"},
     "observationcount": {"nholdout", "n", "nsignals"},
     "rowcount": {"nholdout", "n", "nsignals"},
+    "areaunderthecurve": {"auc"},
+    "receiveroperatingcharacteristic": {"auc"},
+    "refusedshare": {"refusedratio"},
+    "hitpercentage": {"hitrate"},
+    "winpercentage": {"hitrate"},
 }
 _COUNT_NORMS = {
     "count", "observations", "observation", "rows", "size",
@@ -650,6 +693,108 @@ _COUNT_KNOWN = {
     "n", "nholdout", "nsignals", "nrefused", "nfired",
     "nhits", "nsurviving", "nup", "ndn",
 }
+
+# Frozen copies (round12): a callback clearing/rebinding a
+# module vocabulary mid-evaluation weakens every respelling
+# check after it.  The gate reads its vocabularies against
+# these; a cleared vocabulary is a forged gate set.
+_FROZEN_VOCAB = {
+    "_TOKEN_SYNONYM": dict(_TOKEN_SYNONYM),
+    "_TOKEN_FILLER": set(_TOKEN_FILLER),
+    "_PHRASE_SYNONYM": dict(_PHRASE_SYNONYM),
+    "_PHRASE_EXPANSIONS": {
+        k: set(v) for k, v in _PHRASE_EXPANSIONS.items()},
+    "_COUNT_NORMS": set(_COUNT_NORMS),
+    "_COUNT_KNOWN": set(_COUNT_KNOWN),
+    "_LEET": dict(_LEET),
+}
+
+
+def _vocab_intact() -> bool:
+    return all(globals().get(name) == frozen
+               for name, frozen in _FROZEN_VOCAB.items()) \
+        and getattr(globals().get("_SECRET_RE"), "pattern", None) \
+        == _SECRET_RE.pattern
+
+
+# Honest names that must survive beside exact facts
+# (round12, battery76/77 lesson): a session label, a pin
+# bar, a token COUNT, a fencing token, a sweep index and
+# planned targets are market/bookkeeping facts, not
+# credentials or verdict claims.
+_HONEST_KEYS = {
+    "pin_bar", "token_count", "fencing_token", "sweep_index",
+    "planned_targets",
+}
+
+
+def _honest_key(key) -> bool:
+    if type(key) is not str:
+        return False
+    if key in _HONEST_KEYS:
+        return True
+    # session_* bookkeeping survives; a session cookie /
+    # token / secret is a credential wearing the prefix.
+    return key.startswith("session_") and not any(
+        word in key for word in (
+            "cookie", "token", "secret", "password",
+            "credential", "auth", "key"))
+
+
+_DISSENT_RE = re.compile(
+    r"(?i)\b(?:fail(?:ed|ure|s)?|blocked|not[- ]live|"
+    r"do not trade|uncalibrated|outside[- ]band|"
+    r"gate[- ]failed|verdict[- ]fail|shadow[- ]only)\b")
+
+
+def _dissent_shaped(value) -> bool:
+    """A plain-English dissent statement (round12): FAIL /
+    blocked / not live spelled out beside exact PASS facts
+    is the same second statement as a respelled metric."""
+    return type(value) is str and (
+        _DISSENT_RE.search(value) is not None
+        or _secret_shaped(value))
+
+
+_VERDICT_KEYS = {
+    "liveallowed", "status", "verdict", "blockers",
+    "gatesetversion", "state", "pass", "fail", "live",
+    "approved", "withinband",
+}
+
+
+def _nested_dissent(value, known_norm, depth=0) -> bool:
+    """Dissent hidden in a wrapper dict/list (round12):
+    ``meta={"auc_dn": 0.1}`` / ``detail=[{"note": "FAIL"}]``
+    beside passing exact fields.  Honest nested bookkeeping
+    (session labels, sweep indices) states no metric and
+    no verdict, and survives."""
+    if depth > 4:
+        return True
+    if isinstance(value, dict):
+        snap = _stored_dict(value)
+        if snap is None:
+            return True
+        for key, item in snap.items():
+            if _honest_key(key) and not isinstance(
+                    item, (dict, list, tuple)):
+                if _dissent_shaped(item):
+                    return True
+                continue
+            if type(key) is str and (
+                    _metric_norm(key) in _VERDICT_KEYS
+                    or _key_matches(key, known_norm)):
+                return True
+            if _nested_dissent(item, known_norm, depth + 1):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        items = _stored_list(value)
+        if items is None or len(items) > 256:
+            return True
+        return any(_nested_dissent(v, known_norm, depth + 1)
+                   for v in items)
+    return _dissent_shaped(value)
 
 
 def _singular(token: str) -> str:
@@ -710,10 +855,15 @@ def _key_matches(key: str, known_norm: set) -> bool:
         # Phrase synonyms inside a compound (round11):
         # ``area_under_curve_dn`` is ``auc_dn``.
         for phrase, plain in (
+                ("areaunderthecurve", "auc"),
                 ("areaundercurve", "auc"),
+                ("receiveroperatingcharacteristic", "auc"),
                 ("cstatistic", "auc"),
                 ("concordance", "auc"),
                 ("auroc", "auc"),
+                ("calibrationgap", "ece"),
+                ("calibrationerror", "ece"),
+                ("expectedcalibrationerror", "ece"),
                 ("bullish", "up"), ("bearish", "dn"),
                 ("upside", "up"), ("downside", "dn")):
             if phrase in cand:
@@ -753,6 +903,17 @@ def _key_matches(key: str, known_norm: set) -> bool:
     # a bare direction beside a direction metric.
     if any(known in tokens for known in known_norm):
         return True
+    # Plain-phrase token pairs in any order (round12):
+    # "share of signals refused" states refused_ratio.
+    token_set = set(tokens)
+    for pair, joined in (
+            (("refused", "ratio"), "refusedratio"),
+            (("hit", "rate"), "hitrate"),
+            (("auc", "up"), "aucup"), (("auc", "dn"), "aucdn"),
+            (("ece", "up"), "eceup"), (("ece", "dn"), "ecedn"),
+            (("pooled", "auc"), "pooledauc")):
+        if set(pair) <= token_set and joined in known_norm:
+            return True
     return len(tokens) == 1 and tokens[0] in ("up", "dn") \
         and any(known.endswith(tokens[0])
                 for known in known_norm)
@@ -768,7 +929,7 @@ def _respelled(measured_in: dict, known: set) -> str | None:
     accounting) stay legal; a key that normalizes to a known
     metric without BEING it quarantines the gate."""
     known_norm = {_metric_norm(k) for k in known}
-    for key in measured_in:
+    for key, value in measured_in.items():
         if key in known and type(key) is str:
             continue
         if type(key) is not str:
@@ -782,6 +943,18 @@ def _respelled(measured_in: dict, known: set) -> str | None:
         # tuple respellings normalize to the same metric.
         # Round9: homoglyph/leet/encoded spellings too.
         if _key_matches(key, known_norm):
+            return key
+        # Nested wrapper / plain-phrase dissent beside the
+        # exact facts (round12); honest names survive.
+        if _honest_key(key) and not isinstance(
+                value, (dict, list, tuple)):
+            if _dissent_shaped(value):
+                return key
+            continue
+        if isinstance(value, (dict, list, tuple)):
+            if _nested_dissent(value, known_norm):
+                return key
+        elif _dissent_shaped(value):
             return key
     return None
 
@@ -1072,15 +1245,19 @@ def _sanitize_chunk(chunk) -> dict:
         elif _fin(value) is not None:
             out[key] = _fin(value)
         elif type(value) is str and len(value) <= 64 \
-                and not _secret_shaped(value) \
-                and not any(word in (_metric_norm(key) or "")
-                            for word in (
-                                "apikey", "secret", "password",
-                                "passphrase", "accesskey",
-                                "passwd", "pwd", "token",
-                                "credential", "session",
-                                "cookie", "authorization",
-                                "bearer", "private")):
+                and not _dissent_shaped(value) \
+                and (_honest_key(key) or not any(
+                    word in (_metric_norm(key) or "")
+                    for word in (
+                        "apikey", "secret", "password",
+                        "passphrase", "accesskey",
+                        "passwd", "pwd", "token",
+                        "credential", "session",
+                        "cookie", "authorization",
+                        "bearer", "private",
+                        "recoveryphrase", "seedphrase",
+                        "passcode", "iban", "cvv",
+                        "cardnumber", "mnemonic"))):
             # A credential-shaped chunk extra journaled
             # verbatim inside an issued verdict (round9).
             out[key] = value
@@ -1193,7 +1370,8 @@ def _gates_intact() -> bool:
     # Verdict vocabulary is part of the contract (round10):
     # a flipped FAIL constant stamped PASS over a failing
     # gate and minted live.
-    if globals().get("PASS") != "PASS" \
+    if not _vocab_intact() \
+            or globals().get("PASS") != "PASS" \
             or globals().get("FAIL") != "FAIL" \
             or globals().get("UNMEASURED") != "UNMEASURED" \
             or globals().get("GATE_SET_VERSION") \
@@ -1418,7 +1596,7 @@ def live_use_decision(verdict: dict) -> str:
                 or gate.get("verdict") != "PASS" \
                 or type(gate.get("detail")) is not str \
                 or len(gate["detail"]) > 512 \
-                or _secret_shaped(gate["detail"]) \
+                or _dissent_shaped(gate["detail"]) \
                 or _stored_dict(gate.get("measured")) is None:
             return "blocked"
         measured[name] = _stored_dict(gate["measured"])

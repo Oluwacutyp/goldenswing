@@ -97,6 +97,16 @@ def _frames_ok(probs, labels) -> bool:
     # for ``ens_dn``, ``y_down`` for ``y_dn``) is a second
     # statement in dress the read never takes (round10):
     # the direction silently vanished from the table.
+    # Plain-phrase dissent column beside the exact reads
+    # (round12): "going down" / "short side" / "at odds"
+    # stated the opposite direction the table dropped.
+    # Honest columns survive.
+    for _c in list(probs.columns) + list(labels.columns):
+        if type(_c) is str and "".join(
+                ch for ch in _c.lower() if ch.isalnum()) in (
+                "goingdown", "goingup", "shortside", "longside",
+                "atodds", "innameonly"):
+            return False
     read_probs = {f"{m}_{d}" for m in
                   ("gbm", "logreg", "extratrees", "ens")
                   for d in ("up", "dn")}

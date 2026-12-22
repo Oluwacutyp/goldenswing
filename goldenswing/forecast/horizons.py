@@ -170,6 +170,16 @@ def agreement_directions(
         if isinstance(probs_by_horizon, dict) else None
     if probs_by_horizon is None:
         return {}
+    # Phrase/wrapper clock beside the canonical horizons
+    # (round12): "three days" / detail={72: ...} stated a
+    # dissenting clock agreement silently dropped.
+    for _k in probs_by_horizon:
+        if type(_k) is int and _k in HORIZONS:
+            continue
+        if type(_k) is str and _k.isdigit() \
+                and int(_k) in HORIZONS and str(int(_k)) == _k:
+            continue
+        return {}
     th = _unit(threshold)
     # Generator/set horizon containers materialize once
     # (round10): rejecting them truncated the dissenting
@@ -199,6 +209,22 @@ def agreement_directions(
         # One clock object aliased under every horizon faked
         # multi-horizon agreement (round6).
         return {}
+    # Phrase/affix column dissent beside ens_up/ens_dn
+    # (round12); honest columns survive.
+    for _f in frames:
+        if isinstance(_f, pd.DataFrame):
+            for _c in _f.columns:
+                if type(_c) is str and _c not in (
+                        "ens_up", "ens_dn", "session_high",
+                        "pin_bar", "token_count", "fencing_token",
+                        "sweep_index", "planned_targets"):
+                    _compact = "".join(
+                        ch for ch in _c.lower() if ch.isalnum())
+                    if _compact in (
+                            "goingdown", "goingup", "shortside",
+                            "atodds", "usd ensdn".replace(" ", ""),
+                            "ensdn2", "ensdowns", "downside"):
+                        return {}
     if any(not isinstance(f, pd.DataFrame)
            or f.columns.duplicated().any()
            or not {"ens_up", "ens_dn"} <= set(f.columns)
@@ -540,6 +566,19 @@ def verdict_for(r: HorizonResult) -> str:
         return ("UNMEASURED — base rates / effective sample "
                 "are incoherent; no verdict is quoted from "
                 "impossible numbers.")
+    # Nested wrapper dissent inside the book/shadow/control
+    # evidence (round12) is a second statement of the numbers.
+    def _nested_dissent(d):
+        return isinstance(d, dict) and any(
+            type(k) is str and "".join(
+                c for c in k.lower() if c.isalnum()) in (
+                "detail", "meta", "geometry", "execution",
+                "goingdown", "atodds", "innameonly")
+            for k in d)
+
+    if _nested_dissent(r.standalone) or _nested_dissent(r.control):
+        return ("UNMEASURED — nested dissent in the book "
+                "evidence; no verdict is quoted.")
     standalone = stored_dict(r.standalone) \
         if isinstance(r.standalone, dict) else None
     entry = stored_dict(standalone.get(0.5)) if standalone \
@@ -551,6 +590,10 @@ def verdict_for(r: HorizonResult) -> str:
     ctrl = stored_dict(r.control) \
         if isinstance(r.control, dict) else {}
     book, shadow, ctrl = book or {}, shadow or {}, ctrl or {}
+    if _nested_dissent(book) or _nested_dissent(shadow) \
+            or _nested_dissent(ctrl) or _nested_dissent(entry):
+        return ("UNMEASURED — nested dissent in the book "
+                "evidence; no verdict is quoted.")
     nums = [_fin(book.get("return_pct")),
             _fin(ctrl.get("book_return_mean")),
             _fin(shadow.get("avg_r")),

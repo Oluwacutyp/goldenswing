@@ -187,7 +187,7 @@ def stored_list(value: Any) -> list | None:
     return None
 
 
-def metric_norm(key) -> str | None:
+def metric_norm(key, _depth=0) -> str | None:
     """A key's metric identity with every respelling stripped
     (round7): NFKC, casefold, then alphanumerics only — tab/
     dot/trailing-space/double-underscore/variation-selector/
@@ -201,7 +201,9 @@ def metric_norm(key) -> str | None:
     elif isinstance(key, tuple):
         # Nested tuples respell too (round8):
         # (("auc",), "_up") normalized to None and hid.
-        parts = [metric_norm(p) for p in key]
+        if _depth > 8:
+            return None
+        parts = [metric_norm(p, _depth + 1) for p in key]
         if any(p is None for p in parts):
             return None
         return "".join(parts)
@@ -266,6 +268,19 @@ def fin(value: Any) -> float | None:
             return None
         out = float(np.asarray(value).item())
     elif type(value) in (Decimal, Fraction):
+        # Huge-exponent/coefficient dress (round12):
+        # Decimal('1e999999') / a Fraction with million-bit
+        # parts is not a measurement float can state; absent
+        # without materialising the conversion.
+        if type(value) is Decimal and (
+                not value.is_finite()
+                or abs(value.adjusted()) > 400
+                or len(value.as_tuple().digits) > 400):
+            return None
+        if type(value) is Fraction and (
+                value.numerator.bit_length() > 4096
+                or value.denominator.bit_length() > 4096):
+            return None
         try:
             out = float(value)
         except (TypeError, ValueError, OverflowError):
@@ -335,15 +350,17 @@ def _object_floats(raw: np.ndarray) -> np.ndarray:
     return out.reshape(raw.shape)
 
 
-def _list_shape(snap: list):
+def _list_shape(snap: list, _depth=0):
     """(shape, flat stored items) for a rectangular nested
     list/tuple, else None.  Ragged nesting is absent."""
+    if _depth > 8:
+        return None
     if not snap:
         return (0,), []
     if all(isinstance(v, (list, tuple)) for v in snap):
         parts = []
         for v in snap:
-            inner = _list_shape(stored_list(v))
+            inner = _list_shape(stored_list(v), _depth + 1)
             if inner is None:
                 return None
             parts.append(inner)
@@ -431,6 +448,10 @@ def _numeric_array(values) -> np.ndarray:
                 np.asarray(raw, dtype=object))
         return np.full(0, np.nan)
     if isinstance(values, range):
+        # A forged range is an allocation attack, not a
+        # probability vector (round12).
+        if len(values) > 10_000_000:
+            return np.full(0, np.nan)
         return np.asarray(list(values), dtype=float)
     from array import array as _array_type
     if isinstance(values, _array_type) \
@@ -698,6 +719,8 @@ def check_output_path(path, *, refuse_parent_symlink=False):
     file (FIFO/device — opening one blocks or writes to a
     device). Returns the Path; raises ValueError."""
     plain = stored_str(path)
+    if plain is None and not isinstance(path, Path):
+        raise ValueError("output path is not a path")
     out = Path(plain if plain is not None else path)
     if out.is_symlink() or out.is_dir():
         raise ValueError(f"output {out} is a symlink/directory")
@@ -744,3 +767,67 @@ def atomic_write_text(path, text, *, refuse_parent_symlink=False):
     return atomic_write(
         path, lambda tmp: tmp.write_text(text, encoding="utf-8"),
         refuse_parent_symlink=refuse_parent_symlink)
+
+
+def snapshot_modules(names):
+    """Shallow snapshot of module globals + mutable vocab
+    containers (round12): an external callback (fit_predict /
+    predict_proba) that clears or rebinds a module vocabulary
+    mid-call must not change the verdict stated after it.
+    Containers copy one level; tuples of dicts copy their
+    dicts; objects with a stored __dict__ (the GateSet) copy
+    it.  Restore puts the exact pre-call state back."""
+    import sys as _sys
+
+    def _copy(value):
+        if type(value) is dict:
+            return {k: _copy(v) for k, v in value.items()}
+        if type(value) in (set, frozenset):
+            return type(value)(value)
+        if type(value) is list:
+            return [_copy(v) for v in value]
+        if type(value) is tuple:
+            return tuple(_copy(v) for v in value)
+        return value
+
+    snap = {}
+    for name in names:
+        mod = _sys.modules.get(name)
+        if mod is None:
+            continue
+        state = {}
+        for key, value in vars(mod).items():
+            state[key] = _copy(value)
+            stored = getattr(value, "__dict__", None)
+            if type(stored) is dict and not isinstance(
+                    value, type):
+                state[key] = (value, dict(stored))
+        snap[name] = state
+    return snap
+
+
+def restore_modules(snap) -> None:
+    import sys as _sys
+    for name, state in snap.items():
+        mod = _sys.modules.get(name)
+        if mod is None:
+            continue
+        restored = {}
+        for key, value in state.items():
+            if type(value) is tuple and len(value) == 2 \
+                    and type(value[1]) is dict \
+                    and not isinstance(value[0], type) \
+                    and hasattr(value[0], "__dict__"):
+                obj, stored = value
+                try:
+                    object.__getattribute__(
+                        obj, "__dict__").clear()
+                    object.__getattribute__(
+                        obj, "__dict__").update(stored)
+                except Exception:  # noqa: BLE001,S110 — best effort
+                    pass
+                restored[key] = obj
+            else:
+                restored[key] = value
+        vars(mod).clear()
+        vars(mod).update(restored)

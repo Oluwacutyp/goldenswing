@@ -68,11 +68,19 @@ from ._guard import (
     pos_int,
     prob_array,
     rank100,
+    restore_modules,
+    snapshot_modules,
     stored_dict,
     stored_list,
     stored_str,
 )
-from .governance import _key_matches, _secret_shaped
+from .governance import (
+    _dissent_shaped,
+    _honest_key,
+    _key_matches,
+    _nested_dissent,
+    _secret_shaped,
+)
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 
 
@@ -82,6 +90,35 @@ def _respells_field(key, known) -> bool:
     (round9, shared with the governance gate check)."""
     return type(key) is str and key not in known and _key_matches(
         key, {metric_norm(k) for k in known})
+
+
+def _block_dissent(block, known) -> bool:
+    """Nested-wrapper / plain-phrase dissent in a block
+    (round12): ``meta={"up": 10}`` beside stated ranks, or a
+    note spelling FAIL, is a second statement.  Honest
+    session/pin/token/sweep/target names survive."""
+    snap = stored_dict(block)
+    if snap is None:
+        return True
+    known_norm = {metric_norm(k) for k in known}
+    for key, value in snap.items():
+        if type(key) is str and key in known:
+            continue
+        if type(key) is not str:
+            return True
+        if _respells_field(key, known):
+            return True
+        if _honest_key(key) and not isinstance(
+                value, (dict, list, tuple)):
+            if _dissent_shaped(value):
+                return True
+            continue
+        if isinstance(value, (dict, list, tuple)):
+            if _nested_dissent(value, known_norm):
+                return True
+        elif _dissent_shaped(value):
+            return True
+    return False
 
 #: Percentile-rank bands for calibration.  Edges follow the
 #: alerting threshold (80) so the band the desk actually acts on
@@ -95,12 +132,17 @@ RANK_BANDS: tuple[tuple[float, float, str], ...] = (
 )
 
 
+_RANK_BANDS_FROZEN = RANK_BANDS
+
+
 def band_for_rank(rank: float) -> str | None:
     """The calibration band a percentile rank falls in
     (None for non-finite ranks — an unscored direction is not
     evidence and is never bucketed)."""
     r = rank100(rank)
-    if r is None:
+    if r is None or RANK_BANDS != _RANK_BANDS_FROZEN:
+        # A rebound band table is not the predeclared bands
+        # (round12 callback dress): unscored, never re-banded.
         return None
     for lo, hi, name in RANK_BANDS:
         if lo <= r < hi:
@@ -116,8 +158,8 @@ def _canon_horizon(key) -> int | None:
     h = pos_int(key)
     if h is None:
         plain = stored_str(key)
-        if plain is not None and plain.isascii() \
-                and plain.isdigit() \
+        if plain is not None and len(plain) <= 4 \
+                and plain.isascii() and plain.isdigit() \
                 and str(int(plain)) == plain:
             h = int(plain)
     return h if h in HORIZONS else None
@@ -173,10 +215,8 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
                 "move_pressure": None, "lean": None,
                 "conviction": None, "side": None}
             continue
-        if any(type(k) is not str or _respells_field(
-                k, ("up", "dn"))
-                for p in pairs
-                for k in (stored_dict(p) or {})):
+        if any(_block_dissent(p, ("up", "dn"))
+                for p in pairs):
             # A respelled rank sibling ("UP": 99 beside
             # up=50) is a second statement of the rank the
             # read never took (round7): unscored, not quiet.
@@ -443,6 +483,13 @@ def apply_platt_calibrator(calibrator, probs):
     # every stated probability when the order was read after.
     classes = class_labels(
         getattr(calibrator, "classes_", None))
+    # Callback dress (round12): predict_proba is external
+    # code; clearing/rebinding a forecast vocabulary during
+    # it must not change any verdict stated after it.
+    import sys as _sys
+    _snap = snapshot_modules([
+        name for name in _sys.modules
+        if name.startswith("goldenswing.forecast")])
     try:
         # Stored elements only (round7): evil-element rows
         # claimed a distribution over stored [0.99, 0.99],
@@ -453,6 +500,8 @@ def apply_platt_calibrator(calibrator, probs):
         raw = _numeric_array(predict(logit))
     except Exception:  # noqa: BLE001 — absent, never a crash
         return out
+    finally:
+        restore_modules(_snap)
     if class_labels(getattr(calibrator, "classes_", None)) \
             != classes:
         return out
@@ -606,7 +655,8 @@ class CalibrationBook:
             if type(s) is not str or s.count("|") != 1:
                 continue
             bar_s, horizon_s = s.split("|")
-            if not bar_s.isdigit() or not horizon_s.isdigit():
+            if not bar_s.isdigit() or not horizon_s.isdigit() \
+                    or len(bar_s) > 20 or len(horizon_s) > 4:
                 continue
             bar_ns, horizon = int(bar_s), int(horizon_s)
             if horizon not in HORIZONS or bar_ns <= 0:
@@ -655,7 +705,8 @@ class CalibrationBook:
                 if len(parts) != 2 or parts[1] not in band_span:
                     return None
                 h_s = parts[0]
-            if not h_s.isdigit() or int(h_s) not in HORIZONS \
+            if not h_s.isdigit() or len(h_s) > 4 \
+                    or int(h_s) not in HORIZONS \
                     or str(int(h_s)) != h_s:
                 return None
             if "sum_rank" in fields:
@@ -831,8 +882,7 @@ class CalibrationBook:
             outcome = stored_dict(outcome)
             if outcome is None:
                 continue
-            if any(type(k) is not str or _respells_field(
-                    k, ("y_up", "y_dn")) for k in outcome):
+            if _block_dissent(outcome, ("y_up", "y_dn")):
                 continue  # respelled outcome sibling (round8/9)
             horizon = _canon_horizon(key)
             if horizon is None or horizon in seen \
@@ -851,9 +901,8 @@ class CalibrationBook:
             if pair is None:
                 pair = stored_dict(horizons.get(horizon))
             pair = pair or {}
-            if horizon in ambiguous_pair or any(
-                    type(k) is not str or _respells_field(
-                        k, ("up", "dn")) for k in pair):
+            if horizon in ambiguous_pair or _block_dissent(
+                    pair, ("up", "dn")):
                 # Respelled rank sibling (round8, as
                 # magnitude_block): ranks are ambiguous, so
                 # no band folds; the base resolution stands.
@@ -1043,8 +1092,19 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                  "within_band", "production", "deployable",
                  "authorized", "authorised", "qualified",
                  "eligible", "sanctioned", "promoted",
-                 "graduated")
+                 "graduated", "ready", "tradeable",
+                 "tradable", "go_live", "live_trading",
+                 "production_ready", "ready_to_trade")
         return key in known or _respells_field(key, known)
+
+    def _claim_shaped(value) -> bool:
+        # A plain-English live claim riding in a note
+        # (round12) is gate vocabulary in sentence dress.
+        import re as _re
+        return isinstance(value, str) and _re.search(
+            r"(?i)\b(?:gate passed|go live|live allowed|"
+            r"approved for live|ready to trade|"
+            r"production ready)\b", value) is not None
 
     def _strip_value(value, depth=0):
         # Nested claims ride too (round8): a live_allowed
@@ -1062,8 +1122,16 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             for k, v in value.items():
                 if _self_certifying(k) or _secret_shaped(k):
                     continue
+                # Honest names survive (round12): a session
+                # label / fencing token / token count is
+                # bookkeeping, not a credential statement —
+                # unless its value itself states one.
+                if _honest_key(k) and not _dissent_shaped(v):
+                    out[k] = _strip_value(v, depth + 1) \
+                        if isinstance(v, (dict, list)) else v
+                    continue
                 key_norm = metric_norm(k) or ""
-                if _secret_shaped(v) or (
+                if _secret_shaped(v) or _claim_shaped(v) or (
                         isinstance(v, str) and any(
                             word in key_norm for word in (
                                 "apikey", "secret", "password",
@@ -1071,7 +1139,13 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                                 "passwd", "pwd", "token",
                                 "credential", "session",
                                 "cookie", "authorization",
-                                "bearer", "private"))):
+                                "bearer", "private",
+                                "recoveryphrase", "seedphrase",
+                                "passcode", "iban", "cvv", "cvc",
+                                "cardnumber", "accountnumber",
+                                "mnemonic", "otp",
+                                "onetimecode", "sortcode",
+                                "verificationcode"))):
                     out[k] = "<redacted>"
                 else:
                     out[k] = _strip_value(v, depth + 1)
@@ -1106,7 +1180,13 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             return tuple(sorted(items))
         if isinstance(value, list):
             return tuple(_identity(v) for v in value)
-        return (type(value).__name__, repr(value))
+        # Bounded identity (round12): repr of a huge int
+        # crashes past the digit limit; hash states the
+        # same identity inside this load.
+        try:
+            return (type(value).__name__, hash(value))
+        except Exception:  # noqa: BLE001 — unhashable scalar
+            return (type(value).__name__, None)
 
     if isinstance(loaded.get("samples"), list):
         # Present fields must be possible: a forged sample
@@ -1119,10 +1199,9 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         for e in loaded["samples"]:
             if not isinstance(e, dict):
                 continue
-            if any(_respells_field(k, (
+            if _block_dissent(e, (
                     "bar_time", "horizon", "up", "dn", "ret_pct",
-                    "run_up", "run_dn", "y_up", "y_dn"))
-                    for k in e):
+                    "run_up", "run_dn", "y_up", "y_dn")):
                 # A respelled field sibling is a contradictory
                 # second statement of the sample (round9).
                 continue
@@ -1207,9 +1286,8 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         for e in loaded["pending"]:
             if not isinstance(e, dict):
                 continue
-            if any(_respells_field(k, (
-                    "bar_time", "horizons", "resolved"))
-                    for k in e):
+            if _block_dissent(e, (
+                    "bar_time", "horizons", "resolved")):
                 # A respelled entry field (barTime beside
                 # bar_time) is a contradictory second
                 # statement of the forecast (round9).
@@ -1228,9 +1306,9 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             for h_key, pair in e["horizons"].items():
                 horizon = _canon_horizon(h_key)
                 if horizon is None or h_key != str(horizon) \
-                        or not isinstance(pair, dict) or any(
-                            _respells_field(k, ("up", "dn"))
-                            for k in pair) or any(
+                        or not isinstance(pair, dict) \
+                        or _block_dissent(pair, ("up", "dn")) \
+                        or any(
                             pair.get(d) is not None
                             and rank100(pair.get(d)) is None
                             for d in ("up", "dn")):

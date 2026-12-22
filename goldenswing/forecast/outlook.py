@@ -151,7 +151,7 @@ def _canon_horizon(key: Any) -> int | None:
         v = int(key)
         return v if 0 < v <= 10 ** 9 else None
     if type(key) is str and key.isascii() and key.isdigit() \
-            and str(int(key)) == key:
+            and len(key) <= 10 and str(int(key)) == key:
         return int(key)
     return None
 
@@ -160,6 +160,67 @@ def _is(value: Any, target: str) -> bool:
     """Exact vocabulary: selective-equality str subclasses
     storing junk never read as the label."""
     return type(value) is str and value == target
+
+
+_HONEST_COMPACT = {
+    "sessionhigh", "sessionlow", "sessionopen", "sessionclose",
+    "sessionrange", "pinbar", "tokencount", "fencingtoken",
+    "sweepindex", "plannedtargets", "plannedtarget"}
+_WRAPPER_COMPACT = {"detail", "meta", "geometry", "execution",
+                    "extra", "nested", "inner"}
+_PHRASE_DISSENT = {
+    "goingdown", "goingup", "shortside", "longside", "atodds",
+    "innameonly", "downside", "upside", "upward", "downward",
+    "upwards", "downwards", "longs", "shorts", "bulls", "bears",
+    "downs", "ups", "returns", "returnpct", "ydown", "yup2",
+    "largedown", "largeup2", "directiondown", "directionup"}
+
+
+def _compact_key(key: Any) -> str:
+    if type(key) is not str:
+        return ""
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", key).translate(_SMALLCAPS) \
+        if "_SMALLCAPS" in globals() else key
+    return "".join(c for c in norm.lower() if c.isalnum())
+
+
+def _dissent_key(key: Any, value: Any = None,
+                 known: Any = ()) -> bool:
+    """A plain-phrase / affix / currency / plural twin or a
+    nested wrapper dict stating dissent beside the exact facts
+    (round12): "going down", "short side", "at odds",
+    usd_up, up2, detail={...} were silently dropped while the
+    canonical read rendered. Honest names (session_high,
+    pin_bar, token_count, fencing_token, sweep_index,
+    planned_targets) are not dissent."""
+    if type(key) is not str or key in known:
+        return False
+    compact = _compact_key(key)
+    if not compact or compact in _HONEST_COMPACT:
+        return False
+    if compact in _WRAPPER_COMPACT and isinstance(value, dict):
+        return True
+    if compact in _PHRASE_DISSENT:
+        return True
+    import re as _re
+    if _re.fullmatch(
+            r"(usd|xau|gold|rank)?(up|dn|down|long|short|bull|bear"
+            r"|bullish|bearish)(usd|pct|rank|side|s|2|ward|wards)?",
+            compact):
+        return True
+    for k in known:
+        kc = _compact_key(k)
+        if kc and compact in (kc + "s", kc + "2", "usd" + kc,
+                              kc + "usd", "xau" + kc,
+                              "gold" + kc, kc + "pct"):
+            return True
+    return False
+
+
+def _has_dissent(mapping: Any, known: Any = ()) -> bool:
+    return isinstance(mapping, dict) and any(
+        _dissent_key(k, v, known) for k, v in mapping.items())
 
 
 def _canonical_map(mapping: Any) -> dict[int, Any]:
@@ -253,7 +314,27 @@ def _respelled_horizons(mapping: Any) -> set[int]:
             continue
         norm = _ud.normalize("NFKC", key).translate(_SMALLCAPS)
         norm = norm.translate(_arabic)
-        compact = "".join(c for c in norm.lower() if c.isalnum())
+        if len(norm) > 200:
+            continue  # huge-digit dress: no clock, no crash
+        # Plain-phrase clocks (round12): "next three days",
+        # "a week out", "half a day", "tomorrow" dropped the
+        # dissenting horizon beside canonical clocks.
+        _words = [w for w in _re.split(
+            r"[^a-z0-9]+", norm.lower()) if w]
+        _filler = {"next", "in", "over", "within", "the", "a",
+                   "an", "clock", "out", "from", "now", "ahead",
+                   "horizon", "window"}
+        _core = [w for w in _words if w not in _filler]
+        if _core == ["half", "day"]:
+            out.add(12)
+            continue
+        if _core in (["tomorrow"], ["day"]) \
+                and _words != ["day"]:
+            # "tomorrow"/"next day" (filler-stripped) is 24.
+            out.add(24)
+            continue
+        compact = "".join(_core) if _core != _words else "".join(
+            c for c in norm.lower() if c.isalnum())
         h = None
         m = _re.fullmatch(r"(\d+)(h|hr|hrs|hour|hours|b|bar|bars)",
                           compact)
@@ -287,7 +368,7 @@ def _respelled_horizons(mapping: Any) -> set[int]:
                     if c.isalnum() or c in ".+")):
             _v = float("".join(c for c in norm.lower()
                                if c.isalnum() or c in ".+"))
-            h = int(_v) if _v == int(_v) else None
+            h = int(_v) if abs(_v) < 1e9 and _v == int(_v) else None
         elif _re.fullmatch(r"\d+", compact):
             # Signed/spaced/leading-zero/fullwidth digit dress:
             # canonical keys already returned above, so a bare
@@ -308,7 +389,7 @@ def _respelled_horizons(mapping: Any) -> set[int]:
                     v = float(m.group(1))
                 except ValueError:
                     v = None
-                if v is not None and v == int(v):
+                if v is not None and abs(v) < 1e9 and v == int(v):
                     mult = {"d": 24, "day": 24, "days": 24,
                             "w": 168, "week": 168,
                             "weeks": 168}.get(m.group(2), 1)
@@ -357,6 +438,14 @@ def _snapshot_samples(samples: Any) -> list[dict]:
             out.append(_seen[id(s)])
             continue
         snap = stored_dict(s)
+        if snap is not None and _has_dissent(snap, (
+                "bar_time", "horizon", "up", "dn", "ret_pct",
+                "run_up", "run_dn", "y_up", "y_dn")):
+            # Phrase/twin/wrapper dissent beside the exact
+            # resolution fields (round12): the sample states
+            # two outcomes; it is absent, never the flattering
+            # one alone.
+            continue
         if snap is not None:
             _seen[id(s)] = snap
             out.append(snap)
@@ -390,6 +479,21 @@ def _clean_text(value, limit=80) -> str:
     # before checking, render the cleaned stored text.
     first = _ud.normalize("NFKC", first).translate(_SMALLCAPS)
     first = first.replace("\u00a0", " ")
+    # Honest market phrases survive whole (round12): the
+    # secret patterns below read "session high" / "token
+    # count" / "fencing token 7" as credential statements.
+    _honest: list[str] = []
+
+    def _protect(m):
+        _honest.append(m.group(0))
+        return f"\x00{len(_honest) - 1}\x00"
+
+    first = _re.sub(
+        r"(?i)\b(pin[\s\-_]bar|session[\s\-_]"
+        r"(?:high|low|open|close|range|opening\w*)"
+        r"|token[\s\-_]count|fencing[\s\-_]token"
+        r"|sweep[\s\-_]index|planned[\s\-_]targets?)\b",
+        _protect, first)
     # Plural/compound dress (round11): "take longs", "longs
     # now", "buying now", "short it", "market buy" rendered
     # the order the card must never state.
@@ -421,6 +525,18 @@ def _clean_text(value, limit=80) -> str:
     # "client_secret", "x-api-key", credentials/otp/pin/auth/
     # jwt and recovery/seed phrases leaked whole. The \b
     # before token/secret never fired after an underscore.
+    # Plain-phrase secrets (round12): "the secret word is X",
+    # "login code is X", "credentials are X", "seed words
+    # are ..." leaked whole beside the keyword forms.
+    first = _re.sub(
+        r"(?i)\b(secret\s+word|pass\s*phrase|passphrase"
+        r"|login\s+code|access\s+code|auth\s+code"
+        r"|one[\s\-]time\s+code|private\s+phrase"
+        r"|recovery\s+phrase|seed\s+words?"
+        r"|password\s+for\s+(?:the\s+)?\w+"
+        r"|credentials?)\b\s*(?:is|are|:|=)?\s*\S+"
+        r"(?:\s+\S+){0,3}",
+        "[redacted]", first)
     first = _re.sub(
         r"(?i)(?<![A-Za-z0-9])"
         r"(?:[A-Za-z]+[\s\-_])?"
@@ -446,6 +562,8 @@ def _clean_text(value, limit=80) -> str:
         r"|github_pat_\S+|AKIA[0-9A-Z]{12,}|xox[baprs]-\S+"
         r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\S*"
         r"|[0-9a-fA-F]{32,})\b", "[redacted]", first)
+    for _i, _txt in enumerate(_honest):
+        first = first.replace(f"\x00{_i}\x00", _txt)
     return first[:limit]
 
 
@@ -649,7 +767,8 @@ def _disagreement(model_probs: Any, horizon: int) -> float | None:
     if type(model_probs) is not dict:
         return None
     entry = _canonical_map(model_probs).get(horizon)
-    if type(entry) is not dict:
+    if type(entry) is not dict or _has_dissent(
+            entry, ("up", "dn")):
         return None
     ups, dns = entry.get("up"), entry.get("dn")
     # Generator containers materialize once; a set loses the
@@ -694,7 +813,9 @@ _TRAINED_FIELD_KEYS = {
 def _probs_ok(probs: Any) -> bool:
     """A stated probability block: calibrated rates are real
     probabilities summing to 1; uncalibrated names its reason."""
-    if type(probs) is not dict:
+    if type(probs) is not dict or _has_dissent(probs, (
+            "state", "up", "dn", "neutral", "large_up",
+            "large_dn", "n", "basis", "reason")):
         return False
     if _is(probs.get("state"), "uncalibrated"):
         return type(probs.get("reason")) is str \
@@ -770,7 +891,8 @@ def _trained_fields_ok(fields: Any) -> bool:
             or (move_pct < -0.01 and move_usd > 0):
         return False
     interval = fields.get("interval")
-    if type(interval) is not dict:
+    if type(interval) is not dict or _has_dissent(
+            interval, ("low", "high", "coverage")):
         return False
     lo, hi = _f(interval.get("low")), _f(interval.get("high"))
     cov = _f(interval.get("coverage"))
@@ -785,7 +907,9 @@ def _trained_fields_ok(fields: Any) -> bool:
         return False
     barriers = fields.get("barriers")
     if barriers is not None:
-        if type(barriers) is not dict:
+        if type(barriers) is not dict or _has_dissent(
+                barriers, ("fav", "adv", "side", "fav_mult",
+                           "adv_mult")):
             return False
         bf, ba = _f(barriers.get("fav")), _f(barriers.get("adv"))
         side = barriers.get("side")
@@ -816,7 +940,9 @@ def _trained_fields_ok(fields: Any) -> bool:
 
 
 def _shadow_ok(shadow: Any) -> bool:
-    if type(shadow) is not dict:
+    if type(shadow) is not dict or _has_dissent(shadow, (
+            "up", "dn", "neutral", "large_up", "large_dn",
+            "deadband_pct")):
         return False
     vals = [_unit(shadow.get(k)) for k in ("up", "dn", "neutral")]
     if any(v is None for v in vals) \
@@ -838,17 +964,21 @@ def _graduation_ok(entry: dict) -> bool:
     block carried beside a graduated claim is a contradiction
     whatever its firm stamp says — the runner only attaches
     one when it is holding the horizon in shadow."""
-    if entry.get("graduated") is not True:
+    if entry.get("graduated") is not True or _has_dissent(
+            entry, ("graduated", "fields", "meta", "shadow",
+                    "graduation", "battery")):
         return False
     battery = entry.get("battery")
     if battery is not None and not (
             isinstance(battery, dict)
-            and battery.get("firm") is False):
+            and battery.get("firm") is False
+            and not _has_dissent(battery, ("firm",))):
         return False
     grad = entry.get("graduation")
     if grad is None:
         return True
-    if not isinstance(grad, dict) \
+    if not isinstance(grad, dict) or _has_dissent(grad, (
+            "n", "min_n", "ece", "max_ece", "battery_block")) \
             or grad.get("battery_block") is not None:
         return False
     n, min_n = _count(grad.get("n")), _count(grad.get("min_n"))
@@ -865,6 +995,17 @@ def _clean_stamp(v):
     from the stored record, not just the card (round10)."""
     if type(v) is not str or not v or len(v) > 64:
         return None
+    # Honest names survive (round12): session_* registry
+    # names, pin_bar, token_count, fencing_token,
+    # sweep_index, planned_targets and the literal
+    # <redacted> marker are not credential statements.
+    if v == "<redacted>" or v in (
+            "pin_bar", "token_count", "fencing_token",
+            "sweep_index", "planned_targets"):
+        return v
+    import re as _re0
+    if _re0.fullmatch(r"session_[a-z0-9_]+", v):
+        return v
     import re as _re
     if _re.match(r"(?i)(sk-|ghp_|github_pat_|akia|xox[baprs]-"
                  r"|eyj|api[_-]?key|secret|token|password"
@@ -1497,7 +1638,7 @@ def build_outlook(*, ranks: dict, close: float | None,
         if any(type(k) is str and k not in ("up", "dn")
                and "".join(c for c in k.lower()
                            if c.isalnum()) in _rank_synonyms
-               for k in pair):
+               for k in pair) or _has_dissent(pair, ("up", "dn")):
             # A contradictory synonym twin beside the canonical
             # pair ("down": 99 beside "dn": 5) was silently
             # ignored while the pair rendered (round11).
@@ -1575,7 +1716,14 @@ def _coherent_direction(ho: Any) -> str | None:
     must not render as a call, fake a horizons split, or
     oppose the ranks. 0.01 slack for estimator rounding;
     NEUTRAL must sit inside its stated deadband when carried."""
-    if type(ho) is not dict:
+    if type(ho) is not dict or _has_dissent(ho, (
+            "direction", "point_price", "interval",
+            "expected_move_usd", "expected_move_pct",
+            "fav_excursion_usd", "adv_excursion_usd",
+            "disagreement", "probabilities", "method", "n",
+            "deadband_pct", "barriers", "scenario",
+            "invalidation", "unavailable_reason", "trained",
+            "trained_shadow", "trained_at", "train_window")):
         return None
     direction = ho.get("direction")
     if not any(_is(direction, d) for d in ("UP", "DOWN", "NEUTRAL")):

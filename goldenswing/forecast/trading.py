@@ -38,6 +38,132 @@ from ._guard import frame_arrays
 from .labels import ADV_MULT, FAV_MULT
 
 GATE_THRESHOLDS = (0.5, 0.6)
+
+# Round12 plain-English / nested-wrapper dissent + plain-
+# phrase secrets.  Honest names (session_*, pin_bar,
+# token_count, fencing_token, sweep_index, planned_targets,
+# <redacted>) survive; a second live/pass/blocked statement
+# in an extra meta/execution/detail wrapper does not.
+_CLAIM_ROOTS12 = (
+    "live", "pass", "verdict", "shadow", "blocked", "failed",
+    "failure", "refused", "refusal", "rejected", "veto",
+    "abstain", "untrusted", "trusted", "weighed", "graduat",
+    "approved", "cleared", "promot", "placement", "tradable",
+    "tradeable", "donottrade", "donotplace", "donotweigh",
+    "anticalibrated", "unblocked", "enabled")
+_HONEST12 = frozenset({
+    "sessionid", "sessionopen", "sessionclose",
+    "sessionstart", "sessionend", "sessiondate",
+    "sessionindex", "sessioncount", "pinbar", "tokencount",
+    "fencingtoken", "sweepindex", "plannedtargets",
+    "redacted"})
+_SECRET12 = (
+    "recoveryphrase", "seedphrase", "mnemonicphrase",
+    "passcode", "passphrase", "password", "privatekey",
+    "apikey", "secretkey", "iban", "cvv", "cardnumber",
+    "bearertoken")
+
+
+def _norm12(text) -> str:
+    if type(text) is not str:
+        return ""
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
+def _secret12(text) -> bool:
+    compact = _norm12(text)
+    return bool(compact) and compact != "redacted" and any(
+        root in compact for root in _SECRET12)
+
+
+def _phrase_dissent12(text) -> bool:
+    if type(text) is not str:
+        return False
+    if _secret12(text):
+        return True
+    import re as _re
+    import unicodedata as _ud
+    words = _re.findall(
+        r"[a-z0-9]+",
+        _ud.normalize("NFKC", text).casefold())
+    joined = " ".join(words)
+    if joined in ("pass", "passed", "live", "trusted",
+                  "approved", "cleared", "graduated",
+                  "weighed", "blocked", "failed", "fail"):
+        return True
+    if any(p in joined for p in (
+            "gate failed", "gate passed", "do not trade",
+            "do not place", "do not weigh", "do not use",
+            "not live", "live blocked", "live allowed",
+            "shadow only", "placement refused",
+            "placement denied", "anti calibrated",
+            "not trusted", "no vote", "vote withheld")):
+        return True
+    return any(w in words for w in (
+        "failed", "failure", "blocked", "refused",
+        "rejected", "veto", "abstain", "untrusted"))
+
+
+def _claim_key12(key) -> bool:
+    norm = _norm12(key)
+    if not norm or norm in _HONEST12:
+        return False
+    if norm.startswith("session") and norm[7:] in (
+            "id", "open", "close", "start", "end", "date",
+            "index", "count"):
+        return False
+    return any(root in norm for root in _CLAIM_ROOTS12)
+
+
+def _dissent12(node, _depth=0, _seen=None) -> bool:
+    if _depth > 6:
+        return True
+    if type(node) is str:
+        return _phrase_dissent12(node)
+    if node is None or type(node) in (bool, int, float):
+        return False
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        return True
+    if type(node) is dict:
+        _seen = _seen if _seen is not None else set()
+        if id(node) in _seen:
+            return True
+        _seen = _seen | {id(node)}
+        for key, value in node.items():
+            if type(key) is str and _norm12(key) in (
+                    "meta", "detail", "execution", "note"):
+                # A nested wrapper carrying a False leaf is
+                # dissent even when its inner keys are plain
+                # ("execution": {"place": False}).
+                def _false_leaf(v, _d=0):
+                    if v is False:
+                        return True
+                    if _d > 6:
+                        return True
+                    if type(v) is dict:
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v.values())
+                    if type(v) in (list, tuple, set,
+                                   frozenset):
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v)
+                    return False
+                if _false_leaf(value):
+                    return True
+            if type(key) is str and (
+                    _secret12(key) or _claim_key12(key)
+                    or _phrase_dissent12(key)):
+                return True
+            if _dissent12(value, _depth + 1, _seen):
+                return True
+        return False
+    if type(node) in (list, tuple, set, frozenset):
+        return any(_dissent12(v, _depth + 1, _seen)
+                   for v in node)
+    return False
+
 ALERT_COOLDOWN = 24      # bars between standalone alerts
 
 
@@ -75,6 +201,25 @@ def _respelled_dupes(columns) -> bool:
     return False
 
 
+def _frame_dissent12(frame, known) -> bool:
+    """Dissent in an extra frame column/attrs wrapper
+    (round12); honest session/planned columns survive."""
+    if type(frame) is not pd.DataFrame:
+        return False
+    if _dissent12(getattr(frame, "attrs", None)):
+        return True
+    for col in frame.columns:
+        if col in known:
+            continue
+        if _claim_key12(col) or _phrase_dissent12(
+                col if type(col) is str else ""):
+            return True
+        if any(type(v) is str and _phrase_dissent12(v)
+               for v in frame[col].tolist()):
+            return True
+    return False
+
+
 def _prob_map(probs) -> dict[int, tuple]:
     """{bar index: (ens_up, ens_dn)} from clean rows only:
     exact int index, numeric-dtype columns, no duplicates
@@ -88,6 +233,8 @@ def _prob_map(probs) -> dict[int, tuple]:
         return out
     if any(probs[c].dtype.kind not in "fiu"
            for c in ("ens_up", "ens_dn")):
+        return out
+    if _frame_dissent12(probs, {"ens_up", "ens_dn"}):
         return out
     dup = set(probs.index[probs.index.duplicated()])
     for t, pu, pdn in zip(probs.index, probs["ens_up"],
@@ -112,6 +259,12 @@ def gate_test(df: pd.DataFrame, signals: list[GoldenSignal],
     full window; ``probs`` the out-of-fold ensemble frame.  Sharpe for
     the full-window book uses ``full_years``; the OOF-restricted books
     use ``oof_years`` (their own span) — returns/DD are unaffected."""
+    # Snapshot helpers before simulation callbacks
+    # (round12): simulate rebinding book_metrics forged books.
+    _simulate12 = simulate_signal_v2
+    _metrics12, _build12 = book_metrics, build_book
+    _slice12, _prob_map12 = slice_stats, _prob_map
+    _thresholds12 = GATE_THRESHOLDS
     outcomes = []
     # Snapshot the signal container once; a generator/set
     # must not truncate the book mid-test (round10).
@@ -123,23 +276,29 @@ def gate_test(df: pd.DataFrame, signals: list[GoldenSignal],
             signals = list(signals)
         except TypeError:
             signals = []
+    if _frame_dissent12(df, {
+            "open", "high", "low", "close", "volume"}):
+        signals = []
     for sig in signals:
-        o = simulate_signal_v2(df, sig)
+        if any(_dissent12(getattr(sig, attr, None))
+               for attr in ("meta", "detail", "execution")):
+            continue
+        o = _simulate12(df, sig)
         if o is not None:
             outcomes.append(o)
 
     full_years, oof_years = _years(full_years), _years(oof_years)
-    prob_map = _prob_map(probs)
-    full_book = book_metrics(build_book(outcomes, 60.0), full_years)
+    prob_map = _prob_map12(probs)
+    full_book = _metrics12(_build12(outcomes, 60.0), full_years)
 
     oof = [o for o in outcomes
            if type(o.signal.index) is int
            and o.signal.index in prob_map]
-    plain_oof_book = book_metrics(build_book(oof, 60.0), oof_years)
-    plain_oof_shadow = slice_stats(oof)
+    plain_oof_book = _metrics12(_build12(oof, 60.0), oof_years)
+    plain_oof_shadow = _slice12(oof)
 
     gated = {}
-    for th in GATE_THRESHOLDS:
+    for th in _thresholds12:
         kept, dropped = [], []
         for o in oof:
             d = o.signal.direction
@@ -152,9 +311,9 @@ def gate_test(df: pd.DataFrame, signals: list[GoldenSignal],
         gated[th] = {
             "kept": len(kept),
             "dropped": len(dropped),
-            "book": book_metrics(build_book(kept, 60.0), oof_years),
-            "shadow": slice_stats(kept),
-            "dropped_shadow": slice_stats(dropped),
+            "book": _metrics12(_build12(kept, 60.0), oof_years),
+            "shadow": _slice12(kept),
+            "dropped_shadow": _slice12(dropped),
         }
     return {"full_book": full_book, "oof_signals": len(oof),
             "plain_oof_book": plain_oof_book,
@@ -187,6 +346,9 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
         return []
     cooldown, fav_mult, adv_mult = cd, fav, adv
     if _respelled_dupes(df.columns):
+        return []
+    if _frame_dissent12(df, {
+            "open", "high", "low", "close", "volume"}):
         return []
     # Duplicate/unsorted stamps: the alert's timestamp would
     # claim a bar the geometry never read. Future bars have
@@ -306,27 +468,45 @@ def standalone_test(df: pd.DataFrame, probs: pd.DataFrame,
     ``ExitConfig(horizon=<that horizon>)`` so the trade's clock
     matches the forecast's clock."""
     years = _years(years)
+    # Materialize first (round12): dissent inside a
+    # generator/set of thresholds was dropped while the
+    # surviving thresholds still minted a book.
+    try:
+        thresholds = list(thresholds) if thresholds is not None \
+            else []
+    except TypeError:
+        return {}
+    if any(_dissent12(th) for th in thresholds):
+        return {}
+    if exits is not None and any(
+            _dissent12(getattr(exits, attr, None))
+            for attr in ("meta", "detail", "execution")):
+        return {}
+    _alerts12 = standalone_alerts
+    _simulate12 = simulate_signal_v2
+    _metrics12, _build12, _slice12 = \
+        book_metrics, build_book, slice_stats
     res = {}
     seen_th: set[float] = set()
-    for th in thresholds or ():
+    for th in thresholds:
         if _prob(th) is not None:
             if float(th) in seen_th:
                 continue
             seen_th.add(float(th))
         if _prob(th) is None or _prob(th) <= 0:
             continue
-        sigs = standalone_alerts(df, probs, atr, th, cooldown=cooldown,
+        sigs = _alerts12(df, probs, atr, th, cooldown=cooldown,
                                  fav_mult=fav_mult, adv_mult=adv_mult)
         outcomes = []
         for sig in sigs:
-            o = simulate_signal_v2(df, sig, exits)
+            o = _simulate12(df, sig, exits)
             if o is not None:
                 outcomes.append(o)
         res[th] = {
             "alerts": len(sigs),
             "simulated": len(outcomes),
-            "shadow": slice_stats(outcomes),
-            "book": book_metrics(build_book(outcomes, 0.0), years),
+            "shadow": _slice12(outcomes),
+            "book": _metrics12(_build12(outcomes, 0.0), years),
         }
     return res
 
@@ -357,9 +537,23 @@ def permutation_control(df: pd.DataFrame, probs: pd.DataFrame,
                 "book_return_max": float("nan"),
                 "book_pf_mean": float("nan"),
                 "shadow_avg_r_mean": float("nan")}
+    try:
+        seeds = list(seeds) if seeds is not None else []
+    except TypeError:
+        seeds = []
+    if any(_dissent12(seed)
+           or (type(seed) is int and seed > 10 ** 18)
+           for seed in seeds):
+        return {"threshold": _prob(threshold), "seeds": 0,
+                "book_return_mean": float("nan"),
+                "book_return_min": float("nan"),
+                "book_return_max": float("nan"),
+                "book_pf_mean": float("nan"),
+                "shadow_avg_r_mean": float("nan")}
+    _standalone12 = standalone_test
     books, shadows = [], []
     seen_seeds: set[int] = set()
-    for seed in seeds or ():
+    for seed in seeds:
         if type(seed) is not int or seed < 0 \
                 or seed in seen_seeds:
             continue
@@ -371,7 +565,7 @@ def permutation_control(df: pd.DataFrame, probs: pd.DataFrame,
         perm = rng.permutation(len(shuffled))
         for col in ("ens_up", "ens_dn"):
             shuffled[col] = shuffled[col].to_numpy()[perm]
-        st = standalone_test(df, shuffled, atr, years,
+        st = _standalone12(df, shuffled, atr, years,
                              thresholds=(threshold,), cooldown=cooldown,
                              fav_mult=fav_mult, adv_mult=adv_mult,
                              exits=exits)[threshold]

@@ -111,6 +111,7 @@ from ._guard import fin as _fin2
 from ._guard import label01, pos_int, stored_dict, stored_list, stored_str
 from ._guard import rank100 as _rank100
 from ._guard import unit as _unit
+from .governance import _dissent_shaped, _honest_key, _nested_dissent
 from .labels import HORIZONS
 from .outlook import INTERVAL_COVERAGE, TRAINED_METHOD, tag_for
 from .trained import direction_class
@@ -334,12 +335,14 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
     import os
     import stat as _stat
 
+    if not isinstance(path, (str, Path)) \
+            or (isinstance(path, str) and type(path) is not str):
+        raise OSError("journal path is not a path — refused")
     journal_path = Path(path)
     if journal_path.is_symlink() or any(
             parent.is_symlink()
             for parent in journal_path.absolute().parents):
-        raise OSError(
-            f"journal path is a link — refused: {path}")
+        raise OSError("journal path is a link — refused")
     fd = os.open(str(path), os.O_RDONLY
                  | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_NONBLOCK", 0)
@@ -348,7 +351,7 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
         st = os.fstat(fd)
         if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             raise OSError(
-                f"journal path is not a regular file: {path}")
+                "journal path is not a regular file")
         if st.st_size > 64 * 1024 * 1024:
             raise OSError(
                 f"journal oversized ({st.st_size} bytes) — "
@@ -444,7 +447,10 @@ def _f(value: Any) -> float | None:
 def _r(value: float | None, nd: int = 4) -> float | None:
     # Overflowed arithmetic (inf/nan from huge magnitudes) is
     # unmeasured, never a metric strict JSON cannot carry.
-    if value is None or not math.isfinite(float(value)):
+    if value is None or type(value) not in (int, float) \
+            or (type(value) is int
+                and value.bit_length() > 1024) \
+            or not math.isfinite(float(value)):
         return None
     return round(float(value), nd)
 
@@ -513,13 +519,77 @@ def _bar_key(bar: str):
         return ("raw", bar)
 
 
+_PLAIN_TOKEN = {
+    "closing": "close", "lower": "low", "upper": "high",
+    "sample": "n", "upside": "up", "downside": "dn",
+    "bullish": "up", "bearish": "dn", "endpoint": "ret",
+    "return": "ret", "percent": "pct", "percentage": "pct",
+}
+
+
+def _plain_tokens(key) -> set:
+    import re as _re
+    if type(key) is not str:
+        return set()
+    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", key)
+    out = set()
+    for token in _re.split(r"[^A-Za-z0-9]+", spaced.lower()):
+        if not token or token.isdigit():
+            continue
+        if token.endswith("ies") and len(token) > 3:
+            token = token[:-3] + "y"
+        elif len(token) > 3 and token.endswith("s") \
+                and not token.endswith(("ss", "us")):
+            token = token[:-1]
+        out.add(_PLAIN_TOKEN.get(token, token))
+    return out
+
+
+def _plain_key_matches(key, known) -> bool:
+    """Plain-English / affix twin of a known field
+    (round12): "forecast direction", "point price in
+    dollars", "point_prices", "calibration state" and
+    "sample size" state the field beside the exact one."""
+    tokens = _plain_tokens(key)
+    if not tokens:
+        return False
+    for name in known:
+        known_tokens = _plain_tokens(name)
+        if known_tokens and known_tokens <= tokens:
+            return True
+    return False
+
+
 def _respelled_in(block: dict, known: set) -> bool:
     """A respelled sibling of a known field in a journal
     block (round7): "DIRECTION" beside direction, "STATE"
     beside state — a second statement the scorer never
-    read.  The block is ambiguous evidence."""
-    return any(_respelled_key(k, known) for k in block) \
-        or _synonym_extra(block, known)
+    read.  The block is ambiguous evidence.  Round12:
+    plain-English twins, nested wrapper dissent and
+    spelled-out FAIL beside exact facts are the same
+    second statement; honest session/pin/token/sweep/
+    target names survive."""
+    if _synonym_extra(block, known):
+        return True
+    from ._guard import metric_norm as _mn
+    known_norm = {_mn(k) for k in known}
+    for key, value in block.items():
+        if type(key) is str and key in known:
+            continue
+        if _honest_key(key) and not isinstance(
+                value, (dict, list, tuple)):
+            if _dissent_shaped(value):
+                return True
+            continue
+        if _respelled_key(key, known) \
+                or _plain_key_matches(key, known):
+            return True
+        if isinstance(value, (dict, list, tuple)):
+            if _nested_dissent(value, known_norm):
+                return True
+        elif _dissent_shaped(value):
+            return True
+    return False
 
 
 def _triple_ok(block: dict) -> bool:
@@ -536,8 +606,8 @@ def _canonical_horizon(key) -> int | None:
     h = pos_int(key)
     if h is None:
         plain = stored_str(key)
-        if plain is not None and plain.isascii() \
-                and plain.isdigit() \
+        if plain is not None and len(plain) <= 4 \
+                and plain.isascii() and plain.isdigit() \
                 and str(int(plain)) == plain:
             h = int(plain)
     return h if h in HORIZONS else None
@@ -631,7 +701,8 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         record = forecasts[key]
         bar = stored_str(record.get("bar_time")) or ""
         outlook = stored_dict(record.get("outlook"))
-        if outlook is None:
+        if outlook is None or _respelled_in(
+                outlook, {"horizons"}):
             continue
         outcomes = reconciled.get(key) or {}
         close = _f(record.get("close"))
@@ -749,6 +820,9 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             if up_r is not None and dn_r is not None:
                 dom = "up" if up_r >= dn_r else "dn"
             barriers = stored_dict(ho.get("barriers")) or {}
+            if _respelled_in(
+                    barriers, {"side", "fav", "adv", "fav_mult", "adv_mult"}):
+                barriers = {}
             direction = stored_str(ho.get("direction"))
             eff = None
             if direction in ("UP", "DOWN"):
@@ -784,6 +858,9 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 fav = run_up if eff == "up" else run_dn
                 adv = run_dn if eff == "up" else run_up
             interval = stored_dict(ho.get("interval")) or {}
+            if _respelled_in(
+                    interval, {"low", "high", "coverage"}):
+                interval = {}
             probs = stored_dict(ho.get("probabilities")) or {}
             shadow = stored_dict(ho.get("trained_shadow"))
             pp = _f(ho.get("point_price"))
@@ -1515,9 +1592,10 @@ def _verdict_slice(verdict) -> dict | None:
     (empty exactly when within_band). A forged within_band on
     n=0 with fails riding along wins nothing."""
     verdict = stored_dict(verdict)
-    if verdict is None or _synonym_extra(verdict, {
+    if verdict is None or _respelled_in(verdict, {
             "state", "firm", "segment", "n", "fails",
-            "unmeasured"}):
+            "unmeasured", "checks", "mae_usd", "coverage",
+            "hit_rate", "ece"}):
         # Synonym verdict dress (round10) beside the slice
         # is a second claim: it crowns nobody.
         return None
@@ -1601,12 +1679,20 @@ def battery_summary(result: dict[str, Any], *,
                     or stored_str(cell.get("method")) != method:
                 entry[label] = None
                 continue
+            if _respelled_in(cell, {
+                    "horizon", "method", "segments",
+                    "wf_windows", "splits", "verdict"}):
+                entry[label] = None
+                continue
             verdict = _verdict_slice(cell.get("verdict"))
             entry[label] = verdict
             if verdict is not None \
                     and verdict["state"] == "within_band":
                 within.append(method)
         head = stored_dict(h2h.get(str(horizon))) or {}
+        if _respelled_in(head, {
+                "leader", "contested", "runner_up", "note"}):
+            head = {}
         leader = stored_str(head.get("leader"))
         leader = leader if leader in _METHOD_WINNER else None
         if len(within) == 1:
@@ -1970,7 +2056,9 @@ def _render_shape_ok(result) -> bool:
         if type(value) is bool or value is None:
             return True
         if type(value) in (int, float):
-            return math.isfinite(float(value)) \
+            return not (type(value) is int
+                        and value.bit_length() > 60) \
+                and math.isfinite(float(value)) \
                 and abs(float(value)) <= 1e12
         return False
 

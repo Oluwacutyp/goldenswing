@@ -258,20 +258,176 @@ def _respelled_key(key, known) -> bool:
 # "shadow_mode", small-caps PASS) is ambiguous evidence,
 # never decoration.  Exact producer keys are exempt at the
 # call site; only extras carrying these identities refuse.
-_SYNONYM_NORMS = {
+# Round12: affix/plural/negative twins (live_allowed, passes,
+# gate_failed, not_live, pre_live, shadow_only,
+# placement_refused, do_not_place) are the same second
+# statement.  The vocabulary is a frozenset captured as a
+# default argument: a model/rank callback clearing or
+# rebinding the module global cannot disarm the guard.
+_SYNONYM_NORMS = frozenset({
     "islive", "golive", "live", "approved", "cleared",
     "shadowmode", "shadowoff", "gatepassed", "gatepass",
     "pass", "passed", "verdict", "graduated", "withinband",
     "passverdict", "promoted", "promotion",
-}
+})
+_CLAIM_ROOTS12 = (
+    "live", "pass", "verdict", "shadow", "blocked", "failed",
+    "failure", "refused", "refusal", "rejected", "veto",
+    "abstain", "untrusted", "trusted", "weighed", "graduat",
+    "approved", "approvals", "cleared", "promot", "placement",
+    "tradable", "tradeable", "donottrade", "donotplace",
+    "donotweigh", "anticalibrated", "unblocked", "enabled")
+_HONEST12 = frozenset({
+    "sessionid", "sessionopen", "sessionclose", "sessionstart",
+    "sessionend", "sessiondate", "sessionindex", "sessioncount",
+    "pinbar", "tokencount", "fencingtoken", "sweepindex",
+    "plannedtargets", "redacted"})
+_SECRET12 = (
+    "recoveryphrase", "seedphrase", "mnemonicphrase",
+    "passcode", "passphrase", "password", "privatekey",
+    "apikey", "secretkey", "iban", "cvv", "cardnumber",
+    "bearertoken")
 
 
-def _synonym_extra(block, known=()) -> bool:
+def _norm12(text) -> str:
+    if type(text) is not str:
+        return ""
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
+def _secret12(text) -> bool:
+    """Plain-phrase secret dress (round12): "recovery phrase",
+    passcode, iban, cvv…  Bare token/session/pin and the
+    literal <redacted> are honest names, never secrets."""
+    compact = _norm12(text)
+    return bool(compact) and compact != "redacted" and any(
+        root in compact for root in _SECRET12)
+
+
+def _phrase_dissent12(text) -> bool:
+    if type(text) is not str:
+        return False
+    if _secret12(text):
+        return True
+    import re as _re
+    import unicodedata as _ud
+    words = _re.findall(
+        r"[a-z0-9]+",
+        _ud.normalize("NFKC", text).casefold())
+    joined = " ".join(words)
+    if joined in ("pass", "passed", "live", "trusted",
+                  "approved", "cleared", "graduated",
+                  "weighed", "blocked", "failed", "fail"):
+        return True
+    phrases = (
+        "gate failed", "gate passed", "do not trade",
+        "do not place", "do not weigh", "do not use",
+        "not live", "live blocked", "live allowed",
+        "shadow only", "placement refused",
+        "placement denied", "anti calibrated",
+        "not trusted", "no vote", "vote withheld")
+    if any(p in joined for p in phrases):
+        return True
+    return any(w in words for w in (
+        "failed", "failure", "blocked", "refused",
+        "rejected", "veto", "abstain", "untrusted"))
+
+
+def _claim_key12(key, _norms=_SYNONYM_NORMS,
+                 _roots=_CLAIM_ROOTS12,
+                 _honest=_HONEST12) -> bool:
+    norms = _key_norms(key) if type(key) is str else set()
+    if not norms or norms <= _honest:
+        return False
+    if any(n.startswith("session") and n[7:] in (
+            "id", "open", "close", "start", "end", "date",
+            "index", "count") for n in norms):
+        return False
+    return bool(norms & _norms) or any(
+        root in norm for norm in norms for root in _roots)
+
+
+def _dissent12(node, producer=False, _depth=0,
+               _seen=None) -> bool:
+    """Plain-English / nested-wrapper dissent beside exact
+    facts (round12).  Extra meta/execution/detail wrappers,
+    phrase values, set/generator dissent containers are a
+    second statement the exact-field guards never read.
+    Producer wrappers (trained/graduation/battery) may agree
+    (graduated True, verdict PASS); disagreement dissents.
+    Honest names and <redacted> survive."""
+    if _depth > 6:
+        return True
+    if type(node) is str:
+        if producer and _norm12(node) in (
+                "pass", "passed", "live", "trusted",
+                "approved", "cleared", "graduated", "ok"):
+            return False
+        return _phrase_dissent12(node)
+    if node is None or type(node) in (bool, int, float):
+        return False
+    if hasattr(node, "__next__") and hasattr(node, "__iter__"):
+        return True  # generator dissent is unreadable dissent
+    if type(node) is dict:
+        _seen = _seen if _seen is not None else set()
+        if id(node) in _seen:
+            return True
+        _seen = _seen | {id(node)}
+        for key, value in node.items():
+            if type(key) is str and _norm12(key) in (
+                    "meta", "detail", "execution", "note"):
+                # A nested wrapper carrying a False leaf is
+                # dissent even when its inner keys are plain
+                # ("execution": {"place": False}).
+                def _false_leaf(v, _d=0):
+                    if v is False:
+                        return True
+                    if _d > 6:
+                        return True
+                    if type(v) is dict:
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v.values())
+                    if type(v) in (list, tuple, set,
+                                   frozenset):
+                        return any(_false_leaf(x, _d + 1)
+                                   for x in v)
+                    return False
+                if _false_leaf(value):
+                    return True
+            if type(key) is str and _secret12(key):
+                return True
+            if _claim_key12(key):
+                if producer and (value is True
+                        or type(value) in (int, float)
+                        or (type(value) in (list, tuple)
+                            and all(type(v) is int
+                                    for v in value))
+                        or (type(value) is str and _norm12(value)
+                            in ("pass", "passed", "live",
+                                "trusted", "approved",
+                                "cleared", "graduated"))):
+                    continue
+                return True
+            if type(key) is str and _phrase_dissent12(key):
+                return True
+            if _dissent12(value, producer, _depth + 1, _seen):
+                return True
+        return False
+    if type(node) in (list, tuple, set, frozenset):
+        return any(_dissent12(v, producer, _depth + 1, _seen)
+                   for v in node)
+    return False
+
+
+def _synonym_extra(block, known=(),
+                   _norms=_SYNONYM_NORMS) -> bool:
     if type(block) is not dict:
         return False
     return any(
         not (type(k) is str and k in known)
-        and bool(_key_norms(k) & _SYNONYM_NORMS)
+        and _claim_key12(k, _norms=_norms)
         for k in block)
 
 def _f(value: Any) -> float | None:
@@ -720,7 +876,8 @@ def train_trained(frames: dict, out_path: str | Path, *,
            for a in Path(out_path).absolute().parents):
         raise ValueError("cannot train F2: output under a "
                          "symlinked directory")
-    if type(seed) is not int or seed < 0:
+    if type(seed) is not int or not 0 <= seed <= 2 ** 32 - 1:
+        # A huge-int seed crashed sklearn instead of refusing.
         raise ValueError("seed is not a non-negative int")
     frames = _slice_frames(frames, through)
     # Stack frames are open-stamped; normalize to close stamps so
@@ -781,7 +938,9 @@ def train_trained(frames: dict, out_path: str | Path, *,
         if (entry.get("calibration") or {}).get("status")
         == "uncalibrated"}
     return {
-        "saved": str(out_path),
+        # Plain-phrase secret in the output path never echoes.
+        "saved": "<redacted>" if _secret12(str(out_path))
+        else str(out_path),
         "version": ARTIFACT_VERSION,
         "trained_at": artifact["trained_at"],
         "trained_through": artifact["trained_through"],
@@ -826,7 +985,12 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
     if type(feats) is not list or not feats \
             or not all(type(f) is str
                        and re.fullmatch(r"[a-z][a-z0-9_]*", f)
-                       and len(f) <= 128 for f in feats) \
+                       and len(f) <= 128
+                       # Plain-phrase secret feature names
+                       # (recovery_phrase/passcode/iban/cvv)
+                       # refuse; token_count/fencing_token/
+                       # session_*/pin_bar survive (round12).
+                       and not _secret12(f) for f in feats) \
             or len(set(feats)) != len(feats):
         return False, "artifact has no clean feature list"
     _feat_norms = [_key_norms(f) for f in feats]
@@ -1288,6 +1452,18 @@ class ProbabilityBook:
         # graduate — n is RECOMPUTED from the cells, and cells
         # with hits/sum outside their count are dropped.
         clean: dict[str, Any] = {"horizons": {}}
+        # Round12: dissent in an extra wrapper beside the
+        # book, or a generator/set "seen" whose provenance
+        # would be dropped and resolutions resurrected,
+        # voids the book.  Honest extras survive (ignored).
+        if type(data) is dict and (
+                any(_dissent12({k: v})
+                    for k, v in data.items()
+                    if k not in ("horizons", "seen"))
+                or ("seen" in data
+                    and type(data.get("seen")) is not list)):
+            self.data = clean
+            return
         horizons = data.get("horizons") if type(data) is dict \
             else None
         if type(horizons) is dict:
@@ -1296,6 +1472,10 @@ class ProbabilityBook:
                         and str(int(h)) == h
                         and int(h) in HORIZONS) \
                         or type(sources) is not dict:
+                    continue
+                if any(_dissent12({k: v})
+                       for k, v in sources.items()
+                       if k not in ("trained", "empirical")):
                     continue
                 clean_h: dict[str, Any] = {}
                 for source, slot in sources.items():
@@ -1619,7 +1799,28 @@ def stated_probabilities(outlook: dict | None) -> dict:
     seen_h: set[int] = set()
     if type(outlook) is not dict:
         return out
+    # Round12: dissent in an extra top-level wrapper
+    # (meta/execution/detail beside the horizons) or a
+    # non-horizon wrapper inside horizons is a second
+    # statement beside every registered probability.
+    _top_known = {
+        "horizons", "method", "created", "data_cutoff",
+        "model_version", "feature_set", "interval_coverage",
+        "point_estimator", "expiry", "trained", "version",
+        "trained_through", "trained_at", "symbol", "close",
+        "bar_time"}
+    if any(_dissent12({k: v}) for k, v in outlook.items()
+           if not (type(k) is str and k in _top_known)):
+        return out
+    if _dissent12(outlook.get("trained"), producer=True):
+        return out
     horizons = outlook.get("horizons")
+    if type(horizons) is dict and any(
+            _dissent12({k: v}) for k, v in horizons.items()
+            if not ((type(k) is int and k in HORIZONS)
+                    or (type(k) is str and k in {
+                        str(h) for h in HORIZONS}))):
+        return out
     def _respelled(block, known):
         # A respelled sibling of a known field ("up " beside
         # up, "STATE" beside state, encoded/leet/homoglyph
@@ -1638,21 +1839,39 @@ def stated_probabilities(outlook: dict | None) -> dict:
                     else {}).items():
         if type(ho) is not dict:
             continue
-        if _respelled(ho, {
-                "method", "direction", "point_price",
-                "deadband_pct", "interval", "probabilities",
-                "barriers", "fav_excursion_usd",
-                "adv_excursion_usd", "disagreement",
-                "trained_shadow", "expected_move_usd",
-                "expected_move_pct", "scenario",
-                "invalidation", "unavailable_reason", "n",
-                "trained_at", "train_window"}):
+        _ho_known = {
+            "method", "direction", "point_price",
+            "deadband_pct", "interval", "probabilities",
+            "barriers", "fav_excursion_usd",
+            "adv_excursion_usd", "disagreement",
+            "trained_shadow", "expected_move_usd",
+            "expected_move_pct", "scenario",
+            "invalidation", "unavailable_reason", "n",
+            "trained_at", "train_window", "trained",
+            "graduation", "battery"}
+        if _respelled(ho, _ho_known):
+            continue
+        # Round12: extra wrappers / plain-English dissent
+        # beside the exact probabilities register nothing;
+        # producer trained/graduation/battery wrappers may
+        # agree, never dissent.  Honest extras survive.
+        if any(_dissent12({k: v}) for k, v in ho.items()
+               if not (type(k) is str and k in _ho_known)) \
+                or any(_dissent12(ho.get(k), producer=True)
+                       for k in ("trained", "graduation",
+                                 "battery")):
             continue
         probs = ho.get("probabilities")
         probs = probs if type(probs) is dict else {}
         shadow = ho.get("trained_shadow")
         if _respelled(probs, _prob_keys) \
                 or _respelled(shadow, _prob_keys):
+            continue
+        if any(_dissent12({k: v})
+               for block in (probs, shadow)
+               if type(block) is dict
+               for k, v in block.items()
+               if not (type(k) is str and k in _prob_keys)):
             continue
         entry = None
         if type(ho.get("method")) is str \
@@ -1719,6 +1938,11 @@ def render_prob_book_lines(book_view: dict,
         if type(book_view) is dict else {}
     horizons = horizons if type(horizons) is dict else {}
     states = states if type(states) is dict else {}
+    # Round12: dissent beside the book view downgrades every
+    # graduated claim in the render; honest extras survive.
+    _dissent = type(book_view) is dict and any(
+        _dissent12({k: v}) for k, v in book_view.items()
+        if k != "horizons")
     keys = sorted(
         {k for k in set(horizons) | {str(h) for h in states}
          if str(k).isdigit() and int(k) in HORIZONS},
@@ -1745,6 +1969,8 @@ def render_prob_book_lines(book_view: dict,
                 or state == "shadow — held by battery "
                 "(outside_band, firm)"):
             state = "unknown" if state else ""
+        if _dissent and state == "graduated":
+            state = "unknown"
         if state and (state != "no artifact"
                       or trained.get("n") or empirical.get("n")):
             parts.append(state)
@@ -1859,9 +2085,15 @@ class TrainedOutlook:
         plus the barrier (large-move) probabilities.  probs is
         None when no isotonic fit exists — no honest probability
         can be stated, in render OR in shadow."""
+        # Snapshot helpers before any model callback
+        # (round12): predict_proba rebinding _apply_isotonic /
+        # model_ok / proba_ok forged calibrated probabilities.
+        _model_ok, _class_labels = model_ok, class_labels
+        _proba_ok, _apply = proba_ok, _apply_isotonic
+        _unit12 = _exact_unit
         model = entry.get("dir_model") if type(entry) is dict \
             else None
-        if not model_ok(model):
+        if not _model_ok(model):
             return None, None, {}
         try:
             raw = np.asarray(model.predict_proba(row))
@@ -1869,13 +2101,13 @@ class TrainedOutlook:
             # float labels carry classes_ [0., 1., 2.] and
             # answer without a retrain; int(cls)/index hooks
             # on the raw list are never run.
-            classes = class_labels(
+            classes = _class_labels(
                 getattr(model, "classes_", []))
         except Exception:  # noqa: BLE001 — junk model absent
             return None, None, {}
         if classes is None or raw.dtype.kind not in "fiu" \
                 or raw.shape[0] != 1 \
-                or not proba_ok(raw.astype(float), classes,
+                or not _proba_ok(raw.astype(float), classes,
                                 expected_classes=(0, 1, 2)):
             # Bool/string proba coerced under dtype=float; rows
             # not summing to 1 are not a distribution.
@@ -1888,10 +2120,10 @@ class TrainedOutlook:
             else {}
         if any(calibrators.get(name) is None for name in CLASSES):
             return None, None, {}
-        mapped = {name: _apply_isotonic(calibrators[name],
+        mapped = {name: _apply(calibrators[name],
                                         raw_probs[name])
                   for name in CLASSES}
-        if any(_exact_unit(mapped[name]) is None for name in CLASSES):
+        if any(_unit12(mapped[name]) is None for name in CLASSES):
             return None, None, {}
         total = sum(mapped.values())
         if total < 0.5:
@@ -1904,27 +2136,27 @@ class TrainedOutlook:
         for side in ("up", "dn"):
             cal = entry.get(f"{side}_calibrator")
             bm = entry.get(f"{side}_model")
-            if cal is None or not model_ok(bm):
+            if cal is None or not _model_ok(bm):
                 large[side] = None
                 continue
             try:
                 bp_raw = np.asarray(bm.predict_proba(row))
-                bclasses = class_labels(
+                bclasses = _class_labels(
                     getattr(bm, "classes_", []))
             except Exception:  # noqa: BLE001
                 large[side] = None
                 continue
             if bclasses is None \
                     or bp_raw.dtype.kind not in "fiu" \
-                    or bp_raw.shape[0] != 1 or not proba_ok(
+                    or bp_raw.shape[0] != 1 or not _proba_ok(
                         bp_raw.astype(float), bclasses):
                 large[side] = None
                 continue
             raw_b = float(bp_raw.astype(float)[0][
                 bclasses.index(1)])
-            mapped_b = _apply_isotonic(cal, raw_b)
+            mapped_b = _apply(cal, raw_b)
             large[side] = round(mapped_b, 4) \
-                if _exact_unit(mapped_b) is not None else None
+                if _unit12(mapped_b) is not None else None
         shadow = {
             "state": "shadow",
             "up": probs["up"], "dn": probs["dn"],
@@ -1951,17 +2183,20 @@ class TrainedOutlook:
         the row comes from the fingerprint cache in mtf (a second
         scoring of the same frames costs ~10ms, not another
         ~300ms frame build — D7)."""
+        _validate12 = _validate_artifact
+        _count12, _f12, _r12 = _exact_count, _f, _r
+        _spec12 = spec_for
         artifact, _note = self.artifact()
-        close_v = _f(close)
+        close_v = _f12(close)
         if artifact is None or close_v is None \
                 or not 0.01 <= close_v <= 1e6:
             return {}
         # Cached artifact mutated after load (round9) is
         # revalidated before it states anything.
-        if not _validate_artifact(artifact)[0]:
+        if not _validate12(artifact)[0]:
             return {}
         close = close_v
-        atr = _f(atr)
+        atr = _f12(atr)
         if atr is not None and not 1e-4 <= atr <= 1e6:
             atr = None
         try:
@@ -2031,7 +2266,7 @@ class TrainedOutlook:
                     entry.get("oof_n"),
                     entry.get("n_train"),
                     entry.get("calibration")) \
-                    or not _validate_artifact(artifact)[0]:
+                    or not _validate12(artifact)[0]:
                 continue
             if got[0] is None:
                 probs, shadow, large = None, None, {}
@@ -2043,11 +2278,11 @@ class TrainedOutlook:
             if probs is not None:
                 tview = (book_view.get(str(h)) or {}).get(
                     "trained") or {}
-                live_n = _exact_count(tview.get("n")) or 0
+                live_n = _count12(tview.get("n")) or 0
                 basis = (
                     f"trained estimator {ARTIFACT_VERSION}, "
                     f"isotonic-calibrated on "
-                    f"{_exact_count(entry.get('oof_n')) or 0} out-of-fold "
+                    f"{_count12(entry.get('oof_n')) or 0} out-of-fold "
                     f"rows; live book n={live_n}")
                 ece_v = _exact_unit(tview.get("ece"))
                 if ece_v is not None:
@@ -2059,7 +2294,7 @@ class TrainedOutlook:
                 # reject every graduated substitution.
                 probs_field: dict[str, Any] = {
                     "state": "calibrated",
-                    "n": (_exact_count(entry.get("oof_n")) or 0) or live_n,
+                    "n": (_count12(entry.get("oof_n")) or 0) or live_n,
                     "up": probs["up"], "dn": probs["dn"],
                     "neutral": probs["neutral"],
                     "large_up": large.get("up"),
@@ -2083,9 +2318,9 @@ class TrainedOutlook:
                     continue
                 # Exact stored scalars only: float() on a lying
                 # float subclass reads its claim (intel6c).
-                qs_raw = [_f(quantiles[a].predict(row)[0])
+                qs_raw = [_f12(quantiles[a].predict(row)[0])
                           for a in (_Q_LO, 0.5, _Q_HI)]
-                exc_raw = {side: _f(
+                exc_raw = {side: _f12(
                     exc_models[side].predict(row)[0])
                     for side in ("up", "dn")}
             except Exception:  # noqa: BLE001, S112 — horizon absent
@@ -2121,7 +2356,7 @@ class TrainedOutlook:
                 # named (the F1 unavailable shape), so the
                 # fields can never substitute whole; the
                 # shadow probabilities still ride and resolve.
-                deadband_v = _f(entry.get("deadband_pct"))
+                deadband_v = _f12(entry.get("deadband_pct"))
                 out[h] = {
                     "fields": {
                         "direction": None,
@@ -2133,10 +2368,10 @@ class TrainedOutlook:
                         "adv_excursion_usd": None,
                         "probabilities": probs_field,
                         "method": TRAINED_METHOD,
-                        "n": _exact_count(
+                        "n": _count12(
                             entry.get("n_train")) or 0,
                         "deadband_pct": (
-                            _r(deadband_v, 3)
+                            _r12(deadband_v, 3)
                             if deadband_v is not None
                             and deadband_v >= 0 else None),
                         "barriers": None, "scenario": None,
@@ -2165,7 +2400,7 @@ class TrainedOutlook:
             q_lo, med, q_hi = qs_raw
             if q_lo <= -100.0 or med <= -100.0:
                 continue  # interval/point at or below zero price
-            deadband = _f(entry.get("deadband_pct"))
+            deadband = _f12(entry.get("deadband_pct"))
             if deadband is None or deadband < 0:
                 continue
             if med > deadband:
@@ -2195,18 +2430,18 @@ class TrainedOutlook:
                 continue
             fields: dict[str, Any] = {
                 "direction": direction,
-                "point_price": _r(point, 1),
+                "point_price": _r12(point, 1),
                 "interval": {
-                    "low": _r(close * (1.0 + q_lo / 100.0), 1),
-                    "high": _r(close * (1.0 + q_hi / 100.0), 1),
+                    "low": _r12(close * (1.0 + q_lo / 100.0), 1),
+                    "high": _r12(close * (1.0 + q_hi / 100.0), 1),
                     "coverage": INTERVAL_COVERAGE},
-                "expected_move_usd": _r(point - close, 1),
-                "expected_move_pct": _r(med, 2),
-                "fav_excursion_usd": _r(fav_src / 100.0 * close, 1),
-                "adv_excursion_usd": _r(adv_src / 100.0 * close, 1),
+                "expected_move_usd": _r12(point - close, 1),
+                "expected_move_pct": _r12(med, 2),
+                "fav_excursion_usd": _r12(fav_src / 100.0 * close, 1),
+                "adv_excursion_usd": _r12(adv_src / 100.0 * close, 1),
                 "method": TRAINED_METHOD,
-                "n": _exact_count(entry.get("n_train")) or 0,
-                "deadband_pct": _r(deadband, 3),
+                "n": _count12(entry.get("n_train")) or 0,
+                "deadband_pct": _r12(deadband, 3),
                 "barriers": None, "scenario": None,
                 "invalidation": None,
                 "unavailable_reason": None,
@@ -2216,7 +2451,7 @@ class TrainedOutlook:
             }
             if atr is not None and atr > 0:
                 try:
-                    spec = spec_for(h)
+                    spec = _spec12(h)
                 except KeyError:
                     spec = None
                 if spec is not None:
@@ -2236,11 +2471,11 @@ class TrainedOutlook:
                                      "train_window": window}}
                         continue
                     fields["barriers"] = {
-                        "fav": _r(fav_price, 1),
-                        "adv": _r(adv_price, 1), "side": eff_dir,
+                        "fav": _r12(fav_price, 1),
+                        "adv": _r12(adv_price, 1), "side": eff_dir,
                         "fav_mult": spec.fav_mult,
                         "adv_mult": spec.adv_mult}
-                    fields["invalidation"] = _r(adv_price, 1)
+                    fields["invalidation"] = _r12(adv_price, 1)
                     fields["scenario"] = (
                         f"{spec.tag} barrier race: favourable "
                         f"{fav_price:,.1f} ({spec.fav_mult:g}x ATR) "

@@ -117,7 +117,7 @@ def _canon_horizon(key) -> int | None:
         v = int(key)
         return v if 0 < v <= 10 ** 9 else None
     if type(key) is str and key.isascii() and key.isdigit() \
-            and str(int(key)) == key:
+            and len(key) <= 10 and str(int(key)) == key:
         return int(key)
     return None
 
@@ -192,6 +192,21 @@ def _respelled_tf(key) -> bool:
                    "60", "240", "1440", "5", "15"):
         return True
     if _re.fullmatch(r"(M5|M15|H1|H4|D1)H", compact):
+        return True
+    # Plain-phrase TFs (round12): "four hours", "daily
+    # chart", "fifteen minutes", "4hrs", "240 minutes"
+    # dropped the dissenting TF beside canonical frames.
+    # Honest extra names (session_high, pin_bar,
+    # token_count) state no timeframe and stay.
+    _phrase = {
+        "FOURHOURS", "FOURHOURCHART", "DAILYCHART",
+        "ONEHOURCHART", "FIFTEENMINUTES", "FIVEMINUTES",
+        "SIXTYMINUTES", "THIRTYMINUTES", "4HRS", "4HR",
+        "240MINUTES", "60MINUTES", "15MINUTES", "5MINUTES",
+        "1440MINUTES", "WEEKLYCHART", "HOURLYCHART",
+        "DAILYINNAMEONLY", "H4INNAMEONLY", "FOURHOURBARS",
+        "DAILYBARSCHART", "ONEHOURBARS"}
+    if compact in _phrase:
         return True
     _known_extra = {"M1", "M2", "M3", "M4", "M6", "M10", "M12",
                     "M20", "M30", "H2", "H3", "H6", "H8", "H12",
@@ -753,6 +768,12 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     if not (_is(dname, "up") or _is(dname, "dn")) \
             or type(fitted) is not dict or _masked(Xrows):
         return np.full(n, np.nan)
+    # Snapshot the calibrator BEFORE any model callback
+    # (round12): a callback installing/clearing
+    # fitted["calibrators"] mid-ensemble rewrote the stated
+    # probability after the models had spoken.
+    _cals0 = fitted.get("calibrators")
+    _cal0 = _cals0.get(dname) if type(_cals0) is dict else None
     ps = []
     # Exact dicts only: a lying nested dict subclass whose
     # .values()/.get() claims other models scored them (round8).
@@ -796,8 +817,7 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         if proba.shape[0] == n and proba_ok(proba, classes):
             ps.append(prob_array(proba[:, classes.index(1)]))
     p = np.nanmean(ps, axis=0) if ps else np.full(n, np.nan)
-    _cals = fitted.get("calibrators")
-    cal = _cals.get(dname) if type(_cals) is dict else None
+    cal = _cal0
     if cal is not None and ps:
         try:
             p = prob_array(apply_platt_calibrator(cal, p))
@@ -834,6 +854,17 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
             or not all(type(f) is str and f for f in feats) \
             or len(set(feats)) != len(feats):
         return False, "bundle has no clean feature list"
+    # Affix/currency/plural twins (round12): displacement
+    # beside usd_displacement / displacement2 / displacements
+    # is one feature stated twice, weighting it double.
+    # Honest names (session_high, pin_bar, token_count,
+    # fencing_token, sweep_index, planned_targets) survive.
+    _feat_set = set(feats)
+    for _f in feats:
+        for _twin in ("usd_" + _f, _f + "_usd", _f + "2",
+                      _f + "s", "xau_" + _f, "gold_" + _f):
+            if _twin in _feat_set:
+                return False, "bundle feature twin"
     if not _is(bundle.get("feature_set"), FEATURE_SET):
         return False, "bundle is not an MTF feature set"
     models = bundle.get("models")
@@ -863,6 +894,18 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         entry = horizons.get(h) or horizons.get(str(h))
         if type(entry) is not dict:
             return False, f"bundle lacks horizon {h}"
+        # Nested wrapper / phrase dissent beside the exact
+        # horizon entry (round12) is a second statement.
+        for _k, _v in entry.items():
+            if type(_k) is str and _k not in (
+                    "models", "base_rates", "labelled_bars",
+                    "spec", "calibrators", "definition") and (
+                    "".join(c for c in _k.lower() if c.isalnum())
+                    in ("detail", "meta", "geometry", "execution",
+                        "goingdown", "goingup", "shortside",
+                        "atodds", "innameonly")
+                    and isinstance(_v, (dict, bool, int, float))):
+                return False, f"bundle horizon {h} dissent"
         mh = entry.get("models")
         if type(mh) is not dict or not _models_ok(mh.get("up")) \
                 or not _models_ok(mh.get("dn")):
@@ -1108,11 +1151,19 @@ def _scalar(value, *, field: str) -> float:
                 and not _exact_scalar(value)):
         raise ScalarConversionError(
             f"{field}: bool/string is not a measurement")
-    raw = np.asarray(value)
+    try:
+        raw = np.asarray(value)
+    except Exception as exc:
+        raise ScalarConversionError(
+            f"{field}: non-numeric value") from exc
     if raw.dtype.kind not in "fiu":
         raise ScalarConversionError(
             f"{field}: non-numeric value {value!r}")
-    arr = raw.astype(float)
+    try:
+        arr = raw.astype(float)
+    except (OverflowError, ValueError) as exc:
+        raise ScalarConversionError(
+            f"{field}: magnitude is not a measurement") from exc
     if arr.size != 1:
         raise ScalarConversionError(
             f"{field}: expected a single value, got {arr.size} "
@@ -1349,9 +1400,23 @@ def score_last_row(frames: dict, bundle: dict,
     ranks: dict[int, dict[str, float]] = {}
     model_probs: dict[int, dict[str, list]] = {}
     _bundle_model_ids: set[int] = set()
+    # Snapshot every horizon's models/quantiles BEFORE any
+    # predict callback (round12): a callback clearing or
+    # rebinding a later horizon's entry rewrote clocks that
+    # had not spoken yet.
+    _snap = {}
+    for _h in sorted(horizon_keys):
+        _e = bundle["horizons"][horizon_keys[_h]]
+        _q = bundle["ref_quantiles"][quantile_keys[_h]]
+        _snap[_h] = (
+            {d: list(_e["models"][d].values())
+             for d in ("up", "dn")},
+            {d: list(_q[d]) if isinstance(_q[d], (list, tuple))
+             else _q[d] for d in ("up", "dn")})
+    feats = list(feats)
     for h in sorted(horizon_keys):
-        entry = bundle["horizons"][horizon_keys[h]]
-        qentry = bundle["ref_quantiles"][quantile_keys[h]]
+        _models_snap, qentry = _snap[h]
+        entry = {"models": _models_snap}
         ranks[h] = {}
         model_probs[h] = {}
         horizon_model_ids = _bundle_model_ids
@@ -1366,7 +1431,7 @@ def score_last_row(frames: dict, bundle: dict,
             # (round10 TOCTOU, as calibrated_probs).
             _members = [
                 (m, class_labels(getattr(m, "classes_", [0, 1])))
-                for m in list(entry["models"][dname].values())]
+                for m in entry["models"][dname]]
             for m, classes in _members:
                 if id(m) in seen_models:
                     continue  # aliased object weights once
