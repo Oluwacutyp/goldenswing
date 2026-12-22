@@ -185,7 +185,20 @@ _ACCT_FIELDS = ("balance", "equity", "free_margin",
                 "disconnected", "offline", "available_margin",
                 "usable_margin", "name", "server", "company",
                 "leverage", "margin_level", "profit",
-                "credit", "bonus", "margin_mode")
+                "credit", "bonus", "margin_mode",
+                # Battery76 slice A: the rest of the honest
+                # MT5 account_info struct — margin_so_mode /
+                # margin_initial / currency_digits compound-
+                # match mode / margin / currency and refused
+                # every honest broker-shaped account read.
+                # Exact names stand; respelled/compound
+                # forgeries of them still twin-match.
+                "limit_orders", "margin_so_mode",
+                "currency_digits", "fifo_close",
+                "margin_so_call", "margin_so_so",
+                "margin_initial", "margin_maintenance",
+                "assets", "liabilities",
+                "commission_blocked")
 _SMALLCAPS = str.maketrans({
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",

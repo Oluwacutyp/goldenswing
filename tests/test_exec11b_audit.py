@@ -159,6 +159,32 @@ def test_twin_buried_past_scan_cap_still_refused(tmp_path):
     assert r.executor.orders == []
 
 
+def test_honest_golden_signal_schema_is_not_a_twin():
+    # Battery76: the compound fold read the declared
+    # GoldenSignal.sweep_index field as a respelling of
+    # index, so every honest candidate refused at the order
+    # boundary and the desk cycle placed nothing.  Our own
+    # declared schema stands; bolted-on twins still refuse.
+    from goldenswing.golden.detector import GoldenSignal
+
+    sig = GoldenSignal(
+        index=717, timestamp="2026-09-09T20:40:00+00:00",
+        direction=-1, score=0.0, kind="desk_swing",
+        entry_ref=4399.57, invalidation=4448.23,
+        targets=[4282.62], atr=20.0, sweep_index=700)
+    known = ("direction", "entry_ref", "invalidation",
+             "index", "score", "targets", "atr",
+             "execution_eligible", "trigger_key", "setup_key",
+             "live_context", "execution_intent")
+    assert _respelled_twin_fields(sig, known) == []
+    sig.account_direction = 1
+    assert _respelled_twin_fields(sig, known) == [
+        "account_direction"]
+    del sig.account_direction
+    sig.__dict__["dir\u0435ction"] = 1
+    assert _respelled_twin_fields(sig, known)
+
+
 @pytest.mark.parametrize("score", [
     Decimal("100.00000000000000001"),
     Fraction(10 ** 20 + 1, 10 ** 18),

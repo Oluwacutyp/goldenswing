@@ -2766,8 +2766,27 @@ def _geometry_kill(ctx):
     # Huge-int geometry (geo11c): price/invalidation/
     # target/atr at 10**400 overflowed _pos to None and
     # every producer abstained — incoherent, not absent.
+    # ATR is scale, not geometry (battery76 slice A): a
+    # corrupt/huge ATR beside a plain close-through-
+    # invalidation fact must not rename the breach
+    # geometry_incoherence — the breach producer owns that
+    # fact and needs no scale.  Huge ATR with no breach
+    # still incoheres below; huge price/invalidation/
+    # target corrupt the breach fact itself and always do.
+    _bd = _dir(ctx.get("direction"))
+    _binv = _pos(ctx.get("invalidation"))
+    _bprice = _pos(ctx.get("price"))
+    _blevel = _pos(ctx.get("level"))
+    _breach_fact = (
+        _bd is not None and _binv is not None
+        and _bprice is not None
+        and (_blevel is None
+             or (_blevel - _binv) * _bd > 0)
+        and (_binv - _bprice) * _bd > 0)
     for _key in ("direction", "level", "invalidation",
                  "target", "price", "atr"):
+        if _key == "atr" and _breach_fact:
+            continue
         _v = ctx.get(_key)
         if isinstance(_v, int) and not isinstance(_v, bool) \
                 and abs(int.__int__(_v)) > 10 ** 15:

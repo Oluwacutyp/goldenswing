@@ -234,9 +234,13 @@ def _risk_state(path, halted=False):
     # would mask the label/symlink/hardlink shapes under test.
     from goldenswing.execution.risk import RiskGuards
     guards = RiskGuards(path)
+    # Halt evidence beside halted=False is an inconsistent
+    # state risk_reset refuses untouched (risk11c) — the
+    # writer-shaped fixture carries the reason only with a
+    # latched halt, exactly as RiskGuards persists it.
     guards._state.update(
         halted=halted,
-        halt_reason=f"x {ANSI}EVIL{BIDI}",
+        halt_reason=f"x {ANSI}EVIL{BIDI}" if halted else "",
         halt_causes=["consecutive_losses"] if halted else [])
     guards._save()
 

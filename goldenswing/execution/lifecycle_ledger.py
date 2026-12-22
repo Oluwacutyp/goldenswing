@@ -812,8 +812,21 @@ class LedgerFold:
             row["accepted"] += 1
         if bucket in REJECTED_BUCKETS:
             row["rejected"] += 1
-        ores = dec.get("order_result")
-        if ores in _funnel.ORDERED_RESULTS:
+        # Submitted counts what the journal says happened
+        # (battery76 slice A): terminal_decision nullifies
+        # result/order_result when dissent rides beside a
+        # fill (execution_eligible=False + filled — the
+        # analytical-isolation breach itself), so reading
+        # submitted off the normalized block erased the
+        # very order the ledger must count and flag.  The
+        # raw exact order_result (synonym claims already
+        # refused as corrupt above) is the submission fact;
+        # bucket/accepted stay terminal-normalized.
+        _raw_dec = rec.get("decision")
+        ores = _raw_dec.get("order_result") \
+            if isinstance(_raw_dec, dict) else None
+        if type(ores) is str \
+                and ores in _funnel.ORDERED_RESULTS:
             row["submitted"] += 1
             row["submitted_by_result"][ores] = \
                 row["submitted_by_result"].get(ores, 0) + 1

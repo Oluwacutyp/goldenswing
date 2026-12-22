@@ -289,10 +289,22 @@ def test_callbacks_forged_sizing_result_never_places(monkeypatch):
 
 
 def test_callbacks_secret_never_in_sizing_text():
+    # Risk11b: a present currency must prove USD — a
+    # secret-shaped currency is foreign-scale money and
+    # refuses, and the refusal/journal text never leaks it.
     acct = NS(balance=10000.0, equity=10000.0,
               free_margin=9000.0, currency=f"token={SECRET}")
     out, orders, _g, j = _run(
         acct, alert=_alert(direction_label=f"token={SECRET}"))
+    assert orders == [] and "refused" in out
+    assert SECRET not in out
+    assert all(SECRET not in n for n in j.notes)
+    # Honest USD account: a secret-shaped direction label is
+    # display text only — the order places and the secret is
+    # redacted from sizing text and journal alike.
+    out, orders, _g, j = _run(
+        HONEST_ACCT,
+        alert=_alert(direction_label=f"token={SECRET}"))
     assert orders and SECRET not in out
     assert all(SECRET not in n for n in j.notes)
     # Mutated secret-shaped config label is redacted in the

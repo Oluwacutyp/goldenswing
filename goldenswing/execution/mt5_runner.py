@@ -1015,6 +1015,42 @@ _ACCT_SYNONYM_FIELDS = (
     "available_margin", "usable_margin", "name", "company",
     "leverage", "margin_level", "margin_mode")
 
+#: Honest producer fields (battery76 slice A): exact names a
+#: real producer stamps, pinned so the risk11b compound match
+#: never eats them — GoldenSignal.sweep_index endswith the
+#: known candidate field "index" and planned_targets endswith
+#: "targets", so EVERY honest candidate refused risk_geometry
+#: and nothing placed; the broker account struct's
+#: margin_so_mode / margin_initial / currency_digits likewise
+#: compound-match mode / margin / currency.  The pin is
+#: exact-name only and adds nothing to the canon: a respelled
+#: or compounded forgery of a pinned name (sweep_1ndex,
+#: x_sweep_index, margin_so_modes) still twin-matches the
+#: known field beside it and refuses.  Candidate fields are
+#: GoldenSignal's dataclass fields plus the stamps the order
+#: path itself reads/writes on the signal; account fields are
+#: the MT5 account_info struct plus AccountState's fields.
+_HONEST_TWIN_FIELDS = frozenset((
+    # GoldenSignal (golden/detector.py) + order-path stamps.
+    "index", "timestamp", "direction", "score", "kind",
+    "factors", "entry_zone", "entry_ref", "invalidation",
+    "broker_stop", "targets", "atr", "sweep_index",
+    "live_context", "is_golden", "execution_eligible",
+    "execution_intent", "trigger_key", "setup_key",
+    "management", "desk_decision", "desk_reason",
+    "desk_risk_class", "ineligible_reason_code", "_qm_touch",
+    "grade", "planned_targets",
+    # MT5 account_info struct + AccountState (executor.py).
+    "login", "trade_mode", "leverage", "limit_orders",
+    "margin_so_mode", "trade_allowed", "trade_expert",
+    "margin_mode", "currency_digits", "fifo_close",
+    "balance", "credit", "profit", "equity", "margin",
+    "margin_free", "free_margin", "margin_level",
+    "margin_so_call", "margin_so_so", "margin_initial",
+    "margin_maintenance", "assets", "liabilities",
+    "commission_blocked", "name", "server", "currency",
+    "company", "connected", "bonus"))
+
 
 def _twin_fold_match(key, canon) -> bool:
     """Plural/compound/reversed/small-caps twin of a known
@@ -1046,7 +1082,8 @@ def _respelled_acct_keys(acct, known) -> list:
     _known_fold = {_fold_field_name(k) for k in known}
     out = []
     for key in dict.keys(acct):
-        if type(key) is str and key in known:
+        if type(key) is str and (key in known
+                                 or key in _HONEST_TWIN_FIELDS):
             continue
         if _twin_fold_match(key, _known_fold):
             out.append(key)
@@ -1069,11 +1106,30 @@ def _respelled_twin_fields(obj, known) -> list:
         stored = None
     if type(stored) is dict:
         keys.extend(dict.keys(stored))
+    # Our own declared dataclass schema is not a twin: the
+    # compound fold (risk11b) read GoldenSignal.sweep_index
+    # as a respelling of index and refused EVERY honest
+    # candidate at the order boundary (battery76: the desk
+    # cycle placed nothing).  A field our schema declares
+    # has its own semantics and no reader reads it as the
+    # canonical field; a bolted-on respelling/compounding
+    # (dirеction, account_direction, directions) is still
+    # ambiguous identity and refuses.  Foreign dataclasses
+    # earn no exemption — their schema is not ours to vouch
+    # for.
+    schema_fields = set()
     for klass in type(obj).__mro__:
         try:
             keys.extend(list(vars(klass)))
         except Exception:  # noqa: BLE001,S112 - unreadable class
             continue
+        if str(getattr(klass, "__module__", "")).startswith(
+                "goldenswing"):
+            declared = vars(klass).get("__dataclass_fields__")
+            if type(declared) is dict:
+                schema_fields.update(
+                    k for k in dict.keys(declared)
+                    if type(k) is str)
     # Exec11b: the 1024-key scan cap hid dissent — a twin
     # buried behind 1100 junk attrs evaded and the mutant
     # identity sent.  Scan every key; a flood past 10000 is
@@ -1083,7 +1139,9 @@ def _respelled_twin_fields(obj, known) -> list:
         return ["__flood__"]
     out = []
     for key in keys:
-        if type(key) is str and key in known:
+        if type(key) is str and (key in known
+                                 or key in _HONEST_TWIN_FIELDS
+                                 or key in schema_fields):
             continue
         if _twin_fold_match(key, folds) and key not in out:
             out.append(key)
@@ -33038,6 +33096,10 @@ class MT5Runner:
                     try:
                         _rows = _fn()
                     except Exception:  # noqa: BLE001
+                        # Book unreadable at end of send
+                        # gate: None refuses named
+                        # path.account_state at both call
+                        # sites, never a proven-empty book.
                         return None
                     if type(_rows) not in (list, tuple):
                         return None
@@ -38789,11 +38851,33 @@ class MT5Runner:
             alert_id=self._adopt_text(
                 getattr(pos, "alert_id", None)) or "")
 
+    def _heal_protected_row(self, dst, src) -> None:
+        """Copy broker-confirmed SL/TP from a healed snapshot
+        onto the caller's row (battery76 slice A).
+
+        Protection heals the snapshot it was handed, but
+        adoption snapshots twice (wrapper, then body), so the
+        caller's row kept sl=None after a successful modify —
+        the risk11b naked-book send gate then refused every
+        entry beside a position the engine had just protected
+        (the composed manual-adoption rehearsal).  Only valid
+        levels heal; a failed protect leaves the row naked
+        and the gate refuses, as designed."""
+        for _leg in ("sl", "tp"):
+            _level = self._valid_level(
+                getattr(src, _leg, None))
+            if _level is not None:
+                try:
+                    setattr(dst, _leg, float(_level))
+                except (AttributeError, TypeError):
+                    pass  # frozen row: broker re-read decides
+
     def _adopt_broker_position(self, pos, source: str,
                                price=None) -> bool:
         # Reentrancy (order7b): a modify/journal callback
         # re-entering adoption of the same ticket recursed and
         # double-modified; the in-flight adoption stands.
+        _orig = pos
         try:
             # Snapshot once here; the body judges this clean
             # copy, never a second read of a flipping row.
@@ -38813,8 +38897,10 @@ class MT5Runner:
         if _tkt is not None:
             inflight.add(_tkt)
         try:
-            return self._adopt_broker_position_body(
+            _adopted = self._adopt_broker_position_body(
                 pos, source, price=price)
+            self._heal_protected_row(_orig, pos)
+            return _adopted
         finally:
             if _tkt is not None:
                 inflight.discard(_tkt)
@@ -38887,6 +38973,7 @@ class MT5Runner:
                     # side-valid by construction).
                     self._protect_broker_position(
                         clean, entry_raw, source)
+                    self._heal_protected_row(pos, clean)
             except Exception as exc:  # noqa: BLE001 — named
                 self._adopt_note(
                     f"mt5 {source}: foreign protect ticket "
@@ -38971,6 +39058,7 @@ class MT5Runner:
                                                    price=ref):
                     self._protect_broker_position(
                         clean, ref, source)
+                    self._heal_protected_row(pos, clean)
             except Exception as exc:  # noqa: BLE001 — named
                 self._adopt_note(
                     f"mt5 {source}: re-adoption protect ticket "
@@ -39129,6 +39217,7 @@ class MT5Runner:
         try:
             if self._position_needs_protection(clean, price=ref):
                 self._protect_broker_position(clean, ref, source)
+                self._heal_protected_row(pos, clean)
         except Exception as exc:  # noqa: BLE001 — named, retrying
             self._adopt_note(
                 f"mt5 {source}: adoption protect ticket {ticket} "

@@ -299,6 +299,13 @@ def test_full_warmup_status_order_on_fake_mt5(tmp_path, monkeypatch,
     # the SAME executor + risk path (no injected FakeExecutor).
     # The floor is opened so the touches reach the order leg.
     _open_floor(monkeypatch)
+    # The bounded prove run returned, so run()'s finally latched
+    # _stopped — a deliberate stop, and since risk11b a stopped
+    # runner rightly refuses at broker send (path.paused).  The
+    # order leg proves the LIVE engine's path, so it runs in the
+    # state run() itself restores at start (restart loop reuses
+    # this object); the stopped-send refusal stays risk11b's.
+    runner._stopped = False
     # Market-hours override: the eval runs on the real wall
     # clock (today is a weekend — the weekly calendar is
     # closed).  The prove is the order path through the worker,

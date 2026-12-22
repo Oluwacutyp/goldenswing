@@ -21,12 +21,23 @@ from goldenswing.alerts.summary import build_daily_summary
 from goldenswing.charts.recap import _sanitize_recap_stats
 from goldenswing.execution import lifecycle_ledger as LL
 from goldenswing.execution import reporting as R
-from goldenswing.live.market_hours import trading_day
+from goldenswing.live.market_hours import (
+    trading_day,
+    trading_day_window,
+)
 
 SECRET = "".join(["hunter", "2", "x9"])  # noqa: FLY002
 NOW = datetime.now(timezone.utc)
-TS = (NOW - timedelta(hours=1)).isoformat()
-DAY = trading_day(NOW).isoformat()
+# TS anchored inside DAY's trading window (battery76, same
+# shape battery58 fixed in journal8b): NOW-1h crossed the
+# 18:00 ET trading-day open whenever the suite ran in the
+# first hour after it, so TS fell in the PREVIOUS trading
+# day and the summary for DAY honestly excluded the close.
+# NOW stays real: future-dated assertions key on it.
+_DAY = trading_day(NOW)
+DAY = _DAY.isoformat()
+TS = max(trading_day_window(_DAY)[0],
+         NOW - timedelta(hours=1)).isoformat()
 OPEN = {"type": "open", "playbook": "pb", "alert_id": "a1",
         "ticket": 9}
 ROW = {"alert_id": "a1", "ticket": 9, "playbook": "pb",

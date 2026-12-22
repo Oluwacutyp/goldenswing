@@ -157,8 +157,16 @@ def test_kill_switch_mutated_junk_fails_closed(tmp_path):
     d = g.check_new_trade(balance=1000.0, open_risk_money=0.0,
                           new_risk_money=1.0, open_count=0)
     assert d.allowed is False
+    # Risk11a: ANY post-construction mutation of the kill path
+    # reads active, never inactive — mutating to a nonexistent
+    # file beside a real switch must not clear it either.
     g.kill_switch_path = str(tmp_path / "nope")
-    assert g.kill_switch_active() is False
+    assert g.kill_switch_active() is True
+    # The honest inactive read comes from construction: a
+    # guards instance built on a nonexistent switch path.
+    g2 = RiskGuards(tmp_path / "s2.json",
+                    kill_switch_path=tmp_path / "nope")
+    assert g2.kill_switch_active() is False
 
 
 def test_config_bool_raising_constructs(tmp_path):

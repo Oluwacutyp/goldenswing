@@ -681,13 +681,14 @@ def _taxonomy(frame):
         return []
     if len(hits) > 512:
         return None
-    out, seen = [], set()
+    out, seen, claimed = [], set(), 0
     for hit in hits:
         if not _plain_dict(hit):
-            # A claimed taxonomy row in junk dress is a
-            # corrupt detector read (census11b), never a
-            # recorded "no patterns" dropping dissent.
-            return None
+            # Lying-dict rows are dropped, not read
+            # (census6a), like junk block/pattern rows in
+            # the sibling sections.
+            continue
+        claimed += 1
         name = _str_or_none(hit.get("name"))
         direction = _exact_int(hit.get("direction"),
                                allowed=(-1, 0, 1))
@@ -708,9 +709,12 @@ def _taxonomy(frame):
                 or bars_ago != len(frame) - 1 - bar_index \
                 or not 0 <= bars_ago < _TAXONOMY_WINDOW:
             # Plural/synonym name, wrong direction or a
-            # forged age (census11b): unavailable, never
-            # silently skipped into "none in window".
-            return None
+            # forged age: the junk row is dropped beside
+            # honest hits (census4a/5a/6a), as in the
+            # sibling sections; a roster claiming rows
+            # with none sound is unavailable below, never
+            # recorded "none in window" (census11b).
+            continue
         key = (name, bar_index)
         if key in seen:
             continue
@@ -725,6 +729,12 @@ def _taxonomy(frame):
             # the producer row.
             "bar_ts": str(frame.index[bar_index]),
             "bars_ago": bars_ago})
+    if claimed and not out:
+        # Every claimed row was junk (census11b): a corrupt
+        # detector read is unavailable, never a recorded
+        # "no patterns" dropping dissent.  An empty roster
+        # (or lying-dict rows only, census6a) is [].
+        return None
     return out
 
 

@@ -666,6 +666,12 @@ _CODE_TO_CATEGORY = {
     "layer.sizing_decline": CATEGORY_HARD_RISK,
     "layer.policy_gate": CATEGORY_HARD_RISK,
     "layer.unclassified": CATEGORY_EXECUTION,
+    # Arrival-zone resting limit placed (completion-02): the
+    # route's terminal record carries this code beside
+    # placed_pending — an accepted outcome, never dissent
+    # beside the fill (battery76 slice A: unmapped, it
+    # nullified the placed record's result/order_result).
+    "decision.resting_limit": CATEGORY_ACCEPTED,
 }
 
 
@@ -962,7 +968,7 @@ def _refusal_beside_fill(dec: dict) -> bool:
     alternatives discussed in prose) does not trip it."""
     budget = [2000]
 
-    def scan(node, depth):
+    def scan(node, depth, floor_evidence=False):
         if depth > 8 or budget[0] <= 0:
             return True  # unreadable dissent flood
         budget[0] -= 1
@@ -993,13 +999,41 @@ def _refusal_beside_fill(dec: dict) -> bool:
                     codes = value if isinstance(
                         value, (list, tuple)) else [value]
                     for code in codes:
+                        # Honest floor evidence (battery76
+                        # slice A): the producer's exact
+                        # floor_verdict block with verdict
+                        # below_floor_evidence /
+                        # hard_line_evidence carries its
+                        # floor.total / floor.component code
+                        # as weighed evidence, never a veto
+                        # (rebuild 2026-11-28) — that nested
+                        # code beside the placed order is
+                        # the record explaining itself, not
+                        # dissent.  Every other code, and a
+                        # floor_verdict claiming refused,
+                        # still dissents; the rest of the
+                        # block is scanned like any node.
+                        if floor_evidence \
+                                and _plain(code) in (
+                                    "floor.total",
+                                    "floor.component"):
+                            continue
                         if code not in (None, "") and (
                                 _CODE_TO_CATEGORY.get(
                                     _code(code))
                                 != CATEGORY_ACCEPTED):
                             return True
                 if isinstance(value, (dict, list, tuple)) \
-                        and scan(value, depth + 1):
+                        and scan(
+                            value, depth + 1,
+                            floor_evidence=(
+                                type(key) is str
+                                and key == "floor_verdict"
+                                and isinstance(value, dict)
+                                and _plain(_snap(value).get(
+                                    "verdict")) in (
+                                        "below_floor_evidence",
+                                        "hard_line_evidence"))):
                     return True
             return False
         if isinstance(node, (list, tuple)):

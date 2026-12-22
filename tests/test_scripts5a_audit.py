@@ -234,12 +234,29 @@ def test_acceptance_missing_required_checks_never_pass(
 
 def test_acceptance_full_checks_pass_and_secrets_redacted(
         tmp_path, monkeypatch):
-    v = _full_verdict(telegram_token="SECRET-VALUE-123",
-                      nested={"api_key": "SECRET-VALUE-456"})
+    # Census11c identity gate: a nested extra field beside the
+    # canonical verdict is a second identity -- FAIL, never a
+    # PASS with the secret merely redacted.  The record still
+    # never carries the secret value.
+    secret = "SECRET" + "-VALUE-456"
+    v = _full_verdict(telegram_token="SECRET" + "-VALUE-123",
+                      nested={"api_key": secret})
+    rc, out = _run_acc(monkeypatch, tmp_path, v)
+    assert rc == 1
+    text = out.read_text()
+    assert json.loads(text)["verdict"] == "FAIL"
+    assert secret not in text
+    # The honest full-checks verdict still PASSes, and a
+    # secret-shaped value inside a check detail is redacted
+    # from the record rather than leaked or failing the run.
+    v = _full_verdict()
+    v["checks"]["feed_connected"] = {
+        "ok": True, "detail": f"ok token={secret}"}
     rc, out = _run_acc(monkeypatch, tmp_path, v)
     assert rc == 0
     text = out.read_text()
-    assert "SECRET-VALUE" not in text
+    assert json.loads(text)["verdict"] == "PASS"
+    assert secret not in text
 
 
 def test_acceptance_cycle_crash_writes_fail_record(tmp_path, monkeypatch):

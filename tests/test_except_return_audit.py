@@ -453,7 +453,23 @@ def test_except_return_census():
     # exception text redacted to type name, surfacing /
     # fail-closed behaviour unchanged).  Reason/surface
     # assertions below verify every handler.
-    assert len(ending) == 263
+    # 264 on 9b4316b (battery76, census red on pristine):
+    # +1 net ending handler since 1730429 = single
+    # 118 -> 119; multi (120), raise-ending (24),
+    # bare-raise (10) and break (1) unchanged;
+    # 119 + 120 + 24 + 1 = 264.  Handler-by-handler diff
+    # vs 1730429 (+3/-2 gross): the sole new ending
+    # handler is the risk11b _end_book_tickets guard in
+    # the send-gate re-judge — book positions/pending
+    # raising returns None, refusing named
+    # path.account_state at both call sites, never a
+    # proven-empty book; reasoned in place.  The other
+    # two changes are rewordings (_decision_solvency,
+    # _refusal singles: exception text redacted via
+    # _safe_refusal_text, fail-closed behaviour
+    # unchanged).  Reason/surface assertions below
+    # verify every handler.
+    assert len(ending) == 264
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -544,7 +560,11 @@ def test_except_return_census():
     # exec11b halt_check-install named path.halt refusal
     # enumerated in the census note above, fail-closed
     # and reasoned in place (asserted below).
-    assert len(single) == 118
+    # 119 on 9b4316b (battery76): +1 net single, the
+    # risk11b _end_book_tickets unreadable-book None
+    # enumerated in the census note above, fail-closed
+    # and reasoned in place (asserted below).
+    assert len(single) == 119
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
