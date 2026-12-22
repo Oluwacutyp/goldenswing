@@ -143,65 +143,79 @@ _ROT13 = str.maketrans(
 
 
 def _decoded_texts(text) -> set:
-    """Bounded decodings of an env name/token (config9c):
-    percent/entity/unicode-escape/base64/hex/rot13/reversed
-    dress of an authority or code-injection name was inert
-    to every guard while the exact name it countermanded
-    stayed armed.  Decoded forms are only ever conflict /
-    strip evidence — a decoding never grants authority."""
-    if type(text) is not str or not text or len(text) > 256:
+    """Bounded decodings (config9c): percent/entity/unicode-
+    escape/base64/hex/rot13/reversed dress of an authority
+    name is conflict/strip evidence only, never a grant.
+    config11c: the deterministic decoding chain (quadruple
+    entity, quintuple base64, quadruple hex) is walked
+    FIRST — the rot13/reverse/leet branching exhausted the
+    seen cap before the chain reached the plain name."""
+    if type(text) is not str or not text or len(text) > 512:
         return set()
+
+    def _deterministic(cur):
+        cands = []
+        if "%" in cur:
+            cands.append(re.sub(
+                r"%([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1), 16)), cur))
+        if "&" in cur:
+            cands.append(html.unescape(cur))
+        if "\\" in cur:
+            cands.append(re.sub(
+                r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1) or m.group(2),
+                                  16)), cur))
+        core = cur.strip("-_\"' ").split("=", 1)[0]
+        if len(core) >= 4 and len(core) % 2 == 0 \
+                and re.fullmatch(r"[0-9A-Fa-f]+", core):
+            try:
+                dec = bytes.fromhex(core).decode("ascii")
+                if dec.isprintable():
+                    cands.append(dec)
+            except Exception:  # noqa: BLE001 - not hex
+                dec = ''
+        for _b64 in {cur.strip("-_\"' "), core}:
+            if len(_b64) >= 4 and re.fullmatch(
+                    r"[A-Za-z0-9+/=_-]+", _b64) and (
+                    any(c in _b64 for c in "=+/")
+                    or (len(_b64) >= 16
+                        and "_" not in _b64
+                        and "-" not in _b64)):
+                try:
+                    dec = base64.b64decode(
+                        _b64.translate(_B64_URLSAFE)
+                        + "=" * (-len(_b64) % 4),
+                        validate=False).decode("ascii")
+                    if dec.isprintable():
+                        cands.append(dec)
+                except Exception:  # noqa: BLE001
+                    dec = ''
+        return cands
+
     seen = {text}
+    stack = [text]
+    while stack and len(seen) <= 256:
+        cur = stack.pop()
+        for cand in reversed(_deterministic(cur)):
+            if cand and len(cand) <= 512 \
+                    and cand not in seen:
+                seen.add(cand)
+                stack.append(cand)
     frontier = [text]
     for _depth in range(4):
         nxt = []
         for cur in frontier:
             cands = [cur.translate(_ROT13), cur[::-1],
-                     # Leet dress: 1 reads as i or l
-                     # (ALL0W_L1VE vs a11ow-1ive).
                      cur.translate(_LEET_I),
                      cur.translate(_LEET_L)]
-            if "%" in cur:
-                cands.append(re.sub(
-                    r"%([0-9A-Fa-f]{2})",
-                    lambda m: chr(int(m.group(1), 16)), cur))
-            if "&" in cur:
-                cands.append(html.unescape(cur))
-            if "\\" in cur:
-                cands.append(re.sub(
-                    r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
-                    lambda m: chr(int(m.group(1) or m.group(2),
-                                      16)), cur))
-            core = cur.strip("-_\"' ").split("=", 1)[0]
-            # Whole-token base64 first (MA== is "0": splitting
-            # on "=" destroyed the padding), then the
-            # assignment-key core.
-            for _b64 in {cur.strip("-_\"' "), core}:
-                if len(_b64) >= 4 and re.fullmatch(
-                        r"[A-Za-z0-9+/=_-]+", _b64):
-                    try:
-                        dec = base64.b64decode(
-                            _b64.translate(_B64_URLSAFE)
-                            + "=" * (-len(_b64) % 4),
-                            validate=False).decode("ascii")
-                        if dec.isprintable():
-                            cands.append(dec)
-                    except Exception:  # noqa: BLE001
-                        dec = ''
-            if len(core) >= 4 and len(core) % 2 == 0 \
-                    and re.fullmatch(r"[0-9A-Fa-f]+", core):
-                try:
-                    dec = bytes.fromhex(core).decode("ascii")
-                    if dec.isprintable():
-                        cands.append(dec)
-                except Exception:  # noqa: BLE001 - not hex
-                    dec = ''
+            cands.extend(_deterministic(cur))
             for cand in cands:
-                if cand and len(cand) <= 256 \
+                if cand and len(cand) <= 512 \
                         and cand not in seen:
                     seen.add(cand)
                     nxt.append(cand)
-            if len(seen) > 192:
+            if len(seen) > 384:
                 return seen
         frontier = nxt
         if not frontier:
@@ -220,7 +234,7 @@ def _decoded_stems(text) -> set:
     stems = {stem for stem in
              (_fold_stem(t) for t in _decoded_texts(text))
              if stem}
-    if type(text) is str and len(text) <= 256:
+    if type(text) is str and len(text) <= 512:
         if len(_DECODED_STEMS_CACHE) >= 4096:
             _DECODED_STEMS_CACHE.clear()
         _DECODED_STEMS_CACHE[text] = frozenset(stems)
@@ -315,7 +329,82 @@ _AUTHORITY_SYNONYMS = {
         ("GS_AUTOSTART_INSTALL", "GS_AUTOSTART_SELF_INSTALL"),
         ("GS_SELF_INSTALL_AUTOSTART",
          "GS_AUTOSTART_SELF_INSTALL"),
+        # Plain-English authority vocab (config11c, mirror
+        # of run_mt5): permit/arm/unlock/live-enabled
+        # countermands were inert beside the exact grant.
+        ("GS_PERMIT_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTHORIZE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTHORIZED_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_AUTHORIZED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ARM_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_UNLOCK_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_UNLOCKED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ENABLE_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_MODE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_TRADING_ENABLE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_TRADING_LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_REAL_MONEY_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_REAL_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ENABLE_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_REAL_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_GO_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_PERMIT_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTHORIZE_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_PERMIT_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_AUTHORIZE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_AUTHORIZED_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_AUTHORIZED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ARM_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_UNLOCK_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_UNLOCKED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ENABLE_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_MODE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_TRADING_ENABLE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_TRADING_LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_MONEY_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_REAL_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ENABLE_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_GO_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_PERMIT_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_AUTHORIZE_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("ALLOW_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("LIVE_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("PERMIT_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("LIVE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTO_EXECUTION", "GS_AUTO_EXECUTE"),
+        ("GS_AUTOMATIC_TRADING", "GS_AUTO_EXECUTE"),
+        ("GS_AUTO_TRADING", "GS_AUTO_EXECUTE"),
+        ("GS_ENABLE_AUTO_EXECUTE", "GS_AUTO_EXECUTE"),
+        ("GS_ENABLE_AUTOTRADE", "GS_AUTO_EXECUTE"),
+        ("GS_MT5_AUTO_TRADE", "GS_AUTO_EXECUTE"),
+        ("GS_MT5_AUTO_TRADING", "GS_AUTO_EXECUTE"),
+        ("GS_INSTALL_AUTOSTART", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_AUTOSTART_ENABLED", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_ENABLE_SELF_INSTALL", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_SELF_INSTALL_ENABLED", "GS_AUTOSTART_SELF_INSTALL"),
+        ("LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("ENABLE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GO_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("ALLOW_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
     )}
+
+
+_AUTHORITY_SYNONYMS_BY_LEN = tuple(sorted(
+    _AUTHORITY_SYNONYMS.items(), key=lambda kv: -len(kv[0])))
 
 
 # perf20c: compound-alias candidates bucketed by first/last
@@ -340,6 +429,13 @@ def _authority_alias_stem(stem: str):
         return _AUTHORITY_SYNONYMS[stem]
     if not stem:
         return None
+    # Wrapper key around a synonym (config11c, mirror of
+    # run_mt5): config.allow_live was inert in spawn env.
+    if any(marker in stem for marker in
+           ("live", "real", "auto", "autostart")):
+        for syn, canon in _AUTHORITY_SYNONYMS_BY_LEN:
+            if len(syn) >= 9 and syn in stem:
+                return canon
     best = None
     for pos, auth in _AUTHORITY_BY_FIRST.get(stem[0], ()):
         if len(stem) > len(auth) \
@@ -1279,7 +1375,15 @@ _SECRET_NAME = (
     r"(?:token|secret|password|passphrase|passkey|passwd|pwd"
     r"|api[_-]?key|otp|mnemonic|seed[_-]?phrase"
     r"|access[_-]?(?:key|token)|private[_-]?key|credential"
-    r"|session|cookie|auth)")
+    r"|session|cookie|auth"
+    # Plain secret synonyms (config11c): pin/passcode/
+    # verification-code/jwt/signing-key/recovery-phrase
+    # values rode diagnostics unredacted.
+    r"|pin|pass[_-]?code|verification|recovery|backup"
+    r"|login[_-]?code|security[_-]?code|2fa|mfa|totp|jwt"
+    r"|signing|encryption|master[_-]?key|salt|wallet|seed"
+    r"|magic[_-]?link|one[_-]?time|private|keyfile|keystore"
+    r"|account[_-]?(?:number|id)|mt5[_-]?account|bearer)")
 _SECRET_SUFFIX = (
     r"(?:[_-](?:id|key|token|secret|value|hash|code))*")
 # No \b before the name: GS_MT5_PASSWORD= / GS_TELEGRAM_BOT_
@@ -1322,7 +1426,13 @@ _SECRET_STEMS = frozenset({
     "password", "passphrase", "passkey", "passwd", "pwd",
     "token", "secret", "apikey", "otp", "mnemonic",
     "credential", "privatekey", "session", "cookie",
-    "auth", "authorization"})
+    "auth", "authorization",
+    "pin", "passcode", "verification", "recovery",
+    "backup", "logincode", "securitycode", "mfa", "totp",
+    "jwt", "signing", "encryption", "masterkey", "salt",
+    "wallet", "seed", "magiclink", "onetime", "private",
+    "keyfile", "keystore", "accountnumber", "mt5account",
+    "bearer"})
 
 
 def _redact_secrets(text: str) -> str:

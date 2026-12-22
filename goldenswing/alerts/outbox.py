@@ -16,12 +16,17 @@ junk never leaves partial files.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import itertools
 import json
+import math
 import os
 import re
 import threading
 import unicodedata
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path, PosixPath, WindowsPath
 
 from .model import (
@@ -126,61 +131,166 @@ _SNAPSHOT_UNSET = object()
 #: Owner-id and mirror-id spellings are NOT here: they name
 #: related-but-distinct slots (group chat + owner user is
 #: honest) and are judged semantically below.
-_ENV_SYNONYMS = {
+_BASE_ENV_SYNONYMS = {
     "GS_TELEGRAM_BOT_TOKEN": (
         "GS_TELEGRAM_TOKEN", "GS_BOT_TOKEN",
         "GS_TELEGRAM_BOT_TOKENS", "GS_TELEGRAM_TOKENS",
         "GS_TELEGRAM_API_TOKEN", "GS_TELEGRAM_ACCESS_TOKEN",
         "GS_TELEGRAM_AUTH_TOKEN", "GS_TELEGRAM_BOT_API_TOKEN",
-        "GS_TELEGRAM_BOT_SECRET"),
+        "GS_TELEGRAM_BOT_SECRET",
+        # config11b plain-English credential vocab.
+        "GS_TELEGRAM_BOT_CREDENTIAL",
+        "GS_TELEGRAM_BOT_CREDENTIALS",
+        "GS_TELEGRAM_CREDENTIAL", "GS_TELEGRAM_CREDENTIALS",
+        "GS_TELEGRAM_KEY", "GS_BOT_KEY", "GS_TELEGRAM_SECRET",
+        "GS_TELEGRAM_BOT_PASSWORD", "GS_TELEGRAM_BOT_SECRET_KEY",
+        "GS_TELEGRAM_BOT_API_KEY", "GS_TELEGRAM_API_KEY"),
     "GS_TELEGRAM_CHAT_ID": (
         "GS_TELEGRAM_CHAT_IDS", "GS_TELEGRAM_OWNER_CHAT_ID",
         "GS_OWNER_CHAT_ID", "GS_TELEGRAM_CHAT",
-        "GS_TELEGRAM_OWNER_CHAT"),
+        "GS_TELEGRAM_OWNER_CHAT",
+        # config11b: the chat a human names as THE chat.
+        "GS_TELEGRAM_TARGET_CHAT_ID", "GS_TELEGRAM_MAIN_CHAT_ID",
+        "GS_TELEGRAM_PRIMARY_CHAT_ID",
+        "GS_TELEGRAM_HOME_CHAT_ID", "GS_TELEGRAM_ADMIN_CHAT_ID",
+        "GS_TELEGRAM_DESTINATION_CHAT_ID"),
     "GS_TELEGRAM_ALERT_CHAT_IDS": (
         "GS_TELEGRAM_ALERT_CHAT_ID",
         "GS_TELEGRAM_ALERT_RECIPIENTS",
         "GS_TELEGRAM_RECIPIENT_IDS",
         "GS_TELEGRAM_EXTRA_CHAT_IDS", "GS_ALERT_CHAT_IDS",
-        "GS_TELEGRAM_MIRROR_IDS"),
+        "GS_TELEGRAM_MIRROR_IDS",
+        # config11b plain-English recipient vocab.
+        "GS_TELEGRAM_BROADCAST_IDS",
+        "GS_TELEGRAM_BROADCAST_CHAT_IDS",
+        "GS_TELEGRAM_SUBSCRIBERS", "GS_TELEGRAM_SUBSCRIBER_IDS",
+        "GS_TELEGRAM_SIGNAL_CHAT_IDS",
+        "GS_TELEGRAM_SIGNAL_RECIPIENT_IDS",
+        "GS_SIGNAL_RECIPIENTS", "GS_TELEGRAM_CC_IDS",
+        "GS_TELEGRAM_COPY_IDS", "GS_TELEGRAM_FORWARD_IDS",
+        "GS_TELEGRAM_FORWARD_CHAT_IDS", "GS_TELEGRAM_RECIPIENTS"),
     "GS_TELEGRAM_BOT_USERNAME": (
         "GS_BOT_USERNAME", "GS_TELEGRAM_USERNAME",
-        "GS_TELEGRAM_BOT_USERNAMES", "GS_TELEGRAM_BOT_NAME"),
+        "GS_TELEGRAM_BOT_USERNAMES", "GS_TELEGRAM_BOT_NAME",
+        "GS_TELEGRAM_BOT_HANDLE", "GS_BOT_HANDLE",
+        "GS_TELEGRAM_HANDLE"),
     "GS_SMTP_HOST": (
         "GS_SMTP_SERVER", "GS_SMTP_HOSTS", "GS_SMTP_HOSTNAME",
-        "GS_MAIL_HOST", "GS_MAIL_SERVER", "GS_EMAIL_HOST"),
+        "GS_MAIL_HOST", "GS_MAIL_SERVER", "GS_EMAIL_HOST",
+        "GS_EMAIL_SERVER", "GS_SMTP_ENDPOINT",
+        "GS_MAIL_ENDPOINT", "GS_EMAIL_ENDPOINT"),
     "GS_SMTP_PORT": (
         "GS_SMTP_PORTS", "GS_MAIL_PORT", "GS_EMAIL_PORT"),
     "GS_SMTP_USER": (
         "GS_SMTP_USERNAME", "GS_SMTP_LOGIN", "GS_SMTP_USERS",
-        "GS_MAIL_USER", "GS_MAIL_USERNAME", "GS_EMAIL_USER"),
+        "GS_MAIL_USER", "GS_MAIL_USERNAME", "GS_EMAIL_USER",
+        # config11b: account / From / sender identity — the
+        # code sends From as the login user, so a different
+        # named sender countermands that identity.
+        "GS_SMTP_ACCOUNT", "GS_MAIL_ACCOUNT", "GS_EMAIL_ACCOUNT",
+        "GS_SMTP_FROM", "GS_EMAIL_FROM", "GS_ALERT_EMAIL_FROM",
+        "GS_MAIL_FROM", "GS_SMTP_SENDER", "GS_EMAIL_SENDER",
+        "GS_MAIL_SENDER", "GS_ALERT_EMAIL_SENDER"),
     "GS_SMTP_PASSWORD": (
         "GS_SMTP_PASSWD", "GS_SMTP_PASS", "GS_SMTP_PWD",
         "GS_SMTP_PASSWORDS", "GS_SMTP_SECRET",
-        "GS_MAIL_PASSWORD", "GS_EMAIL_PASSWORD"),
+        "GS_MAIL_PASSWORD", "GS_EMAIL_PASSWORD",
+        "GS_SMTP_CREDENTIAL", "GS_SMTP_CREDENTIALS",
+        "GS_MAIL_CREDENTIAL", "GS_EMAIL_CREDENTIAL",
+        "GS_SMTP_KEY", "GS_SMTP_API_KEY"),
     "GS_ALERT_EMAIL_TO": (
         "GS_ALERT_EMAIL_RECIPIENT", "GS_EMAIL_TO",
         "GS_ALERT_EMAIL_TOS", "GS_SMTP_RECIPIENT",
-        "GS_MAIL_TO", "GS_ALERT_RECIPIENT_EMAIL"),
+        "GS_MAIL_TO", "GS_ALERT_RECIPIENT_EMAIL",
+        "GS_ALERT_EMAIL", "GS_RECIPIENT_EMAIL",
+        "GS_EMAIL_RECIPIENT", "GS_DESTINATION_EMAIL",
+        "GS_EMAIL_DESTINATION", "GS_MAIL_RECIPIENT",
+        "GS_SMTP_TO"),
     "GS_ALERT_OUTBOX": (
         "GS_ALERT_OUTBOX_DIR", "GS_ALERT_OUTBOX_PATH",
-        "GS_OUTBOX", "GS_OUTBOX_DIR", "GS_TELEGRAM_OUTBOX"),
+        "GS_OUTBOX", "GS_OUTBOX_DIR", "GS_TELEGRAM_OUTBOX",
+        "GS_ALERTS_OUTBOX", "GS_OUTBOX_PATH",
+        "GS_TELEGRAM_OUTBOX_DIR", "GS_ALERT_OUTBOX_DIRECTORY"),
 }
 
-#: Owner-user spellings (config10b): judged against the
-#: sender chat semantically — the mirror named here, or a
-#: second positive owner beside a DM chat, countermands.
-_OWNER_SYNONYMS = (
+#: Owner-user spellings (config10b, plain-English config11b):
+#: judged against the sender chat semantically — the mirror
+#: named here, or a second positive owner beside a DM chat,
+#: countermands.
+_BASE_OWNER_SYNONYMS = (
     "GS_TELEGRAM_OWNER_ID", "GS_OWNER_ID",
     "GS_TELEGRAM_OWNER_USER_ID", "GS_OWNER_USER_ID",
-    "GS_TELEGRAM_USER_ID")
+    "GS_TELEGRAM_USER_ID",
+    "GS_TELEGRAM_OWNER", "GS_OWNER", "GS_TELEGRAM_ADMIN_ID",
+    "GS_ADMIN_ID", "GS_TELEGRAM_MASTER_ID",
+    "GS_TELEGRAM_OPERATOR_ID", "GS_TELEGRAM_CONTROLLER_ID",
+    "GS_TELEGRAM_USER", "GS_TELEGRAM_ADMIN")
 
-#: Mirror-recipient spellings (config10b): judged against
+#: Mirror-recipient spellings (config10b/11b): judged against
 #: the effective extra recipients semantically.
-_MIRROR_SYNONYMS = (
+_BASE_MIRROR_SYNONYMS = (
     "GS_TELEGRAM_MIRROR_ID", "GS_MIRROR_ID",
     "GS_TELEGRAM_MIRROR_CHAT_ID", "GS_MIRROR_CHAT_ID",
-    "GS_TELEGRAM_MIRROR_RECIPIENT_ID")
+    "GS_TELEGRAM_MIRROR_RECIPIENT_ID",
+    "GS_TELEGRAM_MIRROR", "GS_MIRROR", "GS_TELEGRAM_COPY_TO",
+    "GS_TELEGRAM_CC", "GS_TELEGRAM_SECONDARY_CHAT_ID",
+    "GS_TELEGRAM_BACKUP_CHAT_ID",
+    "GS_TELEGRAM_MIRROR_RECIPIENT", "GS_MIRROR_RECIPIENT_ID")
+
+#: config11b wrapper/nested spellings another loader reads as
+#: the SAME var: unprefixed standard names (TELEGRAM_BOT_TOKEN,
+#: SMTP_HOST, OWNER_ID), the GOLDENSWING_ wrapper prefix,
+#: nested-delimiter forms (GS__TELEGRAM__BOT__TOKEN,
+#: GS_TELEGRAM__BOT_TOKEN — pydantic-style nesting), dot/hyphen
+#: separators, and docker-secret _FILE/_PATH credential
+#: spellings.  Each is a readable second authority beside the
+#: canonical var, so the synonym doctrine covers them all;
+#: agreeing/blank wrappers stay live.  Bare generic names a
+#: rest-of-name would make (OUTBOX, CHAT_ID, USER_ID) are NOT
+#: claimed — only rests that still name the service/slot.
+_UNPREFIXED_OK = (
+    "TELEGRAM_", "SMTP_", "ALERT_", "EMAIL_", "MAIL_",
+    "OWNER", "MIRROR", "BOT_", "SIGNAL_")
+
+
+def _wrapper_variants(name: str) -> tuple:
+    rest = name.removeprefix("GS_")
+    out = [name, "GOLDENSWING_" + rest,
+           "GS__" + rest.replace("_", "__"),
+           "GS_" + rest.replace("_", "__"),
+           name.replace("_", "."), name.replace("_", "-")]
+    if rest.startswith(_UNPREFIXED_OK):
+        out += [rest, rest.replace("_", "."),
+                rest.replace("_", "-")]
+    # Single-boundary nested dress: GS_TELEGRAM__BOT_TOKEN,
+    # GS_TELEGRAM_BOT__TOKEN (one delimiter doubled).
+    out += [name[:i] + "__" + name[i + 1:]
+            for i, c in enumerate(name) if c == "_"]
+    if name.endswith(("_TOKEN", "_PASSWORD", "_SECRET",
+                      "_KEY", "_CREDENTIAL", "_CREDENTIALS")):
+        # A secret-file var names a different credential
+        # source than the inline canonical value.
+        out += [name + "_FILE", name + "_PATH",
+                "GOLDENSWING_" + rest + "_FILE"]
+        if rest.startswith(_UNPREFIXED_OK):
+            out += [rest + "_FILE", rest + "_PATH"]
+    return tuple(dict.fromkeys(out))
+
+
+def _expand_names(names, exclude=()) -> tuple:
+    out = []
+    for name in names:
+        for variant in _wrapper_variants(name):
+            if variant not in exclude and variant not in out:
+                out.append(variant)
+    return tuple(out)
+
+
+_ENV_SYNONYMS = {
+    canon: _expand_names((canon,) + synonyms, exclude=(canon,))
+    for canon, synonyms in _BASE_ENV_SYNONYMS.items()}
+_OWNER_SYNONYMS = _expand_names(_BASE_OWNER_SYNONYMS)
+_MIRROR_SYNONYMS = _expand_names(_BASE_MIRROR_SYNONYMS)
 
 _MIRROR_ID = "8858363750"
 
@@ -203,6 +313,27 @@ def _key_kind(key, name: str):
     elif type(key) is bytes and len(key) == len(name) \
             and key.isascii() \
             and key.upper() == name.encode("ascii"):
+        return "dressed"
+    return None
+
+
+def _named_kind(key, names: frozenset, max_len: int):
+    """``"exact"`` / ``"dressed"`` / None for a key naming any
+    of ``names`` (config11b: the expanded synonym/wrapper set
+    is one set lookup, length judged before any copy)."""
+    if type(key) is str:
+        if len(key) <= max_len and key.isascii() \
+                and key.upper() in names:
+            return "exact"
+    elif isinstance(key, str):
+        if str.__len__(key) <= max_len:
+            stored = exact_str(key)
+            if stored is not None and stored.isascii() \
+                    and stored.upper() in names:
+                return "dressed"
+    elif type(key) is bytes and len(key) <= max_len \
+            and key.isascii() \
+            and key.upper().decode("ascii") in names:
         return "dressed"
     return None
 
@@ -295,12 +426,15 @@ def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
     (``_ENV_SYNONYMS``) with a non-blank value countermanding
     the canonical var — or standing alone — is the same
     ambiguity in readable English; agreeing/blank synonyms
-    stay live."""
+    stay live.  config11b: plain-English vocab and
+    wrapper/nested/unprefixed spellings are the same
+    readable second authority."""
     rows = _stored_env() if snapshot is _SNAPSHOT_UNSET \
         else snapshot
     if rows is None:
         return None, True, False   # unreadable: fail closed
-    synonyms = _ENV_SYNONYMS.get(name, ())
+    synonyms = frozenset(_ENV_SYNONYMS.get(name, ()))
+    max_len = max((len(n) for n in synonyms), default=0)
     values = []
     synonym_values = []
     dressed = False
@@ -312,15 +446,12 @@ def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
         if kind == "dressed":
             dressed = True
             continue
-        for synonym in synonyms:
-            kind = _key_kind(key, synonym)
-            if kind == "exact":
-                if not _blank_env_value(val):
-                    synonym_values.append(val)
-                break
-            if kind == "dressed":
-                dressed = True
-                break
+        kind = _named_kind(key, synonyms, max_len)
+        if kind == "exact":
+            if not _blank_env_value(val):
+                synonym_values.append(val)
+        elif kind == "dressed":
+            dressed = True
     if dressed:
         return None, True, True
     if synonym_values and (not values or any(
@@ -341,19 +472,211 @@ def _env_named_values(snapshot, names):
     the path it always had)."""
     if snapshot is None:
         return [], False
+    name_set = frozenset(names)
+    max_len = max((len(n) for n in name_set), default=0)
     values = []
     dressed = False
     for key, val in snapshot.items():
-        for name in names:
-            kind = _key_kind(key, name)
-            if kind == "exact":
-                if not _blank_env_value(val):
-                    values.append(val)
-                break
-            if kind == "dressed":
-                dressed = True
-                break
+        kind = _named_kind(key, name_set, max_len)
+        if kind == "exact":
+            if not _blank_env_value(val):
+                values.append(val)
+        elif kind == "dressed":
+            dressed = True
     return values, dressed
+
+
+_HUGE_ID_CLAIM = "\0huge-id-claim"
+_PCT_ENTITY_RE = re.compile(
+    r"%(?:[0-9a-fA-F]{2})|&#(?:x[0-9a-fA-F]+|\d+);")
+
+
+def _decode_id_dress(text: str) -> str:
+    """Percent/entity dress decoded, bounded rounds (config11b:
+    triple-encoded mirror in an owner slot is still the
+    mirror to any reader who decodes it)."""
+    for _round in range(4):
+        if "%" not in text and "&#" not in text:
+            break
+        def _sub(match):
+            token = match.group(0)
+            try:
+                code = int(token[1:], 16) if token[0] == "%" \
+                    else int(token[3:-1], 16) \
+                    if token[2] in "xX" else int(token[2:-1], 10)
+            except ValueError:
+                return token
+            return chr(code) if code < 128 else token
+        decoded = _PCT_ENTITY_RE.sub(_sub, text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _loose_id_text(text: str, depth: int) -> set:
+    text = _decode_id_dress(text.strip())
+    # Unwrap quoting/bracketing and a label prefix, bounded.
+    for _ in range(4):
+        stripped = text.strip()
+        if len(stripped) >= 2 and (
+                (stripped[0], stripped[-1]) in (
+                    ('"', '"'), ("'", "'"), ("[", "]"),
+                    ("(", ")"), ("{", "}"))):
+            text = stripped[1:-1]
+            continue
+        labelled = re.match(
+            r"(?:id|chat_id|owner_id|user_id|telegram|owner"
+            r"|admin|mirror|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+)"
+            r"\s*[:=]\s*([+\-0-9].*)$",
+            stripped, re.DOTALL | re.IGNORECASE)
+        if labelled:
+            text = labelled.group(1)
+            continue
+        text = stripped
+        break
+    text = unicodedata.normalize("NFKC", text.strip())
+    text = "".join(
+        str(unicodedata.digit(c))
+        if not c.isascii() and unicodedata.digit(c, None)
+        is not None else c for c in text)
+    canon = _canon_id_text(text)
+    if canon is not None:
+        return {canon}
+    if depth < 3:
+        # Hex / base64 dress of a digit id.
+        decoded = None
+        if len(text) >= 6 and len(text) % 2 == 0 and all(
+                c in "0123456789abcdefABCDEF" for c in text):
+            try:
+                decoded = bytes.fromhex(text).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                decoded = None
+        elif len(text) >= 8 and len(text) % 4 == 0 and re.fullmatch(
+                r"[A-Za-z0-9+/=_-]+", text):
+            try:
+                decoded = base64.b64decode(
+                    text, altchars=b"-_", validate=False,
+                ).decode("ascii")
+            except (ValueError, binascii.Error,
+                    UnicodeDecodeError):
+                decoded = None
+        if decoded is not None and decoded != text and all(
+                c.isdigit() or c in "+- " for c in decoded):
+            return _loose_id_text(decoded, depth + 1)
+    # Float dress: 8858363750.0 / 8.85836375e9 name the id;
+    # a non-integral decimal names nobody.
+    if re.fullmatch(r"[+-]?\d+\.\d+(?:[eE][+-]?\d+)?"
+                    r"|[+-]?\d+[eE][+-]?\d+", text):
+        try:
+            number = Decimal(text)
+        except InvalidOperation:
+            return set()
+        if number.is_finite() and number.adjusted() < 19 \
+                and number == number.to_integral_value():
+            exact = int(number)
+            return {str(exact)} if exact else set()
+        return set()
+    # Separator-threaded digits: 8858 363750 / 8858.363.750 /
+    # 8858_363_750 / +0 8858-363-750.
+    sign = ""
+    body = text
+    if body[:1] in ("+", "-"):
+        sign, body = body[0], body[1:]
+    digits = re.sub(r"[\s._,-]+", "", body)
+    if digits and all("0" <= c <= "9" for c in digits):
+        canon = _canon_id_text(sign + digits)
+        if canon is not None:
+            return {canon}
+        if len(digits.lstrip("0")) > 19:
+            return {_HUGE_ID_CLAIM}
+    return set()
+
+
+def _loose_id_values(value, depth: int = 0) -> set:
+    """Every telegram id a value READABLY names, respellings
+    and type dress included (config11b) — for countermand
+    judgment only, never for arming: a spaced/unicode-digit/
+    entity/percent/hex/base64/float/bytes/nested mirror in
+    an owner slot read as junk and was ignored beside a LIVE
+    sender.  Genuine junk (a username, prose) names nobody."""
+    if isinstance(value, bool) or value is None or depth > 4:
+        return set()
+    if isinstance(value, int):
+        if int.bit_length(value) > 64:
+            return {_HUGE_ID_CLAIM}
+        exact = int.__int__(value)
+        return {str(exact)} if exact else set()
+    if isinstance(value, float):
+        exact = float.__float__(value)
+        if math.isfinite(exact) and exact == int(exact) \
+                and abs(exact) < 10 ** 19 and exact:
+            return {str(int(exact))}
+        return set()
+    if isinstance(value, (Decimal, Fraction)):
+        # Stored ratio, never a subclass __int__ claim; finite
+        # and magnitude judged before any int conversion.
+        if isinstance(value, Decimal) \
+                and not Decimal.is_finite(value):
+            return set()
+        ratio = Decimal.as_integer_ratio(value) \
+            if isinstance(value, Decimal) \
+            else Fraction.as_integer_ratio(value)
+        if ratio[1] == 1 and ratio[0] \
+                and abs(ratio[0]) < 10 ** 19:
+            return {str(ratio[0])}
+        return set()
+    if isinstance(value, (bytes, bytearray)):
+        size = bytes.__len__(value) \
+            if isinstance(value, bytes) \
+            else bytearray.__len__(value)
+        raw = bytes(value[:4096]) if size <= 4096 else None
+        if raw is None:
+            return {_HUGE_ID_CLAIM} if all(
+                48 <= b <= 57 for b in bytes(value[:64])) \
+                else set()
+        try:
+            return _loose_id_text(raw.decode("ascii"), depth)
+        except UnicodeDecodeError:
+            return set()
+    if isinstance(value, str):
+        text = exact_str(value)
+        if text is None:
+            return set()
+        if len(text) > 4096:
+            head = text.strip()[:64]
+            return {_HUGE_ID_CLAIM} if head and all(
+                c.isdigit() or c in "+- " for c in head) \
+                else set()
+        return _loose_id_text(text, depth)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        if isinstance(value, list):
+            items = list.__getitem__(value, slice(None, 65))
+        elif isinstance(value, tuple):
+            items = list(tuple.__getitem__(
+                value, slice(None, 65)))
+        else:
+            size = set.__len__(value) \
+                if isinstance(value, set) \
+                else frozenset.__len__(value)
+            if size > 64:
+                return {_HUGE_ID_CLAIM}
+            items = list(value)
+        if len(items) > 64:
+            return {_HUGE_ID_CLAIM}
+        out = set()
+        for item in items:
+            out |= _loose_id_values(item, depth + 1)
+        return out
+    if isinstance(value, dict):
+        if dict.__len__(value) > 64:
+            return {_HUGE_ID_CLAIM}
+        out = set()
+        for key, item in dict.items(value):
+            out |= _loose_id_values(key, depth + 1)
+            out |= _loose_id_values(item, depth + 1)
+        return out
+    return set()
 
 
 def _owner_synonym_countermand(snapshot, chat_id) -> bool:
@@ -362,19 +685,21 @@ def _owner_synonym_countermand(snapshot, chat_id) -> bool:
     command authority while the sender treats it as
     receive-only.  Group chat + one distinct positive owner
     user is honest; junk owner spellings name nobody (the
-    runner gate already reads them unset)."""
+    runner gate already reads them unset).  config11b: the
+    claim is judged on every id the value readably names
+    (``_loose_id_values``) — respelled/type-dressed mirror
+    spellings countermand exactly like the canonical one."""
     values, dressed = _env_named_values(
         snapshot, _OWNER_SYNONYMS)
     if dressed:
         return True
     owners = set()
     for value in values:
-        canon = _canon_id_text(value)
-        if canon is None or canon.startswith("-"):
-            continue
-        if canon == _MIRROR_ID:
-            return True
-        owners.add(canon)
+        for canon in _loose_id_values(value):
+            if canon == _HUGE_ID_CLAIM or canon == _MIRROR_ID:
+                return True
+            if not canon.startswith("-"):
+                owners.add(canon)
     if len(owners) > 1:
         return True
     chat = _canon_id_text(chat_id)
@@ -417,12 +742,25 @@ _STRONG_LABEL = (
     r"(?:access[\s_-]?token|api[\s_-]?(?:key|token|secret)"
     r"|secret[\s_-]?key|private[\s_-]?(?:key|token)"
     r"|session[_-]?(?:id|token|key)"
-    r"|seed[\s_-]?phrase|recovery[\s_-]?phrase"
-    r"|auth[\s_-]?code|passkey|mnemonic|passphrase"
+    # config11b: seed/pin/recovery vocabulary — compound
+    # code/phrase/words labels are strong, bare seed/pin/
+    # recovery/key ride _MID_LABEL below.
+    r"|(?:seed|recovery|backup|verification|verify|security"
+    r"|login|one[\s_-]?time|otp|totp|auth|access|private"
+    r"|secret)[\s_-]?(?:code|phrase|words)"
+    r"|wallet[\s_-]?seed|api[\s_-]?credential"
+    r"|session[\s_-]?cookie|passkey|mnemonic|passphrase"
     r"|passcode|password|passwd|credentials?|cookie"
     r"|token|secret|otp|totp|iban|cvv"
     r"|p[@a4]ssw[o0]rd|p[@a4]sswd|s[e3]cr[e3]t"
     r"|t[o0]k[e3]n|c[o0]{2}kie)")
+#: Bare seed/pin/recovery/key/ssn/2fa vocabulary (config11b):
+#: ``seed=``/``pin is``/``recovery:`` redact, honest prose
+#: ("recovery rally", "key level", "pin the message") does
+#: not — a ``:``/``=``/``is`` separator is required.
+_MID_LABEL = (
+    r"(?:seed|pin|recovery|key|ssn|2fa|mfa|cert|private"
+    r"|signing|refresh|access)")
 _WEAK_LABEL = (
     r"(?:session[\s_-]?(?:id|token|key)|session|sid|jwt"
     r"|authorization|auth|pwd|pass"
@@ -431,6 +769,11 @@ _SECRET_SHAPE_RE = re.compile(
     r"(?:[A-Za-z0-9]+[._-])*" + _STRONG_LABEL
     + r"s?(?:[._-][A-Za-z0-9]+)*"
     r"\s*(?:[:=]|=>|->|\bis\b|\s)\s*"
+    r"(?:(?:Bearer|Basic|Digest)\s+)?"
+    r"(?:\"[^\"]*\"|'[^']*'|\S+)"
+    r"|(?:[A-Za-z0-9]+[._-])*" + _MID_LABEL
+    + r"s?(?:[._-][A-Za-z0-9]+)*"
+    r"\s*(?:[:=]|=>|->|\bis\b)\s*"
     r"(?:(?:Bearer|Basic|Digest)\s+)?"
     r"(?:\"[^\"]*\"|'[^']*'|\S+)"
     r"|(?:[A-Za-z0-9]+[._-])*" + _WEAK_LABEL
@@ -462,6 +805,13 @@ _SECRET_SHAPE_TRIGGERS = (
     "s3ss", "phrase", "uth", "pass", "ssw", "credential", "mnem",
     "kie", "otp", "totp", "iban", "cvv", "sid", "jwt",
     "pwd", "bearer", "basic", "digest", "ghp_", "gho_",
+    # config11b mid/compound labels (pin only in assignment
+    # dress, so "shipping"/"pinned" prose keeps the fast path).
+    "seed", "recovery", "backup", "verif", "security",
+    "login", "ssn", "2fa", "mfa", "cert", "signing",
+    "refresh", "access", "wallet", "one_time", "one-time",
+    "onetime", "time_code", "pin=", "pin:", "pin =",
+    "pin :", "pin is", "pin=>", "pin->",
     "ghu_", "ghs_", "ghr_", "github_pat_", "sk-", "xox",
     "akia", "key")
 _DIGIT_COLON_RE = re.compile(r"\d{5,}:")

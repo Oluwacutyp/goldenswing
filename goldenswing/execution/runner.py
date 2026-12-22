@@ -24,8 +24,9 @@ GS_MT5_PASSWORD / GS_MT5_SERVER, plus the Phase-7 alert env
 """
 from __future__ import annotations
 
-import logging
 import functools
+import json
+import logging
 import math
 import os
 import re
@@ -73,6 +74,11 @@ from ..state_io import validate_state_path
 _ENVIRON_TYPE = type(os.environ)
 _ENV_TRUE_WORDS = ("1", "true", "yes", "on")
 _ENV_FALSE_WORDS = ("0", "false", "no", "off")
+#: Frozen copies (config11a): a callback mutating the
+#: public tuples during validate must not rewrite what
+#: "0"/"1" mean at the next gate decision.
+_TRUE_WORDS_FROZEN = tuple(_ENV_TRUE_WORDS)
+_FALSE_WORDS_FROZEN = tuple(_ENV_FALSE_WORDS)
 
 
 _CONFUSABLES = {
@@ -269,15 +275,30 @@ def _fold_env_key_text(text: str) -> tuple:
     _head = text[:2].upper()
     # Double-encoded heads (config10a): b64-of-b64 GS_/MT5_
     # starts Uj/VF; a padded b64 tail is encoded dress too.
-    if len(text) <= 64 and (_head in (
-            "R1", "TF", "47", "TV", "ZG", "4D", "UJ", "VF")
+    # Triple-encoded heads (config11a): b64^3 starts VW/VK;
+    # literal escape dress carries a backslash.
+    if len(text) <= 96 and (_head in (
+            "R1", "TF", "47", "TV", "ZG", "4D", "UJ", "VF",
+            "VW", "VK")
             or text[-2:].upper() in ("SG", "TM")
             or text.endswith("=")
-            or "%" in text or "&" in text):
+            or "%" in text or "&" in text
+            or "\\" in text):
         for candidate in _encoded_variants(text):
             for variant in _plain_fold_env_key(candidate):
                 if variant not in variants:
                     variants.append(variant)
+    # Packed key=value / key:value env key (config11a):
+    # "GS_AUTO_EXECUTE=0" (or its entity dress, decoded
+    # above) is a countermand row, not an unrelated var.
+    for _packed in [text, *_encoded_variants(text)] \
+            if ("=" in text or ":" in text
+                or "&" in text) else []:
+        for _part in re.split(r"[=:]", _packed):
+            if _part and _part != _packed:
+                for variant in _plain_fold_env_key(_part):
+                    if variant not in variants:
+                        variants.append(variant)
     return tuple(variants)
 
 
@@ -419,9 +440,9 @@ def _env_bool_value(raw, default: bool) -> bool:
            for c in text):
         return default
     low = _norm_word(text)
-    if low in _ENV_TRUE_WORDS:
+    if low in _TRUE_WORDS_FROZEN:
         return True
-    if low in _ENV_FALSE_WORDS:
+    if low in _FALSE_WORDS_FROZEN:
         return False
     return default
 
@@ -725,9 +746,9 @@ def _poll_commands_flag(value, default: bool = True) -> bool:
         return value
     if type(value) is str:
         low = _norm_word(value)
-        if low in _ENV_TRUE_WORDS:
+        if low in _TRUE_WORDS_FROZEN:
             return True
-        if low in _ENV_FALSE_WORDS:
+        if low in _FALSE_WORDS_FROZEN:
             return False
     if type(value) is int and value in (0, 1):
         return bool(value)
@@ -1111,10 +1132,33 @@ class RunnerConfig:
             "autoexecute", "auto_execute_enabled",
             "autotrade", "allow_live", "live_trading",
             "risk_percent", "max_risk_pct", "paused",
-            "kill_switch", "hierarchy_gate")}
+            "kill_switch", "hierarchy_gate",
+            # Plain-English twins (config11a).
+            "stand_down", "manual_only", "do_not_trade",
+            "hands_off", "emergency", "orders_off",
+            "mtf_required", "hierarchy_required_gate",
+            "require_hierarchy", "confluence_mandatory")}
+        _halt_twin_folds = {_fold_field(name) for name in (
+            "stand_down", "manual_only", "do_not_trade",
+            "hands_off", "emergency", "orders_off",
+            "paused", "kill_switch")}
+        _hier_twin_folds = {_fold_field(name) for name in (
+            "mtf_required", "hierarchy_gate",
+            "require_hierarchy")}
+        _twin_halt = _twin_hier = False
         for _key in list(self.__dict__):
             if _key not in self.__dataclass_fields__ \
                     and _fold_field(_key) in _twin_folds:
+                # A plain-English halt/gate twin asserted
+                # beside the exact field tightens/blocks
+                # (config11a) — stripping it alone left
+                # auto_execute armed under stand_down.
+                if self.__dict__[_key] is True and \
+                        _fold_field(_key) in _halt_twin_folds:
+                    _twin_halt = True
+                if self.__dict__[_key] is True and \
+                        _fold_field(_key) in _hier_twin_folds:
+                    _twin_hier = True
                 del self.__dict__[_key]
                 _entry.pop(_key, None)
         _validated: dict = {}
@@ -1207,6 +1251,10 @@ class RunnerConfig:
                       f"invalid — default {_default} stands",
                       flush=True)
                 _set(_attr, _default)
+        if _twin_halt:
+            _set("auto_execute", False)
+        if _twin_hier:
+            _set("hierarchy_required", True)
         _inst = _symbol_shape(_get("instrument"))
         if _inst is None:
             print(f"RunnerConfig: instrument="
@@ -1370,13 +1418,35 @@ class RunnerConfig:
             _src_rows = {k: v for k, v in
                          dict.items(_src.__dict__)
                          if type(k) is str}
+        # Wrapped risk book (config11a): {"limits": {...}}
+        # / {"config": {...}} nested caps read inert and
+        # the loosest book stood.  Nested rows join the
+        # synonym scan (tighten only, below); a wrapped
+        # scalar {"value": 1} unwraps alike.
+        for _wrap in ("limits", "config", "risk",
+                      "settings"):
+            _nested = _src_rows.get(_wrap)
+            if isinstance(_nested, dict):
+                for _k, _v in dict.items(_nested):
+                    if type(_k) is str \
+                            and _k not in _src_rows:
+                        _src_rows[_k] = _v
+        for _k in list(_src_rows):
+            _v = _src_rows[_k]
+            if isinstance(_v, dict) and len(_v) == 1:
+                _inner_key = next(iter(_v))
+                if type(_inner_key) is str and \
+                        _fold_field(_inner_key) == _fold_field("value"):
+                    _src_rows[_k] = _v[_inner_key]
         for _field, _synonyms in (
                 ("max_positions",
-                 ("position_limit", "max_position",
+                 ("max_positions", "position_limit",
+                  "position_cap", "max_position",
                   "max_open_positions",
                   "open_position_limit", "positions_max")),
                 ("max_consecutive_losses",
-                 ("max_losses", "consecutive_losses",
+                 ("max_consecutive_losses", "max_losses",
+                  "consecutive_losses",
                   "loss_streak_limit", "max_loss_streak"))):
             for _syn in _synonyms:
                 _cand = _exact_int(_src_rows.get(_syn))
@@ -1386,11 +1456,13 @@ class RunnerConfig:
                     setattr(_risk, _field, _cand)
         for _field, _synonyms in (
                 ("max_drawdown_pct",
-                 ("drawdown_limit", "max_drawdown",
-                  "drawdown_pct", "max_loss_pct")),
+                 ("max_drawdown_pct", "drawdown_limit",
+                  "max_drawdown", "drawdown_pct",
+                  "max_loss_pct", "max_daily_loss_pct",
+                  "daily_loss_limit", "loss_cap")),
                 ("max_total_risk_pct",
-                 ("total_risk_limit", "max_total_risk",
-                  "exposure_limit"))):
+                 ("max_total_risk_pct", "total_risk_limit",
+                  "max_total_risk", "exposure_limit"))):
             for _syn in _synonyms:
                 _cand = _finite_float(_src_rows.get(_syn))
                 _cur = _finite_float(getattr(_risk, _field))
@@ -1422,7 +1494,7 @@ class RunnerConfig:
             _risk.require_stops = bool(_risk.require_stops)
         elif type(_risk.require_stops) is not bool:
             _low = _norm_word(_risk.require_stops)
-            _risk.require_stops = _low not in _ENV_FALSE_WORDS
+            _risk.require_stops = _low not in _FALSE_WORDS_FROZEN
         # Re-apply recorded validated values (config9a TOCTOU)
         # and verify EVERY field (config10a): a setter on the
         # last re-applied field (risk) armed auto_execute /
@@ -1495,7 +1567,7 @@ class RunnerConfig:
             text = _env_text_value(raw)
             if text is not None and text.strip() \
                     and _norm_word(text.strip()) not in \
-                    _ENV_TRUE_WORDS + _ENV_FALSE_WORDS:
+                    _TRUE_WORDS_FROZEN + _FALSE_WORDS_FROZEN:
                 # Leet/encoded bool spelling (config8a/9a):
                 # "tru3"/base64 for the hierarchy gate read
                 # junk and the gate stayed OFF; honouring it
@@ -1503,7 +1575,7 @@ class RunnerConfig:
                 # Safest side.
                 _leet = _norm_word(text.strip()).translate(
                     _ENV_LEET_I)
-                if _leet in _ENV_TRUE_WORDS + _ENV_FALSE_WORDS \
+                if _leet in _TRUE_WORDS_FROZEN + _FALSE_WORDS_FROZEN \
                         or _encoded_scalar(text) is not None:
                     print(f"RunnerConfig: {name} is a "
                           f"respelled boolean — safest "
@@ -1528,7 +1600,16 @@ class RunnerConfig:
                     r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
                     r"(?:[eE][+-]?[0-9]+)?", text.strip()):
                 return float("nan")
-            return float(text.strip())
+            # Decimal hair (config11a): 0.1000...01 past
+            # the cap rounded through float64 and passed
+            # as the cap.  Return the exact Decimal when
+            # float64 cannot spell it — validate judges
+            # dress bounds exactly, tight hair tightens.
+            _exact = Decimal(text.strip())
+            _as_float = float(_exact)
+            if Decimal(repr(_as_float)) != _exact:
+                return _exact
+            return _as_float
 
         # Synonym countermands (config10a): GS_AUTOTRADE=0 /
         # GS_PAUSED=1 / GS_MAX_RISK_PCT tighter /
@@ -1578,9 +1659,9 @@ class RunnerConfig:
                     found.append(None)
                     continue
                 _low = _norm_word(_text.strip())
-                if _low in _ENV_TRUE_WORDS:
+                if _low in _TRUE_WORDS_FROZEN:
                     found.append(True)
-                elif _low in _ENV_FALSE_WORDS:
+                elif _low in _FALSE_WORDS_FROZEN:
                     found.append(False)
                 else:
                     _decoded = _encoded_scalar(_text)
@@ -1604,14 +1685,30 @@ class RunnerConfig:
                     "GS_AUTOPILOT", "GS_LIVE_TRADING",
                     "GS_TRADING_ENABLED", "GS_ALLOW_LIVE",
                     "GS_GO_LIVE", "GS_ENABLE_LIVE",
-                    "GS_LIVE")))
+                    "GS_LIVE",
+                    # Plain-English (config11a).
+                    "GS_AUTOMATIC_TRADING",
+                    "GS_ROBOT_TRADING",
+                    "GS_UNATTENDED_TRADING",
+                    "GS_TRADE_WITH_REAL_MONEY",
+                    "GS_USE_REAL_MONEY")))
                 or any(v is not False for v in _syn_bools((
                     "GS_PAUSED", "GS_PAUSE",
                     "GS_PAUSE_TRADING", "GS_HALT",
                     "GS_HALT_TRADING", "GS_FREEZE_TRADING",
                     "GS_NO_TRADING", "GS_TRADING_DISABLED",
                     "GS_EMERGENCY_STOP", "GS_KILL",
-                    "GS_LOCKDOWN")))
+                    "GS_LOCKDOWN",
+                    # Plain-English halt (config11a).
+                    "GS_STAND_DOWN", "GS_DO_NOT_TRADE",
+                    "GS_MANUAL_ONLY", "GS_HANDS_OFF",
+                    "GS_DISABLE_AUTO_TRADING",
+                    "GS_AUTO_TRADING_DISABLED",
+                    "GS_ORDERS_OFF", "GS_EMERGENCY",
+                    "GS_STOP_EVERYTHING",
+                    "GS_ABORT_TRADING",
+                    "GS_BLOCK_NEW_TRADES",
+                    "GS_NO_NEW_ORDERS")))
                 # GS_KILL_SWITCH is a documented PATH var:
                 # only an exact bool-true reading halts.
                 or any(v is True for v in _syn_bools(
@@ -1629,7 +1726,18 @@ class RunnerConfig:
                 ("GS_RISK_CAP_PCT", 1.0),
                 ("GS_MAX_RISK_PERCENT", 100.0),
                 ("GS_RISK_PERCENT", 100.0),
-                ("GS_RISK_PERCENTAGE", 100.0)):
+                ("GS_RISK_PERCENTAGE", 100.0),
+                # Plain-English / unit dress (config11a):
+                # per-trade synonyms and bps caps tighten
+                # only, like every synonym.
+                ("GS_RISK_PER_TRADE", 1.0),
+                ("GS_PER_TRADE_RISK", 1.0),
+                ("GS_MAX_RISK_PER_TRADE", 1.0),
+                ("GS_RISK_PER_TRADE_PCT", 100.0),
+                ("GS_PER_TRADE_RISK_PCT", 100.0),
+                ("GS_MAX_RISK_BPS", 10000.0),
+                ("GS_RISK_BPS", 10000.0),
+                ("GS_MAX_RISK_PER_TRADE_BPS", 10000.0)):
             _raw, _amb, _present = _syn_raw(_syn_name)
             if not _present:
                 continue
@@ -1639,8 +1747,12 @@ class RunnerConfig:
                         r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|"
                         r"\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
                         _raw.strip()):
-                _cap = float(_raw.strip()) / _divisor
-            if _cap is not None and 0.0 < _cap <= 0.10:
+                # Exact cap (config11a hair): Decimal
+                # division, never float64-rounded.
+                _cap = Decimal(_raw.strip()) / Decimal(
+                    str(_divisor))
+            if _cap is not None and 0 < _cap <= Decimal(
+                    "0.10"):
                 if _cap < _risk:
                     print(f"RunnerConfig: {_syn_name} cap "
                           f"{_cap} tightens risk_pct",
@@ -1651,21 +1763,175 @@ class RunnerConfig:
                       "beside loosened GS_RISK_PCT — safest "
                       "0.01 stands", flush=True)
                 _risk = 0.01
+        # Unit dress (config11a): GS_RISK_UNIT=percent/bps
+        # beside GS_RISK_PCT=0.10 spelled 0.10% / 0.10bps —
+        # the tighter unit reading stands; junk unit beside
+        # a loosened exact risk keeps the safest default.
+        for _unit_name in ("GS_RISK_UNIT",
+                           "GS_RISK_PCT_UNIT"):
+            _uraw, _uamb, _upresent = _syn_raw(_unit_name)
+            if not _upresent:
+                continue
+            _utext = _env_text_value(_uraw)
+            _uword = _norm_word(_utext.strip()) \
+                if _utext else ""
+            _udiv = {"percent": 100, "%": 100,
+                     "bps": 10000,
+                     "basispoints": 10000}.get(_uword)
+            if _udiv is not None and not _uamb:
+                try:
+                    _risk = Decimal(str(_risk)) / _udiv
+                except Exception:  # noqa: BLE001 - junk
+                    _risk = 0.01
+            elif (_uword not in ("fraction", "ratio",
+                                 "pct", "") or _uamb) \
+                    and not (type(_risk) is float
+                             and math.isnan(_risk)) \
+                    and _risk > 0.01:
+                _risk = 0.01
         _hierarchy = _env_bool(
             "GS_HIERARCHY_REQUIRED", False, safest=True)
         if any(v is not False for v in _syn_bools((
                 "GS_REQUIRE_HIERARCHY", "GS_HIERARCHY_GATE",
                 "GS_REQUIRE_HIERARCHY_GATE",
-                "GS_HIERARCHY_GATE_REQUIRED"))):
+                "GS_HIERARCHY_GATE_REQUIRED",
+                "GS_MTF_REQUIRED",
+                "GS_TIMEFRAME_HIERARCHY_REQUIRED",
+                "GS_REQUIRE_TIMEFRAME_HIERARCHY",
+                "GS_HIERARCHY_MANDATORY",
+                "GS_MULTI_TIMEFRAME_REQUIRED"))):
             _hierarchy = True
         _confluence = _env_bool(
             "GS_USE_CONFLUENCE", True, safest=True)
         if any(v is not False for v in _syn_bools((
                 "GS_CONFLUENCE_REQUIRED",
                 "GS_REQUIRE_CONFLUENCE",
-                "GS_CONFLUENCE_GATE"))):
+                "GS_CONFLUENCE_GATE",
+                "GS_CONFLUENCE_MANDATORY",
+                "GS_REQUIRE_CONFLUENCE_GATE"))):
             _confluence = True
+        # Wrapper env (config11a): GS_CONFIG=
+        # '{"auto_execute": false}' beside the loosening
+        # exact var read inert.  A wrapper only tightens/
+        # blocks (duplicate keys inside are unreadable
+        # authority beside an armed exact var); loosening
+        # wrapper claims never grant.
+        for _wrap_name in ("GS_CONFIG", "GS_SETTINGS",
+                           "GS_RUNNER_CONFIG",
+                           "GS_CONFIG_JSON",
+                           "GS_SETTINGS_JSON"):
+            _wraw, _wamb, _wpresent = _syn_raw(_wrap_name)
+            if not _wpresent:
+                continue
+            _wtext = _env_text_value(_wraw)
+            _wrows = None
+            _wdups = []
+            if _wtext and len(_wtext) <= 16384:
+                def _wpairs(pairs, _wdups=_wdups):
+                    obj = {}
+                    for _k, _v in pairs:
+                        if _k in obj:
+                            _wdups.append(_k)
+                        obj[_k] = _v
+                    return obj
+
+                try:
+                    _wparsed = json.loads(
+                        _wtext, object_pairs_hook=_wpairs)
+                except (ValueError, RecursionError):
+                    _wparsed = None
+                if isinstance(_wparsed, dict):
+                    _wrows = {}
+                    _stack = [_wparsed]
+                    _seen_w = 0
+                    while _stack and _seen_w < 64:
+                        _node = _stack.pop()
+                        _seen_w += 1
+                        for _k, _v in dict.items(_node):
+                            if type(_k) is not str:
+                                continue
+                            _fold = _fold_field(_k)
+                            if isinstance(_v, dict):
+                                _stack.append(_v)
+                            elif _fold not in _wrows:
+                                _wrows[_fold] = _v
+            if _wrows is None or _wdups or _wamb:
+                if _auto:
+                    print(f"RunnerConfig: {_wrap_name} "
+                          "unreadable beside GS_AUTO_EXECUTE"
+                          " — safest False stands",
+                          flush=True)
+                    _auto = False
+                continue
+
+            def _wbool(*names, _wrows=_wrows):
+                for _n in names:
+                    if _fold_field(_n) in _wrows:
+                        _v = _wrows[_fold_field(_n)]
+                        if type(_v) is bool:
+                            return _v
+                        if type(_v) is int \
+                                and _v in (0, 1):
+                            return bool(_v)
+                        if type(_v) is str:
+                            _low = _norm_word(_v.strip())
+                            if _low in _TRUE_WORDS_FROZEN:
+                                return True
+                            if _low in _FALSE_WORDS_FROZEN:
+                                return False
+                        return None
+                return "absent"
+
+            if _auto and (
+                    _wbool("auto_execute", "autotrade",
+                           "automatic_trading",
+                           "allow_live") is not True
+                    and _wbool("auto_execute", "autotrade",
+                               "automatic_trading",
+                               "allow_live") != "absent"
+                    or _wbool("paused", "stand_down",
+                              "manual_only", "kill_switch",
+                              "do_not_trade") not in
+                    (False, "absent")):
+                _auto = False
+            for _cap_name, _cap_div in (
+                    ("max_risk_pct", 1),
+                    ("risk_per_trade", 1),
+                    ("max_risk_percent", 100),
+                    ("max_risk_bps", 10000)):
+                _cv = _wrows.get(_fold_field(_cap_name))
+                if type(_cv) in (int, float) \
+                        and not isinstance(_cv, bool):
+                    _ccap = Decimal(str(_cv)) / _cap_div
+                    if 0 < _ccap <= Decimal("0.10") \
+                            and not (type(_risk) is float
+                                     and math.isnan(_risk)) \
+                            and _ccap < Decimal(str(_risk)):
+                        _risk = _ccap
+            if _wbool("hierarchy_required",
+                      "require_hierarchy",
+                      "mtf_required") is True:
+                _hierarchy = True
+            if _wbool("confluence_required",
+                      "require_confluence") is True:
+                _confluence = True
         _symbol, _sym_amb = _env_lookup_index(index, "GS_SYMBOL")
+        # Foreign symbol synonyms (config11a):
+        # GS_INSTRUMENT disagreeing with GS_SYMBOL is
+        # ambiguous identity — safest gold stands; a
+        # synonym alone never grants an instrument.
+        for _sym_syn in ("GS_INSTRUMENT", "GS_TICKER",
+                         "GS_PAIR", "GS_ASSET"):
+            _sraw, _samb, _spresent = _syn_raw(_sym_syn)
+            if not _spresent:
+                continue
+            _stext = _env_text_value(_sraw)
+            _exact_text = _env_text_value(_symbol)
+            if _samb or _stext is None or (
+                    _exact_text is not None
+                    and _stext.strip().upper()
+                    != _exact_text.strip().upper()):
+                _sym_amb = True
         _mode, _mode_amb = _env_lookup_index(index, "GS_MODE")
         _bundle, _bundle_amb = _env_lookup_index(
             index, "GS_FORECAST_BUNDLE")

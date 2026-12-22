@@ -399,60 +399,79 @@ def _env_stem(text) -> str:
 
 
 def _decoded_texts(text) -> set:
-    """Bounded decodings (config9c, mirror of
-    autostart_lib._decoded_texts): percent/entity/unicode-
+    """Bounded decodings (config9c): percent/entity/unicode-
     escape/base64/hex/rot13/reversed dress of an authority
-    name is conflict/strip evidence only, never a grant."""
-    if type(text) is not str or not text or len(text) > 256:
+    name is conflict/strip evidence only, never a grant.
+    config11c: the deterministic decoding chain (quadruple
+    entity, quintuple base64, quadruple hex) is walked
+    FIRST — the rot13/reverse/leet branching exhausted the
+    seen cap before the chain reached the plain name."""
+    if type(text) is not str or not text or len(text) > 512:
         return set()
+
+    def _deterministic(cur):
+        cands = []
+        if "%" in cur:
+            cands.append(re.sub(
+                r"%([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1), 16)), cur))
+        if "&" in cur:
+            cands.append(html.unescape(cur))
+        if "\\" in cur:
+            cands.append(re.sub(
+                r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1) or m.group(2),
+                                  16)), cur))
+        core = cur.strip("-_\"' ").split("=", 1)[0]
+        if len(core) >= 4 and len(core) % 2 == 0 \
+                and re.fullmatch(r"[0-9A-Fa-f]+", core):
+            try:
+                dec = bytes.fromhex(core).decode("ascii")
+                if dec.isprintable():
+                    cands.append(dec)
+            except Exception:  # noqa: BLE001 - not hex
+                dec = ''
+        for _b64 in {cur.strip("-_\"' "), core}:
+            if len(_b64) >= 4 and re.fullmatch(
+                    r"[A-Za-z0-9+/=_-]+", _b64) and (
+                    any(c in _b64 for c in "=+/")
+                    or (len(_b64) >= 16
+                        and "_" not in _b64
+                        and "-" not in _b64)):
+                try:
+                    dec = base64.b64decode(
+                        _b64.translate(_B64_URLSAFE)
+                        + "=" * (-len(_b64) % 4),
+                        validate=False).decode("ascii")
+                    if dec.isprintable():
+                        cands.append(dec)
+                except Exception:  # noqa: BLE001
+                    dec = ''
+        return cands
+
     seen = {text}
+    stack = [text]
+    while stack and len(seen) <= 256:
+        cur = stack.pop()
+        for cand in reversed(_deterministic(cur)):
+            if cand and len(cand) <= 512 \
+                    and cand not in seen:
+                seen.add(cand)
+                stack.append(cand)
     frontier = [text]
     for _depth in range(4):
         nxt = []
         for cur in frontier:
             cands = [cur.translate(_ROT13), cur[::-1],
-                     # Leet dress: 1 reads as i or l
-                     # (ALL0W_L1VE vs a11ow-1ive).
                      cur.translate(_LEET_I),
                      cur.translate(_LEET_L)]
-            if "%" in cur:
-                cands.append(re.sub(
-                    r"%([0-9A-Fa-f]{2})",
-                    lambda m: chr(int(m.group(1), 16)), cur))
-            if "&" in cur:
-                cands.append(html.unescape(cur))
-            if "\\" in cur:
-                cands.append(re.sub(
-                    r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
-                    lambda m: chr(int(m.group(1) or m.group(2),
-                                      16)), cur))
-            core = cur.strip("-_\"' ").split("=", 1)[0]
-            for _b64 in {cur.strip("-_\"' "), core}:
-                if len(_b64) >= 4 and re.fullmatch(
-                        r"[A-Za-z0-9+/=_-]+", _b64):
-                    try:
-                        dec = base64.b64decode(
-                            _b64.translate(_B64_URLSAFE)
-                            + "=" * (-len(_b64) % 4),
-                            validate=False).decode("ascii")
-                        if dec.isprintable():
-                            cands.append(dec)
-                    except Exception:  # noqa: BLE001
-                        dec = ''
-            if len(core) >= 4 and len(core) % 2 == 0 \
-                    and re.fullmatch(r"[0-9A-Fa-f]+", core):
-                try:
-                    dec = bytes.fromhex(core).decode("ascii")
-                    if dec.isprintable():
-                        cands.append(dec)
-                except Exception:  # noqa: BLE001 - not hex
-                    dec = ''
+            cands.extend(_deterministic(cur))
             for cand in cands:
-                if cand and len(cand) <= 256 \
+                if cand and len(cand) <= 512 \
                         and cand not in seen:
                     seen.add(cand)
                     nxt.append(cand)
-            if len(seen) > 192:
+            if len(seen) > 384:
                 return seen
         frontier = nxt
         if not frontier:
@@ -471,7 +490,7 @@ def _decoded_stems(text) -> set:
     stems = {stem for stem in
              (_env_stem(t) for t in _decoded_texts(text))
              if stem}
-    if type(text) is str and len(text) <= 256:
+    if type(text) is str and len(text) <= 512:
         if len(_DECODED_STEMS_CACHE) >= 4096:
             _DECODED_STEMS_CACHE.clear()
         _DECODED_STEMS_CACHE[text] = frozenset(stems)
@@ -544,7 +563,82 @@ _AUTHORITY_SYNONYMS = {
         ("GS_AUTOSTART_INSTALL", "GS_AUTOSTART_SELF_INSTALL"),
         ("GS_SELF_INSTALL_AUTOSTART",
          "GS_AUTOSTART_SELF_INSTALL"),
+        # Plain-English authority vocab (config11c):
+        # GS_PERMIT_LIVE / GS_ARM_LIVE / live-trading-allowed
+        # countermands were inert beside the exact grant.
+        ("GS_PERMIT_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTHORIZE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTHORIZED_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_AUTHORIZED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ARM_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_UNLOCK_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_UNLOCKED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ENABLE_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_MODE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_TRADING_ENABLE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_TRADING_LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_REAL_MONEY_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ALLOW_REAL_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_ENABLE_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_REAL_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_GO_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_PERMIT_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTHORIZE_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_PERMIT_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_AUTHORIZE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_AUTHORIZED_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_AUTHORIZED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ARM_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_UNLOCK_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_UNLOCKED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ENABLE_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_MODE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_TRADING_ENABLE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_TRADING_LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_MONEY_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_REAL_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ENABLE_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_GO_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_PERMIT_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_AUTHORIZE_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("ALLOW_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("LIVE_TRADING_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("PERMIT_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("LIVE_ENABLED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTO_EXECUTION", "GS_AUTO_EXECUTE"),
+        ("GS_AUTOMATIC_TRADING", "GS_AUTO_EXECUTE"),
+        ("GS_AUTO_TRADING", "GS_AUTO_EXECUTE"),
+        ("GS_ENABLE_AUTO_EXECUTE", "GS_AUTO_EXECUTE"),
+        ("GS_ENABLE_AUTOTRADE", "GS_AUTO_EXECUTE"),
+        ("GS_MT5_AUTO_TRADE", "GS_AUTO_EXECUTE"),
+        ("GS_MT5_AUTO_TRADING", "GS_AUTO_EXECUTE"),
+        ("GS_INSTALL_AUTOSTART", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_AUTOSTART_ENABLED", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_ENABLE_SELF_INSTALL", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_SELF_INSTALL_ENABLED", "GS_AUTOSTART_SELF_INSTALL"),
+        ("LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("ENABLE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GO_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("LIVE_MODE", "GS_MT5_ALLOW_LIVE"),
+        ("REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("ALLOW_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("TRADING_LIVE", "GS_MT5_ALLOW_LIVE"),
     )}
+
+
+_AUTHORITY_SYNONYMS_BY_LEN = tuple(sorted(
+    _AUTHORITY_SYNONYMS.items(), key=lambda kv: -len(kv[0])))
 
 
 # perf20c: compound-alias candidates bucketed by first/last
@@ -575,6 +669,16 @@ def _authority_name_for_stem(stem: str):
         return _AUTHORITY_SYNONYMS[stem]
     if not stem:
         return None
+    # Wrapper key around a synonym (config11c):
+    # config.allow_live / settings.live_allowed stem to a
+    # synonym with a wrapper prefix/suffix (or both) and
+    # were inert; a long synonym stem inside the key is
+    # still that authority name.
+    if any(marker in stem for marker in
+           ("live", "real", "auto", "autostart")):
+        for syn, name in _AUTHORITY_SYNONYMS_BY_LEN:
+            if len(syn) >= 9 and syn in stem:
+                return name
     best = None
     for pos, auth_stem, name in \
             _AUTHORITY_BY_FIRST.get(stem[0], ()):
@@ -623,9 +727,23 @@ def _is_authority_alias_key(key) -> bool:
 _SAFEST_VALUE_SYNONYMS = {
     "0": frozenset({"0", "false", "no", "off", "disabled",
                     "disable", "demo", "never", "stop",
-                    "none"}),
+                    "none",
+                    # Plain-English safest (config11c):
+                    # forbidden/paper/revoked countermands
+                    # did not beat a loose preset.
+                    "forbidden", "prohibited", "blocked",
+                    "denied", "refused", "disallowed",
+                    "paper", "halted", "suspended",
+                    "revoked", "withdrawn", "cancelled",
+                    "canceled", "inactive", "deactivated",
+                    "locked", "unarmed", "killed", "kill",
+                    "prevented", "banned", "vetoed",
+                    "rejected", "not"}),
     "1": frozenset({"1", "true", "yes", "on", "enabled",
-                    "enable"}),
+                    "enable", "permitted", "authorized",
+                    "allowed", "granted", "approved",
+                    "armed", "unlocked", "active", "live",
+                    "real", "affirmative"}),
 }
 
 
@@ -1033,6 +1151,47 @@ def _load_dotenv() -> int:
                         _hit = True
             if _hit:
                 continue
+        # Plain-English / multi-assignment dress (config11c):
+        # "allow live: false", "demo only: true", an embedded
+        # second assignment (export GS_SYMBOL=X
+        # GS_MT5_ALLOW_LIVE=0) and export=KEY=0 countermands
+        # were inert beside the exact grant.  A single exact
+        # GS_/MT5_ assignment is handled below as before; an
+        # authority name embedded after the first "=" or a
+        # plain-English authority phrase is conflict evidence
+        # (safest) or a grant in dress (never grants).
+        _plain = re.sub(r"[^a-z0-9]+", " ",
+                        line.casefold()).strip()
+        _phrases = ("allow live", "live trading",
+                    "real money", "permit live",
+                    "authorize live", "enable live",
+                    "go live", "demo only", "paper only",
+                    "arm live", "unlock live")
+        _first_key = re.match(
+            r"(?i)(?:export[ \t]+)?(?:GS|MT5)_[A-Z0-9_]+"
+            r"\s*=", line)
+        _embedded_names = set()
+        if "=" in line:
+            for _tok in re.findall(
+                    r"[A-Za-z0-9_.\-]{4,}",
+                    line.split("=", 1)[1]):
+                _embedded_names |= \
+                    _decoded_authority_names(_tok)
+        _plain_hit = not _first_key and any(
+            phrase in _plain for phrase in _phrases)
+        if _embedded_names or _plain_hit:
+            _names = _embedded_names or {"GS_MT5_ALLOW_LIVE"}
+            for _name in _names:
+                _sf = _DOTENV_AUTHORITY_SAFEST.get(_name)
+                if _sf in ("0", "1") and \
+                        _value_is_safest(line, _sf):
+                    _poison(_name,
+                            "has a plain/embedded "
+                            "countermand",
+                            twin_value=line)
+            _say("MT5 startup: .env plain/embedded authority "
+                 "line — skipped, safest stands")
+            continue
         if "=" not in line:
             # Fullwidth ＝ / respelled separator on a GS line:
             # silently dropping it hid a mis-typed key.
@@ -2273,10 +2432,17 @@ def _redact_text_secrets(line: str) -> str:
         r"((?:[_-](?:id|key|token|secret|value|hash|code))*)"
         r"(\s*[:=]\s*|\s+)(\S+)", _session_sub, line)
     line = re.sub(
-        r"(?i)(token|secret|password|passwd|pwd"
-        r"|api[-_]?key|credential|private[-_]?key"
-        r"|access[-_]?(?:key|token)|cookie|auth)"
-        r"(?:[_-](?:id|key|token|secret|value|hash|code))*"
+        r"(?i)(token|secret|password|passphrase|passkey"
+        r"|passwd|pwd|api[-_]?key|credential|private[-_]?key"
+        r"|access[-_]?(?:key|token)|cookie|auth|otp|mnemonic"
+        r"|pin|pass[-_]?code|verification|recovery|backup"
+        r"|login[-_]?code|security[-_]?code|2fa|mfa|totp|jwt"
+        r"|signing|encryption|master[-_]?key|salt|wallet"
+        r"|seed|magic[-_]?link|one[-_]?time|private|keyfile"
+        r"|keystore|account[-_]?(?:number|id)"
+        r"|mt5[-_]?account|bearer)"
+        r"(?:[_-](?:id|key|token|secret|value|hash|code"
+        r"|phrase|link|number))*"
         r"(\s*[:=]\s*|\s+)\S+", r"\1=***", line)
     line = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",
                   r"\1:***@", line)
@@ -4054,12 +4220,25 @@ _SECRET_NAME_RE = re.compile(
     r"(?i)password|passphrase|passkey|passwd|pwd|token"
     r"|secret|api[-_]?key|otp|mnemonic|credential"
     r"|private[-_]?key|access[-_]?(?:key|token)"
-    r"|session|cookie|auth")
+    r"|session|cookie|auth"
+    # Plain secret synonyms (config11c, mirror of
+    # autostart_lib).
+    r"|pin|pass[-_]?code|verification|recovery|backup"
+    r"|login[-_]?code|security[-_]?code|2fa|mfa|totp|jwt"
+    r"|signing|encryption|master[-_]?key|salt|wallet|seed"
+    r"|magic[-_]?link|one[-_]?time|private|keyfile|keystore"
+    r"|account[-_]?(?:number|id)|mt5[-_]?account|bearer")
 _SECRET_STEMS = frozenset({
     "password", "passphrase", "passkey", "passwd", "pwd",
     "token", "secret", "apikey", "otp", "mnemonic",
     "credential", "privatekey", "session", "cookie",
-    "auth", "authorization"})
+    "auth", "authorization",
+    "pin", "passcode", "verification", "recovery",
+    "backup", "logincode", "securitycode", "mfa", "totp",
+    "jwt", "signing", "encryption", "masterkey", "salt",
+    "wallet", "seed", "magiclink", "onetime", "private",
+    "keyfile", "keystore", "accountnumber", "mt5account",
+    "bearer"})
 
 
 def _is_secret_name(name: str) -> bool:
@@ -5901,9 +6080,15 @@ def _argv_guard(parser, argv) -> None:
                 continue
             if flag not in _FLAG_DESTS \
                     and flag not in _bool_flags:
+                # A secret spelled as the flag NAME
+                # (--<secret>) echoed verbatim (config11c);
+                # only a plain lowercase flag word is named.
+                _shown = flag if re.fullmatch(
+                    r"[a-z]+(?:-[a-z]+)*", flag) \
+                    and len(flag) <= 32 else "(redacted)"
                 parser.error(
                     "unrecognized arguments: "
-                    f"--{flag[:40]} (value redacted)")
+                    f"--{_shown} (value redacted)")
             if eq and flag in _bool_flags:
                 parser.error(
                     f"argument --{flag}: ignored explicit "
@@ -5918,9 +6103,12 @@ def _argv_guard(parser, argv) -> None:
                                         nxt)):
                     skip_next = True
         elif tok.startswith("-") and tok != "-":
+            _shown = tok.split("=", 1)[0]
+            if not re.fullmatch(r"-[a-zA-Z]", _shown):
+                _shown = "-(redacted)"
             parser.error(
                 "unrecognized arguments: "
-                f"{tok.split('=', 1)[0][:40]} (value redacted)")
+                f"{_shown} (value redacted)")
         else:
             parser.error(
                 "unrecognized arguments (value redacted)")
@@ -6031,6 +6219,11 @@ def _run_engine(argv: list[str]) -> int:
 
     ap = _engine_arg_parser()
     _argv_guard(ap, argv)
+    # Trailing "--" (config11c): the guard allows it (nothing
+    # after it) but argparse with no positionals rejects it,
+    # killing an honest --no-allow-live -- start.
+    if argv and argv[-1] == "--":
+        argv = argv[:-1]
     args = ap.parse_args(argv)
 
     journal_path = _engine_journal_path(args.journal)
@@ -6214,6 +6407,8 @@ def main(argv: list[str] | None = None) -> int:
     # flags and --detach are supervisor-fate, not engine args):
     # unknown flags reject here, never in the detached child.
     _argv_guard(_engine_arg_parser(), argv)
+    if argv and argv[-1] == "--":
+        argv = argv[:-1]
     _engine_arg_parser().parse_args(
         _strip_detach(
             _strip_legacy_supervisor_flags(list(argv))))

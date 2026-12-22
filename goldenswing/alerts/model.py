@@ -299,7 +299,16 @@ _SECRET_LABELS = frozenset({
     "refreshtoken", "clientsecret", "apisecret",
     "privatetoken", "signingkey", "encryptionkey",
     "masterkey", "accesskey", "authcode",
-    "sessiontoken", "walletseed"})
+    "sessiontoken", "walletseed",
+    # config11b seed/pin/recovery + code compounds.
+    "seed", "pin", "recovery", "recoverycode", "backupcode",
+    "verificationcode", "securitycode", "logincode",
+    "onetimecode", "otpcode", "totpcode", "seedwords",
+    "ssn", "2fa", "mfa", "cert", "private", "signing",
+    "refresh", "access", "key", "apicredential",
+    "clientkey", "sessioncookie", "csrftoken", "xsrftoken",
+    "bearertoken", "masterpassword", "adminpassword",
+    "rootpassword", "dbpassword", "databasepassword"})
 _SECRET_PROVIDER_RE = re.compile(
     r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
     r"|\b(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|"
@@ -448,10 +457,14 @@ def redact_alert_secrets(text: str) -> str:
                     _skeleton_word(labelled[0]) in _SECRET_LABELS:
                 redact.add(i)
                 continue
-        # Two-word labels (tg11c: "seed phrase <value>").
-        if _skeleton_word(word) in ("seed", "recovery") \
+        # Two-word labels (tg11c: "seed phrase <value>";
+        # config11b: recovery/backup/... code, seed words).
+        if _skeleton_word(word) in (
+                "seed", "recovery", "backup", "verification",
+                "security", "login", "wallet") \
                 and i + 2 < len(words) and _skeleton_word(
-                    words[i + 1].group(0)) == "phrase":
+                    words[i + 1].group(0)) in (
+                        "phrase", "code", "words", "seed"):
             redact.add(i + 2)
             continue
         if _skeleton_word(word) not in _SECRET_LABELS:

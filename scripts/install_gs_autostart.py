@@ -43,6 +43,7 @@ for _stream in (_sys.stdout, _sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -69,9 +70,14 @@ def _argv_guard(parser, argv):
         if tok.startswith("--") and len(tok) > 2:
             name = tok[2:].split("=", 1)[0]
             if name not in ("status", "uninstall", "help"):
+                # Secret-as-flag-name never echoes
+                # (config11c, mirror of run_mt5).
+                _shown = name if re.fullmatch(
+                    r"[a-z]+(?:-[a-z]+)*", name) \
+                    and len(name) <= 32 else "(redacted)"
                 parser.error(
                     "unrecognized arguments: "
-                    f"--{name[:40]} (value redacted)")
+                    f"--{_shown} (value redacted)")
             if "=" in tok:
                 # Boolean=value: argparse echoed the value
                 # (config10c secret dress).
@@ -86,8 +92,7 @@ def _argv_guard(parser, argv):
             if tok != "-h":
                 parser.error(
                     "unrecognized arguments: "
-                    f"{tok.split('=', 1)[0][:40]} "
-                    "(value redacted)")
+                    "-(redacted) (value redacted)")
             if "h" in seen:
                 parser.error("duplicate flag -h")
             seen.add("h")
@@ -246,7 +251,10 @@ def main(argv: list[str] | None = None) -> int:
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--uninstall", action="store_true")
     group.add_argument("--status", action="store_true")
-    args = ap.parse_args(_argv_guard(ap, argv))
+    _tokens = _argv_guard(ap, argv)
+    if _tokens and _tokens[-1] == "--":
+        _tokens = _tokens[:-1]
+    args = ap.parse_args(_tokens)
     if args.uninstall:
         return uninstall()
     if args.status:

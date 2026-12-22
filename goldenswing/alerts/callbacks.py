@@ -118,7 +118,8 @@ _SECRET_KV_RE = re.compile(
     r"|t?[0o]tp"
     r"|[a-z][a-z0-9]{0,20}[_\-.]"
     r"(?:k[3e]y|s[3e]cr[3e]t|t[0o]k[3e]n|p[a@][s5][s5]w[0o]rd"
-    r"|p[a@][s5][s5]phr[a@][s5][3e])"
+    r"|p[a@][s5][s5]phr[a@][s5][3e]|c[0o]{2}k[1i][3e]"
+    r"|cr[3e]d[3e]nt[1i][a@]ls?)"
     r"|(?:t[0o]k[3e]n|s[3e]cr[3e]t|p[a@][s5][s5]w[0o]rd)" + _SEP
     + r"(?:v[a@]lu[3e]|h[a@][s5]h)"
     r"|[a-z]{1,16}(?:t[0o]k[3e]n|s[3e]cr[3e]t"
@@ -151,9 +152,18 @@ _SECRET_KV_RE = re.compile(
     r"|(?:p[a@][s5][s5]wd|pwd)" + _SEP
     + r"(?:v[a@]lu[3e]|h[a@][s5]h)"
     r"|k[3e]yst[0o]r[3e]|p[a@][s5][s5]k[3e]y"
-    r"|p[1i]n|cvv|ssn|[1i]b[a@]n)"
+    r"|p[1i]n|cvv|ssn|[1i]b[a@]n"
+    # config11b seed/recovery vocabulary + bare key.
+    r"|s[3e][3e]d(?:" + _SEP + r"(?:phr[a@][s5][3e]|w[0o]rds))?"
+    r"|w[a@]ll[3e]t" + _SEP + r"s[3e][3e]d"
+    r"|r[3e]c[0o]v[3e]ry(?:" + _SEP
+    + r"(?:c[0o]d[3e]|phr[a@][s5][3e]))?"
+    r"|(?:b[a@]ckup|v[3e]r[1i]f[1i]c[a@]t[1i][0o]n|s[3e]cur[1i]ty"
+    r"|l[0o]g[1i]n|[0o]n[3e]" + _SEP + r"t[1i]m[3e])"
+    + _SEP + r"c[0o]d[3e]"
+    r"|2f[a@]|mf[a@]|k[3e]y)"
     r"([\"']?\s*(?::=|=>|->|[:=]|\||%3[da]"
-    r"|&#(?:61|58|x3d|x3a);)\s*[\"']?)"
+    r"|&#(?:61|58|x3d|x3a);|\bis\b)\s*[\"']?)"
     r"[^\s\"',}]+")
 #: Plural secret keys redact only on an assignment separator
 #: (tg10a): "tokens=<secret>" is a leak, "tokens: 5 counted"
@@ -193,7 +203,13 @@ _SECRET_DRESS_RE = re.compile(
     r"|[a@]p[1i]" + _SEP + r"k[3e]y"
     r"|[a@]uth" + _SEP + r"c[0o]d[3e]"
     r"|s[3e]ss[1i][0o]n" + _SEP + r"[1i]d"
-    r"|(?:signing|encryption|master|session|auth)k[3e]y)"
+    r"|(?:signing|encryption|master|session|auth)k[3e]y"
+    # config11b seed/pin/recovery dress labels.
+    r"|s[3e][3e]d|p[1i]n|r[3e]c[0o]v[3e]ry"
+    r"|(?:r[3e]c[0o]v[3e]ry|b[a@]ckup|s[3e]cur[1i]ty"
+    r"|v[3e]r[1i]f[1i]c[a@]t[1i][0o]n|l[0o]g[1i]n)"
+    + r"[\s_-]?c[0o]d[3e]"
+    r"|s[3e][3e]d[\s_-]?(?:phr[a@][s5][3e]|w[0o]rds))"
     r"(\s+[-,;#@~/\\_.]+\s*|[,;#@~/\\_.\-]+\s*|\s+)"
     r"(?=[A-Za-z0-9._~+/=-]*\d)"
     r"[A-Za-z0-9][A-Za-z0-9._~+/=-]{7,}")
@@ -303,6 +319,7 @@ _BLOB_LABEL_STEMS = (
     "token", "secret", "password", "passphrase", "passcode",
     "passwd", "pwd", "otp", "mnemonic", "passkey", "keystore",
     "cred", "auth", "pin", "cvv", "ssn", "iban", "key",
+    "seed", "recovery", "backup", "2fa", "mfa",
     "pass", "t0ken", "s3cret", "p@ss")
 
 

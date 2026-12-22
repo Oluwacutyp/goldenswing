@@ -404,7 +404,12 @@ def _argv_arms_live(argv) -> bool:
                  "livemode", "tradinglive", "mt5live",
                  "goreal", "enablereal", "allowrealmoney",
                  "realtrading", "liveenable",
-                 "enablelivetrading")
+                 "enablelivetrading",
+                 # Plain-English grant flags (config11c).
+                 "permitlive", "authorizelive", "armlive",
+                 "unlocklive", "liveenabled",
+                 "allowlivetrading", "livetradingallowed",
+                 "permitlivetrading")
     for a in argv:
         if type(a) is not str:
             # A str-subclass token's stored value is what the
@@ -430,6 +435,30 @@ def _argv_arms_live(argv) -> bool:
         if _false_value and lib._fold_stem(
                 _flag_part) in ("live", "allowlive") + _synonyms:
             continue
+        # Plain-English countermand flags (config11c):
+        # --forbid-live / --never-live / --demo-only read as
+        # arming because the stem ends in "live"; a stated
+        # countermand never arms (a loose =value on one is
+        # ambiguous and still refuses below).
+        _stem0 = lib._fold_stem(_flag_part)
+        _neg_prefixes = ("no", "dis", "disable", "not",
+                         "forbid", "never", "block",
+                         "prevent", "deny", "refuse",
+                         "disallow", "ban", "veto")
+        _loose_value = bool(_eq) and _flag_val.strip().strip(
+            "\"'").casefold() in (
+            "1", "true", "yes", "on", "enabled", "live",
+            "real")
+        if not _loose_value and (
+                _stem0 in ("demoonly", "paperonly",
+                           "liveforbidden", "livedisabled",
+                           "liveoff", "nolive", "notlive")
+                or any(_stem0.startswith(prefix)
+                       and ("live" in _stem0[len(prefix):]
+                            or _stem0[len(prefix):] in
+                            _synonyms)
+                       for prefix in _neg_prefixes)):
+            continue
         for stem_all in stems:
             negated = any(
                 stem_all.startswith(prefix)
@@ -437,7 +466,7 @@ def _argv_arms_live(argv) -> bool:
                      or stem_all[len(prefix):] == "live"
                      or any(syn in stem_all[len(prefix):]
                             for syn in _synonyms))
-                for prefix in ("no", "dis", "disable", "not"))
+                for prefix in _neg_prefixes)
             if negated:
                 continue
             if "allowlive" in stem_all \
@@ -475,9 +504,13 @@ def _argv_arms_live(argv) -> bool:
             for stem in lib._decoded_stems(_flag_part) | {
                     lib._fold_stem(_flag_part)}:
                 if any(stem.startswith(prefix)
-                       and stem[len(prefix):] in _targets
-                       for prefix in ("no", "dis", "disable",
-                                      "not")):
+                       and (stem[len(prefix):] in _targets
+                            or (len(stem[len(prefix):]) >= 2
+                                and any(
+                                    target.startswith(
+                                        stem[len(prefix):])
+                                    for target in _targets)))
+                       for prefix in _neg_prefixes):
                     continue
                 if stem in _targets or stem.endswith("live") \
                         or any(syn in stem
@@ -485,7 +518,7 @@ def _argv_arms_live(argv) -> bool:
                     # endswith: leet folding turns mt5live
                     # into mtslive, past the exact synonym.
                     return True
-                if len(stem) >= 3 and any(
+                if len(stem) >= 2 and any(
                         target.startswith(stem)
                         for target in _targets):
                     return True  # abbreviation shape
@@ -2200,9 +2233,13 @@ def main(argv: list[str] | None = None) -> int:
         if flag in ("gs", "devon", "help"):
             ap.error(f"argument --{flag}: ignored explicit "
                      "argument (value redacted)")
+        # Secret-as-flag-name never echoes (config11c).
+        _shown = tok.split("=", 1)[0]
+        if not re.fullmatch(r"--[a-z]+(?:-[a-z]+)*", _shown) \
+                or len(_shown) > 34:
+            _shown = "--(redacted)"
         ap.error("unrecognized arguments: "
-                 f"{tok.split('=', 1)[0][:40]} "
-                 "(value redacted)")
+                 f"{_shown} (value redacted)")
     if any(t in ("-h", "--help") for t in tokens) \
             and len(tokens) > 1:
         # --help swallows the rest: a tick invoked with
@@ -2210,6 +2247,8 @@ def main(argv: list[str] | None = None) -> int:
         # Scheduler recorded a successful tick that started
         # nothing.
         ap.error("--help takes no other arguments")
+    if tokens and tokens[-1] == "--":
+        tokens = tokens[:-1]
     args = ap.parse_args(tokens)
     repo = lib.repo_root()
     journal_dir = repo / "data"
