@@ -41,7 +41,14 @@ _SECRET_TEXT = _re.compile(
     r"(?i)(pass[\s_-]*word|pass[\s_-]*codes?|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|\bpwd\b|passphrase|mnemonic|seed[ _-]?phrase"
-    r"|\b(?:otp|totp)\b|signing[ _-]?keys?|access[ _-]?key"
+    r"|\b(?:otp|totp|cvv|cvc|iban)\b|signing[ _-]?keys?|access[ _-]?key"
+    # Bare recovery/seed + value (chart12c); honest
+    # "recovery rally" / "seed of the move" stand.
+    r"|recovery(?!\s+(?:rally|level|into|weighed))"
+    r"|seed(?!\s+(?:of|level|rally|into))"
+    r"|backup[ _-]?codes?|re\s+covery"
+    r"|\b[A-Z]{2}\d{2}(?:\s+[A-Z0-9]{4}){2,}\b"
+    r"|\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"
     r"|passkeys?|(?:access|security|backup|one[ _-]?time)"
     r"[ _-]?code|(?:recovery|login|webhook)[ _-]?keys?"
     r"|connection[ _-]?string|drowssap|nekot|terces"
@@ -491,14 +498,39 @@ def _dressed_forged(text: str) -> bool:
                 return True
     return "".join(singles) in _DRESSED_FORGED
 
-def _safe_text(x, cap=256):
+_PHRASE12 = _re.compile(
+    r"(?i)(?:\border\s+(?:was\s+)?not\s+filled\b"
+    r"|\bbroker\s+rejected\b"
+    r"|\b(?:setup|trade|idea)\s+(?:is\s+)?dead\b"
+    r"|\bdo\s+not\s+(?:take|enter)\b"
+    r"|\btarget\s+already\s+reached\b"
+    r"|\bnot\s+(?:gold|xauusd|xau)\b"
+    r"|\bis\s+(?:bitcoin|ethereum)\b"
+    r"|(?<!not )\bfeed\s+(?:is\s+)?disconnected\b"
+    r"|\b(?:bar|candle)\s+(?:still\s+)?forming\b"
+    r"|\bstill\s+forming\b)")
+
+_HONEST12 = _re.compile(
+    r"(?i)\b(?:session_(?!id\b|key\b|token\b|secret\b|"
+    r"cookie\b)\w+|margin_\w+|currency_\w+|pin_bar|"
+    r"token_count|fencing_token|sweep_index|"
+    r"planned_targets|stop_loss)\b")
+
+
+def _safe_text(x, cap=256, _restore=None):
     """Free text a chart may print, or "" (chart6b): a reason /
     trigger line carrying a secret word or a path is disclosure
     dressed as analysis."""
+    if _restore is not None:
+        _restore()
     text = _text(x)[:cap]
-    if not text or _SECRET_TEXT.search(text) \
-            or _dressed_forged(text) \
-            or _SECRET_TEXT.search(_secret_fold(text)):
+    # Pinned honest names (chart12c) are not secret claims:
+    # token_count / fencing_token rendered blank.
+    _check = _HONEST12.sub("honest", text)
+    if not text or _PHRASE12.search(text) \
+            or _SECRET_TEXT.search(_check) \
+            or _dressed_forged(_check) \
+            or _SECRET_TEXT.search(_secret_fold(_check)):
         return ""
     if any(len(tok) >= 32 and tok.isalnum()
            for tok in text.split()):
@@ -2082,7 +2114,8 @@ def label_spec(value: float, text: str, color: str, *, bold: bool = False,
             and 0 < size_v <= 72 else 9.0}
 
 
-def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
+def trade_label_specs(lc: LifecycleStudy, *, fmt,
+                      _restore=None) -> list[dict]:
     """Role A right-edge labels: planned vs actual, kept distinct.
 
     Planned targets carry "(planned)" and the ladder-aware ranks
@@ -2093,6 +2126,8 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
     A current stop on the profit side stays only with a fill
     to profit-lock from.
     """
+    if _restore is not None:
+        _restore()
     specs: list[dict] = []
     d = _direction(getattr(lc, "direction", 0))
     fill = _price(getattr(lc, "fill_price", None))
@@ -2127,6 +2162,8 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
             out = _fmt(v)
         except Exception:  # noqa: BLE001 — formatter is a sink
             out = None
+        if _restore is not None:
+            _restore()  # callback tampering cannot forge
         if isinstance(out, str) and _re.fullmatch(
                 r"[+-]?[0-9][0-9,]*(?:\.[0-9]+)?",
                 _text(out)):
@@ -2266,3 +2303,59 @@ def decollide_label_ys(values_px: list[float], *, min_gap: float,
             if adj[cur] < adj[prev] + min_gap:
                 adj[cur] = adj[prev] + min_gap
     return adj
+
+
+# --- Vocab freeze (chart12c): a callback mid-render
+# clearing vocabularies or rebinding helpers/regexes
+# cannot forge clean text or leak a secret. Snapshot at
+# import in a closure; entry points restore through a
+# captured default.
+def _make_vocab_restore():
+    _names = (
+        "_NATIVE_PLAYBOOKS", "_SECRET_TEXT", "_INVISIBLE",
+        "_DRESSED_FORGED", "_DRESSED_SHAPE",
+        "_DRESSED_HOMOGLYPHS", "_MORSE", "_ROUND10_CLAIM",
+        "_ROUND10_PHRASES", "_PHRASE12",
+        "_HONEST12", "_KNOWN_TFS", "_FAMILY_ROUTES",
+        "_LEGACY_OVERLAY_KINDS", "ROLE_ORDER", "ROLE_TITLES",
+        "MAX_ROLE_OVERLAYS", "_EPOCH_CAP",
+        "_is_np_bool", "_secret_fold", "_dressed_fold",
+        "_dressed_decoded", "_round10_forged",
+        "_dressed_forged", "_safe_text", "_fin", "_epoch",
+        "_price", "_direction", "_bias", "_text",
+        "_plain_seq", "_exact_int", "_price_list",
+        "panel_role", "score_value", "score_text", "_tf",
+        "chart_clocks_for", "effective_r",
+        "admit_level_bounds", "chart_targets",
+        "_is_secret_param_key", "_deep_copy", "study_kind",
+        "study_spec", "study_clock_tf", "_declared_items",
+        "resolve_study_specs", "_clean_studies",
+        "lifecycle_from_events", "context_study_from_state",
+        "label_spec", "trade_label_specs",
+        "decollide_label_ys", "_re", "_base64", "math",
+        "_time", "_unicodedata")
+    _frozen = {}
+    for _name in _names:
+        _value = globals()[_name]
+        _frozen[_name] = dict(_value) if isinstance(
+            _value, dict) else _value
+
+    def _restore():
+        _g = globals()
+        for _name, _value in _frozen.items():
+            _cur = _g.get(_name)
+            if _cur is _value or (
+                    isinstance(_value, dict)
+                    and _cur == _value):
+                continue
+            _g[_name] = dict(_value) if isinstance(
+                _value, dict) else _value
+
+    return _restore
+
+
+_restore_vocab = _make_vocab_restore()
+_safe_text.__defaults__ = (256, _restore_vocab)
+trade_label_specs.__kwdefaults__ = {
+    **(trade_label_specs.__kwdefaults__ or {}),
+    "_restore": _restore_vocab}

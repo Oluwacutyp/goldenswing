@@ -82,7 +82,10 @@ _SECRET10 = frozenset({
     "recoverycodes", "backupcode", "backupcodes", "authcode",
     "verificationcode", "secretkey", "signingkey", "masterkey",
     "encryptionkey", "accesskey", "accesskeys", "onetimecode",
-    "privateseed", "walletseed"})
+    "privateseed", "walletseed",
+    # plain-phrase secrets (chart12a): card/IBAN/recipient ids
+    "cvv", "cvc", "iban", "recipient", "seedphrasewords",
+    "recoveryphrase", "recoverywords", "mnemonicwords"})
 _REVOKED11 = frozenset({
     "revoked", "revocation", "expired", "expiry", "withdrawn",
     "retracted", "void", "voided", "superseded", "cancelled",
@@ -112,7 +115,10 @@ _SECRET_PAIRS11 = frozenset({
     ("otp", "code"), ("totp", "code"),
     ("mnemonic", "phrase"), ("private", "seed"),
     ("wallet", "seed"), ("onetime", "code"),
-    ("one", "time"), ("2fa", "code"), ("api", "key")})
+    ("one", "time"), ("2fa", "code"), ("api", "key"),
+    ("recovery", "phrase"), ("recovery", "words"),
+    ("seed", "words"), ("mnemonic", "words"),
+    ("security", "code"), ("card", "verification")})
 _LEET10 = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                          "5": "s", "7": "t", "@": "a", "$": "s"})
 
@@ -227,6 +233,94 @@ def scrub_claim_secret_text(
         nfold = _fold10(_decoded10(nxt)) if nxt else ""
         if fold == "measured" and _measured_dead:
             i += 1
+            continue
+        # chart12a plain-phrase secret tails: a seed/recovery/
+        # mnemonic phrase is MANY words -- redacting only the
+        # first left the tail (the secret) on the chart.  The
+        # whole tail goes.  Likewise spaced IBAN groups, spaced
+        # passcode digits, split labels (o t p / c v v / i b a n)
+        # and the mirror recipient id in any dress.
+        if "8858363750" in decoded:
+            out.append("[redacted]")
+            i += 1
+            continue
+        _phrase_head = (
+            (fold in ("seed", "recovery", "mnemonic", "backup")
+             and nfold in ("phrase", "words", "redacted"))
+            or fold in ("seedphrase", "recoveryphrase",
+                        "mnemonicphrase"))
+        if _phrase_head:
+            out.append(tok)
+            if nfold in ("phrase", "words") and nxt:
+                out.append(nxt)
+            out.append("[redacted]")
+            break
+        if re.fullmatch(
+                r"[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}",
+                decoded.strip(",;()[]{}<>\"'")):
+            out.append("[redacted]")
+            i += 1
+            continue
+        if fold == "iban" or re.fullmatch(
+                r"[A-Za-z]{2}\d{2}", decoded.strip(",;()[]{}<>\"'")) \
+                and nxt and re.fullmatch(
+                    r"\d{2,4}", nxt.strip(",;()[]{}<>\"'")):
+            out.append(tok if fold == "iban" else "[redacted]")
+            j = i + 1
+            while j < len(toks) and _fold10(toks[j]) in (
+                    "is", "are", "was", ":", "=", "redacted"):
+                j += 1
+            while j < len(toks) and re.fullmatch(
+                    r"[A-Za-z0-9]{2,34}",
+                    toks[j].strip(",;()[]{}<>\"':=")) \
+                    and any(c.isdigit() for c in toks[j]):
+                j += 1
+            out.append("[redacted]")
+            i = j
+            continue
+        if len(fold) == 1 and fold.isalpha():
+            _run = []
+            j = i
+            while j < len(toks) and len(_fold10(toks[j])) == 1 \
+                    and _fold10(toks[j]).isalpha() \
+                    and len(_run) < 10:
+                _run.append(_fold10(toks[j]))
+                j += 1
+            _joined = "".join(_run)
+            if _joined in ("otp", "cvv", "cvc", "pin", "iban",
+                           "seed", "token", "passcode"):
+                while j < len(toks) and _fold10(toks[j]) in (
+                        "is", "are", "was", ":", "="):
+                    j += 1
+                out.append("[redacted]")
+                if _joined == "iban":
+                    while j < len(toks) and re.fullmatch(
+                            r"[A-Za-z0-9]{2,34}",
+                            toks[j].strip(",;()[]{}<>\"'")) \
+                            and any(c.isdigit()
+                                    for c in toks[j]):
+                        j += 1
+                elif j < len(toks):
+                    j += 1
+                    while j < len(toks) and re.fullmatch(
+                            r"\d", toks[j]):
+                        j += 1
+                i = j
+                continue
+        if fold in ("passcode", "otp", "totp", "cvv", "cvc") \
+                and nxt:
+            j = i + 1
+            while j < len(toks) and _fold10(toks[j]) in (
+                    "is", "are", "was", ":", "="):
+                j += 1
+            out.append(tok)
+            if j < len(toks):
+                out.append("[redacted]")
+                j += 1
+                while j < len(toks) and re.fullmatch(
+                        r"\d", toks[j]):
+                    j += 1
+            i = j
             continue
         # plain-English secret phrases (chart11a): the value
         # sits past is/are/was or directly after the phrase;
@@ -356,6 +450,225 @@ def scrub_claim_secret_text(
     # unchanged text keeps its exact spacing: a collector
     # label " ENTRY 2,010.0 " is canonical with its spaces
     return joined if joined.split() != text.split() else text
+
+
+# ---------------------------------------------------- chart12a dissent
+# Plain-English phrase dissent / affix twins beside an exact claim.
+# Exact fields are judged by their owners; everything BESIDE them
+# (extra keys, notes, containers) is flattened bounded here: a
+# phrase like "order was not filled" / "setup is dead" / "do not
+# send", a twin like verdict_usd / filled2 / recipient_usd, the
+# mirror recipient number, or an unreadable junk flood means the
+# exact claim beside it does not stand.  Negations stand: "stop
+# not hit", "setup is not dead", "not stale" are not dissent.
+# Honest names survive: session_*, margin_*, currency_*,
+# planned_*, pin_bar, token_count, fencing_token, sweep_index,
+# stop_loss.
+_TWIN_STEMS12 = frozenset({
+    "verdict", "filled", "fill", "pnl", "recipient", "entry",
+    "stop", "target", "targets", "direction", "state",
+    "quality", "level", "origin", "extreme", "score", "price",
+    "volume", "ticket", "exit", "order", "trade", "position",
+    "instrument", "symbol", "bars", "lastbar", "send", "mirror",
+    "chatid", "live", "allow", "decision", "action", "signal",
+    "geometry", "zone", "zones", "freshness", "stale",
+    "open", "high", "low", "close"})
+_HONEST12 = frozenset({
+    "pin_bar", "token_count", "fencing_token", "sweep_index",
+    "planned_targets", "stop_loss", "session", "margin",
+    "currency", "close_time", "open_time"})
+_HONEST_PREFIX12 = ("session_", "margin_", "currency_",
+                    "planned_")
+
+
+def _words12(text):
+    return re.findall(r"[a-z0-9]+", _fold10(
+        _decoded10(text[:4096])).replace("_", " ")) \
+        if type(text) is str else []
+
+
+def _phrase_dissent12(text):
+    if type(text) is not str:
+        return False
+    if "8858363750" in text:
+        return True
+    w = re.findall(r"[a-z0-9]+", unicodedata.normalize(
+        "NFKC", text[:4096]).casefold().replace("'", ""))
+    if not w:
+        return False
+    joined = " " + " ".join(w) + " "
+    if " bitcoin " in joined or " not gold " in joined \
+            or " not xau " in joined:
+        return True
+    for i, tok in enumerate(w):
+        prev = w[i - 1] if i else ""
+        nxt = w[i + 1] if i + 1 < len(w) else ""
+        nxt2 = w[i + 2] if i + 2 < len(w) else ""
+        if tok in ("unfilled",):
+            return True
+        if tok == "not" and nxt in ("filled", "fill", "gold"):
+            return True
+        if tok == "never" and nxt in ("filled", "fill"):
+            return True
+        if tok == "no" and nxt == "fill":
+            return True
+        if tok == "setup" and nxt == "dead":
+            return True
+        if tok == "setup" and nxt == "is" and nxt2 == "dead":
+            return True
+        if tok == "dead" and prev == "setup":
+            return True
+        if tok in ("dont",) and nxt in (
+                "take", "send", "trade", "enter", "buy", "sell",
+                "execute"):
+            return True
+        if tok == "do" and nxt == "not" and nxt2 in (
+                "take", "send", "trade", "enter", "buy", "sell",
+                "execute"):
+            return True
+        if tok == "never" and nxt in (
+                "take", "send", "trade", "enter"):
+            return True
+        if tok == "stale" and prev not in ("not", "never", "no") \
+                and nxt in ("bars", "bar", "data", "feed",
+                            "chart", "prices", "price"):
+            return True
+        if tok in ("bars", "bar", "data", "feed") \
+                and nxt == "stale" and prev not in (
+                    "not", "never"):
+            return True
+        if tok in ("bars", "data") and nxt == "are" \
+                and nxt2 == "stale":
+            return True
+        if tok == "order" and nxt in (
+                "rejected", "cancelled", "canceled", "refused"):
+            return True
+    return False
+
+
+def _twin_key12(key, allowed):
+    if type(key) is not str:
+        return True  # unreadable key beside a claim
+    k = key.strip().casefold()
+    if k in allowed or k in _HONEST12 \
+            or k.startswith(_HONEST_PREFIX12):
+        return False
+    if _phrase_dissent12(key):
+        return True
+    parts = [p for p in re.split(r"[^a-z0-9]+", k) if p]
+    # digit-suffixed stem: filled2 / verdict2 / bars2
+    for p in parts:
+        stem = p.rstrip("0123456789")
+        if stem in _TWIN_STEMS12 and stem != p:
+            return True
+        if p in _TWIN_STEMS12:
+            return True
+    compact = "".join(parts)
+    return compact in _TWIN_STEMS12
+
+
+def dissent12(value, allowed=(), *, budget=512):
+    """True iff ``value`` carries phrase/twin dissent or is an
+    unreadable flood.  Containers/generators/sets/nested dicts
+    and duck objects flatten bounded; exceeding the budget is
+    itself dissent (junk must not hide the phrase past a cap).
+    ``allowed`` names the exact fields the caller already judges.
+    """
+    allowed = frozenset(
+        str(a).casefold() for a in allowed)
+    state = {"nodes": 0}
+    seen = set()
+
+    def walk(v, depth):
+        state["nodes"] += 1
+        if state["nodes"] > budget or depth > 8:
+            return True
+        if v is None or type(v) is bool:
+            return False
+        if type(v) is str:
+            return len(v) > 65536 or _phrase_dissent12(v)
+        if type(v) in (int, float, Decimal, Fraction):
+            try:
+                return v == 8858363750
+            except Exception:  # noqa: BLE001
+                return True
+        if type(v) is dict:
+            if len(v) > budget or id(v) in seen:
+                return True
+            seen.add(id(v))
+            try:
+                for k, val in list(v.items()):
+                    if _twin_key12(k, allowed):
+                        return True
+                    # exact fields are the caller's to judge;
+                    # their VALUES are not dissent-scanned here
+                    if type(k) is str and k.strip().casefold() \
+                            in allowed:
+                        continue
+                    if walk(val, depth + 1):
+                        return True
+                return False
+            finally:
+                seen.discard(id(v))
+        if type(v) in (list, tuple, set, frozenset):
+            if len(v) > budget or id(v) in seen:
+                return True
+            seen.add(id(v))
+            try:
+                return any(walk(item, depth + 1) for item in v)
+            finally:
+                seen.discard(id(v))
+        if hasattr(v, "__next__") and hasattr(v, "__iter__"):
+            if id(v) in seen:
+                return True
+            seen.add(id(v))
+            try:
+                for item in v:
+                    if walk(item, depth + 1):
+                        return True
+                return False
+            except Exception:  # noqa: BLE001 -- unreadable
+                return True
+            finally:
+                seen.discard(id(v))
+        # duck object: its __dict__ is the beside-the-claim data
+        try:
+            attrs = vars(v)
+        except Exception:  # noqa: BLE001
+            return False
+        if type(attrs) is not dict or not attrs:
+            return False
+        if id(v) in seen:
+            return True
+        seen.add(id(v))
+        try:
+            return walk(attrs, depth + 1)
+        finally:
+            seen.discard(id(v))
+
+    try:
+        return walk(value, 0)
+    except Exception:  # noqa: BLE001 -- unreadable is dissent
+        return True
+
+
+def twin_column12(name):
+    """An affix twin of a bar column (close_usd / close2 /
+    verdict2) beside the exact OHLC columns."""
+    if type(name) is not str:
+        return True
+    k = name.strip().casefold()
+    if k in ("open", "high", "low", "close", "volume",
+             "tick_volume", "real_volume", "close_time",
+             "open_time") or k.startswith(
+                 ("session_", "margin_", "currency_",
+                  "planned_")):
+        return False
+    parts = [x for x in re.split(r"[^a-z0-9]+", k) if x]
+    stems = {"open", "high", "low", "close", "volume",
+             "verdict", "filled", "recipient", "pnl"}
+    return any(x in stems or x.rstrip("0123456789") in stems
+               and x.rstrip("0123456789") != x for x in parts)
 
 
 def _finite_dim(x) -> float:

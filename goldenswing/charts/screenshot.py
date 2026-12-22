@@ -34,6 +34,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
+from ._mpl import dissent12 as _dissent12
 from ._mpl import scrub_claim_secret_text as _scrub10
 from .safe_json import is_secret_key, redact_secret_text
 
@@ -151,6 +152,10 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
     _items.sort(key=lambda kv: _priority.index(kv[0])
                 if kv[0] in _priority else len(_priority))
     for key, value in _items[:_MAX_TEXT_FIELDS]:
+        if type(key) is str and (
+                _dissent12({key: None})
+                or _dissent12(value)):
+            continue  # twin/dissent stamp is not provenance
         if type(key) is not str or is_secret_key(key):
             # a secret-bearing field name is never provenance:
             # stamp_png_text({"api_key": ...}) rode the PNG
@@ -298,9 +303,11 @@ def read_png_text(png: bytes) -> dict:
                         seen_keys.add(folded)
                         # a secret value under an innocent key
                         # is never provenance either (chart9a)
-                        out[key.decode("latin-1")] = \
-                            redact_secret_text(
-                                value.decode("latin-1"))
+                        _val = _scrub10(redact_secret_text(
+                            value.decode("latin-1")))
+                        if not _dissent12(
+                                {key.decode("latin-1"): None}):
+                            out[key.decode("latin-1")] = _val
         pos += 12 + length
         if ctype == b"IEND":
             break

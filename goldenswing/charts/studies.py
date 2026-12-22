@@ -18,6 +18,8 @@ import unicodedata
 import numpy as np
 import pandas as pd
 
+from ._mpl import dissent12 as _dissent12
+from ._mpl import twin_column12 as _twin_column12
 from .safe_json import exact_number
 
 
@@ -430,6 +432,12 @@ def study_series(frame, kind: str, params: dict | None = None
     # A descending/duplicated clock computes future bars into
     # the past (lookahead dressed as a study): absent.
     try:
+        _attrs = frame.attrs if type(
+            getattr(frame, "attrs", None)) is dict else {}
+        if _dissent12(_attrs, ("gs_positions",), budget=1024) \
+                or any(_twin_column12(str(c))
+                       for c in list(frame.columns)[:64]):
+            return None
         idx = frame.index
         if len(idx) > 1 and (not idx.is_monotonic_increasing
                              or idx.has_duplicates
@@ -439,6 +447,17 @@ def study_series(frame, kind: str, params: dict | None = None
                 and idx[-1].timestamp() > time.time() + 2 * 86400:
             return None  # future bars are not a live study
     except Exception:  # noqa: BLE001
+        return None
+    if type(params) is dict and _dissent12(
+            params, ("period", "mult", "fast", "slow",
+                     "levels"), budget=4096):
+        return None  # dissent/twin beside the study claim
+    if type(params) is dict and type(
+            params.get("levels")) is dict and _dissent12(
+            params["levels"],
+            ("origin", "extreme", "impulse origin",
+             "impulse extreme", "defended swing",
+             "turn swing", "broken swing"), budget=1024):
         return None
     out = _study_series_impl(frame, kind, params)
     if not out or not isinstance(frame, pd.DataFrame):

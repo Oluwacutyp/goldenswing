@@ -73,6 +73,7 @@ from itertools import pairwise
 import numpy as np
 import pandas as pd
 
+from ._mpl import dissent12 as _dissent12
 from ._mpl import scrub_claim_secret_text as _scrub10
 from .safe_json import is_secret_key, redact_secret_text
 from .screenshot import _complete_png, read_png_text, stamp_png_text
@@ -717,6 +718,24 @@ def collect_chart_objects(*, lifecycle, context=None,
     objects: list[ChartObject] = []
     refused: list[dict] = []
     lc = lifecycle
+    if lc is not None and (
+            _dissent12(lc, ("direction", "entry_ref",
+                            "structural_stop", "targets",
+                            "entry_zone", "state", "ticket",
+                            "volume", "fill_price", "fill_ts",
+                            "initial_broker_stop",
+                            "current_broker_stop",
+                            "stop_events", "partials",
+                            "exit_price", "exit_ts",
+                            "exit_reason", "broker_stop"),
+                       budget=4096)
+            or _dissent12(getattr(lc, "exit_reason", ""))):
+        refused.append({
+            "kind": "record", "role": "dissent", "price": None,
+            "reason": "phrase or twin dissent beside the "
+                      "lifecycle claim"})
+        from .engine import _clean_lc as _clean12
+        lc = _clean12(lc)
     as_of = _text(as_of, 64)
     style = style if style in ("roles", "blueprint") else "roles"
     sig_id = signal_obs_id(alert_id, as_of)
@@ -1556,7 +1575,11 @@ def _bounded_json(value, _depth=0, _budget=None, _seen=None):
                     "geometry", "meta", "wrapper", "verdict",
                     "target", "targets", "entry", "stop", "zone",
                     "zones", "signal", "decision", "action",
-                    "trade", "position", "direction"):
+                    "trade", "position", "direction") \
+                    or _dissent12({key: None},
+                                  ("commit", "dirty_tree",
+                                   "run_id", "renderer",
+                                   "chart_id", "record_sha")):
                 # nested/wrapper twin banking a second geometry
                 # or verdict beside the honest record (chart11a):
                 # provenance is not a geometry channel
@@ -1655,6 +1678,21 @@ def build_artifact_record(*, chart_id: str, instrument: str,
             return [], True  # unordered: dissent stated below
         return items, False
 
+    _build_dissent = _dissent12(
+        provenance, ("commit", "dirty_tree", "run_id",
+                     "renderer", "chart_id", "record_sha"),
+        budget=4096) if type(provenance) is dict else False
+    for _items12 in (objects, refused, panels):
+        if type(_items12) in (list, tuple):
+            for _o12 in list(_items12[:2000]):
+                if type(_o12) is dict and _dissent12(
+                        _o12, ("kind", "role", "panel", "tf",
+                               "ts", "price", "label",
+                               "source_obs_id", "source_kind",
+                               "edge_label", "reason", "ylim",
+                               "height_px", "frame_start",
+                               "frame_end"), budget=1024):
+                    _build_dissent = True
     objects, _obj_unordered = _materialize(objects, 2000)
     refused, _ref_unordered = _materialize(refused, 2000)
     panels, _pan_unordered = _materialize(panels, 16)
@@ -1668,6 +1706,12 @@ def build_artifact_record(*, chart_id: str, instrument: str,
         list, tuple) else 0
     _raw_objects = len(objects) if type(objects) in (
         list, tuple) else 0
+    if _build_dissent:
+        _refused_list.append({
+            "kind": "record", "role": "dissent",
+            "price": None,
+            "reason": "phrase or twin dissent beside the "
+                      "record claim"})
     if _obj_unordered or _ref_unordered or _pan_unordered:
         _refused_list.append({
             "kind": "record", "role": "truncation",
@@ -2029,6 +2073,22 @@ def review_chart(record: dict, *, frames, signal) -> dict:
         if type(refused) is not list or len(refused) > 2000:
             raise ValueError(
                 "record refused list is corrupt")
+        if _dissent12(record.get("provenance"),
+                      ("commit", "dirty_tree", "run_id",
+                       "renderer", "chart_id", "record_sha"),
+                      budget=4096):
+            defect("dissent",
+                   "phrase or twin dissent beside the "
+                   "record provenance")
+        if type(signal) is dict and _dissent12(
+                signal, ("entry", "stop", "direction",
+                         "targets", "fill_price", "fill",
+                         "broker_stop", "exit_price", "exit",
+                         "entry_zone", "zone", "kind",
+                         "score", "atr"), budget=4096):
+            defect("dissent",
+                   "phrase or twin dissent beside the "
+                   "signal geometry")
         panels = {}
         for panel in panel_list:
             if type(panel) is not dict \

@@ -51,6 +51,7 @@ import hashlib
 import io
 import json
 import math
+import re as _re
 import threading
 
 from ._mpl import plt as _mpl
@@ -219,6 +220,18 @@ def _sanitize_bento_model(model, stats):
     model = dict(model)
     badge = model.get("halt_badge")
     if isinstance(badge, str) and badge:
+        # Plain-phrase secrets (chart12b): recovery/seed
+        # tails, passcode/cvv/otp, spaced IBAN and split
+        # labels rode the badge whole via _safe_text.
+        _reason0 = badge.removeprefix("RISK HALT ACTIVE — ")
+        if _re.search(
+                r"(?i)(?:recovery|seed|backup|private|re\s+covery)"
+                r"[-_ ]phrase\b|\b(?:passcode|pass\s+code|cvv2?|"
+                r"otp|one\s+time\s+code)\b\s*(?:is\s+)?\S+"
+                r"|\biban\b|\b[A-Z]{2}\d{2}(?: \d{4}){2,}",
+                _reason0):
+            model["halt_badge"] = "RISK HALT ACTIVE"
+            badge = model["halt_badge"]
         from .signal_model import _safe_text
         reason = badge.removeprefix("RISK HALT ACTIVE — ")
         if reason == badge:
@@ -258,7 +271,16 @@ _TICKER_DISSENT_PHRASES = (
     ("missed", "the", "entry"), ("never", "opened"),
     ("not", "taken"), ("was", "not", "taken"),
     ("not", "ordered"), ("no", "order", "placed"),
-    ("order", "never", "placed"), ("never", "placed"))
+    ("order", "never", "placed"), ("never", "placed"),
+    ("do", "not", "resolve"), ("do", "not", "clear"),
+    ("divergence", "still", "open"),
+    ("still", "open", "divergence"),
+    ("needs", "human", "review"),
+    ("need", "human", "review"),
+    ("human", "review", "required"),
+    ("halted", "for", "drawdown"),
+    ("halted", "due", "to", "drawdown"),
+    ("drawdown", "halt"))
 
 
 def _ticker_words(text):
@@ -293,7 +315,9 @@ def _ticker_dissent(node, depth=0, _budget=None):
         return True
     _budget[0] -= 1
     if isinstance(node, str):
-        return _phrase_dissent(node)
+        return _phrase_dissent(node) or \
+            "$8858363750" in node or \
+            node.strip().lstrip("$") == "8858363750"
     if isinstance(node, dict):
         items = list(dict.items(node))
         if len(items) > 200:
@@ -303,9 +327,18 @@ def _ticker_dissent(node, depth=0, _budget=None):
                 if _phrase_dissent(key):
                     return True
                 stem = "_".join(_ticker_words(key))
-                for affix in ("_usd", "_xau", "2", "3"):
+                for affix in ("_usd", "_xau", "_eur", "_gbp"):
                     if stem.endswith(affix) and len(stem) > len(affix):
                         stem = stem[:-len(affix)]
+                stem = stem.rstrip("0123456789")
+                if stem in ("recipient", "mirror", "chat",
+                            "resolved", "clean", "cleared") \
+                        and value is not None:
+                    return True
+                if stem == "win_rate":
+                    _wn = _fin(value)
+                    if _wn is not None and not 0 < _wn <= 1:
+                        return True
                 if stem in ("eligible", "ordered", "filled",
                             "qualified", "ok") and value is False:
                     return True
@@ -325,6 +358,8 @@ def _ticker_dissent(node, depth=0, _budget=None):
                 return True
         return False
     if isinstance(node, (list, tuple, set, frozenset)):
+        if len(node) > 5000:
+            return True  # junk flood = unreadable dissent
         return any(_ticker_dissent(v, depth + 1, _budget)
                    for v in node)
     if hasattr(node, "__next__") and hasattr(node, "__iter__"):

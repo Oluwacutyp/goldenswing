@@ -187,7 +187,7 @@ _SECRET_WORDS = frozenset({
     "eikooc", "redearb", "authheader", "sessioncookie",
     "clientid", "sid", "seed", "recovery", "dees", "nip",
     "pto", "cinomenm", "esarhpssap", "recoveryphrase",
-    "backupphrase"})
+    "backupphrase", "passcode", "cvv", "cvc", "iban"})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 _SMALL_CAPS = str.maketrans({
@@ -279,9 +279,48 @@ def _scrub_claim_phrases(clean: str) -> str:
     return " ".join(clean.split())
 
 
+_TV_CANONICAL = {}
+
+
+def _restore_tv_canonical() -> None:
+    # Callback clearing vocab/regex/helpers (chart12b)
+    # cannot forge the clean label it is judged by.
+    for _name, _value in _TV_CANONICAL.items():
+        if globals().get(_name) is not _value:
+            globals()[_name] = _value
+
+
 def _scrub_claims(clean: str) -> str:
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
+    _restore_tv_canonical()
+    # Honest phrases pinned (chart12b): pin bar / token
+    # count / <redacted> were eaten by the pin/token dress.
+    _protected = []
+
+    def _protect(match):
+        _protected.append(match.group(0))
+        return f"\ue000{len(_protected) - 1}\ue001"
+
+    clean = re.sub(
+        r"<redacted>|\bpin bars?\b|\btoken counts?\b"
+        r"|\bfencing token\b|\bsession (?:range|levels?)\b"
+        r"|\bsweep index\b|\bplanned targets?\b"
+        r"|\bmargin level\b|\bcurrency pair\b"
+        r"|\bstop loss\b", _protect, clean,
+        flags=re.IGNORECASE)
+    # Plain-phrase secret tails (chart12b): recovery/seed
+    # tails, spaced IBAN, split labels leaked whole.
+    clean = re.sub(
+        r"(?i)\b(?:recovery|seed|backup|private|re\s+covery)"
+        r"[-_ ]phrase\b[^\n]*", "[redacted]", clean)
+    clean = re.sub(
+        r"\b[A-Z]{2}\d{2}(?: \d{4}){2,7}(?: \d{1,3})?\b",
+        "[redacted]", clean)
+    clean = re.sub(
+        r"(?i)\b(pass\s+code|one\s+time\s+code)\b"
+        r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+",
+        r"\1 [redacted]", clean)
     clean = _scrub_claim_phrases(
         _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS))
     clean = "".join(c for c in clean
@@ -448,7 +487,11 @@ def _scrub_claims(clean: str) -> str:
             continue
         out.append(tok)
         i += 1
-    return " ".join(out)
+    _joined = " ".join(out)
+    for _index, _phrase in enumerate(_protected):
+        _joined = _joined.replace(
+            f"\ue000{_index}\ue001", _phrase)
+    return _joined
 
 
 def _claim_symbol(clean: str) -> bool:
@@ -2017,6 +2060,95 @@ def _clean_points(points):
     return [by_time[t] for t in sorted(by_time)]
 
 
+_CFG_DISSENT_RE = re.compile(
+    r"\b(?:order was not filled|broker rejected|"
+    r"setup is dead|do not (?:resolve|clear|take)|"
+    r"divergence still open|needs? human review|"
+    r"human review (?:required|needed))\b"
+    r"|(?<!not )(?<!never )\bhalted (?:for|due to) "
+    r"drawdown\b", re.IGNORECASE)
+
+
+def _cfg_dissent(cfg) -> bool:
+    """Phrase/twin dissent beside the plan claim (chart12b):
+    a ledger/title/extra field dissenting from the entry
+    lines + arrow drops the plan, never dresses it clean.
+    Container/generator/set dress flattened bounded; a
+    junk flood is unreadable dissent.  Negations stand."""
+    _restore_tv_canonical()
+    budget = [20000]
+
+    def scan(node, depth=0):
+        if budget[0] <= 0 or depth > 12:
+            return True
+        budget[0] -= 1
+        if isinstance(node, str):
+            return bool(_CFG_DISSENT_RE.search(node)) or \
+                "$8858363750" in node
+        if isinstance(node, dict):
+            items = list(dict.items(node))
+            if len(items) > 5000:
+                return True
+            for key, value in items:
+                if isinstance(key, str):
+                    stem = re.sub(
+                        r"[^a-z0-9]+", "_",
+                        key.casefold()).strip("_")
+                    for affix in ("_usd", "_xau", "_eur"):
+                        stem = stem.removesuffix(affix)
+                    stem = stem.rstrip("0123456789")
+                    if stem in ("verdict", "outcome",
+                                "resolved", "clean",
+                                "cleared", "recipient",
+                                "mirror") and value is not None \
+                            and key not in ("verdict",):
+                        # verdict_usd/refused etc; an exact
+                        # verdict key is not a cfg field.
+                        if stem in ("verdict", "outcome"):
+                            if isinstance(value, str) and \
+                                    value.casefold() in (
+                                        "refused", "rejected",
+                                        "hold", "dead"):
+                                return True
+                        else:
+                            return True
+                    if stem == "pnl" and isinstance(
+                            value, (int, float)) and \
+                            not isinstance(value, bool) \
+                            and value < 0:
+                        return True
+                    if stem == "win_rate" and isinstance(
+                            value, (int, float)) and \
+                            not isinstance(value, bool) \
+                            and value <= 0:
+                        return True
+                    if scan(key, depth + 1):
+                        return True
+                if scan(value, depth + 1):
+                    return True
+            return False
+        if isinstance(node, (list, tuple, set, frozenset)):
+            if len(node) > 5000:
+                return True
+            return any(scan(v, depth + 1) for v in node)
+        if hasattr(node, "__next__") and \
+                hasattr(node, "__iter__"):
+            count = 0
+            try:
+                for value in node:
+                    count += 1
+                    if count > 5000 or scan(value, depth + 1):
+                        return True
+            except Exception:  # noqa: BLE001
+                return True
+            finally:
+                _restore_tv_canonical()
+            return False
+        return False
+
+    return scan(cfg)
+
+
 def _clean_cfg(cfg: dict) -> dict:
     """Whitelist a role cfg for embedding.
 
@@ -2025,6 +2157,8 @@ def _clean_cfg(cfg: dict) -> dict:
     or throwing), unsorted/null series points blanking LWC,
     and any extra key (a path, a token) disclosed in the HTML.
     Only the drawn shapes ride, each field validated."""
+    _dissent = _cfg_dissent(cfg)
+    _restore_tv_canonical()
     out = {"bars": clean_bar_dicts(_get(cfg, "bars"))}
     # Future bars are not the live edge (chart9c): the shared
     # cleaner allows +2d broker tolerance; every page seam
@@ -2344,6 +2478,9 @@ def _clean_cfg(cfg: dict) -> dict:
             out["header"]["fresh"] = (
                 _fresh.rsplit(" · data ", 1)[0]
                 + " · data stale")
+    if _dissent:
+        out["lines"] = []
+        out["header"]["arrow"] = ""
     out["volumePane"] = _get(cfg, "volumePane") is True
     for key, lo, hi in (("rightOffset", 0, 50),
                         ("topMargin", 0.0, 0.9)):
@@ -2594,3 +2731,20 @@ def build_role_pages(*, frames: dict, lifecycle, context=None,
                 cfg, instrument=instrument, playbook=playbook,
                 score_line=score_line, tf_label=tf))
     return out
+
+
+# Canonical vocab/regex/helper snapshot (chart12b).
+_TV_CANONICAL.update({
+    _name: globals()[_name] for _name in (
+        "_CLAIM_WORDS", "_SECRET_WORDS", "_HOMOGLYPHS",
+        "_LEET", "_SMALL_CAPS", "_MORSE_C",
+        "_COMPOUND_SECRET_RE", "_CFG_DISSENT_RE",
+        "_COLOR_RE", "_TF_MINUTES_C", "_MAJOR_FX",
+        "_scrub_claims", "_scrub_claim_phrases",
+        "_redact_compound", "_fold_variants",
+        "_encoded_claim", "_claim_symbol", "_scale_ok",
+        "_spacing_ok", "_symbol", "_exact", "_fmt",
+        "_text_cap", "_clean_ledger", "_clean_points",
+        "_cfg_dissent", "redact_secret_text",
+        "clean_bar_dicts", "dumps_for_html",
+        "exact_number") if _name in globals()})

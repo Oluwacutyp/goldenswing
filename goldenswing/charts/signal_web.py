@@ -449,7 +449,21 @@ _DISSENT_PHRASES = (
     ("never", "opened"), ("not", "taken"),
     ("was", "not", "taken"), ("not", "ordered"),
     ("no", "order", "placed"), ("order", "never", "placed"),
-    ("never", "placed"), ("fill", "never", "happened"))
+    ("never", "placed"), ("fill", "never", "happened"),
+    # Foreign/feed/forming beside a gold claim (chart12c):
+    # "this is bitcoin, not gold" / "feed disconnected" /
+    # "bar still forming" rendered clean gold TAKE.
+    ("this", "is", "bitcoin"), ("is", "bitcoin"),
+    ("is", "ethereum"), ("not", "gold"),
+    ("not", "xauusd"), ("not", "xau"),
+    ("feed", "disconnected"),
+    ("feed", "is", "disconnected"),
+    ("disconnected", "feed"), ("connection", "lost"),
+    ("feed", "down"), ("feed", "is", "down"),
+    ("bar", "still", "forming"),
+    ("candle", "still", "forming"),
+    ("still", "forming"), ("bar", "forming"),
+    ("candle", "forming"))
 _NEGATORS = frozenset({"not", "never", "no"})
 _SECRET_PLAIN = frozenset({
     "iban", "cvv", "cvc", "otp", "totp", "passcode",
@@ -462,7 +476,8 @@ _SECRET_COMPOUNDS = frozenset({
     # one_time_code / card_number are the joined label.
     "password", "passphrase", "mnemonic", "onetimecode",
     "authcode", "logincode", "securitycode", "backupcode",
-    "cardnumber", "accountnumber"})
+    "cardnumber", "accountnumber", "backupcodes",
+    "recoverycode", "seedtail", "recoverytail"})
 _CLAIM_PAIRS = frozenset({
     ("buy", "signal"), ("sell", "signal"),
     ("live", "trade"), ("live", "signal"),
@@ -521,9 +536,20 @@ def _plain_secret(text):
     same as the exact spelling."""
     if re.search(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b", text):
         return True
+    # Spaced IBAN groups (chart12c) are the same account.
+    if re.search(r"\b[A-Z]{2}\d{2}"
+                   r"(?:\s+[A-Z0-9]{4}){2,}\b", text):
+        return True
     toks = _words_of(text)
     if any(t in _SECRET_PLAIN for t in toks):
         return True
+    # Bare label + digit-bearing value (chart12c):
+    # "recovery <v>" / "seed tail <v>" leaked in signal_web
+    # while "recovery rally" is honest analysis.
+    for _i, _t in enumerate(toks[:-1]):
+        if _t in ("recovery", "seed", "backup") and any(
+                c.isdigit() for c in toks[_i + 1]):
+            return True
     for width in (2, 3, 4):
         for i in range(len(toks) - width + 1):
             if "".join(toks[i:i + width]) in _SECRET_COMPOUNDS:
@@ -595,7 +621,8 @@ def _mask_honest_idents(text):
 
 
 _AFFIX_TOKENS = frozenset({
-    "usd", "xau", "eur", "gbp", "alt", "copy", "final",
+    "usd", "xau", "eur", "gbp", "jpy", "chf", "aud", "nzd",
+    "cad", "btc", "eth", "alt", "copy", "final",
     "real", "actual", "measured", "reported", "value"})
 _TWIN_CANON = {
     "verdict": "verdict", "decision": "verdict",
@@ -608,7 +635,13 @@ _TWIN_CANON = {
     "win_rate": "win_rate", "expectancy": "expectancy",
     "pnl": "pnl", "profit": "pnl", "r": "r",
     "total_r": "total_r", "closed": "closed", "n": "n",
-    "wins": "wins", "reason": "outcome"}
+    "wins": "wins", "reason": "outcome",
+    # Symbol/close twins (chart12c): symbol_usd=EURUSD /
+    # close_v2=1.08 / eur_close beside gold rendered
+    # clean gold — the twin was not in the canon.
+    "symbol": "symbol", "instrument": "symbol",
+    "pair": "symbol", "ticker": "symbol",
+    "close": "close"}
 _REFUSAL_WORDS = frozenset({
     "refused", "rejected", "declined", "vetoed", "blocked",
     "denied", "halted", "expired", "ineligible",
@@ -630,10 +663,14 @@ def _canon_key(key):
         toks.pop()
     while len(toks) > 1 and toks[0] in _AFFIX_TOKENS:
         toks.pop(0)
+    while len(toks) > 1 and toks[-1][0] == "v" \
+            and toks[-1][1:].isdigit():
+        toks.pop()  # close_v2 is close (chart12c)
     stem = "_".join(toks)
     stem = re.sub(r"^(tp|target|entry|stop|verdict|outcome|"
                   r"eligible|ordered|filled|win_rate|"
-                  r"expectancy|pnl|closed|wins|status)\d+$",
+                  r"expectancy|pnl|closed|wins|status|symbol|"
+                  r"instrument|pair|ticker|close)(?:v)?\d+$",
                   r"\1", stem)
     canon = _TWIN_CANON.get(stem)
     if canon is None:
@@ -642,7 +679,9 @@ def _canon_key(key):
         "verdict": {"verdict"}, "outcome": {"outcome", "reason"},
         "status": {"status"},
         "eligible": {"eligible", "qualified", "ok"},
-        "ordered": {"ordered"}, "filled": {"filled", "fill"}}
+        "ordered": {"ordered"}, "filled": {"filled", "fill"},
+        "symbol": {"symbol", "instrument", "pair", "ticker"},
+        "close": {"close"}}
     return canon, raw not in exact_keys.get(canon, {canon})
 
 
@@ -670,6 +709,14 @@ def _twin_dissent(canon, value, exact, is_twin=True):
                 "open", "closed", "filled", "taken"))
         return isinstance(exact, str) and words != "_".join(
             _words_of(exact))
+    if canon == "symbol":
+        if not isinstance(value, str):
+            return False
+        _words = "_".join(_words_of(value))
+        if isinstance(exact, str):
+            return _words != "_".join(_words_of(exact))
+        return is_twin and not _words.startswith(
+            ("xau", "gold", "gc"))
     twin_num = _exact(value)
     if twin_num is None:
         return False
@@ -680,6 +727,8 @@ def _twin_dissent(canon, value, exact, is_twin=True):
         return exact_num is None or exact_num >= 0
     exact_num = _exact(exact)
     if exact_num is None:
+        if canon == "close":
+            return is_twin and twin_num < 50
         return canon in ("win_rate", "expectancy") and \
             twin_num <= 0
     if (twin_num < 0) != (exact_num < 0) and \
@@ -687,7 +736,7 @@ def _twin_dissent(canon, value, exact, is_twin=True):
         return True
     if canon in ("win_rate", "r", "total_r"):
         return abs(twin_num - exact_num) > 0.01
-    if canon in ("entry", "stop", "target"):
+    if canon in ("entry", "stop", "target", "close"):
         return abs(twin_num - exact_num) > max(
             0.01, 0.001 * abs(exact_num))
     if canon in ("closed", "n", "wins"):
@@ -730,8 +779,8 @@ def _scan_dissent(node, depth, budget):
                 return True
         return False
     if isinstance(node, (list, tuple, set, frozenset)):
-        if len(node) > 100000:
-            return True
+        if len(node) > 5000:
+            return True  # junk flood is unreadable dissent
         return any(_scan_dissent(v, depth + 1, budget)
                    for v in node)
     if hasattr(node, "__next__") and hasattr(node, "__iter__"):
@@ -3162,6 +3211,10 @@ def _clean_reader(reader, last_close=None):
         _stamp(_as_of_raw) is None
     if _as_of_bad or _unreadable or len(_raw) > 20 \
             or len(set(_tfs)) != len(_tfs) or any(
+            _phrase_dissent(_text(_get(reader, k), 512)
+                            or "")
+            for k in ("verdict_line", "confluence_line",
+                      "entry_line", "validity_line")) or any(
             _revoked_extra.search(_text(_get(reader, k), 512)
                                   or "")
             for k in ("verdict_line", "confluence_line",

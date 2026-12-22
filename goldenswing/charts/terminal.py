@@ -416,7 +416,7 @@ async function showDivergences(seq){
       ||!Array.isArray(d.divergences)
       ||!Number.isInteger(d.total)||d.total<d.divergences.length||d.total>100000)
       throw new Error('malformed divergences payload');
-    const claimKey=o=>Object.keys(o||{}).some(k=>/(verdict|outcome|resolved|clean|mirror|chat_?id|recipient)/i.test(k));
+    const claimKey=o=>Object.keys(o||{}).some(k=>/(verdict|outcome|resolved|clean|mirror|chat_?id|recipient|pnl|win_?rate)/i.test(k));
     if(claimKey(d))throw new Error('affix claim in divergences payload');
     rows=d.divergences.slice(0,500).filter(x=>x&&typeof x==='object'&&!claimKey(x)
       &&typeof x.trade_id==='string'&&x.trade_id&&x.trade_id.length<=128
@@ -471,7 +471,7 @@ async function showDivergences(seq){
           ||(out.divergence_seq!==undefined
             &&out.divergence_seq!==d.divergence_seq);
         const affixClaim=Object.keys(out||{}).some(k=>/(verdict|outcome|resolved\\d|clean\\d|mirror|chat_?id|recipient)/i.test(k))
-          ||/still open|do not resolve|not authorized|needs human review|order was not filled/i.test(String(out.error||out.note||out.actor||''));
+          ||/still open|do not resolve|not authorized|needs human review|order was not filled|halted for drawdown|divergence still open|broker rejected|setup is dead/i.test(String(out.error||out.note||out.actor||''));
         if(r.ok&&!wrongTrade&&!affixClaim
           &&(out.status==='resolved'||out.status==='duplicate')){
           msg.className='dok';msg.textContent='Cleared ✓';
@@ -536,6 +536,10 @@ _CLAIM_WORDS = ("take", "live", "hold", "secret", "token",
 _CLAIM_EXACT = ("buy", "sell", "exit", "win", "owner", "root")
 
 
+_CLAIM_WORDS_FROZEN = _CLAIM_WORDS
+_CLAIM_EXACT_FROZEN = _CLAIM_EXACT
+
+
 def claim_instrument(clean: str) -> bool:
     """Claim/secret vocabulary dressed as a symbol (web10a):
     compound (LIVE-XAUUSD, TAKENOW), plural (TOKENS, HOLDS),
@@ -547,6 +551,10 @@ def claim_instrument(clean: str) -> bool:
     # A bare/currency-dressed number is a recipient id,
     # not an instrument (web12a: 8858363750, USD8858363750
     # printed as the symbol, minting mirror authority).
+    # Callback clearing the vocab (chart12b) cannot mint
+    # the instrument it was judged by.
+    globals()["_CLAIM_WORDS"] = _CLAIM_WORDS_FROZEN
+    globals()["_CLAIM_EXACT"] = _CLAIM_EXACT_FROZEN
     if re.fullmatch(r"(?:usd|xau|eur|gbp|jpy)?[0-9]{7,}",
                     clean.casefold()):
         return True

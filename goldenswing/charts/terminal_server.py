@@ -300,6 +300,9 @@ _DISSENT_RES = tuple(re.compile(pat) for pat in (
     (r"\bstop\s+(?:was\s+)?hit\b"),
     (r"\bdo\s+not\s+take\b|\bbroker\s+rejected\b"),
     (r"\binvalidation\s+(?:already\s+)?hit\b"),
+    (r"(?<!not )(?<!never )\bhalted\s+(?:for|due\s+to)\s+"
+     r"drawdown\b|(?<!not )\bdrawdown\s+halt\b"),
+    (r"\bdivergence\s+still\s+open\b"),
 ))
 
 
@@ -406,6 +409,19 @@ def _redact_all(text):
     # module regex mid-request must not unredact the reply.
     # The mirror recipient id is authority, never a label.
     text = _MIRROR_RE.sub("[redacted]", text)
+    # Plain-phrase tails (chart12b): recovery/seed phrase
+    # tails, spaced IBAN groups and split labels leaked
+    # past the first redacted token.
+    text = re.sub(
+        r"(?i)\b(?:recovery|seed|backup|private|re\s+covery)"
+        r"[-_ ]phrase\b[^\n]*", "[redacted]", text)
+    text = re.sub(
+        r"\b[A-Z]{2}\d{2}(?: \d{4}){2,7}(?: \d{1,3})?\b",
+        "[redacted]", text)
+    text = re.sub(
+        r"(?i)\b(pass\s+code|one\s+time\s+code)\b"
+        r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+",
+        r"\1 [redacted]", text)
     return redact_secret_text(_EXTRA_SECRET_RE_FROZEN.sub(
         lambda m: (m.group(1) or m.group(2) or "secret")
         + " [redacted]", text))
@@ -1332,6 +1348,14 @@ def _clean_divergences(rows):
                 _claim_key(k)
                 or (_key_parts(k) == ["status"]
                     and _claim_value(v))
+                # Economics twins (chart12b): pnl_usd<0 /
+                # win_rate2=0 beside the active row.
+                or ({"pnl", "profit"} & set(_key_parts(k))
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool) and v < 0)
+                or ({"win", "rate"} <= set(_key_parts(k))
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool) and v <= 0)
                 for k, v in _row_items):
             return None
         trade_id = _stored_str(_dict_get(row, "trade_id"))
@@ -1590,7 +1614,21 @@ _GUARD_NAMES = (
     "_clean_studies", "filter_structure", "_redact_all",
     "_sensitive_key", "_claim_key", "_phrase_dissent",
     "_value_dissent", "_clean_instrument", "_host_allowed",
-    "_origin_allowed", "_auth_shape_ok")
+    "_origin_allowed", "_auth_shape_ok",
+    # Chart12b: dissent/claim vocabularies and helpers a
+    # callback cleared/rebound mid-request persisted.
+    "_HONEST_KEYS", "_HONEST_PREFIXES", "_CREDENTIAL_PARTS",
+    "_CLAIM_KEY_PARTS", "_CURRENCY_PARTS", "_DISSENT_RES",
+    "_MIRROR_RE", "_SECRET_SEP", "_stored_str", "_dict_get",
+    "_seq_snapshot", "_seq_scan", "_stored_len",
+    "_stored_int", "_finite_num", "_key_parts",
+    "_honest_key", "_claim_value", "_has_invisible",
+    "_parse_iso", "_plain_instant", "compute_status",
+    "_canonical_port_text", "_canonical_ipv6",
+    "_detected_ok", "_deadline_s", "_ctype_json_ok",
+    "_ts_iso", "_clean_positions", "_tail_view",
+    "_cleaned_view", "bars_to_rows", "session_spans",
+    "_guarded_call", "make_handler", "TerminalServer")
 
 
 def _guarded_call(fn, *args, **kwargs):

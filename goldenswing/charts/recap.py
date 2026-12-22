@@ -80,10 +80,18 @@ _PHRASE_DISSENT_RE = re.compile(
     r"|\blost\s+money\b|\bwe\s+lost\b"
     r"|\bactually\s+a\s+loss\b|\baccount\s+blown\b"
     r"|\bwiped\s+out\b|\bloss\s+limit\s+hit\b"
-    r"|\bexclude\s+this\b|\bnever\s+happened\b")
+    r"|\bexclude\s+this\b|\bnever\s+happened\b"
+    r"|\b(?:do\s+not|dont|never)\s+(?:resolve|clear)\b"
+    r"|\bdivergence\s+still\s+open\b"
+    r"|\bstill\s+open\s+divergence\b"
+    r"|\bneeds?\s+human\s+review\b"
+    r"|\bhuman\s+review\s+(?:required|needed)\b"
+    r"|(?<!not )(?<!never )\bhalted\s+(?:for|due\s+to)\s+"
+    r"drawdown\b|(?<!not )\bdrawdown\s+halt\b")
 
 
 def _phrase_dissent(value) -> bool:
+    _restore_canonical()
     if not isinstance(value, str):
         return False
     text = str.__str__(value).casefold().replace("'", "")
@@ -94,8 +102,12 @@ def _plain_phrase_secrets(text: str) -> str:
     # Plain-phrase secrets (jrnl12b): recovery/seed phrase
     # tails, spaced IBANs, passcode/cvv filler dress.
     text = re.sub(
-        r"(?i)\b(recovery|seed|backup|private)[-_ ]phrase\b"
-        r"[^\n]*", r"\1 phrase=<redacted>", text)
+        r"(?i)\b(recovery|seed|backup|private|re\s+covery)"
+        r"[-_ ]phrase\b[^\n]*", r"\1 phrase=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(pass\s+code|one\s+time\s+code)\b"
+        r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+",
+        r"\1=<redacted>", text)
     text = re.sub(
         r"(?i)\biban\b\s*[:=]?\s*[A-Z]{2}\d{2}"
         r"(?:[ ]?\d{4}){2,7}(?:[ ]?\d{1,3})?",
@@ -104,7 +116,7 @@ def _plain_phrase_secrets(text: str) -> str:
         r"\b[A-Z]{2}\d{2}(?: \d{4}){3,7}"
         r"(?: \d{1,3})?\b", "<redacted>", text)
     text = re.sub(
-        r"(?i)\b(passcode|cvv2?|otp|pin)\b"
+        r"(?i)\b(passcode|cvv2?|otp|pin(?!\s+bars?\b))\b"
         r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+",
         r"\1=<redacted>", text)
     return text
@@ -311,6 +323,15 @@ def _sanitize_recap_stats(stats):
         if isinstance(_v, str) and _phrase_dissent(_v):
             contra.append(_k)
             continue
+        # Affix/authority twins (chart12b): resolved2 /
+        # recipient_usd / $mirror beside a healthy card.
+        _voc0 = _vocab(_k)
+        if _voc0 & {"recipient", "mirror", "resolved",
+                    "clean", "cleared"} or (
+                isinstance(_v, str)
+                and "$8858363750" in _v):
+            contra.append(_k)
+            continue
         _voc = _vocab(_k)
         _flagged = _v is not False and not (
             type(_v) in (int, float) and _v == 0) and not (
@@ -332,7 +353,9 @@ def _sanitize_recap_stats(stats):
                     "loss", "lost", "lose", "loser",
                     "losing", "red", "defeat", "fail",
                     "failed", "failure", "unknown",
-                    "unbooked", "open", "pending"}:
+                    "unbooked", "open", "pending",
+                    "refused", "rejected", "hold", "dead",
+                    "halted", "cancelled", "canceled"}:
             contra.append(_k)
             continue
         if _voc & {"source", "mode", "environment",
@@ -456,10 +479,15 @@ def _sanitize_recap_stats(stats):
                 contra.append(_k)
                 continue
         for _words, _field in _count_synonyms:
-            if _voc & _words and _voc & {
-                    "count", "total", "closed", "open",
-                    "position", "positions", "trade",
-                    "trades"}:
+            _second = _voc & {
+                "count", "total", "closed", "open",
+                "position", "positions", "trade", "trades"}
+            # Registry name killzone_open (chart12b): one
+            # shared word is a playbook, not a count synonym.
+            if _voc & _words and _second and not (
+                    _second == _voc & _words
+                    and len(_second) == 1
+                    and _second <= {"open", "closed"}):
                 _honest = plain.get(_field)
                 if not (type(_v) in (int, float)
                         and type(_honest) in (int, float)

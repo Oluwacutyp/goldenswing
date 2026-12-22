@@ -60,9 +60,11 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
+from ._mpl import dissent12 as _dissent12
 from ._mpl import plt as _mpl
 from ._mpl import rect as _rect
 from ._mpl import scrub_claim_secret_text as _scrub10
+from ._mpl import twin_column12 as _twin_column12
 from .safe_json import redact_secret_text
 
 from ..heikin_ashi import heikin_ashi_frame
@@ -369,8 +371,37 @@ def _frame_usable(frame) -> bool:
         # a bar dated years ahead drawn as the live edge is a
         # fabricated future (chart8a; 2d broker-clock tolerance)
         return False
+    _attrs = frame.attrs if type(
+        getattr(frame, "attrs", None)) is dict else {}
+    if _dissent12(_attrs, ("gs_positions",), budget=1024) \
+            or any(_twin_column12(str(c))
+                   for c in list(frame.columns)[:64]):
+        return False  # twin column / dissent beside the bars
     arrs = _ohlc(frame)
     return arrs is not None and bool(np.isfinite(arrs[3]).any())
+
+
+def _gold_scale_ok(frame, instrument) -> bool:
+    """Gold-labelled bars at a foreign scale (EURUSD 1.08,
+    BTC 97000, silver 30) are not gold (chart12a): the median
+    sound close must sit in a gold-plausible band.  A foreign
+    instrument honestly named keeps its own scale."""
+    inst = _instrument(instrument)
+    if inst not in ("XAUUSD", "XAU/USD", "GOLD", "XAU"):
+        return True
+    if not _frame_usable(frame):
+        return True  # unusable judged by the caller
+    arrs = _ohlc(frame)
+    closes = arrs[3][np.isfinite(arrs[3])]
+    if len(closes) == 0:
+        return True
+    median = float(np.median(closes))
+    return 100.0 <= median <= 30000.0
+
+
+def _require_gold_scale(frame, instrument):
+    if not _gold_scale_ok(frame, instrument):
+        raise ValueError("bars are not at a gold scale")
 
 
 def _sound_bounds(view):
@@ -432,14 +463,29 @@ class ForecastNote:
         if isinstance(self.text, str) and self.text:
             parts.append(_text(self.text, 512))
         prob = _fin(self.prob_direction)
+        if type(self.prob_direction) in (Decimal, Fraction) \
+                and not 0 <= self.prob_direction <= 1:
+            prob = None  # Decimal hair past 1 floats onto 1.00
+        if type(self.prob_direction).__name__ == "longdouble" \
+                and not 0 <= self.prob_direction <= 1:
+            prob = None
         if prob is not None and 0.0 <= prob <= 1.0:
             # boundary dressing: 0.999 is not certainty 1.00
             # and 0.004 is not impossibility 0.00 (chart8a)
-            shown = (f"{prob:.2f}" if prob in (0.0, 1.0)
+            _exact_boundary = prob in (0.0, 1.0) and not (
+                type(self.prob_direction) in (Decimal, Fraction)
+                and self.prob_direction not in (0, 1))
+            shown = (f"{prob:.2f}" if _exact_boundary
                      or 0.005 <= prob <= 0.995
                      else ">0.99" if prob > 0.995 else "<0.01")
             parts.append(f"P(move) {shown}")
         rank = _fin(self.rank_pct)
+        if type(self.rank_pct) in (Decimal, Fraction) \
+                and not 0 <= self.rank_pct <= 100:
+            rank = None
+        if type(self.rank_pct).__name__ == "longdouble" \
+                and not 0 <= self.rank_pct <= 100:
+            rank = None
         if rank is not None and 0.0 <= rank <= 100.0:
             top = 100.0 - rank
             shown_top = ("<0.1" if top < 0.05
@@ -565,19 +611,33 @@ def _signal_snapshot(signal):
         return v
 
     zone = getattr(signal, "entry_zone", None)
+    _kind = getattr(signal, "kind", "")
+    _factors_raw = getattr(signal, "factors", None)
+    _factors = _copy_seq(_factors_raw)
+    _known = ("direction", "entry_ref", "invalidation",
+              "targets", "entry_zone", "kind", "score",
+              "factors", "atr", "is_golden", "index",
+              "timestamp", "broker_stop", "sweep_index",
+              "live_context", "_dissent12")
+    _dissent = bool(getattr(signal, "_dissent12", False)) \
+        or _dissent12(signal, _known, budget=4096) \
+        or _dissent12(_kind) \
+        or _dissent12(
+            _factors_raw if type(_factors_raw) in (list, tuple)
+            else _factors, budget=100000)
     return _NS(
+        _dissent12=_dissent,
         direction=getattr(signal, "direction", None),
         entry_ref=getattr(signal, "entry_ref", None),
         invalidation=getattr(signal, "invalidation", None),
         targets=_copy_seq(getattr(signal, "targets", None)),
         entry_zone=(tuple(zone[:2])
                     if type(zone) in (list, tuple) else zone),
-        kind=getattr(signal, "kind", ""),
+        kind=_kind,
         score=getattr(signal, "score", None),
-        factors=_copy_seq(getattr(signal, "factors", None)),
+        factors=_factors,
         atr=getattr(signal, "atr", None),
         is_golden=getattr(signal, "is_golden", None))
-
 
 def _state_snapshot(state):
     """One-read snapshot of the state fields a render claims.
@@ -602,7 +662,25 @@ def _state_snapshot(state):
             return out
         return v
 
+    _known = ("index", "timestamp", "range_high", "range_low",
+              "close", "active_fvgs", "active_obs",
+              "pools_above", "pools_below",
+              "recent_swing_highs", "recent_swing_lows",
+              "features", "trend", "vol_regime", "session",
+              "atr", "bias", "last_structure_event",
+              "structure_event_age", "last_sweep", "sweep_age",
+              "eq_position", "zone", "atr_percentile",
+              "momentum", "body_ratio", "bull_disp_3",
+              "bear_disp_3", "bull_disp_age", "bear_disp_age",
+              "bull_disp_fvg_age", "bear_disp_fvg_age",
+              "trend_since", "daily_trend", "daily_bias",
+              "daily_swing_high", "daily_swing_low", "ema_stack",
+              "active_flips", "killzone", "session_high",
+              "session_low", "_dissent12")
+    _dissent = bool(getattr(state, "_dissent12", False)) \
+        or _dissent12(state, _known, budget=4096)
     return _NS(
+        _dissent12=_dissent,
         index=getattr(state, "index", None),
         timestamp=getattr(state, "timestamp", None),
         range_high=getattr(state, "range_high", None),
@@ -657,10 +735,24 @@ def _align_state_ts(state, df, sig_i):
 
 
 
+_PIN_HELPERS12 = (
+    "_text", "_mpl_safe", "_scrub10", "_dissent12",
+    "_instrument", "_timeframe", "_fin", "_price",
+    "_direction", "_score", "_boundary_fmt", "_fmt",
+    "_annotation_lines", "_signal_snapshot",
+    "_state_snapshot", "_clean_lc", "_fresh_str",
+    "redact_secret_text", "_rect", "_mpl", "_CONFUSABLES",
+    "_ISO_CLOCK_RE", "_TIMEFRAMES", "STYLES",
+    "_gold_scale_ok", "_require_gold_scale")
+
+
 def _pin_restore(fn):
     """Restore theme/constant pins after a render: a caller
     callback flipping _THEMES mid-render must not poison the
-    next honest chart (chart10a)."""
+    next honest chart (chart10a).  Rebinding a helper/regex/
+    vocabulary mid-render (chart12a) discards the render
+    whole -- a forged clean PNG is never returned -- and the
+    machinery is restored for the next honest chart."""
     import functools
 
     @functools.wraps(fn)
@@ -668,8 +760,29 @@ def _pin_restore(fn):
         themes = {k: dict(v) for k, v in _THEMES.items()}
         pins = (_ZONE_CAP_FVG, _ZONE_CAP_OB, _FIGSIZE, _DPI,
                 _SIGNAL_FIGSIZE)
+        helpers = {k: globals().get(k) for k in _PIN_HELPERS12}
+        from . import _mpl as _mpl_mod
+        from . import artifact as _art_mod
+        from . import screenshot as _shot_mod
+        from . import structure as _struct_mod
+        from . import studies as _studies_mod
+        from . import tiles as _tiles_mod
+        foreign = []
+        for _mod, _names in (
+                (_mpl_mod, ("_CLAIM10", "_SECRET10",
+                            "scrub_claim_secret_text",
+                            "dissent12", "rect", "fancy_box")),
+                (_art_mod, ("_text", "_scrub10")),
+                (_shot_mod, ("_scrub10", "stamp_png_text",
+                             "read_png_text")),
+                (_struct_mod, ("_text",)),
+                (_studies_mod, ("study_series", "study_levels")),
+                (_tiles_mod, ("_text",))):
+            for _name in _names:
+                foreign.append((_mod, _name,
+                                getattr(_mod, _name, None)))
         try:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
         finally:
             _THEMES.clear()
             _THEMES.update(themes)
@@ -677,6 +790,23 @@ def _pin_restore(fn):
                 "_ZONE_CAP_FVG": pins[0], "_ZONE_CAP_OB": pins[1],
                 "_FIGSIZE": pins[2], "_DPI": pins[3],
                 "_SIGNAL_FIGSIZE": pins[4]})
+        changed = any(globals().get(k) is not v
+                      for k, v in helpers.items())
+        for _mod, _name, _val in foreign:
+            if getattr(_mod, _name, None) is not _val:
+                # vocabularies are def-time snapshots in the
+                # scrub itself, so clearing one cannot forge
+                # output; restore it without discarding.  A
+                # rebound helper function can forge: discard.
+                if _name not in ("_CLAIM10", "_SECRET10"):
+                    changed = True
+                setattr(_mod, _name, _val)
+        for k, v in helpers.items():
+            globals()[k] = v
+        if changed:
+            raise ValueError(
+                "render machinery was rebound mid-render")
+        return result
     return _wrapped
 
 @_pin_restore
@@ -706,6 +836,10 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     if signal is not None:
         signal = _signal_snapshot(signal)
     state = _state_snapshot(state)
+    if getattr(signal, "_dissent12", False) \
+            or getattr(state, "_dissent12", False):
+        signal = None  # phrase/twin dissent: no trade claim
+    _require_gold_scale(df, instrument)
     if style == "signal":
         return _render_signal(df, state, signal, window=window,
                              margin=margin, instrument=instrument,
@@ -1136,6 +1270,10 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
     if signal is not None:
         signal = _signal_snapshot(signal)
     state = _state_snapshot(state)
+    if getattr(signal, "_dissent12", False) \
+            or getattr(state, "_dissent12", False):
+        signal = None
+    _require_gold_scale(df, instrument)
     window = _window(window, 64)
     margin = _window(margin, 12, lo=0, hi=100)
     instrument = _instrument(instrument)
@@ -1362,6 +1500,28 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
         return [f"{instrument} — market read @ {ts_txt}",
                 f"trend {trend} · {vol} vol · {session}"]
     signal = _signal_snapshot(signal)
+    if getattr(signal, "_dissent12", False) \
+            or getattr(state, "_dissent12", False) \
+            or _dissent12(state, (
+                "index", "timestamp", "range_high", "range_low",
+                "close", "active_fvgs", "active_obs",
+                "pools_above", "pools_below",
+                "recent_swing_highs", "recent_swing_lows",
+                "features", "trend", "vol_regime", "session",
+                "atr", "bias", "last_structure_event",
+                "structure_event_age", "last_sweep", "sweep_age",
+                "eq_position", "zone", "atr_percentile",
+                "momentum", "body_ratio", "bull_disp_3",
+                "bear_disp_3", "bull_disp_age", "bear_disp_age",
+                "bull_disp_fvg_age", "bear_disp_fvg_age",
+                "trend_since", "daily_trend", "daily_bias",
+                "daily_swing_high", "daily_swing_low",
+                "ema_stack", "active_flips", "killzone",
+                "session_high", "session_low", "_dissent12"),
+                budget=4096):
+        return [(f"{instrument} — signal unavailable "
+                 f"(dissent) @ {ts_txt}"),
+                "trend unknown · unknown vol · unknown"]
     d = _direction(getattr(signal, "direction", None))
     arrow = "LONG ▲" if d == 1 else "SHORT ▼" if d == -1 \
         else "DIRECTION UNKNOWN"
@@ -1486,6 +1646,7 @@ def render(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     if type(style) is not str or style not in STYLES:
         raise ValueError(
             f"unknown style; expected one of {STYLES}")
+    _require_gold_scale(df, instrument)
     from . import study_page
     try:
         model = study_page.build_render_model(
@@ -1533,6 +1694,12 @@ def render_to_file(path, df, state, signal=None, **kwargs) -> str:
         raw = None
     if type(raw) is not str or not raw or "\x00" in raw \
             or len(raw) > 4096:
+        raise ValueError("chart path is not usable")
+    _fname = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    if _scrub10(redact_secret_text(_fname)) != _fname \
+            or "8858363750" in _fname:
+        # a secret/recipient-bearing filename publishes the
+        # secret to every directory listing (chart12a)
         raise ValueError("chart path is not usable")
     target = Path(raw)
     data = render(df, state, signal, **kwargs)
@@ -1839,6 +2006,15 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
                            or 0.0,
                            _text(getattr(z, "side", ""), 32)))
     for z in _seq(_zone_items, 2000):
+        if _dissent12(z, ("level", "side", "tf", "tier",
+                          "swing_ts", "instrument", "symbol"),
+                      budget=1024):
+            continue  # dissent/twin zone is not gold geometry
+        _insts = {_text(getattr(z, a, None) or "", 32).upper()
+                  for a in ("instrument", "symbol")}
+        _insts.discard("")
+        if len(_insts) > 1:
+            continue  # instrument/symbol twins disagree
         lvl = _price(getattr(z, "level", None))
         if lvl is None:
             continue
@@ -2227,6 +2403,7 @@ def _clocks_snapshot(clocks):
         context_hold=getattr(clocks, "context_hold", None))
 
 
+@_pin_restore
 @_close_new_figs_on_error
 def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
                        entry: float, stop: float,
@@ -2301,7 +2478,16 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
     direction = _direction(direction)
     playbook = _text(playbook, 128)
     instrument = _instrument(instrument)
+    _require_gold_scale(h1, instrument)
     verdict = verdict if type(verdict) is dict else {}
+    if _dissent12(verdict, ("trigger", "bias_d1", "bias_h4",
+                            "zone", "entry_clock",
+                            "formation_ts", "first_touch_ts"),
+                  budget=4096) \
+            or _dissent12(verdict.get("trigger")):
+        verdict = {}
+        direction = 0
+        fill_price = None
     targets = [t for t in (_price(x) for x in
                            (targets[:1000]
                             if type(targets) in (list, tuple)
@@ -2555,6 +2741,7 @@ def render_mt5_signal(h1: pd.DataFrame, **kwargs) -> list[bytes]:
     clocks = kwargs.get("clocks")
     if clocks is None and not _frame_usable(h1):
         raise ValueError("render_mt5_signal needs a non-empty H1 frame")
+    _require_gold_scale(h1, kwargs.get("instrument", "XAUUSD"))
     from . import study_page
     try:
         models = study_page.build_mt5_study_models(h1, **kwargs)
@@ -2933,6 +3120,11 @@ def build_context_study(h1, *, entry: float, verdict,
     except Exception:
         return None
     v = verdict if type(verdict) is dict else {}
+    if _dissent12(v, ("trigger", "bias_d1", "bias_h4", "zone",
+                      "entry_clock", "formation_ts",
+                      "first_touch_ts"), budget=4096) \
+            or _dissent12(v.get("trigger")):
+        v = {}
     htf = []
     seen_n = set()
     for z in _seq(nearby_zones, 200):
@@ -3008,6 +3200,13 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
     from .signal_model import (EntryStudy, resolve_study_specs,
                                study_spec)
     v = verdict if type(verdict) is dict else {}
+    _v_dissent = _dissent12(
+        v, ("trigger", "bias_d1", "bias_h4", "zone",
+            "entry_clock", "formation_ts", "first_touch_ts"),
+        budget=4096) or _dissent12(v.get("trigger"))
+    if _v_dissent:
+        v = {}
+        qm_pattern = None
     zone = v.get("zone") if type(v.get("zone")) is dict else {}
     raw_zone = getattr(sig, "entry_zone", None)
     zlo = zhi = None
@@ -3023,6 +3222,8 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
                (raw_factors[:100]
                 if type(raw_factors) in (list, tuple) else ())
                if isinstance(f, str)]
+    if _v_dissent:
+        factors = []
     evidence = " ".join(factors + [_text(v.get("trigger"), 256)])
     if "EMA" in evidence and "ema_pair" not in overlays:
         overlays.append("ema_pair")
@@ -3148,6 +3349,14 @@ def _clean_lc(lc):
                 volume=vol, reason=reason))
         return tuple(sorted(out, key=lambda e: e.ts))
 
+    _lc_known = ("direction", "entry_ref", "structural_stop",
+                 "targets", "entry_zone", "state", "ticket",
+                 "volume", "fill_price", "fill_ts",
+                 "initial_broker_stop", "current_broker_stop",
+                 "stop_events", "partials", "exit_price",
+                 "exit_ts", "exit_reason", "broker_stop")
+    _lc_dissent = _dissent12(lc, _lc_known, budget=4096) \
+        or _dissent12(getattr(lc, "exit_reason", ""))
     zone = _zone_pair(getattr(lc, "entry_zone", None))
     # One read: a flipping state property passed the whitelist
     # on its first story and printed its second (chart8a).
@@ -3180,6 +3389,14 @@ def _clean_lc(lc):
         stop_events = tuple(
             e for e in stop_events if e.ts <= exit_ts)
         partials = tuple(e for e in partials if e.ts <= exit_ts)
+    if _lc_dissent:
+        # phrase/twin dissent beside the exact fill: the fill
+        # claim does not stand (chart12a) -- planned only
+        state = "planned"
+        fill_price = fill_ts = None
+        exit_price = exit_ts = None
+        stop_events = ()
+        partials = ()
     return _NS(
         direction=_direction(getattr(lc, "direction", None)),
         entry_ref=_price(getattr(lc, "entry_ref", None)),
@@ -3203,9 +3420,11 @@ def _clean_lc(lc):
         partials=partials,
         exit_price=exit_price,
         exit_ts=exit_ts,
-        exit_reason=_text(getattr(lc, "exit_reason", ""), 128))
+        exit_reason="" if _lc_dissent else _text(
+            getattr(lc, "exit_reason", ""), 128))
 
 
+@_pin_restore
 @_close_new_figs_on_error
 def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
                        playbook: str, score_line: str,
@@ -3425,6 +3644,7 @@ def _attained(frame, price, upto=None) -> bool:
                           & (np.abs(lo - price) <= tol)))
 
 
+@_pin_restore
 @_close_new_figs_on_error
 def _render_role_context(h1, ctx, lc, *, instrument: str,
                          playbook: str, score_line: str,
@@ -3782,6 +4002,7 @@ def _ema(values: np.ndarray, span: int) -> np.ndarray:
     return out
 
 
+@_pin_restore
 @_close_new_figs_on_error
 def _render_role_entry(frame, es, lc, *, instrument: str,
                        tf_label: str, playbook: str,
@@ -3975,6 +4196,13 @@ def _fresh_str(tf: str, freshness) -> str:
     row = freshness.get(tf)
     if type(row) is not dict:
         return ""
+    if _dissent12(row, ("quality", "last_bar", "bars",
+                       "age_s", "age_seconds", "lag_s",
+                       "source", "tf", "checked_at"),
+                  budget=1024):
+        # stale/do-not-send/twin beside the all-clear: the
+        # healthy claim does not stand (chart12a)
+        return "data stale"
     bits = []
     last = row.get("last_bar")
     parsed = _parse_iso_clock(last)
@@ -4030,6 +4258,7 @@ def _clean_roles(roles):
     return out or list(ROLE_ORDER)
 
 
+@_pin_restore
 @_close_new_figs_on_error
 def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
                           entry_study=None, instrument: str = "XAUUSD",
@@ -4064,6 +4293,8 @@ def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
     lifecycle = _clean_lc(lifecycle)
     if type(frames) is not dict:
         frames = {}
+    for _f in list(frames.values())[:16]:
+        _require_gold_scale(_f, instrument)
     roles = _clean_roles(roles)
     header = _hdr(instrument, playbook, score_line)
     out: list[bytes] = []
@@ -4245,6 +4476,9 @@ def render_mt5_roles(*, frames: dict, lifecycle, context=None,
         context_tf="H1",
         entry_tf=_timeframe(entry_clock, default="M15"),
         source="legacy_entry_clock")
+    if type(frames) is dict:
+        for _f in list(frames.values())[:16]:
+            _require_gold_scale(_f, instrument)
     prov = _chart_provenance(eff, context, entry_study,
                              style="roles")
     _LAST_CHART_PROVENANCE = prov

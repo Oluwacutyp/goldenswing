@@ -67,7 +67,8 @@ _SECRET_WORDS = frozenset({
     "authheader", "sessionvalue", "sid", "clientid",
     "yekipa", "eikooc", "redearb", "pin", "pincode",
     "recovery", "recoveryphrase", "backupphrase",
-    "dees", "nip", "pto", "cinomenm", "esarhpssap"})
+    "dees", "nip", "pto", "cinomenm", "esarhpssap",
+    "cvv", "cvc", "iban"})
 _SECRET_SUFFIXES = ("token", "secret", "password", "passwd",
                     "apikey", "privatekey", "credential",
                     "passcode", "passphrase", "privkey", "csrf",
@@ -188,11 +189,14 @@ _REDACT_TRIGGERS = (
     "passkey", "drowssap", "nekot", "terces", "connection",
     "t o", "p a s", "s e c", "b e a", "basic", "header",
     "sid", "yekipa", "eikooc", "redearb", "client",
-    "to-", "se-", "pass.", "tok.")
+    "to-", "se-", "pass.", "tok.", "cvv", "cvc", "iban",
+    "c v v", "i b a n", "covery")
 
 
-def is_secret_key(key) -> bool:
+def is_secret_key(key, _restore=None) -> bool:
     """True when a mapping key names a secret, any spelling."""
+    if _restore is not None:
+        _restore()
     if type(key) is str:
         return _is_secret_key_str(key)
     folded = _fold_key(key)
@@ -205,8 +209,24 @@ def _is_secret_key_str(key: str) -> bool:
     return _is_secret_folded(_fold_key_str(key))
 
 
+#: Pinned honest identifiers (chart12c): fencing_token /
+#: pin_bar / sweep_index / planned_targets / stop_loss and
+#: session_*/margin_*/currency_* measurements are names,
+#: not secrets — fencing_token was redacted as a token.
+_HONEST_KEYS = frozenset({
+    "fencingtoken", "pinbar", "sweepindex",
+    "plannedtargets", "stoploss", "tokencount"})
+
+
 def _is_secret_folded(folded: str) -> bool:
     if not folded or folded.endswith(_MEASURE_SUFFIXES):
+        return False
+    if folded in _HONEST_KEYS:
+        return False
+    if folded.startswith(("session", "margin", "currency")) \
+            and not folded.endswith(
+                ("id", "key", "token", "secret", "cookie",
+                 "hash", "value")):
         return False
     # Trailing digits are a respelling (token2, bearer2), never
     # a different field.
@@ -268,7 +288,7 @@ _SECRET_WORD = (
     r"signing|client|app|consumer)[ _.-]*key|"
     r"pass[ _.-]*word|pass[ _.-]*code|pass[ _.-]*phrase|"
     r"pass[ _.-]*keys?|(?:access|security|backup|"
-    r"one[ _.-]*time)[ _.-]*code|(?:recovery|login|"
+    r"one[ _.-]*time)[ _.-]*codes?|(?:recovery|login|"
     r"webhook)[ _.-]*keys?|connection[ _.-]*string|"
     r"drowssap|nekot|terces|yekipa|eikooc|redearb|"
     r"to[ _.-]ken|se[ _.-]cret|"
@@ -311,15 +331,19 @@ _SECRET_VALUE_RE = re.compile(
     # never eat phrase/code/level/rally/bar as the value:
     # "seed phrase <v>" / "pin code <v>" leaked the real
     # value, "seed level" was eaten (chart11 merge)
-    r"|\b((?:s\s*e\s*e\s*d\s+phrase|"
+    r"|\b((?:s\s*e\s*e\s*d\s+(?:phrase|words|tail)|"
     r"(?:p\s*i\s*n|o\s*t\s*p)\s+code)"
-    r"(?:\s+(?:is|was|are))?\s*[:= ]\s*)\S{4,}"
+    r"(?:\s+(?:is|was|are))?\s+"
+    r"(?:(?:tail|words)\s+)?)\S{4,}"
     r"|\b((?:t\s*o\s*k\s*e\s*n|p\s*a\s*s\s*s\s*w\s*o"
-    r"\s*r\s*d|s\s*e\s*c\s*r\s*e\s*t|a\s*p\s*i\s*k"
+    r"\s*r\s*d|p\s*a\s*s\s*s\s*c\s*o\s*d\s*e|"
+    r"s\s*e\s*c\s*r\s*e\s*t|a\s*p\s*i\s*k"
     r"\s*e\s*y|b\s*e\s*a\s*r\s*e\s*r|"
-    r"s\s*e\s*e\s*d|p\s*i\s*n|o\s*t\s*p)"
+    r"s\s*e\s*e\s*d|p\s*i\s*n|o\s*t\s*p|"
+    r"c\s*v\s*v|i\s*b\s*a\s*n)"
     r"\s*[:= ]\s*)"
-    r"(?!(?:phrase|code|level|rally|bar)\b)\S{4,}"
+    r"(?!(?:phrase|code|level|rally|bar|tail|words)\b)"
+    r"\S{4,}"
     # morse secret word (chart11c): "- --- -.- . -. =<v>"
     r"|((?:-\s+---\s+-\.-\s+\.\s+-\.)\s*[:=]\s*)\S+"
     # space-separated header value (X-Api-Key <value>): no
@@ -333,11 +357,14 @@ _SECRET_VALUE_RE = re.compile(
     # value left the real value standing (chart11 merge).
     # Compound names first: an optional tail would match the
     # bare head and eat the tail as the value.
-    r"|\b((?:seed[ _.-]*phrase|(?:pin|otp)[ _.-]*code|"
+    r"|\b((?:seed[ _.-]*(?:phrase|words|tail)|"
+    r"(?:pin|otp)[ _.-]*code|"
     r"mnemonic[ _.-]*phrase|"
-    r"recovery[ _.-]*(?:code|phrase)|"
-    r"backup[ _.-]*phrase|private[ _.-]*seed)"
-    r"(?:\s+(?:is|was|are))?\s+)"
+    r"(?:re\s+covery|recovery)[ _.-]*"
+    r"(?:code|phrase|tail)|"
+    r"backup[ _.-]*(?:phrase|codes?)|private[ _.-]*seed)"
+    r"(?:\s+(?:is|was|are))?\s+"
+    r"(?:(?:tail|words)\s+)?)"
     r"(?!(?:required|strict|policy|reset|changed|expired|"
     r"invalid|incorrect|missing|empty|weak|strong|"
     r"range|count|total|usage|limit)\b)\S{4,}"
@@ -347,6 +374,16 @@ _SECRET_VALUE_RE = re.compile(
     r"invalid|incorrect|missing|empty|weak|strong|"
     r"range|count|total|usage|limit|level|rally|bar|"
     r"phrase|code)\b)\S{4,}"
+    # Plain-phrase labels (chart12c): "passcode <v>",
+    # "pass code <v>", "cvv <v>", "one time code <v>"
+    # rode whole — only the is-form was covered.
+    r"|\b((?:pass[ _.-]*code|cvv|cvc|iban|otp|"
+    r"backup[ _.-]*codes?|"
+    r"one[ _.-]*time[ _.-]*code)"
+    r"(?:\s+(?:is|was|are))?\s*[:= ]\s*)"
+    r"(?!(?:required|strict|policy|reset|changed|expired|"
+    r"invalid|incorrect|missing|empty|weak|strong|range|"
+    r"count|total|usage|limit|level|rally|bar)\b)\S{4,}"
     r"|\b((?:password|passwd|pwd|passcode)\s+is\s+)"
     r"(?!(?:required|strict|policy|reset|changed|expired|"
     r"invalid|incorrect|missing|empty|weak|strong)\b)\S{4,}"
@@ -416,6 +453,28 @@ def _redact_once(text: str) -> str:
     # folded pattern would need (chart9a).
     if "://" in text:
         text = _URL_USERINFO_RE.sub(r"\1[redacted]", text)
+    # IBAN shapes (chart12c): spaced groups and the bare
+    # compact form are account numbers with no keyword
+    # needed; the leet fold mangles the groups, so this
+    # runs on the original text.  A plain/split IBAN label
+    # with a digit-bearing value takes the WHOLE tail
+    # (merge12): group-only redaction left the last token
+    # standing and destroyed the label downstream scrubs
+    # needed to see it.
+    text = re.sub(
+        r"(?i)\b(?:iban|i\s+b\s+a\s+n)\b"
+        r"(?:\s+(?:is|was|are))?\s*[:=]?\s*"
+        r"(?=\S*\d).*$",
+        "iban [redacted]", text)
+    text = re.sub(
+        r"(?i)\biban\s+[A-Z]{2}\d{2}"
+        r"(?:\s+[A-Z0-9]{2,4}){2,}\b",
+        "iban [redacted]", text)
+    text = re.sub(
+        r"\b[A-Z]{2}\d{2}(?:\s+[A-Z0-9]{4}){2,}"
+        r"(?:\s+[A-Z0-9]{1,4})?\b", "[redacted]", text)
+    text = re.sub(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b",
+                  "[redacted]", text)
     # perf20c: index map only when a trigger actually hits.
     if text.isascii():
         folded = text.lower().translate(_LEET)
@@ -452,13 +511,34 @@ def _redact_once(text: str) -> str:
 _REDACT_CACHE: dict = {}
 
 
-def redact_secret_text(text: str) -> str:
+def _cache_hit_ok(text: str, hit) -> bool:
+    """A poisoned label-cache entry (chart12c) must not
+    forge clean text or a claim: a real hit is the text
+    itself with no secret value standing, or a redaction
+    with no secret value left in it."""
+    if not isinstance(hit, str):
+        return False
+    if hit == text:
+        # Fast path: no secret trigger, nothing to forge.
+        if text.isascii() and not any(
+                trigger in text.lower().translate(_LEET)
+                for trigger in _REDACT_TRIGGERS):
+            return True
+        return _redact_secret_text_uncached(text) == text
+    if "[redacted]" not in hit and "<redacted>" not in hit:
+        return False
+    return _redact_secret_text_uncached(hit) == hit
+
+
+def redact_secret_text(text: str, _restore=None) -> str:
+    if _restore is not None:
+        _restore()
     # perf20c memo: bar/model string values repeat per bar
     # (labels, notes, statuses); short exact strings cache
     # in a bounded dict, longer/non-str go straight through.
     if type(text) is str and len(text) <= 128:
         hit = _REDACT_CACHE.get(text)
-        if hit is not None:
+        if hit is not None and _cache_hit_ok(text, hit):
             return hit
         result = _redact_secret_text_uncached(text)
         if len(_REDACT_CACHE) >= 8192:
@@ -510,7 +590,8 @@ def _plain_seq(obj, cap):
     return tuple.__getitem__(obj, slice(cap))
 
 
-def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
+def _clean_json(obj, depth=0, seen=frozenset(), budget=None,
+                _restore=None):
     """Bounded strict-JSON copy, total on degenerate input.
 
     ``sanitize`` alone passed huge ints through (Infinity in
@@ -520,6 +601,8 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
     their JSON spelling, anything else is dropped with its
     entry — never a crash, never a payload key.
     """
+    if _restore is not None:
+        _restore()
     if budget is None:
         budget = [2_000_000]
     if depth > 32 or budget[0] <= 0:
@@ -614,7 +697,7 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
                 if key not in out:
                     folded_seen.add(folded)
                     out[key] = _clean_json(
-                        v, depth + 1, seen, budget)
+                        v, depth + 1, seen, budget, _restore)
         except Exception:  # noqa: BLE001 — degenerate mapping
             return None
         return out
@@ -631,12 +714,14 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
             except Exception:  # noqa: BLE001 — evil __repr__
                 return None
             try:
-                return [_clean_json(v, depth + 1, seen, budget)
+                return [_clean_json(v, depth + 1, seen, budget,
+                                _restore)
                         for v in items]
             except Exception:  # noqa: BLE001 — lying sequence
                 return None
         try:
-            return [_clean_json(v, depth + 1, seen, budget)
+            return [_clean_json(v, depth + 1, seen, budget,
+                                _restore)
                     for v in _plain_seq(obj, 1_000_000)]
         except Exception:  # noqa: BLE001 — lying sequence
             return None
@@ -663,15 +748,18 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
         return None
     if leaf is obj:
         return None
-    return _clean_json(leaf, depth + 1, seen, budget)
+    return _clean_json(leaf, depth + 1, seen, budget,
+                           _restore)
 
 
-def dumps_strict(obj, **kw) -> str:
+def dumps_strict(obj, _restore=None, **kw) -> str:
     """JSON a browser's ``JSON.parse`` accepts, always.
 
     Caller kwargs are whitelisted (chart5b): allow_nan/default
     never ride, and a flood indent string/int cannot blow up
     the page build."""
+    if _restore is not None:
+        _restore()
     clean_kw = {}
     separators = kw.get("separators")
     if isinstance(separators, tuple):
@@ -688,12 +776,15 @@ def dumps_strict(obj, **kw) -> str:
     if isinstance(indent, int) and not isinstance(indent, bool) \
             and 0 <= int.__int__(indent) <= 8:
         clean_kw["indent"] = int.__int__(indent)
-    return json.dumps(_clean_json(obj), allow_nan=False,
-                      **clean_kw)
+    return json.dumps(
+        _clean_json(obj, _restore=_restore),
+        allow_nan=False, **clean_kw)
 
 
-def dumps_for_html(obj, **kw) -> str:
+def dumps_for_html(obj, _restore=None, **kw) -> str:
     """Strict JSON safe to embed in a ``<script>`` block."""
+    if _restore is not None:
+        _restore()
     return (dumps_strict(obj, **kw)
             .replace("&", "\\u0026")
             .replace("<", "\\u003c")
@@ -709,10 +800,12 @@ def _is_numpy_scalar(value) -> bool:
         value, numpy.generic)
 
 
-def exact_number(value) -> float | None:
+def exact_number(value, _restore=None) -> float | None:
     """Stored finite float of an exact numeric type, shared by
     the chart surfaces so the numpy-spoof shape is refused
     identically everywhere."""
+    if _restore is not None:
+        _restore()
     return _finite(value)
 
 
@@ -857,7 +950,7 @@ def _row_time_instant(t):
     return row_t, instant
 
 
-def clean_bar_dicts(bars) -> list:
+def clean_bar_dicts(bars, _restore=None) -> list:
     """LWC-ready bars: finite OHLC, ascending unique times.
 
     A corrupt bar is dropped (never invented, never drawn);
@@ -867,6 +960,8 @@ def clean_bar_dicts(bars) -> list:
     a payload string/object smuggled on a bar never reaches
     the page.
     """
+    if _restore is not None:
+        _restore()
     by_time = {}
     if not isinstance(bars, (list, tuple)):
         return []
@@ -902,9 +997,11 @@ def clean_bar_dicts(bars) -> list:
     return [by_time[t] for t in sorted(by_time)]
 
 
-def clean_bar_rows(rows) -> list:
+def clean_bar_rows(rows, _restore=None) -> list:
     """Row-form bars ``[time, o, h, l, c, volume?]``, same
     contract; anything past the volume slot is stripped."""
+    if _restore is not None:
+        _restore()
     by_time = {}
     if not isinstance(rows, (list, tuple)):
         return []
@@ -944,9 +1041,11 @@ _REVOKED_WORDS = frozenset({
     "rescinded", "invalidated", "deprecated"})
 
 
-def evidence_revoked(text) -> bool:
+def evidence_revoked(text, _restore=None) -> bool:
     """True when free text withdraws the evidence it rides
     beside, in any respelling."""
+    if _restore is not None:
+        _restore()
     if not isinstance(text, str):
         return False
     folded = _fold_for_redact(str.__str__(text)[:4096])[0]
@@ -958,3 +1057,72 @@ def evidence_revoked(text) -> bool:
     joined = "".join(words)
     return any(w in joined for w in _REVOKED_WORDS
                if len(w) >= 7)
+
+
+# --- Vocab freeze (chart12c): a callback mid-render
+# clearing vocabularies, rebinding helpers/regexes or
+# poisoning the label cache cannot forge clean output or
+# leak a secret. Snapshot at import in a closure; entry
+# points restore through a captured default. The redact
+# cache object identity is restored; its contents are
+# validated per hit (_cache_hit_ok), never trusted.
+def _make_vocab_restore():
+    _names = (
+        "_DAY_RE", "_MAX_SAFE_INT", "_SECRET_WORDS",
+        "_SECRET_SUFFIXES", "_MEASURE_SUFFIXES",
+        "_HOMOGLYPHS", "_LEET", "_EXTRA_FOLD",
+        "_LEGIT_WORDS", "_SECRET_SUBSTR_RE",
+        "_MEASURE_SECRET_RE", "_REDACT_TRIGGERS", "_SEP",
+        "_SECRET_WORD", "_SECRET_VALUE_RE",
+        "_URL_USERINFO_RE", "_REDACT_CACHE",
+        "_HONEST_KEYS", "_REVOKED_WORDS",
+        "_EPOCH_MIN", "_EPOCH_MAX",
+        "_strip_marks", "_fold_key", "_fold_key_str",
+        "_is_secret_key_str", "_is_secret_folded",
+        "_key_info", "_fold_piece", "_fold_for_redact",
+        "_redact_once", "_cache_hit_ok",
+        "_redact_secret_text_uncached", "_plain_items",
+        "_plain_seq", "_clean_json", "_is_numpy_scalar",
+        "_finite", "_ohlc", "_ohlc_values", "_instant",
+        "_epoch_time", "_epoch_time_instant", "_row_time",
+        "_row_time_instant", "is_secret_key",
+        "redact_secret_text", "dumps_strict",
+        "dumps_for_html", "exact_number",
+        "clean_bar_dicts", "clean_bar_rows",
+        "evidence_revoked", "sanitize", "json", "math",
+        "re", "unicodedata", "functools", "sys", "time",
+        "numbers")
+    _frozen = {}
+    for _name in _names:
+        _value = globals()[_name]
+        _frozen[_name] = dict(_value) if isinstance(
+            _value, dict) and _name != "_REDACT_CACHE" \
+            else _value
+
+    def _restore():
+        _g = globals()
+        for _name, _value in _frozen.items():
+            _cur = _g.get(_name)
+            if _cur is _value or (
+                    isinstance(_value, dict)
+                    and _name != "_REDACT_CACHE"
+                    and _cur == _value):
+                continue
+            _g[_name] = dict(_value) if isinstance(
+                _value, dict) \
+                and _name != "_REDACT_CACHE" else _value
+
+    return _restore
+
+
+_restore_vocab = _make_vocab_restore()
+redact_secret_text.__defaults__ = (_restore_vocab,)
+is_secret_key.__defaults__ = (_restore_vocab,)
+dumps_strict.__defaults__ = (_restore_vocab,)
+dumps_for_html.__defaults__ = (_restore_vocab,)
+exact_number.__defaults__ = (_restore_vocab,)
+clean_bar_dicts.__defaults__ = (_restore_vocab,)
+clean_bar_rows.__defaults__ = (_restore_vocab,)
+evidence_revoked.__defaults__ = (_restore_vocab,)
+_clean_json.__defaults__ = (0, frozenset(), None,
+                            _restore_vocab)

@@ -124,10 +124,17 @@ def _build12():
         r"password)|verification[ _-]?code|"
         r"security[ _-]?code|authenticator[ _-]?code|"
         r"backup[ _-]?codes?|card[ _-]?number|"
-        r"account[ _-]?number|sort[ _-]?code|passcode|"
-        r"iban|cvv|cvc)"
-        r"(\s*(?::=|=>|[:=~#@/])\s*"
+        r"account[ _-]?number|sort[ _-]?code|pass[ _-]?code|"
+        r"otp|totp|iban|cvv|cvc|"
+        r"(?:recovery|seed|backup)"
+        r"(?:[ _-]?(?:phrase|words|code|tail))?)"
+        r"(\s+(?:tail|words)\s+"
+        r"|\s*(?::=|=>|[:=~#@/])\s*"
         r"|\s+(?:is|was|are|were)\s*:?\s*|\s+)"
+        r'(?!(?:rally|level|into|weighed|range|count|total|'
+        r'of|the|a|an|'
+        r'required|strict|policy|reset|changed|expired|'
+        r'invalid|incorrect|missing|empty|weak|strong)\b)'
         r'("[^"]*"|' + "'[^']*'" + r'|\S+)')
     _HONEST12 = _re12.compile(
         r"(?i)\b(session[ _-](?:open|close|high|low|volume|"
@@ -149,7 +156,26 @@ def _build12():
         r"|\bwrong\s+(?:symbol|instrument)\b"
         r"|\bforeign\s+series\b"
         r"|(?<!not )\bdata\s+is\s+stale\b"
-        r"|(?<!not )\bstale\s+data\b)")
+        r"|(?<!not )\bstale\s+data\b"
+        # Refused-record phrases (chart12c): beside an
+        # agree/measured claim these withdraw it;
+        # negations ("setup is not dead", "target not
+        # reached", "stop not hit") do not match.
+        r"|\border\s+(?:was\s+)?not\s+filled\b"
+        r"|\bnot\s+filled\b|\bno\s+fill\b"
+        r"|\bnever\s+filled\b"
+        r"|\bbroker\s+rejected\b"
+        r"|\brejected\s+by\s+(?:the\s+)?broker\b"
+        r"|\border\s+(?:rejected|cancelled|canceled)\b"
+        r"|\b(?:setup|trade|idea)\s+(?:is\s+)?dead\b"
+        r"|\bdo\s+not\s+(?:take|enter)\b"
+        r"|\bdon'?t\s+(?:take|enter)\b"
+        r"|\btarget\s+already\s+reached\b"
+        r"|\balready\s+(?:reached|hit)\s+(?:the\s+)?target\b"
+        r"|\bentry\s+(?:was\s+)?missed\b"
+        r"|\bmissed\s+(?:the\s+)?entry\b"
+        r"|\bnot\s+taken\b|\bnever\s+(?:opened|placed)\b"
+        r"|\b(?:bar|candle)\s+forming\b)")
 
 
 _build12()
@@ -188,10 +214,25 @@ def _scrub12(clean: str) -> str:
         joined = m.group(0).replace(" ", "")
         return joined if joined.casefold() in (
             "passcode", "password", "seedphrase",
-            "passphrase") else m.group(0)
+            "passphrase", "cvv", "cvc", "iban", "otp",
+            "totp") else m.group(0)
 
-    clean = _re12.sub(r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b",
+    clean = _re12.sub(r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
                       _join, clean)
+    # Split labels (chart12c): "re covery phrase <v>".
+    clean = _re12.sub(r"(?i)\bre\s+covery\b", "recovery",
+                      clean)
+    clean = _re12.sub(r"(?i)\bback\s+up\s+phrase\b",
+                      "backup phrase", clean)
+    # Spaced IBAN (chart12c): the groups after the first
+    # rode whole — label and bare forms alike.
+    clean = _re12.sub(
+        r"(?i)\biban\s+[A-Z]{2}\d{2}"
+        r"(?:\s+[A-Z0-9]{2,4}){2,}\b",
+        "iban [redacted]", clean)
+    clean = _re12.sub(
+        r"\b[A-Z]{2}\d{2}(?:\s+[A-Z0-9]{4}){2,}"
+        r"(?:\s+[A-Z0-9]{1,4})?\b", "[redacted]", clean)
     clean = _SECRET_PHRASE12.sub(r"\1\2[redacted]", clean)
     return " ".join(clean.split())
 
@@ -244,19 +285,32 @@ def _materialize12(value, cap):
 _FROZEN12 = {}
 
 
-def _restore12() -> None:
-    if not _FROZEN12:
+def _copy12(value):
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, (set, frozenset)):
+        return type(value)(value)
+    if isinstance(value, list):
+        return list(value)
+    return value
+
+
+def _restore12(_frozen=None) -> None:
+    frozen = _frozen if _frozen is not None else _FROZEN12
+    if not frozen:
         return
     _g = globals()
-    for _k, _v in _FROZEN12.items():
-        if _g.get(_k) is not _v:
-            _g[_k] = _v
+    for _k, _v in frozen.items():
+        _g[_k] = _copy12(_v)
 
 
 def _freeze12(names) -> None:
     for _n in names:
         if _n in globals():
-            _FROZEN12[_n] = globals()[_n]
+            _FROZEN12[_n] = _copy12(globals()[_n])
+    # Snapshot in a captured default: clearing the
+    # _FROZEN12 dict itself cannot disarm the restore.
+    _restore12.__defaults__ = (dict(_FROZEN12),)
 
 
 def _state_of(row: dict) -> str:
@@ -277,6 +331,19 @@ def _state_of(row: dict) -> str:
         lambda m: m.group(0).replace(" ", ""), _folded_notes)
     if _phrase12(notes):
         return "uncertain"
+    # Affix twin dissent in the row (chart12c).
+    for _k in ("symbol_usd", "instrument_usd", "verdict_usd"):
+        _v = dict.get(row, _k)
+        if isinstance(_v, str) and _v.strip() and \
+                _v.strip().upper() not in ("XAUUSD", "TAKE"):
+            return "uncertain"
+    if dict.get(row, "eligible2") is False:
+        return "uncertain"
+    for _k in ("close_v2", "eur_close", "close_usd"):
+        _v = dict.get(row, _k)
+        if isinstance(_v, (int, float)) and \
+                not isinstance(_v, bool) and _v < 50:
+            return "uncertain"
     norm = " ".join(re.sub(
         r"[^A-Z0-9]+", " ",
         (notes + " " + _spaced).upper()).split())
@@ -435,6 +502,7 @@ def _state_of(row: dict) -> str:
 
 def evidence_surface_model() -> dict:
     """The evidence section's model, built from the real map."""
+    _restore12()
     m = evidence_map()
     groups = []
     for code, (title, meaning) in STATES.items():
@@ -1070,6 +1138,10 @@ def _text(value) -> str:
                     lambda m: m.group(0).replace(" ", ""),
                     folded)
     _restore12()
+    # Plain-phrase scrub (chart12c): spaced cvv / bare
+    # spaced IBAN rode evidence text whole — this seam
+    # never applied _scrub12.
+    clean = _scrub12(clean)
     if _SECRET_PHRASE12.search(clean):
         return ""
     # Honest pinned vocab (web12c) is not a secret claim:

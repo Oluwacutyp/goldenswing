@@ -34,7 +34,9 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
+from ._mpl import dissent12 as _dissent12
 from ._mpl import scrub_claim_secret_text as _scrub10
+from ._mpl import twin_column12 as _twin_column12
 from .safe_json import redact_secret_text
 
 __all__ = [
@@ -279,6 +281,12 @@ def _frame(frame) -> pd.DataFrame:
         raise ValueError(
             "workspace structure needs a non-empty frame")
     frame = _stored_frame(frame)
+    _attrs = frame.attrs if type(
+        getattr(frame, "attrs", None)) is dict else {}
+    if _dissent12(_attrs, ("gs_positions",), budget=1024) \
+            or any(_twin_column12(str(c))
+                   for c in list(frame.columns)[:64]):
+        raise ValueError("frame carries dissent beside its bars")
     if len(frame) == 0 or len(frame) > 500000 \
             or len(frame.columns) > 64:
         raise ValueError("workspace structure needs a non-empty frame")
@@ -391,6 +399,9 @@ def _clean_swings(swings, df):
     for s in _seq(swings, 20000):
         if not isinstance(s, SwingPoint):
             continue
+        if _dissent12(s, ("index", "ts", "price", "kind"),
+                      budget=256):
+            continue
         raw_kind = s.kind
         kind = raw_kind if type(raw_kind) is str else ""
         index = _exact_int(s.index)
@@ -482,6 +493,9 @@ def label_swings(points) -> list[dict]:
     _seen = set()
     for p in _seq(points, 20000):
         if not isinstance(p, SwingPoint):
+            continue
+        if _dissent12(p, ("index", "ts", "price", "kind"),
+                      budget=256):
             continue
         raw_kind = p.kind
         kind = raw_kind if type(raw_kind) is str else ""

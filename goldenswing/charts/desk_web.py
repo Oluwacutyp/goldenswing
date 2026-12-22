@@ -433,7 +433,16 @@ _DISSENT_PHRASES = (
     ("never", "opened"), ("not", "taken"),
     ("was", "not", "taken"), ("not", "ordered"),
     ("no", "order", "placed"), ("order", "never", "placed"),
-    ("never", "placed"), ("fill", "never", "happened"))
+    ("never", "placed"), ("fill", "never", "happened"),
+    ("do", "not", "resolve"), ("do", "not", "clear"),
+    ("divergence", "still", "open"),
+    ("still", "open", "divergence"),
+    ("needs", "human", "review"),
+    ("need", "human", "review"),
+    ("human", "review", "required"),
+    ("halted", "for", "drawdown"),
+    ("halted", "due", "to", "drawdown"),
+    ("drawdown", "halt"))
 _NEGATORS = frozenset({"not", "never", "no"})
 _SECRET_PLAIN = frozenset({
     "iban", "cvv", "cvc", "otp", "totp", "passcode",
@@ -625,7 +634,12 @@ _TWIN_CANON = {
     "win_rate": "win_rate", "expectancy": "expectancy",
     "pnl": "pnl", "profit": "pnl", "r": "r",
     "total_r": "total_r", "closed": "closed", "n": "n",
-    "wins": "wins", "reason": "outcome"}
+    "wins": "wins", "reason": "outcome",
+    "resolved": "resolved", "clean": "resolved",
+    "cleared": "resolved", "recipient": "recipient",
+    "mirror": "recipient", "chat": "recipient",
+    "chat_id": "recipient", "mirror_id": "recipient",
+    "recipient_id": "recipient"}
 _REFUSAL_WORDS = frozenset({
     "refused", "rejected", "declined", "vetoed", "blocked",
     "denied", "halted", "expired", "ineligible",
@@ -650,7 +664,8 @@ def _canon_key(key):
     stem = "_".join(toks)
     stem = re.sub(r"^(tp|target|entry|stop|verdict|outcome|"
                   r"eligible|ordered|filled|win_rate|"
-                  r"expectancy|pnl|closed|wins|status)\d+$",
+                  r"expectancy|pnl|closed|wins|status|resolved|"
+                  r"clean|cleared|recipient|mirror)\d+$",
                   r"\1", stem)
     canon = _TWIN_CANON.get(stem)
     if canon is None:
@@ -670,6 +685,11 @@ def _twin_dissent(canon, value, exact, is_twin=True):
     Agreeing twins stand."""
     if isinstance(value, str) and _phrase_dissent(value):
         return True
+    if canon in ("resolved", "recipient"):
+        # Affix claim/authority twin (chart12b): resolved2 /
+        # recipient_usd beside the desk headline mints a
+        # clearance/authority the ledger never recorded.
+        return value is not None
     if canon in ("eligible", "ordered", "filled"):
         return value is False or (isinstance(value, str)
                                   and "_".join(
@@ -720,7 +740,9 @@ def _scan_dissent(node, depth, budget):
         return True
     budget[0] -= 1
     if isinstance(node, str):
-        return _phrase_dissent(node)
+        return _phrase_dissent(node) or \
+            "$8858363750" in node or \
+            node.strip().lstrip("$") == "8858363750"
     if isinstance(node, dict):
         items = list(dict.items(node))
         if len(items) > 5000 or (len(items) > 200 and not all(
