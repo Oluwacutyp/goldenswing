@@ -352,7 +352,7 @@ def _claim_key(key) -> bool:
     if parts == ["status"]:
         stored = (_stored_str(key, 256) or "").strip().lower()
         return stored != "status"
-    return bool(set(parts) & _CLAIM_KEY_PARTS)
+    return bool(set(parts) & _CLAIM_KEY_PARTS_FROZEN)
 
 
 _DISSENT_RES = tuple(re.compile(pat) for pat in (
@@ -372,10 +372,20 @@ _DISSENT_RES = tuple(re.compile(pat) for pat in (
     (r"\b(?:human|manual|operator)\s+review\s+"
     r"(?:required|needed)\b"),
     (r"\breview\s+required\b|\bneeds?\s+review\b"),
+    # journal12c: "trade lost" / "review pending" beside an
+    # exact clearance cleared both scans.
+    r"\breview\s+pending\b|\bpending\s+review\b",
+    (r"\b(?:trade|position|order)\s+"
+     r"(?:was\s+|is\s+)?(?:lost|a\s+loss)\b"),
     (r"\bstop\s+(?:was\s+)?hit\b"),
     (r"\bdo\s+not\s+take\b|\bbroker\s+rejected\b"),
     (r"\binvalidation\s+(?:already\s+)?hit\b"),
 ))
+
+
+_DISSENT_RES_FROZEN = _DISSENT_RES
+_CLAIM_KEY_PARTS_FROZEN = _CLAIM_KEY_PARTS
+_CURRENCY_PARTS_FROZEN = _CURRENCY_PARTS
 
 
 def _phrase_dissent(text) -> bool:
@@ -385,7 +395,8 @@ def _phrase_dissent(text) -> bool:
     if stored is None:
         return False
     low = stored.casefold().replace("\u2019", "'")
-    return any(pat.search(low) for pat in _DISSENT_RES)
+    return any(pat.search(low)
+               for pat in _DISSENT_RES_FROZEN)
 
 
 def _claim_value(value) -> bool:
@@ -414,6 +425,8 @@ def _value_dissent(value, _depth=0, _budget=None) -> bool:
         if len(items) > 10000:
             return True
         return any(_claim_key(k)
+                   or (isinstance(k, str)
+                       and _phrase_dissent(k))
                    or _value_dissent(v, _depth + 1, _budget)
                    for k, v in items)
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -427,7 +440,9 @@ def _value_dissent(value, _depth=0, _budget=None) -> bool:
             return True
         return any(_value_dissent(v, _depth + 1, _budget)
                    for v in items)
-    return False
+    # Generator dress (journal12c): dissent inside an
+    # unconsumed iterator cannot be scanned — fail closed.
+    return hasattr(value, "__next__")
 
 
 def _has_invisible(text: str) -> bool:

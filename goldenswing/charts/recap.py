@@ -23,6 +23,7 @@ same stats dict renders byte-identical output.
 """
 from __future__ import annotations
 
+import collections as _collections
 import functools
 import html as _html
 import io
@@ -41,6 +42,72 @@ from .tiles import target_bar as _target_bar
 from .tiles import tile as _tile
 from .tiles import tile_label as _label
 from .tiles import unavailable as _unavailable
+
+
+def _restore_canonical() -> None:
+    """Snapshot/restore (jrnl12b): a callback rebinding
+    recap vocabularies/key sets mid-render or in a prior
+    render forged a healthy card.  Canonical globals
+    captured at import (module foot) are restored and
+    label caches cleared before sanitizing."""
+    canonical = globals().get("_CANONICAL_GLOBALS")
+    if not canonical:
+        return
+    poisoned = [name for name, value in canonical.items()
+                if globals().get(name) is not value
+                and globals().get(name) != value]
+    if not poisoned:
+        return
+    for name in poisoned:
+        _value = canonical[name]
+        globals()[name] = dict(_value) \
+            if type(_value) is dict else _value
+    for _fn in (_squash_cached, _vocab_cached):
+        _fn.cache_clear()
+
+
+# Plain-English phrase dissent (jrnl12b) beside a healthy
+# card; negations ("stop not hit", "not a loss", "setup
+# is not dead") match no pattern and stand.
+_PHRASE_DISSENT_RE = re.compile(
+    r"\b(?:not|never)\s+(?:filled|placed|taken|executed|"
+    r"submitted|counted)\b"
+    r"|\b(?:did\s+not|do\s+not|dont|never)\s+"
+    r"(?:take|place|fill|execute|count|trade|include)\b"
+    r"|\b(?:broker|order)\s+rejected\b"
+    r"|\brejected\s+by\s+(?:the\s+)?broker\b"
+    r"|\b(?:setup|trade)\s+(?:is\s+)?(?:dead|invalid)\b"
+    r"|\blost\s+money\b|\bwe\s+lost\b"
+    r"|\bactually\s+a\s+loss\b|\baccount\s+blown\b"
+    r"|\bwiped\s+out\b|\bloss\s+limit\s+hit\b"
+    r"|\bexclude\s+this\b|\bnever\s+happened\b")
+
+
+def _phrase_dissent(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = str.__str__(value).casefold().replace("'", "")
+    return bool(_PHRASE_DISSENT_RE.search(text))
+
+
+def _plain_phrase_secrets(text: str) -> str:
+    # Plain-phrase secrets (jrnl12b): recovery/seed phrase
+    # tails, spaced IBANs, passcode/cvv filler dress.
+    text = re.sub(
+        r"(?i)\b(recovery|seed|backup|private)[-_ ]phrase\b"
+        r"[^\n]*", r"\1 phrase=<redacted>", text)
+    text = re.sub(
+        r"(?i)\biban\b\s*[:=]?\s*[A-Z]{2}\d{2}"
+        r"(?:[ ]?\d{4}){2,7}(?:[ ]?\d{1,3})?",
+        "iban=<redacted>", text)
+    text = re.sub(
+        r"\b[A-Z]{2}\d{2}(?: \d{4}){3,7}"
+        r"(?: \d{1,3})?\b", "<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(passcode|cvv2?|otp|pin)\b"
+        r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+",
+        r"\1=<redacted>", text)
+    return text
 
 _FIGSIZE = (12, 7)           # at 100 dpi -> 1200x700 px
 _DPI = 100
@@ -144,10 +211,21 @@ def _vocab_uncached(stored: str) -> set:
         squash = re.sub(r"[^a-z0-9]", "", variant)
         out |= {squash, squash[::-1]}
     for token in list(out):
+        # Number affix twins (jrnl12b): verdict2 / pnl2 /
+        # win_rate2 are the same slot in dress.
+        stripped = token.rstrip("0123456789")
+        if stripped and stripped != token:
+            out.add(stripped)
         if token.endswith("es") and len(token) > 3:
             out.add(token[:-2])
         if token.endswith("s") and len(token) > 2:
             out.add(token[:-1])
+    for token in list(out):
+        stripped = token.rstrip("0123456789")
+        if stripped.endswith("es") and len(stripped) > 3:
+            out.add(stripped[:-2])
+        if stripped.endswith("s") and len(stripped) > 2:
+            out.add(stripped[:-1])
     return out
 
 
@@ -159,6 +237,7 @@ def _sanitize_recap_stats(stats):
     with no halt) carry the halt badge instead of a healthy
     card, and a present-but-corrupt balance/drawdown renders
     explicitly unknown instead of being silently omitted."""
+    _restore_canonical()
     from ..live.preflight import _contradiction_fields, _respelled_keys
     from .study_page import build_bento_model
     plain = {}
@@ -217,6 +296,21 @@ def _sanitize_recap_stats(stats):
                 or str.__str__(_k).startswith("month_") \
                 or _v is None:
             continue
+        # Honest pinned vocabulary (jrnl12b): session_* /
+        # pin_bar / token_count / fencing_token /
+        # sweep_index / planned_targets / margin_* /
+        # currency_* / stop_loss are clocks, counters and
+        # geometry, never dissent (session_open wore a
+        # halt badge as an open-positions synonym).
+        if re.match(
+                r"(?i)(?:session_|pin_bar|token_count|"
+                r"fencing_token|sweep_index|"
+                r"planned_targets|margin_|currency_|"
+                r"stop_loss)", str.__str__(_k)):
+            continue
+        if isinstance(_v, str) and _phrase_dissent(_v):
+            contra.append(_k)
+            continue
         _voc = _vocab(_k)
         _flagged = _v is not False and not (
             type(_v) in (int, float) and _v == 0) and not (
@@ -232,7 +326,8 @@ def _sanitize_recap_stats(stats):
         # denomination="cents" beside a healthy card.
         if _voc & {"verdict", "grade", "classification",
                    "judgement", "judgment", "call",
-                   "rating", "assessment"} \
+                   "rating", "assessment", "outcome",
+                   "result", "status", "state"} \
                 and _vocab(_v) & {
                     "loss", "lost", "lose", "loser",
                     "losing", "red", "defeat", "fail",
@@ -253,12 +348,81 @@ def _sanitize_recap_stats(stats):
                     _v).strip().upper() == "USD"):
             contra.append(_k)
             continue
-        if isinstance(_v, (dict, list, tuple)):
-            _stack, _bad = [_v], False
+        # Affix economics/count twins (jrnl12b): pnl_usd /
+        # win_rate2 / losses2 / wins_usd / r_net2 beside
+        # the honest fields wore a healthy card; agreeing
+        # twins are the same fact.
+        if type(_v) in (int, float):
+            _twin_bad = False
+            if _voc & {"pnl", "profit"} and type(
+                    plain.get("pnl")) in (int, float) \
+                    and abs(_v) >= 0.005 \
+                    and abs(plain["pnl"]) >= 0.005 \
+                    and (_v > 0) != (plain["pnl"] > 0):
+                _twin_bad = True
+            if {"win", "rate"} <= _voc and type(
+                    plain.get("win_rate")) in (int, float) \
+                    and abs(_v - plain["win_rate"]) > 0.51:
+                _twin_bad = True
+            if _voc & {"r"} and _voc & {
+                    "net", "total", "multiple"} \
+                    and type(plain.get("r_net")) in (
+                        int, float) and abs(
+                        _v - plain["r_net"]) > 0.011:
+                _twin_bad = True
+            _norm_key = re.sub(r"[^a-z]", "",
+                               str.__str__(_k).lower())
+            for _names2, _field2 in (
+                    (("loss", "losses", "lossusd",
+                      "lossescount", "losscount"), "losses"),
+                    (("win", "wins", "winusd", "winsusd",
+                      "winscount", "wincount"), "wins")):
+                if _norm_key in _names2 \
+                        and _v != plain.get(_field2):
+                    _twin_bad = True
+            if _twin_bad:
+                contra.append(_k)
+                continue
+        if isinstance(_v, (dict, list, tuple, set,
+                           frozenset, _collections.deque)) \
+                or type(_v).__name__ == "generator":
+            _stack, _bad, _seen = [_v], False, 0
             while _stack and not _bad:
+                _seen += 1
+                if _seen > 10000:
+                    _bad = True  # flood = unreadable dissent
+                    break
                 _cur = _stack.pop()
+                if type(_cur).__name__ == "generator":
+                    try:
+                        _items = list(_cur)[:1002]
+                    except (Exception, SystemExit):  # noqa: BLE001
+                        _bad = True
+                        break
+                    if len(_items) > 1001 or not _items:
+                        _bad = True
+                        break
+                    _stack.extend(_items)
+                    continue
+                if isinstance(_cur, str):
+                    # Bare-string container dissent (jrnl12b):
+                    # detail={"loss"} / a phrase in a set or
+                    # generator beside a healthy card.
+                    if _phrase_dissent(_cur) or re.sub(
+                            r"[^a-z0-9]", "",
+                            str.__str__(_cur).casefold()
+                            ).rstrip("0123456789") in {
+                            "loss", "lost", "lose", "loser",
+                            "unknown", "unbooked", "open",
+                            "pending"}:
+                        _bad = True
+                    continue
                 if isinstance(_cur, dict):
                     for _nk, _nv in dict(_cur).items():
+                        if isinstance(_nv, str) and \
+                                _phrase_dissent(_nv):
+                            _bad = True
+                            break
                         if isinstance(_nk, str) and (
                                 _vocab(_nk) & {
                                     "loss", "losses"}
@@ -274,13 +438,20 @@ def _sanitize_recap_stats(stats):
                                     "open"}):
                             _bad = True
                             break
-                        if isinstance(_nv, (dict, list,
-                                            tuple)):
+                        if isinstance(_nv, (
+                                dict, list, tuple, set,
+                                frozenset,
+                                _collections.deque, str)) \
+                                or type(_nv).__name__ \
+                                == "generator":
                             _stack.append(_nv)
-                else:
-                    _stack.extend(
-                        x for x in _cur if isinstance(
-                            x, (dict, list, tuple)))
+                elif isinstance(_cur, (list, tuple, set,
+                                       frozenset,
+                                       _collections.deque)):
+                    if len(_cur) > 1001:
+                        _bad = True
+                        break
+                    _stack.extend(_cur)
             if _bad:
                 contra.append(_k)
                 continue
@@ -456,7 +627,7 @@ def _sanitize_recap_stats(stats):
             "themselves")
     if isinstance(clean.get("halt_reason"), str):
         # Secret spellings never ride the badge (jrnl8b).
-        _words = re.sub(r"%(?:20|09|0a|0d)", " ", str.__str__(clean["halt_reason"]), flags=re.IGNORECASE).split()
+        _words = re.sub(r"%(?:20|09|0a|0d)", " ", _plain_phrase_secrets(str.__str__(clean["halt_reason"])), flags=re.IGNORECASE).split()
         _secret = _RECAP_SECRET_SQ
         _out, _i = [], 0
         while _i < len(_words):
@@ -482,7 +653,9 @@ def _sanitize_recap_stats(stats):
                     "token", "secret", "password", "passwd",
                     "apikey", "authorization", "bearer",
                     "cookie", "session", "auth",
-                    "credential", "privatekey"})
+                    "credential", "privatekey", "passcode",
+                    "cvv", "cvv2", "iban", "seedphrase",
+                    "recoveryphrase", "mnemonic", "otp"})
             if _sq in _secret or _pair in _secret \
                     or _voc_hit \
                     or _pair.rstrip("s") in {
@@ -523,7 +696,8 @@ def _sanitize_recap_stats(stats):
             r"(?i)\b(token|secret|password|passwd|cookie|"
             r"session|api[_ -]?key)\s+\S+",
             r"\1=<redacted>",
-            str.__str__(clean["month_label"]))[:64]
+            _plain_phrase_secrets(
+                str.__str__(clean["month_label"])))[:64]
         # Dressed secret/claim labels never ride clean stats
         # (chart9b): "GNXR hunter2" / owner-id month labels.
         from .signal_model import _safe_text as _sm_safe
@@ -570,6 +744,25 @@ def _sanitize_recap_stats(stats):
         clean["month_pct"] = 100.0 * clean["month_pnl"] \
             / clean["monthly_target"]
     model = build_bento_model(clean, kind="recap")
+    # Hair rounding (jrnl12b): r_net=1.4999999 dressed as
+    # +1.50R in the P&L sub-line; precision grows until
+    # the printed R is on the true side of the threshold.
+    if _exact(clean.get("r_net")) and isinstance(
+            model.get("pnl_sub"), str):
+        _rv = clean["r_net"]
+        _r_text = f"{_rv:+.2f}"
+        for _extra in range(3, 16):
+            _parsed_r = float(_r_text)
+            if _parsed_r == _rv or abs(
+                    _parsed_r * 2
+                    - round(_parsed_r * 2)) > 1e-9 \
+                    or abs(_rv) >= abs(_parsed_r) \
+                    or abs(_rv - _parsed_r) >= 0.005:
+                break
+            _r_text = f"{_rv:+.{_extra}f}"
+        model["pnl_sub"] = re.sub(
+            r"[+-]?\d+\.\d+R", f"{_r_text}R",
+            model["pnl_sub"], count=1)
     # Boundary dressing (jrnl8b): sub-cent PnL is 0.00 with
     # no sign; win rate never rounds across 0/100.
     if _exact(_pnl) and abs(_pnl) < 0.005 \
@@ -833,3 +1026,14 @@ def render_daily_recap(stats: dict) -> bytes:
     except Exception:  # noqa: BLE001 — fallback rung is the contract
         return study_page.stamp(
             _render_daily_recap_mpl(stats, model), None)
+
+
+# Canonical vocabulary/key-set snapshot (jrnl12b) for
+# _restore_canonical: captured once at import.
+_CANONICAL_GLOBALS = {
+    _name: (dict(_value) if type(_value) is dict else _value)
+    for _name, _value in list(globals().items())
+    if (_name.isupper() or _name.startswith("_"))
+    and type(_value) in (str, int, float, bool, tuple,
+                         frozenset, re.Pattern, dict)
+    and not _name.startswith("__")}

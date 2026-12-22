@@ -69,6 +69,30 @@ from urllib.parse import unquote as _unquote
 # override, and containers are snapshotted once so a record
 # cannot change its answer between two reads (TOCTOU).
 _TOKEN_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
+
+
+def _restore_canonical() -> None:
+    """Snapshot/restore (jrnl12b): a records-generator
+    callback rebinding phrase/refusal vocabularies,
+    thresholds or label caches mid-fold forged ordered
+    for the next candidate.  Canonical globals captured
+    at import (module foot) are restored and caches
+    cleared before each fold/grade."""
+    canonical = globals().get("_CANONICAL_GLOBALS")
+    if not canonical:
+        return
+    poisoned = [name for name, value in canonical.items()
+                if globals().get(name) is not value
+                and globals().get(name) != value]
+    if not poisoned:
+        return
+    for name in poisoned:
+        _value = canonical[name]
+        globals()[name] = dict(_value) \
+            if type(_value) is dict else _value
+    for _fn in (_fold_label_cached, _token_ok, _code_ok,
+                _is_refusal_cached):
+        _fn.cache_clear()
 _CODE_RE = re.compile(
     r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*\Z")
 
@@ -396,6 +420,19 @@ def _redact_secrets(text):
         held.append(m.group(0))
         return f"\x00{len(held) - 1}\x00"
 
+    # Spaced IBAN / passcode-cvv filler (jrnl12b): only
+    # the first IBAN group was redacted, the rest rode.
+    text = re.sub(
+        r"(?i)\biban\b\s*[:=]?\s*[A-Z]{2}\d{2}"
+        r"(?:[ ]?\d{4}){2,7}(?:[ ]?\d{1,3})?",
+        "iban=<redacted>", text)
+    text = re.sub(
+        r"\b[A-Z]{2}\d{2}(?: \d{4}){3,7}"
+        r"(?: \d{1,3})?\b", "<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(passcode|cvv2?|otp)\b"
+        r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+",
+        r"\1=<redacted>", text)
     text = _HONEST_TOKEN_RE.sub(_hold, text)
     text = _PHRASE_SECRET_RE.sub(
         lambda m: f"{m.group(1)} phrase=<redacted>", text)
@@ -840,6 +877,13 @@ _PHRASE_DISSENT = (
     ("order", "failed"), ("placement", "failed"),
     ("we", "abstained"), ("abstained", "from"),
     ("not", "qualified"), ("no", "trade"),
+    # Journal12b: lost-money / do-not-count / exclude /
+    # never-happened beside a fill minted ordered.
+    ("lost", "money"), ("we", "lost"),
+    ("do", "not", "count"), ("dont", "count"),
+    ("did", "not", "count"), ("not", "counted"),
+    ("do", "not", "include"), ("exclude", "this"),
+    ("never", "happened"), ("actually", "a", "loss"),
 )
 
 
@@ -1188,7 +1232,11 @@ def _is_dissent_label(value) -> bool:
                           "notaccepted", "unaccepted",
                           "zerofill", "noexecution",
                           "notfilled", "neverfilled",
-                          "notexecuted", "notplaced")}
+                          "notexecuted", "notplaced",
+                          # Journal12b: verdict_usd="loss" /
+                          # outcome_xau="loss" beside a fill.
+                          "loss", "lost", "lose", "loser",
+                          "losing", "defeat", "defeated")}
     return word in canon or any(
         name in word for name in canon
         if len(name) >= 11)
@@ -1206,12 +1254,16 @@ def _refusal_beside_fill(dec: dict) -> bool:
     alternatives discussed in prose) does not trip it."""
     budget = [2000]
 
-    def scan(node, depth, floor_evidence=False):
+    def scan(node, depth, floor_evidence=False,
+             discuss=False):
         if depth > 8 or budget[0] <= 0:
             return True  # unreadable dissent flood
         budget[0] -= 1
         if isinstance(node, dict):
             for key, value in _snap(node).items():
+                budget[0] -= 1
+                if budget[0] <= 0:
+                    return True  # key flood = unreadable
                 kind = _dissent_key(key)
                 # Plain-phrase dissent (census12b): a
                 # dissenting sentence in prose, under an
@@ -1254,6 +1306,24 @@ def _refusal_beside_fill(dec: dict) -> bool:
                         "filled_volume",
                         "executed_volume") and type(value) \
                         in (int, float) and value == 0:
+                    return True
+                # Affix economics twins (jrnl12b): pnl_usd<0
+                # / win_rate2=0 / losses2=5 / wins_usd=0 /
+                # r_net2<0 beside a fill minted ordered;
+                # agreeing twins stand.
+                _affix = _strip_affixes(
+                    _fold_key(key) or "")
+                if type(value) in (int, float) and (
+                        _affix in ("pnl", "pni", "profit",
+                                   "rnet")
+                        and value < 0
+                        or _affix == "winrate"
+                        and value < 100
+                        or _affix in ("losses", "iosses",
+                                      "loss", "ioss")
+                        and value > 0
+                        or _affix in ("wins", "win")
+                        and value == 0):
                     return True
                 if kind == "false" \
                         and _dissent_scalar(value)[0]:
@@ -1323,10 +1393,20 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                 break
                     except Exception:  # noqa: BLE001
                         return True
+                    if not _gen_rows:
+                        # Exhausted generator (jrnl12b):
+                        # first reader consumed the dissent.
+                        return True
                     value = _gen_rows
                 if isinstance(value, (dict, list, tuple)) \
                         and scan(
                             value, depth + 1,
+                            discuss=discuss or _key_fold in (
+                                _fold_key(
+                                    "rejected_alternatives"),
+                                _fold_key(
+                                    "competing_scenarios"),
+                                _fold_key("scenario")),
                             floor_evidence=(
                                 type(key) is str
                                 and key == "floor_verdict"
@@ -1338,8 +1418,16 @@ def _refusal_beside_fill(dec: dict) -> bool:
                     return True
             return False
         if isinstance(node, (list, tuple)):
-            return any(scan(item, depth + 1)
+            return any(scan(item, depth + 1,
+                            discuss=discuss)
                        for item in _rows(node))
+        if isinstance(node, str) and not discuss:
+            # Bare-string container dissent (jrnl12b): a
+            # phrase/loss string flattened from a set or
+            # generator beside a fill; discussion prose
+            # (rejected alternatives/scenarios) stands.
+            return _phrase_dissent(node) or \
+                _is_dissent_label(node)
         return False
 
     return scan(dec, 0)
@@ -1363,6 +1451,7 @@ def decision_bucket(decision: dict | None) -> str:
     a mapped refusal code beside a fill is unresolved, never a
     take); refusal recognition is respell-tolerant.
     """
+    _restore_canonical()
     dec = _snap(decision)
     if _twin_keys(dec):
         if _is_refusal_label(dec.get("result")) \
@@ -2746,6 +2835,7 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     judgment-abstain category, the one legitimate override,
     is kept only as an exact 1-9 int); corrupt prefilled
     slots/state reset instead of laundering forged counts."""
+    _restore_canonical()
     if not isinstance(by_playbook, dict) \
             or not isinstance(state, dict):
         return
@@ -2911,7 +3001,24 @@ def funnel_fold_record(by_playbook: dict, state: dict,
                     tzinfo=timezone.utc)
             _future = _parsed > datetime.now(
                 timezone.utc) + timedelta(minutes=5)
-    _dissent = outcome_dissent or _foreign_pop or _future
+    # Record-level dissent (jrnl12b): a phrase/affix/
+    # container claim beside the decision (note="order
+    # was not filled" at record level) minted ordered —
+    # only the decision block was scanned.  Honest record
+    # identity/clock/candidate-economics keys stand.
+    _extra = {k: v for k, v in rec.items() if k not in (
+        "type", "playbook", "outcome", "evaluation_clock",
+        "ts", "timestamp", "alert_id", "evaluation_id",
+        "event_id", "run_id", "kind", "trigger_stage",
+        "intended_tf", "actual_input_tf", "decision",
+        "reason_code", "evaluation_source", "source",
+        "mode", "population", "environment", "origin",
+        "commit", "config_fingerprint", "last_bar_ts",
+        "data_freshness_s")}
+    _record_dissent = bool(_extra) and \
+        _refusal_beside_fill(_extra)
+    _dissent = outcome_dissent or _foreign_pop or _future \
+        or _record_dissent
     slot["outcomes"][outcome] = \
         slot["outcomes"].get(outcome, 0) + 1
     intended = _plain(rec.get("intended_tf"))
@@ -3034,3 +3141,16 @@ def summarize_evaluations(records: list[dict],
             "frame_mismatches": state["frame_mismatches"],
             "trigger_events": state["trigger_events"],
             "totals": totals}
+
+
+# Canonical vocabulary/threshold snapshot (jrnl12b) for
+# _restore_canonical: captured once at import.  The
+# validated-route cache is runtime state, not vocabulary.
+_CANONICAL_GLOBALS = {
+    _name: (dict(_value) if type(_value) is dict else _value)
+    for _name, _value in list(globals().items())
+    if (_name.isupper() or _name.startswith("_"))
+    and type(_value) in (str, int, float, bool, tuple,
+                         frozenset, re.Pattern, dict)
+    and _name != "_VALIDATED_ROUTE_KEYS"
+    and not _name.startswith("__")}

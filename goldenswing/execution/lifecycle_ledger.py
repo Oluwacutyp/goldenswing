@@ -220,6 +220,234 @@ _WIN_VOCAB = {"win", "won", "winner", "profit", "profitable",
 _LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
                "red"}
 
+# Plain-English phrase dissent (journal12a): "order was not
+# filled" / "trade lost money" / "setup is dead" beside a
+# booked +R close (or an open fill claim) folded a clean
+# win/fill — the label vocabulary never saw a sentence.
+# Negations stand ("stop not hit", "not a loss").
+_PHRASE_LOSS = (
+    ("not", "filled"), ("never", "filled"),
+    ("order", "rejected"), ("broker", "rejected"),
+    ("rejected", "by", "broker"),
+    ("rejected", "by", "the", "broker"),
+    ("no", "fill"), ("lost", "money"), ("lose", "money"),
+    ("losing", "money"), ("money", "lost"),
+    ("trade", "lost"), ("lost", "the", "trade"),
+    ("setup", "is", "dead"), ("setup", "dead"),
+    ("dead", "setup"), ("trade", "is", "dead"),
+    ("do", "not", "record", "this", "as", "a", "win"),
+    ("not", "record", "this", "as", "a", "win"),
+    ("loss", "not", "a", "win"), ("not", "a", "win"),
+    ("never", "a", "win"), ("this", "was", "a", "loss"),
+    ("this", "is", "a", "loss"), ("ended", "in", "a", "loss"),
+    ("closed", "at", "a", "loss"), ("stop", "was", "hit"),
+    ("stop", "hit"), ("stopped", "out"),
+    ("order", "cancelled"), ("order", "canceled"),
+    ("fill", "failed"), ("execution", "failed"),
+)
+_PHRASE_WIN = (
+    ("made", "money"), ("trade", "won"), ("won", "the", "trade"),
+    ("not", "a", "loss"), ("never", "a", "loss"),
+    ("target", "was", "hit"), ("target", "hit"),
+    ("take", "profit", "hit"), ("closed", "in", "profit"),
+    ("ended", "in", "profit"),
+)
+# Affix/currency/number twins (journal12a): outcome_usd,
+# verdict2, pnl_xau, r_net2, ticket2, seq_usd beside the
+# exact fields are the same slot in dress.  Honest
+# compounds (session_*, pin_bar, token_count, sweep_index,
+# planned_targets, margin_*, currency_*, stop_loss) strip
+# to no booked/identity base and stand.
+_AFFIX_WORDS = ("xauusd", "usd", "xau", "gold", "eur",
+                "gbp", "jpy")
+_VOICE_SQUASH = frozenset(_leet_squash(_k) for _k in ("outcome", "outcomes", "result", "results",
+                 "verdict", "verdicts", "status", "state",
+                 "tradeoutcome", "finaloutcome",
+                 "traderesult", "finalresult",
+                 "tradeverdict", "finalverdict"))
+_ECON_SQUASH = frozenset(_leet_squash(_k) for _k in ("rnet", "rmultiple", "netr", "totalr", "pnl",
+                "netpnl", "pnlmoney", "profit", "netprofit",
+                "profitloss"))
+_IDENTITY_SQUASH = frozenset(_leet_squash(_k) for _k in
+                             ("ticket", "alertid",
+                              "tradeid", "seq"))
+
+
+def _strip_affixes(squash: str) -> str:
+    out = squash
+    for _ in range(4):
+        stripped = out.rstrip("0123456789")
+        for word in _AFFIX_WORDS:
+            if stripped.startswith(word) \
+                    and len(stripped) > len(word):
+                stripped = stripped[len(word):]
+            if stripped.endswith(word) \
+                    and len(stripped) > len(word):
+                stripped = stripped[:-len(word)]
+        if stripped == out:
+            break
+        out = stripped
+    return out
+
+
+def _phrase_polarities(text) -> set:
+    if not isinstance(text, str):
+        return set()
+    stored = str.__str__(text)[:8192]
+    folded = unicodedata.normalize(
+        "NFKC", stored.translate(_SMALL_CAPS))
+    folded = folded.casefold().replace("n't", " not") \
+        .replace("’", "'").replace("'", "")
+    found = set()
+    for segment in re.split(r"[.\n;:!?()\[\]]+", folded):
+        words = re.findall(r"[a-z]+", segment)
+        word_set = set(words)
+        for phrases, polarity in ((_PHRASE_LOSS, -1),
+                                  (_PHRASE_WIN, 1)):
+            for phrase in phrases:
+                if phrase[0] not in word_set:
+                    continue
+                width = len(phrase)
+                for i in range(len(words) - width + 1):
+                    if tuple(words[i:i + width]) != phrase:
+                        continue
+                    if phrase[0] not in ("not", "never", "no") \
+                            and any(w in ("not", "never", "no")
+                                    for w in
+                                    words[max(0, i - 2):i]):
+                        continue
+                    found.add(polarity)
+    return found
+
+
+def _booked_sign(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        exact = int.__int__(value)
+        return (exact > 0) - (exact < 0)
+    if isinstance(value, float):
+        number = float.__float__(value)
+        if not math.isfinite(number):
+            return None
+        return (number > 0) - (number < 0)
+    if type(value).__module__ == "decimal":
+        try:
+            if not value.is_finite():
+                return None
+            return (value > 0) - (value < 0)
+        except Exception:  # noqa: BLE001 — degenerate dress
+            return None
+    if type(value) is str and len(value) <= 64:
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+        if math.isfinite(number):
+            return (number > 0) - (number < 0)
+    return None
+
+
+def _record_dissent(rec: dict) -> bool:
+    """Phrase/affix/container dissent beside booked facts.
+
+    Walks the whole record (dict/list/set/generator dress,
+    junk floods included), bounded; an unreadable container
+    beside booked facts is corrupt, never clean."""
+    booked, phrases = set(), set()
+    unreadable = [False]
+    budget = [200_000]
+    seen: set = set()
+
+    def scan(node, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > 64:
+            unreadable[0] = True
+            return
+        if isinstance(node, str):
+            phrases.update(_phrase_polarities(node))
+            return
+        if isinstance(node, dict):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            for key, value in list(dict.items(node)):
+                if isinstance(key, str):
+                    phrases.update(_phrase_polarities(key))
+                    squash = _leet_squash(str.__str__(key))
+                    stripped = _strip_affixes(squash)
+                    if stripped not in (_VOICE_SQUASH
+                                        | _ECON_SQUASH
+                                        | _IDENTITY_SQUASH) \
+                            and stripped[:-1] in (
+                                _VOICE_SQUASH | _ECON_SQUASH
+                                | _IDENTITY_SQUASH):
+                        stripped = stripped[:-1]
+                    if value is not None \
+                            and squash not in _IDENTITY_SQUASH \
+                            and stripped in _IDENTITY_SQUASH:
+                        # ticket2 / seq_usd identity twin.
+                        unreadable[0] = True
+                    if stripped in _VOICE_SQUASH:
+                        vocab = _vocab(value)
+                        if vocab & _WIN_VOCAB:
+                            booked.add(1)
+                        if vocab & _LOSS_VOCAB:
+                            booked.add(-1)
+                    elif stripped in _ECON_SQUASH:
+                        sign = _booked_sign(value)
+                        if sign:
+                            booked.add(sign)
+                scan(value, depth + 1)
+            return
+        if isinstance(node, (list, tuple)):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            stored = list.__getitem__(node, slice(None)) \
+                if isinstance(node, list) else list(
+                    tuple.__getitem__(node, slice(None)))
+            for sub in stored:
+                scan(sub, depth + 1)
+            return
+        if isinstance(node, (set, frozenset)):
+            stored = list(set.__iter__(node)
+                          if isinstance(node, set)
+                          else frozenset.__iter__(node))
+            if len(stored) > 10_000:
+                unreadable[0] = True
+                return
+            for sub in stored:
+                scan(sub, depth + 1)
+            return
+        if hasattr(node, "__next__") \
+                and hasattr(node, "__iter__"):
+            try:
+                for count, sub in enumerate(node, 1):
+                    if count > 10_000:
+                        unreadable[0] = True
+                        return
+                    scan(sub, depth + 1)
+            except Exception:  # noqa: BLE001 — degenerate
+                unreadable[0] = True
+
+    scan(rec, 0)
+    if unreadable[0]:
+        return True
+    # An open record is a fill claim: not-filled prose
+    # beside it mints no fill.
+    if rec.get("type") == "open" and -1 in phrases:
+        return True
+    if not booked:
+        return False
+    if len(booked) > 1:
+        # Affix voice/econ contradicting the exact booked
+        # sign (outcome_usd=loss beside r_net=+2).
+        return True
+    if -1 in phrases and booked & {0, 1}:
+        return True
+    return 1 in phrases and -1 in booked
+
 
 def _foreign_money(rec: dict) -> bool:
     """Foreign-scale money beside a USD gold journal
@@ -351,6 +579,19 @@ def _integral_dress(value):
         return None
     module = type(value).__module__
     if module in ("decimal", "fractions", "numpy"):
+        # Huge dress (journal12a): int(Decimal("1e100000"))
+        # materialized a 100k-digit int and wedged the fold.
+        try:
+            if module == "decimal" and (
+                    not value.is_finite()
+                    or value.adjusted() > 18):
+                return None
+            if module == "fractions" and (
+                    value.numerator.bit_length() > 63
+                    or value.denominator.bit_length() > 63):
+                return None
+        except Exception:  # noqa: BLE001 - evil dress
+            return None
         try:
             number = int(value)
         except (TypeError, ValueError, OverflowError):
@@ -398,7 +639,10 @@ def _identity(value):
         text = re.sub(r"([a-z])0+([0-9])", r"\1\2", text)
         return text or None
     if isinstance(value, int) and not isinstance(value, bool):
-        return str(int.__int__(value))
+        exact = int.__int__(value)
+        # Huge-int identity (journal12a): str() past the
+        # digit cap crashed the fold untyped.
+        return str(exact) if abs(exact) <= 10 ** 18 else None
     if isinstance(value, float) and math.isfinite(value) \
             and float.__float__(value).is_integer() \
             and abs(value) <= 10 ** 18:
@@ -415,7 +659,7 @@ def _ticket(value):
     aliased ticket 123 (battery51) — a respelled junk id is
     unattributed, never another trade's close."""
     if isinstance(value, int) and not isinstance(value, bool) \
-            and value > 0:
+            and 0 < int.__int__(value) <= 10 ** 18:
         return int.__int__(value)
     if isinstance(value, float) and math.isfinite(value) \
             and float.__float__(value).is_integer() \
@@ -482,7 +726,12 @@ def _label_cached(stored: str, cap: int) -> str:
 def _label_uncached(stored: str, cap: int) -> str:
     text = "".join(ch if ch.isprintable() else " "
                    for ch in stored)
-    return _redact_label(" ".join(text.split()))[:cap] or "?"
+    joined = " ".join(text.split())
+    # Registry names stand byte-identical (journal12a):
+    # session_* routes redacted as session secrets.
+    if joined in ALL_ROUTES:
+        return joined[:cap]
+    return _redact_label(joined)[:cap] or "?"
 
 
 _SECRET_SPACE_RE = re.compile(
@@ -498,7 +747,29 @@ _SECRET_VOCAB = {
     "accesstoken", "bottoken", "authtoken", "auth", "bearer",
     "cookie", "session", "sessionid", "chatid", "accountid",
     "ownerid", "mirrorid", "credential", "privatekey",
-    "authorization"}
+    "authorization", "cvv", "cvc", "iban", "otp",
+    "passcode", "passphrase", "mnemonic"}
+
+# Plain-phrase secrets (journal12a) in labels/reasons; the
+# <redacted> placeholder stands honest.
+_PLAIN_SECRET_RE = re.compile(
+    r"(?i)\b(?:recovery|seed|backup|restore|mnemonic)"
+    r"(?:[ _-]?phrase|[ _-]?words)(?:[ _-]?tail)?"
+    r"\s*(?:[:=]|is)\s*(?!<redacted>|\[redacted\])\S+"
+    r"|\b(?:recovery|seed|backup|restore|mnemonic)"
+    r"[ _-]phrase(?:[ _-]tail)?\s+"
+    r"(?!<redacted>|\[redacted\])[a-z]+\s+[a-z]+"
+    r"|\bpassphrase\b\s*(?:[:=]|is)\s*"
+    r"(?!<redacted>|\[redacted\])\S+"
+    r"|\bpasscode\b\s*(?:[:=]|is)?\s*"
+    r"(?!<redacted>|\[redacted\])[A-Za-z0-9]*\d[A-Za-z0-9]*"
+    r"|\b(?:cvv|cvc)\b\s*(?:[:=]|is)?\s*\d{3,4}\b"
+    r"|\biban\b\s*(?:[:=]|is)?\s*[A-Za-z]{2}\d{2}"
+    r"(?:[ ]?[A-Za-z0-9]{4}){2,}(?:[ ]?[A-Za-z0-9]{1,3})?\b"
+    r"|\b[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){3,}"
+    r"(?: [A-Z0-9]{1,3})?\b"
+    r"|\b(?:otp|one[ _-]?time(?:[ _-]?code)?)"
+    r"(?:[ _-]?code)?\b\s*(?:[:=]|is)?\s*\d{4,8}\b")
 
 
 _PCT_SEP_RE = re.compile(r"%(?:20|09|0a|0d)", re.IGNORECASE)
@@ -512,6 +783,7 @@ def _pair_squash(word: str) -> str:
 
 
 def _redact_label(text: str) -> str:
+    text = _PLAIN_SECRET_RE.sub("<redacted>", text)
     # Percent-encoded separator dress ("token%20X", jrnl9b)
     # is a space to every downstream decoder; scan it as one.
     if "%" in text:
@@ -702,6 +974,12 @@ class LedgerFold:
             # r_net=+2) is a second read of the row: corrupt,
             # named in reconciliation, never graded on the
             # exact spelling alone (jrnl7b).
+            self._corrupt_records += 1
+            return
+        if _record_dissent(rec):
+            # Phrase/affix/container dissent beside booked
+            # facts (journal12a): corrupt, never a clean
+            # win/fill, never silently dropped.
             self._corrupt_records += 1
             return
         rtype = rec.get("type")
@@ -1026,7 +1304,9 @@ class LedgerFold:
         row = self._by_route.setdefault(_label(name), _new_row())
         row["closed"] += 1
         if reason:
-            key = str(reason)
+            # Reason is rendered (journal12a): a plain-phrase
+            # secret in it leaked through closed_by_reason.
+            key = _redact_label(str(reason))[:128]
             row["closed_by_reason"][key] = \
                 row["closed_by_reason"].get(key, 0) + 1
         if isinstance(r_value, (int, float)) \

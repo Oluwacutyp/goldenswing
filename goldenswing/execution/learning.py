@@ -832,6 +832,13 @@ class TradeJournal:
         # non-finite values are null in both, never NaN in
         # memory beside null on disk.
         record = sanitize_finite({"ts": _now_iso(), **record})
+        if secret_bearing(record):
+            # A subclass/callback mutating the record between
+            # the first scan and sanitize (journal12c) must
+            # not journal secret material unseen by that scan.
+            raise ValueError(
+                "journal record carries secret material; "
+                "refusing to persist it")
         if self.provenance:
             # Audit P0: every record carries the build commit, the
             # dirty flag and the run id — setdefault, so a caller
@@ -1770,7 +1777,9 @@ _SECRET_TEXT_RE = re.compile(
     r"api[_\- ]?k3y|api[_\- ]?key|authorization|bearer|"
     r"session(?:[_\- ]?id)?|set[_\- ]?cookie|cookie|auth|"
     r"login[_\- ]?code|one[_\- ]?time[_\- ]?code|"
-    r"recovery[_\- ]?code|card[_\- ]?number|"
+    r"pass[_\- ]?word|pass[_\- ]?code|"
+    r"recovery[_\- ]?(?:code|phrase)|seed[_\- ]?phrase|"
+    r"card[_\- ]?number|"
     r"account[_\- ]?number|authvalue|key[_\- ]?value|"
     r"csrf|cvv|iban|ssn|login|"
     r"credential)\s*(?:[:=]|%3d|\s+is\s+)\s*\S+"
@@ -1844,6 +1853,13 @@ def _redact_secret_text(text: str) -> str:
         text)
     text = re.sub(
         r"(?i)\bsk[\s\-_.]*live[\s\-_.]*[A-Za-z0-9_-]{6,}",
+        "<redacted>", text)
+    text = re.sub(
+        r"\b[A-Z]{2}\d{2}(?:[ ]\d{4}){3,}(?:[ ]\d{1,3})?\b",
+        "<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:pass[_\- ]?(?:word|code)|iban|cvv|cvc)"
+        r"\s+(?:is\s+)?(?!<redacted>)\S+",
         "<redacted>", text)
     return _SECRET_TEXT_RE.sub("<redacted>", text)
 

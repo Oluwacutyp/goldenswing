@@ -152,6 +152,7 @@ _SECRET_KEY_EXACT = {
     "clientsecret", "sessionkey", "encryptionkey", "signingkey",
     "secretkey", "sharedsecret", "jwt", "cookie", "setcookie",
     "seed", "pin", "recovery", "keyphrase",
+    "cvv", "cvc", "iban",
 }
 # Compound shapes (journal9a): "api_key_value", "bearer_token"
 # and "client_secret_value" carry the secret marker mid-key,
@@ -209,6 +210,31 @@ _SECRET_VALUE_CI_RE = re.compile(
     r"(?i)\b(?:bearer|basic)\s+(?=\S{12,})"
     r"(?=\S*[\d\-_./+=])\S+")
 
+# Plain-phrase secrets (journal12a): a labelled recovery /
+# seed phrase (tail included), passcode, IBAN (spaced or
+# compact), cvv/cvc or otp label with its value persisted
+# verbatim beside the redacted exact fields.  The bare
+# label mention and the <redacted> placeholder stand honest
+# (a purge save must land byte-identical).
+_PLAIN_SECRET_RE = re.compile(
+    r"(?i)\b(?:recovery|seed|backup|restore|mnemonic)"
+    r"(?:[ _-]?phrase|[ _-]?words)(?:[ _-]?tail)?"
+    r"\s*(?:[:=]|is)\s*(?!<redacted>|\[redacted\])\S+"
+    r"|\b(?:recovery|seed|backup|restore|mnemonic)"
+    r"[ _-]phrase(?:[ _-]tail)?\s+"
+    r"(?!<redacted>|\[redacted\])[a-z]+\s+[a-z]+"
+    r"|\bpassphrase\b\s*(?:[:=]|is)\s*"
+    r"(?!<redacted>|\[redacted\])\S+"
+    r"|\bpasscode\b\s*(?:[:=]|is)?\s*"
+    r"(?!<redacted>|\[redacted\])[A-Za-z0-9]*\d[A-Za-z0-9]*"
+    r"|\b(?:cvv|cvc)\b\s*(?:[:=]|is)?\s*\d{3,4}\b"
+    r"|\biban\b\s*(?:[:=]|is)?\s*[A-Za-z]{2}\d{2}"
+    r"(?:[ ]?[A-Za-z0-9]{4}){2,}(?:[ ]?[A-Za-z0-9]{1,3})?\b"
+    r"|\b[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){3,}"
+    r"(?: [A-Z0-9]{1,3})?\b"
+    r"|\b(?:otp|one[ _-]?time(?:[ _-]?code)?)"
+    r"(?:[ _-]?code)?\b\s*(?:[:=]|is)?\s*\d{4,8}\b")
+
 
 def _secret_value_hit(text: str) -> bool:
     """Secret VALUE dress (journal11a): percent/entity
@@ -240,7 +266,8 @@ def _secret_value_hit(text: str) -> bool:
             except Exception:  # noqa: BLE001, S110 — not hex dress
                 pass
     if any(_SECRET_VALUE_RE.search(v)
-           or _SECRET_VALUE_CI_RE.search(v) for v in variants):
+           or _SECRET_VALUE_CI_RE.search(v)
+           or _PLAIN_SECRET_RE.search(v) for v in variants):
         return True
     # Reversed dress: only the bearer/basic shape reversed is
     # unambiguous enough to refuse on.
@@ -287,6 +314,122 @@ _WRAPPER_KEYS = {
 }
 
 
+# Plain-English phrase dissent (journal12a): "order was not
+# filled" / "trade lost money" / "setup is dead" / "do not
+# record this as a win" beside exact booked win facts booked
+# a clean win — the label vocabulary never saw a sentence.
+# Negations stand: "stop not hit", "not a loss", "setup is
+# not dead" and "did not lose money" name no loss dissent
+# (the phrases are the dissenting sentences themselves).
+_PHRASE_LOSS = (
+    ("not", "filled"), ("never", "filled"),
+    ("order", "rejected"), ("broker", "rejected"),
+    ("rejected", "by", "broker"),
+    ("rejected", "by", "the", "broker"),
+    ("no", "fill"), ("lost", "money"), ("lose", "money"),
+    ("losing", "money"), ("money", "lost"),
+    ("trade", "lost"), ("lost", "the", "trade"),
+    ("setup", "is", "dead"), ("setup", "dead"),
+    ("dead", "setup"), ("trade", "is", "dead"),
+    ("do", "not", "record", "this", "as", "a", "win"),
+    ("not", "record", "this", "as", "a", "win"),
+    ("loss", "not", "a", "win"), ("not", "a", "win"),
+    ("never", "a", "win"), ("this", "was", "a", "loss"),
+    ("this", "is", "a", "loss"), ("ended", "in", "a", "loss"),
+    ("closed", "at", "a", "loss"), ("stop", "was", "hit"),
+    ("stop", "hit"), ("stopped", "out"),
+    ("order", "cancelled"), ("order", "canceled"),
+    ("fill", "failed"), ("execution", "failed"),
+)
+_PHRASE_WIN = (
+    ("made", "money"), ("trade", "won"), ("won", "the", "trade"),
+    ("not", "a", "loss"), ("never", "a", "loss"),
+    ("target", "was", "hit"), ("target", "hit"),
+    ("take", "profit", "hit"), ("closed", "in", "profit"),
+    ("ended", "in", "profit"),
+)
+# Affix/currency/number twins (journal12a): outcome_usd,
+# verdict2, usd_outcome, gold_verdict and pnl_xau beside the
+# exact fields are the same voice slot in dress.  Honest
+# compounds (session_*, pin_bar, token_count, sweep_index,
+# planned_targets, margin_*, currency_*, stop_loss) strip to
+# no voice/econ base and stand.
+_AFFIX_WORDS = ("xauusd", "usd", "xau", "gold", "eur",
+                "gbp", "jpy")
+
+
+def _strip_affixes(skeleton: str) -> str:
+    out = skeleton
+    for _ in range(4):
+        stripped = out.rstrip("0123456789")
+        for word in _AFFIX_WORDS:
+            if stripped.startswith(word) \
+                    and len(stripped) > len(word):
+                stripped = stripped[len(word):]
+            if stripped.endswith(word) \
+                    and len(stripped) > len(word):
+                stripped = stripped[:-len(word)]
+        if stripped == out:
+            break
+        out = stripped
+    return out
+
+
+def _voice_key_kind(skeleton: str):
+    stripped = _strip_affixes(skeleton)
+    # Leet folds the number twin's digit (result3 ->
+    # resulte, pnl1 -> pnll): one trailing leet letter
+    # over a voice/econ base is the same twin.
+    for cand in (skeleton, skeleton[::-1], stripped,
+                 stripped[::-1], stripped[:-1],
+                 stripped[:-1][::-1]):
+        if cand in _OUTCOME_VOICE_KEYS:
+            return "voice"
+        if cand in _ECON_KEYS:
+            return "econ"
+    return None
+
+
+def _phrase_polarities(text) -> set:
+    """Loss/win sentence polarities in one string."""
+    if not isinstance(text, str):
+        return set()
+    stored = str.__str__(text)[:8192]
+    decoded = _decode_encoded(stored)
+    folded = decoded if decoded.isascii() else \
+        unicodedata.normalize("NFKC", decoded)
+    folded = "".join(
+        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+        for c in folded)
+    folded = folded.casefold().replace("n't", " not") \
+        .replace("’", "'").replace("'", "")
+    found = set()
+    # Phrases live inside one sentence/line.
+    for segment in re.split(r"[.\n;:!?()\[\]]+", folded):
+        words = re.findall(r"[a-z]+", segment)
+        word_set = set(words)
+        for phrases, polarity in ((_PHRASE_LOSS, -1),
+                                  (_PHRASE_WIN, 1)):
+            for phrase in phrases:
+                if phrase[0] not in word_set:
+                    continue
+                width = len(phrase)
+                for i in range(len(words) - width + 1):
+                    if tuple(words[i:i + width]) != phrase:
+                        continue
+                    # A negated dissent ("did not lose
+                    # money", "stop not hit" shapes) stands
+                    # honest; phrases that carry their own
+                    # negation are the dissent itself.
+                    if phrase[0] not in ("not", "never", "no") \
+                            and any(w in ("not", "never", "no")
+                                    for w in
+                                    words[max(0, i - 2):i]):
+                        continue
+                    found.add(polarity)
+    return found
+
+
 def _voice_polarity(value):
     if type(value) is not str:
         return None
@@ -301,53 +444,146 @@ def _voice_polarity(value):
 
 
 def _econ_sign(value):
+    # Sign without float() (journal12a): a huge-int pnl
+    # crashed dissent untyped (float overflow) and a
+    # Decimal / "1e400" string twin hid its sign entirely.
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    elif type(value) is str and len(value) <= 32:
+    if isinstance(value, int):
+        exact = int.__int__(value)
+        return (exact > 0) - (exact < 0)
+    if isinstance(value, float):
+        number = float.__float__(value)
+        if not math.isfinite(number):
+            return None
+        return (number > 0) - (number < 0)
+    if type(value).__module__ == "decimal":
         try:
-            number = float(value.strip())
+            if not value.is_finite():
+                return None
+            return (value > 0) - (value < 0)
+        except Exception:  # noqa: BLE001 — degenerate dress
+            return None
+    if type(value) is str and len(value) <= 64:
+        text = value.strip()
+        try:
+            number = float(text)
         except ValueError:
             return None
-    else:
-        return None
-    if not math.isfinite(number):
-        return None
-    return (number > 0) - (number < 0)
+        if math.isfinite(number):
+            return (number > 0) - (number < 0)
+        # Overflow spelling ("1e400"): the sign is still
+        # readable from the mantissa.
+        match = re.fullmatch(
+            r"([+-]?)(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+", text)
+        if match and any(c in "123456789" for c in text):
+            return -1 if match.group(1) == "-" else 1
+    return None
 
 
 def _dissent_polarities(data):
-    """(voice polarities, economics signs) at the record
-    level and one nested wrapper level."""
-    levels = [data]
-    for key, value in data.items():
-        if _skeleton(key) in _WRAPPER_KEYS \
-                and isinstance(value, dict):
-            levels.append(value)
-    voices, econ = set(), set()
-    for level in levels:
-        for key, value in level.items():
-            skeleton = _skeleton(key)
-            if skeleton in _OUTCOME_VOICE_KEYS \
-                    or skeleton[::-1] in _OUTCOME_VOICE_KEYS:
-                polarity = _voice_polarity(value)
-                if polarity is not None:
-                    voices.add(polarity)
-            elif skeleton in _ECON_KEYS:
-                sign = _econ_sign(value)
-                if sign:
-                    econ.add(sign)
-    return voices, econ
+    """(voice, economics, phrase polarities, unreadable).
+
+    Container dress (journal12a): dissent nested in a dict /
+    list / set, yielded by a generator, or buried past a
+    junk flood is still dissent beside the booked facts —
+    the scan walks the whole record, bounded; overflow or
+    an unreadable container is marked, never clean."""
+    voices, econ, phrases = set(), set(), set()
+    unreadable = [False]
+    budget = [200_000]
+    seen: set = set()
+
+    def scan(node, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > 64:
+            unreadable[0] = True
+            return
+        if isinstance(node, str):
+            phrases.update(_phrase_polarities(node))
+            return
+        if isinstance(node, dict):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            for key, value in list(dict.items(node)):
+                if isinstance(key, str):
+                    phrases.update(_phrase_polarities(key))
+                    kind = _voice_key_kind(_skeleton(key))
+                    if kind == "voice":
+                        polarity = _voice_polarity(value)
+                        if polarity is not None:
+                            voices.add(polarity)
+                        elif isinstance(value, str):
+                            # The voice slot itself in prose
+                            # ("outcome": "trade lost money")
+                            # is that voice (journal12a).
+                            voices.update(
+                                _phrase_polarities(value))
+                    elif kind == "econ":
+                        sign = _econ_sign(value)
+                        if sign:
+                            econ.add(sign)
+                scan(value, depth + 1)
+            return
+        if isinstance(node, (list, tuple)):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            stored = list.__getitem__(node, slice(None)) \
+                if isinstance(node, list) else list(
+                    tuple.__getitem__(node, slice(None)))
+            for sub in stored:
+                scan(sub, depth + 1)
+            return
+        if isinstance(node, (set, frozenset)):
+            stored = list(set.__iter__(node)
+                          if isinstance(node, set)
+                          else frozenset.__iter__(node))
+            if len(stored) > 10_000:
+                unreadable[0] = True
+                return
+            for sub in stored:
+                scan(sub, depth + 1)
+            return
+        if hasattr(node, "__next__") \
+                and hasattr(node, "__iter__"):
+            # One-shot dress: judged by what it yields,
+            # bounded — overflow/exhaustion errors are
+            # unreadable dissent, never clean.
+            try:
+                for count, sub in enumerate(node, 1):
+                    if count > 10_000:
+                        unreadable[0] = True
+                        return
+                    scan(sub, depth + 1)
+            except Exception:  # noqa: BLE001 — degenerate
+                unreadable[0] = True
+
+    if isinstance(data, dict):
+        scan(data, 0)
+    return voices, econ, phrases, unreadable[0]
 
 
 def _dissent_error(data) -> bool:
     if not isinstance(data, dict):
         return False
-    voices, econ = _dissent_polarities(data)
+    voices, econ, phrases, unreadable = \
+        _dissent_polarities(data)
     if len(voices) > 1:
         return True
-    return bool(voices and econ and voices != econ)
+    if voices and econ and voices != econ:
+        return True
+    booked = voices | econ
+    if not booked:
+        return False
+    if unreadable:
+        return True
+    # Phrase dissent contradicts booked facts; a phrase
+    # alone (no booked voice/economics) is an honest note.
+    if -1 in phrases and booked & {0, 1}:
+        return True
+    return 1 in phrases and -1 in booked
 
 
 def _key_segments(key: str) -> list:
@@ -371,6 +607,16 @@ def _is_secret_key(key: str) -> bool:
         return False
     if squashed in _SECRET_KEY_EXACT or any(
             marker in squashed for marker in _SECRET_KEY_MARKERS):
+        return True
+    # Affix twins (journal12a): cvv2 / iban_usd / token_xau
+    # strip to the secret base they dress.
+    stripped = _strip_affixes(squashed)
+    if stripped != squashed and (
+            stripped in _SECRET_KEY_EXACT or any(
+                marker in stripped
+                for marker in _SECRET_KEY_MARKERS)):
+        return True
+    if stripped[:-1] in _SECRET_KEY_EXACT:
         return True
     # Reversed vocabulary (journal10a): "nekot" / "terces" /
     # "drowssap" beside the honest field are the same word.
@@ -449,8 +695,14 @@ _SEQ_TWINS = {
 
 def _is_seq_twin(key: str) -> bool:
     skeleton = _skeleton(key)
+    # Affix twins (journal12a): seq_usd / seq2 / usd_seq
+    # beside the stamped seq are the same second voice.
+    stripped = _strip_affixes(skeleton)
     return skeleton in _SEQ_TWINS \
-        or skeleton[::-1] in _SEQ_TWINS
+        or skeleton[::-1] in _SEQ_TWINS \
+        or stripped in _SEQ_TWINS \
+        or stripped[::-1] in _SEQ_TWINS \
+        or stripped[:-1] in _SEQ_TWINS
 
 
 def _lock_exclusive(f, blocking: bool, _msvcrt=None) -> bool:
@@ -1655,7 +1907,16 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             unicodedata.category, unicodedata.normalize,
             _finite_mod.sanitize_finite,
             _state_mod.validate_state_path,
-            _holds_snapshot())
+            _holds_snapshot(),
+            # Dissent vocabularies/helpers (journal12a).
+            frozenset(_OUTCOME_VOICE_KEYS),
+            frozenset(_WIN_WORDS), frozenset(_LOSS_WORDS),
+            frozenset(_BE_WORDS), frozenset(_ECON_KEYS),
+            frozenset(_WRAPPER_KEYS), _PHRASE_LOSS,
+            _PHRASE_WIN, _AFFIX_WORDS, _PLAIN_SECRET_RE,
+            _voice_polarity, _econ_sign, _dissent_polarities,
+            _phrase_polarities, _strip_affixes,
+            _voice_key_kind,)
 
     pins_before = _pins()
     _saved_holds = (_holds, _state_lock, _skip_state_lock)
@@ -1674,6 +1935,10 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         global _SECRET_KEY_MARKERS, _TOKEN_META
         global _SECRET_VALUE_CI_RE
         global _secret_value_hit, _dissent_error
+        global _PHRASE_LOSS, _PHRASE_WIN, _AFFIX_WORDS
+        global _PLAIN_SECRET_RE, _voice_polarity, _econ_sign
+        global _dissent_polarities, _phrase_polarities
+        global _strip_affixes, _voice_key_kind
         (_MAX_RECORD_CHARS, _is_secret_key, _skeleton,
          _SECRET_VALUE_RE, _is_seq_twin, journal_transaction,
          _find_hold, _sibling_path, _count_and_check_seq,
@@ -1684,7 +1949,29 @@ def append_journal_record(journal_path: str, record: dict) -> int:
          _secret_value_hit, _dissent_error, json_dumps,
          json_loads, hashlib_sha256, uni_category,
          uni_normalize, sanitize_attr, validate_attr,
-         _holds_snap) = pins_before
+         _holds_snap, voice_keys, win_words, loss_words, be_words,
+         econ_keys, wrapper_keys, phrase_loss, phrase_win,
+         affix_words, plain_secret_re, voice_polarity,
+         econ_sign, dissent_polarities, phrase_polarities,
+         strip_affixes, voice_key_kind) = pins_before
+        _PHRASE_LOSS, _PHRASE_WIN = phrase_loss, phrase_win
+        _AFFIX_WORDS = affix_words
+        _PLAIN_SECRET_RE = plain_secret_re
+        _voice_polarity = voice_polarity
+        _econ_sign = econ_sign
+        _dissent_polarities = dissent_polarities
+        _phrase_polarities = phrase_polarities
+        _strip_affixes = strip_affixes
+        _voice_key_kind = voice_key_kind
+        for _vocab, _saved in (
+                (_OUTCOME_VOICE_KEYS, voice_keys),
+                (_WIN_WORDS, win_words),
+                (_LOSS_WORDS, loss_words),
+                (_BE_WORDS, be_words),
+                (_ECON_KEYS, econ_keys),
+                (_WRAPPER_KEYS, wrapper_keys)):
+            _vocab.clear()
+            _vocab.update(_saved)
         _holds, _state_lock, _skip_state_lock = _saved_holds
         _holds.clear()
         _holds.update(_saved_hold_contents)

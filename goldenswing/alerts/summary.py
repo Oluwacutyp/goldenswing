@@ -40,6 +40,29 @@ from .model import (
 )
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _restore_canonical() -> None:
+    """Snapshot/restore (jrnl12b): a records-generator
+    callback rebinding vocabularies/thresholds (MAX_MONEY)
+    or label caches mid-stream forged a green summary.
+    Canonical globals captured at import (module foot)
+    are restored and caches cleared before grading."""
+    canonical = globals().get("_CANONICAL_GLOBALS")
+    if not canonical:
+        return
+    poisoned = [name for name, value in canonical.items()
+                if globals().get(name) is not value
+                and globals().get(name) != value]
+    if not poisoned:
+        return
+    for name in poisoned:
+        _value = canonical[name]
+        globals()[name] = dict(_value) \
+            if type(_value) is dict else _value
+    for _fn in (_leet_squash_cached, _vocab_cached,
+                _pair_squash):
+        _fn.cache_clear()
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s"})
 _SECRET_WORDS = frozenset({
@@ -152,10 +175,21 @@ def _vocab_uncached(stored: str) -> set:
         squash = re.sub(r"[^a-z0-9]", "", variant)
         out |= {squash, squash[::-1]}
     for token in list(out):
+        # Number affix twins (jrnl12b): verdict2 / pnl2 /
+        # win_rate2 are the same slot in dress.
+        stripped = token.rstrip("0123456789")
+        if stripped and stripped != token:
+            out.add(stripped)
         if token.endswith("es") and len(token) > 3:
             out.add(token[:-2])
         if token.endswith("s") and len(token) > 2:
             out.add(token[:-1])
+    for token in list(out):
+        stripped = token.rstrip("0123456789")
+        if stripped.endswith("es") and len(stripped) > 3:
+            out.add(stripped[:-2])
+        if stripped.endswith("s") and len(stripped) > 2:
+            out.add(stripped[:-1])
     return out
 
 
@@ -198,6 +232,18 @@ def _redact_secrets(text: str, _preflight=_redact,
     if "%" in text:
         text = _PCT_SEP_RE.sub(" ", text)
         text = _PCT_EQ_RE.sub("=", text)
+    # Plain-phrase secrets (jrnl12b): recovery/seed phrase
+    # tails and spaced IBANs rode the summary verbatim.
+    text = re.sub(
+        r"(?i)\b(recovery|seed|backup|private)[-_ ]phrase\b"
+        r"[^\n]*", r"\1 phrase=<redacted>", text)
+    text = re.sub(
+        r"(?i)\biban\b\s*[:=]?\s*[A-Z]{2}\d{2}"
+        r"(?:[ ]?\d{4}){2,7}(?:[ ]?\d{1,3})?",
+        "iban=<redacted>", text)
+    text = re.sub(
+        r"\b[A-Z]{2}\d{2}(?: \d{4}){3,7}"
+        r"(?: \d{1,3})?\b", "<redacted>", text)
     # Honest compounds (tg12c) survive both redactors;
     # plain-phrase/affix secrets (passcode/iban/cvv,
     # my_passcode=, card number) redact via the model pass
@@ -245,6 +291,12 @@ def _redact_secrets(text: str, _preflight=_redact,
                     and re.sub(r"[^a-z0-9]", "",
                                _leet_canon(words[j])) in (
                         "bas1c", "bearer", "d1gest"):
+                out.append(words[j]); j += 1
+            # Filler dress (jrnl12b): "passcode is 987654"
+            # redacted only "is", leaving the value.
+            if j < len(words) and _leet_squash(
+                    words[j].rstrip(":=")) in (
+                    "1s", "equa1s") and j + 1 < len(words):
                 out.append(words[j]); j += 1
             if j < len(words) and words[j]:
                 out.append("<redacted>"); j += 1
@@ -378,18 +430,18 @@ def _ts_of(rec: dict):
     return None
 
 
-_VERDICT_KEYS = {"outcome", "result", "status", "state",
+_VERDICT_KEYS = frozenset({"outcome", "result", "status", "state",
                  "verdict", "grade", "classification",
                  "judgement", "judgment", "call", "rating",
-                 "assessment"}
-_WIN_VOCAB = {"win", "won", "winner", "profit", "gain",
-              "green", "pass", "passed", "success"}
-_LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
+                 "assessment"})
+_WIN_VOCAB = frozenset({"win", "won", "winner", "profit", "gain",
+              "green", "pass", "passed", "success"})
+_LOSS_VOCAB = frozenset({"loss", "lost", "lose", "loser", "losing",
                "red", "defeat", "fail", "failed", "failure",
-               "blown", "wiped", "negative"}
-_FOREIGN_POP = {"backtest", "backtested", "simulated",
+               "blown", "wiped", "negative"})
+_FOREIGN_POP = frozenset({"backtest", "backtested", "simulated",
                 "simulation", "replay", "hypothetical",
-                "warmup", "offline", "historical"}
+                "warmup", "offline", "historical"})
 
 
 def _population_of(rec: dict):
@@ -425,7 +477,8 @@ def _claim_bad(mapping: dict, sign,
         if voc & {"currency", "ccy", "denomination"} \
                 and value not in (None, "") and not (
                 isinstance(value, str) and str.__str__(
-                    value).strip().upper() == "USD"):
+                    value).strip().upper() in (
+                        "USD", "XAUUSD", "GOLD", "XAU")):
             return True
         if (voc & {"quoted"} or key == "money") \
                 and _vocab(value) & {
@@ -447,6 +500,26 @@ def _claim_bad(mapping: dict, sign,
             num = _fin(value)
             if num is None or num != 1.0:
                 return True
+        # Affix count/win-rate twins (jrnl12b): win_rate2=0
+        # / losses2=5 / wins_usd=0 beside a booked win.
+        if sign is not None:
+            _num = _fin(value)
+            if _num is not None and {"win", "rate"} <= voc \
+                    and abs(_num - (100.0 if sign > 0
+                                     else 0.0)) > 0.51:
+                return True
+            if _num is not None and re.sub(
+                    r"[^a-z]", "", key.lower()) in (
+                    "loss", "losses", "lossusd",
+                    "lossescount", "losscount") \
+                    and _num != (0 if sign > 0 else 1):
+                return True
+            if _num is not None and re.sub(
+                    r"[^a-z]", "", key.lower()) in (
+                    "win", "wins", "winusd", "winsusd",
+                    "winscount", "wincount") \
+                    and _num != (1 if sign > 0 else 0):
+                return True
         if voc & _verdict_keys and isinstance(value, str):
             declared = _vocab(value)
             if declared & {"unknown", "unbooked", "void",
@@ -466,6 +539,32 @@ def _claim_bad(mapping: dict, sign,
     return False
 
 
+_PHRASE_DISSENT_RE = re.compile(
+    r"\b(?:not|never)\s+(?:filled|placed|taken|executed|"
+    r"submitted|counted)\b"
+    r"|\b(?:did\s+not|do\s+not|dont|never)\s+"
+    r"(?:take|place|fill|execute|count|trade|include)\b"
+    r"|\b(?:broker|order)\s+rejected\b"
+    r"|\brejected\s+by\s+(?:the\s+)?broker\b"
+    r"|\b(?:setup|trade)\s+(?:is\s+)?(?:dead|invalid)\b"
+    r"|\blost\s+money\b|\bwe\s+lost\b"
+    r"|\bactually\s+a\s+loss\b|\baccount\s+blown\b"
+    r"|\bwiped\s+out\b|\bloss\s+limit\s+hit\b"
+    r"|\bexclude\s+this\b|\bnever\s+happened\b")
+
+
+def _local_phrase_dissent(value) -> bool:
+    # Plain-English phrase dissent (jrnl12b) the narrator
+    # vocabulary misses: setup-is-dead / lost-money /
+    # do-not-count beside a booked win wore green.
+    # Negations stand ("stop not hit", "not a loss",
+    # "setup is not dead" match no pattern).
+    if not isinstance(value, str):
+        return False
+    text = _canon(str.__str__(value)).replace("'", "")
+    return bool(_PHRASE_DISSENT_RE.search(text))
+
+
 def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
     """Phrase/authority dissent anywhere in a record (tg12c):
     a note/detail/nested container saying "order was not
@@ -479,6 +578,10 @@ def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
     bounded, never dropped."""
     stack = [rec]
     seen = 0
+    _pnl0 = _fin(rec.get("pnl_money")) \
+        if isinstance(rec, dict) else None
+    _sign0 = _pnl0 if _pnl0 is not None and abs(
+        _pnl0) >= 0.005 else None
     while stack:
         seen += 1
         if seen > 10000:
@@ -514,8 +617,21 @@ def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
         elif isinstance(current, (list, tuple, set,
                                   frozenset)):
             stack.extend(current)
-        elif isinstance(current, str) \
-                and _phrase(exact_str(current) or ""):
+        elif isinstance(current, str) and (
+                _phrase(exact_str(current) or "")
+                or _local_phrase_dissent(current)
+                # Container bare-string dissent (jrnl12b):
+                # detail={"loss"} / [("verdict","loss")]
+                # flattened beside a booked win.
+                or (_sign0 is not None and (
+                    re.sub(r"[^a-z0-9]", "",
+                           _canon(str.__str__(current))
+                           ).rstrip("0123456789")
+                    in _LOSS_VOCAB and _sign0 > 0
+                    or re.sub(r"[^a-z0-9]", "",
+                              _canon(str.__str__(current))
+                              ).rstrip("0123456789")
+                    in _WIN_VOCAB and _sign0 < 0))):
             return True
     return False
 
@@ -678,6 +794,7 @@ def build_daily_summary(*, day: str | None = None,
     generators consumed once); only those whose stamp falls in
     trading day ``day`` are counted.
     """
+    _restore_canonical()
     current = trading_day()
     day_unknown = False
     if day is None:
@@ -732,7 +849,7 @@ def build_daily_summary(*, day: str | None = None,
             # TOCTOU): a later yield mutating detail.verdict
             # rewrote the first close's dissent.
             if depth > 8:
-                return None
+                return [{"needs_review": True}]
             if isinstance(value, dict):
                 return {exact_str(k) if isinstance(k, str)
                         else k: _deep(v, depth + 1)
@@ -741,10 +858,17 @@ def build_daily_summary(*, day: str | None = None,
                                   frozenset)) or \
                     type(value).__name__ == "generator":
                 try:
-                    items = list(value)[:1001]
+                    items = list(value)[:1002]
                 except (Exception, SystemExit):  # noqa: BLE001
                     return [{"needs_review": True}]
-                return [_deep(v, depth + 1) for v in items]
+                plain_items = [_deep(v, depth + 1)
+                               for v in items[:1001]]
+                if len(items) > 1001 or not items:
+                    # Flood past cap (jrnl12b): unread tail
+                    # is unreadable dissent, never clean.
+                    plain_items.append(
+                        {"needs_review": True})
+                return plain_items
             if isinstance(value, str):
                 return exact_str(value)
             return value
@@ -796,6 +920,7 @@ def build_daily_summary(*, day: str | None = None,
             except (Exception, SystemExit):  # noqa: BLE001
                 record_list = []  # torn journal / forged
                 records_known = False  # SystemExit (risk9c)
+    _restore_canonical()
     _known = ("type", "ts", "timestamp", "alert_id",
               "ticket", "pnl_money", "r_net", "needs_review",
               "status", "state", "outcome", "booked",
@@ -1071,8 +1196,20 @@ def build_daily_summary(*, day: str | None = None,
         r_net = math.fsum(
             v for v in r_values if v is not None)
         # Sub-cent R carries no sign (tg8c: "+0.00R").
+        # Hair rounding (jrnl12b): 1.4999999R dressed as
+        # +1.50R; precision grows past the threshold.
+        _r_text = f"{r_net:+.2f}"
+        for _extra in range(3, 16):
+            _parsed_r = float(_r_text)
+            if _parsed_r == r_net or abs(
+                    _parsed_r * 2
+                    - round(_parsed_r * 2)) > 1e-9 \
+                    or abs(r_net) >= abs(_parsed_r) \
+                    or abs(r_net - _parsed_r) >= 0.005:
+                break
+            _r_text = f"{r_net:+.{_extra}f}"
         r_txt = ("0.00R" if abs(r_net) < 0.005
-                 else f"{r_net:+.2f}R") \
+                 else f"{_r_text}R") \
             if math.isfinite(r_net) \
             and abs(r_net) <= MAX_R else "R unknown (overflow)"
 
@@ -1252,3 +1389,14 @@ def build_daily_summary(*, day: str | None = None,
             wr_txt = ">0%"
         lines.append(f"Win rate today: {wr_txt}{suffix}")
     return "\n".join(lines)
+
+
+# Canonical vocabulary/threshold snapshot (jrnl12b) for
+# _restore_canonical: captured once at import.
+_CANONICAL_GLOBALS = {
+    _name: (dict(_value) if type(_value) is dict else _value)
+    for _name, _value in list(globals().items())
+    if (_name.isupper() or _name.startswith("_"))
+    and type(_value) in (str, int, float, bool, tuple,
+                         frozenset, re.Pattern, dict)
+    and not _name.startswith("__")}

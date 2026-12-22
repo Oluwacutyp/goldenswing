@@ -58,13 +58,20 @@ from pathlib import Path
 from typing import Callable
 
 from ..live.preflight import _respelled_keys
-from ..state_io import secret_bearing
+from ..state_io import replace_with_retry, secret_bearing
 
 from . import callbacks as _callbacks
 from .bundle import (BUNDLE_MANIFEST_NAME, _validate_member_name,
                      bundle_manifest_bytes, bytes_member)
 from .callbacks import _redact_text, _safe_exc
 from .markup import _clean_text
+
+# Frozen export helpers (journal12c): a results/manifest
+# callback rebinding these module globals mid-export
+# journaled/packed secret material the real helpers refuse.
+_replace_with_retry_frozen = replace_with_retry
+_secret_bearing_frozen = secret_bearing
+_redact_text_frozen = _redact_text
 
 
 def _exact_text(value) -> str | None:
@@ -2757,9 +2764,9 @@ def _gzip_journal(src: Path, out_path: Path,
             # Replace swaps the directory entry inside the
             # pinned dir: a symlink/hardlink at the target
             # name is unlinked, its victim never truncated.
-            os.replace(tmp_name, out_path.name,
-                       src_dir_fd=out_dir_fd,
-                       dst_dir_fd=out_dir_fd)
+            _publish_tmp(tmp_name, out_path.name, tmp_id,
+                         src_dir_fd=out_dir_fd,
+                         dst_dir_fd=out_dir_fd)
             tmp_name = None
             return out_path
         except BaseException:
@@ -2811,7 +2818,8 @@ def _gzip_journal(src: Path, out_path: Path,
         if not _tmp_intact(None, tmp_name, tmp_id):
             raise ValueError(
                 "gzip temp was swapped; refusing to publish")
-        os.replace(tmp_name, out_path)
+        _publish_tmp(tmp_name, out_path.name, tmp_id,
+                     target_path=out_path)
     except BaseException:
         _unlink_own_tmp(None, tmp_name, tmp_id)
         raise
@@ -3028,7 +3036,7 @@ def _sha256_file(path: Path) -> str:
 # never followed (a planted link must not pack a secret file into
 # the ZIP), arc names and the zip prefix are validated BEFORE any
 # file is opened (no partial zip left by a late refusal), and the
-# zip is built in a mkstemp sibling and os.replace'd into place —
+# zip is built in a mkstemp sibling and replace-published into place —
 # a symlinked final path is refused, never written through.
 
 _ZIP_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -3074,7 +3082,7 @@ def _safe_name(value) -> str:
     verbatim into the reply)."""
     if not isinstance(value, str):
         return type(value).__name__
-    return _export_redact(str.__str__(value))[:80]
+    return _export_redact_frozen(str.__str__(value))[:80]
 
 
 def _validate_zip_prefix(zip_prefix) -> str:
@@ -3340,7 +3348,7 @@ def _export_redact(text: str) -> str:
     hex byte pairs, quoted-printable and \\x runs — are the
     same secret with separators, and bracket/tag labels
     (``[token] X``) assign like ``token=`` does."""
-    text = _redact_text(str.__str__(text))
+    text = _redact_text_frozen(str.__str__(text))
     text = re.sub(
         r"(?i)(?:\[(?:token|secret|password|auth)\]|"
         r"\((?:token|secret|password|auth)\))\s*\S+",
@@ -3371,6 +3379,16 @@ def _export_redact(text: str) -> str:
         lambda m: "<redacted>" if _encoded_secret_token(
             re.sub(r"[ \n]", "", m.group(0)))
         else m.group(0), text)
+    # Plain-English phrases (journal12c): pass word/code,
+    # spaced IBAN and cvv dress the KV regex missed.
+    text = re.sub(
+        r"\b[A-Z]{2}\d{2}(?:[ ]\d{4}){3,}(?:[ ]\d{1,3})?\b",
+        "<redacted>", text)
+    text = re.sub(
+        r"(?i)(?<![A-Za-z0-9])(pass[_\- ]?(?:word|code)|"
+        r"recovery[_\- ]?phrase|seed[_\- ]?phrase|iban|cvv|cvc)"
+        r"(\s+(?:is\s+)?)(?!<redacted>)\S+",
+        r"\1\2<redacted>", text)
     text = _EXPORT_SECRET_KV_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     return re.sub(
@@ -3378,6 +3396,9 @@ def _export_redact(text: str) -> str:
         lambda m: "<redacted>"
         if _encoded_secret_token(m.group(0)) else m.group(0),
         text)
+
+
+_export_redact_frozen = _export_redact
 
 
 def _secret_member_name(name) -> bool:
@@ -3467,7 +3488,7 @@ def _plain_manifest(value, depth: int = 0, _seen=None):
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, str):
-        return _export_redact(str.__str__(value))
+        return _export_redact_frozen(str.__str__(value))
     if isinstance(value, float):
         plain = float.__float__(value)
         if not math.isfinite(plain):
@@ -3633,6 +3654,39 @@ def _target_refused(dir_fd: int, name: str) -> bool:
     return not stat.S_ISREG(st.st_mode)
 
 
+def _publish_tmp(tmp_name, target_name, tmp_id,
+                 src_dir_fd=None, dst_dir_fd=None,
+                 target_path=None) -> None:
+    """Publish a written temp through replace_with_retry
+    (journal12c, battery77 residual): fd-pinned where the
+    caller pinned dirs, tmp identity verified before AND
+    after publish — a tmp name swapped in the race window
+    publishes a foreign inode, which is unlinked and
+    refused, never left as the deliverable."""
+    if not _tmp_intact(src_dir_fd, tmp_name, tmp_id):
+        raise ValueError(
+            "temp was swapped; refusing to publish through it")
+    if src_dir_fd is None and dst_dir_fd is None:
+        _replace_with_retry_frozen(tmp_name, target_path)
+        st = os.lstat(target_path)
+        if (st.st_dev, st.st_ino) != tmp_id:
+            os.unlink(target_path)
+            raise ValueError(
+                "published file is not the temp inode; "
+                "refusing it")
+        return
+    _replace_with_retry_frozen(
+        tmp_name, target_name, _src_dir_fd=src_dir_fd,
+        _dst_dir_fd=dst_dir_fd)
+    st = os.stat(target_name, dir_fd=dst_dir_fd,
+                 follow_symlinks=False)
+    if (st.st_dev, st.st_ino) != tmp_id:
+        os.unlink(target_name, dir_fd=dst_dir_fd)
+        raise ValueError(
+            "published file is not the temp inode; "
+            "refusing it")
+
+
 def _prepare_out_dir(out_dir: Path) -> Path:
     """Create ``out_dir`` refusing symlinked dir/ancestors
     and secret-named out/parent dirs (data11c)."""
@@ -3708,7 +3762,8 @@ def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn,
                     "bundle temp was swapped; refusing to "
                     "publish through it")
             os.chmod(tmp_name, 0o644)
-            os.replace(tmp_name, zip_path)
+            _publish_tmp(tmp_name, zip_path.name, tmp_id,
+                         target_path=zip_path)
         except BaseException:
             _unlink_own_tmp(None, tmp_name, tmp_id)
             raise
@@ -3761,8 +3816,8 @@ def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn,
                 "bundle temp was swapped; refusing to "
                 "publish through it")
         os.fchmod(tmp_fd, 0o644)
-        os.replace(tmp_name, zip_path.name,
-                   src_dir_fd=out_fd, dst_dir_fd=zip_fd)
+        _publish_tmp(tmp_name, zip_path.name, tmp_id,
+                     src_dir_fd=out_fd, dst_dir_fd=zip_fd)
         tmp_name = None
         return os.fstat(tmp_fd).st_size
     except BaseException:
@@ -3819,9 +3874,9 @@ def _atomic_text_write(path: Path, text: str) -> Path:
                 raise ValueError(
                     "document temp was swapped; refusing to "
                     "publish through it")
-            os.replace(tmp_name, path.name,
-                       src_dir_fd=parent_fd,
-                       dst_dir_fd=parent_fd)
+            _publish_tmp(tmp_name, path.name, tmp_id,
+                         src_dir_fd=parent_fd,
+                         dst_dir_fd=parent_fd)
             tmp_name = None
             return path
         except BaseException:
@@ -3861,7 +3916,8 @@ def _atomic_text_write(path: Path, text: str) -> Path:
         if not _tmp_intact(None, tmp_name, tmp_id):
             raise ValueError(
                 "document temp was swapped; refusing")
-        os.replace(tmp_name, path)
+        _publish_tmp(tmp_name, path.name, tmp_id,
+                     target_path=path)
     except BaseException:
         _unlink_own_tmp(None, tmp_name, tmp_id)
         raise
@@ -4071,7 +4127,7 @@ def write_journal_slice(src: Path, out_path: Path,
             rec = _strict_json_loads(ln.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return None
-        if not isinstance(rec, dict) or secret_bearing(rec):
+        if not isinstance(rec, dict) or _secret_bearing_frozen(rec):
             # A secret-bearing record is damage counted in
             # provenance, never exported (journal11c).
             return None
@@ -4163,9 +4219,9 @@ def write_journal_slice(src: Path, out_path: Path,
                     _unlink_own_tmp(
                         parent_fd, tmp_name, tmp_id)
                     return None
-                os.replace(tmp_name, out_path.name,
-                           src_dir_fd=parent_fd,
-                           dst_dir_fd=parent_fd)
+                _publish_tmp(tmp_name, out_path.name, tmp_id,
+                             src_dir_fd=parent_fd,
+                             dst_dir_fd=parent_fd)
                 tmp_name = None
             except BaseException:
                 _unlink_own_tmp(parent_fd, tmp_name, tmp_id)
@@ -4189,7 +4245,8 @@ def write_journal_slice(src: Path, out_path: Path,
                         None, tmp_name, tmp_id):
                     _unlink_own_tmp(None, tmp_name, tmp_id)
                     return None
-                os.replace(tmp_name, out_path)
+                _publish_tmp(tmp_name, out_path.name, tmp_id,
+                     target_path=out_path)
             except BaseException:
                 _unlink_own_tmp(None, tmp_name, tmp_id)
                 raise
@@ -4420,10 +4477,10 @@ def _member_secret_content(path: Path) -> bool:
         return True
     if path.suffix == ".json":
         try:
-            return secret_bearing(_strict_json_loads(
+            return _secret_bearing_frozen(_strict_json_loads(
                 raw.decode("utf-8-sig")))
         except (ValueError, UnicodeDecodeError):
-            return _export_redact(
+            return _export_redact_frozen(
                 raw.decode("utf-8", "ignore")) != raw.decode(
                     "utf-8", "ignore")
     for line in raw.splitlines():
@@ -4433,10 +4490,10 @@ def _member_secret_content(path: Path) -> bool:
             rec = _strict_json_loads(line.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             text = line.decode("utf-8", "ignore")
-            if _export_redact(text) != text:
+            if _export_redact_frozen(text) != text:
                 return True
             continue
-        if secret_bearing(rec):
+        if _secret_bearing_frozen(rec):
             return True
     return False
 
@@ -4464,7 +4521,7 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
     symlinked members/ancestors are skipped and recorded, never
     followed; each member is streamed into the zip in one pass
     and the manifest hashes exactly the bytes written; the zip
-    is built in a mkstemp sibling and os.replace'd over a
+    is built in a mkstemp sibling and replace-published over a
     non-symlink target; a bundle with zero data files is
     refused, never a success-shaped empty harvest; the family
     manifest is strict JSON (allow_nan=False).
@@ -4650,16 +4707,30 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                 # append a forged entry to the manifest or
                 # contract member list by mutating the lists
                 # it was shown.
-                results_md = results_md_fn(copy.deepcopy(
-                    {**manifest, "files": entries,
-                     "skipped": skipped}))
+                _guard = {name: globals().get(name)
+                          for name in (
+                              "_export_redact",
+                              "secret_bearing", "_redact_text",
+                              "replace_with_retry",
+                              "_SECRET_KEY_RE",
+                              "_SECRET_SHAPE_RE",
+                              "_EXPORT_SECRET_KV_RE")}
+                try:
+                    results_md = results_md_fn(copy.deepcopy(
+                        {**manifest, "files": entries,
+                         "skipped": skipped}))
+                finally:
+                    # Callback rebinding/clearing the export
+                    # vocabularies mid-pack (journal12c)
+                    # never reaches the redaction below.
+                    globals().update(_guard)
                 if not isinstance(results_md, str):
                     raise TypeError(
                         "RESULTS.md builder did not return text")
                 # Callback text is export surface too
                 # (journal11c): secret dress redacts here,
                 # whatever the builder returned.
-                results_bytes = _export_redact(
+                results_bytes = _export_redact_frozen(
                     results_md).encode("utf-8")
                 if len(results_bytes) \
                         > HARVEST_MAX_RESULTS_BYTES:
@@ -4866,7 +4937,7 @@ def _jsonl_health(path: Path) -> tuple[int, int]:
                 bad += 1
                 continue
             if not isinstance(rec, dict) \
-                    or secret_bearing(rec):
+                    or _secret_bearing_frozen(rec):
                 bad += 1
                 continue
             records += 1
@@ -5189,7 +5260,7 @@ def build_state_bundle(ctx: CommandContext, *,
             try:
                 _parsed_state = _strict_json_loads(
                     p.read_text(encoding="utf-8-sig"))
-                if secret_bearing(_parsed_state):
+                if _secret_bearing_frozen(_parsed_state):
                     raise StateBundleError(
                         f"state file {p.name} carries secret "
                         "material — export refused")
@@ -5202,7 +5273,7 @@ def build_state_bundle(ctx: CommandContext, *,
 
     # ---- pack: journal + state, then STATE.md, then the family
     # manifest, then the contract manifest LAST.  Built in a
-    # mkstemp sibling and os.replace'd into place; each member
+    # mkstemp sibling and replace-published into place; each member
     # is streamed once and hashed over exactly the bytes zipped.
     out_dir = Path(ctx.reports_dir) if ctx.reports_dir else \
         data_dir / "reports"

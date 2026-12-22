@@ -31,6 +31,7 @@ import fractions
 import json
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from goldenswing.live.journal_lock import (
     journal_transaction, _journal_length, append_journal_record)
@@ -85,6 +86,126 @@ def _parse_stamp(value):
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
     return ts
+
+
+# Plain-English / affix dissent beside a win claim
+# (journal12c): "trade lost" / "order was not filled" /
+# verdict="loss" / verdict_usd / resolved2 / recipient_usd /
+# r_multiple_usd beside r_multiple=+2 counted the win and
+# hid the second verdict.  Honest measurement names
+# (session_*, pin_bar, token_count, fencing_token,
+# sweep_index, planned_targets, margin_*, currency_*,
+# stop_loss) and negations ("stop not hit") stand.
+_TRADE_DISSENT_RES = tuple(re.compile(pat) for pat in (
+    (r"\b(?:order|position|trade|entry)\b[^.]{0,30}"
+     r"\b(?:not|never)\s+(?:filled|executed|opened|closed)\b"),
+    r"\bunfilled\b|\bunresolved\b",
+    (r"\b(?:do\s+not|don'?t|never)\s+"
+     r"(?:resolve|clear|close|trade|enter)\b"),
+    (r"\bnot\s+(?:authorized|authorised|approved|cleared|"
+     r"resolved|filled|executed)\b"),
+    r"\bstill\s+open\b",
+    (r"\b(?:needs?|requires?|requiring)\s+"
+     r"(?:human|manual|operator)\s+review\b"),
+    r"\breview\s+(?:required|pending)\b|\bpending\s+review\b",
+    (r"\b(?:trade|position|order)\s+"
+     r"(?:was\s+|is\s+)?(?:lost|a\s+loss)\b"),
+    r"\bdo\s+not\s+take\b|\bbroker\s+rejected\b",
+))
+_TRADE_CLAIM_PARTS = frozenset({
+    "verdict", "resolved", "recipient", "mirror", "admin",
+    "authorized", "authorised", "approved", "cleared"})
+_TRADE_VERDICT_KEYS = frozenset({
+    "verdict", "outcome", "result", "status", "state"})
+_TRADE_DISSENT_VALUES = frozenset({
+    "loss", "lost", "lose", "losing", "unfilled", "open",
+    "pending", "unresolved", "rejected", "dead", "review",
+    "needsreview", "notfilled", "notresolved"})
+_CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
+_HONEST_TRADE_KEYS = frozenset({
+    "pin_bar", "token_count", "fencing_token", "sweep_index",
+    "planned_targets", "stop_loss"})
+_HONEST_TRADE_PREFIXES = ("session_", "margin_", "currency_")
+
+
+def _trade_key_parts(key) -> list:
+    if type(key) is not str or len(key) > 4096:
+        return []
+    humps = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|"
+                   r"(?<=[A-Z])(?=[A-Z][a-z])", "_", key)
+    return [part.rstrip("0123456789") for part in
+            re.split(r"[^a-z0-9]+", _canon(humps).casefold())
+            if part]
+
+
+def _trade_phrase_dissent(text) -> bool:
+    if type(text) is not str or len(text) > 4096:
+        return False
+    low = text.casefold().replace("\u2019", "'")
+    return any(pat.search(low)
+               for pat in _TRADE_DISSENT_RES)
+
+
+def _trade_dissent(d: dict) -> bool:
+    """Second verdict / phrase dissent in a trade record;
+    junk floods past the node cap fail closed."""
+    stack = [(d, True)]
+    nodes = 0
+    while stack:
+        node, top = stack.pop()
+        nodes += 1
+        if nodes > 10000:
+            return True
+        if isinstance(node, dict):
+            for key, value in dict.items(node):
+                if top and key in (
+                        "type", "trade_id", "seq", "v",
+                        "r_multiple", "r_theoretical",
+                        "direction", "qty", "entry", "exit",
+                        "ts", "ts_closed", "fill_seqs",
+                        "state_at_signal", "exit_provenance",
+                        "vwap_entry", "vwap_exit",
+                        "signal_entry"):
+                    stack.append((value, False))
+                    continue
+                if type(key) is str:
+                    low = key.strip().lower()
+                    honest = low in _HONEST_TRADE_KEYS or \
+                        low.startswith(
+                            _HONEST_TRADE_PREFIXES)
+                    parts = [part for part in
+                             _trade_key_parts(key)
+                             if part not in _CURRENCY_PARTS]
+                    joined = "".join(parts)
+                    if not honest and (
+                            set(parts) & _TRADE_CLAIM_PARTS
+                            or joined in (
+                                "rmultiple", "netr", "rnet",
+                                "pnl", "pnlmoney", "profit",
+                                "netpnl", "totalr")
+                            and key != "r_multiple"):
+                        return True
+                    if joined in _TRADE_VERDICT_KEYS \
+                            and type(value) is str:
+                        compact = re.sub(
+                            r"[^a-z]", "",
+                            value.casefold())
+                        if compact in _TRADE_DISSENT_VALUES \
+                                or _trade_phrase_dissent(
+                                    value):
+                            return True
+                    if _trade_phrase_dissent(key):
+                        return True
+                stack.append((value, False))
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            if len(node) > 10000:
+                return True
+            stack.extend((item, False) for item in node)
+        elif hasattr(node, "__next__") or (
+                type(node) is str
+                and _trade_phrase_dissent(node)):
+            return True
+    return False
 
 
 class Status(Enum):
@@ -351,6 +472,8 @@ class LiveStats:
                         "netr", "rnet", "pnl", "pnlmoney",
                         "profit", "netpnl", "totalr")
                         for k in d):
+                    continue
+                if _trade_dissent(d):
                     continue
                 _tid = d.get("trade_id")
                 if type(_tid) is str and _tid:

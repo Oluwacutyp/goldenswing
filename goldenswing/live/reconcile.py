@@ -675,15 +675,150 @@ def _seq_present_corrupt(d: dict) -> bool:
     return True
 
 
+# Plain-English phrase / affix dissent (journal12c): the
+# dashboard scan (divergence_api, web12a) already refused a
+# clearance carrying "divergence still open" / resolved2 /
+# verdict_usd beside the exact claim, while this startup
+# gate cleared on it — two truths, entries unblocked.
+# Same vocabulary here; honest negations ("stop not hit",
+# "setup not dead") and honest measurement names stand.
+_DISSENT_RES = tuple(re.compile(pat) for pat in (
+    (r"\b(?:order|position|trade|entry)\b[^.]{0,30}"
+     r"\b(?:not|never)\s+(?:filled|executed|opened|closed)\b"),
+    r"\bunfilled\b|\bunresolved\b",
+    (r"\b(?:setup|strategy|signal|trade|position)\s+"
+     r"(?:is|was|looks)\s+dead\b"),
+    r"\bdead\s+(?:setup|strategy|signal)\b",
+    (r"\b(?:do\s+not|don'?t|never)\s+"
+     r"(?:resolve|clear|close|trade|enter)\b"),
+    (r"\bnot\s+(?:authorized|authorised|approved|cleared|"
+     r"resolved|filled|executed)\b"),
+    r"\bstill\s+open\b",
+    (r"\b(?:needs?|requires?|requiring)\s+"
+     r"(?:human|manual|operator)\s+review\b"),
+    (r"\b(?:human|manual|operator)\s+review\s+"
+     r"(?:required|needed)\b"),
+    r"\breview\s+required\b|\bneeds?\s+review\b",
+    r"\breview\s+pending\b|\bpending\s+review\b",
+    (r"\b(?:trade|position|order)\s+"
+     r"(?:was\s+|is\s+)?(?:lost|a\s+loss)\b"),
+    r"\bstop\s+(?:was\s+)?hit\b",
+    r"\bdo\s+not\s+take\b|\bbroker\s+rejected\b",
+    r"\binvalidation\s+(?:already\s+)?hit\b",
+))
+_CLAIM_KEY_PARTS = frozenset({
+    "verdict", "outcome", "resolved", "clean", "take",
+    "decision", "filled", "dead", "authorized", "authorised",
+    "approved", "cleared", "execute", "profit",
+    "guarantee", "guaranteed", "alert", "admin",
+    "mirror", "recipient"})
+_CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
+_HONEST_KEYS = frozenset({
+    "pin_bar", "token_count", "fencing_token", "sweep_index",
+    "planned_targets", "stop_loss", "expected_path",
+    "session_levels", "session_range"})
+_HONEST_PREFIXES = ("session_", "margin_", "currency_")
+
+
+def _key_parts(key) -> list:
+    if type(key) is not str or len(key) > 4096:
+        return []
+    humps = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|"
+                   r"(?<=[A-Z])(?=[A-Z][a-z])", "_", key)
+    return [part.rstrip("0123456789") for part in
+            re.split(r"[^a-z0-9]+", _canon(humps).casefold())
+            if part]
+
+
+def _phrase_dissent(text) -> bool:
+    if type(text) is not str or len(text) > 4096:
+        return False
+    low = text.casefold().replace("\u2019", "'")
+    return any(pat.search(low) for pat in _DISSENT_RES)
+
+
+def _claim_key(key) -> bool:
+    if type(key) is str:
+        low = key.strip().lower()
+        if low in _HONEST_KEYS or (
+                low.startswith(_HONEST_PREFIXES)
+                and not (set(_key_parts(low)) & {
+                    "token", "secret", "auth", "cookie",
+                    "password", "credential", "private",
+                    "bearer", "jwt", "pin", "otp", "iban",
+                    "cvv", "id", "key"})):
+            return False
+    parts = [part for part in _key_parts(key)
+             if part not in _CURRENCY_PARTS]
+    if not parts:
+        return False
+    if "".join(parts) in ("chatid", "telegramid", "ownerid",
+                          "adminid", "mirrorid",
+                          "recipientid"):
+        return True
+    if parts == ["status"]:
+        return type(key) is str \
+            and key.strip().lower() != "status"
+    return bool(set(parts) & _CLAIM_KEY_PARTS)
+
+
+def _value_dissent(value, _depth=0, _budget=None) -> bool:
+    if _budget is None:
+        _budget = [10000]
+    if _budget[0] <= 0 or _depth > 6:
+        return True
+    _budget[0] -= 1
+    if type(value) is str:
+        return _phrase_dissent(value) or value.strip() \
+            .casefold().strip("$") in (
+                "take", "resolved", "clean", "execute",
+                "approved", "authorized", "authorised",
+                "cleared")
+    if isinstance(value, dict):
+        items = list(dict.items(value))[:10001]
+        if len(items) > 10000:
+            return True
+        return any(
+            _claim_key(k)
+            or (type(k) is str and _phrase_dissent(k))
+            or _value_dissent(v, _depth + 1, _budget)
+            for k, v in items)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)[:10001]
+        if len(items) > 10000:
+            return True
+        return any(_value_dissent(v, _depth + 1, _budget)
+                   for v in items)
+    return hasattr(value, "__next__")
+
+
+def _record_dissent(d: dict) -> bool:
+    items = list(dict.items(d))[:10001]
+    if len(items) > 10000:
+        return True
+    for key, value in items:
+        if key in ("type", "event", "trade_id", "seq",
+                   "divergence_seq", "idempotency_key",
+                   "fingerprint", "cleared_at", "detected_at",
+                   "v", "cleared_by", "needs_review",
+                   "review_required", "manual_review",
+                   "human_review"):
+            continue
+        if _claim_key(key) or _value_dissent(value):
+            return True
+    return False
+
+
 def _is_opening(d: dict) -> bool:
     return _compact_word(d.get("type")) in _OPEN_TYPES \
-        and _review_claim(d)
+        and (_review_claim(d) or _record_dissent(d))
 
 
 def _is_clearance(d: dict) -> bool:
     return _compact_word(d.get("type")) in _CLEAR_TYPES \
         and _compact_word(d.get("event")) in _CLEAR_EVENTS \
-        and not _review_claim(d)
+        and not _review_claim(d) \
+        and not _record_dissent(d)
 
 
 def _clearance_seq_ok(d: dict, pending_rec: dict) -> bool:
@@ -693,6 +828,26 @@ def _clearance_seq_ok(d: dict, pending_rec: dict) -> bool:
     A legacy clearance with no seq still clears; a pending
     record with no readable seq (corrupt line) is cleared
     by any exact seq the dashboard could name."""
+    # Seq affix twin (journal12c): divergence_seq_usd=99
+    # read as a legacy seq-less clearance here while the
+    # dashboard CAS refused it.
+    affix = [value for key, value in d.items()
+             if key != "divergence_seq"
+             and [part for part in _key_parts(key)
+                  if part not in _CURRENCY_PARTS]
+             == ["divergence", "seq"]]
+    if affix:
+        pending_seq = pending_rec.get("seq")
+        if type(pending_seq) is str \
+                and pending_seq.strip().isdigit():
+            pending_seq = int(pending_seq.strip())
+        for value in affix:
+            if type(value) is str \
+                    and value.strip().isdigit():
+                value = int(value.strip())
+            if type(value) is not int \
+                    or value != pending_seq:
+                return False
     if "divergence_seq" not in d:
         return True
     claimed = d.get("divergence_seq")

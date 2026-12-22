@@ -76,6 +76,15 @@ _SECRET_SHAPED_RE = re.compile(
     r"|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|xox[baprs]-[A-Za-z0-9-]{8,}"
     r"|(?:seed|recovery)[_\- ]?phrase\s+\S+"
+    # Plain-English label + bare value (journal12c): "pass
+    # code X" / "pass word is X" / "iban DE89 3704 ..." /
+    # "card cvv 123" persisted and packed verbatim; the
+    # <redacted> placeholder still stands (purge save).
+    r"|(?<![A-Za-z0-9])(?:pass[_\- ]?(?:word|code)|iban|"
+    r"cvv|cvc)\s+(?:(?:is|was)\s+)?(?!" + r"[\"' ]?(?:<redacted>|\[redacted\]|redacted)"
+    + r")\S+"
+    # Spaced IBAN shape, labelled or bare (journal12c).
+    r"|\b[A-Z]{2}\d{2}(?:[ ]\d{4}){3,}(?:[ ]\d{1,3})?\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
@@ -790,6 +799,7 @@ _SECRET_PLACEHOLDER = (
     r"[\"']?(?![A-Za-z0-9])")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:passphrase|passcode|password|"
+    r"pass[_\- ]?word|pass[_\- ]?code|"
     r"passwd|pwd|hmac|mnemonic|seed[_\- ]?phrase|"
     r"recovery[_\- ]?phrase|iban|cvv|otp|totp|"
     r"jwt|bearer|cookie|credentials?|authorization|"
@@ -815,6 +825,15 @@ _SECRET_TEXT_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
     r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b"
     r"|(?:seed|recovery)[_\- ]?phrase\s+\S+"
+    # Plain-English label + bare value (journal12c): "pass
+    # code X" / "pass word is X" / "iban DE89 3704 ..." /
+    # "card cvv 123" persisted and packed verbatim; the
+    # <redacted> placeholder still stands (purge save).
+    r"|(?<![A-Za-z0-9])(?:pass[_\- ]?(?:word|code)|iban|"
+    r"cvv|cvc)\s+(?:(?:is|was)\s+)?(?!" + _SECRET_PLACEHOLDER
+    + r")\S+"
+    # Spaced IBAN shape, labelled or bare (journal12c).
+    r"|\b[A-Z]{2}\d{2}(?:[ ]\d{4}){3,}(?:[ ]\d{1,3})?\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
@@ -913,18 +932,21 @@ def secret_bearing(value) -> bool:
     refused that state as "secret material" while adding no
     detection (a secret past depth 64 is found by scanning,
     not by refusing everything deep)."""
-    stack = [value]
+    # Stack carries the compact key path (journal12c):
+    # split labels {"pass": {"word": X}} / {"seed":
+    # {"phrase": X}} name the same secret as the joined key.
+    stack = [(value, "")]
     seen = set()
     nodes = 0
     while stack:
-        node = stack.pop()
+        node, key_path = stack.pop()
         nodes += 1
         if nodes > 100000:
             return True
         if isinstance(node, dict):
-            if id(node) in seen:
+            if (id(node), key_path) in seen:
                 continue
-            seen.add(id(node))
+            seen.add((id(node), key_path))
             if dict.__len__(node) > 100000:
                 return True
             for key, sub in dict.items(node):
@@ -940,22 +962,40 @@ def secret_bearing(value) -> bool:
                 # hot-scalp candidate record).  Exact name +
                 # exact int only: a string fencing_token, a
                 # bool, or any respelling is still secret.
+                placeholder = type(sub) is str \
+                    and sub.strip().casefold() in (
+                        "<redacted>", "[redacted]", "redacted")
+                if type(key) is str and _SECRET_TEXT_RE.search(
+                        key):
+                    return True
                 if type(key) is str and _secret_key_name(key) \
-                        and not (type(sub) is str and sub.strip()
-                                 .casefold() in (
-                                     "<redacted>", "[redacted]",
-                                     "redacted")) \
+                        and not placeholder \
                         and not (key == "fencing_token"
                                  and type(sub) is int
                                  and 0 <= sub <= 10 ** 12):
                     return True
-                stack.append(sub)
+                compact_key = re.sub(
+                    r"[^a-z0-9]", "",
+                    key.casefold().translate(
+                        _SECRET_HOMOGLYPHS)) \
+                    if type(key) is str else ""
+                sub_path = (key_path + compact_key)[-32:]
+                if compact_key and not placeholder \
+                        and any(sub_path.endswith(word)
+                                for word in _SECRET_TOKENS
+                                | set(_SECRET_COMPOUNDS)) \
+                        and not (sub_path.endswith(
+                            "fencingtoken")
+                            and type(sub) is int
+                            and 0 <= sub <= 10 ** 12):
+                    return True
+                stack.append((sub, sub_path))
         elif isinstance(node, (list, tuple, set, frozenset)):
             # Set dress (census12c): a secret in a set
             # persisted verbatim, unscanned.
-            if id(node) in seen:
+            if (id(node), key_path) in seen:
                 continue
-            seen.add(id(node))
+            seen.add((id(node), key_path))
             if isinstance(node, (set, frozenset)):
                 items = list(node)[:100000]
                 if len(node) > 100000:
@@ -965,7 +1005,7 @@ def secret_bearing(value) -> bool:
                     if isinstance(node, list) else \
                     list(tuple.__getitem__(
                         node, slice(100000)))
-            stack.extend(items)
+            stack.extend((item, key_path) for item in items)
         elif hasattr(node, "__next__"):
             # Generator dress (census12c): cannot scan
             # without consuming it — fail closed.
@@ -1051,7 +1091,9 @@ def fsync_dir(path: Path) -> None:
 def replace_with_retry(src: str | Path, dst: str | Path, *,
                        attempts: int = 12,
                        _sleep=time.sleep,
-                       _dir_fd: int | None = None) -> None:
+                       _dir_fd: int | None = None,
+                       _src_dir_fd: int | None = None,
+                       _dst_dir_fd: int | None = None) -> None:
     """os.replace that survives a transiently-open destination.
 
     POSIX replace onto an open file is atomic and instant.
@@ -1073,6 +1115,12 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     # A reserved/ADS/trailing-dot destination is a device or
     # a different file than named: refuse before any replace.
     validate_state_path(dst, what="replace destination")
+    # Dual pinned dirs (journal12c): bundle publish rides
+    # this seam too, src in the pinned out dir, dst in the
+    # pinned target dir — direct os.replace there dropped
+    # the retry/read-only/source guards (battery77 residual).
+    if _dir_fd is not None:
+        _src_dir_fd = _dst_dir_fd = _dir_fd
     if isinstance(attempts, bool) \
             or not isinstance(attempts, int) \
             or not 1 <= attempts <= 100 or not callable(_sleep):
@@ -1087,14 +1135,14 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     # read, or a symlink the next append wrote through (win6c).
     # Same-file (respelled/hardlink alias) replace deletes the
     # source name / errors on Windows — never a state update.
-    src_info = os.lstat(src, dir_fd=_dir_fd)
+    src_info = os.lstat(src, dir_fd=_src_dir_fd)
     if not stat.S_ISREG(src_info.st_mode):
         raise OSError(f"replace source is not a regular file: {src}")
     try:
-        dst_info = os.lstat(dst, dir_fd=_dir_fd)
+        dst_info = os.lstat(dst, dir_fd=_dst_dir_fd)
     except OSError:
         dst_info = None
-    if _dir_fd is None:
+    if _src_dir_fd is None and _dst_dir_fd is None:
         try:
             same = os.path.samefile(src, dst)
         except OSError:
@@ -1119,7 +1167,7 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
         # target is never chmodded; replace swaps the link).
         try:
             os.chmod(dst, dst_info.st_mode | stat.S_IWRITE,
-                     dir_fd=_dir_fd)
+                     dir_fd=_dst_dir_fd)
         except OSError as exc:
             raise PermissionError(
                 f"replace destination is read-only and the "
@@ -1127,11 +1175,12 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     delay = 0.02
     for attempt in range(attempts):
         try:
-            if _dir_fd is None:
+            if _src_dir_fd is None and _dst_dir_fd is None:
                 os.replace(src, dst)
             else:
-                os.replace(src, dst, src_dir_fd=_dir_fd,
-                           dst_dir_fd=_dir_fd)
+                os.replace(src, dst,
+                           src_dir_fd=_src_dir_fd,
+                           dst_dir_fd=_dst_dir_fd)
             return
         except PermissionError:
             if attempt == attempts - 1:
@@ -1289,9 +1338,18 @@ def atomic_write_json(path: str | Path, obj, **kw) -> None:
         raise ValueError(
             "state carries secret material; refusing to "
             "persist it")
-    atomic_write_text(
-        path, json.dumps(sanitize_finite(obj), **kw),
-        _parent_before=parent_before)
+    plain = sanitize_finite(obj)
+    if secret_bearing(plain):
+        raise ValueError(
+            "state carries secret material; refusing to "
+            "persist it")
+    text = json.dumps(plain, **kw)
+    if secret_bearing(plain):
+        raise ValueError(
+            "state carries secret material; refusing to "
+            "persist it")
+    atomic_write_text(path, text,
+                      _parent_before=parent_before)
 
 
 def quarantine(path: str | Path) -> Path | None:
@@ -1430,9 +1488,22 @@ def append_jsonl(path: str | Path, record: dict, *,
     # ensure_ascii: a surrogate that survived sanitization
     # (via ``default=str`` on an exotic value) is \uXXXX-escaped
     # on disk, never raw bytes a strict reader chokes on.
-    line = json.dumps(sanitize_finite(record), allow_nan=False,
+    plain = sanitize_finite(record)
+    if secret_bearing(plain):
+        raise ValueError(
+            "journal record carries secret material; "
+            "refusing to persist it")
+    line = json.dumps(plain, allow_nan=False,
                       ensure_ascii=True,
                       default=default) + "\n"
+    if default is not None and secret_bearing(
+            json.loads(line)):
+        # Serializer callback (journal12c): default= returning
+        # or mutating in secret material the pre-scan never
+        # saw must not journal it.
+        raise ValueError(
+            "journal record carries secret material; "
+            "refusing to persist it")
     line_bytes = line.encode("utf-8")
     if len(line_bytes) > MAX_STATE_BYTES:
         raise ValueError(

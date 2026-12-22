@@ -38,6 +38,34 @@ from .learning import TradeBookFold, TradeJournal, _join_open_close, known_pnl
 REPORTS_DIRNAME = "reports"
 
 
+def _restore_canonical() -> None:
+    """Snapshot/restore (jrnl12b): a callback rebinding
+    vocabularies/thresholds/label caches mid-grade or
+    mid-render forged a clean grade for the next row.
+    Canonical globals are captured at import (module
+    foot); any rebind is restored and label caches
+    cleared before grading/rendering resumes."""
+    canonical = globals().get("_CANONICAL_GLOBALS")
+    if not canonical:
+        return
+    poisoned = [name for name, value in canonical.items()
+                if globals().get(name) is not value
+                and globals().get(name) != value]
+    if not poisoned:
+        return
+    for name in poisoned:
+        _value = canonical[name]
+        globals()[name] = dict(_value) \
+            if type(_value) is dict else _value
+    _KNOWN_SQ_CACHE.clear()
+    for _fn in (_leet_squash_cached, _vocab_cached,
+                _pair_squash, _canon_label_cached,
+                _one_line_cached, _key_tokens_set,
+                _key_squash, _canon_ts_cached,
+                _parse_ts_cached):
+        _fn.cache_clear()
+
+
 _SECRET_TEXT_RE = re.compile(
     r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
     r"authorization|bearer)\s*[:=]\s*\S+")
@@ -53,7 +81,8 @@ _SECRET_KEY_RE = re.compile(
     r"token|secret|password|passwd|api_?key|private_?key|"
     r"credential|authorization|cookie|session|chat_?id|"
     r"account_?id|owner_?id|mirror_?id", re.IGNORECASE)
-_GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
+_GOLD_SYMBOLS = frozenset(
+    {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"})
 
 
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
@@ -172,32 +201,71 @@ def _vocab_uncached(stored: str) -> set:
         squash = re.sub(r"[^a-z0-9]", "", variant)
         out |= {squash, squash[::-1]}
     for token in list(out):
+        # Number affix twins (jrnl12b): verdict2 / pnl2 /
+        # r_net2 / win_rate2 are the same slot in dress.
+        stripped = token.rstrip("0123456789")
+        if stripped and stripped != token:
+            out.add(stripped)
         if token.endswith("es") and len(token) > 3:
             out.add(token[:-2])
         if token.endswith("s") and len(token) > 2:
             out.add(token[:-1])
+    for token in list(out):
+        stripped = token.rstrip("0123456789")
+        if stripped.endswith("es") and len(stripped) > 3:
+            out.add(stripped[:-2])
+        if stripped.endswith("s") and len(stripped) > 2:
+            out.add(stripped[:-1])
     return out
 
 
-_WIN_VOCAB = {"win", "won", "winner", "profit", "profitable",
+_WIN_VOCAB = frozenset({"win", "won", "winner", "profit", "profitable",
               "gain", "green", "victory", "positive",
-              "pass", "passed", "success", "successful"}
-_LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
+              "pass", "passed", "success", "successful"})
+_LOSS_VOCAB = frozenset({"loss", "lost", "lose", "loser", "losing",
                "red", "defeat", "defeated", "wiped",
                "negative", "down", "fail", "failed",
                "failure", "unsuccessful",
                # Phrase loss (risk12c): outcome="blown"
                # graded a clean win.
-               "blown", "wipedout"}
-_VERDICT_KEYS = {"outcome", "result", "status", "state",
+               "blown", "wipedout"})
+_VERDICT_KEYS = frozenset({"outcome", "result", "status", "state",
                  "verdict", "grade", "classification",
                  "judgement", "judgment", "call", "rating",
-                 "assessment"}
-_FOREIGN_POP = {"backtest", "backtested", "simulated",
+                 "assessment"})
+_FOREIGN_POP = frozenset({"backtest", "backtested", "simulated",
                 "simulation", "replay", "hypothetical",
-                "warmup", "offline", "historical"}
-_POP_KEYS = {"source", "mode", "environment", "population",
-             "origin", "venue", "book"}
+                "warmup", "offline", "historical"})
+_POP_KEYS = frozenset({"source", "mode", "environment", "population",
+             "origin", "venue", "book"})
+
+
+# Plain-English phrase dissent (jrnl12b): "order was not
+# filled" / "broker rejected it" / "setup is dead" / "we
+# lost money on this" / "do not count this" beside a booked
+# win graded 100% — the label vocabulary never saw a
+# sentence.  Negations stand: "stop not hit", "not a loss",
+# "setup is not dead", "broker did not reject it" match no
+# pattern (the patterns are the dissenting sentences).
+_PHRASE_DISSENT_RE = re.compile(
+    r"\b(?:not|never)\s+(?:filled|placed|taken|executed|"
+    r"submitted|counted)\b"
+    r"|\b(?:did\s+not|do\s+not|dont|never)\s+"
+    r"(?:take|place|fill|execute|count|trade|include)\b"
+    r"|\b(?:broker|order)\s+rejected\b"
+    r"|\brejected\s+by\s+(?:the\s+)?broker\b"
+    r"|\b(?:setup|trade)\s+(?:is\s+)?(?:dead|invalid)\b"
+    r"|\blost\s+money\b|\bwe\s+lost\b"
+    r"|\bactually\s+a\s+loss\b|\baccount\s+blown\b"
+    r"|\bwiped\s+out\b|\bloss\s+limit\s+hit\b"
+    r"|\bexclude\s+this\b|\bnever\s+happened\b")
+
+
+def _phrase_dissent(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = _canon(str.__str__(value)).replace("'", "")
+    return bool(_PHRASE_DISSENT_RE.search(text))
 
 
 def _population_of(row: dict):
@@ -265,7 +333,8 @@ def _foreign_money(row: dict) -> bool:
         if voc & {"currency", "ccy", "denomination"} \
                 and key != "currency" and not (
                 isinstance(value, str) and str.__str__(
-                    value).strip().upper() == "USD"):
+                    value).strip().upper() in (
+                        "USD", "XAUUSD", "GOLD", "XAU")):
             return True
         if (voc & {"quoted"} or key == "money") \
                 and _vocab(value) & {
@@ -335,6 +404,19 @@ def _redact_secrets(text: str) -> str:
     if "%" in text:
         text = _PCT_SEP_RE.sub(" ", text)
         text = _PCT_EQ_RE.sub("=", text)
+    # Plain-phrase secrets (jrnl12b): a recovery/seed phrase
+    # tail and a spaced IBAN rode reports verbatim — only
+    # the first word after the label was redacted.
+    text = re.sub(
+        r"(?i)\b(recovery|seed|backup|private)[-_ ]phrase\b"
+        r"[^\n]*", r"\1 phrase=<redacted>", text)
+    text = re.sub(
+        r"(?i)\biban\b\s*[:=]?\s*[A-Z]{2}\d{2}"
+        r"(?:[ ]?\d{4}){2,7}(?:[ ]?\d{1,3})?",
+        "iban=<redacted>", text)
+    text = re.sub(
+        r"\b[A-Z]{2}\d{2}(?: \d{4}){3,7}"
+        r"(?: \d{1,3})?\b", "<redacted>", text)
     text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     # Plain owner/mirror/admin identity (risk10c: "owner X"
     # rode the recap verbatim; owner_id was already caught).
@@ -386,6 +468,14 @@ def _redact_secrets(text: str) -> str:
             if squash == "author1zat1on" and j < len(words) \
                     and _leet_squash(words[j]) in (
                         "bas1c", "bearer", "d1gest"):
+                out.append(words[j])
+                j += 1
+            # Filler dress (jrnl12b): "passcode is 987654" /
+            # "card cvv is 123" redacted only "is" and left
+            # the value standing.
+            if j < len(words) and _leet_squash(
+                    words[j].rstrip(":=")) in (
+                    "1s", "equa1s") and j + 1 < len(words):
                 out.append(words[j])
                 j += 1
             if j < len(words) and words[j]:
@@ -633,16 +723,13 @@ def _unbooked_row(row: dict) -> bool:
         return True
     for _k, _v in row.items():
         if isinstance(_k, str) and isinstance(_v, str) \
-                and _vocab(_k) & {
-                    "note", "reason", "detail", "summary",
-                    "report", "comment", "message",
-                    "headline", "text"}:
-            _text = _canon(str.__str__(_v))
-            if re.search(
-                    r"\b(?:actually a loss|lost money|"
-                    r"account blown|wiped out|"
-                    r"loss limit hit)\b", _text):
+                and _k not in ("playbook", "symbol",
+                               "instrument", "alert_id"):
+            # Phrase dissent in any prose slot (jrnl12b),
+            # not only note/reason-shaped keys.
+            if _phrase_dissent(_v):
                 return True
+            _text = _canon(str.__str__(_v))
             for _m in re.finditer(
                     r"\b(?:drawdown|dd)\b[^0-9]{0,12}?"
                     r"([0-9]+(?:\.[0-9]+)?)\s*"
@@ -701,6 +788,34 @@ def _unbooked_row(row: dict) -> bool:
                     and abs(_twin) >= 0.005
                     and abs(_pnl_main) >= 0.005
                     and (_twin > 0) != (_pnl_main > 0)):
+                return True
+    # Affix count/win-rate twins (jrnl12b): win_rate2=0 /
+    # losses2=5 / wins_usd=0 beside a booked win minted
+    # 100%; agreeing twins are the same fact.
+    _sign0 = _r_main if _r_main is not None and abs(
+        _r_main) >= 0.005 else _pnl_main if _pnl_main \
+        is not None and abs(_pnl_main) >= 0.005 else None
+    if _sign0 is not None:
+        for _k, _v in row.items():
+            if not isinstance(_k, str) or _v is None:
+                continue
+            _voc = _vocab(_k)
+            _num = _finite(_v)
+            if _num is None:
+                continue
+            if {"win", "rate"} <= _voc and abs(
+                    _num - (100.0 if _sign0 > 0 else 0.0)
+            ) > 0.51:
+                return True
+            if re.sub(r"[^a-z]", "", _k.lower()) in (
+                    "loss", "losses", "lossusd",
+                    "lossescount", "losscount") \
+                    and _num != (0 if _sign0 > 0 else 1):
+                return True
+            if re.sub(r"[^a-z]", "", _k.lower()) in (
+                    "win", "wins", "winusd", "winsusd",
+                    "winscount", "wincount") \
+                    and _num != (1 if _sign0 > 0 else 0):
                 return True
     # Verdict synonym fields (jrnl11b): verdict/grade/
     # classification/call beside exact outcome, in plural/
@@ -813,8 +928,14 @@ def _unbooked_row(row: dict) -> bool:
                     if _foreign_money(dict(_cur)) or \
                             _foreign_population(dict(_cur)):
                         return True
+                    if _flagged_value(
+                            dict(_cur).get("needs_review")):
+                        return True
                     for _nk, _nv in dict.items(
                             dict(_cur)):
+                        if isinstance(_nv, str) and \
+                                _phrase_dissent(_nv):
+                            return True
                         if isinstance(_nk, str) \
                                 and isinstance(_nv, str) \
                                 and _vocab(_nk) & \
@@ -848,6 +969,30 @@ def _unbooked_row(row: dict) -> bool:
                                 frozenset, collections.deque,
                                 MappingProxyType)):
                             _stack.append(_nv)
+                elif isinstance(_cur, str):
+                    # Container bare-string dissent (jrnl12b):
+                    # detail={"loss"} / [("verdict","loss")] /
+                    # a generator yielding the phrase, flattened
+                    # by the snapshot, is the claim it names.
+                    if _phrase_dissent(_cur):
+                        return True
+                    _decl = _vocab(_cur)
+                    _sign = _r_main if _r_main is not None \
+                        and abs(_r_main) >= 0.005 else \
+                        _pnl_main if _pnl_main is not None \
+                        and abs(_pnl_main) >= 0.005 else None
+                    _bare = re.sub(
+                        r"[^a-z0-9]", "",
+                        _canon(str.__str__(_cur))
+                    ).rstrip("0123456789")
+                    if _sign is not None and (
+                            _bare in _LOSS_VOCAB
+                            and _sign > 0
+                            or _bare in _WIN_VOCAB
+                            and _sign < 0):
+                        return True
+                    if _bare in _UNBOOKED_DECLARED_VOCAB:
+                        return True
                 elif isinstance(_cur, list):
                     _stack.extend(list.__getitem__(
                         _cur, slice(None)))
@@ -902,7 +1047,9 @@ def _deep_plain(value, depth=0):
     wrapper shared with the caller could be mutated after
     the snapshot judged it."""
     if depth > 8:
-        return None
+        # Unreadable depth is dissent risk, never clean
+        # absence (jrnl12b junk-flood/container dress).
+        return [{"needs_review": True}]
     if isinstance(value, dict) or type(
             value) is MappingProxyType:
         return {str.__str__(k): _deep_plain(v, depth + 1)
@@ -912,7 +1059,13 @@ def _deep_plain(value, depth=0):
         items = list.__getitem__(value, slice(None)) \
             if isinstance(value, list) else \
             tuple.__getitem__(value, slice(None))
-        return [_deep_plain(v, depth + 1) for v in items]
+        plain_items = [_deep_plain(v, depth + 1)
+                       for v in items[:1001]]
+        if len(items) > 1001:
+            # Flood past the cap (jrnl12b): the unread tail
+            # is unreadable dissent, never a clean grade.
+            plain_items.append({"needs_review": True})
+        return plain_items
     if isinstance(value, (set, frozenset,
                           collections.deque)) or \
             type(value).__name__ == "generator":
@@ -920,10 +1073,16 @@ def _deep_plain(value, depth=0):
         # never consumed by the first scan and empty for
         # the second.
         try:
-            items = list(value)[:1001]
+            items = list(value)[:1002]
         except (Exception, SystemExit):  # noqa: BLE001
             return [{"needs_review": True}]
-        return [_deep_plain(v, depth + 1) for v in items]
+        plain_items = [_deep_plain(v, depth + 1)
+                       for v in items[:1001]]
+        if len(items) > 1001 or not items:
+            # Exhausted generator (jrnl12b): the first
+            # reader consumed the dissent; unreadable.
+            plain_items.append({"needs_review": True})
+        return plain_items
     if isinstance(value, str):
         return str.__str__(value)
     if isinstance(value, float):
@@ -981,6 +1140,7 @@ def _dict_rows(rows) -> list[dict]:
         return row
 
     def _snapshot(r):
+        _restore_canonical()
         if id(r) in memo:
             return memo[id(r)]
         try:
@@ -1674,6 +1834,7 @@ def _geometry_contradictions(rows) -> int:
 
 
 def _stats(rows: list[dict]) -> dict:
+    _restore_canonical()
     # Aliased/exact-duplicate rows are one trade (the recap
     # dedupe rule), never triple-counted totals (size5b).
     rows = [r for r in _dedupe_trades(_dict_rows(rows))
@@ -1853,6 +2014,7 @@ def _scan(journal, *, today: str | None = None,
             break
         if not isinstance(r, dict):
             continue
+        _restore_canonical()
         opened = fold.add(r)
         if opened is not None:
             t = _join_open_close(opened, r)
@@ -2031,6 +2193,24 @@ def _fmt(value, fmt="{:+.2f}", lo=None, hi=None) -> str:
         places = int(match.group(1))
         if abs(v) < 0.5 * 10 ** -places:
             return f"{0.0:.{places}f}"
+        text = fmt.format(v)
+        # Hair rounding (jrnl12b): 1.4999999R dressed as
+        # +1.50R crosses the 1.50 floor the trade never
+        # reached; precision grows until the printed
+        # value is on the true side of the threshold.
+        for extra in range(places + 1, 16):
+            parsed = float(text)
+            if parsed == v or abs(
+                    parsed * 2 - round(parsed * 2)) > 1e-9 \
+                    or (v < parsed) == (v < 0) \
+                    and abs(v) > abs(parsed) \
+                    or abs(v - parsed) >= 0.5 * 10 ** -places:
+                break
+            if abs(v) >= abs(parsed):
+                break
+            text = f"{v:+.{extra}f}" if "+" in fmt \
+                else f"{v:.{extra}f}"
+        return text
     return fmt.format(v)
 
 
@@ -2128,6 +2308,7 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
     """The /report document body.  Total on junk stats: a
     corrupt field renders n/a, never crashes the report and
     never prints nan/inf as a number."""
+    _restore_canonical()
     stats = dict.copy(stats) if isinstance(stats, dict) else {}
     lines = [
         "# GoldenSwing paper book — report",
@@ -2490,7 +2671,9 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     Losses are listed with the wins, in the same table, with the
     same detail — a recap that hides losers is a lie by omission.
     """
+    _restore_canonical()
     deduped = _dedupe_trades(_dict_rows(trades))
+    _restore_canonical()
     open_rows = sum(1 for t in deduped if _open_state_row(t))
     trades = [t for t in deduped if _is_history_row(t)]
     # Excluded rows are named (jrnl9b): future/foreign/
@@ -3039,3 +3222,18 @@ def build_report_file(journal: TradeJournal, *,
     atomic_write_text(
         path, render_report_markdown(stats, measured_oos, trades))
     return path
+
+
+# Canonical vocabulary/threshold snapshot (jrnl12b): every
+# module-level constant a callback could rebind to forge a
+# clean grade, captured once at import for _restore_canonical.
+_CANONICAL_GLOBALS = {
+    _name: _value for _name, _value in list(globals().items())
+    if (_name.isupper() or _name.startswith("_"))
+    and type(_value) in (str, int, float, bool, tuple,
+                         frozenset, re.Pattern, dict)
+    and _name not in ("_KNOWN_SQ_CACHE",)
+    and not _name.startswith("__")}
+_CANONICAL_GLOBALS = {
+    _name: (dict(_value) if type(_value) is dict else _value)
+    for _name, _value in _CANONICAL_GLOBALS.items()}
