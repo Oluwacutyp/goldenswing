@@ -14,6 +14,11 @@ Protocol (one request per line, one reply per line):
              "symbol": str | null}      (symbol = worker feed's
                                           current symbol, when known)
   or:       {"id": int, "ok": false, "error": str}
+  progress: {"id": int, "progress": {"stage": str,
+             "detail": str, "elapsed_s": float}} — heartbeat
+             lines during hello / long dispatch (every
+             GS_MT5_HEARTBEAT_S, default 2s), never a reply;
+             the parent resets its stall deadline on each.
 
 Methods:
   "hello" — build ONE MT5Feed + ONE MT5Executor (one MT5
@@ -46,10 +51,13 @@ A Python error inside the worker replies {"ok": false, "error":
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import math
 import os
 import sys
+import threading
+import time
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 
@@ -155,6 +163,182 @@ def _scrub_error(text: str, known_pw) -> str:
     return _re.sub(
         r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)(?:\s+token)?\s+\S+|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pass[\s_-]?code|pwd|secret(?:[\s_-]?(?:key|phrase))?|token|api[\s_-]?key|private[\s_-]?(?:key|phrase)|credentials?|cookie(?:\s+value)?|session(?:[\s_-]?(?:id|cookie|token|key))?|authorization|pin(?:[\s_-]?code)?|otp|cvv|cvc|iban|seed(?:[\s_-]?phrase)?|recovery[\s_-]?(?:phrase|code)|one[\s_-]?time[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|access[\s_-]?code|auth[\s_-]?code|login[\s_-]?(?:code|details)|card[\s_-]?number|(?:bank[\s_-]?)?account[\s_-]?number|routing[\s_-]?number|sort[\s_-]?code|two[\s_-]?factor(?:[\s_-]?code)?|2fa(?:[\s_-]?code)?|wallet[\s_-]?seed)(?:\s+for\s+(?:the\s+)?[\w-]+)?[\"']?\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b|\bvalue\b\s*(?:[:=]|\bis\b)?|-)\s*[\"']?[^\s\"']+|\b(?:password|passwd|pwd|passcode|card[\s_-]?number|iban|sort[\s_-]?code|wallet[\s_-]?seed|two[\s_-]?factor[\s_-]?code)\s+[^\s\"']+|\b(?:pin|otp|cvv|cvc)\s+(?=[^\s\"']*\d)[^\s\"']+|\b(?:bearer|basic)(?:\s+token)?\s+\S+",
         "<redacted>", text)
+
+
+# ------------------------------------------------------------- progress
+#: Serialises heartbeat progress lines with the reply line: two
+#: writers (heartbeat thread + main loop) share one stdout pipe,
+#: and interleaved partial lines would desync the protocol.
+_WRITE_LOCK = threading.Lock()
+
+#: Methods whose honest duration is unbounded-ish (connect retries,
+#: history warmup/fetch): a heartbeat proves the worker is alive
+#: and names the stage, so the parent's stall deadline resets
+#: instead of killing a slow-but-healthy call.  place_order/tick
+#: are deliberately absent: a hung broker send / dead terminal
+#: must still die on its own short bound, never heartbeat-extended.
+_HEARTBEAT_METHODS = frozenset((
+    "hello", "feed.connect", "executor.connect",
+    "feed.warm_start_all", "feed.warm_one", "feed.fetch_new_all",
+    "feed.bars", "feed.bars_for", "feed.bars_range",
+    "feed.ticks_range", "executor.copy_rates_h1"))
+
+
+def _heartbeat_interval() -> float:
+    """GS_MT5_HEARTBEAT_S, default 2s, validated to 0.05..30.
+
+    Junk / out-of-range falls back to the default: a corrupt env
+    must neither spam the pipe nor silence progress for a minute.
+    """
+    raw = os.environ.get("GS_MT5_HEARTBEAT_S")
+    if raw is None or not str(raw).strip():
+        return 2.0
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return 2.0
+    if not math.isfinite(value) or not 0.05 <= value <= 30.0:
+        return 2.0
+    return value
+
+
+class _ProgressTracker:
+    """Current stage/detail for one in-flight request.
+
+    Progress callbacks (feed/executor connect, warmup per-TF)
+    update the stage; the heartbeat thread snapshots it.  Stage
+    segments are timed so hello can report where its time went.
+    Detail is secret-scrubbed on the way in: a connect callback
+    echoing credentials must never ride a progress line.
+    """
+
+    def __init__(self, stage: str = "request") -> None:
+        self._lock = threading.Lock()
+        self._secrets: list[str] = []
+        self._started = time.monotonic()
+        self._stage_started = self._started
+        self._stage = self._clean(stage, 128) or "request"
+        self._detail = ""
+        self._segments: list[dict] = []
+
+    def add_secret(self, value) -> None:
+        if isinstance(value, str) and value:
+            with self._lock:
+                if value not in self._secrets:
+                    self._secrets.append(value)
+
+    def _clean(self, text, limit: int) -> str:
+        if text is None:
+            return ""
+        try:
+            cleaned = text if isinstance(text, str) else str(text)
+        except Exception:  # noqa: BLE001 - progress never raises
+            return ""
+        cleaned = cleaned[:4000]
+        for secret in list(self._secrets):
+            cleaned = cleaned.replace(secret, "<redacted>")
+        cleaned = _scrub_error(cleaned, None)
+        cleaned = "".join(
+            c if c.isprintable() else " " for c in cleaned)
+        return cleaned.strip()[:limit]
+
+    def set(self, stage, detail="") -> None:
+        stage_s = self._clean(stage, 128)
+        detail_s = self._clean(detail, 500)
+        if not stage_s:
+            return
+        with self._lock:
+            now = time.monotonic()
+            if stage_s != self._stage:
+                # Bounded: a stage-flapping callback must not
+                # grow the hello result without limit.
+                if len(self._segments) < 512:
+                    self._segments.append({
+                        "stage": self._stage,
+                        "elapsed_s": round(
+                            now - self._stage_started, 3)})
+                self._stage = stage_s
+                self._stage_started = now
+            self._detail = detail_s
+
+    def callback(self, stage, detail="", **_ignored) -> None:
+        """progress(stage, detail) seam for connect calls."""
+        self.set(stage, detail)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {"stage": self._stage,
+                    "detail": self._detail,
+                    "elapsed_s": round(
+                        time.monotonic() - self._started, 3)}
+
+    def stages(self) -> list[dict]:
+        """Timed stage segments, current stage included."""
+        with self._lock:
+            out = [dict(seg) for seg in self._segments]
+            out.append({
+                "stage": self._stage,
+                "elapsed_s": round(
+                    time.monotonic() - self._stage_started, 3)})
+            return out
+
+
+class _Heartbeat:
+    """Emits progress lines while a long request is in flight.
+
+    Line shape (never a reply: no ok/result/error keys):
+    {"id": req_id, "progress": {"stage", "detail", "elapsed_s"}}
+    """
+
+    def __init__(self, out, req_id: int,
+                 tracker: _ProgressTracker,
+                 interval: float | None = None) -> None:
+        self._out = out
+        self._req_id = req_id
+        self._tracker = tracker
+        self._interval = (_heartbeat_interval()
+                          if interval is None else interval)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run, daemon=True,
+            name="mt5-worker-heartbeat")
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop before the reply is written, so a progress line
+        never lands after (or interleaved with) the reply."""
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive() \
+                and thread is not threading.current_thread():
+            thread.join(timeout=5)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            if self._stop.is_set():
+                return
+            line = json.dumps({
+                "id": self._req_id,
+                "progress": self._tracker.snapshot()})
+            if not _write_line(self._out, line):
+                return
+
+
+def _accepts(fn, name: str) -> bool:
+    """True when fn takes ``name`` (or **kwargs).  Lets the
+    worker pass progress/attach_only to the connect seams that
+    support them without breaking a plainer signature."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD
+               for p in params.values())
 
 
 # ------------------------------------------------------------------ JSON
@@ -422,7 +606,8 @@ class _Worker:
         return point
 
     # ------------------------------------------------------------ hello
-    def hello(self, args: dict) -> dict:
+    def hello(self, args: dict,
+              tracker: _ProgressTracker | None = None) -> dict:
         if not isinstance(args, dict):
             raise TypeError("hello args are not an object")
         # One hello per worker (exec8b): a second hello
@@ -479,6 +664,12 @@ class _Worker:
                 raise TypeError(
                     f"hello connect {field} differs from feed "
                     "cfg — one account identity only")
+        if tracker is None:
+            tracker = _ProgressTracker("hello")
+        # Progress detail scrub knows the real credential value,
+        # not just password= shapes.
+        tracker.add_secret(feed_cfg.password)
+        tracker.add_secret(conn.get("password"))
         mt5 = _load_mt5_module(args.get("mt5_module"),
                                kwargs_arg or {})
         self.feed = MT5Feed(feed_cfg, mt5_module=mt5)
@@ -497,7 +688,11 @@ class _Worker:
         # dead pipe.  The executor's connect args default to the
         # feed cfg's (terminal pin + credentials) unless hello
         # carried explicit ones.
-        feed_ok, feed_msg = self.feed.connect()
+        tracker.set("feed_connect")
+        feed_kwargs = {}
+        if _accepts(self.feed.connect, "progress"):
+            feed_kwargs["progress"] = tracker.callback
+        feed_ok, feed_msg = self.feed.connect(**feed_kwargs)
         conn = {"path": conn.get("path")
                 if conn.get("path") is not None
                 else feed_cfg.terminal_path,
@@ -510,13 +705,32 @@ class _Worker:
                 "server": conn.get("server")
                 if conn.get("server") is not None
                 else feed_cfg.server}
-        exec_ok, exec_msg = self.executor.connect(
-            path=conn.get("path"), login=conn.get("login"),
-            password=conn.get("password"), server=conn.get("server"))
+        if feed_ok:
+            # One process-global MT5 connection: the feed's
+            # connect already initialised + logged in this
+            # terminal.  A second executor login is pure risk
+            # (and pure latency) — attach to the live session
+            # and verify it instead.  No credentials are handed
+            # over again on this leg.
+            tracker.set("executor_attach")
+            exec_kwargs: dict = {"path": conn.get("path")}
+            if _accepts(self.executor.connect, "attach_only"):
+                exec_kwargs["attach_only"] = True
+        else:
+            tracker.set("executor_connect")
+            exec_kwargs = {
+                "path": conn.get("path"),
+                "login": conn.get("login"),
+                "password": conn.get("password"),
+                "server": conn.get("server")}
+        if _accepts(self.executor.connect, "progress"):
+            exec_kwargs["progress"] = tracker.callback
+        exec_ok, exec_msg = self.executor.connect(**exec_kwargs)
         self._hello_done = True
         return {"feed_connect": [feed_ok, feed_msg],
                 "executor_connect": [exec_ok, exec_msg],
-                "symbol": self.feed.cfg.symbol}
+                "symbol": self.feed.cfg.symbol,
+                "stages": tracker.stages()}
 
     # ---------------------------------------------------------- dispatch
     def _apply_feed_cfg(self, cfg_data, method=None) -> None:
@@ -622,7 +836,8 @@ class _Worker:
             args = dict(args, request=OrderRequest(**request))
         return args
 
-    def dispatch(self, method: str, args: dict) -> object:
+    def dispatch(self, method: str, args: dict,
+                 tracker: _ProgressTracker | None = None) -> object:
         if method == "ping":
             return {"pong": True}
         if method == "die":
@@ -702,7 +917,49 @@ class _Worker:
                                 "account identity only")
                         if new is None:
                             args[field] = old
-                return getattr(owner, name)(**args)
+                if tracker is None:
+                    tracker = _ProgressTracker(method)
+                fn = getattr(owner, name)
+                call_args = dict(args)
+                if method == "feed.warm_start_all":
+                    # Per-TF progress -> stage warmup:<TF>, so
+                    # the heartbeat (and a stall death) names
+                    # the timeframe being warmed.
+                    def _warm_progress(tf, *rest):
+                        detail = ""
+                        if rest:
+                            detail = (
+                                f"{rest[0]} bars"
+                                + (f" in {float(rest[1]):.1f}s"
+                                   if len(rest) > 1
+                                   and isinstance(
+                                       rest[1], (int, float))
+                                   else "")
+                                + (" (cached)"
+                                   if len(rest) > 2 and rest[2]
+                                   else ""))
+                        tracker.set(f"warmup:{tf}", detail)
+
+                    if _accepts(fn, "progress"):
+                        call_args["progress"] = _warm_progress
+                    else:
+                        call_args.pop("progress", None)
+                elif method in ("feed.connect",
+                                "executor.connect"):
+                    tracker.add_secret(call_args.get("password"))
+                    # Progress/attach seams are worker-owned:
+                    # wire junk under those names never reaches
+                    # the connect call.
+                    for seam in ("progress", "attach_only",
+                                 "budget_seconds"):
+                        call_args.pop(seam, None)
+                    if _accepts(fn, "progress"):
+                        call_args["progress"] = tracker.callback
+                elif method == "feed.warm_one":
+                    tf = call_args.get("tf")
+                    if isinstance(tf, str) and tf:
+                        tracker.set(f"warmup:{tf}")
+                return fn(**call_args)
         raise RuntimeError(f"unknown worker method {method!r}")
 
 
@@ -717,8 +974,9 @@ def _write_line(out, text: str) -> bool:
     the next call, as designed.
     """
     try:
-        out.write(text + "\n")
-        out.flush()
+        with _WRITE_LOCK:
+            out.write(text + "\n")
+            out.flush()
     except OSError:
         return False
     return True
@@ -801,18 +1059,28 @@ def main() -> int:
         args = req.get("args")
         if args is None:
             args = {}
+        heartbeat = None
+        tracker = None
         try:
+            if req_id is not None and isinstance(args, dict) \
+                    and method in _HEARTBEAT_METHODS:
+                tracker = _ProgressTracker(method)
+                tracker.add_secret(getattr(
+                    getattr(worker.feed, "cfg", None),
+                    "password", None))
+                heartbeat = _Heartbeat(out, req_id, tracker)
+                heartbeat.start()
             if not isinstance(args, dict):
                 raise TypeError("request args are not an object")
             if method == "hello":
                 if req.get("feed_cfg") is not None:
                     raise TypeError(
                         "feed_cfg does not ride hello")
-                result = worker.hello(args)
+                result = worker.hello(args, tracker)
             else:
                 worker._apply_feed_cfg(req.get("feed_cfg"),
                                        method)
-                result = worker.dispatch(method, args)
+                result = worker.dispatch(method, args, tracker)
             symbol = worker.feed.cfg.symbol \
                 if worker.feed is not None else None
             if not isinstance(symbol, str) \
@@ -840,6 +1108,8 @@ def main() -> int:
             reply = {"id": req_id, "ok": False,
                      "error": error[:2000],
                      "symbol": symbol}
+        if heartbeat is not None:
+            heartbeat.stop()
         _reply_line = json.dumps(reply)
         if req_id is not None:
             _seen[req_id] = (line, _reply_line)

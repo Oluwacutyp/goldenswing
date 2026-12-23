@@ -1984,7 +1984,8 @@ class MT5Executor(Executor):
 
     def connect(self, *, path: str | None = None, login: int | None = None,
                 password: str | None = None,
-                server: str | None = None) -> tuple[bool, str]:
+                server: str | None = None, progress=None,
+                attach_only: bool = False) -> tuple[bool, str]:
         """Initialise the library against the running terminal.  With
         no credentials it attaches to the terminal as-is (the normal
         case: the owner logs the terminal in by hand).
@@ -1993,8 +1994,38 @@ class MT5Executor(Executor):
         terminal's exe.  None = ``MT5_TERMINAL_PATH`` env, else bare
         ``initialize()`` — which can attach to a DIFFERENT MT5
         install/broker than the one on screen (the 2026-10-16
-        backtest failure)."""
-        mt5 = self._lib()
+        backtest failure).
+
+        ``attach_only=True`` performs NO initialize/login: the feed
+        already connected this same process/terminal identity, so
+        a second executor initialize/login is pure latency and
+        risk (2026-12-22 hello timeout).  It only verifies
+        ``terminal_info()`` reports connected.  ``path``/login
+        arguments are still validated but never handed to the
+        terminal in this mode.
+
+        ``progress(stage, detail)`` fires at initialize/attach,
+        terminal_info, done and failed; a raising callback never
+        breaks connect.  Details never carry credentials.
+        """
+        def _emit(stage, detail=""):
+            if progress is None:
+                return
+            try:
+                progress(stage, detail)
+            except Exception:  # noqa: BLE001 - observer only
+                pass
+
+        def _fail(msg):
+            _emit("failed", msg)
+            return False, msg
+
+        attach = attach_only is True
+        try:
+            mt5 = self._lib()
+        except Exception as exc:
+            _emit("failed", f"stage initialize: {_exc_text(exc)}")
+            raise
         if path is None:
             import os
             path = os.environ.get("MT5_TERMINAL_PATH") or None
@@ -2004,9 +2035,9 @@ class MT5Executor(Executor):
         if path is not None:
             path = _stored_str(path)
             if path is None:
-                return False, "path is not a terminal path"
+                return _fail("path is not a terminal path")
         if path is not None and not path.strip():
-            return False, "path is not a terminal path"
+            return _fail("path is not a terminal path")
         kwargs = {}
         if path:
             kwargs["path"] = path
@@ -2015,38 +2046,60 @@ class MT5Executor(Executor):
             password_s = _stored_str(password)
             server_s = _stored_str(server)
             if login_i is None:
-                return False, f"login {_safe_repr(login)} is not an integer"
+                return _fail(
+                    f"login {_safe_repr(login)} is not an integer")
             if password_s is None or server_s is None \
                     or not server_s.strip():
-                return False, ("login connect needs string "
-                               "password and server")
+                return _fail("login connect needs string "
+                             "password and server")
             kwargs.update(login=login_i, password=password_s,
                           server=server_s)
-        try:
-            started = mt5.initialize(**kwargs)
-        except Exception as exc:  # noqa: BLE001 — connect is total
-            return False, f"mt5.initialize raised {type(exc).__name__}: {_exc_text(exc)}"
-        # Strict bool: initialize returning "False" (truthy string)
-        # read as connected.
-        if started is not True:
-            return False, ("mt5.initialize failed: "
-                           + _redact_message(_last_error(mt5)))
+        if attach:
+            _emit("attach",
+                  "attach_only: verifying the feed's existing "
+                  "terminal session — no initialize/login")
+        else:
+            _emit("initialize",
+                  "initialize"
+                  + (" with login" if login is not None
+                     else " (attach to logged-in terminal)"))
+            try:
+                started = mt5.initialize(**kwargs)
+            except Exception as exc:  # noqa: BLE001 — connect is total
+                return _fail(
+                    f"mt5.initialize raised {type(exc).__name__}: "
+                    f"{_exc_text(exc)}")
+            # Strict bool: initialize returning "False" (truthy
+            # string) read as connected.
+            if started is not True:
+                return _fail("mt5.initialize failed: "
+                             + _redact_message(_last_error(mt5)))
+        _emit("terminal_info",
+              "checking terminal connection"
+              + (" (attach_only)" if attach else ""))
         try:
             info = mt5.terminal_info()
         except Exception as exc:  # noqa: BLE001 — connect is total
-            return False, (f"terminal_info raised "
-                           f"{type(exc).__name__}: {_exc_text(exc)}")
+            return _fail(f"terminal_info raised "
+                         f"{type(exc).__name__}: {_exc_text(exc)}")
         if info is None or _respelled_attr(
                 info, _TERMINAL_FIELDS) is not None \
                 or getattr(info, "connected", False) is not True:
-            return False, "terminal is not connected to a broker server"
+            return _fail(
+                "terminal is not connected to a broker server"
+                + (" (attach_only: feed session not live)"
+                   if attach else ""))
         build = getattr(info, "build", "?")
         build_s = _stored_str(build)
         if build_s is None:
             build_i = _identity_int(build)
             build_s = str(build_i) if build_i is not None \
                 and abs(build_i) < 10 ** 18 else "?"
-        return True, f"connected (terminal build {build_s[:32]})"
+        msg = (f"connected (attach_only, terminal build "
+               f"{build_s[:32]})" if attach else
+               f"connected (terminal build {build_s[:32]})")
+        _emit("done", msg)
+        return True, msg
 
     def shutdown(self) -> None:
         if self._mt5 is not None and self._injected is None:

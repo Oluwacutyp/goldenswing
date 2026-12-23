@@ -1156,6 +1156,49 @@ def _trade_mode_of(info) -> int:
 #: weekend / market-closed state; CLOSEONLY (3) accepts closes only.
 SYMBOL_TRADE_MODE_FULL = 4
 
+#: Total wall-clock budget for one connect() across ALL attempts
+#: (2026-12-22 live hello timeout): 5 attempts of native
+#: initialize/login + shutdown + backoff sleep ran past the
+#: 180s hello deadline with no progress and no bound.  The
+#: budget bounds retries and fallback work; a single native
+#: call already in flight cannot be interrupted, so an attempt
+#: that overshoots still finishes (and may succeed) — it just
+#: never retries.  Default leaves headroom inside hello.
+_CONNECT_BUDGET_DEFAULT_S = 150.0
+_CONNECT_BUDGET_MAX_S = 3600.0
+
+#: Generic broker suffix variants for the gold base, in
+#: preference order (cent/standard ``m`` first — the common
+#: Exness-style suffix — then the separator spellings).
+#: Probed directly (each verified) before symbols_get
+#: discovery, which on a large broker universe is the slow,
+#: ambiguous path.  Account-type words (.pro/.raw) are NOT
+#: generic-probed: several can coexist for different account
+#: types, so they belong to ranked discovery + ambiguity.
+_GENERIC_GOLD_SUFFIXES = (
+    "m", ".m", "_m", "c", ".c", "_c", "x", ".x", "_x",
+    "r", ".r", "_r", "_i", ".i", "i")
+
+#: Known broker profiles: server-name fragment -> gold symbol
+#: candidates tried first for a non-explicit config.  Exness
+#: standard/cent accounts name gold XAUUSDm (live server
+#: Exness-MT5Trial10); probing it first avoids a doomed
+#: symbol_select(XAUUSD) + full symbols_get scan per attempt.
+_BROKER_PROFILES = (
+    ("exness", ("XAUUSDm",)),
+)
+
+
+def _emit_progress(progress, stage: str, detail: str = "") -> None:
+    """Progress callback that can never break connect: a
+    raising / non-callable observer is ignored, always."""
+    if progress is None:
+        return
+    try:
+        progress(stage, detail)
+    except Exception:  # noqa: BLE001 - observer never breaks connect
+        pass
+
 #: Warm-start bar counts per timeframe.
 #:
 #: ROOT CAUSE (2026-10-16, owner-confirmed): the engine was STARVED
@@ -1587,7 +1630,8 @@ class MT5Feed:
             self._mid_jump_stamps = stamps
 
     # ------------------------------------------------------------ connect
-    def connect(self) -> tuple[bool, str]:
+    def connect(self, progress=None,
+                budget_seconds=None) -> tuple[bool, str]:
         """initialize -> login -> symbol_select, old-bot retry pattern.
 
         With no credentials it attaches to the terminal as-is (the
@@ -1595,15 +1639,52 @@ class MT5Feed:
         tick so bars are stamped in UTC.
 
         Broker symbol names differ (Exness calls gold ``XAUUSDm``,
-        not ``XAUUSD``).  When the configured symbol is NOT an
-        explicit override and ``symbol_select`` fails for it, connect
-        auto-detects the broker's gold symbol from ``symbols_get()``
-        and switches to it, logging the switch.  An explicit symbol
-        (--symbol / GS_SYMBOL) is never second-guessed: if it fails,
-        connect fails with a clear error.
+        not ``XAUUSD``).  For a non-explicit config, resolution tries
+        the learned per-server mapping, then broker-profile
+        candidates (Exness -> ``XAUUSDm``), then the requested
+        symbol, then generic suffix variants, then ranked
+        ``symbols_get()`` discovery — each candidate verified
+        (symbol_select + symbol_info claim/spec + tick sanity).
+        An explicit symbol (--symbol / GS_SYMBOL) is never
+        second-guessed: if it fails, connect fails with a clear
+        error.
+
+        ``progress(stage, detail)`` is called at stages
+        initialize (attempt k/n), terminal_info, symbol_resolve,
+        identity_verify, calibrate, retry_wait, done and failed;
+        a raising callback never breaks connect.
+        ``budget_seconds`` bounds the TOTAL time across attempts
+        (default 150s): retries stop and backoff sleeps are capped
+        when it is exhausted.  A native call already in flight
+        cannot be interrupted, so an overshooting attempt still
+        finishes — it just never retries.
         """
-        mt5 = self._lib()
+        if budget_seconds is None:
+            budget = _CONNECT_BUDGET_DEFAULT_S
+        else:
+            budget = _fin(budget_seconds)
+            if budget is None or not 0.0 < budget \
+                    <= _CONNECT_BUDGET_MAX_S:
+                msg = ("MT5 connect failed at stage budget: "
+                       f"budget_seconds={_safe_repr(budget_seconds)} "
+                       "invalid — must be a finite number in "
+                       f"(0, {_CONNECT_BUDGET_MAX_S:g}] seconds "
+                       f"(default {_CONNECT_BUDGET_DEFAULT_S:g})")
+                self.connected = False
+                self._connect_failed = True
+                _emit_progress(progress, "failed", msg)
+                return False, msg
+        started = time.monotonic()
+        deadline = started + budget
+        try:
+            mt5 = self._lib()
+        except Exception as exc:
+            _emit_progress(
+                progress, "failed",
+                f"stage initialize: {_safe_text(exc)}")
+            raise
         last_err = ""
+        stage = "initialize"
         # Pin the terminal: cfg wins, else MT5_TERMINAL_PATH env,
         # else bare initialize() (can attach to the wrong install).
         _tp = _cfg_attr(self.cfg, "terminal_path")
@@ -1641,7 +1722,17 @@ class MT5Feed:
             _cfg_attr(self.cfg, "max_connect_attempts"))
         if attempts is None or not 1 <= attempts <= 20:
             attempts = 5
+        # After a resolved-symbol attempt fails later (identity),
+        # the retry must expect the RESOLVED symbol, not re-refuse
+        # it as a cfg flip against the original request.
+        expected_symbol = _snap_symbol
+        made = 0
+        budget_exhausted = False
         for attempt in range(attempts):
+            if attempt and time.monotonic() >= deadline:
+                budget_exhausted = True
+                break
+            made = attempt + 1
             kwargs: dict = {}
             if terminal_path:
                 kwargs["path"] = terminal_path
@@ -1649,39 +1740,75 @@ class MT5Feed:
                 kwargs.update(login=_login,
                               password=_cfg_password,
                               server=_server)
+            stage = "initialize"
+            _emit_progress(
+                progress, stage,
+                f"attempt {made}/{attempts}: initialize"
+                + (" with login" if _login is not None
+                   else " (attach to logged-in terminal)")
+                + f"; budget {budget:g}s, "
+                f"{max(0.0, deadline - time.monotonic()):.1f}s left")
             try:
                 # initialize/terminal_info/symbol_select RAISING
                 # (IPC death mid-connect) used to propagate out
                 # of connect/reconnect with no retry at all.
                 if mt5.initialize(**kwargs) is True:
+                    stage = "terminal_info"
+                    _emit_progress(
+                        progress, stage,
+                        f"attempt {made}/{attempts}: "
+                        "checking terminal connection")
                     info = mt5.terminal_info()
                     if info is not None and _connected(info):
+                        stage = "symbol_resolve"
+                        _emit_progress(
+                            progress, stage,
+                            f"attempt {made}/{attempts}: resolving "
+                            f"symbol {_safe_text(expected_symbol)}")
                         ok, msg = self._select_symbol(
-                            mt5, expected_symbol=_snap_symbol)
+                            mt5, expected_symbol=expected_symbol,
+                            progress=progress, deadline=deadline,
+                            server_hint=_attr(info, "server"))
                         if ok:
+                            expected_symbol = _plain_str(
+                                _cfg_attr(self.cfg, "symbol")) \
+                                or expected_symbol
+                            stage = "identity_verify"
+                            _emit_progress(
+                                progress, stage,
+                                f"attempt {made}/{attempts}: "
+                                "verifying account/server identity")
                             ident_err = self._verify_identity(mt5)
                             if not ident_err and (
-                                    _cfg_attr(self.cfg,
-                                              "symbol_explicit")
-                                    is True) != _snap_explicit \
+                                    (_cfg_attr(self.cfg,
+                                               "symbol_explicit")
+                                     is True) != _snap_explicit
                                     or _exact_int(_cfg_attr(
-                                        self.cfg, "login")) \
-                                    != _snap_login \
+                                        self.cfg, "login"))
+                                    != _snap_login
                                     or _plain_str(_cfg_attr(
-                                        self.cfg, "server")) \
-                                    != _snap_server:
+                                        self.cfg, "server"))
+                                    != _snap_server):
                                 ident_err = (
                                     "cfg identity changed "
                                     "during connect")
                             if ident_err:
                                 last_err = ident_err
                             else:
+                                stage = "calibrate"
+                                _emit_progress(
+                                    progress, stage,
+                                    f"attempt {made}/{attempts}: "
+                                    "calibrating UTC offset")
                                 self.connected = True
                                 self._shutdown = False
                                 self._connect_failed = False
                                 self._calibrate_utc_offset()
-                                return True, _safe_text(
+                                done_msg = _safe_text(
                                     msg, secrets=(_cfg_password,))
+                                _emit_progress(
+                                    progress, "done", done_msg)
+                                return True, done_msg
                         else:
                             last_err = msg
                     else:
@@ -1706,14 +1833,45 @@ class MT5Feed:
                 _log.debug("MT5 shutdown between attempts failed",
                            exc_info=True)
             if attempt + 1 < attempts:
-                time.sleep(min(2 ** attempt, 30))  # capped: attempts=20 slept ~6 days
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    budget_exhausted = True
+                    break
+                # capped: attempts=20 slept ~6 days; also capped
+                # to the remaining budget so the wait itself can
+                # never push connect past its bound.
+                wait = min(2 ** attempt, 30, remaining)
+                stage = "retry_wait"
+                _emit_progress(
+                    progress, stage,
+                    f"attempt {made}/{attempts} failed: "
+                    f"{_safe_text(last_err, secrets=(_cfg_password,))}"
+                    f"; waiting {wait:.1f}s "
+                    f"({remaining:.1f}s of {budget:g}s budget left)")
+                if wait > 0:
+                    time.sleep(wait)
         self.connected = False
         self._connect_failed = True
-        diag = self._diagnose(mt5)
-        return False, _safe_text(
-            f"MT5 connect failed after {attempts} "
-            f"attempts: {last_err} | {diag}",
+        elapsed = time.monotonic() - started
+        if time.monotonic() >= deadline:
+            budget_exhausted = True
+        # Diagnostics are more native calls: never spend them
+        # past the budget that just ran out.
+        diag = ("diagnostics skipped (budget exhausted)"
+                if budget_exhausted else self._diagnose(mt5))
+        attempts_text = (f"{made} attempts" if made == attempts
+                         else f"{made} of {attempts} attempts")
+        budget_text = (f"budget {budget:g}s exhausted "
+                       f"({elapsed:.1f}s elapsed)"
+                       if budget_exhausted else
+                       f"budget {budget:g}s, {elapsed:.1f}s elapsed")
+        final = _safe_text(
+            f"MT5 connect failed after {attempts_text} "
+            f"at stage {stage} ({budget_text}): "
+            f"{last_err} | {diag}",
             secrets=(_cfg_password,), limit=600)
+        _emit_progress(progress, "failed", final)
+        return False, final
 
     def _verify_identity(self, mt5) -> str:
         """Measured account/server vs configured identity.
@@ -1829,14 +1987,245 @@ class MT5Feed:
             f"diagnostics: {term} | {acct} | {sym} | "
             f"last_error={err}", limit=600)
 
-    def _select_symbol(self, mt5, expected_symbol=None) -> tuple[bool, str]:
-        """Select the configured symbol, auto-detecting the broker's
-        gold symbol as fallback (non-explicit config only).
+    # ------------------------------------------------- symbol resolution
+    def _connect_server(self, mt5, server_hint=None) -> str | None:
+        """Server name for profile/learned lookup: configured
+        server, else the terminal's, else the account's.
+        Junk/whitespace dress is no server (never a map key)."""
+        for raw in (_cfg_attr(self.cfg, "server"), server_hint):
+            plain = _plain_str(raw)
+            if plain and plain.strip() \
+                    and not _junk_symbol_text(plain.strip()):
+                return plain.strip()
+        try:
+            acct = mt5.account_info()
+        except Exception:  # noqa: BLE001 - server unknown
+            return None
+        plain = _plain_str(_attr(acct, "server"))
+        if plain and plain.strip() \
+                and not _junk_symbol_text(plain.strip()):
+            return plain.strip()
+        return None
 
-        Returns (ok, message).  On auto-detect success the message
-        names both the requested and the chosen symbol, and
-        ``cfg.symbol`` is updated so every later call (bars, ticks,
-        orders via the runner) uses the detected symbol.
+    def _symbol_map_path(self):
+        cache_dir = _plain_str(
+            _cfg_attr(self.cfg, "warmup_cache_dir"))
+        if not cache_dir or not self._cache_dir_usable(cache_dir):
+            return None
+        return os.path.join(cache_dir, "mt5_symbol_map.json")
+
+    def _load_symbol_map(self) -> dict:
+        """Learned {server: {requested: chosen}} map, or {}.
+
+        Corrupt-safe: missing / symlinked / oversized / malformed
+        / duplicate-key / junk-valued files are simply no memory
+        — resolution falls through to profile/discovery and the
+        next verified success rewrites the file clean."""
+        path = self._symbol_map_path()
+        if path is None or not _regular_file(path):
+            return {}
+        try:
+            if os.path.getsize(path) > _MAX_STATE_JSON_BYTES:
+                return {}
+            with open(path, "r", encoding="utf-8-sig") as f:
+                raw = _strict_json_load(f)
+        except Exception:  # noqa: BLE001 - corrupt = no memory
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        servers = raw.get("servers")
+        if not isinstance(servers, dict) or len(servers) > 1000:
+            return {}
+        out: dict = {}
+        for server, mapping in servers.items():
+            server = _plain_str(server)
+            if not server or not server.strip() \
+                    or _junk_symbol_text(server.strip()) \
+                    or not isinstance(mapping, dict) \
+                    or len(mapping) > 100:
+                continue
+            clean = {}
+            for requested, chosen in mapping.items():
+                requested = _plain_str(requested)
+                chosen = _plain_str(chosen)
+                if requested and chosen \
+                        and not _junk_symbol_text(requested) \
+                        and _gold_symbol_name(chosen):
+                    clean[requested] = chosen
+            if clean:
+                out[server.strip()] = clean
+        return out
+
+    def _learned_symbol(self, server, requested) -> str | None:
+        if not server:
+            return None
+        mapping = self._load_symbol_map().get(server) or {}
+        # Exact request first, then the gold base (a mapping
+        # learned for XAUUSD serves XAUUSD.pro / foreign asks).
+        return mapping.get(requested) or mapping.get("XAUUSD")
+
+    def _persist_learned_symbol(self, server, requested,
+                                chosen) -> None:
+        """Record a verified mapping per server, atomically.
+        Best-effort: persistence must never break connect."""
+        if not server or not _gold_symbol_name(chosen):
+            return
+        path = self._symbol_map_path()
+        if path is None:
+            return
+        try:
+            import json
+            import tempfile
+            symbol_map = self._load_symbol_map()
+            symbol_map.setdefault(server, {})[requested] = chosen
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                dir=os.path.dirname(path),
+                prefix=os.path.basename(path) + ".",
+                suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({"version": 1,
+                               "servers": symbol_map},
+                              f, sort_keys=True)
+                    f.flush()
+                    os.fsync(f.fileno())
+                replace_with_retry(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception:  # noqa: BLE001 — best-effort
+            _log.debug("mt5 symbol map persist failed",
+                       exc_info=True)
+
+    @staticmethod
+    def _symbol_spec_error(info, symbol: str) -> str:
+        """point/digits/trade_mode sanity when present; absent
+        fields abstain (the existing claim's rule).  Ranges only
+        — brokers disagree on point-vs-digits pairing, so no
+        cross-field equation is enforced."""
+        point = _attr(info, "point")
+        if point is not None:
+            point_f = _fin(point)
+            if point_f is None or not 0.0 < point_f <= 10.0:
+                return (f"symbol_info({_safe_text(symbol)}) "
+                        f"point={_safe_repr(point)} — not sane")
+        digits = _attr(info, "digits")
+        if digits is not None:
+            digits_i = _exact_int(digits)
+            if digits_i is None or not 0 <= digits_i <= 8:
+                return (f"symbol_info({_safe_text(symbol)}) "
+                        f"digits={_safe_repr(digits)} — not sane")
+        trade_mode = _attr(info, "trade_mode")
+        if trade_mode is not None:
+            mode = _exact_int(trade_mode)
+            if mode is None or not 0 <= mode <= SYMBOL_TRADE_MODE_FULL:
+                return (f"symbol_info({_safe_text(symbol)}) "
+                        f"trade_mode={_safe_repr(trade_mode)} "
+                        "— not sane")
+        return ""
+
+    @staticmethod
+    def _symbol_tick_error(mt5, symbol: str) -> str:
+        """Tick sanity for a resolution candidate.  An absent /
+        unreadable tick abstains (weekend, unsubscribed yet —
+        calibration already judges staleness); a present tick
+        must be a sane, non-degenerate quote for THIS symbol."""
+        try:
+            tick = mt5.symbol_info_tick(symbol)
+        except Exception:  # noqa: BLE001 - tick abstains
+            return ""
+        if tick is None:
+            return ""
+        if _respelled_attr(tick, {
+                "bid", "ask", "time", "time_msc", "volume",
+                "volume_real", "symbol", "last", "flags",
+                "mid", "spread", "type"}):
+            return (f"symbol_info_tick({_safe_text(symbol)}) "
+                    "respelled duplicate field — ambiguous tick")
+        tick_symbol = _attr(tick, "symbol")
+        if tick_symbol is not None \
+                and _plain_str(tick_symbol) != symbol:
+            return (f"symbol_info_tick({_safe_text(symbol)}) "
+                    f"foreign identity: {_safe_repr(tick_symbol)}")
+        bid = _fin(_attr(tick, "bid"))
+        ask = _fin(_attr(tick, "ask"))
+        if bid is None and ask is None:
+            return ""  # no quote fields at all: abstain
+        if bid is None or ask is None or bid < _MIN_PRICE \
+                or ask <= bid or ask > _MAX_PRICE \
+                or _spread_degenerate(bid, ask):
+            return (f"symbol_info_tick({_safe_text(symbol)}) "
+                    f"bid={_safe_repr(_attr(tick, 'bid'))} "
+                    f"ask={_safe_repr(_attr(tick, 'ask'))} "
+                    "— not a sane quote")
+        return ""
+
+    def _candidate_error(self, mt5, candidate: str) -> str:
+        """Verify one resolution candidate: symbol_select +
+        symbol_info claim/spec + tick sanity.  Returns "" when
+        verified, else the named reason it was refused.  Unlike
+        the requested symbol (whose absent symbol_info abstains,
+        preserving connect semantics), a candidate the terminal
+        cannot describe at all is not verified."""
+        try:
+            selected = mt5.symbol_select(candidate, True) is True
+        except Exception as exc:  # noqa: BLE001 - named refusal
+            return (f"symbol_select({_safe_text(candidate)}) "
+                    f"raised: {_safe_text(exc)}")
+        if not selected:
+            return f"symbol_select({_safe_text(candidate)}) failed"
+        claim, info = self._symbol_info_claim_info(mt5, candidate)
+        if claim:
+            return claim
+        if info is None:
+            return (f"symbol_info({_safe_text(candidate)})=None "
+                    "— candidate not verified")
+        spec = self._symbol_spec_error(info, candidate)
+        if spec:
+            return spec
+        return self._symbol_tick_error(mt5, candidate)
+
+    def _adopt_symbol(self, requested: str, chosen: str,
+                      source: str, server,
+                      requested_failed: bool = False
+                      ) -> tuple[bool, str]:
+        """Switch cfg to a verified chosen symbol, persist the
+        learned mapping, and name requested -> chosen + source."""
+        if _plain_str(_cfg_attr(self.cfg, "symbol")) != requested:
+            return False, "cfg symbol changed during connect"
+        try:
+            self.cfg.symbol = chosen
+        except Exception as exc:  # noqa: BLE001 - cfg refuses
+            return False, ("cfg symbol assignment raised: "
+                           + _safe_text(exc))
+        self._persist_learned_symbol(server, requested, chosen)
+        if chosen == requested:
+            return True, (f"MT5 connected (symbol {requested} -> "
+                          f"{chosen} via {source})")
+        # "not found" only when the requested name was actually
+        # tried and refused — a profile/learned candidate that
+        # led (Exness XAUUSDm) never proved XAUUSD absent.
+        not_found = (f"{requested} not found, "
+                     if requested_failed else "")
+        return True, (f"MT5 connected (symbol {requested} -> "
+                      f"{chosen} via {source}; {not_found}"
+                      f"using {chosen})")
+
+    def _select_symbol(self, mt5, expected_symbol=None,
+                       progress=None, deadline=None,
+                       server_hint=None) -> tuple[bool, str]:
+        """Select the configured symbol, resolving the broker's
+        gold symbol for non-explicit config (see connect()).
+
+        Returns (ok, message).  On resolution success the message
+        names requested -> chosen and the source (learned /
+        broker-profile / discovery), ``cfg.symbol`` is updated so
+        every later call uses the chosen symbol, and the mapping
+        is persisted per server for the next connect.
         """
         requested = _plain_str(_cfg_attr(self.cfg, "symbol"))
         if expected_symbol is not None \
@@ -1851,72 +2240,157 @@ class MT5Feed:
         if not requested or not requested.strip() \
                 or _junk_symbol_text(requested):
             return False, f"invalid symbol {_safe_repr(requested)}"
-        if not explicit \
-                and not _gold_symbol_name(requested):
-            # A non-explicit foreign symbol that merely exists
-            # on the terminal (EURUSD) became the gold feed
-            # (data5b audit): only an explicit override may
-            # name a non-gold series.  Fall through to gold
-            # auto-detect below.
-            selected = False
-        else:
+        if explicit:
+            # Explicit config wins untouched: no learned, no
+            # profile, no generic, no discovery, no persist.
             try:
                 selected = mt5.symbol_select(requested, True) is True
             except Exception as exc:  # noqa: BLE001 - named refusal
                 return False, (
                     f"symbol_select({_safe_text(requested)}) "
                     f"raised: {_safe_text(exc)}")
-        if selected:
-            claim = self._symbol_info_claim(mt5, requested)
-            if claim:
-                return False, claim
-            return True, "MT5 connected"
-        if explicit:
+            if selected:
+                claim = self._symbol_info_claim(mt5, requested)
+                if claim:
+                    return False, claim
+                return True, "MT5 connected"
             return False, (
                 f"symbol_select({requested}) failed — explicit symbol, "
                 "auto-detect disabled; pass a valid broker symbol with "
                 "--symbol (or omit --symbol / GS_SYMBOL to auto-detect "
                 "the broker's gold symbol)")
-        detected, note = self._detect_gold_symbol(mt5)
-        if detected is None:
-            return False, note
-        if _plain_str(_cfg_attr(self.cfg, "symbol")) \
-                != requested:
-            return False, "cfg symbol changed during connect"
-        if detected == requested:
-            return False, \
-                f"symbol_select({_safe_text(requested)}) failed"
-        try:
-            self.cfg.symbol = detected
-        except Exception as exc:  # noqa: BLE001 - cfg refuses
-            return False, ("cfg symbol assignment raised: "
-                           + _safe_text(exc))
-        try:
-            selected = mt5.symbol_select(detected, True) is True
-        except Exception as exc:  # noqa: BLE001
-            return False, (f"symbol_select({_safe_text(detected)}) "
-                           f"raised: {_safe_text(exc)}")
-        if selected:
-            claim = self._symbol_info_claim(mt5, detected)
-            if claim:
-                return False, claim
-            return True, (f"MT5 connected (symbol {requested} not found, "
-                          f"using {detected})")
-        return False, f"symbol_select({detected}) failed after auto-detect"
+
+        server = self._connect_server(mt5, server_hint)
+        # Candidate order: learned (this server's proven mapping)
+        # first, then broker-profile, then the requested symbol
+        # itself, then generic suffix variants, then discovery.
+        # A non-explicit foreign symbol (EURUSD) is never tried
+        # as the gold feed (data5b audit).
+        candidates: list[tuple[str, str]] = []
+        learned = self._learned_symbol(server, requested)
+        if learned:
+            candidates.append((learned, "learned"))
+        if server:
+            folded = server.casefold()
+            for fragment, profile in _BROKER_PROFILES:
+                if fragment in folded:
+                    candidates.extend(
+                        (name, "broker-profile")
+                        for name in profile)
+                    break
+        if _gold_symbol_name(requested):
+            candidates.append((requested, "requested"))
+        candidates.extend(
+            ("XAUUSD" + suffix, "broker-profile")
+            for suffix in _GENERIC_GOLD_SUFFIXES)
+        seen: set = set()
+        ordered: list[tuple[str, str]] = []
+        for name, source in candidates:
+            if name not in seen:
+                seen.add(name)
+                ordered.append((name, source))
+
+        tried: set = set()
+        reasons: list[str] = []
+        requested_failed = False
+        for index, (candidate, source) in enumerate(ordered):
+            # Budget bounds fallback work: the first candidate
+            # always runs (initialize may have overshot), later
+            # probes stop when the budget is gone.
+            if index and deadline is not None \
+                    and time.monotonic() >= deadline:
+                return False, (
+                    "symbol resolution stopped at stage "
+                    "symbol_resolve: connect budget exhausted "
+                    f"before trying {candidate} "
+                    f"(tried: {', '.join(sorted(tried))})")
+            tried.add(candidate)
+            _emit_progress(
+                progress, "symbol_resolve",
+                f"trying {candidate} via {source} "
+                f"(requested {requested}"
+                + (f", server {server}" if server else "")
+                + ")")
+            if candidate == requested:
+                # The requested name itself (whether it leads as
+                # learned/profile or in its own slot) keeps the
+                # original connect semantics: select + claim,
+                # absent symbol_info abstains, no tick/spec gate
+                # the plain path never had.
+                try:
+                    selected = mt5.symbol_select(
+                        requested, True) is True
+                except Exception as exc:  # noqa: BLE001
+                    return False, (
+                        f"symbol_select({_safe_text(requested)}) "
+                        f"raised: {_safe_text(exc)}")
+                if selected:
+                    claim = self._symbol_info_claim(mt5, requested)
+                    if claim:
+                        return False, claim
+                    if source != "requested":
+                        return self._adopt_symbol(
+                            requested, candidate, source, server)
+                    if index:
+                        # Profile/learned candidates failed and
+                        # the requested name is this server's
+                        # truth: learn it so they stop leading.
+                        self._persist_learned_symbol(
+                            server, requested, requested)
+                    return True, "MT5 connected"
+                requested_failed = True
+                reasons.append(
+                    f"symbol_select({requested}) failed")
+                continue
+            error = self._candidate_error(mt5, candidate)
+            if not error:
+                return self._adopt_symbol(
+                    requested, candidate, source, server,
+                    requested_failed=requested_failed)
+            _emit_progress(
+                progress, "symbol_resolve",
+                f"{candidate} via {source} refused: {error}")
+            reasons.append(error)
+
+        # Fallback: ranked symbols_get() discovery.
+        if deadline is not None \
+                and time.monotonic() >= deadline:
+            return False, (
+                "symbol resolution stopped at stage "
+                "symbol_resolve: connect budget exhausted "
+                "before symbols_get discovery "
+                f"(tried: {', '.join(sorted(tried))})")
+        _emit_progress(
+            progress, "symbol_resolve",
+            f"discovering gold symbol via symbols_get "
+            f"(requested {requested})")
+        chosen, error = self._discover_gold_symbol(
+            mt5, requested, tried, progress, deadline)
+        if chosen is not None:
+            return self._adopt_symbol(
+                requested, chosen, "discovery", server,
+                requested_failed=requested_failed)
+        return False, error
 
     @staticmethod
     def _symbol_info_claim(mt5, symbol: str) -> str:
+        claim, _info = MT5Feed._symbol_info_claim_info(mt5, symbol)
+        return claim
+
+    @staticmethod
+    def _symbol_info_claim_info(mt5, symbol: str):
         """symbol_select's True claim vs symbol_info evidence
         (feed7a audit): connect succeeded while symbol_info
         named a foreign / invisible symbol — the selected
         series was not the feed's.  Absent info/fields
-        abstain (older fakes); present junk refuses."""
+        abstain (older fakes); present junk refuses.
+        Returns (error, info-or-None)."""
         try:
             info = mt5.symbol_info(symbol)
         except Exception:  # noqa: BLE001 - claim abstains
-            return ""
+            return "", None
         if info is None:
-            return ""
+            return "", None
         _twin = _respelled_attr(info, {
             "name", "visible", "select", "trade_mode",
             "point", "digits", "trade_contract_size",
@@ -1924,11 +2398,11 @@ class MT5Feed:
         if _twin is not None:
             return (f"symbol_info({_safe_text(symbol)}) "
                     f"respelled duplicate field "
-                    f"{_safe_repr(_twin)} — ambiguous symbol")
+                    f"{_safe_repr(_twin)} — ambiguous symbol"), info
         name = _attr(info, "name")
         if name is not None and _plain_str(name) != symbol:
             return (f"symbol_info({_safe_text(symbol)}) "
-                    f"foreign identity: {_safe_repr(name)}")
+                    f"foreign identity: {_safe_repr(name)}"), info
         for flag in ("visible", "select"):
             val = _attr(info, flag)
             if val is None or val is True \
@@ -1936,54 +2410,168 @@ class MT5Feed:
                 continue
             return (f"symbol_info({_safe_text(symbol)}) "
                     f"{flag}={_safe_repr(val)} — "
-                    "not selected/visible")
-        return ""
+                    "not selected/visible"), info
+        return "", info
 
-    def _detect_gold_symbol(self, mt5) -> tuple[str | None, str]:
-        """Find the broker's gold symbol from ``symbols_get()``.
+    def _discovery_candidates(self, mt5, requested: str):
+        """Ranked gold candidates from ``symbols_get()``.
 
-        Preference: exact ``XAUUSD``, then ``XAUUSDm``, then any
-        other suffix variant (sorted, deterministic).  Gold
-        crosses (XAUUSDJPY/XAUUSDEUR) and whitespace junk are
-        NEVER chosen (feed4a audit): they are different
-        instruments.  Returns (symbol, note) — or (None, error)
-        when no gold symbol exists, with gold-like candidates
-        listed so the owner can pass ``--symbol`` explicitly.
-        """
+        Returns (ranked, error): ranked is [(group_key, name)]
+        best first, where group_key captures tradable/visible
+        evidence and name preference (exact XAUUSD, then generic
+        suffix order, then other variants) — equal group keys
+        are equally-valid candidates.  Gold crosses
+        (XAUUSDJPY/XAUUSDEUR) and whitespace junk are NEVER
+        candidates (feed4a audit): different instruments.
+        Absent row fields abstain in the ranking."""
         try:
             symbols = mt5.symbols_get()
         except Exception as exc:
-            return None, (f"symbol {_safe_text(_plain_str(_cfg_attr(self.cfg, 'symbol')))} not found; "
+            return None, (f"symbol {_safe_text(requested)} not found; "
                           f"symbols_get failed: {_safe_text(exc)}")
         if type(symbols) not in (list, tuple) or not symbols \
                 or len(symbols) > 100_000:
-            return None, (f"symbol {_safe_text(_plain_str(_cfg_attr(self.cfg, 'symbol')))} not found; terminal "
+            return None, (f"symbol {_safe_text(requested)} not found; terminal "
                           "returned no usable symbols")
-        # A respelled-name row (feed10a audit) is ambiguous
+        # A respelled row (feed10a audit) is ambiguous
         # evidence, never the detected gold series.
-        names = [n for n in (_plain_str(_attr(s, "name"))
-                             for s in symbols
-                             if _respelled_attr(
-                                 s, {"name"}) is None)
-                 if n is not None]
-        gold = [n for n in names if _gold_symbol_name(n)]
-        if not gold:
+        rows = []
+        names = []
+        for row in symbols:
+            if _respelled_attr(row, {
+                    "name", "visible", "select",
+                    "trade_mode"}) is not None:
+                continue
+            name = _plain_str(_attr(row, "name"))
+            if name is None:
+                continue
+            names.append(name)
+            if _gold_symbol_name(name):
+                rows.append((name, row))
+        if not rows:
             like = [n for n in names
                     if "XAU" in n.upper() or "GOLD" in n.upper()]
             hint = (f" gold-like symbols: "
                     f"{_safe_text(', '.join(like[:10]))}"
                     if like else "")
-            return None, (f"symbol {_safe_text(_plain_str(_cfg_attr(self.cfg, 'symbol')))} not found and no "
+            return None, (f"symbol {_safe_text(requested)} not found and no "
                           f"XAUUSD* symbol exists on this broker "
                           f"({len(names)} symbols).{hint} Pass the "
                           "broker's gold symbol with --symbol.")
-        if "XAUUSD" in gold:
-            chosen = "XAUUSD"
-        elif "XAUUSDm" in gold:
-            chosen = "XAUUSDm"
-        else:
-            chosen = sorted(gold)[0]
-        return chosen, (f"symbol {_safe_text(_plain_str(_cfg_attr(self.cfg, 'symbol')))} not found, "
+        generic_index = {
+            "XAUUSD" + suffix: i
+            for i, suffix in enumerate(_GENERIC_GOLD_SUFFIXES)}
+
+        def _rank(name, row):
+            mode = _exact_int(_attr(row, "trade_mode"))
+            tradable = 1 if mode == SYMBOL_TRADE_MODE_FULL \
+                else -1 if mode is not None else 0
+            visible = 0
+            for flag in ("visible", "select"):
+                val = _attr(row, flag)
+                if val is True or _exact_int(val) == 1:
+                    visible += 1
+                elif val is not None:
+                    visible -= 1
+            if name == "XAUUSD":
+                tier, index = 0, -1
+            elif name in generic_index:
+                tier, index = 1, generic_index[name]
+            else:
+                tier, index = 2, len(generic_index)
+            return (-tradable, -visible, tier, index)
+
+        best: dict = {}
+        for name, row in rows:
+            key = _rank(name, row)
+            if name not in best or key < best[name]:
+                best[name] = key
+        ranked = sorted(
+            ((key, name) for name, key in best.items()),
+            key=lambda item: (item[0], item[1]))
+        return ranked, ""
+
+    def _discover_gold_symbol(self, mt5, requested, tried,
+                              progress=None, deadline=None):
+        """Verify ranked discovery candidates group by group.
+
+        A single verified candidate at the best rank wins; two
+        or more equally-valid (same tradable/visible/name rank)
+        verified variants are ambiguous — a plain error listing
+        them, never a sorted coin-flip between account-type
+        symbols.  (No existing test pins a sorted pick between
+        multiple variants; profile/learned/generic order above
+        stays deterministic.)  Returns (chosen-or-None, error).
+        """
+        ranked, error = self._discovery_candidates(mt5, requested)
+        if ranked is None:
+            return None, error
+        pending = [(key, name) for key, name in ranked
+                   if name not in tried]
+        if not pending:
+            listed = ", ".join(name for _key, name in ranked[:10])
+            return None, (
+                f"symbol {_safe_text(requested)} not found; gold "
+                f"candidates {listed} already failed verification. "
+                "Pass the broker's gold symbol with --symbol.")
+        reasons: list[str] = []
+        index = 0
+        while index < len(pending):
+            key = pending[index][0]
+            group = []
+            while index < len(pending) \
+                    and pending[index][0] == key:
+                group.append(pending[index][1])
+                index += 1
+            verified = []
+            for name in group:
+                if deadline is not None \
+                        and time.monotonic() >= deadline:
+                    return None, (
+                        "symbol resolution stopped at stage "
+                        "symbol_resolve: connect budget exhausted "
+                        f"during discovery (next candidate {name})")
+                _emit_progress(
+                    progress, "symbol_resolve",
+                    f"trying {name} via discovery "
+                    f"(requested {requested})")
+                error = self._candidate_error(mt5, name)
+                if error:
+                    _emit_progress(
+                        progress, "symbol_resolve",
+                        f"{name} via discovery refused: {error}")
+                    reasons.append(error)
+                else:
+                    verified.append(name)
+            if len(verified) == 1:
+                return verified[0], ""
+            if len(verified) > 1:
+                return None, (
+                    f"symbol {_safe_text(requested)} not found; "
+                    "ambiguous gold symbols on this broker: "
+                    f"{', '.join(sorted(verified))} — equally "
+                    "valid variants, refusing to guess. Pass "
+                    "the broker's gold symbol with --symbol.")
+        listed = ", ".join(name for _key, name in pending[:10])
+        detail = ("; ".join(reasons[:3])
+                  if reasons else "no candidate verified")
+        return None, (
+            f"symbol {_safe_text(requested)} not found; gold "
+            f"candidates {listed} failed verification "
+            f"({_safe_text(detail, limit=300)}). Pass the "
+            "broker's gold symbol with --symbol.")
+
+    def _detect_gold_symbol(self, mt5) -> tuple[str | None, str]:
+        """Top-ranked broker gold symbol from ``symbols_get()``
+        (unverified ranking only; connect verifies candidates
+        through _discover_gold_symbol).  Returns (symbol, note)
+        or (None, error)."""
+        requested = _plain_str(_cfg_attr(self.cfg, "symbol")) or "?"
+        ranked, error = self._discovery_candidates(mt5, requested)
+        if ranked is None:
+            return None, error
+        chosen = ranked[0][1]
+        return chosen, (f"symbol {_safe_text(requested)} not found, "
                         f"using {_safe_text(chosen)}")
 
     def _calibrate_utc_offset(self) -> None:

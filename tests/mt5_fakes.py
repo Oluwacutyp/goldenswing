@@ -628,3 +628,31 @@ class RangeFakeMT5(FakeMT5):
             t += sec
             i += 1
         return np.array(rows, dtype=_RATES_DTYPE)
+
+
+class SlowLoginFakeMT5(FakeMT5):
+    """initialize() blocks like a slow broker login (hello stages)."""
+
+    def __init__(self, *, login_delay=0.0, fail_times=0, **kw):
+        super().__init__(**kw)
+        self.login_delay = float(login_delay)
+        self.fail_times = int(fail_times)
+        self.initialize_calls = 0
+
+    def initialize(self, **kw):
+        self.initialize_calls += 1
+        if self.login_delay:
+            time.sleep(self.login_delay)
+        if self.initialize_calls <= self.fail_times:
+            self._last_error = (-10005, "IPC timeout (fake)")
+            return False
+        return True
+
+    def account_info(self):
+        info = super().account_info()
+        info.server = "Exness-MT5Trial10"
+        return info
+
+    def terminal_info(self):
+        return SimpleNamespace(connected=True, build=3815,
+                               server="Exness-MT5Trial10")

@@ -21,11 +21,16 @@ runner-wired ``on_native_kill`` callback), console, and an
 ``mt5_NATIVE_KILL`` marker next to the journal — then the worker is
 respawned lazily on the next call and the engine continues.
 
-Timeouts are per method, with reasons: a history fetch is long
-(warm_start_all 300s), place_order is bounded (120s — a broker
-send that hangs that long is dead), a tick is short (10s — a tick
-read that hangs is a dead terminal), everything else 60s, hello /
-connect 180s (the feed's connect retries with backoff).
+Timeouts are per method STALL bounds, with reasons: the worker
+heartbeats progress lines during hello / long dispatch, and each
+valid progress line resets the stall deadline — a slow-but-healthy
+connect or warmup is never killed for merely being slow, while a
+worker that goes silent dies named by its last stage.  A 600s
+total cap bounds even a progressing call.  Stall bounds: hello
+60s of silence (progress keeps it alive), connect 180s, a history
+fetch is long (warm_start_all 300s), place_order is bounded
+(120s — a broker send that hangs that long is dead, and it never
+heartbeats), a tick is short (10s), everything else 60s.
 """
 from __future__ import annotations
 
@@ -67,7 +72,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 #: Method -> seconds to wait for the worker's reply (see module doc).
 _TIMEOUTS: dict[str, float] = {
-    "hello": 180.0,
+    "hello": 60.0,
     "feed.connect": 180.0,
     "executor.connect": 180.0,
     "feed.warm_start_all": 300.0,
@@ -76,6 +81,9 @@ _TIMEOUTS: dict[str, float] = {
     "feed.tick": 10.0,
 }
 _DEFAULT_TIMEOUT = 60.0
+#: Hard total cap per request, however healthy its progress:
+#: progress resets the stall deadline, never this one.
+_TOTAL_CAP_S = 600.0
 #: One JSON-lines reply cap (warmup frames are the big ones;
 #: 64MiB is far beyond a real reply, far below memory death).
 _MAX_LINE = 64 * 1024 * 1024
@@ -94,38 +102,49 @@ _SECRET_KEY_NORMS = frozenset((
     "onetimecode", "twofactor", "2fa", "cookie"))
 
 
+def _scrub_text(value, limit: int = 200) -> str:
+    """One string with secret shapes removed, truncated.
+
+    The bare credential field names go too: a kill report must
+    carry neither the secret value nor the field it rode in.
+    """
+    text = str.__str__(value) if isinstance(value, str) \
+        else str(value)
+    text = re.sub(
+        r"(?i)\b(recovery[ _-]phrase|seed[ _-]phrase|"
+        r"mnemonic(?:[ _-]phrase)?|otp[ _-]code|cvv|cvc|"
+        r"iban|pass[ _-]?code|card[ _-]number)"
+        r"\s*(?:is|are|was|were|[:=])?\s+[^.;\n]+",
+        r"\1 is <redacted>", text)
+    text = re.sub(
+        r"(?i)(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)",
+        r"\1<redacted>\2", text)
+    text = re.sub(
+        r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)(?:\s+token)?\s+\S+|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pass[\s_-]?code|pwd|secret(?:[\s_-]?(?:key|phrase))?|token|api[\s_-]?key|private[\s_-]?(?:key|phrase)|credentials?|cookie(?:\s+value)?|session(?:[\s_-]?(?:id|cookie|token|key))?|authorization|pin(?:[\s_-]?code)?|otp|cvv|cvc|iban|seed(?:[\s_-]?phrase)?|recovery[\s_-]?(?:phrase|code)|one[\s_-]?time[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|access[\s_-]?code|auth[\s_-]?code|login[\s_-]?(?:code|details)|card[\s_-]?number|(?:bank[\s_-]?)?account[\s_-]?number|routing[\s_-]?number|sort[\s_-]?code|two[\s_-]?factor(?:[\s_-]?code)?|2fa(?:[\s_-]?code)?|wallet[\s_-]?seed)(?:\s+for\s+(?:the\s+)?[\w-]+)?[\"']?\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b|\bvalue\b\s*(?:[:=]|\bis\b)?|-)\s*[\"']?[^\s\"']+|\b(?:password|passwd|pwd|passcode|card[\s_-]?number|iban|sort[\s_-]?code|wallet[\s_-]?seed|two[\s_-]?factor[\s_-]?code)\s+[^\s\"']+|\b(?:pin|otp|cvv|cvc)\s+(?=[^\s\"']*\d)[^\s\"']+|\b(?:bearer|basic)(?:\s+token)?\s+\S+",
+        "<redacted>", text)
+    text = re.sub(r"(?i)\b(password|passwd|login)\b",
+                  "<redacted>", text)
+    return text[:limit]
+
+
 def _redact_args(value, _depth=0):
-    """Kill-report args with secrets removed (exec9b): a
+    """Args with secret values removed (exec9b): a
     connect/hello death printed the MT5 password to console,
     marker file and journal callback verbatim."""
-    if _depth > 8:
+    if _depth > 6:
         return "<...>"
     if isinstance(value, dict):
         return {
             k: ("<redacted>" if _is_secret_key(k)
                 else _redact_args(v, _depth + 1))
-            for k, v in list(dict.items(value))[:64]}
+            for k, v in list(dict.items(value))[:32]}
     if isinstance(value, (list, tuple)):
         items = list(list.__iter__(value)) \
             if isinstance(value, list) \
             else list(tuple.__iter__(value))
-        return [_redact_args(v, _depth + 1) for v in items[:64]]
+        return [_redact_args(v, _depth + 1) for v in items[:32]]
     if isinstance(value, str):
-        # Secret shapes inside a string value too (exec10c):
-        # a comment carrying password=... printed verbatim.
-        # No-separator phrase secret tail (config12a).
-        text = re.sub(
-            r"(?i)\b(recovery[ _-]phrase|seed[ _-]phrase|"
-            r"mnemonic(?:[ _-]phrase)?|otp[ _-]code|cvv|cvc|"
-            r"iban|pass[ _-]?code|card[ _-]number)"
-            r"\s*(?:is|are|was|were|[:=])?\s+[^.;\n]+",
-            r"\1 is <redacted>", str.__str__(value))
-        text = re.sub(
-            r"(?i)(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)",
-            r"\1<redacted>\2", text)
-        return re.sub(
-            r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)(?:\s+token)?\s+\S+|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pass[\s_-]?code|pwd|secret(?:[\s_-]?(?:key|phrase))?|token|api[\s_-]?key|private[\s_-]?(?:key|phrase)|credentials?|cookie(?:\s+value)?|session(?:[\s_-]?(?:id|cookie|token|key))?|authorization|pin(?:[\s_-]?code)?|otp|cvv|cvc|iban|seed(?:[\s_-]?phrase)?|recovery[\s_-]?(?:phrase|code)|one[\s_-]?time[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|access[\s_-]?code|auth[\s_-]?code|login[\s_-]?(?:code|details)|card[\s_-]?number|(?:bank[\s_-]?)?account[\s_-]?number|routing[\s_-]?number|sort[\s_-]?code|two[\s_-]?factor(?:[\s_-]?code)?|2fa(?:[\s_-]?code)?|wallet[\s_-]?seed)(?:\s+for\s+(?:the\s+)?[\w-]+)?[\"']?\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b|\bvalue\b\s*(?:[:=]|\bis\b)?|-)\s*[\"']?[^\s\"']+|\b(?:password|passwd|pwd|passcode|card[\s_-]?number|iban|sort[\s_-]?code|wallet[\s_-]?seed|two[\s_-]?factor[\s_-]?code)\s+[^\s\"']+|\b(?:pin|otp|cvv|cvc)\s+(?=[^\s\"']*\d)[^\s\"']+|\b(?:bearer|basic)(?:\s+token)?\s+\S+",
-            "<redacted>", text)[:200]
+        return _scrub_text(value)
     if isinstance(value, int) and not isinstance(value, bool):
         stored = int.__int__(value)
         return stored if -2 ** 63 < stored < 2 ** 63 else "<...>"
@@ -136,23 +155,88 @@ def _redact_args(value, _depth=0):
     return "<...>"
 
 
+def _summarize_args(method, args, feed_cfg=None):
+    """Kill-report args: a summary, never a config dump.
+
+    hello/connect carried the full feed config (credential
+    field included, value redacted) into console, marker and
+    journal.  Those methods now whitelist exactly the facts
+    that name the call — feed symbol/server/attempts, whether
+    a terminal path was pinned, executor deviation/magic —
+    and omit credential/login fields entirely.  Other methods
+    keep the redaction, bounded in size.
+    """
+    if method in ("hello", "feed.connect", "executor.connect"):
+        plain = _plain_dict(args) or {}
+        feed = _plain_dict(plain.get("feed")) \
+            or _plain_dict(feed_cfg) or {}
+        executor = _plain_dict(plain.get("executor")) or {}
+        if method == "executor.connect":
+            # deviation/magic ride hello, not connect; take
+            # them from the args only if somehow present.
+            executor = {**executor, **{
+                k: plain[k] for k in ("deviation", "magic")
+                if k in plain}}
+        feed_summary: dict = {}
+        for field in ("symbol", "server"):
+            value = feed.get(field)
+            if isinstance(value, str) and value:
+                feed_summary[field] = _scrub_text(value, 128)
+        attempts = feed.get("max_connect_attempts")
+        if type(attempts) is int and 0 < attempts <= 1000:
+            feed_summary["max_connect_attempts"] = attempts
+        terminal_path = feed.get("terminal_path")
+        if terminal_path is None and method == "executor.connect":
+            terminal_path = plain.get("path")
+        feed_summary["terminal_path_set"] = bool(
+            isinstance(terminal_path, str) and terminal_path)
+        executor_summary: dict = {}
+        for field in ("deviation", "magic"):
+            value = executor.get(field)
+            if type(value) is int and abs(value) < 2 ** 63:
+                executor_summary[field] = value
+        return {"feed": feed_summary,
+                "executor": executor_summary}
+    # The report itself omits secret/login fields entirely —
+    # neither value nor field name reaches str(exc), console
+    # or marker, whatever method died.
+    def _strip(value):
+        if isinstance(value, dict):
+            return {k: _strip(v) for k, v in value.items()
+                    if not (isinstance(k, str) and (
+                        _is_secret_key(k)
+                        or _key_norm(k) in ("login", "loginid")))}
+        if isinstance(value, list):
+            return [_strip(v) for v in value]
+        return value
+
+    redacted = _strip(_redact_args(args))
+    rendered = repr(redacted)
+    if len(rendered) > 1000:
+        return {"truncated": rendered[:1000] + "...<truncated>"}
+    return redacted
+
+
 class NativeCallKilled(RuntimeError):
     """A native call hard-killed the worker mid-call.
 
-    Carries the exact method + args + worker pid so the parent can
-    NAME the killer (journal + console + marker) instead of dying
-    blind.  ``reason`` is EOF (the worker died with no reply) or
-    a timeout."""
+    Carries the method + a whitelisted args summary + worker pid
+    so the parent can NAME the killer (journal + console +
+    marker) instead of dying blind — never a config dump, never
+    a credential value or field.  ``reason`` is EOF (the worker
+    died with no reply) or a stage-named stall/total timeout."""
 
     def __init__(self, method: str, args, pid: int | None,
-                 reason: str) -> None:
-        self.method = method
-        self.call_args = _redact_args(args)
+                 reason: str, feed_cfg=None) -> None:
+        self.method = method if isinstance(method, str) and \
+            re.fullmatch(r"[A-Za-z0-9_.]{1,64}", method) \
+            else _scrub_text(method, 64)
+        self.call_args = _summarize_args(method, args, feed_cfg)
         self.pid = pid
-        self.reason = reason
+        self.reason = _scrub_text(reason, 1000)
         super().__init__(
-            f"native call {method}({self.call_args!r}) killed "
-            f"the worker (pid {pid}): {reason}")
+            f"native call {self.method}({self.call_args!r}) "
+            f"killed the worker (pid {pid}): {self.reason}")
 
 
 class _DuplicateKeyError(ValueError):
@@ -332,6 +416,41 @@ def _gold_foreign(symbol, price) -> bool:
             str.__str__(symbol)))
 
 
+def _valid_progress(reply, req_id: int) -> dict | None:
+    """Strict progress-line shape, else None.
+
+    {"id": req_id, "progress": {"stage": str, "detail": str,
+    "elapsed_s": number}} — exactly those keys.  Anything else
+    (wrong id, extra keys, junk types) is forged/stray: the
+    caller ignores it, so it neither resets the stall deadline
+    nor is mistaken for a reply.
+    """
+    if not isinstance(reply, dict) \
+            or set(reply) != {"id", "progress"} \
+            or type(reply.get("id")) is not int \
+            or reply.get("id") != req_id:
+        return None
+    progress = reply.get("progress")
+    if not isinstance(progress, dict) \
+            or set(progress) != {"stage", "detail",
+                                 "elapsed_s"}:
+        return None
+    stage, detail = progress.get("stage"), progress.get("detail")
+    elapsed = progress.get("elapsed_s")
+    if not isinstance(stage, str) or not 1 <= len(stage) <= 128 \
+            or any(not c.isprintable() for c in stage) \
+            or not isinstance(detail, str) or len(detail) > 500 \
+            or any(not c.isprintable() for c in detail) \
+            or isinstance(elapsed, bool) \
+            or not isinstance(elapsed, (int, float)) \
+            or not math.isfinite(float(elapsed)) \
+            or not 0.0 <= float(elapsed) <= _TOTAL_CAP_S + 60.0:
+        return None
+    return {"stage": _scrub_text(stage, 128),
+            "detail": _scrub_text(detail, 500),
+            "elapsed_s": float(elapsed)}
+
+
 class _WorkerClient:
     """One worker subprocess + its JSON-lines protocol.
 
@@ -402,6 +521,7 @@ class _WorkerClient:
         self._next_id = 0
         self._feed_cfg: dict | None = None
         self.hello_result: dict | None = None
+        self._last_progress: dict | None = None
 
     # ------------------------------------------------------------- spawn
     def _spawn(self) -> None:
@@ -512,7 +632,15 @@ class _WorkerClient:
         """One request -> its reply's result (raises
         NativeCallKilled on EOF/timeout; RuntimeError on a worker
         Python error reply).  Caller holds the lock; the worker
-        must already be spawned."""
+        must already be spawned.
+
+        ``timeout`` is the STALL bound: seconds of silence
+        tolerated.  Each valid worker progress line for this
+        request resets the stall deadline (hello stalls at 60s
+        of silence yet a progressing connect lives), while the
+        600s total cap bounds the call however healthy it is.
+        A timeout death names the last stage, the stall, and
+        the total elapsed."""
         assert self._proc is not None and self._proc.stdin is not None
         assert self._lines is not None
         pid = self._proc.pid
@@ -534,31 +662,76 @@ class _WorkerClient:
             wire_cfg = dict(cfg)
             if wire_cfg.get("password") is not None:
                 wire_cfg["password"] = None
+            # Resolved-symbol sync: hello/connect may resolve
+            # XAUUSD -> XAUUSDm (Exness); the parent's stored
+            # cfg still naming the requested base must not
+            # flip the worker back to a symbol the broker
+            # does not carry on the next feed.* envelope.
+            resolved = getattr(self, "_last_symbol", None)
+            gold = r"XAUUSD(?:[._-][A-Za-z0-9]{1,6}|[A-Za-z])?"
+            if isinstance(resolved, str) \
+                    and isinstance(wire_cfg.get("symbol"), str) \
+                    and wire_cfg.get("symbol_explicit") is not True \
+                    and re.fullmatch(gold, resolved) \
+                    and re.fullmatch(gold, wire_cfg["symbol"]):
+                wire_cfg["symbol"] = resolved
             req["feed_cfg"] = wire_cfg
+        stall_s = float(timeout)
+        started = time.monotonic()
+        last_progress_at = started
+        last_stage = method
+        self._last_progress = {"method": method,
+                               "stage": method, "detail": "",
+                               "elapsed_s": 0.0}
+
+        def _timeout_reason() -> str:
+            now = time.monotonic()
+            total = now - started
+            stalled = now - last_progress_at
+            if total >= _TOTAL_CAP_S:
+                return (
+                    f"total cap {_TOTAL_CAP_S:g}s exceeded in "
+                    f"stage {last_stage!r}: stalled "
+                    f"{stalled:.1f}s (stall limit "
+                    f"{stall_s:g}s), total elapsed "
+                    f"{total:.1f}s (timeout)")
+            return (
+                f"stalled in stage {last_stage!r}: no progress "
+                f"for {stalled:.1f}s (stall limit "
+                f"{stall_s:g}s), total elapsed "
+                f"{total:.1f}s (timeout)")
+
         try:
             self._proc.stdin.write(
                 (json.dumps(req) + "\n").encode("utf-8"))
             self._proc.stdin.flush()
         except OSError as exc:
-            self._handle_death(method, args, pid,
-                               f"worker pipe broke on write: {exc}")
-        deadline = time.monotonic() + timeout
+            self._handle_death(
+                method, args, pid,
+                f"worker pipe broke on write in stage "
+                f"{last_stage!r}: {exc}", feed_cfg=cfg)
+        stall_deadline = started + stall_s
+        total_deadline = started + _TOTAL_CAP_S
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = min(stall_deadline, total_deadline) \
+                - time.monotonic()
             if remaining <= 0:
-                self._handle_death(
-                    method, args, pid,
-                    f"no reply within {timeout:.0f}s (timeout)")
+                self._handle_death(method, args, pid,
+                                   _timeout_reason(),
+                                   feed_cfg=cfg)
             try:
                 line = self._lines.get(timeout=remaining)
             except queue.Empty:
-                self._handle_death(
-                    method, args, pid,
-                    f"no reply within {timeout:.0f}s (timeout)")
+                self._handle_death(method, args, pid,
+                                   _timeout_reason(),
+                                   feed_cfg=cfg)
             if line is None:
                 self._handle_death(
                     method, args, pid,
-                    "worker died (EOF) — no reply")
+                    f"worker died (EOF) — no reply in stage "
+                    f"{last_stage!r} after "
+                    f"{time.monotonic() - started:.1f}s",
+                    feed_cfg=cfg)
             try:
                 reply = _strict_json_loads(line)
             except _DuplicateKeyError as exc:
@@ -573,6 +746,23 @@ class _WorkerClient:
                 # is not our reply; keep waiting for it.  (NaN /
                 # Infinity constants land here too: not JSON,
                 # never a result.)
+                continue
+            # Progress line (heartbeat): strict shape for THIS
+            # request resets the stall deadline and is never a
+            # reply.  Forged/stray progress (wrong id, junk
+            # shape, extra keys) is ignored outright — it
+            # neither keeps a dead call alive nor books a
+            # result.  A line carrying ok/result is judged as
+            # a reply below, progress key and all.
+            if isinstance(reply, dict) and "progress" in reply \
+                    and "ok" not in reply:
+                progress = _valid_progress(reply, req_id)
+                if progress is not None:
+                    last_progress_at = time.monotonic()
+                    stall_deadline = last_progress_at + stall_s
+                    last_stage = progress["stage"]
+                    self._last_progress = {
+                        "method": method, **progress}
                 continue
             # Exact reply identity (exec6a): id=True / 1.0 ==
             # req_id 1 matched a forged/stray reply, and
@@ -630,7 +820,8 @@ class _WorkerClient:
     def call(self, method: str, args: dict | None = None,
              timeout: float | None = None,
              feed_cfg: dict | None = None) -> object:
-        """Send one call, wait with the per-method timeout.
+        """Send one call, wait with the per-method stall bound
+        (progress resets it; 600s total cap — see _request).
 
         ``feed_cfg`` (feed.* calls) rides the request envelope so
         the worker's feed config tracks the parent's (the runner
@@ -644,7 +835,7 @@ class _WorkerClient:
             # queue.get, inf waited forever, <=0 killed a
             # healthy worker.  The per-method bound stands.
             timeout = _TIMEOUTS.get(method, _DEFAULT_TIMEOUT)
-        timeout = min(float(timeout), 600.0)
+        timeout = min(float(timeout), _TOTAL_CAP_S)
         with self._lock:
             if feed_cfg is not None:
                 self._feed_cfg = feed_cfg
@@ -654,7 +845,7 @@ class _WorkerClient:
 
     # -------------------------------------------------------------- death
     def _handle_death(self, method: str, args, pid: int | None,
-                      reason: str) -> None:
+                      reason: str, feed_cfg=None) -> None:
         """Kill the (dying) worker, name the killed call three
         ways, and raise.  Never returns; never raises anything
         but NativeCallKilled."""
@@ -667,7 +858,8 @@ class _WorkerClient:
                 proc.kill()
             except Exception:  # noqa: BLE001, S110 - already dying
                 pass
-        exc = NativeCallKilled(method, args, pid, reason)
+        exc = NativeCallKilled(method, args, pid, reason,
+                               feed_cfg=feed_cfg)
         self._report_kill(exc)
         raise exc
 
@@ -755,6 +947,15 @@ class _WorkerClient:
     @property
     def last_symbol(self) -> str | None:
         return getattr(self, "_last_symbol", None)
+
+    @property
+    def last_progress(self) -> dict | None:
+        """Last valid worker progress for the current/last
+        request ({method, stage, detail, elapsed_s}), for
+        diagnostics; None before the first request."""
+        progress = getattr(self, "_last_progress", None)
+        return dict(progress) if isinstance(progress, dict) \
+            else None
 
 
 # ------------------------------------------------------------ wire types

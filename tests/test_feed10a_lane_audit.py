@@ -481,14 +481,18 @@ def test_connect_identity_coherence_and_bidi_cfg():
     fake.terminal_info = lambda: NS(connected=True, server="S")
     ok, _msg = _feed(fake, login=123, server="Other").connect()
     assert ok is False
-    # Respelled symbols_get row beside the detected name.
+    # Respelled symbols_get row beside a discovery-only name:
+    # ambiguous evidence, never the detected gold series.
+    # (XAUUSDm itself is now verified directly as a broker
+    # candidate — select + symbol_info + tick agreeing — so
+    # discovery evidence is not consulted for it.)
     fake = FakeMT5()
-    fake.symbol_select = lambda s, flag: s == "XAUUSDm"
-    row = NS(name="XAUUSDm")
+    fake.symbol_select = lambda s, flag: s == "XAUUSD.pro"
+    row = NS(name="XAUUSD.pro")
     row.Name = "EURUSD"
     fake.symbols_get = lambda: [row]
-    fake.info.name = "XAUUSDm"
-    fake.tick.symbol = "XAUUSDm"
+    fake.info.name = "XAUUSD.pro"
+    fake.tick.symbol = "XAUUSD.pro"
     assert _feed(fake).connect()[0] is False
     # Bidi/zero-width dressed config never stands.
     cfg = MT5FeedConfig(symbol="XAUUSD\u202e",
