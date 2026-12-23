@@ -385,7 +385,11 @@ def test_isolated_executor_account_server_real_never_demo():
      "index": ["2026-12-14T10:00:00", "2026-12-14T11:00:00"],
      "rows": [[4000.0, 4005.0, 3995.0, 4000.0],
               [2000.0, 2005.0, 1995.0, 2000.0]]},
-    {"__dataframe__": True,
+    # Spread is POINTS: 9999 points at point 0.01 is $99.99,
+    # beyond 2% of close — absurd in price units.  (Without
+    # a point, points are never compared to price: that
+    # cross-unit check refused honest digits-3 gold bars.)
+    {"__dataframe__": True, "point": 0.01,
      "columns": ["open", "high", "low", "close", "spread"],
      "index": ["2026-12-14T10:00:00"],
      "rows": [[4000.0, 4005.0, 3995.0, 4002.0, 9999.0]]},

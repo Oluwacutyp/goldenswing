@@ -161,7 +161,21 @@ def _scrub_error(text: str, known_pw) -> str:
 _MAX_LINE = 64 * 1024 * 1024
 
 
-def _json_safe(value, _depth=0):
+def _valid_point(point) -> float | None:
+    """A real MT5 point is 10^-digits (digits 0..10); anything
+    else is absent evidence, never a conversion factor."""
+    if isinstance(point, bool) \
+            or not isinstance(point, (int, float)):
+        return None
+    point = float(point)
+    if not math.isfinite(point):
+        return None
+    return point if any(
+        abs(point - 10.0 ** (-d)) <= 10.0 ** (-d) * 1e-6
+        for d in range(11)) else None
+
+
+def _json_safe(value, _depth=0, _point=None):
     """Any worker result -> JSON-safe (never raises on known shapes).
     Exec6a: huge ints rode verbatim, an arbitrary object's
     __str__ could raise AFTER an order executed (turning a fill
@@ -197,7 +211,7 @@ def _json_safe(value, _depth=0):
     if isinstance(value, pd.DataFrame):
         if len(value) > 200_000 or len(value.columns) > 64:
             return None
-        return {
+        envelope = {
             "__dataframe__": True,
             "columns": [_scrub_error(str(c)[:64], None)
                         for c in value.columns],
@@ -207,6 +221,14 @@ def _json_safe(value, _depth=0):
                      for row in value.itertuples(index=False,
                                                  name=None)],
         }
+        # Spread rides in POINTS; carry the symbol's
+        # measured point so the parent converts to price
+        # before any vs-price check (points compared to
+        # price rejected honest digits-3 gold bars).
+        point = _valid_point(_point)
+        if point is not None and "spread" in value.columns:
+            envelope["point"] = point
+        return envelope
     if isinstance(value, (pd.Timestamp, datetime)):
         return value.isoformat()
     if isinstance(value, dict):
@@ -231,7 +253,7 @@ def _json_safe(value, _depth=0):
             # parent consumers and journals.
             out[key_s] = None if _is_secret_key(key_s) \
                 else _json_safe(
-                    item, _depth + 1)
+                    item, _depth + 1, _point=_point)
         return out
     if isinstance(value, (list, tuple)):
         items = list(list.__iter__(value)) \
@@ -239,9 +261,11 @@ def _json_safe(value, _depth=0):
             else list(tuple.__iter__(value))
         if len(items) > 1_000_000:
             return None
-        return [_json_safe(v, _depth + 1) for v in items]
+        return [_json_safe(v, _depth + 1, _point=_point)
+                for v in items]
     if is_dataclass(value) and not isinstance(value, type):
-        return _json_safe(asdict(value), _depth + 1)
+        return _json_safe(asdict(value), _depth + 1,
+                          _point=_point)
     # Unknown shapes are absent, never str() (exec9b): a
     # dying generator / arbitrary object rode as its repr
     # string and read as a legitimate result downstream.
@@ -362,6 +386,40 @@ class _Worker:
         self.executor: MT5Executor | None = None
         self._die_next = False
         self._hello_done = False
+        self._point_cache: dict[str, float] = {}
+
+    def _frame_point(self, result) -> float | None:
+        """Measured point for a bar-frame result, else None.
+
+        Spread is in points; the envelope carries the point
+        so the parent converts before comparing to price.
+        Cached per symbol (point/digits are symbol facts,
+        not per-bar facts).  Unresolvable -> None: the
+        parent falls back to the feed contract (integer
+        points <= 1e6), never a cross-unit comparison."""
+        frames = []
+        if isinstance(result, pd.DataFrame):
+            frames = [result]
+        elif isinstance(result, dict):
+            frames = [v for v in result.values()
+                      if isinstance(v, pd.DataFrame)]
+        if not any("spread" in f.columns for f in frames):
+            return None
+        symbol = getattr(getattr(self.feed, "cfg", None),
+                         "symbol", None)
+        if not isinstance(symbol, str) or not symbol:
+            return None
+        if symbol in self._point_cache:
+            return self._point_cache[symbol]
+        try:
+            point, _digits = self.feed.symbol_point_digits(
+                symbol)
+        except Exception:  # noqa: BLE001 - fallback contract
+            return None
+        point = _valid_point(point)
+        if point is not None:
+            self._point_cache[symbol] = point
+        return point
 
     # ------------------------------------------------------------ hello
     def hello(self, args: dict) -> dict:
@@ -761,7 +819,9 @@ def main() -> int:
                     or not 1 <= len(symbol) <= 32:
                 symbol = None
             reply = {"id": req_id, "ok": True,
-                     "result": _json_safe(result),
+                     "result": _json_safe(
+                         result,
+                         _point=worker._frame_point(result)),
                      "symbol": symbol}
         except Exception as exc:  # noqa: BLE001 - reply, never die
             symbol = worker.feed.cfg.symbol \

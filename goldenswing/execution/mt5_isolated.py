@@ -781,7 +781,7 @@ def _frame_from_wire(data) -> pd.DataFrame:
     data = _plain_dict(data)
     if data is not None and data.get("__dataframe__") is True:
         if any(k not in ("__dataframe__", "columns", "index",
-                         "rows") for k in data):
+                         "rows", "point") for k in data):
             # Extra envelope keys (exec11c) rode authority
             # beside the bars.
             raise RuntimeError(
@@ -879,8 +879,33 @@ def _frame_from_wire(data) -> pd.DataFrame:
                 raise RuntimeError(
                     f"worker dataframe {col} absurd — bars "
                     "unknown")
-        if "spread" in columns and bool(
-                (frame["spread"] > 1e7).any()):
+        # Spread units (root-cause fix): MT5 bar spread is
+        # POINTS, never price.  The envelope carries the
+        # symbol's measured point (10^-digits) so the
+        # vs-price check below converts points -> price
+        # before comparing; comparing points to price
+        # rejected honest digits-3 gold bars (median spread
+        # 240 points = $0.24 vs an 80-point ceiling at
+        # close 4000) and the engine could never start.
+        # A forged point must still be a real MT5 point
+        # (10^-digits, digits 0..10) — a tiny invented
+        # point cannot launder an absurd spread.
+        _point = None
+        if "point" in data:
+            _point = _num(data.get("point"))
+            if _point is None or not any(
+                    abs(_point - 10.0 ** (-_d))
+                    <= 10.0 ** (-_d) * 1e-6
+                    for _d in range(11)):
+                raise RuntimeError(
+                    "worker dataframe point corrupt — "
+                    "bars unknown")
+        if "spread" in columns and (
+                bool((frame["spread"] > 1e6).any())
+                or bool((frame["spread"] % 1 != 0).any())):
+            # Feed contract fallback (also the bound when
+            # no point rides the envelope): integer points,
+            # 0..1e6 — never a cross-unit price comparison.
             raise RuntimeError(
                 "worker dataframe spread absurd — bars unknown")
         if {"open", "high", "low", "close"} <= set(columns):
@@ -924,8 +949,10 @@ def _frame_from_wire(data) -> pd.DataFrame:
                 raise RuntimeError(
                     "worker dataframe close jump foreign-scale "
                     "— bars unknown")
-        if "spread" in columns and "close" in columns and bool(
-                (frame["spread"] > frame["close"] * 0.02).any()):
+        if _point is not None and "spread" in columns \
+                and "close" in columns and bool(
+                (frame["spread"] * _point
+                 > frame["close"] * 0.02).any()):
             raise RuntimeError(
                 "worker dataframe spread absurd vs price — "
                 "bars unknown")
