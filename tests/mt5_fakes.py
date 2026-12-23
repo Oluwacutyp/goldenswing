@@ -668,13 +668,18 @@ class BlockingFakeMT5(SlowLoginFakeMT5):
 
     def __init__(self, *, block_seconds=0.0, block_forever=False,
                  gil_hold=False, fail_code=None, fail_msg="",
-                 **kw):
+                 block_copy_tf=None, block_copy_seconds=0.0,
+                 block_copy_forever=False, **kw):
         super().__init__(**kw)
         self.block_seconds = float(block_seconds)
         self.block_forever = bool(block_forever)
         self.gil_hold = bool(gil_hold)
         self.fail_code = fail_code
         self.fail_msg = fail_msg
+        self.block_copy_tf = block_copy_tf
+        self.block_copy_seconds = float(block_copy_seconds)
+        self.block_copy_forever = bool(block_copy_forever)
+        self.copy_calls = []
 
     def initialize(self, **kw):
         self.initialize_calls += 1
@@ -698,3 +703,30 @@ class BlockingFakeMT5(SlowLoginFakeMT5):
             else:
                 time.sleep(self.block_seconds)
         return True
+
+
+    def copy_rates_from_pos(self, symbol, timeframe, start_pos,
+                            count):
+        tf = self._TF_BY_CONST.get(int(timeframe), "H1")
+        self.copy_calls.append((symbol, tf, start_pos, count))
+        if self.block_copy_tf in (None, tf) and (
+                self.block_copy_forever
+                or self.block_copy_seconds):
+            if self.block_copy_forever:
+                while True:
+                    time.sleep(3600)
+            if self.gil_hold:
+                import sys
+                old = sys.getswitchinterval()
+                sys.setswitchinterval(3600.0)
+                try:
+                    end = time.monotonic() \
+                        + self.block_copy_seconds
+                    while time.monotonic() < end:
+                        pass
+                finally:
+                    sys.setswitchinterval(old)
+            else:
+                time.sleep(self.block_copy_seconds)
+        return super().copy_rates_from_pos(
+            symbol, timeframe, start_pos, count)

@@ -13065,6 +13065,22 @@ class MT5Runner:
         # heartbeat for a slow connect or fetch.  The later
         # _start_watchdog_thread calls are no-ops while it lives.
         self._start_watchdog_thread()
+        # Warmup cache dir BEFORE connect: hello carries it, so
+        # symbol-map/offset persistence and per-TF cache resume
+        # are live from the first call — setting it after hello
+        # (the old spot, kept below as a no-op reaffirm) left
+        # hello cfg warmup_cache_dir=None on every restart.
+        if hasattr(feed, "cfg"):
+            try:
+                if not getattr(feed.cfg, "warmup_cache_dir",
+                               None):
+                    feed.cfg.warmup_cache_dir = os.path.join(
+                        os.path.dirname(os.path.abspath(
+                            str(self.cfg.journal_path))),
+                        "warmup_cache")
+            except Exception:  # noqa: BLE001 - best-effort
+                _log.debug("warmup cache dir not settable",
+                           exc_info=True)
         try:
             # Connect, loud at start and finish (2026-12-10 warmup
             # fix): the console went silent right after the

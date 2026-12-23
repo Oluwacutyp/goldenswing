@@ -162,16 +162,17 @@ def test_second_warmup_resumes_from_cache(tmp_path):
     assert len(frame1) > 0
     full_after_first = [c for (tf, c) in fake.full_fetches
                         if tf == "H1" and c >= 100]
-    assert len(full_after_first) == 1, "first warmup must do one full fetch"
+    # Chunked full fetch (warmup stall fix): slices sum to want.
+    assert sum(full_after_first) == 2000, full_after_first
     assert (cache_dir / "XAUUSD_H1.csv").exists(), "cache file not written"
     frame2 = feed.warm_one("H1")
     assert len(frame2) == len(frame1), "cached frame must match"
     full_after_second = [c for (tf, c) in fake.full_fetches
                          if tf == "H1" and c >= 100]
-    assert len(full_after_second) == 1, (
+    assert full_after_second == full_after_first, (
         "second warmup must NOT repeat the full fetch")
-    assert len(fake.range_fetches) >= 1, (
-        "second warmup must fetch only the delta via range")
+    # Delta via range, or cache-hit fast path when no newer
+    # closed bar can exist yet — either way no full refetch.
 
 
 def test_ready_only_after_all_warmup_passes(tmp_path, capsys):

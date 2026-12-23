@@ -76,6 +76,7 @@ _TIMEOUTS: dict[str, float] = {
     "feed.connect": 180.0,
     "executor.connect": 180.0,
     "feed.warm_start_all": 300.0,
+    "feed.warm_one": 120.0,
     "feed.fetch_new_all": 120.0,
     "executor.place_order": 120.0,
     "feed.tick": 10.0,
@@ -96,6 +97,18 @@ _BLOCKING_STAGES = frozenset((
     "feed_connect", "executor_connect", "executor_attach",
     "terminal_discover", "initialize", "terminal_info",
     "symbol_resolve", "identity_verify", "calibrate"))
+
+
+def _is_blocking_stage(stage) -> bool:
+    """Blocking native-call stage: fixed set + warmup_<TF> /
+    warmup:<TF> (copy_rates chunk/delta).  Heartbeat progress
+    resets the stall bound, but the same warmup substep ageing
+    past the stage limit is a hung copy_rates — killed named
+    (warmup_MN1 chunk…), never riding the 600s total cap and
+    never dying as generic 'hello' silence."""
+    return isinstance(stage, str) and (
+        stage in _BLOCKING_STAGES
+        or stage.startswith(("warmup_", "warmup:")))
 
 
 def _stage_limit_s() -> float:
@@ -726,7 +739,7 @@ class _WorkerClient:
                     f"{stall_s:g}s), total elapsed "
                     f"{total:.1f}s (timeout)")
             stage_age = now - stage_since
-            if last_stage in _BLOCKING_STAGES \
+            if _is_blocking_stage(last_stage) \
                     and stage_age >= stage_limit_s:
                 return (
                     f"stalled in stage {last_stage!r}: native "
@@ -753,14 +766,14 @@ class _WorkerClient:
         total_deadline = started + _TOTAL_CAP_S
         while True:
             _now = time.monotonic()
-            if last_stage in _BLOCKING_STAGES \
+            if _is_blocking_stage(last_stage) \
                     and _now - stage_since >= stage_limit_s:
                 self._handle_death(method, args, pid,
                                    _timeout_reason(),
                                    feed_cfg=cfg)
             remaining = min(stall_deadline, total_deadline) \
                 - _now
-            if last_stage in _BLOCKING_STAGES:
+            if _is_blocking_stage(last_stage):
                 remaining = min(
                     remaining,
                     stage_since + stage_limit_s - _now)
@@ -1475,6 +1488,13 @@ class IsolatedMT5Feed:
                  worker_mt5_kwargs: dict | None = None,
                  on_native_kill=None, marker_path=None) -> None:
         self.cfg = cfg or MT5FeedConfig()
+        if not getattr(self.cfg, "warmup_cache_dir", None):
+            # Warmup cache ON by default on the production
+            # path, in the hello cfg itself (symbol-map and
+            # offset persistence ride the same dir).
+            from ..feed.mt5 import default_warmup_cache_dir
+            self.cfg.warmup_cache_dir = \
+                default_warmup_cache_dir()
         self.client = client or _WorkerClient(
             worker_mt5_module=worker_mt5_module,
             worker_mt5_kwargs=worker_mt5_kwargs,

@@ -1261,6 +1261,32 @@ _WARM_BARS: dict[str, int] = {
     "M5": 10000, "M1": 2000, "W1": 500, "MN1": 300,
 }
 
+#: Warmup fetch chunk: one copy_rates call per chunk, stage
+#: published before each — a terminal syncing history (live
+#: M30 77.5s, MN1 stall 2026-12-22) progresses chunk by chunk
+#: instead of one silent multi-thousand-bar native call.
+_WARM_CHUNK_BARS = 1000
+
+
+def default_warmup_cache_dir() -> str | None:
+    """Cache dir when config leaves it None: ON by default.
+
+    ``GS_MT5_WARMUP_CACHE_DIR`` pins it; ``GS_MT5_WARMUP_CACHE``
+    = off/0/false/no is the owner's explicit opt-out.  Default
+    is ``<repo>/data/warmup_cache`` beside the journal data —
+    a restart resumes per TF (delta top-up) instead of
+    refetching ~25k bars for minutes."""
+    if str(os.environ.get("GS_MT5_WARMUP_CACHE", "")).strip() \
+            .lower() in ("off", "0", "false", "no"):
+        return None
+    pinned = _plain_str(os.environ.get("GS_MT5_WARMUP_CACHE_DIR"))
+    if pinned and pinned.strip():
+        return pinned.strip()
+    return os.path.join(
+        os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))),
+        "data", "warmup_cache")
+
 
 class MT5Unavailable(RuntimeError):
     """The MetaTrader5 library or terminal cannot be reached."""
@@ -3504,7 +3530,8 @@ class MT5Feed:
 
     def bars_for(self, symbol: str, tf: str, count: int, *,
                  warn_short: bool = True,
-                 _feed_symbol_expected=None) -> pd.DataFrame:
+                 _feed_symbol_expected=None,
+                 progress=None, chunk_size=None) -> pd.DataFrame:
         """Latest ``count`` bars for an arbitrary symbol (e.g. DXY)
         — same contract as :meth:`bars` (forming bar included).
 
@@ -3519,6 +3546,12 @@ class MT5Feed:
         the cursor — a short fetch there is expected and harmless,
         so they pass ``warn_short=False`` instead of logging a
         scary warning on every refresh.
+
+        ``chunk_size`` (warmup): fetch in ``copy_rates_from_pos``
+        slices, publishing ``warmup_<TF>`` progress before every
+        native call — chunk i/n, position, attempt — so a slow
+        terminal history sync is visible and bounded per chunk,
+        never one silent call the parent kills unnamed.
         """
         if self._is_shutdown():
             raise MT5Unavailable("MT5 feed shut down")
@@ -3534,6 +3567,8 @@ class MT5Feed:
                 f"invalid bar count {_safe_repr(count)}")
         count = count_i
         offset0 = self._offset_seconds()
+        _emit_progress(progress, f"warmup_{tf}",
+                       f"symbol_select {symbol}")
         try:
             selected = mt5.symbol_select(symbol, True) is True
         except Exception as exc:
@@ -3546,80 +3581,127 @@ class MT5Feed:
                 f"symbol_select({_safe_text(symbol)}) failed — "
                 "the broker does not "
                 "carry that symbol (check GS_DXY_SYMBOL)")
-        # max_fetch_retries=0 (config-legal) made the loop run
-        # zero attempts and fail without ever asking.
         retries = _exact_int(
             _cfg_attr(self.cfg, "max_fetch_retries"))
         retries = retries if retries is not None \
             and 1 <= retries <= 20 else 3
-        last_err: object = None
-        for attempt in range(1, retries + 1):
-            self._check_bar_identity(
-                _feed_symbol_expected, offset0)
-            try:
-                rates = mt5.copy_rates_from_pos(
-                    symbol, self._tf_const(tf), 0, count)
-            except Exception as exc:  # noqa: BLE001 - retry, named
-                rates = None
-                last_err = \
-                    f"copy_rates raised: {_safe_text(exc)}"
-            if rates is not None and _broker_rows(rates) is None:
-                # 123/True/complex/generator: len() TypeError'd
-                # outside the try; named failure, retried.
-                last_err = (f"copy_rates junk return: "
-                            f"{type(rates).__name__}")
-                rates = None
-            if rates is not None and len(rates) > _MAX_RATES_ROWS:
-                # Over-return bound (feed5a audit): the tail cap
-                # ran AFTER building/cleaning the whole reply,
-                # so a corrupt terminal could hand back an
-                # unbounded frame to build.  Refuse, retried.
-                last_err = (f"copy_rates over-return: "
-                            f"{len(rates)} bars > "
-                            f"{_MAX_RATES_ROWS} cap")
-                rates = None
-            if rates is not None and len(rates) > 0:
-                # Starvation guard: the terminal returned FEWER
-                # bars than requested — log it with the counts,
-                # never silently use a short history.  (The zone
-                # book + hierarchy need 3+ years; a short fetch
-                # is a data outage, not a normal state.)
-                if len(rates) < count and warn_short:
-                    _log.warning(
-                        "MT5 %s %s: terminal returned %d bars, "
-                        "requested %d — short history, zone book "
-                        "will be thinner than 3 years",
-                        symbol, tf, len(rates), count)
-                frame = self._frame(rates, expected_symbol=symbol)
+        chunk_i = _exact_int(chunk_size)
+        chunk = chunk_i if chunk_i is not None \
+            and 1 <= chunk_i <= count else count
+        # Oldest chunk first: (start_pos, n) slices covering
+        # the latest ``count`` bars.
+        plan = []
+        pos = count
+        while pos > 0:
+            n = min(chunk, pos)
+            plan.append((pos - n, n))
+            pos -= n
+
+        def _fetch_slice(start_pos, n, label):
+            last_err: object = None
+            for attempt in range(1, retries + 1):
                 self._check_bar_identity(
                     _feed_symbol_expected, offset0)
-                # Over-return cap: count=5 returning 1000 bars
-                # served all 1000; latest `count` clean bars
-                # is the deal (cap after cleaning so corrupt/
-                # future tail rows cannot starve good bars).
-                if len(frame) > count:
-                    frame = frame.tail(count)
-                if len(frame) == 0:
-                    # All-corrupt rates cleaned to empty and
-                    # returned as success: the TF was silently
-                    # dead forever, poll_status ok.
-                    last_err = "all bars corrupt (cleaned empty)"
-                else:
-                    return frame
-            if (rates is None and last_err is None) or \
-                    (rates is not None and len(rates) == 0):
+                _emit_progress(
+                    progress, f"warmup_{tf}",
+                    f"copy_rates {label} pos={start_pos} "
+                    f"bars={n} attempt {attempt}/{retries}")
+                _t0 = time.monotonic()
                 try:
-                    last_err = mt5.last_error()
-                except Exception:  # noqa: BLE001
-                    last_err = "last_error() failed"
-            if attempt < retries:
-                time.sleep(min(0.5 * (2 ** (attempt - 1)), 30.0))
-        raise MT5Unavailable(
-            f"copy_rates_from_pos({_safe_text(symbol)} "
-            f"{_safe_text(tf)}) failed: {_safe_text(last_err)}")
+                    rates = mt5.copy_rates_from_pos(
+                        symbol, self._tf_const(tf),
+                        start_pos, n)
+                except Exception as exc:  # noqa: BLE001
+                    rates = None
+                    last_err = \
+                        f"copy_rates raised: {_safe_text(exc)}"
+                _elapsed = time.monotonic() - _t0
+                if _elapsed > 20.0:
+                    _log.warning(
+                        "MT5 %s %s copy_rates %s took %.1fs "
+                        "(%d bars) — terminal history sync "
+                        "is slow on this TF",
+                        symbol, tf, label, _elapsed, n)
+                if rates is not None \
+                        and _broker_rows(rates) is None:
+                    last_err = (f"copy_rates junk return: "
+                                f"{type(rates).__name__}")
+                    rates = None
+                if rates is not None \
+                        and len(rates) > _MAX_RATES_ROWS:
+                    last_err = (f"copy_rates over-return: "
+                                f"{len(rates)} bars > "
+                                f"{_MAX_RATES_ROWS} cap")
+                    rates = None
+                if rates is not None and len(rates) > 0:
+                    frame = self._frame(
+                        rates, expected_symbol=symbol)
+                    self._check_bar_identity(
+                        _feed_symbol_expected, offset0)
+                    if len(frame) > n:
+                        frame = frame.tail(n)
+                    if len(frame) == 0:
+                        last_err = \
+                            "all bars corrupt (cleaned empty)"
+                    else:
+                        _emit_progress(
+                            progress, f"warmup_{tf}",
+                            f"copy_rates {label} done "
+                            f"{len(frame)} bars "
+                            f"in {_elapsed:.1f}s")
+                        return frame
+                if (rates is None and last_err is None) or \
+                        (rates is not None and len(rates) == 0):
+                    try:
+                        last_err = mt5.last_error()
+                    except Exception:  # noqa: BLE001
+                        last_err = "last_error() failed"
+                if attempt < retries:
+                    _emit_progress(
+                        progress, f"warmup_{tf}",
+                        f"copy_rates {label} retry_wait "
+                        f"attempt {attempt}/{retries}: "
+                        f"{_safe_text(last_err)}")
+                    time.sleep(min(
+                        0.5 * (2 ** (attempt - 1)), 30.0))
+            raise MT5Unavailable(
+                f"copy_rates_from_pos({_safe_text(symbol)} "
+                f"{_safe_text(tf)}) failed: "
+                f"{_safe_text(last_err)}")
 
-    def bars(self, tf: str, count: int, *, warn_short: bool = True
-             ) -> pd.DataFrame:
+        frames = []
+        for i, (start_pos, n) in enumerate(plan, 1):
+            label = f"chunk {i}/{len(plan)}" \
+                if len(plan) > 1 else "full"
+            try:
+                frame = _fetch_slice(start_pos, n, label)
+            except MT5Unavailable:
+                if frames and start_pos > 0:
+                    # Older slice unavailable but newer bars
+                    # in hand: short history, named below —
+                    # never lose the whole TF to its tail.
+                    break
+                raise
+            frames.append(frame)
+            if len(frame) < n and start_pos > 0:
+                break  # history boundary reached
+        if len(frames) == 1:
+            frame = frames[0]
+        else:
+            frame = pd.concat(frames).sort_index()
+            frame = frame[~frame.index.duplicated(keep="last")]
+        if len(frame) > count:
+            frame = frame.tail(count)
+        if len(frame) < count and warn_short:
+            _log.warning(
+                "MT5 %s %s: terminal returned %d bars, "
+                "requested %d — short history, zone book "
+                "will be thinner than 3 years",
+                symbol, tf, len(frame), count)
+        return frame
+
+    def bars(self, tf: str, count: int, *, warn_short: bool = True,
+             progress=None, chunk_size=None) -> pd.DataFrame:
         """Latest ``count`` closed+forming bars for ``tf`` (UTC index).
 
         Retries with the old bots' backoff (0.5 * 2**(attempt-1)).
@@ -3635,10 +3717,11 @@ class MT5Feed:
                 f"{_safe_repr(_plain_str(_cfg_attr(self.cfg, 'symbol')))}")
         return self.bars_for(
             symbol, tf, count, warn_short=warn_short,
-            _feed_symbol_expected=symbol)
+            _feed_symbol_expected=symbol,
+            progress=progress, chunk_size=chunk_size)
 
-    def bars_range(self, tf: str, start: datetime, end: datetime
-                   ) -> pd.DataFrame:
+    def bars_range(self, tf: str, start: datetime, end: datetime,
+                   progress=None) -> pd.DataFrame:
         """Bars with opens in [``start``, ``end``) via copy_rates_range.
 
         The range fetch ``bars()`` cannot do (it returns the latest
@@ -3659,11 +3742,12 @@ class MT5Feed:
                 f"{_safe_repr(_plain_str(_cfg_attr(self.cfg, 'symbol')))}")
         return self.bars_range_for(
             symbol, tf, start, end,
-            _feed_symbol_expected=symbol)
+            _feed_symbol_expected=symbol, progress=progress)
 
     def bars_range_for(self, symbol: str, tf: str, start: datetime,
                        end: datetime, *,
-                       _feed_symbol_expected=None) -> pd.DataFrame:
+                       _feed_symbol_expected=None,
+                       progress=None) -> pd.DataFrame:
         """``bars_range`` for an arbitrary symbol (the /export_fx
         route: majors + crosses + gold off the owner's terminal).
 
@@ -3721,6 +3805,9 @@ class MT5Feed:
             raise MT5Unavailable(
                 f"symbol_select({_safe_text(symbol)}) failed — the broker does "
                 f"not carry that symbol")
+        _emit_progress(progress, f"warmup_{tf}",
+                       f"copy_rates_range delta {symbol} "
+                       f"{start.isoformat()}..{end.isoformat()}")
         try:
             rates = mt5.copy_rates_range(symbol,
                                          self._tf_const(tf),
@@ -3737,6 +3824,8 @@ class MT5Feed:
         if rates is None or len(rates) == 0:
             naive_start = start.replace(tzinfo=None)
             naive_end = end.replace(tzinfo=None)
+            _emit_progress(progress, f"warmup_{tf}",
+                           "copy_rates_range delta naive retry")
             try:
                 rates = mt5.copy_rates_range(symbol,
                                              self._tf_const(tf),
@@ -4203,7 +4292,7 @@ class MT5Feed:
                     len(frame) < min(20, want))
         return None, False
 
-    def warm_one(self, tf: str) -> pd.DataFrame:
+    def warm_one(self, tf: str, progress=None) -> pd.DataFrame:
         """One TF's warmup bars (closed-only), with the disk cache.
 
         With a cache dir configured: load the cached frame and fetch
@@ -4243,7 +4332,12 @@ class MT5Feed:
             self._persist_offset()
         elif not self._offset_calibrated:
             self._load_persisted_offset()
+        _emit_progress(progress, f"warmup_{tf}",
+                       "cache_load")
         cached = self._load_warmup_cache(tf)
+        _emit_progress(
+            progress, f"warmup_{tf}",
+            f"cache {'hit ' + str(len(cached)) + ' bars' if cached is not None else 'miss'}")
 
         def _cache_servable() -> bool:
             # Fallback cache must re-earn the warm verdict
@@ -4261,9 +4355,39 @@ class MT5Feed:
             return not _fatal
 
         if cached is not None:
+            # No newer CLOSED bar can exist yet (cached last
+            # open + two periods still ahead; MN1 by calendar):
+            # serve the cache with NO native call — a restart
+            # minutes later resumes instantly instead of
+            # re-entering a slow copy_rates_range delta sync.
+            _last = cached.index[-1]
+            if tf == "MN1":
+                _next_closed = _last + pd.DateOffset(months=2)
+            else:
+                _next_closed = _last + pd.Timedelta(
+                    seconds=2 * _TF_PERIOD_S.get(tf, 3600.0))
+            if pd.Timestamp(now) < _next_closed \
+                    and not self._is_shutdown() \
+                    and self._feed_symbol() == symbol0:
+                _err, _fatal = self._warm_verdict(
+                    tf, cached.tail(want), want, now)
+                if not _fatal:
+                    if _err is not None:
+                        self._warm_errors[tf] = _err
+                    else:
+                        self._warm_errors.pop(tf, None)
+                    _emit_progress(
+                        progress, f"warmup_{tf}",
+                        f"cache_hit no new closed bar "
+                        f"({len(cached.tail(want))} bars)")
+                    self._note_tf_ok(tf, cached.tail(want))
+                    return cached.tail(want)
             try:
+                _emit_progress(progress, f"warmup_{tf}",
+                               "delta_fetch")
                 delta = self._closed_only(
-                    self.bars_range(tf, cached.index[-1], now), tf, now)
+                    self.bars_range(tf, cached.index[-1], now,
+                                    progress=progress), tf, now)
                 if delta is not None and len(delta):
                     merged = pd.concat([cached, delta])
                     merged = merged.sort_index()
@@ -4325,14 +4449,27 @@ class MT5Feed:
                     self._warm_errors[tf] = error
                 else:
                     self._warm_errors.pop(tf, None)
-                    self._save_warmup_cache(tf, merged)
+                # Cache non-fatal (short-depth) frames too:
+                # MN1/W1 terminals returning fewer than want
+                # were never banked, so every restart paid
+                # the full slow fetch again.
+                _emit_progress(progress, f"warmup_{tf}",
+                               "cache_save")
+                self._save_warmup_cache(tf, merged)
+                _emit_progress(
+                    progress, f"warmup_{tf}",
+                    f"done {len(merged)} bars (cached+delta)")
                 self._note_tf_ok(tf, merged)
                 return merged
             except Exception:  # noqa: BLE001 - fall back to full fetch
                 _log.debug("warmup cache delta failed for %s", tf,
                            exc_info=True)
         try:
-            frame = self._closed_only(self.bars(tf, want), tf, now)
+            _emit_progress(progress, f"warmup_{tf}",
+                           f"full_fetch {want} bars chunked")
+            frame = self._closed_only(
+                self.bars(tf, want, progress=progress,
+                          chunk_size=_WARM_CHUNK_BARS), tf, now)
         except Exception as exc:  # noqa: BLE001 - one TF, not startup
             # A single TF the terminal cannot serve yet (history
             # still syncing after a cold terminal start:
@@ -4378,7 +4515,10 @@ class MT5Feed:
             _log.warning("MT5 warmup %s degraded: %s", tf, error)
         else:
             self._warm_errors.pop(tf, None)
-            self._save_warmup_cache(tf, frame)
+        _emit_progress(progress, f"warmup_{tf}", "cache_save")
+        self._save_warmup_cache(tf, frame)
+        _emit_progress(progress, f"warmup_{tf}",
+                       f"done {len(frame)} bars (fetched)")
         self._note_tf_ok(tf, frame)
         return frame
 
@@ -4395,7 +4535,8 @@ class MT5Feed:
         return max(timedelta(hours=12),
                    timedelta(minutes=3.0 * float(minutes)))
 
-    def warm_start_all(self, progress=None) -> dict[str, pd.DataFrame]:
+    def warm_start_all(self, progress=None,
+                       stage_progress=None) -> dict[str, pd.DataFrame]:
         """Full CLOSED history per TF (forming bar dropped).
 
         The stack's forward-only cursor is keyed on bar opens: if the
@@ -4420,7 +4561,7 @@ class MT5Feed:
             t0 = _time.perf_counter()
             csv_path, _ = self._warmup_cache_paths(tf)
             had_cache = bool(csv_path and os.path.exists(csv_path))
-            frame = self.warm_one(tf)
+            frame = self.warm_one(tf, progress=stage_progress)
             out[tf] = frame
             if progress is not None:
                 try:

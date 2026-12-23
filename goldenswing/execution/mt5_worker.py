@@ -720,6 +720,13 @@ class _Worker:
                                kwargs_arg or {})
         tracker.set("hello_build",
                     "building feed and executor")
+        if not getattr(feed_cfg, "warmup_cache_dir", None):
+            # Cache ON by default (owner opt-out via env):
+            # hello cfg carried None, so symbol-map/offset
+            # never persisted and restarts refetched warmup.
+            from ..feed.mt5 import default_warmup_cache_dir
+            feed_cfg.warmup_cache_dir = \
+                default_warmup_cache_dir()
         self.feed = MT5Feed(feed_cfg, mt5_module=mt5)
         # Same sanitizers as the parent proxy (order4 audit):
         # int() raised on junk hello values (dead hello, no
@@ -1007,6 +1014,15 @@ class _Worker:
                         call_args["progress"] = _warm_progress
                     else:
                         call_args.pop("progress", None)
+                    # Stage-level progress (warmup_<TF> substeps)
+                    # rides the tracker -> stage file -> heartbeat
+                    # process, so copy_rates chunks reset the
+                    # parent stall detector even GIL-blocked.
+                    if _accepts(fn, "stage_progress"):
+                        call_args["stage_progress"] = \
+                            tracker.callback
+                    else:
+                        call_args.pop("stage_progress", None)
                 elif method in ("feed.connect",
                                 "executor.connect"):
                     tracker.add_secret(call_args.get("password"))
@@ -1021,7 +1037,10 @@ class _Worker:
                 elif method == "feed.warm_one":
                     tf = call_args.get("tf")
                     if isinstance(tf, str) and tf:
-                        tracker.set(f"warmup:{tf}")
+                        tracker.set(f"warmup_{tf}", "start")
+                    call_args.pop("progress", None)
+                    if _accepts(fn, "progress"):
+                        call_args["progress"] = tracker.callback
                 return fn(**call_args)
         raise RuntimeError(f"unknown worker method {method!r}")
 

@@ -29,6 +29,7 @@ gs-core/target/
 # autostart log, trained forecast, reports) — never source, and
 # creating one mid-run must not flip provenance dirty_tree.
 data/news_cache.json
+data/warmup_cache/
 data/autostart.log
 data/forecast_trained_v1.joblib
 data/reports/
