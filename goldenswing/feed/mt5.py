@@ -871,10 +871,21 @@ def _respelled_key(keys, canonical) -> object:
 
 
 def _respelled_scan(keys, canonical, folded):
+    # Canonical spellings themselves, folded (battery84):
+    # margin_free is honest telemetry beside a tick, but
+    # marginFr33 beside the canonical account margin_free
+    # is a leet twin of the canonical field — the honest
+    # exemption below must never swallow a key that folds
+    # onto a canonical name itself.
+    canonical_folded = set()
+    for _name in canonical:
+        canonical_folded |= _key_variants(_name)
     for key in keys:
         if type(key) is str and key in canonical:
             continue
         variants = _key_variants(key)
+        if variants & canonical_folded:
+            return key
         # Honest telemetry names survive (feed12a): session_*
         # statistics, pin_bar and token_count are not a
         # session credential, a PIN or a token.

@@ -166,6 +166,12 @@ def test_poller_second_poll_answers_mt5_status(tmp_path, monkeypatch):
     sender = FakeSender()
     runner = _runner(tmp_path, feed=feed, executor=FakeExecutor())
     runner.senders = [sender]
+    # Delivery, not the ack, is under test (battery84): the
+    # ack-then-deliver worker joins only ACK_AFTER_S (0.25s),
+    # so under battery load the reply lands after the poll
+    # returns and sender.texts reads empty.  Raise the join
+    # window to its cap so the poll returns after delivery.
+    runner._command_ack_after_s = 5.0
     runner._tg_synced = True  # skip the drain phase
     runner._tg_offset = 10
 
