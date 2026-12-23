@@ -108,9 +108,13 @@ def test_auth_failure_classified_no_retry_burn():
     ok, msg = MT5Feed(_feed_cfg(), mt5_module=fake).connect()
     assert not ok
     assert time.monotonic() - t0 < 5
-    assert fake.initialize_calls == 1, fake.initialize_calls
+    # attach probe -> credential login -> attach fallback,
+    # each once: no retry burn of the same credentials.
+    assert fake.initialize_calls == 3, fake.initialize_calls
     assert "authorization failed" in msg
-    assert "credentials" in msg and "Not retrying" in msg
+    assert "credentials" in msg
+    assert "Not retrying the same credentials" in msg
+    assert "attach fallback also failed" in msg
     assert SECRET not in msg
 
 

@@ -1812,15 +1812,38 @@ class MT5Feed:
         budget_exhausted = False
         _fatal_connect = False
         _ipc_failures = 0
-        for attempt in range(attempts):
+        # Attach-first / auth-fallback (live 2026-12-22: creds
+        # off, terminal already logged in, engine FAILED on
+        # -6 instead of attaching).  With configured creds:
+        # first probe attach — if the terminal is already on
+        # the configured login+server, no credential login is
+        # needed at all.  If the probe doesn't match, log in
+        # with creds; if THAT is rejected (-6), fall back to
+        # attach and warn plainly if the terminal account
+        # differs.  Only fail when attach also fails, with
+        # both diagnoses named.
+        _mode = "attach_probe" if _login is not None else "attach"
+        _auth_err = ""
+        _attach_note = ""
+        # Multiple terminal instances: bare initialize() may
+        # attach the wrong one (portable installs each have
+        # their own IPC).  Attach modes walk bare + every
+        # installed candidate, matching server/account,
+        # before giving up; a pinned terminal_path is the
+        # only candidate.
+        _attach_paths = [terminal_path] if terminal_path else \
+            [None] + list(_candidates)
+        _path_idx = 0
+        _cur_path = _attach_paths[0]
+        for attempt in range(attempts + 2 + 2 * len(_attach_paths)):
             if attempt and time.monotonic() >= deadline:
                 budget_exhausted = True
                 break
-            made = attempt + 1
+            made = min(attempt + 1, attempts)
             kwargs: dict = {}
-            if terminal_path:
-                kwargs["path"] = terminal_path
-            if _login is not None:
+            if _cur_path:
+                kwargs["path"] = _cur_path
+            if _mode == "login":
                 kwargs.update(login=_login,
                               password=_cfg_password,
                               server=_server)
@@ -1828,9 +1851,12 @@ class MT5Feed:
             _emit_progress(
                 progress, stage,
                 f"attempt {made}/{attempts}: initialize"
-                + (" with login" if _login is not None
-                   else " (attach to logged-in terminal)")
-                + f"; terminal={terminal_path or 'bare initialize()'}"
+                + (" with login" if _mode == "login"
+                   else " (attach to logged-in terminal"
+                        + ("; credentials rejected, falling back"
+                           if _mode == "attach_fallback" else "")
+                        + ")")
+                + f"; terminal={_cur_path or 'bare initialize()'}"
                 + f"; budget {budget:g}s, "
                 f"{max(0.0, deadline - time.monotonic()):.1f}s left")
             try:
@@ -1845,6 +1871,118 @@ class MT5Feed:
                         "checking terminal connection")
                     info = mt5.terminal_info()
                     if info is not None and _connected(info):
+                        if _mode in ("attach_probe",
+                                     "attach_fallback"):
+                            try:
+                                _acct = mt5.account_info()
+                            except Exception:  # noqa: BLE001
+                                _acct = None
+                            _a_login = _exact_int(
+                                _attr(_acct, "login"))
+                            _a_server = _plain_str(
+                                _attr(_acct, "server"))
+                            _a_server = _a_server.strip() \
+                                if _a_server and _a_server.strip() \
+                                else None
+                            if _mode == "attach_probe" and not (
+                                    _a_login == _login and (
+                                        not _server
+                                        or _a_server == _server)):
+                                # Wrong instance / another
+                                # account: try the next
+                                # installed terminal, else
+                                # credential login is intended.
+                                try:
+                                    mt5.shutdown()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                if _path_idx + 1 < len(
+                                        _attach_paths):
+                                    _path_idx += 1
+                                    _cur_path = _attach_paths[
+                                        _path_idx]
+                                    _emit_progress(
+                                        progress, "terminal_discover",
+                                        "attach probe matched "
+                                        "another account/server; "
+                                        f"trying terminal "
+                                        f"{_cur_path}")
+                                    continue
+                                _mode = "login"
+                                _cur_path = terminal_path
+                                continue
+                            if _mode == "attach_fallback":
+                                if (_server and _a_server
+                                        and _a_server != _server
+                                        and _path_idx + 1 < len(
+                                            _attach_paths)):
+                                    # Wrong instance: another
+                                    # installed terminal may be
+                                    # the configured server.
+                                    try:
+                                        mt5.shutdown()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                    _path_idx += 1
+                                    _cur_path = _attach_paths[
+                                        _path_idx]
+                                    _emit_progress(
+                                        progress, "terminal_discover",
+                                        "attach fallback on "
+                                        f"{_a_server}, configured "
+                                        f"{_server}; trying "
+                                        f"terminal {_cur_path}")
+                                    continue
+                                if _acct is None or not (
+                                        _a_login and 0 < _a_login
+                                        <= 999_999_999_999):
+                                    if _path_idx + 1 < len(
+                                            _attach_paths):
+                                        try:
+                                            mt5.shutdown()
+                                        except Exception:  # noqa: BLE001
+                                            pass
+                                        _path_idx += 1
+                                        _cur_path = _attach_paths[
+                                            _path_idx]
+                                        continue
+                                    last_err = (
+                                        f"{_auth_err} | attach "
+                                        "fallback also failed: "
+                                        "terminal has no logged-in "
+                                        "account (account_info "
+                                        "absent/invalid)")
+                                    _fatal_connect = True
+                                    break
+                                _diffs = []
+                                if _a_login != _login:
+                                    _diffs.append(
+                                        f"login {_a_login} "
+                                        f"(configured {_login})")
+                                if _server and _a_server != _server:
+                                    _diffs.append(
+                                        f"server "
+                                        f"{_safe_repr(_a_server)} "
+                                        f"(configured "
+                                        f"{_safe_repr(_server)})")
+                                _attach_note = (
+                                    "configured credentials "
+                                    "rejected; attached to the "
+                                    "terminal's logged-in account"
+                                    + (" — WARNING differs: "
+                                       + ", ".join(_diffs)
+                                       if _diffs else
+                                       f" login {_a_login}"))
+                                _emit_progress(
+                                    progress, "attach_fallback",
+                                    _attach_note)
+                            elif _mode == "attach_probe":
+                                _attach_note = (
+                                    "attached to terminal already "
+                                    f"logged in as {_a_login}"
+                                    + (f" on {_a_server}"
+                                       if _a_server else "")
+                                    + "; credential login skipped")
                         stage = "symbol_resolve"
                         _emit_progress(
                             progress, stage,
@@ -1864,6 +2002,13 @@ class MT5Feed:
                                 f"attempt {made}/{attempts}: "
                                 "verifying account/server identity")
                             ident_err = self._verify_identity(mt5)
+                            if _mode == "attach_fallback" and (
+                                    "identity mismatch"
+                                    in ident_err):
+                                # Creds rejected; terminal
+                                # account is the session, warned
+                                # plainly in _attach_note.
+                                ident_err = ""
                             if not ident_err and (
                                     (_cfg_attr(self.cfg,
                                                "symbol_explicit")
@@ -1890,7 +2035,9 @@ class MT5Feed:
                                 self._connect_failed = False
                                 self._calibrate_utc_offset()
                                 done_msg = _safe_text(
-                                    msg, secrets=(_cfg_password,))
+                                    msg + (f" ({_attach_note})"
+                                           if _attach_note else ""),
+                                    secrets=(_cfg_password,))
                                 _emit_progress(
                                     progress, "done", done_msg)
                                 return True, done_msg
@@ -1918,6 +2065,7 @@ class MT5Feed:
                     _code = _err[0] if isinstance(
                         _err, (tuple, list)) and _err else None
                     _msg_l = str(_err).lower()
+                    _next_mode = None
                     if _code == -6 or "authorization failed" \
                             in _msg_l:
                         last_err += (
@@ -1925,25 +2073,89 @@ class MT5Feed:
                             "configured login/password/server "
                             "were rejected (credentials off or "
                             "wrong for this terminal account). "
-                            "Fix the credentials, or clear them "
-                            "to attach to the terminal's "
-                            "logged-in account. Not retrying: "
-                            "the same credentials will fail "
-                            "the same way.")
-                        _fatal_connect = True
+                            "Not retrying the same credentials.")
+                        if _mode == "login":
+                            _auth_err = last_err
+                            _next_mode = "attach_fallback"
+                        elif _mode == "attach_probe":
+                            _next_mode = "login"
+                        elif _mode == "attach_fallback":
+                            last_err = (
+                                f"{_auth_err} | attach fallback "
+                                f"also failed: {last_err} — "
+                                "terminal session not attachable; "
+                                "fix credentials or log the "
+                                "terminal in")
+                            _fatal_connect = True
+                        else:
+                            _fatal_connect = True
                     elif _code == -10004 or "no ipc" in _msg_l:
                         _ipc_failures += 1
                         last_err += (
                             " — No IPC: no MT5 terminal is "
                             "answering (terminal not running, "
                             f"or wrong terminal_path="
-                            f"{terminal_path or 'unset'}; "
+                            f"{_cur_path or terminal_path or 'unset'}; "
                             f"installed candidates: "
                             f"{_cand_text}). Start the "
                             "terminal or set terminal_path "
                             "to its terminal64.exe.")
-                        if _ipc_failures >= 2:
+                        if _mode == "attach_probe":
+                            _next_mode = "login"
+                        elif _mode == "attach_fallback":
+                            last_err = (
+                                f"{_auth_err} | attach fallback "
+                                f"also failed: {last_err}")
                             _fatal_connect = True
+                        elif _ipc_failures >= 2:
+                            _fatal_connect = True
+                    elif _mode == "attach_probe":
+                        _next_mode = "login"
+                    elif _mode == "attach_fallback":
+                        last_err = (
+                            f"{_auth_err} | attach fallback "
+                            f"also failed: {last_err}")
+                        _fatal_connect = True
+                    if _mode == "attach_fallback" \
+                            and _fatal_connect \
+                            and _path_idx + 1 < len(_attach_paths):
+                        try:
+                            mt5.shutdown()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        _fatal_connect = False
+                        _path_idx += 1
+                        _cur_path = _attach_paths[_path_idx]
+                        _emit_progress(
+                            progress, "terminal_discover",
+                            f"attach fallback failed; trying "
+                            f"terminal {_cur_path}")
+                        continue
+                    if _next_mode:
+                        try:
+                            mt5.shutdown()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if _mode == "attach_probe" and \
+                                _path_idx + 1 < len(_attach_paths):
+                            _path_idx += 1
+                            _cur_path = _attach_paths[_path_idx]
+                            _emit_progress(
+                                progress, "terminal_discover",
+                                f"attach probe failed; trying "
+                                f"terminal {_cur_path}")
+                            continue
+                        _mode = _next_mode
+                        if _mode == "attach_fallback":
+                            _path_idx = 0
+                            _cur_path = _attach_paths[0]
+                        elif _mode == "login":
+                            _cur_path = terminal_path
+                        _emit_progress(
+                            progress, "initialize",
+                            f"switching to {_mode}: "
+                            f"{_safe_text(last_err, secrets=(_cfg_password,))}")
+                        continue
             except Exception as exc:  # noqa: BLE001 - retry, named
                 # Broker error text is untrusted (feed9a):
                 # it echoed the configured password/token
@@ -1951,6 +2163,17 @@ class MT5Feed:
                 last_err = ("connect attempt raised: "
                             + _safe_text(
                                 exc, secrets=(_cfg_password,)))
+                if _mode == "attach_probe":
+                    _mode = "login"
+                    try:
+                        mt5.shutdown()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+                if _mode == "attach_fallback":
+                    last_err = (f"{_auth_err} | attach fallback "
+                                f"also failed: {last_err}")
+                    _fatal_connect = True
             if _fatal_connect:
                 break
             try:
@@ -1995,7 +2218,7 @@ class MT5Feed:
             f"MT5 connect failed after {attempts_text} "
             f"at stage {stage} ({budget_text}): "
             f"{last_err} | {diag}",
-            secrets=(_cfg_password,), limit=600)
+            secrets=(_cfg_password,), limit=1400)
         _emit_progress(progress, "failed", final)
         return False, final
 
@@ -2096,6 +2319,21 @@ class MT5Feed:
             acct = f"account_info failed: {_safe_text(exc)}"
         _diag_symbol = _plain_str(_cfg_attr(self.cfg, "symbol")) \
             or "?"
+        if _cfg_attr(self.cfg, "symbol_explicit") is not True:
+            # Pre-connect diagnostics must name the resolved
+            # candidate (Exness XAUUSDm), not the requested
+            # XAUUSD the broker does not list.
+            _diag_server = self._connect_server(mt5)
+            _learned = self._learned_symbol(
+                _diag_server, _diag_symbol)
+            if _learned:
+                _diag_symbol = _learned
+            elif _diag_server:
+                for _frag, _profile in _BROKER_PROFILES:
+                    if _frag in _diag_server.casefold() \
+                            and _profile:
+                        _diag_symbol = _profile[0]
+                        break
         try:
             si = mt5.symbol_info(_diag_symbol)
             sym = (f"symbol {_safe_text(_diag_symbol)} visible="
