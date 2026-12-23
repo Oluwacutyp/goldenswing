@@ -115,7 +115,10 @@ def _has_tz_clock(index) -> bool:
         if off:
             digits = off[1:].replace(":", "")
             oh, om = int(digits[:2]), int(digits[2:])
-            if om > 59 or oh * 60 + om > 14 * 60:
+            # Real civil offsets only: -12h..+14h (feed13b).
+            total = oh * 60 + om
+            if om > 59 or total > (14 * 60 if off[0] == "+"
+                                   else 12 * 60):
                 return False
     return True
 
@@ -181,13 +184,27 @@ _CONFUSABLES = str.maketrans({
     "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
     "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
-    "\u0131": "i", "\u00f8": "o", "\u0142": "l",
-    "\u0585": "o", "\u0251": "a", "\u0261": "g",
+    # Armenian / Cherokee / Canadian / IPA twins (feed13b).
+    "\u0561": "a", "\u0562": "b", "\u0581": "c", "\u0564": "d",
+    "\u0565": "e", "\u0563": "g", "\u0570": "h", "\u056b": "i",
+    "\u056f": "k", "\u056c": "l", "\u0574": "m", "\u0576": "n",
+    "\u0585": "o", "\u057a": "p", "\u0580": "r", "\u057d": "s",
+    "\u057f": "t", "\u0578": "u", "\u057e": "v", "\u056d": "x",
+    "\u0575": "y", "\u0566": "z",
+    "\u13aa": "a", "\u13cf": "b", "\u13df": "c", "\u13a0": "d",
+    "\u13a1": "e", "\u13ac": "e", "\u13bb": "h", "\u13a5": "i", "\u13e6": "k",
+    "\u13de": "l", "\u13b7": "m", "\u13c1": "n", "\u13be": "o",
+    "\u13e2": "p", "\u13d2": "r", "\u13cd": "s", "\u13d6": "t",
+    "\u13a4": "u", "\u13a9": "y",
+    "\u140a": "a", "\u1401": "e", "\u1403": "i", "\u1405": "o",
+    "\u0251": "a", "\u025b": "e", "\u0259": "e", "\u026a": "i",
+    "\u0131": "i", "\u0254": "o", "\u00f8": "o", "\u0275": "o",
+    "\u028a": "u", "\u0283": "s", "\u0292": "z", "\u0261": "g",
+    "\u0142": "l", "\u014b": "n", "\u028b": "v", "\u028c": "v",
     # Small-capital twins ("ᴏᴘᴇɴ", data11a).
     "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
     "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
-    "\u0262": "g", "\u029c": "h", "\u026a": "i",
-    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u0262": "g", "\u029c": "h", "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
     "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
     "\u1d18": "p", "\u0280": "r", "\ua731": "s",
     "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
@@ -241,8 +258,9 @@ def _fold_header(name) -> str:
                      if unicodedata.category(c)
                      not in ("Cf", "Cc", "Cs", "Mn", "Me")
                      and not unicodedata.combining(c))
-    folded = folded.strip().casefold().translate(
-        _CONFUSABLES).translate(_LEET).replace("i", "l")
+    folded = folded.strip().translate(_CONFUSABLES).casefold(
+        ).translate(_CONFUSABLES).translate(
+        _LEET).replace("i", "l")
     # Separator/quote/bracket dressing is one identity
     # ("o.p.e.n", "'open'", "[open]" beside "open", data10a).
     folded = re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", folded)

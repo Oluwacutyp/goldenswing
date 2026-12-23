@@ -48,6 +48,31 @@ from pathlib import Path
 
 import pandas as pd
 
+from ._dissent import (
+    CONFUSABLE13 as _CONFUSABLE13,
+)
+from ._dissent import (
+    fold_key_text as _fold_key_text13,
+)
+from ._dissent import (
+    honest_norm as _honest_norm13,
+)
+from ._dissent import (
+    key_norm_variants as _key_norm_variants13,
+)
+from ._dissent import (
+    nested_dissent as _nested_dissent13,
+)
+from ._dissent import (
+    phrase_dissent as _phrase_dissent13,
+)
+from ._dissent import (
+    redact_encoded_dress as _redact_encoded13,
+)
+from ._dissent import (
+    untag as _untag13,
+)
+
 _log = logging.getLogger(__name__)
 
 _SECRET_TEXT = re.compile(
@@ -64,7 +89,7 @@ _SECRET_TEXT = re.compile(
     # telemetry, pin_bar and token_count survive whole.
     r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|pass|"
     r"passphrase|passcode|private|seed|phrase|2fa|totp|"
-    r"jwt|token(?![_-]count\b)|secret|credentials?|"
+    r"jwt|(?<!fencing[_-])token(?![_-]count\b)|secret|credentials?|"
     r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
     r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
     r"secret[_-]?key|accountkey|"
@@ -74,7 +99,7 @@ _SECRET_TEXT = re.compile(
     r"cookie|otp|pin(?![_-]bar\b)|"
     r"mnemonic|seed[_-]?phrase|verification[_-]?code|"
     r"recovery[_-]?code|authorization|bearer|basic|auth|"
-    r"t[o0]k[e3]n(?![_-]count\b)|p[a@4]ssw[o0]rd|"
+    r"(?<!fencing[_-])t[o0]k[e3]n(?![_-]count\b)|p[a@4]ssw[o0]rd|"
     r"s[e3]cr[e3]t)"
     r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=;]|->|\|)\s*"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
@@ -123,7 +148,8 @@ def _redact(text) -> str:
         if decoded == plain:
             break
         plain = decoded
-    plain = plain.translate(_HOMOGLYPHS)
+    plain = _fold_key_text13(plain.translate(_HOMOGLYPHS))
+    plain = _redact_encoded13(plain)
     return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
 
@@ -272,6 +298,8 @@ _HOMOGLYPHS = str.maketrans({
     "\u03b9": "i", "\u03c5": "u",
 })
 
+_HOMOGLYPHS.update(str.maketrans(_CONFUSABLE13))
+
 _LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
@@ -299,7 +327,7 @@ def _norm_key_plain(plain: str) -> str:
     # Leet/encoded spellings too (feed9b, poll data9b parity):
     # tradeab1e / %63omplete / compl&#101;te / rnid were
     # ignored beside the honest key and the halt served.
-    s = plain
+    s = _untag13(plain)
     for _ in range(3):
         decoded = html.unescape(urllib.parse.unquote(s))
         decoded = re.sub(
@@ -425,7 +453,11 @@ def _respelled_keys(mapping, names) -> bool:
         "lo", "last", "value", "amount", "size", "sym",
         "ccy", "ts", "dt", "time_ms", "timestamp_ms",
         "epoch_ms", "created_at",
-        "updated_at", "token",
+        "updated_at", "complete", "tradeable", "tradable",
+        "forming", "close", "open", "high", "low",
+        "instrument", "granularity", "timeframe", "symbol",
+        "time", "volume", "disconnected", "stale",
+        "halted", "offline", "token",
         "session_id", "password", "api_key", "secret",
         "pin", "otp", "cookie", "authorization",
         "credential", "private_key", "seed_phrase",
@@ -434,7 +466,16 @@ def _respelled_keys(mapping, names) -> bool:
                 for affix in ("usd", "xauusd", "gold")}
     _normed |= {_n + affix for _n in list(_normed)
                 for affix in ("usd", "xauusd")}
-    for k in mapping:
+    for k, _v in mapping.items():
+        # Nested/container/phrase dissent in an extra value
+        # (feed13a audit): {"meta": {"complete": false}} /
+        # {"notes": {"feed disconnected"}} beside the honest
+        # claim was dropped and the print served.
+        if not (isinstance(k, str)
+                and str.__str__(k) in names) \
+                and (_nested_dissent13(_v, _norm_key)
+                     or _phrase_dissent13(_v)):
+            return True
         _was_bytes = isinstance(k, (bytes, bytearray))
         if _was_bytes:
             # Bytes-labelled claim (feed9b): b"tradeable" beside
@@ -446,16 +487,15 @@ def _respelled_keys(mapping, names) -> bool:
                 continue
         if isinstance(k, str) and (
                 _was_bytes or str.__str__(k) not in names):
-            _nk = _norm_key(k)
-            # Honest telemetry survives (feed12a):
-            # session_* / pin_bar / token_count.
-            if _nk in ("pinbar", "tokencount") or (
-                    _nk.startswith("session") and _nk not in (
-                        "sessionid", "sessiontoken",
-                        "sessionkey", "sessionsecret",
-                        "sessioncookie", "sessionauth")):
+            _variants = _key_norm_variants13(k, _norm_key)
+            # Honest telemetry survives (feed12a/13a):
+            # session_* / pin_bar / token_count /
+            # fencing_token / margin_* / currency_*.
+            if any(_honest_norm13(_v) for _v in _variants) \
+                    and all(_honest_norm13(_v)
+                            for _v in _variants & _normed):
                 continue
-            if _nk in _normed:
+            if _variants & _normed:
                 return True
     return False
 
@@ -1005,10 +1045,19 @@ def _get(path: str, params: dict, timeout: float = 15.0) -> dict:
                 # a halted/foreign first print be overwritten
                 # by a healthy second in the same payload.
                 obj = {}
+                _seen_norms = set()
                 for _k, _v in pairs:
-                    if _k in obj:
+                    # Respelled duplicate (feed13a audit):
+                    # complete=false beside compl<arm-e>te=true
+                    # (or rot13/encoded dress) is two truths
+                    # in one payload, never last-wins.
+                    _variants = _key_norm_variants13(
+                        _k, _norm_key)
+                    if _k in obj or (
+                            _variants & _seen_norms):
                         raise ValueError(
                             f"duplicate JSON key {_k!r}")
+                    _seen_norms |= _variants
                     obj[_k] = _v
                 return obj
             payload = json.loads(

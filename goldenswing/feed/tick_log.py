@@ -58,6 +58,25 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Iterable
 
+from ._dissent import (
+    CONFUSABLE13 as _CONFUSABLE13,
+)
+from ._dissent import (
+    key_norm_variants as _key_norm_variants13,
+)
+from ._dissent import (
+    nested_dissent as _nested_dissent13,
+)
+from ._dissent import (
+    phrase_dissent as _phrase_dissent13,
+)
+from ._dissent import (
+    snapshot_tz as _snapshot_tz13,
+)
+from ._dissent import (
+    untag as _untag13,
+)
+
 _log = logging.getLogger(__name__)
 
 # The live engine runs on a Windows MT5 box, where these flags
@@ -162,6 +181,8 @@ _HOMOGLYPHS = str.maketrans({
 })
 
 
+_HOMOGLYPHS.update(str.maketrans(_CONFUSABLE13))
+
 _LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
@@ -178,7 +199,7 @@ def _norm_name(name) -> str:
     a second claim about one field, never an ignorable
     extra beside the honest name."""
     plain = str.__str__(name) if isinstance(name, str) else str(name)
-    s = plain
+    s = _untag13(plain)
     for _ in range(8):  # quadruple-encoded claims too (feed9c)
         decoded = html.unescape(urllib.parse.unquote(s))
         decoded = re.sub(
@@ -248,7 +269,11 @@ _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS) | frozense
         "passphrase", "mnemonic", "bearer", "jwt",
         "bid_usd", "usd_bid", "ask_usd", "usd_ask",
         "xauusd_bid", "gold_bid", "price_usd",
-        "usd_price", "close_usd", "usd_close"))
+        "usd_price", "close_usd", "usd_close",
+        "complete", "tradeable", "tradable", "forming",
+        "close", "open", "high", "low", "instrument",
+        "granularity", "timeframe", "disconnected",
+        "stale", "halted", "offline"))
 #: Row bound (data8b) for normalize_tick_frame.
 _MAX_NORMALIZE_ROWS = 20_000_000
 
@@ -406,20 +431,13 @@ def _tick_ts_key(ts, ts_txt: str):
             # fields (feed6r-c): a lying subclass's
             # astimezone/year re-stamped the tick, and NaT's
             # underlying year 1 fails the year bound below.
-            tz = datetime.tzinfo.__get__(ts)
-            if isinstance(tz, timezone):
-                offset = timezone.utcoffset(tz, None)
-                tz = timezone(offset) if offset is not None \
-                    else None
-            dt = datetime(
-                datetime.year.__get__(ts),
-                datetime.month.__get__(ts),
-                datetime.day.__get__(ts),
-                datetime.hour.__get__(ts),
-                datetime.minute.__get__(ts),
-                datetime.second.__get__(ts),
-                datetime.microsecond.__get__(ts),
-                tzinfo=tz, fold=datetime.fold.__get__(ts))
+            # Evil tzinfo (feed13a audit): flipping /
+            # fabricated (+15:00, sub-minute) / raising
+            # utcoffset minted an invented instant; the
+            # offset is snapshotted and validated whole.
+            dt = _snapshot_tz13(ts)
+            if dt is None:
+                return None
         elif isinstance(ts, date):
             return None
         else:
@@ -1287,8 +1305,14 @@ class TickLogger:
             for key_name in dict.keys(tick):
                 if isinstance(key_name, str):
                     plain = _plain_str(key_name)
-                    if plain not in _KNOWN_TICK_KEYS and \
-                            _norm_name(plain) in _KNOWN_TICK_NORM:
+                    if plain not in _KNOWN_TICK_KEYS and (
+                            _key_norm_variants13(
+                                plain, _norm_name)
+                            & _KNOWN_TICK_NORM
+                            or _nested_dissent13(
+                                tick[key_name], _norm_name)
+                            or _phrase_dissent13(
+                                tick[key_name])):
                         self.dropped_corrupt += 1
                         return False
             ts = tick.get("time")
@@ -2008,8 +2032,18 @@ def normalize_tick_frame(df, symbol: str = ""):
                 return empty
         if isinstance(col_name, str):
             plain = _plain_str(col_name)
-            if plain not in _KNOWN_TICK_KEYS and \
-                    _norm_name(plain) in _KNOWN_TICK_NORM:
+            if plain not in _KNOWN_TICK_KEYS and (
+                    _key_norm_variants13(plain, _norm_name)
+                    & _KNOWN_TICK_NORM
+                    or any(_phrase_dissent13(_cell)
+                           or (not isinstance(
+                               _cell, (int, float))
+                               and _nested_dissent13(
+                                   _cell, _norm_name))
+                           for _cell in list(
+                               df.iloc[:, list(
+                                   df.columns).index(
+                                       col_name)])[:200])):
                 _log.warning(
                     "normalize_tick_frame: respelled column "
                     "— empty export")

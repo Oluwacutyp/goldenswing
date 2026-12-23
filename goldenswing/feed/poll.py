@@ -29,6 +29,31 @@ from fractions import Fraction
 
 import pandas as pd
 
+from ._dissent import (
+    CONFUSABLE13 as _CONFUSABLE13,
+)
+from ._dissent import (
+    fold_key_text as _fold_key_text13,
+)
+from ._dissent import (
+    honest_norm as _honest_norm13,
+)
+from ._dissent import (
+    key_norm_variants as _key_norm_variants13,
+)
+from ._dissent import (
+    nested_dissent as _nested_dissent13,
+)
+from ._dissent import (
+    phrase_dissent as _phrase_dissent13,
+)
+from ._dissent import (
+    redact_encoded_dress as _redact_encoded13,
+)
+from ._dissent import (
+    untag as _untag13,
+)
+
 _log = logging.getLogger(__name__)
 
 _SECRET_TEXT = re.compile(
@@ -45,7 +70,7 @@ _SECRET_TEXT = re.compile(
     # telemetry, pin_bar and token_count survive whole.
     r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|pass|"
     r"passphrase|passcode|private|seed|phrase|2fa|totp|"
-    r"jwt|token(?![_-]count\b)|secret|credentials?|"
+    r"jwt|(?<!fencing[_-])token(?![_-]count\b)|secret|credentials?|"
     r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
     r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
     r"secret[_-]?key|accountkey|"
@@ -55,7 +80,7 @@ _SECRET_TEXT = re.compile(
     r"cookie|otp|pin(?![_-]bar\b)|"
     r"mnemonic|seed[_-]?phrase|verification[_-]?code|"
     r"recovery[_-]?code|authorization|bearer|basic|auth|"
-    r"t[o0]k[e3]n(?![_-]count\b)|p[a@4]ssw[o0]rd|"
+    r"(?<!fencing[_-])t[o0]k[e3]n(?![_-]count\b)|p[a@4]ssw[o0]rd|"
     r"s[e3]cr[e3]t)"
     r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=;]|->|\|)\s*"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
@@ -104,7 +129,8 @@ def _redact(text) -> str:
         if decoded == plain:
             break
         plain = decoded
-    plain = plain.translate(_HOMOGLYPHS)
+    plain = _fold_key_text13(plain.translate(_HOMOGLYPHS))
+    plain = _redact_encoded13(plain)
     return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
 
@@ -132,6 +158,8 @@ _HOMOGLYPHS = str.maketrans({
 })
 
 
+_HOMOGLYPHS.update(str.maketrans(_CONFUSABLE13))
+
 _LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
@@ -148,7 +176,7 @@ def _norm_name(name) -> str:
     a second claim about one field, never an ignorable
     extra beside the honest name."""
     plain = str.__str__(name) if isinstance(name, str) else str(name)
-    s = plain
+    s = _untag13(plain)
     for _ in range(3):
         decoded = html.unescape(urllib.parse.unquote(s))
         decoded = re.sub(
@@ -635,7 +663,10 @@ def normalize_bars(raw: pd.DataFrame,
         "api_key", "secret", "pin", "otp", "cookie",
         "authorization", "credential", "private_key",
         "seed_phrase", "passphrase", "mnemonic",
-        "bearer", "jwt")}
+        "bearer", "jwt", "complete", "tradeable",
+        "tradable", "forming", "instrument", "granularity",
+        "timeframe", "time", "disconnected", "stale",
+        "halted", "offline")}
     _synonym_norms |= {affix + _n
                        for _n in list(_synonym_norms)
                        for affix in ("usd", "xauusd", "gold")}
@@ -656,6 +687,8 @@ def normalize_bars(raw: pd.DataFrame,
     _secret_norms |= {_n + affix
                       for _n in list(_secret_norms)
                       for affix in ("usd", "xauusd")}
+    _canonical_norms = {_norm_name(_c) for _c in (
+        "open", "high", "low", "close", "volume")}
     _drop_pos = []
     for _pos, _c in enumerate(labels):
         _plain_c = _c
@@ -664,8 +697,30 @@ def normalize_bars(raw: pd.DataFrame,
                 _plain_c = bytes(_c).decode("utf-8", "strict")
             except UnicodeDecodeError:
                 continue
-        if isinstance(_plain_c, str) and _norm_name(
-                _plain_c) in _synonym_norms:
+        # Phrase/nested dissent in an extra column's values
+        # (feed13a audit): notes="feed disconnected" beside
+        # honest OHLC was dropped and the bars served.
+        if isinstance(_plain_c, str) and _plain_c not in (
+                "open", "high", "low", "close", "volume",
+                "Adj Close", "Dividends", "Stock Splits"):
+            for _cell in list(df.iloc[:, _pos])[:200]:
+                if _phrase_dissent13(_cell) or (
+                        not isinstance(_cell, (int, float))
+                        and _nested_dissent13(
+                            _cell, _norm_name)):
+                    return empty
+        if isinstance(_plain_c, str) and (
+                _key_norm_variants13(_plain_c, _norm_name)
+                & _synonym_norms
+                or (_plain_c not in (
+                    "open", "high", "low", "close", "volume")
+                    and _key_norm_variants13(
+                        _plain_c, _norm_name)
+                    & _canonical_norms
+                    and not any(
+                        _honest_norm13(_v)
+                        for _v in _key_norm_variants13(
+                            _plain_c, _norm_name)))):
             # drop_forming seam only (battery78): a secret
             # extra column is stripped and the honest bars
             # serve (data9b contract); the poll gate still

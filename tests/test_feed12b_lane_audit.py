@@ -144,11 +144,12 @@ def test_detector_config_duck_cap_junk_fails_closed(cap):
     # over-mutes to a negative score, or crashes the detector.
     assert cfg.route_table.cap_for("trend_up", "breakout") == 59.0
     honest = NS(cap_for=lambda phase, pb: None)
+    # feed13b snapshot shim: behaviour, not identity, rides.
     assert SWING.detector_config(
-        route_table=honest).route_table is honest
+        route_table=honest).route_table.cap_for(
+            "trend_up", "breakout") is None
     table = RouteTable(muted=frozenset({("trend", "breakout")}))
     cfg2 = SWING.detector_config(route_table=table)
-    assert cfg2.route_table is table
     assert cfg2.route_table.cap_for("trend_up", "breakout") == 59.0
     assert cfg2.route_table.cap_for("expansion_up",
                                     "sweep_reversal") is None

@@ -18,6 +18,8 @@ modes.
 """
 from __future__ import annotations
 
+import base64 as _b64
+import codecs as _codecs
 import math
 import re
 import unicodedata
@@ -40,10 +42,57 @@ _SMALL_CAPS = str.maketrans({
     "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+    # Armenian / Cherokee / Canadian / IPA twins (feed13b).
+    "\u0561": "a", "\u0562": "b", "\u0581": "c", "\u0564": "d",
+    "\u0565": "e", "\u0563": "g", "\u0570": "h", "\u056b": "i",
+    "\u056f": "k", "\u056c": "l", "\u0574": "m", "\u0576": "n",
+    "\u0585": "o", "\u057a": "p", "\u0580": "r", "\u057d": "s",
+    "\u057f": "t", "\u0578": "u", "\u057e": "v", "\u056d": "x",
+    "\u0575": "y", "\u0566": "z",
+    "\u13aa": "a", "\u13cf": "b", "\u13df": "c", "\u13a0": "d",
+    "\u13a1": "e", "\u13ac": "e", "\u13bb": "h", "\u13a5": "i", "\u13e6": "k",
+    "\u13de": "l", "\u13b7": "m", "\u13c1": "n", "\u13be": "o",
+    "\u13e2": "p", "\u13d2": "r", "\u13cd": "s", "\u13d6": "t",
+    "\u13a4": "u", "\u13a9": "y",
+    "\u140a": "a", "\u1401": "e", "\u1403": "i", "\u1405": "o",
+    "\u0251": "a", "\u025b": "e", "\u0259": "e", "\u026a": "i",
+    "\u0131": "i", "\u0254": "o", "\u00f8": "o", "\u0275": "o",
+    "\u028a": "u", "\u0283": "s", "\u0292": "z", "\u0261": "g",
+    "\u0142": "l", "\u014b": "n", "\u028b": "v", "\u028c": "v"})
+
 def _fold_secret_text(text: str) -> str:
-    """NFKC + small-caps fold: fullwidth/small-caps secret words
-    (ｔｏｋｅｎ＝, ᴛᴏᴋᴇɴ=) are the same assignment (feed11b)."""
-    return unicodedata.normalize("NFKC", text).translate(_SMALL_CAPS)
+    """NFKD + small-caps/confusable fold, invisible dress
+    stripped: fullwidth/small-caps/accented/Armenian/Cherokee/
+    Canadian/IPA secret words and tag/bidi/zero-width splits
+    are the same assignment (feed11b, feed13b)."""
+    # Invisible tag chars encode ASCII invisibly: decode
+    # them, never strip the letter they carry (feed13b).
+    # A repr-escaped invisible (\\u200b in an error message)
+    # is the same split dress.
+    text = re.sub(r"\\u([0-9a-fA-F]{4})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"\\U([0-9a-fA-F]{8})",
+                  lambda m: chr(int(m.group(1), 16))
+                  if int(m.group(1), 16) < 0x110000
+                  else m.group(0), text)
+    text = "".join(chr(ord(c) - 0xE0000)
+                   if 0xE0020 <= ord(c) <= 0xE007E else c
+                   for c in text)
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(c for c in folded
+                     if unicodedata.category(c)
+                     not in ("Cf", "Cc", "Cs", "Mn", "Me")
+                     and not unicodedata.combining(c))
+    folded = folded.translate(_SMALL_CAPS).translate(_CONFUSABLES)
+    folded = "".join(c.casefold() if ord(c) > 127 else c
+                     for c in folded)
+    return folded.translate(_CONFUSABLES)
 
 
 _SECRET_ASSIGN_RE = re.compile(
@@ -51,6 +100,7 @@ _SECRET_ASSIGN_RE = re.compile(
     r"private[_-]?key|credential|authorization|bearer|basic|"
     r"digest|cookie|session|jwt|private|seed[ _-]?phrase|"
     r"mnemonic|pin|otp|passcode|passphrase|"
+    r"gbxra|frperg|cnffjbeq|cnffpqr|"
     r"t[_.\- ]o[_.\- ]k[_.\- ]e[_.\- ]n)"
     r"\s*(?:[:=]|is)\s*\S+"
     # Compound secret keys (feed12b): refresh_token=/secret_key=/
@@ -58,7 +108,8 @@ _SECRET_ASSIGN_RE = re.compile(
     # whose \b never fires after an underscore.  Honest compounds
     # (token_count=, session_open=/session_bars=, pin_bar=) carry
     # no secret suffix and survive verbatim.
-    r"|\b([A-Za-z][A-Za-z0-9]*(?:[_-](?:token|secret|key|code|"
+    r"|\b(?!(?:fencing_token|currency_code)\s*[:=])"
+    r"([A-Za-z][A-Za-z0-9]*(?:[_-](?:token|secret|key|code|"
     r"id|auth|credential|password|passwd))+)"
     r"\s*(?:[:=]|is)\s*\S+")
 _SECRET_SHAPE_RE = re.compile(
@@ -73,6 +124,34 @@ _SECRET_SHAPE_RE = re.compile(
     r"|(://[^/\s:@]+:)[^/\s@]+(@)")
 
 
+def _encoded_secret_blobs(text: str) -> str:
+    """A base64/base32/hex/rot13 blob decoding to a secret
+    assignment is that assignment in encoded dress (feed13b);
+    an honest encoded measurement (token_count=42) survives."""
+    def _judge(token):
+        cands = []
+        if re.fullmatch(r"[0-9a-fA-F]{16,}", token) \
+                and len(token) % 2 == 0:
+            try:
+                cands.append(bytes.fromhex(token).decode())
+            except (ValueError, UnicodeDecodeError):
+                pass
+        for decoder in (_b64.b64decode, _b64.b32decode):
+            try:
+                raw = token.upper() if decoder is _b64.b32decode \
+                    else token
+                pad = (-len(raw) % (8 if decoder is _b64.b32decode
+                                     else 4))
+                cands.append(decoder(raw + "=" * pad).decode())
+            except Exception:  # noqa: BLE001, S110 - not this dress
+                pass
+        return any(_SECRET_ASSIGN_RE.search(
+            _fold_secret_text(c)) for c in cands)
+    return re.sub(r"[A-Za-z0-9+/=_-]{16,}",
+                  lambda m: "<redacted>" if _judge(m.group(0))
+                  else m.group(0), text)
+
+
 def _safe_repr(v) -> str:
     """Bounded, redacted repr for refusal messages: a forged
     field carrying 'token=...' or 100k chars must not leak or
@@ -81,7 +160,7 @@ def _safe_repr(v) -> str:
         text = repr(v)
     except Exception:  # noqa: BLE001 - refusal path
         text = f"<{type(v).__name__}>"
-    text = _fold_secret_text(text)
+    text = _encoded_secret_blobs(_fold_secret_text(text))
     text = _SECRET_ASSIGN_RE.sub(
         lambda m: (m.group(1) or m.group(2)) + "=<redacted>", text)
     text = _SECRET_SHAPE_RE.sub(
@@ -137,13 +216,58 @@ def _authority_name(v) -> bool:
     of these tiers fabricates authority evidence (feed11b)."""
     if not isinstance(v, str):
         return True
-    text = str.__str__(v)
+    # Homoglyph/accented/invisible dress folds to the claim
+    # (feed13b): Armenian/Cherokee/Canadian/IPA twins, tag and
+    # bidi splits, and plain LIVE case dress are one identity.
+    raw_text = str.__str__(v)
+    text = _fold_secret_text(raw_text).casefold()
     parts = [p.rstrip("0123456789").translate(_LEET)
              for p in text.split("_")]
     squashed = text.replace("_", "").rstrip(
         "0123456789").translate(_LEET)
-    return any(_authority_claim(p) for p in parts) \
-        or _authority_claim(squashed)
+    if any(_authority_claim(p) for p in parts) \
+            or _authority_claim(squashed):
+        return True
+    # Encoded dress (feed13b): rot13/atbash/base64/base32/hex
+    # of live/demo/paper/... is the same tier claim, whole or
+    # per underscore part (yvir_genqvat).  Candidates resolve
+    # only against the authority vocabulary, so honest names
+    # and registry names survive.
+    _raw_parts = raw_text.split("_")
+    for cand in dict.fromkeys(
+            _raw_parts + [raw_text.replace("_", "")] + parts
+            + [squashed]):
+        if not cand or not all(
+                c.isalnum() or c in "_+/=" for c in cand):
+            continue
+        decoded = []
+        if cand.replace("_", "").isalpha():
+            decoded.append(_codecs.decode(cand, "rot_13"))
+            decoded.append(cand.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz",
+                "zyxwvutsrqponmlkjihgfedcba")))
+        raw = cand.replace("_", "")
+        if re.fullmatch(r"[0-9a-f]{4,}", raw) and len(raw) % 2 == 0:
+            try:
+                decoded.append(bytes.fromhex(raw).decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        for decoder, blob in ((_b64.b64decode, cand),
+                              (_b64.b32decode, cand.upper())):
+            try:
+                pad = (-len(blob) % (8 if decoder is _b64.b32decode
+                                     else 4))
+                text_d = decoder(blob + "=" * pad).decode("ascii")
+            except Exception:  # noqa: BLE001, S112 - not this dress
+                continue
+            if text_d.replace("_", "").isalpha():
+                decoded.append(text_d)
+        for hit in decoded:
+            hit = _fold_secret_text(hit)
+            if _authority_claim(hit) or any(
+                    _authority_claim(p) for p in hit.split("_")):
+                return True
+    return False
 
 
 def _cap_below(threshold: float) -> float:
@@ -430,56 +554,56 @@ class ModeConfig:
                              f"callable cap_for, got "
                              f"{_safe_repr(route_table)}")
         if route_table is not None:
-            # Snapshot the callable once: a flipping cap_for
-            # property must not validate as a muting table and
-            # then un-mute at detector time (modes9c).  A stable
-            # callable (bound method / plain attribute) rides
-            # as the original table object.
-            try:
-                again = getattr(route_table, "cap_for", None)
-                # Identity, never lying __eq__: a flipping
-                # property returning eq-True callables read
-                # stable and un-muted later (feed11b).  A bound
-                # method of the table itself is stable dress.
-                stable = again is cap_for or (
-                    getattr(again, "__self__", None) is route_table
-                    and getattr(cap_for, "__self__", None)
-                    is route_table
-                    and getattr(again, "__func__", None)
-                    is getattr(cap_for, "__func__", None))
-            except Exception:  # noqa: BLE001 - junk seam
-                stable = False
-            if stable:
-                # Probe the canonical detector vocabulary: a
-                # stable duck returning junk caps (NaN un-mutes,
-                # 999 mutes nothing, '59' crashes score > cap)
-                # is wrapped in the validating shim; an honest
-                # table rides as the original object (feed12b).
-                try:
-                    junk = any(
-                        _valid_cap(cap_for(phase, pb),
-                                   mode.threshold) is _JUNK_CAP
-                        for phase in ("accumulation", "distribution",
-                                      "consolidation",
-                                      "manipulation", "expansion_up",
-                                      "expansion_down", "trend_up",
-                                      "trend_down", "unknown")
-                        for pb in PLAYBOOKS)
-                except Exception:  # noqa: BLE001 - junk seam
-                    junk = True
-                if not junk:
-                    return DetectorConfig(
-                        emit_floor=35.0,
-                        golden_threshold=mode.threshold,
-                        feature_families=COMBO_A,
-                        route_table=route_table, **P2_FLAGS)
+            # Snapshot the gate decision itself (feed13b): the
+            # callable is read once, then every canonical
+            # (phase, playbook) cap is probed and frozen.  A
+            # cap callable or muted descriptor flipping AFTER
+            # the probe (59 during the gate, None at detector
+            # time) cannot un-mute the measured cell, and a
+            # junk cap (NaN/999/'59') caps below the gate.
+            # The shim, not the caller's table, rides.
             captured = cap_for
             threshold = mode.threshold
+            _phases = ("accumulation", "distribution",
+                       "consolidation", "manipulation",
+                       "expansion_up", "expansion_down",
+                       "trend_up", "trend_down", "unknown")
+            _group = {"expansion_up": "expansion",
+                      "expansion_down": "expansion",
+                      "trend_up": "trend", "trend_down": "trend"}
+            snapshot = {}
+            group_caps = {}
+            for phase in _phases:
+                for pb in PLAYBOOKS:
+                    try:
+                        cap = _valid_cap(captured(phase, pb),
+                                         threshold)
+                    except Exception:  # noqa: BLE001 - fail closed
+                        cap = _JUNK_CAP
+                    cap = _cap_below(threshold) \
+                        if cap is _JUNK_CAP else cap
+                    snapshot[(phase, pb)] = cap
+                    gkey = (_group.get(phase, phase), pb)
+                    prev = group_caps.get(gkey)
+                    if cap is not None and (prev is None
+                                            or cap < prev):
+                        group_caps[gkey] = cap
+                    elif gkey not in group_caps:
+                        group_caps[gkey] = None
 
             class _RouteShim:
                 __slots__ = ()
 
                 def cap_for(self, phase_raw, playbook):
+                    phase = str.__str__(phase_raw) \
+                        if isinstance(phase_raw, str) else phase_raw
+                    pb = str.__str__(playbook) \
+                        if isinstance(playbook, str) else playbook
+                    if (phase, pb) in snapshot:
+                        return snapshot[(phase, pb)]
+                    gkey = (_group.get(phase, phase), pb)
+                    if gkey in group_caps:
+                        return group_caps[gkey]
                     try:
                         cap = _valid_cap(
                             captured(phase_raw, playbook), threshold)

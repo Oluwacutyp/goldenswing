@@ -101,9 +101,15 @@ def test_config_clean_parity_and_route_table_seam():
     with pytest.raises(ValueError):
         SWING.detector_config(route_table="junk")
     table = RouteTable(muted=frozenset({("trend", "breakout")}))
-    assert SWING.detector_config(route_table=table).route_table is table
+    # feed13b: the gate decision is snapshotted into a shim, so
+    # a flipping table cannot un-mute after the probe; routing
+    # behaviour, not object identity, is the contract.
+    routed = SWING.detector_config(route_table=table).route_table
+    assert routed.cap_for("trend_up", "breakout") == 59.0
     duck = NS(cap_for=lambda phase, pb: None)
-    assert SWING.detector_config(route_table=duck).route_table is duck
+    assert SWING.detector_config(
+        route_table=duck).route_table.cap_for(
+            "trend_up", "breakout") is None
 
 
 # ------------------------------------------------------------ simulate

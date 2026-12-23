@@ -81,16 +81,24 @@ _BIDI_CONTROLS = frozenset(
 # no object) than the spelling it imitates, while a leet /
 # separator respelling of a STOP must still stop.
 _CONFUSABLES = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0445": "x",
-    "\u0443": "y", "\u0456": "i", "\u0458": "j",
-    "\u04bb": "h", "\u03b1": "a", "\u03bf": "o",
-    "\u03c1": "p", "\u03b5": "e", "\u0455": "s",
-    "\u0406": "i", "\u0454": "e",
-})
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "х": "x", "у": "y", "і": "i",
+    "ј": "j", "һ": "h", "ѕ": "s", "є": "e",
+    "в": "b", "к": "k", "м": "m", "н": "h",
+    "т": "t", "А": "a", "В": "b", "Е": "e",
+    "І": "i", "Ј": "j", "К": "k", "М": "m",
+    "Н": "h", "О": "o", "Р": "p", "С": "c",
+    "Т": "t", "Х": "x", "Ѕ": "s", "Һ": "h",
+    "Є": "e", "α": "a", "ε": "e", "ι": "i",
+    "κ": "k", "ν": "n", "ο": "o", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x", "Α": "a",
+    "Β": "b", "Ε": "e", "Η": "h", "Ι": "i",
+    "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
+    "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
+    "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
+    "ℓ": "l", "ə": "e",})
 _CONFUSABLE_CHARS = frozenset(
-    "\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456"
-    "\u0458\u04bb\u03b1\u03bf\u03c1\u03b5\u0455\u0406\u0454")
+    chr(k) for k in _CONFUSABLES)  # feed13c: incl. uppercase
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e",
                        "4": "a", "5": "s", "7": "t",
                        "@": "a", "$": "s"})
@@ -175,6 +183,26 @@ def _decoded_texts(text) -> set:
                     cands.append(dec)
             except Exception:  # noqa: BLE001 - not hex
                 dec = ''
+        # Base32/base32hex dress (feed13c): an unpadded
+        # base32 countermand key / phrase value / argv flag
+        # was inert — only base64/hex decoded.  Printable
+        # decodings are conflict/strip evidence, never grants.
+        for _b32 in {cur.strip("-_\"' "), core}:
+            _body = _b32.rstrip("=")
+            if len(_body) >= 8 and len(_body) % 8 in (0, 2, 4, 5, 7):
+                _pad = "=" * (-len(_body) % 8)
+                for _fn, _alpha in (
+                        (base64.b32decode, r"[A-Za-z2-7]+"),
+                        (base64.b32hexdecode, r"[0-9A-Va-v]+")):
+                    if re.fullmatch(_alpha, _body):
+                        try:
+                            dec = _fn(
+                                _body.upper() + _pad).decode(
+                                    "ascii")
+                            if dec.isprintable():
+                                cands.append(dec)
+                        except Exception:  # noqa: BLE001
+                            dec = ''
         for _b64 in {cur.strip("-_\"' "), core}:
             if len(_b64) >= 4 and re.fullmatch(
                     r"[A-Za-z0-9+/=_-]+", _b64) and (
@@ -632,9 +660,20 @@ def _phrase_countermand(text) -> bool:
     candidates = [text]
     if len(text) <= 512:
         candidates.extend(_decoded_texts(text))
+        # feed13c: encoded phrase as a VALUE/token
+        # (GS_NOTE=<base32>) — the whole line never decodes.
+        for _tok in re.findall(
+                r"[A-Za-z0-9+/=_-]{8,}", text) + re.findall(
+                r"[A-Za-z0-9+/]{8,}={0,6}", text):
+            candidates.extend(_decoded_texts(_tok))
     for cand in candidates:
+        folded = unicodedata.normalize("NFKD", cand).translate(
+            _SMALLCAPS).translate(_CONFUSABLES)
+        folded = "".join(
+            ch for ch in folded
+            if unicodedata.category(ch) not in ("Cf", "Mn"))
         plain = re.sub(r"[^a-z0-9]+", " ",
-                       cand.casefold()).strip()
+                       folded.casefold()).strip()
         if _PHRASE_COUNTERMAND_RE.search(plain):
             return True
     return False
@@ -731,9 +770,10 @@ def _norm_env_key(key) -> str | None:
     if key.isascii():
         return key.strip().lower()
     folded = unicodedata.normalize(
-        "NFKC", key).translate(_SMALLCAPS).strip().casefold()
+        "NFKC", key).translate(_SMALLCAPS).translate(
+            _CONFUSABLES).strip().casefold()
     marks = {ord(ch): None for ch in set(folded)
-             if unicodedata.category(ch) == "Cf"}
+             if unicodedata.category(ch) in ("Cf", "Mn")}
     return folded.translate(marks) if marks else folded
 
 

@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import logging
 import math
-import json
 import os
 import re
 import subprocess
@@ -52,6 +51,36 @@ _log = logging.getLogger(__name__)
 
 from ..live.hierarchy import STACK_TFS, TF_MINUTES
 from ..state_io import replace_with_retry
+from ._dissent import (
+    CONFUSABLE13 as _CONFUSABLE13,
+)
+from ._dissent import (
+    decoded_spellings as _decoded_spellings13,
+)
+from ._dissent import (
+    fold_key_text as _fold_key_text13,
+)
+from ._dissent import (
+    honest_norm as _honest_norm13,
+)
+from ._dissent import (
+    nested_dissent as _nested_dissent13,
+)
+from ._dissent import (
+    phrase_dissent as _phrase_dissent13,
+)
+from ._dissent import (
+    redact_encoded_dress as _redact_encoded13,
+)
+from ._dissent import (
+    snapshot_tz as _snapshot_tz13,
+)
+from ._dissent import (
+    strip_invisible as _strip_invisible13,
+)
+from ._dissent import (
+    untag as _untag13,
+)
 
 #: MT5 account trade modes (ACCOUNT_TRADE_MODE_*).
 TRADE_MODE_DEMO = 0
@@ -251,7 +280,7 @@ _SECRET_PATTERNS = (
         # names and survive — session_id/token/pin do not.
         r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
         r"pass|passphrase|passcode|private|seed|phrase|2fa|"
-        r"totp|jwt|token(?![_-]count\b)|secret|credentials?|"
+        r"totp|jwt|(?<!fencing[_-])token(?![_-]count\b)|secret|credentials?|"
         r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
         r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
         r"secret[_-]?key|accountkey|"
@@ -264,7 +293,8 @@ _SECRET_PATTERNS = (
         r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=;]|->|\|)\s*"
         r"(?:\"[^\"]*\"|'[^']*'|\S+)"),
     re.compile(
-        r"(?i)\b(password|passwd|pwd|passphrase|token|secret)"
+        r"(?i)\b(password|passwd|pwd|passphrase|"
+        r"(?<!fencing[_-])token(?![_-]count\b)|secret)"
         r"\s+(?:is\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)"),
     re.compile(r"(?i)\bresponse\s*=\s*\S+"),
     re.compile(r"(?i)\b(?:bearer|basic)[\s:]+\S+"),
@@ -325,6 +355,9 @@ def _safe_text(value, *, secrets=(), limit=240) -> str:
             break
         text = decoded
     text = "".join(_HOMOGLYPHS.get(ch, ch) for ch in text)
+    # Confusable/tag/bidi/accented key dress and encoded
+    # assignments/tails (feed13a audit).
+    text = _redact_encoded13(_fold_key_text13(text))
     for secret in secrets or ():
         plain = _plain_str(secret)
         if not plain or len(plain) < 4:
@@ -465,6 +498,7 @@ _HOMOGLYPHS = {
     # Dotless i (feed12a audit): b<dotless-i>d served.
     "\u0131": "i", "\u017f": "s", "\u2113": "l",
 }
+_HOMOGLYPHS.update(_CONFUSABLE13)
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "8": "b", "@": "a", "$": "s"}
 
@@ -483,7 +517,7 @@ _RESPELLED_ID_CACHE: dict = {}
 _HONEST_TELEMETRY = frozenset(("pinbar", "tokencount"))
 
 
-def _key_variants(key) -> set:
+def _key_variants(key, _depth13=0) -> set:
     """Normalised spellings of one field/column key: NFKC,
     casefold, homoglyph and leet folds (1 reads as i or l),
     separators/zero-width stripped (feed9a audit)."""
@@ -493,11 +527,27 @@ def _key_variants(key) -> set:
     plain = _plain_str(key)
     if plain is None:
         return set()
-    _cache_key = plain if len(plain) <= 128 else None
+    # Invisible-tag/bidi dress and encoded dress (feed13a
+    # audit): b<tag-i>d / b<bidi>id / ovq / Ymlk beside bid
+    # folded onto nothing and served.  Judge every form
+    # the key can wear; recursion is one level (decoded
+    # spellings are plain words).
+    _cache_key = plain if len(plain) <= 128 \
+        and _depth13 == 0 else None
     if _cache_key is not None:
         cached = _KEY_VARIANTS_CACHE.get(_cache_key)
         if cached is not None:
             return set(cached)
+    _pending13 = set()
+    if _depth13 == 0:
+        _forms13 = {plain, _untag13(plain),
+                    _strip_invisible13(plain),
+                    _fold_key_text13(plain)}
+        for _form13 in _forms13:
+            for _dec13 in _decoded_spellings13(_form13):
+                _pending13 |= _key_variants(_dec13, 1)
+        for _form13 in _forms13 - {plain}:
+            _pending13 |= _key_variants(_form13, 1)
     # Encoded spellings (feed10a audit): %62id, %2562id,
     # \u0062id and &#98;id beside bid were ignored twins.
     # Decode bounded rounds before folding; an honest field
@@ -533,6 +583,11 @@ def _key_variants(key) -> set:
             break
         plain = decoded
     norm = unicodedata.normalize("NFKC", plain).casefold()
+    # Accented dress (feed13a audit): b<iacute>d had no
+    # fold in this organ and served beside bid.
+    norm = "".join(
+        ch for ch in unicodedata.normalize("NFKD", norm)
+        if not unicodedata.combining(ch))
     # Squared / negative-squared / regional-indicator
     # letters (feed12a audit): the squared-BID spelling
     # had no fold and served beside bid.
@@ -563,7 +618,7 @@ def _key_variants(key) -> set:
     # folded 1->i/l first, so the strip never saw a digit.
     variants |= {v.strip("0123456789") for v in list(variants)}
     variants.add(norm.strip("0123456789"))
-    out = {v for v in variants if v}
+    out = {v for v in variants if v} | _pending13
     if _cache_key is not None:
         if len(_KEY_VARIANTS_CACHE) >= 4096:
             _KEY_VARIANTS_CACHE.clear()
@@ -784,6 +839,14 @@ def _respelled_key(keys, canonical) -> object:
     # position record is warehoused, logged and exported
     # as an ignorable extra — credential material has no
     # honest place in a feed record, whatever the surface.
+    # Broad dissent vocabulary (feed13a audit): complete /
+    # tradeable / close beside a tick (where none is
+    # canonical) is the same second truth in plain dress.
+    folded |= {
+        "complete", "tradeable", "tradable", "forming",
+        "close", "open", "high", "low", "instrument",
+        "granularity", "timeframe", "disconnected",
+        "stale", "halted", "offline"}
     folded |= {
         "token", "sessionid", "sessiontoken", "password",
         "passwd", "pwd", "passphrase", "passcode",
@@ -816,6 +879,15 @@ def _respelled_scan(keys, canonical, folded):
         # statistics, pin_bar and token_count are not a
         # session credential, a PIN or a token.
         if variants & _HONEST_TELEMETRY:
+            continue
+        # Honest ledger names survive (feed13a audit):
+        # fencing_token / sweep_index / planned_targets /
+        # currency_* / margin_* beside a tick are telemetry,
+        # never a second claim (currency_pair read as a
+        # symbol twin and poisoned the honest print).
+        if any(_honest_norm13(v) for v in variants) and all(
+                _honest_norm13(v)
+                for v in variants & folded):
             continue
         if any(v.startswith("session") and v not in (
                 "sessionid", "sessiontoken", "sessionkey",
@@ -853,12 +925,63 @@ def _obj_keys(obj) -> list:
     return keys
 
 
+def _single_norm13(name) -> str:
+    variants = _key_variants(name)
+    return min(variants) if variants else ""
+
+
 def _respelled_attr(obj, canonical):
     """Respelled twin field on a broker object, else None."""
     if obj is None or isinstance(
             obj, (bool, int, float, str, bytes, list, tuple)):
         return None
-    return _respelled_key(_obj_keys(obj), canonical)
+    if isinstance(obj, dict):
+        twin = _respelled_key(dict.keys(obj), canonical)
+        if twin is not None:
+            return twin
+        for _k, _v in dict.items(obj):
+            if _k not in canonical and (
+                    _phrase_dissent13(_v)
+                    or _nested_dissent13(
+                        _v, _single_norm13)):
+                return "nested-dissent"
+        return None
+    twin = _respelled_key(_obj_keys(obj), canonical)
+    if twin is not None:
+        return twin
+    # Nested/container/phrase/descriptor dissent (feed13a
+    # audit): meta={"complete": false}, notes={"feed
+    # disconnected"} or a note property returning the
+    # dissent beside the healthy print was dropped whole.
+    values = []
+    try:
+        stored = vars(obj)
+        if isinstance(stored, dict):
+            values.extend(
+                v for k, v in dict.items(stored)
+                if k not in canonical)
+    except Exception:  # noqa: BLE001,S110 - no stored attrs
+        pass
+    for klass in type(obj).__mro__:
+        try:
+            _kv = vars(klass)
+        except Exception:  # noqa: BLE001,S112 - exotic class
+            continue
+        for _k, _v in list(_kv.items())[:200]:
+            if _k.startswith("__") or _k in canonical:
+                continue
+            if isinstance(_v, property):
+                try:
+                    values.append(_v.__get__(obj, klass))
+                except Exception:  # noqa: BLE001
+                    return _k
+            elif isinstance(_v, str):
+                values.append(_v)
+    for _v in values[:500]:
+        if _phrase_dissent13(_v) or _nested_dissent13(
+                _v, _single_norm13):
+            return "nested-dissent"
+    return None
 
 
 def _respelled_account_attr(info) -> str | None:
@@ -960,15 +1083,10 @@ def _plain_dt(value):
     try:
         if pd.isna(value):
             return None
-        return datetime(
-            datetime.year.__get__(value),
-            datetime.month.__get__(value),
-            datetime.day.__get__(value),
-            datetime.hour.__get__(value),
-            datetime.minute.__get__(value),
-            datetime.second.__get__(value),
-            datetime.microsecond.__get__(value),
-            tzinfo=datetime.tzinfo.__get__(value))
+        # Evil tzinfo (feed13a audit): flipping/fabricated
+        # utcoffset minted an invented instant; snapshot
+        # and validate the offset whole.
+        return _snapshot_tz13(value)
     except Exception:  # noqa: BLE001 - degenerate stamp absent
         return None
 
@@ -1026,10 +1144,15 @@ def _strict_json_load(f):
 
     def _pairs(pairs):
         out = {}
+        seen_norms = set()
         for key, val in pairs:
-            if key in out:
+            # Respelled duplicate (feed13a audit): two
+            # spellings of one key describing two truths.
+            variants = _key_variants(key)
+            if key in out or variants & seen_norms:
                 raise ValueError(
                 f"duplicate JSON key {_safe_repr(key)}")
+            seen_norms |= variants
             out[key] = val
         return out
 
@@ -1260,7 +1383,7 @@ def _doctor_cache_state(cache_dir, configured_symbol):
         if os.path.isfile(map_path) \
                 and os.path.getsize(map_path) <= _MAX_STATE_JSON_BYTES:
             with open(map_path, encoding="utf-8-sig") as fh:
-                raw = json.load(fh)
+                raw = _strict_json_load(fh)
             pairs = []
             if isinstance(raw, dict):
                 for server in sorted(raw)[:8]:
@@ -6714,6 +6837,13 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
     if _respelled_key(dict.keys(tick),
                       _TICK_CANONICAL) is not None:
         return False
+    # Nested/container/phrase dissent in an extra value
+    # (feed13a audit) beside the healthy print.
+    for _k, _v in dict.items(tick):
+        if _k not in _TICK_CANONICAL and (
+                _phrase_dissent13(_v)
+                or _nested_dissent13(_v, _single_norm13)):
+            return False
     ts = dict.get(tick, "time")
     # pd.NaT is a datetime subclass: check NaT first, or the
     # corrupt print passes and redelivers every spin.  Exact

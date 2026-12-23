@@ -146,9 +146,26 @@ _SMALL_CAPS = str.maketrans({
 _CONFUSABLES = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
     "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
-    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
-    "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
-    "\u03c7": "x"})
+    "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+    # Armenian / Cherokee / Canadian / IPA twins (feed13b).
+    "\u0561": "a", "\u0562": "b", "\u0581": "c", "\u0564": "d",
+    "\u0565": "e", "\u0563": "g", "\u0570": "h", "\u056b": "i",
+    "\u056f": "k", "\u056c": "l", "\u0574": "m", "\u0576": "n",
+    "\u0585": "o", "\u057a": "p", "\u0580": "r", "\u057d": "s",
+    "\u057f": "t", "\u0578": "u", "\u057e": "v", "\u056d": "x",
+    "\u0575": "y", "\u0566": "z",
+    "\u13aa": "a", "\u13cf": "b", "\u13df": "c", "\u13a0": "d",
+    "\u13a1": "e", "\u13ac": "e", "\u13bb": "h", "\u13a5": "i", "\u13e6": "k",
+    "\u13de": "l", "\u13b7": "m", "\u13c1": "n", "\u13be": "o",
+    "\u13e2": "p", "\u13d2": "r", "\u13cd": "s", "\u13d6": "t",
+    "\u13a4": "u", "\u13a9": "y",
+    "\u140a": "a", "\u1401": "e", "\u1403": "i", "\u1405": "o",
+    "\u0251": "a", "\u025b": "e", "\u0259": "e", "\u026a": "i",
+    "\u0131": "i", "\u0254": "o", "\u00f8": "o", "\u0275": "o",
+    "\u028a": "u", "\u0283": "s", "\u0292": "z", "\u0261": "g",
+    "\u0142": "l", "\u014b": "n", "\u028b": "v", "\u028c": "v"})
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s"})
 
@@ -176,13 +193,14 @@ def _fold_token(v):
         if nxt == folded:
             break
         folded = nxt
-    folded = unicodedata.normalize("NFKC", folded)
+    folded = unicodedata.normalize("NFKD", folded)
     folded = "".join(c for c in folded
                      if unicodedata.category(c)
                      not in ("Cf", "Cc", "Cs", "Mn", "Me")
                      and not unicodedata.combining(c))
-    folded = folded.strip().casefold().translate(
-        _SMALL_CAPS).translate(_CONFUSABLES).translate(_LEET)
+    folded = folded.strip().translate(_CONFUSABLES).casefold(
+        ).translate(_SMALL_CAPS).translate(
+        _CONFUSABLES).translate(_LEET)
     folded = re.sub(r"[\s\-./:;|]+", "_", folded)
     while "__" in folded:
         folded = folded.replace("__", "_")
@@ -234,6 +252,18 @@ def _encoded_candidates(v):
     out = [raw[::-1]]
     if raw.replace("_", "").isalpha():
         out.append(_codecs.decode(raw, "rot_13"))
+        out.append(raw.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")))
+    if re.fullmatch(r"[A-Za-z2-7]+={0,6}", raw) and len(raw) >= 7:
+        # Base32 dress (feed13b), padding optional.
+        try:
+            decoded = _b64.b32decode(
+                raw.upper() + "=" * (-len(raw) % 8)).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            decoded = ""
+        if decoded and all(c.isalnum() or c == "_" for c in decoded):
+            out.append(decoded)
     if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) and len(raw) % 2 == 0:
         try:
             out.append(bytes.fromhex(raw).decode("ascii"))
@@ -495,7 +525,9 @@ def _plain_muted(muted):
     """Plain muted frozenset, or None when the stored shape is
     corrupt (forged past the frozen gate): every entry a
     (phase-vocab, playbook) pair of stored plain strings."""
-    if isinstance(muted, (set, frozenset)):
+    if isinstance(muted, dict):
+        entries = list(dict.copy(muted).keys())
+    elif isinstance(muted, (set, frozenset)):
         entries = set.copy(muted) if isinstance(muted, set) \
             else frozenset.copy(muted)
     elif isinstance(muted, (list, tuple)):
@@ -514,6 +546,33 @@ def _plain_muted(muted):
             return None
         plain.add((phase, playbook))
     return frozenset(plain)
+
+
+def _cell_items(cells):
+    """(key, cell) items from a dict, a list/tuple of pairs, or
+    a bounded generator of pairs: container dress must not
+    drop measured dissent (feed13b).  Junk shapes are absent."""
+    if isinstance(cells, dict):
+        return list(dict.copy(cells).items())
+    if isinstance(cells, (str, bytes)):
+        return []
+    seq = _plain_seq(cells)
+    if seq is None:
+        seq = []
+        try:
+            for item in cells:
+                seq.append(item)
+                if len(seq) > 1000:
+                    break
+        except TypeError:
+            return []
+    items = []
+    for item in seq[:1000]:
+        pair = _plain_seq(item) if isinstance(
+            item, (tuple, list)) else None
+        if pair is not None and len(pair) == 2:
+            items.append((pair[0], pair[1]))
+    return items
 
 
 @dataclass(frozen=True)
@@ -566,7 +625,7 @@ class RouteTable:
         # whole rather than letting insertion order win (modes9c).
         plain_cells: dict = {}
         ambiguous_cells: set = set()
-        for k, v in _plain_dict(self.cells).items():
+        for k, v in _cell_items(self.cells):
             pair = _plain_seq(k) if isinstance(k, tuple) else None
             if pair is None or len(pair) != 2:
                 continue
@@ -584,8 +643,12 @@ class RouteTable:
             plain_cells.pop(plain_key, None)
         object.__setattr__(self, "cells", plain_cells)
         muted = self.muted
-        if isinstance(muted, (str, bytes, dict)):
+        if isinstance(muted, (str, bytes)):
             entries = []
+        elif isinstance(muted, dict):
+            # Dict-carried dissent (feed13b): keys are the
+            # muted pairs, never dropped whole.
+            entries = list(dict.copy(muted).keys())
         else:
             entries = _plain_seq(muted)
             if entries is None and isinstance(
@@ -664,11 +727,11 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
         and plain_min >= MUTE_MIN_N else MUTE_MIN_N
     thr = _finite(golden_threshold)
     golden_threshold = thr if thr is not None and thr >= 0.001 else 60.0
-    cells = _plain_dict(cells)
+    cell_items = _cell_items(cells)
     muted = set()
     seen: set = set()
     ambiguous: set = set()
-    for key, c in cells.items():
+    for key, c in cell_items:
         pair = _plain_seq(key) if isinstance(key, tuple) else None
         if pair is None or len(pair) != 2:
             continue
@@ -705,7 +768,8 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
     muted -= ambiguous
     muted = frozenset(muted)
     cap = _cap_below(golden_threshold)
-    return RouteTable(cells=dict(cells), muted=muted, min_n=min_n,
+    return RouteTable(cells=dict(cell_items), muted=muted,
+                      min_n=min_n,
                       cap=cap, golden_threshold=golden_threshold)
 
 

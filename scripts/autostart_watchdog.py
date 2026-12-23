@@ -198,9 +198,13 @@ def _loads_no_dup(text):
     respelling is the same key).  Raises ValueError."""
     def hook(pairs):
         obj = {}
+        seen_stems = set()
         for key, value in pairs:
-            if key in obj:
+            stem = lib._fold_stem(key) \
+                if type(key) is str else ""
+            if key in obj or (stem and stem in seen_stems):
                 raise ValueError(f"duplicate key {key!r}")
+            seen_stems.add(stem)
             obj[key] = value
         return obj
     def reject_constant(token):
@@ -362,12 +366,22 @@ def _executed_script(cmdline) -> tuple[str, list[str]] | None:
 
 
 _HOMOGLYPHS = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0445": "x",
-    "\u0443": "y", "\u0456": "i", "\u0458": "j",
-    "\u04bb": "h", "\u03b1": "a", "\u03bf": "o",
-    "\u03c1": "p", "\u03b5": "e", "\u0455": "s",
-})
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "х": "x", "у": "y", "і": "i",
+    "ј": "j", "һ": "h", "ѕ": "s", "є": "e",
+    "в": "b", "к": "k", "м": "m", "н": "h",
+    "т": "t", "А": "a", "В": "b", "Е": "e",
+    "І": "i", "Ј": "j", "К": "k", "М": "m",
+    "Н": "h", "О": "o", "Р": "p", "С": "c",
+    "Т": "t", "Х": "x", "Ѕ": "s", "Һ": "h",
+    "Є": "e", "α": "a", "ε": "e", "ι": "i",
+    "κ": "k", "ν": "n", "ο": "o", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x", "Α": "a",
+    "Β": "b", "Ε": "e", "Η": "h", "Ι": "i",
+    "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
+    "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
+    "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
+    "ℓ": "l", "ə": "e",})
 
 
 def _arg_norm(arg) -> str:
@@ -445,9 +459,10 @@ def _argv_arms_live(argv) -> bool:
                      "demoaccountonly",
                      "papertradingonly", "keepdemo",
                      "staydemo", "forbidlive")
+        _flag_stems = lib._decoded_stems(_flag_part) | {_stem0}
         if token.startswith("-") and any(
-                _stem0 == inv or _stem0.startswith(inv)
-                for inv in _inverted):
+                stem == inv or stem.startswith(inv)
+                for stem in _flag_stems for inv in _inverted):
             if _false_value:
                 return True  # demo-only=false claims live
             continue  # stated countermand never arms
@@ -465,7 +480,7 @@ def _argv_arms_live(argv) -> bool:
                 r"|authorize|enable|arm|unlock) live\b"
                 r"|\blive trading\b|\breal money\b",
                 re.sub(r"[^a-z0-9]+", " ",
-                       token.casefold())):
+                       _arg_norm(token))):
             return True
         # Plain-English countermand flags (config11c):
         # --forbid-live / --never-live / --demo-only read as

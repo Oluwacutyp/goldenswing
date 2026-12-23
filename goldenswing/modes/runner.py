@@ -27,6 +27,7 @@ from ..backtest.harness import (ExitConfig, book_metrics, build_book,
                                 simulate_signal_v2, slice_stats)
 from ..features.engine import read_and_featurize
 from ..golden.detector import GoldenSignal, GoldenSwingDetector
+from ..intelligence.data import plain_tz
 from ..reader.state import MarketState
 from .config import SWING, ModeConfig, _authority_name, _safe_repr
 from .data import load_mode_universe
@@ -145,14 +146,32 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
     def _stamp(v):
         if v is None:
             return None
+        # Evil tzinfo (feed13b): a tz whose utcoffset raises or
+        # flips is a forged clock, never a placeholder stamp.
+        tz = getattr(v, "tzinfo", None)
+        if tz is not None and not plain_tz(tz):
+            return False
         try:
             ts = pd.Timestamp(str.__str__(v)) \
                 if isinstance(v, str) else pd.Timestamp(v)
-        except (ValueError, TypeError, OverflowError):
+        except Exception:  # noqa: BLE001 - evil clock dress
+            return False if tz is not None else None
+        if pd.isna(ts):
             return None
-        return None if pd.isna(ts) else ts
+        if ts.tzinfo is not None:
+            try:
+                offset = ts.utcoffset()
+            except Exception:  # noqa: BLE001 - evil tzinfo
+                return False
+            if offset is None or not (
+                    -12 * 3600 <= offset.total_seconds()
+                    <= 14 * 3600):
+                return False   # impossible civil offset
+        return ts
     sig_ts = _stamp(getattr(sig, "timestamp", None))
     state_ts = _stamp(getattr(state, "timestamp", None))
+    if sig_ts is False or state_ts is False:
+        return False
     if sig_ts is not None and state_ts is not None:
         if sig_ts.tzinfo is None and state_ts.tzinfo is not None:
             sig_ts = sig_ts.tz_localize("UTC")
@@ -260,7 +279,7 @@ def _years(df: pd.DataFrame) -> float:
     try:
         if df is None or len(df) < 2 \
                 or not isinstance(df.index, pd.DatetimeIndex) \
-                or df.index.tz is None or df.index.hasnans \
+                or not plain_tz(df.index.tz) or df.index.hasnans \
                 or not df.index.is_monotonic_increasing \
                 or df.index.duplicated().any() \
                 or df.index[-1] > pd.Timestamp.now(tz="UTC"):
@@ -315,7 +334,7 @@ def _own_peers(peers, gold):
         # A future/naive/duplicated peer clock is lookahead or
         # fabricated alignment, however right the scale is.
         if type(v.index) is not pd.DatetimeIndex \
-                or v.index.tz is None or v.index.hasnans \
+                or not plain_tz(v.index.tz) or v.index.hasnans \
                 or not v.index.is_monotonic_increasing \
                 or v.index.duplicated().any() \
                 or (len(v) and v.index.max()

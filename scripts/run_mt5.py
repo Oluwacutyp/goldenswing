@@ -327,10 +327,22 @@ def _dotenv_path() -> Path:
 
 
 _DOTENV_CONFUSABLES = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0445": "x",
-    "\u0443": "y", "\u0456": "i", "\u0458": "j",
-    "\u0455": "s", "\u04bb": "h", "\u03bf": "o"})
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "х": "x", "у": "y", "і": "i",
+    "ј": "j", "һ": "h", "ѕ": "s", "є": "e",
+    "в": "b", "к": "k", "м": "m", "н": "h",
+    "т": "t", "А": "a", "В": "b", "Е": "e",
+    "І": "i", "Ј": "j", "К": "k", "М": "m",
+    "Н": "h", "О": "o", "Р": "p", "С": "c",
+    "Т": "t", "Х": "x", "Ѕ": "s", "Һ": "h",
+    "Є": "e", "α": "a", "ε": "e", "ι": "i",
+    "κ": "k", "ν": "n", "ο": "o", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x", "Α": "a",
+    "Β": "b", "Ε": "e", "Η": "h", "Ι": "i",
+    "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
+    "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
+    "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
+    "ℓ": "l", "ə": "e",})
 _DOTENV_INVISIBLE = dict.fromkeys(
     map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
 # Small-caps letters (config10c, mirror of autostart_lib):
@@ -351,9 +363,14 @@ def _dotenv_canonical(text: str) -> str:
     # confusable keys all non-ASCII.
     if text.isascii():
         return text.strip().upper()
-    return unicodedata.normalize("NFKC", text).translate(
-        _SMALLCAPS).translate(_DOTENV_INVISIBLE).translate(
-            _DOTENV_CONFUSABLES).strip().upper()
+    folded = unicodedata.normalize("NFKC", text).translate(
+        _SMALLCAPS).translate(_DOTENV_CONFUSABLES)
+    # feed13c: invisible-tag/bidi/variation-selector twins
+    # (Cf/Mn) are the same name, not a distinct profile root.
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn"))
+    return folded.strip().upper()
 
 
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e",
@@ -367,11 +384,22 @@ _LEET_L = str.maketrans(
      "4": "a", "7": "t", "@": "a", "$": "s"})
 _B64_URLSAFE = str.maketrans("-_", "+/")
 _STEM_CONFUSABLES = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0445": "x",
-    "\u0443": "y", "\u0456": "i", "\u0458": "j",
-    "\u04bb": "h", "\u03b1": "a", "\u03bf": "o",
-    "\u03c1": "p", "\u03b5": "e", "\u0455": "s"})
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "х": "x", "у": "y", "і": "i",
+    "ј": "j", "һ": "h", "ѕ": "s", "є": "e",
+    "в": "b", "к": "k", "м": "m", "н": "h",
+    "т": "t", "А": "a", "В": "b", "Е": "e",
+    "І": "i", "Ј": "j", "К": "k", "М": "m",
+    "Н": "h", "О": "o", "Р": "p", "С": "c",
+    "Т": "t", "Х": "x", "Ѕ": "s", "Һ": "h",
+    "Є": "e", "α": "a", "ε": "e", "ι": "i",
+    "κ": "k", "ν": "n", "ο": "o", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x", "Α": "a",
+    "Β": "b", "Ε": "e", "Η": "h", "Ι": "i",
+    "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
+    "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
+    "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
+    "ℓ": "l", "ə": "e",})
 _NON_STEM_RE = re.compile(r"[^a-z0-9]+")
 _ROT13 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -432,6 +460,26 @@ def _decoded_texts(text) -> set:
                     cands.append(dec)
             except Exception:  # noqa: BLE001 - not hex
                 dec = ''
+        # Base32/base32hex dress (feed13c): an unpadded
+        # base32 countermand key / phrase value / argv flag
+        # was inert — only base64/hex decoded.  Printable
+        # decodings are conflict/strip evidence, never grants.
+        for _b32 in {cur.strip("-_\"' "), core}:
+            _body = _b32.rstrip("=")
+            if len(_body) >= 8 and len(_body) % 8 in (0, 2, 4, 5, 7):
+                _pad = "=" * (-len(_body) % 8)
+                for _fn, _alpha in (
+                        (base64.b32decode, r"[A-Za-z2-7]+"),
+                        (base64.b32hexdecode, r"[0-9A-Va-v]+")):
+                    if re.fullmatch(_alpha, _body):
+                        try:
+                            dec = _fn(
+                                _body.upper() + _pad).decode(
+                                    "ascii")
+                            if dec.isprintable():
+                                cands.append(dec)
+                        except Exception:  # noqa: BLE001
+                            dec = ''
         for _b64 in {cur.strip("-_\"' "), core}:
             if len(_b64) >= 4 and re.fullmatch(
                     r"[A-Za-z0-9+/=_-]+", _b64) and (
@@ -895,9 +943,22 @@ def _phrase_countermand(text) -> bool:
     candidates = [text]
     if len(text) <= 512:
         candidates.extend(_decoded_texts(text))
+        # feed13c: encoded phrase as a VALUE/token
+        # (GS_NOTE=<base32>) — the whole line never decodes.
+        for _tok in re.findall(
+                r"[A-Za-z0-9+/=_-]{8,}", text) + re.findall(
+                r"[A-Za-z0-9+/]{8,}={0,6}", text):
+            candidates.extend(_decoded_texts(_tok))
     for cand in candidates:
+        # feed13c: homoglyph/tag dress of a dissent phrase
+        # ("dem<CYRILLIC O> only") is still that dissent.
+        folded = unicodedata.normalize("NFKD", cand).translate(
+            _SMALLCAPS).translate(_STEM_CONFUSABLES)
+        folded = "".join(
+            ch for ch in folded
+            if unicodedata.category(ch) not in ("Cf", "Mn"))
         plain = re.sub(r"[^a-z0-9]+", " ",
-                       cand.casefold()).strip()
+                       folded.casefold()).strip()
         if _PHRASE_COUNTERMAND_RE.search(plain):
             return True
     return False
@@ -1336,7 +1397,8 @@ def _load_dotenv() -> int:
         _bare_exact = bool(re.fullmatch(
             r"(?i)(?:export[ \t]+)?(?:GS|MT5)_[A-Z0-9_]+"
             r"\s*=\s*[\"']?[A-Za-z0-9_.\-]*[\"']?", line))
-        if not _bare_exact \
+        if not (_bare_exact and _decoded_authority_names(
+                _line_key.strip())) \
                 and not _secret_shaped_key(_line_key) \
                 and _phrase_countermand(line):
             _say("MT5 startup: .env phrase countermands "
@@ -2840,6 +2902,8 @@ def _redact_text_secrets(line: str) -> str:
     Basic/Digest authorization and session/cookie/auth
     shapes rode marker/heartbeat/reason text into the
     supervisor log, journal and alert unredacted."""
+    # feed13c: a homoglyph secret keyword is that keyword.
+    line = line.translate(_STEM_CONFUSABLES)
     line, _held = _protect_honest(line)
     line = re.sub(
         r"(?i)\b(Authorization\s*[:=]\s*"
@@ -2929,9 +2993,15 @@ def _sanitize_one_line(text, cap: int = 2000) -> str:
     line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "",
                   str(text)[:65536])
     line = re.sub(r"\x1b.", "", line)
+    # feed13c: format/tag/VS chars DROP, not space — spacing
+    # split "pass<bidi>word=<s>" past the secret keyword.
     line = "".join(
-        ch if unicodedata.category(ch) != "Cf"
-        and (ord(ch) >= 32 or ch in "\t") and ord(ch) != 127
+        ch for ch in line
+        if unicodedata.category(ch) != "Cf"
+        and not (0xFE00 <= ord(ch) <= 0xFE0F
+                 or 0xE0100 <= ord(ch) <= 0xE01EF))
+    line = "".join(
+        ch if (ord(ch) >= 32 or ch in "\t") and ord(ch) != 127
         else " " for ch in line)
     line = _redact_text_secrets(line)
     line = " ".join(line.splitlines())[:cap]
@@ -3029,9 +3099,14 @@ def _loads_no_dup(text):
     is ValueError, never a RecursionError out of the loop."""
     def hook(pairs):
         obj = {}
+        seen_stems = set()
         for key, value in pairs:
-            if key in obj:
+            # feed13c: homoglyph/tag/bidi twin keys are the
+            # same identity key, not a distinct field.
+            stem = _env_stem(key) if type(key) is str else ""
+            if key in obj or (stem and stem in seen_stems):
                 raise ValueError(f"duplicate key {key!r}")
+            seen_stems.add(stem)
             obj[key] = value
         return obj
 
@@ -3834,12 +3909,22 @@ _CIM_IDENTITY_KEYS = ("ProcessId", "CommandLine", "CreationDate",
                       "SessionId", "ParentProcessId")
 
 _IDENTITY_CONFUSABLES = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0445": "x",
-    "\u0443": "y", "\u0456": "i", "\u0458": "j",
-    "\u04bb": "h", "\u03b1": "a", "\u03bf": "o",
-    "\u03c1": "p", "\u03b5": "e", "\u0455": "s",
-    "\u0406": "i", "\u0454": "e"})
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "х": "x", "у": "y", "і": "i",
+    "ј": "j", "һ": "h", "ѕ": "s", "є": "e",
+    "в": "b", "к": "k", "м": "m", "н": "h",
+    "т": "t", "А": "a", "В": "b", "Е": "e",
+    "І": "i", "Ј": "j", "К": "k", "М": "m",
+    "Н": "h", "О": "o", "Р": "p", "С": "c",
+    "Т": "t", "Х": "x", "Ѕ": "s", "Һ": "h",
+    "Є": "e", "α": "a", "ε": "e", "ι": "i",
+    "κ": "k", "ν": "n", "ο": "o", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x", "Α": "a",
+    "Β": "b", "Ε": "e", "Η": "h", "Ι": "i",
+    "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
+    "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
+    "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
+    "ℓ": "l", "ə": "e",})
 _IDENTITY_LEET = str.maketrans({
     "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
     "7": "t", "@": "a", "$": "s"})
@@ -4773,7 +4858,7 @@ def _redact_cmdline(cmdline) -> str:
     phrase_pending = 0
     for tok in tokens:
         if phrase_pending:
-            word = tok.strip("\"'.,:;").casefold()
+            word = _env_stem(tok.strip("\"'.,:;"))
             if word in _filler and phrase_pending > 1:
                 phrase_pending -= 1
                 out.append(tok)
@@ -4825,7 +4910,7 @@ def _redact_cmdline(cmdline) -> str:
             out.append(tok)
             redact_next = 1
             continue
-        if tok.strip("\"'.,:;").casefold() \
+        if _env_stem(tok.strip("\"'.,:;")) \
                 in _phrase_words:
             phrase_pending = 7
         # URL userinfo (https://user:pass@host) is a
@@ -5104,20 +5189,34 @@ def _row_is_own_copy(row: _ProcRow, own_script) -> bool:
 
 
 _ARG_HOMOGLYPHS = str.maketrans({
-    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
-    "х": "x", "у": "y", "і": "i", "ј": "j", "һ": "h",
-    "α": "a", "ο": "o", "ρ": "p", "ε": "e", "ѕ": "s",
-})
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "х": "x", "у": "y", "і": "i",
+    "ј": "j", "һ": "h", "ѕ": "s", "є": "e",
+    "в": "b", "к": "k", "м": "m", "н": "h",
+    "т": "t", "А": "a", "В": "b", "Е": "e",
+    "І": "i", "Ј": "j", "К": "k", "М": "m",
+    "Н": "h", "О": "o", "Р": "p", "С": "c",
+    "Т": "t", "Х": "x", "Ѕ": "s", "Һ": "h",
+    "Є": "e", "α": "a", "ε": "e", "ι": "i",
+    "κ": "k", "ν": "n", "ο": "o", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x", "Α": "a",
+    "Β": "b", "Ε": "e", "Η": "h", "Ι": "i",
+    "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
+    "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
+    "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
+    "ℓ": "l", "ə": "e",})
 
 
 def _arg_norm(arg) -> str:
     """Argument spelling normalized for fate vocabulary — the
     watchdog's rule: fullwidth dashes/letters and homoglyphs
     respell --help / --engine-child past a literal match."""
-    text = unicodedata.normalize("NFKC", str(arg))
-    text = text.translate(_ARG_HOMOGLYPHS)
+    text = unicodedata.normalize("NFKD", str(arg))
+    text = text.translate(_SMALLCAPS).translate(
+        _ARG_HOMOGLYPHS)
     text = "".join(ch for ch in text
-                   if unicodedata.category(ch) != "Cf")
+                   if unicodedata.category(ch)
+                   not in ("Cf", "Mn"))
     return text.casefold()
 
 

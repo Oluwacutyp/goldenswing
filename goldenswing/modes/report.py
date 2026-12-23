@@ -8,6 +8,8 @@ numbers — the generator only guarantees the numbers are all here.
 from __future__ import annotations
 
 import argparse
+import base64 as _b64
+import codecs as _codecs
 import html as _html
 import json
 import math
@@ -47,11 +49,10 @@ def _plain_dict(b) -> dict:
         if isinstance(k, str):
             # Separator respellings are one key here:
             # win-rate == win_rate (modes9c).
-            canon = re.sub(r"[^a-z0-9]+", "_",
-                           _canon_key(k)).strip("_")
-            if canon in seen:
+            variants = _canon_variants(k)
+            if variants & seen:
                 return {}
-            seen.add(canon)
+            seen |= variants
     return plain
 
 
@@ -188,14 +189,14 @@ _SECRET_TEXT_RES = (
                r"api[_\- ]?key|private[_\- ]?key|credential|"
                r"authorization|cookie|session|jwt|private|"
                r"seed[ _\-]?phrase|mnemonic|pin|otp|passcode|"
-               r"passphrase|"
+               r"passphrase|gbxra|frperg|cnffjbeq|"
                r"t[_\.\- ]o[_\.\- ]k[_\.\- ]e[_\.\- ]n)"
                r"\b\s*(?:[:=]|is)\s*\S+"),
     # Compound secret keys (feed12b): refresh_token=/secret_key=/
     # session_id=/auth_code= leaked beside the bare pattern.
     # Honest token_count=/session_open=/pin_bar= carry no secret
     # suffix and survive verbatim.
-    re.compile(r"(?i)\b([A-Za-z][A-Za-z0-9]*"
+    re.compile(r"(?i)\b(?!(?:fencing_token|currency_code)\s*[:=])([A-Za-z][A-Za-z0-9]*"
                r"(?:[_\-](?:token|secret|key|code|id|auth|"
                r"credential|password|passwd))+)"
                r"\s*(?:[:=]|is)\s*\S+"),
@@ -215,7 +216,23 @@ _CONFUSABLES = str.maketrans({
     "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
     "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
-})
+    # Armenian / Cherokee / Canadian / IPA twins (feed13b).
+    "\u0561": "a", "\u0562": "b", "\u0581": "c", "\u0564": "d",
+    "\u0565": "e", "\u0563": "g", "\u0570": "h", "\u056b": "i",
+    "\u056f": "k", "\u056c": "l", "\u0574": "m", "\u0576": "n",
+    "\u0585": "o", "\u057a": "p", "\u0580": "r", "\u057d": "s",
+    "\u057f": "t", "\u0578": "u", "\u057e": "v", "\u056d": "x",
+    "\u0575": "y", "\u0566": "z",
+    "\u13aa": "a", "\u13cf": "b", "\u13df": "c", "\u13a0": "d",
+    "\u13a1": "e", "\u13ac": "e", "\u13bb": "h", "\u13a5": "i", "\u13e6": "k",
+    "\u13de": "l", "\u13b7": "m", "\u13c1": "n", "\u13be": "o",
+    "\u13e2": "p", "\u13d2": "r", "\u13cd": "s", "\u13d6": "t",
+    "\u13a4": "u", "\u13a9": "y",
+    "\u140a": "a", "\u1401": "e", "\u1403": "i", "\u1405": "o",
+    "\u0251": "a", "\u025b": "e", "\u0259": "e", "\u026a": "i",
+    "\u0131": "i", "\u0254": "o", "\u00f8": "o", "\u0275": "o",
+    "\u028a": "u", "\u0283": "s", "\u0292": "z", "\u0261": "g",
+    "\u0142": "l", "\u014b": "n", "\u028b": "v", "\u028c": "v"})
 
 
 _LETTER_CLASS = {
@@ -264,23 +281,61 @@ _SECRET_EXTRA_RES = (
 )
 
 
-def _redact(text: str) -> str:
-    # Encoded respellings (%74oken=, &#116;oken=) and zero-width
-    # splits carry the same secret: judge the decoded text, and
-    # render the redacted decoded form rather than leaking the
-    # encoded original (modes9c).
-    decoded = "".join(ch for ch in text
-                      if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
-    # Fullwidth/small-caps secret words are the same assignment
-    # (feed11b): judge and render the folded form.
-    decoded = unicodedata.normalize(
-        "NFKC", decoded).translate(_SMALL_CAPS)
-    for _ in range(3):
-        nxt = _unquote(_html.unescape(decoded))
-        if nxt == decoded:
-            break
-        decoded = nxt
-    text = decoded
+def _fold_secret_text(text: str) -> str:
+    # Invisible tag chars encode ASCII invisibly: decode
+    # them, never strip the letter they carry (feed13b).
+    # A repr-escaped invisible (\\u200b in an error message)
+    # is the same split dress.
+    text = re.sub(r"\\u([0-9a-fA-F]{4})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"\\U([0-9a-fA-F]{8})",
+                  lambda m: chr(int(m.group(1), 16))
+                  if int(m.group(1), 16) < 0x110000
+                  else m.group(0), text)
+    text = "".join(chr(ord(c) - 0xE0000)
+                   if 0xE0020 <= ord(c) <= 0xE007E else c
+                   for c in text)
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(c for c in folded
+                     if unicodedata.category(c)
+                     not in ("Cf", "Cc", "Cs", "Mn", "Me")
+                     and not unicodedata.combining(c))
+    folded = folded.translate(_SMALL_CAPS).translate(_CONFUSABLES)
+    folded = "".join(c.casefold() if ord(c) > 127 else c
+                     for c in folded)
+    return folded.translate(_CONFUSABLES)
+
+
+def _encoded_secret_blobs(text: str) -> str:
+    """Base64/base32/hex blob decoding to a secret assignment
+    is that assignment in encoded dress (feed13b); an honest
+    encoded measurement (token_count=42) survives."""
+    def _judge(token):
+        cands = []
+        if re.fullmatch(r"[0-9a-fA-F]{16,}", token) \
+                and len(token) % 2 == 0:
+            try:
+                cands.append(bytes.fromhex(token).decode())
+            except (ValueError, UnicodeDecodeError):
+                pass
+        for decoder in (_b64.b64decode, _b64.b32decode):
+            try:
+                raw = token.upper() \
+                    if decoder is _b64.b32decode else token
+                pad = (-len(raw) % (8 if decoder is _b64.b32decode
+                                     else 4))
+                cands.append(decoder(raw + "=" * pad).decode())
+            except Exception:  # noqa: BLE001, S110 - not this dress
+                pass
+        return any(rx.search(_fold_secret_text(c))
+                   for c in cands for rx in _SECRET_TEXT_RES)
+    return re.sub(r"[A-Za-z0-9+/=_-]{16,}",
+                  lambda m: "<redacted>" if _judge(m.group(0))
+                  else m.group(0), text)
+
+
+def _apply_redact(text: str) -> str:
+    text = _encoded_secret_blobs(text)
     for rx in _SECRET_TEXT_RES:
         text = rx.sub(
             lambda m: (m.group(1) + "<redacted>"
@@ -290,6 +345,36 @@ def _redact(text: str) -> str:
     return text
 
 
+def _redact(text: str) -> str:
+    # Encoded respellings (%74oken=, &#116;oken=) and zero-width
+    # splits carry the same secret: judge the decoded text, and
+    # render the redacted decoded form rather than leaking the
+    # encoded original (modes9c).
+    text = "".join(chr(ord(c) - 0xE0000)
+                   if 0xE0020 <= ord(c) <= 0xE007E else c
+                   for c in text)
+    decoded = "".join(ch for ch in text
+                      if unicodedata.category(ch) != "Cf")
+    # Fullwidth/small-caps secret words are the same assignment
+    # (feed11b): judge and render the folded form.
+    decoded = unicodedata.normalize(
+        "NFKC", decoded).translate(_SMALL_CAPS)
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(decoded))
+        if nxt == decoded:
+            break
+        decoded = nxt
+    redacted = _apply_redact(decoded)
+    if redacted != decoded:
+        return redacted
+    # Homoglyph/accented/tag-split dress (feed13b): judge the
+    # folded form; only a secret found there renders folded,
+    # honest accented text survives verbatim.
+    folded = _fold_secret_text(decoded)
+    folded_redacted = _apply_redact(folded)
+    return folded_redacted if folded_redacted != folded else decoded
+
+
 _LEET_FOLD = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
     "@": "a", "$": "s", "!": "i"})
@@ -297,23 +382,39 @@ _LEET_FOLD = str.maketrans({
 
 def _canon_key(key: str) -> str:
     text = str.__str__(key)
-    # Encoded respellings (%74oken, &#116;oken) are the same key.
+    # Encoded respellings (%74oken, &#116;oken, \\u0077in_rate)
+    # are the same key (feed13b duplicate twins).
     for _ in range(3):
         nxt = _unquote(_html.unescape(text))
+        nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
         if nxt == text:
             break
         text = nxt
-    text = unicodedata.normalize("NFKC", text)
-    text = "".join(ch for ch in text
-                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad"
-                   and unicodedata.category(ch)
-                   not in ("Cf", "Cc", "Cs", "Mn", "Me"))
-    # Homoglyph + leet fold: Cyrillic-\u043e "t\u043eken" and
-    # "t0ken" are the token key respelled, for duplicate and
-    # secret checks alike (modes9c).
-    text = text.translate(_SMALL_CAPS).translate(
-        _CONFUSABLES).translate(_LEET_FOLD)
-    return " ".join(text.split()).casefold()
+    # Homoglyph/accented/invisible fold (feed13b): Armenian/
+    # Cherokee/Canadian/IPA/accented and tag/bidi/zero-width
+    # twins are one key for duplicate and secret checks alike.
+    text = _fold_secret_text(text).casefold()
+    text = text.translate(_LEET_FOLD)
+    # Separator dress is one key: win-rate == win rate ==
+    # win.rate == win_rate.
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+
+
+def _canon_variants(key: str) -> set:
+    """Canonical forms a duplicate twin may hide behind:
+    separator-squashed and tag-stripped spellings are the
+    same key as the plain one (feed13b)."""
+    canon = _canon_key(key)
+    stripped = "".join(c for c in str.__str__(key)
+                       if not 0xE0000 <= ord(c) <= 0xE007F)
+    variants = {canon, canon.replace("_", "")}
+    if stripped != key:
+        other = _canon_key(stripped)
+        variants |= {other, other.replace("_", "")}
+    return variants
 
 
 def _secret_key(key: str) -> bool:
@@ -327,6 +428,39 @@ def _secret_key(key: str) -> bool:
     # measurements, not credentials -- the old substring match
     # nulled them in strict JSON.  A secret suffix or a second
     # secret word (session_open_token) is still a secret key.
+    if words == ["fencing", "token"]:
+        return False   # honest fencing counter (feed13b)
+    if len(words) > 1 and words[0] in ("margin", "currency") \
+            and not any(w in ("token", "secret", "key",
+                              "credential", "password", "auth")
+                        for w in words[1:]):
+        return False   # margin_*/currency_* measurements
+    if len(words) == 1:
+        # Encoded secret key dress (feed13b): rot13/atbash/
+        # base64/base32/hex of token/secret/... is that key.
+        cand = words[0]
+        decoded = [_codecs.decode(cand, "rot_13"),
+                   cand.translate(str.maketrans(
+                       "abcdefghijklmnopqrstuvwxyz",
+                       "zyxwvutsrqponmlkjihgfedcba"))]
+        if re.fullmatch(r"[0-9a-f]{4,}", cand) \
+                and len(cand) % 2 == 0:
+            try:
+                decoded.append(
+                    bytes.fromhex(cand).decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        for decoder, blob in ((_b64.b64decode, cand),
+                              (_b64.b32decode, cand.upper())):
+            try:
+                pad = (-len(blob) % (8 if decoder is _b64.b32decode
+                                     else 4))
+                decoded.append(
+                    decoder(blob + "=" * pad).decode("ascii"))
+            except Exception:  # noqa: BLE001, S110 - not this dress
+                pass
+        if any(d in _SECRET_WORDS for d in decoded):
+            return True
     if len(words) > 1 and words[0] in ("token", "session", "pin") \
             and words[-1] not in _suffix \
             and not any(w in _SECRET_WORDS for w in words[1:]):
@@ -515,9 +649,20 @@ def _strict(obj, _seen=None, _depth=0, _budget=None):
                             "or fabricate on stringification")
                     key = _redact(str.__str__(k)).encode(
                         "utf-8", "replace").decode("utf-8")
-                    if key in out or any(
-                            _canon_key(existing) == _canon_key(key)
-                            for existing in out):
+                    # Judge twins on the ORIGINAL key dress:
+                    # redaction decodes tag chars, hiding the
+                    # invisible suffix twin (feed13b).
+                    _twins = [existing for existing in out
+                              if _canon_variants(existing)
+                              & (_canon_variants(key)
+                                 | _canon_variants(
+                                     str.__str__(k)))]
+                    # Two secret-named separator twins
+                    # (api-key / api key) both null: no honest
+                    # value is dropped by keeping both.
+                    if key in out or (_twins and not (
+                            _secret_key(str.__str__(k)) and all(
+                                _secret_key(t) for t in _twins))):
                         raise ValueError(
                             "duplicate JSON key would "
                             "silently drop a value")
@@ -552,8 +697,19 @@ def _parse_stamp(v):
     except ValueError:
         return None
     # A naive stamp is absent, never localized by guess
-    # (modes10b; the data layer's clock doctrine).
-    return dt if dt.tzinfo else None
+    # (modes10b; the data layer's clock doctrine).  An offset
+    # outside the real -12h..+14h band is an evil clock dress
+    # naming no civil instant (feed13b).
+    if not dt.tzinfo:
+        return None
+    try:
+        offset = dt.utcoffset()
+    except Exception:  # noqa: BLE001 - evil tzinfo
+        return None
+    if offset is None or not (-12 * 3600 <= offset.total_seconds()
+                              <= 14 * 3600):
+        return None
+    return dt
 
 
 def _window(start, end, years):
@@ -842,6 +998,30 @@ def _cap_render(table):
     return cap if cap is not None and 1e-9 <= cap < thr else None
 
 
+def _muted_entries(raw):
+    """Muted pairs from set/list/tuple/dict/generator dress:
+    container shape must not drop measured dissent (feed13b).
+    Bounded consumption; junk shapes are absent."""
+    if isinstance(raw, dict):
+        return list(dict.copy(raw).keys())[:1000]
+    if isinstance(raw, (set, frozenset)):
+        return list(set.copy(raw) if isinstance(raw, set)
+                    else frozenset.copy(raw))[:1000]
+    if isinstance(raw, list):
+        return list.copy(raw)[:1000]
+    if isinstance(raw, tuple):
+        return list(tuple.__getitem__(raw, slice(None)))[:1000]
+    entries = []
+    try:
+        for entry in raw:
+            entries.append(entry)
+            if len(entries) > 1000:
+                break
+    except TypeError:
+        return []
+    return entries[:1000]
+
+
 def _routing_section(st: RoutingStudy) -> list[str]:
     # Snapshot once: flipping table/count properties must not
     # mix one study's cap with another's muted set or counts.
@@ -887,17 +1067,8 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         "|---|" + "---|" * len(PLAYBOOKS),
     ]
     cells = _plain_dict(getattr(st, "cells", None))
-    muted_raw = getattr(table, "muted", None) if table else None
-    if isinstance(muted_raw, (set, frozenset)):
-        muted_raw = set.copy(muted_raw) \
-            if isinstance(muted_raw, set) \
-            else frozenset.copy(muted_raw)
-    elif isinstance(muted_raw, list):
-        muted_raw = list.copy(muted_raw)
-    elif isinstance(muted_raw, tuple):
-        muted_raw = tuple.__getitem__(muted_raw, slice(None))
-    else:
-        muted_raw = ()
+    muted_raw = _muted_entries(
+        getattr(table, "muted", None) if table else None)
     muted_set = frozenset(
         (_fold_phase(k[0]), _fold_playbook(k[1]))
         for k in muted_raw
@@ -1190,15 +1361,8 @@ def _routing_payload(routing: RoutingStudy) -> dict:
             "avg_r": getattr(c, "avg_r", None),
             "total_r": getattr(c, "total_r", None)}
     table = getattr(routing, "table", None)
-    muted_raw = getattr(table, "muted", None) if table else None
-    if isinstance(muted_raw, (set, frozenset)):
-        muted_raw = set.copy(muted_raw) \
-            if isinstance(muted_raw, set) \
-            else frozenset.copy(muted_raw)
-    elif isinstance(muted_raw, (list, tuple)):
-        muted_raw = list(muted_raw)
-    else:
-        muted_raw = ()
+    muted_raw = _muted_entries(
+        getattr(table, "muted", None) if table else None)
     muted = sorted({
         f"{_fold_phase(k[0])}|{_fold_playbook(k[1])}"
         for k in muted_raw

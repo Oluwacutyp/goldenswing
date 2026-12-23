@@ -41,6 +41,7 @@ from ..backtest.harness import (
     _targets,
 )
 from ..golden.detector import GoldenSignal
+from ..intelligence.data import plain_tz
 
 
 @dataclass
@@ -80,7 +81,7 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
     # gaps and lying subclasses.  One seam, same law as swing.
     if type(df) is not pd.DataFrame \
             or type(df.index) is not pd.DatetimeIndex \
-            or df.index.tz is None or df.index.hasnans:
+            or not plain_tz(df.index.tz) or df.index.hasnans:
         # The clock is part of the geometry: a naive/RangeIndex
         # clock is fabricated.  Absent, never simulated.
         return None

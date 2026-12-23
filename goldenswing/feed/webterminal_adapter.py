@@ -49,6 +49,24 @@ from typing import Protocol
 
 import pandas as pd
 
+from ._dissent import (
+    CONFUSABLE13 as _CONFUSABLE13,
+)
+from ._dissent import (
+    fold_key_text as _fold_key_text13,
+)
+from ._dissent import (
+    key_norm_variants as _key_norm_variants13,
+)
+from ._dissent import (
+    nested_dissent as _nested_dissent13,
+)
+from ._dissent import (
+    phrase_dissent as _phrase_dissent13,
+)
+from ._dissent import (
+    redact_encoded_dress as _redact_encoded13,
+)
 from .mt5 import MT5Unavailable
 from .tick_log import (
     DIVERGENT_DUPLICATE_FLOOR,
@@ -229,7 +247,7 @@ _SECRET_KV_RE = re.compile(
     r"jwt|private|auth|authorization|"
     r"master[-_]?key|encryption[-_]?key|accountkey|"
     r"verification[-_]?code|recovery[-_]?code|"
-    r"password|passwd|pwd|secret|token(?![_-]count\b))"
+    r"password|passwd|pwd|secret|(?<!fencing[_-])token(?![_-]count\b))"
     r"(?:[_-][A-Za-z0-9]+)*)"
     r"(\s*(?::=|=>|->|[:=|;]|%3[dDaA]|&#0*61;|&#x0*3[dD];|"
     r"\bis\b)\s*|\s+)\S+")
@@ -285,7 +303,7 @@ _QUOTED_KV_RE = re.compile(
     r"jwt|private|auth|authorization|"
     r"master[-_]?key|encryption[-_]?key|accountkey|"
     r"verification[-_]?code|recovery[-_]?code|"
-    r"password|passwd|pwd|secret|token(?![_-]count\b))"
+    r"password|passwd|pwd|secret|(?<!fencing[_-])token(?![_-]count\b))"
     r"(?:[_-][A-Za-z0-9]+)*)"
     r"([\"']?\s*(?::=|=>|[:=;]|%3[dDaA])\s*|\s+is\s+)"
     r"(\"[^\"]*\"|'[^']*')")
@@ -321,7 +339,7 @@ _SECRET_KV2_RE = re.compile(
     r"auth|authorization|pass|private|seed|phrase|2fa|"
     r"sdrowssap|yek[_-]?ipa|nekot[_-]?ssecca|cnffjbeq|frperg|"
     r"gbxra|ncvxrl|ornere|perqragvny|cnffcunenfr|cevingr|"
-    r"password|passwd|secret|token(?![_-]count\b)|"
+    r"password|passwd|secret|(?<!fencing[_-])token(?![_-]count\b)|"
     r"credential|bearer|"
     r"[A-Za-z0-9]+[_-]key|(?-i:[a-z]+Key))"
     r"(?:[_-][A-Za-z0-9]+)*)"
@@ -356,6 +374,7 @@ _HOMOGLYPHS = str.maketrans({
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
     "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x"})
+_HOMOGLYPHS.update(str.maketrans(_CONFUSABLE13))
 _SECRET_WORDS_FOLD = (
     "password", "passwd", "secret", "token", "credential",
     "credentials", "passphrase", "passcode", "mnemonic",
@@ -384,6 +403,7 @@ def _fold_secret_text(detail: str) -> str:
         "\u026a": "i", "\u1d0a": "j", "\u029f": "l",
         "\u1d0d": "m", "\u01b1": "s", "\u1d1c": "u",
         "\u1d20": "v"}))
+    detail = _fold_key_text13(detail)
     detail = unicodedata.normalize("NFKD", detail).translate(
         _HOMOGLYPHS)
     detail = "".join(
@@ -436,6 +456,10 @@ def _safe_detail(exc) -> str:
             break
         detail = decoded
     detail = _fold_secret_text(detail)
+    # Encoded-label tail / whole encoded assignment /
+    # secret tail (feed13a audit): judged BEFORE the
+    # plain patterns eat "(rot13)" as the value.
+    detail = _redact_encoded13(detail)
     detail = " ".join(detail.split())[:200]
     detail = _AUTH_SCHEME_RE.sub("Authorization <redacted>",
                                   detail)
@@ -486,6 +510,7 @@ def _safe_detail(exc) -> str:
                 r"credential|bearer)\s*[:=]", d)
                 for d in _decoded):
             detail = detail.replace(_tok, "<redacted>")
+    detail = detail.replace("[redacted]", "<redacted>")
     return detail
 
 
@@ -579,7 +604,12 @@ _WT_KNOWN_NORM = frozenset(
         "bid_usd", "usd_bid", "ask_usd", "usd_ask",
         "xauusd_bid", "gold_bid", "price_usd",
         "usd_price", "close_usd", "usd_close",
-        "open_usd", "high_usd", "low_usd"))
+        "open_usd", "high_usd", "low_usd",
+        # Broad dissent vocabulary (feed13a audit):
+        # tradeable/close beside the tick served whole.
+        "tradeable", "tradable", "granularity",
+        "timeframe", "disconnected", "stale", "halted",
+        "offline"))
 
 
 
@@ -696,10 +726,35 @@ def _respelled_attr(obj) -> bool:
     for name in names:
         if isinstance(name, str) \
                 and name not in _WT_KNOWN_ATTRS and (
-                    _norm_name(name) in _WT_KNOWN_NORM
+                    _key_norm_variants13(name, _norm_name)
+                    & _WT_KNOWN_NORM
                     or _affix_twin(name)):
             return True
-    return any(_phrase_dissent(v) for v in values[:500])
+    # Descriptor dissent (feed13a audit): a note property
+    # returning "feed disconnected" beside the healthy
+    # print was never read — stored/class-str values only
+    # were judged.  Read bounded non-dunder descriptors;
+    # a raising descriptor is absent evidence.
+    if not isinstance(obj, dict):
+        for klass in type(obj).__mro__:
+            try:
+                _kv = vars(klass)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            for _k, _v in list(_kv.items())[:200]:
+                if _k.startswith("__") \
+                        or _k in _WT_KNOWN_ATTRS:
+                    continue
+                if isinstance(_v, property):
+                    try:
+                        values.append(
+                            _v.__get__(obj, klass))
+                    except Exception:  # noqa: BLE001
+                        return True
+    return any(_phrase_dissent(v)
+               or _phrase_dissent13(v)
+               or _nested_dissent13(v, _norm_name)
+               for v in values[:500])
 
 
 def _alias_claim(obj, canonical, alias):
@@ -1221,6 +1276,25 @@ def tick_to_dict(tick: TickLike,
     _restore_vocab()
     offset = _offset(utc_offset_seconds)
     if _respelled_attr(tick):
+        raise ValueError(
+            f"corrupt web-terminal tick: {type(tick).__name__}")
+    # Candle fields on a tick record (feed13a audit): a
+    # plain close= beside bid/ask is a second price claim;
+    # close is canonical only on candle records.
+    _tick_names = set()
+    if isinstance(tick, dict):
+        _tick_names.update(dict.keys(tick))
+    else:
+        try:
+            _tick_names.update(vars(tick).keys())
+        except Exception:  # noqa: BLE001,S110 - no stored
+            pass
+        for _klass in type(tick).__mro__:
+            try:
+                _tick_names.update(vars(_klass).keys())
+            except Exception:  # noqa: BLE001,S112 - exotic
+                continue
+    if _tick_names & {"open", "high", "low", "close"}:
         raise ValueError(
             f"corrupt web-terminal tick: {type(tick).__name__}")
     try:
