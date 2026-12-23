@@ -6900,6 +6900,13 @@ def _run_engine(argv: list[str]) -> int:
     # (--risk-pct nan/5, --tick-interval 0 fall back, loudly).
     cfg.validate()
     feed_cfg.tick_interval = cfg.tick_interval
+    # Cache dir resolved ONCE from the (validated) journal —
+    # single owner is the feed cfg; a custom --journal outside
+    # data/ carries its warmup cache beside it, and nothing
+    # overwrites this after hello (envelope refusal loop).
+    from goldenswing.feed.mt5 import warmup_cache_dir_for_journal
+    feed_cfg.warmup_cache_dir = warmup_cache_dir_for_journal(
+        cfg.journal_path)
 
     senders = []
     if _env_text("GS_TELEGRAM_CHAT_ID", _index=_env_index):
@@ -6928,7 +6935,11 @@ def _run_engine(argv: list[str]) -> int:
     # call; the runner names it and continues.  This process is
     # the engine child: the supervisor (parent process) restarts
     # it if it ever dies — it never restarts itself.
-    feed, executor = isolated_pair(feed_cfg)
+    # allow_live wired through to the worker executor's demo
+    # gate (literal True only; --allow-live / env decision in
+    # cfg, fail-closed otherwise).
+    feed, executor = isolated_pair(
+        feed_cfg, allow_live=cfg.allow_live is True)
     runner = MT5Runner(cfg, feed=feed, executor=executor,
                        senders=senders)
     # The restart loop (2026-12-05 death fix): a crashed engine

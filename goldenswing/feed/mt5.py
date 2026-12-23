@@ -1425,6 +1425,30 @@ def default_warmup_cache_dir() -> str | None:
         "data", "warmup_cache")
 
 
+def warmup_cache_dir_for_journal(journal_path) -> str | None:
+    """The ONE cache-dir resolution for a journaled run.
+
+    Owner env pin / opt-out wins (``GS_MT5_WARMUP_CACHE_DIR`` /
+    ``GS_MT5_WARMUP_CACHE=off``); otherwise the cache lives
+    beside the journal (``<journal dir>/warmup_cache``) so a
+    custom ``--journal`` outside ``data/`` carries its cache
+    with it.  Resolved ONCE when the feed cfg is built and
+    never overwritten afterwards: the isolated preset vs
+    runner journal-dir overwrite split made the worker refuse
+    the changed envelope (TypeError restart loop)."""
+    if str(os.environ.get("GS_MT5_WARMUP_CACHE", "")).strip() \
+            .lower() in ("off", "0", "false", "no"):
+        return None
+    pinned = _plain_str(os.environ.get("GS_MT5_WARMUP_CACHE_DIR"))
+    if pinned and pinned.strip():
+        return pinned.strip()
+    if journal_path is None:
+        return default_warmup_cache_dir()
+    return os.path.join(
+        os.path.dirname(os.path.abspath(str(journal_path))),
+        "warmup_cache")
+
+
 class MT5Unavailable(RuntimeError):
     """The MetaTrader5 library or terminal cannot be reached."""
 
@@ -3430,13 +3454,15 @@ class MT5Feed:
             self.connected = False
             self._shutdown = True
 
-    def reconnect(self) -> tuple[bool, str]:
+    def reconnect(self, progress=None) -> tuple[bool, str]:
         """Re-establish a dropped terminal connection mid-run.
 
         Nothing reconnected after startup (feed lane
         2026-12-12): a terminal disconnect left the pump idling
         on a stale tick until the process died.  Shutdown +
         connect recalibrates the UTC offset from a fresh tick.
+        ``progress`` (worker heartbeat seam) is forwarded to
+        connect so the blocking stages stay named.
         """
         try:
             mt5 = self._lib()
@@ -3445,7 +3471,7 @@ class MT5Feed:
             pass
         self.connected = False
         try:
-            return self.connect()
+            return self.connect(progress=progress)
         except Exception as exc:  # noqa: BLE001 - named, not raised
             return False, \
                 f"reconnect failed: {_safe_text(exc)}"

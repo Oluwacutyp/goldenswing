@@ -26,6 +26,7 @@ Methods:
     the executor MUST share this worker) from the hello args and
     connect both.  Hello args: {"feed": <MT5FeedConfig dict>,
     "executor": {"deviation": int, "magic": int,
+                 "allow_live": bool,
                  "connect": {"path":..,"login":..,"password":..,
                              "server":..}},
     "mt5_module": "dotted.path:Attr" | null,
@@ -178,7 +179,8 @@ _WRITE_LOCK = threading.Lock()
 #: are deliberately absent: a hung broker send / dead terminal
 #: must still die on its own short bound, never heartbeat-extended.
 _HEARTBEAT_METHODS = frozenset((
-    "hello", "feed.connect", "executor.connect",
+    "hello", "feed.connect", "feed.reconnect",
+    "executor.connect",
     "feed.warm_start_all", "feed.warm_one", "feed.fetch_new_all",
     "feed.bars", "feed.bars_for", "feed.bars_range",
     "feed.ticks_range", "executor.copy_rates_h1"))
@@ -615,6 +617,13 @@ class _Worker:
         self._die_next = False
         self._hello_done = False
         self._point_cache: dict[str, float] = {}
+        # Single-flight connect state: hello runs the one real
+        # connect; a re-dispatched connect while attached is a
+        # cached no-op, never a second initialize/login.
+        self._feed_connected = False
+        self._executor_connected = False
+        self._feed_connect_msg = ""
+        self._executor_connect_msg = ""
 
     def _frame_point(self, result) -> float | None:
         """Measured point for a bar-frame result, else None.
@@ -679,7 +688,8 @@ class _Worker:
         if ex_kw is None:
             ex_kw = {}
         if not isinstance(ex_kw, dict) or any(
-                key not in ("deviation", "magic", "connect")
+                key not in ("deviation", "magic", "connect",
+                            "allow_live")
                 for key in ex_kw):
             raise TypeError("hello executor args corrupt")
         conn = ex_kw.get("connect")
@@ -735,7 +745,10 @@ class _Worker:
         self.executor = MT5Executor(
             mt5_module=mt5,
             deviation=sanitize_deviation(ex_kw.get("deviation", 20)),
-            magic=sanitize_magic(ex_kw.get("magic", 260101)))
+            magic=sanitize_magic(ex_kw.get("magic", 260101)),
+            # --allow-live reaches the worker executor's demo
+            # gate; literal True only, junk stays demo-only.
+            allow_live=ex_kw.get("allow_live") is True)
         # Connect on startup — and re-connect after a respawn, so
         # the first call after a death never hits an unconnected
         # terminal.  A failed connect is a normal result (the
@@ -796,6 +809,10 @@ class _Worker:
         else:
             exec_ok, exec_msg = self.executor.connect(
                 **exec_kwargs)
+        self._feed_connected = feed_ok is True
+        self._executor_connected = exec_ok is True
+        self._feed_connect_msg = str(feed_msg)
+        self._executor_connect_msg = str(exec_msg)
         self._hello_done = True
         return {"feed_connect": [feed_ok, feed_msg],
                 "executor_connect": [exec_ok, exec_msg],
@@ -941,7 +958,8 @@ class _Worker:
         # objects dispatched by name over the wire.
         allowed = {
             "feed": frozenset((
-                "available", "connect", "shutdown", "bars_for",
+                "available", "connect", "reconnect",
+                "shutdown", "bars_for",
                 "bars", "bars_range", "warm_start_all",
                 "warm_tfs", "warm_one", "fetch_new_all",
                 "poll_status", "tick", "ticks_range",
@@ -1024,6 +1042,7 @@ class _Worker:
                     else:
                         call_args.pop("stage_progress", None)
                 elif method in ("feed.connect",
+                                "feed.reconnect",
                                 "executor.connect"):
                     tracker.add_secret(call_args.get("password"))
                     # Progress/attach seams are worker-owned:
@@ -1032,6 +1051,11 @@ class _Worker:
                     for seam in ("progress", "attach_only",
                                  "budget_seconds"):
                         call_args.pop(seam, None)
+                    if method == "feed.reconnect":
+                        tracker.set(
+                            "feed_reconnect",
+                            "re-establishing terminal session")
+                        call_args = {}
                     if _accepts(fn, "progress"):
                         call_args["progress"] = tracker.callback
                 elif method == "feed.warm_one":
@@ -1041,7 +1065,103 @@ class _Worker:
                     call_args.pop("progress", None)
                     if _accepts(fn, "progress"):
                         call_args["progress"] = tracker.callback
-                return fn(**call_args)
+                # Single-flight connect (P0): hello already ran
+                # the one real connect.  A re-dispatched connect
+                # while attached is a cached no-op — never a
+                # second initialize/login (the runner's old
+                # feed+executor re-dispatch re-ran credential
+                # login after attach fallback: auth -6).
+                if method == "feed.connect" \
+                        and getattr(self, "_feed_connected", False):
+                    return True, (
+                        self._feed_connect_msg
+                        or "connected") + (
+                        " (already connected — single-flight, "
+                        "no re-login)")
+                if method == "executor.connect" \
+                        and getattr(self, "_executor_connected",
+                                    False) \
+                        and getattr(self, "_feed_connected", False):
+                    return True, (
+                        self._executor_connect_msg
+                        or "connected (attach_only)") + (
+                        " (already connected — single-flight, "
+                        "no re-login)")
+                if method == "executor.connect" \
+                        and getattr(self, "_feed_connected", False):
+                    # Feed session live: attach-only end-to-end.
+                    # Credentials are stripped, never handed to
+                    # initialize(login) again.
+                    tracker.set("executor_attach")
+                    call_args = {
+                        "path": call_args.get("path")}
+                    if _accepts(fn, "attach_only"):
+                        call_args["attach_only"] = True
+                    if _accepts(fn, "progress"):
+                        call_args["progress"] = tracker.callback
+                result = fn(**call_args)
+                if method in ("feed.connect", "feed.reconnect",
+                              "executor.connect"):
+                    ok = isinstance(result, (tuple, list)) \
+                        and len(result) == 2 \
+                        and result[0] is True
+                    msg = str(result[1]) if isinstance(
+                        result, (tuple, list)) \
+                        and len(result) == 2 else str(result)
+                    if method == "executor.connect":
+                        self._executor_connected = ok
+                        self._executor_connect_msg = msg
+                    else:
+                        self._feed_connected = ok
+                        self._feed_connect_msg = msg
+                        if method == "feed.reconnect" and ok \
+                                and self.executor is not None:
+                            # Reconnect shut the process-global
+                            # session down and rebuilt it: the
+                            # executor re-attaches (attach-only,
+                            # no credential login) or the pair
+                            # is honestly not connected.
+                            tracker.set("executor_attach")
+                            ex_kwargs: dict = {
+                                "path": getattr(
+                                    self.feed.cfg,
+                                    "terminal_path", None)}
+                            if _accepts(self.executor.connect,
+                                        "attach_only"):
+                                ex_kwargs["attach_only"] = True
+                            if _accepts(self.executor.connect,
+                                        "progress"):
+                                ex_kwargs["progress"] = \
+                                    tracker.callback
+                            ex_ok, ex_msg = \
+                                self.executor.connect(**ex_kwargs)
+                            self._executor_connected = \
+                                ex_ok is True
+                            self._executor_connect_msg = \
+                                str(ex_msg)
+                            if ex_ok is not True:
+                                return False, (
+                                    "stage feed_reconnect: feed "
+                                    f"reconnected ({msg}) but "
+                                    "executor attach failed: "
+                                    f"{ex_msg}")
+                            return True, (
+                                "stage feed_reconnect: "
+                                f"{msg}; executor re-attached "
+                                f"({ex_msg})")
+                        if method == "feed.reconnect":
+                            self._executor_connected = False
+                            if "feed_reconnect" not in msg:
+                                return ok, (
+                                    "stage feed_reconnect: "
+                                    f"{msg}")
+                elif method in ("feed.shutdown",
+                                "executor.shutdown"):
+                    # shutdown() is process-global: both halves
+                    # lose the session, whatever was asked.
+                    self._feed_connected = False
+                    self._executor_connected = False
+                return result
         raise RuntimeError(f"unknown worker method {method!r}")
 
 

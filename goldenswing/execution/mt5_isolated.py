@@ -74,6 +74,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _TIMEOUTS: dict[str, float] = {
     "hello": 60.0,
     "feed.connect": 180.0,
+    "feed.reconnect": 180.0,
     "executor.connect": 180.0,
     "feed.warm_start_all": 300.0,
     "feed.warm_one": 120.0,
@@ -94,7 +95,8 @@ _TOTAL_CAP_S = 600.0
 _STAGE_LIMIT_DEFAULT_S = 150.0
 _BLOCKING_STAGES = frozenset((
     "worker_start", "mt5_import", "hello_build",
-    "feed_connect", "executor_connect", "executor_attach",
+    "feed_connect", "feed_reconnect",
+    "executor_connect", "executor_attach",
     "terminal_discover", "initialize", "terminal_info",
     "symbol_resolve", "identity_verify", "calibrate"))
 
@@ -541,11 +543,18 @@ class _WorkerClient:
         self._mt5_kwargs = kw
         if executor_kwargs is not None and (
                 not isinstance(executor_kwargs, dict) or any(
-                    key not in ("deviation", "magic", "connect")
+                    key not in ("deviation", "magic", "connect",
+                                "allow_live")
                     for key in executor_kwargs)):
             raise ValueError(
                 "executor_kwargs must be an object with only "
-                "deviation/magic/connect keys")
+                "deviation/magic/connect/allow_live keys")
+        # allow_live is literal-True only, judged once here and
+        # again in the worker: junk ("yes"/1) never arms live.
+        if executor_kwargs and "allow_live" in executor_kwargs:
+            executor_kwargs = dict(
+                executor_kwargs,
+                allow_live=executor_kwargs["allow_live"] is True)
         self._executor_kwargs = dict(executor_kwargs or {})
         self.on_native_kill = on_native_kill
         self.marker_path = marker_path
@@ -557,6 +566,11 @@ class _WorkerClient:
         self._next_id = 0
         self._feed_cfg: dict | None = None
         self.hello_result: dict | None = None
+        # Hello generation: increments per worker spawn, so the
+        # proxies consume each hello's connect results exactly
+        # once (single-flight) and a respawn's fresh hello is
+        # never mistaken for the dead worker's cached result.
+        self.hello_generation = 0
         self._last_progress: dict | None = None
 
     # ------------------------------------------------------------- spawn
@@ -637,12 +651,14 @@ class _WorkerClient:
             abandon.set()
             if self._proc is proc:
                 self._proc = None
+            self.hello_result = None
             try:
                 proc.kill()
             except Exception:  # noqa: BLE001,S110 - already dying
                 pass
             raise
         self.hello_result = hello
+        self.hello_generation += 1
 
     @staticmethod
     def _put_line(lines, abandon, line) -> bool:
@@ -664,7 +680,22 @@ class _WorkerClient:
     def _ensure_worker(self) -> None:
         if self._proc is None or self._proc.poll() is not None:
             self._proc = None
+            self.hello_result = None
             self._spawn()
+
+    def ensure_hello(self, feed_cfg: dict | None = None):
+        """Spawn the worker (hello connects feed + executor
+        attach-only) if needed and return the hello result —
+        WITHOUT dispatching a second connect.  The proxies'
+        connect() consumes this result (single-flight): hello
+        already ran the one real connect for this worker
+        generation, and re-dispatching feed/executor connect
+        after it re-ran initialize/login (auth -6 regression)."""
+        with self._lock:
+            if feed_cfg is not None:
+                self._feed_cfg = feed_cfg
+            self._ensure_worker()
+            return self.hello_result
 
     # ------------------------------------------------------------- calls
     def _request(self, method: str, args: dict,
@@ -916,6 +947,7 @@ class _WorkerClient:
         ways, and raise.  Never returns; never raises anything
         but NativeCallKilled."""
         proc, self._proc = self._proc, None
+        self.hello_result = None
         abandon = getattr(self, "_reader_abandon", None)
         if abandon is not None:
             abandon.set()
@@ -994,6 +1026,7 @@ class _WorkerClient:
                     return
         try:
             proc, self._proc = self._proc, None
+            self.hello_result = None
             abandon = getattr(self, "_reader_abandon", None)
             if abandon is not None:
                 abandon.set()
@@ -1501,6 +1534,9 @@ class IsolatedMT5Feed:
             on_native_kill=on_native_kill,
             marker_path=marker_path)
         self._connected = False
+        self._connect_msg = ""
+        self._hello_gen_consumed = None
+        self._connect_redispatch = False
 
     # ------------------------------------------------------------ helpers
     def _feed_cfg(self) -> dict:
@@ -1542,13 +1578,70 @@ class IsolatedMT5Feed:
             return False
 
     def connect(self) -> tuple[bool, str]:
-        """The worker connects on hello (and re-connects after a
-        respawn); connect() re-dispatches the real connect under
-        the current cfg so the result is never stale."""
+        """Single-flight connect: hello already ran the one real
+        feed connect for this worker generation (attach-first),
+        so connect() consumes that result instead of dispatching
+        a second initialize/login.  A repeat connect while
+        connected returns the cached result; only a failed hello
+        connect (or an explicit shutdown since) re-dispatches a
+        real retry — and the worker itself refuses to re-login
+        an already-attached session."""
+        ensure = getattr(self.client, "ensure_hello", None)
+        if callable(ensure) \
+                and not getattr(self, "_connect_redispatch", False):
+            hello = ensure(self._feed_cfg())
+            self._sync_symbol()
+            gen = getattr(self.client, "hello_generation", None)
+            if isinstance(hello, dict) and (
+                    gen is None
+                    or getattr(self, "_hello_gen_consumed", None)
+                    != gen):
+                self._hello_gen_consumed = gen
+                ok, msg = _as_tuple(hello.get("feed_connect"))
+                self._connected = ok is True
+                self._connect_msg = str(msg)
+                return ok is True, str(msg)
+            if getattr(self, "_connected", False):
+                return True, getattr(self, "_connect_msg", "") \
+                    or "connected (already connected — " \
+                       "single-flight, no re-login)"
+            # Same generation, hello connect failed: fall through
+            # to one explicit retry dispatch.
         result = self._call("feed.connect")
         ok, msg = _as_tuple(result)
         self._connected = ok is True
+        self._connect_msg = str(msg)
+        self._connect_redispatch = False
+        self._hello_gen_consumed = getattr(
+            self.client, "hello_generation", None)
         return ok is True, str(msg)
+
+    def reconnect(self) -> tuple[bool, str]:
+        """Re-establish a dropped terminal connection via the
+        worker (TickPump's silence watchdog calls this; it was
+        missing on the proxy, so the watchdog was a no-op on the
+        production isolated feed).  Bounded by the
+        feed.reconnect stall bound, stage-named, and total: a
+        worker death mid-reconnect returns (False, stage …)
+        instead of raising into the pump."""
+        try:
+            result = self._call("feed.reconnect")
+        except Exception as exc:  # noqa: BLE001 - total, named
+            self._connected = False
+            self._connect_redispatch = True
+            return False, (
+                "reconnect failed at stage feed_reconnect: "
+                f"{type(exc).__name__}: {exc}")
+        ok, msg = _as_tuple(result)
+        self._connected = ok is True
+        self._connect_msg = str(msg)
+        self._connect_redispatch = ok is not True
+        self._hello_gen_consumed = getattr(
+            self.client, "hello_generation", None)
+        text = str(msg)
+        if "feed_reconnect" not in text:
+            text = f"stage feed_reconnect: {text}"
+        return ok is True, text
 
     def shutdown(self) -> None:
         try:
@@ -1556,6 +1649,7 @@ class IsolatedMT5Feed:
         except Exception:  # noqa: BLE001, S110 - best-effort
             pass
         self._connected = False
+        self._connect_redispatch = True
 
     @staticmethod
     def _bars_args(tf, count, warn_short):
@@ -1973,24 +2067,57 @@ class IsolatedMT5Executor:
     """MT5Executor over the worker — same methods, same return shapes."""
 
     def __init__(self, *, deviation: int = 20, magic: int = 260101,
+                 allow_live: bool = False,
                  client: _WorkerClient | None = None,
                  worker_mt5_module: str | None = None,
                  worker_mt5_kwargs: dict | None = None,
                  on_native_kill=None, marker_path=None) -> None:
         self.deviation = sanitize_deviation(deviation)
         self.magic = sanitize_magic(magic)
+        # Literal-True only: --allow-live must reach the worker
+        # executor's demo gate, and junk must never arm it.
+        self.allow_live = allow_live is True
+        self._connected = False
+        self._connect_msg = ""
+        self._hello_gen_consumed = None
+        self._connect_redispatch = False
         self.client = client or _WorkerClient(
             worker_mt5_module=worker_mt5_module,
             worker_mt5_kwargs=worker_mt5_kwargs,
             executor_kwargs={"deviation": self.deviation,
-                             "magic": self.magic},
+                             "magic": self.magic,
+                             "allow_live": self.allow_live},
             on_native_kill=on_native_kill,
             marker_path=marker_path)
-        if client is not None and not self.client._executor_kwargs:
+        if client is not None:
             # A shared client (see isolated_pair) carries the
-            # executor kwargs for hello — set before first spawn.
-            self.client._executor_kwargs = {
-                "deviation": self.deviation, "magic": self.magic}
+            # executor kwargs for hello — merge before first
+            # spawn.  After hello the worker executor's pinned
+            # allow_live cannot change; a mismatch is named,
+            # never silently demo-gated (or silently armed).
+            kwargs = getattr(self.client, "_executor_kwargs", None)
+            if isinstance(kwargs, dict):
+                helloed = getattr(
+                    self.client, "hello_result", None) is not None
+                if helloed and (kwargs.get("allow_live") is True) \
+                        is not self.allow_live:
+                    raise RuntimeError(
+                        "executor allow_live differs from the "
+                        "already-helloed worker — respawn the "
+                        "worker to change live authority")
+                if not helloed:
+                    kwargs = dict(kwargs)
+                    self.client._executor_kwargs = kwargs
+                    kwargs.setdefault("deviation", self.deviation)
+                    kwargs.setdefault("magic", self.magic)
+                    if "allow_live" not in kwargs:
+                        kwargs["allow_live"] = self.allow_live
+                    elif (kwargs.get("allow_live") is True) \
+                            is not self.allow_live:
+                        raise RuntimeError(
+                            "executor allow_live differs from the "
+                            "shared client's hello kwargs — one "
+                            "live authority only")
 
     def _call(self, method: str, args: dict | None = None,
               timeout: float | None = None):
@@ -2090,13 +2217,56 @@ class IsolatedMT5Executor:
     def connect(self, *, path: str | None = None,
                 login: int | None = None, password: str | None = None,
                 server: str | None = None) -> tuple[bool, str]:
-        """Re-dispatch the real connect (the worker also connected
-        on hello).  The connect args ride the call — the terminal
-        pin / credentials are per-call, as with the real executor."""
+        """Single-flight, attach-only end-to-end: hello already
+        attached the executor to the feed's session, so connect()
+        consumes that result — it never re-dispatches a credential
+        initialize(login) after the feed attached (auth -6
+        regression).  Explicit args that name a DIFFERENT
+        identity than the feed cfg refuse named; only a failed
+        hello attach (or explicit shutdown since) re-dispatches,
+        and the worker forces attach-only while the feed session
+        is live."""
+        ensure = getattr(self.client, "ensure_hello", None)
+        if callable(ensure) \
+                and not getattr(self, "_connect_redispatch", False):
+            hello = ensure()
+            gen = getattr(self.client, "hello_generation", None)
+            feed_cfg = getattr(self.client, "_feed_cfg", None) \
+                or {}
+            for field, value, cfg_key in (
+                    ("login", login, "login"),
+                    ("password", password, "password"),
+                    ("server", server, "server"),
+                    ("path", path, "terminal_path")):
+                if value is not None \
+                        and feed_cfg.get(cfg_key) is not None \
+                        and value != feed_cfg.get(cfg_key):
+                    raise TypeError(
+                        f"executor connect {field} differs from "
+                        "feed cfg — one account identity only")
+            if isinstance(hello, dict) and (
+                    gen is None
+                    or getattr(self, "_hello_gen_consumed", None)
+                    != gen):
+                self._hello_gen_consumed = gen
+                ok, msg = _as_tuple(
+                    hello.get("executor_connect"))
+                self._connected = ok is True
+                self._connect_msg = str(msg)
+                return ok is True, str(msg)
+            if getattr(self, "_connected", False):
+                return True, getattr(self, "_connect_msg", "") \
+                    or "connected (attach_only, already " \
+                       "connected — single-flight, no re-login)"
         result = self._call("executor.connect", {
             "path": path, "login": login, "password": password,
             "server": server})
         ok, msg = _as_tuple(result)
+        self._connected = ok is True
+        self._connect_msg = str(msg)
+        self._connect_redispatch = False
+        self._hello_gen_consumed = getattr(
+            self.client, "hello_generation", None)
         return ok is True, str(msg)
 
     def shutdown(self) -> None:
@@ -2104,6 +2274,8 @@ class IsolatedMT5Executor:
             self._call("executor.shutdown")
         except Exception:  # noqa: BLE001, S110 - best-effort
             pass
+        self._connected = False
+        self._connect_redispatch = True
 
     def ping(self) -> tuple[bool, str]:
         ok, msg = _as_tuple(self._call("executor.ping"))
@@ -2560,6 +2732,7 @@ class IsolatedMT5Executor:
 # -------------------------------------------------------------------- pair
 def isolated_pair(feed_cfg: MT5FeedConfig | None = None, *,
                   deviation: int = 20, magic: int = 260101,
+                  allow_live: bool = False,
                   worker_mt5_module: str | None = None,
                   worker_mt5_kwargs: dict | None = None,
                   on_native_kill=None, marker_path=None):
@@ -2578,9 +2751,11 @@ def isolated_pair(feed_cfg: MT5FeedConfig | None = None, *,
         worker_mt5_module=worker_mt5_module,
         worker_mt5_kwargs=worker_mt5_kwargs,
         executor_kwargs={"deviation": deviation,
-                         "magic": magic},
+                         "magic": magic,
+                         "allow_live": allow_live is True},
         on_native_kill=on_native_kill, marker_path=marker_path)
     feed = IsolatedMT5Feed(feed_cfg, client=client)
-    executor = IsolatedMT5Executor(deviation=deviation, magic=magic,
-                                   client=client)
+    executor = IsolatedMT5Executor(
+        deviation=deviation, magic=magic,
+        allow_live=allow_live is True, client=client)
     return feed, executor

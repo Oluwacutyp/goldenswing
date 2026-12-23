@@ -320,7 +320,8 @@ from .tick_manager import (DEFAULT_TIME_EXIT_BARS, TickAction, TickConfig,
                           TickManager, layer_identity as _layer_identity,
                           sl_level_valid)
 from ..feed.mt5 import (TRADE_MODE_DEMO, MT5Feed, TickPump,
-                        mt5_login_from_env)
+                        mt5_login_from_env,
+                        warmup_cache_dir_for_journal)
 
 DATA_DIR = REPO_ROOT / "data"
 
@@ -6450,6 +6451,11 @@ class MT5Runner:
         # iterates this roster union the stack, so an empty-at-
         # startup TF recovers on its first close.
         self._expected_tfs: tuple[str, ...] = ()
+        # Macro TFs (W1/MN1) whose warm_one hard-killed the
+        # worker at startup: labelled degraded, engine starts,
+        # _refresh_bars retries them (missing roster TF is
+        # always due) and clears the label on recovery.
+        self._warm_degraded_tfs: dict[str, str] = {}
         self._last_sig_bar: dict[str, object] = {}  # pb -> signal ts
         self._tick_count = 0
         self._last_tick: dict | None = None
@@ -13065,19 +13071,23 @@ class MT5Runner:
         # heartbeat for a slow connect or fetch.  The later
         # _start_watchdog_thread calls are no-ops while it lives.
         self._start_watchdog_thread()
-        # Warmup cache dir BEFORE connect: hello carries it, so
-        # symbol-map/offset persistence and per-TF cache resume
-        # are live from the first call — setting it after hello
-        # (the old spot, kept below as a no-op reaffirm) left
-        # hello cfg warmup_cache_dir=None on every restart.
+        # Warmup cache dir: ONE owner — the feed cfg, resolved
+        # once when it was built (run_mt5 / _isolated_defaults
+        # resolve it from the journal; the isolated preset is
+        # the standalone default).  The runner only FILLS an
+        # unset dir (direct-feed path) from the journal, before
+        # connect so hello carries it; it never overwrites a
+        # set dir.  Overwriting the isolated preset with the
+        # journal dir after hello made the worker refuse the
+        # changed envelope (TypeError restart loop on a custom
+        # --journal outside data/).
         if hasattr(feed, "cfg"):
             try:
                 if not getattr(feed.cfg, "warmup_cache_dir",
                                None):
-                    feed.cfg.warmup_cache_dir = os.path.join(
-                        os.path.dirname(os.path.abspath(
-                            str(self.cfg.journal_path))),
-                        "warmup_cache")
+                    feed.cfg.warmup_cache_dir = \
+                        warmup_cache_dir_for_journal(
+                            self.cfg.journal_path)
             except Exception:  # noqa: BLE001 - best-effort
                 _log.debug("warmup cache dir not settable",
                            exc_info=True)
@@ -13201,6 +13211,21 @@ class MT5Runner:
             print(f"MT5 startup: executor connected in "
                   f"{time.perf_counter() - _exec_t0:.1f}s",
                   flush=True)
+            if self.cfg.allow_live is True and hasattr(
+                    executor, "allow_live") \
+                    and executor.allow_live is not True:
+                # Loud, never silent: the runner gate armed
+                # live but the executor's own demo gate did
+                # not get allow_live — real orders will refuse
+                # at the order boundary (fail-closed).
+                self.journal.log_note(
+                    "mt5 startup: WARNING allow_live armed in "
+                    "runner cfg but executor allow_live is not "
+                    "True — executor demo gate will refuse "
+                    "real-account orders")
+                print("MT5 startup: WARNING allow_live not "
+                      "wired to executor — real orders will "
+                      "refuse at the demo gate", flush=True)
             self._tg_warmup_step = None
             self._tg_warmup_step_since = None
 
@@ -13256,20 +13281,16 @@ class MT5Runner:
             # the frame.  Each TF announces itself (console +
             # Telegram) with its bar count and seconds, and sets the
             # watchdog step so a stuck TF fetch pages.  The disk
-            # cache (warmup_cache_dir under the journal dir) makes a
-            # restart resume per TF instead of refetching everything.
+            # cache (the feed cfg's warmup_cache_dir, resolved
+            # once — see the pre-connect fill) makes a restart
+            # resume per TF instead of refetching everything.
             # append() on a fresh stack is equivalent to from_frames
             # for that TF (all bars accepted, cursor = last bar).
-            _cache_dir = os.path.join(
-                os.path.dirname(os.path.abspath(
-                    str(self.cfg.journal_path))), "warmup_cache")
-            if hasattr(feed, "cfg"):
-                try:
-                    feed.cfg.warmup_cache_dir = _cache_dir
-                except Exception:  # noqa: BLE001 - cache is best-effort
-                    _log.debug("warmup cache dir not settable",
-                               exc_info=True)
+            # No cache-dir assignment here: overwriting it after
+            # hello split ownership and the worker refused the
+            # changed envelope.
             self._stack = TimeframeStack()
+            self._warm_degraded_tfs = {}
             _warm_t0 = time.perf_counter()
             # Junk TF roster sanitized (config4c); an all-junk
             # roster leaves no H1 and refuses named below.
@@ -13284,7 +13305,32 @@ class MT5Runner:
                     f"MT5 engine: fetching {_tf} history "
                     f"for {self.cfg.symbol}…")
                 _tf_t0 = time.perf_counter()
-                _frame = feed.warm_one(_tf)
+                try:
+                    _frame = feed.warm_one(_tf)
+                except NativeCallKilled as _kill:
+                    # Macro degrade (P0): an MN1/W1 warm_one
+                    # hard-kill (terminal history sync wedging
+                    # copy_rates) killed the WHOLE engine start,
+                    # though macro frames are alignment-only.
+                    # Degrade that TF labelled — engine starts,
+                    # _refresh_bars retries the missing roster
+                    # TF and clears the label on recovery.  A
+                    # core TF kill stays fatal, honestly.
+                    if _tf not in ("W1", "MN1"):
+                        raise
+                    self._warm_degraded_tfs[_tf] = str(_kill)
+                    self.journal.log_note(
+                        f"mt5 warm start: {_tf} DEGRADED — "
+                        f"warm_one native kill ({_kill}); "
+                        "engine starts without it, macro "
+                        "alignment degraded until the refresh "
+                        "loop recovers it")
+                    self._send_startup_progress(
+                        f"MT5 engine: WARNING {_tf} history "
+                        "DEGRADED (native kill in warmup) — "
+                        "starting without it, retrying on "
+                        "refresh")
+                    _frame = None
                 # Corrupt/partial/stale/future warm frame
                 # (config5c): 1-bar, NaN, negative, years-stale
                 # and future H1 all read "history ready" and
@@ -13309,9 +13355,10 @@ class MT5Runner:
                         f"mt5 warm start: {_tf} history EMPTY — "
                         f"routes on the {_tf} clock are down until "
                         "the first close recovers the frame")
-                    self._send_startup_progress(
-                        f"MT5 engine: WARNING {_tf} history EMPTY "
-                        "— recovering on first close")
+                    if _tf not in self._warm_degraded_tfs:
+                        self._send_startup_progress(
+                            f"MT5 engine: WARNING {_tf} history "
+                            "EMPTY — recovering on first close")
                 else:
                     _tf_s = time.perf_counter() - _tf_t0
                     self._send_startup_progress(
@@ -17425,6 +17472,13 @@ class MT5Runner:
             appended_counts[tf] = accepted
             self._last_processed[tf] = bar_period_end(
                 tf, self._stack.cursors[tf])
+            _degraded = getattr(self, "_warm_degraded_tfs", None)
+            if isinstance(_degraded, dict) and tf in _degraded:
+                del _degraded[tf]
+                self.journal.log_note(
+                    f"mt5 refresh: {tf} recovered from degraded "
+                    f"warm start ({accepted} bars) — macro "
+                    "alignment whole again")
             if tf == "M5":
                 # Native M5 route (funnel §2): qm_m5 evaluates on
                 # the REAL M5 frame at every M5 close and can
@@ -45952,9 +46006,16 @@ class MT5Runner:
             password=_env_raw("GS_MT5_PASSWORD"),
             server=_env_raw("GS_MT5_SERVER"),
             terminal_path=self.cfg.terminal_path,
-            tick_interval=self.cfg.tick_interval)
+            tick_interval=self.cfg.tick_interval,
+            # Cache dir resolved once, here, from the journal
+            # (single owner: the feed cfg; never overwritten).
+            warmup_cache_dir=warmup_cache_dir_for_journal(
+                self.cfg.journal_path))
         return isolated_pair(
             feed_cfg, magic=self.cfg.magic,
+            # --allow-live reaches the worker executor's demo
+            # gate (literal True only; fail-closed otherwise).
+            allow_live=self.cfg.allow_live is True,
             marker_path=Path(self.cfg.journal_path).parent
             / "mt5_NATIVE_KILL",
             on_native_kill=self._report_native_kill)
