@@ -710,8 +710,10 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
             is not int \
             or not 1 <= touch.max_hold_bars <= 100_000:
         return None
-    if touch.risk <= 0 or touch.target_r < touch.min_target_r:
-        return None
+    if touch.risk < touch.qm_level * 1e-5 \
+            or touch.atr < touch.qm_level * 1e-5 \
+            or touch.target_r < touch.min_target_r:
+        return None  # epsilon risk/atr (round13)
     entry, stop, target = touch.qm_level, touch.stop, touch.neckline
     d = touch.direction
     ladder = declare_ladder(entry=entry, stop=stop, direction=d,

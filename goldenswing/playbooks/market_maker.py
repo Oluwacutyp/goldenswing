@@ -836,9 +836,14 @@ def gen_pools(m15, d1, any_swing=False) -> list[Pool]:
                 q[k] - day_end[n]) <= 4 * 24 * 3600:
             pools.append(Pool(float(d1["high"].iloc[n]), 1, k, "pdh"))
             pools.append(Pool(float(d1["low"].iloc[n]), -1, k, "pdl"))
-    # session extremes, available at session end
-    hour = times.dt.hour.to_numpy()
-    date = times.dt.date.to_numpy()
+    # session extremes, available at session end: UTC
+    # sessions (round13) — the same instants in a New York
+    # frame minted shifted pools from wall-clock hours.
+    utc_times = times.dt.tz_convert("UTC") \
+        if getattr(times.dtype, "tz", None) is not None \
+        else times
+    hour = utc_times.dt.hour.to_numpy()
+    date = utc_times.dt.date.to_numpy()
     for name, (a, b) in {"asia": (0, 8), "london": (8, 13),
                          "ny": (13, 21)}.items():
         mask = (hour >= a) & (hour < b)

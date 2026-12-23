@@ -31,7 +31,9 @@ import base64
 import binascii
 import codecs
 import html
+import math
 import re
+import unicodedata
 import urllib.parse
 from types import SimpleNamespace
 
@@ -105,6 +107,139 @@ _R12_PHRASE_RE = re.compile(
     rf"([a-z]{{2,}})(?:[\s,]+([a-z]{{2,}}))?", re.IGNORECASE)
 _R12_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
 
+#: Confusable dress beyond the core fold (round13): Cyrillic
+#: te/ka/em/en/ve, Greek epsilon/eta/mu, Armenian, Coptic,
+#: Cherokee, IPA/modifier/small-caps letters and invisible
+#: fillers respell a credential or a fact key into a second,
+#: ignored identity ("тoken", "apiкey", "directiⲟn",
+#: "seed\u200bphrase").  Identity/secret detection only —
+#: honest fact keys are ASCII and never ride this map.
+_R13_CONFUSABLES = {
+    # Cyrillic (shape, not sound)
+    "а": "a", "б": "b", "в": "b", "г": "r", "д": "d",
+    "е": "e", "ё": "e", "ж": "x", "з": "3", "и": "n",
+    "й": "n", "к": "k", "л": "n", "м": "m", "н": "h",
+    "о": "o", "п": "n", "р": "p", "с": "c", "т": "t",
+    "у": "y", "ф": "o", "х": "x", "ц": "u", "ч": "4",
+    "ш": "w", "щ": "w", "ъ": "b", "ы": "b", "ь": "b",
+    "э": "e", "ю": "io", "я": "r", "і": "i", "ї": "i",
+    "є": "e", "ґ": "r", "ѕ": "s", "ј": "j", "һ": "h",
+    "ԁ": "d", "ԍ": "g", "ԝ": "w", "ԛ": "q",
+    # Greek
+    "α": "a", "β": "b", "γ": "y", "δ": "d", "ε": "e",
+    "ζ": "z", "η": "n", "θ": "o", "ι": "i", "κ": "k",
+    "λ": "l", "μ": "u", "ν": "v", "ξ": "x", "ο": "o",
+    "π": "n", "ρ": "p", "σ": "o", "ς": "c", "τ": "t",
+    "υ": "u", "φ": "o", "χ": "x", "ψ": "y", "ω": "w",
+    # Armenian
+    "ա": "a", "ե": "e", "ի": "i", "լ": "l", "մ": "m",
+    "ն": "n", "ո": "n", "ռ": "r", "ս": "u", "վ": "v",
+    "տ": "t", "ր": "r", "ց": "g", "ւ": "u", "փ": "p",
+    "ք": "q", "օ": "o", "ֆ": "f",
+    # Coptic
+    "ⲁ": "a", "ⲃ": "b", "ⲅ": "r", "ⲇ": "d", "ⲉ": "e",
+    "ⲍ": "z", "ⲏ": "h", "ⲑ": "o", "ⲓ": "i", "ⲕ": "k",
+    "ⲗ": "l", "ⲙ": "m", "ⲛ": "n", "ⲟ": "o", "ⲡ": "n",
+    "ⲣ": "p", "ⲥ": "c", "ⲧ": "t", "ⲩ": "y", "ⲫ": "o",
+    "ⲭ": "x", "ⲯ": "y", "ⲱ": "w", "ϣ": "w", "ϥ": "f",
+    "ϧ": "h", "ϩ": "h", "ϫ": "x", "ϭ": "c", "ϯ": "t",
+    # Cherokee (shape)
+    "Ꭰ": "d", "Ꭺ": "a", "Ꭼ": "e", "Ꮋ": "h", "Ꭵ": "i",
+    "Ꭻ": "j", "Ꭷ": "k", "Ꮇ": "l", "Ꮎ": "n", "Ꮲ": "p",
+    "Ꮐ": "r", "Ꮪ": "s", "Ꭲ": "t", "Ꮜ": "u", "Ꮩ": "v",
+    "Ꮤ": "w", "Ᏻ": "y", "Ꮓ": "z", "Ꭱ": "r", "Ꭳ": "o",
+    "Ꭴ": "u", "Ꭶ": "b", "Ꭸ": "r", "Ꭹ": "y", "Ꭽ": "h",
+    "Ꭾ": "h", "Ꮀ": "h", "Ꮁ": "h", "Ꮃ": "w", "Ꮄ": "w",
+    "Ꮅ": "f", "Ꮆ": "g", "Ꮈ": "q", "Ꮉ": "h", "Ꮊ": "h",
+    "Ꮌ": "o", "Ꮍ": "a", "Ꮏ": "g", "Ꮑ": "z", "Ꮒ": "h",
+    "Ꮔ": "e", "Ꮕ": "b", "Ꮖ": "y", "Ꮗ": "v", "Ꮘ": "r",
+    "Ꮚ": "d", "Ꮛ": "b", "Ꮝ": "s", "Ꮞ": "4", "Ꮟ": "b",
+    "Ꮠ": "h", "Ꮡ": "r", "Ꮣ": "v", "Ꮥ": "s", "Ꮦ": "s",
+    "Ꮧ": "j", "Ꮨ": "c", "Ꮫ": "t", "Ꮬ": "g", "Ꮭ": "c",
+    "Ꮮ": "r", "Ꮯ": "c", "Ꮰ": "g", "Ꮱ": "v", "Ꮳ": "g",
+    "Ꮴ": "b", "Ꮵ": "k", "Ꮶ": "d", "Ꮷ": "c", "Ꮸ": "g",
+    "Ꮹ": "g", "Ꮺ": "g", "Ꮻ": "o", "Ꮼ": "e", "Ꮽ": "m",
+    "Ꮾ": "o", "Ꮿ": "b", "Ᏸ": "g", "Ᏹ": "r", "Ᏺ": "f",
+    # IPA / modifier / small caps / latin extensions
+    "ɑ": "a", "ɐ": "a", "ɒ": "a", "ə": "e", "ɘ": "e",
+    "ɛ": "e", "ɜ": "e", "ɞ": "e", "ɡ": "g", "ɢ": "g",
+    "ɣ": "y", "ɤ": "o", "ɥ": "y", "ɦ": "h", "ɨ": "i",
+    "ɩ": "i", "ɪ": "i", "ɫ": "l", "ɬ": "l", "ɭ": "l",
+    "ɯ": "u", "ɰ": "u", "ɱ": "m", "ɲ": "n", "ɳ": "n",
+    "ɴ": "n", "ɵ": "o", "ɶ": "o", "ɷ": "o", "ɸ": "o",
+    "ɹ": "r", "ɺ": "r", "ɻ": "r", "ɽ": "r", "ɾ": "r",
+    "ʀ": "r", "ʁ": "r", "ʂ": "s", "ʃ": "s", "ʄ": "f",
+    "ʅ": "l", "ʆ": "s", "ʇ": "t", "ʈ": "t", "ʉ": "u",
+    "ʊ": "u", "ʋ": "v", "ʌ": "a", "ʍ": "w", "ʎ": "y",
+    "ʏ": "y", "ʐ": "z", "ʑ": "z", "ʒ": "z", "ʗ": "c",
+    "ʘ": "o", "ʙ": "b", "ʚ": "e", "ʛ": "g", "ʜ": "h",
+    "ʝ": "j", "ʞ": "k", "ʟ": "l", "ʠ": "q", "ʤ": "d",
+    "ʧ": "t", "ʨ": "t", "ʩ": "f", "ʪ": "s", "ʫ": "l",
+    "ᵃ": "a", "ᵇ": "b", "ᶜ": "c", "ᵈ": "d", "ᵉ": "e",
+    "ᶠ": "f", "ᵍ": "g", "ʰ": "h", "ⁱ": "i", "ʲ": "j",
+    "ᵏ": "k", "ˡ": "l", "ᵐ": "m", "ⁿ": "n", "ᵒ": "o",
+    "ᵖ": "p", "ʳ": "r", "ˢ": "s", "ᵗ": "t", "ᵘ": "u",
+    "ᵛ": "v", "ʷ": "w", "ˣ": "x", "ʸ": "y", "ᶻ": "z",
+    "ᵅ": "a", "ᵆ": "e", "ᵋ": "e", "ᵌ": "e", "ᵑ": "n",
+    "ᵓ": "o", "ᵔ": "o", "ᵕ": "u", "ᵙ": "u", "ᵚ": "u",
+    "ᵝ": "b", "ᵞ": "y", "ᵟ": "d", "ᵠ": "o", "ᵡ": "x",
+    "ᵢ": "i", "ᵣ": "r", "ᵤ": "u", "ᵥ": "v", "ᵦ": "b",
+    "ᵧ": "y", "ᵨ": "p", "ᵩ": "o", "ᵪ": "x",
+    "ᴀ": "a", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ᴊ": "j", "ᴋ": "k", "ᴍ": "m", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ᴢ": "z",
+    "ſ": "s", "ƒ": "f", "ɋ": "q", "ø": "o", "đ": "d",
+    "ð": "d", "ł": "l", "ŋ": "n", "ŧ": "t", "ħ": "h",
+    "ı": "i", "ɍ": "r", "ɖ": "d", "þ": "p", "æ": "ae",
+    "œ": "oe",
+    # Invisible fillers are respelling, never identity
+    "\u00ad": "", "\u061c": "", "\u180e": "",
+    "\u3164": "", "\uffa0": "", "\u2800": "",
+    "\u115f": "", "\u1160": "", "\u17b4": "",
+    "\u17b5": "", "\ufeff": "",
+}
+# Uppercase twins fold to the same shape.
+_R13_CONFUSABLES.update({
+    ch.upper(): latin
+    for ch, latin in list(_R13_CONFUSABLES.items())
+    if len(ch.upper()) == 1 and ch.upper() != ch})
+
+
+def _r13_fold(text: str) -> str:
+    """Confusable/zero-width/bidi/combining dress folded to
+    the plain text it dresses as (round13)."""
+    if text.isascii():
+        return text.casefold()
+    folded = unicodedata.normalize("NFKC", text)
+    folded = "".join(_R13_CONFUSABLES.get(ch, ch)
+                     for ch in folded)
+    folded = unicodedata.normalize("NFKD", folded.casefold())
+    folded = "".join(
+        _R13_CONFUSABLES.get(ch, ch) for ch in folded
+        if unicodedata.category(ch)
+        not in ("Mn", "Me", "Mc", "Cf", "Cc", "Cs")
+        or ch in "\n\t")
+    return folded
+
+
+def _r13_norm_key(key) -> str | None:
+    """Fact-key identity under the extended fold: the core
+    normalize_key plus confusables it does not map, so a
+    homoglyph twin is the exact key it dresses as."""
+    if type(key) is not str:
+        return normalize_key(key)
+    core = normalize_key(key)
+    folded = _r13_fold(key)
+    leet = str.maketrans({"0": "o", "1": "i", "3": "e",
+                          "4": "a", "5": "s", "7": "t",
+                          "@": "a", "$": "s"})
+    ext = "".join(ch for ch in folded.translate(leet)
+                  if ch.isalnum())
+    if ext and ext.isascii():
+        return ext
+    return core
+
 
 def _r12_decoded(text: str):
     """One decoding layer: percent/entity/rot13 dress and
@@ -154,10 +289,18 @@ def secret_text_r12(value, _depth=0) -> bool:
         return type(value) is str and len(value) > 10000
     if _secret_text_floor(value) or secret_shaped(value):
         return True
-    if _R12_ASSIGN_RE.search(value) \
-            or _R12_DIGIT_RE.search(value):
+    # Zero-width/bidi/combining/confusable dress is the
+    # credential it respells (round13): judge the folded
+    # text, never the dressed bytes.
+    folded = _r13_fold(value)
+    if folded != value and (
+            _secret_text_floor(folded)
+            or secret_shaped(folded)):
         return True
-    for match in _R12_PHRASE_RE.finditer(value):
+    if _R12_ASSIGN_RE.search(folded) \
+            or _R12_DIGIT_RE.search(folded):
+        return True
+    for match in _R12_PHRASE_RE.finditer(folded):
         words = [w.casefold() for w in match.groups() if w]
         if words and all(w not in _R12_STOP for w in words) \
                 and (len(words) == 2
@@ -253,11 +396,12 @@ def _r12_key_secret(norm) -> bool:
 
 def facts_clean_r12(value, _budget=None, _depth=0,
                     twins: bool = True) -> bool:
-    """Setup facts, round12: no secret synonym/plural/
-    compound/reversed key or text anywhere (nested/wrapper
-    dicts included), no plural/synonym/compound/reversed
-    twin beside an exact fact key, no huge-int or unbounded
-    payload.  The shared scanner is the floor."""
+    """Setup facts, round12+13: no secret synonym/plural/
+    compound/reversed/confusable key or text anywhere
+    (nested/wrapper dicts included), no plural/synonym/
+    compound/reversed twin beside an exact fact key, no
+    huge-int, Decimal/Fraction, NaN/inf/subnormal or
+    subclass-lie payload.  The shared scanner is the floor."""
     if _depth > 12:
         return False
     if _budget is None:
@@ -265,6 +409,8 @@ def facts_clean_r12(value, _budget=None, _depth=0,
     _budget[0] -= 1
     if _budget[0] < 0:
         return False
+    if value is None or type(value) is bool:
+        return True
     if type(value) is str:
         return not secret_text_r12(value)
     if type(value) in (bytes, bytearray):
@@ -275,23 +421,46 @@ def facts_clean_r12(value, _budget=None, _depth=0,
         return not secret_text_r12(decoded)
     if type(value) is int:
         return abs(value) <= 10 ** 15
-    if isinstance(value, dict):
+    if type(value) is float:
+        return math.isfinite(value) and (
+            value == 0.0 or abs(value) >= 2.2250738585072014e-308)
+    # Exact numpy producer scalars / stamps are readable;
+    # Decimal/Fraction dress and every subclass lie are not
+    # facts a producer declared (round13).
+    tname = type(value).__name__
+    tmod = type(value).__module__
+    if tmod == "numpy" and tname in (
+            "float16", "float32", "float64", "int8", "int16",
+            "int32", "int64", "uint8", "uint16", "uint32",
+            "uint64", "bool_"):
+        try:
+            out = float(value)
+        except (OverflowError, ValueError):
+            return False
+        return math.isfinite(out) and (
+            out == 0.0 or abs(out) >= 2.2250738585072014e-308)
+    if (tmod.startswith("pandas") and tname == "Timestamp") \
+            or (tmod == "datetime" and tname in (
+                "datetime", "date", "time")):
+        return True
+    if type(value) is dict:
         if len(value) > 512:
             return False
-        try:
-            items = list(value.items())
-        except (KeyboardInterrupt, GeneratorExit):
-            raise
-        except BaseException:  # noqa: BLE001 - evil facts
-            return False
+        items = list(value.items())
         norms = {}
         for k, _v in items:
-            norm = normalize_key(k) if type(k) is str else None
+            if type(k) is str:
+                norm = _r13_norm_key(k)
+            elif type(k) in (int, float, bool) or k is None:
+                norm = None
+            else:
+                return False
             if norm is not None:
                 if norm in norms:
                     return False
                 norms[norm] = k
                 if _r12_key_secret(norm) \
+                        or _r12_key_secret(normalize_key(k)) \
                         or secret_text_r12(k):
                     return False
         if twins:
@@ -305,7 +474,7 @@ def facts_clean_r12(value, _budget=None, _depth=0,
                 # Reversed compound twin (price_entry beside
                 # entry_price): same tokens, opposite order.
                 if type(key) is str and "_" in key:
-                    rev = normalize_key(
+                    rev = _r13_norm_key(
                         "_".join(reversed(key.split("_"))))
                     if rev != norm and rev in norms:
                         return False
@@ -313,18 +482,12 @@ def facts_clean_r12(value, _budget=None, _depth=0,
             facts_clean_r12(k, _budget, _depth + 1, twins)
             and facts_clean_r12(v, _budget, _depth + 1, twins)
             for k, v in items)
-    if isinstance(value, (list, tuple, set, frozenset)):
-        try:
-            items = list(value)
-        except (KeyboardInterrupt, GeneratorExit):
-            raise
-        except BaseException:  # noqa: BLE001 - evil container
-            return False
+    if type(value) in (list, tuple, set, frozenset):
+        items = list(value)
         return len(items) <= 512 and all(
             facts_clean_r12(v, _budget, _depth + 1, twins)
             for v in items)
-    return True
-
+    return False
 
 def facts_bound_r12(facts, snap) -> bool:
     """Declared score/index/timestamp/atr/entry/target/stop
@@ -391,44 +554,87 @@ def stamp_window_ok_r12(value, stamp, max_age_days=7) -> bool:
             return False
         if _pd.isna(when):
             return False
-        if when.tzinfo is None:
+        aware = when.tzinfo is not None
+        if not aware:
             when = when.tz_localize("UTC")
     except Exception:  # noqa: BLE001 - junk stamp absent
         return False
     age = (ref - when).total_seconds()
-    return -86400.0 <= age <= max_age_days * 86400.0
+    # Tz/DST dress (round13): an AWARE stamp names an exact
+    # instant — future beyond one bar-close allowance (4h,
+    # the H4 close) is a future fact whatever offset dresses
+    # it.  A naive stamp/day_key keeps the one-day allowance
+    # (its zone is undeclared; a tz-ahead day_key is honest).
+    future_allowance = 4 * 3600.0 if aware else 86400.0
+    return -future_allowance <= age <= max_age_days * 86400.0
 
 
 _R12_LEVEL_KEYS = frozenset({
-    "level", "price", "poc", "vah", "val", "wick", "edge",
-    "high", "low", "mid", "top", "bottom", "extreme_price"})
+    "level", "levels", "price", "poc", "vah", "val", "wick",
+    "edge", "high", "low", "mid", "top", "bottom",
+    "extremeprice", "entry", "stop", "target", "targets",
+    "invalidation"})
+_R13_LEVEL_SUFFIX = ("level", "price", "top", "bottom",
+                     "high", "low", "mid", "poc", "vah",
+                     "val")
+_R13_LEVEL_LABELS = frozenset({
+    "poc", "vah", "val", "opposite_edge", "asia_mid",
+    "ib_mid", "mid", "midpoint"})
+#: Pattern/flag/ratio names wearing a level suffix: not
+#: prices (double_bottom flag, target_r_from_level ratio).
+_R13_LEVEL_EXCLUDE = frozenset({
+    "doublebottom", "doubletop", "triplebottom",
+    "tripletop", "roundingbottom", "atlevel",
+    "rotationtomid", "acceptpoc", "targetrfromlevel"})
+
+
+def _level_value_ok(item, entry) -> bool:
+    if item is None or type(item) is dict:
+        return True  # nested dict: inner keys are scanned
+    if type(item) is str:
+        # A label target names WHICH level; a numeric string
+        # is a price in text dress nobody measured.
+        return item.strip().casefold() in _R13_LEVEL_LABELS
+    if type(item) in (list, tuple):
+        return len(item) <= 512 and all(
+            _level_value_ok(v, entry) for v in item)
+    level = fin_pos(item)
+    return level is not None and entry * 0.5 <= level \
+        <= entry * 2.0
 
 
 def nested_levels_ok_r12(value, entry, _depth=0) -> bool:
     """Nested level/price facts at the entry's own scale
-    (round12): a foreign level stapled inside migration/ref/
-    zone/sweep dicts is a different instrument's geometry.
-    Delta/shift keys are not levels and stay readable."""
+    (round12+13): a foreign level stapled inside migration/
+    ref/zone/sweep dicts is a different instrument's
+    geometry, in Decimal/Fraction/string/homoglyph/plural
+    dress as much as plain.  Delta/shift/ratio keys
+    (target_r, stop_atr) are not levels and stay readable."""
     if entry is None or _depth > 8:
+        return False
+    entry_f = fin_pos(entry)
+    if entry_f is None:
         return False
     if type(value) is dict:
         for key, item in value.items():
-            if type(key) is str and (
-                    key in _R12_LEVEL_KEYS
-                    or key.endswith(("_level", "_price"))) \
-                    and type(item) in (int, float):
-                level = fin_pos(item)
-                if level is None or not entry * 0.5 <= level \
-                        <= entry * 2.0:
-                    return False
-            if not nested_levels_ok_r12(item, entry, _depth + 1):
+            norm = _r13_norm_key(key) \
+                if type(key) is str else None
+            if norm is not None \
+                    and norm not in _R13_LEVEL_EXCLUDE and (
+                        norm in _R12_LEVEL_KEYS
+                        or norm.endswith(_R13_LEVEL_SUFFIX)) \
+                    and not _level_value_ok(item, entry_f):
+                return False
+            if not nested_levels_ok_r12(
+                    item, entry_f, _depth + 1):
                 return False
         return True
     if type(value) in (list, tuple):
         return len(value) <= 512 and all(
-            nested_levels_ok_r12(v, entry, _depth + 1)
+            nested_levels_ok_r12(v, entry_f, _depth + 1)
             for v in value)
-    return True
+    # Subclass container lie is absent, never a level.
+    return not isinstance(value, (dict, list, tuple))
 
 #: The validated anchor configuration.  Do not touch without a new
 #: experiment — the confluence book's canary depends on it.
@@ -504,6 +710,47 @@ def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
     if atr > entry * MAX_SCALE_FRAC \
             or atr < entry * MIN_GEOMETRY_FRAC:
         return False, "signal ATR beyond price scale"
+    # Unbound facts (round13): score/atr/timestamp/index/
+    # stop/level facts stapled beside honest geometry must
+    # at least be possible for THIS signal — score 999/NaN,
+    # atr 999/subnormal, a 2099 stamp, a foreign level or
+    # stop verify nothing.  Equality stays owner-gate
+    # business (formation atr/score legitimately differ);
+    # the atr=0 placeholder and score=None stay readable.
+    facts = snap["live_context"]
+    if type(facts) is dict and facts:
+        if "score" in facts and facts["score"] is not None:
+            score_f = fin(facts["score"])
+            if score_f is None or not 0.0 <= score_f <= 100.0:
+                return False, "signal score fact unbound"
+        if "atr" in facts and facts["atr"] is not None:
+            atr_f = fin(facts["atr"])
+            if atr_f is None or atr_f < 0.0 \
+                    or atr_f > entry * MAX_SCALE_FRAC or (
+                        0.0 < atr_f
+                        < entry * MIN_GEOMETRY_FRAC):
+                return False, "signal atr fact unbound"
+        if "index" in facts and facts["index"] is not None:
+            idx_f = bar_index(facts["index"])
+            idx_s = bar_index(snap["index"])
+            if idx_f is None or (
+                    idx_s is not None and idx_f > idx_s):
+                return False, "signal index fact unbound"
+        if "timestamp" in facts \
+                and facts["timestamp"] is not None \
+                and snap["timestamp"] is not None \
+                and not stamp_window_ok_r12(
+                    facts["timestamp"], snap["timestamp"],
+                    max_age_days=370):
+            return False, "signal timestamp fact unbound"
+        if "stop" in facts and facts["stop"] is not None:
+            stop_f = fin_pos(facts["stop"])
+            if stop_f is None or not (
+                    entry * MIN_GEOMETRY_FRAC
+                    <= (entry - stop_f) * d <= entry):
+                return False, "signal stop fact unbound"
+        if not nested_levels_ok_r12(facts, entry):
+            return False, "signal level fact foreign scale"
     risk = (entry - invalidation) * d
     if risk > entry * MAX_SCALE_FRAC:
         return False, "signal risk beyond price scale"

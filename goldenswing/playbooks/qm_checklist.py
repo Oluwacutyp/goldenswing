@@ -43,7 +43,12 @@ never a hard gate in this module.
 """
 from __future__ import annotations
 
+import unicodedata
+
 import numpy as np
+
+from .common import _float_array
+from .signal_sanity import secret_shaped
 
 #: Pre-declared evidence weights (see module docstring for the
 #: measured basis; not fitted per-threshold).
@@ -107,18 +112,14 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
     # finite price arrays.  Junk abstains, never raises.
     abstain = {"conviction": 0.0, "evidence": {},
                "wait_bars": 0, "session": None, "rejection": False}
-    if any(isinstance(x, np.ma.MaskedArray)
-           for x in (o, h, l, c)):
-        return abstain  # masked bars are absent (round12)
-    try:
-        arrays = [np.asarray(x) for x in (o, h, l, c)]
-    except (TypeError, ValueError):
-        return abstain
-    if any(a.dtype.kind not in "fiu" or a.ndim != 1
-           for a in arrays) \
+    # Exact price arrays only (round13): masked/subclass/
+    # generator/string arrays answer per read or are
+    # exhausted by their first reader — absent evidence.
+    arrays = [_float_array(x) for x in (o, h, l, c)]
+    if any(a is None for a in arrays) \
             or len({len(a) for a in arrays}) != 1:
         return abstain
-    o, h, l, c = (a.astype(float) for a in arrays)
+    o, h, l, c = arrays
     if not all(np.all(np.isfinite(a)) and np.all(a > 0)
                for a in (o, h, l, c)) \
             or not np.all(h >= np.maximum(o, c)) \
@@ -134,6 +135,14 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
     # every stage name minted sweep+displacement evidence.
     tags = [t for t in tags if type(t) is str] \
         if type(tags) in (list, tuple) else []
+    if any(
+                secret_shaped(t)
+                or any(unicodedata.category(ch) in
+                       ("Cc", "Cf", "Zl", "Zp") for ch in t)
+                for t in tags):
+        # Credential/format-dress tag beside honest stages
+        # (round13): forged facts abstain whole.
+        return abstain
     qm_level = getattr(touch, "qm_level", None)
     target_r = getattr(touch, "target_r", None)
     ev: dict[str, float] = {}
@@ -146,6 +155,19 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
             or not 0.5 * c[ti] <= qm_level <= 2.0 * c[ti]:
         # A foreign-scale QM level beside gold bars is not
         # this touch's level (round10).
+        return abstain
+    # Local scale coherence (round13): every bar in the
+    # evidence window (break leg through touch) shares the
+    # level's scale — a foreign touch bar with a matching
+    # foreign level, or a foreign bar in the break leg,
+    # minted conviction beside gold bars.
+    _p2_raw = getattr(touch, "p2_index", None)
+    _lo = _p2_raw if type(_p2_raw) is int \
+        and 0 <= _p2_raw <= bi else bi
+    _win = slice(max(0, _lo), ti + 1)
+    if any(bool(np.any(a[_win] < qm_level * 0.5)
+                or np.any(a[_win] > qm_level * 2.0))
+           for a in (o, h, l, c)):
         return abstain
     if "sweep_head" in tags:
         ev["sweep_head"] = WEIGHTS["sweep_head"]

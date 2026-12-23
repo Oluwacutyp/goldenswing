@@ -27,6 +27,8 @@ relabeled.  The reading informs the owner; it does not gate the
 """
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 
 #: Exact scalar types.  A subclass overriding __eq__/__float__/
@@ -78,8 +80,12 @@ def _float_array(values):
         if any(type(v) not in _EXACT_NUMBERS for v in values):
             return None
     elif type(values) is np.ndarray or (
-            type(values).__name__ == "Series"
-            and type(values).__module__.startswith("pandas")):
+            # A spoofed name/module Series (round13)
+            # fabricated prices through __array__; only the
+            # real pandas Series type is a price array.
+            sys.modules.get("pandas") is not None
+            and type(values)
+            is sys.modules["pandas"].Series):
         pass
     else:
         return None
@@ -252,7 +258,13 @@ def simulate_exit(direction: int, entry: float, stop: float,
         # (battery2 turtle-soup parity break).
         if not all(np.isfinite(v) and v > 0
                    for v in (o[k], h[k], l[k], c[k])) \
-                or h[k] < l[k]:
+                or h[k] < l[k] \
+                or not all(0.5 * entry <= v <= 2.0 * entry
+                           for v in (o[k], h[k], l[k], c[k])):
+            # Whole-bar scale (round13): a foreign gap open
+            # booked -396R/+3600R, and a foreign low/high/
+            # close beside a gold open minted the stop/
+            # target/invalidation fill the bar never traded.
             return None
         if direction == 1:
             if l[k] <= stop:
@@ -286,6 +298,8 @@ def summarize(r_multiples: list[float]) -> dict:
     all-breakeven book reads PF 0.0 (no gross win measured).
     """
     if type(r_multiples) not in (list, tuple, np.ndarray) \
+            or (type(r_multiples) is np.ndarray
+                and r_multiples.dtype.kind not in "fiu") \
             or len(r_multiples) > 1_000_000:
         # A set's iteration order is arbitrary: max drawdown
         # over a set is a fabricated equity curve (round8).
@@ -488,6 +502,14 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
     # beyond the trade count, a win_rate/avg_r contradicting
     # the totals, or infinite PF over a book with losses is a
     # fabricated reading, however clean PF/total look (round7).
+    # Present-but-unreadable bookkeeping (round13):
+    # wins=True/Decimal/text read as absent and the
+    # summary cleared; a declared count must read exact.
+    if ("wins" in summary
+            and _num(summary.get("wins")) is None) or (
+            "losses" in summary
+            and _num(summary.get("losses")) is None):
+        return False, "corrupt summary (wins/losses)"
     wins_f = _num(summary.get("wins")) \
         if "wins" in summary else None
     losses_f = _num(summary.get("losses")) \
@@ -576,7 +598,7 @@ def floor_aware_invalidation(high, low, entry: float,
         # path; a repair level is not a second dialect.
         out_v = _plain_num(v)
         return out_v if out_v is not None \
-            and 0 < out_v <= 10 ** 7 else None
+            and 1e-12 < out_v <= 10 ** 7 else None
 
     entry_f = _price(entry)
     atr_f = _price(atr)

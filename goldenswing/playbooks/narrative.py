@@ -224,7 +224,9 @@ def _clean_frames(frames) -> dict:
         if tf not in _KNOWN_TFS:
             continue
         if _valid_frame(frame, ohlc=tf not in ("DXY", "SILVER")):
-            out[tf] = frame
+            # Own the frame (round13): caller mutation
+            # mid-scan rewrote the HTF leg already validated.
+            out[tf] = frame.copy(deep=True)
     return out
 
 
@@ -239,7 +241,41 @@ def _attached_frames(df) -> dict:
             if isinstance(attached, dict) else None
     except (AttributeError, TypeError, ValueError):
         return {}
-    return _clean_frames(frames)
+    clean = _clean_frames(frames)
+    # Attached-stack trust ends at distinct frames
+    # (round13): M15 bars labelled H4 in df.attrs counted
+    # as the HTF leg and overrode a threaded honest H4.
+    # The df itself aliased under several labels is the
+    # pinned producer contract (roster shape) and stands —
+    # by content, not identity: EngineContext deep-copies
+    # ctx.df (attrs still name the original) and
+    # live_signal slices df.iloc[:t+1], so the alias is
+    # the frame whose index/OHLC contain df as a prefix.
+    # Every other distinct frame must prove its clock.
+    def _alias(frame) -> bool:
+        if frame is df:
+            return True
+        try:
+            if len(frame) < len(df) or not frame.index[
+                    :len(df)].equals(df.index):
+                return False
+            return all(
+                bool(np.array_equal(
+                    frame[c].to_numpy(dtype=float)[:len(df)],
+                    df[c].to_numpy(dtype=float)))
+                for c in ("open", "high", "low", "close"))
+        except Exception:  # noqa: BLE001 - not the alias
+            return False
+
+    out = {}
+    for tf, frame in clean.items():
+        minutes = _TF_MINUTES.get(tf)
+        if not _alias(frame) and minutes is not None \
+                and len(frame) >= 2 \
+                and not frame_spacing_ok(frame, minutes):
+            continue
+        out[tf] = frame
+    return out
 
 
 def _is_degraded(df=None, frames=None) -> bool:
@@ -395,6 +431,15 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
     if not math.isfinite(risk) or risk < entry * 1e-5 \
             or risk > entry * 0.05:
         return None
+    if bool(np.any(open_[window] < entry * 0.5)
+            or np.any(open_[window] > entry * 2.0)
+            or np.any(high[window] > entry * 2.0)
+            or np.any(low[window] < entry * 0.5)
+            or np.any(close[window] < entry * 0.5)
+            or np.any(close[window] > entry * 2.0)):
+        # Whole-bar scale (round13): a foreign gap open
+        # filled the stop/TP leg at 40/40000 beside gold.
+        return None
     raw_targets = getattr(sig, "targets", None)
     if not isinstance(raw_targets, (list, tuple)):
         return None
@@ -502,10 +547,12 @@ def _clock_clean(frames: dict) -> dict:
 def _frames_from(df, states=None, threaded: dict | None = None) -> dict:
     frames = _clock_clean(_clean_frames(threaded))
     if isinstance(df, pd.DataFrame):
-        # Producer-attached stack (df.attrs) labels are the
-        # producer's contract — the roster pins one series
-        # attached as H1+H4+M15; untrusted threaded/tactical
-        # labels above are clock-checked (round12).
+        # Producer-attached stack (df.attrs): the roster
+        # pins one series attached as H1+H4+M15 (the df
+        # itself aliased); distinct attached frames are
+        # clock-checked in _attached_frames (round13), so a
+        # mislabelled distinct leg neither counts as HTF
+        # nor overrides the threaded honest leg.
         frames.update(_attached_frames(df))
         if "H1" not in frames and _valid_frame(df) \
                 and (len(df) < 2 or frame_spacing_ok(df, 60)):

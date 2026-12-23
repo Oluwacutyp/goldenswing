@@ -165,7 +165,7 @@ def simulate_ladder(high, low, close, t: Trigger, t2: float,
         return None
     d, idx, timeout = int(d), int(idx), int(timeout)
     risk = (entry - stop) * d
-    if risk <= max(1e-7, abs(entry) * 1e-10):
+    if risk < abs(entry) * 1e-5:
         return None  # stop on the wrong side / epsilon risk
     if (target - entry) * d <= 0 or (t2_v - target) * d <= 0:
         return None  # partial behind entry, or runner not beyond it
@@ -250,7 +250,7 @@ def excursions(high, low, t: Trigger, exit_idx: int) -> tuple[float, float]:
         return 0.0, 0.0
     if d == 0 or entry is None or stop is None \
             or entry <= 0 or stop <= 0 \
-            or (entry - stop) * d <= max(1e-7, entry * 1e-10) \
+            or (entry - stop) * d < entry * 1e-5 \
             or type(idx) not in _EXACT_INTS \
             or type(exit_idx) not in _EXACT_INTS \
             or len(h_arr) != len(l_arr) \

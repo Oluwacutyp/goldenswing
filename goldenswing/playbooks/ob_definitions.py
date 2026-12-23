@@ -145,7 +145,8 @@ def _setup_ok(setup, n_bars: int) -> dict | None:
     formed = _exact_int(setup.get("formed"))
     if d not in (1, -1) or None in (top, bottom, mid, atr, formed):
         return None
-    if not 0 < bottom < top <= 1e12 or not 0 < atr <= top:
+    if not 0 < bottom < top <= 1e12 or not 0 < atr <= top \
+            or atr < mid * 1e-5 or top - bottom < mid * 1e-5:
         return None
     if abs(mid - (top + bottom) / 2.0) > 1e-6 * max(top, 1.0):
         return None

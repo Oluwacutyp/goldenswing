@@ -67,7 +67,7 @@ from ..live.shared_mechanisms import (
 )
 from .base import Candidate, EngineContext, Playbook, _plain_copy
 from .signal_sanity import signal_sane
-from .sweep_reversal import strict_band_ok
+from .sweep_reversal import secret_text_r12, strict_band_ok
 
 FAMILY = "trend_momentum"
 
@@ -127,6 +127,10 @@ _SECRET_SYNONYMS = frozenset({
 def _secret_synonym_text(value, _depth=0) -> bool:
     if type(value) is not str or _depth > 3:
         return False
+    # Round13: confusable/zero-width/bidi dress and the
+    # round12 phrase vocabulary are credentials here too.
+    if secret_text_r12(value):
+        return True
     norm = "".join(ch for ch in value.lower() if ch.isalnum())
     if any(word in norm for word in _SECRET_SYNONYMS):
         return True

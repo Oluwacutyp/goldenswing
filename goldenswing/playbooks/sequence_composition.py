@@ -94,6 +94,7 @@ from goldenswing.playbooks.market_maker import Context, Pool, stats
 from goldenswing.playbooks.owner_method import Trigger
 from goldenswing.playbooks.signal_sanity import clean_text
 from goldenswing.playbooks.sweep_reclaim import detect as sr_detect
+from goldenswing.playbooks.sweep_reversal import secret_text_r12
 
 WINDOWS = MappingProxyType(
     {"tight": (8, 4), "base": (16, 8), "wide": (32, 16)})
@@ -155,6 +156,10 @@ _SECRET_SYNONYMS = frozenset({
 def _secret_synonym_text(value, _depth=0) -> bool:
     if type(value) is not str or _depth > 3:
         return False
+    # Round13: confusable/zero-width/bidi dress and the
+    # round12 phrase vocabulary are credentials here too.
+    if secret_text_r12(value):
+        return True
     norm = "".join(ch for ch in value.lower() if ch.isalnum())
     if any(word in norm for word in _SECRET_SYNONYMS):
         return True
@@ -202,8 +207,8 @@ def _snapshot_trigger(tr, n: int, closes=None):
             or entry is None or stop is None or target is None \
             or type(index) not in _EXACT_INTS \
             or not 0 <= int(index) < n \
-            or not entry * 1e-9 < (entry - stop) * d <= entry \
-            or not entry * 1e-9 < (target - entry) * d <= entry:
+            or not entry * 1e-5 <= (entry - stop) * d <= entry \
+            or not entry * 1e-5 <= (target - entry) * d <= entry:
         return None
     if closes is not None:
         # Entry is the trigger bar's trade, not a price
@@ -237,10 +242,11 @@ def _dedupe_triggers(triggers, n: int, closes=None):
     """Sound triggers, exact duplicates collapsed: the same
     trigger fed twice is one vote, not two entries."""
     out, seen = [], set()
-    try:
-        presented = list(triggers) if triggers is not None else []
-    except Exception:  # noqa: BLE001 - evil iterable absent
-        return []
+    # Exact roster only (round13): a generator is exhausted
+    # by its first reader, a dict/str/set roster is not a
+    # trigger list — absent, never one-shot votes.
+    presented = list(triggers) \
+        if type(triggers) in (list, tuple) else []
     for raw in presented[:100_000]:
         tr = _snapshot_trigger(raw, n, closes)
         if tr is None:

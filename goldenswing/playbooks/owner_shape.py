@@ -648,8 +648,8 @@ def render_assessment(context: dict) -> str:
     _target = _finite_pos(context.get("target"))
     passed = context.get("floor_passed") is True and d != 0 \
         and None not in (_entry, _stop, _target) \
-        and (_entry - _stop) * d > _entry * 1e-9 \
-        and (_target - _entry) * d > _entry * 1e-9
+        and (_entry - _stop) * d >= _entry * 1e-5 \
+        and (_target - _entry) * d >= _entry * 1e-5
     def _px(key):
         v = _finite_pos(context.get(key))
         return v if v is not None else float("nan")

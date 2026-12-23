@@ -356,7 +356,7 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
     risk = (t.entry - t.stop) * d
     # Epsilon/off-scale risk divides sizing and spread cost
     # into fabricated R (round8).
-    if not t.entry * 1e-9 < risk <= t.entry \
+    if not t.entry * 1e-5 <= risk <= t.entry \
             or t.index < 0 or t.index + 1 >= len(df):
         return None
     # The entry price must have traded inside the entry bar:
@@ -364,7 +364,7 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
     # nothing (play6b).  Limit fills sit inside the fill bar.
     if not lo[t.index] <= t.entry <= h[t.index]:
         return None
-    if not t.entry * 1e-9 < (t.target - t.entry) * d <= t.entry:
+    if not t.entry * 1e-5 <= (t.target - t.entry) * d <= t.entry:
         return None
     cost_r = spread / risk
     end = min(len(df), t.index + 1 + timeout)

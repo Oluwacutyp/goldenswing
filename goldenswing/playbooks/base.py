@@ -36,7 +36,9 @@ from ..reader.state import (
 from . import signal_sanity as _ss
 from .signal_sanity import (
     clean_text,
+    duplicate_json_keys,
     facts_keys_ok,
+    format_text_ok,
     frame_scale_ok,
     geometry_fact_twins_ok,
     lying_dunders,
@@ -76,7 +78,35 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _VOCAB_ATTRS = ("_SECRET_KEYS", "_SECRET_RE", "_CONFUSABLES",
                 "_LEET", "_SMALL_CAPS", "_EXACT_NUMBERS",
                 "_EXACT_INTS", "_SIGNAL_ATTRS",
-                "_GEOMETRY_SYNONYMS", "_WRAPPER_KEYS")
+                "_GEOMETRY_SYNONYMS", "_WRAPPER_KEYS",
+                # Round13: the plain-secret/blob/geometry-canon
+                # vocabularies and the gate functions
+                # themselves — rebinding S.fin or clearing
+                # _PLAIN_SECRET_RE poisoned every later gate
+                # exactly as _SECRET_KEYS did in round12.
+                "_PLAIN_SECRET_RE", "_BLOB_RE",
+                "_GEOMETRY_CANON", "_REDACTED_RE",
+                "_SIGNAL_DEFAULTS", "_LYING_DUNDERS",
+                "secret_shaped", "secret_fact_key",
+                "secret_free_facts", "normalize_key", "fin",
+                "fin_pos", "direction_of", "bar_index",
+                "exact_int", "clean_text", "format_text_ok",
+                "duplicate_json_keys", "snapshot_signal",
+                "signal_sane", "geometry_fact_twins_ok",
+                "facts_keys_ok", "plain_stamp",
+                "stamp_in_frame", "safe_error_text",
+                "MAX_ENTRY_ATR", "MAX_RISK_ATR",
+                "MAX_TARGET_ATR", "_KIND_RE",
+                "live_band_ok", "facts_secret_free",
+                "kind_ok", "secret_text",
+                "TARGET_R", "STOP_BUFFER_ATR",
+                "MAX_HOLD_BARS", "MIN_PF", "MIN_TRADES",
+                "SPREAD", "FLOOR_MIN_INVALIDATION_ATR",
+                "FLOOR_MIN_TARGET_ATR",
+                "STRUCTURAL_INVALIDATION_CAP_ATR",
+                "promotion_verdict", "summarize",
+                "simulate_exit", "floor_aware_invalidation",
+                "TF_MIN", "_TF_MIN", "SCAN_BARS", "_TIMEOUT")
 
 
 #: Registry / kill-switch / contextmap vocabularies a
@@ -194,6 +224,12 @@ def _vocab_snapshot():
         modules.append(_lb)
     except BaseException:  # noqa: BLE001,S110 - vocab absent
         pass
+    for _name in ("goldenswing.playbooks.common",
+                  "goldenswing.playbooks.hierarchy",
+                  "goldenswing.playbooks.registered_earners"):
+        _mod = sys.modules.get(_name)
+        if _mod is not None:
+            modules.append(_mod)
     for module in modules:
         specs.extend((module, attr, "exact")
                      for attr in _VOCAB_ATTRS
@@ -202,7 +238,11 @@ def _vocab_snapshot():
         (sys.modules[__name__], attr, "exact")
         for attr in ("_EXACT_NUMBERS", "_EXACT_INTS",
                      "_TRIGGER_KNOWN_KEYS",
-                     "_PINNED_IDENTITY")
+                     "_PINNED_IDENTITY", "_VOCAB_ATTRS",
+                     "_sound_candidate", "_sound_signal",
+                     "_bounded_facts", "_facts_match_signal",
+                     "snapshot_trigger_context",
+                     "canonical_instrument", "sound_spread")
         if attr in globals())
     # Only modules already loaded: importing the registry
     # or kill switch from a playbook seam would cycle,
@@ -245,7 +285,7 @@ def _plain_copy(value, _seen=frozenset()):
         return value
     if isinstance(value, dict):
         if id(value) in _seen:
-            return {}
+            raise ValueError("cyclic fact data")
         seen = _seen | {id(value)}
         out = {}
         for k, v in value.items():
@@ -266,7 +306,7 @@ def _plain_copy(value, _seen=frozenset()):
         return out
     if isinstance(value, (list, tuple)):
         if id(value) in _seen:
-            return [] if isinstance(value, list) else ()
+            raise ValueError("cyclic fact data")
         seen = _seen | {id(value)}
         items = [_plain_copy(v, seen) for v in value]
         return items if isinstance(value, list) else tuple(items)
@@ -359,8 +399,12 @@ def _descriptor_backed(obj, attrs) -> bool:
         for klass in type(obj).__mro__:
             if attr in klass.__dict__:
                 descr = klass.__dict__[attr]
-                if hasattr(descr, "__set__") \
-                        or isinstance(descr, property):
+                # Non-data descriptors flip too (round13);
+                # slot storage is a plain field.
+                if type(descr).__name__ != "member_descriptor" \
+                        and (hasattr(descr, "__get__")
+                             or hasattr(descr, "__set__")
+                             or isinstance(descr, property)):
                     return True
                 break
     return False
@@ -393,18 +437,18 @@ def _class_descriptor_backed(cls, attrs) -> bool:
     the class or its metaclass: it answers per read, after
     any finite validation pass (census8a).  Plain class
     fields and plain functions never trip this."""
+    plain_seam = (type(lambda: None), classmethod,
+                  staticmethod)
     for attr in attrs:
-        for klass in cls.__mro__:
+        for klass in list(cls.__mro__) + list(type(cls).__mro__):
             if attr in klass.__dict__:
                 descr = klass.__dict__[attr]
-                if hasattr(descr, "__set__") \
-                        or isinstance(descr, property):
-                    return True
-                break
-        for klass in type(cls).__mro__:
-            if attr in klass.__dict__:
-                descr = klass.__dict__[attr]
-                if hasattr(descr, "__set__") \
+                if type(descr) in plain_seam or \
+                        type(descr).__name__ == \
+                        "member_descriptor":
+                    break
+                if hasattr(descr, "__get__") \
+                        or hasattr(descr, "__set__") \
                         or isinstance(descr, property):
                     return True
                 break
@@ -1194,7 +1238,8 @@ def _positive_price(value) -> float | None:
     # bar-index cap's analogue): 1e308 geometry overflows
     # sizing/friction arithmetic downstream.
     out = _finite_number(value)
-    return out if out is not None and 0 < out <= 10 ** 7 else None
+    return out if out is not None \
+        and 1e-12 < out <= 10 ** 7 else None
 
 
 def sound_spread(value, default: float = 0.24) -> float:
@@ -1537,8 +1582,12 @@ class Candidate:
                 if isinstance(self.context, dict) else {}
         except (KeyboardInterrupt, GeneratorExit):
             raise
-        except BaseException:  # noqa: BLE001 - duplicate keys absent
-            self.context = {}
+        except BaseException:  # noqa: BLE001 - unreadable facts
+            # Poison, never empty (round13): cyclic/generator/
+            # duplicate-key facts silently vanished and the
+            # candidate emitted without its declared setup.
+            # direction 0 matches no sound signal.
+            self.context = {"direction": 0}
 
     # Properties are total: a junk outcome reads as absent
     # (-1 / 0), never an exception into the ranking path — a
@@ -1633,12 +1682,16 @@ def _bounded_facts(value, _depth=0, _budget=None) -> bool:
         # owner_shape candidate at emission (battery59).
         return len(value) <= 10000 \
             and not secret_shaped(value) \
+            and format_text_ok(value) \
+            and not duplicate_json_keys(value) \
             and not _CONTROL_RE.search(value)
     if type(value) in _EXACT_NUMBERS:
         return _finite_number(value) is not None
     if type(value) in (datetime.datetime, datetime.date,
                        pd.Timestamp):
-        return True
+        # Evil-tz stamps flip their instant per read
+        # (round13); plain_stamp rebuilds or refuses.
+        return _ss.plain_stamp(value) is not None
     # Plain containers only: a dict/list subclass answers
     # per read after validation, and a non-plain leaf (lock,
     # array, custom object) aliases past the emission
@@ -1675,14 +1728,35 @@ def _state_facts_ok(value, _depth=0, _budget=None) -> bool:
         return True
     if type(value) is str:
         return len(value) <= 10000 \
-            and not secret_shaped(value)
+            and not secret_shaped(value) \
+            and format_text_ok(value) \
+            and not duplicate_json_keys(value)
     if type(value) in _EXACT_NUMBERS:
-        return True
+        # Huge-int state (round13) is corrupt, never a
+        # cursor/price: float() on it crashes restore
+        # readers.  Epoch-ns stamps fit the bound; NaN/inf
+        # float sentinels stay honest (killzone blocks).
+        return type(value) is not int \
+            or abs(value) <= 10 ** 18
     if type(value) in (datetime.datetime, datetime.date,
                        pd.Timestamp):
-        return True
+        return _ss.plain_stamp(value) is not None
     if type(value) is dict:
-        return len(value) <= 100000 and all(
+        if len(value) > 100000:
+            return False
+        # Duplicate normalized keys (round13): a case/
+        # zero-width/bidi/fullwidth/confusable twin beside
+        # the exact cursor/pending key is a second,
+        # contradictory fact the exact readers ignore —
+        # the persisted state refuses whole.
+        seen = set()
+        for k in value:
+            norm = normalize_key(k) if type(k) is str else None
+            if norm is not None:
+                if norm in seen:
+                    return False
+                seen.add(norm)
+        return all(
             _state_facts_ok(k, _depth + 1, _budget)
             and _state_facts_ok(v, _depth + 1, _budget)
             for k, v in value.items())
@@ -1805,7 +1879,8 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
     score = snap["score"]
     if score is not None:
         score_f = _finite_number(score)
-        if score_f is None or not 0 <= score_f <= 100:
+        if score_f is None or not 0 <= score_f <= 100 \
+                or 0 < score_f <= 1e-9:
             return False
     entry = snap["entry_ref"]
     stop = snap["invalidation"]
@@ -3594,23 +3669,14 @@ def _bounded_plain(value, _budget=None, _depth=0):
         if type(value) not in (datetime.datetime,
                                pd.Timestamp):
             return False, None
-        try:
-            if type(value.year) is not int:  # NaT year is NaN
-                return False, None
-            plain_stamp = datetime.datetime(
-                value.year, value.month, value.day,
-                value.hour, value.minute, value.second,
-                value.microsecond, tzinfo=value.tzinfo,
-                fold=value.fold)
-        except (KeyboardInterrupt, GeneratorExit):
-            raise
-        except BaseException:  # noqa: BLE001 - evil stamp absent
-            return False, None
-        return True, plain_stamp
+        plain_stamp = _ss.plain_stamp(value)
+        return plain_stamp is not None, plain_stamp
     if isinstance(value, str):
         plain = str.__str__(value)
         return (len(plain) <= 1000
                 and not secret_shaped(plain)
+                and format_text_ok(plain)
+                and not duplicate_json_keys(plain)
                 and not _CONTROL_RE.search(plain)), plain
     if isinstance(value, bool):
         return True, bool(value)

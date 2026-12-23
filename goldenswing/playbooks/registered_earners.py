@@ -211,7 +211,8 @@ def _setup_facts(context, signal, name):
                       f"got {safe_echo(c['direction'])}")
     prices = [_finite_number(c[k])
               for k in ("entry", "stop", "target")]
-    if any(v is None or v <= 0 or v > 10 ** 7 for v in prices):
+    if any(v is None or v <= 1e-12 or v > 10 ** 7
+           for v in prices):
         return None, "entry/stop/target must be positive numbers"
     # Epsilon/off-scale geometry: risk/target distances at
     # 1e-7 of a 3700 entry passed the exact-R check while
@@ -441,6 +442,12 @@ def _bias_prep(tf, frame_df):
                 pd.Series(close).ewm(
                     span=200, adjust=False).mean().to_numpy(),
                 first_bad)
+        # Frozen (round13): the prep is cached/shared, so
+        # one caller's in-place edit poisoned every later
+        # earner's bias vote.
+        for arr in prep[1:4]:
+            if isinstance(arr, np.ndarray):
+                arr.setflags(write=False)
     if cache_key is not None:
         while len(_BIAS_CACHE) >= _BIAS_CACHE_MAX:
             _BIAS_CACHE.pop(next(iter(_BIAS_CACHE)))

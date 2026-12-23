@@ -115,8 +115,17 @@ def _frame_ok(df, tf: str) -> bool:
         return False
     diffs = np.diff(times.asi8) / 60e9
     want = float(_TF_MIN[tf])
-    return bool(0.98 * want <= np.median(diffs) <= 1.02 * want
-                and diffs.min() >= 0.5 * want)
+    if not (0.98 * want <= np.median(diffs) <= 1.02 * want
+            and diffs.min() >= 0.5 * want):
+        return False
+    # Clock phase (round13): spacing-correct M15 at :07 is
+    # not the M15 clock.  Sub-hourly/hourly phase binds in
+    # the frame's own tz; H4/D1 phase is server-tz dependent.
+    if _TF_MIN[tf] <= 60:
+        return bool((times.minute % _TF_MIN[tf] == 0).all()
+                    and (times.second == 0).all()
+                    and (times.microsecond == 0).all())
+    return True
 
 
 def _asof_age_ok(htf, tf: str, times) -> np.ndarray:
@@ -269,8 +278,11 @@ def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
     target = entry + d * rr * risk
     cost = spread / risk
     for j in range(i + 1, min(len(df), i + 1 + timeout)):
-        if not 0.5 * entry <= o[j] <= 2.0 * entry:
-            return None  # foreign-scale gap bar (round11)
+        if not all(0.5 * entry <= v <= 2.0 * entry
+                   for v in (o[j], h[j], lo[j], c[j])):
+            # Whole-bar scale (round13): foreign low/high
+            # beside a gold open minted stop/target fills.
+            return None
         if d > 0:
             if lo[j] <= stop:
                 return (min(float(o[j]), stop) - entry) / risk - cost
@@ -295,16 +307,16 @@ def run_trades(df, trades, timeout=96):
         out = stats([])
         out.update({"h1": None, "h2": None, "n1": 0, "n2": 0})
         return out
-    try:
-        trades = list(trades) if trades is not None else []
-    except Exception:  # noqa: BLE001 - junk roster absent
-        trades = []
+    # Exact roster only (round13): a generator is exhausted
+    # by its first reader and a dict/str roster is not a
+    # trade list — both read absent, never one-shot trades.
+    trades = list(trades) if type(trades) in (list, tuple) \
+        else []
     clean, seen_t = [], set()
     for tr in trades[:100_000]:
-        try:
-            i, d, stop, tag = tr
-        except (TypeError, ValueError):
+        if type(tr) not in (list, tuple) or len(tr) != 4:
             continue
+        i, d, stop, tag = tr
         if type(i) not in _EXACT_INTS \
                 or not clean_text(tag) \
                 or _secret_synonym_text(tag) \

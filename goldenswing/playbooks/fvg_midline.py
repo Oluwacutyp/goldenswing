@@ -335,7 +335,8 @@ def _restored_setup(s, processed: int = -1) -> SleeveSetup | None:
             or processed - index > ORDER_EXPIRY_BARS \
             or index - choch > CHOCH_FRESH_BARS \
             or created < choch - FVG_PAIR_BACK_BARS \
-            or atr > mid * 0.05 \
+            or atr > mid * 0.05 or atr < mid * 1e-5 \
+            or risk < mid * 1e-5 or top - bottom < mid * 1e-5 \
             or top - bottom > mid * 0.05 \
             or abs(mid - (top + bottom) / 2.0) \
             > max(1e-6 * mid, (top - bottom) * 0.01) \

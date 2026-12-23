@@ -457,7 +457,7 @@ def simulate_exit(ctx: TrendContext, t: Trigger, mode: str,
             or not 0 < entry <= 10 ** 7 \
             or not 0 < stop0 <= 10 ** 7 \
             or spread_v is None or not 0 <= spread_v <= 100 \
-            or (entry - stop0) * d <= entry * 1e-9 \
+            or (entry - stop0) * d < entry * 1e-5 \
             or (entry - stop0) * d > entry:
         return None
     i, spread = int(i_raw), spread_v

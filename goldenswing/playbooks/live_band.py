@@ -36,8 +36,10 @@ from .signal_sanity import (
     bar_index,
     clean_text,
     direction_of,
+    duplicate_json_keys,
     fin,
     fin_pos,
+    format_text_ok,
     geometry_fact_twins_ok,
     normalize_key,
     secret_fact_key,
@@ -105,9 +107,14 @@ def secret_text(value) -> bool:
     The shared scanner is the strength floor (round12):
     seed/recovery/cvv/iban synonyms and encoded dress
     refuse here exactly as at emission."""
-    return type(value) is str and (
-        bool(_SECRET_RE.search(value))
-        or secret_shaped(value))
+    if type(value) is not str:
+        return False
+    # A redaction placeholder is absence, not a credential
+    # (round13, mirroring signal_sanity).
+    from .signal_sanity import _REDACTED_RE
+    value = _REDACTED_RE.sub("x", value)
+    return bool(_SECRET_RE.search(value)) \
+        or secret_shaped(value)
 
 
 def facts_secret_free(value, _budget=None, _depth=0) -> bool:
@@ -126,6 +133,8 @@ def facts_secret_free(value, _budget=None, _depth=0) -> bool:
         return False
     if type(value) is str:
         return not secret_text(value) \
+            and format_text_ok(value) \
+            and not duplicate_json_keys(value) \
             and secret_free_facts(value)
     if type(value) in (bytes, bytearray):
         # A bytes fact is text wearing a container: decode and
@@ -193,7 +202,8 @@ def live_band_ok(signal, ctx) -> tuple[bool, str]:
     if snap is None:
         return False, "signal answers differently per read"
     score = fin(snap["score"])
-    if score is None or not 0.0 <= score <= 100.0:
+    if score is None or not 0.0 <= score <= 100.0 \
+            or 0 < score <= 1e-9:
         return False, "signal score outside documented 0-100"
     atr = fin_pos(snap["atr"])
     if atr is None:
@@ -388,6 +398,20 @@ def frame_spacing_ok(frame, minutes) -> bool:
         # spacing; a weekend gap in a short frame cannot move it.
         ordered = sorted(diffs)
         median = ordered[(len(ordered) - 1) // 2]
-        return bool(median == pd.Timedelta(minutes=minutes))
+        if median != pd.Timedelta(minutes=minutes):
+            return False
+        # Clock phase (round13): spacing-correct M15 bars
+        # at :07 / H1 at :30 are not the labelled clock —
+        # session/day/formation reads assume grid opens.
+        # Phase binds in the frame's own tz for sub-hourly/
+        # hourly clocks (whole-hour and half-hour tz offsets
+        # keep local grid opens on grid); H4/D1 phase is
+        # server-tz dependent and stays spacing-only.
+        if minutes <= 60:
+            return bool(
+                (stamps.minute % minutes == 0).all()
+                and (stamps.second == 0).all()
+                and (stamps.microsecond == 0).all())
+        return True
     except Exception:  # noqa: BLE001 - unreadable clock absent
         return False

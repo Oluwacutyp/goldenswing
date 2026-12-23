@@ -25,6 +25,7 @@ import codecs
 import copy
 import datetime
 import html
+import json
 import math
 import re
 import unicodedata
@@ -64,6 +65,34 @@ _CONFUSABLES = {
     # "d\u0131rection" is direction wearing a twin.
     "\u0131": "i", "\u04cf": "l", "\u0578": "n",
     "\u03c5": "u", "\u03c7": "x",
+    # Next scripts (round13): Armenian/Cherokee/Canadian/
+    # IPA/Cyrillic/Greek/Latin-extended lookalikes respell
+    # the same key ("t\u0585ken", "directi\u13d4n",
+    # "s\u0259cret") past the round11 map.
+    "\u0585": "o", "\u0565": "e", "\u0561": "a",
+    "\u057d": "u", "\u057f": "t", "\u0580": "r",
+    "\u056d": "x", "\u0570": "h", "\u0574": "m",
+    "\u057a": "p", "\u056f": "k", "\u0571": "d",
+    "\u13d3": "t", "\u13d4": "o", "\u13bb": "h",
+    "\u13aa": "a", "\u13ac": "e", "\u13b3": "i",
+    "\u13c1": "k", "\u13de": "s", "\u13e2": "v",
+    "\u146f": "t", "\u1470": "o", "\u1401": "a",
+    "\u1407": "e", "\u141f": "i", "\u142f": "k",
+    "\u0261": "g", "\u0259": "e", "\u0251": "a",
+    "\u0254": "o", "\u025b": "e", "\u0263": "y",
+    "\u0287": "t", "\u028a": "u", "\u028c": "v",
+    "\u0237": "j", "\u0283": "s", "\u0292": "z",
+    "\u0437": "s", "\u043b": "l", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u043a": "k", "\u0433": "r", "\u044d": "e",
+    "\u03b5": "e", "\u03b2": "b", "\u03b3": "y",
+    "\u03b4": "d", "\u03b7": "n", "\u03bb": "l",
+    "\u03bc": "u", "\u03c0": "n", "\u03c3": "o",
+    "\u03c6": "o", "\u03c8": "y", "\u03c9": "w",
+    "\u017f": "s", "\u0138": "k", "\u014b": "n",
+    "\u0192": "f", "\u00f0": "d", "\u00fe": "p",
+    "\u00f8": "o", "\u0111": "d", "\u0142": "l",
+    "\u0127": "h", "\u0167": "t", "\u00e6": "a",
 }
 
 
@@ -89,6 +118,20 @@ _SMALL_CAPS = str.maketrans({
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
+def _untag(text: str) -> str:
+    """Invisible tag chars (U+E0020-E007E) encode ASCII
+    invisibly: "to<tag k><tag e>n" reads token to a
+    machine and ton to a human (round13)."""
+    if "\U000e0000" not in text and not any(
+            "\U000e0020" <= ch <= "\U000e007f"
+            for ch in text):
+        return text
+    return "".join(
+        chr(ord(ch) - 0xE0000)
+        if "\U000e0020" <= ch <= "\U000e007e" else ch
+        for ch in text)
+
+
 def _decoded_text(plain: str) -> str:
     """Percent/entity/escape-decoded text (bounded rounds):
     "directi%6fn", "directi&#111;n" and r"directi\\u006fn"
@@ -103,6 +146,15 @@ def _decoded_text(plain: str) -> str:
                      lambda m: chr(int(m.group(1), 16)), nxt)
         nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
                      lambda m: chr(int(m.group(1), 16)), nxt)
+        # Quoted-printable dress (round13):
+        # "=74=6f=6b=65=6e=" is "token=".  Only a RUN of
+        # escapes decodes: a lone =XX is an assignment
+        # value starting hex ("token=abcd..."), never QP.
+        nxt = re.sub(
+            r"(?:=[2-7][0-9a-fA-F]){3,}",
+            lambda m: "".join(
+                chr(int(h, 16)) for h in re.findall(
+                    r"=([0-9a-fA-F]{2})", m.group(0))), nxt)
         if nxt == text:
             break
         text = nxt
@@ -143,7 +195,7 @@ def _normalize_key_plain_uncached(plain: str) -> str:
         # perf20b: one translate (leet + delete non-alnum)
         # instead of a per-char genexpr; identical on ASCII.
         return plain.lower().translate(_NORM_ASCII_TABLE)
-    text = _decoded_text(plain)
+    text = _untag(_decoded_text(plain))
     # Casefold FIRST: the confusable map is lowercase, so a
     # capital Cyrillic/Greek homoglyph ("directi\u041en")
     # casefolded after mapping stayed Cyrillic and slipped
@@ -243,6 +295,22 @@ _GEOMETRY_SYNONYMS = {
     "signalindex": "index",
     "indexes": "index", "indices": "index",
     "entryzone": "zone", "zones": "zone",
+    # Downstream-routed twins (round13): the runner/order
+    # readers route on trade/order/position/signal side,
+    # long_short/buy_sell and sl/tp/px price names, so a
+    # contradictory one beside exact facts is a second
+    # trade.  trigger_price is scale-judged (a trigger may
+    # legitimately sit off the fill); bias stays honest
+    # HTF evidence and is deliberately absent.
+    "positionside": "direction", "orderside": "direction",
+    "tradeside": "direction", "signalside": "direction",
+    "longshort": "direction", "buysell": "direction",
+    "entrypx": "entry", "fillpx": "entry",
+    "triggerprice": "entry_scale",
+    "slprice": "stop", "sllevel": "stop",
+    "stoppx": "stop", "tpprice": "target",
+    "targetpx": "target",
+    "invalidationpx": "invalidation",
 }
 # Reversed dress is the same twin (noitcerid / yrtne / pots).
 _GEOMETRY_SYNONYMS.update({
@@ -542,6 +610,12 @@ _SECRET_KEYS = frozenset({
     "authcode", "accesscode", "jwt", "jwtvalue", "hmac",
     "hmacvalue", "hmacdata", "passphrases", "passcodes",
     "pincodes", "pinvalue", "otpvalue", "totpvalue",
+    # Key-name synonyms (round13): the assignment text was
+    # caught by the bare-key pattern, the fact KEY was not.
+    # earner_key / margin / currency stay honest (no generic
+    # key suffix match).
+    "masterkey", "walletseed", "encryptionkey", "sshkey",
+    "sessionkey", "consumerkey", "bearervalue", "authvalue",
 })
 _SECRET_RE = re.compile(
     # JSON/quoted/arrow/spaced-compound dress (play11a):
@@ -587,9 +661,9 @@ _SECRET_RE = re.compile(
     # Split-token dress (census11a): to-ken= / tok_en= /
     # t o k e n = / pass-word= / secret-phrase= are the
     # credential assignment they split.
-    r"|(?<![a-z0-9])(?:t[ _-]?o[ _-]?k[ _-]?e[ _-]?n|"
-    r"p[ _-]?a[ _-]?s[ _-]?s[ _-]?w[ _-]?o[ _-]?r[ _-]?d|"
-    r"s[ _-]?e[ _-]?c[ _-]?r[ _-]?e[ _-]?t)"
+    r"|(?<![a-z0-9])(?:t[ _.-]?o[ _.-]?k[ _.-]?e[ _.-]?n|"
+    r"p[ _.-]?a[ _.-]?s[ _.-]?s[ _.-]?w[ _.-]?o[ _.-]?r[ _.-]?d|"
+    r"s[ _.-]?e[ _.-]?c[ _.-]?r[ _.-]?e[ _.-]?t)"
     r"(?:[_ -]?(?:value|key|token|phrase))?"
     r"\s*[:=]\s*[^\s\"\',}]{4,}"
     # Bare key with a long mixed value is a credential,
@@ -623,10 +697,11 @@ _BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
 
 def _folded_for_secret(text: str) -> str:
     if text.isascii() and not any(
-            ch in text for ch in "%&\\"):
+            ch in text for ch in "%&\\") and not re.search(
+            r"=[0-9a-fA-F]{2}", text):
         return text.casefold().translate(_LEET)
     folded = unicodedata.normalize(
-        "NFKC", _decoded_text(text)).casefold()
+        "NFKC", _untag(_decoded_text(text))).casefold()
     folded = folded.translate(_SMALL_CAPS)
     # Homoglyph / zero-width / combining dress (play11a):
     # "t\u043eken=", "tok\u200ben=" and "to\u0301ken=" are
@@ -647,6 +722,19 @@ def _decoded_blobs(text: str):
     Canonical re-encode only, so an honest long word
     decoding to gibberish invents nothing."""
     for blob in _BLOB_RE.findall(text)[:32]:
+        # Base32 dress (round13): canonical re-encode only.
+        if re.fullmatch(r"[A-Z2-7]+={0,6}", blob) \
+                and len(blob) % 8 == 0:
+            try:
+                raw32 = base64.b32decode(blob)
+                decoded32 = raw32.decode("ascii", "strict")
+            except (binascii.Error, UnicodeDecodeError,
+                    ValueError):
+                decoded32 = None
+            if decoded32 is not None and base64.b32encode(
+                    raw32).decode() == blob \
+                    and decoded32.isprintable():
+                yield decoded32
         core = blob.rstrip("=")
         if len(core) % 4 == 1:
             continue
@@ -716,12 +804,32 @@ _PLAIN_SECRET_RE = re.compile(
     r"\s*[:=]?\s*[0-9]{4,8}\b")
 
 
+#: A redaction placeholder is the ABSENCE of a credential
+#: (round13): "token=<redacted>" is honest journal text,
+#: and safe_error_text's own "[redacted]" must not re-flag.
+#: The placeholder is stripped and the REST judged, so a
+#: real value beside it still leaks.
+_REDACTED_RE = re.compile(
+    r"<redacted>|\[redacted\]|\(redacted\)|\*{3,}|"
+    r"\u2022{3,}", re.IGNORECASE)
+
+
 def _secret_shaped_uncached(value, _depth=0,
                             _budget=None) -> bool:
+    if _REDACTED_RE.search(value):
+        value = _REDACTED_RE.sub("x", value)
     if _PLAIN_SECRET_RE.search(value.casefold()):
         return True
     if _SECRET_RE.search(_folded_for_secret(value)):
         return True
+    # Rot13 dress (round13): "gbxra=..." is token= rotated;
+    # the key gate already knew rot13, the text gate did not.
+    if value.isascii() and _depth == 0:
+        rotated = codecs.encode(value, "rot_13")
+        if _PLAIN_SECRET_RE.search(rotated.casefold()) \
+                or _SECRET_RE.search(
+                    _folded_for_secret(rotated)):
+            return True
     # Triple/quadruple base64 (round12): depth 4 is the
     # plain text under four encodings.  A shared node
     # budget bounds the decode tree: a flood of nested
@@ -802,7 +910,9 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
     if _budget[0] < 0 or _depth > 12:
         return False
     if type(value) is str:
-        return not secret_shaped(value)
+        return not secret_shaped(value) \
+            and format_text_ok(value) \
+            and not duplicate_json_keys(value)
     if type(value) in (bytes, bytearray):
         # A credential in bytes dress is the credential
         # (round11): decode strict or refuse unreadable.
@@ -810,7 +920,9 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
             text = bytes(value).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
             return False
-        return not secret_shaped(text)
+        return not secret_shaped(text) \
+            and format_text_ok(text) \
+            and not duplicate_json_keys(text)
     if isinstance(value, dict):
         try:
             items = list(value.items())
@@ -883,6 +995,49 @@ def safe_error_text(exc) -> str:
     return f"{name}: {message}" if message else name
 
 
+def format_text_ok(value) -> bool:
+    """No bidi/format/line-separator/control dress in fact
+    text (round13): a U+202E/U+2066/tag-char string rides
+    the journal and visually rewrites the line around it,
+    while clean_text only guarded kind/thesis/factors.
+    Newline/tab ride (multiline assessment prose)."""
+    return type(value) is str and all(
+        ch in "\n\t" or unicodedata.category(ch)
+        not in ("Cc", "Cf", "Zl", "Zp") for ch in value)
+
+
+def duplicate_json_keys(text) -> bool:
+    """JSON text carrying the same key twice (round13):
+    '{"direction":1,"direction":-1}' describes two trades
+    and every JSON reader picks a different winner.
+    Respelled duplicates (unicode-escape/homoglyph) count:
+    keys are judged by normalized identity."""
+    if type(text) is not str or "{" not in text \
+            or len(text) > 10000:
+        return False
+    candidates = [text]
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        candidates.append(text[start:end + 1])
+    def _pairs(pairs):
+        norms = [normalize_key(k) for k, _v in pairs]
+        if len(set(norms)) != len(norms):
+            raise ValueError("duplicate json key")
+        return dict(pairs)
+
+    for candidate in candidates:
+        try:
+            json.loads(candidate, object_pairs_hook=_pairs)
+        except ValueError as exc:
+            if "duplicate json key" in str(exc):
+                return True
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001,S110 - not JSON
+            pass
+    return False
+
+
 def clean_text(value, *, limit: int = 128) -> bool:
     """Exact bounded single-line text (kind/thesis/reason are
     journalled verbatim; a newline/control sequence injects
@@ -890,6 +1045,7 @@ def clean_text(value, *, limit: int = 128) -> bool:
     return type(value) is str and bool(value.strip()) \
         and value == value.strip() and len(value) <= limit \
         and not secret_shaped(value) \
+        and not duplicate_json_keys(value) \
         and all(unicodedata.category(ch) not in
                 ("Cc", "Cf", "Zl", "Zp") for ch in value)
 
@@ -897,7 +1053,9 @@ def clean_text(value, *, limit: int = 128) -> bool:
 def _plain_copy(value, _seen=frozenset()):
     if isinstance(value, dict):
         if id(value) in _seen:
-            return {}
+            # A cycle silently became {} (round13): declared
+            # facts vanished while the candidate emitted.
+            raise ValueError("cyclic fact data")
         seen = _seen | {id(value)}
         out = {}
         for k, v in value.items():
@@ -923,7 +1081,7 @@ def _plain_copy(value, _seen=frozenset()):
             return set(value)
     if isinstance(value, (list, tuple)):
         if id(value) in _seen:
-            return [] if isinstance(value, list) else ()
+            raise ValueError("cyclic fact data")
         seen = _seen | {id(value)}
         items = [_plain_copy(v, seen) for v in value]
         return items if isinstance(value, list) else tuple(items)
@@ -976,8 +1134,12 @@ def fin(value) -> float | None:
 
 
 def fin_pos(value) -> float | None:
+    # Price floor (round13): a subnormal price (5e-324)
+    # passed every relative-epsilon geometry check scaled
+    # to itself; no gold price lives below 1e-12.
     out = fin(value)
-    return out if out is not None and 0 < out <= 10 ** 7 else None
+    return out if out is not None \
+        and 1e-12 < out <= 10 ** 7 else None
 
 
 def direction_of(value) -> int:
@@ -1146,8 +1308,14 @@ def snapshot_signal(signal) -> dict | None:
         for klass in type(signal).__mro__:
             if attr in klass.__dict__:
                 descr = klass.__dict__[attr]
-                if hasattr(descr, "__set__") \
-                        or isinstance(descr, property):
+                # Non-data descriptors flip too (round13):
+                # a bare __get__ answered +1 through the
+                # gate and -1 downstream.  Slot storage
+                # (member_descriptor) is a plain field.
+                if type(descr).__name__ != "member_descriptor" \
+                        and (hasattr(descr, "__get__")
+                             or hasattr(descr, "__set__")
+                             or isinstance(descr, property)):
                     return None
                 break
     # Twin attrs beside the gate attrs (round12): a stored
@@ -1205,22 +1373,61 @@ def plain_stamp(value):
     to every frame bound and bar equality — a future stamp
     wearing this bar's geometry (round8).  Rebuilding from
     the stored fields reads the value once, plainly.
-    pd.Timestamp (a datetime subclass) rebuilds the same."""
+    pd.Timestamp (a datetime subclass) rebuilds the same.
+    Round13: the tzinfo is rebuilt too — an evil tzinfo
+    whose utcoffset flips per read named a different
+    instant at every comparison, and descriptor-backed
+    fields flip the wall time itself."""
     if isinstance(value, datetime.datetime):
+        exact = type(value) is datetime.datetime or (
+            type(value).__name__ == "Timestamp"
+            and type(value).__module__.startswith("pandas"))
+        if not exact:
+            for klass in type(value).__mro__:
+                if klass in (datetime.datetime, datetime.date,
+                             object):
+                    continue
+                if any(f in klass.__dict__ for f in (
+                        "year", "month", "day", "hour",
+                        "minute", "second", "microsecond",
+                        "tzinfo", "fold")):
+                    return None
         try:
+            fields = (value.year, value.month, value.day,
+                      value.hour, value.minute, value.second,
+                      value.microsecond, value.fold)
+            again = (value.year, value.month, value.day,
+                     value.hour, value.minute, value.second,
+                     value.microsecond, value.fold)
+            if fields != again or any(
+                    type(f) is not int for f in fields):
+                return None
+            tz = value.tzinfo
+            if tz is None:
+                plain_tz = None
+            else:
+                naive = datetime.datetime(*fields[:7])
+                offset = tz.utcoffset(naive)
+                if offset != tz.utcoffset(naive) \
+                        or not isinstance(
+                            offset, datetime.timedelta) \
+                        or abs(offset) >= datetime.timedelta(
+                            hours=24):
+                    return None
+                plain_tz = datetime.timezone(offset)
             return datetime.datetime(
-                value.year, value.month, value.day,
-                value.hour, value.minute, value.second,
-                value.microsecond, tzinfo=value.tzinfo,
-                fold=value.fold)
+                *fields[:7], tzinfo=plain_tz, fold=fields[7])
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001 - junk stamp absent
             return None
     if isinstance(value, datetime.date):
         try:
-            return datetime.date(value.year, value.month,
-                                 value.day)
+            fields = (value.year, value.month, value.day)
+            if fields != (value.year, value.month, value.day) \
+                    or any(type(f) is not int for f in fields):
+                return None
+            return datetime.date(*fields)
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001
@@ -1369,7 +1576,8 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
             return False, "target not ahead of entry"
         prev = value
     score = fin(snap["score"])
-    if score is None or not 0 <= score <= 100:
+    if score is None or not 0 <= score <= 100 \
+            or 0 < score <= 1e-9:
         return False, "signal score unmeasured"
     atr = fin(snap["atr"])
     if atr is None or atr < 0 or atr > entry \

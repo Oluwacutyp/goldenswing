@@ -174,7 +174,7 @@ def _finite_pos(value) -> float | None:
     except (OverflowError, ValueError):
         return None
     return out if math.isfinite(out) \
-        and 0 < out <= 10 ** 7 else None
+        and 1e-12 < out <= 10 ** 7 else None
 
 
 def _norm(df):
@@ -392,10 +392,10 @@ def _frame_key(tf, df):
     # collectors read it off _F.df (vwap/poc/obv), so a
     # volume-only revision serving the cached _F was stale
     # volume under a fresh-looking frame.
-    cols = ("time", "open", "high", "low", "close") + (
-        ("tick_volume",)
+    cols = ("time", "open", "high", "low", "close") + tuple(
+        c for c in ("tick_volume", "volume")
         if isinstance(df, pd.DataFrame)
-        and "tick_volume" in df.columns else ())
+        and c in df.columns)
     key = frame_content_key(df, columns=cols)
     return (tf, key) if key is not None else None
 
@@ -427,6 +427,14 @@ def _cached(key, build):
 
 def _prep_frame(tf, df):
     fk = _frame_key(tf, df)
+    if fk is not None:
+        hit = _PREP_CACHE.get(("F", fk))
+        if hit is not None and _frame_key(tf, hit.df) != fk:
+            # Cache poison (round13): a caller mutating the
+            # shared prep's df in place left frozen arrays
+            # beside a rewritten chart for every later
+            # earner.  Evict and rebuild from honest content.
+            _PREP_CACHE.pop(("F", fk), None)
     f = _cached(("F", fk), lambda: _F(tf, df))
     if fk is not None:
         # perf17b: the content key rides the prep, so the
@@ -702,6 +710,12 @@ def _sound_setups(rows):
         except BaseException:  # noqa: BLE001 - evil iterator absent
             break
         try:
+            # Exact row shape (round13): a subclass row
+            # answers per read and a 6th column is a second
+            # fact the plain copy silently dropped.
+            if type(row) not in (list, tuple) \
+                    or len(row) not in (4, 5):
+                continue
             _t, d, stop, price = row[0], _exact_dir(row[1]), \
                 _finite_pos(row[2]), _finite_pos(row[3])
             target = _finite_pos(row[4]) if len(row) > 4 else None
@@ -2272,8 +2286,13 @@ class _HierarchyBase(Playbook):
         # perf17b: M5 ATR cached by the frame's content key —
         # every earner on the same close recomputed the same
         # 10k-bar Wilder series.  Read-only below.
-        atr = _cached(("atr", m5._key),
-                      lambda: atr_series(m5.h, m5.lo, m5.c)) \
+        def _atr_frozen():
+            arr = atr_series(m5.h, m5.lo, m5.c)
+            if isinstance(arr, np.ndarray):
+                arr.setflags(write=False)
+            return arr
+
+        atr = _cached(("atr", m5._key), _atr_frozen) \
             if m5._key is not None \
             else atr_series(m5.h, m5.lo, m5.c)
         times = pd.DatetimeIndex(scandf["time"])

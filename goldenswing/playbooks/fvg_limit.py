@@ -345,7 +345,7 @@ def declare_floor_ladder(*, entry: float, stop: float, direction: int,
     d = int(direction)
     risk = (entry_v - stop_v) * d
     if not math.isfinite(risk) \
-            or risk <= max(1e-7, abs(entry_v) * 1e-10):
+            or risk < abs(entry_v) * 1e-5:
         return empty
     if pools is None:
         pools = ()
