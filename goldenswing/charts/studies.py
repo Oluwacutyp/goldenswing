@@ -12,6 +12,7 @@ never a re-computation on the wrong clock.
 
 from __future__ import annotations
 
+import re
 import time
 import unicodedata
 
@@ -424,6 +425,82 @@ def study_levels(frame, kind: str) -> dict | None:
     return None
 
 
+# The trend family's honest level names (the allowlist the
+# trend_geometry impl draws).  A junk verdict/secret LABEL beside
+# them ("TAKE LIVE PASS", "t0ken") is dropped by that allowlist
+# and the honest levels stand (chart8a); only a twin OF an honest
+# name -- affix/currency/digit/respelled, origin_usd / extreme2 /
+# usd_origin / defended_swing_usd (chart12a) -- is a contradictory
+# claim about the same level and refuses the whole study.  The
+# generic dissent12 scan refused on any twin stem anywhere in a
+# label ("live" in "TAKE LIVE PASS"), killing honest geometry.
+_LEVEL_NAMES = ("origin", "extreme", "impulse origin",
+                "impulse extreme", "defended swing",
+                "turn swing", "broken swing")
+_LEVEL_SEQS = tuple(tuple(name.split()) for name in _LEVEL_NAMES)
+_LEVEL_COMPACT = frozenset(name.replace(" ", "")
+                           for name in _LEVEL_NAMES)
+_LEVEL_AFFIX = ("xauusd", "usd", "xau", "eur", "gbp", "jpy",
+                "aud", "cad", "chf", "nzd", "cny", "price")
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "8": "b"})
+
+
+def _level_token_variants(token: str) -> set:
+    variants = {token, token.strip("0123456789"),
+                token.translate(_LEET)}
+    for _ in range(3):  # chained affixes: usdxauorigin
+        added = set()
+        for base in variants:
+            for affix in _LEVEL_AFFIX:
+                if base.startswith(affix) \
+                        and len(base) > len(affix):
+                    added.add(base[len(affix):])
+                if base.endswith(affix) \
+                        and len(base) > len(affix):
+                    added.add(base[:-len(affix)])
+        if added <= variants:
+            break
+        variants |= added
+    variants.discard("")
+    return variants
+
+
+def _level_twin(levels: dict) -> bool:
+    """True iff a levels key is a twin of an honest level name
+    (or unreadable/flood beside the claim).  Honest names and
+    plain junk labels are not twins: junk is the impl
+    allowlist's to drop."""
+    if len(levels) > 1024:
+        return True  # flood: a twin must not hide past a cap
+    for key in levels:
+        if type(key) is not str or len(key) > 4096:
+            return True  # unreadable key beside the claim
+        label = unicodedata.normalize(
+            "NFKC", str.__str__(key)).strip().casefold()
+        if label in _LEVEL_NAMES:
+            continue
+        folded = unicodedata.normalize("NFKD", label).encode(
+            "ascii", "ignore").decode("ascii")
+        tokens = re.findall(r"[a-z0-9]+", folded)
+        if not tokens:
+            continue
+        variants = [_level_token_variants(t) for t in tokens]
+        # compact/respelled form, alone or with affix tokens:
+        # impulseorigin, defendedswingusd, usd impulseorigin
+        if any(v & _LEVEL_COMPACT for v in variants):
+            return True
+        # honest token sequence present but not the exact honest
+        # label: extra affix tokens, digit/leet/currency dress,
+        # or a separator respelling (impulse_origin)
+        for seq in _LEVEL_SEQS:
+            for i in range(len(tokens) - len(seq) + 1):
+                if all(seq[j] in variants[i + j]
+                       for j in range(len(seq))):
+                    return True
+    return False
+
+
 def study_series(frame, kind: str, params: dict | None = None
                  ) -> dict | None:
     """study_series with impossible bars absent from the OUTPUT:
@@ -453,12 +530,10 @@ def study_series(frame, kind: str, params: dict | None = None
                      "levels"), budget=4096):
         return None  # dissent/twin beside the study claim
     if type(params) is dict and type(
-            params.get("levels")) is dict and _dissent12(
-            params["levels"],
-            ("origin", "extreme", "impulse origin",
-             "impulse extreme", "defended swing",
-             "turn swing", "broken swing"), budget=1024):
-        return None
+            params.get("levels")) is dict and _level_twin(
+            params["levels"]):
+        return None  # twin of an honest level name (chart12a);
+        # junk labels are dropped by the impl allowlist (chart8a)
     out = _study_series_impl(frame, kind, params)
     if not out or not isinstance(frame, pd.DataFrame):
         return out

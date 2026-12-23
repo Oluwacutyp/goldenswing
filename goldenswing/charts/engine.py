@@ -4206,6 +4206,30 @@ def _fresh_str(tf: str, freshness) -> str:
     bits = []
     last = row.get("last_bar")
     parsed = _parse_iso_clock(last)
+    if parsed is None and type(last) is str:
+        # The runner's own stamp is yearless "%m-%d %H:%M"
+        # (_chart_freshness); tv_page learned it in
+        # battery58, the mpl rung never did, so every honest
+        # header lost its last-bar stamp.  Yearless takes
+        # the current year, stepping back when that lands
+        # in the future -- judged against the clock below
+        # exactly like an ISO stamp, never free text.
+        try:
+            _base = datetime.strptime(
+                last.strip(), "%m-%d %H:%M")
+        except ValueError:
+            _base = None
+        if _base is not None:
+            _now = datetime.now(timezone.utc)
+            for _year in (_now.year, _now.year - 1):
+                try:
+                    _cand = _base.replace(
+                        year=_year, tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+                if _cand.timestamp() <= time.time() + 120:
+                    parsed = pd.Timestamp(_cand)
+                    break
     if parsed is not None:
         if parsed.tzinfo is None:
             parsed = parsed.tz_localize("UTC")

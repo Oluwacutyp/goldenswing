@@ -232,13 +232,23 @@ def test_zone_and_study_dissent_twins_dropped():
             {"levels": {"origin": 2005.0, "extreme": 2030.0},
              "note": "stale bars"},
             {"levels": {"origin": 2005.0, "extreme": 2030.0},
-             "verdict2": "TAKE"}):
+             "verdict2": "TAKE"},
+            {"levels": {"origin": 2005.0, "extreme2": 2030.0}},
+            {"levels": {"origin": 2005.0, "usd_origin": 1.08}},
+            {"levels": {"defended swing": 2005.0,
+                        "defended_swing_usd": 1.08}}):
         assert ST.study_series(
             frame(), "trend_geometry", params) is None, params
     ok = ST.study_series(frame(), "trend_geometry", {
         "levels": {"origin": 2005.0, "extreme": 2030.0},
         "session_name": "london"})
     assert ok is not None and "origin" in ok
+    # junk verdict/secret labels are dropped, honest levels
+    # stand (chart8a); only honest-name twins refuse whole
+    junk = ST.study_series(frame(), "trend_geometry", {
+        "levels": {"TAKE LIVE PASS": 2010.0, "t0ken": 2020.0,
+                   "origin": 2005.0, "extreme": 2030.0}})
+    assert set(junk) == {"origin", "extreme"}
 
 
 def test_verdict_dissent_twins_never_mint_entry():
@@ -478,3 +488,53 @@ def test_composed_hostile_and_honest_render(monkeypatch):
     assert SECRET.encode() not in stamped
     honest = E._render_mpl(frame(), state(), signal())
     assert honest[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_honest_compound_fields_are_not_twins():
+    # battery82: stem-part twin matching dropped every real
+    # desk verdict (direction / major_zone), every real
+    # StructuralZone (score / volume_ratio / base_bars) and
+    # the desk signal (desk_decision) -- bias, trigger and
+    # level lines vanished from the golden trio.  A twin is
+    # an affix variant of the claim field, not a stem word
+    # inside an honest compound name.
+    verdict = {"bias_d1": -1, "bias_h4": -1, "h4_context": "",
+               "regime": "trend", "direction": -1, "zone": None,
+               "major_zone": None, "trigger": "desk_swing",
+               "entry_clock": "H2", "amd_phase": "unknown",
+               "desk": "swing", "desk_rr": 2.38}
+    sig = NS(entry_zone=None, factors=[], live_context=None)
+    es = E.build_entry_study(sig=sig, verdict=verdict)
+    assert es.trigger_label == "desk_swing"
+    zone = NS(level=4405.0, side="resistance", tf="M5",
+              tier="MINOR", swing_ts=None, score=3.0,
+              volume_ratio=1.2, base_bars=4, top=4410.0,
+              bottom=4400.0, status="active", touches=1)
+    assert [z["level"] for z in E.zones_to_study_dicts(
+        [zone], 4399.0, None)] == [4405.0]
+    for key in ("direction", "major_zone", "score",
+                "volume_ratio", "base_bars", "desk_decision",
+                "fresh_level_h4", "arrival_zone", "qm_level",
+                "zone_kind", "session_name", "pin_bar",
+                "token_count", "fencing_token", "sweep_index",
+                "planned_targets", "margin_used",
+                "currency_usd", "stop_loss"):
+        assert not _mpl.dissent12({key: 1}), key
+    for key in ("verdict_usd", "filled2", "pnl_xau",
+                "recipient_usd", "state2", "quality_usd",
+                "bars2", "level_usd", "fill_price_usd",
+                "close_v2", "eur_close", "verdict", "stale"):
+        assert _mpl.dissent12({key: 1}), key
+    assert not _mpl.twin_column12("volume_ratio")
+    assert _mpl.twin_column12("close_usd")
+    # The runner's yearless last-bar stamp rides the mpl
+    # header like it rides tv_page; healthy over an ancient
+    # yearless stamp is still judged stale.
+    assert E._fresh_str("H4", {"H4": {
+        "last_bar": "09-09 16:00", "quality": "halt"}}) == \
+        "last bar 09-09 16:00 · data halt"
+    from datetime import timedelta
+    ancient = (datetime.now(timezone.utc)
+               - timedelta(days=60)).strftime("%m-%d %H:%M")
+    assert "stale" in E._fresh_str("H4", {"H4": {
+        "last_bar": ancient, "quality": "healthy"}})

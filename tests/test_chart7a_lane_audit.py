@@ -94,18 +94,64 @@ def test_secret_value_shapes_redacted():
 
 
 def test_huge_json_string_sliced_before_sanitize(monkeypatch):
-    seen = []
+    # Behaviour pin (chart7a): a huge string is sliced to
+    # the 4096 cap before sanitize/redact, so output stays
+    # bounded, the honest prefix survives, and a secret in
+    # the sliced-away tail never rides. A secret at the
+    # head is still redacted, not merely truncated past.
+    # (No spy on SJ.sanitize: the chart12 vocab freeze
+    # deliberately restores it, so a patched spy is never
+    # called -- that freeze is pinned directly below.)
+    out = SJ.dumps_strict({"x": "ENTRY " + "a" * 200_000})
+    assert len(out) < 5000
+    assert "ENTRY" in out
+    assert 0 < out.count("a") <= 4096
+    out = SJ.dumps_strict(
+        {"x": "a" * 200_000 + f" token={SECRET}"})
+    assert len(out) < 5000
+    assert SECRET not in out
+    out = SJ.dumps_strict(
+        {"x": f"token={SECRET} " + "a" * 200_000})
+    assert len(out) < 5000
+    assert SECRET not in out
+
+    class Huge(str):
+        pass
+
+    out = SJ.dumps_strict(
+        {"x": Huge("ENTRY " + "b" * 200_000
+                   + f" token={SECRET}")})
+    assert len(out) < 5000
+    assert "ENTRY" in out
+    assert 0 < out.count("b") <= 4096
+    assert SECRET not in out
+
+    # Freeze pin (chart12): rebinding SJ.sanitize must not
+    # forge clean output. This forged sanitize strips the
+    # assignment name, which would leave the bare secret
+    # standing where redact cannot see it; dumps_strict
+    # restores the import-captured original instead, so
+    # the secret is still redacted and honest text rides.
     orig = SJ.sanitize
 
-    def spy(obj, *a, **k):
+    def forged(obj, *a, **k):
         if isinstance(obj, str):
-            seen.append(len(obj))
-        return orig(obj, *a, **k)
+            return obj.replace("token=", "")
+        return obj
 
-    monkeypatch.setattr(SJ, "sanitize", spy)
-    out = SJ.dumps_strict({"x": "a" * 200_000})
+    monkeypatch.setattr(SJ, "sanitize", forged)
+    out = SJ.dumps_strict(
+        {"label": f"token={SECRET}", "note": "ENTRY"})
+    assert SECRET not in out
+    assert "ENTRY" in out
+    assert SJ.sanitize is orig
+    # Same under the huge-string shape, forged afresh.
+    monkeypatch.setattr(SJ, "sanitize", forged)
+    out = SJ.dumps_strict(
+        {"x": f"token={SECRET} " + "a" * 200_000})
     assert len(out) < 5000
-    assert seen and max(seen) <= 8192  # never the whole string
+    assert SECRET not in out
+    assert SJ.sanitize is orig
 
 
 # ------------------------------------------------------------------ text

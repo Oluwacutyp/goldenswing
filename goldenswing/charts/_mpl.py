@@ -546,6 +546,52 @@ def _phrase_dissent12(text):
     return False
 
 
+# Currency affixes that dress a claim stem as its twin:
+# verdict_usd / pnl_xau / eur_close / fill_price_usd.
+_CURRENCY12 = frozenset({
+    "usd", "xau", "eur", "gbp", "jpy", "chf", "aud", "cad",
+    "nzd", "btc", "eth", "usdt"})
+# Exact words that are never an honest chart field beside a
+# claim: a bare verdict/filled/recipient/stale beside the
+# exact claim is the dissent itself, no affix needed.
+_EXACT_DISSENT12 = frozenset({
+    "verdict", "filled", "recipient", "mirror", "chatid",
+    "lastbar", "stale"})
+
+
+def _affix_twin12(parts, stems):
+    """An AFFIX twin of a claim stem, and only that.
+
+    A twin is a variant spelling of the claim field itself:
+    digit-suffixed (filled2 / verdict2 / bars2), currency-
+    affixed (verdict_usd / pnl_xau / eur_close /
+    fill_price_usd), or version/number-affixed (close_v2 /
+    verdict_2).  A stem merely appearing as one word of an
+    honest compound field is NOT a twin: chart12a's stem-part
+    match dropped every real verdict (direction / major_zone
+    beside trigger+bias), every real StructuralZone (score /
+    volume_ratio / base_bars beside level), and the desk
+    signal (desk_decision) -- the golden trio lost its bias,
+    trigger badge and level lines to honest names.  Exact
+    stem fields (direction / score / volume / state) are
+    primary data the caller judges or phrase-scans by value;
+    registry names (fresh_level_h4 / arrival_zone) survive.
+    """
+    for p in parts:
+        stem = p.rstrip("0123456789")
+        if stem in stems and stem != p:
+            return True
+    if len(parts) > 1 and any(p in stems for p in parts):
+        for p in parts:
+            if p in _CURRENCY12 \
+                    or p.rstrip("0123456789") in _CURRENCY12 \
+                    and p not in stems \
+                    or p.isdigit() \
+                    or re.fullmatch(r"v\d+", p):
+                return True
+    return False
+
+
 def _twin_key12(key, allowed):
     if type(key) is not str:
         return True  # unreadable key beside a claim
@@ -556,15 +602,9 @@ def _twin_key12(key, allowed):
     if _phrase_dissent12(key):
         return True
     parts = [p for p in re.split(r"[^a-z0-9]+", k) if p]
-    # digit-suffixed stem: filled2 / verdict2 / bars2
-    for p in parts:
-        stem = p.rstrip("0123456789")
-        if stem in _TWIN_STEMS12 and stem != p:
-            return True
-        if p in _TWIN_STEMS12:
-            return True
-    compact = "".join(parts)
-    return compact in _TWIN_STEMS12
+    if "".join(parts) in _EXACT_DISSENT12:
+        return True
+    return _affix_twin12(parts, _TWIN_STEMS12)
 
 
 def dissent12(value, allowed=(), *, budget=512):
@@ -665,10 +705,16 @@ def twin_column12(name):
                   "planned_")):
         return False
     parts = [x for x in re.split(r"[^a-z0-9]+", k) if x]
+    # A bare claim column beside the bars is dissent; an
+    # honest compound column (volume_ratio / range_high)
+    # is not its twin -- only the affix forms are
+    # (close_usd / close2 / eur_close / close_v2).
+    if "".join(parts) in ("verdict", "filled", "recipient",
+                          "pnl"):
+        return True
     stems = {"open", "high", "low", "close", "volume",
              "verdict", "filled", "recipient", "pnl"}
-    return any(x in stems or x.rstrip("0123456789") in stems
-               and x.rstrip("0123456789") != x for x in parts)
+    return _affix_twin12(parts, stems)
 
 
 def _finite_dim(x) -> float:
