@@ -88,15 +88,20 @@ import calendar
 import codecs
 import functools
 import html
+import json
 import math
 import re
 import sys
 import threading
 import time
+import types
 import unicodedata
 import urllib.parse
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import date, timedelta
+from datetime import time as _time_type
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from fractions import Fraction
 
@@ -284,6 +289,13 @@ def _stored_items(obj):
             if k in items or k.startswith("_") or callable(v) \
                     or hasattr(v, "__get__"):
                 continue
+            # datetime/date/timedelta class constants (size13a):
+            # min/max/resolution walked as nested dissent and
+            # declined every honest timestamp extra (min is
+            # self-referential through the class).
+            if cls.__module__ == "datetime" and k in (
+                    "min", "max", "resolution"):
+                continue
             if isinstance(k, str) and len(k) <= 128:
                 items.setdefault(k, v)
         # Slot storage (size12a): a nested __slots__ object
@@ -308,7 +320,7 @@ def _stored_items(obj):
 # sizing records and carry no sizing claim — their subtrees
 # abstain whole.  Secret-named extras beside them refuse.
 _HONEST_EXTRA_NAMES = ("pin_bar", "token_count", "sweep_index",
-                       "planned_targets")
+                       "planned_targets", "fencing_token")
 _SECRET_EXTRA_NAMES = (
     "token", "session_id", "password", "passwd", "api_key",
     "apikey", "secret", "pin", "otp", "cookie",
@@ -319,8 +331,10 @@ _SECRET_EXTRA_NAMES = (
 # detail claim beside an ok size another reader refuses on.
 _PHRASE_NEGATIVE = re.compile(
     r"\b(insufficient margin|margin insufficient|"
-    r"not enough margin|no money|margin call|"
-    r"trading disabled|trade disabled|market closed|"
+    r"margin\s*[:=]?\s*insufficient|insufficient funds|"
+    r"not enough margin|no money|no margin|margin call|"
+    r"trading (?:is )?disabled|trade (?:is )?disabled|"
+    r"market (?:is )?closed|"
     r"symbol (?:is )?disabled|not tradable|do not trade|"
     r"don'?t trade|skip(?:ped)? (?:this|the) trade|"
     r"declin\w+|reject\w+|real account|live account|"
@@ -333,7 +347,7 @@ _PHRASE_NEGATIVE = re.compile(
 _PHRASE_NUMERIC = (
     (("volume_max", "max_volume"),
      (r"(?:volume max(?:imum)?|max(?:imum)? volume|"
-      r"max(?:imum)? lot)")),
+      r"max(?:imum)? lot|volume capped|volume cap)")),
     (("volume_min", "min_volume"),
      (r"(?:volume min(?:imum)?|min(?:imum)? volume|"
       r"min(?:imum)? lot)")),
@@ -347,6 +361,40 @@ _PHRASE_NUMERIC = (
     (("risk_money",), r"(?:risk money|authorized risk)"),
     (("realized_risk",), r"(?:realized risk|stop exposure)"),
 )
+
+
+_WORD_NUMBERS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+    "hundred": 100, "thousand": 1000}
+# Secret text inside a string extra (size13a): a note carrying
+# "password=..." beside an ok size is credential evidence
+# riding the record, same as a secret-named key.  Honest
+# token_count / fencing_token / <redacted> dress survives.
+_SECRET_PHRASE = re.compile(
+    r"\b(password|passwd|pwd|passcode|api[ _-]?key|secret|"
+    r"cookie|credentials?|private[ _-]?key|seed phrase|"
+    r"recovery phrase|mnemonic|"
+    r"(?<!fencing[ _])token(?![ _]count))\b\s*"
+    r"(?:is|=|:)?\s*"
+    r"(?!<redacted>|\[redacted\]|redacted\b)\S{4,}")
+
+
+def _phrase_flat(text: str) -> str:
+    """Phrase text folded for claim matching (size13a):
+    zero-width/format marks, homoglyphs and JSON quoting
+    ('{"volume_max":0.01}') respelled plain dissent past the
+    flat regexes."""
+    folded = "".join(
+        _ROW_CONFUSABLES.get(
+            ch, _KEY_CONFUSABLES.get(ch, ch))
+        for ch in unicodedata.normalize("NFKD", text)
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    flat = re.sub(r"[_\-]+", " ", folded.lower())
+    return re.sub(r"[\"\'`]", " ", flat)
 
 
 def _twin_scan(obj, values: dict, exact_names,
@@ -406,13 +454,13 @@ def _twin_scan(obj, values: dict, exact_names,
             if raw is None:
                 return True
             try:
-                return D(raw) == 0
+                return _exact_D(raw) == 0
             except ValueError:
                 return False
         if raw is None:
             return False
         try:
-            return D(raw) == expected
+            return _exact_D(raw) == expected
         except ValueError:
             # Stored exact subnormal-tiny field (honest
             # min-floor raw) reads at its stored value.
@@ -423,41 +471,62 @@ def _twin_scan(obj, values: dict, exact_names,
                         < Decimal("5e-324"))
 
     def phrase_dissent(text):
-        """Plain-English claim in a string extra."""
+        """Plain-English claim in a string extra, in any dress
+        (size13a): JSON/quoted keys, duplicate-key JSON (every
+        claim judged), .01/+0.01/word-number claims, and
+        encoded (rot13/base64/base32/hex) phrase respellings
+        sized clean beside the exact fields."""
         if len(text) > 2000:
             text = text[:2000]
-        flat = re.sub(r"[_\-]+", " ", text.lower())
-        if _PHRASE_NEGATIVE.search(flat):
-            return True
-        for fields, pattern in _PHRASE_NUMERIC:
-            for match in re.finditer(
-                    pattern + r"\s*(?:is|are|=|:)?\s*\$?\s*"
-                    r"([0-9]+(?:\.[0-9]+)?)", flat):
-                try:
-                    claim = D(match.group(1))
-                except ValueError:
-                    return True
-                for field_name in fields:
-                    if field_name in _pairwise_names \
-                            and field_name in values:
-                        if not judge(field_name, claim, False):
-                            return True
-                        break
-                    if field_name in values:
-                        expected = values[field_name]
-                        if isinstance(expected, Decimal) \
-                                and claim != expected:
-                            return True
-                        break
-        if "lots" in values and isinstance(
-                values["lots"], Decimal):
-            for match in re.finditer(
-                    r"([0-9]+(?:\.[0-9]+)?)\s*lots?\b", flat):
-                # "minimum volume is 5 lots" already judged
-                # as a volume claim above; a bare size claim
-                # dissenting from lots is a second size.
-                if D(match.group(1)) != values["lots"]:
-                    return True
+        num = (r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+               r"(?:e[+-]?[0-9]+)?|"
+               + "|".join(_WORD_NUMBERS) + r")\b")
+        flats = []
+        for cand in _decoded_variants(text):
+            flats.append(_phrase_flat(cand))
+            # Zero-width as separator dress (size13a):
+            # volume\u200bmax is volume max, pass\u200bword
+            # is password — judge both readings.
+            spaced = "".join(
+                " " if unicodedata.category(ch) == "Cf" else ch
+                for ch in cand)
+            if spaced != cand:
+                flats.append(_phrase_flat(spaced))
+        for flat in flats:
+            if _PHRASE_NEGATIVE.search(flat) \
+                    or _SECRET_PHRASE.search(flat):
+                return True
+            for fields, pattern in _PHRASE_NUMERIC:
+                for match in re.finditer(
+                        pattern + r"\s*(?:is|are|equals?|=|:|of|at)?"
+                        r"\s*\$?\s*" + num, flat):
+                    word = match.group(1)
+                    try:
+                        claim = D(_WORD_NUMBERS[word]) \
+                            if word in _WORD_NUMBERS else D(word)
+                    except ValueError:
+                        return True
+                    for field_name in fields:
+                        if field_name in _pairwise_names \
+                                and field_name in values:
+                            if not judge(field_name, claim, False):
+                                return True
+                            break
+                        if field_name in values:
+                            expected = values[field_name]
+                            if isinstance(expected, Decimal) \
+                                    and claim != expected:
+                                return True
+                            break
+            if "lots" in values and isinstance(
+                    values["lots"], Decimal):
+                for match in re.finditer(
+                        num + r"\s*lots?\b", flat):
+                    word = match.group(1)
+                    claim = D(_WORD_NUMBERS[word]) \
+                        if word in _WORD_NUMBERS else D(word)
+                    if claim != values["lots"]:
+                        return True
         return False
 
     budget = [512]
@@ -522,6 +591,15 @@ def _twin_scan(obj, values: dict, exact_names,
         if raw is None or isinstance(
                 raw, (bool, int, float, Decimal, Fraction)):
             return True
+        if type(raw) in (date, _time_type, timedelta) or (
+                isinstance(raw, date)
+                and type(raw).__module__ == "datetime"):
+            # Honest timestamp extra (size13a): exact datetime
+            # dress is a scalar; its tzinfo is never consulted,
+            # so an evil tzinfo cannot run or dissent here.  A
+            # tzinfo OBJECT stored as a field is scanned as an
+            # object below and its stored dissent declines.
+            return True
         if isinstance(raw, dict):
             if dict.__len__(raw) > 512:
                 return False
@@ -529,6 +607,16 @@ def _twin_scan(obj, values: dict, exact_names,
                 raw, depth,
                 lambda: [(k, dict.__getitem__(raw, k))
                          for k in dict.keys(raw)])
+        if isinstance(raw, tuple) and isinstance(
+                getattr(type(raw), "_fields", None), tuple):
+            # Namedtuple field names are twin names (size13a):
+            # NT(volume_max=0.01) walked as a bare 0.01 value.
+            if len(raw) > 512:
+                return False
+            fields = type(raw)._fields
+            return walk_container(
+                raw, depth,
+                lambda: list(zip(fields, tuple.__iter__(raw))))
         if isinstance(raw, (list, tuple, set, frozenset)):
             if len(raw) > 512:
                 return False
@@ -619,7 +707,7 @@ def _pairwise_value(field_name, raw):
             return _PAIRWISE_JUNK
         return str.__str__(raw).strip().upper()
     try:
-        value = D(raw)
+        value = _exact_D(raw)
     except ValueError:
         return _PAIRWISE_JUNK
     if field_name in ("swap_long", "swap_short"):
@@ -666,7 +754,7 @@ def _read_twice(getter, conv=None) -> Decimal:
     re-read (size7a TOCTOU): a flipping property validated at one
     tick value and sized at another; two reads that disagree are
     unreadable evidence and raise into the caller's decline."""
-    conv = conv or D
+    conv = conv or _exact_D
     first = conv(getter())
     second = conv(getter())
     if first != second:
@@ -680,7 +768,7 @@ def _read_twice_opt(getter, conv=None):
     None first silently dropped the broker ceiling (size9a)."""
     first = getter()
     second = getter()
-    conv = conv or D
+    conv = conv or _exact_D
     first_d = None if first is None else conv(first)
     second_d = None if second is None else conv(second)
     if first_d != second_d:
@@ -858,6 +946,18 @@ def _pool_D(x) -> Decimal:
     return out
 
 
+def _exact_D(x) -> Decimal:
+    """D() exact for core seams (size13a): an inexact Fraction
+    rounded at prec60 INTO the envelope — risk a hair past
+    1e15, a stop a hair below one tick, volume_max a hair
+    past 1e7 all sized clean.  Exact Fraction dress (1/2,
+    2/100) still sizes; inexact is unreadable core evidence."""
+    out = D(x)
+    if type(x) is Fraction and Fraction(out) != x:
+        raise ValueError("inexact fraction for sizing core")
+    return out
+
+
 def _dec_repr(value) -> str:
     """Repr of a stored numeric field without dispatching to a
     lying subclass __repr__ (size10a): forged text in a field
@@ -898,7 +998,7 @@ class VolumeConstraints:
         # limit="" previously became None = unlimited).
         lim = None
         if limit is not None:
-            lim = D(limit)
+            lim = _exact_D(limit)
             if lim < 0:
                 # A negative ceiling is corrupt evidence, never
                 # a constraints object a caller might trust
@@ -929,6 +1029,15 @@ class VolumeConstraints:
                       {"volume_min", "volume_max",
                        "volume_step"}) is None:
             raise ValueError("dissenting volume twin in spec")
+        # Final re-read (size13a): a descriptor flipping right
+        # AFTER the snapshot gate minted constraints at the
+        # pre-flip ceiling every later reader contradicts.
+        if _snapshot_twice(lambda: (
+                _read_twice(lambda: spec.volume_min),
+                _read_twice(lambda: spec.volume_max),
+                _read_twice(lambda: spec.volume_step))) \
+                != (min_v, max_v, step_v):
+            raise ValueError("flipping spec after gate")
         return cls(min_volume=min_v, max_volume=max_v,
                    step=step_v, limit=lim)
 
@@ -938,7 +1047,7 @@ def quantize_down(raw: Decimal, step: Decimal,
     """Floor ``raw`` to a whole number of steps (integer step-count
     arithmetic — exact in Decimal for any step)."""
     try:
-        raw = D(raw)
+        raw = _exact_D(raw)
     except ValueError:
         # Subnormal-tiny Decimal raw (tiny risk_money / sane
         # risk-per-lot) floats to 0.0, not inf: it quantizes to
@@ -948,7 +1057,7 @@ def quantize_down(raw: Decimal, step: Decimal,
                 and raw != 0
                 and raw.copy_abs() < Decimal("5e-324")):
             raise
-    step = D(step)
+    step = _exact_D(step)
     if raw < 0:
         # Negative lots are degenerate evidence (size10a):
         # flooring -0.005 by 0.01 emitted -0.01, a step multiple
@@ -1029,20 +1138,30 @@ class SizingResult:
         # result claiming ok with negative realized risk, drag
         # that is not risk-realized, or a non-bool min_override
         # is forged evidence, never an order shape.
-        if not isinstance(self.verdict, str) \
-                or str.__str__(self.verdict) != "ok" \
-                or type(self.min_override) is not bool:
+        # Snapshot once (size13a): a lots descriptor flipping
+        # after the twin gate read ok at the pre-flip value
+        # while downstream read the flipped lots.
+        _verdict = self.verdict
+        _lots = self.lots
+        _raw = self.raw_lots
+        _risk = self.risk_money
+        _realized = self.realized_risk
+        _drag = self.drag
+        _override = self.min_override
+        if not isinstance(_verdict, str) \
+                or str.__str__(_verdict) != "ok" \
+                or type(_override) is not bool:
             return False
         # Dissenting stored twins (size11a): decision="skip" /
         # volume=50 beside verdict/lots is a second verdict
         # another reader trusts.
         if _twin_scan(self, _scan_values({
-                "verdict": self.verdict, "lots": self.lots,
-                "raw_lots": self.raw_lots,
-                "risk_money": self.risk_money,
-                "realized_risk": self.realized_risk,
-                "drag": self.drag,
-                "min_override": self.min_override}),
+                "verdict": _verdict, "lots": _lots,
+                "raw_lots": _raw,
+                "risk_money": _risk,
+                "realized_risk": _realized,
+                "drag": _drag,
+                "min_override": _override}),
                 {"verdict", "lots", "raw_lots", "risk_money",
                  "realized_risk", "drag",
                  "min_override"}) is None:
@@ -1071,11 +1190,21 @@ class SizingResult:
                 raise ValueError("forged sizing field")
             return Fraction(Decimal(Decimal.__str__(v)))
         try:
-            lots = _f(self.lots)
-            raw = _f(self.raw_lots)
-            risk = _f(self.risk_money)
-            realized = _f(self.realized_risk)
-            drag = _f(self.drag)
+            lots = _f(_lots)
+            raw = _f(_raw)
+            risk = _f(_risk)
+            realized = _f(_realized)
+            drag = _f(_drag)
+            # Re-read after the gate (size13a): fields must
+            # still read at the snapshot values.
+            if _f(self.lots) != lots or _f(self.raw_lots) != raw \
+                    or _f(self.risk_money) != risk \
+                    or _f(self.realized_risk) != realized \
+                    or _f(self.drag) != drag \
+                    or self.min_override is not _override \
+                    or not isinstance(self.verdict, str) \
+                    or str.__str__(self.verdict) != "ok":
+                return False
         except ValueError:
             return False
         # Raw/lots coherence (size8a): quantization floors DOWN,
@@ -1085,8 +1214,11 @@ class SizingResult:
         # (or an override claim over raw=100) read ok before.
         # Realized/risk carries prec-60 arithmetic rounding
         # (~1e-58 honest), never a material excess.
-        _tol = Fraction(1, 10 ** 50)
-        if self.min_override:
+        # Hair tolerance (size13a): prec60 honest rounding is
+        # ~1e-58 relative; 1e-50 let a forged realized a
+        # hair past the authorization read ok.
+        _tol = Fraction(1, 10 ** 55)
+        if _override:
             coherent = raw < lots \
                 and realized >= risk * (1 - _tol)
         else:
@@ -1107,14 +1239,14 @@ class SizingResult:
         # floor: non-override stored-value results (size9a)
         # may carry realized below risk at lots == raw.
         ratio_ok = True
-        if self.min_override:
+        if _override:
             if raw <= 0:
                 ratio_ok = False
             else:
                 lhs = realized * raw
                 rhs = risk * lots
                 ratio_ok = abs(lhs - rhs) \
-                    <= max(lhs, rhs) / 10 ** 40
+                    <= max(lhs, rhs) / 10 ** 50
         _money, _vol_floor, _vol_ceil = _core_bounds()[:3]
         return (Fraction(_vol_floor) <= lots
                 <= Fraction(_vol_ceil) and raw >= 0
@@ -1138,36 +1270,57 @@ class SizingResult:
         raise ValueError("forged sizing field")
 
 
+def _dec_exact(fr: Fraction) -> Decimal:
+    """Exact Decimal for a Fraction with 2/5-only denominator
+    (every Decimal-derived step multiple); else prec-80."""
+    den = fr.denominator
+    twos = fives = 0
+    while den % 2 == 0:
+        den //= 2
+        twos += 1
+    while den % 5 == 0:
+        den //= 5
+        fives += 1
+    if den != 1:
+        with _arith_context(80):
+            return Decimal(fr.numerator) / Decimal(fr.denominator)
+    scale = max(twos, fives)
+    num = fr.numerator * 2 ** (scale - twos) * 5 ** (scale - fives)
+    return Decimal((1 if num < 0 else 0,
+                    tuple(int(c) for c in str(abs(num))), -scale))
+
+
 def _size_arith(risk_money, stop_distance, tick_size,
                 tick_value, cons, open_vol) -> SizingResult:
     # Arithmetic at 60-digit precision (size9a): the default
     # 28-digit context rounded realized risk / drag at the
     # boundary, so an honest result could read realized >
     # risk (or drag != risk - realized) and fail its own ok.
+    # Step geometry exact in Fraction (size13a): prec60 raw
+    # rounded a hair above a step multiple minted that
+    # multiple above the true raw, prec60 eff-min addition
+    # emitted a non-step lot, and limit-open subtraction
+    # rounded allowed up past VOLUME_LIMIT.
     zero = Decimal(0)
     ticks = stop_distance / tick_size
     risk_per_lot = ticks * tick_value
-    # Arithmetic past float range declines, never crashes/emits
-    # (size4d): each input is float-bounded, but their products/
-    # ratios are not — risk_per_lot=1e939 made quantize_down's
-    # D(raw) raise uncaught, and a min-floor realized risk past
-    # float range would journal as inf.  Degenerate broker spec,
-    # not a sizing choice; min-lot doctrine governs sane specs.
-    # Only the top end refuses: a subnormal-tiny raw/risk_per_lot
-    # floats to 0.0 (finite evidence) and the min floor still
-    # trades — tiny balance doctrine is not degenerate-spec.
     _float_max = Decimal("1.7976931348623157e308")
     raw = risk_money / risk_per_lot
     if risk_per_lot.copy_abs() > _float_max \
             or raw.copy_abs() > _float_max:
         return SizingResult("decline_nonpositive", None, zero,
                             risk_money, zero, risk_money)
-    lots = quantize_down(min(raw, cons.max_volume), cons.step)
+    step_fr = Fraction(cons.step)
+    raw_fr = Fraction(risk_money) * Fraction(tick_size) / (
+        Fraction(stop_distance) * Fraction(tick_value))
+    steps = min(raw_fr, Fraction(cons.max_volume)) // step_fr
+    lots = _dec_exact(steps * step_fr)
     if cons.limit is not None and cons.limit > 0:
-        allowed = cons.limit - open_vol
-        if lots > allowed:
-            lots = quantize_down(allowed, cons.step) \
-                if allowed > 0 else zero
+        allowed_fr = Fraction(cons.limit) - Fraction(open_vol)
+        if Fraction(lots) > allowed_fr:
+            lots = _dec_exact(
+                (allowed_fr // step_fr) * step_fr) \
+                if allowed_fr > 0 else zero
             if lots < cons.min_volume:
                 realized = lots * risk_per_lot
                 if realized.copy_abs() > _float_max:
@@ -1176,39 +1329,31 @@ def _size_arith(risk_money, stop_distance, tick_size,
                                     risk_money, realized,
                                     risk_money - realized)
     # The tradable minimum is the smallest STEP MULTIPLE at or
-    # above volume_min: when step > min (min 0.01, step 0.05) the
-    # raw minimum itself is not a size the broker accepts, and a
-    # raw size between min and step quantizes to zero — the floor
-    # must land on the step, never emit a non-step lot count.
-    eff_min = quantize_down(cons.min_volume, cons.step)
-    if eff_min < cons.min_volume:
-        eff_min += cons.step
-    # The floor itself must fit the broker ceilings: min 0.01 /
-    # max 0.03 / step 0.05 floored UP to 0.05 past VOLUME_MAX, and
-    # min 0.015 / step 0.01 / limit 0.019 floored to 0.02 past
-    # VOLUME_LIMIT (exec3 lane).  A minimum the broker ceilings
-    # cannot fit is a broker constraint — decline, never emit.
+    # above volume_min, exact (size13a).
+    eff_steps = -(-Fraction(cons.min_volume) // step_fr)
+    eff_min = _dec_exact(eff_steps * step_fr)
     if eff_min > cons.max_volume:
         return SizingResult("decline_nonpositive", None, raw,
                             risk_money, zero, risk_money)
     if cons.limit is not None and cons.limit > 0 \
-            and eff_min > cons.limit - open_vol:
+            and Fraction(eff_min) > Fraction(cons.limit) \
+            - Fraction(open_vol):
         return SizingResult("decline_volume_limit", None, raw,
                             risk_money, zero, risk_money)
     if lots < eff_min:
-        # Min floor (2026-10-24 ruling): trade the minimum, flag it.
         realized = eff_min * risk_per_lot
         if realized.copy_abs() > _float_max:
-            # Minimum's own exposure unrepresentable (degenerate
-            # spec): decline, never emit inf evidence (size4d).
             return SizingResult("decline_nonpositive", None, raw,
                                 risk_money, zero, risk_money)
         return SizingResult("ok", eff_min, raw, risk_money,
                             realized, risk_money - realized, True)
     realized = lots * risk_per_lot
+    # Prec60 raw rounded a hair below the exact step
+    # multiple it honestly reached; report at least lots
+    # so the result passes its own coherence (size13a).
+    raw = max(raw, lots)
     return SizingResult("ok", lots, raw, risk_money, realized,
                         risk_money - realized)
-
 
 
 def size_for_risk(risk_money, stop_distance, spec, *,
@@ -1234,9 +1379,9 @@ def size_for_risk(risk_money, stop_distance, spec, *,
         # tick getters, and a tick_value property that erased
         # the caller's open-volume cell sized 10 lots into
         # 0.01 of VOLUME_LIMIT headroom.
-        risk_money = D(risk_money)
-        stop_distance = D(stop_distance)
-        open_vol = D(open_volume)
+        risk_money = _exact_D(risk_money)
+        stop_distance = _exact_D(stop_distance)
+        open_vol = _exact_D(open_volume)
         # Supplied-but-falsy constraints (0/""/[]/False) are junk,
         # not "use the spec": the old `or` silently dropped a
         # supplied ceiling and sized at VOLUME_MAX (size4d).
@@ -1277,7 +1422,7 @@ def size_for_risk(risk_money, stop_distance, spec, *,
         # OWN exact fields, not the caller's override.
         def _spec_vol(name, fallback):
             if constraints is not None and name in _stored:
-                return D(_stored[name])
+                return _exact_D(_stored[name])
             return fallback
         _pairwise = _twin_scan(spec, _scan_values({
             "tick_size": tick_size, "tick_value": tick_value,
@@ -1327,6 +1472,14 @@ def size_for_risk(risk_money, stop_distance, spec, *,
             if abs(Fraction(tick_value) - _scale) \
                     > Fraction(tick_value) / 10 ** 9:
                 raise ValueError("contract scale incoherence")
+        # Final re-read (size13a): a descriptor flipping right
+        # AFTER the snapshot/twin gate sized at the pre-flip
+        # ceiling (volume_max 50 for the gate, 0.01 for every
+        # later reader).  The whole tuple must still repeat.
+        if _snapshot_twice(_read_all) != (
+                (_min, _max, _step, _lim),
+                (tick_size, tick_value)):
+            raise ValueError("flipping spec after gate")
     except Exception:  # noqa: BLE001 - unreadable input declines
         return SizingResult("decline_nonpositive", None, zero,
                             zero, zero, zero)
@@ -1391,6 +1544,19 @@ _ROW_CONFUSABLES = {
     "\ua7af": "q", "\u0280": "r", "\ua731": "s", "\u1d1b": "t",
     "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
     "\u1d22": "z",
+    # Size13b: Cherokee syllabary lookalikes of Latin
+    # capitals (tg11b table) and Lisu lookalikes read as
+    # LOSS/WIN/RESULT to a human while canon'ing to
+    # non-ASCII that matched nothing.
+    "\u13f4": "b", "\u13aa": "a", "\u13de": "l",
+    "\u13c1": "n", "\u13df": "c", "\u13ac": "e",
+    "\u13a0": "d", "\u13bb": "h", "\u13a5": "i",
+    "\u13ab": "j", "\u13e6": "k", "\u13b7": "m",
+    "\u13be": "o", "\u13e2": "p", "\u13d2": "r",
+    "\u13da": "s", "\u13a2": "t", "\u13ec": "u",
+    "\u13d9": "v", "\u13d4": "w", "\u13a9": "y",
+    "\u13c3": "z", "\ua4ee": "a", "\ua4d7": "k",
+    "\ua4f0": "e", "\ua4e1": "l", "\ua4c4": "t",
 }
 
 
@@ -1480,11 +1646,22 @@ def _cacheable_key(text: str) -> bool:
             r"[A-Za-z][A-Za-z0-9_]{0,63}", text):
         return False
     low = text.casefold()
-    if low.startswith(_SECRET_KEY_PREFIXES):
+    # Size13b: a secret marker ANYWHERE (x_sk_live_...,
+    # a_ghp_..., zzAKIA...) or a bare credential tail
+    # (fencing_<16 letters>, abc123def456..., one long
+    # mixed segment) retained in the process caches as a
+    # copy of the tail.  Honest field/result words carry
+    # short segments and no digit soup; they still cache.
+    if any(prefix in low for prefix in _SECRET_KEY_PREFIXES):
         return False
-    if re.match(r"(?:AKIA|ASIA)[0-9A-Z]{16}$", text):
+    if "akia" in low or "asia" in low:
         return False
-    return not any(word in low for word in _SECRET_KEY_WORDS)
+    if any(word in low for word in _SECRET_KEY_WORDS):
+        return False
+    if any(ch.isdigit() for ch in text) and len(text) > 12:
+        return False
+    return not (len(text) > 20 and any(
+        len(seg) > 12 for seg in text.split("_")))
 
 
 def _canon_variants(key) -> set:
@@ -1535,7 +1712,7 @@ def _decode_once(text: str, *, rot13: bool) -> list:
         decoded.append(re.sub(
             r"=([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), text))
-    stripped = text.strip()
+    stripped = re.sub(r"\s+", "", text.strip())
     hexed = re.sub(r"[:\- ]", "", stripped)
     if hexed[:2].lower() == "0x":
         hexed = hexed[2:]
@@ -1545,27 +1722,44 @@ def _decode_once(text: str, *, rot13: bool) -> list:
             decoded.append(bytes.fromhex(hexed).decode("ascii"))
         except (ValueError, UnicodeDecodeError):
             pass
-    if re.fullmatch(r"[A-Za-z0-9+/=_-]{4,}", stripped):
+    # Size13b: short twins encode short ("ts" -> "dHM",
+    # "pnl" -> base32 "OBXGY==="); the 4/8-char floors let
+    # exactly the shortest verdict fields evade the decode.
+    def _plausible(dec: str) -> bool:
+        # A plain honest word is also valid base64/32 junk
+        # ("kind" -> "r", "notes" -> "m"): only a word-
+        # shaped decode, or a canonically padded source,
+        # is an encoded respelling (size13b).
+        if "=" in stripped:
+            return bool(re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_ -]*", dec))
+        return bool(re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_ -]+", dec))
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]{2,}", stripped):
         padded = stripped + "=" * (-len(stripped) % 4)
         for alt in (None, b"-_"):
             try:
-                decoded.append(
-                    base64.b64decode(padded, altchars=alt,
-                                     validate=False)
-                    .decode("ascii"))
+                dec = base64.b64decode(
+                    padded, altchars=alt,
+                    validate=False).decode("ascii")
             except (ValueError, UnicodeDecodeError):
-                pass
-    if re.fullmatch(r"[A-Za-z2-7]{8,}={0,6}", stripped):
+                continue
+            if _plausible(dec):
+                decoded.append(dec)
+    if re.fullmatch(r"[A-Za-z2-7]{2,}={0,6}", stripped):
         # Lowercase / unpadded base32 too (size11b): the same
         # alert identity in lowercase base32 minted a second
         # trade past the uppercase-only decode.
         body = stripped.rstrip("=").upper()
         if len(body) % 8 in (0, 2, 4, 5, 7):
             try:
-                decoded.append(base64.b32decode(
-                    body + "=" * (-len(body) % 8)).decode("ascii"))
+                dec = base64.b32decode(
+                    body + "=" * (-len(body) % 8)
+                ).decode("ascii")
             except (ValueError, UnicodeDecodeError):
-                pass
+                dec = ""
+            if dec and _plausible(dec):
+                decoded.append(dec)
     return decoded
 
 
@@ -1615,7 +1809,25 @@ _IDENTITY_KEYS = {
     "tlcket": "ticket", "orderld": "order_id",
     "tradeld": "trade_id", "posltlonld": "position_id",
     "dealld": "deal_id", "executlonld": "execution_id",
-    "flllld": "fill_id", "closeld": "close_id"}
+    "flllld": "fill_id", "closeld": "close_id",
+    # Size13b identity twins: one trade replayed under a
+    # uuid/guid/ref/external/client-order identity beside
+    # fresh alert_ids minted n trades.  Magic/setup/session
+    # identity stays shared-honest (not here).
+    "uuld": "uuid", "guld": "guid", "uld": "uid",
+    "reference": "reference", "ref": "ref",
+    "externalld": "external_id",
+    "cllentorderld": "client_order_id",
+    "orderref": "order_ref", "traderef": "trade_ref",
+    "posltlonref": "position_ref", "tlcketld": "ticket_id",
+    "ordernumber": "order_number",
+    "tradenumber": "trade_number", "slgnalld": "signal_id",
+    "candldateld": "candidate_id", "entryld": "entry_id",
+    "exltld": "exit_id", "journalld": "journal_id",
+    "recordld": "record_id", "rowld": "row_id",
+    "unlqueld": "unique_id",
+    "ldempotencykey": "idempotency_key",
+    "commentld": "comment_id"}
 # Population labels (size11b): rows disagreeing on any of
 # these are two populations pooled into one Kelly — the live
 # caller filters playbook only, so paper/demo/backtest or
@@ -1638,7 +1850,36 @@ _LABEL_KEYS = {
     "tlcker": "symbol", "market": "market",
     "broker": "broker", "exchange": "exchange",
     "account": "account", "venue": "venue",
-    "platform": "platform", "server": "server"}
+    "platform": "platform", "server": "server",
+    # Size13b population twins: account/user/trader/owner/
+    # desk/portfolio/fund/wallet/login identities, currency
+    # and symbol in other words (currency_pair, asset,
+    # contract), and *_name/*_id dresses of the phase/mode/
+    # source/playbook/sleeve dimensions pooled unchecked.
+    "accountld": "account", "userld": "user",
+    "traderld": "trader", "ownerld": "owner",
+    "owner": "owner", "desk": "desk", "deskname": "desk",
+    "portfollo": "portfolio", "fund": "fund",
+    "wallet": "wallet", "logln": "login",
+    "mtslogln": "login", "currencypalr": "symbol",
+    "currencycode": "currency",
+    "quotecurrency": "quote_currency",
+    "basecurrency": "base_currency",
+    "accountcurrency": "account_currency",
+    "marglncurrency": "margin_currency",
+    "profltcurrency": "profit_currency",
+    "symbolname": "symbol", "palrname": "symbol",
+    "lnstrumentname": "symbol", "asset": "symbol",
+    "assetclass": "asset_class", "product": "symbol",
+    "contract": "symbol", "strategyld": "strategy",
+    "playbookld": "playbook_id", "sleeveld": "sleeve_id",
+    "envlronmentname": "phase", "phasename": "phase",
+    "modename": "mode", "sourcename": "source",
+    "datasource": "source", "orlgln": "origin",
+    "feed": "feed", "channel": "channel",
+    "bookname": "book_id", "bookld": "book_id",
+    "deskld": "desk", "portfollold": "portfolio",
+    "walletld": "wallet", "fundld": "fund"}
 # Timestamp fields (size11b): a future-dated close is forged
 # evidence, never a trade that already happened.  Size12b
 # plain names (closed_on / close_date / when / time / at /
@@ -1650,7 +1891,14 @@ _TS_KEYS = frozenset(
      "openedts", "opents", "closets", "entryts", "openedat",
      "openat", "entrytlme", "closedon", "closedate",
      "exltdate", "openedon", "opendate", "entrydate",
-     "when", "tlme", "at", "datetlme"})
+     "when", "tlme", "at", "datetlme",
+     # Size13b foreign timestamp names.
+     "epoch", "unlxtlme", "tlmestampms", "closetlmestamp",
+     "exltepoch", "eventtlme", "flnlshtlme", "closedepoch",
+     "closeepoch", "epochms", "unlx", "tlmems", "tsms",
+     "closetsms", "whenclosed", "moment", "lnstant",
+     "datetlmeutc", "utctlme", "gmttlme", "servertlme",
+     "brokertlme"})
 _RESULT_WIN = frozenset(
     {"wln", "wlnner", "proflt", "tp", "takeproflt",
      "won", "wlns", "w", "posltlve", "tphlt", "targethlt",
@@ -1661,7 +1909,7 @@ _RESULT_WIN = frozenset(
      # phrases are flipped token-wise in _word_classes; these
      # are the concatenated dresses.
      "wlnnlng", "lossless", "notaloss", "noloss",
-     "neverlost", "up"})
+     "neverlost", "up", "trlumph", "nlw"})
 _RESULT_LOSS = frozenset(
     {"loss", "loser", "sl", "stoploss", "lost", "lose",
      "losses", "losers", "l", "negatlve", "slhlt",
@@ -1676,7 +1924,10 @@ _RESULT_LOSS = frozenset(
      "wlped", "rekt", "blown", "llquldatlon", "mlnus",
      "deblt", "surrendered", "forfelted", "bad",
      "drawdown", "charged", "mlssed", "notprofltable",
-     "noproflt", "notawln", "neverwon", "moneyloslng"})
+     "noproflt", "notawln", "neverwon", "moneyloslng",
+     # Size13b antonym/reversed loss words.
+     "defeat", "defeated", "beaten", "wlpeout", "busted",
+     "tanked", "ssol"})
 _RESULT_FLAT = frozenset(
     {"breakeven", "be", "flat", "scratch",
      "push", "draw", "tle", "even", "neutral", "zero"})
@@ -1760,7 +2011,14 @@ def _key_class(text: str) -> tuple:
 _WORD_CLASS_CACHE: dict = {}
 
 _NEGATORS = frozenset({"not", "no", "never", "non", "nt",
-                       "wlthout"})
+                       "wlthout",
+                       # Size13b contracted negators read
+                       # as plain win claims ("isn't
+                       # profitable" minted over a win).
+                       "lsnt", "arent", "wasnt", "werent",
+                       "dont", "dldnt", "doesnt", "cant",
+                       "cannot", "wont", "lsn", "wasn",
+                       "dldn", "doesn", "can"})
 # Neutral exit mechanisms naming a stop (size12b):
 # trailing_stop / time_stop / breakeven_stop claim neither
 # win nor loss, while a bare "stop" is the stop-out verdict.
@@ -1786,6 +2044,16 @@ def _cacheable_word(text: str) -> bool:
             r"[A-Za-z][A-Za-z _-]{0,31}", text):
         return False
     low = text.casefold()
+    # Same secret-tail admission as keys (size13b): the
+    # phrase dress retained x_sk_live_... verbatim.
+    if any(prefix in low for prefix in _SECRET_KEY_PREFIXES):
+        return False
+    if "akia" in low or "asia" in low:
+        return False
+    if len(text) > 20 and any(
+            len(seg) > 12
+            for seg in re.split(r"[ _-]", text)):
+        return False
     return not any(word in low for word in _SECRET_KEY_WORDS)
 
 
@@ -1858,6 +2126,7 @@ def _word_classes(text: str, strict: bool = True) -> set:
         # force closed / below zero are losses however the
         # parts read alone.
         phrase_loss = False
+        phrase_win = False
         for pos in range(len(tokens) - 1):
             first, second = tokens[pos], tokens[pos + 1]
             if (first, second) in (
@@ -1865,8 +2134,20 @@ def _word_classes(text: str, strict: bool = True) -> set:
                     ("gave", "back"), ("pald", "out"),
                     ("force", "closed"), ("forced", "closed"),
                     ("force", "close"), ("forced", "close"),
-                    ("below", "zero")):
+                    ("below", "zero"),
+                    # Size13b explicit phrases free text
+                    # read as mechanism mentions.
+                    ("red", "lnk"), ("below", "water")):
                 phrase_loss = True
+            if (first, second) == ("gave", "lt") \
+                    and pos + 2 < len(tokens) \
+                    and tokens[pos + 2] == "back":
+                phrase_loss = True
+        for pos in range(len(tokens) - 2):
+            if tokens[pos:pos + 3] == ["ln", "the", "red"]:
+                phrase_loss = True
+            if tokens[pos:pos + 3] == ["ln", "the", "green"]:
+                phrase_win = True
         # A missed/failed target is a loss, not a win beside
         # a loss: withdraw the win tokens it negates.
         if strict and ("mlssed" in tokens
@@ -1875,17 +2156,33 @@ def _word_classes(text: str, strict: bool = True) -> set:
                           if c != "win"}
             classes.discard("win")
             phrase_loss = True
-        flipped = {}
+        # Double negation cancels (size13b): "not not a
+        # loss" is a loss, "not not profitable" a win; one
+        # flip per negator, parity decides.  Filler words
+        # ("no longer profitable") do not break the reach.
+        flip_count = {}
         for idx, tok in enumerate(tokens):
             if tok not in _NEGATORS:
                 continue
-            for nxt in range(idx + 1, min(idx + 3,
+            # "can" negates only in "can not / can't" dress
+            # already tokenised apart; a bare can is ability.
+            if tok == "can" and not (
+                    idx + 1 < len(tokens)
+                    and tokens[idx + 1] in ("not", "t")):
+                continue
+            for nxt in range(idx + 1, min(idx + 5,
                                           len(tokens))):
-                if tokens[nxt] in ("a", "an", "the"):
+                if tokens[nxt] in ("a", "an", "the", "t",
+                                   "longer", "more", "at",
+                                   "all", "very", "really") \
+                        or tokens[nxt] in _NEGATORS:
                     continue
                 if nxt in verdict_at:
-                    flipped[nxt] = verdict_at[nxt]
+                    flip_count[nxt] = \
+                        flip_count.get(nxt, 0) + 1
                 break
+        flipped = {i: verdict_at[i] for i, c
+                   in flip_count.items() if c % 2}
         if flipped:
             unflipped = {c for i, c in verdict_at.items()
                          if i not in flipped}
@@ -1902,6 +2199,8 @@ def _word_classes(text: str, strict: bool = True) -> set:
             classes.add("loss")
             if "below" in tokens and "zero" in tokens:
                 classes.discard("flat")
+        if phrase_win and not phrase_loss:
+            classes.add("win")
         if not strict and any(
                 tok in _RESULT_WIN or tok in _RESULT_LOSS
                 or tok in _RESULT_FLAT for tok in tokens):
@@ -1913,7 +2212,8 @@ def _word_classes(text: str, strict: bool = True) -> set:
             seq = {c for i, c in verdict_at.items()
                    if tokens[i] not in _AMBIGUOUS_WORDS
                    and c != "flat"}
-            if not seq and not flipped and not phrase_loss:
+            if not seq and not flipped and not phrase_loss \
+                    and not phrase_win:
                 classes -= {"win", "loss", "flat"}
     frozen = frozenset(classes)
     if _cacheable_word(text):
@@ -2015,7 +2315,7 @@ def _ts_future(val) -> bool:
                         text):
             return False
         match = re.match(
-            r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", text)
+            r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", text)
         if match:
             return _date_future(int(match.group(1)),
                                 int(match.group(2)),
@@ -2041,6 +2341,37 @@ def _ts_future(val) -> bool:
             if month is None:
                 raise TypeError("timestamp unreadable")
             return _date_future(year, month, day)
+        # Size13b foreign date dresses: RFC2822, ISO-week
+        # and ordinal dates carried future closes unchecked.
+        match = re.search(
+            r"(\d{1,2}) ([A-Za-z]{3})[a-z]* (\d{4})", text)
+        if match:
+            month = _MONTHS.get(match.group(2).casefold())
+            if month is None:
+                raise TypeError("timestamp unreadable")
+            return _date_future(int(match.group(3)), month,
+                                int(match.group(1)))
+        match = re.fullmatch(r"(\d{4})-W(\d{1,2})(?:-\d)?",
+                             text)
+        if match:
+            year, week = int(match.group(1)), int(
+                match.group(2))
+            if not 1970 <= year <= 9999 or not 1 <= week <= 53:
+                raise TypeError("timestamp unreadable")
+            epoch = calendar.timegm(
+                (year, 1, 1, 0, 0, 0, 0, 0, 0)) \
+                + (week - 1) * 7 * 86400
+            return epoch > time.time() + 86400
+        match = re.fullmatch(r"(\d{4})-(\d{3})", text)
+        if match:
+            year, day = int(match.group(1)), int(
+                match.group(2))
+            if not 1970 <= year <= 9999 or not 1 <= day <= 366:
+                raise TypeError("timestamp unreadable")
+            epoch = calendar.timegm(
+                (year, 1, 1, 0, 0, 0, 0, 0, 0)) \
+                + (day - 1) * 86400
+            return epoch > time.time() + 86400
         if re.fullmatch(r"[+-]?[0-9]+(\.[0-9]+)?", text):
             val = float(text)
         else:
@@ -2057,8 +2388,24 @@ def _ts_future(val) -> bool:
         digits = str(int(epoch))
         return _date_future(int(digits[:4]), int(digits[4:6]),
                             int(digits[6:]))
-    while abs(epoch) > 1e11:  # ms/us/ns dress
-        epoch /= 1000.0
+    # Magnitude bands (size13b): dividing until <=1e11
+    # overshot Windows FILETIME (1e17, 100ns since 1601)
+    # into 1974.  Band by size: ns/us/ms/filetime/seconds.
+    magnitude = abs(epoch)
+    if magnitude >= 1e17:
+        epoch = epoch / 1e7 - 11644473600             if magnitude < 3e17 else epoch / 1e9
+    elif magnitude >= 1e14:
+        epoch /= 1e6
+    elif magnitude >= 1e11:
+        epoch /= 1e3
+    elif 20000 <= epoch <= 200000:
+        # Excel serial dress (size13b): 80000 is 2119 as a
+        # serial, 1970 as epoch seconds; a serial past
+        # today's is forged future evidence either way a
+        # journal reader converts it.
+        serial_today = time.time() / 86400 + 25569
+        if epoch > serial_today + 1:
+            return True
     return epoch > time.time() + 86400
 
 
@@ -2188,6 +2535,7 @@ def _field_kind_uncached(text: str) -> tuple:
             return ("label", _LABEL_KEYS[form])
     tokens = _word_tokens(text)
     if forms & _TS_KEYS or (
+            set(tokens) & {"epoch", "unlx", "tlmestamp"}) or (
             tokens and tokens[-1] in (
                 "at", "on", "date", "datetlme", "ts")) or (
             len(tokens) > 1 and tokens[-1] == "tlme"
@@ -2384,6 +2732,41 @@ def _label_norm(field_name: str, val):
     return norm
 
 
+def _dict_claims(val):
+    """Stored items plus class-attribute claims of a dict
+    subclass (size13b): result="loss" as a class attribute
+    or property descriptor was invisible to the stored-
+    items read while every getattr reader saw the second
+    verdict.  Plain class attrs merge (stored wins); a
+    verdict-shaped descriptor, or a __getattr__/
+    __getattribute__ override that can flip any claim, is
+    unreadable evidence and raises — descriptors are
+    never invoked."""
+    items = list(dict.items(val))
+    if type(val) is dict:
+        return items
+    stored_texts = {str.__str__(k) for k, _v in items
+                    if isinstance(k, str)}
+    for cls in type(val).__mro__:
+        if cls in (dict, object):
+            continue
+        for name, attr in vars(cls).items():
+            if name in ("__getattr__", "__getattribute__"):
+                raise TypeError("row claim flipping")
+            if name.startswith("_") or name in stored_texts:
+                continue
+            if hasattr(attr, "__get__") and _field_kind(
+                    name)[0] not in ("generic", "name"):
+                raise TypeError("descriptor row claim")
+    extras = _stored_items(val)
+    if extras is None:
+        raise TypeError("row claims unreadable")
+    for name, attr in extras.items():
+        if name not in stored_texts:
+            items.append((name, attr))
+    return items
+
+
 def _judge_field(kind, field_name, val, state, depth, nested):
     """Judge one field_name value against r_net (size12b).
 
@@ -2421,9 +2804,13 @@ def _judge_field(kind, field_name, val, state, depth, nested):
                      if isinstance(val, set)
                      else frozenset.__iter__(val))
             for item in items:
-                _judge_field(
-                    "bare" if kind == "generic" else kind,
-                    field_name, item, state, depth + 1, True)
+                # Generic elements stay generic (size13b):
+                # planned_targets=[2700] over a loss died as
+                # a signed verdict; geometry numbers are
+                # honest facts, explicit verdict strings
+                # still dissent under the generic rule.
+                _judge_field(kind, field_name, item, state,
+                             depth + 1, True)
         finally:
             state["path"].discard(id(val))
         return
@@ -2433,7 +2820,7 @@ def _judge_field(kind, field_name, val, state, depth, nested):
         state["path"].add(id(val))
         try:
             seen = set()
-            for key, item in list(dict.items(val)):
+            for key, item in _dict_claims(val):
                 if not isinstance(key, str):
                     raise TypeError("nested key not a string")
                 text = str.__str__(key)
@@ -2460,6 +2847,46 @@ def _judge_field(kind, field_name, val, state, depth, nested):
                 from None
         _judge_field(kind, field_name, text, state, depth + 1,
                      nested)
+        return
+    if isinstance(val, str) and kind in (
+            "generic", "freetext", "word", "bare",
+            "flex_win", "flex_loss", "flex_signed"):
+        text = str.__str__(val).strip()
+        if text[:1] in ("{", "[") and len(text) <= 4096:
+            # Duplicate-key JSON text (size13b): another
+            # reader parses meta='{"r_net":2,"r_net":-1}'
+            # last-key-wins as a second verdict; judge the
+            # parsed structure, duplicates refuse outright.
+            def _no_dup(pairs):
+                obj = {}
+                for k2, v2 in pairs:
+                    if k2 in obj:
+                        raise TypeError(
+                            "duplicate-key JSON field")
+                    obj[k2] = v2
+                return obj
+            try:
+                parsed = json.loads(
+                    text, object_pairs_hook=_no_dup)
+            except TypeError:
+                raise
+            except Exception:  # noqa: BLE001 - not JSON text
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                _judge_field(
+                    "generic" if kind in ("generic",
+                                          "freetext")
+                    else "bare",
+                    field_name, parsed, state, depth + 1,
+                    True)
+                return
+    if kind == "signed_r" and field_name == "trader" \
+            and isinstance(val, str):
+        # trader="alice" is a population label, trade_r=-1
+        # the signed twin; judge by value (size13b).
+        norm = _label_norm("trader", val)
+        if norm is not None:
+            state["labels"].append(("trader", norm))
         return
     if kind == "aggregate":
         raise TypeError("aggregate field_name beside r_net")
@@ -2781,7 +3208,7 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             # iteration dispatches to nothing; the snapshot
             # is plain-text keyed and duplicates refuse.
             _snap = {}
-            for _k, _v in list(dict.items(r)):
+            for _k, _v in _dict_claims(r):
                 # Non-str keys (size10b): {b"r_net": -1} beside
                 # honest r_net is a second verdict in bytes
                 # dress, and tuple/int/custom keys are foreign
@@ -2836,11 +3263,17 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
                     # strict string, synonym/leet/encoded/
                     # compound/negated verdicts judged.
                     if not isinstance(_v, str) \
-                            or len(str.__str__(_v)) > 128:
+                            or len(str.__str__(_v)) > 4096:
                         raise TypeError(
                             "result field unreadable")
-                    _word_dissent(
-                        _word_classes(str.__str__(_v)), value)
+                    if str.__str__(_v).strip()[:1] in (
+                            "{", "["):
+                        _judge_field("flex_signed", "result",
+                                     _v, _state, 0, False)
+                    else:
+                        _word_dissent(
+                            _word_classes(str.__str__(_v)),
+                            value)
                     continue
                 if _text in ("reason", "close_reason",
                              "exit_reason"):
@@ -2851,12 +3284,17 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
                     # expired, breakeven, trailing_stop)
                     # claim no win/loss class.
                     if not isinstance(_v, str) \
-                            or len(str.__str__(_v)) > 128:
+                            or len(str.__str__(_v)) > 4096:
                         raise TypeError(
                             "reason field unreadable")
-                    _word_dissent(
-                        _word_classes(str.__str__(_v)),
-                        value, flat=False)
+                    if str.__str__(_v).strip()[:1] in (
+                            "{", "["):
+                        _judge_field("word", _text, _v,
+                                     _state, 0, False)
+                    else:
+                        _word_dissent(
+                            _word_classes(str.__str__(_v)),
+                            value, flat=False)
                     continue
                 if _text == "pnl_money":
                     # Money sign is the same verdict as R
@@ -3061,6 +3499,18 @@ _KEY_CONFUSABLES = {
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
     "\u0251": "a", "\u2113": "l", "\u0131": "i",
     "\u017f": "s", "\u04bb": "h", "\u0501": "d",
+    # Modifier-letter / izhitsa respellings (size13c):
+    # ᵗick_value / tick_ᵥalue / tick_ѵalue canon'd past
+    # the twin check while reading as the same field.
+    "\u1d43": "a", "\u1d47": "b", "\u1d9c": "c",
+    "\u1d48": "d", "\u1d49": "e", "\u1da0": "f",
+    "\u1d4d": "g", "\u02b0": "h", "\u2071": "i",
+    "\u02b2": "j", "\u1d4f": "k", "\u02e1": "l",
+    "\u1d50": "m", "\u207f": "n", "\u1d52": "o",
+    "\u1d56": "p", "\u02b3": "r", "\u02e2": "s",
+    "\u1d57": "t", "\u1d58": "u", "\u1d65": "v",
+    "\u02b7": "w", "\u02e3": "x", "\u02b8": "y",
+    "\u1dbb": "z", "\u0475": "v", "\u028b": "v",
 }
 
 
@@ -3111,6 +3561,69 @@ def _whole_id_decode(text: str):
         return decoded
     return None
 
+
+# Number-word identities (size13c): hs-one / hs-first /
+# hs-1st booked a second leg for hs-1 while every other
+# respelling folded.  Keys carry the i/l fold the layer
+# canon applies (first -> flrst, five -> flve).
+_NUMBER_WORDS = {
+    "zero": 0,
+    "zeroth": 0,
+    "one": 1,
+    "flrst": 1,
+    "two": 2,
+    "second": 2,
+    "three": 3,
+    "thlrd": 3,
+    "four": 4,
+    "fourth": 4,
+    "flve": 5,
+    "flfth": 5,
+    "slx": 6,
+    "slxth": 6,
+    "seven": 7,
+    "seventh": 7,
+    "elght": 8,
+    "elghth": 8,
+    "nlne": 9,
+    "nlnth": 9,
+    "ten": 10,
+    "tenth": 10,
+    "eleven": 11,
+    "eleventh": 11,
+    "twelve": 12,
+    "twelfth": 12,
+    "thlrteen": 13,
+    "thlrteenth": 13,
+    "fourteen": 14,
+    "fourteenth": 14,
+    "flfteen": 15,
+    "flfteenth": 15,
+    "slxteen": 16,
+    "slxteenth": 16,
+    "seventeen": 17,
+    "seventeenth": 17,
+    "elghteen": 18,
+    "elghteenth": 18,
+    "nlneteen": 19,
+    "nlneteenth": 19,
+    "twenty": 20,
+    "twentleth": 20,
+    "thlrty": 30,
+    "thlrtleth": 30,
+    "forty": 40,
+    "fortleth": 40,
+    "flfty": 50,
+    "flftleth": 50,
+    "slxty": 60,
+    "slxtleth": 60,
+    "seventy": 70,
+    "seventleth": 70,
+    "elghty": 80,
+    "elghtleth": 80,
+    "nlnety": 90,
+    "nlnetleth": 90,
+}
 
 def _layer_key(layer_id) -> str:
     # Fixed point (size11c): a folded key that itself respells
@@ -3229,12 +3742,17 @@ def _layer_key_once(layer_id) -> str:
     # trailing separator): one leg, never three.
     suffix = ""
     dup_match = re.search(
-        r"#(?:dup|duplicate)[-_ ]?(\d+)[^A-Za-z0-9]*$",
+        r"#(?:dup|duplicate)[-_ ]?(\d+|[a-z]+)[^A-Za-z0-9]*$",
         text, re.IGNORECASE)
-    if dup_match:
-        if len(dup_match.group(1)) > 18:
+    if dup_match and (dup_match.group(1).isdigit()
+                      or dup_match.group(1).casefold()
+                      .replace("i", "l") in _NUMBER_WORDS):
+        word = dup_match.group(1)
+        if len(word) > 18:
             raise ValueError("layer id too long")
-        suffix = "#dup" + str(int(dup_match.group(1)))
+        number = int(word) if word.isdigit() else _NUMBER_WORDS[
+            word.casefold().replace("i", "l")]
+        suffix = "#dup" + str(number)
         text = text[:dup_match.start()]
     decomposed = _leet_fold(unicodedata.normalize("NFKD", text))
     kept = []
@@ -3271,6 +3789,20 @@ def _layer_key_once(layer_id) -> str:
             continue
         if part.isdigit():
             part = part.lstrip("0") or "0"
+        elif part in _NUMBER_WORDS:
+            part = str(_NUMBER_WORDS[part])
+        elif part == "lst":
+            part = "1"      # 1st under the leet + i/l folds
+        else:
+            ordinal = re.fullmatch(r"(\d+)(?:st|nd|rd|th)", part)
+            if ordinal:
+                part = ordinal.group(1).lstrip("0") or "0"
+        # Tens + unit words are one number (twenty-one = 21).
+        if parts and parts[-1].isdigit() and part.isdigit() \
+                and int(parts[-1]) in range(20, 100, 10) \
+                and int(part) < 10:
+            parts[-1] = str(int(parts[-1]) + int(part))
+            continue
         parts.append(part)
     key = "-".join(parts) + suffix
     if not parts and text:
@@ -3340,6 +3872,20 @@ def _pool_label(layer_id) -> str:
     except Exception:  # noqa: BLE001 - junk id, no echo
         return "<redacted>"
     parts = key.split("#")[0].split("-")
+    # Honest telemetry pairs (size13c): fencing-token /
+    # token-count carry the word token as a counter name,
+    # never a credential — the pair abstains, any tail
+    # after it is still judged below.
+    _honest_pairs = (("fenclng", "token"), ("token", "count"))
+    _kept = []
+    _i = 0
+    while _i < len(parts):
+        if tuple(parts[_i:_i + 2]) in _honest_pairs:
+            _i += 2
+            continue
+        _kept.append(parts[_i])
+        _i += 1
+    parts = _kept
     joined = "-".join(parts)
     compact = "".join(parts)
     # Plain-English secret labels (size12c): pass code /
@@ -3355,6 +3901,7 @@ def _pool_label(layer_id) -> str:
     # credential value beside it.
     if any(phrase in compact for phrase in (
             "passcode", "onetimecode", "onetlmecode",
+            "1tlmecode", "1timecode",
             "logincode", "loglncode", "recoverycode",
             "recoveryphrase", "seedphrase", "privateseed",
             "prlvateseed", "authcode",
@@ -3362,7 +3909,10 @@ def _pool_label(layer_id) -> str:
             "securitycode", "accesscode", "backupcode",
             "resetcode", "cardnumber", "accountnumber",
             "bankaccount", "sortcode", "pincode", "plncode",
-            "secretcode")) \
+            "secretcode", "otpcode", "totpcode", "passphrase",
+            "authenticatorcode", "authentlcatorcode")) \
+            or re.search(r"password(?!less)", compact) \
+            or re.search(r"(?:totp|hotp|2fa|mfa)\d", compact) \
             or re.search(r"(?:pin|pln|otp)(?:is|ls)\d", compact) \
             or re.fullmatch(r"[a-z]{2}\d{2}[a-z0-9]{11,30}",
                             compact) \
@@ -3377,11 +3927,24 @@ def _pool_label(layer_id) -> str:
             return "<redacted>"
         if part in ("pin", "pln", "otp") and (
                 (nxt and any(c.isdigit() for c in nxt))
-                or (nxt in ("is", "ls") and after
+                or (nxt in ("is", "ls", "code") and after
                     and any(c.isdigit() for c in after))):
             return "<redacted>"
+        # Size13c labels: totp/2fa/authenticator codes,
+        # passphrase/pwd values, access/ssh/secret keys and
+        # the split pass-word pair leaked verbatim.
+        if part in ("totp", "hotp", "2fa", "mfa",
+                    "authenticator", "authentlcator",
+                    "passphrase", "pwd") and nxt:
+            return "<redacted>"
+        if part in ("access", "ssh", "secret", "master") \
+                and nxt == "key" and after:
+            return "<redacted>"
+        if part == "pass" and nxt == "word" and after:
+            return "<redacted>"
         if re.fullmatch(
-                r"(?:pin|pln|otp|cvv|cvc|iban|lban)\d.*", part):
+                r"(?:pin|pln|otp|cvv|cvc|iban|lban|pwd|totp|"
+                r"hotp)\d.*", part):
             return "<redacted>"
     # Fused secret dress (size11c): no separator between the
     # prefix and the credential ("ghp" + 36, "AKIA" + 16,
@@ -3392,11 +3955,17 @@ def _pool_label(layer_id) -> str:
     # secretary survive; a digit-bearing or long suffix is
     # fused credential dress and still redacts.
     if any(part in _SECRET_ID_PARTS or len(part) >= 32
+           or part in ("prlvatekey", "privatekey",
+                       "accesskey", "secretkey", "aplkey",
+                       "apikey", "passphrase")
            or any(part.startswith(word)
                   and (any(c.isdigit()
                            for c in part[len(word):])
                        or len(part) >= len(word) + 8)
-                  for word in _SECRET_ID_PARTS)
+                  for word in tuple(_SECRET_ID_PARTS)
+                  + ("prlvatekey", "privatekey", "accesskey",
+                     "secretkey", "aplkey", "apikey",
+                     "passphrase", "pwd"))
            for part in parts) \
             or any(parts[i] in ("api", "apl", "private",
                                 "prlvate")
@@ -3406,6 +3975,47 @@ def _pool_label(layer_id) -> str:
                 .startswith(("akla", "ghp", "gho", "ghu",
                              "ghs", "ghr"))):
         return "<redacted>"
+    # Encoded/split secret dress (size13c): ROT13, reversed,
+    # separator-split hex/base64 of a secret label, a JWT
+    # head, and a credential tail split into sub-32 chunks
+    # leaked verbatim — another reader decodes them whole.
+    _secret_words = ("password", "passphrase", "passcode",
+                     "secret", "token", "apikey", "aplkey",
+                     "otpcode", "privatekey", "prlvatekey")
+    _dresses = [codecs.decode(compact, "rot_13"),
+                compact[::-1]]
+    if re.fullmatch(r"[0-9a-f]{16,}", compact) \
+            and len(compact) % 2 == 0:
+        try:
+            _dresses.append(
+                bytes.fromhex(compact).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if len(compact) >= 16 and re.fullmatch(
+            r"[a-z0-9+/=_-]+", compact):
+        try:
+            _dresses.append(base64.b64decode(
+                compact + "=" * (-len(compact) % 4),
+                altchars=b"-_").decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if any(word in dress.replace("-", "").replace("i", "l")
+           for dress in _dresses for word in _secret_words) \
+            or compact.startswith("eyj"):
+        return "<redacted>"
+    _tail = []
+    for part in reversed(parts):
+        if len(part) >= 8 and part.isalnum():
+            _tail.append(part)
+        else:
+            break
+    if len(_tail) >= 3:
+        _joined_tail = "".join(_tail)
+        if len(_joined_tail) >= 28 \
+                and any(c.isdigit() for c in _joined_tail) \
+                and len(set(_joined_tail)) \
+                >= 0.7 * len(_joined_tail):
+            return "<redacted>"
     return key
 
 
@@ -3528,85 +4138,343 @@ def _pool_twin_matches(field_name, raw, expected) -> bool:
         return False
 
 
-def _pool_container_items(value):
-    """Stored items of a nested wrapper, or None when the
-    value is not a wrapper / is a foreign shape."""
-    if isinstance(value, dict):
-        if dict.__len__(value) > 512:
-            return None
-        return _dict_copy(value)
-    if value is None or isinstance(
-            value, (str, bytes, bool, int, float, Decimal,
-                    Fraction)) or callable(value) \
-            or isinstance(value, type):
-        return None
-    if not isinstance(getattr(value, "__dict__", None), dict):
-        return None
-    return _stored_items(value)
+class _JsonPairs(list):
+    """Duplicate-key-preserving JSON object (size13c)."""
+
+
+_POOL_HONEST_CANONS = frozenset(
+    _canon_row_key(name) for name in _HONEST_EXTRA_NAMES
+    + ("fencing_token",))
+_POOL_SECRET_CANONS = frozenset(
+    _canon_row_key(name) for name in _SECRET_EXTRA_NAMES
+    + ("session_token", "auth_token", "access_token",
+       "refresh_token", "passphrase", "pwd", "totp"))
+_POOL_PAIRWISE_CANON = _twin_canon_map(_SCAN_PAIRWISE_KEYS)
+_POOL_PHRASE_FIELDS = (
+    ("tick_value", r"(?:tick value|value per tick)"),
+    ("tick_size", r"tick size"),
+    ("lots", r"lots"),
+    ("budget", r"(?:risk budget|budget|maximum risk|max risk)"),
+    ("entry", r"(?:entry price|entry)"),
+    ("stop", r"(?:stop loss|stop price|stop)"),
+    ("accounted", r"(?:booked risk|reserved risk|accounted)"),
+    ("friction_frac", r"(?:friction reserve|friction)"),
+    ("margin", r"(?:margin required|required margin|margin)"),
+    ("leverage", r"leverage"),
+)
+
+
+def _pool_key_variants(key):
+    if isinstance(key, bytes):
+        try:
+            key = bytes(key).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return set()
+    if not isinstance(key, str) or len(str.__str__(key)) > 128:
+        return set()
+    return _canon_variants(str.__str__(key))
+
+
+def _pool_descriptor_items(obj):
+    """Public property/descriptor names on a class (size13c):
+    a descriptor twin/wrapper was invisible to the stored
+    scan while every other reader saw its claim.  Plain
+    methods are behaviour, never a claim."""
+    out = {}
+    for cls in type(obj).__mro__:
+        for name, value in vars(cls).items():
+            if name in out or name.startswith("_") \
+                    or isinstance(value, (types.FunctionType,
+                                          classmethod,
+                                          staticmethod)) \
+                    or not hasattr(value, "__get__"):
+                continue
+            out[name] = value
+    return out
 
 
 def _pool_dissent(items, values, *, exact_keys=frozenset(),
-                  depth=0, seen=None, budget=None) -> bool:
+                  descriptors=None, invoke_descriptors=False,
+                  _state=None) -> bool:
     """True when stored items (or a nested wrapper inside
-    them) dissent from ``values`` (size12c)."""
+    them) dissent from ``values`` (size12c, widened 13c).
+
+    Size13c: the same dissent in a list/tuple/set/deque/
+    mappingproxy/pair-list wrapper, a generator/custom
+    iterable (unreadable without a callback), a JSON string
+    (duplicate keys judged pair by pair, never last-wins),
+    plain English, pairwise margin/leverage/currency/demo/
+    trade claims, secret-named extras, or a descriptor
+    twin/wrapper booked beside the exact fields.  Honest
+    extras (session_*, pin_bar, token_count, fencing_token,
+    sweep_index, planned_targets) abstain whole; coherent
+    margin_*/currency_*/stop_loss twins pass.
+    """
     if items is None:
         return True
-    if seen is None:
-        seen = set()
-    if budget is None:
-        budget = [512]
-    budget[0] -= len(items)
-    if budget[0] < 0:
+    if _state is None:
+        _state = {"budget": [1024], "stack": set(),
+                  "done": set(), "pairwise": {}}
+    budget = _state["budget"]
+
+    def judge_pairwise(field_name, raw):
+        value = _pairwise_value(field_name, raw)
+        if value is _PAIRWISE_JUNK:
+            return False
+        seen = _state["pairwise"]
+        if field_name in seen and seen[field_name] != value:
+            return False
+        seen[field_name] = value
         return True
-    for key, raw in items.items():
-        if depth == 0 and key in exact_keys:
-            # Stored exact field shadowed by a property: the
-            # snapshot came from the property, the stored
-            # value is a second read of the same fact.
-            if key in values and not _pool_twin_matches(
-                    key, raw, values[key]):
-                return True
-            continue
-        field_name = _pool_twin_field(key)
-        if field_name is not None and field_name in values:
-            if not _pool_twin_matches(
-                    field_name, raw, values[field_name]):
-                return True
-            continue
-        if depth >= 4:
-            continue
-        nested = _pool_container_items(raw)
+
+    def phrase_dissent(text):
+        if len(text) > 2000:
+            text = text[:2000]
+        flat = re.sub(r"[_\-]+", " ", text.lower())
+        if _PHRASE_NEGATIVE.search(flat):
+            return True
+        if re.search(r"\b(?:password|passphrase|api key|"
+                     r"secret|token|otp|pin)\b\s*"
+                     r"(?:is|=|:)\s*\S+", flat):
+            return True
+        for field_name, pattern in _POOL_PHRASE_FIELDS:
+            for match in re.finditer(
+                    pattern + r"(?:\s*(?:is|are)\s*|[\s'\"=:])*"
+                    r"\$?\s*([0-9]+(?:\.[0-9]+)?)", flat):
+                try:
+                    claim = D(match.group(1))
+                except ValueError:
+                    return True
+                if field_name in values:
+                    if claim != values[field_name]:
+                        return True
+                elif field_name in _PAIRWISE_TWINS \
+                        and not judge_pairwise(field_name, claim):
+                    return True
+        return False
+
+    def walk_value(raw, depth):
+        """True = coherent, False = dissent."""
+        if depth > 6:
+            return False
+        if isinstance(raw, str):
+            text = str.__str__(raw)
+            stripped = text.strip()
+            if stripped[:1] in ("{", "[") \
+                    and len(text) <= 8192:
+                try:
+                    parsed = json.loads(
+                        text,
+                        object_pairs_hook=_JsonPairs)
+                except ValueError:
+                    parsed = None
+                if parsed is not None:
+                    return walk_value(parsed, depth + 1)
+            return not phrase_dissent(text)
+        if isinstance(raw, bytes):
+            return walk_value(
+                bytes(raw).decode("utf-8", "ignore"), depth)
+        if raw is None or isinstance(
+                raw, (bool, int, float, Decimal, Fraction)):
+            return True
+        if isinstance(raw, _JsonPairs):
+            return walk_container(
+                raw, depth, lambda: list(list.__iter__(raw)))
+        if isinstance(raw, dict):
+            if dict.__len__(raw) > 512:
+                return False
+            return walk_container(
+                raw, depth,
+                lambda: [(k, dict.__getitem__(raw, k))
+                         for k in dict.keys(raw)])
+        if type(raw) is types.MappingProxyType:
+            if len(raw) > 512:
+                return False
+            return walk_container(
+                raw, depth, lambda: list(raw.items()))
+        if isinstance(raw, (list, tuple, set, frozenset, deque)):
+            if len(raw) > 512:
+                return False
+            elements = list(
+                list.__iter__(raw) if isinstance(raw, list)
+                else tuple.__iter__(raw)
+                if isinstance(raw, tuple)
+                else set.__iter__(raw) if isinstance(raw, set)
+                else frozenset.__iter__(raw)
+                if isinstance(raw, frozenset)
+                else deque.__iter__(raw))
+
+            def pairs(elements=elements):
+                out = []
+                for element in elements:
+                    if isinstance(element, (list, tuple)) \
+                            and len(element) == 2 \
+                            and isinstance(element[0],
+                                           (str, bytes)):
+                        out.append((element[0], element[1]))
+                    else:
+                        out.append((None, element))
+                return out
+            return walk_container(raw, depth, pairs)
+        if hasattr(type(raw), "__next__") \
+                or hasattr(type(raw), "__iter__"):
+            # Generator/custom iterable: unreadable without
+            # running a callback (size13c).
+            return False
+        if callable(raw) or isinstance(raw, type):
+            return True
+        nested = _stored_items(raw)
         if nested is None:
-            # A wrapper-shaped value under a wrapper name that
-            # cannot be read stored is unreadable evidence.
-            if isinstance(raw, dict):
-                return True
-            continue
-        if id(raw) in seen:
-            continue
-        seen.add(id(raw))
-        if _pool_dissent(nested, values, depth=depth + 1,
-                         seen=seen, budget=budget):
+            return False
+        return walk_container(
+            raw, depth,
+            lambda: list(nested.items()),
+            descriptors=_pool_descriptor_items(raw),
+            owner=raw)
+
+    def walk_container(raw, depth, pairs_fn, descriptors=None,
+                       owner=None):
+        ident = id(raw)
+        if ident in _state["stack"]:
+            return False
+        if ident in _state["done"]:
+            return True
+        _state["stack"].add(ident)
+        try:
+            ok = walk_items(pairs_fn(), depth, False)
+            if ok and descriptors:
+                ok = walk_descriptors(descriptors, owner, depth)
+        finally:
+            _state["stack"].discard(ident)
+        if ok:
+            _state["done"].add(ident)
+        return ok
+
+    def walk_descriptors(found, owner, depth):
+        for name in found:
+            variants = _pool_key_variants(name)
+            if variants & _POOL_HONEST_CANONS or any(
+                    v.startswith(_canon_row_key("session"))
+                    for v in variants) \
+                    and not variants & _POOL_SECRET_CANONS:
+                continue
+            if not invoke_descriptors:
+                # Layer/pool reads never run a callback
+                # (size13c): a descriptor claim there is
+                # unreadable evidence, fail-closed.
+                return False
+            try:
+                first = object.__getattribute__(owner, name)
+                second = object.__getattribute__(owner, name)
+            except Exception:  # noqa: BLE001 - unreadable
+                return False
+            try:
+                same = first is second or first == second
+            except Exception:  # noqa: BLE001 - flipping claim
+                return False
+            if not same or not walk_items(
+                    [(name, first)], depth + 1, False):
+                return False
+        return True
+
+    def walk_items(pairs, depth, top):
+        for key, raw in pairs:
+            budget[0] -= 1
+            if budget[0] <= 0:
+                return False
+            if key is None:
+                if not walk_value(raw, depth + 1):
+                    return False
+                continue
+            if top and key in exact_keys:
+                if key in values and not _pool_twin_matches(
+                        key, raw, values[key]):
+                    return False
+                continue
+            variants = _pool_key_variants(key)
+            if not variants:
+                if not walk_value(raw, depth + 1):
+                    return False
+                continue
+            if variants & _POOL_HONEST_CANONS or (
+                    any(v.startswith(_canon_row_key("session"))
+                        for v in variants)
+                    and not variants & _POOL_SECRET_CANONS):
+                continue
+            if variants & _POOL_SECRET_CANONS or any(
+                    v.endswith(suffix) for v in variants
+                    for suffix in ("token", "password",
+                                   "secret", "apikey",
+                                   "sessionid", "cookie",
+                                   "credential")):
+                return False
+            field_name = None
+            for variant in variants:
+                if variant in _POOL_TWIN_CANON:
+                    field_name = _POOL_TWIN_CANON[variant]
+                    break
+                if variant.endswith("s") \
+                        and variant[:-1] in _POOL_TWIN_CANON:
+                    field_name = _POOL_TWIN_CANON[variant[:-1]]
+                    break
+            if field_name is not None and field_name in values:
+                if not _pool_twin_matches(
+                        field_name, raw, values[field_name]):
+                    return False
+                continue
+            pairwise_field = None
+            for variant in variants:
+                if variant in _POOL_PAIRWISE_CANON:
+                    pairwise_field = _POOL_PAIRWISE_CANON[variant]
+                    break
+            if pairwise_field is not None:
+                if not judge_pairwise(pairwise_field, raw):
+                    return False
+                continue
+            if callable(raw):
+                continue
+            if not walk_value(raw, depth + 1):
+                return False
+        return True
+
+    pairs = list(items.items()) if isinstance(items, dict) \
+        else list(items)
+    if not walk_items(pairs, 0, True):
+        return True
+    if descriptors:
+        owner, found = descriptors
+        if not walk_descriptors(found, owner, 0):
             return True
     return False
 
 
 def _pool_spec_tick(spec):
-    """Tick pair snapshot + twin/wrapper dissent (size12c):
-    trade_tick_value / tick_values / meta{"tick_value": ...}
-    dissenting beside the exact fields is two contradictory
-    broker facts; the pool refuses rather than pricing at
-    the read it happened to pick."""
+    """Tick pair snapshot + twin/wrapper dissent (size12c).
+
+    Two full dissent passes (size13c) so a descriptor
+    flipping coherent, coherent, dissenting is caught on
+    the second pass; the caller's ledger snapshot rolls
+    back any callback mutation.
+    """
     tick_size, tick_value = _snapshot_twice(lambda: (
         _read_twice(lambda: spec.tick_size, conv=_pool_D),
         _read_twice(lambda: spec.tick_value, conv=_pool_D)))
     items = _dict_copy(spec) if isinstance(spec, dict) \
         else _stored_items(spec)
-    if _pool_dissent(
-            items,
-            {"tick_size": tick_size, "tick_value": tick_value},
-            exact_keys=frozenset({"tick_size", "tick_value"})):
-        raise ValueError("dissenting spec tick twin")
+    found = {} if isinstance(spec, dict) \
+        else _pool_descriptor_items(spec)
+    found.pop("tick_size", None)
+    found.pop("tick_value", None)
+    for _pass in range(2):
+        if _pool_dissent(
+                items,
+                {"tick_size": tick_size,
+                 "tick_value": tick_value},
+                exact_keys=frozenset(
+                    {"tick_size", "tick_value"}),
+                descriptors=(spec, found) if found else None,
+                invoke_descriptors=True):
+            raise ValueError("dissenting spec tick twin")
     return tick_size, tick_value
 
 
@@ -3650,25 +4518,40 @@ class RiskPool:
             # getattr (size9a): an unpickled/__new__ pool has no
             # budget attribute and crashed every read instead of
             # failing closed at zero.
-            budget = min(_MONEY_MAX, max(
-                Decimal(0),
-                _pool_D(getattr(self, "budget", None))))
-        except ValueError:
+            # Read twice (size13c): a flipping budget
+            # descriptor priced one envelope and journaled
+            # another.
+            _first = _pool_D(getattr(self, "budget", None))
+            _second = _pool_D(getattr(self, "budget", None))
+            if _first != _second:
+                return Decimal(0)
+            budget = min(_MONEY_MAX, max(Decimal(0), _first))
+        except Exception:  # noqa: BLE001 - unreadable budget
             return Decimal(0)
         # Budget twin dissent (size12c): risk_budget /
         # budget_limit / meta{"budget": ...} beside the exact
         # budget is a second envelope claim; dissenting, the
         # envelope is unreadable and headroom fails closed.
+        _found = _pool_descriptor_items(self)
+        _found.pop("budget", None)
+        _found.pop("friction_frac", None)
         if _pool_dissent(
                 _stored_items(self), {"budget": budget},
                 exact_keys=frozenset(
                     {"budget", "friction_frac", "_layers",
-                     "_lock"})):
+                     "_lock"}),
+                descriptors=(self, _found) if _found else None):
             return Decimal(0)
         return budget
 
     def _sane_friction(self) -> Decimal:
         raw = getattr(self, "friction_frac", None)
+        try:
+            if _pool_D(raw) != _pool_D(
+                    getattr(self, "friction_frac", None)):
+                return Decimal(1)
+        except Exception:  # noqa: BLE001,S110 - judged below
+            pass
         try:
             friction = min(Decimal(1), max(
                 Decimal(0), _pool_D(raw)))
@@ -3677,12 +4560,16 @@ class RiskPool:
                 if type(raw) is Fraction else FRICTION_FRAC
         # Friction twin dissent (size12c) resolves safest:
         # retain the whole reserve, refund nothing.
+        _found = _pool_descriptor_items(self)
+        _found.pop("budget", None)
+        _found.pop("friction_frac", None)
         if _pool_dissent(
                 _stored_items(self),
                 {"friction_frac": friction},
                 exact_keys=frozenset(
                     {"budget", "friction_frac", "_layers",
-                     "_lock"})):
+                     "_lock"}),
+                descriptors=(self, _found) if _found else None):
             return Decimal(1)
         return friction
 
@@ -3741,7 +4628,9 @@ class RiskPool:
             # Exact fields unreadable already fail closed in
             # raw_risk, so the twin scan only judges readable
             # geometry.
-            stored = _dict_copy(layer.__dict__)
+            stored = _stored_items(layer)
+            if stored is None:
+                return None
             try:
                 values = {
                     name: _pool_D(dict.get(stored, name))
@@ -3755,9 +4644,14 @@ class RiskPool:
                 values["direction"] = direction
             except Exception:  # noqa: BLE001,S112 - raw_risk judges
                 continue
+            _found = _pool_descriptor_items(layer)
+            for _name in values:
+                _found.pop(_name, None)
             if _pool_dissent(
                     stored, values,
-                    exact_keys=frozenset(values)):
+                    exact_keys=frozenset(values),
+                    descriptors=(layer, _found)
+                    if _found else None):
                 return None
         return layers
 

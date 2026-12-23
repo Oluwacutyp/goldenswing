@@ -45,11 +45,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import html
 import math
 import re
 import sys
 import unicodedata
+from datetime import date, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from urllib.parse import unquote
@@ -103,15 +105,18 @@ _SECRET_RE = re.compile(
     r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
     r"\.[A-Za-z0-9_\-]{4,}"
     r"|://[^\s/:@]+:[^\s/@]+@"
-    r"|(?:api[_\- ]?key|token|password|passwd|secret)"
-    r"\s*[:=]\s*\S+"
-    r"|(?:api[_\- ]?key|token|password|secret)\s+\S{8,}"
+    r"|(?<![\w])(?:api[_\- ]?key|token|password|passwd|pwd|"
+    r"secret)(?![\w])(?:\s*[:=]\s*|\s+is\s+|\s+)"
+    r"(?!<redacted>|\[redacted\]|redacted\b)\S+"
+    r"|(?:api[_\- ]?key|token|password|passwd|secret|"
+    r"cookie|private[ _\-]?key)\s+\S{8,}"
+    r"|session\s+cookie\s+\S+"
     # Plain-phrase dress (size12a): recovery/seed phrase,
     # mnemonic, passcode/auth code, glued otp/cvv, iban and
     # quoted "password is '...'" leaked whole through the
     # describe log line.  Honest pin_bar/token_count carry
     # no digit claim and survive.
-    r"|(?:recovery|seed)\s+phrase\s*(?:is|:|=)\s*\S+"
+    r"|(?:recovery|seed)\s+phrase\s*(?:is|:|=)?\s*\S+"
     r"(?:\s+\S+)*"
     r"|mnemonic(?:\s+words)?\s*(?:is|:|=)?\s*\S+"
     r"(?:\s+\S+)*"
@@ -124,10 +129,80 @@ _SECRET_RE = re.compile(
     r"|-----BEGIN[^-]*PRIVATE KEY-----[\s\S]*)")
 
 
+_FOLD_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0456": "i", "\u03bf": "o", "\u03b1": "a"}
+
+
+def _fold_text(text: str) -> str:
+    """Zero-width/homoglyph fold (size13a): pass\u200bword=
+    and p\u0430ssword= leaked whole past the secret regex."""
+    return "".join(
+        _FOLD_CONFUSABLES.get(ch, ch)
+        for ch in unicodedata.normalize("NFKD", text)
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+
+
+def _decoded_texts(text: str) -> list:
+    """Bounded encoded respellings (size13a): rot13/base64/
+    base32/hex/%/HTML dress of a phrase or secret."""
+    seen = {text}
+    frontier = [text]
+    for _round in range(3):
+        nxt = []
+        for cand in frontier:
+            decs = [unquote(cand), html.unescape(cand),
+                    codecs.decode(cand, "rot_13")]
+            token = cand.strip()
+            if re.fullmatch(r"[0-9a-fA-F]{8,}", token) \
+                    and len(token) % 2 == 0:
+                try:
+                    decs.append(bytes.fromhex(token).decode())
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            if re.fullmatch(r"[A-Za-z0-9+/=_-]{8,}", token):
+                try:
+                    decs.append(base64.b64decode(
+                        token + "=" * (-len(token) % 4),
+                        altchars=b"-_").decode())
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            if re.fullmatch(r"[A-Za-z2-7]{2,}={0,6}", token):
+                body = token.rstrip("=").upper()
+                if len(body) % 8 in (0, 2, 4, 5, 7):
+                    try:
+                        decs.append(base64.b32decode(
+                            body + "=" * (-len(body) % 8)).decode())
+                    except (ValueError, UnicodeDecodeError):
+                        pass
+            for dec in decs:
+                if dec and dec not in seen and len(dec) <= 2000:
+                    seen.add(dec)
+                    nxt.append(dec)
+                    if len(seen) >= 32:
+                        return list(seen)
+        if not nxt:
+            break
+        frontier = nxt
+    return list(seen)
+
+
 def _redact(text: str) -> str:
     """Secret-shaped text never renders (size9b): a forged
-    decision log carried credentials into /status."""
-    return _SECRET_RE.sub("[redacted]", text)
+    decision log carried credentials into /status.  Folded
+    and encoded dress too (size13a); honest token_count /
+    fencing_token / <redacted> dress survives."""
+    out = _SECRET_RE.sub("[redacted]", text)
+    if out != text:
+        return out
+    folded = _fold_text(text)
+    if folded != text and _SECRET_RE.search(folded):
+        return _SECRET_RE.sub("[redacted]", folded)
+    for cand in _decoded_texts(text.strip()):
+        if cand != text and _SECRET_RE.search(_fold_text(cand)):
+            return "[redacted]"
+    return out
 
 
 def _money_text(v: float) -> str:
@@ -225,6 +300,15 @@ _MODE_CONFUSABLES = {
     "\u0408": "J", "\u0458": "J",
     "\u13aa": "A", "\u13df": "C", "\u13ac": "E",
     "\u13bb": "H", "\u13a5": "V",
+    # Small capitals (size13a): no NFKC decomposition.
+    "\u1d00": "A", "\u0299": "B", "\u1d04": "C",
+    "\u1d05": "D", "\u1d07": "E", "\ua730": "F",
+    "\u0262": "G", "\u029c": "H", "\u026a": "I",
+    "\u1d0a": "J", "\u1d0b": "K", "\u029f": "L",
+    "\u1d0d": "M", "\u0274": "N", "\u1d0f": "O",
+    "\u1d18": "P", "\u0280": "R", "\ua731": "S",
+    "\u1d1b": "T", "\u1d1c": "U", "\u1d20": "V",
+    "\u1d21": "W", "\u028f": "Y", "\u1d22": "Z",
 }
 
 
@@ -279,6 +363,16 @@ def _canon_mode(mode) -> str | None:
     text = str.__str__(mode)
     if len(text) > 128:
         return None
+    # Encoded respellings (size13a): rot13/base32 FIXED_LOTS
+    # read unknown-mode skip instead of reaching the guard;
+    # a decoding that lands on a known mode is the mode.
+    for cand in _decoded_texts(text):
+        probe = unicodedata.normalize(
+            "NFKC", _decode_mode(cand))
+        squashed = re.sub(r"[^A-Za-z]", "", probe).upper()
+        if squashed in _SQUASHED_MODES or squashed == "PERCENT":
+            text = cand
+            break
     text = unicodedata.normalize("NFKC", _decode_mode(text))
     kept = []
     for ch in text:
@@ -291,6 +385,46 @@ def _canon_mode(mode) -> str | None:
         text = text.replace("__", "_")
     text = text.strip("_")
     return _SQUASHED_MODES.get(text.replace("_", ""), text)
+
+
+def _exact(v) -> Fraction | None:
+    """Exact stored value as Fraction (size13a): float()
+    erased Decimal hairs past the money ceiling / below
+    min risk / across the 10/15% boundaries."""
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        if isinstance(v, float):
+            # Float dress reads at its decimal repr, as
+            # sizing D() does: 0.01 is 1/100, not the
+            # binary expansion (size13a).
+            out = Fraction(Decimal(repr(float.__float__(v))))
+        elif isinstance(v, int):
+            if int.__int__(v).bit_length() > 4096:
+                return None
+            out = Fraction(int.__int__(v))
+        elif isinstance(v, Decimal):
+            if len(Decimal.as_tuple(v).digits) > 64 \
+                    or not v.is_finite():
+                return None
+            out = Fraction(Decimal(Decimal.__str__(v)))
+        elif isinstance(v, Fraction):
+            num = Fraction.numerator.fget(v)
+            den = Fraction.denominator.fget(v)
+            if num.bit_length() > 8192 or den.bit_length() > 8192:
+                return None
+            out = Fraction(num, den)
+        elif _numpy_base(v) is not None:
+            item = _numpy_base(v).item(v)
+            if type(item) not in (int, float):
+                return None
+            out = Fraction(Decimal(repr(item))) \
+                if isinstance(item, float) else Fraction(item)
+        else:
+            return None
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return None
+    return out
 
 
 def _finite(v) -> bool:
@@ -336,6 +470,15 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     _free = None if free_margin is None else _plain(free_margin)
     _req = None if margin_required is None \
         else _plain(margin_required)
+    # Exact snapshots (size13a): boundary comparisons below
+    # read these, never the float rounding of them.
+    _sl_x, _target_x, _equity_x = (_exact(sl_distance),
+                                   _exact(target_risk),
+                                   _exact(equity))
+    _free_x = None if free_margin is None else _exact(free_margin)
+    _req_x = None if margin_required is None \
+        else _exact(margin_required)
+    _min_risk_x = abs(_sl_x) if _sl_x is not None else None
     _open_ok = not isinstance(open_trades, bool) \
         and isinstance(open_trades, int) \
         and 0 <= int.__int__(open_trades) <= 100000
@@ -349,22 +492,23 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
         # Free margin above equity is a fabricated account read
         # (size5a; preflight flags the same shape): the shield
         # verified cover against money that cannot exist.
-        _free is not None and _equity is not None and _equity > 0
-        and _free > _equity + 0.01)
+        _free_x is not None and _equity_x is not None
+        and _equity_x > 0
+        and _free_x > _equity_x + Fraction(1, 100))
     # Past-money envelope (size8a): sl/equity/target at 1e308
     # accepted the minimum with inf-scale min_risk/pct evidence
     # journaled as a 300-digit number.  The sizing core's money
     # ceiling is 1e15; past it the account read is corrupt.
     _past_money = any(
-        v is not None and v > 1e15
-        for v in (_sl, _target, _equity, _free, _req))
+        v is not None and v > 10 ** 15
+        for v in (_sl_x, _target_x, _equity_x, _free_x, _req_x))
     # Sub-tick SL / sub-cent equity (size9b): denormal reads
     # accepted with $0.00 / inf% evidence — a corrupt account
     # read, not a setup the doctrine must never abandon.
-    if _shield_bad or _past_money or _sl is None \
-            or _target is None \
-            or _equity is None or _equity < 0.01 or _sl < 0.01 \
-            or _target < 0:
+    if _shield_bad or _past_money or _sl_x is None \
+            or _target_x is None \
+            or _equity_x is None or _equity_x < Fraction(1, 100) \
+            or _sl_x < Fraction(1, 100) or _target_x < 0:
         return {"decision": "skip", "lots": 0.0, "min_risk": 0.0,
                 "min_risk_pct": float("inf"),
                 # Plain snapshot, never the caller's object
@@ -389,13 +533,13 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     pct = (min_risk / equity) if equity > 0 else float("inf")
     target_pct = (target_risk / equity) if equity > 0 else 0.0
     warnings = []
-    if target_pct > UNREALISTIC_TARGET_PCT:
+    if _target_x > Fraction(1, 2) * _equity_x:
         warnings.append(
             f"target risk {_money_text(target_risk)} = "
             f"{_pct_text(target_pct)} equity, unrealistic, "
             f"using fixed-lots 0.01 + margin shield, max 1 "
             f"trade, timing-based")
-    if min_risk > target_risk:
+    if _min_risk_x > _target_x:
         warnings.append("SL is invalidation, never shrink to "
                         "fit size")
     # 2026-10-24 trader doctrine: the 50% SKIP is gone — the
@@ -404,7 +548,8 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     # it: the halt stops further trading, it cannot
     # retroactively bound this loss.
     exceeds_allowance = bool(
-        equity > 0 and min_risk > HALT_ALLOWANCE_PCT * equity)
+        _equity_x > 0
+        and _min_risk_x > Fraction(15, 100) * _equity_x)
     if exceeds_allowance:
         warnings.append(
             f"min lot risk {_money_text(min_risk)} = "
@@ -419,7 +564,7 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
             "guards": guards, "warnings": warnings,
             "exceeds_halt_allowance": exceeds_allowance}
     # Margin shield first: cannot even open the min lot.
-    if free_margin is not None and free_margin < min_risk:
+    if free_margin is not None and _free_x < _min_risk_x:
         return {**base, "decision": "skip", "lots": 0.0,
                 "log": ("margin shield: free margin "
                         f"insufficient for min lot risk "
@@ -437,7 +582,7 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
                         f"{_money_text(margin_required)} — cover "
                         "unverifiable")}
     if margin_required is not None and free_margin is not None \
-            and free_margin < margin_required:
+            and _free_x < _req_x:
         return {**base, "decision": "skip", "lots": 0.0,
                 "log": ("margin shield: free margin "
                         f"insufficient for margin required "
@@ -449,12 +594,12 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
                 "log": ("min lot floor: max 1 trade open in "
                         "fixed-lots mode, already "
                         f"{open_trades} open")}
-    if min_risk <= target_risk:
+    if _min_risk_x <= _target_x:
         return {**base, "decision": "accept", "lots": None,
                 "log": (f"min lot risk {_money_text(min_risk)} <= "
                         f"target {_money_text(target_risk)}, normal "
                         "sizing")}
-    if pct > FIXED_LOTS_EQUITY_PCT \
+    if _min_risk_x > Fraction(10, 100) * _equity_x \
             and mode in FAST_GROWTH_MODES:
         return {**base, "decision": "accept",
                 "lots": MIN_LOT,
@@ -475,7 +620,7 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
 # honest telemetry extras abstain whole; secret-named extras
 # render n/a; plain phrases judge against the verdict.
 _DESCRIBE_HONEST = ("pin_bar", "token_count", "sweep_index",
-                    "planned_targets")
+                    "planned_targets", "fencing_token")
 _DESCRIBE_SECRET = (
     "token", "session_id", "password", "passwd", "api_key",
     "apikey", "secret", "pin", "otp", "cookie",
@@ -484,8 +629,10 @@ _DESCRIBE_SECRET = (
     "passcode", "cvv", "iban", "auth_code", "mnemonic")
 _DESCRIBE_NEGATIVE = re.compile(
     r"\b(insufficient margin|margin insufficient|"
-    r"not enough margin|no money|margin call|"
-    r"trading disabled|trade disabled|market closed|"
+    r"margin\s*[:=]?\s*insufficient|insufficient funds|"
+    r"not enough margin|no money|no margin|margin call|"
+    r"trading (?:is )?disabled|trade (?:is )?disabled|"
+    r"market (?:is )?closed|"
     r"not tradable|do not trade|don'?t trade|"
     r"skip(?:ped)? (?:this|the) trade|declin\w+|"
     r"reject\w+|real account|live account|"
@@ -520,6 +667,9 @@ def _describe_stored(obj):
                     stored, k)
     for cls in type(obj).__mro__:
         for k, v in vars(cls).items():
+            if cls.__module__ == "datetime" and k in (
+                    "min", "max", "resolution"):
+                continue
             if k not in items and not k.startswith("_") \
                     and not callable(v) \
                     and not hasattr(v, "__get__"):
@@ -545,10 +695,11 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     n/a — never a KeyError/format crash on the status path
     (size4a; callers also guard, this is the pure layer)."""
     equity_plain = _plain(equity)
+    equity_x = _exact(equity)
     if not isinstance(decision, dict) or not decision \
             or dict.__len__(decision) > 512 \
-            or equity_plain is None or equity_plain < 0.01 \
-            or equity_plain > 1e15:
+            or equity_x is None or equity_x < Fraction(1, 100) \
+            or equity_x > 10 ** 15:
         return "Risk: min lot n/a"
     # Stored dict values / stored numbers only (size6a), each
     # field snapshotted once (size7a).  A respelled twin key is
@@ -570,13 +721,34 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
                  "halt_exceeded": "exceeds_halt_allowance",
                  "guard": "guards", "warning": "warnings",
                  "message": "log"}
+    _leet = {"0": "o", "1": "i", "3": "e", "4": "a",
+             "5": "s", "7": "t", "8": "b", "@": "a", "$": "s"}
+
     def _key_canon(text):
-        return "".join(
-            ch for ch in unicodedata.normalize(
-                "NFKD", text).casefold()
-            if ch.isalnum()
-            and unicodedata.category(ch)
-            not in ("Cf", "Mn", "Me"))
+        # Homoglyph/leet/small-caps fold (size13a): l\u043ets
+        # canon'd past the twin check sizing already caught.
+        folded = "".join(
+            _MODE_CONFUSABLES.get(
+                ch, _FOLD_CONFUSABLES.get(ch, ch))
+            for ch in unicodedata.normalize("NFKD", text))
+        out = []
+        for i, ch in enumerate(folded.casefold()):
+            if ch in _leet and (
+                    (i and folded[i - 1].isalpha())
+                    or (i + 1 < len(folded)
+                        and folded[i + 1].isalpha())):
+                ch = _leet[ch]
+            if ch.isalnum() and unicodedata.category(ch) \
+                    not in ("Cf", "Mn", "Me"):
+                out.append(ch)
+        return "".join(out).replace("i", "l")
+
+    def _key_variants(text):
+        # Encoded twin/secret keys (size13a): rot13/base64/
+        # base32/hex spellings of lots/password rendered
+        # accept beside the exact decision.
+        return {_key_canon(cand)
+                for cand in _decoded_texts(text)}
     _canon_known = {_key_canon(k): k for k in _known}
     _canon_known.update(
         {_key_canon(k + "s"): k for k in _known})
@@ -589,27 +761,28 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             return "Risk: min lot n/a"
         if str.__str__(_k) in _known:
             continue
-        _canon = _key_canon(str.__str__(_k))
-        _field = _canon_known.get(_canon) \
-            or _canon_syn.get(_canon)
+        _field = next(
+            (_canon_known.get(c) or _canon_syn.get(c)
+             for c in _key_variants(str.__str__(_k))
+             if c in _canon_known or c in _canon_syn), None)
         if _field is None:
             continue
         _twin = dict.__getitem__(decision, _k)
-        _exact = dict.__getitem__(decision, _field) \
+        _exact_val = dict.__getitem__(decision, _field) \
             if dict.__contains__(decision, _field) else None
-        if isinstance(_exact, str) or isinstance(_twin, str):
-            _agree = isinstance(_exact, str) \
+        if isinstance(_exact_val, str) or isinstance(_twin, str):
+            _agree = isinstance(_exact_val, str) \
                 and isinstance(_twin, str) \
-                and _key_canon(str.__str__(_exact)) \
+                and _key_canon(str.__str__(_exact_val)) \
                 == _key_canon(str.__str__(_twin))
-        elif isinstance(_exact, bool) \
+        elif isinstance(_exact_val, bool) \
                 or isinstance(_twin, bool):
-            _agree = type(_exact) is bool \
-                and type(_twin) is bool and _exact == _twin
-        elif _exact is None or _twin is None:
-            _agree = _exact is None and _twin is None
+            _agree = type(_exact_val) is bool \
+                and type(_twin) is bool and _exact_val == _twin
+        elif _exact_val is None or _twin is None:
+            _agree = _exact_val is None and _twin is None
         else:
-            _a, _b = _plain(_exact), _plain(_twin)
+            _a, _b = _plain(_exact_val), _plain(_twin)
             _agree = _a is not None and _a == _b
         if not _agree:
             return "Risk: min lot n/a"
@@ -622,9 +795,22 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     # a rendered 'max 1 trade, margin shield ON' claim.
     if dict.__contains__(decision, "guards"):
         guards = _get("guards")
-        if not isinstance(guards, dict) or dict(guards) != {
-                "max_trades": 1, "no_layering": True,
-                "no_scaling_in": True, "margin_shield": True}:
+        # Exact stored values (size13a): an int subclass
+        # storing 99 with __eq__ claiming 1 passed dict
+        # equality beside the rendered 'max 1 trade'.
+        if not isinstance(guards, dict) \
+                or set(dict.keys(guards)) != {
+                    "max_trades", "no_layering",
+                    "no_scaling_in", "margin_shield"} \
+                or not isinstance(
+                    dict.__getitem__(guards, "max_trades"), int) \
+                or isinstance(
+                    dict.__getitem__(guards, "max_trades"), bool) \
+                or int.__int__(
+                    dict.__getitem__(guards, "max_trades")) != 1 \
+                or any(dict.__getitem__(guards, k) is not True
+                       for k in ("no_layering", "no_scaling_in",
+                                 "margin_shield")):
             return "Risk: min lot n/a"
     if dict.__contains__(decision, "warnings"):
         warns = _get("warnings")
@@ -696,30 +882,50 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             return type(raw) is bool and raw == exact
         if exact is None:
             return raw is None
-        _a, _b = _plain(exact), _plain(raw)
+        _a, _b = _exact(exact), _exact(raw)
         return _a is not None and _a == _b
 
+    _word_numbers = {
+        "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+        "five": 5, "ten": 10, "fifteen": 15, "twenty": 20,
+        "fifty": 50, "hundred": 100}
+
     def _phrase_dissent(text):
-        flat = re.sub(r"[_\-]+", " ", text.lower()[:2000])
-        if _verdict0 == "accept" \
-                and _DESCRIBE_NEGATIVE.search(flat):
-            return True
-        if _verdict0 == "skip" \
-                and _DESCRIBE_POSITIVE.search(flat):
-            return True
-        for _field, _pattern in _DESCRIBE_NUMERIC:
-            for _m in re.finditer(
-                    _pattern + r"\s*(?:is|are|=|:)?\s*\$?\s*"
-                    r"([0-9]+(?:\.[0-9]+)?)", flat):
-                if not _claim_agrees(
-                        _field, float(_m.group(1))):
-                    return True
-        if _verdict0 == "accept":
-            for _m in re.finditer(
-                    r"([0-9]+(?:\.[0-9]+)?)\s*lots?\b", flat):
-                if not _claim_agrees(
-                        "lots", float(_m.group(1))):
-                    return True
+        # JSON/quoted/encoded/word-number dress (size13a),
+        # every duplicate-key claim judged.
+        num = (r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+               r"(?:e[+-]?[0-9]+)?|"
+               + "|".join(_word_numbers) + r")\b")
+        for cand in _decoded_texts(text[:2000]):
+            flat = re.sub(
+                r"[\"\'`]", " ",
+                re.sub(r"[_\-]+", " ",
+                       _fold_text(cand).lower()))
+            if _verdict0 == "accept" \
+                    and _DESCRIBE_NEGATIVE.search(flat):
+                return True
+            if _verdict0 == "skip" \
+                    and _DESCRIBE_POSITIVE.search(flat):
+                return True
+            for _field, _pattern in _DESCRIBE_NUMERIC:
+                for _m in re.finditer(
+                        _pattern + r"\s*(?:is|are|equals?|=|:|of|at)?"
+                        r"\s*\$?\s*" + num, flat):
+                    word = _m.group(1)
+                    claim = float(_word_numbers[word]) \
+                        if word in _word_numbers \
+                        else float(word)
+                    if not _claim_agrees(_field, claim):
+                        return True
+            if _verdict0 == "accept":
+                for _m in re.finditer(
+                        num + r"\s*lots?\b", flat):
+                    word = _m.group(1)
+                    claim = float(_word_numbers[word]) \
+                        if word in _word_numbers \
+                        else float(word)
+                    if not _claim_agrees("lots", claim):
+                        return True
         return False
 
     _budget = [512]
@@ -744,9 +950,7 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             if top and _k in _known and _k not in (
                     "log", "warnings"):
                 continue
-            _canons = {_key_canon(_k),
-                       _key_canon(unquote(_k)),
-                       _key_canon(html.unescape(_k))}
+            _canons = _key_variants(_k)
             if _canons & _secret_canons or (
                     any(c.endswith(s) for c in _canons
                         for s in ("token", "password",
@@ -785,6 +989,16 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
         if raw is None or isinstance(
                 raw, (bool, int, float, Decimal, Fraction)):
             return True
+        if type(raw) in (date, time, timedelta) or (
+                isinstance(raw, date)
+                and type(raw).__module__ == "datetime"):
+            return True
+        if isinstance(raw, tuple) and isinstance(
+                getattr(type(raw), "_fields", None), tuple):
+            if len(raw) > 512:
+                return False
+            return _walk_container(raw, depth, lambda: list(
+                zip(type(raw)._fields, tuple.__iter__(raw))))
         if isinstance(raw, dict):
             if dict.__len__(raw) > 512:
                 return False
@@ -882,19 +1096,28 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     # positive min risk, pct == min_risk/equity, lots the
     # minimum or normal-sizing None, canonical known mode, and
     # a bool halt flag agreeing with the 15% allowance.
-    if verdict != "accept" or target is None or target < 0 \
-            or target > 1e15 or min_risk > 1e15 \
+    # Exact hairs (size13a): lots a hair above 0.01 and a
+    # halt flag a hair wrong floated into agreement.
+    _min_x = _exact(min_risk_raw)
+    _target_x = _exact(_get("target_risk"))
+    _lots_x = None if lots_raw is None else _exact(lots_raw)
+    _pct_x = _exact(pct_raw)
+    if verdict != "accept" or _target_x is None \
+            or _target_x < 0 or _target_x > 10 ** 15 \
+            or _min_x is None or _min_x > 10 ** 15 \
             or mode not in ("", "PERCENT") + tuple(FAST_GROWTH_MODES) \
             or str.__str__(mode_raw) != mode \
-            or pct_plain is None or min_risk <= 0 \
-            or (lots_raw is not None and lots != MIN_LOT) \
+            or _pct_x is None or _min_x <= 0 \
+            or (lots_raw is not None
+                and _lots_x != Fraction(1, 100)) \
             or (dict.__contains__(decision, "lots")
-                and lots_raw is None and min_risk > target) \
+                and lots_raw is None and _min_x > _target_x) \
             or type(exceeds) is not bool \
-            or exceeds != (min_risk
-                           > HALT_ALLOWANCE_PCT * equity_plain) \
-            or not math.isclose(pct_plain, min_risk / equity_plain,
-                                rel_tol=0.001, abs_tol=1e-12):
+            or exceeds != (_min_x
+                           > Fraction(15, 100) * equity_x) \
+            or abs(_pct_x - _min_x / equity_x) > max(
+                Fraction(1, 10 ** 12),
+                _min_x / equity_x / 10 ** 9):
         return "Risk: min lot n/a"
     # Rendered pct derives from min_risk/equity, never the
     # stored pct claim (size9b boundary dressing).

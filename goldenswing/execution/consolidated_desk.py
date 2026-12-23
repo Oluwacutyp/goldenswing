@@ -993,6 +993,39 @@ def size_for_trade(*, balance: float, risk_pct: float,
             except (OverflowError, ZeroDivisionError):
                 return None
         return v
+    # Exact Decimal/Fraction caps (size13c): a risk_pct hair
+    # past 1 (or balance/entry hair past its ceiling) rounded
+    # INTO the cap in float and sized at the ceiling.
+    def _exact(v):
+        if isinstance(v, Decimal):
+            if not v.is_finite() or abs(v.adjusted()) > 400:
+                return None
+            return Fraction(Decimal(Decimal.__str__(v)))
+        if type(v) is Fraction:
+            if v.numerator.bit_length() > 8192 \
+                    or v.denominator.bit_length() > 8192:
+                return None
+            return v
+        return None
+    _bal, _risk, _entry, _stop = (
+        _exact(v) for v in (balance, risk_pct, entry, stop))
+    if _bal is not None and not 0 < _bal <= 10**15:
+        return 0.0
+    if _risk is not None and not 0 < _risk <= 1:
+        return 0.0
+    for _price in (_entry, _stop):
+        if _price is not None and not Fraction(1, 10000) \
+                <= _price <= 10000000:
+            return 0.0
+    if _entry is not None and _stop is not None \
+            and abs(_entry - _stop) \
+            < _entry * Fraction(1, 1000000):
+        return 0.0
+    if _bal is not None and _risk is not None \
+            and _entry is not None and _stop is not None \
+            and _entry != _stop \
+            and _bal * _risk / abs(_entry - _stop) > 10**15:
+        return 0.0
     vals = [_fin(_dressed(v)) for v in (balance, risk_pct)]
     prices = [_geo_pos(_dressed(v)) for v in (entry, stop)]
     if any(v is None for v in vals + prices):

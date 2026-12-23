@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import math
 from decimal import Decimal
+from fractions import Fraction
 
 
 def _headroom(values) -> Decimal:
@@ -83,12 +84,27 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
     """
     # Exec5: NaN leverage / negative entry / negative oz
     # minted NaN/negative margin that compared as affordable.
+    # Exact Decimal/Fraction arithmetic (size13c): a finite
+    # Decimal leverage past float range (1e400) converted to
+    # inf and read as UNLIMITED, and Decimal hairs past the
+    # price/oz envelopes rounded into them in float.
     def _pos(v):
-        # Exact Decimal is a producer number shape (exec13c,
-        # the manager _fin precedent): Decimal margin read
-        # unaffordable while Decimal geometry booked.
         if type(v) is Decimal:
-            return float(v) if v.is_finite() and v > 0 else None
+            if not v.is_finite() or v <= 0:
+                return None
+            # Exponent guard: Fraction(Decimal('1e100000'))
+            # builds a 332k-bit int; past every envelope/cap
+            # a sentinel past them all judges the same.
+            if v.adjusted() > 400:
+                return Fraction(10) ** 401
+            if v.adjusted() < -400:
+                return Fraction(1, 10 ** 401)
+            return Fraction(v)
+        if type(v) is Fraction:
+            if v.numerator.bit_length() > 8192 \
+                    or v.denominator.bit_length() > 8192:
+                return None
+            return v if v > 0 else None
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return None
         # Underlying stored value (size6b): a lying __float__
@@ -98,39 +114,46 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
                 else float(int.__int__(v))
         except OverflowError:
             return None     # huge int (exec12c) crashed margin
-        return f if math.isfinite(f) and f > 0 else None
+        return Fraction(Decimal(repr(f))) \
+            if math.isfinite(f) and f > 0 else None
     # Stored leverage only (size7b): a float subclass stored
     # 2000 claiming inf minted $0 margin, and stored -inf
-    # read as unlimited.  Only stored +inf (or None, the
-    # documented unlimited shape) is unlimited.
-    _stored_lev = float.__float__(leverage) \
-        if isinstance(leverage, float) else \
-        float(leverage) if type(leverage) is Decimal \
-        and leverage.is_finite() else leverage
-    if leverage is None or _stored_lev == float("inf"):
+    # read as unlimited.  Only stored float +inf (or None,
+    # the documented unlimited shape) is unlimited; a finite
+    # Decimal/Fraction leverage is capped below, never inf.
+    if leverage is None or (isinstance(leverage, float)
+                            and float.__float__(leverage)
+                            == float("inf")):
         lev = None
     else:
         lev = _pos(leverage)
         if lev is None:
             return 1e18  # junk leverage: unaffordable, finite
     e, oz = _pos(entry), _pos(lot_oz)
-    # Price/oz envelopes (size7b): epsilon entry/oz minted
-    # epsilon margin; absurd entry minted finite-but-absurd
-    # margin evidence.  Unmeasurable = unaffordable.
-    if e is None or oz is None or not 1e-4 <= e <= 1e7 \
-            or not 1e-6 <= oz <= 1e6:
+    # Price/oz envelopes (size7b), judged exact (size13c):
+    # epsilon entry/oz minted epsilon margin; a hair past
+    # the ceiling is past it, however float rounds it.
+    if e is None or oz is None \
+            or not Fraction(1, 10000) <= e <= 10000000 \
+            or not Fraction(1, 1000000) <= oz <= 1000000:
         return 1e18  # unmeasurable margin = unaffordable, finite
     if lev is None:
         return 0.0
     # Finite leverage past the feed's account cap (100000) is
     # not unlimited leverage (size5a): 1e308 read as margin ~$0
     # and skipped the shield.  Explicit inf above stays $0.
-    lev = min(lev, 100000.0)
-    out = float(e * oz / lev)
-    # Overflow notional (1e308 x 1e308) is unaffordable finite,
-    # never inf margin evidence.  Sub-cent finite-leverage
-    # margin rounds UP to the cent — never epsilon-skipped.
-    return max(out, 0.01) if math.isfinite(out) else 1e18
+    lev = min(lev, Fraction(100000))
+    exact = e * oz / lev
+    out = float(exact)
+    if not math.isfinite(out):
+        return 1e18
+    # Sub-cent finite-leverage margin rounds UP to the cent
+    # — never epsilon-skipped; a hair past the cent never
+    # rounds DOWN to it in float (size13c).
+    out = max(out, 0.01)
+    if Fraction(out) < Fraction(exact):
+        out = math.nextafter(out, math.inf)
+    return out
 
 
 def stop_out_price(entry: float, direction: int, balance_before: float,
@@ -199,19 +222,26 @@ class ExnessPaperExecutor(PaperExecutor):
                  on_close=None, on_fill=None):
         # Underlying stored value (size6b): a lying __float__
         # leverage was stored at its hook's number.
-        try:
-            _lev = float.__float__(leverage) \
-                if isinstance(leverage, float) \
-                else float(int.__int__(leverage)) \
-                if isinstance(leverage, int) \
-                and not isinstance(leverage, bool) \
-                else float(leverage) \
-                if type(leverage) is Decimal \
-                and leverage.is_finite() else leverage
-        except OverflowError:
-            _lev = float("nan")  # huge leverage: unmeasurable
+        # Finite Decimal/Fraction leverage past float range
+        # is capped, never unlimited (size13c): float() of
+        # Decimal('1e400') is inf and minted $0 margin.
+        if (type(leverage) is Decimal and leverage.is_finite()
+                or type(leverage) is Fraction) and leverage > 0:
+            _lev = 100000.0 if leverage > 100000 \
+                else float(leverage)
+        else:
+            try:
+                _lev = float.__float__(leverage) \
+                    if isinstance(leverage, float) \
+                    else float(int.__int__(leverage)) \
+                    if isinstance(leverage, int) \
+                    and not isinstance(leverage, bool) \
+                    else leverage
+            except OverflowError:
+                _lev = float("nan")  # huge int: unmeasurable
         if _lev is None or (isinstance(_lev, float)
-                            and math.isinf(_lev)):
+                            and math.isinf(_lev)
+                            and isinstance(leverage, float)):
             self._leverage = float("inf")
         elif isinstance(_lev, bool) \
                 or not isinstance(_lev, (int, float)) \
@@ -236,6 +266,23 @@ class ExnessPaperExecutor(PaperExecutor):
 
     def margin_for(self, entry: float, volume_lots: float) -> float:
         """Margin for ``volume_lots`` at ``entry`` under this leverage."""
+        # Exact volume envelope (size13c): a Decimal hair
+        # past 100 lots rounded into the cap in float.
+        if type(volume_lots) is Decimal:
+            if not volume_lots.is_finite() \
+                    or volume_lots < Decimal("1e-8") \
+                    or volume_lots > 100:
+                return 1e18
+            return margin_required(
+                entry, lot_oz=volume_lots * 100,
+                leverage=self._leverage)
+        if type(volume_lots) is Fraction:
+            if volume_lots < Fraction(1, 100000000) \
+                    or volume_lots > 100:
+                return 1e18
+            return margin_required(
+                entry, lot_oz=volume_lots * 100,
+                leverage=self._leverage)
         vol = _pos_fin(volume_lots)
         if vol is None or vol < 1e-8 or vol > 100.0:
             return 1e18  # junk/oversize lots are unmeasurable
