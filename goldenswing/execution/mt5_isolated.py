@@ -140,14 +140,63 @@ _SECRET_KEY_NORMS = frozenset((
     "onetimecode", "twofactor", "2fa", "cookie"))
 
 
+_CONFUSABLE_TEXT = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u043a": "k", "\u0585": "o", "\u1d21": "w",
+    "\u0280": "r", "\u03c1": "p", "\u03c4": "t",
+    "\u03ba": "k", "\u03b9": "i", "\u0131": "i",
+    "\u043f": "n", "\u0433": "r", "\u0501": "d",
+    "\u03bf": "o", "\u03b1": "a",
+}
+
+
+def _fold_secret_text(text: str) -> str:
+    """Invisible/confusable label dress folded (exec13c)."""
+    import unicodedata
+    kept = []
+    for i, c in enumerate(text):
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        if c in _CONFUSABLE_TEXT:
+            prev = text[i - 1] if i else ""
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            if (prev.isascii() and prev.isalpha()) or \
+                    (nxt.isascii() and nxt.isalpha()):
+                c = _CONFUSABLE_TEXT[c]
+        kept.append(c)
+    return "".join(kept)
+
+
 def _scrub_text(value, limit: int = 200) -> str:
     """One string with secret shapes removed, truncated.
 
     The bare credential field names go too: a kill report must
     carry neither the secret value nor the field it rode in.
     """
-    text = str.__str__(value) if isinstance(value, str) \
-        else str(value)
+    text = _fold_secret_text(
+        str.__str__(value) if isinstance(value, str)
+        else str(value))
+    # Phrase tail + parenthetical dress (exec13c): a
+    # "password (rot13) is ..." tail rode past the plain
+    # phrase scan; folded confusable labels judged too.
+    text = re.sub(
+        r"(?i)\b(password|passwd|passphrase|"
+        r"pass[ _-]?code|secret(?:[ _-](?:phrase|key))?|"
+        r"seed[ _-]phrase|recovery[ _-]phrase|"
+        r"private[ _-](?:key|phrase)|"
+        r"mnemonic(?:[ _-]phrase)?|access[ _-]code|"
+        r"auth[ _-]code|credentials?|token|api[ _-]?key|"
+        r"otp[ _-]code|cvv|cvc|iban|card[ _-]number|"
+        r"sort[ _-]code|wallet[ _-]seed)"
+        r"\s*(?:\((?:base32|base64|rot13|reversed|hex|"
+        r"encoded)\)|\[(?:base32|base64|rot13|reversed|"
+        r"hex|encoded)\])?"
+        r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+",
+        r"\1 is <redacted>", text)
     text = re.sub(
         r"(?i)\b(recovery[ _-]phrase|seed[ _-]phrase|"
         r"mnemonic(?:[ _-]phrase)?|otp[ _-]code|cvv|cvc|"
@@ -182,6 +231,10 @@ def _redact_args(value, _depth=0):
             else list(tuple.__iter__(value))
         return [_redact_args(v, _depth + 1) for v in items[:32]]
     if isinstance(value, str):
+        # Secret shapes inside a string value too
+        # (exec10c/13c, config12a): folded labels,
+        # phrase tails and parenthetical dress all
+        # scrubbed by the shared _scrub_text.
         return _scrub_text(value)
     if isinstance(value, int) and not isinstance(value, bool):
         stored = int.__int__(value)
@@ -287,9 +340,15 @@ def _strict_json_loads(line):
     bare NaN/Infinity constants — both forged wire facts."""
     def _pairs(pairs):
         out = {}
+        seen = set()
         for key, value in pairs:
-            if key in out:
+            # Respelled duplicate (exec13c): trade_mode beside
+            # trade_mode<ZW>/tradeMode last-won on the wire.
+            canon = _key_norm(key) if isinstance(key, str) \
+                else key
+            if key in out or canon in seen:
                 raise _DuplicateKeyError(key)
+            seen.add(canon)
             out[key] = value
         return out
 
@@ -313,7 +372,15 @@ def _key_norm(key) -> str:
                   "\u0443": "y", "\u0456": "i", "\u0458": "j",
                   "\u0455": "s", "\u04bb": "h", "\u043c": "m",
                   "\u043d": "h", "\u0442": "t", "\u0432": "b",
-                  "\u043a": "k"}
+                  "\u043a": "k", "\u0585": "o", "\u1d21": "w",
+                  "\u0280": "r", "\u03c1": "p", "\u03c4": "t",
+                  "\u03ba": "k", "\u03b9": "i", "\u0131": "i",
+                  "\u043f": "n", "\u0433": "r", "\u0501": "d",
+                  "\u04c0": "l", "\u0578": "n", "\u0561": "a",
+                  "\u057d": "u", "\u0251": "a", "\u0261": "g",
+                  "\u1d0f": "o", "\u1d1b": "t", "\u1d0b": "k",
+                  "\u0274": "n", "\u1d18": "p", "\u1d04": "c",
+                  "\u1d07": "e", "\u03bf": "o", "\u03b1": "a"}
     leet = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "@": "a", "$": "s"}
     out = []
@@ -345,11 +412,11 @@ def _is_secret_key(key) -> bool:
     # Honest facts (exec12c): session_*/pin_bar/sweep_index/
     # token_count are market/pattern facts, never secrets --
     # the old session/private/auth prefixes redacted them.
-    if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
+    if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer", "fencingtoken") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
         return False
     # Affix secret twin (config12a): iban_2 / cvv_usd.
     norm = re.sub(
-        r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|[0-9]+)$",
+        r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|value|[0-9]+)$",
         "", norm)
     return norm in _SECRET_KEY_NORMS or norm.endswith(
         ("token", "secret", "password", "passwd", "passphrase",
@@ -415,8 +482,19 @@ def _live_dissent(raw, _depth=0) -> bool:
         # phrases (incl. "account is real") dissent.
         return True
     for key, value in list(dict.items(raw))[:64]:
+        # Container dissent (exec13c): list/tuple/set-wrapped
+        # or generator identity beside trade_mode 0 served
+        # as proven demo.
         if isinstance(value, dict) and _live_dissent(
                 value, _depth + 1):
+            return True
+        if isinstance(value, (list, tuple, set, frozenset)) \
+                and any(isinstance(item, dict)
+                        and _live_dissent(item, _depth + 1)
+                        for item in list(value)[:64]):
+            return True
+        if hasattr(value, "__next__") and hasattr(
+                value, "__iter__"):
             return True
         if not isinstance(key, str):
             continue
@@ -976,9 +1054,30 @@ class _WorkerClient:
             pass
         if self.marker_path is not None:
             try:
-                Path(self.marker_path).write_text(
-                    f"{stamp} {text}\n", encoding="utf-8",
-                    errors="replace")
+                # Fd-pinned publish (exec13c): write_text
+                # followed a symlinked marker into its victim.
+                # Regular file only, never through a link.
+                import stat as _stat
+                _fd = os.open(
+                    os.fspath(self.marker_path),
+                    os.O_WRONLY | os.O_CREAT
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0), 0o644)
+                try:
+                    _info = os.fstat(_fd)
+                    if _stat.S_ISREG(_info.st_mode) \
+                            and _info.st_nlink <= 1:
+                        os.ftruncate(_fd, 0)
+                        _data = memoryview(
+                            f"{stamp} {text}\n".encode(
+                                "utf-8", "replace"))
+                        while _data:
+                            _n = os.write(_fd, _data)
+                            if _n <= 0:
+                                break
+                            _data = _data[_n:]
+                finally:
+                    os.close(_fd)
             except BaseException:  # noqa: BLE001, S110 - marker best-effort
                 pass
         if self.on_native_kill is not None:
@@ -1389,7 +1488,8 @@ def _tick_from_wire(data, symbol=None):
     plain = _plain_dict(data)
     if plain is None or _respelled_keys(
             plain, ("bid", "ask", "time", "tick_volume",
-                    "real_volume", "symbol")):
+                    "real_volume", "symbol", "last", "price",
+                    "volume")):
         return None
     bid, ask = _num(plain.get("bid")), _num(plain.get("ask"))
     # Synonym price dissent (exec11c): bid_price/ask_price/
@@ -1507,8 +1607,27 @@ def _respelled_keys(result: dict, known) -> bool:
     duplicate keys cannot survive JSON parsing parent-side;
     the worker emits one spelling.)"""
     normalised = {_key_norm(k) for k in known}
+
+    def _affix(canon):
+        out = canon
+        for _ in range(3):
+            stripped = re.sub(
+                r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
+                r"value|[0-9]+)$", "", out)
+            if stripped == out or not stripped:
+                break
+            out = stripped
+        return out
+
+    # Affix twin (exec13c): bid_usd / entry_price_usd /
+    # balance_usd / status_usd beside the exact field is a
+    # second truth in currency dress.
     return any(isinstance(k, str) and k not in known
-               and _key_norm(k) in normalised for k in result)
+               and (_key_norm(k) in normalised
+                    or _affix(_key_norm(k)) in normalised
+                    or _affix(_key_norm(k)) in (
+                        "status", "state"))
+               for k in result)
 
 
 # ------------------------------------------------------------------- feed

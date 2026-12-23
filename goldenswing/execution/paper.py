@@ -38,9 +38,11 @@ from .manager import (
     ExitEvent,
     ExitStepper,
     TrackedPosition,
+    _affix_base,
     _bar_key,
     _clean_targets,
     _close_reason,
+    _container_dissent,
     _direction,
     _fin,
     _integral,
@@ -88,6 +90,14 @@ _CONFUSABLES = {
     "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    "\u0585": "o", "\u1d21": "w", "\u0280": "r",
+    "\u03c1": "p", "\u03c4": "t", "\u03ba": "k",
+    "\u03b9": "i", "\u0131": "i", "\u043f": "n",
+    "\u0433": "r", "\u0501": "d", "\u04c0": "l",
+    "\u0578": "n", "\u0561": "a", "\u057d": "u",
+    "\u0251": "a", "\u0261": "g", "\u1d0f": "o",
+    "\u1d1b": "t", "\u1d0b": "k", "\u0274": "n",
+    "\u1d18": "p", "\u1d04": "c", "\u1d07": "e",
 }
 
 
@@ -151,7 +161,7 @@ _SECRET_KEY_NORMS = frozenset(
         "2fa"))
 _SECRET_HONEST = frozenset(_bar_key(w) for w in (
     "sweepindex", "pinbar", "tokencount", "secretary",
-    "author", "authority", "privateer"))
+    "author", "authority", "privateer", "fencingtoken"))
 _SECRET_HONEST_PREFIX = tuple(_bar_key(w) for w in (
     "sessionopen", "sessionhigh", "sessionlow", "sessionclose",
     "sessionname", "sessionopening", "sessionrange", "pinbar"))
@@ -182,6 +192,11 @@ def _is_secret_key(value) -> bool:
     if norm in _SECRET_HONEST or norm.startswith(
             _SECRET_HONEST_PREFIX):
         return False
+    # Affix/value twin (exec13c): password_usd /
+    # password_value rode imported legs into export.
+    norm = _affix_base(norm)
+    if norm in _SECRET_HONEST:
+        return False
     return norm in _SECRET_KEY_NORMS or norm.endswith(
         _SECRET_SUFFIX) or norm.startswith(_SECRET_PREFIX)
 
@@ -195,10 +210,47 @@ _SECRET_TEXT_RE = re.compile(
     r"|(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)")
 
 
+def _fold_secret_text(text: str) -> str:
+    """Invisible/confusable label dress folded (exec13c):
+    pass\u202eword / password<tag>= / passw\u0585rd leaked
+    past the ASCII label regex.  Format/combining chars are
+    dropped; a confusable folds only beside ASCII letters,
+    so honest foreign words stand."""
+    kept = []
+    for i, c in enumerate(text):
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        if c in _CONFUSABLES:
+            prev = text[i - 1] if i else ""
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            if (prev.isascii() and prev.isalpha()) or \
+                    (nxt.isascii() and nxt.isalpha()):
+                c = _CONFUSABLES[c]
+        kept.append(c)
+    return "".join(kept)
+
+
+_SECRET_PHRASE_RE = re.compile(
+    r"(?i)\b(password|passwd|passphrase|pass[ _-]?code|"
+    r"secret(?:[ _-](?:phrase|key))?|seed[ _-]phrase|"
+    r"recovery[ _-]phrase|private[ _-](?:key|phrase)|"
+    r"mnemonic(?:[ _-]phrase)?|access[ _-]code|"
+    r"auth[ _-]code|credentials?|token|api[ _-]?key|"
+    r"otp[ _-]code|cvv|cvc|iban|card[ _-]number|"
+    r"sort[ _-]code|wallet[ _-]seed)"
+    r"\s*(?:\((?:base32|base64|rot13|reversed|hex|encoded)\)"
+    r"|\[(?:base32|base64|rot13|reversed|hex|encoded)\])?"
+    r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+")
+
+
 def _scrub_secret_text(value):
     if not isinstance(value, str):
         return value
-    text = str.__str__(value)
+    text = _fold_secret_text(str.__str__(value))
+    # Phrase tail (exec13c): a multi-word / split / quoted /
+    # parenthetically-dressed secret leaked its tail past the
+    # single-token label regex.
+    text = _SECRET_PHRASE_RE.sub(r"\1 is <redacted>", text)
     return _SECRET_TEXT_RE.sub(
         lambda m: (m.group(1) + "<redacted>" + m.group(2))
         if m.group(1) else "<redacted>", text)
@@ -273,8 +325,17 @@ def _bar_time_key(value) -> float | None:
         key = _fin(value)
     elif isinstance(value, datetime):
         try:
+            # Evil tzinfo (exec13c): utcoffset raising crashed
+            # advance; flipping offsets priced one bar at two
+            # instants.  Offset must be stable and real.
+            if value.tzinfo is not None:
+                off1 = value.utcoffset()
+                off2 = value.utcoffset()
+                if off1 is None or off1 != off2 or abs(
+                        off1.total_seconds()) > 14 * 3600:
+                    return None
             key = float(value.timestamp())
-        except (OverflowError, OSError, ValueError):
+        except Exception:  # noqa: BLE001 - junk stamp absent
             return None
     elif isinstance(value, str):
         text = str.__str__(value).strip()
@@ -309,7 +370,11 @@ def _on_spec_grid(spec, volume) -> bool:
             or not vmin - 1e-12 <= vol <= vmax + 1e-12:
         return False
     q = round(vol / step)
-    return q >= 1 and abs(q * step - vol) <= 1e-9
+    # Decimal hair (exec13c): 0.0100000001 booked off-grid
+    # lots inside the old 1e-9 absolute tolerance; float
+    # sums sit within ~1e-12 relative of the grid.
+    return q >= 1 and abs(q * step - vol) <= max(
+        1e-12, vol * 1e-12)
 
 
 def _snapshot_request(request) -> OrderRequest | None:
@@ -415,16 +480,22 @@ def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] 
     # data naming another open/low beside the exact bar
     # filled on ambiguous truth.  Protective-only; honest
     # scalar facts (sweep_index/session_*/pin_bar) stand.
-    for _k, _v in list(dict.items(bar)):
-        if isinstance(_v, dict):
-            if any(_bar_key(_nk) in (
-                    "open", "hlgh", "low", "close", "bld",
-                    "ask", "prlce", "last")
-                   for _nk in list(dict.keys(_v))[:64]):
-                return None
-        elif _bar_key(_k) == "ohlc" and isinstance(
-                _v, (list, tuple)):
+    _price_keys = ("open", "hlgh", "low", "close", "bld",
+                   "ask", "prlce", "last", "o", "h", "l", "c")
+    _twins = []
+    for _k, _v in list(dict.items(bar))[:512]:
+        _canon = _affix_base(_bar_key(_k))
+        # Container/generator dissent (exec13c): list/set/
+        # generator wrappers and deeper nests filled beside
+        # the exact bar.
+        if _container_dissent(_v, _price_keys):
             return None
+        if _canon in ("ohlc", "quote", "prlces") and isinstance(
+                _v, (list, tuple, set, frozenset)):
+            return None
+        if _canon in _price_keys and _k not in (
+                "open", "high", "low", "close"):
+            _twins.append((_canon, _v))
     if dict.get(bar, "time") is not None:
         # Future/junk bar stamp (exec11c): a bar dated a day
         # ahead filled now and poisoned the replay cursor so
@@ -450,6 +521,18 @@ def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] 
             or not l <= o <= h or not l <= c <= h \
             or max(o, h, l, c) > 1e7 or min(o, h, l, c) < 1e-4:
         return None
+    # Affix/single-letter/synonym twin (exec13c): open_usd /
+    # o / bid naming another market filled; an agreeing twin
+    # (bid inside the bar) stands.
+    _exact = {"open": o, "o": o, "hlgh": h, "h": h,
+              "low": l, "l": l, "close": c, "c": c}
+    for _canon, _v in _twins:
+        _num = _pos_fin(_v)
+        if _canon in _exact:
+            if _num is None or _num != _exact[_canon]:
+                return None
+        elif _num is None or not l <= _num <= h:
+            return None
     if "volume" in bar:
         # A present-but-corrupt volume (modes8b: NaN/-1/1.5/
         # "10") is a corrupt bar, absent for fills/banks and
@@ -1644,11 +1727,23 @@ class PaperExecutor(Executor):
         # foreign entry, or a live account_kind, beside the
         # exact tracked row restored ambiguous exposure.
         for _k, _v in list(dict.items(raw)):
-            if isinstance(_v, dict) and _k != "banked_legs" \
-                    and any(_bar_key(_nk) in (
-                        "entryprlce", "volume", "symbol",
-                        "dlrectlon", "stop0", "lnvalldatlon")
-                        for _nk in list(dict.keys(_v))[:64]):
+            if _k == "banked_legs":
+                continue
+            _canon = _affix_base(_bar_key(_k))
+            # Container/affix dissent (exec13c): a list-wrapped
+            # or currency-affixed entry/account_kind restored
+            # ambiguous exposure beside the exact row.
+            if _container_dissent(_v, (
+                    "entryprlce", "volume", "symbol",
+                    "dlrectlon", "stop0", "lnvalldatlon")):
+                return None
+            if _canon in ("ohlc", "quote") and isinstance(
+                    _v, (list, tuple, set, frozenset)):
+                return None
+            if _canon in ("entryprlce", "accountklnd",
+                          "envlronment") and _k not in (
+                    "entry_price", "account_kind",
+                    "environment"):
                 return None
         _kind = raw.get("account_kind") or raw.get("environment")
         if isinstance(_kind, str) and _kind.strip().casefold() \

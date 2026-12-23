@@ -64,6 +64,7 @@ the setup is more likely dead than alive), not a fit.
 from __future__ import annotations
 
 import base64
+import codecs
 import json
 import math
 import re
@@ -459,6 +460,8 @@ _CONFUSABLES = str.maketrans({
     "η": "n",
     # Small capitals (geo10c: "ᴀɢᴇ" / "ꜱᴛᴀʟᴇ" argued as
     # fresh clock voices, "ʙᴏᴛᴛᴏᴍ" hid the zone).
+    "ɑ": "a", "ɡ": "g", "ꭰ": "d", "ɩ": "i", "ℓ": "l",
+    "ʂ": "s", "ʐ": "z", "ɵ": "o",
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
     "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
@@ -1101,7 +1104,10 @@ _FROZEN_GLOBALS = (
     "_distance_approach", "_session", "_volatility",
     "_rescore", "_regime", "_absorption",
     "_candle_patterns", "_age",
-    "base64", "json", "math", "re", "unicodedata",
+    "base64", "codecs", "json", "math", "re",
+    "unicodedata", "_claim_scalars13", "_container_rows13",
+    "_decoded_note_fields13", "_canon_key13",
+    "_JUNK_CLAIM13",
     "dataclass", "field", "Decimal", "Fraction",
     "lru_cache", "islice", "MappingProxyType")
 
@@ -3364,6 +3370,145 @@ def _zone_bounds(zone):
     return None, None
 
 
+# Exec13b container/infix/encoded dissent beside the
+# judged setup: side=["sell"], nested=[{...}], x_side_x,
+# a JSON note and a flags generator argued support.
+_JUNK_CLAIM13 = object()
+
+
+def _claim_scalars13(value, depth=0):
+    if depth > 3:
+        return [_JUNK_CLAIM13]
+    if isinstance(value, dict):
+        rows = list(dict.values(value))
+        return [s for row in rows[:64]
+                for s in _claim_scalars13(row, depth + 1)] \
+            or [_JUNK_CLAIM13]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        rows = list(value)
+        if len(rows) > 64:
+            return [_JUNK_CLAIM13]
+        return [s for row in rows
+                for s in _claim_scalars13(row, depth + 1)]
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > 64:
+                    return [_JUNK_CLAIM13]
+        except Exception:  # noqa: BLE001 - unreadable
+            return [_JUNK_CLAIM13]
+        if not rows:
+            return [_JUNK_CLAIM13]
+        return [s for row in rows
+                for s in _claim_scalars13(row, depth + 1)]
+    return [value]
+
+
+def _container_rows13(value):
+    if isinstance(value, (list, tuple, set, frozenset)):
+        rows = list(value)
+        return rows if len(rows) <= 64 else None
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > 64:
+                    return None
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        return rows or None
+    return None
+
+
+def _decoded_note_fields13(value):
+    if not isinstance(value, str):
+        return None
+    text = str.__str__(value).strip()
+    if not text or len(text) > 4096:
+        return None
+    candidates = [text]
+    try:
+        candidates.append(codecs.decode(text, "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13
+        pass
+    compact = re.sub(r"\s+", "", text)
+    for decoder in (base64.b32decode, base64.b64decode):
+        try:
+            candidates.append(decoder(
+                compact + "=" * (-len(compact) % 8)
+            ).decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+    merged = {}
+    for cand in candidates:
+        cand = cand.strip()
+        if cand.startswith(("{", "[")):
+            dup = []
+
+            def _pairs(pairs, dup=dup):
+                keys = [k for k, _v in pairs]
+                if len(keys) != len(set(keys)):
+                    dup.append(True)
+                return dict(pairs)
+
+            try:
+                parsed = json.loads(
+                    cand, object_pairs_hook=_pairs)
+            except Exception:  # noqa: BLE001,S112 - not JSON
+                continue
+            if dup:
+                return {"__duplicate_json__": True}
+            if isinstance(parsed, dict):
+                for _k, _v in parsed.items():
+                    if _k in merged and merged[_k] != _v:
+                        return {"__duplicate_json__": True}
+                    merged[_k] = _v
+                continue
+            if isinstance(parsed, list):
+                merged.setdefault("nested", parsed)
+                continue
+        match = re.fullmatch(
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)", cand)
+        if match:
+            merged.setdefault(
+                match.group(1), match.group(2))
+    return merged or None
+
+
+@lru_cache(maxsize=8192)
+def _canon_key13(key, known):
+    if type(key) is not str:
+        return None
+    if key.startswith(("session_", "pin_bar")) \
+            and key != "session_direction":
+        return None
+    name = _canonical_name(key)
+    if name in known:
+        return name
+    if not name:
+        return None
+    segs = [s for s in name.split("_") if s not in (
+        "x", "pre", "post", "my", "the", "a", "usd", "eur",
+        "gbp", "jpy", "xau", "xauusd", "gold", "copy",
+        "backup", "alt", "new", "old") and not s.isdigit()]
+    joined = "_".join(segs)
+    if joined in known:
+        return joined
+    compact = name.replace("_", "")
+    for cand in known:
+        fold = cand.replace("_", "")
+        if len(fold) >= 5 and fold in compact:
+            pre, _, post = compact.partition(fold)
+            if len(pre) <= 3 and len(post) <= 3:
+                return cand
+    return None
+
+
 def gather_evidence(ctx: dict) -> list:
     """Every registered producer reads the current context.
     A producer that crashes abstains — a failed read is not
@@ -3397,25 +3542,59 @@ def _gather_evidence(ctx: dict) -> list:
     _ctx_dir = _dir(ctx.get("direction"))
     if _ctx_dir is not None:
         _dissent = False
-        for _k in ("side", "action", "trade_side", "bias",
-                   "long_short", "buy_sell",
-                   "session_direction"):
-            _claim = _dir(ctx.get(_k))
-            if _claim is not None and _claim != _ctx_dir:
-                _dissent = True
-        for _wrap in ("nested", "signal", "candidate",
-                      "meta", "details", "wrapper",
-                      "payload"):
-            _wv = ctx.get(_wrap)
-            _sub = _wv if isinstance(_wv, dict) \
-                else _stored_namespace(_wv)
-            if isinstance(_sub, dict):
-                for _k in ("direction", "side", "action",
-                           "bias"):
-                    _claim = _dir(_sub.get(_k))
-                    if _claim is not None \
-                            and _claim != _ctx_dir:
-                        _dissent = True
+
+        def _dir_dissent(fields, depth=0):
+            if depth > 3 or not isinstance(fields, dict):
+                return False
+            for _k, _v in fields.items():
+                _canon = _canon_key13(_k, (
+                    "side", "action", "trade_side", "bias",
+                    "long_short", "buy_sell",
+                    "session_direction", "direction",
+                    "nested", "signal", "candidate", "meta",
+                    "details", "wrapper", "payload", "note",
+                    "message", "warning",
+                    "__duplicate_json__"))
+                if _canon == "__duplicate_json__":
+                    return True
+                if _canon in (
+                        "side", "action", "trade_side",
+                        "bias", "long_short", "buy_sell",
+                        "session_direction") or (
+                        _canon == "direction" and depth > 0):
+                    for _scalar in _claim_scalars13(_v):
+                        _claim = _dir(_scalar)
+                        if _scalar is _JUNK_CLAIM13 or (
+                                _claim is not None
+                                and _claim != _ctx_dir):
+                            return True
+                elif _canon in ("note", "message",
+                                "warning"):
+                    _decoded = _decoded_note_fields13(_v)
+                    if _decoded is not None and \
+                            _dir_dissent(
+                                _decoded, depth + 1):
+                        return True
+                elif _canon in (
+                        "nested", "signal", "candidate",
+                        "meta", "details", "wrapper",
+                        "payload"):
+                    _sub = _v if isinstance(_v, dict) \
+                        else _stored_namespace(_v)
+                    if isinstance(_sub, dict) and \
+                            _dir_dissent(_sub, depth + 1):
+                        return True
+                    _rows = _container_rows13(_v)
+                    if _rows is not None and any(
+                            _dir_dissent(
+                                row if isinstance(row, dict)
+                                else _stored_namespace(row)
+                                or {}, depth + 1)
+                            for row in _rows):
+                        return True
+            return False
+
+        _dissent = _dir_dissent(ctx)
         if _dissent:
             return [Evidence(
                 "geometry_incoherence", -1.0,
@@ -3430,13 +3609,36 @@ def _gather_evidence(ctx: dict) -> list:
         if depth > 3 or not isinstance(fields, dict):
             return False
         for _k, _v in fields.items():
+            _k = _canon_key13(_k, (
+                "eligible", "is_eligible", "approved",
+                "allowed", "enabled", "ready", "qualified",
+                "valid", "is_valid", "can_execute",
+                "execution_allowed", "tradable", "demo",
+                "is_demo", "connected", "feed_connected",
+                "blocked", "veto", "halted", "paused",
+                "disabled", "stale", "is_stale", "expired",
+                "replay", "historical", "warmup",
+                "watch_only", "observe_only", "shadow",
+                "paper_only", "dry_run", "do_not_trade",
+                "is_live", "live", "real_money",
+                "disconnected", "offline", "error",
+                "outcome", "state", "status",
+                "feed_status", "environment", "env",
+                "account_type", "nested", "signal",
+                "candidate", "meta", "details", "detail",
+                "wrapper", "payload", "data", "note",
+                "message", "warning", "flags", "tags",
+                "__duplicate_json__")) or _k
+            if _k == "__duplicate_json__":
+                return True
             if _k in ("eligible", "is_eligible", "approved",
                       "allowed", "enabled", "ready",
                       "qualified", "valid", "is_valid",
                       "can_execute", "execution_allowed",
                       "tradable", "demo", "is_demo",
                       "connected", "feed_connected"):
-                if _v is False:
+                if any(v is False
+                       for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("blocked", "veto", "halted",
                         "paused", "disabled", "stale",
@@ -3447,27 +3649,49 @@ def _gather_evidence(ctx: dict) -> list:
                         "do_not_trade", "is_live", "live",
                         "real_money", "disconnected",
                         "offline"):
-                if _v is True:
+                if any(v is True
+                       for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("error", "outcome", "state",
                         "status", "feed_status"):
-                if isinstance(_v, str) and str.__str__(
-                        _v).strip().casefold() in (
+                if any(isinstance(v, str) and str.__str__(
+                        v).strip().casefold() in (
                             "rejected", "refused",
                             "declined", "denied", "failed",
                             "blocked", "closed",
                             "disconnected", "offline",
                             "stale", "not accepted",
                             "zero fill", "no execution",
-                            "unfilled", "cancelled"):
+                            "unfilled", "cancelled")
+                        for v in _claim_scalars13(_v)):
+                    return True
+                if isinstance(_v, dict) and any(
+                        str(k).strip().casefold() in (
+                            "refused", "rejected", "blocked",
+                            "declined", "denied", "failed")
+                        and v is not False
+                        for k, v in dict.items(_v)):
                     return True
             elif _k in ("environment", "env",
                         "account_type"):
-                if isinstance(_v, str) and str.__str__(
-                        _v).strip().casefold() in (
+                if any(isinstance(v, str) and str.__str__(
+                        v).strip().casefold() in (
                             "live", "real", "production",
                             "prod", "mainnet", "funded",
-                            "real money"):
+                            "real money")
+                        for v in _claim_scalars13(_v)):
+                    return True
+            elif _k in ("note", "message", "warning"):
+                _decoded = _decoded_note_fields13(_v)
+                if _decoded is not None and _abs_dissent(
+                        _decoded, depth + 1):
+                    return True
+            elif _k in ("flags", "tags"):
+                if any(isinstance(v, str) and str.__str__(
+                        v).strip().casefold() in (
+                            "rejected", "refused", "blocked",
+                            "declined", "denied", "failed")
+                        for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("nested", "signal", "candidate",
                         "meta", "details", "detail",
@@ -3476,6 +3700,14 @@ def _gather_evidence(ctx: dict) -> list:
                     else _stored_namespace(_v)
                 if isinstance(_sub, dict) and \
                         _abs_dissent(_sub, depth + 1):
+                    return True
+                _rows = _container_rows13(_v)
+                if _rows is not None and any(
+                        _abs_dissent(
+                            row if isinstance(row, dict)
+                            else _stored_namespace(row)
+                            or {}, depth + 1)
+                        for row in _rows):
                     return True
         return False
 

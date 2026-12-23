@@ -118,7 +118,21 @@ def _redact(text: str) -> str:
     Risk11b synonym/plural/compound/reversed/small-caps/
     encoded labels (passwords:, seed phrase:, drowssap=)
     leaked; honest identifiers (secret_sauce_v2) stand."""
-    folded = text.translate(_SMALLCAPS)
+    # Invisible/confusable label dress (exec13c):
+    # pass\u202eword / password<tag>= / passw\u0585rd
+    # leaked past the ASCII label regexes.
+    _kept = []
+    for _i, _c in enumerate(text):
+        if unicodedata.category(_c) in ("Cf", "Mn", "Me"):
+            continue
+        if _c in _CONFUSABLES:
+            _prev = text[_i - 1] if _i else ""
+            _nxt = text[_i + 1] if _i + 1 < len(text) else ""
+            if (_prev.isascii() and _prev.isalpha()) or \
+                    (_nxt.isascii() and _nxt.isalpha()):
+                _c = _CONFUSABLES[_c]
+        _kept.append(_c)
+    folded = "".join(_kept).translate(_SMALLCAPS)
     for _ in range(3):
         decoded = re.sub(
             r"%([0-9a-fA-F]{2})",
@@ -279,6 +293,14 @@ _CONFUSABLES = {
     "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    "\u0585": "o", "\u1d21": "w", "\u0280": "r",
+    "\u03c1": "p", "\u03c4": "t", "\u03ba": "k",
+    "\u03b9": "i", "\u0131": "i", "\u043f": "n",
+    "\u0433": "r", "\u0501": "d", "\u04c0": "l",
+    "\u0578": "n", "\u0561": "a", "\u057d": "u",
+    "\u0251": "a", "\u0261": "g", "\u1d0f": "o",
+    "\u1d1b": "t", "\u1d0b": "k", "\u0274": "n",
+    "\u1d18": "p", "\u1d04": "c", "\u1d07": "e",
 }
 
 
@@ -471,17 +493,36 @@ def _scan_journal_tail(path: Path,
         # it as a note PASSed a broker-open divergence.
         # Nested/plain vocab (exec12c): a nested close record
         # or details naming close beside an open vanished.
+        def _nested_close(value, _depth=0):
+            # Container dissent (exec13c): list-wrapped or
+            # deeper-nested close records vanished from the
+            # scan beside an open.
+            if _depth > 6:
+                return True
+            if isinstance(value, dict):
+                for nk, nv in list(dict.items(value))[:64]:
+                    if _norm_token(nk) in (
+                            "type", "event", "kind", "action",
+                            "eventtype", "closeticket") and \
+                            _norm_token(nv) in (
+                                "open", "close", "closed",
+                                "exit", "liquidation",
+                                "forcedliquidation",
+                                "positionclosed"):
+                        return True
+                    if _norm_token(nk) == "closeticket":
+                        return True
+                    if _nested_close(nv, _depth + 1):
+                        return True
+                return False
+            if isinstance(value, (list, tuple, set, frozenset)):
+                return any(_nested_close(item, _depth + 1)
+                           for item in list(value)[:64])
+            return False
+
         _nested_bad = any(
-            isinstance(v, dict) and any(
-                _norm_token(nk) in (
-                    "type", "event", "kind", "action",
-                    "eventtype")
-                and _norm_token(nv) in (
-                    "open", "close", "closed", "exit",
-                    "liquidation", "forcedliquidation",
-                    "positionclosed")
-                for nk, nv in list(dict.items(v))[:64])
-            for v in rec.values())
+            _nested_close(v) for v in rec.values()) or any(
+            _norm_token(k) == "closeticket" for k in rec)
         if _nested_bad:
             scan.bad_lines += 1
             continue
@@ -1024,9 +1065,25 @@ def _live_dissent(raw, _depth=0) -> bool:
         if isinstance(value, dict) and _live_dissent(
                 value, _depth + 1):
             return True
+        # Container dissent (exec13c): list/tuple/set-wrapped
+        # identity beside trade_mode 0 PASSed.
+        if isinstance(value, (list, tuple, set, frozenset)) \
+                and any(isinstance(item, dict)
+                        and _live_dissent(item, _depth + 1)
+                        for item in list(value)[:64]):
+            return True
         if not isinstance(key, str):
             continue
         norm = _norm_token(key)
+        # Affix twin (exec13c): account_kind_usd /
+        # environment_copy / is_demo_2 in currency dress.
+        for _ in range(3):
+            _stripped = re.sub(
+                r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
+                r"value|[0-9]+)$", "", norm)
+            if _stripped == norm or not _stripped:
+                break
+            norm = _stripped
         if norm in ("isdemo", "demo", "practice", "paper",
                     "sandbox") and value is False:
             return True
@@ -1077,6 +1134,25 @@ def _demo_proof(executor):
     if isinstance(_raw_acct, dict) and _live_dissent(_raw_acct):
         return ("demo proof failed: plain/nested identity "
                 "names a live account — entries blocked"), None
+    if not isinstance(acct, dict) and acct is not None:
+        # Descriptor dissent (exec13c): account_kind /
+        # environment / practice / details as class
+        # properties PASSed — only __dict__ was scanned.
+        _desc = {}
+        for _name in ("account_kind", "kind", "account_type",
+                      "environment", "env", "practice",
+                      "paper", "sandbox", "details",
+                      "account", "meta", "is_demo", "demo",
+                      "live", "is_live", "real", "is_real",
+                      "server"):
+            try:
+                _desc[_name] = getattr(acct, _name)
+            except Exception:  # noqa: BLE001,S112 - absent
+                continue
+        if _live_dissent(_desc):
+            return ("demo proof failed: descriptor identity "
+                    "names a live account — entries "
+                    "blocked"), None
     _fields = ("trade_mode", "login", "connected", "balance",
                "equity", "free_margin", "margin_free",
                "margin", "currency", "server", "company",
@@ -1534,19 +1610,34 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                 # naming a foreign entry, or status=closed,
                 # beside an open row PASSed the gate.
                 _stored_p = getattr(p, "__dict__", {})
-                if isinstance(_stored_p, dict) and (
-                        any(isinstance(v, dict)
-                            for v in _stored_p.values())
-                        or (isinstance(
-                                _stored_p.get("status"), str)
-                            and _stored_p["status"].strip()
-                            .casefold()
-                            not in ("open", "active", ""))
-                        or (isinstance(
-                                _stored_p.get("state"), str)
-                            and _stored_p["state"].strip()
-                            .casefold()
-                            not in ("open", "active", ""))):
+                # Container/affix/descriptor dissent
+                # (exec13c): list-wrapped details, status_usd,
+                # or a status/details property PASSed beside
+                # an open row.
+                _desc_p = {}
+                for _name in ("status", "state", "details",
+                              "meta", "account_kind"):
+                    try:
+                        _desc_p[_name] = getattr(p, _name)
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+                _merged_p = dict(_desc_p)
+                if isinstance(_stored_p, dict):
+                    _merged_p.update(dict(dict.items(_stored_p)))
+                if any(isinstance(v, (dict, list, tuple, set,
+                                      frozenset))
+                       for v in _merged_p.values()) \
+                        or any(
+                            isinstance(k, str)
+                            and re.sub(
+                                r"(?:usd|eur|gbp|jpy|ngn|copy|"
+                                r"backup|alt|value|[0-9]+)$", "",
+                                _norm_token(k)) in (
+                                    "status", "state")
+                            and isinstance(v, str)
+                            and v.strip().casefold() not in (
+                                "open", "active", "")
+                            for k, v in _merged_p.items()):
                     raise TypeError(
                         "broker position nested/status "
                         "dissent — geometry unproven, "

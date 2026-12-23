@@ -172,6 +172,17 @@ _BAR_CONFUSABLES = {
     "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    # Exec13c confusables beyond the old map: Armenian oh,
+    # small-cap w/r, Greek rho/tau/kappa/iota, dotless i,
+    # Cyrillic pe/ghe, Komi de, palochka.
+    "\u0585": "o", "\u1d21": "w", "\u0280": "r",
+    "\u03c1": "p", "\u03c4": "t", "\u03ba": "k",
+    "\u03b9": "i", "\u0131": "i", "\u043f": "n",
+    "\u0433": "r", "\u0501": "d", "\u04c0": "l",
+    "\u0578": "n", "\u0561": "a", "\u057d": "u",
+    "\u0251": "a", "\u0261": "g", "\u1d0f": "o",
+    "\u1d1b": "t", "\u1d0b": "k", "\u0274": "n",
+    "\u1d18": "p", "\u1d04": "c", "\u1d07": "e",
 }
 _BAR_LEET = {"0": "o", "1": "i", "3": "e", "4": "a",
              "5": "s", "7": "t", "8": "b", "@": "a", "$": "s"}
@@ -203,6 +214,53 @@ def _bar_key(value) -> str:
             continue
         kept.append(c)
     return "".join(kept).casefold().replace("i", "l")
+
+
+_AFFIX_SUFFIXES = ("usd", "eur", "gbp", "jpy", "ngn", "copy",
+                   "backup", "alt", "value")
+
+
+def _affix_base(canon: str) -> str:
+    """Canon key with a currency/copy/value affix stripped
+    (exec13c): open_usd / high_copy / password_value are the
+    exact field in costume, never a second truth."""
+    out = canon
+    for _ in range(3):
+        stripped = out.rstrip("0123456789")
+        if stripped != out and stripped:
+            out = stripped
+            continue
+        for suffix in _AFFIX_SUFFIXES:
+            if out.endswith(suffix) and len(out) > len(suffix):
+                out = out[:-len(suffix)]
+                break
+        else:
+            break
+    return out
+
+
+def _container_dissent(value, price_keys, _depth=0) -> bool:
+    """Container-wrapped dissent (exec13c): a list/tuple/set
+    wrapper, a deeper nest, or a generator naming a price
+    field beside the exact bar/row is ambiguous truth.  An
+    iterator cannot be inspected without consuming it, so it
+    is dissent outright; honest scalar lists (tags) stand."""
+    if _depth > 6:
+        return True
+    if isinstance(value, dict):
+        for key, item in list(dict.items(value))[:64]:
+            canon = _affix_base(_bar_key(key))
+            if canon in price_keys:
+                return True
+            if _container_dissent(item, price_keys, _depth + 1):
+                return True
+        return False
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_container_dissent(
+            item, price_keys, _depth + 1)
+            for item in list(value)[:64])
+    return hasattr(value, "__next__") and hasattr(
+        value, "__iter__")
 
 
 
@@ -559,16 +617,23 @@ class ExitStepper:
         # reads the exact extreme; partial/trail need one truth.
         # Honest pattern facts (sweep_index/session_*/pin_bar)
         # are scalars and never trip this.
+        _twins = []
+        _price_keys = ("open", "hlgh", "low", "close", "bld",
+                       "ask", "prlce", "last", "o", "h", "l", "c")
         for _k, _v in list(dict.items(bar))[:64]:
-            if isinstance(_v, dict):
-                if any(_bar_key(_nk) in (
-                        "open", "hlgh", "low", "close",
-                        "bld", "ask", "prlce", "last")
-                       for _nk in list(dict.keys(_v))[:64]):
-                    _respelled = True
-            elif _bar_key(_k) == "ohlc" and isinstance(
-                    _v, (list, tuple)):
+            _canon = _affix_base(_bar_key(_k))
+            if _container_dissent(_v, _price_keys) or (
+                    _canon in ("ohlc", "quote", "prlces")
+                    and isinstance(
+                        _v, (list, tuple, set, frozenset))):
                 _respelled = True
+            elif _canon in _price_keys and _k not in (
+                    "open", "high", "low", "close"):
+                # Affix/single-letter/synonym price twin
+                # (exec13c): high_usd / h / bid naming another
+                # market banked a partial on ambiguous truth;
+                # an agreeing twin (bid inside the bar) stands.
+                _twins.append((_canon, _v))
 
         def _field(name, pick=None):
             vals = [v for v in _fields.get(name, [])
@@ -581,6 +646,17 @@ class ExitStepper:
         h = _field("hlgh", max if d == -1 else None)
         l = _field("low", min if d == 1 else None)
         c = _field("close")
+        _exact = {"open": o, "o": o, "hlgh": h, "h": h,
+                  "low": l, "l": l, "close": c, "c": c}
+        for _canon, _v in _twins:
+            _num = _pos_fin(_v)
+            if _canon in _exact:
+                if _num is None or _exact[_canon] is None \
+                        or _num != _exact[_canon]:
+                    _respelled = True
+            elif _num is None or l is None or h is None \
+                    or not l <= _num <= h:
+                _respelled = True
         bar_ok = not _respelled and None not in (o, h, l, c) \
             and h >= l \
             and max(o, h, l, c) <= 1e7 \

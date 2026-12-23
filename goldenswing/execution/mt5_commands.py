@@ -2124,12 +2124,52 @@ class ExportAllError(Exception):
 def _plain_dt(dt):
     """Stored datetime fields as a plain datetime: a lying
     subclass's strftime/date must not stamp a different
-    window into the manifest than the one fetched."""
+    window into the manifest than the one fetched.
+
+    Exec13a evil/flipping tzinfo: utcoffset() raising crashed
+    the export instead of a named refusal, and an offset
+    flipping between validation and window arithmetic
+    stamped a window nobody fetched.  The offset is read
+    twice, must agree and be sane, and is pinned as a fixed
+    timezone; stored fields must match the claimed fields."""
     if dt is None:
         return None
-    return datetime(dt.year, dt.month, dt.day, dt.hour,
-                    dt.minute, dt.second, dt.microsecond,
-                    tzinfo=dt.tzinfo)
+    if not isinstance(dt, datetime):
+        raise ExportAllError(
+            "export datetime must be a tz-aware datetime")
+    _fields = ("year", "month", "day", "hour", "minute",
+               "second", "microsecond")
+    try:
+        _stored = tuple(
+            getattr(datetime, _f).__get__(dt) for _f in _fields)
+        _claimed = tuple(getattr(dt, _f) for _f in _fields)
+    except Exception as exc:  # unreadable dt
+        raise ExportAllError(
+            "export datetime fields unreadable — "
+            f"tz-aware datetime required ({type(exc).__name__})"
+        ) from exc
+    if _stored != _claimed:
+        raise ExportAllError(
+            "export datetime fields lie about the stored "
+            "instant — tz-aware plain datetime required")
+    if dt.tzinfo is None:
+        raise ExportAllError(
+            "export datetime must be tz-aware")
+    try:
+        _off1 = dt.utcoffset()
+        _off2 = dt.utcoffset()
+    except Exception as exc:  # evil tzinfo
+        raise ExportAllError(
+            "export datetime tzinfo utcoffset raised "
+            f"{type(exc).__name__} — tz-aware datetime "
+            "required") from exc
+    if _off1 is None or _off1 != _off2 \
+            or not -timedelta(hours=24) < _off1 \
+            < timedelta(hours=24):
+        raise ExportAllError(
+            "export datetime tzinfo offset is missing, "
+            "flipping or insane — tz-aware datetime required")
+    return datetime(*_stored, tzinfo=timezone(_off1))
 
 
 _HEADER_HOMOGLYPHS = str.maketrans({
@@ -2499,17 +2539,17 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
     # Degenerate args refuse before anything is written (the
     # /export_fx discipline): exact tz-aware window in band,
     # exact-int tick_days, no symlinked out/work/zip path.
+    # _plain_dt first (exec13a): validation reading
+    # dt.utcoffset()/dt.year directly crashed on evil
+    # tzinfo and judged a lying subclass's claimed year.
+    from_dt, to_dt, now = _plain_dt(from_dt), _plain_dt(to_dt), \
+        _plain_dt(now)
     for what, dt in (("from_dt", from_dt), ("to_dt", to_dt),
                      ("now", now)):
-        if dt is not None and (not isinstance(dt, datetime)
-                               or dt.tzinfo is None
-                               or dt.utcoffset() is None
-                               or not 1980 <= dt.year <= 2100):
+        if dt is not None and not 1980 <= dt.year <= 2100:
             raise ExportAllError(
                 f"export_all {what} must be a tz-aware datetime "
                 "in band")
-    from_dt, to_dt, now = _plain_dt(from_dt), _plain_dt(to_dt), \
-        _plain_dt(now)
     if from_dt is None or to_dt is None or to_dt <= from_dt:
         raise ExportAllError("export_all needs from_dt < to_dt")
     if type(tick_days) is not int \
@@ -3237,12 +3277,9 @@ def build_export_fx(feed, out_dir, *, months: int,
     first/last are the stream's min/max timestamps.
     """
     months, symbols = _export_fx_validate_args(months, symbols)
-    if now is not None and (not isinstance(now, datetime)
-                            or now.tzinfo is None
-                            or now.utcoffset() is None
-                            or not 1980 <= now.year <= 2100):
-        raise ExportAllError("export_fx now must be tz-aware")
     now = _plain_dt(now) or datetime.now(timezone.utc)
+    if not 1980 <= now.year <= 2100:
+        raise ExportAllError("export_fx now must be tz-aware")
     try:
         out_dir = _prepare_out_dir(Path(out_dir))
     except ValueError as exc:

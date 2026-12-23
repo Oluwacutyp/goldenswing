@@ -94,7 +94,15 @@ def _key_norm(key) -> str:
                   "\u0443": "y", "\u0456": "i", "\u0458": "j",
                   "\u0455": "s", "\u04bb": "h", "\u043c": "m",
                   "\u043d": "h", "\u0442": "t", "\u0432": "b",
-                  "\u043a": "k"}
+                  "\u043a": "k", "\u0585": "o", "\u1d21": "w",
+                  "\u0280": "r", "\u03c1": "p", "\u03c4": "t",
+                  "\u03ba": "k", "\u03b9": "i", "\u0131": "i",
+                  "\u043f": "n", "\u0433": "r", "\u0501": "d",
+                  "\u04c0": "l", "\u0578": "n", "\u0561": "a",
+                  "\u057d": "u", "\u0251": "a", "\u0261": "g",
+                  "\u1d0f": "o", "\u1d1b": "t", "\u1d0b": "k",
+                  "\u0274": "n", "\u1d18": "p", "\u1d04": "c",
+                  "\u1d07": "e", "\u03bf": "o", "\u03b1": "a"}
     leet = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "@": "a", "$": "s"}
     folded = []
@@ -125,11 +133,11 @@ def _is_secret_key(key) -> bool:
     # Honest facts (exec12c): session_*/pin_bar/sweep_index/
     # token_count are market/pattern facts, never secrets --
     # the old session/private/auth prefixes redacted them.
-    if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
+    if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer", "fencingtoken") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
         return False
     import re as _re_affix
     norm = _re_affix.sub(
-        r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|[0-9]+)$",
+        r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|value|[0-9]+)$",
         "", norm)
     return norm in _SECRET_KEY_NORMS or norm.endswith(
         ("token", "secret", "password", "passwd", "passphrase",
@@ -145,6 +153,39 @@ def _is_secret_key(key) -> bool:
             "recoverycode", "recoveryphrase"))
 
 
+_CONFUSABLE_TEXT = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u043a": "k", "\u0585": "o", "\u1d21": "w",
+    "\u0280": "r", "\u03c1": "p", "\u03c4": "t",
+    "\u03ba": "k", "\u03b9": "i", "\u0131": "i",
+    "\u043f": "n", "\u0433": "r", "\u0501": "d",
+    "\u03bf": "o", "\u03b1": "a",
+}
+
+
+def _fold_secret_text(text: str) -> str:
+    """Invisible/confusable label dress folded (exec13c):
+    pass\u202eword / password<tag>= / passw\u0585rd leaked
+    past the ASCII label regex."""
+    import unicodedata
+    kept = []
+    for i, c in enumerate(text):
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        if c in _CONFUSABLE_TEXT:
+            prev = text[i - 1] if i else ""
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            if (prev.isascii() and prev.isalpha()) or \
+                    (nxt.isascii() and nxt.isalpha()):
+                c = _CONFUSABLE_TEXT[c]
+        kept.append(c)
+    return "".join(kept)
+
+
 def _scrub_error(text: str, known_pw) -> str:
     """Error-reply secret scrub (exec10c): the JSON-quoted
     shape {"password": "..."} and compound keys
@@ -152,6 +193,22 @@ def _scrub_error(text: str, known_pw) -> str:
     import re as _re
     if isinstance(known_pw, str) and known_pw:
         text = text.replace(known_pw, "<redacted>")
+    text = _fold_secret_text(text)
+    # Phrase tail + parenthetical encoding dress (exec13c):
+    # "password (base32): ..." and multi-word tails leaked.
+    text = _re.sub(
+        r"(?i)\b(password|passwd|passphrase|pass[ _-]?code|"
+        r"secret(?:[ _-](?:phrase|key))?|seed[ _-]phrase|"
+        r"recovery[ _-]phrase|private[ _-](?:key|phrase)|"
+        r"mnemonic(?:[ _-]phrase)?|access[ _-]code|"
+        r"auth[ _-]code|credentials?|token|api[ _-]?key|"
+        r"otp[ _-]code|cvv|cvc|iban|card[ _-]number|"
+        r"sort[ _-]code|wallet[ _-]seed)"
+        r"\s*(?:\((?:base32|base64|rot13|reversed|hex|"
+        r"encoded)\)|\[(?:base32|base64|rot13|reversed|"
+        r"hex|encoded)\])?"
+        r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+",
+        r"\1 is <redacted>", text)
     text = _re.sub(
         r"(?i)\b(recovery[ _-]phrase|seed[ _-]phrase|"
         r"mnemonic(?:[ _-]phrase)?|otp[ _-]code|cvv|cvc|"
@@ -460,7 +517,12 @@ def _json_safe(value, _depth=0, _point=None):
             envelope["point"] = point
         return envelope
     if isinstance(value, (pd.Timestamp, datetime)):
-        return value.isoformat()
+        try:
+            # Evil tzinfo (exec13c): isoformat raising crashed
+            # the reply after an order executed.
+            return value.isoformat()
+        except Exception:  # noqa: BLE001 - junk stamp absent
+            return None
     if isinstance(value, dict):
         # Stored items (exec7a): a dict subclass whose items()
         # claimed clean facts over stored junk, or died
@@ -1212,10 +1274,17 @@ def main(first_line: str | None = None) -> int:
             # position nobody named; bare NaN is not JSON.
             def _pairs(pairs):
                 out = {}
+                seen = set()
                 for key, value in pairs:
-                    if key in out:
+                    # Respelled duplicate (exec13c):
+                    # {"method":..,"method\u200b":..} last-won
+                    # beside the exact envelope field.
+                    canon = _key_norm(key) \
+                        if isinstance(key, str) else key
+                    if key in out or canon in seen:
                         raise ValueError(
                             f"duplicate key {key!r}")
+                    seen.add(canon)
                     out[key] = value
                 return out
 

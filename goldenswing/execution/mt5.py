@@ -2999,6 +2999,12 @@ class MT5Executor(Executor):
             info = None     # RETURN only, never a raise pre-send
         mask = _exact_int(getattr(info, "filling_mode", None)) \
             if info else None
+        # Descriptor flipping (exec13a): a filling_mode
+        # answering IOC then FOK-only routed the send on a
+        # mask nobody confirmed.
+        if info is not None and _exact_int(
+                getattr(info, "filling_mode", None)) != mask:
+            mask = None
         mask = mask if mask is not None and 0 <= mask < _MAX_ID else 0
         modes: list[int] = []
         if mask & _FILLING_IOC_BIT:
@@ -3171,6 +3177,26 @@ class MT5Executor(Executor):
         # that leg entirely.  -1 is provably not demo (0).
         mode = _exact_int(getattr(info, "trade_mode", None))
         _login = _ticket_of(getattr(info, "login", None))
+        # Descriptor flipping (exec13a): trade_mode/login/
+        # money answering demo on the gate reads and real on
+        # the next booked clean.  Confirmation re-read of
+        # the identity/money claims must agree exactly.
+        if (_exact_int(getattr(info, "trade_mode", None))
+                != mode
+                or _ticket_of(getattr(info, "login", None))
+                != _login
+                or _stored_str(getattr(info, "currency", None))
+                != currency
+                or _stored_num(getattr(info, "balance", None))
+                != balance
+                or _stored_num(getattr(info, "equity", None))
+                != equity
+                or _stored_num(
+                    getattr(info, "margin_free", None))
+                != free_margin):
+            raise MT5Unavailable(
+                "account_info corrupt: identity/money claims "
+                "flip on re-read — ambiguous demo identity")
         # Terminal twin (exec10a): c0nnected beside connected
         # is ambiguous — not proven connected.
         _connected = getattr(term, "connected", False) is True \
@@ -3452,7 +3478,7 @@ class MT5Executor(Executor):
             return None if raw_id is None else -1
 
         _twin = _twin_fn(res, _fields)
-        return _NS(
+        _snap = _NS(
             retcode=None if _twin is not None
             else _retcode_fn(res),
             order=_snap_id("order"),
@@ -3463,6 +3489,23 @@ class MT5Executor(Executor):
             # Synonym/state claims (exec11a), read once with
             # the fill facts they may contradict.
             synonym=_synonym_fn(res))
+        # Descriptor flipping (exec13a): retcode/order/price
+        # answering DONE/5001 on the snapshot read and
+        # reject/0 on the next booked a clean TAKE.  A
+        # confirmation re-read must agree exactly, else the
+        # outcome is unknown — never booked either way.
+        _confirm = (
+            None if _twin is not None else _retcode_fn(res),
+            _snap_id("order"), _snap_id("deal"),
+            _strict_fn(getattr(res, "price", None)),
+            _strict_fn(getattr(res, "volume", None)),
+            _comment_fn(res))
+        if _confirm != (_snap.retcode, _snap.order,
+                        _snap.deal, _snap.price,
+                        _snap.volume, _snap.comment):
+            _snap.retcode = None
+            _snap.synonym = (True, True, True)
+        return _snap
 
     @staticmethod
     def _wire_snapshot(request,
@@ -4278,6 +4321,11 @@ class MT5Executor(Executor):
             info = None
         mode = _exact_int(getattr(info, "trade_mode", None)) \
             if info is not None else None
+        # Descriptor flipping (exec13a): trade_mode FULL on
+        # the gate read, disabled on the next.
+        if info is not None and _exact_int(
+                getattr(info, "trade_mode", None)) != mode:
+            mode = None
         codes = {0: "order.trade_disabled",
                  1: "order.long_only", 2: "order.short_only",
                  3: "order.close_only"}
@@ -4502,6 +4550,17 @@ class MT5Executor(Executor):
         _msc_ok = _msc_raw is None or (
             _msc is not None and tick_time is not None
             and abs(_msc - tick_time * 1000) <= 2000)
+        # Descriptor flipping (exec13a): bid answering sane
+        # on the judged read and foreign on the next priced
+        # the send.  Confirmation re-read must agree.
+        if tick is not None and (
+                _strict_num(getattr(tick, "bid", None)) != bid
+                or _strict_num(getattr(tick, "ask", None))
+                != ask
+                or _exact_int(getattr(tick, "time", None))
+                != tick_time):
+            tick = None
+            bid = ask = tick_time = None
         # Tick dissent (exec11a): last/volume/flags were never
         # read — a last price on another instrument's scale
         # beside a sane bid/ask, or junk volume/flags, priced

@@ -55,7 +55,9 @@ on peers.
 """
 from __future__ import annotations
 
+import base64
 import bisect
+import codecs
 import contextvars
 import functools
 import hashlib
@@ -921,6 +923,14 @@ _KEY_CONFUSABLES = {
     "\u0585": "o", "\u057d": "u", "\u0561": "a",
     "\u0433": "r", "\u0434": "d", "\u0437": "3",
     "\u043b": "n", "\u043f": "n", "\u0444": "o",
+    # Exec13b IPA/Cherokee/Cyrillic lookalikes the map
+    # missed (m\u0251gic / ma\u0261ic / \u13a0irection
+    # beside the exact identity placed).
+    "\u0251": "a", "\u0261": "g", "\uab70": "d",
+    "\u04bb": "h", "\u0501": "d", "\u0269": "i",
+    "\u2113": "l", "\u0282": "s", "\u0290": "z",
+    "\u0275": "o", "\u026d": "l", "\u0256": "d",
+    "\u028b": "v", "\u0254": "o", "\u0259": "e",
 }
 
 
@@ -962,6 +972,17 @@ _LEET_FOLD = {"0": "o", "1": "i", "3": "e", "4": "a",
 
 
 def _fold_field_name(value) -> str:
+    if type(value) is str and len(value) <= 128:
+        return _fold_field_name_cached(value)
+    return _fold_field_name_uncached(value)
+
+
+@functools.lru_cache(maxsize=8192)
+def _fold_field_name_cached(value: str) -> str:
+    return _fold_field_name_uncached(value)
+
+
+def _fold_field_name_uncached(value) -> str:
     """Field name folded for respelling detection (risk9b).
 
     Percent-encoding ("%65quity", "equity%00"), literal unicode
@@ -997,6 +1018,191 @@ def _fold_field_name(value) -> str:
         c for c in _norm_acct_key(text)
         if c not in "_-. \t\x00")
     return "".join(_LEET_FOLD.get(c, c) for c in folded)
+
+
+# Exec13b infix-affix / container / encoded dissent: an
+# x_direction_x segment twin, side=["sell"], a nested list
+# of wrappers, a duplicate-key JSON note and a descriptor
+# side claim all placed beside the exact judged identity
+# (round12 judged exact keys, scalar values, dict wrappers
+# and stored attrs only).
+_AFFIX_SEGMENTS = frozenset((
+    "x", "pre", "post", "my", "the", "a", "usd", "eur",
+    "gbp", "jpy", "xau", "xauusd", "gold", "copy", "backup",
+    "alt", "new", "old", "v2", "2"))
+
+
+def _key_segments(key) -> list:
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            key = bytes(key).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return []
+    if not isinstance(key, str):
+        return []
+    text = _norm_acct_key(key)
+    return [_fold_field_name(seg) for seg in
+            re.split(r"[^a-z0-9]+", text) if seg]
+
+
+@functools.lru_cache(maxsize=8192)
+def _canon_dissent_key(key, known):
+    """Canonical dissent-field name for a respelled key.
+
+    Exact, folded, segment-join (x_trade_mode_x), affix-
+    stripped (usd_symbol_usd) and short-infix
+    (xdirectionx) spellings name the same field.  Honest
+    descriptive families (session_*/pin_bar*) never
+    canonicalize onto a dissent field."""
+    if type(key) is str and key in known:
+        return key
+    if type(key) is str and key.startswith(
+            ("session_", "pin_bar")):
+        return None
+    foldmap = {_fold_field_name(k): k for k in known}
+    folded = _fold_field_name(key)
+    if folded in foldmap:
+        return foldmap[folded]
+    if not (isinstance(key, str)
+            and any(c in key for c in "_-. \t")):
+        for fold, name in foldmap.items():
+            if len(fold) >= 5 and fold in folded:
+                pre, _, post = folded.partition(fold)
+                if len(pre) <= 3 and len(post) <= 3:
+                    return name
+        return None
+    segs = _key_segments(key)
+    stripped = [s for s in segs
+                if s not in _AFFIX_SEGMENTS
+                and not s.isdigit()]
+    joined = "".join(stripped)
+    if joined in foldmap:
+        return foldmap[joined]
+    for fold, name in foldmap.items():
+        if len(fold) >= 5 and fold in folded:
+            pre, _, post = folded.partition(fold)
+            if len(pre) <= 3 and len(post) <= 3:
+                return name
+    return None
+
+
+_JUNK_CLAIM = object()
+
+
+def _claim_scalars(value, depth=0):
+    """Scalar claims inside a container value, bounded.
+
+    A generator/set/list dissent claim is judged by its
+    elements; an empty/exhausted generator or a flood is
+    one junk claim (unreadable), never clean agreement."""
+    if depth > 3:
+        return [_JUNK_CLAIM]
+    if isinstance(value, dict):
+        rows = list(dict.values(value))
+        return [scalar for row in rows[:64]
+                for scalar in _claim_scalars(row, depth + 1)] \
+            or [_JUNK_CLAIM]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        rows = list(value)
+        if len(rows) > 64:
+            return [_JUNK_CLAIM]
+        return [scalar for row in rows
+                for scalar in _claim_scalars(row, depth + 1)]
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > 64:
+                    return [_JUNK_CLAIM]
+        except Exception:  # noqa: BLE001 - unreadable claim
+            return [_JUNK_CLAIM]
+        if not rows:
+            return [_JUNK_CLAIM]
+        return [scalar for row in rows
+                for scalar in _claim_scalars(row, depth + 1)]
+    return [value]
+
+
+def _container_rows(value):
+    """Wrapper rows inside a container, bounded, or None."""
+    if isinstance(value, (list, tuple, set, frozenset)):
+        rows = list(value)
+        return rows if len(rows) <= 64 else None
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > 64:
+                    return None
+        except Exception:  # noqa: BLE001 - unreadable wrapper
+            return None
+        return rows or None
+    return None
+
+
+def _decoded_note_fields(value):
+    """Fields inside a JSON/encoded note, or None.
+
+    Duplicate-key JSON is ambiguous identity (the first
+    reader judged direction=1, the second -1): it returns
+    a junk marker field.  Rot13/base32/base64 dress of the
+    same JSON or key=value dissent decodes bounded."""
+    if not isinstance(value, str):
+        return None
+    text = str.__str__(value).strip()
+    if not text or len(text) > 4096:
+        return None
+    candidates = [text]
+    try:
+        candidates.append(codecs.decode(text, "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13 dress
+        pass
+    compact = re.sub(r"\s+", "", text)
+    for decoder in (base64.b32decode, base64.b64decode):
+        try:
+            raw = decoder(compact + "=" * (
+                -len(compact) % 8))
+            candidates.append(raw.decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S112 - not encoded dress
+            continue
+    merged = {}
+    for cand in candidates:
+        cand = cand.strip()
+        if cand.startswith(("{", "[")):
+            dup = []
+
+            def _pairs(pairs, dup=dup):
+                keys = [k for k, _v in pairs]
+                if len(keys) != len(set(keys)):
+                    dup.append(True)
+                return dict(pairs)
+
+            try:
+                parsed = json.loads(
+                    cand, object_pairs_hook=_pairs)
+            except Exception:  # noqa: BLE001,S112 - not JSON
+                continue
+            if dup:
+                return {"__duplicate_json__": True}
+            if isinstance(parsed, dict):
+                for _k, _v in parsed.items():
+                    if _k in merged and merged[_k] != _v:
+                        return {"__duplicate_json__": True}
+                    merged[_k] = _v
+                continue
+            if isinstance(parsed, list):
+                merged.setdefault("nested", parsed)
+                continue
+        match = re.fullmatch(
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)", cand)
+        if match:
+            merged.setdefault(
+                match.group(1), match.group(2))
+    return merged or None
 
 
 #: Vocabularies/helpers a callback must not rebind inside
@@ -1157,9 +1363,29 @@ def _twin_fold_match(key, canon) -> bool:
         if folded.endswith(suffix) \
                 and folded[:-len(suffix)] in canon:
             return True
-    return any(len(c) >= 4 and folded != c
-               and (folded.startswith(c)
-                    or folded.endswith(c))
+    if any(len(c) >= 4 and folded != c
+           and (folded.startswith(c)
+                or folded.endswith(c))
+           for c in canon):
+        return True
+    # Exec13b infix segment twin: x_direction_x /
+    # x_trade_mode_x / xdirectionx beside the exact row
+    # placed (start/end compound match never saw them).
+    if not (isinstance(key, str)
+            and any(c in key for c in "_-. \t")):
+        return any(len(c) >= 5 and c in folded
+                   and len(folded.partition(c)[0]) <= 3
+                   and len(folded.partition(c)[2]) <= 3
+                   for c in canon)
+    segs = _key_segments(key)
+    stripped = "".join(
+        s for s in segs if s not in _AFFIX_SEGMENTS
+        and not s.isdigit())
+    if stripped in canon and stripped != folded:
+        return True
+    return any(len(c) >= 5 and c in folded
+               and len(folded.partition(c)[0]) <= 3
+               and len(folded.partition(c)[2]) <= 3
                for c in canon)
 
 
@@ -1281,49 +1507,73 @@ def _respelled_twin_fields(obj, known, honest=None) -> list:
 def _direction_claim(value):
     """+1/-1 direction claim, 0 junk claim, None no claim
     (exec12b): plain-English side/action/bias words and
-    exact ints claim a direction; descriptive text does not."""
-    if type(value) is int:
-        return value if value in (1, -1) else 0
-    if isinstance(value, str):
-        word = "".join(
-            c for c in str.__str__(value).strip().casefold()
-            if c.isalnum())
-        if word in ("buy", "long", "bullish", "bull", "up",
-                    "buylimit", "buystop", "longonly"):
-            return 1
-        if word in ("sell", "short", "bearish", "bear",
-                    "down", "selllimit", "sellstop",
-                    "shortonly"):
-            return -1
-    return None
+    exact ints claim a direction; descriptive text does
+    not.  Exec13b: a container claim (side=["sell"]) is
+    judged by its elements; conflicting/junk elements are
+    a junk claim, never clean agreement."""
+    claims = []
+    for scalar in _claim_scalars(value):
+        if scalar is _JUNK_CLAIM:
+            return 0
+        if type(scalar) is int:
+            claims.append(
+                scalar if scalar in (1, -1) else 0)
+        elif isinstance(scalar, str):
+            word = "".join(
+                c for c in str.__str__(
+                    scalar).strip().casefold()
+                if c.isalnum())
+            if word in ("buy", "long", "bullish", "bull",
+                        "up", "buylimit", "buystop",
+                        "longonly"):
+                claims.append(1)
+            elif word in ("sell", "short", "bearish",
+                          "bear", "down", "selllimit",
+                          "sellstop", "shortonly"):
+                claims.append(-1)
+            elif isinstance(value, (list, tuple, set,
+                                    frozenset)) or hasattr(
+                    value, "__next__"):
+                return 0
+    if not claims:
+        return None
+    return claims[0] if len(set(claims)) == 1 else 0
 
 
 def _false_claim(value) -> bool:
-    return value is False or (type(value) is int
-                              and value == 0) or (
-        isinstance(value, str)
-        and str.__str__(value).strip().casefold()
-        in ("false", "no", "off", "0"))
+    return any(
+        scalar is False or (type(scalar) is int
+                            and scalar == 0) or (
+            isinstance(scalar, str)
+            and str.__str__(scalar).strip().casefold()
+            in ("false", "no", "off", "0"))
+        for scalar in _claim_scalars(value))
 
 
 def _true_claim(value) -> bool:
-    return value is True or (type(value) is int
-                             and value == 1) or (
-        isinstance(value, str)
-        and str.__str__(value).strip().casefold()
-        in ("true", "yes", "on", "1"))
+    return any(
+        scalar is True or (type(scalar) is int
+                           and scalar == 1) or (
+            isinstance(scalar, str)
+            and str.__str__(scalar).strip().casefold()
+            in ("true", "yes", "on", "1"))
+        for scalar in _claim_scalars(value))
 
 
 def _live_text_claim(value) -> bool:
-    if not isinstance(value, str):
-        return False
-    word = "".join(
-        c for c in str.__str__(value).strip().casefold()
-        if c.isalnum())
-    return word in (
-        "live", "real", "realmoney", "production", "prod",
-        "mainnet", "funded", "livetrading", "realaccount",
-        "liveaccount", "fundedaccount")
+    for scalar in _claim_scalars(value):
+        if not isinstance(scalar, str):
+            continue
+        word = "".join(
+            c for c in str.__str__(scalar).strip().casefold()
+            if c.isalnum())
+        if word in (
+                "live", "real", "realmoney", "production",
+                "prod", "mainnet", "funded", "livetrading",
+                "realaccount", "liveaccount",
+                "fundedaccount"):
+            return True
+    return False
 
 
 def _stored_fields(obj):
@@ -1336,6 +1586,85 @@ def _stored_fields(obj):
         return None
     return dict(dict.items(stored)) \
         if type(stored) is dict else None
+
+
+_IDENTITY_KEYS = (
+    "side", "action", "trade_side", "bias", "long_short",
+    "buy_sell", "session_direction", "direction", "kind",
+    "setup_type", "intent", "order_side", "position_side",
+    "entry_side", "eligible", "is_eligible", "can_execute",
+    "execution_allowed", "tradable", "tradeable", "valid",
+    "is_valid", "demo", "is_demo", "paper", "is_paper",
+    "simulated", "test_account", "approved", "allowed",
+    "enabled", "ready", "qualified", "gate_passed",
+    "connected", "feed_connected", "stale", "expired",
+    "warmup", "historical", "replay", "live", "is_live",
+    "real", "is_real", "funded", "is_funded", "production",
+    "mainnet", "is_stale", "blocked", "veto", "halted",
+    "paused", "disabled", "do_not_trade", "no_trade",
+    "skip", "watch_only", "observe_only", "monitor_only",
+    "shadow", "paper_only", "test_only", "dry_run",
+    "real_money", "live_account", "disconnected",
+    "offline", "error", "outcome", "state", "status",
+    "feed_status", "flags", "tags", "symbol", "instrument",
+    "pair", "ticker", "symbol_name", "instrument_name",
+    "magic", "magic_number", "magic_id", "ea_magic",
+    "expert_magic", "environment", "env", "account_env",
+    "account", "account_kind", "account_type", "stop_loss",
+    "sl", "take_profit", "tp", "nested", "signal",
+    "candidate", "order", "execution", "execution_intent",
+    "details", "meta", "wrapper", "payload", "data",
+    "result", "detail", "feed", "note", "message",
+    "warning", "__duplicate_json__")
+_FEED_KEYS = (
+    "connected", "is_connected", "open", "is_open",
+    "trading_allowed", "can_trade", "demo", "is_demo",
+    "market_open", "trading_enabled", "enabled",
+    "feed_connected", "market_status", "state", "status",
+    "feed_status", "error", "outcome", "symbol",
+    "symbol_name", "ticker", "instrument",
+    "instrument_name", "is_live", "live", "stale",
+    "is_stale", "halted", "paused", "disconnected",
+    "offline", "real_money", "live_account", "environment",
+    "env", "account_type", "nested", "detail", "details",
+    "wrapper", "payload", "data", "meta", "note",
+    "message", "warning", "closed", "flags", "tags")
+
+
+def _with_descriptor_fields(obj, fields, keys):
+    """Stored fields + class-descriptor dissent claims.
+
+    Exec13b: a descriptor side claim (class attr / property
+    flipping buy->sell after the gate) is identity beside
+    the stored row; stored-only reads placed it.  Each
+    descriptor is read twice; a flip is a junk claim."""
+    if obj is None or isinstance(obj, dict):
+        return fields
+    out = dict(fields)
+    for key in keys:
+        if key in out:
+            continue
+        declared = any(
+            key in vars(klass)
+            for klass in type(obj).__mro__
+            if not str(getattr(
+                klass, "__module__", "")).startswith(
+                    "goldenswing"))
+        if not declared:
+            continue
+        try:
+            first = getattr(obj, key)
+            second = getattr(obj, key)
+        except Exception:  # noqa: BLE001 - unreadable claim
+            out[key] = _JUNK_CLAIM
+            continue
+        if type(first) is not type(second) or (
+                type(first) in (str, int, float, bool)
+                and first != second):
+            out[key] = _JUNK_CLAIM
+        else:
+            out[key] = first
+    return out
 
 
 def _identity_dissent(fields, direction, symbol, magic,
@@ -1355,6 +1684,9 @@ def _identity_dissent(fields, direction, symbol, magic,
     for key, value in fields.items():
         if type(key) is not str or value is None:
             continue
+        key = _canon_dissent_key(key, _IDENTITY_KEYS) or key
+        if key == "__duplicate_json__":
+            return key
         if key in ("side", "action", "trade_side", "bias",
                    "long_short", "buy_sell",
                    "session_direction", "direction", "kind",
@@ -1402,32 +1734,58 @@ def _identity_dissent(fields, direction, symbol, magic,
                         "zero fill", "no execution",
                         "unfilled", "cancelled", "canceled"):
                 return key
+            if any(isinstance(v, str) and str.__str__(
+                    v).strip().casefold() in (
+                        "rejected", "refused", "declined",
+                        "denied", "failed", "blocked",
+                        "closed", "disconnected", "offline",
+                        "stale", "cancelled", "canceled")
+                    for v in _claim_scalars(value)):
+                return key
             sub = _stored_fields(value)
-            if sub is not None and _identity_dissent(
-                    sub, direction, symbol, magic, entry,
-                    invalidation, depth + 1):
+            if sub is not None and (
+                    any(_canon_dissent_key(k, _IDENTITY_KEYS)
+                        in ("error", "outcome", "state",
+                            "status", "feed_status")
+                        or str(k).strip().casefold() in (
+                            "refused", "rejected", "blocked",
+                            "declined", "denied", "failed")
+                        for k, v in sub.items()
+                        if v is not False)
+                    or _identity_dissent(
+                        sub, direction, symbol, magic,
+                        entry, invalidation, depth + 1)):
+                return key
+        elif key in ("note", "message", "warning"):
+            decoded = _decoded_note_fields(value)
+            if decoded is not None and _identity_dissent(
+                    decoded, direction, symbol, magic,
+                    entry, invalidation, depth + 1):
+                return key
+            if isinstance(value, str) and \
+                    _phrase_dissent_text(value):
                 return key
         elif key in ("flags", "tags"):
-            if isinstance(value, (list, tuple, set,
-                                  frozenset)) and any(
-                    isinstance(v, str) and str.__str__(
-                        v).strip().casefold() in (
+            if any(isinstance(v, str) and str.__str__(
+                    v).strip().casefold() in (
                         "rejected", "refused", "blocked",
                         "declined", "denied", "failed")
-                    for v in value):
+                    for v in _claim_scalars(value)):
                 return key
         elif key in ("symbol", "instrument", "pair",
                      "ticker", "symbol_name",
                      "instrument_name"):
-            if not isinstance(value, str) or "".join(
-                    c for c in str.__str__(value).upper()
+            if any(not isinstance(v, str) or "".join(
+                    c for c in str.__str__(v).upper()
                     if c.isalnum()) != "".join(
                         c for c in str(symbol or "").upper()
-                        if c.isalnum()):
+                        if c.isalnum())
+                    for v in _claim_scalars(value)):
                 return key
         elif key in ("magic", "magic_number", "magic_id",
                      "ea_magic", "expert_magic"):
-            if type(value) is not int or value != magic:
+            if any(type(v) is not int or v != magic
+                   for v in _claim_scalars(value)):
                 return key
         elif key in ("environment", "env", "account_env",
                      "account", "account_kind",
@@ -1438,6 +1796,14 @@ def _identity_dissent(fields, direction, symbol, magic,
             if sub is not None and _identity_dissent(
                     sub, direction, symbol, magic, entry,
                     invalidation, depth + 1):
+                return key
+            rows = _container_rows(value)
+            if rows is not None and any(
+                    _identity_dissent(
+                        _stored_fields(row) or {}, direction,
+                        symbol, magic, entry, invalidation,
+                        depth + 1)
+                    for row in rows):
                 return key
         elif key in ("stop_loss", "sl") \
                 and entry is not None \
@@ -1464,6 +1830,16 @@ def _identity_dissent(fields, direction, symbol, magic,
                     sub, direction, symbol, magic, entry,
                     invalidation, depth + 1):
                 return key
+            rows = _container_rows(value)
+            if rows is None and hasattr(value, "__next__"):
+                return key
+            if rows is not None and any(
+                    _identity_dissent(
+                        _stored_fields(row) or {}, direction,
+                        symbol, magic, entry, invalidation,
+                        depth + 1)
+                    for row in rows):
+                return key
     return None
 
 
@@ -1471,7 +1847,9 @@ def _candidate_dissent(sig, direction, symbol, magic,
                        entry, invalidation):
     fields = _stored_fields(sig)
     if fields is None:
-        return None
+        fields = {}
+    fields = _with_descriptor_fields(
+        sig, fields, _IDENTITY_KEYS)
     # The judged identity itself is not dissent.
     fields.pop("direction", None)
     return _identity_dissent(
@@ -1486,7 +1864,8 @@ def _feed_dissent(feed, symbol, tick_arrived=True):
     feed without the attrs makes no claim."""
     fields = _stored_fields(feed)
     if fields is None:
-        return None
+        fields = {}
+    fields = _with_descriptor_fields(feed, fields, _FEED_KEYS)
     if isinstance(feed, MT5Feed) and not tick_arrived:
         # Our own feed's connected=False before any tick is
         # the pre-connect startup state, judged by
@@ -1504,8 +1883,11 @@ def _feed_dissent_fields(fields, symbol, depth=0):
     if depth > 3 or not isinstance(fields, dict):
         return None
     for key, value in fields.items():
-        if value is None:
+        if value is None or type(key) is not str:
             continue
+        key = _canon_dissent_key(key, _FEED_KEYS) or key
+        if key == "__duplicate_json__":
+            return key
         if key in ("connected", "is_connected", "open",
                    "is_open", "trading_allowed", "can_trade",
                    "demo", "is_demo",
@@ -1529,11 +1911,18 @@ def _feed_dissent_fields(fields, symbol, depth=0):
                 return key
         elif key in ("symbol", "symbol_name", "ticker",
                      "instrument", "instrument_name"):
-            if isinstance(value, str) and "".join(
-                    c for c in str.__str__(value).upper()
+            if any(not isinstance(v, str) or "".join(
+                    c for c in str.__str__(v).upper()
                     if c.isalnum()) != "".join(
                         c for c in str(symbol or "").upper()
-                        if c.isalnum()):
+                        if c.isalnum())
+                    for v in _claim_scalars(value)):
+                return key
+        elif key in ("note", "message", "warning"):
+            decoded = _decoded_note_fields(value)
+            if decoded is not None and \
+                    _feed_dissent_fields(
+                        decoded, symbol, depth + 1):
                 return key
         elif key in ("is_live", "live", "stale",
                      # Order12b feed synonyms.
@@ -1551,13 +1940,26 @@ def _feed_dissent_fields(fields, symbol, depth=0):
             if sub is not None and _feed_dissent_fields(
                     sub, symbol, depth + 1):
                 return key
+            rows = _container_rows(value)
+            if rows is None and hasattr(value, "__next__"):
+                return key
+            if rows is not None and any(
+                    _feed_dissent_fields(
+                        _stored_fields(row) or {}, symbol,
+                        depth + 1)
+                    for row in rows):
+                return key
     return None
 
 
 def _tick_dissent(tick, symbol):
     if not isinstance(tick, dict):
         return None
-    fields = dict(dict.items(tick))
+    fields = {}
+    for key, value in dict.items(tick):
+        canon = _canon_dissent_key(key, _FEED_KEYS) \
+            if type(key) is str else None
+        fields[canon or key] = value
     for key in ("stale", "closed", "is_stale",
                 "disconnected", "offline", "halted"):
         if _true_claim(fields.get(key)):
@@ -1569,19 +1971,39 @@ def _tick_dissent(tick, symbol):
     for key in ("feed_status", "market_status", "error",
                 "outcome", "environment", "account_type"):
         value = fields.get(key)
-        if isinstance(value, str) and str.__str__(
-                value).strip().casefold() in (
+        if any(isinstance(v, str) and str.__str__(
+                v).strip().casefold() in (
                     "closed", "disconnected", "offline",
                     "stale", "rejected", "refused",
                     "live", "real", "production",
-                    "mainnet", "funded"):
+                    "mainnet", "funded")
+                for v in _claim_scalars(value)):
+            return key
+    for key in ("note", "message", "warning"):
+        decoded = _decoded_note_fields(fields.get(key))
+        if decoded is not None and _tick_dissent(
+                decoded, symbol):
+            return key
+    for key in ("nested", "detail", "details", "wrapper",
+                "payload", "data", "meta"):
+        value = fields.get(key)
+        sub = _stored_fields(value)
+        if sub is not None and _tick_dissent(sub, symbol):
+            return key
+        rows = _container_rows(value)
+        if rows is not None and any(
+                _tick_dissent(_stored_fields(row) or {},
+                              symbol)
+                for row in rows):
             return key
     value = fields.get("symbol")
-    if isinstance(value, str) and "".join(
-            c for c in str.__str__(value).upper()
-            if c.isalnum()) != "".join(
-                c for c in str(symbol or "").upper()
-                if c.isalnum()):
+    if value is not None and any(
+            not isinstance(v, str) or "".join(
+                c for c in str.__str__(v).upper()
+                if c.isalnum()) != "".join(
+                    c for c in str(symbol or "").upper()
+                    if c.isalnum())
+            for v in _claim_scalars(value)):
         return "symbol"
     return None
 
@@ -1651,6 +2073,26 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
     for key, value in fields.items():
         if value is None or key in _PHRASE_EXEMPT:
             continue
+        if type(key) is str:
+            key = _canon_dissent_key(key, (
+                *_HALT_CLAIM_FIELDS, *_CCY_CLAIM_FIELDS,
+                "trade_mode", "currency", "is_demo", "demo",
+                "paper", "is_paper", "simulated", "practice",
+                "sandbox", "live", "is_live", "real",
+                "is_real", "funded", "is_funded",
+                "production", "mainnet", "meta", "detail",
+                "details", "account", "wrapper", "data",
+                "result", "payload", "state", "info",
+                "context", "note", "message", "warning",
+                "environment", "env", "account_type",
+                "__duplicate_json__")) or key
+        if key == "__duplicate_json__":
+            return True
+        if key in ("note", "message", "warning"):
+            decoded = _decoded_note_fields(value)
+            if decoded is not None and \
+                    _acct_phrase_dissent(decoded, depth + 1):
+                return True
         if key in _HALT_CLAIM_FIELDS \
                 and _true_claim12(value):
             return True
@@ -1733,16 +2175,42 @@ def _acct_plain_dissent(fields) -> bool:
     for key, value in fields.items():
         if value is None:
             continue
+        if type(key) is str:
+            key = _canon_dissent_key(key, (
+                "environment", "env", "account_env",
+                "broker_env", "account_kind", "kind", "type",
+                "classification", "account_type", "funding",
+                "paper", "is_paper", "simulated",
+                "is_simulated", "virtual", "practice",
+                "sandbox", "test_account", "funded",
+                "is_funded", "mainnet", "production",
+                "is_production", "stop_out", "is_stop_out",
+                "real_money", "live_account", "leverage",
+                "margin_level", "account", "data", "result",
+                "state", "details", "payload", "wrapper",
+                "meta", "detail", "note", "message",
+                "warning", "__duplicate_json__")) or key
+        if key == "__duplicate_json__":
+            return True
+        if key in ("note", "message", "warning"):
+            decoded = _decoded_note_fields(value)
+            if decoded is not None and \
+                    _acct_plain_dissent(decoded):
+                return True
+            continue
         if key in ("environment", "env", "account_env",
                    "broker_env", "account_kind", "kind",
                    "type", "classification",
                    "account_type"):
-            if not (isinstance(value, str)
-                    and str.__str__(value).strip().casefold()
-                    in ("demo", "test", "trial", "paper",
-                        "simulated", "virtual", "practice",
-                        "sandbox")) \
-                    and not _mode_proven_demo(value):
+            scalars = _claim_scalars(value)
+            if not all(
+                    (isinstance(v, str)
+                     and str.__str__(v).strip().casefold()
+                     in ("demo", "test", "trial", "paper",
+                         "simulated", "virtual", "practice",
+                         "sandbox"))
+                    or _mode_proven_demo(v)
+                    for v in scalars):
                 return True
         elif key == "funding":
             if _live_text_claim(value) or (
@@ -1762,10 +2230,24 @@ def _acct_plain_dissent(fields) -> bool:
             if value is not False:
                 return True
         elif key == "leverage":
+            # Exec13b Decimal hair: 10000.000...1 floated
+            # to the cap and passed; exact dress judges.
+            if isinstance(value, Decimal) \
+                    and not value.is_finite():
+                return True
+            if isinstance(value, (Decimal, Fraction)) \
+                    and not 1 <= value <= 10000:
+                return True
             lev = _layer_num(value)
             if lev is None or not 1.0 <= lev <= 10000.0:
                 return True
         elif key == "margin_level":
+            if isinstance(value, Decimal) \
+                    and not value.is_finite():
+                return True
+            if isinstance(value, (Decimal, Fraction)) \
+                    and not 0 <= value <= 10 ** 7:
+                return True
             level = _layer_num(value)
             if level is None or not 0.0 <= level <= 1e7:
                 return True
@@ -1790,6 +2272,12 @@ def _acct_plain_dissent(fields) -> bool:
                     if flag in sub and sub[flag] is not None \
                             and sub[flag] is not False:
                         return True
+            rows = _container_rows(value)
+            if rows is not None and any(
+                    _acct_plain_dissent(
+                        _stored_fields(row) or {})
+                    for row in rows):
+                return True
     return False
 
 
@@ -1808,9 +2296,9 @@ _SECRET_PHRASE_RE = re.compile(
     # phrase alpha bravo" / "otp code 123456" leaked whole.
     r"otp[ _-]code|cvv|cvc|iban|card[ _-]number|"
     r"sort[ _-]code|wallet[ _-]seed)"
-    r"\s*(?:is|are|was|were|[:=])?\s+[^.;\n]+|"
+    r"\s*(?:is|are|was|were|[:=])?\s+(?:[^.;\n]|\.(?=[A-Za-z0-9]{4,}))+|"
     r"(?i:\b(password|pass[ _-]?code|credentials?)"
-    r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+)")
+    r"\s*(?:is|are|was|were|[:=])\s*(?:[^.;\n]|\.(?=[A-Za-z0-9]{4,}))+)")
 
 def _redact_secret_dress(text: str) -> str:
     """Secret dress the label/run patterns missed (exec11b):
@@ -1822,6 +2310,33 @@ def _redact_secret_dress(text: str) -> str:
     verbatim in the journal/mirror).  Identity facts (ticket,
     price, playbook) carry no digit+letter chunk sequence and
     stand."""
+    # Exec13b encoded dress: a rot13/base32/base64 token
+    # decoding to a credential label=value leaked whole.
+    def _encoded_secret(m):
+        token = m.group(0)
+        candidates = []
+        try:
+            candidates.append(codecs.decode(token, "rot_13"))
+        except Exception:  # noqa: BLE001,S110 - not rot13
+            pass
+        compact = token.rstrip("=")
+        for decoder in (base64.b32decode,
+                        base64.b64decode):
+            try:
+                candidates.append(decoder(
+                    compact + "=" * (-len(compact) % 8)
+                ).decode("utf-8", "strict"))
+            except Exception:  # noqa: BLE001,S112 - not encoded
+                continue
+        if any(re.search(
+                r"(?i)(password|passwd|secret|token|"
+                r"api[_-]?key|credential|private[_-]?key)"
+                r"\s*[:=]", cand) for cand in candidates):
+            return "<redacted>"
+        return token
+
+    text = re.sub(r"[A-Za-z0-9+/=_\-]{12,}",
+                  _encoded_secret, text)
     # Risk12b multiword plain phrase tail.
     text = _SECRET_PHRASE_RE.sub(
         r"\1 is <redacted>", text)
@@ -1887,7 +2402,8 @@ def _redact_secret_dress(text: str) -> str:
         r"private[_ \-]key|credentials?|tokens?|secrets?|"
         r"api[_\-]?key|auth|cookie|session|drowssap|"
         r"nekot|terces)(?:[_\-][A-Za-z0-9]+)*)"
-        r"(\s*(?:[:=]|\bis\b|\bare\b)\s*['\"]?)(\S+)",
+        r"(\s*(?:[:=]|\bis\b|\bare\b)\s*['\"]?)"
+        r"(\S+(?:\s+(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{4,})*)",
         _label11, text)
     text = re.sub(
         r"(?i)\b(otp|pin|seed|mnemonic|passphrase|"
@@ -1953,11 +2469,23 @@ def _safe_refusal_text(value, cap: int = 300) -> str:
         r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?:=\d{1,6})?\b",
         _protect, text)
     text = _redact_text(text)
+    # Exec13b honest-identifier overreach: 69/139 registry
+    # names (qm_m15_daily) are digit+letter runs and the
+    # final secret-run pass redacted them in refusal text.
+    # Exact registry / honest counter names stay shielded
+    # through that pass; generic identifiers do not.
+    _honest_ids = {spec.name for spec in PLAYBOOK_REGISTRY}
+    _honest_ids.update(("token_count", "fencing_token"))
+    _keep = {k: v for k, v in _protected.items()
+             if v.split("=")[0] in _honest_ids}
     for _key, _value in _protected.items():
-        text = text.replace(_key, _value)
+        if _key not in _keep:
+            text = text.replace(_key, _value)
     text = _SECRET_RUN_RE.sub(
         lambda m: "<redacted>" if len(m.group(0)) >= 12
         else m.group(0), text)
+    for _key, _value in _keep.items():
+        text = text.replace(_key, _value)
     text = re.sub(r"[✅⛔]\s*(?:NOT\s+)?TAKE\b",
                   "outcome", text, flags=re.IGNORECASE)
     text = text.replace("✅", "").replace("⛔", "")
@@ -33232,6 +33760,25 @@ class MT5Runner:
                     reason_code="path.risk_check")
 
         def _refusal_inner():
+            # Exec13b TOCTOU: feed/tick dissent injected in
+            # the account/book callback between judge and
+            # send placed on a seam nobody judged; re-prove
+            # at send (both passes).
+            _feed_bad = _feed_dissent(
+                getattr(self, "feed", None),
+                getattr(self.cfg, "symbol", None),
+                tick_arrived=bool(
+                    getattr(self, "_last_tick", None))) \
+                or _tick_dissent(
+                    getattr(self, "_last_tick", None),
+                    getattr(self.cfg, "symbol", None))
+            if _feed_bad is not None:
+                return OrderResult(
+                    False,
+                    message="feed/tick dissent field "
+                            f"{_feed_bad} at broker send "
+                            "— refused",
+                    reason_code="path.feed_dissent")
             if getattr(self.cfg, "paused", None) is not False or \
                     getattr(self, "_regime_pause", None) is not None \
                     or _respelled_stop_attr(
@@ -33935,7 +34482,10 @@ class MT5Runner:
                         if _r_px is _missing:
                             _r_px = getattr(
                                 _row, "price", _missing)
-                        _r_fields = _stored_fields(_row) or {}
+                        _r_fields = _with_descriptor_fields(
+                            _row,
+                            _stored_fields(_row) or {},
+                            _IDENTITY_KEYS)
                         _r_fields.pop("direction", None)
                         # Order12c: a row carrying direction +
                         # entry but NO sl attribute (or only a
@@ -35302,7 +35852,9 @@ class MT5Runner:
                 # Exec12b: a resting row dissenting from its
                 # own direction in plain English / a wrapper
                 # is a corrupt book, never a clean non-twin.
-                _w_fields = _stored_fields(_w) or {}
+                _w_fields = _with_descriptor_fields(
+                    _w, _stored_fields(_w) or {},
+                    _IDENTITY_KEYS)
                 _w_fields.pop("direction", None)
                 if _w_dir is None or _w_level is None or (
                         _identity_dissent(

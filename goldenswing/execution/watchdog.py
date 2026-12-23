@@ -494,12 +494,83 @@ class FeedWatchdog:
         p = _creatable(_path_or_none(self.cfg.heartbeat_path))
         if p is None or _under_symlinked_ancestor(p):
             return
+        # Fd-pinned publish (exec13c): the direct
+        # mkstemp(dir=parent)+os.replace(tmp, p) path let a
+        # parent swapped for a symlink between the ancestor
+        # check and the replace publish the heartbeat into
+        # the link target.  Walk the parent by dir_fd with
+        # O_NOFOLLOW, create the tmp in that pinned dir, and
+        # renameat inside it.  (Resurrection behaviour is
+        # untouched; this is publish hygiene only.)
+        if os.name == "posix" and hasattr(os, "O_NOFOLLOW"):
+            dir_fd = None
+            tmp_name = None
+            try:
+                absolute = p if p.is_absolute() \
+                    else Path.cwd() / p
+                dir_fd = os.open(
+                    "/", os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0))
+                for part in absolute.parent.parts[1:]:
+                    try:
+                        nxt = os.open(
+                            part, os.O_RDONLY
+                            | getattr(os, "O_DIRECTORY", 0)
+                            | os.O_NOFOLLOW, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        os.mkdir(part, 0o755, dir_fd=dir_fd)
+                        nxt = os.open(
+                            part, os.O_RDONLY
+                            | getattr(os, "O_DIRECTORY", 0)
+                            | os.O_NOFOLLOW, dir_fd=dir_fd)
+                    os.close(dir_fd)
+                    dir_fd = nxt
+                for _attempt in range(64):
+                    tmp_name = (
+                        safe_tmp_prefix(p.name)
+                        + os.urandom(6).hex() + ".tmp")
+                    try:
+                        fd = os.open(
+                            tmp_name,
+                            os.O_WRONLY | os.O_CREAT
+                            | os.O_EXCL | os.O_NOFOLLOW,
+                            0o644, dir_fd=dir_fd)
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    return
+                try:
+                    data = memoryview(datetime.now(
+                        timezone.utc).isoformat().encode())
+                    while data:
+                        written = os.write(fd, data)
+                        if written <= 0:
+                            raise OSError("short heartbeat write")
+                        data = data[written:]
+                finally:
+                    os.close(fd)
+                os.replace(tmp_name, p.name,
+                           src_dir_fd=dir_fd,
+                           dst_dir_fd=dir_fd)
+                tmp_name = None
+            except OSError:
+                pass
+            finally:
+                if tmp_name is not None and dir_fd is not None:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                if dir_fd is not None:
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
+            return
         tmp = None
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            # Unique tmp (a pid-only name collides across
-            # threads and a reserved stem makes the tmp itself
-            # a device); cleaned on any failure.
             fd, tmp = tempfile.mkstemp(
                 prefix=safe_tmp_prefix(p.name), suffix=".tmp",
                 dir=str(p.parent))

@@ -24,6 +24,8 @@ GS_MT5_PASSWORD / GS_MT5_SERVER, plus the Phase-7 alert env
 """
 from __future__ import annotations
 
+import base64
+import codecs
 import functools
 import json
 import logging
@@ -88,6 +90,15 @@ _CONFUSABLES = {
     "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    # Exec13b IPA/Cherokee lookalikes.
+    "\u0251": "a", "\u0261": "g", "\uab70": "d",
+    "\u04bb": "h", "\u0501": "d", "\u0269": "i",
+    "\u2113": "l", "\u0282": "s", "\u0290": "z",
+    "\u0275": "o", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03c1": "p",
+    "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    "\u03c9": "w", "\u03b2": "b", "\u03b3": "y",
+    "\u03bb": "l", "\u0585": "o", "\u0561": "a",
 }
 
 
@@ -160,6 +171,148 @@ def _fold_field(raw) -> str:
     return out
 
 
+# Exec13b container/encoded dissent helpers (mt5_runner
+# shape): side=["sell"], nested=[{...}], duplicate-key
+# JSON notes and infix key twins placed/emitted beside
+# the exact signal/result identity.
+_JUNK_CLAIM = object()
+_AFFIX_SEGMENTS = frozenset((
+    "x", "pre", "post", "my", "the", "a", "usd", "eur",
+    "gbp", "jpy", "xau", "xauusd", "gold", "copy",
+    "backup", "alt", "new", "old", "v2", "2"))
+
+
+def _claim_scalars(value, depth=0):
+    if depth > 3:
+        return [_JUNK_CLAIM]
+    if isinstance(value, dict):
+        rows = list(dict.values(value))
+        return [s for row in rows[:64]
+                for s in _claim_scalars(row, depth + 1)] \
+            or [_JUNK_CLAIM]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        rows = list(value)
+        if len(rows) > 64:
+            return [_JUNK_CLAIM]
+        return [s for row in rows
+                for s in _claim_scalars(row, depth + 1)]
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > 64:
+                    return [_JUNK_CLAIM]
+        except Exception:  # noqa: BLE001 - unreadable
+            return [_JUNK_CLAIM]
+        if not rows:
+            return [_JUNK_CLAIM]
+        return [s for row in rows
+                for s in _claim_scalars(row, depth + 1)]
+    return [value]
+
+
+def _container_rows(value):
+    if isinstance(value, (list, tuple, set, frozenset)):
+        rows = list(value)
+        return rows if len(rows) <= 64 else None
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > 64:
+                    return None
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        return rows or None
+    return None
+
+
+def _decoded_note_fields(value):
+    if not isinstance(value, str):
+        return None
+    text = str.__str__(value).strip()
+    if not text or len(text) > 4096:
+        return None
+    candidates = [text]
+    try:
+        candidates.append(codecs.decode(text, "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13
+        pass
+    compact = re.sub(r"\s+", "", text)
+    for decoder in (base64.b32decode, base64.b64decode):
+        try:
+            candidates.append(decoder(
+                compact + "=" * (-len(compact) % 8)
+            ).decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+    merged = {}
+    for cand in candidates:
+        cand = cand.strip()
+        if cand.startswith(("{", "[")):
+            dup = []
+
+            def _pairs(pairs, dup=dup):
+                keys = [k for k, _v in pairs]
+                if len(keys) != len(set(keys)):
+                    dup.append(True)
+                return dict(pairs)
+
+            try:
+                parsed = json.loads(
+                    cand, object_pairs_hook=_pairs)
+            except Exception:  # noqa: BLE001,S112 - not JSON
+                continue
+            if dup:
+                return {"__duplicate_json__": True}
+            if isinstance(parsed, dict):
+                for _k, _v in parsed.items():
+                    if _k in merged and merged[_k] != _v:
+                        return {"__duplicate_json__": True}
+                    merged[_k] = _v
+                continue
+            if isinstance(parsed, list):
+                merged.setdefault("nested", parsed)
+                continue
+        match = re.fullmatch(
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)", cand)
+        if match:
+            merged.setdefault(
+                match.group(1), match.group(2))
+    return merged or None
+
+
+@functools.lru_cache(maxsize=8192)
+def _canon_dissent_key(key, known):
+    if type(key) is str and key in known:
+        return key
+    if type(key) is str and key.startswith(
+            ("session_", "pin_bar")):
+        return None
+    foldmap = {_fold_field(k): k for k in known}
+    folded = _fold_field(key)
+    if folded in foldmap:
+        return foldmap[folded]
+    segs = [_fold_field(seg) for seg in re.split(
+        r"[^a-z0-9]+", _canon_word(key)
+        if isinstance(key, str) else "") if seg]
+    stripped = "".join(
+        s for s in segs if s not in _AFFIX_SEGMENTS
+        and not s.isdigit())
+    if stripped in foldmap:
+        return foldmap[stripped]
+    for fold, name in foldmap.items():
+        if len(fold) >= 5 and fold in folded:
+            pre, _, post = folded.partition(fold)
+            if len(pre) <= 3 and len(post) <= 3:
+                return name
+    return None
+
+
 def _twin_fields(obj, known) -> list:
     folds = {_fold_field(k) for k in known}
     keys = []
@@ -178,9 +331,18 @@ def _twin_fields(obj, known) -> list:
     # junk attrs; scan all, a flood is unreadable identity.
     if len(keys) > 10000:
         return ["__flood__"]
-    return [k for k in keys
-            if not (type(k) is str and k in known)
-            and _fold_field(k) in folds]
+    out = []
+    for k in keys:
+        if type(k) is str and (
+                k in known
+                or k.startswith(("session_", "pin_bar"))
+                or k in ("sweep_index", "planned_targets",
+                         "token_count", "fencing_token")):
+            continue
+        if _fold_field(k) in folds or \
+                _canon_dissent_key(k, tuple(known)):
+            out.append(k)
+    return out
 
 
 _BIDI_CONTROLS = frozenset(
@@ -1010,34 +1172,90 @@ def _plain_dissent(obj, direction) -> bool:
     except Exception:  # noqa: BLE001 - no stored fields
         return False
     if type(stored) is not dict:
-        return False
-    return _plain_dissent_fields(
-        dict(dict.items(stored)), direction, 0)
+        stored = {}
+    fields = dict(dict.items(stored))
+    # Exec13b descriptor dissent beside the stored row.
+    for key in ("side", "action", "bias", "eligible",
+                "can_execute", "valid", "stale", "blocked",
+                "environment", "status", "note"):
+        if key in fields:
+            continue
+        if not any(key in vars(klass)
+                   for klass in type(obj).__mro__
+                   if not str(getattr(
+                       klass, "__module__", "")).startswith(
+                           "goldenswing")):
+            continue
+        try:
+            first = getattr(obj, key)
+            second = getattr(obj, key)
+        except Exception:  # noqa: BLE001 - unreadable
+            return True
+        if type(first) is not type(second) or (
+                type(first) in (str, int, float, bool)
+                and first != second):
+            return True
+        fields[key] = first
+    return _plain_dissent_fields(fields, direction, 0)
 
 
 def _plain_dissent_fields(fields, direction, depth) -> bool:
     if depth > 3 or not isinstance(fields, dict):
         return False
+    _known = (
+        "side", "action", "trade_side", "bias",
+        "long_short", "buy_sell", "session_direction",
+        "direction", "eligible", "is_eligible",
+        "can_execute", "execution_allowed", "tradable",
+        "tradeable", "valid", "is_valid", "ok", "placed",
+        "success", "executed", "submitted", "approved",
+        "allowed", "enabled", "ready", "qualified",
+        "gate_passed", "connected", "feed_connected",
+        "demo", "is_demo", "is_filled", "filled", "stale",
+        "expired", "warmup", "historical", "replay",
+        "is_stale", "blocked", "veto", "halted", "paused",
+        "disabled", "do_not_trade", "no_trade", "skip",
+        "watch_only", "observe_only", "monitor_only",
+        "shadow", "paper_only", "test_only", "dry_run",
+        "disconnected", "offline", "is_live", "live",
+        "real_money", "note", "message", "warning",
+        "status", "state", "outcome", "error", "reason",
+        "feed_status", "environment", "env",
+        "account_type", "error_code", "return_code",
+        "broker_code", "filled_volume", "executed_volume",
+        "flags", "tags", "nested", "signal", "candidate",
+        "order", "execution", "execution_intent",
+        "details", "meta", "wrapper", "payload", "detail",
+        "data", "result", "account", "feed",
+        "__duplicate_json__")
     for key, value in fields.items():
         if type(key) is not str or value is None:
             continue
+        key = _canon_dissent_key(key, _known) or key
+        if key == "__duplicate_json__":
+            return True
         if key in ("side", "action", "trade_side", "bias",
                    "long_short", "buy_sell",
                    "session_direction") or (
                 key == "direction" and depth > 0):
-            claim = None
-            if type(value) is int and value in (1, -1):
-                claim = value
-            elif isinstance(value, str):
-                word = "".join(
-                    c for c in str.__str__(value).casefold()
-                    if c.isalnum())
-                if word in ("buy", "long", "bullish", "up"):
-                    claim = 1
-                elif word in ("sell", "short", "bearish",
-                              "down"):
-                    claim = -1
-            if claim is not None and claim != direction:
+            claims = []
+            for scalar in _claim_scalars(value):
+                if scalar is _JUNK_CLAIM:
+                    return True
+                if type(scalar) is int:
+                    claims.append(scalar)
+                elif isinstance(scalar, str):
+                    word = "".join(
+                        c for c in str.__str__(
+                            scalar).casefold()
+                        if c.isalnum())
+                    if word in ("buy", "long", "bullish",
+                                "up"):
+                        claims.append(1)
+                    elif word in ("sell", "short",
+                                  "bearish", "down"):
+                        claims.append(-1)
+            if any(c != direction for c in claims):
                 return True
         elif key in ("eligible", "is_eligible",
                      "can_execute", "execution_allowed",
@@ -1049,12 +1267,15 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                      "ready", "qualified", "gate_passed",
                      "connected", "feed_connected", "demo",
                      "is_demo"):
-            if value is False:
+            if any(v is False
+                   for v in _claim_scalars(value)):
                 return True
         elif key in ("is_filled", "filled"):
             # Dispatch record only: a candidate honestly
             # is not filled yet.
-            if value is False and direction == 0:
+            if direction == 0 and any(
+                    v is False
+                    for v in _claim_scalars(value)):
                 return True
         elif key in ("stale", "expired", "warmup",
                      "historical", "replay",
@@ -1067,15 +1288,36 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                      "paper_only", "test_only", "dry_run",
                      "disconnected", "offline", "is_live",
                      "live", "real_money"):
-            if value is True:
+            if any(v is True
+                   for v in _claim_scalars(value)):
                 return True
         elif key in ("note", "message", "warning"):
             # Risk12b phrase dissent beside the identity.
             if _phrase_dissent_text(value):
                 return True
+            decoded = _decoded_note_fields(value)
+            if decoded is not None and \
+                    _plain_dissent_fields(
+                        decoded, direction, depth + 1):
+                return True
         elif key in ("status", "state", "outcome",
                      "error", "reason", "feed_status"):
             if _phrase_dissent_text(value):
+                return True
+            if any(isinstance(v, str) and str.__str__(
+                    v).strip().casefold() in (
+                        "refused", "rejected", "declined",
+                        "failed", "blocked", "denied",
+                        "closed", "disconnected", "offline",
+                        "stale", "cancelled", "canceled")
+                    for v in _claim_scalars(value)):
+                return True
+            if isinstance(value, dict) and any(
+                    str(k).strip().casefold() in (
+                        "refused", "rejected", "blocked",
+                        "declined", "denied", "failed")
+                    and v is not False
+                    for k, v in dict.items(value)):
                 return True
             if not isinstance(value, str):
                 sub = None
@@ -1102,10 +1344,11 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                         "unfilled", "cancelled", "canceled"):
                 return True
         elif key in ("environment", "env", "account_type"):
-            if isinstance(value, str) and str.__str__(
-                    value).strip().casefold() in (
+            if any(isinstance(v, str) and str.__str__(
+                    v).strip().casefold() in (
                         "live", "real", "production", "prod",
-                        "mainnet", "funded", "real money"):
+                        "mainnet", "funded", "real money")
+                    for v in _claim_scalars(value)):
                 return True
         elif key in ("error_code", "return_code",
                      "broker_code"):
@@ -1123,13 +1366,11 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
             # dropped unread.
             if _acct_phrase_dissent({key: value}):
                 return True
-            if isinstance(value, (list, tuple, set,
-                                  frozenset)) and any(
-                    isinstance(v, str) and str.__str__(
-                        v).strip().casefold() in (
+            if any(isinstance(v, str) and str.__str__(
+                    v).strip().casefold() in (
                         "rejected", "refused", "blocked",
                         "declined", "denied", "failed")
-                    for v in value):
+                    for v in _claim_scalars(value)):
                 return True
         elif key in ("nested", "signal", "candidate",
                      "order", "execution",
@@ -1153,6 +1394,27 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                 if _plain_dissent_fields(
                         sub, direction, depth + 1):
                     return True
+            rows = _container_rows(value)
+            if rows is None and hasattr(value, "__next__"):
+                return True
+            if rows is not None:
+                for row in rows:
+                    if isinstance(row, dict):
+                        sub = dict(dict.items(row))
+                    else:
+                        try:
+                            raw = object.__getattribute__(
+                                row, "__dict__")
+                        except Exception:  # noqa: BLE001
+                            raw = None
+                        sub = dict(dict.items(raw)) \
+                            if type(raw) is dict else None
+                    if sub is not None and (
+                            sub.get("handled") is False
+                            or _plain_dissent_fields(
+                                sub, direction,
+                                depth + 1)):
+                        return True
     return False
 
 

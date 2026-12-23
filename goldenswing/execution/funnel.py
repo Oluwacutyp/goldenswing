@@ -55,8 +55,10 @@ the funnel on and off over the same drive).
 from __future__ import annotations
 
 import base64 as _base64
+import codecs as _codecs
 import functools
 import html as _html
+import json as _json
 import math
 import re
 import unicodedata
@@ -168,7 +170,8 @@ _SMALLCAPS = str.maketrans({
     "ʰ": "h", "ⁱ": "i", "ʲ": "j", "ᵏ": "k", "ˡ": "l",
     "ᵐ": "m", "ⁿ": "n", "ᵒ": "o", "ᵖ": "p", "ʳ": "r",
     "ˢ": "s", "ᵗ": "t", "ᵘ": "u", "ᵛ": "v", "ʷ": "w",
-    "ˣ": "x", "ʸ": "y", "ᶻ": "z"})
+    "ˣ": "x", "ʸ": "y", "ᶻ": "z", "ꭰ": "d", "ɩ": "i",
+    "ℓ": "l", "ʂ": "s", "ʐ": "z", "ɵ": "o"})
 
 
 def _decode_encoded_word(p):
@@ -1093,6 +1096,69 @@ def terminal_decision(decision: dict | None) -> dict | None:
 #: verdict blocks (execution.execution, verdict.verdict,
 #: judgment.judgment) hid the refusal one level down and
 #: minted ordered beside the fill.
+def _decoded_note_fields(value):
+    """JSON/encoded note fields (exec13b): a duplicate-key
+    JSON note beside a fill minted ordered; rot13/base32
+    dress of the same dissent decodes bounded."""
+    if not isinstance(value, str):
+        return None
+    text = str.__str__(value).strip()
+    if not text or len(text) > 4096:
+        return None
+    if not (text.startswith(("{", "["))
+            or "=" in text
+            or re.fullmatch(
+                r"[A-Z2-7]{16,}={0,6}", text)):
+        return None
+    candidates = [text]
+    try:
+        candidates.append(_codecs.decode(text, "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13
+        pass
+    compact = re.sub(r"\s+", "", text)
+    for decoder in (_base64.b32decode, _base64.b64decode):
+        try:
+            candidates.append(decoder(
+                compact + "=" * (-len(compact) % 8)
+            ).decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+    merged = {}
+    for cand in candidates:
+        cand = cand.strip()
+        if cand.startswith(("{", "[")):
+            dup = []
+
+            def _pairs(pairs, dup=dup):
+                keys = [k for k, _v in pairs]
+                if len(keys) != len(set(keys)):
+                    dup.append(True)
+                return dict(pairs)
+
+            try:
+                parsed = _json.loads(
+                    cand, object_pairs_hook=_pairs)
+            except Exception:  # noqa: BLE001,S112 - not JSON
+                continue
+            if dup:
+                return {"__duplicate_json__": True}
+            if isinstance(parsed, dict):
+                for _k, _v in parsed.items():
+                    if _k in merged and merged[_k] != _v:
+                        return {"__duplicate_json__": True}
+                    merged[_k] = _v
+                continue
+            if isinstance(parsed, list):
+                merged.setdefault("nested", parsed)
+                continue
+        match = re.fullmatch(
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)", cand)
+        if match:
+            merged.setdefault(
+                match.group(1), match.group(2))
+    return merged or None
+
+
 def _dissent_keys(*names):
     return frozenset(_fold_key(name) for name in names)
 
@@ -1207,8 +1273,19 @@ def _dissent_key_uncached(key):
     folded = _fold_key(key)
     if not folded:
         return None
+    # Exec13b infix affix twin: x_status_x beside a fill
+    # minted ordered (affix stripping only saw the ends).
+    _segs = [_fold_key(seg) for seg in re.split(
+        r"[^A-Za-z0-9]+", str.__str__(key))
+        if seg] if isinstance(key, str) else []
+    _stripped = "".join(
+        seg for seg in _segs if seg not in (
+            "x", "pre", "post", "my", "the", "a", "usd",
+            "eur", "gbp", "jpy", "xau", "xauusd", "gold",
+            "copy", "backup", "alt", "new", "old")
+        and not seg.isdigit())
     for cand in (folded, folded[::-1],
-                 _strip_affixes(folded)):
+                 _strip_affixes(folded), _stripped):
         if cand in _DISSENT_FALSE_KEYS:
             return "false"
         if cand in _DISSENT_TRUE_KEYS:
@@ -1318,7 +1395,11 @@ def _is_dissent_label(value) -> bool:
         # alternatives naming an abstain they rejected) is
         # not a label dissent (census12b live qm_m5 record).
         return any(
-            _is_dissent_label(item)
+            # Exec13b dict-key label: {"refused": True}
+            # beside a fill minted ordered (values only
+            # were scanned); a denied key stands.
+            (_is_dissent_label(key) and item is not False)
+            or _is_dissent_label(item)
             for key, item in _snap(value).items()
             if _dissent_key(key) != "prose"
             and _fold_key(key) not in _DISCUSS_FOLDS)
@@ -1376,6 +1457,15 @@ def _refusal_beside_fill(dec: dict) -> bool:
                         return True
                     if _phrase_dissent(key) \
                             and not _dissent_scalar(value)[0]:
+                        return True
+                if isinstance(value, str):
+                    _decoded = _decoded_note_fields(value)
+                    if _decoded is not None and scan(
+                            _decoded, depth + 1,
+                            discuss=discuss):
+                        return True
+                    if _decoded is not None and \
+                            "__duplicate_json__" in _decoded:
                         return True
                 if kind == "prose" and isinstance(
                         value, str):

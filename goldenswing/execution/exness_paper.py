@@ -84,6 +84,11 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
     # Exec5: NaN leverage / negative entry / negative oz
     # minted NaN/negative margin that compared as affordable.
     def _pos(v):
+        # Exact Decimal is a producer number shape (exec13c,
+        # the manager _fin precedent): Decimal margin read
+        # unaffordable while Decimal geometry booked.
+        if type(v) is Decimal:
+            return float(v) if v.is_finite() and v > 0 else None
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return None
         # Underlying stored value (size6b): a lying __float__
@@ -99,7 +104,9 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
     # read as unlimited.  Only stored +inf (or None, the
     # documented unlimited shape) is unlimited.
     _stored_lev = float.__float__(leverage) \
-        if isinstance(leverage, float) else leverage
+        if isinstance(leverage, float) else \
+        float(leverage) if type(leverage) is Decimal \
+        and leverage.is_finite() else leverage
     if leverage is None or _stored_lev == float("inf"):
         lev = None
     else:
@@ -197,7 +204,10 @@ class ExnessPaperExecutor(PaperExecutor):
                 if isinstance(leverage, float) \
                 else float(int.__int__(leverage)) \
                 if isinstance(leverage, int) \
-                and not isinstance(leverage, bool) else leverage
+                and not isinstance(leverage, bool) \
+                else float(leverage) \
+                if type(leverage) is Decimal \
+                and leverage.is_finite() else leverage
         except OverflowError:
             _lev = float("nan")  # huge leverage: unmeasurable
         if _lev is None or (isinstance(_lev, float)

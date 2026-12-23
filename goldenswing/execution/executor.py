@@ -252,6 +252,24 @@ _CONFUSE = {
     "\u2c9a": "n", "\u2ca6": "t", "\u2ca7": "t",
     "\u2ca4": "s", "\u2ca5": "s", "\u2c9d": "u",
     "\u2cbb": "w", "\u1d57": "t", "\u1d4f": "k",
+    # Exec13a: Armenian / Cherokee / accented-Latin / extra
+    # Cyrillic+Greek lookalikes (v<armenian-oh>lume, st<cherokee-
+    # go>te, st<a-umlaut>te) folded onto nothing and booked
+    # clean beside the canonical field.
+    "\u0585": "o", "\u0561": "a", "\u057d": "u",
+    "\u0580": "r", "\u057f": "t", "\u0576": "n",
+    "\u0574": "m", "\u0570": "h", "\u0581": "c",
+    "\u0578": "n", "\u0582": "u", "\u0586": "g",
+    "\u0565": "e", "\u0567": "e", "\u0562": "b",
+    "\u13aa": "a", "\u13a0": "a", "\u13df": "c",
+    "\u13f4": "b", "\u13ac": "d", "\u13ac".lower(): "d",
+    "\u00f8": "o", "\u0111": "d", "\u0142": "l",
+    "\u00e6": "ae", "\u0153": "oe", "\u00fe": "p",
+    "\u00f0": "d", "\u04bb": "h", "\u04d9": "a",
+    "\u04e9": "o", "\u04af": "y", "\u0493": "r",
+    "\u03b6": "z", "\u03b4": "d", "\u03bb": "a",
+    "\u03b3": "y", "\u03c8": "y", "\u03c6": "o",
+    "\u03b8": "o",
     "\u1d50": "m", "\u1d3a": "n", "\u1d3c": "o",
     "\u1d3e": "p", "\u1d3f": "r", "\u1d58": "u",
     "\u1d65": "v", "\u02b3": "r", "\u02e3": "x"}
@@ -267,8 +285,8 @@ def _fold_field_name(text, _confuse=MappingProxyType(
     canonical field they twin."""
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", "ignore")
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", "ignore")
     if not isinstance(text, str):
         return ""
     text = str.__str__(text)
@@ -288,6 +306,10 @@ def _fold_field_name(text, _confuse=MappingProxyType(
             break
         text = decoded
     text = _ud.normalize("NFKC", text).casefold()
+    # Exec13a: accented letters (a-umlaut, e-acute, combining
+    # acute) decompose and the mark drops, so an accented
+    # twin folds onto the canonical field it respells.
+    text = _ud.normalize("NFD", text)
     return "".join(
         _confuse.get(c, c) for c in text
         if c.isalnum() and _ud.category(c)
@@ -478,7 +500,7 @@ _SYNONYM_VOCAB = (
     frozenset(_SYNONYM_POS_WORDS))
 
 
-def _phrase_claims(text, _stored=_stored_str):
+def _phrase_claims(text, _stored=_stored_str, _depth=0):
     """(negative, positive) plain-English execution claims in
     broker wording (exec12a, order12a): compound/camel/
     underscore/reversed dress ("rejected_by_broker",
@@ -489,8 +511,8 @@ def _phrase_claims(text, _stored=_stored_str):
     contractions expanded) before judging; caller strips its
     own retry narration first where that applies."""
     import re as _re
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", "ignore")
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", "ignore")
     msg = _stored(text)
     if not msg:
         return False, False
@@ -505,6 +527,13 @@ def _phrase_claims(text, _stored=_stored_str):
         r"; resent once with (?:minimal comment 'gs'|"
         r"conservative deviation 20)",
         " ", msg, flags=_re.IGNORECASE)
+    _orig = msg
+    # Exec13a: a setup identity ending in _rejection
+    # (auction_value_rejection, a registry name) is a name,
+    # not broker dissent; order_/broker_ rejection stands.
+    msg = _re.sub(
+        r"(?i)\b(?!order_|broker_|fill_|execution_|trade_)"
+        r"[a-z]+(?:_[a-z]+)*_rejection(?:_[a-z]+)*\b", " ", msg)
     msg = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", msg)
     msg = _re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", msg)
     msg = msg.lower().replace("\u2019", "'")
@@ -576,6 +605,104 @@ def _phrase_claims(text, _stored=_stored_str):
         r"order (?:submitted|queued)|now (?:resting|working)|"
         r"position live)\b",
         msg) is not None
+    # Exec13a duplicate-key JSON dress: {"retcode":10006,
+    # "retcode":10009} / {"ok":false,"ok":true} booked clean —
+    # a JSON reader keeps the last key, the dissent key is
+    # still a claim.  Every key:value pair judges.
+    for _k, _v in _re.findall(
+            r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*'
+            r'(true|false|null|-?\d+(?:\.\d+)?|"[^"]*")',
+            msg):
+        _key = _k.replace("_", "")
+        _val = _v.strip('"')
+        if _key in ("retcode", "errorcode", "returncode",
+                    "brokercode", "responsecode", "statuscode"):
+            try:
+                _code = int(float(_val))
+            except ValueError:
+                continue
+            if _code in (10008, 10009, 10010):
+                positive = True
+            elif 10004 <= _code <= 10046:
+                negative = True
+        elif _key in ("ok", "executed", "filled", "success",
+                      "isdemo", "demo"):
+            if _val == "false":
+                negative = True
+            elif _val == "true":
+                positive = True
+        elif _key in ("rejected", "cancelled", "canceled",
+                      "failed", "expired", "isreal", "islive"):
+            if _val == "true":
+                negative = True
+        elif _key in ("ticket", "deal", "order"):
+            try:
+                _fact = float(_val)
+            except ValueError:
+                continue
+            if _fact == 0:
+                negative = True
+            elif _fact > 0:
+                positive = True
+        elif _key in ("state", "status", "outcome", "result"):
+            if _val in ("rejected", "cancelled", "canceled",
+                        "failed", "expired", "denied", "refused"):
+                negative = True
+            elif _val in ("filled", "executed", "done",
+                          "placed", "success", "opened"):
+                positive = True
+    # Exec13a encoded dress: rot13/base32/base64/hex of a
+    # dissent word/phrase under an innocent detail booked
+    # clean.  Bounded whole-token decode, depth-capped so
+    # rot13-of-rot13 cannot loop; gibberish abstains.
+    if _depth == 0 and len(msg) <= 512:
+        for _tok in _re.findall(r"[A-Za-z0-9+/=_-]{4,}", _orig):
+            _decoded = []
+            try:
+                import codecs as _codecs
+                _decoded.append(
+                    _codecs.decode(_tok, "rot_13"))
+            except Exception:  # noqa: BLE001,S110 - not rot13
+                pass
+            try:
+                import base64 as _b64
+                _pad = _tok + "=" * (-len(_tok) % 8)
+                _decoded.append(
+                    _b64.b32decode(_pad, casefold=True).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110 - not base32
+                pass
+            try:
+                import base64 as _b64
+                _pad = _tok + "=" * (-len(_tok) % 4)
+                _decoded.append(
+                    _b64.urlsafe_b64decode(_pad).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110 - not base64
+                pass
+            try:
+                if len(_tok) % 2 == 0 and _re.fullmatch(
+                        r"[0-9a-fA-F]+", _tok):
+                    _decoded.append(
+                        bytes.fromhex(_tok).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110 - not hex
+                pass
+            for _text in _decoded:
+                if not _text or not all(
+                        c.isprintable() for c in _text):
+                    continue
+                _word = _re.sub(
+                    r"[^a-z]", "", _text.lower())
+                if _word in ("rejected", "cancelled",
+                             "canceled", "failed", "expired",
+                             "denied", "refused", "unfilled"):
+                    negative = True
+                elif _word in ("filled", "executed", "done",
+                               "placed", "success", "opened"):
+                    positive = True
+                else:
+                    _n2, _p2 = _phrase_claims(
+                        _text, _depth=1)
+                    negative = negative or _n2
+                    positive = positive or _p2
     return negative, positive
 
 
@@ -1000,7 +1127,7 @@ def _synonym_claims(obj, context="result",
                     junk = True
             else:
                 junk = True
-        elif isinstance(value, str):
+        elif isinstance(value, (str, bytes, bytearray)):
             word = fold_fn(value)
             if word in neg_words:
                 negative = True
@@ -1023,6 +1150,68 @@ def _synonym_claims(obj, context="result",
                     junk = True
         else:
             junk = True
+
+    # Exec13a affix/currency twins: state_usd / usd_state /
+    # state_v2 / my_state / is_demo_usd / retcode_usd beside
+    # DONE booked clean — the folded name never matched the
+    # claim table.  Strip currency/affix dress and judge the
+    # core claim; a currency-dressed canonical fact at zero
+    # (volume_usd=0, deal_xau=0) is dissent, not an extra.
+    _affixes = ("usd", "eur", "gbp", "jpy", "chf", "aud",
+                "cad", "nzd", "cny", "xau", "xag", "final")
+
+    def _affix_core(name):
+        core = name
+        changed = True
+        while changed and len(core) > 3:
+            changed = False
+            for _aff in _affixes:
+                if core.endswith(_aff) \
+                        and len(core) > len(_aff) + 2:
+                    core = core[:-len(_aff)]
+                    changed = True
+                if core.startswith(_aff) \
+                        and len(core) > len(_aff) + 2:
+                    core = core[len(_aff):]
+                    changed = True
+            if core.startswith("my") and len(core) > 4:
+                core = core[2:]
+                changed = True
+            if core.endswith("i") and len(core) > 5:
+                # state_1 folds leet 1->i: statei is the
+                # affix-dressed state claim.
+                core = core[:-1]
+                changed = True
+            _stripped = core.rstrip("0123456789")
+            if _stripped != core and len(_stripped) >= 3:
+                core = _stripped[:-1] \
+                    if _stripped.endswith("v") \
+                    and len(_stripped) > 3 else _stripped
+                changed = True
+        return core
+
+    def _retcode_claim(value):
+        """Bare retcode dissent (exec13a): detail=10006 /
+        [10006] / "10006" beside DONE (and 10009 beside a
+        refusal) booked clean — only dict-shaped code claims
+        judged.  Exact trade-server band only."""
+        nonlocal negative, positive
+        code = None
+        if type(value) is int:
+            code = value
+        elif isinstance(value, (str, bytes, bytearray)):
+            _text = bytes(value).decode("utf-8", "ignore") \
+                if isinstance(value, (bytes, bytearray)) \
+                else str.__str__(value)
+            if _text.strip().isdigit():
+                code = int(_text.strip())
+        if code is None or not 10004 <= code <= 10046:
+            return False
+        if code in (10008, 10009, 10010):
+            positive = True
+        else:
+            negative = True
+        return True
 
     _claim_names = fields | demo_fields \
         | live_fields | account_type_fields \
@@ -1066,7 +1255,17 @@ def _synonym_claims(obj, context="result",
                 if callable(v):
                     continue
                 name = fold_fn(k)
-                if name in _claim_names or \
+                _core = _affix_core(name)
+                if _core != name and _core in (
+                        "volume", "price", "deal", "order",
+                        "ticket", "bid", "ask", "retcode") \
+                        and (v is None or v is False
+                             or _retcode_claim(v)
+                             or (num_fn(v) == 0)):
+                    negative = True
+                elif _core != name and _core in _claim_names:
+                    judge(_core, v)
+                elif name in _claim_names or \
                         name == "trademode":
                     judge(name, v)
                 elif name in neg_words and v is True:
@@ -1074,10 +1273,17 @@ def _synonym_claims(obj, context="result",
                 elif name in pos_words and v is True:
                     positive = True
                 elif name in detail_fields and \
-                        isinstance(v, (str, bytes)):
-                    _neg, _pos = phrase_fn(v)
-                    negative = negative or _neg
-                    positive = positive or _pos
+                        isinstance(v, (str, bytes, bytearray)):
+                    if not _retcode_claim(v):
+                        _word = fold_fn(v)
+                        if _word in neg_words:
+                            negative = True
+                        elif _word in pos_words:
+                            positive = True
+                        else:
+                            _neg, _pos = phrase_fn(v)
+                            negative = negative or _neg
+                            positive = positive or _pos
                 elif name.startswith("session") \
                         or compound_bool(name, v):
                     continue
@@ -1089,7 +1295,9 @@ def _synonym_claims(obj, context="result",
                 if _budget[0] <= 0:
                     junk = True
                     return
-                if isinstance(v, (str, bytes)):
+                if isinstance(v, (str, bytes, bytearray)):
+                    if _retcode_claim(v):
+                        continue
                     word = fold_fn(v)
                     if word in neg_words:
                         negative = True
@@ -1099,6 +1307,8 @@ def _synonym_claims(obj, context="result",
                         _neg, _pos = phrase_fn(v)
                         negative = negative or _neg
                         positive = positive or _pos
+                elif type(v) is int and _retcode_claim(v):
+                    continue
                 else:
                     walk(v, depth + 1)
         elif isinstance(value, (set, frozenset)):
@@ -1107,7 +1317,9 @@ def _synonym_claims(obj, context="result",
                 if _budget[0] <= 0:
                     junk = True
                     return
-                if isinstance(v, (str, bytes)):
+                if isinstance(v, (str, bytes, bytearray)):
+                    if _retcode_claim(v):
+                        continue
                     word = fold_fn(v)
                     if word in neg_words:
                         negative = True
@@ -1117,6 +1329,8 @@ def _synonym_claims(obj, context="result",
                         _neg, _pos = phrase_fn(v)
                         negative = negative or _neg
                         positive = positive or _pos
+                elif type(v) is int and _retcode_claim(v):
+                    continue
                 else:
                     walk(v, depth + 1)
         elif hasattr(value, "__next__") and \
@@ -1126,12 +1340,14 @@ def _synonym_claims(obj, context="result",
             # cannot be proven absent without consuming a
             # one-shot stream nobody owns.
             junk = True
-        elif isinstance(value, bytes):
-            _neg, _pos = phrase_fn(value)
-            negative = negative or _neg
-            positive = positive or _pos
-        elif value is None or isinstance(
-                value, (bool, int, float, str)):
+        elif isinstance(value, (bytes, bytearray)):
+            if not _retcode_claim(value):
+                _neg, _pos = phrase_fn(value)
+                negative = negative or _neg
+                positive = positive or _pos
+        elif (type(value) is int and _retcode_claim(value)) \
+                or value is None or isinstance(
+                    value, (bool, int, float, str)):
             return
         else:
             # Nested object (order12a): __dict__, __slots__
@@ -1181,6 +1397,35 @@ def _synonym_claims(obj, context="result",
         if callable(value):
             continue
         name = fold_fn(key)
+        # Respelled ticket/symbol twin (exec13a): tick<armenian-
+        # e>t=9999 beside DONE is not a result canonical field
+        # the twin scan names, and booked clean.
+        if _ktext != name and name in ("ticket", "symbol"):
+            junk = True
+            continue
+        _core = _affix_core(name)
+        if _core != name and _core in (
+                "volume", "price", "deal", "order", "ticket",
+                "bid", "ask", "retcode"):
+            # Currency-dressed canonical twin: zero/mismatched
+            # fact dissents; a matching notional abstains.
+            if _retcode_claim(value) or value is None \
+                    or value is False or num_fn(value) == 0:
+                negative = True
+                continue
+            if _core in ("ticket", "order", "deal"):
+                _canon = None
+                for _k, _v in items:
+                    if isinstance(_k, (str, bytes)) and \
+                            fold_fn(_k) in ("ticket", "order",
+                                            "deal"):
+                        _canon = num_fn(_v)
+                if _canon is not None \
+                        and num_fn(value) != _canon:
+                    junk = True
+                    continue
+        if _core != name and _core in _claim_names:
+            name = _core
         if name in flag_fields and context != "result":
             # Canonical flag at its own seam (account
             # trade_allowed, symbol visible): its gate names
@@ -1189,10 +1434,17 @@ def _synonym_claims(obj, context="result",
         if name in _claim_names:
             judge(name, value)
         elif name in detail_fields and isinstance(
-                value, (str, bytes)):
-            _neg, _pos = phrase_fn(value)
-            negative = negative or _neg
-            positive = positive or _pos
+                value, (str, bytes, bytearray)):
+            if not _retcode_claim(value):
+                _word = fold_fn(value)
+                if _word in neg_words:
+                    negative = True
+                elif _word in pos_words:
+                    positive = True
+                else:
+                    _neg, _pos = phrase_fn(value)
+                    negative = negative or _neg
+                    positive = positive or _pos
         elif name in canonical_skip or \
                 name.startswith("session") or name in (
                     "sweepindex", "plannedtargets", "pinbar",
@@ -1217,7 +1469,8 @@ def _synonym_claims(obj, context="result",
                                   frozenset)):
                 walk(value, 1)
             continue
-        elif compound_bool(name, value):
+        elif compound_bool(name, value) \
+                or _retcode_claim(value):
             continue
         else:
             walk(value, 1)
@@ -1498,7 +1751,7 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
 
     text = _re.sub(
         r"(?i)\b(?:fencing[ _-]?token|token[ _-]?count)"
-        r"\s+\d+\b", _hold_counter_early, text)
+        r"\s*[:=]?\s*\d+\b", _hold_counter_early, text)
 
     def _sub4(m):
         if m.group("prefix"):
@@ -1537,7 +1790,7 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
 
     text = _re.sub(
         r"(?i)\b(?:fencing[ _-]?token|token[ _-]?count)"
-        r"\s+\d+\b", _hold_counter, text)
+        r"\s*[:=]?\s*\d+\b", _hold_counter, text)
     _secret_val = (r"(?:[^\s,;]*\d[^\s,;]*"
                    r"|[A-Za-z][A-Za-z0-9_-]{9,})")
     text = _re.sub(
@@ -1558,7 +1811,33 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
         r"\1<redacted>", text)
 
     def _encoded_secret(m):
+        # Exec13a: rot13 / base32 dress of a secret assignment
+        # leaked readable beside the base64/hex leg.
         token = m.group(0)
+        _candidates = []
+        try:
+            import codecs as _codecs
+            _candidates.append(_codecs.decode(token, "rot_13"))
+        except Exception:  # noqa: BLE001,S110 - not rot13
+            pass
+        try:
+            import base64 as _b64x
+            _pad = token + "=" * (-len(token) % 8)
+            _candidates.append(
+                _b64x.b32decode(_pad, casefold=True)
+                .decode("utf-8"))
+            _candidates.append(
+                _b64x.b32hexdecode(_pad, casefold=True)
+                .decode("utf-8"))
+        except Exception:  # noqa: BLE001,S110 - not base32
+            pass
+        for _cand in _candidates:
+            if _re.search(
+                    r"(?i)(password|passwd|pwd|token|secret|"
+                    r"api[_-]?key|auth|passcode|seed|recovery|"
+                    r"credential|private[_-]?key|login|account)"
+                    r"\s*[:=]", _cand):
+                return "<redacted>"
         try:
             if _re.fullmatch(r"[0-9a-fA-F]+", token) \
                     and len(token) % 2 == 0:
@@ -1586,6 +1865,20 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
             lambda m: _held[int(m.group(1))]
             if int(m.group(1)) < len(_held) else m.group(0),
             text)
+    # Exec13a split-secret tail: "password=<first half>
+    # <second half>" redacted the first token and left the
+    # digit-bearing tail standing.  A secret-shaped token
+    # directly after a redaction is part of the secret;
+    # ordinary wording ("extra", "tail") stands.
+    for _ in range(4):
+        _tailed = _re.sub(
+            r"(<redacted>)(\s+)"
+            r"(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
+            r"[A-Za-z0-9]{4,}\b",
+            r"\1\2<redacted>", text)
+        if _tailed == text:
+            break
+        text = _tailed
     return text
 
 
@@ -2038,6 +2331,23 @@ def _validate_order_request(request) -> OrderResult | None:
                                f"{_er} — refused",
                 reason_code="order.invalid_price")
         _atr = _num(_raw["atr"])
+        # Exact ATR floors (exec13a): a Decimal stop/target a
+        # hair inside 0.30/1.00 ATR rounded onto the floor in
+        # float64 and sent.
+        _atr_x = _exact_fields.get("atr")
+        if _atr_x and _eff_x is not None \
+                and _sl_x is not None:
+            _stop_x = (_eff_x - _sl_x) * direction
+            _ahead_x2 = ([_tp_x] if _tp_x is not None
+                         else []) + [_exact(x) for x in targets]
+            if _stop_x * 10 < 3 * _atr_x or any(
+                    _tx is not None
+                    and (_tx - _eff_x) * direction < _atr_x
+                    for _tx in _ahead_x2):
+                return OrderResult(
+                    False, message="stop/target inside ATR "
+                                   "floor (exact reading)",
+                    reason_code="order.invalid_stops")
         if _atr and (_atr > 0.5 * _eff or _atr < _floor):
             return OrderResult(
                 False, message=f"atr {_atr} is foreign-scale "
@@ -2458,6 +2768,30 @@ def normalize_order_result(
         _reason_raw = getattr(res, "reason_code", None)
         _bid_raw = getattr(res, "bid", None)
         _ask_raw = getattr(res, "ask", None)
+        # Descriptor flipping (exec13a): ok/ticket/retcode
+        # answering DONE on the judged read and dissent on
+        # the next booked clean.  Confirmation re-read of
+        # every canonical claim; any flip is unknown.
+        _confirm = (
+            getattr(res, "ok", None),
+            getattr(res, "ticket", None),
+            getattr(res, "price", 0.0),
+            getattr(res, "volume", 0.0),
+            _stored_fn(getattr(res, "message", "")),
+            getattr(res, "retcode", None),
+            getattr(res, "reason_code", None),
+            getattr(res, "bid", None),
+            getattr(res, "ask", None))
+        _first = (ok, _ticket_raw, _price_raw, _volume_raw,
+                  message, _retcode_raw, _reason_raw,
+                  _bid_raw, _ask_raw)
+        if any(type(_a) is not type(_b) or _a != _b
+               for _a, _b in zip(_first, _confirm)):
+            return OrderResult(
+                False,
+                message="executor result claims flip on "
+                        "re-read — outcome unknown, reconcile",
+                reason_code="order.unknown_broker")
     except Exception:  # noqa: BLE001 - unreadable result shape
         # Order9a: KeyboardInterrupt in a result property is an
         # interrupt, not an unreadable reply to book past.
