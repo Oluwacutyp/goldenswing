@@ -30,6 +30,7 @@ Relationship kinds:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -50,6 +51,54 @@ from .timeframe import STRUCTURES, TimeframeState, state_claim_ok
 KINDS = ("alignment", "pullback", "conflict", "reversal_attempt",
          "sweep_confirmation", "sequence", "range_test",
          "stale_or_missing")
+
+# Plain-phrase dissent (reader13c): the typed kind and its
+# plain words are one claim — a stale_or_missing whose
+# description says "aligned, both uptrend", or an alignment
+# whose text claims a genuine conflict, mints the reading
+# the kind refused.  Strong claim phrases only, negation
+# ("no disagreement", "not a conflict") is not a claim, and
+# a reversal naming its deeper-pullback alternative is the
+# generated honest phrasing.
+_PHRASE_CLAIMS = (
+    ("alignment", re.compile(
+        r"\b(?:aligned|alignment|agrees with|in agreement"
+        r"|both (?:uptrend|downtrend|ranging))\b")),
+    ("conflict", re.compile(
+        r"\b(?:genuine conflict|timeframes? (?:conflict"
+        r"|disagree)|in conflict)\b")),
+    ("stale_or_missing", re.compile(
+        r"\b(?:stale/missing|no relationship is claimed"
+        r"|absent read)\b")),
+    ("reversal_attempt", re.compile(r"\breversal attempt\b")),
+    ("sweep_confirmation", re.compile(
+        r"\b(?:sweep confirmation|confirmed sweep)\b")),
+    ("range_test", re.compile(r"\btesting the range\b")),
+    ("pullback", re.compile(r"\bpullback\b")),
+)
+_PHRASE_ALLOWED = {("reversal_attempt", "pullback")}
+
+
+def _phrase_claims(text: str) -> set:
+    low = " " + text.casefold() + " "
+    claims = set()
+    for kind, pat in _PHRASE_CLAIMS:
+        for m in pat.finditer(low):
+            before = low[max(0, m.start() - 24):m.start()]
+            if re.search(r"\b(?:no|not|never|n't)\s+"
+                         r"(?:\w+\s+){0,2}$", before):
+                continue
+            claims.add(kind)
+    return claims
+
+
+def _phrase_dissent(kind: str, *texts: str) -> bool:
+    claims = set()
+    for t in texts:
+        claims |= _phrase_claims(t)
+    return any(c != kind and (kind, c) not in _PHRASE_ALLOWED
+               for c in claims)
+
 
 
 @dataclass(frozen=True)
@@ -95,6 +144,11 @@ class Relationship:
         if self.kind != "stale_or_missing" and conf == 0:
             raise ValueError(
                 "named relationship confidence must be > 0")
+        if _phrase_dissent(self.kind, self.description,
+                           self.evidence):
+            raise ValueError(
+                "relationship plain phrase dissents from "
+                f"its kind {self.kind!r}")
         object.__setattr__(self, "confidence", conf)
         object.__setattr__(self, "timestamp", to_utc(self.timestamp))
         if self.expiry is not None:
@@ -169,6 +223,16 @@ class RelationshipExplanation:
             raise ValueError(
                 "explanation plain_language must be bounded text")
         self.plain_language = plain
+        kinds = {r.kind for r in self.relationships}
+        claims = _phrase_claims(plain)
+        if claims and not claims <= kinds and not (
+                not kinds and claims <= {"stale_or_missing"}) \
+                and not (
+                kinds == {"reversal_attempt"}
+                and claims <= {"reversal_attempt", "pullback"}):
+            raise ValueError(
+                "explanation plain_language dissents from "
+                "its relationships")
 
     def as_dict(self) -> dict:
         # Forged relationships/plain_language are refused by

@@ -240,6 +240,14 @@ _SECRET_SEP = (r"(?:\s*(?:::|=>)\s*|\s*[:=;|>]\s*|\uff1a\s*"
                r"|\s+for\s+(?:the\s+|my\s+|your\s+|this\s+)?"
                r"[A-Za-z0-9_-]+\s+(?:is|was)\s+"
                r"|\s+--\s+"
+               # Possessive/affix/plain phrases (reader13c):
+               # "the token's value is <v>", "token-value:",
+               # "password hint is <v>", "secret answer:",
+               # "token (the real one) is <v>" leaked plainly.
+               r"|\s*['\u2019]s\s+value\s*(?:is|was|[:=])\s*"
+               r"|\s*[-_]value\s*[:=]\s*"
+               r"|\s+(?:hint|answer)\s*(?:is|was|[:=])\s*"
+               r"|\s*\([^)]{1,32}\)\s+(?:is|was)\s+"
                r"|\s+[-\u2013\u2014]\s+|\s*->\s*)")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
@@ -321,6 +329,46 @@ _SMALL_CAPS = str.maketrans({
     "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
 
 
+# Honest market/account fields whose names merely contain a
+# credential stem (reader13c): "token_count=987654",
+# "fencing_token: 42", "session_high=3910" were redacted as
+# credentials.  Only a numeric/bool/short-enum value is
+# sheltered — a credential-shaped value under the honest
+# name is still a credential.
+_HONEST_FIELD_RE = re.compile(
+    r"(?i)\b(?:session_(?:open|high|low|close|volume|count"
+    r"|index)|token_count(?:_total)?|fencing_token|pin_bar\w*"
+    r"|sweep_index|planned_targets|margin_\w+"
+    r"|currency(?:_pair)?|stop_loss|take_profit"
+    r"|password_length|cookie_count|secret_question"
+    r"|auth_method)\s*[:=]\s*"
+    r"(?:\[[0-9.,\s]*\]|[0-9]+(?:\.[0-9]+)?|true|false"
+    r"|[A-Za-z]{2,12})\b")
+_TAIL_RE = re.compile(r"(\[redacted\])((?:\s+\S+){1,6})")
+
+
+def _scrub_secret_tails(text: str) -> str:
+    """Credential chunks trailing a redacted value are the
+    same secret's tail (reader13c): "token = <v> <v>",
+    "password is correct horse <v>", grouped "api key:
+    chunk chunk chunk" leaked every chunk past the first.
+    Only credential-shaped chunks (mixed letter+digit,
+    >= 8) inside the next few words are scrubbed; honest
+    prose after a redaction keeps its plain words."""
+    def _tail(m):
+        words = m.group(2).split(" ")
+        out = []
+        for w in words:
+            core = w.strip(".,;:!?()[]{}<>\"'")
+            if len(core) >= 8 and any(c.isdigit() for c in core) \
+                    and any(c.isalpha() for c in core):
+                out.append(w.replace(core, "[redacted]"))
+            else:
+                out.append(w)
+        return m.group(1) + " ".join(out)
+    return _TAIL_RE.sub(_tail, text)
+
+
 def redact_secrets(text: str) -> str:
     """Credential-shaped values in plain text, redacted: a
     thesis/reason/record carrying api_key=... must not ride
@@ -328,7 +376,18 @@ def redact_secrets(text: str) -> str:
     def _sub(m):
         prefix = next((g for g in m.groups() if g), "")
         return prefix + "[redacted]"
-    out = _SECRET_TEXT_RE.sub(_sub, text)
+    # Shelter honest fields behind a sentinel absent from
+    # the text, restored after redaction (reader13c).
+    sentinel = next(
+        (chr(c) for c in range(0xE000, 0xE100)
+         if chr(c) not in text), None)
+    sheltered = []
+    if sentinel is not None:
+        def _shelter(m):
+            sheltered.append(m.group(0))
+            return f"{sentinel}{len(sheltered) - 1}{sentinel}"
+        text = _HONEST_FIELD_RE.sub(_shelter, text)
+    out = _scrub_secret_tails(_SECRET_TEXT_RE.sub(_sub, text))
     # Respelled key dressing is the same credential key:
     # fullwidth/math-bold (data10a), small-caps, and
     # zero-width/combining marks inside the key (data11a).
@@ -342,7 +401,11 @@ def redact_secrets(text: str) -> str:
         c for c in folded
         if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     if folded != out and _SECRET_TEXT_RE.search(folded):
-        return _SECRET_TEXT_RE.sub(_sub, folded)
+        out = _scrub_secret_tails(
+            _SECRET_TEXT_RE.sub(_sub, folded))
+    if sentinel is not None:
+        for i, kept in enumerate(sheltered):
+            out = out.replace(f"{sentinel}{i}{sentinel}", kept)
     return out
 
 
@@ -352,7 +415,12 @@ def safe_text(v, cap: int, *, allow_empty: bool = False,
     injection constructs outright (intel8b)."""
     plain = clean_text(v, cap, allow_empty=allow_empty,
                        multiline=multiline)
-    if plain is None or _MARKUP_RE.search(plain):
+    # The redaction placeholders themselves are honest text,
+    # not markup injection (reader13c): "<redacted>" must
+    # survive a record round-trip.
+    if plain is None or _MARKUP_RE.search(
+            plain.replace("<redacted>", "")
+            .replace("[redacted]", "")):
         return None
     return redact_secrets(plain)
 
@@ -571,84 +639,148 @@ _MAJOR_FX = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
              "USDCAD", "USDCHF")
 
 
+def _symbol_band(up: str):
+    """(lo, hi) honest price band for a known family, or
+    None when the family is not judged here."""
+    # Currency-denominated gold (reader13c): XAUJPY trades
+    # near 610k, XAUINR near 340k — a 3900 print under
+    # either is another series, not gold in that currency.
+    if up.startswith("XAUJPY"):
+        return (20000.0, 3000000.0)
+    if up.startswith("XAUINR"):
+        return (50000.0, 2000000.0)
+    if up.startswith(("XAU", "GOLD", "GC")):
+        return (200.0, 30000.0)
+    if up.startswith(_MAJOR_FX):
+        return (0.1, 10.0)
+    if up.startswith("USDJPY") or up.endswith("JPY"):
+        return (20.0, 500.0)
+    if up.startswith("XAG"):
+        return (2.0, 500.0)
+    # Gold-scale prices under a BTC/JPY/oil/index symbol are
+    # another series dressed as that instrument (reader11c).
+    if up.startswith(("BTC", "XBT")):
+        return (10000.0, 500000.0)
+    if up.startswith(("USOIL", "XTI", "WTI", "BRENT", "UKOIL")):
+        return (5.0, 300.0)
+    if up.startswith(("US30", "DJ30", "NAS100", "USTEC")):
+        return (5000.0, 200000.0)
+    # Gold-scale prices under a metal-ETF / index-ETF / altcoin
+    # symbol are another series (reader12c): GLD trades near a
+    # tenth of an ounce, IAU near a hundredth, SPY/QQQ in the
+    # hundreds, SOL/XRP/ADA/DOGE far below gold.
+    if up.startswith("GLD"):
+        return (20.0, 3000.0)
+    if up.startswith("IAU"):
+        return (5.0, 600.0)
+    if up.startswith(("SLV", "USO")):
+        return (2.0, 500.0)
+    if up.startswith(("SPY", "IWM")):
+        return (20.0, 2000.0)
+    if up.startswith(("QQQ", "DIA")):
+        return (50.0, 3000.0)
+    if up.startswith(("SOL", "LTC")):
+        return (1.0, 2000.0)
+    if up.startswith(("XRP", "ADA")):
+        return (0.01, 50.0)
+    if up.startswith("DOGE"):
+        return (0.001, 20.0)
+    # Crosses/metals/indices/stocks (data12a): gold-scale
+    # prices under EURGBP, platinum, GER40, US500 or AAPL
+    # are another series dressed as that instrument.
+    if up.startswith("EURGBP"):
+        return (0.5, 2.0)
+    if up.startswith("XPT"):
+        return (200.0, 3000.0)
+    if up.startswith("XPD"):
+        return (200.0, 3500.0)
+    if up.startswith(("GER40", "DE40", "DAX")):
+        return (5000.0, 60000.0)
+    if up.startswith(("US500", "SPX500")):
+        return (5000.0, 20000.0)
+    if up.startswith(("JP225", "NIKKEI")):
+        return (10000.0, 120000.0)
+    if up.startswith(("FTSE", "UK100")):
+        return (5000.0, 25000.0)
+    if up.startswith(("AAPL", "MSFT", "NVDA", "TSLA",
+                      "AMZN", "META", "GOOGL", "NFLX")):
+        return (5.0, 2000.0)
+    if up.startswith("USDTRY"):
+        return (1.0, 200.0)
+    if up.startswith("USDZAR"):
+        return (1.0, 100.0)
+    if up.startswith(("COPPER", "HG")):
+        return (1.0, 20.0)
+    if up.startswith("NATGAS"):
+        return (0.5, 50.0)
+    if up.startswith("ETH"):
+        return (50.0, 20000.0)
+    # Named-metal / index / vol families (reader13c):
+    # gold-scale prices under SILVER, DXY, VIX, NGAS, FR40,
+    # HK50, AUS200 or BNB minted ok reads.
+    if up.startswith("SILVER"):
+        return (2.0, 500.0)
+    if up.startswith("PLATINUM"):
+        return (200.0, 3000.0)
+    if up.startswith("PALLADIUM"):
+        return (200.0, 3500.0)
+    if up.startswith(("DXY", "USDX")):
+        return (50.0, 200.0)
+    if up.startswith("VIX"):
+        return (5.0, 200.0)
+    if up.startswith(("US10Y", "TNX")):
+        return (0.1, 20.0)
+    if up.startswith("NGAS"):
+        return (0.5, 50.0)
+    if up.startswith("DE30"):
+        return (5000.0, 60000.0)
+    if up.startswith("FR40"):
+        return (5000.0, 15000.0)
+    if up.startswith("HK50"):
+        return (10000.0, 50000.0)
+    if up.startswith("AUS200"):
+        return (5000.0, 20000.0)
+    if up.startswith("BNB"):
+        return (10.0, 3000.0)
+    return None
+
+
+
+# Inverse pairs (reader13c): USDXAU/USDBTC/USD XAG quote the
+# reciprocal (a fraction), USDEUR/USDGBP the reciprocal FX
+# rate — gold-scale prices under any of them are another
+# series dressed as the inverse instrument.
+_INVERSE_TINY = re.compile(
+    r"^(?:USD|EUR|GBP|CHF|CAD|AUD|JPY|XAG|XPT)"
+    r"(?:XAU|BTC|ETH)$")
+_INVERSE_FX = re.compile(r"^(?:USD(?:EUR|GBP|AUD|NZD)"
+                         r"|(?:CHF|CAD)USD)$")
+
+
 def symbol_scale_ok(symbol, price) -> bool:
     """A price at the named instrument's scale: gold candles
     under EURUSD (or FX/BTC-scale under XAUUSD) are another
     series, never dressed as this one.  Unknown families and
-    absent prices are not judged here (reader10c)."""
+    absent prices are not judged here (reader10c).  A
+    broker-prefix affix twin (mEURUSD, mXAUUSD) is judged as
+    the instrument it prefixes, and inverse pairs at their
+    reciprocal scale (reader13c)."""
     if not isinstance(symbol, str) or price is None:
         return True
     price = finite_number(price)
     if price is None:
         return False
     up = re.sub(r"[^A-Z0-9]", "", plain_str(symbol).upper())
-    if up.startswith(("XAU", "GOLD", "GC")):
-        return 200.0 <= price <= 30000.0
-    if up.startswith(_MAJOR_FX):
+    if _INVERSE_TINY.match(up):
+        return 0.0 < price <= 0.1
+    if _INVERSE_FX.match(up):
         return 0.1 <= price <= 10.0
-    if up.startswith("USDJPY") or up.endswith("JPY"):
-        return 20.0 <= price <= 500.0
-    if up.startswith("XAG"):
-        return 2.0 <= price <= 500.0
-    # Gold-scale prices under a BTC/JPY/oil/index symbol are
-    # another series dressed as that instrument (reader11c).
-    if up.startswith(("BTC", "XBT")):
-        return 10000.0 <= price <= 500000.0
-    if up.startswith(("USOIL", "XTI", "WTI", "BRENT", "UKOIL")):
-        return 5.0 <= price <= 300.0
-    if up.startswith(("US30", "DJ30", "NAS100", "USTEC")):
-        return 5000.0 <= price <= 200000.0
-    # Gold-scale prices under a metal-ETF / index-ETF / altcoin
-    # symbol are another series (reader12c): GLD trades near a
-    # tenth of an ounce, IAU near a hundredth, SPY/QQQ in the
-    # hundreds, SOL/XRP/ADA/DOGE far below gold.
-    if up.startswith("GLD"):
-        return 20.0 <= price <= 3000.0
-    if up.startswith("IAU"):
-        return 5.0 <= price <= 600.0
-    if up.startswith(("SLV", "USO")):
-        return 2.0 <= price <= 500.0
-    if up.startswith(("SPY", "IWM")):
-        return 20.0 <= price <= 2000.0
-    if up.startswith(("QQQ", "DIA")):
-        return 50.0 <= price <= 3000.0
-    if up.startswith(("SOL", "LTC")):
-        return 1.0 <= price <= 2000.0
-    if up.startswith(("XRP", "ADA")):
-        return 0.01 <= price <= 50.0
-    if up.startswith("DOGE"):
-        return 0.001 <= price <= 20.0
-    # Crosses/metals/indices/stocks (data12a): gold-scale
-    # prices under EURGBP, platinum, GER40, US500 or AAPL
-    # are another series dressed as that instrument.
-    if up.startswith("EURGBP"):
-        return 0.5 <= price <= 2.0
-    if up.startswith("XPT"):
-        return 200.0 <= price <= 3000.0
-    if up.startswith("XPD"):
-        return 200.0 <= price <= 3500.0
-    if up.startswith(("GER40", "DE40", "DAX")):
-        return 5000.0 <= price <= 60000.0
-    if up.startswith(("US500", "SPX500")):
-        return 5000.0 <= price <= 20000.0
-    if up.startswith(("JP225", "NIKKEI")):
-        return 10000.0 <= price <= 120000.0
-    if up.startswith(("FTSE", "UK100")):
-        return 5000.0 <= price <= 25000.0
-    if up.startswith(("AAPL", "MSFT", "NVDA", "TSLA",
-                      "AMZN", "META", "GOOGL", "NFLX")):
-        return 5.0 <= price <= 2000.0
-    if up.startswith("USDTRY"):
-        return 1.0 <= price <= 200.0
-    if up.startswith("USDZAR"):
-        return 1.0 <= price <= 100.0
-    if up.startswith(("COPPER", "HG")):
-        return 1.0 <= price <= 20.0
-    if up.startswith("NATGAS"):
-        return 0.5 <= price <= 50.0
-    if up.startswith("ETH"):
-        return 50.0 <= price <= 20000.0
-    return True
+    band = _symbol_band(up)
+    if band is None and len(up) > 1:
+        # Single-letter broker prefix: the affix twin is
+        # the same instrument, judged at its scale.
+        band = _symbol_band(up[1:])
+    return band is None or band[0] <= price <= band[1]
 
 
 def tape_coherent(frame, symbol="XAUUSD") -> bool:
@@ -666,14 +798,19 @@ def tape_coherent(frame, symbol="XAUUSD") -> bool:
     if not isinstance(symbol, str):
         return True
     up = re.sub(r"[^A-Z0-9]", "", plain_str(symbol).upper())
-    judged = up.startswith((
+    _families = (
         "XAU", "GOLD", "GC", "XAG", "GLD", "IAU", "SLV",
         "SPY", "QQQ", "IWM", "DIA", "USOIL", "XTI", "WTI",
         "BRENT", "UKOIL", "US30", "DJ30", "NAS100", "USTEC",
         "EURGBP", "XPT", "XPD", "GER40", "DE40", "DAX",
         "US500", "SPX500", "JP225", "NIKKEI", "FTSE",
-        "UK100", "AAPL", "MSFT", "NVDA", "TSLA",
-        *_MAJOR_FX)) or up.endswith("JPY")
+        "UK100", "AAPL", "MSFT", "NVDA", "TSLA", "SILVER",
+        "PLATINUM", "PALLADIUM", "DXY", "USDX", "VIX",
+        "NGAS", "DE30", "FR40", "HK50", "AUS200",
+        *_MAJOR_FX)
+    judged = up.startswith(_families) \
+        or up[1:].startswith(_families) \
+        or up.endswith("JPY")
     if not judged or not isinstance(frame, pd.DataFrame) \
             or not len(frame) \
             or not {"open", "high", "low", "close"} <= {

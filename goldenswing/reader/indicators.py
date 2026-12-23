@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re as _re
 import unicodedata as _unicodedata
+from types import MappingProxyType as _MappingProxy
 
 import numpy as np
 import pandas as pd
@@ -17,7 +18,7 @@ import pandas as pd
 # stripping; leet digits are ambiguous (1 = l or i) so every
 # variant is checked.  Stored label text only, never eq/hash/
 # __str__ claims.
-_CONFUSABLES = str.maketrans({
+_CONFUSABLES = _MappingProxy(str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
     "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
     "\u0458": "j", "\u04bb": "h", "\u0455": "s", "\u0454": "e",
@@ -40,38 +41,111 @@ _CONFUSABLES = str.maketrans({
     "\u03f1": "p", "\u0269": "i", "\u0196": "i",
     # Cherokee lookalikes (reader-12a).
     "\u13df": "c", "\u13de": "l", "\u13be": "o",
-    "\u13da": "s", "\u13ac": "e"})
-_SYMBOL_LEET = {"$": "s", "@": "a", "!": "i", "+": "t",
-                "\u00a2": "c", "\u20ac": "e", "|": "li"}
-_LEET = {"0": "o", "1": "li", "3": "e", "4": "a", "5": "s",
-         "6": "g", "7": "t", "8": "b", "9": "g"}
+    "\u13da": "s", "\u13ac": "e"}))
+# Vocab is immutable and captured by reference in the fold
+# functions below (reader-13a): a value callback that clears
+# or rebinds the module vocab during one read must not
+# poison header judgment on the next.
+_SYMBOL_LEET = _MappingProxy(
+    {"$": "s", "@": "a", "!": "i", "+": "t",
+     "\u00a2": "c", "\u20ac": "e", "|": "li"})
+_LEET = _MappingProxy(
+    {"0": "o", "1": "li", "3": "e", "4": "a", "5": "s",
+     "6": "g", "7": "t", "8": "b", "9": "g"})
 _OHLC = ("open", "high", "low", "close")
 # Plain-English / wrapper twins (reader-12a): a "closing",
 # "close price", "hi" or "close/USD" column beside the honest
 # one is a second voice for the same price, as respelled dress.
-_SYNONYMS = {"opening": "open", "closing": "close",
-             "highest": "high", "lowest": "low",
-             "hi": "high", "lo": "low", "last": "close"}
-_CCY = ("usd", "eur", "gbp", "jpy", "xau", "aud", "cad", "chf")
+_SYNONYMS = _MappingProxy(
+    {"opening": "open", "closing": "close",
+     "highest": "high", "lowest": "low",
+     "hi": "high", "lo": "low", "last": "close",
+     # Plurals and single-letter CSV dress (reader-13a).
+     "opens": "open", "closes": "close",
+     "highs": "high", "lows": "low",
+     "openings": "open", "closings": "close",
+     "o": "open", "h": "high", "l": "low", "c": "close",
+     "closingprice": "close", "openingprice": "open",
+     "highestprice": "high", "lowestprice": "low",
+     "lastprice": "close"})
+_CCY = ("usd", "eur", "gbp", "jpy", "xau", "xag", "xpt", "xpd",
+        "aud", "cad", "chf", "nzd", "cny", "hkd", "sgd", "krw",
+        "inr", "zar", "ngn", "aed", "sek", "nok", "dkk", "pln",
+        "mxn", "brl", "rub", "try", "thb", "myr", "idr", "php",
+        "twd", "ils", "sar", "qar", "kwd", "egp", "kes", "ghs")
+# Plain-phrase / affix twins (reader-13a): "close price",
+# "the closing price", "gold close", "close in dollars" or
+# "btc close" beside the honest column is a second voice for
+# the same bar price.  An affix strips only around a stem that
+# itself canonicalizes, so honest fields survive: session_high
+# (session is no affix), pin_bar, adj_close, prev_close,
+# swing_high, close_price/open_interest (reader-9a/10a
+# pinned honest extras), bid_price, mark_price,
+# killzone_open and the *_m1close registry names.
+_AFFIXES = tuple(sorted(
+    {"value", "the", "final", "bar", "candle", "gold",
+     "spot", "bid", "ask", "mid", "current", "latest", "live",
+     "feed", "tick", "quote", "broker", "mt5", "ohlc", "first",
+     "last", "in", "of",
+     "dollar", "dollars", "euro", "euros", "pound", "pounds",
+     "yen", "naira", "franc", "francs", "yuan", "rupee",
+     "rupees", "won", "rand", "dirham", "dirhams", "krona",
+     "krone", "ruble", "rubles", "lira", "ringgit", "baht",
+     "peso", "pesos", "real", "reais",
+     "gld", "iau", "slv", "spy", "qqq", "btc", "eth", "sol",
+     "xrp", "doge", "ada", "ltc", "wti", "brent", "dxy", "spx",
+     "ndx", "us30", "nas100", "ger40", "uk100", "jp225",
+     *_CCY},
+    key=lambda a: (-len(a), a)))
 
 
-def _canon_folded(folded):
+def _stem_variants(s, _sym=_SYMBOL_LEET, _leet=_LEET):
+    variants = [""]
+    for c in s:
+        if c in _sym:
+            opts = tuple(_sym[c]) + ("",)
+        elif c in "il":
+            opts = ("i", "l")
+        elif c in _leet:
+            opts = (c,) + tuple(_leet[c])  # mt5/nas100 affixes
+        else:
+            opts = c
+        variants = [v + o for v in variants for o in opts][:128]
+    return variants
+
+
+def _canon_folded(folded, _syn=_SYNONYMS, _affixes=_AFFIXES):
+    if len(folded) > 64:
+        return None  # no real twin phrase is longer; no recursion
     if folded in _OHLC:
         return folded
-    if folded in _SYNONYMS:
-        return _SYNONYMS[folded]
+    if folded in _syn:
+        return _syn[folded]
     m = _re.fullmatch(
         r"(open|high|low|close|opening|closing|highest|lowest)"
         r"\d+", folded)
     if m:  # pandas dedup dress: close.1 / close_1 / close2
-        return _SYNONYMS.get(m.group(1), m.group(1))
-    for ccy in _CCY:  # close/USD, USD close wrappers
-        for stem in (folded.removesuffix(ccy),
-                     folded.removeprefix(ccy)):
-            if stem != folded:
-                got = _canon_folded(stem)
-                if got is not None:
-                    return got
+        return _syn.get(m.group(1), m.group(1))
+    if len(folded) <= 14:
+        # Leet/i-l/symbol dress on a stem/compound ("cl0se",
+        # "closing pr1ce").
+        for v in _stem_variants(folded):
+            if v in _OHLC:
+                return v
+            if v in _syn:
+                return _syn[v]
+    for affix in _affixes:
+        if len(folded) <= len(affix):
+            continue
+        # Affix segment itself may wear leet dress ("pr1ce").
+        if affix in _stem_variants(folded[:len(affix)]):
+            got = _canon_folded(folded[len(affix):])
+            if got is not None:
+                return got
+        if affix in _stem_variants(folded[-len(affix):]):
+            got = _canon_folded(folded[:-len(affix)])
+            if got is not None:
+                return got
     return None
 _PCT_ENC = _re.compile(r"(?:%[0-9a-fA-F]{2})+")
 _PCT_U_ENC = _re.compile(r"%u([0-9a-fA-F]{4})")
@@ -120,15 +194,16 @@ def _decode_label(s: str) -> str:
     return s
 
 
-def _fold_variants(name: str):
+def _fold_variants(name: str, _conf=_CONFUSABLES,
+                   _sym=_SYMBOL_LEET):
     folded = _unicodedata.normalize("NFKD", _decode_label(name))
     folded = "".join(
         c for c in folded
         if _unicodedata.category(c) not in ("Cf", "Cs", "Mn", "Me"))
-    folded = folded.strip().casefold().translate(_CONFUSABLES)
+    folded = folded.strip().casefold().translate(_conf)
     folded = folded.replace("()", "o")  # cl()se dress
     folded = "".join(c for c in folded
-                     if c.isalnum() or c in _SYMBOL_LEET)
+                     if c.isalnum() or c in _sym)
     out = []
     # "lovv" is "low" in vv-dress; i/l are interchangeable
     # lookalikes ("cIose" reads close).
@@ -136,16 +211,7 @@ def _fold_variants(name: str):
         if len(base) not in (3, 4, 5, 6):
             variants = [base]
         else:
-            variants = [""]
-            for c in base:
-                if c in _SYMBOL_LEET:
-                    opts = tuple(_SYMBOL_LEET[c]) + ("",)
-                elif c in "il":
-                    opts = ("i", "l")
-                else:
-                    opts = _LEET.get(c, c)
-                variants = [v + o for v in variants
-                            for o in opts][:128]
+            variants = _stem_variants(base)
         out.extend(variants)
         for v in variants + [base]:
             canon = _canon_folded(v)
@@ -154,18 +220,45 @@ def _fold_variants(name: str):
     return out
 
 
-def _label_texts(label):
-    """Stored texts inside a column label (str/bytes/tuple)."""
+def _label_texts(label, _depth=0):
+    """Stored texts inside a column label (str/bytes/tuple).
+
+    Container dress reads STORED elements (reader-13a): a tuple/
+    frozenset subclass whose __iter__ claims ("volume",) while
+    storing ("close",) is a close twin, and a custom hashable
+    container yielding "close" is one too.  A boom container is
+    ambiguous, never an honest extra."""
     if isinstance(label, str):
         return [str.__str__(label)]
     if isinstance(label, (bytes, bytearray)):
         return [bytes(label).decode("utf-8", "ignore")]
-    if isinstance(label, (tuple, list, set, frozenset)):
-        texts = []
-        for part in label:
-            texts.extend(_label_texts(part))
-        return texts
-    return []
+    if _depth > 8:
+        return ["close"]
+    stored = None
+    if isinstance(label, tuple):
+        stored = tuple.__iter__(label)
+    elif isinstance(label, list):
+        stored = list.__iter__(label)
+    elif isinstance(label, frozenset):
+        stored = frozenset.__iter__(label)
+    elif isinstance(label, set):
+        stored = set.__iter__(label)
+    elif hasattr(type(label), "__iter__"):
+        try:
+            stored = iter(label)
+        except Exception:  # noqa: BLE001
+            return ["close"]
+    if stored is None:
+        return []
+    texts = []
+    try:
+        for part in stored:
+            texts.extend(_label_texts(part, _depth + 1))
+            if len(texts) > 64:
+                break
+    except Exception:  # noqa: BLE001
+        return ["close"]
+    return texts
 
 
 def _plain_index(cols):
@@ -182,7 +275,7 @@ def _plain_index(cols):
         return cols
 
 
-def _header_positions(cols):
+def _header_positions(cols, _ohlc=_OHLC):
     """{ohlc: position} from STORED label texts, else None.
 
     A label folding to an OHLC name without being it is a
@@ -196,17 +289,17 @@ def _header_positions(cols):
     for pos, label in enumerate(labels):
         texts = _label_texts(label)
         if len(texts) == 1 and isinstance(label, str) \
-                and texts[0] in _OHLC:
+                and texts[0] in _ohlc:
             if texts[0] in positions:
                 return None  # duplicate OHLC, hash/eq aside
             positions[texts[0]] = pos
-        elif any(v in _OHLC for text in texts
+        elif any(v in _ohlc for text in texts
                  for v in _fold_variants(text)):
             return None  # respelled duplicate beside honest
-    return positions if len(positions) == len(_OHLC) else None
+    return positions if len(positions) == len(_ohlc) else None
 
 
-def _header_ambiguous(cols) -> bool:
+def _header_ambiguous(cols, _ohlc=_OHLC) -> bool:
     """A duplicate voice for a present OHLC column (exact
     duplicate, or a respelled/encoded/bytes/tuple twin beside
     the honest label) makes the frame's identity ambiguous —
@@ -220,7 +313,7 @@ def _header_ambiguous(cols) -> bool:
     for label in labels:
         texts = _label_texts(label)
         if len(texts) == 1 and isinstance(label, str) \
-                and texts[0] in _OHLC:
+                and texts[0] in _ohlc:
             exact.append(texts[0])
     if len(exact) != len(set(exact)):
         return True
@@ -228,7 +321,7 @@ def _header_ambiguous(cols) -> bool:
     for label in labels:
         texts = _label_texts(label)
         if len(texts) == 1 and isinstance(label, str) \
-                and texts[0] in _OHLC:
+                and texts[0] in _ohlc:
             continue
         if any(v in present for text in texts
                for v in _fold_variants(text)):
@@ -264,8 +357,10 @@ def _price_value(v) -> float:
             if not _dec.Decimal.is_finite(v) \
                     or abs(_dec.Decimal.adjusted(v)) > 400:
                 return float("nan")
-            num, den = _dec.Decimal.as_integer_ratio(v)
-            fv = num / den
+            # Stored float wins; as_integer_ratio on a
+            # 200k-digit zero tail allocated giant ints
+            # (~0.5s a value, reader-13a).
+            fv = _dec.Decimal.__float__(v)
         elif isinstance(v, _frac.Fraction):
             fv = (_frac.Fraction.numerator.__get__(v)
                   / _frac.Fraction.denominator.__get__(v))
@@ -446,7 +541,7 @@ def _float_array(values) -> np.ndarray:
         return np.full(len(arr), np.nan)
 
 
-def _snapshot_frame(df):
+def _snapshot_frame(df, _ohlc=_OHLC):
     """Plain frame, deep-copied when an OHLC column carries
     object dress: a value callback in one column must not
     rewrite a not-yet-read column of the caller's frame
@@ -461,7 +556,7 @@ def _snapshot_frame(df):
         for pos, label in enumerate(labels):
             texts = _label_texts(label)
             if len(texts) == 1 and isinstance(label, str) \
-                    and texts[0] in _OHLC \
+                    and texts[0] in _ohlc \
                     and df.iloc[:, pos].dtype.kind not in "fiu":
                 return pd.DataFrame(
                     vars(df)["_mgr"].copy(deep=True))
@@ -547,10 +642,10 @@ def _period(period, default: int) -> int:
             if not decimal.Decimal.is_finite(period) \
                     or abs(decimal.Decimal.adjusted(period)) > 18:
                 return default
-            num, den = decimal.Decimal.as_integer_ratio(period)
-            if den != 1:
+            if period != decimal.Decimal.to_integral_value(
+                    period):
                 return default
-            p = num
+            p = decimal.Decimal.__int__(period)
         elif isinstance(period, fractions.Fraction):
             if fractions.Fraction.denominator.__get__(period) != 1:
                 return default
@@ -569,6 +664,52 @@ def _period(period, default: int) -> int:
     # Cap: ema alpha=1/period overflowed on a huge period and a
     # huge ATR period is past any real frame (config caps alike).
     return min(p, 1_000_000) if p >= 1 else default
+
+
+def _scale_sound(high, low, close, sound):
+    """Magnitude seam (reader-13a, as reader._scale_ok): a
+    geometrically valid foreign-scale bar (37 or 37000 inside
+    a 3700 frame) minted a giant true range / poisoned ATR /
+    displacement body from a print the frame never made.  A
+    bar whose whole span leaves a 5x band around the rolling
+    median of the last 100 accepted closes is absent; the
+    first bars bootstrap on the absolute guard alone, and a
+    frame on its own foreign scale reads whole."""
+    import bisect
+    from collections import deque
+
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
+    close = np.asarray(close, dtype=float)
+    ok = np.asarray(sound, dtype=bool).copy()
+    if len(close) == 0:
+        return ok
+    with np.errstate(over="ignore", invalid="ignore"):
+        ok &= high <= 5.0 * low
+    if ok.all():
+        c_lo = close.min()
+        if c_lo > 0 and high.max() <= 5.0 * c_lo \
+                and low.min() >= close.max() / 5.0:
+            return ok
+    window: deque = deque()
+    ordered: list = []
+    for t in range(len(close)):
+        if not ok[t]:
+            continue
+        if len(ordered) >= 5:
+            m = len(ordered) // 2
+            ref = ordered[m] if len(ordered) % 2 else \
+                0.5 * ordered[m - 1] + 0.5 * ordered[m]
+            if high[t] > 5.0 * ref or low[t] < ref / 5.0:
+                ok[t] = False
+                continue
+        c = float(close[t])
+        window.append(c)
+        bisect.insort(ordered, c)
+        if len(window) > 100:
+            del ordered[bisect.bisect_left(
+                ordered, window.popleft())]
+    return ok
 
 
 def true_range(df: pd.DataFrame) -> pd.Series:
@@ -592,7 +733,7 @@ def true_range(df: pd.DataFrame) -> pd.Series:
     prev_high, prev_low = high.shift(1), low.shift(1)
     prev_open = open_.shift(1)
     _open_present = _present(df, "open")
-    sound = (
+    _own = (
         np.isfinite(high)
         & np.isfinite(low) & np.isfinite(close)
         & (high <= 1e12) & (low >= 1e-12) & (close >= 1e-12)
@@ -610,7 +751,9 @@ def true_range(df: pd.DataFrame) -> pd.Series:
         # for the previous close this bar's range is measured
         # against.  First bar has no previous bar to check.
         & (close >= low) & (close <= high)
-        & (prev_close.isna() | (np.isfinite(prev_close)
+    )
+    sound = _own & (
+        prev_close.isna() | (np.isfinite(prev_close)
                                 & (prev_close >= 1e-12)
                                 & (prev_close <= 1e12)
                                 & (prev_close >= prev_low)
@@ -619,8 +762,16 @@ def true_range(df: pd.DataFrame) -> pd.Series:
                                    | (np.isfinite(prev_open)
                                       & (prev_open >= prev_low)
                                       & (prev_open <= prev_high)))))
-    )
-    return tr.where(sound)
+    # Scale seam judges the bar's OWN geometry: a bar poisoned
+    # only by its previous close is still scale evidence, or
+    # the honest bar after it stays absent (reader-9b).
+    _scale = _scale_sound(
+        high.to_numpy(dtype=float), low.to_numpy(dtype=float),
+        close.to_numpy(dtype=float),
+        np.asarray(_own, dtype=bool))
+    _prev_scale = np.concatenate(([True], _scale[:-1])) \
+        if len(_scale) else _scale
+    return tr.where(sound & _scale & _prev_scale)
 
 
 def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
@@ -651,6 +802,12 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     sound = (high >= low) & (close >= low) & (close <= high) \
         & ((not _present(df, "open"))
            | ((open_ >= low) & (open_ <= high)))
+    sound = pd.Series(
+        _scale_sound(high.to_numpy(dtype=float),
+                     low.to_numpy(dtype=float),
+                     close.to_numpy(dtype=float),
+                     np.asarray(sound, dtype=bool)),
+        index=df.index)
     return pd.Series(
         _canonical_atr_series(high.where(sound), low.where(sound),
                               close.where(sound), _period(period, 14)),
@@ -665,6 +822,13 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
     if n == 0:
         return out
     alpha = 1.0 / _period(period, 50)
+    # Foreign-scale seam (reader-13a): a 37 print inside a
+    # 3700 series dragged the EMA to a price never printed.
+    # Whole-series one-band frames take no seam (own scale).
+    _finite = values[np.isfinite(values)
+                     & (values >= 1e-12) & (values <= 1e12)]
+    _seam = len(_finite) and _finite.max() > 5.0 * _finite.min()
+    _window: list = []
     acc = None
     for i in range(n):
         v = values[i]
@@ -674,6 +838,12 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
         if not np.isfinite(v) or not 1e-12 <= v <= 1e12:
             out[i] = acc if acc is not None else np.nan
             continue
+        if _seam and len(_window) >= 5:
+            _ref = float(np.median(_window[-100:]))
+            if v > 5.0 * _ref or v < _ref / 5.0:
+                out[i] = acc if acc is not None else np.nan
+                continue
+        _window.append(v)
         acc = v if acc is None else alpha * v + (1.0 - alpha) * acc
         out[i] = acc
     return out
@@ -764,6 +934,7 @@ def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
                   & (open_ >= low) & (close >= low))
     if _present(df, "high") and _present(df, "low"):
         _geom &= high >= low
+        _geom = _scale_sound(high, low, close, _geom)
     body = np.where(_geom, body, np.nan)
     a = _float_array(atr_s)
     if len(a) != len(body):

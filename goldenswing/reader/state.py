@@ -41,15 +41,44 @@ def _plain_float(v):
     if isinstance(v, bool):
         return None
     if isinstance(v, _decimal.Decimal):
+        # Magnitude from the exponent, never an astronomical
+        # integer ratio (Decimal("1e100000000") materialized
+        # a hundred-million-digit int).  Stored tuple wins
+        # over a subclass __float__ claim.
         try:
-            num, den = _decimal.Decimal.as_integer_ratio(v)
-            fv = num / den
+            sign, digits, exponent = \
+                _decimal.Decimal.as_tuple(v)
+            if not digits or not isinstance(exponent, int):
+                return None
+            adjusted = exponent + len(digits) - 1
+            if adjusted > 308:
+                return None
+            if adjusted < -324:
+                return 0.0
+            if len(digits) > 25:
+                exponent += len(digits) - 25
+                digits = digits[:25]
+            fv = float(_decimal.Decimal((sign, digits, exponent)))
         except Exception:  # noqa: BLE001
             return None
     elif isinstance(v, _fractions.Fraction):
         try:
-            fv = (_fractions.Fraction.numerator.__get__(v)
-                  / _fractions.Fraction.denominator.__get__(v))
+            num = _fractions.Fraction.numerator.__get__(v)
+            den = _fractions.Fraction.denominator.__get__(v)
+            if den == 0:
+                return None
+            diff = num.bit_length() - den.bit_length()
+            if diff > 1024:
+                return None
+            if diff < -1100:
+                return 0.0
+            shift = max(num.bit_length(), den.bit_length()) - 1024
+            if shift > 0:
+                num >>= shift
+                den >>= shift
+                if den == 0:
+                    return None
+            fv = num / den
         except Exception:  # noqa: BLE001
             return None
     elif isinstance(v, int):
@@ -94,12 +123,21 @@ def _plain_int(v):
         return None
     try:
         if isinstance(v, _decimal.Decimal):
+            _sign, digits, exponent = \
+                _decimal.Decimal.as_tuple(v)
+            if not digits or not isinstance(exponent, int):
+                return None
+            # Every consumer range is <= 1e12; a larger
+            # magnitude is absent, never a giant ratio.
+            if exponent + len(digits) - 1 > 18:
+                return None
             num, den = _decimal.Decimal.as_integer_ratio(v)
             return num if den == 1 else None
         if isinstance(v, _fractions.Fraction):
             if _fractions.Fraction.denominator.__get__(v) != 1:
                 return None
-            return _fractions.Fraction.numerator.__get__(v)
+            num = _fractions.Fraction.numerator.__get__(v)
+            return num if num.bit_length() <= 63 else None
         if isinstance(v, int):
             return int.__int__(v)
         numpy = _sys.modules.get("numpy")
@@ -315,6 +353,7 @@ class SwingPoint:
                         and type(self.index) is int \
                         and 0 <= self.index <= 10**12 \
                         and _exact_bar(self.confirmed_at) \
+                        and self.confirmed_at >= self.index \
                         and type(self.kind) is str \
                         and self.kind in ("high", "low"):
                     return
@@ -326,7 +365,12 @@ class SwingPoint:
         confirmed = _bar_index(_stored(self, cls, "confirmed_at"))
         kind = _enum(_stored(self, cls, "kind"),
                      ("high", "low"), "")
-        if index < 0:
+        if index < 0 \
+                or _math.isnan(_price(_stored(self, cls, "price"))):
+            # Junk price: no kind claim.  Confirmed-before-
+            # index synthetic swings keep their kind label
+            # (reader9b pinned); MarketState evidence lists
+            # already exclude them as future-known.
             kind = ""
         _canon(self, cls, "index", index)
         _canon(self, cls, "confirmed_at", confirmed)
@@ -372,6 +416,7 @@ class FlipLevel:
         if _math.isnan(price) or direction == 0 or broken < 0 \
                 or swing < 0 or swing > broken:
             active = False
+            direction = 0
         _canon(self, cls, "price", price)
         _canon(self, cls, "broken_at", broken)
         _canon(self, cls, "direction", direction)
@@ -405,7 +450,14 @@ class LiquidityPool:
                         and type(self.created_at) is int \
                         and 0 <= self.created_at <= 10**12 \
                         and _exact_stamp(self.swept_at) \
-                        and _exact_stamp(self.cleared_at):
+                        and _exact_stamp(self.cleared_at) \
+                        and (self.swept_at is None
+                             or self.swept_at >= self.created_at) \
+                        and (self.cleared_at is None
+                             or self.cleared_at >= self.created_at) \
+                        and (self.swept_at is None
+                             or self.cleared_at is None
+                             or self.cleared_at >= self.swept_at):
                     return
             except AttributeError:
                 pass
@@ -415,16 +467,22 @@ class LiquidityPool:
                      ("bsl", "ssl"), "")
         strength = _bar_index(_stored(self, cls, "strength"))
         created = _bar_index(_stored(self, cls, "created_at"))
-        if _math.isnan(price) or strength < 1 or created < 0:
-            side = ""  # a pool of zero swings is no evidence
+        swept = _stamp(_stored(self, cls, "swept_at"))
+        cleared = _stamp(_stored(self, cls, "cleared_at"))
+        if _math.isnan(price) or strength < 1 or created < 0 \
+                or (swept is not None and swept < created) \
+                or (cleared is not None and cleared < created) \
+                or (swept is not None and cleared is not None
+                    and cleared < swept):
+            # A pool of zero swings is no evidence; swept /
+            # cleared before it was created is incoherent.
+            side = ""
         _canon(self, cls, "price", price)
         _canon(self, cls, "side", side)
         _canon(self, cls, "strength", max(0, strength))
         _canon(self, cls, "created_at", created)
-        _canon(self, cls, "swept_at",
-               _stamp(_stored(self, cls, "swept_at")))
-        _canon(self, cls, "cleared_at",
-               _stamp(_stored(self, cls, "cleared_at")))
+        _canon(self, cls, "swept_at", swept)
+        _canon(self, cls, "cleared_at", cleared)
 
     @property
     def active(self) -> bool:
@@ -514,7 +572,8 @@ class StructureEvent:
         kind = _enum(_stored(self, cls, "kind"),
                      ("BOS", "CHOCH"), "")
         direction = _direction(_stored(self, cls, "direction"))
-        if _bar_index(_stored(self, cls, "index")) < 0:
+        if _bar_index(_stored(self, cls, "index")) < 0 \
+                or _math.isnan(_price(_stored(self, cls, "level"))):
             kind, direction = "", 0
         _canon(self, cls, "kind", kind)
         _canon(self, cls, "direction", direction)
@@ -545,7 +604,10 @@ class FairValueGap:
                         and self.direction in (1, -1) \
                         and type(self.created_at) is int \
                         and 0 <= self.created_at <= 10**12 \
-                        and _exact_stamp(self.mitigated_at):
+                        and _exact_stamp(self.mitigated_at) \
+                        and (self.mitigated_at is None
+                             or self.mitigated_at
+                             >= self.created_at):
                     return
             except AttributeError:
                 pass
@@ -553,16 +615,17 @@ class FairValueGap:
         top = _price(_stored(self, cls, "top"))
         bottom = _price(_stored(self, cls, "bottom"))
         direction = _direction(_stored(self, cls, "direction"))
+        created = _bar_index(_stored(self, cls, "created_at"))
+        mitigated = _stamp(_stored(self, cls, "mitigated_at"))
         if _math.isnan(top) or _math.isnan(bottom) or top <= bottom \
-                or _bar_index(_stored(self, cls, "created_at")) < 0:
+                or created < 0 \
+                or (mitigated is not None and mitigated < created):
             direction = 0
         _canon(self, cls, "top", top)
         _canon(self, cls, "bottom", bottom)
         _canon(self, cls, "direction", direction)
-        _canon(self, cls, "created_at",
-               _bar_index(_stored(self, cls, "created_at")))
-        _canon(self, cls, "mitigated_at",
-               _stamp(_stored(self, cls, "mitigated_at")))
+        _canon(self, cls, "created_at", created)
+        _canon(self, cls, "mitigated_at", mitigated)
 
     @property
     def active(self) -> bool:
@@ -614,7 +677,10 @@ class OrderBlock:
                         and 0 <= self.created_at <= 10**12 \
                         and type(self.candle_index) is int \
                         and 0 <= self.candle_index <= 10**12 \
-                        and _exact_stamp(self.mitigated_at):
+                        and _exact_stamp(self.mitigated_at) \
+                        and (self.mitigated_at is None
+                             or self.mitigated_at
+                             >= self.created_at):
                     return
             except AttributeError:
                 pass
@@ -627,16 +693,17 @@ class OrderBlock:
         # Candle-after-creation coherence is enforced by
         # nearest_ob, not here: synthetic/research OBs carry
         # candle metadata their consumers never read.
+        mitigated = _stamp(_stored(self, cls, "mitigated_at"))
         if _math.isnan(top) or _math.isnan(bottom) or top < bottom \
-                or created < 0 or candle < 0:
+                or created < 0 or candle < 0 \
+                or (mitigated is not None and mitigated < created):
             direction = 0
         _canon(self, cls, "top", top)
         _canon(self, cls, "bottom", bottom)
         _canon(self, cls, "direction", direction)
         _canon(self, cls, "created_at", created)
         _canon(self, cls, "candle_index", candle)
-        _canon(self, cls, "mitigated_at",
-               _stamp(_stored(self, cls, "mitigated_at")))
+        _canon(self, cls, "mitigated_at", mitigated)
 
     @property
     def active(self) -> bool:
@@ -658,6 +725,7 @@ def _exact_evidence(item, cls) -> bool:
                 and type(item.index) is int \
                 and 0 <= item.index <= 10**12 \
                 and _exact_bar(item.confirmed_at) \
+                and item.confirmed_at >= item.index \
                 and type(item.kind) is str \
                 and item.kind in ("high", "low")
         if cls is FlipLevel:
@@ -678,7 +746,14 @@ def _exact_evidence(item, cls) -> bool:
                 and type(item.created_at) is int \
                 and 0 <= item.created_at <= 10**12 \
                 and _exact_stamp(item.swept_at) \
-                and _exact_stamp(item.cleared_at)
+                and _exact_stamp(item.cleared_at) \
+                and (item.swept_at is None
+                     or item.swept_at >= item.created_at) \
+                and (item.cleared_at is None
+                     or item.cleared_at >= item.created_at) \
+                and (item.swept_at is None
+                     or item.cleared_at is None
+                     or item.cleared_at >= item.swept_at)
         if cls is SweepEvent:
             return type(item.index) is int \
                 and 0 <= item.index <= 10**12 \
@@ -705,7 +780,9 @@ def _exact_evidence(item, cls) -> bool:
                 and item.direction in (1, -1) \
                 and type(item.created_at) is int \
                 and 0 <= item.created_at <= 10**12 \
-                and _exact_stamp(item.mitigated_at)
+                and _exact_stamp(item.mitigated_at) \
+                and (item.mitigated_at is None
+                     or item.mitigated_at >= item.created_at)
         if cls is OrderBlock:
             return _exact_price(item.top) \
                 and _exact_price(item.bottom) \
@@ -716,7 +793,9 @@ def _exact_evidence(item, cls) -> bool:
                 and 0 <= item.created_at <= 10**12 \
                 and type(item.candle_index) is int \
                 and 0 <= item.candle_index <= 10**12 \
-                and _exact_stamp(item.mitigated_at)
+                and _exact_stamp(item.mitigated_at) \
+                and (item.mitigated_at is None
+                     or item.mitigated_at >= item.created_at)
     except AttributeError:
         return False
     return False
@@ -1181,15 +1260,23 @@ def _clean_features(value):
     return None
 
 
-# UTC-hour union of the DST session buckets (fast gate): a
-# claim outside every DST state's bucket for its timestamp
-# hour falls through to exact re-derivation in __post_init__.
+# UTC-hour INTERSECTION of the DST session buckets (fast
+# gate): only a claim true in every DST state at its
+# timestamp hour may skip exact re-derivation.  The union
+# let a winter 06 UTC "london killzone" (summer-true) and a
+# summer 09 UTC killzone (winter-true) ride the fast path
+# past their own timestamp; boundary hours now fall
+# through to the exact slow path, values unchanged.
 _SESSION_HOURS = {
-    "asia": range(7), "london": range(6, 12),
-    "overlap": range(11, 16), "newyork": range(15, 21),
-    "off": (20, 21, 22, 23),
+    "asia": range(6), "london": range(7, 11),
+    "overlap": range(12, 15), "newyork": range(16, 20),
+    "off": (21, 22, 23),
 }
-_KZ_HOURS = (6, 7, 8, 9, 11, 12, 13, 14)
+_KZ_HOURS = (7, 8, 12, 13)
+# Frozen copy: a callback clearing the public vocab must
+# not crash or widen the coherence gate (reader13 merge).
+_SESSION_HOURS_FROZEN = {k: tuple(v) for k, v in
+                         _SESSION_HOURS.items()}
 
 
 def _coherent_claims(state) -> bool:
@@ -1233,15 +1320,37 @@ def _coherent_claims(state) -> bool:
         try:
             plain = datetime(g("year"), g("month"), g("day"),
                              g("hour"), g("minute"), g("second"),
-                             tzinfo=tz, fold=g("fold"))
+                             g("microsecond"), tzinfo=tz,
+                             fold=g("fold"))
+            # A DST-gap wall stamp never occurred and a pytz
+            # LMT offset disagrees with zoneinfo: both fall
+            # through to exact re-derivation (off, no kz).
+            back = plain.astimezone(timezone.utc).astimezone(tz)
+            if any(getattr(back, f) != getattr(plain, f)
+                   for f in ("year", "month", "day", "hour",
+                             "minute", "second", "microsecond")):
+                return False
+            from zoneinfo import ZoneInfo
+
+            zone = getattr(tz, "zone", None)
+            if isinstance(zone, str) and "/" in zone and \
+                    plain.utcoffset() not in (
+                        plain.replace(
+                            tzinfo=ZoneInfo(zone), fold=0)
+                        .utcoffset(),
+                        plain.replace(
+                            tzinfo=ZoneInfo(zone), fold=1)
+                        .utcoffset()):
+                return False
             hour = plain.astimezone(timezone.utc).hour
         except Exception:  # noqa: BLE001
             return False
     else:
         return False
-    if hour == 0 and g("minute") == 0 and tz is not None:
-        return True  # midnight date-stamp placeholder
-    if hour not in _SESSION_HOURS[state.session]:
+    if hour == 0 and g("minute") == 0 and g("second") == 0 \
+            and g("microsecond") == 0 and tz is not None:
+        return True  # exact-midnight date-stamp placeholder
+    if hour not in _SESSION_HOURS_FROZEN.get(state.session, ()):
         return False
     return not state.killzone or hour in _KZ_HOURS
 

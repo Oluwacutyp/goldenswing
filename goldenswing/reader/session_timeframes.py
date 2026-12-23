@@ -504,8 +504,11 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
         return _segment
     names: list[str] = []
     kzs: list[str | None] = []
-    if index is None or isinstance(index, (str, bytes, dict, set,
-                                           frozenset)):
+    if index is None or isinstance(
+            index, (str, bytes, bytearray, memoryview, dict, set,
+                    frozenset, pd.DataFrame)):
+        # A DataFrame iterated as column names / a bytearray
+        # as byte ints fabricated absent rows per column/byte.
         return names, kzs
     if isinstance(index, pd.DatetimeIndex):
         idx = _plain_dti(index)
@@ -731,7 +734,8 @@ def _coerce_clock_index(index):
             return pd.DatetimeIndex([pd.NaT] * len(idx))
         return idx
     elif index is None or isinstance(
-            index, (str, bytes, int, float, dict, set, frozenset)):
+            index, (str, bytes, bytearray, memoryview, int, float,
+                    dict, set, frozenset, pd.DataFrame)):
         return None
     elif isinstance(index, np.ndarray):
         if index.ndim != 1 or index.dtype.kind in "biufc":
@@ -882,37 +886,75 @@ def _normalize_secret_text(text: str) -> str:
     return text.translate(_HOMOGLYPHS)
 
 
+_HONEST_FIELD_RE = None
+
+
 def _secret_shaped(text: str) -> bool:
     """Credential-shaped text must never ride into a journal
     tag / live_context / repr via an amd/playbook label or a
     free-form tag.  Known credential prefixes and key=value
     shapes, secret synonyms (seed phrase / mnemonic /
-    passphrase / otp / recovery code / login code), plus
-    long single-token or space-chunked encoded blobs
-    (triple-encoded dress split into short tokens)."""
-    global _SECRET_RE
+    passphrase / otp / recovery, backup, access and
+    authenticator codes, cookie, URL credentials, cvv/iban/
+    card number, seed/pin "is" phrase tails), plus long
+    single-token or space-chunked encoded blobs
+    (triple-encoded dress split into short tokens).
+
+    Honest field identifiers (token_count, fencing_token,
+    pin_bar, session_high, sweep_index, planned_targets,
+    margin_*, currency_*, stop_loss) and a trailing
+    "<redacted>" placeholder are not credential material:
+    they are stripped before the scan, so a real secret
+    riding beside them still refuses."""
+    global _SECRET_RE, _HONEST_FIELD_RE
     if _SECRET_RE is None:
         import re
 
         _SECRET_RE = re.compile(
-            r"(?i)(sk[-_]|sk\s+(live|test)|rk[-_]|whsec_"
+            r"(?i)(sk\s+(live|test)|(?<![a-z0-9])(sk[-_]|rk[-_]|whsec_"
             r"|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-"
             r"|hf_|npm_|pypi-|dop_v1_|xai-|gsk_|aiza"
             r"|eyj[a-z0-9_-]{8,}"
-            r"|akia[0-9a-z]{16}|xox[baprs]-|bearer[\s\-_=:]"
+            r"|akia[0-9a-z]{16}|xox[baprs]-)|bearer[\s\-_=:]"
             r"|(api|access|refresh|auth|client|private|secret)"
             r"[\s_-]*(key|token|secret)\b"
             r"|(token|credential|credentials|passwd|password"
             r"|authorization)[\s\-_=:]"
-            r"|api[_-]?key|secret|password|passwd"
+            r"|api[_-]?key|secret|password|passwd|passcode"
             r"|authorization|private[_-]?key"
             r"|seed[\s_-]*(phrase|words|key)\b|mnemonic"
             r"|passphrase|\botp\b|recovery[\s_-]*(code|phrase"
-            r"|key)\b|(login|verification|auth|security|pin)"
-            r"[\s_-]*code\b|\b2fa\b|two[\s_-]*factor"
+            r"|key)\b|(login|verification|auth|security|pin"
+            r"|backup|access|authenticator)[\s_-]*code\b"
+            r"|one[\s_-]*time[\s_-]*(code|password)\b"
+            r"|(key|private)[\s_-]*phrase\b|\bcookie\b"
+            r"|://[^/\s:@]+:[^/\s@]+@"
+            r"|(encryption|signing|master|vault)[\s_-]*key\b"
+            r"|\bpin\s+is\s+\d|\bseed\s+is\b"
+            r"|\bcvv\b|\biban\b|card[\s_-]*(number|no)\b"
+            r"|ssh-(rsa|ed25519|dss)\b|openssh"
+            r"|\b2fa\b|two[\s_-]*factor"
             r"|ssh[\s_-]*key|wallet[\s_-]*seed"
             r"|\bpin\s*[:=]\s*\d|\bseed\s*[:=])")
+        _HONEST_FIELD_RE = re.compile(
+            r"(?i)\b(token_count|fencing_token|pin_bar"
+            r"|sweep_index|planned_targets|stop_loss"
+            r"|session_(high|low|open|close|london|asia"
+            r"|overlap|newyork|off)"
+            r"|margin_(used|level|free|call|requirement"
+            r"|equity|balance)"
+            r"|currency_(pair|code|symbol|rate))\b")
     text = _normalize_secret_text(text)
+    # A trailing placeholder carries no value: "password is
+    # <redacted>" is the cleaned form, not a credential.
+    import re as _re
+
+    text = _re.sub(
+        r"(?i)\b(password|passcode|passphrase|secret|token"
+        r"|otp|pin|cvv|iban)\s*(is\s*)?[:=]?\s*<redacted>\s*$",
+        "", text)
+    text = text.replace("<redacted>", " ")
+    text = _HONEST_FIELD_RE.sub(" ", text)
     if _SECRET_RE.search(text):
         return True
     # Separators do not launder a credential: a long token
@@ -939,6 +981,60 @@ def _secret_shaped(text: str) -> bool:
             and any(c.isdigit() for c in joined) \
             and any(c.isalpha() for c in joined)
         if alnum >= 32 and (mixed or hexish):
+            return True
+    return False
+
+
+_DIRECTION_WORDS = frozenset((
+    "long", "short", "buy", "sell", "bullish", "bearish",
+    "longing", "shorting",
+    "upside", "downside"))
+
+
+def _direction_phrase(text: str) -> bool:
+    """Plain-phrase direction dissent: a spaced direction
+    word at any position ("USD long", "we are bullish now",
+    "expect upside", "price will rise"), leet/spaced-letter/
+    doubled-letter affix twins ("1ong", "b u y", "buyy"), or
+    a two-segment direction identifier ("bullish_bias").
+    Registry-identifier names (3+ underscore segments, e.g.
+    bearish_engulfing_h1_hier_m1, levels_h4_sup_buy) are
+    playbook names, not phrases, and survive."""
+    import re
+
+    raw_tokens = text.strip().lower().split()
+    if not raw_tokens:
+        return False
+    tokens = []
+    for tok in raw_tokens:
+        tok = tok.strip("$\u20ac\u00a3\u00a5()[]{}<>!.,:;@#%+*/\\'\"")
+        tokens.append(tok)
+    # Spaced-letter dress: "b u y" / "l o n g".
+    if len(tokens) > 1 and all(len(t) == 1 for t in tokens) \
+            and "".join(tokens) in _DIRECTION_WORDS:
+        return True
+    for tok in tokens:
+        variants = {
+            tok,
+            tok.translate(str.maketrans("013457", "oieast")),
+            tok.translate(str.maketrans("013457", "oleast")),
+            re.sub(r"(.)\1+", r"\1", tok),
+        }
+        if variants & _DIRECTION_WORDS:
+            return True
+        if len(tokens) == 1:
+            segments = [seg for seg in re.split(r"[_-]", tok)
+                        if seg]
+            if len(segments) == 2 and any(
+                    seg in _DIRECTION_WORDS for seg in segments):
+                return True
+    words = [re.split(r"[^a-z]+", tok)[0] if tok else ""
+             for tok in tokens]
+    for i in range(len(words) - 1):
+        if words[i] in ("will", "expect", "expects", "going") \
+                and words[i + 1] in (
+                    "rise", "fall", "rally", "dump", "moon",
+                    "pump", "crash"):
             return True
     return False
 
@@ -983,19 +1079,9 @@ def _clean_label(value, known=()):
     # A direction claim is not a phase/playbook label: it
     # minted "playbook:long" / "amd:buy" context the mapping
     # itself refuses to claim (no direction field, ever).
-    # Plain-English dress ("go long now", "longing gold")
-    # is the same claim.
-    words = text.lower().replace("_", " ").replace("-", " ").split()
-    if words and words[0] in ("long", "short", "buy", "sell",
-                              "take", "entry") and len(words) <= 3:
-        return None
-    if len(words) >= 2 and words[0] in ("go", "going") \
-            and words[1] in ("long", "short"):
-        return None
-    if words and words[0] in ("longing", "shorting"):
-        return None
-    if len(words) >= 2 and words[0] in ("buy", "sell") \
-            and words[1] in ("now", "gold", "xauusd"):
+    # Plain-English dress ("go long now", "USD long",
+    # "bullish bias") is the same claim.
+    if _direction_phrase(text):
         return None
     return text if _LABEL_RE.match(text) else None
 
@@ -1032,10 +1118,14 @@ _RESERVED_TAG_RE = None
 
 
 def _reserved_tag(text: str) -> bool:
-    """Reserved context stems under respelling: separator
-    swaps (killzone=ny_kz, entry-clock:M5), leet (k1llzone,
-    sessi0n) and case/space dress must not mint context the
-    mapping fields refuse to claim."""
+    """Reserved context stems under respelling: claim
+    separators (killzone=ny_kz, entry-clock:M5), leet
+    (k1llzone, sessi0n) and case/space dress must not mint
+    context the mapping fields refuse to claim.  An
+    underscore identifier is a name, not a claim:
+    killzone_open / session_asia_sweep / session_london
+    levels survive, while shadow suffixes (session_id,
+    killzone_flag, bias_tf, direction_long) refuse."""
     global _RESERVED_TAG_RE
     if _RESERVED_TAG_RE is None:
         import re
@@ -1044,33 +1134,46 @@ def _reserved_tag(text: str) -> bool:
             r"^(session|killzone|entry[-_ ]?clock|amd|playbook"
             r"|direction|bias|in[-_ ]?killzone|side"
             r"|trigger[-_ ]?tf|zone[-_ ]?tf|bias[-_ ]?tf)"
-            r"\s*[:=/_\.\- ]")
+            r"\s*[:=/\.\-]")
     leet = text.strip().lower().translate(
         str.maketrans("013457", "oieast"))
     if _RESERVED_TAG_RE.match(leet):
         return True
-    # Direction claims in plain words ("long", "go long",
-    # "buy now", "take profit") are reserved context too.
     import re as _re
 
-    words = _re.split(r"[^a-z]+", leet)
-    words = [w for w in words if w]
-    if len(words) <= 3 and any(
-            w in ("long", "short", "buy", "sell") for w in words):
-        return True
-    # Plain-English direction claims at any length ("go long
-    # on gold now", "longing gold") are reserved context.
-    if any(words[i] in ("go", "going")
-           and words[i + 1] in ("long", "short")
-           for i in range(len(words) - 1)):
-        return True
-    if words and words[0] in ("longing", "shorting"):
-        return True
-    if words and words[0] == "take" and len(words) <= 3:
-        return True
     squashed = "".join(c for c in leet if c.isalnum())
-    return squashed in ("manipulationinkillzone",) or \
-        leet.startswith(("qm_ms keeps", "qm_di keeps"))
+    if squashed in ("manipulationinkillzone",) or \
+            leet.startswith(("qm_ms keeps", "qm_di keeps")):
+        return True
+    # Stem + spaced claim value ("session overlap").
+    if _re.match(
+            r"^(session|killzone|bias|direction|side|amd"
+            r"|playbook)\s+(asia|london|overlap|newyork|off"
+            r"|london_kz|ny_kz|true|false|m5|m15|m30|h1|h4"
+            r"|d1)\b", leet):
+        return True
+    # Identifier stem + shadow suffix.
+    first = leet.split()[0] if leet.split() else ""
+    match = _re.match(
+        r"^(direction|side|amd|playbook|trigger_tf|zone_tf"
+        r"|bias_tf|entry_clock|in_killzone)_(.+)$", first)
+    if match:
+        return True
+    match = _re.match(r"^(session|killzone|bias)_(.+)$", first)
+    if match:
+        suffix = match.group(2)
+        head = suffix.split("_")[0]
+        if head in ("id", "flag", "name", "value", "state",
+                    "tf", "clock", "code", "type", "info",
+                    "data", "ctx", "context") \
+                or suffix in ("ny_kz", "london_kz"):
+            return True
+    # Plain-phrase direction dissent at any length.
+    if _direction_phrase(text):
+        return True
+    words = [w for w in _re.split(r"[^a-z]+", leet) if w]
+    return bool(words and words[0] == "take"
+                and len(words) <= 3)
 
 
 @dataclass(frozen=True)
@@ -1263,33 +1366,62 @@ def _shadow_context_key(name: str) -> bool:
     """Shadow/credential context key under case/space/leet/
     separator respelling ("sessi0n", "token_id", "auth-token")
     — it must not ride beside the real session entry, at any
-    nesting depth, into a journal."""
-    squashed = "".join(
-        c for c in _normalize_secret_text(name).lower().translate(
-            str.maketrans("013457", "oieast"))
-        if c.isalnum())
+    nesting depth, into a journal.  Honest field identifiers
+    survive: session_high / killzone_open /
+    session_asia_sweep / token_count / fencing_token /
+    pin_bar / sweep_index / planned_targets / margin_* /
+    currency_* / stop_loss are data, not shadow claims;
+    shadow suffixes (session_id, killzone_flag, bias_tf)
+    still refuse."""
+    import re
+
+    normalized = _normalize_secret_text(name).lower().translate(
+        str.maketrans("013457", "oieast"))
+    squashed = "".join(c for c in normalized if c.isalnum())
+    if squashed in (
+            "tokencount", "tokentotal", "fencingtoken", "pinbar",
+            "sweepindex", "plannedtargets", "stoploss",
+            "sessionhigh", "sessionlow", "sessionopen",
+            "sessionclose", "marginused", "marginlevel",
+            "marginfree", "margincall", "marginrequirement",
+            "marginequity", "marginbalance", "currencypair",
+            "currencycode", "currencysymbol", "currencyrate"):
+        return False
     if squashed in (
             "session", "killzone", "direction", "side",
             "bias", "entryclock", "inkillzone", "bearer",
             "apikey", "token", "secret", "password",
-            "passwd", "authorization", "privatekey",
+            "passwd", "passcode", "cookie", "cvv", "iban",
+            "authorization", "privatekey",
             "credential", "credentials", "seed", "mnemonic",
             "passphrase", "otp", "pin", "recovery",
             "logincode", "verificationcode", "authcode",
             "securitycode", "pincode", "seedphrase"):
         return True
+    segments = [seg for seg in re.split(r"[^a-z0-9]+", normalized)
+                if seg]
+    if segments and segments[0] in ("session", "killzone",
+                                    "bias"):
+        if len(segments) == 1:
+            return True
+        if segments[1] in ("id", "flag", "name", "value",
+                           "state", "tf", "clock", "code",
+                           "type", "info", "data", "ctx",
+                           "context"):
+            return True
+        if "_".join(segments[1:]) in ("ny_kz", "london_kz"):
+            return True
+        return _secret_shaped(name)
     if squashed.startswith((
-            "apikey", "secret", "password", "passwd", "token",
-            "credential", "bearer", "authorization",
+            "apikey", "secret", "password", "passwd", "passcode",
+            "token", "credential", "bearer", "authorization",
             "privatekey", "accesstoken", "refreshtoken",
-            "authtoken", "authkey", "clientsecret",
-            # Shadow twins: session_id / killzone_flag /
-            # bias_tf ride beside the real mapping entry.
-            "session", "killzone", "entryclock", "inkillzone",
-            "direction", "bias", "triggertf", "zonetf",
-            "biastf", "seed", "mnemonic", "passphrase",
-            "otp", "recovery", "logincode",
-            "verificationcode")):
+            "authtoken", "authkey", "clientsecret", "cookie",
+            "entryclock", "inkillzone", "direction", "side",
+            "triggertf", "zonetf", "biastf", "seed", "mnemonic",
+            "passphrase", "otp", "pin", "recovery", "logincode",
+            "verificationcode", "backupcode", "accesscode",
+            "authenticator")):
         return True
     return _secret_shaped(name)
 
@@ -1316,26 +1448,77 @@ def _scrub_context_value(value, depth, path_ids, budget):
         return True, text
     if isinstance(value, bool):
         return False, None
-    import numbers
+    # Numbers: stored values win over wrapper callbacks (a
+    # numpy-int subclass __int__ minted 999999 from a stored
+    # 5); a registered Integral/Real with no stored value is
+    # absent.  Decimal/Fraction magnitude is judged from
+    # exponent/bit-length, never an astronomical ratio.
+    import decimal as _decimal
+    import fractions as _fractions
+    import math as _math
 
-    if isinstance(value, numbers.Integral):
-        try:
-            iv = int.__int__(value) if isinstance(value, int) \
-                else int(value)
-        except Exception:  # noqa: BLE001
-            return False, None
+    if isinstance(value, int):
+        iv = int.__int__(value)
         return (True, iv) if abs(iv) < 2 ** 63 else (False, None)
-    if isinstance(value, numbers.Real):
+    if isinstance(value, np.integer):
+        iv = int(np.integer.__int__(value))
+        return (True, iv) if abs(iv) < 2 ** 63 else (False, None)
+    if isinstance(value, float):
+        fv = float.__float__(value)
+        return (True, fv) if _math.isfinite(fv) else (False, None)
+    if isinstance(value, np.floating):
+        fv = float(np.floating.__float__(value))
+        return (True, fv) if _math.isfinite(fv) else (False, None)
+    if isinstance(value, _decimal.Decimal):
         try:
-            fv = float.__float__(value) \
-                if isinstance(value, float) else float(value)
+            sign, digits, exponent = \
+                _decimal.Decimal.as_tuple(value)
+            if not digits or not isinstance(exponent, int):
+                return False, None
+            adjusted = exponent + len(digits) - 1
+            if adjusted > 308:
+                return False, None
+            if adjusted < -324:
+                return True, 0.0
+            if len(digits) > 25:
+                exponent += len(digits) - 25
+                digits = digits[:25]
+            fv = float(_decimal.Decimal((sign, digits, exponent)))
         except Exception:  # noqa: BLE001
             return False, None
-        import math
-
-        return (True, fv) if math.isfinite(fv) else (False, None)
+        return (True, fv) if _math.isfinite(fv) else (False, None)
+    if isinstance(value, _fractions.Fraction):
+        try:
+            num = _fractions.Fraction.numerator.__get__(value)
+            den = _fractions.Fraction.denominator.__get__(value)
+            if den == 0:
+                return False, None
+            diff = num.bit_length() - den.bit_length()
+            if diff > 1024:
+                return False, None
+            if diff < -1100:
+                return True, 0.0
+            shift = max(num.bit_length(), den.bit_length()) - 1024
+            if shift > 0:
+                num >>= shift
+                den >>= shift
+                if den == 0:
+                    return False, None
+            fv = num / den
+        except Exception:  # noqa: BLE001
+            return False, None
+        return (True, fv) if _math.isfinite(fv) else (False, None)
     if depth >= 6:
         return False, None
+    from types import MappingProxyType
+
+    if type(value) is MappingProxyType:
+        # Honest read-only context: plain copy, scrubbed
+        # like a dict (the proxy itself never rides on).
+        try:
+            value = dict(value)
+        except Exception:  # noqa: BLE001
+            return False, None
     if isinstance(value, dict):
         if id(value) in path_ids:
             return False, None  # cycle: absent, never a crash
@@ -1405,7 +1588,10 @@ def attach_session_context(signal, ts, *, amd_phase: str | None = None,
     except Exception:  # noqa: BLE001
         existing = None
     ctx = {}
-    if isinstance(existing, dict):
+    from types import MappingProxyType
+
+    if isinstance(existing, dict) \
+            or type(existing) is MappingProxyType:
         try:
             kept, cleaned = _scrub_context_value(
                 existing, 0, frozenset(), [512])

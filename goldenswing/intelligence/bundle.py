@@ -256,9 +256,28 @@ def _clean_record_value(value, depth=0, budget=None):
             key = clean_text(k, 256, allow_empty=True) \
                 if isinstance(k, str) else None
             folded_key = fold_key(key) if key is not None else ""
+            # Honest fields containing a credential stem
+            # (reader13c): token_count/fencing_token/
+            # session_open/... survive with a numeric/bool
+            # value; a credential-shaped value under the
+            # honest name is still refused below.
+            honest = folded_key in (
+                "sessionopen", "sessionhigh", "sessionlow",
+                "sessionclose", "sessionvolume",
+                "sessioncount", "sessionindex", "tokencount",
+                "tokencounttotal", "fencingtoken",
+                "passwordlength", "cookiecount",
+                "authmethod") and (
+                isinstance(v, bool)
+                or finite_number(v) is not None
+                or (folded_key == "authmethod"
+                    and isinstance(v, str)
+                    and plain_str(v).isalpha()
+                    and len(plain_str(v)) <= 12))
             if key is None or key in out \
                     or folded_key in folded \
-                    or any(stem in folded_key for stem in (
+                    or (not honest and any(
+                        stem in folded_key for stem in (
                         "apikey", "accesskey", "token", "secret",
                         "password",
                         "passwd", "credential", "authorization",
@@ -266,7 +285,7 @@ def _clean_record_value(value, depth=0, budget=None):
                         "session", "jwt", "signingkey",
                         "encryptionkey", "masterkey",
                         "seedphrase", "mnemonic", "passphrase",
-                        "csrf", "xsrf")) \
+                        "csrf", "xsrf"))) \
                     or folded_key in (
                         "seed", "pin", "otp", "totp",
                         "recovery", "recoverycode",
@@ -447,6 +466,15 @@ class Bundle:
             if to_utc(clean_spec.as_of) != as_of:
                 raise ValueError(
                     f"bundle chart {tf} as_of != bundle as_of")
+            # Chart/bundle coherence (reader13c): foreign-
+            # scale candles filed as this bundle's chart are
+            # another instrument's tape on the record.
+            if any(not symbol_scale_ok(snap["symbol"], c[k])
+                   for c in clean_spec.candles
+                   for k in ("open", "high", "low", "close")):
+                raise ValueError(
+                    f"bundle chart {tf} candles at a foreign "
+                    "scale for its symbol")
             clean_charts[tf] = clean_spec
         self.charts = clean_charts
         snap["charts"] = clean_charts

@@ -137,8 +137,11 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
 def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
     names: list[str] = []
     kzs: list[bool] = []
-    if index is None or isinstance(index, (str, bytes, dict, set,
-                                           frozenset)):
+    if index is None or isinstance(
+            index, (str, bytes, bytearray, memoryview, dict, set,
+                    frozenset, pd.DataFrame)):
+        # A DataFrame iterated as column names / a bytearray
+        # as byte ints fabricated absent rows per column/byte.
         return names, kzs
     if isinstance(index, pd.DatetimeIndex):
         if type(index) is not pd.DatetimeIndex:

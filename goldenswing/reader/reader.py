@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from operator import attrgetter
+from types import MappingProxyType as _MappingProxy
 from zoneinfo import ZoneInfo as _ZoneInfo
 
 _POOL_PRICE = attrgetter("price")
@@ -111,8 +112,11 @@ def _canon_int(v):
             if not Decimal.is_finite(v) \
                     or abs(Decimal.adjusted(v)) > 30:
                 return None  # huge exponent: no giant int
-            iv = Decimal.__int__(v)
-            return iv if Decimal.__eq__(v, Decimal(iv)) else None
+            # to_integral_value, not eq vs Decimal(iv): a
+            # 200k-digit zero tail compared giant coefficients.
+            if v != Decimal.to_integral_value(v):
+                return None
+            return Decimal.__int__(v)
         except Exception:  # noqa: BLE001
             return None
     if isinstance(v, Fraction):
@@ -187,8 +191,12 @@ from .session_timeframes import _trusted_tz
 from .session_timeframes import tag_sessions as _dst_tag_sessions
 from .session_timeframes import trading_day_keys as _trading_day_keys
 from .state import (
-    _KZ_HOURS,
-    _SESSION_HOURS,
+    _KZ_HOURS as _STATE_KZ_HOURS,
+)
+from .state import (
+    _SESSION_HOURS as _STATE_SESSION_HOURS,
+)
+from .state import (
     FairValueGap,
     FlipLevel,
     LiquidityPool,
@@ -198,6 +206,10 @@ from .state import (
     SweepEvent,
     SwingPoint,
 )
+
+_SESSION_HOURS = _MappingProxy(
+    {k: tuple(v) for k, v in _STATE_SESSION_HOURS.items()})
+_KZ_HOURS = tuple(_STATE_KZ_HOURS)
 
 # Header identity (reader-9a/10a): shared with indicators
 # (the lower layer) so reader and indicator extraction judge
@@ -943,7 +955,8 @@ def _session_clock_coherent(ts, session, killzone) -> bool:
             return False
     else:
         return False
-    if hour == 0 and ts.minute == 0 and tz is not None:
+    if hour == 0 and ts.minute == 0 and ts.second == 0 \
+            and ts.microsecond == 0 and tz is not None:
         return True  # midnight date-stamp placeholder
     return hour in _SESSION_HOURS[session] and (
         not killzone or hour in _KZ_HOURS)
@@ -1684,6 +1697,11 @@ class MarketReader:
                 or (bar_day.tz is not None
                     and not _trusted_tz(bar_day.tz)):
             return {}
+        try:
+            if not (bar_day == bar_day.normalize()).all():
+                return {}  # noon keys are not day stamps
+        except Exception:  # noqa: BLE001
+            return {}
         if isinstance(df.index, pd.DatetimeIndex):
             # Day keys must belong to the bars' own clock: a
             # foreign (2030) key sequence over 2026 bars minted
@@ -1899,7 +1917,7 @@ class MarketReader:
                         continue
                     if abs(p_price - price_f) <= tol:
                         try:
-                            p.strength = p_strength + 1
+                            p.strength = min(p_strength + 1, 1_000_000)
                             p.price = max(p_price, price_f) \
                                 if side == "bsl" \
                                 else min(p_price, price_f)
@@ -1924,7 +1942,7 @@ class MarketReader:
                 continue
             if abs(p_price_f - price_f) <= tol:
                 try:
-                    p.strength = p_strength_i + 1
+                    p.strength = min(p_strength_i + 1, 1_000_000)
                     p.price = max(p_price_f, price_f) \
                         if side == "bsl" else min(p_price_f, price_f)
                 except Exception:  # noqa: BLE001
@@ -2267,7 +2285,12 @@ class MarketReader:
                 sess_hi_f is not None and sess_lo_f is not None
                 and (sess_hi_f < sess_lo_f
                      or not _near_ref(sess_hi_f, close)
-                     or not _near_ref(sess_lo_f, close))):
+                     or not _near_ref(sess_lo_f, close)
+                     # The session range includes this bar: a
+                     # close outside it is dissenting evidence.
+                     or (math.isfinite(close) and not (
+                         sess_lo_f - abs(close) * 1e-12 <= close
+                         <= sess_hi_f + abs(close) * 1e-12)))):
             sess_hi_f = sess_lo_f = None
         sess_hi = sess_hi_f if sess_hi_f is not None else float("nan")
         sess_lo = sess_lo_f if sess_lo_f is not None else float("nan")
@@ -2305,6 +2328,28 @@ class MarketReader:
         last_event = _sound_event(
             last_event, ("BOS", "CHOCH"), t, ref=close)
         last_sweep = _sound_event(last_sweep, None, t, ref=close)
+        # Trend is derived from the last break: a trend claim
+        # dissenting from it (or a flip stamp after it, with
+        # no break) is absent evidence, never direction.
+        if last_event is not None:
+            if last_event.index == t and trend != (
+                    "up" if last_event.direction == 1
+                    else "down"):
+                trend, trend_since = "range", None
+            elif trend_since is not None \
+                    and trend_since > last_event.index:
+                trend_since = None
+        # 00:00:30 UTC is a real asia-bucket clock, not the
+        # exact-midnight date-stamp placeholder.
+        if ts is not None and ts.tzinfo is not None:
+            try:
+                _utc = ts.astimezone(_datetime.timezone.utc)
+            except Exception:  # noqa: BLE001
+                _utc = None
+            if _utc is not None and _utc.hour == 0 \
+                    and _utc.minute == 0 and (
+                        _utc.second or _utc.microsecond):
+                session, killzone = "asia", False
 
         # cfg: the read's already-sanitized config (perf3 —
         # re-sanitizing per bar dominated the snapshot).  Only
@@ -2329,6 +2374,18 @@ class MarketReader:
         range_lookback = _rl if _rl is not None and _rl >= 1 \
             else ReaderConfig().range_lookback
         range_lookback = min(range_lookback, 1_000_000)
+        # Age 0 claims a displacement candle THIS bar: a body
+        # under the displacement threshold dissents (13a).
+        try:
+            _thr = _fin(getattr(_cfg, "disp_body_atr", None))
+        except Exception:  # noqa: BLE001
+            _thr = None
+        _disp_thr = _thr if _thr is not None and _thr > 0 \
+            else ReaderConfig().disp_body_atr
+        if bull_disp_age == 0 and body < _disp_thr:
+            bull_disp_age = None
+        if bear_disp_age == 0 and body > -_disp_thr:
+            bear_disp_age = None
 
         # Absent reads neutral 50, never NaN state; a finite
         # out-of-range percentile clamps to the 0..100 scale.
@@ -2480,6 +2537,34 @@ class MarketReader:
         else:
             vol = "normal"
 
+        _sh_out = _sound_swings(swing_highs, "high", t, tail=8,
+                                ref=close)
+        _sl_out = _sound_swings(swing_lows, "low", t, tail=8,
+                                ref=close)
+        # One bar cannot swing high below its swing low: both
+        # voices on a crossed index are absent (reader-13a).
+        _crossed = {
+            s.index for s in _sh_out
+            for o in _sl_out
+            if o.index == s.index and s.price <= o.price}
+        if _crossed:
+            _sh_out = [s for s in _sh_out
+                       if s.index not in _crossed]
+            _sl_out = [s for s in _sl_out
+                       if s.index not in _crossed]
+        _fvg_out = _latest_active(fvgs, 8, t, "fvg", ref=close)
+        # FVG age 0 claims a displacement gap created this
+        # bar, in this direction, on a displacement body.
+        if bull_disp_fvg_age == 0 and not (
+                body >= _disp_thr and any(
+                    g.created_at == t and g.direction == 1
+                    for g in _fvg_out)):
+            bull_disp_fvg_age = None
+        if bear_disp_fvg_age == 0 and not (
+                body <= -_disp_thr and any(
+                    g.created_at == t and g.direction == -1
+                    for g in _fvg_out)):
+            bear_disp_fvg_age = None
         # Positional construction (perf17): the kwargs dict
         # cost ~3x the dataclass init itself, per bar.  Field
         # order is MarketState's declaration order (features
@@ -2488,15 +2573,12 @@ class MarketReader:
         return MarketState(
             t, ts, close, atr, trend,
             1 if trend == "up" else -1 if trend == "down" else 0,
-            _sound_swings(swing_highs, "high", t, tail=8,
-                          ref=close),
-            _sound_swings(swing_lows, "low", t, tail=8,
-                          ref=close),
+            _sh_out, _sl_out,
             last_event,
             (t - last_event.index) if last_event else None,
             above, below, last_sweep,
             (t - last_sweep.index) if last_sweep else None,
-            _latest_active(fvgs, 8, t, "fvg", ref=close),
+            _fvg_out,
             _latest_active(obs, 8, t, "ob", ref=close),
             r_hi, r_lo, eq, zone, atr_pct, vol,
             momentum, body, bull_disp, bear_disp,
@@ -2795,6 +2877,48 @@ class MarketReader:
                     or _f.active is not True:
                 return _orig()
             _seen_broken.add(_f.broken_at)
+
+        # Dissent gates (reader-13a): _snapshot's verdicts
+        # are not the identity on these shapes, so delegate
+        # verbatim instead of minting/constructing past them.
+        if ev is not None and (
+                (ev.index == t and trend != (
+                    "up" if ev.direction == 1 else "down"))
+                or (trend_since is not None
+                    and trend_since > ev.index)):
+            return _orig()
+        if math.isfinite(close) and _ABS_PRICE_MIN <= sess_hi \
+                <= _ABS_PRICE_MAX and _ABS_PRICE_MIN <= sess_lo \
+                <= _ABS_PRICE_MAX and sess_hi >= sess_lo and not (
+                    sess_lo - abs(close) * 1e-12 <= close
+                    <= sess_hi + abs(close) * 1e-12):
+            return _orig()
+        if (bull_disp_age == 0 and body < 1.0) or (
+                bear_disp_age == 0 and body > -1.0):
+            return _orig()
+        if bull_disp_fvg_age == 0 and not (
+                body >= 1.0 and any(
+                    type(g) is FairValueGap
+                    and g.created_at == t and g.direction == 1
+                    for g in fvgs[-8:])):
+            return _orig()
+        if bear_disp_fvg_age == 0 and not (
+                body <= -1.0 and any(
+                    type(g) is FairValueGap
+                    and g.created_at == t and g.direction == -1
+                    for g in fvgs[-8:])):
+            return _orig()
+        if any(o.index == s_.index and s_.price <= o.price
+               for s_ in sh for o in sl):
+            return _orig()
+        if ts is not None and ts.tzinfo is not None:
+            try:
+                _utc = ts.astimezone(_datetime.timezone.utc)
+            except Exception:  # noqa: BLE001
+                return _orig()
+            if _utc.hour == 0 and _utc.minute == 0 and (
+                    _utc.second or _utc.microsecond):
+                return _orig()
 
         # ---- scalar clamps, replicated exactly ----
         if not _ABS_PRICE_MIN <= close <= _ABS_PRICE_MAX:
