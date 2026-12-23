@@ -35,8 +35,11 @@ from __future__ import annotations
 
 import logging
 import math
+import json
 import os
 import re
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -1223,6 +1226,134 @@ def _terminal_candidates() -> list[str]:
     return found
 
 
+#: Sacrificial initialize probe bound (live 2026-12-22: wedged
+#: terminal, blank chart, Bases locked; attach initialize
+#: blocked the full 150s stage limit, total hello 294s).  A
+#: hung terminal IPC must never block the worker: each
+#: candidate is probed in its own subprocess, all in
+#: parallel, hard-killed at this bound.  Owner override
+#: GS_MT5_PROBE_TIMEOUT_S (clamped 1..60), GS_MT5_PROBE=off
+#: disables (diagnosis then rides the old stage limit).
+_PROBE_TIMEOUT_DEFAULT_S = 20.0
+_PROBE_MAX_CANDIDATES = 16
+
+_PROBE_SCRIPT = r"""
+import json, sys
+path = sys.argv[1] or None
+out = {"ok": False, "error": None, "login": None,
+       "server": None, "connected": None}
+try:
+    import MetaTrader5 as mt5
+    kwargs = {"path": path} if path else {}
+    out["ok"] = mt5.initialize(**kwargs) is True
+    try:
+        out["error"] = list(mt5.last_error())
+    except Exception:
+        pass
+    if out["ok"]:
+        try:
+            acct = mt5.account_info()
+            out["login"] = getattr(acct, "login", None)
+            out["server"] = getattr(acct, "server", None)
+        except Exception:
+            pass
+        try:
+            term = mt5.terminal_info()
+            out["connected"] = getattr(term, "connected", None)
+            if not out["server"]:
+                out["server"] = getattr(term, "server", None)
+        except Exception:
+            pass
+    try:
+        mt5.shutdown()
+    except Exception:
+        pass
+except Exception as exc:
+    out["error"] = ["probe_exception", type(exc).__name__]
+print(json.dumps(out))
+"""
+
+
+def _probe_timeout_s() -> float:
+    raw = os.environ.get("GS_MT5_PROBE_TIMEOUT_S", "")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return _PROBE_TIMEOUT_DEFAULT_S
+    if not math.isfinite(val):
+        return _PROBE_TIMEOUT_DEFAULT_S
+    return min(60.0, max(1.0, val))
+
+
+def _run_initialize_probes(paths, timeout_s):
+    """Probe each candidate terminal in a sacrificial
+    subprocess, all in parallel, hard-killed at ``timeout_s``
+    total (not per candidate — no serial burns).
+
+    Attach-only: no credentials ever enter the probe.  A
+    candidate is ``responsive`` when its probe process exits
+    inside the bound, whatever initialize returned — IPC
+    answered.  Only a probe that must be killed names a
+    wedged/unresponsive terminal."""
+    paths = list(paths)[:_PROBE_MAX_CANDIDATES]
+    procs = []
+    for path in paths:
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", _PROBE_SCRIPT,
+                 path or ""],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True)
+        except OSError as exc:
+            procs.append((path, None,
+                          f"probe spawn failed: {exc}"))
+            continue
+        procs.append((path, proc, ""))
+    deadline = time.monotonic() + max(0.1, timeout_s)
+    results = []
+    for path, proc, spawn_err in procs:
+        if proc is None:
+            results.append({"path": path, "responsive": False,
+                            "ok": False, "error": spawn_err,
+                            "login": None, "server": None})
+            continue
+        remaining = deadline - time.monotonic()
+        try:
+            # A probe that already exited is responsive even
+            # if an earlier wedged candidate consumed the
+            # shared bound waiting to be killed.
+            stdout, _stderr = proc.communicate(
+                timeout=None if proc.poll() is not None
+                else max(0.0, remaining))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001 - already killed
+                pass
+            results.append({
+                "path": path, "responsive": False, "ok": False,
+                "error": (f"initialize probe blocked "
+                          f"{timeout_s:g}s and was killed — "
+                          "terminal unresponsive"),
+                "login": None, "server": None})
+            continue
+        info = {}
+        for line in reversed((stdout or "").splitlines()):
+            try:
+                info = json.loads(line)
+                break
+            except (ValueError, TypeError):
+                continue
+        results.append({
+            "path": path, "responsive": True,
+            "ok": info.get("ok") is True,
+            "error": info.get("error"),
+            "login": info.get("login"),
+            "server": info.get("server")})
+    return results
+
+
 def _emit_progress(progress, stage: str, detail: str = "") -> None:
     """Progress callback that can never break connect: a
     raising / non-callable observer is ignored, always."""
@@ -1835,6 +1966,98 @@ class MT5Feed:
             [None] + list(_candidates)
         _path_idx = 0
         _cur_path = _attach_paths[0]
+        # Sacrificial initialize probes (live 2026-12-22:
+        # wedged terminal blocked attach initialize 150s,
+        # hello total 294s).  Probe every candidate in
+        # parallel subprocesses with a short hard kill BEFORE
+        # the worker's own initialize can block; only
+        # responsive terminals enter the attempt loop, and
+        # the probe bound comes out of the same connect
+        # budget — no serial 150s burns.  Real library only
+        # (injected fakes have no subprocess to sacrifice);
+        # GS_MT5_PROBE=on forces, =off disables.
+        _probe_mode = str(os.environ.get(
+            "GS_MT5_PROBE", "")).strip().lower()
+        _probe_on = _probe_mode == "on" or (
+            _probe_mode != "off"
+            and getattr(mt5, "__name__", None)
+            == "MetaTrader5")
+        if _probe_on:
+            _remaining = deadline - time.monotonic()
+            _probe_bound = min(_probe_timeout_s(),
+                               max(0.0, _remaining))
+            if _probe_bound >= 1.0:
+                stage = "initialize_probe"
+                _emit_progress(
+                    progress, stage,
+                    f"probing {len(_attach_paths)} terminal "
+                    f"candidate(s) in parallel, hard kill at "
+                    f"{_probe_bound:g}s; budget {budget:g}s, "
+                    f"{_remaining:.1f}s left")
+                _probes = _run_initialize_probes(
+                    _attach_paths, _probe_bound)
+                _responsive = [p for p in _probes
+                               if p["responsive"]]
+                for _p in _probes:
+                    if not _p["responsive"]:
+                        _emit_progress(
+                            progress, stage,
+                            f"terminal {_p['path'] or 'bare'} "
+                            f"unresponsive: {_p['error']}")
+                if not _responsive:
+                    _names = "; ".join(
+                        str(p["path"] or "bare initialize()")
+                        for p in _probes) or _cand_text
+                    msg = _safe_text(
+                        f"MT5 connect failed at stage "
+                        f"initialize_probe: terminal "
+                        f"unresponsive — initialize blocked "
+                        f"past the {_probe_bound:g}s probe "
+                        f"bound on every candidate ({_names}) "
+                        f"and the probe was killed. The "
+                        f"terminal itself is wedged (blank "
+                        f"chart / locked history files are "
+                        f"the same symptom): restart MT5 — "
+                        f"kill terminal64.exe if it will not "
+                        f"close — log back in, and check the "
+                        f"Journal tab for history/IPC errors. "
+                        f"Budget {budget:g}s, "
+                        f"{time.monotonic() - started:.1f}s "
+                        f"elapsed; the worker never blocked "
+                        f"inside initialize.",
+                        secrets=(_cfg_password,), limit=1400)
+                    self.connected = False
+                    self._connect_failed = True
+                    _emit_progress(progress, "failed", msg)
+                    return False, msg
+                # Responsive only, matching account/server
+                # first, then initialize-ok, original order
+                # otherwise.  Login leg pins the first
+                # responsive candidate, never a wedged one.
+                def _probe_rank(p):
+                    match = (
+                        _login is not None
+                        and p["login"] == _login
+                        and (not _server
+                             or p["server"] == _server))
+                    return (0 if match else 1,
+                            0 if p["ok"] else 1)
+                _responsive.sort(key=_probe_rank)
+                _attach_paths = [p["path"]
+                                 for p in _responsive]
+                _path_idx = 0
+                _cur_path = _attach_paths[0]
+                if not terminal_path:
+                    terminal_path = next(
+                        (p for p in _attach_paths if p), None)
+                _emit_progress(
+                    progress, stage,
+                    "responsive terminal(s): "
+                    + "; ".join(
+                        str(p["path"] or "bare initialize()")
+                        + (" (initialize ok)" if p["ok"]
+                           else f" (answered: {p['error']})")
+                        for p in _responsive))
         for attempt in range(attempts + 2 + 2 * len(_attach_paths)):
             if attempt and time.monotonic() >= deadline:
                 budget_exhausted = True
