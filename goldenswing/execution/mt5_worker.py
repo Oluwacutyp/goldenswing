@@ -216,6 +216,15 @@ class _ProgressTracker:
         self._lock = threading.Lock()
         self._secrets: list[str] = []
         self._started = time.monotonic()
+        self._started_wall = time.time()
+        self._req_id: int | None = None
+        self._seq = 1
+        # Stage file read by the heartbeat PROCESS (spawned by
+        # the entry shim before heavy imports): publishing the
+        # stage here, before a blocking native call, is what
+        # keeps progress flowing when that call holds the GIL
+        # and the heartbeat thread cannot run.
+        self._stage_file = os.environ.get("GS_MT5_STAGE_FILE")
         self._stage_started = self._started
         self._stage = self._clean(stage, 128) or "request"
         self._detail = ""
@@ -260,6 +269,41 @@ class _ProgressTracker:
                 self._stage = stage_s
                 self._stage_started = now
             self._detail = detail_s
+            self._seq += 1
+        self._publish()
+
+    def begin(self, req_id: int) -> None:
+        with self._lock:
+            self._req_id = req_id
+            self._seq += 1
+        self._publish()
+
+    def finish(self) -> None:
+        if not self._stage_file:
+            return
+        self._write_stage({"active": False, "seq": -1})
+
+    def _publish(self) -> None:
+        if not self._stage_file or self._req_id is None:
+            return
+        with self._lock:
+            state = {"active": True, "req_id": self._req_id,
+                     "seq": self._seq, "stage": self._stage,
+                     "detail": self._detail,
+                     "started_wall": self._started_wall}
+        self._write_stage(state)
+
+    def _write_stage(self, state: dict) -> None:
+        tmp = f"{self._stage_file}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            os.replace(tmp, self._stage_file)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def callback(self, stage, detail="", **_ignored) -> None:
         """progress(stage, detail) seam for connect calls."""
@@ -670,8 +714,12 @@ class _Worker:
         # not just password= shapes.
         tracker.add_secret(feed_cfg.password)
         tracker.add_secret(conn.get("password"))
+        tracker.set("mt5_import",
+                    "loading MetaTrader5 module")
         mt5 = _load_mt5_module(args.get("mt5_module"),
                                kwargs_arg or {})
+        tracker.set("hello_build",
+                    "building feed and executor")
         self.feed = MT5Feed(feed_cfg, mt5_module=mt5)
         # Same sanitizers as the parent proxy (order4 audit):
         # int() raised on junk hello values (dead hello, no
@@ -725,7 +773,22 @@ class _Worker:
                 "server": conn.get("server")}
         if _accepts(self.executor.connect, "progress"):
             exec_kwargs["progress"] = tracker.callback
-        exec_ok, exec_msg = self.executor.connect(**exec_kwargs)
+        if not feed_ok and any(marker in str(feed_msg)
+                               for marker in (
+                                   "authorization failed",
+                                   "No IPC",
+                                   "stage terminal_discover")):
+            # Same terminal/credentials: a second executor
+            # login burns the same failure again (live
+            # 2026-12-22 auth loop).  Name the skip.
+            exec_ok, exec_msg = False, (
+                "executor connect skipped: feed connect "
+                "failed on terminal/credentials — fix that "
+                "first (see feed message)")
+            tracker.set("executor_connect", exec_msg)
+        else:
+            exec_ok, exec_msg = self.executor.connect(
+                **exec_kwargs)
         self._hello_done = True
         return {"feed_connect": [feed_ok, feed_msg],
                 "executor_connect": [exec_ok, exec_msg],
@@ -982,7 +1045,7 @@ def _write_line(out, text: str) -> bool:
     return True
 
 
-def main() -> int:
+def main(first_line: str | None = None) -> int:
     worker = _Worker()
     out = sys.stdout
     # Replayed request ids (exec11c): a duplicated line
@@ -995,7 +1058,10 @@ def main() -> int:
     while True:
         # Bounded line (exec6a): an over-cap request desyncs
         # the protocol — end the loop, parent respawns.
-        raw = sys.stdin.readline(_MAX_LINE + 1)
+        if first_line is not None:
+            raw, first_line = first_line, None
+        else:
+            raw = sys.stdin.readline(_MAX_LINE + 1)
         if not raw or len(raw) > _MAX_LINE:
             break
         line = raw.strip()
@@ -1068,8 +1134,14 @@ def main() -> int:
                 tracker.add_secret(getattr(
                     getattr(worker.feed, "cfg", None),
                     "password", None))
-                heartbeat = _Heartbeat(out, req_id, tracker)
-                heartbeat.start()
+                tracker.begin(req_id)
+                # Heartbeat process (entry shim) emits from
+                # the stage file; the thread is only the
+                # direct-spawn fallback — it starves under a
+                # GIL-holding native call.
+                if not os.environ.get("GS_MT5_HEARTBEAT_PROC"):
+                    heartbeat = _Heartbeat(out, req_id, tracker)
+                    heartbeat.start()
             if not isinstance(args, dict):
                 raise TypeError("request args are not an object")
             if method == "hello":
@@ -1110,6 +1182,8 @@ def main() -> int:
                      "symbol": symbol}
         if heartbeat is not None:
             heartbeat.stop()
+        if tracker is not None:
+            tracker.finish()
         _reply_line = json.dumps(reply)
         if req_id is not None:
             _seen[req_id] = (line, _reply_line)

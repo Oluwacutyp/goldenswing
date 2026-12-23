@@ -1189,6 +1189,40 @@ _BROKER_PROFILES = (
 )
 
 
+def _terminal_candidates() -> list[str]:
+    """Installed terminal64.exe candidates (bounded scan).
+
+    Bare ``initialize()`` with no terminal running can block
+    inside the native call with nothing named (live
+    2026-12-22: terminal_path unset, hello stalled silent).
+    Discovery names what IS installed before that call, so a
+    stall/failure report lists the candidates instead of
+    guessing.  Scan is one level under the standard roots —
+    fast, never a filesystem crawl."""
+    roots = []
+    for var in ("ProgramFiles", "ProgramFiles(x86)",
+                "LOCALAPPDATA"):
+        root = (os.environ.get(var) or "").strip()
+        if root:
+            roots.append(root)
+    if os.name == "nt" and not roots:
+        roots = [r"C:\Program Files",
+                 r"C:\Program Files (x86)"]
+    found: list[str] = []
+    for root in roots:
+        try:
+            entries = sorted(os.listdir(root))[:256]
+        except OSError:
+            continue
+        for entry in entries:
+            cand = os.path.join(root, entry, "terminal64.exe")
+            if os.path.isfile(cand) and cand not in found:
+                found.append(cand)
+            if len(found) >= 16:
+                return found
+    return found
+
+
 def _emit_progress(progress, stage: str, detail: str = "") -> None:
     """Progress callback that can never break connect: a
     raising / non-callable observer is ignored, always."""
@@ -1692,6 +1726,28 @@ class MT5Feed:
                          and _tp.strip() else None) \
             or (os.environ.get("MT5_TERMINAL_PATH") or "").strip() \
             or None
+        # Terminal discovery BEFORE the first blocking native
+        # call, stage-named with candidates: a pinned path
+        # that does not exist fast-fails here instead of
+        # hanging inside initialize(); an unset path names
+        # the installed candidates a bare initialize() may
+        # attach to.
+        _candidates = _terminal_candidates()
+        _cand_text = ("; ".join(_candidates[:8])
+                      if _candidates else "none found")
+        _emit_progress(
+            progress, "terminal_discover",
+            f"terminal_path={terminal_path or 'unset'}; "
+            f"candidates: {_cand_text}")
+        if terminal_path and not os.path.isfile(terminal_path):
+            msg = (f"MT5 connect failed at stage "
+                   f"terminal_discover: terminal_path "
+                   f"{terminal_path!r} does not exist; "
+                   f"installed candidates: {_cand_text}")
+            self.connected = False
+            self._connect_failed = True
+            _emit_progress(progress, "failed", msg)
+            return False, msg
         # Re-validated at use: a mutated login="abc" ValueError'd
         # in int() outside the retry try; junk login = attach to
         # the terminal's account (env-login shape), named.
@@ -1728,6 +1784,8 @@ class MT5Feed:
         expected_symbol = _snap_symbol
         made = 0
         budget_exhausted = False
+        _fatal_connect = False
+        _ipc_failures = 0
         for attempt in range(attempts):
             if attempt and time.monotonic() >= deadline:
                 budget_exhausted = True
@@ -1746,6 +1804,7 @@ class MT5Feed:
                 f"attempt {made}/{attempts}: initialize"
                 + (" with login" if _login is not None
                    else " (attach to logged-in terminal)")
+                + f"; terminal={terminal_path or 'bare initialize()'}"
                 + f"; budget {budget:g}s, "
                 f"{max(0.0, deadline - time.monotonic()):.1f}s left")
             try:
@@ -1816,10 +1875,49 @@ class MT5Feed:
                                     "broker server")
                 else:
                     try:
+                        _err = mt5.last_error()
                         last_err = (f"initialize failed: "
-                                    f"{_safe_text(mt5.last_error(), secrets=(_cfg_password,))}")
+                                    f"{_safe_text(_err, secrets=(_cfg_password,))}")
                     except Exception:  # noqa: BLE001
+                        _err = None
                         last_err = "initialize failed"
+                    # Classify config/terminal failures at the
+                    # root (live 2026-12-22: -6 Terminal
+                    # Authorization failed burned all 5
+                    # attempts, then the restart loop repeated
+                    # it verbatim; creds were simply off).
+                    # Auth is never fixed by retrying the same
+                    # credentials; No IPC means no terminal is
+                    # answering at that path.
+                    _code = _err[0] if isinstance(
+                        _err, (tuple, list)) and _err else None
+                    _msg_l = str(_err).lower()
+                    if _code == -6 or "authorization failed" \
+                            in _msg_l:
+                        last_err += (
+                            " — authorization failed: the "
+                            "configured login/password/server "
+                            "were rejected (credentials off or "
+                            "wrong for this terminal account). "
+                            "Fix the credentials, or clear them "
+                            "to attach to the terminal's "
+                            "logged-in account. Not retrying: "
+                            "the same credentials will fail "
+                            "the same way.")
+                        _fatal_connect = True
+                    elif _code == -10004 or "no ipc" in _msg_l:
+                        _ipc_failures += 1
+                        last_err += (
+                            " — No IPC: no MT5 terminal is "
+                            "answering (terminal not running, "
+                            f"or wrong terminal_path="
+                            f"{terminal_path or 'unset'}; "
+                            f"installed candidates: "
+                            f"{_cand_text}). Start the "
+                            "terminal or set terminal_path "
+                            "to its terminal64.exe.")
+                        if _ipc_failures >= 2:
+                            _fatal_connect = True
             except Exception as exc:  # noqa: BLE001 - retry, named
                 # Broker error text is untrusted (feed9a):
                 # it echoed the configured password/token
@@ -1827,6 +1925,8 @@ class MT5Feed:
                 last_err = ("connect attempt raised: "
                             + _safe_text(
                                 exc, secrets=(_cfg_password,)))
+            if _fatal_connect:
+                break
             try:
                 mt5.shutdown()
             except Exception:  # noqa: BLE001 - retry proceeds

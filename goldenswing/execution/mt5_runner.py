@@ -12999,7 +12999,8 @@ class MT5Runner:
             feed.cfg.terminal_path = self.cfg.terminal_path
         self._send_startup_progress(
             "MT5 engine starting…\n"
-            f"symbol: {self.cfg.symbol}")
+            f"symbol: {self.cfg.symbol} "
+            "(resolving broker symbol…)")
         # A restart names its cause, and a death the restart loop
         # did not cover (a manual restart after a crash) is
         # reported from its marker — one line either way, never
@@ -13108,6 +13109,9 @@ class MT5Runner:
                     and _adopted is not None \
                     and _adopted != self.cfg.symbol:
                 self.cfg.symbol = _adopted
+                self._send_startup_progress(
+                    f"MT5 engine: symbol resolved "
+                    f"{_adopted}")
             elif getattr(_feed_cfg, "symbol_explicit", None) \
                     is not True \
                     and getattr(_feed_cfg, "symbol", None) \
@@ -13261,7 +13265,8 @@ class MT5Runner:
                 self._tg_warmup_step_paged = False
                 self._tg_warmup_step_hb_last = 0.0
                 self._send_startup_progress(
-                    f"MT5 engine: fetching {_tf} history…")
+                    f"MT5 engine: fetching {_tf} history "
+                    f"for {self.cfg.symbol}…")
                 _tf_t0 = time.perf_counter()
                 _frame = feed.warm_one(_tf)
                 # Corrupt/partial/stale/future warm frame
@@ -13295,6 +13300,7 @@ class MT5Runner:
                     _tf_s = time.perf_counter() - _tf_t0
                     self._send_startup_progress(
                         f"MT5 engine: {_tf} history ready "
+                        f"for {self.cfg.symbol} "
                         f"({_accepted} bars, {_tf_s:.1f}s)")
                 self._tg_warmup_step = None
                 self._tg_warmup_step_since = None
@@ -45874,6 +45880,41 @@ class MT5Runner:
         print(f"MT5 startup: {text}", flush=True)
         if not self.senders:
             return
+        # Dedupe identical failure notices across restarts
+        # (live 2026-12-22: the same FAILED/auth message
+        # repeated verbatim every restart loop).  File-backed
+        # beside the journal so it survives the process;
+        # progress lines (history/zones) always send.
+        if any(marker in text for marker in (
+                "FAILED to start", "restarted after",
+                "engine died")):
+            try:
+                import hashlib as _hashlib
+                import json as _json
+                _notice_path = Path(
+                    self.cfg.journal_path).with_name(
+                        "mt5_last_failure_notice.json")
+                _digest = _hashlib.sha256(
+                    text.encode("utf-8", "replace")).hexdigest()
+                _now = time.time()
+                try:
+                    _prev = _json.loads(
+                        _notice_path.read_text(
+                            encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    _prev = {}
+                if _prev.get("digest") == _digest and \
+                        _now - float(_prev.get("at", 0)) < 1800:
+                    print("MT5 startup: identical failure "
+                          "notice suppressed (sent within "
+                          "30m)", flush=True)
+                    return
+                _notice_path.write_text(_json.dumps(
+                    {"digest": _digest, "at": _now}),
+                    encoding="utf-8")
+            except Exception:  # noqa: BLE001 - never break start
+                _log.debug("failure-notice dedupe failed",
+                           exc_info=True)
         try:
             self._send_alert(text)
         except Exception as exc:  # noqa: BLE001 - never break start

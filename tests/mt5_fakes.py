@@ -656,3 +656,45 @@ class SlowLoginFakeMT5(FakeMT5):
     def terminal_info(self):
         return SimpleNamespace(connected=True, build=3815,
                                server="Exness-MT5Trial10")
+
+
+class BlockingFakeMT5(SlowLoginFakeMT5):
+    """initialize() blocks like a hung / GIL-holding native call.
+
+    ``gil_hold`` busy-loops with a huge switch interval: an
+    in-worker heartbeat THREAD starves exactly as under a
+    GIL-holding C call; only the heartbeat process emits.
+    """
+
+    def __init__(self, *, block_seconds=0.0, block_forever=False,
+                 gil_hold=False, fail_code=None, fail_msg="",
+                 **kw):
+        super().__init__(**kw)
+        self.block_seconds = float(block_seconds)
+        self.block_forever = bool(block_forever)
+        self.gil_hold = bool(gil_hold)
+        self.fail_code = fail_code
+        self.fail_msg = fail_msg
+
+    def initialize(self, **kw):
+        self.initialize_calls += 1
+        if self.block_forever:
+            while True:
+                time.sleep(3600)
+        if self.fail_code is not None:
+            self._last_error = (self.fail_code, self.fail_msg)
+            return False
+        if self.block_seconds:
+            if self.gil_hold:
+                import sys
+                old = sys.getswitchinterval()
+                sys.setswitchinterval(3600.0)
+                try:
+                    end = time.monotonic() + self.block_seconds
+                    while time.monotonic() < end:
+                        pass
+                finally:
+                    sys.setswitchinterval(old)
+            else:
+                time.sleep(self.block_seconds)
+        return True

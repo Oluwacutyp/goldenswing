@@ -84,6 +84,29 @@ _DEFAULT_TIMEOUT = 60.0
 #: Hard total cap per request, however healthy its progress:
 #: progress resets the stall deadline, never this one.
 _TOTAL_CAP_S = 600.0
+#: Stages that are one blocking native call: heartbeat
+#: progress proves the worker process lives, but the SAME
+#: stage+detail ageing past this bound means the native call
+#: itself is hung (initialize never returned) — kill with the
+#: stage named instead of riding the 600s total cap.  Default
+#: matches the connect budget; a 70s slow login lives.
+_STAGE_LIMIT_DEFAULT_S = 150.0
+_BLOCKING_STAGES = frozenset((
+    "worker_start", "mt5_import", "hello_build",
+    "feed_connect", "executor_connect", "executor_attach",
+    "terminal_discover", "initialize", "terminal_info",
+    "symbol_resolve", "identity_verify", "calibrate"))
+
+
+def _stage_limit_s() -> float:
+    raw = os.environ.get("GS_MT5_STAGE_LIMIT_S")
+    try:
+        value = float(str(raw).strip()) if raw else \
+            _STAGE_LIMIT_DEFAULT_S
+    except (TypeError, ValueError):
+        return _STAGE_LIMIT_DEFAULT_S
+    return value if 0.5 <= value <= _TOTAL_CAP_S \
+        else _STAGE_LIMIT_DEFAULT_S
 #: One JSON-lines reply cap (warmup frames are the big ones;
 #: 64MiB is far beyond a real reply, far below memory death).
 _MAX_LINE = 64 * 1024 * 1024
@@ -530,9 +553,13 @@ class _WorkerClient:
             [str(REPO_ROOT), str(REPO_ROOT / "tests"),
              env.get("PYTHONPATH", "")])
         env["PYTHONPATH"] = py_path
+        # Entry shim by PATH (stdlib only): heartbeat process
+        # is up before any package import, so cold imports /
+        # GIL-holding native calls cannot silence progress.
         proc = subprocess.Popen(
-            [sys.executable, "-m",
-             "goldenswing.execution.mt5_worker"],
+            [sys.executable,
+             str(REPO_ROOT / "goldenswing" / "execution"
+                 / "mt5_worker_entry.py")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=None, cwd=str(REPO_ROOT), env=env)
         # Bounded (conc4b): stray worker prints accumulated in
@@ -677,9 +704,12 @@ class _WorkerClient:
                 wire_cfg["symbol"] = resolved
             req["feed_cfg"] = wire_cfg
         stall_s = float(timeout)
+        stage_limit_s = _stage_limit_s()
         started = time.monotonic()
         last_progress_at = started
         last_stage = method
+        last_detail = ""
+        stage_since = started
         self._last_progress = {"method": method,
                                "stage": method, "detail": "",
                                "elapsed_s": 0.0}
@@ -695,6 +725,15 @@ class _WorkerClient:
                     f"{stalled:.1f}s (stall limit "
                     f"{stall_s:g}s), total elapsed "
                     f"{total:.1f}s (timeout)")
+            stage_age = now - stage_since
+            if last_stage in _BLOCKING_STAGES \
+                    and stage_age >= stage_limit_s:
+                return (
+                    f"stalled in stage {last_stage!r}: native "
+                    f"call blocked {stage_age:.1f}s (stage "
+                    f"limit {stage_limit_s:g}s) — "
+                    f"{last_detail or 'no detail'}; total "
+                    f"elapsed {total:.1f}s (timeout)")
             return (
                 f"stalled in stage {last_stage!r}: no progress "
                 f"for {stalled:.1f}s (stall limit "
@@ -713,8 +752,18 @@ class _WorkerClient:
         stall_deadline = started + stall_s
         total_deadline = started + _TOTAL_CAP_S
         while True:
+            _now = time.monotonic()
+            if last_stage in _BLOCKING_STAGES \
+                    and _now - stage_since >= stage_limit_s:
+                self._handle_death(method, args, pid,
+                                   _timeout_reason(),
+                                   feed_cfg=cfg)
             remaining = min(stall_deadline, total_deadline) \
-                - time.monotonic()
+                - _now
+            if last_stage in _BLOCKING_STAGES:
+                remaining = min(
+                    remaining,
+                    stage_since + stage_limit_s - _now)
             if remaining <= 0:
                 self._handle_death(method, args, pid,
                                    _timeout_reason(),
@@ -760,7 +809,11 @@ class _WorkerClient:
                 if progress is not None:
                     last_progress_at = time.monotonic()
                     stall_deadline = last_progress_at + stall_s
+                    if (progress["stage"], progress["detail"]) \
+                            != (last_stage, last_detail):
+                        stage_since = last_progress_at
                     last_stage = progress["stage"]
+                    last_detail = progress["detail"]
                     self._last_progress = {
                         "method": method, **progress}
                 continue
