@@ -47,6 +47,7 @@ import html
 import math
 import os
 import re
+import stat
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
@@ -54,6 +55,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from ..intelligence.data import epoch_ns, plain_tz, redact_secrets
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
@@ -273,22 +276,46 @@ def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
 def _read_csv_bytes(path: Path, what: str, cap: int) -> bytes:
     """ONE bounded read (data8b): header-check-then-reopen was
     a TOCTOU (checked file != parsed file), and pandas parsed
-    ``4000\\x00x`` as 4000.  Judged bytes are parsed bytes."""
-    if path.stat().st_size > cap:
+    ``4000\\x00x`` as 4000.  Judged bytes are parsed bytes.
+    The read itself is fd-based (O_NOFOLLOW|O_NONBLOCK,
+    fstat-verified regular, single-link): a symlink/FIFO/
+    hardlink swapped in after the caller's glob check is
+    never read through or hung on, and the error label is
+    redacted (data13a)."""
+    label = redact_secrets(str(what))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW
+                     | os.O_NONBLOCK)
+    except OSError as exc:
         raise ValueError(
-            f"{what} {path}: size exceeds {cap} byte bound")
-    with path.open("rb") as fh:
-        raw = fh.read(cap + 1)
+            f"{label}: not a regular csv file") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise ValueError(f"{label}: not a regular csv file")
+        if info.st_size > cap:
+            raise ValueError(
+                f"{label}: size exceeds {cap} byte bound")
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(cap + 1)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     if len(raw) > cap:
-        raise ValueError(
-            f"{what} {path}: size exceeds {cap} byte bound")
+        raise ValueError(f"{label}: size exceeds {cap} byte bound")
     if b"\x00" in raw:
-        raise ValueError(f"{what} {path}: NUL byte in CSV refused")
+        raise ValueError(f"{label}: NUL byte in CSV refused")
     return raw
 
 
 def _plain_path(path) -> Path:
-    return Path(os.fsdecode(os.fspath(path)))
+    try:
+        return Path(os.fsdecode(os.fspath(path)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("path must be a path") from exc
 
 
 def _symlink_ancestor(path: Path) -> bool:
@@ -401,6 +428,44 @@ def _dedupe_columns(df: pd.DataFrame) -> pd.DataFrame:
         return df
 
 
+_STAMP_RE = re.compile(
+    r"^[0-9]{4}(?P<sep>[-.])[0-9]{2}(?P=sep)[0-9]{2}"
+    r"(?:[T ][0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:\.[0-9]{1,9})?)?"
+    r"\s*(?:Z|(?P<off>[+-][0-9]{2}:?[0-9]{2}))?)?$")
+
+
+def _stamp_text_ok(v: str) -> bool:
+    """Full ISO/MT5-dotted instant or exact ISO date only.
+    A tz-abbreviation label (EST/PST/UTC) was dropped by the
+    parser and the stamp served as UTC — a fabricated clock
+    shifted by the label's real offset; month-name, slash
+    and day-first spellings guessed an ordering, and +00:60
+    normalized to another offset (data13a)."""
+    if not v.isascii():
+        return False
+    text = v.strip()
+    m = _STAMP_RE.match(text)
+    if not m:
+        return False
+    off = m.group("off")
+    if off:
+        digits = off[1:].replace(":", "")
+        oh, om = int(digits[:2]), int(digits[2:])
+        if om > 59 or oh * 60 + om > 14 * 60:
+            return False
+    sep = m.group("sep")
+    try:
+        _dt.date(int(text[0:4]), int(text[5:7]), int(text[8:10]))
+        if len(text) > 10:
+            _dt.time(int(text[11:13]), int(text[14:16]),
+                     int(text[17:19]) if len(text) > 18
+                     and text[16] == ":" else 0)
+    except ValueError:
+        return False
+    return sep in "-."
+
+
 def _parse_times(values) -> pd.Series:
     """Timestamps from datetimes / datetime strings only.
 
@@ -409,7 +474,14 @@ def _parse_times(values) -> pd.Series:
     fabricating 1970 bars/ticks. Junk strings are NaT too."""
     if isinstance(values, pd.Series) \
             and isinstance(values.dtype, pd.DatetimeTZDtype):
-        return values.dt.tz_convert("UTC")
+        if not plain_tz(values.dtype.tz):
+            # Unproven tzinfo claiming UTC while shifting:
+            # absent, never converted by claim (data13a).
+            return pd.Series(
+                pd.DatetimeIndex([pd.NaT] * len(values),
+                                 tz="UTC"),
+                index=values.index)
+        return values.dt.tz_convert("UTC").dt.as_unit("ns")
     seq = list(values)
     masked = []
     for v in seq:
@@ -417,17 +489,12 @@ def _parse_times(values) -> pd.Series:
         # its definition, and spacing must still prove the TF
         # downstream); a PARTIAL date ("2024-01") or control
         # characters minting a stamp are corrupt (data8b).
-        if type(v) in (pd.Timestamp, _dt.datetime, _dt.date) or (
-                type(v) is str and v.isascii()
-                # Time-only/year-less stamps parse as TODAY
-                # (data9b): a partial stamp mints a fresh
-                # bar; a real stamp carries its year.
-                and re.search(r"\d{4}", v)
-                and (":" in v or re.fullmatch(
-                    r"\d{4}-\d{2}-\d{2}", v.strip()))
-                and not any(ord(c) < 32 or ord(c) == 127
-                            for c in v)
-                and not _NUMERIC_STR.match(v.strip())):
+        tz = getattr(v, "tzinfo", None) \
+            if type(v) in (pd.Timestamp, _dt.datetime) else None
+        if tz is not None and not plain_tz(tz):
+            masked.append(None)
+        elif type(v) in (pd.Timestamp, _dt.datetime, _dt.date) \
+                or (type(v) is str and _stamp_text_ok(v)):
             masked.append(v)
         else:
             masked.append(None)
@@ -736,6 +803,78 @@ class TFCoverage:
     error: str = ""
 
 
+#: Wide per-family scale bands (the backtest/modes bands):
+#: EUR/silver-scale bars or ticks under XAUUSDm — or gold
+#: under EURUSD — are a foreign instrument served under this
+#: symbol however clean their clock is; the native loader
+#: had no scale gate at all (data13a).  Unknown families
+#: unjudged; the 100.0 fixture scale stays inside gold's.
+_SCALE_BANDS = (
+    (("XAU", "GOLD", "GC"), (50.0, 1_000_000.0)),
+    (("XAG", "SILVER"), (2.0, 500.0)),
+    (("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD",
+      "USDCHF", "EURGBP"), (0.1, 10.0)),
+    (("USDJPY", "EURJPY", "GBPJPY"), (20.0, 500.0)),
+    (("XPT", "PLATINUM"), (200.0, 3000.0)),
+    (("XPD", "PALLADIUM"), (200.0, 3500.0)),
+    (("BTC", "XBT"), (10000.0, 500000.0)),
+    (("ETH",), (50.0, 20000.0)),
+    (("USOIL", "XTI", "WTI", "BRENT", "UKOIL"), (5.0, 300.0)),
+    (("NATGAS", "NGAS"), (0.5, 50.0)),
+    (("COPPER", "HG"), (1.0, 20.0)),
+    (("US30", "DJ30"), (5000.0, 200000.0)),
+    (("NAS100", "USTEC"), (5000.0, 60000.0)),
+    (("SPX500", "US500"), (5000.0, 20000.0)),
+    (("GER40", "DE40", "DAX"), (5000.0, 60000.0)),
+    (("DXY", "USDX"), (50.0, 200.0)),
+    (("VIX",), (5.0, 200.0)),
+)
+
+
+def _compact_symbol(v) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(v).upper())
+
+
+def _scale_ok_symbol(values, symbol: str) -> bool:
+    up = _compact_symbol(symbol)
+    for prefixes, band in _SCALE_BANDS:
+        if up.startswith(prefixes):
+            vals = np.asarray(values, dtype=float)
+            return bool(len(vals) and np.isfinite(vals).all()
+                        and (vals >= band[0]).all()
+                        and (vals <= band[1]).all())
+    return True
+
+
+def _symbol_claim_ok(df: pd.DataFrame, symbol: str) -> bool:
+    """A symbol/instrument/ticker column is an identity
+    claim: EURUSD rows in the XAUUSDm file are foreign tape
+    however gold their prices are (data13a).  Broker-suffix
+    spellings (XAUUSD beside XAUUSDm) are the one symbol."""
+    want = _compact_symbol(symbol)
+    aliases = {want, want + "M"}
+    if want.endswith("M"):
+        aliases.add(want[:-1])
+    if want.startswith(("XAU", "GOLD")):
+        aliases |= {"XAU", "XAUUSD", "XAUUSDM", "GOLD"}
+    if want.startswith(("XAG", "SILVER")):
+        aliases |= {"XAG", "XAGUSD", "SILVER"}
+    for col in df.columns:
+        if not isinstance(col, str) or str.__str__(
+                col).strip().lower() not in (
+                "symbol", "instrument", "ticker"):
+            continue
+        for v in df[col].tolist():
+            if v is None or (not isinstance(v, str)
+                             and pd.isna(v)):
+                continue
+            if not isinstance(v, str) \
+                    or _compact_symbol(str.__str__(v)) \
+                    not in aliases:
+                return False
+    return True
+
+
 def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     """Normalize one vendor file to timestamp-indexed OHLCV.
 
@@ -748,6 +887,24 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     if _respelled_dup(df.columns):
         raise ValueError("native bars: duplicate/respelled columns")
     df = _dedupe_columns(df)
+    # Conflicting clock claims: ts beside time (30 days
+    # apart) silently served the ts clock, and time beside
+    # timestamp crashed IndexError out of coverage (data13a).
+    time_cols = [c for c in ("ts", "time", "Datetime",
+                             "timestamp") if c in df.columns]
+    if len(time_cols) > 1:
+        raise ValueError(
+            "native bars: conflicting timestamp columns")
+    for col in df.columns:
+        if isinstance(col, str) and str.__str__(
+                col).strip().lower() in (
+                "symbol", "instrument", "ticker"):
+            claims = {_compact_symbol(str.__str__(v))
+                      for v in df[col].tolist()
+                      if isinstance(v, str) and v.strip()}
+            if len(claims) > 1:
+                raise ValueError(
+                    "native bars: conflicting symbol claims")
     ts_col = "ts" if "ts" in df.columns else (
         "time" if "time" in df.columns else "Datetime")
     if ts_col not in df.columns:
@@ -923,12 +1080,16 @@ def _spacing_proves_tf(index: pd.DatetimeIndex, tf: str) -> bool:
         return False
     minutes = TF_MINUTES[tf]
     if minutes <= 60:
-        if (index.asi8
-                % int(minutes * 60 * 1_000_000_000) != 0).any():
+        epoch = epoch_ns(index)
+        if epoch is None or (
+                epoch % int(minutes * 60 * 1_000_000_000)
+                != 0).any():
             return False
-    elif minutes == 240 and ((index.minute != 0).any()
-                             or (index.second != 0).any()
-                             or (index.nanosecond != 0).any()):
+    elif (index.minute != 0).any() or (index.second != 0).any() \
+            or (index.microsecond != 0).any() \
+            or (index.nanosecond != 0).any():
+        # H4..MN1 opens sit on the hour; :30/subsecond coarse
+        # stamps are offset dress (data13a).
         return False
     diffs = (index[1:] - index[:-1]).total_seconds() / 60.0
     if (diffs < 0.9 * minutes).any():
@@ -972,14 +1133,23 @@ def coverage_report(data_dir: Path | None = None,
                     first = raw.splitlines()[0].decode(
                         "utf-8-sig", "replace") \
                         if raw.splitlines() else ""
-                    header = next(_csv_header(
-                        _io.StringIO(first)), [])
+                    try:
+                        header = next(_csv_header(
+                            _io.StringIO(first)), [])
+                    except Exception as exc:
+                        raise ValueError(
+                            "native bars: corrupt header"
+                        ) from exc
                     if len(set(header)) != len(header) \
                             or _respelled_dup(header):
                         raise ValueError(
                             "native bars: duplicate columns")
+                    raw_frame = pd.read_csv(_io.BytesIO(raw))
+                    if not _symbol_claim_ok(raw_frame, symbol):
+                        raise ValueError(
+                            "native bars: foreign symbol claim")
                     frames.append(_normalize_bars(
-                        pd.read_csv(_io.BytesIO(raw)), p.name))
+                        raw_frame, p.name))
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 cov.error = f"{pattern}: {exc}"
                 continue
@@ -1014,6 +1184,11 @@ def coverage_report(data_dir: Path | None = None,
                              f"bars at {divergent_ts}")
                 continue
             frame = frame[~frame.index.duplicated(keep="first")].sort_index()
+            if not _scale_ok_symbol(
+                    frame["close"].to_numpy(dtype=float), symbol):
+                cov.error = (f"{pattern}: foreign-scale bars "
+                             f"for {symbol}")
+                continue
             if not _spacing_proves_tf(frame.index, tf):
                 # The filename claims this TF; the tape must
                 # prove it. M5/D1 bars in an H1 native file
@@ -1367,7 +1542,12 @@ def load_native_ticks(data_dir: Path | None = None,
             raw = _read_csv_bytes(q, q.name, _MAX_TICK_CSV_BYTES)
             first = raw.splitlines()[0].decode(
                 "utf-8-sig", "replace") if raw.splitlines() else ""
-            header = next(_csv.reader(_io.StringIO(first)), [])
+            try:
+                header = next(
+                    _csv.reader(_io.StringIO(first)), [])
+            except _csv.Error as exc:
+                raise ValueError(
+                    "native ticks: corrupt header") from exc
             dup = sorted({c for c in header if header.count(c) > 1})
             if dup or _respelled_dup(header):
                 raise ValueError("native ticks: duplicate columns")
@@ -1379,6 +1559,9 @@ def load_native_ticks(data_dir: Path | None = None,
                     f"{missing}")
             frames.append(pd.read_csv(_io.BytesIO(raw)))
         df = pd.concat(frames, ignore_index=True)
+        if not _symbol_claim_ok(df, symbol):
+            raise ValueError(
+                "native ticks: foreign symbol claim")
         df["time"] = _parse_times(df["time"])
         for c in ("bid", "ask", "volume", "real_volume",
                   "tick_volume", "volume_real"):
@@ -1396,6 +1579,10 @@ def load_native_ticks(data_dir: Path | None = None,
             elif alias in df.columns:
                 df[canon] = df[alias]
         df = dedupe_ticks(df)
+        if len(df) and not _scale_ok_symbol(
+                df["bid"].to_numpy(dtype=float), symbol):
+            raise ValueError(
+                f"native ticks: foreign-scale ticks for {symbol}")
         ticks = []
         for row in df.itertuples(index=False):
             d = row._asdict()
@@ -1437,9 +1624,11 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
     if not isinstance(m1, pd.DataFrame):
         return ticks
     m1 = _dedupe_columns(_plain_columns(m1))
-    if not isinstance(m1.index, pd.DatetimeIndex) \
-            or m1.index.tz is None:
-        return ticks  # naive clock is absent, never guessed UTC
+    if type(m1.index) is not pd.DatetimeIndex \
+            or not plain_tz(m1.index.tz):
+        # Naive or lying-tz clock is absent, never guessed
+        # UTC / converted by claim (data13a).
+        return ticks
     if _respelled_dup(m1.columns):
         return ticks
     if any(c not in m1.columns
@@ -1485,7 +1674,8 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
         if (diffs < 54).any() or not 54 < diffs.median() < 66:
             return ticks
     for ts, row in m1.iterrows():
-        if ts.second != 0 or ts.microsecond != 0:
+        if ts.second != 0 or ts.microsecond != 0 \
+                or ts.nanosecond != 0:
             continue  # off-minute stamp is not an M1 open
         if pd.isna(ts) or ts < floor or ts > ceil:
             continue

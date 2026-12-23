@@ -36,6 +36,7 @@ from ..intelligence.data import (
     MAX_CSV_COLUMNS,
     MAX_CSV_LINE,
     MAX_FRAME_COLUMNS,
+    claim_columns_ok,
     plain_numeric_dtype,
     plain_tz,
     redact_secrets,
@@ -288,7 +289,31 @@ def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _plain_path(path) -> Path:
-    return Path(os.fsdecode(os.fspath(path)))
+    try:
+        return Path(os.fsdecode(os.fspath(path)))
+    except (TypeError, ValueError) as exc:
+        # cache_path=123 crashed unnamed before any fallback;
+        # a junk path is a named refusal (data13a).
+        raise ValueError("path must be a path") from exc
+
+
+#: Accepted identity-claim spellings per fetch/cache symbol.
+_CLAIM_SYMBOLS = {
+    "GC=F": ("GC=F", "GC", "XAUUSD", "XAU", "GOLD"),
+    "SI=F": ("SI=F", "SI", "XAGUSD", "XAG", "SILVER"),
+    "DX-Y.NYB": ("DX-Y.NYB", "DXY", "USDX", "DOLLAR"),
+    "XAU_USD": ("XAUUSD", "XAU", "GOLD"),
+}
+
+
+def _claim_columns_ok(df, symbol) -> bool:
+    """Cache/fetch identity claim columns judged at the
+    identity that will serve the bars (data13a): a GC=F
+    cache carrying symbol=EURUSD/currency=EUR/units=cents/
+    timezone=EST columns is not gold tape however clean its
+    prices are.  Honest extras are not claims."""
+    return claim_columns_ok(
+        df, _CLAIM_SYMBOLS.get(symbol, (symbol,)))
 
 
 def _label(path) -> str:
@@ -415,14 +440,23 @@ def _strict_times(index) -> pd.DatetimeIndex:
     them; they parse to NaT (absent) instead."""
     if type(index) is pd.DatetimeIndex:
         idx = index
-        if idx.tz is None:
-            return idx.tz_localize("UTC")
-        if not plain_tz(idx.tz):
+        if idx.tz is not None and not plain_tz(idx.tz):
             # Unproven tzinfo claiming UTC while shifting:
             # every stamp is absent, never converted by claim.
             return pd.DatetimeIndex(
                 [pd.NaT] * len(idx), tz="UTC")
-        return idx.tz_convert("UTC")
+        idx = idx.tz_localize("UTC") if idx.tz is None \
+            else idx.tz_convert("UTC")
+        try:
+            # Canonical ns clock, no name claim: an s/ms/us
+            # unit preserved here refused the honest frame at
+            # every asi8 grid gate downstream (data13a).
+            idx = idx.as_unit("ns")
+        except Exception:  # noqa: BLE001 - out of ns band
+            return pd.DatetimeIndex(
+                [pd.NaT] * len(idx), tz="UTC")
+        idx.name = None
+        return idx
     if type(index) is not pd.Index:
         # Index subclass: flipping __iter__/tz/asi8 getters
         # are claimed clocks, absent whole (data8a).
@@ -543,7 +577,11 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
     OSError (parent is a file, disk full) all degrade to
     no-cache-written, never claimed bars on disk and never a
     crash losing the fetched bars (data8a)."""
-    cache_path = _plain_path(cache_path)
+    try:
+        cache_path = _plain_path(cache_path)
+    except ValueError:
+        logger.warning("refusing to cache at unproven path")
+        return
     if type(df) is not pd.DataFrame \
             or type(df.columns) is not pd.Index \
             or type(df.index) is not pd.DatetimeIndex \
@@ -658,14 +696,28 @@ def _read_cache_csv(cache_path: Path) -> pd.DataFrame:
             for line in raw.split(b"\n")):
         raise ValueError(f"cache {_label(cache_path)}: corrupt csv bytes")
     text = raw.decode("utf-8-sig", errors="replace")
-    header = next(_csv.reader(io.StringIO(text)), [])
+    try:
+        # newline="" is the csv module's contract: a CR-only
+        # cache crashed the header read with csv.Error, and a
+        # huge quoted header field did the same — both escaped
+        # the callers' ValueError fallback and killed the load
+        # instead of refusing the cache (data13a).
+        header = next(
+            _csv.reader(io.StringIO(text, newline="")), [])
+    except _csv.Error as exc:
+        raise ValueError(
+            f"cache {_label(cache_path)}: corrupt csv") from exc
     if len(header) > MAX_CSV_COLUMNS:
         raise ValueError(f"cache {_label(cache_path)}: too many columns")
     if _respelled_dup(header):
         # Header names are untrusted bytes: a secret-shaped
         # duplicated header must not ride the error into logs.
         raise ValueError(f"cache {_label(cache_path)}: duplicate columns")
-    return pd.read_csv(io.BytesIO(raw), index_col=0)
+    try:
+        return pd.read_csv(io.BytesIO(raw), index_col=0)
+    except (pd.errors.ParserError, _csv.Error) as exc:
+        raise ValueError(
+            f"cache {_label(cache_path)}: corrupt csv") from exc
 
 
 def clean_bars(df) -> pd.DataFrame:
@@ -813,7 +865,7 @@ def _load_oanda_h1() -> pd.DataFrame:
     return df
 
 
-def _clean_fetch(raw) -> pd.DataFrame:
+def _clean_fetch(raw, symbol=None) -> pd.DataFrame:
     """yfinance frame -> closed H1 bars, or an empty frame.
 
     Exact frame/columns types and plain str labels only, read
@@ -827,6 +879,17 @@ def _clean_fetch(raw) -> pd.DataFrame:
     if type(raw) is not pd.DataFrame or not len(raw):
         return empty
     if type(raw.columns) is pd.MultiIndex:
+        if raw.columns.nlevels != 2:
+            return empty
+        # The ticker level is an identity claim: silver/EUR
+        # columns at gold scale served as the GC=F fetch
+        # because only level 0 was read (data13a).
+        tickers = list(raw.columns.get_level_values(1))
+        if not all(type(t) is str for t in tickers) \
+                or len(set(tickers)) != 1 \
+                or (symbol is not None
+                    and tickers[0] != symbol):
+            return empty
         labels = list(raw.columns.get_level_values(0))
     elif type(raw.columns) is pd.Index:
         labels = list(raw.columns)
@@ -849,7 +912,7 @@ def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
     # Evil subclass getters are claimed bars, absent — checked
     # before touching columns/index (data8a); non-str/lying
     # labels are a named refusal, never a rename crash (bt8a).
-    df = _clean_fetch(raw)
+    df = _clean_fetch(raw, "GC=F")
     # Truncated fetch is not 2y history: the cache gate
     # already demands >1000 bars, so a shorter fetch must
     # refuse rather than serve/cache as the claimed window
@@ -888,7 +951,10 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
         # through to fetch/fallback instead of being served.
         # A FIFO/device path is absent, never a blocking read.
         try:
-            df = _h1_bars(clean_bars(_read_cache_csv(cache_path)))
+            raw = _read_cache_csv(cache_path)
+            if not _claim_columns_ok(raw, "GC=F"):
+                raise ValueError("foreign identity claim column")
+            df = _h1_bars(clean_bars(raw))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("GC=F cache unusable (%s); refetching",
                            redact_secrets(str(exc)))
@@ -934,7 +1000,7 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
 
         raw = yf.download(symbol, period="2y", interval="1h",
                           auto_adjust=False, progress=False, threads=False)
-        df = _clean_fetch(raw)
+        df = _clean_fetch(raw, symbol)
         # Truncated peer fetch likewise: the peer cache gate
         # demands >100 bars (data11a).
         if len(df) <= 100 or not _h1_spacing(df) \
@@ -967,7 +1033,10 @@ def load_peer_h1(name: str, refresh: bool = False) -> pd.DataFrame | None:
     if cache_path.is_file() and not cache_path.is_symlink() \
             and not refresh:
         try:
-            df = _h1_bars(clean_bars(_read_cache_csv(cache_path)))
+            raw = _read_cache_csv(cache_path)
+            if not _claim_columns_ok(raw, symbol):
+                raise ValueError("foreign identity claim column")
+            df = _h1_bars(clean_bars(raw))
             # The cache filename claims H1; the contents must
             # prove it (D1/M1/90-minute bars are not H1 peers).
             if len(df) > 100 and _h1_spacing(df) \

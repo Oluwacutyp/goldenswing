@@ -92,7 +92,9 @@ from .harness import (_NoDupAction, _ascii_float, _dir_ok, _fin,
 from .mtf12 import (TF_MINUTES, _EPS_R, _check_tf_frame,
                     _check_tz, _closed_pos, _frame_duration,
                     _normalized_reason, _plain_trade, _secret_shaped,
-                    _trade_identity, _trade_row_ok, build_tf_frames,
+                    _boundary_fmt, _declared_ids, _id_dedupe,
+                    _trade_identity,
+                    _trade_row_ok, build_tf_frames,
                     infer_tf, load_ohlc_csv, session_of)
 from .real_trader import EMERGENCY_BARS, PATIENCE_BARS, causal_asia_arrays, daily_pools, detect_displacement, detect_sweep, killzone_of, limit_fill_scan
 
@@ -237,6 +239,7 @@ def _summarize_dollar(trades: list[dict]) -> dict:
     # twice (object or signal identity) counted twice.
     rows, seen_ids = [], set()
     by_key: dict = {}
+    by_trade_id: dict = {}
     conflicted: set = set()
     for seq, t in enumerate(items):
         if not isinstance(t, dict) or id(t) in seen_ids:
@@ -259,12 +262,19 @@ def _summarize_dollar(trades: list[dict]) -> dict:
             if key in by_key and by_key[key] != sig:
                 conflicted.add(key)
             by_key.setdefault(key, sig)
+            _id_dedupe(by_trade_id, _declared_ids(plain), key,
+                       (sig[0], sig[2]), conflicted)
             continue
         if key in by_key:
             if by_key[key] != sig:
                 conflicted.add(key)
+            _id_dedupe(by_trade_id, _declared_ids(plain), key,
+                       (sig[0], sig[2]), conflicted)
             continue
         by_key[key] = sig
+        if _id_dedupe(by_trade_id, _declared_ids(plain), key,
+                      (sig[0], sig[2]), conflicted):
+            continue       # one declared id, listed twice
         rows.append((key, (order is None, order or 0, seq), plain, v))
     rows = [(order, plain, v) for key, order, plain, v in rows
             if key not in conflicted]
@@ -1153,10 +1163,14 @@ def _row_dollar(label: str, s: dict) -> str:
     if type(label) is not str or "|" in label or "\n" in label:
         raise ValueError("exness report row would forge rows")
     s = _check_dollar_summary(s)
-    pf = "inf" if math.isinf(s["profit_factor"]) else f"{s['profit_factor']:.2f}"
-    return (f"| {label} | {s['total_trades']} | {s['win_rate']:.1f} | "
-            f"${s['total_pnl']:+.2f} | ${s['avg_pnl']:+.2f} | "
-            f"${s['max_drawdown_dollar']:.2f} | {pf} | {s['moves_caught']} |")
+    pf = "inf" if math.isinf(s["profit_factor"]) else \
+        _boundary_fmt(s["profit_factor"], 2)
+    return (f"| {label} | {s['total_trades']} | "
+            f"{_boundary_fmt(s['win_rate'], 1)} | "
+            f"${_boundary_fmt(s['total_pnl'], 2, True)} | "
+            f"${_boundary_fmt(s['avg_pnl'], 2, True)} | "
+            f"${_boundary_fmt(s['max_drawdown_dollar'], 2)} | "
+            f"{pf} | {s['moves_caught']} |")
 
 
 

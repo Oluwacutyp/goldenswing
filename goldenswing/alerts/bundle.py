@@ -35,6 +35,7 @@ import json
 import math
 import os
 import re
+import stat as _stat
 import time
 import unicodedata
 from pathlib import Path, PosixPath, WindowsPath
@@ -63,12 +64,34 @@ _MAX_NAME_LEN = 1024
 _MAX_COMPONENT_LEN = 255
 _MAX_TEXT_LEN = 128
 _MAX_CREATED_AT = 4102444800.0          # 2100-01-01 UTC
+_MIN_CREATED_AT = 0.0                  # epoch itself is dress
+_MAX_MEMBER_BYTES = 2 * 1024 ** 3
+_MAX_TOTAL_BYTES = 2 * 1024 ** 3
+#: Secret-store member names (data13c): a renamed .env /
+#: credentials / key file is that secret store in every
+#: listing, whatever arcname dress it wears.  Judged per
+#: path segment at the contract layer, not only by callers.
+_SECRET_SEGMENTS = {
+    ".ssh", ".aws", ".gnupg", ".git", "private", "keys",
+    "secrets", "vault", "known_hosts", "authorized_keys",
+    ".netrc", ".envrc", "wallet.dat",
+}
+_SECRET_NAME_RE = re.compile(
+    r"(?i)^(?:\.env(?:\..*)?|.*\.env|credentials?(?:\..*)?|"
+    r"id_(?:rsa|ed25519|ecdsa)(?:\.pub)?|.*\.(?:pem|key|p12|pfx)|"
+    r".*(?:token|secret|password|passwd|api[_-]?key|"
+    r"private[_-]?key).*|seed(?:\..*)?)$")
 _WINDOWS_RESERVED = (
     {"con", "prn", "aux", "nul"}
     | {f"com{i}" for i in range(1, 10)}
     | {f"lpt{i}" for i in range(1, 10)})
 
 
+_TWIN_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0442": "t", "\u043a": "k", "\u03b1": "a",
+    "\u03bf": "o"})
 _NAME_CONFUSABLES = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
@@ -113,6 +136,11 @@ def _validate_member_name(name, is_dir: bool = False,
             _redact(name) != name:
         raise ValueError(
             f"bundle member name {name!r} carries a credential")
+    for _segment in name.rstrip("/").split("/"):
+        if _segment.casefold() in _SECRET_SEGMENTS or \
+                _SECRET_NAME_RE.match(_segment):
+            raise ValueError(
+                f"bundle member name {name!r} is secret-named")
     body = name.removesuffix("/")
     # Reserved under every respelling (tg7c): case/NFKC/dir
     # forms of the contract manifest collide with it on
@@ -215,13 +243,51 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _open_regular_file(path: Path) -> int:
+    """Leaf fd pinned through O_NOFOLLOW ancestors (data13c):
+    a symlinked ancestor, a FIFO/device (blocking open), or a
+    hardlinked inode (not provably this member) never hashes
+    as the named file."""
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if os.name != "posix":
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"path {path} is not a regular file")
+        return os.open(path, os.O_RDONLY
+                       | getattr(os, "O_NOFOLLOW", 0)
+                       | getattr(os, "O_NONBLOCK", 0))
+    dir_fd = os.open("/", os.O_RDONLY
+                     | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in absolute.parts[1:-1]:
+            nxt = os.open(
+                part, os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+        fd = os.open(
+            absolute.name, os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError(
+            f"path {path} is not a regular file") from exc
+    finally:
+        os.close(dir_fd)
+    st = os.fstat(fd)
+    if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        raise ValueError(f"path {path} is not a regular file")
+    return fd
+
+
 def sha256_file(path: str | Path) -> str:
     """Streaming SHA-256 of a file — the contract's one hash."""
     path = _exact_path(path)
     if path is None:
         raise TypeError("sha256_file path is not a usable path")
     digest = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with os.fdopen(_open_regular_file(path), "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -241,14 +307,26 @@ def member_entry(name: str, *, size: int, sha256: str,
     size = exact_int(size)
     if size is None:
         raise TypeError("bundle member size is not an exact integer")
-    if size < 0 or size > 10 ** 18:
+    if size < 0 or size > _MAX_MEMBER_BYTES:
         raise ValueError("bundle member size is out of bounds")
     sha256 = exact_str(sha256)
     if sha256 is None or not _SHA256_RE.match(sha256):
         raise ValueError("bundle member sha256 is not a 64-hex digest")
+    if is_dir and not name.endswith("/"):
+        # Zip dir dress (data13c): is_dir without the slash
+        # extracts as a file beside a same-named directory.
+        raise ValueError(
+            "bundle dir member name must end in /")
     if is_dir and (size != 0 or sha256.lower() != _EMPTY_SHA256):
         raise ValueError(
             "bundle dir member must carry size 0 and the empty hash")
+    # Checksum dress (data13c): the empty hash beside a
+    # non-empty size (and the mirror), or an all-zero digest
+    # no content hashes to, is a lying manifest field.
+    if (size == 0) != (sha256.lower() == _EMPTY_SHA256) \
+            or set(sha256) == {"0"}:
+        raise ValueError(
+            "bundle member sha256 contradicts its size")
     return {"name": name, "size": size,
             "sha256": sha256.lower(), "is_dir": is_dir}
 
@@ -266,24 +344,19 @@ def file_member(name: str, path: str | Path) -> dict:
     p = _exact_path(path)
     if p is None:
         raise TypeError("file_member path is not a usable path")
-    if p.is_symlink() or not p.is_file():
-        raise ValueError(f"file_member path {p} is not a regular file")
-    # Size and hash from ONE read: stat-then-hash recorded a size
-    # the hashed bytes never had when the file changed between.
-    # O_NOFOLLOW pins the checked file (tg10c TOCTOU: a
-    # symlink swapped in after the check hashed its target).
+    # Size and hash from ONE fd-pinned read (data13c):
+    # symlinked ancestors, FIFOs and hardlinks refuse in
+    # _open_regular_file, never hash a target outside the
+    # named member or block the pack.
     digest = hashlib.sha256()
     size = 0
-    _flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        _fd = os.open(p, _flags)
-    except OSError as exc:
-        raise ValueError(
-            f"file_member path {p} is not a regular file") from exc
-    with os.fdopen(_fd, "rb") as fh:
+    with os.fdopen(_open_regular_file(p), "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
             size += len(chunk)
+            if size > _MAX_MEMBER_BYTES:
+                raise ValueError(
+                    "bundle member size is out of bounds")
     return member_entry(name, size=size, sha256=digest.hexdigest())
 
 
@@ -313,8 +386,12 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
         created = finite_number(created_at)
         if created is None:
             raise TypeError("bundle created_at is not a number")
+        # Timestamp dress (data13c): epoch/ancient or
+        # far-future created_at is a forged manifest clock,
+        # never a bundle minted then.  One day of skew.
         if not math.isfinite(created) or not (
-                0.0 <= created <= _MAX_CREATED_AT):
+                _MIN_CREATED_AT < created
+                <= min(_MAX_CREATED_AT, time.time() + 86400)):
             raise ValueError("bundle created_at is out of bounds")
     if members is None or isinstance(members, (str, bytes, dict)):
         raise TypeError("bundle members is not an iterable of dicts")
@@ -337,6 +414,7 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     if len(member_list) > _MAX_MEMBERS:
         raise ValueError(f"bundle members exceed {_MAX_MEMBERS}")
     entries = []
+    total_bytes = 0
     seen: set[str] = set()
     long_names: set[str] = set()
     file_paths: set[str] = set()
@@ -358,8 +436,20 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
             member["name"], size=member["size"],
             sha256=member["sha256"],
             is_dir=member.get("is_dir", False))
-        key = unicodedata.normalize(
-            "NFKC", entry["name"].rstrip("/")).casefold()
+        total_bytes += entry["size"]
+        if total_bytes > _MAX_TOTAL_BYTES:
+            # Bomb claim (data13c): a manifest promising
+            # unbounded extracted bytes refuses whole.
+            raise ValueError("bundle members exceed total size cap")
+        # Unicode twins (data13c): confusable/diacritic
+        # respellings are one member on the extracting
+        # filesystem, matching the arcname canonical key.
+        _folded = unicodedata.normalize(
+            "NFKD", entry["name"].rstrip("/"))
+        _folded = "".join(
+            ch for ch in _folded
+            if not unicodedata.category(ch).startswith("M"))
+        key = _folded.casefold().translate(_TWIN_CONFUSABLES)
         if key in seen:
             raise ValueError(
                 f"duplicate bundle member {entry['name']!r}")

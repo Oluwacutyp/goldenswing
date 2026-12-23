@@ -250,7 +250,18 @@ def _decoded_alias(text: str) -> str | None:
     return None
 
 
+_HONEST_KEYS = {
+    "token_count", "fencing_token", "pin_bar", "session_name",
+    "session_index", "session_label", "session_date",
+    "session_count", "sweep_index", "planned_targets",
+}
+
+
 def _is_secret_key(canon: str) -> bool:
+    if canon in _HONEST_KEYS:
+        # Honest counters/labels (data13c): a token COUNT or
+        # fencing counter is not the token itself.
+        return False
     alias = _decoded_alias(canon)
     if alias is not None and _is_secret_key(alias):
         return True
@@ -473,7 +484,9 @@ _DATE_KEYS = {"closed_ts", "opened_ts", "ts", "exit_ts",
               "exit_at", "entry_at", "created_at",
               "updated_at", "trade_time", "close_date",
               "open_date", "timestamp_ms", "ts_ms",
-              "epoch_ms", "unix_ts"}
+              "epoch_ms", "unix_ts", "mtime", "file_mtime",
+              "modified", "exported", "created", "harvested",
+              "modified_at", "exported_at"}
 _KNOWN_KEYS = _SYMBOL_KEYS | _DATE_KEYS | {
     "r_net", "pnl", "pnl_money", "direction", "playbook",
     "reason", "score", "alert_id", "trade_id", "ticket",
@@ -513,6 +526,29 @@ def _check_row_truth(row: dict) -> None:
                 raise ValueError(
                     f"trade row {key} is not USD; refusing "
                     "to export it as gold history")
+            # Partial booked complete (data13c): a row (or
+            # nested meta) declaring itself partial /
+            # incomplete / truncated refuses the whole
+            # export, never rides a complete-looking report.
+            if canon in ("partial", "is_partial", "truncated",
+                         "is_truncated") and raw is True:
+                raise ValueError(
+                    "trade row declares a partial export; "
+                    "refusing to book it complete")
+            if canon in ("complete", "is_complete",
+                         "export_complete", "is_truncated") \
+                    and raw is False and canon != "is_truncated":
+                raise ValueError(
+                    "trade row declares an incomplete export; "
+                    "refusing to book it complete")
+            if canon in ("completeness", "status",
+                         "export_status", "state") \
+                    and isinstance(raw, str) \
+                    and _canon_key(raw) in (
+                        "partial", "incomplete", "truncated"):
+                raise ValueError(
+                    "trade row declares a partial export; "
+                    "refusing to book it complete")
             is_symbol = canon in _SYMBOL_KEYS or canon.endswith(
                 ("_symbol", "_pair")) or canon.startswith(
                 ("symbol_", "pair_", "instrument_", "ticker_",
@@ -556,7 +592,7 @@ def _check_row_truth(row: dict) -> None:
                         "gold-scale price; refusing to export it")
             is_date = canon in _DATE_KEYS or canon.endswith(
                 ("_at", "_on", "_date", "_time", "_ts",
-                 "_timestamp"))
+                 "_timestamp", "_mtime", "_modified"))
             if not is_date or raw is None:
                 continue
             ts = None
@@ -729,6 +765,34 @@ def summarize(trades: list[dict], *, period: str = "",
     an export must never present them as valid trades, and a
     missing r_net is never fabricated as 0R."""
     rows = _rows(trades)
+    # Count claims (data13c): a row/manifest claiming a
+    # different trade/file/member count than the export
+    # actually carries is a lying manifest field.
+    for _row in rows:
+        _stack = [_row]
+        while _stack:
+            _node = _stack.pop()
+            if isinstance(_node, list):
+                _stack.extend(_node)
+                continue
+            if not isinstance(_node, dict):
+                continue
+            for _k, _v in _node.items():
+                if isinstance(_v, (dict, list)):
+                    _stack.append(_v)
+                _canon = re.sub(r"[^a-z0-9]", "",
+                                str.__str__(_k).casefold())
+                if (_canon in ("tradescount", "tradecount",
+                               "filecount", "membercount",
+                               "filescount", "memberscount")
+                        or (_canon == "count"
+                            and _node is not _row)) and (
+                        isinstance(_v, bool)
+                        or not isinstance(_v, int)
+                        or int.__int__(_v) != len(rows)):
+                    raise ValueError(
+                        "export count claim contradicts "
+                        "the rows actually exported")
     if not isinstance(period, str):
         raise ValueError("period must be a string")  # noqa: TRY004 - domain validation
     period = str.__str__(period)
@@ -1031,6 +1095,19 @@ def write_report(trades: list[dict], path: str | Path, *,
                     r"[-_.][A-Za-z0-9]{8,}",
                     _fold_secret_text(_component)))):
             raise ValueError("report filename carries a secret")
+    # Filename secret/archive dress (data13c): a markdown
+    # report named .env/x.pem/token.txt/report.zip is a
+    # secret-store or archive claim in every listing.
+    _leaf = path.name.casefold()
+    if _leaf.startswith(".") or _leaf in (
+            "id_rsa", "id_ed25519", "credentials.json",
+            "known_hosts", "authorized_keys") or _leaf.endswith(
+            (".env", ".pem", ".key", ".p12", ".pfx", ".zip",
+             ".tar", ".gz", ".7z", ".rar", ".exe", ".dll",
+             ".sh", ".bat", ".com", ".scr", ".jar")) or any(
+            word in _leaf for word in (
+                "token", "secret", "password", "credential")):
+        raise ValueError("report filename is secret/archive-named")
     _refuse_symlinked_ancestors(path)
     if path.is_symlink() or path.is_dir() or (
             path.exists() and (not path.is_file()

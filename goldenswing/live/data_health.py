@@ -34,6 +34,38 @@ H4_TOLERANCE = timedelta(minutes=30)   # normal broker feed delay after close
 D1_TOLERANCE = timedelta(hours=6)      # daily bar must arrive within 6h of its 17:00 ET close
 
 
+#: Reason phrase dissent (data13c): a verdict whose own words
+#: say the feed is dead/gap/stale is not healthy, whatever the
+#: boolean beside it claims.  Negated/resolved phrases
+#: ("no gap", "gap recovered") are honest health.
+_DISSENT_RE = re.compile(
+    r"\b(?:dead|stale|gap|missing|outage|unhealthy|offline|"
+    r"disconnected|unknown|overdue|incomplete|partial|frozen|"
+    r"halted|failed|failure|error|down|no data|not healthy)\b")
+_DISSENT_NEGATED_RE = re.compile(
+    r"\b(?:no|not|never|zero)\s+(?:a\s+)?"
+    r"(?:dead|stale|gap|missing|outage|unknown|overdue|"
+    r"incomplete|partial|frozen|halted|error)\b"
+    r"|\b(?:gap|outage|stale|missing)\s+"
+    r"(?:ended|recovered|closed|resolved|cleared)\b"
+    r"|\brecovered\s+(?:after|from)\b[^.]*")
+
+
+def _reason_dissents(reason) -> bool:
+    if not isinstance(reason, str):
+        return True
+    text = str.__str__(reason).strip().casefold()
+    if not text:
+        return True
+    return bool(_DISSENT_RE.search(
+        _DISSENT_NEGATED_RE.sub(" ", text)))
+
+
+def _healthy_verdict(healthy, reason, gap, stale) -> bool:
+    return healthy is True and _stored_number(gap) == 0 \
+        and stale is False and not _reason_dissents(reason)
+
+
 @dataclass
 class DataHealth:
     healthy: bool
@@ -47,11 +79,9 @@ class DataHealth:
         # A self-contradictory record (healthy with missing
         # bars / a stale D1) is forged or corrupt, never a
         # fresh verdict (data7b).
-        healthy, gap, stale = (self.healthy, self.h4_gap_bars,
-                               self.d1_stale)
-        return healthy is True \
-            and _stored_number(gap) == 0 \
-            and stale is False
+        return _healthy_verdict(
+            self.healthy, self.reason, self.h4_gap_bars,
+            self.d1_stale)
 
 
 def _aware(dt: datetime) -> datetime:
@@ -1102,9 +1132,8 @@ class GapTracker:
             _healthy, _reason, _gap, _stale = (
                 health.healthy, health.reason,
                 health.h4_gap_bars, health.d1_stale)
-            healthy = _healthy is True \
-                and _stored_number(_gap) == 0 \
-                and _stale is False
+            healthy = _healthy_verdict(
+                _healthy, _reason, _gap, _stale)
             reason = _clean_reason(_reason)
             gap_bars = _gap_bars(_gap)
         else:

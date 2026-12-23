@@ -3457,8 +3457,19 @@ def _secret_member_name(name) -> bool:
     return False
 
 
+_HONEST_MANIFEST_KEYS = {
+    "tokencount", "fencingtoken", "pinbar", "sessionname",
+    "sessionindex", "sessionlabel", "sessiondate",
+    "sessioncount", "sweepindex", "plannedtargets",
+}
+
+
 def _secret_key_name(key: str) -> bool:
     """A key/segment naming a secret in any spelling."""
+    if _canon_key(key) in _HONEST_MANIFEST_KEYS:
+        # Honest counters/labels (data13c): a token COUNT or
+        # fencing counter is not the token itself.
+        return False
     # Digit-suffixed short words (pwd123/auth2, data12c):
     # judged before leet folding turns digits into letters.
     raw_compact = re.sub(
@@ -4585,7 +4596,14 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                 f"bundle carries {len(planned)} members, over "
                 f"the {HARVEST_MAX_MEMBERS} cap")
         for _p, arc in planned:
-            _validate_arcname(arc)
+            try:
+                _validate_arcname(arc)
+            except ValueError:
+                # Secret-named members skip-and-record below
+                # (data11c), never raise the whole harvest;
+                # every other unsafe arcname still refuses.
+                if not _secret_member_name(arc):
+                    raise
             key = _arc_key(arc)
             if key in seen:
                 raise ValueError(
@@ -4676,6 +4694,59 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
     # __deepcopy__ swapping a member mid-pack) refuse before
     # anything is written.
     manifest_base = _plain_manifest(manifest_base)
+    # Manifest-base second voices (data13c): writer-owned
+    # fields (files/skipped/zip_bytes/...), unverified count/
+    # checksum/completeness claims, epoch/future timestamp
+    # dress and health dissent beside a booked-complete
+    # bundle refuse whole, never ride the family manifest.
+    _reserved = {
+        "files", "skipped", "fallbackslim", "zipbytes",
+        "zipname", "members", "manifest", "filecount",
+        "membercount", "filescount", "memberscount",
+        "tradecount", "tradescount", "sha256", "checksum",
+        "zipsha256", "partial", "ispartial", "truncated",
+        "complete", "iscomplete", "exportcomplete",
+    }
+    for _key, _value in manifest_base.items():
+        # Raw compact, not leet canon: sha256 must stay sha256.
+        _canon = re.sub(r"[^a-z0-9]", "",
+                        str.__str__(_key).casefold())
+        if _canon in _reserved:
+            raise ValueError(
+                "bundle manifest_base carries a writer-owned "
+                "or unverified claim field; refusing")
+        if _canon in ("createdat", "exportedat", "harvestedutc",
+                      "exportedutc", "created", "harvested"):
+            _stamp = None
+            if isinstance(_value, (int, float)) \
+                    and not isinstance(_value, bool):
+                _stamp = float(_value)
+                if _stamp > 1e11:
+                    _stamp /= 1000.0
+            elif isinstance(_value, str):
+                try:
+                    _parsed = datetime.fromisoformat(
+                        _value.replace("Z", "+00:00"))
+                    if _parsed.tzinfo is None:
+                        _parsed = _parsed.replace(
+                            tzinfo=timezone.utc)
+                    _stamp = _parsed.timestamp()
+                except ValueError:
+                    _stamp = None
+            if _stamp is None or not (
+                    946684800.0 <= _stamp
+                    <= datetime.now(timezone.utc).timestamp() + 86400):
+                raise ValueError(
+                    "bundle manifest_base timestamp is "
+                    "epoch/future dress; refusing")
+        if _canon in ("health", "feedstatus", "status") \
+                and isinstance(_value, str) and re.search(
+                    r"(?i)\b(?:dead|stale|gap|missing|outage|"
+                    r"offline|unknown|partial|incomplete)\b",
+                    _value):
+            raise ValueError(
+                "bundle manifest_base health dissents from a "
+                "complete bundle; refusing")
     manifest_blob = json.dumps(manifest_base, allow_nan=False)
     if len(manifest_blob.encode("utf-8")) \
             > HARVEST_MAX_MANIFEST_BYTES:

@@ -626,6 +626,50 @@ def _declared(t: dict, *names):
     return None
 
 
+def _declared_all(t: dict, *names) -> list:
+    """EVERY value declared under an alias family (data13b):
+    currency="USD" beside ccy="EUR" was judged on the first
+    declaration only, so the twin alias was the leak."""
+    wanted = {_vocab_key(n) for n in names}
+    return [v for k, v in t.items() if _vocab_key(k) in wanted]
+
+
+def _declared_ids(t: dict):
+    """Declared trade identities (trade_id/id/ticket/order_id),
+    normalized across alias and type dress (7 == "7"), or None
+    when a declared id is unreadable.  One id under two signal
+    identities is one trade listed twice (data13b)."""
+    ids = set()
+    for v in _declared_all(t, "trade_id", "id", "ticket",
+                           "order_id"):
+        iv = _int_ok(v)
+        plain = _plain_str(v)
+        if iv is not None:
+            ids.add(str(iv))
+        elif plain is not None and plain.strip():
+            ids.add(plain.strip())
+        else:
+            return None
+    return ids
+
+
+def _id_dedupe(state: dict, ids, key, sig, conflicted: set) -> bool:
+    """Register declared ids; True when the row is a second
+    listing of an id already seen.  Copies that disagree on
+    outcome facts conflict BOTH listings, never first-wins."""
+    skip = False
+    for i in ids or ():
+        if i in state:
+            prev_key, prev_sig = state[i]
+            if prev_sig != sig:
+                conflicted.add(key)
+                conflicted.add(prev_key)
+            skip = True
+        else:
+            state[i] = (key, sig)
+    return skip
+
+
 def _normalized_reason(t: dict):
     """Canonical exit reason, "" when absent, None when the
     declared vocabulary is unknown (unmeasured, bt12b)."""
@@ -644,7 +688,12 @@ def _trade_row_ok(t: dict, value: float, *, dollar: bool = False) -> bool:
     loss" at +5R is the same impossible outcome as "stop"),
     no nested second vocabulary of slice facts, no foreign
     currency/instrument pooling into the USD gold book, and
-    no future-dated trades dressed as history."""
+    no future-dated trades dressed as history.  Every alias
+    declaration is judged, never the first only (data13b):
+    a still-open trade, a result/win label contradicting the
+    sign, forged direction/session vocabulary, and declared
+    price geometry that never printed the booked R/PnL are
+    unmeasured, not outcomes."""
     reason = _normalized_reason(t)
     if reason is None:
         return False
@@ -660,36 +709,195 @@ def _trade_row_ok(t: dict, value: float, *, dollar: bool = False) -> bool:
             if nested is None or any(
                     _vocab_key(k) in _FACT_KEYS for k in nested):
                 return False
-    currency = _declared(t, "currency", "ccy")
-    if currency is not None:
+    if _declared_ids(t) is None:
+        return False
+    # Still-open dress: an open/pending trade booked as a
+    # closed outcome mints its floating PnL as realized.
+    for v in _declared_all(t, "status", "state", "trade_status"):
+        plain = _plain_str(v)
+        if plain is None or _vocab_key(plain) not in {
+                _vocab_key(c) for c in (
+                    "closed", "complete", "completed", "exited",
+                    "settled", "done")}:
+            return False
+    for v in _declared_all(t, "closed", "is_closed"):
+        if v is not True:
+            return False
+    for v in _declared_all(t, "is_open"):
+        if v is not False:
+            return False
+    # Result/win labels must agree with the booked sign.
+    for v in _declared_all(t, "result", "outcome"):
+        plain = _plain_str(v)
+        word = _vocab_key(plain) if plain is not None else None
+        if word in {_vocab_key(c) for c in (
+                "win", "won", "winning", "profit", "tp")}:
+            if value <= _EPS_R:
+                return False
+        elif word in {_vocab_key(c) for c in (
+                "loss", "lost", "losing", "lose", "sl")}:
+            if value >= -_EPS_R:
+                return False
+        elif word not in {_vocab_key(c) for c in (
+                "breakeven", "break even", "flat", "scratch")} \
+                or abs(value) > 0.5:
+            return False
+    for v in _declared_all(t, "win", "is_win", "won"):
+        if not isinstance(v, bool) or v is not (value > _EPS_R):
+            return False
+    # Direction/session/killzone/regime vocabulary: a forged
+    # label pooled into totals no slice can partition.
+    for v in _declared_all(t, "direction"):
+        if _int_ok(v) not in (1, -1):
+            return False
+    direction = _int_ok(_declared(t, "direction"))
+    for names, vocab in (
+            (("session",), ("asia", "london", "overlap", "ny",
+                            "newyork", "off", "unknown")),
+            (("killzone",), ("asia", "london kz", "ny kz",
+                             "off kz", "london_kz", "ny_kz",
+                             "unknown")),
+            (("regime",), ("trend", "range", "unknown"))):
+        for v in _declared_all(t, *names):
+            if v is None and names == ("killzone",):
+                continue       # hierarchy rows: no killzone
+            plain = _plain_str(v)
+            if plain is None or _vocab_key(plain) not in {
+                    _vocab_key(c) for c in vocab}:
+                return False
+    for currency in _declared_all(t, "currency", "ccy"):
         plain = _plain_str(currency)
         if plain is None or _vocab_key(plain) not in {
                 _vocab_key(c) for c in
                 ("usd", "$", "dollar", "dollars")}:
             return False
-    instrument = _declared(t, "instrument", "symbol", "ticker")
-    if instrument is not None:
+    for instrument in _declared_all(
+            t, "instrument", "symbol", "ticker"):
         plain = _plain_str(instrument)
         if plain is None or _vocab_key(plain) not in {
                 _vocab_key(c) for c in
                 ("xauusd", "gc=f", "gc", "gold", "xau")}:
             return False
-    stamp = _declared(t, "timestamp", "datetime", "date",
-                      "exit_time", "entry_time", "signal_time")
-    if stamp is not None:
-        plain = _plain_str(stamp)
-        if plain is None:
+    # Every declared stamp is history and causal: signal <=
+    # entry <= exit, none future (an honest timestamp beside
+    # a 2099 exit_time was the twin-alias leak).
+    stamps = {}
+    for label, names in (
+            ("signal", ("signal_time", "signal_timestamp")),
+            ("entry", ("entry_time", "entry_timestamp")),
+            ("exit", ("exit_time", "exit_timestamp")),
+            ("stamp", ("timestamp", "datetime", "date"))):
+        for stamp in _declared_all(t, *names):
+            plain = _plain_str(stamp)
+            if plain is None:
+                return False
+            try:
+                ts = pd.Timestamp(plain)
+            except (ValueError, TypeError, OverflowError):
+                return False
+            if pd.isna(ts):
+                return False
+            if ts.tzinfo is None:
+                ts = ts.tz_localize("UTC")
+            if ts > pd.Timestamp.now(tz="UTC") \
+                    + pd.Timedelta(days=1):
+                return False
+            stamps.setdefault(label, []).append(ts)
+    ordered = [stamps[k] for k in ("signal", "entry", "exit")
+               if k in stamps]
+    for i in range(len(ordered) - 1):
+        if max(ordered[i]) > min(ordered[i + 1]):
             return False
-        try:
-            ts = pd.Timestamp(plain)
-        except (ValueError, TypeError, OverflowError):
+    # Declared risk/lot/fill dress: R on zero/negative/epsilon
+    # risk, PnL on a zero lot, a fill fraction above one are
+    # not measurements.
+    for v in _declared_all(t, "risk", "stop_dist",
+                           "stop_distance"):
+        f = _fin(v)
+        if f is None or f < MIN_RISK_ABS:
             return False
-        if pd.isna(ts):
+    for v in _declared_all(t, "risk_money"):
+        f = _fin(v)
+        if f is None or f <= 0:
             return False
-        if ts.tzinfo is None:
-            ts = ts.tz_localize("UTC")
-        if ts > pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1):
+    for v in _declared_all(t, "lot", "lot_oz", "volume",
+                           "lots"):
+        f = _fin(v)
+        if f is None or f <= 0:
             return False
+    for v in _declared_all(t, "fill_fraction",
+                           "filled_fraction", "partial_fraction"):
+        f = _fin(v)
+        if f is None or not 0 < f <= 1:
+            return False
+    # Hold must be one of the repo's two conventions
+    # (signal->exit or entry->exit), never a forged 999.
+    sig_i = _index_key(t.get("signal_index"))
+    ent_i = _index_key(t.get("entry_index"))
+    exit_i = _index_key(t.get("exit_index"))
+    for v in _declared_all(t, "hold_bars"):
+        hold = _int_ok(v)
+        if hold is None or hold < 0 or (
+                sig_i is not None and ent_i is not None
+                and exit_i is not None
+                and hold not in (exit_i - sig_i,
+                                 exit_i - ent_i)):
+            return False
+    # Twin-ledger sign: R and dollar PnL on one row agree.
+    for v in _declared_all(t, "pnl_net" if not dollar
+                           else "r_net"):
+        f = _fin(v)
+        if f is None or (f > _EPS_R) != (value > _EPS_R) \
+                or (f < -_EPS_R) != (value < -_EPS_R):
+            return False
+    # Net never exceeds gross: costs are not income.
+    if not dollar:
+        for v in _declared_all(t, "r_gross"):
+            f = _fin(v)
+            if f is None or value > f + 1e-9:
+                return False
+    # Declared price geometry must be able to print the value:
+    # stop/target on the trade's own sides, and the exit move
+    # (in R via the stop distance, in dollars via the lot)
+    # at least the booked net, since costs only shave.
+    entry = _pos(_declared(t, "entry", "entry_price"))
+    exit_price = _pos(_declared(t, "exit_price"))
+    stop = _pos(_declared(t, "stop", "stop_loss", "stop_price"))
+    target = _pos(_declared(t, "target", "target_price",
+                            "take_profit"))
+    for raw in (_declared(t, "entry", "entry_price"),
+                _declared(t, "exit_price"),
+                _declared(t, "stop", "stop_loss", "stop_price"),
+                _declared(t, "target", "target_price",
+                          "take_profit")):
+        if raw is not None and _pos(raw) is None:
+            return False
+    if direction in (1, -1) and entry is not None:
+        if stop is not None and (stop - entry) * direction >= 0:
+            return False
+        if target is not None \
+                and (target - entry) * direction <= 0:
+            return False
+        if exit_price is not None:
+            move = direction * (exit_price - entry)
+            if dollar:
+                lot = _fin(_declared(t, "lot_oz", "lot"))
+                gross = move * lot if lot is not None else None
+                # Negative-balance protection caps a blowup
+                # loss above the raw move: that cap is honest.
+                if reason != "stop_out_blowup" and (
+                        gross is not None
+                        and value > gross + 1e-9 * max(
+                            1.0, abs(gross))) or (
+                        gross is None and value > _EPS_R
+                        and move <= 0):
+                    return False
+            elif stop is not None:
+                gross_r = move / abs(entry - stop)
+                if value > gross_r + 1e-9:
+                    return False
+            elif value > _EPS_R and move <= 0:
+                return False
     return True
 
 
@@ -714,6 +922,7 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
     rows = []
     seen_ids: set[int] = set()
     by_key: dict = {}
+    by_trade_id: dict = {}
     conflicted: set = set()
     for seq, raw in enumerate(items):
         if not isinstance(raw, dict) or id(raw) in seen_ids:
@@ -737,12 +946,19 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
             if key in by_key and by_key[key] != sig:
                 conflicted.add(key)
             by_key.setdefault(key, sig)
+            _id_dedupe(by_trade_id, _declared_ids(t), key,
+                       (sig[0], sig[2]), conflicted)
             continue
         if key in by_key:
             if by_key[key] != sig:
                 conflicted.add(key)   # copies disagree: neither counts
+            _id_dedupe(by_trade_id, _declared_ids(t), key,
+                       (sig[0], sig[2]), conflicted)
             continue
         by_key[key] = sig
+        if _id_dedupe(by_trade_id, _declared_ids(t), key,
+                      (sig[0], sig[2]), conflicted):
+            continue       # one declared id, listed twice
         rows.append((key, (order is None, order or 0, seq), r))
     rows = [(order, r) for key, order, r in rows
             if key not in conflicted]
@@ -1246,13 +1462,31 @@ def _check_subset(summary: dict, sub: dict, label: str) -> None:
     if sub["total_R"] > gross_win + tol \
             or sub["total_R"] < -gross_loss - tol:
         raise ValueError(f"report {label} is not a subset of ALL")
+
+
+def _boundary_fmt(v: float, digits: int, sign: bool = False) -> str:
+    """Fixed-point text that never dresses a hair below a
+    boundary as the boundary itself (1.4999999R printing
+    +1.50, data13b): when rounding lands on a trailing-zero
+    value the truth has not reached, extra digits carry it."""
+    spec = f"{'+' if sign else ''}.{digits}f"
+    text = format(v, spec)
+    while float(text) != v and text.endswith("0") and digits < 7:
+        digits += 1
+        text = format(v, f"{'+' if sign else ''}.{digits}f")
+    return text
+
+
 def _row(label: str, s: dict) -> str:
     s = _check_summary(s)
-    pf = "inf" if math.isinf(s["profit_factor"]) else f"{s['profit_factor']:.2f}"
-    return (f"| {label} | {s['total_trades']} | {s['win_rate']:.1f} | "
-            f"{s['total_R']:+.2f} | {s['avg_R']:+.3f} | "
-            f"{s['max_drawdown_R']:.2f} | {pf} | "
-            f"${s['dollar_pnl']:+.2f} |")
+    pf = "inf" if math.isinf(s["profit_factor"]) else \
+        _boundary_fmt(s["profit_factor"], 2)
+    return (f"| {label} | {s['total_trades']} | "
+            f"{_boundary_fmt(s['win_rate'], 1)} | "
+            f"{_boundary_fmt(s['total_R'], 2, True)} | "
+            f"{_boundary_fmt(s['avg_R'], 3, True)} | "
+            f"{_boundary_fmt(s['max_drawdown_R'], 2)} | {pf} | "
+            f"${_boundary_fmt(s['dollar_pnl'], 2, True)} |")
 
 
 def format_report(result: dict) -> str:

@@ -23,8 +23,13 @@ from pathlib import Path
 import pandas as pd
 
 from ..feed.oanda import _get, normalize_oanda_candles, to_oanda_granularity
-from ..intelligence.data import plain_tz
-from .data import _read_cache_csv, _write_cache, clean_bars
+from ..intelligence.data import epoch_ns, plain_tz
+from .data import (
+    _claim_columns_ok,
+    _read_cache_csv,
+    _write_cache,
+    clean_bars,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
@@ -125,12 +130,19 @@ def _spacing_proves(df: pd.DataFrame, granularity: str) -> bool:
     # hour-aligned (OANDA H4 opens 01/05/09Z, not 00/04Z).
     # D1/W1/MN1 grids move with DST/months — spacing only.
     if minutes <= 60:
-        if (df.index.asi8
-                % int(minutes * 60 * 1_000_000_000) != 0).any():
+        epoch = epoch_ns(df.index)
+        if epoch is None or (
+                epoch % int(minutes * 60 * 1_000_000_000)
+                != 0).any():
             return False
-    elif minutes == 240 and ((df.index.minute != 0).any()
-                             or (df.index.second != 0).any()
-                             or (df.index.nanosecond != 0).any()):
+    elif minutes >= 120 and minutes % 60 == 0 and (
+            (df.index.minute != 0).any()
+            or (df.index.second != 0).any()
+            or (df.index.microsecond != 0).any()
+            or (df.index.nanosecond != 0).any()):
+        # H2..MN1 opens sit on the hour (OANDA D1 21/22Z);
+        # :30/subsecond coarse stamps are offset dress the
+        # median step cannot see (data13a).
         return False
     diffs = df.index.to_series().diff().dropna() \
         .dt.total_seconds() / 60.0
@@ -360,7 +372,10 @@ def load_oanda(granularity: str, start: str, end: str,
         raise ValueError("unusable range")
     if cp.is_file() and not cp.is_symlink() and not refresh:
         try:
-            df = clean_bars(_read_cache_csv(cp))
+            raw = _read_cache_csv(cp)
+            if not _claim_columns_ok(raw, INSTRUMENT):
+                raise ValueError("foreign identity claim column")
+            df = clean_bars(raw)
         except (OSError, ValueError, KeyError, TypeError):
             df = pd.DataFrame(
                 columns=["open", "high", "low", "close", "volume"])

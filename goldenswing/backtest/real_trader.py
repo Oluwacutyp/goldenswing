@@ -69,6 +69,7 @@ from .mtf12 import (
     _EPS_R,
     MAX_R,
     TF_MINUTES,
+    _boundary_fmt,
     _check_subset,
     _closed_pos,
     _frame_duration,
@@ -977,11 +978,14 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
 
 
 def _row(label: str, s: dict) -> str:
-    pf = "inf" if math.isinf(s["profit_factor"]) else f"{s['profit_factor']:.2f}"
-    return (f"| {label} | {s['total_trades']} | {s['win_rate']:.1f} | "
-            f"{s['total_R']:+.2f} | {s['avg_R']:+.3f} | "
-            f"{s['max_drawdown_R']:.2f} | {pf} | "
-            f"${s['dollar_pnl']:+.2f} |")
+    pf = "inf" if math.isinf(s["profit_factor"]) else \
+        _boundary_fmt(s["profit_factor"], 2)
+    return (f"| {label} | {s['total_trades']} | "
+            f"{_boundary_fmt(s['win_rate'], 1)} | "
+            f"{_boundary_fmt(s['total_R'], 2, True)} | "
+            f"{_boundary_fmt(s['avg_R'], 3, True)} | "
+            f"{_boundary_fmt(s['max_drawdown_R'], 2)} | {pf} | "
+            f"${_boundary_fmt(s['dollar_pnl'], 2, True)} |")
 
 
 def _report_slice(s) -> dict:

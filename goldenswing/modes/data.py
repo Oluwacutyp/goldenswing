@@ -31,10 +31,15 @@ from ..backtest.data import (
     _BAR_SYNONYMS,
     PEER_SYMBOLS,
     REPO_ROOT,
+    _claim_columns_ok,
     _read_cache_csv,
     clean_bars,
 )
-from ..intelligence.data import plain_numeric_dtype, plain_tz
+from ..intelligence.data import (
+    epoch_ns,
+    plain_numeric_dtype,
+    plain_tz,
+)
 
 GOLD_SYMBOL = "GC=F"
 
@@ -367,9 +372,20 @@ def _spacing_proves_interval(df: pd.DataFrame,
     if minutes <= 0 or minutes > 31 * 24 * 60:
         return False
     if minutes <= 60:
-        epoch_s = df.index.asi8 // 1_000_000_000
+        epoch = epoch_ns(df.index)
+        if epoch is None:
+            return False
+        epoch_s = epoch // 1_000_000_000
         if (epoch_s % (minutes * 60) != 0).any():
             return False
+    elif minutes % 60 == 0 and (
+            (df.index.minute != 0).any()
+            or (df.index.second != 0).any()
+            or (df.index.microsecond != 0).any()
+            or (df.index.nanosecond != 0).any()):
+        # Coarse opens sit on the hour; :30/subsecond daily
+        # stamps are offset dress (data13a).
+        return False
     diffs = df.index.to_series().diff().dropna() \
         .dt.total_seconds() / 60.0
     if (diffs < 0.9 * minutes).any():
@@ -472,6 +488,15 @@ def fetch_intraday(symbol: str, interval: str, period: str,
                 or len(raw) == 0:
             return None
         if type(raw.columns) is pd.MultiIndex:
+            if raw.columns.nlevels != 2:
+                return None
+            # Ticker level is an identity claim: a foreign
+            # ticker's columns at this symbol's scale served
+            # as this symbol's fetch (data13a).
+            tickers = list(raw.columns.get_level_values(1))
+            if not all(type(t) is str for t in tickers) \
+                    or set(tickers) != {symbol}:
+                return None
             labels = list(raw.columns.get_level_values(0))
         elif type(raw.columns) is pd.Index:
             labels = list(raw.columns)
@@ -539,6 +564,9 @@ def _load_cached(cache_path: Path,
         return None
     try:
         raw = _read_cache_csv(cache_path)
+        if symbol is not None \
+                and not _claim_columns_ok(raw, symbol):
+            return None
         if not _numeric_ohlcv(raw) or not _has_tz_clock(raw.index):
             return None
         df = _no_future(clean_bars(raw))

@@ -128,6 +128,20 @@ def plain_tz(tz) -> bool:
         return False
 
 
+def epoch_ns(index):
+    """Nanosecond epoch values for a DatetimeIndex, whatever
+    its stored resolution: asi8 returns values in the index's
+    OWN unit, so an s/ms/us-resolution honest frame (pandas 3
+    defaults, yfinance/read_csv dress) read as ns was refused
+    by every grid gate — and the loader gates preserved the
+    unit, poisoning downstream (data13a).  None when the
+    instants cannot be represented in ns (absent clock)."""
+    try:
+        return index.as_unit("ns").asi8.astype("int64")
+    except Exception:  # noqa: BLE001 - unrepresentable clock
+        return None
+
+
 def plain_str(v) -> str | None:
     """``v`` as its underlying plain str, or None.  A str subclass
     whose __eq__/__hash__/__str__ claim another value (a timeframe,
@@ -1002,7 +1016,9 @@ def grid_defects(frame, tf) -> int:
     # Nanosecond epoch: second-truncation let subsecond bars
     # (11:50:00.500 filed as M5) pass as on-grid.
     step = TF_MINUTES[tf] * 60 * 1_000_000_000
-    epoch = frame.index.asi8.astype("int64")
+    epoch = epoch_ns(frame.index)
+    if epoch is None:
+        return len(frame)
     defects = int((epoch % step != 0).sum())
     if len(epoch) > 1:
         diffs = np.diff(epoch)
@@ -1143,6 +1159,15 @@ def sound_bars(frame) -> pd.DataFrame:
         return pd.DataFrame(columns=cols + ["volume"])
     if index.year.min() < 2000 or index.year.max() > 2100:
         return pd.DataFrame(columns=cols + ["volume"])
+    # Canonical clock out: ns resolution (asi8 downstream is
+    # ns arithmetic; an s/us unit preserved here refused the
+    # honest frame at every grid gate) and no index-name
+    # claim ("EURUSD" riding as metadata over gold bars).
+    try:
+        index = index.as_unit("ns")
+    except Exception:  # noqa: BLE001
+        return pd.DataFrame(columns=cols + ["volume"])
+    index.name = None
     # Whitelist: extra columns (spread=inf, junk labels) rode
     # through untouched.  real_volume/spread survive only as
     # clean finite non-negative measurements; every other
@@ -1249,7 +1274,10 @@ def _open_csv(path: Path):
             from e
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            # Hardlinked csv: another name owns these bytes;
+            # the backtest/modes caches already refused it,
+            # the intel loader served it (data13a).
             raise ValueError(f"{_label(path)}: not a regular csv file")
         if info.st_size > MAX_CSV_BYTES:
             raise ValueError(f"{_label(path)}: csv too large")
@@ -1599,9 +1627,19 @@ def _filename_granularity_ok(frame: pd.DataFrame, name: str,
         .dt.total_seconds() / 60.0
     if not len(diffs) or (diffs < 0.9 * minutes).any():
         return False
-    if minutes <= 60 and bool(
-            (frame.index.asi8
-             % int(minutes * 60 * 1_000_000_000) != 0).any()):
+    if minutes <= 240:
+        epoch = epoch_ns(frame.index)
+        if epoch is None or bool(
+                (epoch % int(minutes * 60 * 1_000_000_000)
+                 != 0).any()):
+            return False
+    elif (frame.index.minute != 0).any() \
+            or (frame.index.second != 0).any() \
+            or (frame.index.microsecond != 0).any() \
+            or (frame.index.nanosecond != 0).any():
+        # D1/W1/MN1 opens sit on the hour (OANDA D1 21/22Z);
+        # a :30/subsecond daily stamp is offset dress the
+        # median step cannot see (data13a).
         return False
     if len(frame) < 10:
         # Too few bars for a median: at least one adjacent
@@ -1610,6 +1648,60 @@ def _filename_granularity_ok(frame: pd.DataFrame, name: str,
         return bool(diffs.min() <= 1.02 * minutes)
     return bool(0.98 * minutes <= diffs.median()
                 <= 1.02 * minutes)
+
+
+_CLAIM_SYMBOL_COLS = ("symbol", "instrument", "ticker")
+_CLAIM_OK = {
+    "currency": {"USD"},
+    "units": {"", "USD", "OZ", "OUNCE", "OUNCES", "USDOZ"},
+    "unit": {"", "USD", "OZ", "OUNCE", "OUNCES", "USDOZ"},
+    "timezone": {"UTC", "GMT", "Z", "0000"},
+    "tz": {"UTC", "GMT", "Z", "0000"},
+}
+
+
+def claim_columns_ok(df, symbols) -> bool:
+    """Identity claim columns judged, never dropped unread:
+    a gold file carrying symbol=EURUSD / currency=EUR /
+    units=cents / timezone=EST columns served as USD gold
+    bars because the extra columns were silently discarded
+    (data13a).  Only exact claim names are judged — honest
+    extras (currency_pair, margin_used, stop_loss, note1)
+    are not claims about this tape's identity."""
+    if type(df) is not pd.DataFrame \
+            or type(df.columns) is not pd.Index:
+        return False
+    accepted = {re.sub(r"[^A-Z0-9]", "", str(v).upper())
+                for v in symbols}
+    for col in df.columns:
+        if not isinstance(col, str):
+            continue
+        name = str.__str__(col).strip().lower()
+        if name in _CLAIM_SYMBOL_COLS:
+            allowed = accepted
+        elif name in _CLAIM_OK:
+            allowed = _CLAIM_OK[name]
+        else:
+            continue
+        series = df[col]
+        if type(series) is not pd.Series:
+            return False  # duplicate claim columns
+        for v in series.tolist():
+            if v is None:
+                continue
+            if not isinstance(v, str):
+                try:
+                    if pd.isna(v):
+                        continue
+                except (TypeError, ValueError):
+                    return False
+            if not isinstance(v, str):
+                return False
+            compact = re.sub(
+                r"[^A-Z0-9]", "", str.__str__(v).upper())
+            if compact not in allowed:
+                return False
+    return True
 
 
 def _load_oanda(path: Path) -> pd.DataFrame:
@@ -1626,8 +1718,13 @@ def _load_oanda(path: Path) -> pd.DataFrame:
             df = pd.read_csv(fh)
     except pd.errors.EmptyDataError as e:
         raise ValueError(f"{_label(path)}: empty csv") from e
+    except pd.errors.ParserError as e:
+        raise ValueError(f"{_label(path)}: corrupt csv") from e
     need = ["ts", "open", "high", "low", "close", "volume"]
     _check_csv_headers(df, need, path)
+    if not claim_columns_ok(df, ("XAUUSD", "XAU", "GOLD")):
+        raise ValueError(
+            f"{_label(path)}: foreign identity claim column")
     if not len(df):
         raise ValueError(f"{_label(path)}: no rows")
     if df["ts"].dtype.kind in "fiu":
@@ -1709,8 +1806,15 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
                     d = pd.read_csv(fh)
             except pd.errors.EmptyDataError as e:
                 raise ValueError(f"{_label(path)}: empty csv") from e
+            except pd.errors.ParserError as e:
+                raise ValueError(
+                    f"{_label(path)}: corrupt csv") from e
             need = ["timestamp", "open", "high", "low", "close"]
             _check_csv_headers(d, need, path)
+            if not claim_columns_ok(d, ("XAUUSD", "XAU", "GOLD")):
+                raise ValueError(
+                    f"{_label(path)}: foreign identity claim "
+                    "column")
             if len(d):
                 if d["timestamp"].dtype.kind not in "fiu":
                     raise ValueError(
@@ -1831,7 +1935,9 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
         # the window, and both halves carry bars.
         # Edge-completeness stays too strict for real gold
         # hours (the daily break eats the midnight/last H1).
-        epoch = lower.index.asi8.astype("int64")
+        epoch = epoch_ns(lower.index)
+        if epoch is None:
+            return sound_bars(agg.iloc[0:0])
         diffs = np.diff(epoch)
         if declared is not None:
             # The declared lower clock is the coverage clock:

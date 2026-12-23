@@ -266,13 +266,19 @@ def summarize_family(rows) -> dict:
         _plain_items,
         _vocab_key,
     )
-    from .mtf12 import _secret_shaped
+    from .mtf12 import (
+        _declared_ids,
+        _id_dedupe,
+        _secret_shaped,
+        _trade_row_ok,
+    )
     items = _plain_items(rows)
     if items is None:
         items = []  # forged/lying container: stored rows only
     clean = []
     seen_ids: set[int] = set()
     by_key: dict = {}
+    by_trade_id: dict = {}
     conflicted: set = set()
     for r in items:
         if not isinstance(r, dict) or id(r) in seen_ids:
@@ -327,6 +333,10 @@ def summarize_family(rows) -> dict:
             # -1.4R, and a stop that never fell are forged
             # geometry, not measurements (bt10b).
             continue
+        if not _trade_row_ok(r, vals["realized_r"]):
+            # Open/foreign/future/result-label dress (data13b):
+            # the shared row facts, judged on realized R.
+            continue
         # Dedupe registers only measurable rows: a junk first
         # copy poisoned the honest trade (bt9b).
         key = (_norm_playbook(playbook), sig_idx, entry_idx)
@@ -336,8 +346,13 @@ def summarize_family(rows) -> dict:
         if key in by_key:
             if by_key[key] != sig:
                 conflicted.add(key)   # disagree: neither counts
+            _id_dedupe(by_trade_id, _declared_ids(r), key, sig[1:],
+                       conflicted)
             continue
         by_key[key] = sig
+        if _id_dedupe(by_trade_id, _declared_ids(r), key, sig[1:],
+                      conflicted):
+            continue       # one declared id, listed twice
         clean.append((key, {**vals,
                       "tp1_reached": r["tp1_reached"],
                       "tp2_reached": r["tp2_reached"]}))
