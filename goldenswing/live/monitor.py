@@ -414,7 +414,11 @@ class LiveStats:
         # double-counted wins/total_r into NOMINAL.
         _seen_seqs: set[int] = set()
         _seen_trades: set[str] = set()
-        with open(journal_path, encoding="utf-8-sig") as f:
+        try:
+            _fh = open(journal_path, encoding="utf-8-sig")
+        except FileNotFoundError:
+            return stats  # missing = first run, empty history
+        with _fh as f:
             for line in f:
                 line = line.strip()
                 if not line:

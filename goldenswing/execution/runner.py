@@ -1958,10 +1958,16 @@ class RunnerConfig:
                 # Relative paths pin absolute NOW so a later
                 # cwd change cannot move the journal / hide
                 # the kill switch.
-                _set(_attr, _pinned_absolute(
-                    validate_state_path(
-                        _raw, what=f"RunnerConfig {_attr}",
-                        allow_dir=_is_dir)))
+                _vp = validate_state_path(
+                    _raw, what=f"RunnerConfig {_attr}",
+                    allow_dir=_is_dir)
+                # Bare filename = no explicit directory:
+                # anchor in canonical data/ regardless of
+                # cwd (first-run Errno 2 trap).
+                if not _is_dir and _vp.parent == Path(".") \
+                        and not _vp.is_absolute():
+                    _vp = DATA_DIR / _vp.name
+                _set(_attr, _pinned_absolute(_vp))
             except Exception:  # noqa: BLE001 - forged path
                 # Ordinary forged PathLike exception fails
                 # closed to the default (config9a);

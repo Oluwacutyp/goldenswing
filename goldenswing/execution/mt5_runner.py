@@ -4880,10 +4880,21 @@ class MT5RunnerConfig:
                 # cannot move the journal / hide the kill
                 # switch.
                 try:
-                    _set(attr, _pinned_absolute(
-                        validate_state_path(
-                            _raw, what=f"config {attr}",
-                            allow_dir=allow_dir)))
+                    _validated_path = validate_state_path(
+                        _raw, what=f"config {attr}",
+                        allow_dir=allow_dir)
+                    # Bare filename = no explicit directory:
+                    # anchor core state in canonical data/
+                    # regardless of cwd (supervisor/engine
+                    # cwds differ; a cwd-pinned bare journal
+                    # was the first-run Errno 2 death).  A
+                    # path with a directory is explicit and
+                    # pins against cwd as before.
+                    if default is not None and not allow_dir \
+                            and _validated_path.parent == Path(".") \
+                            and not _validated_path.is_absolute():
+                        _validated_path = DATA_DIR / _validated_path.name
+                    _set(attr, _pinned_absolute(_validated_path))
                 except ValueError:
                     if default is not None:
                         raise

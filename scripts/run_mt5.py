@@ -2724,7 +2724,16 @@ def _engine_journal_path(value) -> Path | None:
     validated = _validated_journal_value(value)
     if validated is None:
         return None
-    return Path(validated).expanduser()
+    path = Path(validated).expanduser()
+    # Bare filename = no explicit directory: anchor in the
+    # canonical data/ dir regardless of cwd, agreeing with
+    # MT5RunnerConfig/TradeJournal.  Supervisor and engine
+    # start from different cwds; a cwd-relative bare journal
+    # was the first-run [Errno 2] death.
+    if path.parent == Path(".") and not path.is_absolute():
+        return (Path(__file__).resolve().parent.parent
+                / "data" / path.name)
+    return path
 
 
 def _journal_dir_from_argv(argv) -> Path:
@@ -2732,7 +2741,7 @@ def _journal_dir_from_argv(argv) -> Path:
     repo-root data/ dir."""
     value = _journal_value_from_argv(argv)
     if value is not None:
-        return Path(value).expanduser().resolve().parent
+        return _engine_journal_path(value).resolve().parent
     return Path(__file__).resolve().parent.parent / "data"
 
 
@@ -5423,7 +5432,7 @@ def _journal_file_from_argv(argv, journal_dir: Path) -> Path:
     Mirrors _journal_dir_from_argv."""
     value = _journal_value_from_argv(argv)
     if value is not None:
-        return Path(value).expanduser().resolve()
+        return _engine_journal_path(value).resolve()
     return Path(journal_dir) / "mt5_journal.jsonl"
 
 

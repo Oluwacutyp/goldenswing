@@ -708,13 +708,52 @@ def _chain_hash(prev: str, record: dict) -> str:
     ).hexdigest()[:16]
 
 
+def _anchor_bare_journal(path: Path) -> Path:
+    """A bare journal filename names no directory, so it is
+    not an explicit location: anchor it in the canonical
+    data dir (repo ``data/``) regardless of cwd.  Supervisor
+    and engine start from different cwds on the live box;
+    a cwd-relative bare name journaled (or failed to find)
+    a different file per process — the first-run
+    ``[Errno 2] 'mt5_journal.jsonl'`` death.  A path with a
+    directory component is explicit and untouched."""
+    if path.parent == Path(".") and not path.is_absolute():
+        return Path(__file__).resolve().parents[2] / "data" / path.name
+    return path
+
+
 class TradeJournal:
     def __init__(self, path: str | Path, provenance: dict | None = None):
         # Fail closed at open: a CON/NUL/ADS/trailing-dot
         # journal path would write every record to a device
         # or a different file than the supervisor watches.
-        self.path = validate_state_path(path, what="journal path")
+        self.path = _anchor_bare_journal(
+            validate_state_path(path, what="journal path"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # First run: create the journal file itself, safely.
+        # Readers across startup open the path directly; a
+        # missing file on a fresh install read as a fatal
+        # Errno 2 instead of empty history.  O_APPEND|O_CREAT
+        # never truncates an existing journal; a directory
+        # squatting on the path fails named here, at open,
+        # not raw inside a later reader.  Corrupt content is
+        # untouched — readers count bad lines, distinct from
+        # missing.
+        try:
+            _fd = os.open(self.path,
+                          os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                          | getattr(os, "O_NONBLOCK", 0), 0o666)
+        except OSError as exc:
+            raise OSError(
+                f"journal path cannot be created/opened: "
+                f"{self.path}: {exc}") from exc
+        try:
+            import stat as _stat
+            if not _stat.S_ISREG(os.fstat(_fd).st_mode):
+                raise OSError(
+                    f"journal path is not a regular file: {self.path}")
+        finally:
+            os.close(_fd)
         #: Run provenance stamped on every record (audit P0):
         #: {"commit", "dirty_tree", "run_id"} — set by the runner
         #: at start via :meth:`set_provenance`.  None = unknown
