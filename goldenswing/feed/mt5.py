@@ -1194,164 +1194,170 @@ _BROKER_PROFILES = (
 
 def _terminal_candidates() -> list[str]:
     """Installed terminal64.exe candidates (bounded scan).
+    Core lives in startup_circuit so the supervisor can probe
+    without importing engine code; this wrapper keeps the
+    feed-global name connect/tests monkeypatch."""
+    from ..startup_circuit import terminal_candidates
 
-    Bare ``initialize()`` with no terminal running can block
-    inside the native call with nothing named (live
-    2026-12-22: terminal_path unset, hello stalled silent).
-    Discovery names what IS installed before that call, so a
-    stall/failure report lists the candidates instead of
-    guessing.  Scan is one level under the standard roots —
-    fast, never a filesystem crawl."""
-    roots = []
-    for var in ("ProgramFiles", "ProgramFiles(x86)",
-                "LOCALAPPDATA"):
-        root = (os.environ.get(var) or "").strip()
-        if root:
-            roots.append(root)
-    if os.name == "nt" and not roots:
-        roots = [r"C:\Program Files",
-                 r"C:\Program Files (x86)"]
-    found: list[str] = []
-    for root in roots:
-        try:
-            entries = sorted(os.listdir(root))[:256]
-        except OSError:
-            continue
-        for entry in entries:
-            cand = os.path.join(root, entry, "terminal64.exe")
-            if os.path.isfile(cand) and cand not in found:
-                found.append(cand)
-            if len(found) >= 16:
-                return found
-    return found
+    return terminal_candidates()
 
 
 #: Sacrificial initialize probe bound (live 2026-12-22: wedged
 #: terminal, blank chart, Bases locked; attach initialize
-#: blocked the full 150s stage limit, total hello 294s).  A
-#: hung terminal IPC must never block the worker: each
-#: candidate is probed in its own subprocess, all in
-#: parallel, hard-killed at this bound.  Owner override
-#: GS_MT5_PROBE_TIMEOUT_S (clamped 1..60), GS_MT5_PROBE=off
-#: disables (diagnosis then rides the old stage limit).
+#: blocked the full 150s stage limit, total hello 294s).  Owner
+#: override GS_MT5_PROBE_TIMEOUT_S (clamped 1..60),
+#: GS_MT5_PROBE=off disables.
 _PROBE_TIMEOUT_DEFAULT_S = 20.0
 _PROBE_MAX_CANDIDATES = 16
 
-_PROBE_SCRIPT = r"""
-import json, sys
-path = sys.argv[1] or None
-out = {"ok": False, "error": None, "login": None,
-       "server": None, "connected": None}
-try:
-    import MetaTrader5 as mt5
-    kwargs = {"path": path} if path else {}
-    out["ok"] = mt5.initialize(**kwargs) is True
-    try:
-        out["error"] = list(mt5.last_error())
-    except Exception:
-        pass
-    if out["ok"]:
-        try:
-            acct = mt5.account_info()
-            out["login"] = getattr(acct, "login", None)
-            out["server"] = getattr(acct, "server", None)
-        except Exception:
-            pass
-        try:
-            term = mt5.terminal_info()
-            out["connected"] = getattr(term, "connected", None)
-            if not out["server"]:
-                out["server"] = getattr(term, "server", None)
-        except Exception:
-            pass
-    try:
-        mt5.shutdown()
-    except Exception:
-        pass
-except Exception as exc:
-    out["error"] = ["probe_exception", type(exc).__name__]
-print(json.dumps(out))
-"""
-
 
 def _probe_timeout_s() -> float:
-    raw = os.environ.get("GS_MT5_PROBE_TIMEOUT_S", "")
+    from ..startup_circuit import probe_timeout_s
+
+    return probe_timeout_s()
+
+
+def _run_initialize_probes(paths, timeout_s, symbol_candidates=()):
+    """Sacrificial parallel initialize probes (attach-only, no
+    credentials, hard-killed at the bound).  Core lives in
+    startup_circuit; see run_initialize_probes there."""
+    from ..startup_circuit import run_initialize_probes
+
+    return run_initialize_probes(
+        paths, timeout_s, symbol_candidates=symbol_candidates)
+
+
+def _doctor_cache_state(cache_dir, configured_symbol):
+    """Parent-side warmup-cache scan for the doctor: bounded,
+    read-only, no credentials.  Names dir/files/newest age and
+    the learned symbol map so a cold cache (full warmup fetch)
+    is never mistaken for a hang."""
+    if not cache_dir:
+        return {"dir": None}
+    state = {"dir": cache_dir, "exists": os.path.isdir(cache_dir),
+             "files": 0, "newest_age_s": None, "symbol_map": None}
+    if not state["exists"]:
+        return state
+    newest = None
     try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return _PROBE_TIMEOUT_DEFAULT_S
-    if not math.isfinite(val):
-        return _PROBE_TIMEOUT_DEFAULT_S
-    return min(60.0, max(1.0, val))
-
-
-def _run_initialize_probes(paths, timeout_s):
-    """Probe each candidate terminal in a sacrificial
-    subprocess, all in parallel, hard-killed at ``timeout_s``
-    total (not per candidate — no serial burns).
-
-    Attach-only: no credentials ever enter the probe.  A
-    candidate is ``responsive`` when its probe process exits
-    inside the bound, whatever initialize returned — IPC
-    answered.  Only a probe that must be killed names a
-    wedged/unresponsive terminal."""
-    paths = list(paths)[:_PROBE_MAX_CANDIDATES]
-    procs = []
-    for path in paths:
+        names = sorted(os.listdir(cache_dir))[:512]
+    except OSError:
+        return state
+    for name in names:
         try:
-            proc = subprocess.Popen(
-                [sys.executable, "-c", _PROBE_SCRIPT,
-                 path or ""],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True)
-        except OSError as exc:
-            procs.append((path, None,
-                          f"probe spawn failed: {exc}"))
+            st = os.lstat(os.path.join(cache_dir, name))
+        except OSError:
             continue
-        procs.append((path, proc, ""))
-    deadline = time.monotonic() + max(0.1, timeout_s)
-    results = []
-    for path, proc, spawn_err in procs:
-        if proc is None:
-            results.append({"path": path, "responsive": False,
-                            "ok": False, "error": spawn_err,
-                            "login": None, "server": None})
+        if not os.path.isfile(os.path.join(cache_dir, name)):
             continue
-        remaining = deadline - time.monotonic()
-        try:
-            # A probe that already exited is responsive even
-            # if an earlier wedged candidate consumed the
-            # shared bound waiting to be killed.
-            stdout, _stderr = proc.communicate(
-                timeout=None if proc.poll() is not None
-                else max(0.0, remaining))
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.communicate(timeout=5)
-            except Exception:  # noqa: BLE001 - already killed
-                pass
-            results.append({
-                "path": path, "responsive": False, "ok": False,
-                "error": (f"initialize probe blocked "
-                          f"{timeout_s:g}s and was killed — "
-                          "terminal unresponsive"),
-                "login": None, "server": None})
-            continue
-        info = {}
-        for line in reversed((stdout or "").splitlines()):
-            try:
-                info = json.loads(line)
-                break
-            except (ValueError, TypeError):
-                continue
-        results.append({
-            "path": path, "responsive": True,
-            "ok": info.get("ok") is True,
-            "error": info.get("error"),
-            "login": info.get("login"),
-            "server": info.get("server")})
-    return results
+        state["files"] += 1
+        newest = st.st_mtime if newest is None else max(
+            newest, st.st_mtime)
+    if newest is not None:
+        state["newest_age_s"] = max(0.0, time.time() - newest)
+    map_path = os.path.join(cache_dir, "mt5_symbol_map.json")
+    try:
+        if os.path.isfile(map_path) \
+                and os.path.getsize(map_path) <= _MAX_STATE_JSON_BYTES:
+            with open(map_path, encoding="utf-8-sig") as fh:
+                raw = json.load(fh)
+            pairs = []
+            if isinstance(raw, dict):
+                for server in sorted(raw)[:8]:
+                    entry = raw[server]
+                    if isinstance(entry, dict) \
+                            and configured_symbol in entry:
+                        pairs.append(
+                            f"{server}: {configured_symbol}->"
+                            f"{entry[configured_symbol]}")
+            if pairs:
+                state["symbol_map"] = "; ".join(pairs)
+    except Exception:  # noqa: BLE001 - doctor never crashes
+        pass
+    return state
+
+
+def run_startup_doctor(*, symbol="XAUUSD", symbol_explicit=False,
+                       login=None, server=None,
+                       terminal_path=None, probe_fn=None,
+                       candidates_fn=None, cache_dir="default",
+                       timeout_s=None):
+    """Startup preflight verdict BEFORE a full hello burn:
+    terminal candidates responsive?, logged-in server/account
+    match (login masked, no credentials), resolved symbol,
+    history answers?, cache state.  Reuses the sacrificial
+    initialize probes (attach-only); ``probe_fn`` /
+    ``candidates_fn`` are the synthetic-test seams.  Returns a
+    startup_circuit.DoctorReport."""
+    from ..startup_circuit import build_doctor_report
+
+    symbol = symbol if isinstance(symbol, str) and symbol.strip() \
+        else "XAUUSD"
+    symbol = symbol.strip()
+    if terminal_path:
+        paths = [terminal_path]
+        if probe_fn is None and not os.path.isfile(terminal_path):
+            probes = [{
+                "path": terminal_path, "responsive": True,
+                "ok": False,
+                "error": (f"terminal_path {terminal_path!r} "
+                          f"does not exist"),
+                "login": None, "server": None}]
+            return build_doctor_report(
+                probes=probes, configured_symbol=symbol,
+                symbol_explicit=bool(symbol_explicit),
+                configured_login=login, configured_server=server,
+                cache_state=_doctor_cache_state(
+                    default_warmup_cache_dir()
+                    if cache_dir == "default" else cache_dir,
+                    symbol))
+    elif candidates_fn is not None:
+        paths = [None] + list(candidates_fn())
+    else:
+        paths = [None] + list(_terminal_candidates())
+    # Candidate order = resolution preference, mirroring connect:
+    # explicit symbol alone; else configured, broker profile for
+    # the configured server, then generic suffix variants.
+    if symbol_explicit:
+        symbol_candidates = [symbol]
+    else:
+        symbol_candidates = [symbol]
+        if server:
+            for frag, profile in _BROKER_PROFILES:
+                if frag in str(server).casefold():
+                    symbol_candidates += [
+                        s for s in profile
+                        if s not in symbol_candidates]
+        base = re.sub(r"(?i)(m|\.m|_m|c|\.c|_c|x|\.x|_x|r|\.r|"
+                      r"_r|_i|\.i|i)$", "", symbol) \
+            if symbol.upper().startswith("XAUUSD") else symbol
+        for suffix in _GENERIC_GOLD_SUFFIXES:
+            cand = base + suffix
+            if cand not in symbol_candidates:
+                symbol_candidates.append(cand)
+        # Broker-profile candidate outranks the bare default
+        # (Exness lists XAUUSDm, not XAUUSD): probe order is
+        # preference order for resolved_symbol.
+        if server and any(frag in str(server).casefold()
+                          for frag, _ in _BROKER_PROFILES):
+            symbol_candidates.sort(
+                key=lambda c: c == symbol)
+    bound = timeout_s if isinstance(timeout_s, (int, float)) \
+        and not isinstance(timeout_s, bool) and timeout_s > 0 \
+        else _probe_timeout_s()
+    if probe_fn is not None:
+        probes = probe_fn(paths, bound,
+                          symbol_candidates=symbol_candidates)
+    else:
+        probes = _run_initialize_probes(
+            paths, bound, symbol_candidates=symbol_candidates)
+    return build_doctor_report(
+        probes=probes, configured_symbol=symbol,
+        symbol_explicit=bool(symbol_explicit),
+        configured_login=login, configured_server=server,
+        cache_state=_doctor_cache_state(
+            default_warmup_cache_dir()
+            if cache_dir == "default" else cache_dir, symbol))
 
 
 def _emit_progress(progress, stage: str, detail: str = "") -> None:

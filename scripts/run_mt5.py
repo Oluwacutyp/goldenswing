@@ -22,6 +22,7 @@ gets a chart PNG (data/mt5_charts/) attached to its Telegram alert.
 
 Examples:
   python scripts/run_mt5.py                 # demo, runs forever
+  python scripts/run_mt5.py --doctor        # startup preflight verdict
   python scripts/run_mt5.py --max-ticks 1000  # rehearsal: 1000 ticks
   python scripts/run_mt5.py --risk-pct 0.01   # dynamic risk sizing rule
   python scripts/run_mt5.py --no-poll-commands  # overlap: OANDA still polls
@@ -1813,8 +1814,110 @@ def _telegram_outbox_text() -> str:
         "repo-root .env) and restart.")
 
 
+# ---------------------------------------------------------------
+# Startup circuit breaker (2026-12-22 systemic fix).
+#
+# The restart loop below used to back off 5->60s and restart
+# FOREVER: an identical human-action startup failure (auth -6,
+# wedged terminal, terminal missing, symbol unresolved) looped
+# indefinitely, burning a full hello per cycle and re-paging
+# FAILED notices.  Nothing supervises GoldenSwing from outside,
+# so it self-governs: deaths are fingerprinted/classified
+# (goldenswing/startup_circuit.py, stdlib-only); the same
+# human-action fingerprint 3x opens the circuit — page ONCE
+# with the exact remedy, exit CIRCUIT_EXIT_CODE (78), and the
+# supervisor parks probing terminal+config until the world
+# changes, then respawns a fresh child (which re-reads .env).
+# Transient deaths keep the old backoff.  Owner overrides:
+# GS_STARTUP_FORCE_RESTART=1 disables the circuit entirely;
+# GS_STARTUP_CIRCUIT=exit makes the supervisor exit 78 instead
+# of parking; GS_STARTUP_CIRCUIT_THRESHOLD / _PARK_PROBE_S tune.
+# ---------------------------------------------------------------
+_CIRCUIT_EXIT_CODE = 78  # startup_circuit.CIRCUIT_EXIT_CODE
+
+
+def _circuit_settings(environ=None) -> dict:
+    """Circuit knobs from env, junk-tolerant (junk = defaults,
+    never a crash in the death handler)."""
+    env = _stored_env(environ)
+    index = _build_env_index(env)
+
+    def _text(name):
+        return (_env_text(name, _index=index) or "").strip().lower()
+
+    def _num(name, default, lo, hi):
+        raw = _text(name)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(val):
+            return default
+        return min(hi, max(lo, val))
+
+    mode = _text("GS_STARTUP_CIRCUIT")
+    if _text("GS_STARTUP_FORCE_RESTART") in ("1", "true", "yes", "on"):
+        mode = "off"
+    if mode not in ("park", "exit", "off"):
+        mode = "park"
+    return {
+        "mode": mode,
+        "threshold": int(_num(
+            "GS_STARTUP_CIRCUIT_THRESHOLD", 3, 1, 20)),
+        "park_probe_s": _num(
+            "GS_STARTUP_PARK_PROBE_S", 60.0, 5.0, 3600.0),
+    }
+
+
+def _circuit_config_stamp(journal_dir) -> tuple:
+    """((path, mtime_ns, size), ...) for .env + the owner force
+    file: any change while parked = the human acted."""
+    stamp = []
+    for path in (_dotenv_path(),
+                 Path(journal_dir) / "mt5_CIRCUIT_FORCE"):
+        try:
+            st = os.stat(path)
+            stamp.append((str(path), st.st_mtime_ns, st.st_size))
+        except OSError:
+            stamp.append((str(path), None, None))
+    return tuple(stamp)
+
+
+def _circuit_park_snapshot(journal_dir, *, probe_fn=None):
+    """ParkSnapshot: config stamp + sacrificial-probe signature
+    of every terminal candidate.  Probe failure = empty sig
+    (config change can still resume); never raises."""
+    from goldenswing.startup_circuit import (
+        ParkSnapshot, probe_timeout_s, run_initialize_probes,
+        terminal_candidates)
+
+    probe_sig: tuple = ()
+    try:
+        pinned = _env_text("MT5_TERMINAL_PATH")
+        paths = [pinned] if pinned else \
+            [None] + list(terminal_candidates())
+        if probe_fn is not None:
+            probes = probe_fn(paths)
+        else:
+            probes = run_initialize_probes(
+                paths, min(10.0, probe_timeout_s()))
+        probe_sig = tuple(sorted(
+            (str(p.get("path") or ""), bool(p.get("responsive")),
+             bool(p.get("ok")), p.get("login"), p.get("server"),
+             p.get("connected"))
+            for p in probes if isinstance(p, dict)))
+    except Exception:  # noqa: BLE001 - park probe never kills
+        probe_sig = ()
+    force_path = Path(journal_dir) / "mt5_CIRCUIT_FORCE"
+    return ParkSnapshot(
+        config_stamp=_circuit_config_stamp(journal_dir),
+        probe_sig=probe_sig,
+        forced=force_path.exists())
+
+
 def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
-                      max_restarts=None):
+                      max_restarts=None, page_fn=None,
+                      circuit_env=None):
     """Run the engine until it stops cleanly, restarting it after
     any crash (2026-12-05 death fix: the engine must not die and
     STAY dead — a Python-exception death restarts the engine by
@@ -1832,6 +1935,14 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
     prompt back, no relaunch).  ``max_restarts`` bounds the loop
     (test hook; None = unbounded in production).  Returns the
     clean-stop stats.
+
+    Startup circuit (2026-12-22): the same human-action failure
+    fingerprint ``threshold`` times in a row opens the circuit —
+    page ONCE with the remedy and raise CircuitOpen (engine fate
+    exits 78; the supervisor parks + probes + auto-respawns)
+    instead of restart-looping forever.  Transient deaths and
+    healthy runs reset the streak.  ``page_fn`` / ``circuit_env``
+    are test seams.
     """
     if not callable(sleep_fn):
         sleep_fn = time.sleep
@@ -1843,6 +1954,12 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
     if isinstance(max_restarts, bool) or not isinstance(
             max_restarts, int) or max_restarts < 0:
         max_restarts = None
+    from goldenswing.startup_circuit import (
+        CircuitBreaker, CircuitOpen, circuit_page_text,
+        classify_failure)
+
+    _circuit = _circuit_settings(circuit_env)
+    _breaker = CircuitBreaker(threshold=_circuit["threshold"])
     backoff = 5.0
     restarts = 0
     while True:
@@ -1859,7 +1976,47 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
                            < _SUPERVISOR_RAPID_SECONDS)
             if not rapid_death:
                 backoff = 5.0  # healthy run: backoff starts over
+                _breaker.reset()
             death = f"{type(exc).__name__}: {exc}"
+            # Circuit check BEFORE the restart announcement: an
+            # open circuit must never print/page "restarting"
+            # and then not restart.
+            _failure = classify_failure(exc)
+            _opened = _circuit["mode"] != "off" and \
+                _breaker.observe(_failure)
+            if _opened:
+                _page = circuit_page_text(
+                    _failure, _breaker.count,
+                    parked=_circuit["mode"] == "park",
+                    probe_s=_circuit["park_probe_s"])
+                with contextlib.suppress(Exception):
+                    print(_page, flush=True)
+                try:
+                    runner.journal.log_note(
+                        f"mt5: startup circuit open "
+                        f"[{_failure.fingerprint}] "
+                        f"{_failure.kind} x{_breaker.count}: "
+                        f"{_failure.remedy}")
+                except Exception:  # noqa: BLE001, S110
+                    pass
+                try:
+                    runner._last_death = death
+                except Exception:  # noqa: BLE001, S110
+                    pass
+                # Page ONCE per episode (this raise ends the
+                # loop; the supervisor parks without re-paging).
+                try:
+                    if callable(page_fn):
+                        page_fn(_page)
+                    elif callable(getattr(
+                            runner, "_send_alert", None)):
+                        runner._send_alert(_page)
+                    else:
+                        _send_supervisor_alert(_page)
+                except Exception:  # noqa: BLE001 - page is
+                    pass  # best-effort, circuit still opens
+                raise CircuitOpen(_failure, _breaker.count) \
+                    from exc
             with contextlib.suppress(Exception):
                 print(f"MT5 engine died: {death} — restarting in "
                       f"{backoff:.0f}s", flush=True)
@@ -6006,10 +6163,76 @@ def _sleep_backoff(sleep_fn, seconds: float) -> bool:
     return True
 
 
+def _supervisor_circuit_park(journal_dir, sleep_fn, *,
+                             snapshot_fn=None,
+                             settings=None) -> str:
+    """Park after a circuit-open child exit (78): probe
+    terminal + config every park_probe_s until the world
+    changes, then return "resume" (fresh child re-reads .env).
+    "stopped" on owner Ctrl+C, "exit" when the owner chose
+    GS_STARTUP_CIRCUIT=exit.  The child already paged ONCE —
+    parking never re-pages.  A mt5_CIRCUIT_PARKED marker names
+    the state for doctor/status readers."""
+    from goldenswing.startup_circuit import park_resume_reason
+
+    settings = settings or _circuit_settings()
+    if settings["mode"] == "exit":
+        print(f"MT5 supervisor: startup circuit open — exiting "
+              f"{_CIRCUIT_EXIT_CODE} (GS_STARTUP_CIRCUIT=exit), "
+              f"not restart-looping", flush=True)
+        _append_supervisor_log(
+            journal_dir, "circuit open: exit 78 by owner setting")
+        return "exit"
+    probe_s = settings["park_probe_s"]
+    marker = Path(journal_dir) / "mt5_CIRCUIT_PARKED"
+    with contextlib.suppress(OSError, ValueError):
+        marker.write_text(
+            f"{datetime.now(timezone.utc).isoformat()} circuit "
+            f"open; probing every {probe_s:g}s; touch "
+            f"mt5_CIRCUIT_FORCE beside the journal to force a "
+            f"retry\n", encoding="utf-8")
+    print(f"MT5 supervisor: startup circuit open — PARKED, "
+          f"probing terminal+config every {probe_s:g}s; "
+          f"auto-resume when the terminal answers differently, "
+          f"the login changes, or .env is edited (force: touch "
+          f"{Path(journal_dir) / 'mt5_CIRCUIT_FORCE'})",
+          flush=True)
+    _append_supervisor_log(
+        journal_dir,
+        f"circuit open: parked, probing every {probe_s:g}s")
+
+    def _snapshot():
+        if snapshot_fn is not None:
+            return snapshot_fn()
+        return _circuit_park_snapshot(journal_dir)
+
+    baseline = _snapshot()
+    try:
+        while True:
+            if not _sleep_backoff(sleep_fn, probe_s):
+                return "stopped"
+            reason = park_resume_reason(baseline, _snapshot())
+            if reason:
+                print(f"MT5 supervisor: circuit park resume "
+                      f"({reason}) — respawning engine",
+                      flush=True)
+                _append_supervisor_log(
+                    journal_dir, f"circuit park resume: {reason}")
+                return "resume"
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            marker.unlink(missing_ok=True)
+        # Force signal is consumed by the resume it caused.
+        with contextlib.suppress(OSError, ValueError):
+            (Path(journal_dir)
+             / "mt5_CIRCUIT_FORCE").unlink(missing_ok=True)
+
+
 def _supervise(argv, *, spawn=None, sleep_fn=None,
                journal_dir=None, now_fn=None, alert_fn=None,
                max_attempts=None, proc_run=None,
-               privileged_kill=None) -> int:
+               privileged_kill=None,
+               park_snapshot_fn=None) -> int:
     """The restart loop.  ``max_attempts`` bounds the loop
     (test hook; None = unbounded in production).  Returns 0
     only on a deliberate stop, 130 on owner Ctrl+C, 1 on
@@ -6317,6 +6540,23 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                       f"({stop_reason}) — not restarting",
                       flush=True)
                 return 0
+            if rc == _CIRCUIT_EXIT_CODE and \
+                    _circuit_settings()["mode"] != "off":
+                # Circuit open: the child paged once with the
+                # remedy.  Park + probe here (respawn re-reads
+                # .env) instead of counting this toward rapid
+                # give-up or restart-looping a human-action
+                # failure forever.
+                _parked = _supervisor_circuit_park(
+                    journal_dir, sleep_fn,
+                    snapshot_fn=park_snapshot_fn)
+                if _parked == "stopped":
+                    return 130
+                if _parked == "exit":
+                    return _CIRCUIT_EXIT_CODE
+                rapid = 0
+                backoff = 2.0
+                continue
             if lived < _SUPERVISOR_RAPID_SECONDS:
                 rapid += 1
             else:
@@ -6694,10 +6934,58 @@ def _run_engine(argv: list[str]) -> int:
     # The restart loop (2026-12-05 death fix): a crashed engine
     # comes back by itself instead of staying dead until the owner
     # notices and restarts it by hand.
-    stats = _run_with_restart(runner, args.max_ticks)
+    try:
+        stats = _run_with_restart(runner, args.max_ticks)
+    except Exception as exc:
+        # Circuit open: distinct exit code so the supervisor
+        # parks + probes instead of restart-looping a failure
+        # only a human can fix.  Named, never a traceback.
+        if type(exc).__name__ == "CircuitOpen" and \
+                getattr(exc, "exit_code", None) == \
+                _CIRCUIT_EXIT_CODE:
+            print(f"MT5 engine stopped: {exc} — exiting "
+                  f"{_CIRCUIT_EXIT_CODE} (circuit open)",
+                  flush=True)
+            return _CIRCUIT_EXIT_CODE
+        raise
     print(f"MT5 engine stopped: {stats}")
     return 0
 
+
+
+def _run_doctor(argv: list[str]) -> int:
+    """--doctor fate: one startup preflight verdict (terminal
+    responsive? logged-in server/account match? resolved
+    symbol? history? cache?) from sacrificial attach-only
+    probes, BEFORE burning a full hello.  Exit 0 healthy, 78
+    human action needed, 1 transient/not ready.  Credentials
+    are never passed to the probe or printed."""
+    print(f"MT5 doctor: code version: {_engine_code_version()}",
+          flush=True)
+    ap = _engine_arg_parser()
+    _argv_guard(ap, argv)
+    if argv and argv[-1] == "--":
+        argv = argv[:-1]
+    args = ap.parse_args(argv)
+    _load_dotenv()
+    _env_snapshot = _stored_env()
+    _env_index = _build_env_index(_env_snapshot)
+    login = _parse_mt5_login(
+        _env_text("GS_MT5_LOGIN", _index=_env_index) or "")
+    symbol, symbol_explicit = _resolve_symbol(
+        args.symbol, _env_snapshot, _index=_env_index)
+    terminal_path = ((args.terminal_path or "").strip()
+                     or _env_text("MT5_TERMINAL_PATH",
+                                  _index=_env_index))
+    from goldenswing.feed.mt5 import run_startup_doctor
+
+    report = run_startup_doctor(
+        symbol=symbol, symbol_explicit=symbol_explicit,
+        login=login,
+        server=_env_text("GS_MT5_SERVER", _index=_env_index),
+        terminal_path=terminal_path)
+    print(report.render(), flush=True)
+    return report.exit_code
 
 
 def _self_install_autostart(journal_dir: Path) -> None:
@@ -6741,7 +7029,8 @@ def _has_detach(argv) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Three fates, by flag (2026-12-07 started-one shape):
+    """Fates, by flag (2026-12-07 started-one shape):
+    - --doctor: startup preflight verdict, then exit.
     - --engine-child: run the engine directly.
     - --detach: re-spawn the supervisor DETACHED (its own
       process group / session, console output to
@@ -6772,6 +7061,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == ENGINE_CHILD_FLAG:
         _argv_guard(_engine_arg_parser(), argv[1:])
         return _run_engine(_strip_detach(argv[1:]))
+    if argv and argv[0] == "--doctor":
+        return _run_doctor(argv[1:])
     # Validate the engine argv up front (legacy supervisor
     # flags and --detach are supervisor-fate, not engine args):
     # unknown flags reject here, never in the detached child.
