@@ -200,6 +200,25 @@ def test_subclass_decimal_nan_subnormal_facts():
     assert nested_levels_ok_r12(
         {"level": 4005.0, "poc": 3998.0,
          "target_r": 1.5, "stop_atr": 0.5}, 4000.0) is True
+    # Honest non-price shapes (battery83 slice C): range
+    # touch counts and checklist evidence weights wearing
+    # a level/high/low suffix are not price claims — own
+    # RangeSweepReclaim/QM candidates failed their own
+    # check on exactly these.  Foreign prices under the
+    # same names outside those shapes still refuse.
+    assert nested_levels_ok_r12(
+        {"range": {"high": 4005.0, "low": 3995.0,
+                   "touches_high": 12, "touches_low": 67},
+         "qm_checklist": {"evidence": {"h4_level": 1.0,
+                                       "rejection_candle": 1.5}},
+         "h4_level": 3998.0}, 4000.0) is True
+    for facts in (
+            {"h4_level": 1.0},
+            {"evidence": {"h4_level": "1.0"}},
+            {"evidence": {"h4_level": 10.0}},
+            {"evidence": {"zone_top": 10.0}},
+            {"range": {"high": 10.0, "touches_high": 12}}):
+        assert nested_levels_ok_r12(facts, 4000.0) is False, facts
 
 
 # ------------------------------------------- unbound strict facts

@@ -490,7 +490,27 @@ def test_except_return_census():
     # in place) and census12's vocab restore turned the
     # _judgment_authority single into a multi (restore +
     # same fail-closed return).
-    assert len(ending) == 266
+    # 273 on 0168a51 (battery83 slice C, census red on
+    # pristine): +7 net ending handlers since bec1cfd =
+    # single 120 -> 126 + multi 121 -> 122; raise-ending
+    # (24), bare-raise (10) and break (1) unchanged;
+    # 126 + 122 + 24 + 1 = 273.  Handler-by-handler the
+    # seven are the exec13b container/encoded/descriptor
+    # dissent guards, each verified fail-closed or
+    # absent-as-no-match before pinning: _key_segments
+    # undecodable bytes -> [] (no segment match; gained
+    # its reason comment this lane), _claim_scalars
+    # unreadable generator -> [_JUNK_CLAIM] (junk dissent
+    # claim), _container_rows unreadable wrapper -> None
+    # (wrapper branch reads None+generator as dissent),
+    # _decoded_note_fields base32/base64 + JSON continues
+    # (not that dress; plain candidate still judged),
+    # _encoded_secret base32/base64 continue (not
+    # encoded; token stands for other redaction layers),
+    # and the _with_descriptor_fields multi (unreadable
+    # descriptor -> _JUNK_CLAIM dissent + continue).
+    # Reason/surface assertions below verify every handler.
+    assert len(ending) == 273
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -589,7 +609,11 @@ def test_except_return_census():
     # exec12b _stored_fields absent-as-no-claim None
     # enumerated in the census note above, reasoned
     # in place (asserted below).
-    assert len(single) == 120
+    # 126 on 0168a51 (battery83 slice C): +6 exec13b
+    # singles enumerated in the census note above, each
+    # fail-closed/absent and reasoned in place (asserted
+    # below; _key_segments gained its reason this lane).
+    assert len(single) == 126
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -641,7 +665,11 @@ def test_except_return_census():
     # _judgment_authority handler gained the census12
     # vocab restore before its fail-closed return
     # (enumerated above), token-asserted below.
-    assert len(multi) == 121
+    # 122 on 0168a51 (battery83 slice C): +1 exec13b
+    # _with_descriptor_fields multi enumerated above
+    # (unreadable descriptor books _JUNK_CLAIM dissent),
+    # token-asserted below.
+    assert len(multi) == 122
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books
@@ -661,7 +689,12 @@ def test_except_return_census():
               "_broker_unknown",
               # battery78 ship recount: _judgment_authority
               # returns its fail-closed reason string.
-              "evaluation failed")
+              "evaluation failed",
+              # battery83 slice C: _with_descriptor_fields
+              # books an unreadable descriptor as a junk
+              # dissent claim — a surfaced fail-closed
+              # value, same class as "unstopped"/veto.
+              "_JUNK_CLAIM")
     for node in multi:
         body = ast.unparse(node)
         assert any(t in body for t in tokens), (

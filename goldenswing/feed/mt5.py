@@ -2211,6 +2211,13 @@ class MT5Feed:
                         + (" (initialize ok)" if p["ok"]
                            else f" (answered: {p['error']})")
                         for p in _responsive))
+        # Ordinary failures count against max_connect_attempts;
+        # mode switches (probe->login->fallback) and terminal
+        # path walks are the extra iterations the range allows
+        # and `continue` past the counter.  Without the counter
+        # the widened range itself became the attempt count
+        # (attempts=3 burned 7 initialize calls).
+        _failures = 0
         for attempt in range(attempts + 2 + 2 * len(_attach_paths)):
             if attempt and time.monotonic() >= deadline:
                 budget_exhausted = True
@@ -2552,12 +2559,15 @@ class MT5Feed:
                     _fatal_connect = True
             if _fatal_connect:
                 break
+            _failures += 1
             try:
                 mt5.shutdown()
             except Exception:  # noqa: BLE001 - retry proceeds
                 _log.debug("MT5 shutdown between attempts failed",
                            exc_info=True)
-            if attempt + 1 < attempts:
+            if _failures >= attempts:
+                break
+            if _failures < attempts:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     budget_exhausted = True
@@ -2565,7 +2575,7 @@ class MT5Feed:
                 # capped: attempts=20 slept ~6 days; also capped
                 # to the remaining budget so the wait itself can
                 # never push connect past its bound.
-                wait = min(2 ** attempt, 30, remaining)
+                wait = min(2 ** (_failures - 1), 30, remaining)
                 stage = "retry_wait"
                 _emit_progress(
                     progress, stage,

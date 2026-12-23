@@ -2771,22 +2771,45 @@ def normalize_order_result(
         # Descriptor flipping (exec13a): ok/ticket/retcode
         # answering DONE on the judged read and dissent on
         # the next booked clean.  Confirmation re-read of
-        # every canonical claim; any flip is unknown.
-        _confirm = (
-            getattr(res, "ok", None),
-            getattr(res, "ticket", None),
-            getattr(res, "price", 0.0),
-            getattr(res, "volume", 0.0),
-            _stored_fn(getattr(res, "message", "")),
-            getattr(res, "retcode", None),
-            getattr(res, "reason_code", None),
-            getattr(res, "bid", None),
-            getattr(res, "ask", None))
-        _first = (ok, _ticket_raw, _price_raw, _volume_raw,
-                  message, _retcode_raw, _reason_raw,
-                  _bid_raw, _ask_raw)
-        if any(type(_a) is not type(_b) or _a != _b
-               for _a, _b in zip(_first, _confirm)):
+        # every DESCRIPTOR-backed canonical claim (property
+        # declared on the class); any flip is unknown.
+        # Stored / __getattr__-wrapper facts book from the
+        # one coherent read above (exec7a), never re-read —
+        # and a NaN claim agrees with itself: NaN != NaN
+        # manufactured a flip out of an honest junk fill
+        # price/volume that OrderResult sanitizes below
+        # (battery83: executed with no ticket booked).
+        def _descriptor(name):
+            return any(name in vars(klass)
+                       for klass in type(res).__mro__)
+
+        def _agree(_a, _b):
+            return type(_a) is type(_b) and (
+                _a == _b or (type(_a) is float
+                             and math.isnan(_a)
+                             and math.isnan(_b)))
+
+        _readers = {
+            "ok": lambda: getattr(res, "ok", None),
+            "ticket": lambda: getattr(res, "ticket", None),
+            "price": lambda: getattr(res, "price", 0.0),
+            "volume": lambda: getattr(res, "volume", 0.0),
+            "message": lambda: _stored_fn(
+                getattr(res, "message", "")),
+            "retcode": lambda: getattr(res, "retcode", None),
+            "reason_code": lambda: getattr(
+                res, "reason_code", None),
+            "bid": lambda: getattr(res, "bid", None),
+            "ask": lambda: getattr(res, "ask", None)}
+        _first = {"ok": ok, "ticket": _ticket_raw,
+                  "price": _price_raw, "volume": _volume_raw,
+                  "message": message,
+                  "retcode": _retcode_raw,
+                  "reason_code": _reason_raw,
+                  "bid": _bid_raw, "ask": _ask_raw}
+        if any(_descriptor(name)
+               and not _agree(_first[name], read())
+               for name, read in _readers.items()):
             return OrderResult(
                 False,
                 message="executor result claims flip on "

@@ -187,9 +187,14 @@ class _Exec:
         return gold_spec()
 
     def account_state(self):
+        # Same proven-demo identity the feed reports
+        # (FakeMT5 login 123456): an executor account with
+        # no login/connected claim is a half-proven seam
+        # the demo gate may refuse (battery83 ladder reds).
         return {"balance": 10000.0, "equity": 10000.0,
                 "margin": 0.0, "free_margin": 10000.0,
-                "trade_mode": 0}
+                "trade_mode": 0, "login": 123456,
+                "connected": True}
 
     def positions(self, symbol=None):
         return []
@@ -251,6 +256,16 @@ def _runner(tmp_path, *, ladder_enabled=True):
                          "time": pd.Timestamp(
                              "2026-01-05 10:00", tz="UTC"
                          ).to_pydatetime()}
+    # The fixture tick ARRIVED: note it on the health
+    # monitor at its own clock so feed freshness judges
+    # live on the tick clock, never no_ticks/wall state
+    # left by connect-time reads (battery83).
+    runner._health.note_tick(runner._last_tick["time"])
+    # Rendering is not the seam under audit; keep the run
+    # tight and wall-clock free (the _live_runner shape).
+    runner._build_chart = lambda *a, **k: (None, [])
+    runner._build_signal_view = lambda *a, **k: (None, None)
+    runner._send_alert = lambda *a, **k: None
     return runner
 
 

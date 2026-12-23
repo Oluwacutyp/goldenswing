@@ -1037,6 +1037,9 @@ def _key_segments(key) -> list:
         try:
             key = bytes(key).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
+            # Undecodable bytes name no key segments, so
+            # they never segment-match a dissent field
+            # (absent-as-no-match, as _fold_field_name).
             return []
     if not isinstance(key, str):
         return []
@@ -35586,6 +35589,40 @@ class MT5Runner:
                 "mutated after validation — no order placed")
             return True
 
+        # Market-closed guard (order placement): never place
+        # while the broker is not accepting new orders —
+        # covers confirm-fired orders and layers, not just
+        # the signal path.  Judged HERE, before the degraded
+        # / feed-dissent / desk legs, and re-proved after
+        # them below: a closed market is a hard fact with
+        # its own name (path.market_closed), and the feed
+        # dissent scan canonicalized an honest feed's
+        # private _market_open=False backing field into a
+        # dissent claim, masking the closed market as
+        # risk.geometry (battery83).  A dissenting feed on
+        # an OPEN market still refuses at the dissent leg.
+        def _market_closed_refusal() -> bool:
+            open_ok, open_reason = self._market_open()
+            if open_ok:
+                return False
+            # Lane 29: the market_closed leg carries the
+            # code (path.market_closed via _order_outcome).
+            self._record_blocked(
+                f"market_closed: {open_reason}", _cand_pb)
+            self.journal.log_note(
+                f"mt5: order refused {_cand_pb}: market "
+                f"closed ({open_reason})")
+            # P2: a candidate refused because the market
+            # was closed is a miss — unavoidable by
+            # definition, and the counterfactual will
+            # prove it.
+            self._record_missed(
+                pb, sig, reason_code="market_closed",
+                reason_detail=open_reason, score=score)
+            return True
+
+        if _market_closed_refusal():
+            return
         # Audit P0 — degraded state blocks execution on feed loss
         # (fail-closed, not a warning).  A stale tick / no tick
         # while the market is open or unknown means the engine is
@@ -35811,26 +35848,11 @@ class MT5Runner:
                         f"({_gate.get('close_reason')}) — "
                         "orphan state is evidence only "
                         "(survey 4.3), not a refusal")
-        # Market-closed guard (order placement): never place while
-        # the broker is not accepting new orders — covers
-        # confirm-fired orders and layers, not just the signal path.
-        open_ok, open_reason = self._market_open()
-        if not open_ok:
-            # Lane 29: the guard refused with no counter, so the
-            # outcome classified as an unclassified order-path
-            # refusal.  The market_closed leg carries it now
-            # (path.market_closed via _order_outcome).
-            self._record_blocked(f"market_closed: {open_reason}",
-                                 pb.name)
-            self.journal.log_note(
-                f"mt5: order refused {pb.name}: market closed "
-                f"({open_reason})")
-            # P2: a candidate refused because the market was
-            # closed is a miss — unavoidable by definition,
-            # and the counterfactual will prove it.
-            self._record_missed(
-                pb, sig, reason_code="market_closed",
-                reason_detail=open_reason, score=score)
+        # Market-closed re-proof: the desk/thesis callbacks
+        # above may have crossed the close (or flipped the
+        # feed claim) since the early guard — never place
+        # on the stale open read.
+        if _market_closed_refusal():
             return
         # Step 15 duplicate guard (rulings 2026-10-30 §2): the SAME
         # parent thesis expressed by two playbooks must not create

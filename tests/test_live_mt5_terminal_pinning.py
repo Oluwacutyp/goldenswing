@@ -55,26 +55,41 @@ class FailingMT5(RecordingMT5):
         return (2, "terminal not found")
 
 
-def test_feed_connect_uses_cfg_terminal_path():
+def _terminal(tmp_path):
+    """A pinned terminal_path must EXIST: connect fast-fails a
+    nonexistent path at terminal_discover (hello-stall fix)
+    instead of hanging inside initialize().  Fixtures pin a
+    real file; the nonexistent half is pinned in
+    test_mt5_hello_stall::test_terminal_missing_fast_fails."""
+    path = tmp_path / "terminal64.exe"
+    path.write_bytes(b"")
+    return str(path)
+
+
+def test_feed_connect_uses_cfg_terminal_path(tmp_path):
     fake = RecordingMT5()
-    feed = MT5Feed(MT5FeedConfig(terminal_path="C:/MT5/terminal64.exe"),
+    terminal = _terminal(tmp_path)
+    feed = MT5Feed(MT5FeedConfig(terminal_path=terminal),
                    mt5_module=fake)
     ok, msg = feed.connect()
-    assert ok
-    assert fake.init_kwargs and fake.init_kwargs[0].get("path") == "C:/MT5/terminal64.exe"
+    assert ok, msg
+    assert fake.init_kwargs and fake.init_kwargs[0].get("path") == terminal
 
 
-def test_feed_connect_falls_back_to_env_terminal_path(monkeypatch):
-    monkeypatch.setenv("MT5_TERMINAL_PATH", "C:/Env/terminal64.exe")
+def test_feed_connect_falls_back_to_env_terminal_path(
+        monkeypatch, tmp_path):
+    terminal = _terminal(tmp_path)
+    monkeypatch.setenv("MT5_TERMINAL_PATH", terminal)
     fake = RecordingMT5()
     feed = MT5Feed(MT5FeedConfig(), mt5_module=fake)
-    ok, _ = feed.connect()
-    assert ok
-    assert fake.init_kwargs[0].get("path") == "C:/Env/terminal64.exe"
+    ok, msg = feed.connect()
+    assert ok, msg
+    assert fake.init_kwargs[0].get("path") == terminal
 
 
-def test_feed_connect_failure_carries_diagnostics(monkeypatch):
-    monkeypatch.setenv("MT5_TERMINAL_PATH", "C:/Env/terminal64.exe")
+def test_feed_connect_failure_carries_diagnostics(
+        monkeypatch, tmp_path):
+    monkeypatch.setenv("MT5_TERMINAL_PATH", _terminal(tmp_path))
     fake = FailingMT5()
     feed = MT5Feed(MT5FeedConfig(max_connect_attempts=1), mt5_module=fake)
     ok, msg = feed.connect()

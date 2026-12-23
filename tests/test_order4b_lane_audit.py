@@ -222,8 +222,12 @@ def test_isolated_pair_single_sanitized_value(deviation, magic, want):
 
     _feed, executor = isolated_pair(deviation=deviation, magic=magic)
     assert (executor.deviation, executor.magic) == want
+    # allow_live wiring (upstream hello): the pair defaults
+    # demo-only in BOTH halves — proxy and worker kwargs.
+    assert executor.allow_live is False
     assert executor.client._executor_kwargs == {
-        "deviation": want[0], "magic": want[1]}
+        "deviation": want[0], "magic": want[1],
+        "allow_live": False}
 
 
 @pytest.mark.parametrize("deviation,magic,want", [

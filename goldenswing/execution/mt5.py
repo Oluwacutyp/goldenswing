@@ -3492,17 +3492,32 @@ class MT5Executor(Executor):
         # Descriptor flipping (exec13a): retcode/order/price
         # answering DONE/5001 on the snapshot read and
         # reject/0 on the next booked a clean TAKE.  A
-        # confirmation re-read must agree exactly, else the
-        # outcome is unknown — never booked either way.
-        _confirm = (
-            None if _twin is not None else _retcode_fn(res),
-            _snap_id("order"), _snap_id("deal"),
-            _strict_fn(getattr(res, "price", None)),
-            _strict_fn(getattr(res, "volume", None)),
-            _comment_fn(res))
-        if _confirm != (_snap.retcode, _snap.order,
-                        _snap.deal, _snap.price,
-                        _snap.volume, _snap.comment):
+        # confirmation re-read of every DESCRIPTOR-backed
+        # claim (property / namedtuple field declared on the
+        # class) must agree exactly, else the outcome is
+        # unknown — never booked either way.  Stored and
+        # __getattr__-wrapper facts are NOT re-read: the
+        # snapshot above is the one coherent read and books
+        # as-is (exec7a: a flipping wrapper's first read is
+        # the booked fact; re-reading it manufactured an
+        # unknown out of a coherent DONE).
+        def _descriptor(name):
+            return any(name in vars(klass)
+                       for klass in type(res).__mro__)
+
+        _readers = {
+            "retcode": lambda: None if _twin is not None
+            else _retcode_fn(res),
+            "order": lambda: _snap_id("order"),
+            "deal": lambda: _snap_id("deal"),
+            "price": lambda: _strict_fn(
+                getattr(res, "price", None)),
+            "volume": lambda: _strict_fn(
+                getattr(res, "volume", None)),
+            "comment": lambda: _comment_fn(res)}
+        if any(_descriptor(name)
+               and read() != getattr(_snap, name)
+               for name, read in _readers.items()):
             _snap.retcode = None
             _snap.synonym = (True, True, True)
         return _snap

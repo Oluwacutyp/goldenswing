@@ -65,8 +65,13 @@ def test_engine_child_prints_code_version_first(
     monkeypatch.delenv("GS_MT5_LOGIN", raising=False)
 
     import goldenswing.execution.mt5_isolated as _iso
-    monkeypatch.setattr(_iso, "isolated_pair",
-                        lambda cfg: (object(), object()))
+    pair_calls = []
+
+    def _pair(cfg, **kw):
+        pair_calls.append(kw)
+        return object(), object()
+
+    monkeypatch.setattr(_iso, "isolated_pair", _pair)
 
     class _FakeRunner:
         def __init__(self, cfg, feed=None, executor=None,
@@ -78,6 +83,9 @@ def test_engine_child_prints_code_version_first(
                         lambda runner, max_ticks, **kw: {})
     rc = mod._run_engine([])
     assert rc == 0
+    # allow_live is wired through to the worker demo gate;
+    # no --allow-live / env here, so it must arrive False.
+    assert pair_calls == [{"allow_live": False}], pair_calls
     out = capsys.readouterr().out.splitlines()
     assert out, "engine child printed nothing"
     assert out[0] == f"MT5 startup: code version: {_head()}"

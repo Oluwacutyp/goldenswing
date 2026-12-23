@@ -585,7 +585,12 @@ _R13_LEVEL_LABELS = frozenset({
 _R13_LEVEL_EXCLUDE = frozenset({
     "doublebottom", "doubletop", "triplebottom",
     "tripletop", "roundingbottom", "atlevel",
-    "rotationtomid", "acceptpoc", "targetrfromlevel"})
+    "rotationtomid", "acceptpoc", "targetrfromlevel",
+    # Range touch COUNTS wearing a high/low suffix
+    # (battery83: every RangeSweepReclaim own candidate
+    # failed its own check — touches_high=12 read as a
+    # foreign price beside entry ~3800).
+    "toucheshigh", "toucheslow"})
 
 
 def _level_value_ok(item, entry) -> bool:
@@ -603,7 +608,8 @@ def _level_value_ok(item, entry) -> bool:
         <= entry * 2.0
 
 
-def nested_levels_ok_r12(value, entry, _depth=0) -> bool:
+def nested_levels_ok_r12(value, entry, _depth=0,
+                         _parent_norm=None) -> bool:
     """Nested level/price facts at the entry's own scale
     (round12+13): a foreign level stapled inside migration/
     ref/zone/sweep dicts is a different instrument's
@@ -619,14 +625,27 @@ def nested_levels_ok_r12(value, entry, _depth=0) -> bool:
         for key, item in value.items():
             norm = _r13_norm_key(key) \
                 if type(key) is str else None
-            if norm is not None \
+            # Checklist evidence weights (battery83): an
+            # evidence dict maps item NAMES to bounded
+            # conviction weights (qm_checklist WEIGHTS /
+            # candle weights, |w| <= 1.5) — its h4_level
+            # item is the weight 1.0, not a price claim;
+            # the real h4_level price fact beside it is
+            # judged at its own scale.  A weight-shaped
+            # value only: a dict/list/string under an
+            # evidence level name is still scanned/refused.
+            _weight = _parent_norm == "evidence" and (
+                type(item) in (int, float)
+                and fin(item) is not None
+                and abs(fin(item)) <= 2.0)
+            if norm is not None and not _weight \
                     and norm not in _R13_LEVEL_EXCLUDE and (
                         norm in _R12_LEVEL_KEYS
                         or norm.endswith(_R13_LEVEL_SUFFIX)) \
                     and not _level_value_ok(item, entry_f):
                 return False
             if not nested_levels_ok_r12(
-                    item, entry_f, _depth + 1):
+                    item, entry_f, _depth + 1, norm):
                 return False
         return True
     if type(value) in (list, tuple):

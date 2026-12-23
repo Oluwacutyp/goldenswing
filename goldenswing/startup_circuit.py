@@ -621,7 +621,8 @@ def run_initialize_probes(paths, timeout_s, symbol_candidates=()):
                 [sys.executable, "-c", PROBE_SCRIPT,
                  path or "", _sym_arg],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True)
+                stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", errors="replace")
         except OSError as exc:
             procs.append((path, None,
                           f"probe spawn failed: {exc}"))

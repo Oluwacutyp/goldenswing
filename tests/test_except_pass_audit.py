@@ -289,7 +289,16 @@ def test_except_pass_census_is_the_benign_set_only():
     # send gate still refuses entries beside it and the
     # next broker re-read decides; fail-closed, never an
     # invented level.  Reason-carrying, asserted below.
-    assert len(sites) == 60
+    # 62 on 0168a51 (battery83 slice C, census red on
+    # pristine): +2 since db7b603, handler-by-handler the
+    # exec13b encoded-dress guards — _decoded_note_fields
+    # rot13 decode (not rot13 dress: the plain candidate
+    # is still judged) and _redact_secret_dress
+    # _encoded_secret rot13 decode (not rot13: the token
+    # stands for the other redaction layers).  Each drops
+    # only a failed optional decoding, never a judged
+    # fact; reason-carrying, asserted below.
+    assert len(sites) == 62
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

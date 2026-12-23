@@ -215,11 +215,21 @@ def test_watchdog_beat_refuses_device_and_cleans_tmp(
     wd2.beat()
     assert (tmp_path / "hb.json").exists()
     assert list(tmp_path.glob("*.tmp")) == []
-    # Replace failure: tmp cleaned, loop unharmed.
-    monkeypatch.setattr(
-        os, "replace",
-        lambda *a: (_ for _ in ()).throw(PermissionError(32, "x")))
+    # Replace failure: tmp cleaned, loop unharmed.  The beat
+    # replace is dir_fd-anchored (src+dst same opened dir) so
+    # a swapped parent symlink cannot redirect the heartbeat.
+    replace_calls = []
+
+    def _replace(*a, **kw):
+        replace_calls.append((a, kw))
+        raise PermissionError(32, "x")
+
+    monkeypatch.setattr(os, "replace", _replace)
     wd2.beat()
+    assert replace_calls, "beat never reached os.replace"
+    _args, _kw = replace_calls[0]
+    assert isinstance(_kw.get("src_dir_fd"), int)
+    assert _kw.get("dst_dir_fd") == _kw["src_dir_fd"]
     assert list(tmp_path.glob("*.tmp")) == []
     # Dead-man arm on a device outbox writes nothing.
     monkeypatch.undo()

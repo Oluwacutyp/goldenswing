@@ -122,6 +122,24 @@ def _stage_limit_s() -> float:
         return _STAGE_LIMIT_DEFAULT_S
     return value if 0.5 <= value <= _TOTAL_CAP_S \
         else _STAGE_LIMIT_DEFAULT_S
+
+
+#: Worker import stages are NOT native calls: a slow disk /
+#: loaded box legitimately spends tens of seconds importing
+#: pandas + engine modules before hello.  Applying a scaled
+#: native-call limit (tests set 3-10s to kill a hung
+#: initialize/copy_rates fast) to worker_start killed healthy
+#: workers mid-import, named as a native stall.  Import stages
+#: keep a floor; native stages keep the configured limit.
+_IMPORT_STAGES = frozenset((
+    "worker_start", "mt5_import", "hello_build"))
+_IMPORT_STAGE_FLOOR_S = 60.0
+
+
+def _stage_limit_for(stage, base: float) -> float:
+    if stage in _IMPORT_STAGES:
+        return max(base, _IMPORT_STAGE_FLOOR_S)
+    return base
 #: One JSON-lines reply cap (warmup frames are the big ones;
 #: 64MiB is far beyond a real reply, far below memory death).
 _MAX_LINE = 64 * 1024 * 1024
@@ -848,12 +866,13 @@ class _WorkerClient:
                     f"{stall_s:g}s), total elapsed "
                     f"{total:.1f}s (timeout)")
             stage_age = now - stage_since
+            _limit = _stage_limit_for(last_stage, stage_limit_s)
             if _is_blocking_stage(last_stage) \
-                    and stage_age >= stage_limit_s:
+                    and stage_age >= _limit:
                 return (
                     f"stalled in stage {last_stage!r}: native "
                     f"call blocked {stage_age:.1f}s (stage "
-                    f"limit {stage_limit_s:g}s) — "
+                    f"limit {_limit:g}s) — "
                     f"{last_detail or 'no detail'}; total "
                     f"elapsed {total:.1f}s (timeout)")
             return (
@@ -875,8 +894,9 @@ class _WorkerClient:
         total_deadline = started + _TOTAL_CAP_S
         while True:
             _now = time.monotonic()
+            _limit = _stage_limit_for(last_stage, stage_limit_s)
             if _is_blocking_stage(last_stage) \
-                    and _now - stage_since >= stage_limit_s:
+                    and _now - stage_since >= _limit:
                 self._handle_death(method, args, pid,
                                    _timeout_reason(),
                                    feed_cfg=cfg)
@@ -885,7 +905,7 @@ class _WorkerClient:
             if _is_blocking_stage(last_stage):
                 remaining = min(
                     remaining,
-                    stage_since + stage_limit_s - _now)
+                    stage_since + _limit - _now)
             if remaining <= 0:
                 self._handle_death(method, args, pid,
                                    _timeout_reason(),

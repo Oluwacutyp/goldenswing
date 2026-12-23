@@ -125,6 +125,13 @@ def test_parent_blocking_stage_and_timeout():
     assert iso._is_blocking_stage("initialize")
     assert not iso._is_blocking_stage("hello")
     assert iso._TIMEOUTS["feed.warm_one"] >= 120.0
+    # Import stages are not native calls: a scaled native
+    # limit (3s) must not kill a healthy worker mid-import,
+    # while native stages keep the configured limit exactly.
+    assert iso._stage_limit_for("worker_start", 3.0) >= 60.0
+    assert iso._stage_limit_for("mt5_import", 3.0) >= 60.0
+    assert iso._stage_limit_for("warmup_MN1", 3.0) == 3.0
+    assert iso._stage_limit_for("initialize", 10.0) == 10.0
 
 
 def _client(tmp_path, **kwargs):

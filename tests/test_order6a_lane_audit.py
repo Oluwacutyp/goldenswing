@@ -398,9 +398,17 @@ def _live_runner(tmp_path, result):
     ex.place_order = place
     r = _runner(tmp_path, feed=feed, executor=ex)
     r._stack = TimeframeStack.from_frames(feed.warm_start_all())
-    # Preserve _runner's weekend clock pin — see the
-    # composed happy-path tick above (battery58).
-    r._last_tick = {**(r._last_tick or {}), "mid": 2000.0,
+    # Clock pin ALWAYS (battery58 weekend, battery83
+    # daily-break/Friday-close): _runner pins only when the
+    # real market is already closed at creation, so a
+    # weekday run's timeless tick read the wall clock at
+    # placement — crossing the daily break or the Friday
+    # close gate between creation and placement refused
+    # every honest candidate (exec12b place reds).  The
+    # fixture tick is a midweek London instant, always.
+    r._last_tick = {**(r._last_tick or {}),
+                    "time": "2026-10-14T12:00:00+00:00",
+                    "mid": 2000.0,
                     "bid": 1999.85, "ask": 2000.15}
     r.notes = []
     r.journal.log_note = r.notes.append

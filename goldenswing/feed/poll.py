@@ -700,8 +700,13 @@ def normalize_bars(raw: pd.DataFrame,
         # Phrase/nested dissent in an extra column's values
         # (feed13a audit): notes="feed disconnected" beside
         # honest OHLC was dropped and the bars served.
-        if isinstance(_plain_c, str) and _plain_c not in (
-                "open", "high", "low", "close", "volume",
+        # Canonical names exempt in any exact case spelling
+        # (battery83 ship): yfinance's honest shape is
+        # Open/High/Low/Close/Volume, and the lowercase-only
+        # exemption refused every honest poll frame whole.
+        if isinstance(_plain_c, str) and _plain_c.casefold() \
+                not in ("open", "high", "low", "close",
+                        "volume") and _plain_c not in (
                 "Adj Close", "Dividends", "Stock Splits"):
             for _cell in list(df.iloc[:, _pos])[:200]:
                 if _phrase_dissent13(_cell) or (
@@ -712,7 +717,7 @@ def normalize_bars(raw: pd.DataFrame,
         if isinstance(_plain_c, str) and (
                 _key_norm_variants13(_plain_c, _norm_name)
                 & _synonym_norms
-                or (_plain_c not in (
+                or (_plain_c.casefold() not in (
                     "open", "high", "low", "close", "volume")
                     and _key_norm_variants13(
                         _plain_c, _norm_name)

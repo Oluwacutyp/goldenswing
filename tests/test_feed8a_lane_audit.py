@@ -491,7 +491,12 @@ def test_composed_healthy_corrupt_never_live_restore(tmp_path):
     assert len(feed.fetch_new_all(tfs=("H1",))["H1"]) >= 99
 
     # Corrupt: reentrant shutdown flip + foreign backfill +
-    # off-grid thin range never read live.
+    # off-grid thin range never read live.  Drop the warmup
+    # cache first: a fresh cache_hit legitimately serves with
+    # NO native call (warmup-stall fix), so the corrupt fetch
+    # must be forced onto the native path to be judged.
+    for _cached in (tmp_path / "cache").glob("*"):
+        _cached.unlink()
     orig = fake.copy_rates_from_pos
 
     def evil(symbol, tf, pos, count):

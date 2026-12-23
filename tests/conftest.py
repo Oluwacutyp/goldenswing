@@ -1,5 +1,28 @@
+import os
+
 import pandas as pd
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gs_env():
+    """GS_*/MT5_* env never leaks between tests.
+
+    Code under test writes os.environ directly (dotenv load:
+    MT5_TERMINAL_PATH=/x/terminal64.exe, GS_TELEGRAM_CHAT_ID=42).
+    monkeypatch only restores keys it touched, so a key created
+    by the code under test leaked for the whole battery — once
+    connect() fast-failed a nonexistent terminal_path, every
+    later connect test died at terminal_discover.  Snapshot the
+    prefixed keys before each test and restore them exactly
+    after: additions removed, changes/deletions undone."""
+    before = {k: v for k, v in os.environ.items()
+              if k.startswith(("GS_", "MT5_"))}
+    yield
+    for k in list(os.environ):
+        if k.startswith(("GS_", "MT5_")) and k not in before:
+            del os.environ[k]
+    os.environ.update(before)
 
 
 def make_df(rows, start="2024-01-01"):
