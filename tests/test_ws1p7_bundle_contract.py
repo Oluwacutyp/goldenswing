@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import subprocess
 import sys
 import zipfile
@@ -107,7 +108,11 @@ def test_harvest_slim_fallback_carries_contract_manifest(
     journal = data_dir / "trade_journal.jsonl"
     journal.write_text('{"type": "note"}\n')
     big = data_dir / "big_state.json"
-    big.write_bytes(os.urandom(30_000))          # incompressible
+    # Deterministic incompressible bytes (battery86):
+    # os.urandom sometimes reads secret-bearing to the
+    # packer, which skips the member and no slim fallback
+    # ever triggers (~1/15 flake).
+    big.write_bytes(random.Random(20261224).randbytes(30_000))
     # Cap below the full bundle (~30KB) but above the slim one.
     monkeypatch.setattr(_commands, "HARVEST_MAX_ZIP_BYTES", 10_000)
     zip_path, manifest = build_zip_bundle(

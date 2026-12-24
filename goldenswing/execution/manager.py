@@ -477,8 +477,17 @@ class ExitStepper:
         # ignored and the position booked on ambiguous
         # geometry — refuse the open, never guess the leg.
         _raw_targets = getattr(request, "targets", None)
+        # Battery86: a scalar targets value (123) is junk
+        # absent geometry, not container dress — the exact
+        # stop leg still governs and the filled position
+        # stays managed with no targets (exec3 pin); only
+        # container dress refuses the open.
         _targets_dissent = _raw_targets is not None and not isinstance(
-            _raw_targets, (list, tuple))
+            _raw_targets, (list, tuple)) and (
+            isinstance(_raw_targets, (str, bytes, bytearray,
+                                      dict, set, frozenset))
+            or hasattr(_raw_targets, "__iter__")
+            or hasattr(_raw_targets, "__next__"))
         _leg_dissent = False
         for _name in ("stop_price", "protective_stop",
                       "sl_price", "stop_loss_price",

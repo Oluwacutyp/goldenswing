@@ -1126,6 +1126,8 @@ def _claim_scalars(value, depth=0):
         try:
             return [bytes(value).decode("utf-8", "strict")]
         except (UnicodeDecodeError, ValueError):
+            # Undecodable bytes claim: junk dissent, never
+            # clean agreement (battery86 census).
             return [_JUNK_CLAIM]
     if isinstance(value, dict):
         rows = list(dict.values(value))
@@ -1204,6 +1206,9 @@ def _decoded_note_fields(value):
         try:
             value = bytes(value).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
+            # Undecodable bytes note: no readable fields;
+            # the exact gates beside it still decide
+            # (battery86 census).
             return None
     if not isinstance(value, str):
         return None
@@ -2060,6 +2065,9 @@ def _candidate_dissent(sig, direction, symbol, magic,
             _b = getattr(sig, _jk)
             _c = getattr(sig, _jk)
         except AttributeError:
+            # Declared/dynamic judged claim absent on read:
+            # no claim stands; the judged gates read the
+            # exact fields themselves (battery86 census).
             continue
         except Exception:  # noqa: BLE001 - unreadable
             return _jk

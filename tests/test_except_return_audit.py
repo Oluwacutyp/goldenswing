@@ -510,7 +510,27 @@ def test_except_return_census():
     # and the _with_descriptor_fields multi (unreadable
     # descriptor -> _JUNK_CLAIM dissent + continue).
     # Reason/surface assertions below verify every handler.
-    assert len(ending) == 273
+    # 280 on cc42e62 (battery86, census red on pristine):
+    # +7 net ending handlers since 0168a51 = single
+    # 126 -> 132 + multi 122 -> 123; raise-ending (24),
+    # bare-raise (10) and break (1) unchanged;
+    # 132 + 123 + 24 + 1 = 280.  Handler-by-handler the
+    # seven are the order13b container/encoded/descriptor
+    # dissent guards, each verified fail-closed or
+    # absent-as-no-claim before pinning: _claim_scalars
+    # undecodable bytes + unreadable iterable ->
+    # [_JUNK_CLAIM] (junk dissent claim), _container_rows
+    # unreadable wrapper -> None (wrapper branch reads
+    # None+generator as dissent), _decoded_note_fields
+    # undecodable bytes -> None (no readable fields; the
+    # exact gates beside it still decide), the
+    # _with_descriptor_fields multi (declared descriptor
+    # AttributeError books _JUNK_CLAIM dissent), and
+    # _candidate_dissent judged-field AttributeError
+    # continue (absent claim; exact gates decide) +
+    # unreadable -> the field name (dissent).  Reason/
+    # surface assertions below verify every handler.
+    assert len(ending) == 280
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -613,7 +633,11 @@ def test_except_return_census():
     # singles enumerated in the census note above, each
     # fail-closed/absent and reasoned in place (asserted
     # below; _key_segments gained its reason this lane).
-    assert len(single) == 126
+    # 132 on cc42e62 (battery86): +6 order13b singles
+    # enumerated in the census note above, each
+    # fail-closed/absent and reasoned in place
+    # (asserted below; three gained reasons this lane).
+    assert len(single) == 132
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -669,7 +693,11 @@ def test_except_return_census():
     # _with_descriptor_fields multi enumerated above
     # (unreadable descriptor books _JUNK_CLAIM dissent),
     # token-asserted below.
-    assert len(multi) == 122
+    # 123 on cc42e62 (battery86): +1 order13b
+    # _with_descriptor_fields multi enumerated above
+    # (declared descriptor AttributeError books
+    # _JUNK_CLAIM dissent), token-asserted below.
+    assert len(multi) == 123
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books

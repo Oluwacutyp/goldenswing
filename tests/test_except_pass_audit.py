@@ -298,7 +298,14 @@ def test_except_pass_census_is_the_benign_set_only():
     # stands for the other redaction layers).  Each drops
     # only a failed optional decoding, never a judged
     # fact; reason-carrying, asserted below.
-    assert len(sites) == 62
+    # 63 on cc42e62 (battery86, census red on pristine):
+    # +1 since 0168a51, handler-by-handler diff (+1/-0
+    # gross): the order13b _decoded_note_fields rot13
+    # decode guard (not rot13 dress: the plain candidate
+    # is still judged; drops only a failed optional
+    # decoding, never a judged fact).  Reason-carrying,
+    # asserted below.
+    assert len(sites) == 63
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

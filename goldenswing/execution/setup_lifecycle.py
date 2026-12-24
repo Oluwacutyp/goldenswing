@@ -454,7 +454,14 @@ def _is_secret_key(key: str) -> bool:
 _HONEST_PHRASES = re.compile(
     r"(?i)\b(token count|fencing token|pin bar|sweep index|"
     r"planned targets|session (?:london|new york|asia|"
-    r"tokyo|open|range|drive|scope|opening))\b")
+    r"tokyo|open|range|drive|scope|opening)"
+    # Battery86: session:<name>/<count> is the honest
+    # family/tag identity (session:london, session:1
+    # setup id), never a credential; session=<token>
+    # shapes outside this list still redact.
+    r"|session\s*[:=]\s*(?:london|new york|asia|tokyo|"
+    r"overlap|open|range|drive|scope|opening|\d{1,6})"
+    r"(?![A-Za-z0-9_-]))\b")
 _SECRET_SHAPE_RE = re.compile(
     r"(?i)\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}"
     r"|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{16}"

@@ -1393,6 +1393,12 @@ def _dissent_scalar(value, depth=0):
             return True, True
         if len(rows) > 2000:
             return True, True
+        if not rows and hasattr(value, "__next__"):
+            # Exhausted generator (battery86): the first
+            # reader consumed the claim; unreadable dress,
+            # never clean eligibility (the __next__ branch
+            # below was unreachable behind __iter__).
+            return True, True
         pairs = [_dissent_scalar(v, depth + 1) for v in rows]
         return (any(p[0] for p in pairs),
                 any(p[1] for p in pairs))
@@ -1455,7 +1461,13 @@ def _is_dissent_label(value) -> bool:
             _rows13 = list(value)
         except Exception:  # noqa: BLE001 - unreadable
             return True
-        return any(_is_dissent_label(item)
+        # Exhausted generator label (battery86): consumed
+        # by the first reader, unreadable dissent beside a
+        # fill — the __next__ branch below was unreachable
+        # behind __iter__, so terminal_decision minted
+        # accepted/filled over a consumed refusal.
+        return (not _rows13 and hasattr(value, "__next__")) \
+            or any(_is_dissent_label(item)
                    for item in _rows13[:2000]) \
             or len(_rows13) > 2000
     if hasattr(value, "__next__"):
