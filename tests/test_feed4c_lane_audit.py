@@ -44,7 +44,16 @@ def _z(s):
 
 def _market_open(monkeypatch):
     import goldenswing.live.health as health_mod
+    import goldenswing.live.market_hours as hours_mod
+    # Health imported the function by value; the runner reads it
+    # as a market_hours module attribute for its market-closed
+    # order guard (judged before the feed leg, battery83).
+    # Patching only health left the guard on the wall clock, so
+    # on a genuinely closed market (Christmas Eve early close)
+    # market_closed masked the feed refusal under test (b88).
     monkeypatch.setattr(health_mod, "xauusd_market_open",
+                        lambda now=None: True)
+    monkeypatch.setattr(hours_mod, "xauusd_market_open",
                         lambda now=None: True)
     monkeypatch.setattr(health_mod, "seconds_since_market_open",
                         lambda now=None: None)

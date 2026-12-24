@@ -321,9 +321,23 @@ def test_desk_label_flood_not_revalidated_per_section():
                      "closed": 1, "expectancy": 0.5,
                      "win_rate": 1.0}
                  for i in range(5000)}}
-    start = time.monotonic()
-    desk = render_desk_web(stats)
-    elapsed = time.monotonic() - start
+    # Battery88: a single sample read 5.58s under parallel-
+    # battery load while a cold standalone render is ~1.9s
+    # and scaling is linear (label cache working) — load
+    # flake, not a perf regression.  Best of 3 cold-cache
+    # samples, bar unchanged (battery85 latency shape): a
+    # per-section revalidation blowup is slow on EVERY
+    # sample.
+    from goldenswing.charts import desk_web as _dw
+    elapsed = None
+    desk = ""
+    for _ in range(3):
+        _dw._LABEL_CACHE.clear()
+        start = time.monotonic()
+        desk = render_desk_web(stats)
+        sample = time.monotonic() - start
+        elapsed = sample if elapsed is None \
+            else min(elapsed, sample)
     assert "playbook_0_" in desk
     assert elapsed < 4.0, elapsed
 

@@ -1249,9 +1249,24 @@ class MT5Forecaster:
             "models", "horizons", "trained_at",
             "trained_through", "train_bars", "train_rows",
             "validation", "ref_quantiles", "labelled_bars"}
+        # The producer's own definition sentence is not an
+        # extra statement: round13 encoded-dissent decoding
+        # read its atbash gibberish as a short secret root
+        # ("cvv" inside nonsense) and every honestly trained
+        # bundle reported not-ready.  Only the exact producer
+        # shape is exempt; a forged definition still faces
+        # the dissent check.
+        def _producer_extra(k, v):
+            return k == "definition" and type(v) is str \
+                and re.fullmatch(
+                    r"big move = favourable excursion >= "
+                    r"\d+(?:\.\d+)?x ATR before adverse >= "
+                    r"\d+(?:\.\d+)?x ATR within \d+ H1 bars",
+                    v) is not None
         if ready and any(
                 _dissent12({k: v}) for k, v in meta.items()
-                if k not in _bundle_known):
+                if k not in _bundle_known
+                and not _producer_extra(k, v)):
             ready = False
             note = "bundle carries dissent"
         # Snapshot meta/self state before rank reads

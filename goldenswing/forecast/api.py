@@ -549,9 +549,15 @@ class ForecastTable:
             if isinstance(self.scores, dict) else None
         # Round12: dissent in a non-horizon wrapper beside
         # the scores voids the table; honest extras survive.
+        # A malformed horizon entry (lying/non-horizon
+        # int-like key carrying HorizonScores, intel6b) is
+        # not a wrapper: it is dropped below, never cited,
+        # and must not void the honest horizons beside it.
         if snap and any(
                 _dissent12({k: v}) for k, v in snap.items()
-                if not (type(k) is int and k in HORIZONS)):
+                if not (type(k) is int and k in HORIZONS)
+                and not (isinstance(k, (int, np.integer))
+                         and isinstance(v, HorizonScores))):
             snap = {}
         self.scores = {}
         for h, hs in (snap or {}).items():
@@ -641,10 +647,34 @@ class MultiHorizonScorer:
             "trained_through", "train_bars", "train_rows",
             "validation", "ref_quantiles", "labelled_bars",
             "skipped_horizons"}
+        def _producer_extra(k, v):
+            # The producer's own definition sentence / Platt
+            # calibrator slots are not extra statements:
+            # round13 encoded-dissent decoding read the
+            # definition's atbash gibberish as a short secret
+            # root ("cvv" inside nonsense), and a calibrator
+            # object is a foreign object to the dissent walk,
+            # so every honestly trained bundle was refused.
+            # Only the exact producer shapes are exempt; a
+            # forged definition / calibrator key still faces
+            # the dissent check.
+            import re as _re
+
+            if k == "definition":
+                return type(v) is str and _re.fullmatch(
+                    r"big move = favourable excursion >= "
+                    r"\d+(?:\.\d+)?x ATR before adverse >= "
+                    r"\d+(?:\.\d+)?x ATR within \d+ H1 bars",
+                    v) is not None
+            if k == "calibrators":
+                return type(v) is dict and set(v) <= {
+                    "up", "dn"}
+            return False
         def _bundle_dissent():
             if any(_dissent12({k: v})
                    for k, v in bundle.items()
-                   if k not in _bundle_known):
+                   if k not in _bundle_known
+                   and not _producer_extra(k, v)):
                 return True
             _entries = []
             if type(bundle.get("horizons")) is dict:
@@ -657,7 +687,8 @@ class MultiHorizonScorer:
                 if any(_dissent12({k: v})
                        for k, v in _entry.items()
                        if k not in ("models", "base_rates",
-                                    "labelled_bars")):
+                                    "labelled_bars")
+                       and not _producer_extra(k, v)):
                     return True
                 _models = _entry.get("models")
                 if type(_models) is dict:

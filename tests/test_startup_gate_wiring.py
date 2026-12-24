@@ -224,6 +224,16 @@ def test_gate_off_by_config_is_stated_not_silent(tmp_path):
 
 def test_blocked_gate_refuses_order_at_boundary(tmp_path):
     runner = _runner(tmp_path)
+    # Pin the evaluation clock to a market-open instant via
+    # the stack's data clock (fresh frames end Monday 11:00
+    # UTC): with no tick and no stack the order path reads
+    # the wall clock, and on a genuinely closed market
+    # (Christmas Eve early close, b88) the market-closed
+    # guard — judged before the startup gate by design
+    # (battery83) — masks the startup-gate refusal under
+    # test.  A pinned tick instead would flip the pre-connect
+    # feed's connected=False into a dissent refusal (b78).
+    runner._stack = SimpleNamespace(frames=_fresh_frames())
     runner._startup_gate_block = "unresolved position divergence(s): ['7']"
     pb = SimpleNamespace(name="fvg_midline")
     # Complete candidate identity (order6a boundary): without

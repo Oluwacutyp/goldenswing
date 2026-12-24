@@ -684,10 +684,20 @@ def test_db_skips_doomed_gzip(tmp_path, monkeypatch):
     monkeypatch.setattr(ac, "DB_DOCUMENT_LIMIT_BYTES", 1_000_000)
     ctx = SimpleNamespace(journal_path=journal,
                           reports_dir=reports, journal=None)
-    t0 = time.monotonic()
-    res = ac.journal_db_result(
-        ctx, not_found_text="not found", caption_prefix="test")
-    elapsed = time.monotonic() - t0
+    # Best-of-3, bar unchanged (battery88: a single sample read
+    # 5.2s under parallel-battery load; standalone the call is
+    # ~2s, dominated by the estimator's 3x1MB sample deflate —
+    # a doomed whole-file gzip is slow on EVERY sample, and
+    # the no-.gz assertion below pins the skip itself).
+    elapsed = None
+    res = None
+    for _ in range(3):
+        t0 = time.monotonic()
+        res = ac.journal_db_result(
+            ctx, not_found_text="not found", caption_prefix="test")
+        sample = time.monotonic() - t0
+        elapsed = sample if elapsed is None else min(elapsed,
+                                                     sample)
     assert res.document is not None, res.text
     assert res.document.suffix == ".jsonl", res.document
     assert not list(reports.glob("*.gz")), "a .gz was built anyway"

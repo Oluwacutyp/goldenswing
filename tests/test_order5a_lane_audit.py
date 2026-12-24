@@ -125,8 +125,13 @@ def _runner(tmp_path, **cfg_kw):
             float(volume) * 100.0 * float(price) / 500.0)
     r = MT5Runner(cfg, feed=feed, executor=StrictBroker())
     r._stack = SimpleNamespace(frames={"H1": [0] * 300})
+    # Pinned Wednesday tick (test_p3_trader's convention): a
+    # timeless tick leaves the evaluation clock on the wall, so
+    # on a genuinely closed market (Christmas Eve early close,
+    # b88) the market-closed guard refuses every layer and the
+    # happy-path / duplicate-pending shapes never run.
     r._last_tick = {"mid": 2010.0, "bid": 2009.8, "ask": 2010.2,
-                    "spread": 0.4}
+                    "spread": 0.4, "time": "2026-10-14 12:00:00"}
     r.notes = []
     r.journal.log_note = r.notes.append
     r.alerts = []
@@ -248,7 +253,8 @@ def test_layer_negative_min_profit_r_no_averaging_down(tmp_path):
     r = _runner(tmp_path)
     _base(r)
     r._last_tick = {"mid": 1995.0, "bid": 1994.8, "ask": 1995.2,
-                    "spread": 0.4}  # -0.4R losing parent
+                    "spread": 0.4,
+                    "time": "2026-10-14 12:00:00"}  # -0.4R parent
     r.cfg.layer_min_profit_r = -1.0
     _no_layer(r, _layer(r, _sig(entry_ref=1995.0,
                                 invalidation=1985.0)))
@@ -290,7 +296,7 @@ def test_layer_funding_junk_events_no_release_no_crash(tmp_path):
     r.tick_manager.note_external_stop(101, 2000.0)
     r.executor._positions[0].sl = 2000.0
     r._last_tick = {"mid": 2002.0, "bid": 2001.8, "ask": 2002.2,
-                    "spread": 0.4}
+                    "spread": 0.4, "time": "2026-10-14 12:00:00"}
     funding = SimpleNamespace(
         events=[SimpleNamespace(key=["unhashable"], kind="x",
                                 invalidation=1999.0)],
@@ -330,7 +336,7 @@ def test_layer_duplicate_pending_not_rearmed(tmp_path):
     r = _runner(tmp_path)
     _base(r)
     r._last_tick = {"mid": 2015.0, "bid": 2014.8, "ask": 2015.2,
-                    "spread": 0.4}
+                    "spread": 0.4, "time": "2026-10-14 12:00:00"}
     _layer(r)  # pullback entry -> resting layer pending
     assert len(r._pending_orders) == 1
     stats2 = _layer(r)  # same trigger again: no second pending

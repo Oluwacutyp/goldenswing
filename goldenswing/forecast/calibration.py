@@ -1129,7 +1129,8 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                  "authorized", "authorised", "qualified",
                  "eligible", "sanctioned", "promoted",
                  "graduated", "ready", "tradeable",
-                 "tradable", "go_live", "live_trading",
+                 "tradable", "go_live", "live_ok",
+                 "live_trading",
                  "production_ready", "ready_to_trade")
         return key in known or _respells_field(key, known)
 
@@ -1444,11 +1445,18 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # not re-enter through the unknown-key ride-along.
         if key != "fresh_gate" and key not in state \
                 and not _self_certifying(key) \
-                and not _secret_shaped(key):
+                and not _secret_shaped(key) \
+                and not _credential_key(key):
             # Strip with the key in context (round10): a
             # compound secret key's plain value is the
             # credential, however plain it reads alone.
-            state[key] = _strip_value({key: value})[key]
+            # A credential-shaped key (note_password) is
+            # dropped whole by the strip, so it must not
+            # ride along — indexing the stripped dict for
+            # it crashed the load with KeyError.
+            stripped = _strip_value({key: value})
+            if key in stripped:
+                state[key] = stripped[key]
     return state, False
 
 

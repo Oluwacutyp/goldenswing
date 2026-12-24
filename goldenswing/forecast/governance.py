@@ -726,6 +726,7 @@ _PHRASE_EXPANSIONS = {
     "rejectionratio": {"refusedratio"},
     "rejectionrate": {"refusedratio"},
     "refusedrate": {"refusedratio"},
+    "chunkauc": {"pooledauc", "auc"},
     "combinedauc": {"pooledauc"},
     "aggregateauc": {"pooledauc"},
     "meanauc": {"pooledauc"},

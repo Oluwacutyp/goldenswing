@@ -878,14 +878,28 @@ def merge_into_evidence(evidence: dict | None,
             _dissent12({k: v}) for k, v in evidence.items()
             if k not in ("evidence_groups", "supporting",
                          "contradictory"))
+        # The block's own canonical text carries "trusted",
+        # a dissent word: an exact copy already on a side
+        # (stale opposite-side copy, judge4b) or as the
+        # forecast group is this same vote, deduplicated /
+        # moved below — not dissent beside it.  Any other
+        # forecast phrase still refuses; an invalid block
+        # still returns the evidence unchanged below.
+        _own_text = block.get("text") \
+            if type(block) is dict \
+            and type(block.get("text")) is str else None
         _groups = evidence.get("evidence_groups")
         if type(_groups) is dict and _dissent12(
-                _groups.get(GROUP)):
+                _groups.get(GROUP)) and not (
+                _own_text is not None
+                and type(_groups.get(GROUP)) is list
+                and _groups.get(GROUP) == [_own_text]):
             _ev_dissent = True
         for _side in ("supporting", "contradictory"):
             _items = evidence.get(_side)
             if type(_items) is list and any(
-                    type(x) is str and _phrase_dissent12(x)
+                    type(x) is str and x != _own_text
+                    and _phrase_dissent12(x)
                     and "forecast" in x.casefold()
                     for x in _items):
                 _ev_dissent = True
