@@ -150,6 +150,119 @@ _TF_SMALLCAPS = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWYZ")
 
 
+
+#: Confusable fold (round13, local duplicate): Armenian/
+#: Cherokee/IPA/Cyrillic/Greek lookalikes + accents.
+_TF_FOLD = {}
+for _lat, _looks in (
+        ("a", "\u0430\u03b1\u0251\u0561"), ("c", "\u0441\u03f2"),
+        ("d", "\u0501\u0256\u13e7"), ("e", "\u0435\u03b5\u0565"),
+        ("f", "\u0192"), ("h", "\u04bb\u03b7\u043d\u0570\u13bb\u02b0"),
+        ("i", "\u0456\u03b9\u0131\u056b"), ("l", "\u04cf\u056c\u13dd"),
+        ("m", "\u043c\u03bc\u0574\u13b7"), ("n", "\u0578\u13c1"),
+        ("o", "\u043e\u03bf\u0585"), ("p", "\u0440\u03c1"),
+        ("r", "\u0433\u0580"), ("s", "\u0455\u057d"),
+        ("t", "\u0442\u03c4\u057f"), ("u", "\u03c5\u028a\u057d\u13c9"),
+        ("v", "\u03bd\u057e"), ("w", "\u03c9"), ("x", "\u0445\u03c7"),
+        ("y", "\u0443\u03b3\u0575")):
+    for _ch in _looks:
+        _TF_FOLD.setdefault(_ch, _lat)
+        _TF_FOLD.setdefault(_ch.upper(), _lat.upper())
+
+
+def _fold_tf(text: str) -> str:
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", text)
+    norm = "".join(_TF_FOLD.get(c, c) for c in norm)
+    norm = _ud.normalize("NFKD", norm)
+    return "".join(c for c in norm
+                   if not _ud.combining(c)
+                   and not _ud.category(c).startswith("C"))
+
+
+def _decoded_tf(text: str) -> list[str]:
+    """Encoded readings of a TF key (round13): reversed,
+    rot13, atbash, base64/base32, hex."""
+    import base64 as _b64
+    import codecs as _codecs
+    raw = text.strip()
+    if not raw or len(raw) > 128:
+        return []
+    out = []
+
+    def _add(v):
+        if isinstance(v, bytes):
+            try:
+                v = v.decode("ascii")
+            except UnicodeDecodeError:
+                return
+        if type(v) is str and v and v != raw and all(
+                32 <= ord(c) < 127 for c in v) and v not in out:
+            out.append(v)
+
+    _add(raw[::-1])
+    try:
+        _add(_codecs.decode(raw, "rot_13"))
+    except Exception:  # noqa: BLE001,S110
+        pass
+    _add("".join(chr(219 - ord(c)) if "a" <= c <= "z" else
+                 chr(155 - ord(c)) if "A" <= c <= "Z" else c
+                 for c in raw))
+    compact = "".join(c for c in raw if not c.isspace())
+    if len(compact) >= 4 and len(compact) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in compact):
+        try:
+            _add(bytes.fromhex(compact))
+        except ValueError:
+            pass
+    for _fn in (_b64.b64decode, _b64.b32decode):
+        try:
+            _s = compact.rstrip("=")
+            _add(_fn(_s + "=" * (-len(_s) % (8 if _fn
+                     is _b64.b32decode else 4))))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    return out
+
+
+def _dissent_compact(key) -> str:
+    return "".join(c for c in _fold_tf(key).lower()
+                   if c.isalnum()) if type(key) is str else ""
+
+
+_DISSENT_COMPACTS = {
+    "down", "up", "dn", "long", "short", "bull", "bear",
+    "bullish", "bearish", "goingdown", "goingup", "shortside",
+    "longside", "atodds", "innameonly", "detail", "meta",
+    "geometry", "execution", "note", "verdict", "direction"}
+
+
+def _entry_dissent(entry, known) -> bool:
+    """Homoglyph/encoded/value dissent beside exact bundle
+    facts (round13)."""
+    if type(entry) is not dict:
+        return False
+    for k, v in entry.items():
+        if type(k) is not str or k in known:
+            continue
+        cand = _dissent_compact(k)
+        if cand in _DISSENT_COMPACTS or cand in {
+                _dissent_compact(x) for x in known}:
+            return True
+        for dec in _decoded_tf(k):
+            if _dissent_compact(dec) in _DISSENT_COMPACTS:
+                return True
+        if type(v) is str and _dissent_compact(v) in (
+                "down", "up", "dn", "long", "short",
+                "bullish", "bearish", "goingdown"):
+            return True
+        for dec in _decoded_tf(v) if type(v) is str else []:
+            if _dissent_compact(dec) in (
+                    "down", "up", "dn", "long", "short"):
+                return True
+    return False
+
+
 def _respelled_tf(key) -> bool:
     """A key that normalizes to a known timeframe but is not
     spelled exactly ("h4", "H4 ", fullwidth) — present but
@@ -159,10 +272,7 @@ def _respelled_tf(key) -> bool:
     the frame claimed multi-timeframe context (round9)."""
     if type(key) is not str:
         return True
-    import unicodedata
-    norm = unicodedata.normalize("NFKC", key)
-    norm = "".join(c for c in norm
-                   if not unicodedata.category(c).startswith("C"))
+    norm = _fold_tf(key)
     norm = norm.strip().upper().translate(_TF_SMALLCAPS)
     norm = "".join(_TF_CONFUSABLES.get(c, c) for c in norm)
     # Compound/synonym dress (round10): "4-hour", "H-4",
@@ -175,6 +285,18 @@ def _respelled_tf(key) -> bool:
             compact = compact[:-len(suffix)]
     if key in TF_MINUTES:
         return False
+    # Encoded TF (round13): rot13 "U4", base64 "SDQ=" state
+    # the H4 clock; horizon dress "72h" is no stack TF.
+    for _dec in _decoded_tf(key):
+        _dc = "".join(c for c in _fold_tf(_dec).upper()
+                      if c.isalnum())
+        if _dc in TF_MINUTES or _dc in _TF_LEET \
+                or _dc in _TF_SYNONYMS:
+            return True
+    import re as _re0
+    if _re0.fullmatch(r"\d+(H|M|D)", compact) \
+            and compact not in _TF_LEET:
+        return True
     if (norm in TF_MINUTES or norm in _TF_LEET
             or compact in TF_MINUTES or compact in _TF_LEET
             or compact in _TF_SYNONYMS):
@@ -231,6 +353,8 @@ def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
     """
     if type(frames) is not dict:
         raise ValueError("frames must be a dict")
+    if len(frames) > 64:
+        raise ValueError("frames junk flood")
     for tf in frames:
         if _respelled_tf(tf):
             raise ValueError(f"respelled timeframe key {tf!r}")
@@ -412,7 +536,7 @@ def build_mtf_frame(frames: dict, *, as_of=None,
             and h1["close"].dtype.kind in "fiu" and len(h1):
         h1_med = float(np.nanmedian(
             h1["close"].to_numpy(dtype=float)))
-        if not np.isfinite(h1_med) or h1_med < 100.0:
+        if not np.isfinite(h1_med) or not 100.0 <= h1_med <= 20000.0:
             # Foreign-scale (EURUSD) frame as gold (round6).
             raise ValueError(
                 "cannot build MTF frame: H1 not gold scale")
@@ -761,6 +885,11 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     crash in the scoring path."""
     from .calibration import apply_platt_calibrator
 
+    # Snapshot module helpers before any model callback
+    # (round13): rebinding prob_array/class_labels mid-
+    # ensemble rewrote the stated probability.
+    _prob_array, _class_labels = prob_array, class_labels
+    _model_ok, _proba_ok = model_ok, proba_ok
     try:
         n = len(Xrows)
     except TypeError:
@@ -788,9 +917,9 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         if id(m) in seen_models:
             continue  # one object aliased N times weights once
         seen_models.add(id(m))
-        if model_ok(m):
+        if _model_ok(m):
             _members.append(
-                (m, class_labels(getattr(m, "classes_", [0, 1]))))
+                (m, _class_labels(getattr(m, "classes_", [0, 1]))))
     for m, classes in _members:
         try:
             # Copy per member: a model mutating the shared
@@ -814,13 +943,13 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         proba = raw.astype(float)
         if classes is None:
             continue
-        if proba.shape[0] == n and proba_ok(proba, classes):
-            ps.append(prob_array(proba[:, classes.index(1)]))
+        if proba.shape[0] == n and _proba_ok(proba, classes):
+            ps.append(_prob_array(proba[:, classes.index(1)]))
     p = np.nanmean(ps, axis=0) if ps else np.full(n, np.nan)
     cal = _cal0
     if cal is not None and ps:
         try:
-            p = prob_array(apply_platt_calibrator(cal, p))
+            p = _prob_array(apply_platt_calibrator(cal, p))
         except Exception:  # noqa: BLE001 — junk calibrator absent
             return np.full(n, np.nan)
         if p.shape != (n,):
@@ -860,10 +989,18 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     # Honest names (session_high, pin_bar, token_count,
     # fencing_token, sweep_index, planned_targets) survive.
     _feat_set = set(feats)
+    _folded = [_dissent_compact(_f) for _f in feats]
+    if len(set(_folded)) != len(_folded):
+        # Homoglyph twin (round13): displacement beside
+        # displac\u0435ment weights one feature double.
+        return False, "bundle feature twin"
     for _f in feats:
         for _twin in ("usd_" + _f, _f + "_usd", _f + "2",
                       _f + "s", "xau_" + _f, "gold_" + _f):
             if _twin in _feat_set:
+                return False, "bundle feature twin"
+        for _dec in _decoded_tf(_f):
+            if _dissent_compact(_dec) in _folded:
                 return False, "bundle feature twin"
     if not _is(bundle.get("feature_set"), FEATURE_SET):
         return False, "bundle is not an MTF feature set"
@@ -894,18 +1031,13 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         entry = horizons.get(h) or horizons.get(str(h))
         if type(entry) is not dict:
             return False, f"bundle lacks horizon {h}"
-        # Nested wrapper / phrase dissent beside the exact
-        # horizon entry (round12) is a second statement.
-        for _k, _v in entry.items():
-            if type(_k) is str and _k not in (
-                    "models", "base_rates", "labelled_bars",
-                    "spec", "calibrators", "definition") and (
-                    "".join(c for c in _k.lower() if c.isalnum())
-                    in ("detail", "meta", "geometry", "execution",
-                        "goingdown", "goingup", "shortside",
-                        "atodds", "innameonly")
-                    and isinstance(_v, (dict, bool, int, float))):
-                return False, f"bundle horizon {h} dissent"
+        # Nested wrapper / phrase / homoglyph / encoded /
+        # value dissent beside the exact horizon entry
+        # (round12/13) is a second statement.
+        if _entry_dissent(entry, (
+                "models", "base_rates", "labelled_bars",
+                "spec", "calibrators", "definition")):
+            return False, f"bundle horizon {h} dissent"
         mh = entry.get("models")
         if type(mh) is not dict or not _models_ok(mh.get("up")) \
                 or not _models_ok(mh.get("dn")):
@@ -1275,6 +1407,9 @@ def score_last_row(frames: dict, bundle: dict,
     # Structural guard only: full bundle validation is the
     # loader's job (_validate_bundle at load); scoring must
     # still answer (None, reason) on junk, never crash.
+    _prob_array, _class_labels = prob_array, class_labels
+    _proba_ok, _unit_snap, _scalar_snap = proba_ok, _unit, _scalar
+    _rank_snap = _rank_from_quantiles
     feats = bundle.get("features") if type(bundle) is dict \
         else None
     if type(bundle) is not dict \
@@ -1318,9 +1453,27 @@ def score_last_row(frames: dict, bundle: dict,
                     isinstance(qentry[d], (list, tuple))
                     and any(not _exact_scalar(v)
                             for v in qentry[d]))
-                or len(prob_array(qentry[d])) != 101
+                or len(_prob_array(qentry[d])) != 101
                 for d in ("up", "dn")):
             return None, f"bundle invalid: horizon {h} quantiles"
+    # Dissent beside the exact bundle facts (round13):
+    # homoglyph model/quantile twins and feature twins score
+    # nothing, exactly as _validate_bundle refuses them.
+    _folded_feats = [_dissent_compact(_f) for _f in feats]
+    if len(set(_folded_feats)) != len(_folded_feats):
+        return None, "bundle invalid: feature twin"
+    for _h, _key in horizon_keys.items():
+        _entry = bundle["horizons"][_key]
+        if _entry_dissent(_entry, ("models", "base_rates",
+                                   "labelled_bars", "spec",
+                                   "calibrators", "definition")) \
+                or _entry_dissent(_entry.get("models")
+                                  if type(_entry) is dict
+                                  else None, ("up", "dn")):
+            return None, f"bundle invalid: horizon {_h} dissent"
+        _q = bundle["ref_quantiles"].get(quantile_keys.get(_h))
+        if _entry_dissent(_q, ("up", "dn")):
+            return None, f"bundle invalid: horizon {_h} dissent"
     try:
         if type(frames) is not dict:
             return None, "frames invalid: not a dict"
@@ -1342,7 +1495,7 @@ def score_last_row(frames: dict, bundle: dict,
         # (~1.08) scored ranks under an XAUUSD bundle. Gold
         # has not traded under $100 in the modern era; a
         # sub-$100 close is another instrument (round6).
-        if close_v < 100.0:
+        if not 100.0 <= close_v <= 20000.0:
             return None, "last H1 close is not gold scale"
         if {"open", "high", "low"} <= set(h1.columns):
             _arr, _sound = frame_arrays(h1)
@@ -1430,7 +1583,7 @@ def score_last_row(frames: dict, bundle: dict,
             # Snapshot members+classes before callbacks
             # (round10 TOCTOU, as calibrated_probs).
             _members = [
-                (m, class_labels(getattr(m, "classes_", [0, 1])))
+                (m, _class_labels(getattr(m, "classes_", [0, 1])))
                 for m in entry["models"][dname]]
             for m, classes in _members:
                 if id(m) in seen_models:
@@ -1459,13 +1612,13 @@ def score_last_row(frames: dict, bundle: dict,
                     # Multi-row answer for a one-row input: fail
                     # loudly (scalar-guard contract), never pick
                     # an element or silently drop the model.
-                    _scalar(proba[:, classes.index(1)],
+                    _scalar_snap(proba[:, classes.index(1)],
                             field=f"per-model probability "
                                   f"(horizon {h}, {dname})")
-                if proba.shape[0] != 1 or not proba_ok(
+                if proba.shape[0] != 1 or not _proba_ok(
                         proba, classes):
                     continue
-                v = _unit(_scalar(
+                v = _unit_snap(_scalar_snap(
                     proba[:, classes.index(1)],
                     field=f"per-model probability "
                           f"(horizon {h}, {dname})"))
@@ -1481,7 +1634,7 @@ def score_last_row(frames: dict, bundle: dict,
             # F1: keep the per-model spread the mean hides — the
             # outlook's disagreement measure reads it.
             model_probs[h][dname] = ps
-            rank = _rank_from_quantiles(p, qentry[dname])
+            rank = _rank_snap(p, qentry[dname])
             if not np.isfinite(rank):
                 return None, (f"invalid reference quantiles at "
                               f"horizon {h} {dname}")
@@ -1569,7 +1722,8 @@ def bundle_accrual(bundle_path: str | Path, h1,
     if idx.tz is not None and through.tzinfo is None:
         through = through.tz_localize("UTC")
     elif idx.tz is None and through.tzinfo is not None:
-        through = through.tz_localize(None)
+        # Convert by offset, never strip it (round13).
+        through = through.tz_convert("UTC").tz_localize(None)
     # trained_through is a CLOSE stamp: the next bar's open
     # equals it and is genuinely new — count >=, not >.
     new_bars = int((idx >= through).sum())

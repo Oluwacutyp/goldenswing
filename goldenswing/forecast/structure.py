@@ -62,6 +62,34 @@ SWING_RANGE_COLS = ("swing_range_pos_120", "swing_range_pos_240",
                     "swing_range_pos_480")
 
 
+
+def _fold_compact(key) -> str:
+    """Confusable/accent-folded compact (round13, local)."""
+    import unicodedata as _ud
+    if type(key) is not str:
+        return ""
+    _map = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
+            "\u0440": "p", "\u0441": "c", "\u0443": "y",
+            "\u0445": "x", "\u0456": "i", "\u04bb": "h",
+            "\u03bf": "o", "\u03c5": "u", "\u057d": "u",
+            "\u028a": "u"}
+    norm = _ud.normalize("NFKC", key)
+    norm = "".join(_map.get(c, _map.get(c.lower(), c))
+                   for c in norm)
+    norm = _ud.normalize("NFKD", norm)
+    return "".join(c for c in norm.lower()
+                   if c.isalnum() and not _ud.combining(c))
+
+
+def _names_ok(feature_names, cols) -> bool:
+    """No homoglyph/encoded twin of a read column beside the
+    exact columns (round13): one read stated twice."""
+    folded = [_fold_compact(n) for n in feature_names]
+    if len(set(folded)) != len(folded):
+        return False
+    return all(n in feature_names for n in cols)
+
+
 def _exact_indices(indices, count=None):
     # Generator indices materialize once (round12); a set
     # states no column order and stays refused.
@@ -159,6 +187,10 @@ class StructureScore:
 
         direction, indices = _score_state(self)
         arr = _matrix(X)
+        if _score_state(self) != (direction, indices):
+            # Descriptor flipping direction/indices after the
+            # validated read (round13) states no score.
+            raise ValueError("structure state flipped")
         if arr.ndim != 2 or max(indices) >= arr.shape[1]:
             raise ValueError("feature matrix lacks structure cols")
         Xv = arr[:, indices].astype(float)
@@ -195,12 +227,13 @@ def structure_member(direction: str, feature_names):
             or not all(type(n) is str for n in feature_names) \
             or len(set(feature_names)) != len(feature_names):
         return None
-    if not all(n in feature_names for n in SWING_RANGE_COLS):
+    _cols = tuple(SWING_RANGE_COLS)
+    if not _names_ok(feature_names, _cols):
         # A partial swing block (only the 120 column) is a
         # different read than the 3-column member the ensemble
         # was built with — absent, like chop_member (round7).
         return None
-    idx = [feature_names.index(n) for n in SWING_RANGE_COLS]
+    idx = [feature_names.index(n) for n in _cols]
     return StructureScore(direction, idx)
 
 
@@ -244,6 +277,8 @@ class ChopScore:
     def predict_proba(self, X):
         direction, indices = _score_state(self, count=2)
         arr = _matrix(X)
+        if _score_state(self, count=2) != (direction, indices):
+            raise ValueError("chop state flipped")
         if arr.ndim != 2 or max(indices) >= arr.shape[1]:
             raise ValueError("feature matrix lacks chop cols")
         short = arr[:, indices[0]].astype(float)
@@ -281,9 +316,10 @@ def chop_member(direction: str, feature_names):
             or not all(type(n) is str for n in feature_names) \
             or len(set(feature_names)) != len(feature_names):
         return None
-    if not all(n in feature_names for n in CHOP_COLS):
+    _cols = tuple(CHOP_COLS)
+    if not _names_ok(feature_names, _cols):
         return None
-    idx = [feature_names.index(n) for n in CHOP_COLS]
+    idx = [feature_names.index(n) for n in _cols]
     return ChopScore(direction, idx)
 
 
@@ -372,7 +408,7 @@ def build_structure_features(h1: pd.DataFrame, *, as_of=None
         # median/tail stayed gold while swing windows read
         # another instrument's range.
         raise ValueError("H1 frame carries a foreign splice")
-    if not np.isfinite(_med) or _med < 100.0:
+    if not np.isfinite(_med) or not 100.0 <= _med <= 20000.0:
         # Foreign-scale (EURUSD) frame: ratio features are
         # scale-invariant, so it minted gold structure context
         # indistinguishable from the real read (round9).

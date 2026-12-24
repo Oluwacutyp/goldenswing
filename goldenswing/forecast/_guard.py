@@ -189,6 +189,238 @@ def stored_list(value: Any) -> list | None:
     return None
 
 
+# ------------------------------------------------- dressed text (round13)
+# Homoglyph/confusable/invisible-tag/bidi twins and encoded
+# statements (rot13/atbash/base64/base32/hex/quoted-printable/
+# reversed) beside exact passing fields are the same second
+# statement in a second alphabet.  One shared seam folds and
+# decodes them; every gate/calibration/validation check reads
+# through it so the dress cannot mint what the plain text
+# could not.
+_CONFUSABLE = str.maketrans({
+    "а": "a", "е": "e", "ё": "e", "о": "o", "і": "i",
+    "р": "p", "с": "c", "х": "x", "у": "y", "ј": "j",
+    "ѕ": "s", "һ": "h", "ԁ": "d", "к": "k", "м": "m",
+    "н": "h", "т": "t", "в": "b", "А": "A", "В": "B",
+    "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O",
+    "Р": "P", "С": "C", "Т": "T", "Х": "X", "І": "I",
+    "α": "a", "ε": "e", "η": "n", "ι": "i", "κ": "k",
+    "ν": "v", "ο": "o", "ρ": "p", "σ": "s", "ς": "s",
+    "τ": "t", "υ": "u", "χ": "x", "ı": "i", "ℓ": "l",
+    "ſ": "s", "ɑ": "a", "օ": "o", "ո": "n", "ա": "a",
+    "ե": "e", "դ": "d", "ս": "u", "ր": "r", "կ": "k",
+    "մ": "m", "հ": "h", "տ": "t", "խ": "x", "յ": "y",
+    "Ꭺ": "A", "Ꭼ": "E", "Ꭲ": "I", "Ꮎ": "O", "Ꮯ": "C",
+    "ᐊ": "a", "ᐁ": "e", "ᐃ": "i", "ᐅ": "o", "ᑎ": "n",
+    "ʋ": "v", "ɡ": "g", "ŋ": "n", "ø": "o", "đ": "d",
+    "ł": "l", "ə": "e", "ɵ": "o", "ʉ": "u", "ˣ": "x",
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+})
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+# Vocabulary a dressed token may be substituting for: verdict,
+# credential and metric words.  A token decoding to one of
+# these is replaced by it, so mixed dress ("cnffjbeq is x",
+# a base64 "password" beside a plain "is") reads whole.
+_DRESS_VOCAB = frozenset({
+    "fail", "failed", "failure", "fails", "blocked", "live",
+    "trade", "uncalibrated", "calibrated", "shadow", "gate",
+    "verdict", "pass", "passed", "password", "passwd", "pwd",
+    "secret", "token", "credential", "credentials", "private",
+    "access", "api", "key", "is", "phrase", "code", "pin",
+    "otp", "cvv", "cvc", "iban", "mnemonic", "passcode",
+    "account", "card", "number", "recovery", "seed", "backup",
+    "within", "outside", "band", "approved", "ready",
+    "production", "down", "up", "direction", "state", "auc",
+    "ece", "not", "do", "only", "allowed", "go", "auth",
+    "cookie", "bearer", "session", "hit", "rate", "refused",
+})
+
+
+def fold_text(text: str) -> str:
+    return _fold_text_cached(text)
+
+
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=8192)
+def _fold_text_cached(text: str) -> str:
+    """Confusable-folded text: tag characters state their
+    ASCII letter invisibly, bidi/format/variation chars state
+    nothing, accents and homoglyph alphabets fold to the
+    Latin letter they dress as."""
+    import unicodedata as _ud
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 0xE0020 <= code <= 0xE007E:
+            out.append(chr(code - 0xE0000))
+        elif code == 0xE0001 or 0x202A <= code <= 0x202E \
+                or 0x2066 <= code <= 0x2069 \
+                or _ud.category(ch) in ("Cf", "Mn", "Me") \
+                and code > 0x300:
+            continue
+        else:
+            out.append(ch)
+    folded = _ud.normalize("NFKC", "".join(out))
+    folded = _ud.normalize("NFKD", folded)
+    folded = "".join(
+        ch for ch in folded
+        if _ud.category(ch) not in ("Mn", "Me"))
+    return folded.translate(_CONFUSABLE)
+
+
+def _qp_decode(text: str) -> str:
+    import re as _re
+    if "=" not in text:
+        return text
+    raw = _re.sub(
+        r"=([0-9A-Fa-f]{2})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    return raw.replace("=\n", "").replace("=\r\n", "")
+
+
+def _decoded_token(token: str) -> list:
+    """Canonical encoded readings of one token (base64 /
+    base32 / hex / quoted-printable), printable text only.
+    Canonical re-encoding keeps honest identifiers from
+    decoding into accidental statements."""
+    import base64 as _b64
+    import re as _re
+    out = []
+    if len(token) >= 4 and _re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", token) \
+            and len(token.rstrip("=")) % 4 != 1:
+        try:
+            raw = _b64.b64decode(
+                token + "=" * (-len(token) % 4),
+                altchars=b"-_", validate=False)
+            plain = raw.decode("ascii")
+            canon = _b64.b64encode(raw).decode().rstrip("=")
+            if plain.isprintable() and canon == token.rstrip("=") \
+                    .replace("-", "+").replace("_", "/"):
+                out.append(plain)
+        except Exception:  # noqa: BLE001,S110 — not encoded
+            pass
+    if len(token) >= 8 and _re.fullmatch(r"[A-Z2-7=]+", token):
+        try:
+            raw = _b64.b32decode(
+                token + "=" * (-len(token) % 8))
+            plain = raw.decode("ascii")
+            if plain.isprintable() and _b64.b32encode(
+                    raw).decode().rstrip("=") \
+                    == token.rstrip("="):
+                out.append(plain)
+        except Exception:  # noqa: BLE001,S110 — not encoded
+            pass
+    if len(token) >= 6 and len(token) % 2 == 0 \
+            and _re.fullmatch(r"[0-9a-fA-F]+", token):
+        try:
+            plain = bytes.fromhex(token).decode("ascii")
+            if plain.isprintable():
+                out.append(plain)
+        except Exception:  # noqa: BLE001,S110 — not encoded
+            pass
+    if "=" in token:
+        plain = _qp_decode(token)
+        if plain != token and plain.isprintable():
+            out.append(plain)
+    return out
+
+
+def text_variants(text: str):
+    return _text_variants_cached(text)
+
+
+@_lru_cache(maxsize=8192)
+def _text_variants_cached(text: str):
+    """Every plain-text reading of a dressed statement:
+    folded, rot13, atbash, reversed, quoted-printable,
+    percent/HTML-decoded, single-letter-spaced compacted,
+    encoded tokens decoded, and mixed dress where only the
+    vocabulary token is encoded.  Bounded: a statement past
+    the cap is read at the cap, never allocated whole."""
+    import html as _html
+    import re as _re
+    from urllib.parse import unquote as _unquote
+    if type(text) is not str or not text:
+        return frozenset()
+    text = text[:4096]
+    variants = {text}
+    frontier = {text}
+    for _ in range(2):
+        decoded = set()
+        for item in frontier:
+            decoded.add(fold_text(item))
+            decoded.add(item.translate(_ROT13))
+            decoded.add(item.translate(_ATBASH))
+            decoded.add(item[::-1])
+            decoded.add(_qp_decode(item))
+            decoded.add(_unquote(item))
+            decoded.add(_html.unescape(item))
+            # "F A I L" / "p.a.s.s.w.o.r.d is x": single
+            # letters separated by dress are one word.
+            decoded.add(_re.sub(
+                r"(?<!\w)(?:\w[ .\-_]){2,}\w(?!\w)",
+                lambda m: _re.sub(r"[ .\-_]", "", m.group(0)),
+                item))
+            # Encoded tokens inside a plain sentence, and
+            # mixed dress: replace a token by its decoded
+            # reading when that reading is vocabulary or a
+            # multi-word statement.
+            def _swap(match, _item=item):
+                token = match.group(0)
+                readings = ([] if token.isalpha()
+                            and token.islower() else
+                            _decoded_token(token)) + [
+                    token.translate(_ROT13),
+                    token.translate(_ATBASH), token[::-1],
+                    fold_text(token)]
+                for plain in readings:
+                    if plain.lower() in _DRESS_VOCAB or (
+                            " " in plain and plain.isprintable()
+                            and any(w in _DRESS_VOCAB for w in
+                                    _re.split(
+                                        r"[^A-Za-z]+",
+                                        plain.lower()))):
+                        return plain
+                return token
+            decoded.add(_re.sub(
+                r"[A-Za-z0-9+/=_-]{2,}", _swap, item))
+            for token in _re.findall(
+                    r"[A-Za-z0-9+/=_-]{4,}", item):
+                if not (token.isalpha() and token.islower()):
+                    decoded.update(_decoded_token(token))
+        frontier = {d for d in decoded
+                    if d and d not in variants and len(d) <= 4096}
+        variants |= frontier
+        if not frontier or len(variants) > 96:
+            break
+    return frozenset(variants)
+
+
+def tz_ok(tz) -> bool:
+    """A real timezone, not a flipping tzinfo claim: an
+    evil tzinfo stated one offset to the guard and another
+    to the window read (round13).  Stdlib/zoneinfo/dateutil/
+    pytz/pandas zones are the honest shapes."""
+    if tz is None:
+        return True
+    module = type(tz).__module__
+    return module in ("datetime", "zoneinfo") or module.startswith(
+        ("dateutil", "pytz", "pandas"))
+
+
+
 def metric_norm(key, _depth=0) -> str | None:
     """A key's metric identity with every respelling stripped
     (round7): NFKC, casefold, then alphanumerics only — tab/
@@ -197,7 +429,6 @@ def metric_norm(key, _depth=0) -> str | None:
     all normalize to ``aucup``.  Round6's normalization
     (Cf-strip, hyphen/space to underscore) let those siblings
     sit beside the stated measurement, never read."""
-    import unicodedata as _ud
     if isinstance(key, (bytes, bytearray)):
         key = bytes(key).decode("utf-8", errors="replace")
     elif isinstance(key, tuple):
@@ -212,7 +443,9 @@ def metric_norm(key, _depth=0) -> str | None:
     plain = stored_str(key)
     if plain is None:
         return None
-    norm = _ud.normalize("NFKC", plain).casefold()
+    # Confusable fold first (round13): éce / áuc_dn / a tag-
+    # or bidi-dressed twin is the metric it dresses as.
+    norm = fold_text(plain).casefold()
     return "".join(ch for ch in norm if ch.isalnum())
 
 
@@ -292,16 +525,40 @@ def fin(value: Any) -> float | None:
     return out if math.isfinite(out) else None
 
 
+def _exact_float(value: Any, out: float) -> float:
+    """Float on the exact value's side of itself (round13):
+    a Decimal/Fraction a hair under a threshold rounded UP
+    to it in float64 and minted the pass/band above it.
+    One ulp toward the exact value keeps every threshold
+    comparison honest; exact values are untouched."""
+    if type(value) in (Decimal, Fraction):
+        try:
+            exact = Fraction(value)
+        except Exception:  # noqa: BLE001 — fin already judged
+            return out
+        if exact > Fraction(out):
+            return math.nextafter(out, math.inf)
+        if exact < Fraction(out):
+            return math.nextafter(out, -math.inf)
+    return out
+
+
 def unit(value: Any) -> float | None:
     """A probability/rate in [0, 1], else absent."""
     v = fin(value)
-    return v if v is not None and 0.0 <= v <= 1.0 else None
+    if v is None:
+        return None
+    v = _exact_float(value, v)
+    return v if 0.0 <= v <= 1.0 else None
 
 
 def rank100(value: Any) -> float | None:
     """A percentile rank in [0, 100], else absent."""
     v = fin(value)
-    return v if v is not None and 0.0 <= v <= 100.0 else None
+    if v is None:
+        return None
+    v = _exact_float(value, v)
+    return v if 0.0 <= v <= 100.0 else None
 
 
 def pos_int(value: Any) -> int | None:
@@ -348,7 +605,7 @@ def _object_floats(raw: np.ndarray) -> np.ndarray:
     for i, v in enumerate(flat):
         fv = fin(v)
         if fv is not None:
-            out[i] = fv
+            out[i] = _exact_float(v, fv)
     return out.reshape(raw.shape)
 
 
@@ -668,6 +925,9 @@ def stamps_sane(trained_through, trained_at) -> str | None:
             # A datetime/Timestamp subclass with a flipping
             # tzinfo is a claim, not a stamp (round7).
             return f"{key} is not a timestamp"
+        if plain is None and not tz_ok(
+                getattr(value, "tzinfo", None)):
+            return f"{key} is not a timestamp"
         try:
             stamp = _pd.Timestamp(
                 plain if plain is not None else value)
@@ -774,12 +1034,19 @@ def atomic_write_text(path, text, *, refuse_parent_symlink=False):
 def snapshot_modules(names):
     """Shallow snapshot of module globals + mutable vocab
     containers (round12): an external callback (fit_predict /
-    predict_proba) that clears or rebinds a module vocabulary
-    mid-call must not change the verdict stated after it.
-    Containers copy one level; tuples of dicts copy their
-    dicts; objects with a stored __dict__ (the GateSet) copy
-    it.  Restore puts the exact pre-call state back."""
+    predict_proba / model.fit) that clears or rebinds a module
+    vocabulary mid-call must not change the verdict stated
+    after it.  Containers copy one level; tuples of dicts copy
+    their dicts; objects with a stored __dict__ (the GateSet)
+    copy it.  Round13: function __defaults__/__kwdefaults__
+    and class dictionaries defined in the module copy too —
+    a callback rebinding evaluate_gates.__kwdefaults__ to
+    passing measurements, GateSet.__post_init__ to a no-op,
+    or CalibrationBook.add to a constant minted live / loose
+    gates / folded counts after it returned.  Restore puts
+    the exact pre-call state back."""
     import sys as _sys
+    import types as _types
 
     def _copy(value):
         if type(value) is dict:
@@ -800,10 +1067,25 @@ def snapshot_modules(names):
         state = {}
         for key, value in vars(mod).items():
             state[key] = _copy(value)
-            stored = getattr(value, "__dict__", None)
-            if type(stored) is dict and not isinstance(
-                    value, type):
-                state[key] = (value, dict(stored))
+            # Function/class identity first (round13): a
+            # function's __dict__ is a plain dict, so the
+            # object branch swallowed its defaults snapshot.
+            if isinstance(value, _types.FunctionType) \
+                    and value.__module__ == name:
+                state[key] = (
+                    "fn", value, _copy(value.__defaults__),
+                    _copy(value.__kwdefaults__))
+            elif isinstance(value, type) \
+                    and value.__module__ == name:
+                state[key] = (
+                    "cls", value,
+                    {k: _copy(v) for k, v in
+                     vars(value).items()})
+            else:
+                stored = getattr(value, "__dict__", None)
+                if type(stored) is dict and not isinstance(
+                        value, type):
+                    state[key] = ("obj", value, dict(stored))
         snap[name] = state
     return snap
 
@@ -815,21 +1097,45 @@ def restore_modules(snap) -> None:
         if mod is None:
             continue
         restored = {}
+        deferred = []
         for key, value in state.items():
-            if type(value) is tuple and len(value) == 2 \
-                    and type(value[1]) is dict \
-                    and not isinstance(value[0], type) \
-                    and hasattr(value[0], "__dict__"):
-                obj, stored = value
-                try:
-                    object.__getattribute__(
-                        obj, "__dict__").clear()
-                    object.__getattribute__(
-                        obj, "__dict__").update(stored)
-                except Exception:  # noqa: BLE001,S110 — best effort
-                    pass
-                restored[key] = obj
+            if type(value) is tuple and value and value[0] in (
+                    "obj", "fn", "cls"):
+                restored[key] = value[1]
+                deferred.append(value)
             else:
                 restored[key] = value
         vars(mod).clear()
         vars(mod).update(restored)
+        for entry in deferred:
+            try:
+                if entry[0] == "obj":
+                    _tag, obj, stored = entry
+                    live = object.__getattribute__(
+                        obj, "__dict__")
+                    live.clear()
+                    live.update(stored)
+                elif entry[0] == "fn":
+                    _tag, fn, defaults, kwdefaults = entry
+                    fn.__defaults__ = defaults
+                    fn.__kwdefaults__ = kwdefaults
+                else:
+                    _tag, cls, stored = entry
+                    live = vars(cls)
+                    for attr in list(live):
+                        if attr not in stored and attr not in (
+                                "__dict__", "__weakref__"):
+                            try:
+                                delattr(cls, attr)
+                            except Exception:  # noqa: BLE001,S110
+                                pass
+                    for attr, val in stored.items():
+                        if attr in ("__dict__", "__weakref__"):
+                            continue
+                        if live.get(attr) is not val:
+                            try:
+                                setattr(cls, attr, val)
+                            except Exception:  # noqa: BLE001,S110
+                                pass
+            except Exception:  # noqa: BLE001,S110 — best effort
+                pass

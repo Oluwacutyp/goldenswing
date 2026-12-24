@@ -196,7 +196,134 @@ _PHRASE_DISSENT = {
     "innameonly", "downside", "upside", "upward", "downward",
     "upwards", "downwards", "longs", "shorts", "bulls", "bears",
     "downs", "ups", "returns", "returnpct", "ydown", "yup2",
-    "largedown", "largeup2", "directiondown", "directionup"}
+    "largedown", "largeup2", "directiondown", "directionup",
+    "fall", "falls", "falling", "rise", "rises", "rising",
+    "sell", "buy", "crash", "rally", "plunge", "surge",
+    "bearishside", "bullishside"}
+
+
+
+#: Confusable fold (round13): Cyrillic/Greek/Armenian/Cherokee/
+#: Canadian/IPA lookalikes of Latin letters. NFKC already folds
+#: fullwidth/math/circled/small-caps; accents fold via NFKD.
+#: A homoglyph twin ("d\u043ewn", "\u00f9p", "\u057dp") stated
+#: dissent the compact read never saw.
+_CONFUSABLES = {}
+for _lat, _looks in (
+        ("a", "\u0430\u03b1\u0251\u0561\u13aa\u140a\u00e0\u00e1\u00e2\u00e4\u00e3\u00e5\u0101"),
+        ("b", "\u0432\u03b2\u13cf\u142f\u0253\u00fe"),
+        ("c", "\u0441\u03f2\u03c2\u13df\u1545\u00e7\u0107\u010d"),
+        ("d", "\u0501\u0256\u13e7\u0111\u00f0\u010f"),
+        ("e", "\u0435\u0454\u03b5\u0565\u13ac\u1401\u0259\u00e8\u00e9\u00ea\u00eb\u0113"),
+        ("f", "\u0192\u0444"),
+        ("g", "\u0261\u0563\u13c0\u011f"),
+        ("h", "\u04bb\u03b7\u043d\u0570\u13bb\u02b0\u0125\u1e23\u0127"),
+        ("i", "\u0456\u0457\u03b9\u0131\u056b\u13a5\u1403\u026a\u00ec\u00ed\u00ee\u00ef\u012b"),
+        ("j", "\u0458\u029d\u0135"),
+        ("k", "\u043a\u03ba\u056f\u13e6"),
+        ("l", "\u04cf\u056c\u13dd\u026d\u013a\u013e"),
+        ("m", "\u043c\u03bc\u0574\u13b7\u146a\u0271"),
+        ("n", "\u0578\u13c1\u14a3\u0273\u014b\u00f1\u0144"),
+        ("o", "\u043e\u03bf\u0585\u13a4\u1405\u0254\u00f2\u00f3\u00f4\u00f6\u00f5\u014d"),
+        ("p", "\u0440\u03c1\u057a\u13a2\u1438"),
+        ("q", "\u0566\u13b4"),
+        ("r", "\u0433\u027e\u0280\u0580\u13d2"),
+        ("s", "\u0455\u057d\u13da\u14a2\u0282\u015b\u0161"),
+        ("t", "\u0442\u03c4\u057f\u13d6\u146a\u0288\u0165"),
+        ("u", "\u03c5\u057d\u028a\u13ec\u1404\u00f9\u00fa\u00fb\u00fc\u016b"),
+        ("v", "\u03bd\u0475\u057e\u13c9\u142f\u028b"),
+        ("w", "\u0461\u03c9\u13d4\u140d"),
+        ("x", "\u0445\u03c7\u056d\u13ad"),
+        ("y", "\u0443\u03b3\u0575\u13a9\u1420\u028f\u00fd\u00ff"),
+        ("z", "\u0290\u0566\u13c3\u017a\u017e"),
+        ("0", "\u13ce\u24ea"), ("1", "\u13f3\u2460"),
+        ("2", "\u13c8"), ("3", "\u13e3"), ("4", "\u13ce"),
+        ("5", "\u13f4"), ("6", "\u13ee"), ("7", "\u13f5"),
+        ("8", "\u13f1"), ("9", "\u13ed")):
+    for _ch in _looks:
+        _CONFUSABLES.setdefault(_ch, _lat)
+        _CONFUSABLES.setdefault(_ch.upper(), _lat.upper())
+
+
+def _fold_text(text: str) -> str:
+    """NFKC + small-caps + confusable + accent fold, invisible
+    (tag/bidi/ZWSP/format) chars dropped. Identity on ASCII."""
+    if text.isascii():
+        return text
+    norm = unicodedata.normalize("NFKC", text)
+    if "_SMALLCAPS" in globals():
+        norm = norm.translate(_SMALLCAPS)
+    norm = "".join(_CONFUSABLES.get(c, c) for c in norm)
+    norm = unicodedata.normalize("NFKD", norm)
+    return "".join(
+        c for c in norm
+        if not unicodedata.combining(c)
+        and not unicodedata.category(c).startswith("C"))
+
+
+def _decoded_forms(text: str) -> list[str]:
+    """Plain readings of an encoded token (round13): reversed,
+    rot13, atbash, base64/base32, hex, quoted-printable,
+    percent and literal unicode-escape dress. Bounded; only
+    printable-ASCII decodings count."""
+    import base64 as _b64
+    import codecs as _codecs
+    import quopri as _qp
+    import urllib.parse as _url
+    raw = text.strip()
+    if not raw or len(raw) > 512:
+        return []
+    out: list[str] = []
+
+    def _add(v):
+        if isinstance(v, bytes):
+            try:
+                v = v.decode("ascii")
+            except UnicodeDecodeError:
+                return
+        if type(v) is str and v and v != raw and all(
+                32 <= ord(c) < 127 for c in v) and v not in out:
+            out.append(v)
+
+    _add(raw[::-1])
+    try:
+        _add(_codecs.decode(raw, "rot_13"))
+    except Exception:  # noqa: BLE001,S110
+        pass
+    _add("".join(
+        chr(219 - ord(c)) if "a" <= c <= "z" else
+        chr(155 - ord(c)) if "A" <= c <= "Z" else c
+        for c in raw))
+    compact = "".join(c for c in raw if not c.isspace())
+    if len(compact) >= 4 and len(compact) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in compact):
+        try:
+            _add(bytes.fromhex(compact))
+        except ValueError:
+            pass
+    for _fn, _pad in ((_b64.b64decode, "="), (_b64.b32decode, "=")):
+        try:
+            _s = compact.rstrip("=")
+            if _fn is _b64.b32decode:
+                _add(_fn(_s + _pad * (-len(_s) % 8)))
+            else:
+                _add(_fn(_s + _pad * (-len(_s) % 4),
+                         validate=False))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    if "=" in raw:
+        try:
+            _add(_qp.decodestring(raw.encode("ascii", "ignore")))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    if "%" in raw:
+        _add(_url.unquote(raw))
+    if "\\u" in raw or "\\x" in raw:
+        try:
+            _add(_codecs.decode(raw, "unicode_escape"))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    return out
 
 
 #: perf22c: ASCII compact is one translate (NFKC and the
@@ -219,13 +346,39 @@ def _compact_key(key: Any) -> str:
     if key.isascii():
         out = key.translate(_COMPACT_ASCII)
     else:
-        norm = unicodedata.normalize("NFKC", key).translate(
-            _SMALLCAPS) if "_SMALLCAPS" in globals() else key
-        out = "".join(c for c in norm.lower() if c.isalnum())
+        out = "".join(c for c in _fold_text(key).lower()
+                      if c.isalnum())
     if len(key) <= 64:
         if len(_COMPACT_CACHE) >= 4096:
             _COMPACT_CACHE.clear()
         _COMPACT_CACHE[key] = out
+    return out
+
+
+
+#: Ambiguous lookalikes read as either letter (round13):
+#: Armenian \u057d is s- or u-shaped, Cherokee \u13c9 v- or
+#: u-shaped; dissent stated in either reading is dissent.
+_AMBIGUOUS = {"\u057d": "su", "\u13c9": "vu",
+              "\u0585": "ou", "\u0578": "nu",
+              "\u0254": "co", "\u03c5": "uy"}
+
+
+def _compact_variants(key: Any) -> set[str]:
+    base = _compact_key(key)
+    out = {base}
+    if type(key) is str and not key.isascii():
+        # Re-fold with each ambiguous char's other reading.
+        for ch, letters in _AMBIGUOUS.items():
+            if ch in key:
+                for letter in letters:
+                    alt = "".join(
+                        letter if c == ch else
+                        _CONFUSABLES.get(c, c)
+                        for c in unicodedata.normalize(
+                            "NFKC", key))
+                    out.add("".join(
+                        c for c in alt.lower() if c.isalnum()))
     return out
 
 
@@ -253,6 +406,49 @@ def _known_frozen(known: Any):
     return None
 
 
+_VALUE_DISSENT = {
+    "up", "dn", "down", "long", "short", "bull", "bear",
+    "bullish", "bearish", "fall", "falling", "rise", "rising",
+    "sell", "buy", "goingdown", "goingup", "shortside",
+    "longside", "atodds", "downside", "upside", "crash",
+    "rally", "plunge", "surge", "neutral", "flat"}
+_VALUE_KEYS = {"note", "verdict", "direction", "signal",
+               "bias", "lean", "call", "view", "stance"}
+
+
+def _value_dissent(value: Any, depth: int = 0) -> bool:
+    """A direction stated as a VALUE beside the canonical
+    facts (round13): {"note": "down"}, {"verdict": "qbja"},
+    {"note": ["down"]} rendered the canonical call alone."""
+    if depth > 3:
+        return False
+    if type(value) is str:
+        for cand in [value, *_decoded_forms(value)]:
+            if _compact_key(cand) in _VALUE_DISSENT:
+                return True
+            if any(v in _VALUE_DISSENT
+                   for v in _compact_variants(cand)):
+                return True
+        return False
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_value_dissent(v, depth + 1)
+                   for v in list(value)[:64])
+    if isinstance(value, dict):
+        return any(_value_dissent(v, depth + 1)
+                   for v in list(value.values())[:64])
+    if value is not None and not isinstance(
+            value, (list, tuple, set, frozenset, dict, str,
+                    int, float, bool)) and depth == 0:
+        # A descriptor/container stating dissent beside list
+        # support: materialize once, bounded.
+        try:
+            items = list(value)[:64]
+        except TypeError:
+            return False
+        return any(_value_dissent(v, depth + 1) for v in items)
+    return False
+
+
 def _dissent_key(key: Any, value: Any = None,
                  known: Any = ()) -> bool:
     """A plain-phrase / affix / currency / plural twin or a
@@ -261,7 +457,9 @@ def _dissent_key(key: Any, value: Any = None,
     usd_up, up2, detail={...} were silently dropped while the
     canonical read rendered. Honest names (session_high,
     pin_bar, token_count, fencing_token, sweep_index,
-    planned_targets) are not dissent."""
+    planned_targets) are not dissent. Round13: homoglyph /
+    encoded twins and direction values in note/verdict fields
+    state the same second read."""
     if type(key) is not str:
         return False
     frozen = _known_frozen(known)
@@ -270,19 +468,38 @@ def _dissent_key(key: Any, value: Any = None,
     compact = _compact_key(key)
     if not compact or compact in _HONEST_COMPACT:
         return False
-    if compact in _WRAPPER_COMPACT and isinstance(value, dict):
-        return True
-    if compact in _PHRASE_DISSENT:
-        return True
-    if _DISSENT_KEY_RE.fullmatch(compact):
-        return True
-    for k in known:
-        kc = _compact_key(k)
-        if kc and compact in (kc + "s", kc + "2", "usd" + kc,
-                              kc + "usd", "xau" + kc,
-                              "gold" + kc, kc + "pct"):
+    if compact in ("direction", "verdict", "signal",
+                   "call", "stance"):
+        return True  # a call stated beside the exact facts
+    variants = _compact_variants(key)
+    known_compacts = {_compact_key(k) for k in known
+                      if type(k) is str}
+    for cand in variants:
+        if cand in _WRAPPER_COMPACT and isinstance(
+                value, (dict, str, list, tuple, set)):
             return True
-    return False
+        if cand in _PHRASE_DISSENT:
+            return True
+        if _DISSENT_KEY_RE.fullmatch(cand):
+            return True
+        if cand in known_compacts:
+            return True  # homoglyph twin of a known field
+        for kc in known_compacts:
+            if kc and cand in (kc + "s", kc + "2", "usd" + kc,
+                               kc + "usd", "xau" + kc,
+                               "gold" + kc, kc + "pct"):
+                return True
+    # Encoded twin: rot13/atbash/base64/hex/QP/reversed key
+    # decoding to a dissent or known-field statement.
+    for decoded in _decoded_forms(key):
+        dc = _compact_key(decoded)
+        if dc in _PHRASE_DISSENT or dc in known_compacts \
+                or _DISSENT_KEY_RE.fullmatch(dc) \
+                or dc in _WRAPPER_COMPACT:
+            return True
+    return _value_dissent(value) or (
+        compact in ("bias", "lean")
+        and type(value) in (int, float) and value != 0)
 
 
 def _has_dissent(mapping: Any, known: Any = ()) -> bool:
@@ -323,6 +540,28 @@ def _canonical_map(mapping: Any) -> dict[int, Any]:
     for h in ambiguous:
         del out[h]
     return out
+
+
+
+def _ambiguous_horizons(mapping: Any) -> set[int]:
+    """Registered horizons stated twice under alias keys
+    (24 and "24" — the duplicate-key JSON shape): two
+    outlooks for one clock, surfaced unavailable, never
+    silently absent (round13)."""
+    snap = stored_dict(mapping) if isinstance(
+        mapping, dict) else None
+    if not snap:
+        return set()
+    seen: set[int] = set()
+    ambiguous: set[int] = set()
+    for key in snap:
+        h = _canon_horizon(key)
+        if h is None or h not in HORIZONS:
+            continue
+        if h in seen:
+            ambiguous.add(h)
+        seen.add(h)
+    return ambiguous
 
 
 _SMALLCAPS = str.maketrans(
@@ -376,7 +615,6 @@ def _respelled_horizons(mapping: Any) -> set[int]:
     fullwidth/Arabic-digit, reversed ("d3", "w1", "day3") and
     week ("1w", "wk") spellings dropped it just as silently."""
     import re as _re
-    import unicodedata as _ud
     snap = stored_dict(mapping) if isinstance(
         mapping, dict) else None
     if not snap:
@@ -385,12 +623,31 @@ def _respelled_horizons(mapping: Any) -> set[int]:
     _arabic = str.maketrans(
         "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
     for key in snap:
-        if _canon_horizon(key) is not None or type(key) is not str:
+        if _canon_horizon(key) is not None:
             continue
-        norm = _ud.normalize("NFKC", key).translate(_SMALLCAPS)
+        if type(key) is not str:
+            # Decimal/Fraction/float clock dress (round13):
+            # Decimal(72) beside canonical clocks dropped the
+            # dissenting horizon exactly as "72h" did.
+            try:
+                _num = float(key) if type(key).__name__ in (
+                    "Decimal", "Fraction", "float") else None
+            except (TypeError, ValueError, OverflowError):
+                _num = None
+            if _num is not None and _num == int(_num) \
+                    and int(_num) in HORIZONS:
+                out.add(int(_num))
+            continue
+        norm = _fold_text(key)
         norm = norm.translate(_arabic)
         if len(norm) > 200:
-            continue  # huge-digit dress: no clock, no crash
+            # Huge dress around a real clock ("0"*5000+"72h",
+            # invisible flood): fold already dropped format
+            # chars; collapse zero runs and re-check the tail.
+            _tail = _re.sub(r"0{10,}", "0", norm)
+            if len(_tail) > 200:
+                continue
+            norm = _tail
         # Plain-phrase clocks (round12): "next three days",
         # "a week out", "half a day", "tomorrow" dropped the
         # dissenting horizon beside canonical clocks.
@@ -482,6 +739,26 @@ def _respelled_horizons(mapping: Any) -> set[int]:
                     if n is not None:
                         h = n * mult
                         break
+        if h not in HORIZONS:
+            # Encoded clock (round13): rot13 "72u", base64
+            # "NzJo", reversed "h27" state the 72h clock.
+            for _dec in _decoded_forms(key):
+                _dc = "".join(c for c in _fold_text(_dec).lower()
+                              if c.isalnum())
+                _m = _re.fullmatch(
+                    r"(\d+)(h|hr|hrs|hour|hours|d|day|days|w|week|weeks)?",
+                    _dc)
+                if _m:
+                    _mult = {"d": 24, "day": 24, "days": 24,
+                             "w": 168, "week": 168,
+                             "weeks": 168}.get(_m.group(2), 1)
+                    if int(_m.group(1)) * _mult in HORIZONS:
+                        h = int(_m.group(1)) * _mult
+                        break
+                _m = _re.fullmatch(r"h(\d+)", _dc)
+                if _m and int(_m.group(1)) in HORIZONS:
+                    h = int(_m.group(1))
+                    break
         if h in HORIZONS:
             out.add(h)
     return out
@@ -501,6 +778,11 @@ def _snapshot_samples(samples: Any) -> list[dict]:
     try:
         items = list(samples)
     except TypeError:
+        return []
+    if len(items) > 50000:
+        # Junk flood (round13): a sample ring is hundreds of
+        # resolutions; 60k junk rows burying 30 honest ones
+        # state no calibrated evidence.
         return []
     out = []
     _seen: dict[int, dict] = {}
@@ -554,6 +836,70 @@ def _clean_text(value, limit=80) -> str:
     # before checking, render the cleaned stored text.
     first = _ud.normalize("NFKC", first).translate(_SMALLCAPS)
     first = first.replace("\u00a0", " ")
+    # Homoglyph dress (round13): "p\u0430ssword is X" /
+    # "t\u0430ke long now" leaked past every keyword pattern.
+    first = _fold_text(first)
+    # Duplicate-key JSON stating two directions (round13):
+    # the second statement is not a note, it is a forgery.
+    if _re.search(r'"(direction|verdict)"\s*:.*"(direction|verdict)"\s*:',
+                  first):
+        return "[redacted]"
+    # Encoded secret/order tails (round13): a token decoding
+    # (base64/rot13/hex/atbash/reversed/QP) to a secret
+    # keyword or carrying "secret" inside it, or an encoded
+    # order phrase, never renders.
+    _tokens = first.split(" ")
+    _decoded_tokens = []
+    for _tok in _tokens:
+        _plain = None
+        _vocab = {"take", "long", "short", "now", "buy",
+                  "sell", "enter", "open", "place", "go"}
+        for _dec in _decoded_forms(_tok.strip(".,;:()[]{}")):
+            if _dec.lower() in _vocab:
+                _plain = _dec.lower()
+                break
+            if _plain is None and _dec.replace(
+                    " ", "").isalpha():
+                _plain = _dec.lower()
+        _decoded_tokens.append(_plain)
+    _joined = " ".join(d or "" for d in _decoded_tokens)
+    _order = _re.search(
+        r"\b(take|buy|sell|go|enter|open|place)\s+"
+        r"(longs?|shorts?|now)\b|\b(longs?|shorts?)\s+now\b",
+        _joined)
+    if _order:
+        _pos = 0
+        for _i, _d in enumerate(_decoded_tokens):
+            if _d and _pos <= _order.start() < _pos + len(_d) + 1:
+                first = " ".join(_tokens[:_i]).rstrip(" \u00b7-")
+                _tokens = first.split(" ") if first else []
+                break
+            _pos += len(_d or "") + 1
+    _secret_words = ("password", "passcode", "secret",
+                     "credential", "credentials", "token",
+                     "apikey", "privatekey", "seedphrase")
+    _out_tokens = []
+    _skip_tail = False
+    for _tok in _tokens:
+        if _skip_tail:
+            continue
+        _bare = _tok.strip(".,;:()[]{}")
+        _hit = False
+        _keyword_only = False
+        for _dec in _decoded_forms(_bare):
+            _dc = "".join(c for c in _dec.lower()
+                          if c.isalnum())
+            if any(w in _dc for w in _secret_words):
+                _hit = True
+                _keyword_only = _dc in _secret_words
+                break
+        if _hit:
+            _out_tokens.append("[redacted]")
+            if _keyword_only:
+                _skip_tail = True
+        else:
+            _out_tokens.append(_tok)
+    first = " ".join(_out_tokens)
     # Honest market phrases survive whole (round12): the
     # secret patterns below read "session high" / "token
     # count" / "fencing token 7" as credential statements.
@@ -605,6 +951,8 @@ def _clean_text(value, limit=80) -> str:
     # are ..." leaked whole beside the keyword forms.
     first = _re.sub(
         r"(?i)\b(secret\s+word|pass\s*phrase|passphrase"
+        r"|passcode|access\s+key|login\s+details?"
+        r"|code\s+to\s+get\s+in|private\s+key\s+is"
         r"|login\s+code|access\s+code|auth\s+code"
         r"|one[\s\-]time\s+code|private\s+phrase"
         r"|recovery\s+phrase|seed\s+words?"
@@ -1089,6 +1437,12 @@ def _clean_stamp(v):
     import re as _re0
     if _re0.fullmatch(r"session_[a-z0-9_]+", v):
         return v
+    for _dec in _decoded_forms(v):
+        _dc = "".join(c for c in _dec.lower() if c.isalnum())
+        if any(w in _dc for w in (
+                "password", "passcode", "secret", "credential",
+                "apikey", "privatekey")):
+            return None
     import re as _re
     if _re.match(r"(?i)(sk-|ghp_|github_pat_|akia|xox[baprs]-"
                  r"|eyj|api[_-]?key|secret|token|password"
@@ -1112,7 +1466,7 @@ def _sanitize_record(value, depth=0):
     if depth > 6:
         return None
     if type(value) is dict:
-        return {k: _sanitize_record(v, depth + 1)
+        return {_clean_text(k, 80): _sanitize_record(v, depth + 1)
                 for k, v in value.items()
                 if type(k) is str}
     if type(value) in (list, tuple):
@@ -1263,9 +1617,9 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
     if close is None or close <= 0:
         out["unavailable_reason"] = "no scored close"
         return out
-    if close < 100.0:
-        # Foreign-scale close (EURUSD ~1.08) with scaled
-        # samples minted a gold outlook (round9; mtf's rule).
+    if close < 100.0 or close > 20000.0:
+        # Foreign-scale close (EURUSD ~1.08, BTC ~97000) with
+        # scaled samples minted a gold outlook (round9/13).
         out["unavailable_reason"] = "close is not gold scale"
         return out
     if atr is not None and atr > 0.25 * close:
@@ -1547,6 +1901,17 @@ def _probabilities(cond_pool: list[dict],
     }
 
 
+def _utc_naive(ts):
+    """One instant in the naive-UTC convention (round13):
+    an offset-dressed stamp converts by its offset, never
+    strips it — stripping admitted future samples/bars."""
+    if ts is None or pd.isna(ts):
+        return ts
+    if ts.tzinfo is not None:
+        return ts.tz_convert("UTC").tz_localize(None)
+    return ts
+
+
 def build_outlook(*, ranks: dict, close: float | None,
                   atr: float | None, samples: list,
                   h1: pd.DataFrame | None,
@@ -1608,10 +1973,7 @@ def build_outlook(*, ranks: dict, close: float | None,
         except Exception:  # noqa: BLE001
             created_ts = None
         if created_ts is not None and not pd.isna(created_ts):
-            a, b = created_ts, cutoff
-            if (a.tzinfo is None) != (b.tzinfo is None):
-                a = a.tz_localize("UTC") if a.tzinfo is None \
-                    else a.tz_localize(None)
+            a, b = _utc_naive(created_ts), _utc_naive(cutoff)
             if a < b:
                 cutoff, cutoff_invalid = None, True
     # ``created`` is the decision instant even when no explicit
@@ -1643,12 +2005,12 @@ def build_outlook(*, ranks: dict, close: float | None,
         if h1 is not None and len(h1) \
                 and isinstance(h1.index, pd.DatetimeIndex):
             idx = h1.index
-            cut = cutoff
-            if idx.tz is not None and cut.tzinfo is None:
-                cut = cut.tz_localize("UTC")
-            elif idx.tz is None and cut.tzinfo is not None:
-                cut = cut.tz_localize(None)
-            eff_h1 = h1[idx <= cut]
+            if idx.tz is not None:
+                cut = cutoff if cutoff.tzinfo is not None \
+                    else cutoff.tz_localize("UTC")
+                eff_h1 = h1[idx <= cut.tz_convert(idx.tz)]
+            else:
+                eff_h1 = h1[idx <= _utc_naive(cutoff)]
         if isinstance(samples, list):
             kept = []
             for s_ in samples:
@@ -1669,11 +2031,7 @@ def build_outlook(*, ranks: dict, close: float | None,
                         bt, hh = None, None
                 if bt is None or pd.isna(bt) or hh is None:
                     continue
-                a, b = bt, cutoff
-                if (a.tzinfo is None) != (b.tzinfo is None):
-                    a = a.tz_localize("UTC") \
-                        if a.tzinfo is None \
-                        else a.tz_localize(None)
+                a, b = _utc_naive(bt), _utc_naive(cutoff)
                 # Resolved by the cutoff only: a sample stamped
                 # AFTER it (future) or still unresolved then is
                 # look-ahead, never conditioning evidence.
@@ -1706,10 +2064,7 @@ def build_outlook(*, ranks: dict, close: float | None,
         if through is None or pd.isna(through):
             trained_horizons = {}  # unproven: may train on future
         else:
-            a, b = through, cutoff
-            if (a.tzinfo is None) != (b.tzinfo is None):
-                a = a.tz_localize("UTC") if a.tzinfo is None \
-                    else a.tz_localize(None)
+            a, b = _utc_naive(through), _utc_naive(cutoff)
             if a > b:
                 trained_horizons = {}  # trained on future bars
     if enforce is not None and data_cutoff in (None, ""):
@@ -1717,7 +2072,15 @@ def build_outlook(*, ranks: dict, close: float | None,
     rank_map = _canonical_map(ranks)
     _respelled = _respelled_horizons(ranks) | _respelled_horizons(
         (trained or {}).get("horizons")
-        if type(trained) is dict else None)
+        if type(trained) is dict else None) \
+        | _ambiguous_horizons(ranks) | _ambiguous_horizons(
+            (trained or {}).get("horizons")
+            if type(trained) is dict else None)
+    if len(ranks) > 256:
+        # Junk flood past any honest rank map (round13):
+        # dissent buried in thousands of keys is not scanned
+        # into agreement — every clock refuses.
+        _respelled |= set(_canonical_map(ranks))
     if not rank_map and not trained_horizons:
         # A lone respelled clock states nothing at all
         # (round6); beside canonical clocks it is a dissent
@@ -1921,7 +2284,12 @@ def horizon_line(tag: str, ho: dict,
     # or its honest absence when only aggregate ranks exist.
     dis = _f(ho.get("disagreement"))
     if dis is not None and 0.0 <= dis <= 1.0:
-        line += f" · disagreement {dis:.2f}"
+        _dis_txt = f"{dis:.2f}"
+        if _dis_txt == "1.00" and dis < 1.0:
+            _dis_txt = "0.99"
+        if _dis_txt == "0.00" and dis > 0.0:
+            _dis_txt = "0.01"
+        line += f" · disagreement {_dis_txt}"
     else:
         line += " · disagreement n/a — aggregate ranks only"
     # D4: an interval entirely below (or above) spot is an
@@ -1989,7 +2357,8 @@ def _headline_contradiction(horizons: dict,
             other_directional += 1
             if _coherent_direction(ho) == opp_out:
                 opp_tags.append(tag_for(key))
-    head_txt = (f"big-move rank {rank:.0f} {head_out} @{tag}")
+    head_txt = (f"big-move rank {_rank_txt(rank)} "
+                f"{head_out} @{tag}")
     if own_dir == opp_out:
         return (f"⚠ headline demoted: {head_txt} fired, but {tag} "
                 f"reads {own_dir} — the crossing is not the lead")
@@ -2168,6 +2537,17 @@ def contradiction_narration(horizons: dict) -> str | None:
     return "split read: " + "; ".join(parts) + "."
 
 
+def _rank_txt(v: float) -> str:
+    """Rank hair (round13): 99.6 printed "100", 0.4 printed
+    "0" — a non-extreme rank never prints as either extreme."""
+    n = round(float(v))
+    if n >= 100 and float(v) < 100.0:
+        n = 99
+    if n <= 0 and float(v) > 0.0:
+        n = 1
+    return f"{n:.0f}"
+
+
 def _ranks_aux_line(ranks: dict) -> str:
     parts = []
     for h in sorted(_canonical_map(ranks)):
@@ -2177,7 +2557,8 @@ def _ranks_aux_line(ranks: dict) -> str:
         up, dn = _rank100(pair.get("up")), _rank100(pair.get("dn"))
         if up is None or dn is None:
             continue
-        parts.append(f"{tag_for(h)} up {up:.0f} / dn {dn:.0f}")
+        parts.append(f"{tag_for(h)} up {_rank_txt(up)} "
+                     f"/ dn {_rank_txt(dn)}")
     return ("ranks (auxiliary): " + " · ".join(parts)
             + " — percentile ranks, not probabilities")
 
@@ -2227,7 +2608,7 @@ def render_card(*, close: float | None, bar_time: Any,
     the footer."""
     lines = ["🔮 FORECAST — not a trade signal, not an order"]
     close_v = _f(close)
-    if close_v is not None and close_v < 100.0:
+    if close_v is not None and not 100.0 <= close_v <= 20000.0:
         close_v = None  # foreign-scale quote is not XAUUSD
     head = f"XAUUSD {close_v:,.1f} @ {_clean_text(bar_time)}" \
         if close_v is not None and close_v > 0 \
@@ -2251,7 +2632,8 @@ def render_card(*, close: float | None, bar_time: Any,
                  f"@{tag_for(head_h)}")
     lines.append(head)
     any_uncalibrated = False
-    for h in sorted(set(cmap) | _respelled_horizons(horizons)):
+    for h in sorted(set(cmap) | _respelled_horizons(horizons)
+                    | _ambiguous_horizons(horizons)):
         if h not in cmap:
             lines.append(
                 f"{tag_for(h)} outlook unavailable — "
@@ -2316,7 +2698,8 @@ def render_status_lines(outlook: dict) -> list[str]:
     horizons = outlook.get("horizons") if type(outlook) is dict \
         else {}
     cmap = _canonical_map(horizons)
-    for h in sorted(set(cmap) | _respelled_horizons(horizons)):
+    for h in sorted(set(cmap) | _respelled_horizons(horizons)
+                    | _ambiguous_horizons(horizons)):
         if h not in cmap:
             lines.append(
                 f"    {tag_for(h)} outlook unavailable — "

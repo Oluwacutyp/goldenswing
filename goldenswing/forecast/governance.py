@@ -35,11 +35,15 @@ import numpy as np
 
 from ._guard import count as _count_exact
 from ._guard import fin as _fin
+from ._guard import fold_text as _fold_text
 from ._guard import metric_norm as _metric_norm
 from ._guard import pos_int as _pos_int
 from ._guard import stored_dict as _stored_dict
 from ._guard import stored_int as _stored_int
 from ._guard import stored_list as _stored_list
+from ._guard import text_variants as _text_variants
+from ._guard import tz_ok as _tz_ok
+from ._guard import unit as _unit_exact
 
 GATE_SET_VERSION = "p5-gates-v1"
 
@@ -133,6 +137,17 @@ class GateSet:
 
 
 GATES = GateSet()
+# Frozen contract identity (round13): a callback rebinding
+# __post_init__/defaults/class fields loosened every GateSet
+# constructed after it; _gates_intact reads these back.
+_GATESET_POST_INIT = GateSet.__post_init__
+_GATESET_INIT_DEFAULTS = GateSet.__init__.__defaults__
+_GATESET_CLASS_FIELDS = {
+    name: GateSet.__dict__[name] for name in (
+        "oos_min_auc", "oos_min_holdout_n", "oos_horizon",
+        "cal_max_ece", "cal_min_n", "friction_max_ratio",
+        "friction_min_n", "stability_chunks",
+        "stability_min_auc", "stability_min_chunk_n")}
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -186,6 +201,22 @@ def _secret_shaped(value) -> bool:
         return False
     if _SECRET_RE.search(value) is not None:
         return True
+    # Dressed/encoded credential statements (round13):
+    # rot13/atbash/base64/base32/hex/quoted-printable/
+    # reversed/spaced/accented/homoglyph dress, and mixed
+    # dress where only the noun is encoded, are the same
+    # statement the plain phrase makes.
+    for variant in _text_variants(value):
+        if _SECRET_RE.search(variant) is not None:
+            return True
+        compact = re.sub(r"[\s\-_]+", "", variant.lower())
+        if re.search(
+                r"(?:password|passphrase|privatekey|"
+                r"accesskey|apikey|clientsecret|recoveryphrase|"
+                r"seedphrase|passcode|mnemonic|cardnumber|"
+                r"accountnumber|onetimecode)"
+                r"(?:is|:|=)\S+", compact):
+            return True
     # Dressed credential nouns (round11): percent/HTML
     # encoding, zero-width format chars inside the noun,
     # leet substitutions, and separator dress
@@ -492,8 +523,9 @@ def _unit_val(value) -> float | None:
     lying comparisons PASSed on 0.10 the same way — every
     gate comparison and measured value uses this plain
     normalization, never the caller's object."""
-    v = _fin(value)
-    return v if v is not None and 0.0 <= v <= 1.0 else None
+    # Exact-side float (round13): a Decimal/Fraction hair
+    # under the floor must not round up to it here either.
+    return _unit_exact(value)
 
 
 def _unit(value) -> bool:
@@ -558,7 +590,15 @@ _LEET = {"0": "o", "1": "il", "2": "z", "3": "e", "4": "a",
          "@": "a", "$": "s"}
 
 
-def _key_candidates(key: str) -> set:
+def _key_candidates(key: str):
+    return _key_candidates_cached(key)
+
+
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=8192)
+def _key_candidates_cached(key: str):
     """Every plain-text reading of a key: itself plus its
     percent/HTML-entity/unicode-escape/base64/hex/rot13
     decodings, homoglyph-folded and metric-normalized.  An
@@ -585,6 +625,27 @@ def _key_candidates(key: str) -> set:
                 r"\\x([0-9a-fA-F]{2})",
                 lambda m: chr(int(m.group(1), 16)), text))
             decoded.add(codecs.decode(text, "rot_13"))
+            # Atbash / quoted-printable / confusable dress
+            # (round13): zfx_wm, =61=75..., áuc_dn are the
+            # auc_dn statement in a second alphabet.
+            decoded.add(text.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz"
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                "zyxwvutsrqponmlkjihgfedcba"
+                "ZYXWVUTSRQPONMLKJIHGFEDCBA")))
+            decoded.add(re.sub(
+                r"=([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1), 16)), text))
+            decoded.add(_fold_text(text))
+            if re.fullmatch(r"[A-Z2-7=]{8,}", text):
+                try:
+                    plain = base64.b32decode(
+                        text + "=" * (-len(text) % 8)
+                    ).decode("ascii")
+                    if plain.isprintable():
+                        decoded.add(plain)
+                except Exception:  # noqa: BLE001,S110
+                    pass
             if re.fullmatch(r"[A-Za-z0-9+/=_-]{4,}", text):
                 try:
                     raw = base64.b64decode(
@@ -614,7 +675,7 @@ def _key_candidates(key: str) -> set:
         norm = _metric_norm(folded)
         if norm:
             out.add(norm)
-    return out
+    return frozenset(out)
 
 
 _TOKEN_SYNONYM = {
@@ -707,6 +768,7 @@ _FROZEN_VOCAB = {
     "_COUNT_NORMS": set(_COUNT_NORMS),
     "_COUNT_KNOWN": set(_COUNT_KNOWN),
     "_LEET": dict(_LEET),
+    "_HOMOGLYPH": dict(_HOMOGLYPH),
 }
 
 
@@ -714,7 +776,13 @@ def _vocab_intact() -> bool:
     return all(globals().get(name) == frozen
                for name, frozen in _FROZEN_VOCAB.items()) \
         and getattr(globals().get("_SECRET_RE"), "pattern", None) \
-        == _SECRET_RE.pattern
+        == _SECRET_RE.pattern \
+        and getattr(globals().get("_DISSENT_RE"), "pattern", None) \
+        == globals().get("_DISSENT_PATTERN") \
+        and globals().get("_VERDICT_KEYS") \
+        == globals().get("_VERDICT_KEYS_FROZEN") \
+        and globals().get("_HONEST_KEYS") \
+        == globals().get("_HONEST_KEYS_FROZEN")
 
 
 # Honest names that must survive beside exact facts
@@ -747,13 +815,45 @@ _DISSENT_RE = re.compile(
     r"gate[- ]failed|verdict[- ]fail|shadow[- ]only)\b")
 
 
+def _dissent_phrase_shaped(value) -> bool:
+    """Dissent phrase in any dress (round13): encoded,
+    spaced, homoglyph or invisible-tag FAIL beside exact
+    PASS facts is the FAIL statement."""
+    return type(value) is str and any(
+        _DISSENT_RE.search(variant) is not None
+        for variant in _text_variants(value))
+
+
 def _dissent_shaped(value) -> bool:
     """A plain-English dissent statement (round12): FAIL /
     blocked / not live spelled out beside exact PASS facts
     is the same second statement as a respelled metric."""
     return type(value) is str and (
-        _DISSENT_RE.search(value) is not None
+        _dissent_phrase_shaped(value)
         or _secret_shaped(value))
+
+
+def _credential_key(key) -> bool:
+    """A credential-shaped field name (round13): api_key /
+    session_cookie / token beside exact facts is a credential
+    statement, however plain its value reads.  Honest
+    bookkeeping (token_count, fencing_token, session_label,
+    pin_bar) is exempt by name."""
+    if type(key) is not str or _honest_key(key):
+        return False
+    folded = _fold_text(key).lower()
+    tokens = [t for t in re.split(r"[^a-z0-9]+", folded) if t]
+    norm = _metric_norm(key) or ""
+    if any(word in norm for word in (
+            "apikey", "password", "passwd", "passphrase",
+            "privatekey", "accesskey", "clientsecret",
+            "credential", "cookie", "bearer", "authorization",
+            "sessiontoken", "sessioncookie", "secret")):
+        return True
+    return bool(
+        {"token", "auth", "pwd", "cookie", "secret"}
+        & set(tokens)) or (
+            "private" in tokens and "key" in tokens)
 
 
 _VERDICT_KEYS = {
@@ -761,40 +861,85 @@ _VERDICT_KEYS = {
     "gatesetversion", "state", "pass", "fail", "live",
     "approved", "withinband",
 }
+_DISSENT_PATTERN = _DISSENT_RE.pattern
+_VERDICT_KEYS_FROZEN = frozenset(_VERDICT_KEYS)
+_HONEST_KEYS_FROZEN = frozenset(_HONEST_KEYS)
 
 
-def _nested_dissent(value, known_norm, depth=0) -> bool:
-    """Dissent hidden in a wrapper dict/list (round12):
+def _nested_dissent(value, known_norm, depth=0,
+                    _phrase_only=False) -> bool:
+    """Dissent hidden in a wrapper (round12/13):
     ``meta={"auc_dn": 0.1}`` / ``detail=[{"note": "FAIL"}]``
-    beside passing exact fields.  Honest nested bookkeeping
-    (session labels, sweep indices) states no metric and
-    no verdict, and survives."""
+    beside passing exact fields — and the same statement in
+    a set/frozenset/generator/bytes/custom-object container
+    the dict/list walk dropped.  Honest nested bookkeeping
+    (session labels, sweep indices, planned targets) states
+    no metric and no verdict, and survives.  A container or
+    object shape the journal cannot state is dissent-shaped:
+    fail closed, never dropped."""
     if depth > 4:
         return True
+    scalar = (_dissent_phrase_shaped if _phrase_only
+              else _dissent_shaped)
     if isinstance(value, dict):
         snap = _stored_dict(value)
         if snap is None:
             return True
         for key, item in snap.items():
+            if type(key) is str and _credential_key(key):
+                return True
             if _honest_key(key) and not isinstance(
-                    item, (dict, list, tuple)):
-                if _dissent_shaped(item):
+                    item, (dict, list, tuple, set, frozenset)):
+                if scalar(item):
                     return True
                 continue
             if type(key) is str and (
                     _metric_norm(key) in _VERDICT_KEYS
                     or _key_matches(key, known_norm)):
                 return True
-            if _nested_dissent(item, known_norm, depth + 1):
+            if _nested_dissent(item, known_norm, depth + 1,
+                               _phrase_only):
                 return True
         return False
     if isinstance(value, (list, tuple)):
         items = _stored_list(value)
         if items is None or len(items) > 256:
             return True
-        return any(_nested_dissent(v, known_norm, depth + 1)
+        for item in items:
+            # A metric/verdict name stated as a list element
+            # (the set-of-pairs shape) is that statement.
+            if type(item) is str and (
+                    _metric_norm(item) in _VERDICT_KEYS
+                    or _key_matches(item, known_norm)):
+                return True
+            if _nested_dissent(item, known_norm, depth + 1,
+                               _phrase_only):
+                return True
+        return False
+    if isinstance(value, (set, frozenset)):
+        # Stored elements only: a set subclass's iteration
+        # hooks state a different set than it stores.
+        try:
+            items = list(set.__iter__(value)) \
+                if isinstance(value, set) else \
+                list(frozenset.__iter__(value))
+        except Exception:  # noqa: BLE001 — forged container
+            return True
+        if len(items) > 256:
+            return True
+        return any(_nested_dissent(v, known_norm, depth + 1,
+                                   _phrase_only)
                    for v in items)
-    return _dissent_shaped(value)
+    if type(value) is str:
+        return scalar(value)
+    import datetime as _dt
+    # Bytes, generators, ranges, descriptor/custom objects:
+    # a statement in a shape no journal field states.
+    return not (value is None or isinstance(
+        value, (bool, int, float, Decimal, Fraction,
+                np.integer, np.floating, np.bool_)) or (
+        type(value) in (_dt.date, _dt.datetime)
+        and _tz_ok(getattr(value, "tzinfo", None))))
 
 
 def _singular(token: str) -> str:
@@ -805,12 +950,17 @@ def _singular(token: str) -> str:
 
 
 def _key_tokens(key: str) -> list:
+    return list(_key_tokens_cached(key))
+
+
+@_lru_cache(maxsize=8192)
+def _key_tokens_cached(key: str) -> tuple:
     """A key's vocabulary tokens (round10): camel/separator
     split, homoglyph/small-caps folded, synonym-mapped,
     singularized, filler dropped — ``auc_down``,
     ``down_auc``, ``aucs_dn`` and ``auc_dn_value`` are one
     statement of ``auc_dn``."""
-    folded = key.translate(_HOMOGLYPH)
+    folded = _fold_text(key).translate(_HOMOGLYPH)
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", folded)
     tokens = []
     for token in re.split(r"[^A-Za-z0-9]+", spaced.lower()):
@@ -820,7 +970,7 @@ def _key_tokens(key: str) -> list:
         token = _TOKEN_SYNONYM.get(token, token)
         if token not in _TOKEN_FILLER:
             tokens.append(token)
-    return tokens
+    return tuple(tokens)
 
 
 def _norm_variants(norm: str) -> set:
@@ -881,14 +1031,47 @@ def _key_matches(key: str, known_norm: set) -> bool:
             return True
         if cand[::-1] in known_variants:
             return True
-        # Compound dress: a known metric inside a longer
-        # compound (``calibration_ece``), or a compound
-        # fragment that is the metric's head (``auc``
-        # beside ``pooled_auc``), is the same statement.
+        # Compound dress at a token boundary (round13):
+        # ``calibration_ece`` / ``up2`` / a fragment head
+        # (``auc`` beside ``pooled_auc``) is the same
+        # statement; a substring inside an honest word is
+        # not — ``auction_value_acceptance`` contains "auc"
+        # and ``bump_run_dn`` contains "ndn", and all 139
+        # registry names are honest bookkeeping beside the
+        # exact fields.
         for known in known_variants:
-            if len(known) >= 3 and known in cand:
+            if len(known) >= 2 and cand.startswith(known) \
+                    and cand[len(known):].isdigit():
                 return True
-            if len(cand) >= 3 and cand in known:
+            if len(known) >= 3 and cand.endswith(known) \
+                    and cand[:-len(known)] in (
+                        "calibration", "pooled", "gate",
+                        "overall", "total", "stability",
+                        "friction", "holdout", "measured",
+                        "is", "go", "ready", "production"):
+                return True
+            _rest = cand[len(known):] if cand.startswith(
+                known) else ""
+            _rests = {_rest} | {
+                _rest[len(_filler):]
+                for _filler in ("in", "the", "of", "for", "per")
+                if _rest.startswith(_filler)}
+            if len(known) >= 3 and cand.startswith(known) \
+                    and _rests & {
+                        "rate", "ratio", "value", "score",
+                        "percent", "percentage", "share",
+                        "gap", "error", "count", "size",
+                        "bins", "bin", "status", "state",
+                        "phrase", "word", "code", "key",
+                        "allowed", "live", "band", ""}:
+                return True
+            if len(cand) >= 3 and len(tokens) == 1 \
+                    and cand in known:
+                return True
+            # One-char affix dress (round13): éup/eens_up
+            # is the metric with a dressed extra letter.
+            if len(cand) == len(known) + 1 and (
+                    cand[1:] == known or cand[:-1] == known):
                 return True
         # Leet: same length, every differing char a digit
         # standing for the metric's letter (``3c3`` = ece,
@@ -901,8 +1084,21 @@ def _key_matches(key: str, known_norm: set) -> bool:
     # Short known vocabulary as a whole token (``n_bins``
     # beside ``n``, ``gate_status`` beside ``status``), and
     # a bare direction beside a direction metric.
-    if any(known in tokens for known in known_norm):
-        return True
+    _companions = _TOKEN_FILLER | {
+        "bin", "bins", "count", "size", "rate", "ratio",
+        "share", "up", "dn", "auc", "ece", "n", "hit",
+        "refused", "pooled", "holdout", "signal", "signals",
+        "surviving", "fired", "horizon", "direction"}
+    for known in known_norm:
+        if known in tokens and all(
+                t == known or t in _companions
+                or t.isdigit() for t in tokens):
+            # A short known token inside an honest compound
+            # (``diamond_dn``, ``bearish_engulfing_h1`` —
+            # registry names) is a pattern name, not the
+            # metric; beside metric companions (``n_bins``,
+            # ``dn_value``) it is the metric stated again.
+            return True
     # Plain-phrase token pairs in any order (round12):
     # "share of signals refused" states refused_ratio.
     token_set = set(tokens)
@@ -942,19 +1138,21 @@ def _respelled(measured_in: dict, known: set) -> str | None:
         # Round7: tab/dot/trailing-space/camelCase/bytes/
         # tuple respellings normalize to the same metric.
         # Round9: homoglyph/leet/encoded spellings too.
+        if _credential_key(key):
+            return key
         if _key_matches(key, known_norm):
             return key
         # Nested wrapper / plain-phrase dissent beside the
         # exact facts (round12); honest names survive.
+        # Container/custom-object dress (round13) is read
+        # through the same walk, never dropped.
         if _honest_key(key) and not isinstance(
-                value, (dict, list, tuple)):
-            if _dissent_shaped(value):
+                value, (dict, list, tuple, set, frozenset)):
+            if _dissent_shaped(value) or _nested_dissent(
+                    value, known_norm):
                 return key
             continue
-        if isinstance(value, (dict, list, tuple)):
-            if _nested_dissent(value, known_norm):
-                return key
-        elif _dissent_shaped(value):
+        if _nested_dissent(value, known_norm):
             return key
     return None
 
@@ -1376,6 +1574,24 @@ def _gates_intact() -> bool:
             or globals().get("UNMEASURED") != "UNMEASURED" \
             or globals().get("GATE_SET_VERSION") \
             != "p5-gates-v1":
+        return False
+    # Forged defaults/class identity (round13): passing
+    # measurements rebound into evaluate_gates.__kwdefaults__
+    # minted live on system alone; a no-op __post_init__ or
+    # loosened class field loosened every later GateSet.
+    evaluate = globals().get("evaluate_gates")
+    if evaluate is not None and getattr(
+            evaluate, "__kwdefaults__", None) != {
+                "oos": None, "calibration": None,
+                "friction": None, "stability": None}:
+        return False
+    if GateSet.__dict__.get("__post_init__") \
+            is not _GATESET_POST_INIT \
+            or GateSet.__init__.__defaults__ \
+            != _GATESET_INIT_DEFAULTS \
+            or any(GateSet.__dict__.get(name) != value
+                   for name, value in
+                   _GATESET_CLASS_FIELDS.items()):
         return False
     gates = globals().get("GATES")
     if type(gates) is not GateSet:

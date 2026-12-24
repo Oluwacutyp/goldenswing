@@ -277,6 +277,13 @@ def build_feature_frame(states: list[MarketState],
     prev_stamp = None
     captured_fs = []
     captured_index = []
+    captured_close = []
+    captured_atr = []
+    # Snapshot vocabularies before any detector callback
+    # (round13): rebinding _SESSIONS/_PHASES mid-build
+    # rewrote rows already validated.
+    _sessions_snap = tuple(_SESSIONS)
+    _phases_snap = tuple(_PHASES)
     for t, s in enumerate(states):
         s_index = getattr(s, "index", None)
         if s_index is not None:
@@ -293,6 +300,20 @@ def build_feature_frame(states: list[MarketState],
         fs_obj = getattr(s, "features", None)
         captured_fs.append(fs_obj)
         captured_index.append(s_index)
+        # Capture close/atr before opinions: a detector
+        # callback mutating a later state's close to a
+        # foreign scale must not rewrite its row (round13).
+        _close_cap = getattr(s, "close", None)
+        captured_close.append(_close_cap)
+        captured_atr.append(getattr(s, "atr", None))
+        _close_fin = _fin(_close_cap)
+        if _close_fin is not None and not (
+                50.0 <= _close_fin <= 20000.0):
+            # Foreign-scale bar (EUR 1.08 / BTC 97000) under
+            # gold identity minted gold features (round13).
+            raise ValueError(
+                "build_feature_frame: state close is not "
+                "gold scale")
         fs_index = getattr(fs_obj, "index", None)
         if fs_index is not None:
             want = int(s_index) if s_index is not None else t
@@ -323,6 +344,27 @@ def build_feature_frame(states: list[MarketState],
         states_cutoff(states, as_of)
     if opinions is None:
         opinions = detector_opinions(states)
+    def _op_compact(c):
+        _map = {"\u0456": "i", "\u0435": "e", "\u043e": "o",
+                "\u0440": "p", "\u0441": "c", "\u0430": "a",
+                "\u03bf": "o", "\u03c5": "u", "\u028a": "u"}
+        return "".join(_map.get(ch, ch) for ch in c.lower()
+                       if ch.isalnum())
+
+    if isinstance(opinions, pd.DataFrame) and any(
+            type(c) is str and c not in (
+                "det_score", "det_dir", "det_sweep",
+                "session_high", "pin_bar", "token_count",
+                "fencing_token", "sweep_index",
+                "planned_targets", "margin_call",
+                "currency_pair", "stop_loss")
+            and _op_compact(c) in (
+                "detdir", "detscore", "detsweep", "down",
+                "goingdown", "note", "verdict")
+            for c in opinions.columns):
+        # Homoglyph twin opinion column (round13).
+        raise ValueError(
+            "detector opinions do not align with states")
     if not isinstance(opinions, pd.DataFrame) \
             or len(opinions) != len(states) \
             or any(type(c) is not str
@@ -354,8 +396,8 @@ def build_feature_frame(states: list[MarketState],
         # Read close/atr ONCE per row: a flipping property
         # stated gold for the pool check and EURUSD for the
         # session position in the same row (round6).
-        close_raw = s.close
-        atr_raw = s.atr
+        close_raw = captured_close[t]
+        atr_raw = captured_atr[t]
         atr_v = _fin(atr_raw)
         atr = atr_v if atr_v is not None and atr_v > 0 else np.nan
         _close_tmp = _fin(close_raw)
@@ -457,7 +499,7 @@ def build_feature_frame(states: list[MarketState],
         r["daily_trend_ord"] = _ord({"up": 1.0, "down": -1.0}, s.daily_trend, 0.0)
         session_raw = s.session  # one read: flipping session
         # was in every session at once (round8)
-        for sess in _SESSIONS:
+        for sess in _sessions_snap:
             r[f"sess_{sess}"] = 1.0 if _is(
                 session_raw, sess) else 0.0
         r["killzone"] = 1.0 if s.killzone is True else 0.0
@@ -494,9 +536,9 @@ def build_feature_frame(states: list[MarketState],
                 return _cache[name]
             # ---- phases (AMD) — one-hot + age + event direction
             ph = getattr(_g("phase"), "phase", None)
-            for p in _PHASES:
+            for p in _phases_snap:
                 r[f"phase_{p}"] = 1.0 if _is(ph, p) else 0.0
-            if type(ph) is not str or ph not in _PHASES:
+            if type(ph) is not str or ph not in _phases_snap:
                 r["phase_unknown"] = 1.0
             r["phase_age"] = _age(
                 getattr(_g("phase"), "phase_age", None), 200.0)

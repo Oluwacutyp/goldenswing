@@ -99,7 +99,27 @@ def _key_norms(key) -> set:
 
     def _decoded(text):
         out = {_unquote(text), _html.unescape(text),
-               _codecs.decode(text, "rot_13"), text[::-1]}
+               _codecs.decode(text, "rot_13"), text[::-1],
+               "".join(chr(219 - ord(ch))
+                       if "a" <= ch <= "z" else
+                       chr(155 - ord(ch))
+                       if "A" <= ch <= "Z" else ch
+                       for ch in text)}
+        if "=" in text:
+            import quopri as _qp
+            out.add(_qp.decodestring(
+                text.encode()).decode("utf-8", "ignore"))
+        _upper = text.strip().upper().rstrip("=")
+        if len(_upper) >= 8 and _re.fullmatch(
+                r"[A-Z2-7]+", _upper):
+            try:
+                _plain = _b64.b32decode(
+                    _upper + "=" * (-len(_upper) % 8)
+                ).decode("utf-8")
+                if _plain.isprintable():
+                    out.add(_plain)
+            except Exception:  # noqa: BLE001,S110
+                pass
         if "\\u" in text or "\\x" in text:
             try:
                 out.add(text.encode("utf-8").decode(
@@ -232,12 +252,259 @@ def _vocab_intact() -> bool:
         and tuple(_SYNONYM_ROOTS) == _SYNONYM_ROOTS_FROZEN
 
 
+_SECRET12 = (
+    "recoveryphrase", "seedphrase", "mnemonicphrase",
+    "passcode", "passphrase", "password", "privatekey",
+    "apikey", "secretkey", "iban", "cvv", "cardnumber",
+    "bearertoken")
+_HONEST12 = frozenset({
+    "sessionid", "sessionopen", "sessionclose",
+    "sessionstart", "sessionend", "sessiondate",
+    "sessionindex", "sessioncount", "pinbar", "tokencount",
+    "fencingtoken", "sweepindex", "plannedtargets",
+    "redacted"})
+# Round13 dressed twins: homoglyph/confusable + invisible
+# tag/bidi/ZWSP folding, leet, and encoded dissent (rot13 /
+# atbash / base64 / base32 / hex / quoted-printable /
+# reversed / url / html) decode to the same statement;
+# affix dress (not_live_please, shadow-only-mode) is the
+# same claim.  session_cookie is a credential; margin_* /
+# currency_* / stop_loss stay honest bookkeeping.
+_CONF13 = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u043a": "k", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s",
+    "\u04bb": "h", "\u0501": "d", "\u0261": "g",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p",
+    "\u03b5": "e", "\u03c4": "t", "\u03c5": "u",
+    "\u03c7": "x", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u2113": "l", "\u1d00": "a",
+    "\u0299": "b", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\ua730": "f", "\u0262": "g",
+    "\u029c": "h", "\u026a": "i", "\u1d0a": "j",
+    "\u1d0b": "k", "\u029f": "l", "\u1d0d": "m",
+    "\u0274": "n", "\u1d0f": "o", "\u1d18": "p",
+    "\ua7af": "q", "\u0280": "r", "\ua731": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
+}
+_LEET13 = {"@": "a", "$": "s", "\u20ac": "e",
+           "!": "i", "|": "l"}
+_SECRET13 = _SECRET12 + (
+    "sessioncookie", "cookie", "secret", "mnemonic",
+    "accesstoken", "refreshtoken", "authtoken",
+    "sessiontoken", "recoverykey")
+_HONEST_SUFFIX13 = {
+    "session": ("id", "open", "close", "start", "end",
+                "date", "index", "count"),
+    "margin": ("used", "free", "level", "call",
+               "requirement", "required", "available",
+               "balance", ""),
+    "currency": ("pair", "code", "symbol", ""),
+}
+
+
+def _fold13(text) -> str:
+    if type(text) is not str:
+        return ""
+    import unicodedata as _ud
+    norm = _ud.normalize("NFKC", text).casefold()
+    out = []
+    for ch in norm:
+        if _ud.category(ch) == "Cf" or ch in (
+                "\u00ad", "\ufe0e", "\ufe0f") or (
+                "\U000e0000" <= ch <= "\U000e007f"):
+            continue  # invisible tag/bidi/ZWSP dress
+        out.append(_CONF13.get(ch, _LEET13.get(ch, ch)))
+    return "".join(out)
+
+
+def _compact13(text) -> str:
+    return "".join(ch for ch in _fold13(text)
+                   if ch.isalnum())
+
+
+def _variants13(compact):
+    """Leet spellings: 1 is l or i, 0 is o (round13)."""
+    subs = {"0": "o", "1": "li", "3": "e", "4": "a",
+            "5": "s", "7": "t", "8": "b", "9": "g"}
+    if sum(ch in subs for ch in compact) > 6:
+        return {"".join(subs.get(ch, ch) for ch in compact)}
+    out = {""}
+    for ch in compact:
+        opts = subs.get(ch, ch)
+        out = {prefix + opt for prefix in out
+               for opt in opts}
+    return out
+
+
+def _honest13(compact) -> bool:
+    if compact in _HONEST12 or compact == "stoploss":
+        return True
+    return any(compact.startswith(root)
+               and compact[len(root):] in suffixes
+               for root, suffixes in _HONEST_SUFFIX13.items())
+
+
+def _candidates13(text):
+    """Decoded spellings of a dressed statement (round13)."""
+    if type(text) is not str or not text or len(text) > 512:
+        return {text} if type(text) is str else set()
+    import base64 as _b64
+    import codecs as _codecs
+    import html as _html
+    import quopri as _qp
+    import re as _re
+    from urllib.parse import unquote as _unquote
+
+    def _decoded(raw):
+        out = {_unquote(raw), _html.unescape(raw),
+               _codecs.decode(raw, "rot_13"), raw[::-1],
+               "".join(chr(219 - ord(ch))
+                       if "a" <= ch <= "z" else
+                       chr(155 - ord(ch))
+                       if "A" <= ch <= "Z" else ch
+                       for ch in raw)}
+        if "=" in raw:
+            try:
+                out.add(_qp.decodestring(
+                    raw.encode()).decode("utf-8", "ignore"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+        if "\\u" in raw or "\\x" in raw:
+            try:
+                out.add(raw.encode("utf-8").decode(
+                    "unicode_escape"))
+            except (UnicodeDecodeError, ValueError):
+                pass
+        tokens = _re.findall(r"[A-Za-z0-9+/=_-]+", raw)
+        tokens += _re.findall(r"[A-Za-z0-9+=]+", raw)
+        tokens += _re.findall(r"[A-Za-z0-9]+", raw)
+        tokens.append("".join(
+            _re.findall(r"[A-Za-z0-9]+", raw)))
+        for tok in tokens:
+            if len(tok) < 8:
+                continue
+            if len(tok) % 2 == 0 and _re.fullmatch(
+                    r"[0-9a-fA-F]+", tok):
+                try:
+                    plain = bytes.fromhex(tok).decode("utf-8")
+                    if plain.isprintable():
+                        out.add(plain)
+                except (UnicodeDecodeError, ValueError):
+                    pass
+            padded = tok + "=" * (-len(tok) % 4)
+            for decoder in (_b64.b64decode,
+                            _b64.urlsafe_b64decode):
+                try:
+                    plain = decoder(
+                        padded, validate=False).decode("utf-8")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if plain.isprintable():
+                    out.add(plain)
+            upper = tok.upper().rstrip("=")
+            if _re.fullmatch(r"[A-Z2-7]+", upper):
+                try:
+                    plain = _b64.b32decode(
+                        upper + "=" * (-len(upper) % 8)
+                    ).decode("utf-8")
+                    if plain.isprintable():
+                        out.add(plain)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        return {t for t in out if t and len(t) <= 512}
+
+    seen = {text}
+    frontier = {text}
+    for _ in range(2):
+        nxt = set()
+        for raw in frontier:
+            nxt |= _decoded(raw)
+        nxt -= seen
+        if not nxt or len(seen) > 48:
+            break
+        seen |= nxt
+        frontier = nxt
+    return seen
+
+
+def _secret13(text, _roots=_SECRET13) -> bool:
+    if type(text) is not str or not text:
+        return False
+    if _compact13(text) == "redacted":
+        return False
+    return any(root in variant
+               for cand in _candidates13(text)
+               for variant in _variants13(_compact13(cand))
+               for root in _roots)
+
+
+_PHRASE13 = (
+    "gatefailed", "gatepassed", "donottrade", "donotplace",
+    "donotweigh", "donotuse", "notlive", "nolive",
+    "liveblocked", "liveallowed", "shadowonly",
+    "shadowmode", "placementrefused", "placementdenied",
+    "placementblocked", "anticalibrated", "nottrusted",
+    "notapproved", "notcleared", "notgraduated",
+    "notweighed", "novote", "votewithheld")
+_SINGLE13 = frozenset({
+    "pass", "passed", "live", "trusted", "approved",
+    "cleared", "graduated", "weighed", "blocked",
+    "failed", "fail", "failure", "refused", "rejected",
+    "veto", "abstain", "untrusted"})
+
+
+def _phrase13(text) -> bool:
+    if type(text) is not str or not text:
+        return False
+    if _secret13(text):
+        return True
+    import re as _re
+    for cand in _candidates13(text):
+        words = _re.findall(r"[a-z0-9]+", _fold13(cand))
+        compact = "".join(words)
+        if any(variant in _SINGLE13 or any(
+                p in variant for p in _PHRASE13)
+               for variant in _variants13(compact)) or any(
+                variant in _SINGLE13
+                for w in words
+                for variant in _variants13(w)):
+            return True
+    return False
+
+
+def _claim13(key, _roots, _honest=_HONEST12) -> bool:
+    if type(key) is not str or not key:
+        return False
+    if _honest13(_compact13(key)):
+        return False
+    return any(root in variant
+               for cand in _candidates13(key)
+               for variant in _variants13(_compact13(cand))
+               for root in _roots)
+
+
 def _honest_scalar(key, value) -> bool:
     """Honest bookkeeping extra (round12): session label /
     pin bar / token count / fencing token / sweep index /
     planned targets as scalars — never a nested wrapper
     hiding a verdict, never a dissent/secret statement."""
-    if not _honest_key(key) or _dissent_shaped(value):
+    # Round13: margin_*/currency_*/stop_loss are honest
+    # bookkeeping; a dressed dissent/secret value (encoded,
+    # homoglyph) or session_cookie never is.
+    if type(key) is str and _honest13(_compact13(key)):
+        pass
+    elif not _honest_key(key):
+        return False
+    if _dissent_shaped(value) or _secret13(
+            key if type(key) is str else "") or (
+            type(value) is str and _phrase13(value)) or (
+            type(value) in (list, tuple) and any(
+                type(v) is str and _phrase13(v)
+                for v in value)):
         return False
     if type(value) in (str, bool, int, float) or value is None:
         return True

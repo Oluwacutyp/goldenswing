@@ -196,6 +196,13 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
     if atr_arr.shape != (n,):
         return out
     high, low, close = arrays["high"], arrays["low"], arrays["close"]
+    _finite_close = close[np.isfinite(close)]
+    if len(_finite_close):
+        _med_close = float(np.median(_finite_close))
+        if not 50.0 <= _med_close <= 20000.0:
+            # Foreign-scale tape (EUR 1.08 / BTC 97000) under
+            # gold identity minted label wins (round13).
+            return out
     sound = sound & ~_splice_mask(close, sound)
     # Prefix count of corrupt bars: window (t, t+h] sound iff 0.
     corrupt = np.concatenate([[0], np.cumsum(~sound)])

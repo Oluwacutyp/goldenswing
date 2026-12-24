@@ -108,16 +108,31 @@ from typing import Any
 
 from ._guard import count as _count
 from ._guard import fin as _fin2
+from ._guard import fold_text as _fold_text
 from ._guard import label01, pos_int, stored_dict, stored_list, stored_str
 from ._guard import rank100 as _rank100
+from ._guard import text_variants as _text_variants
 from ._guard import unit as _unit
-from .governance import _dissent_shaped, _honest_key, _nested_dissent
+from .governance import (
+    _credential_key,
+    _dissent_shaped,
+    _honest_key,
+    _nested_dissent,
+)
 from .labels import HORIZONS
 from .outlook import INTERVAL_COVERAGE, TRAINED_METHOD, tag_for
 from .trained import direction_class
 
 
-def _key_norms(key) -> set:
+def _key_norms(key):
+    return _key_norms_cached(key) if type(key) is str else frozenset()
+
+
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=8192)
+def _key_norms_cached(key: str):
     """Every identity a key claims (round9, local copy —
     _guard.metric_norm is read-only this slice): plain,
     percent/unicode-escape/base64/hex decoded, rot13 and
@@ -127,11 +142,10 @@ def _key_norms(key) -> set:
     a Cyrillic lookalike) is a second statement of the
     field it encodes, not decoration beside it."""
     if type(key) is not str or not key or len(key) > 256:
-        return set()
+        return frozenset()
     import base64 as _b64
     import codecs as _codecs
     import re as _re
-    import unicodedata as _ud
     from urllib.parse import unquote as _unquote
     candidates = {key}
     decoded = key
@@ -169,6 +183,9 @@ def _key_norms(key) -> set:
             pass
     candidates.add(_codecs.decode(key, "rot_13"))
     candidates.add(key[::-1])
+    # Atbash/base32/quoted-printable/confusable dress
+    # (round13) through the shared seam.
+    candidates |= _text_variants(key)
     confusable = {
         "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
         "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
@@ -190,13 +207,21 @@ def _key_norms(key) -> set:
             "€": "e", "+": "t", "!": "i", "|": "l"}
     out = set()
     for cand in candidates:
-        norm = _ud.normalize("NFKC", cand).casefold()
+        norm = _fold_text(cand).casefold()
         norm = "".join(confusable.get(ch, leet.get(ch, ch))
                        for ch in norm)
         norm = "".join(ch for ch in norm if ch.isalnum())
         if norm:
             out.add(norm)
-    return out
+    return frozenset(out)
+
+
+@_lru_cache(maxsize=1024)
+def _known_norms(known: frozenset):
+    out = set()
+    for name in known:
+        out |= _key_norms(name)
+    return frozenset(out)
 
 
 def _respelled_key(key, known) -> bool:
@@ -204,10 +229,8 @@ def _respelled_key(key, known) -> bool:
     claims a known field's identity under any respelling."""
     if type(key) is str and key in known:
         return False
-    known_norms = set()
-    for name in known:
-        known_norms |= _key_norms(name)
-    return bool(_key_norms(key) & known_norms)
+    return bool(_key_norms(key) & _known_norms(
+        frozenset(known)))
 
 # Compound/synonym verdict vocabulary (round10): a second
 # statement of the live/pass/shadow claim beside the fields
@@ -376,7 +399,12 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
         "outlook", "method", "direction", "pointprice",
         "deadbandpct", "interval", "probabilities", "state",
         "up", "dn", "neutral", "retpct", "runup", "rundn",
-        "yup", "ydn", "coverage", "low", "high", "n"}
+        "yup", "ydn", "coverage", "low", "high", "n",
+        # Gate-state twins (round13): a homoglyph/encoded
+        # live_allowed/verdict beside the plain one is two
+        # gate states in one record.
+        "liveallowed", "verdict", "status", "pass", "fail",
+        "live", "blockers", "gates", "calibrated"}
 
     def _no_dupes(pairs):
         out = {}
@@ -531,7 +559,8 @@ def _plain_tokens(key) -> set:
     import re as _re
     if type(key) is not str:
         return set()
-    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", key)
+    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ",
+                     _fold_text(key))
     out = set()
     for token in _re.split(r"[^A-Za-z0-9]+", spaced.lower()):
         if not token or token.isdigit():
@@ -576,18 +605,20 @@ def _respelled_in(block: dict, known: set) -> bool:
     for key, value in block.items():
         if type(key) is str and key in known:
             continue
+        if _credential_key(key):
+            return True
         if _honest_key(key) and not isinstance(
-                value, (dict, list, tuple)):
-            if _dissent_shaped(value):
+                value, (dict, list, tuple, set, frozenset)):
+            if _dissent_shaped(value) or _nested_dissent(
+                    value, known_norm):
                 return True
             continue
         if _respelled_key(key, known) \
                 or _plain_key_matches(key, known):
             return True
-        if isinstance(value, (dict, list, tuple)):
-            if _nested_dissent(value, known_norm):
-                return True
-        elif _dissent_shaped(value):
+        # Container/custom-object dress (round13) reads
+        # through the nested walk, never dropped.
+        if _nested_dissent(value, known_norm):
             return True
     return False
 

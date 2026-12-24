@@ -94,6 +94,83 @@ PHASE6_ANCHORS = {
 }
 
 
+
+def _fold_compact(key) -> str:
+    """Confusable/accent-folded compact (round13, local)."""
+    import unicodedata as _ud
+    if type(key) is not str:
+        return ""
+    _map = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
+            "\u0440": "p", "\u0441": "c", "\u0443": "y",
+            "\u0445": "x", "\u0456": "i", "\u04bb": "h",
+            "\u03b1": "a", "\u03b5": "e", "\u03bf": "o",
+            "\u03c1": "p", "\u03c5": "u", "\u057d": "u",
+            "\u0570": "h", "\u13c9": "u", "\u028a": "u"}
+    norm = _ud.normalize("NFKC", key)
+    norm = "".join(_map.get(c, _map.get(c.lower(), c))
+                   for c in norm)
+    norm = _ud.normalize("NFKD", norm)
+    return "".join(c for c in norm.lower()
+                   if c.isalnum() and not _ud.combining(c))
+
+
+def _decoded_compacts(key) -> list[str]:
+    import base64 as _b64
+    import codecs as _codecs
+    if type(key) is not str or not key or len(key) > 128:
+        return []
+    out = []
+    raw = key.strip()
+    cands = [raw[::-1]]
+    try:
+        cands.append(_codecs.decode(raw, "rot_13"))
+    except Exception:  # noqa: BLE001,S110
+        pass
+    cands.append("".join(
+        chr(219 - ord(c)) if "a" <= c <= "z" else
+        chr(155 - ord(c)) if "A" <= c <= "Z" else c
+        for c in raw))
+    compact = "".join(c for c in raw if not c.isspace())
+    if len(compact) >= 4 and len(compact) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in compact):
+        try:
+            cands.append(bytes.fromhex(compact).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for _fn in (_b64.b64decode, _b64.b32decode):
+        try:
+            _s = compact.rstrip("=")
+            cands.append(_fn(_s + "=" * (-len(_s) % (
+                8 if _fn is _b64.b32decode else 4))
+                ).decode("ascii"))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    for c in cands:
+        fc = _fold_compact(c)
+        if fc and fc not in out:
+            out.append(fc)
+    return out
+
+
+_DISSENT_COLS = {
+    "goingdown", "goingup", "shortside", "longside", "atodds",
+    "usd ensdn".replace(" ", ""), "ensdn2", "ensdowns",
+    "downside", "down", "nwod", "ensdown", "ensdn",
+    "ensup", "detail", "meta", "note", "verdict"}
+
+
+def _col_dissent(col, known) -> bool:
+    if type(col) is not str or col in known:
+        return False
+    cand = _fold_compact(col)
+    if cand in _DISSENT_COLS or cand in {
+            _fold_compact(k) for k in known}:
+        return True
+    return any(d in _DISSENT_COLS or d in {
+        _fold_compact(k) for k in known}
+        for d in _decoded_compacts(col))
+
+
 def effective_samples(labelled_rows: int, horizon: int) -> int:
     """Crude independence count: how many NON-overlapping outcome
     windows fit in the labelled rows.  Deliberately conservative —
@@ -122,6 +199,11 @@ def calibration_summary(calib: pd.DataFrame) -> dict:
     if not isinstance(calib, pd.DataFrame) or calib.empty \
             or calib.columns.duplicated().any() or not {
             "n", "mean_pred", "empirical"} <= set(calib.columns):
+        return absent
+    if any(_col_dissent(c, ("n", "mean_pred", "empirical"))
+           for c in calib.columns):
+        # Homoglyph/encoded twin column (round13) states a
+        # second reliability table beside the exact one.
         return absent
     if any(calib[c].dtype.kind not in "fiu"
            for c in ("n", "mean_pred", "empirical")):
@@ -209,22 +291,19 @@ def agreement_directions(
         # One clock object aliased under every horizon faked
         # multi-horizon agreement (round6).
         return {}
-    # Phrase/affix column dissent beside ens_up/ens_dn
-    # (round12); honest columns survive.
+    # Phrase/affix/homoglyph/encoded column dissent beside
+    # ens_up/ens_dn (round12/13); honest columns survive.
     for _f in frames:
         if isinstance(_f, pd.DataFrame):
             for _c in _f.columns:
                 if type(_c) is str and _c not in (
                         "ens_up", "ens_dn", "session_high",
                         "pin_bar", "token_count", "fencing_token",
-                        "sweep_index", "planned_targets"):
-                    _compact = "".join(
-                        ch for ch in _c.lower() if ch.isalnum())
-                    if _compact in (
-                            "goingdown", "goingup", "shortside",
-                            "atodds", "usd ensdn".replace(" ", ""),
-                            "ensdn2", "ensdowns", "downside"):
-                        return {}
+                        "sweep_index", "planned_targets",
+                        "margin_call", "currency_pair",
+                        "stop_loss") and _col_dissent(
+                        _c, ("ens_up", "ens_dn")):
+                    return {}
     if any(not isinstance(f, pd.DataFrame)
            or f.columns.duplicated().any()
            or not {"ens_up", "ens_dn"} <= set(f.columns)
@@ -569,12 +648,18 @@ def verdict_for(r: HorizonResult) -> str:
     # Nested wrapper dissent inside the book/shadow/control
     # evidence (round12) is a second statement of the numbers.
     def _nested_dissent(d):
-        return isinstance(d, dict) and any(
-            type(k) is str and "".join(
-                c for c in k.lower() if c.isalnum()) in (
-                "detail", "meta", "geometry", "execution",
-                "goingdown", "atodds", "innameonly")
-            for k in d)
+        if not isinstance(d, dict):
+            return False
+        for k, v in d.items():
+            if _col_dissent(k, ()):
+                return True
+            if type(v) is str and _fold_compact(v) in (
+                    "down", "up", "dn", "long", "short",
+                    "goingdown") and _fold_compact(k) in (
+                    "note", "verdict", "direction", "detail",
+                    "meta"):
+                return True
+        return False
 
     if _nested_dissent(r.standalone) or _nested_dissent(r.control):
         return ("UNMEASURED — nested dissent in the book "

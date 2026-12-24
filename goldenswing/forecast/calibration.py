@@ -61,6 +61,7 @@ from ._guard import (
     count,
     descriptor_claim,
     fin,
+    fold_text,
     frame_arrays,
     label01,
     label_array,
@@ -73,13 +74,17 @@ from ._guard import (
     stored_dict,
     stored_list,
     stored_str,
+    text_variants,
+    tz_ok,
 )
 from .governance import (
     _DISSENT_RE,
-    _VERDICT_KEYS,
+    _credential_key,
+    _dissent_phrase_shaped,
     _dissent_shaped,
     _honest_key,
     _key_matches,
+    _nested_dissent,
     _secret_shaped,
 )
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
@@ -94,50 +99,27 @@ def _respells_field(key, known) -> bool:
 
 
 def _phrase_dissent(value) -> bool:
-    """Plain-English verdict dissent only (b79c).  A
-    secret-shaped string beside a calibration sample /
-    pending entry / outcome is NOT a second statement of
-    the evidence: its remedy is redaction at strip time
-    (round9), and dropping the honest sample whole for a
-    secret in its note erased resolved evidence.  The
-    governance gate keeps the wider _dissent_shaped
-    (secret beside PASS facts blocks promotion); a FAIL /
-    blocked / shadow-only phrase here still dissents."""
-    return type(value) is str and \
-        _DISSENT_RE.search(value) is not None
+    """Plain-English verdict dissent only (b79c), in any
+    dress (round13): encoded/spaced/homoglyph FAIL is the
+    FAIL statement.  A secret-shaped string beside a
+    calibration sample / pending entry / outcome is NOT a
+    second statement of the evidence: its remedy is
+    redaction at strip time (round9), and dropping the
+    honest sample whole for a secret in its note erased
+    resolved evidence.  The governance gate keeps the
+    wider _dissent_shaped (secret beside PASS facts blocks
+    promotion); a FAIL / blocked / shadow-only phrase here
+    still dissents."""
+    return _dissent_phrase_shaped(value)
 
 
 def _nested_phrase_dissent(value, known_norm, depth=0) -> bool:
     """_nested_dissent with phrase-only scalar dissent:
-    verdict/metric keys in a wrapper still dissent, a
-    secret-shaped leaf is redacted, never dissent."""
-    if depth > 4:
-        return True
-    if isinstance(value, dict):
-        snap = stored_dict(value)
-        if snap is None:
-            return True
-        for key, item in snap.items():
-            if _honest_key(key) and not isinstance(
-                    item, (dict, list, tuple)):
-                if _phrase_dissent(item):
-                    return True
-                continue
-            if type(key) is str and (
-                    metric_norm(key) in _VERDICT_KEYS
-                    or _key_matches(key, known_norm)):
-                return True
-            if _nested_phrase_dissent(
-                    item, known_norm, depth + 1):
-                return True
-        return False
-    if isinstance(value, (list, tuple)):
-        items = stored_list(value)
-        if items is None or len(items) > 256:
-            return True
-        return any(_nested_phrase_dissent(
-            v, known_norm, depth + 1) for v in items)
-    return _phrase_dissent(value)
+    verdict/metric/credential keys and container dress in a
+    wrapper still dissent, a secret-shaped leaf is redacted,
+    never dissent."""
+    return _nested_dissent(value, known_norm, depth,
+                           _phrase_only=True)
 
 
 def _block_dissent(block, known) -> bool:
@@ -154,17 +136,15 @@ def _block_dissent(block, known) -> bool:
             continue
         if type(key) is not str:
             return True
-        if _respells_field(key, known):
+        if _credential_key(key) or _respells_field(key, known):
             return True
         if _honest_key(key) and not isinstance(
-                value, (dict, list, tuple)):
-            if _phrase_dissent(value):
+                value, (dict, list, tuple, set, frozenset)):
+            if _phrase_dissent(value) or _nested_phrase_dissent(
+                    value, known_norm):
                 return True
             continue
-        if isinstance(value, (dict, list, tuple)):
-            if _nested_phrase_dissent(value, known_norm):
-                return True
-        elif _phrase_dissent(value):
+        if _nested_phrase_dissent(value, known_norm):
             return True
     return False
 
@@ -320,6 +300,11 @@ def _bar_position(record: dict, h1: pd.DataFrame) -> int | None:
                        np.floating)):
         return None
     plain = stored_str(bar_time)
+    if plain is None and not tz_ok(
+            getattr(bar_time, "tzinfo", None)):
+        # Evil tzinfo (round13): one offset to the guard,
+        # another to the window read.
+        return None
     if plain is None:
         # Exact stamp types only (round8, as stamps_sane):
         # a datetime subclass / claim object pd.Timestamp
@@ -908,6 +893,9 @@ class CalibrationBook:
             import datetime as _dt
 
             plain_bar = stored_str(raw_bar)
+            if plain_bar is None and not tz_ok(
+                    getattr(raw_bar, "tzinfo", None)):
+                return 0
             if plain_bar is None and type(raw_bar) not in (
                     _dt.datetime, _dt.date, pd.Timestamp,
                     np.datetime64):
@@ -1149,10 +1137,14 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # A plain-English live claim riding in a note
         # (round12) is gate vocabulary in sentence dress.
         import re as _re
-        return isinstance(value, str) and _re.search(
-            r"(?i)\b(?:gate passed|go live|live allowed|"
-            r"approved for live|ready to trade|"
-            r"production ready)\b", value) is not None
+        # Encoded claim dress (round13): a base64/rot13
+        # "gate passed, go live" note is the claim.
+        return isinstance(value, str) and any(
+            _re.search(
+                r"(?i)\b(?:gate passed|go live|live allowed|"
+                r"approved for live|ready to trade|"
+                r"production ready)\b", variant) is not None
+            for variant in text_variants(value))
 
     def _strip_value(value, depth=0):
         # Nested claims ride too (round8): a live_allowed
@@ -1168,7 +1160,11 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         if isinstance(value, dict):
             out = {}
             for k, v in value.items():
-                if _self_certifying(k) or _secret_shaped(k):
+                if _self_certifying(k) or _secret_shaped(k) \
+                        or _credential_key(k):
+                    # Credential field names drop whole
+                    # (round13); honest token_count /
+                    # fencing_token / session_label exempt.
                     continue
                 # Honest names survive (round12): a session
                 # label / fencing token / token count is
@@ -1398,7 +1394,32 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # The stored gate verdict is re-earned deep by its
         # consumer (fresh_gate_live) before any live use;
         # stripping its vocabulary would weld it blocked.
-        state["fresh_gate"] = loaded["fresh_gate"]
+        # But a secret/dissent tail inside it (round13:
+        # plain or encoded) must not persist verbatim, and
+        # redacting it in place could launder the claim —
+        # a dressed fresh_gate drops whole, fail-closed.
+        def _gate_poisoned(value, depth=0):
+            if depth > 12:
+                return True
+            if isinstance(value, dict):
+                return any(
+                    _credential_key(k) or _secret_shaped(k)
+                    or _gate_poisoned(v, depth + 1)
+                    for k, v in value.items())
+            if isinstance(value, list):
+                return any(_gate_poisoned(v, depth + 1)
+                           for v in value)
+            # Plain producer vocabulary (FAIL/blocked
+            # detail) is honest evidence; encoded dissent
+            # and any secret/claim tail is dress.
+            return _secret_shaped(value) \
+                or _claim_shaped(value) or (
+                    _dissent_phrase_shaped(value)
+                    and not (isinstance(value, str)
+                             and _DISSENT_RE.search(
+                                 fold_text(value))))
+        if not _gate_poisoned(loaded["fresh_gate"]):
+            state["fresh_gate"] = loaded["fresh_gate"]
     for key in ("resolved_total", "since_summary", "dropped",
                 "void"):
         v = loaded.get(key)
@@ -1419,7 +1440,10 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     # variant) is not state, it is a claim, and it does not
     # ride into the next save as if the system stated it.
     for key, value in loaded.items():
-        if key not in state and not _self_certifying(key) \
+        # fresh_gate was judged above; a poisoned one must
+        # not re-enter through the unknown-key ride-along.
+        if key != "fresh_gate" and key not in state \
+                and not _self_certifying(key) \
                 and not _secret_shaped(key):
             # Strip with the key in context (round10): a
             # compound secret key's plain value is the

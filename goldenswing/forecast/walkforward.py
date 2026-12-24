@@ -38,6 +38,8 @@ from ._guard import (
     label_array,
     pos_int,
     prob_array,
+    restore_modules,
+    snapshot_modules,
     stored_int,
     stored_list,
 )
@@ -220,6 +222,19 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
     positionally with ``X``.
     """
     _check_seed(seed)
+    # Frozen geometry (round13): a callback rebinding the
+    # module constants/defaults shrank the purge/train
+    # window every later run inherited.
+    if globals().get("INITIAL_TRAIN") != 5000 \
+            or globals().get("STEP") != 500 \
+            or globals().get("MODEL_NAMES") != (
+                "gbm", "logreg", "extratrees") \
+            or run_walk_forward.__defaults__ != (5000, 500, 0) \
+            or make_folds.__defaults__ != (5000, 500) \
+            or make_models.__defaults__ != (0,):
+        raise ValueError(
+            "run_walk_forward: fold geometry is not the "
+            "predeclared contract")
     if type(X) is not pd.DataFrame \
             or type(labels) is not pd.DataFrame:
         # Exact frames only (round7): a subclass whose
@@ -353,12 +368,24 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
                 # Int labels (ytr is label_array {0, 1} on
                 # known rows): float classes_ [0., 1.] was
                 # refused by the exact-int class guards.
-                model.fit(Xv[tr], ytr.astype(int)
-                          if np.isfinite(ytr).all() else ytr)
-                # Stored elements only (round7): evil/masked
-                # proba rows are absent, not distributions.
-                proba = _numeric_array(
-                    model.predict_proba(Xv[te]))
+                # Callback dress (round13): fit/predict is
+                # external code; rebinding MODEL_NAMES, the
+                # gate vocabulary or defaults during it must
+                # not change the ensemble stated after it.
+                import sys as _sys
+                _snap = snapshot_modules([
+                    name for name in _sys.modules
+                    if name.startswith("goldenswing.forecast")])
+                try:
+                    model.fit(Xv[tr], ytr.astype(int)
+                              if np.isfinite(ytr).all() else ytr)
+                    # Stored elements only (round7):
+                    # evil/masked proba rows are absent, not
+                    # distributions.
+                    proba = _numeric_array(
+                        model.predict_proba(Xv[te]))
+                finally:
+                    restore_modules(_snap)
                 classes = class_labels(
                     getattr(model, "classes_", [0, 1]))
                 if classes is None or proba.ndim != 2 \

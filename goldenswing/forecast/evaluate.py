@@ -16,6 +16,7 @@ from ._guard import (
     prob_array,
     stored_list,
     stored_str,
+    tz_ok,
 )
 from ._guard import unit as _unit
 from .governance import _key_matches
@@ -40,6 +41,10 @@ def _index_instants_unique(index) -> bool:
             or type(label).__name__ in (
                 "datetime", "date", "datetime64")
         stamp = None
+        if temporal and not tz_ok(getattr(label, "tzinfo", None)):
+            # Evil tzinfo label (round13): one instant to
+            # the duplicate check, another to the read.
+            return False
         if temporal:
             plain = stored_str(label)
             try:
@@ -205,7 +210,10 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
         except Exception:  # noqa: BLE001 — absent statement
             snap = None
     if not _frames_ok(probs, labels) or not cols_ok \
-            or snap is None:
+            or snap is None \
+            or globals().get("THRESHOLDS") != (0.5, 0.6, 0.7):
+        # A rebound threshold table (round13 callback dress)
+        # is not the predeclared alert line.
         return pd.DataFrame()
     thresholds = snap
     idx = probs.index

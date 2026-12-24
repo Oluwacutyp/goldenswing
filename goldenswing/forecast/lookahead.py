@@ -69,6 +69,21 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
         raise ValueError(
             "look-ahead guard: as_of is not a "
             f"timestamp for {what}")
+    def _tz_ok(ts) -> bool:
+        # Evil tzinfo (round13): an exact datetime carrying a
+        # flipping custom tzinfo minted its own instant.
+        tz = getattr(ts, "tzinfo", None)
+        if tz is None:
+            return True
+        mod = type(tz).__module__
+        return mod.startswith((
+            "datetime", "zoneinfo", "dateutil", "pytz",
+            "pandas"))
+
+    if not _tz_ok(as_of):
+        raise ValueError(
+            "look-ahead guard: as_of tzinfo is not a clock "
+            f"for {what}")
     plain_as_of = stored_str(as_of)
     try:
         cutoff = pd.Timestamp(
@@ -132,6 +147,10 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
             raise ValueError(
                 f"look-ahead guard: timestamp in {what} "
                 "is not a timestamp")
+        if not _tz_ok(ts):
+            raise ValueError(
+                f"look-ahead guard: timestamp in {what} "
+                "tzinfo is not a clock")
         plain_ts = stored_str(ts)
         try:
             stamp = pd.Timestamp(
