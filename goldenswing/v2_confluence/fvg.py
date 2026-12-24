@@ -246,11 +246,13 @@ class FVGZone:
                 "bearish": -1, "short": -1, "sell": -1,
             }.get(str.__str__(_direction).strip().lower(),
                   _direction)
+        # Truthy dress stays suspect (excluded); falsy
+        # dress ("false"/"no"/0) never clears suspect by
+        # spelling (battery87) — it is corrupt state and
+        # the soundness check below refuses it.
         _suspect = d.get("suspect", False)
         if _suspect in (1, "yes", "true", "True"):
             d["suspect"] = True
-        elif _suspect in (0, "no", "false", "False"):
-            d["suspect"] = False
         required = ("top", "bottom", "mid", "direction",
                     "formed_idx", "anchor_idx")
         missing = [k for k in required if k not in d]

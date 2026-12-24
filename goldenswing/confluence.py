@@ -903,10 +903,12 @@ def forecast_agreement(signal_index: int, direction: int, table,
     seen_horizons: set[int] = set()
     seen_tag_concat: set = set()
     seen_tag_tokens: set = set()
-    # Stored entries only.  A horizon in 1d/3d, 24h,
-    # Decimal or integral-float dress is the horizon it
-    # names (judge13c); two voices for one horizon void
-    # it (judge12c: "24h" beside 24 voted nothing).
+    # Stored entries only.  Dress keys (1d/3d, 24h,
+    # Decimal, integral float) name a horizon for twin
+    # detection; two voices for one horizon void it
+    # (judge12c: "24h" beside 24 voted nothing), and a
+    # lone dress key votes only with a declared horizon
+    # corroborating it (judge7c/13c, battery87).
     import re as _re_dup
 
     def _horizon_of(key):
@@ -931,7 +933,8 @@ def forecast_agreement(signal_index: int, direction: int, table,
     for _k, _v in list(dict.items(scores)):
         _h = _horizon_of(_k)
         if _h is not None:
-            _voices.setdefault(_h, []).append(_v)
+            _voices.setdefault(_h, []).append(
+                (_v, type(_k) is int))
     stored = {h: rows[0] for h, rows in _voices.items()
               if len(rows) == 1}
     # Snapshot every horizon's identity BEFORE any rank()
@@ -939,10 +942,19 @@ def forecast_agreement(signal_index: int, direction: int, table,
     # tag mid-scan and one forecaster voted twice (judge9c).
     snapshot = []
     for h in _FORECAST_HORIZONS:
-        hs = stored.get(h)
-        if hs is None:
+        _row = stored.get(h)
+        if _row is None:
             continue
+        hs, _exact_key = _row
         declared = _get(hs, "horizon")
+        # A respelled horizon key (24.0 / "72" / "1d" /
+        # Decimal) is not the measured horizon on its own
+        # (judge7c, battery87): it votes only when the
+        # table itself declares that exact horizon
+        # (judge13c dress with corroboration).
+        if not _exact_key and not (
+                type(declared) is int and declared == h):
+            continue
         tag = _get(hs, "tag")
         # Tag dress (judge13c): bytes / single-leaf
         # container tag is the identity it carries.

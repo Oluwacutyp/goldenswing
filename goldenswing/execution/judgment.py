@@ -2237,8 +2237,14 @@ def _tf_agreement_votes(tf_agreement, majority: int,
                        ("agree", "conflict")):
         return False
     tf_agreement = _agg_dict(tf_agreement)
-    if _has_unreadable(tf_agreement) or _direction(
-            tf_agreement.get("majority")) != majority:
+    # An absent stated majority is no claim (battery87:
+    # the agree/conflict-only shape votes by its counts);
+    # a stated majority contradicting the judged one is
+    # forged and never votes.
+    _stated_majority = tf_agreement.get("majority")
+    if _has_unreadable(tf_agreement) or (
+            _stated_majority is not None
+            and _direction(_stated_majority) != majority):
         return False
 
     def _side(key):
