@@ -28,6 +28,7 @@ from ..live.preflight import (
     _canon,
     _contradiction_fields,
     _encoded_variants,
+    _key_canons,
     _key_tokens,
     _redact,
     _respelled_keys,
@@ -206,9 +207,20 @@ def _vocab_uncached(stored: str) -> set:
     text = _canon(decoded.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
+    # Encoded dress (risk13c): atbash/base32/hex/QP/rot13
+    # verdict/loss/status words are the word they encode.
+    _readings = [text]
+    for _variant in _encoded_variants(decoded.strip()):
+        _readings.append(_canon(_variant.translate(
+            _SMALL_CAPS)).translate(_LEET))
+    for _tok in decoded.split():
+        for _variant in _encoded_variants(_tok):
+            _readings.append(_canon(_variant.translate(
+                _SMALL_CAPS)).translate(_LEET))
     for variant in dict.fromkeys(
-            (text, text.replace("l", "i"),
-             text.replace("i", "l"))):
+            tuple(_readings)
+            + tuple(r.replace("l", "i") for r in _readings)
+            + tuple(r.replace("i", "l") for r in _readings)):
         out |= {t for t in re.split(r"[^a-z0-9]+", variant)
                 if t}
         squash = re.sub(r"[^a-z0-9]", "", variant)
@@ -241,7 +253,11 @@ _LOSS_VOCAB = frozenset({"loss", "lost", "lose", "loser", "losing",
                "failure", "unsuccessful",
                # Phrase loss (risk12c): outcome="blown"
                # graded a clean win.
-               "blown", "wipedout"})
+               "blown", "wipedout",
+               # Refused/halted beside a win claim
+               # (risk13c) is the same dissent.
+               "refused", "rejected", "denied", "halted",
+               "blocked", "stopped", "suspended"})
 _VERDICT_KEYS = frozenset({"outcome", "result", "status", "state",
                  "verdict", "grade", "classification",
                  "judgement", "judgment", "call", "rating",
@@ -422,9 +438,10 @@ def _pair_squash(word: str) -> str:
 
 _HONEST_COMPOUND_RE = re.compile(
     r"(?i)(?:token_count|pin_bar|fencing_token|"
-    r"sweep_index|planned_targets|session_(?:open|close|"
-    r"opening|closing|range|high|low|id_count)|"
-    r"margin_\w+|currency_\w+)(?:[:=].*)?$")
+    r"sweep_index|planned_targets|"
+    r"session_(?!id(?:\b|_))\w+|margin_\w+|"
+    r"currency_\w+)"
+    r"(?:[:=].*)?$")
 
 
 def _redact_secrets(text: str) -> str:
@@ -2229,9 +2246,16 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
 
             def _pairs(pairs):
                 obj = {}
+                seen_canons = set()
                 for k, v in pairs:
-                    if k in obj:
+                    # Respelled duplicate (risk13c): a
+                    # confusable/encoded twin of "status"
+                    # beside status is a second verdict.
+                    canons = _key_canons(k) \
+                        if type(k) is str else set()
+                    if k in obj or canons & seen_canons:
                         raise ValueError(f"duplicate key {k!r}")
+                    seen_canons |= canons
                     obj[k] = v
                 return obj
 
@@ -2622,10 +2646,19 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
                 status_txt = ("status unproven "
                               "(contradicts numbers)")
                 pf_txt = "n/a"
-        if _leet_squash(row.get("status") or "") in {
-                _leet_squash(v) for v in (
+        _status_vocab = _vocab(row.get("status"))
+        if (_status_vocab & {
+                "pass", "passed", "promoted", "green",
+                "ok", "take", "approved", "cleared"}
+                or _leet_squash(row.get("status") or "")
+                in {_leet_squash(v) for v in (
                     "pass", "passed", "promoted", "green",
-                    "ok")} and (
+                    "ok")}) and (
+                # PASS/TAKE over halted/refused evidence
+                # (risk13c) mints a verdict the row denies.
+                _contradiction_fields(row)
+                or _authority_fields(row)
+                or
                 # Promotion bar is >=50 OOS trades (footer):
                 # PASS on 1 trade is a verdict without
                 # evidence (jrnl8b).
@@ -2703,6 +2736,20 @@ def _parse_ts_uncached(value) -> datetime | None:
     Exact shapes only: a number/bool/list is not a timestamp."""
     if isinstance(value, datetime):
         ts = value
+        if ts.tzinfo is not None:
+            # Evil tzinfo (risk13c): a flipping/huge
+            # utcoffset minted a fresh trading day; judge
+            # the offset twice, bound it to real zones,
+            # and freeze it as a plain fixed offset.
+            try:
+                _off1 = ts.utcoffset()
+                _off2 = ts.utcoffset()
+            except (Exception, SystemExit):  # noqa: BLE001
+                return None
+            if _off1 is None or _off1 != _off2 or abs(
+                    _off1) > timedelta(hours=14):
+                return None
+            ts = ts.replace(tzinfo=timezone(_off1))
     elif isinstance(value, str) and value and (
             "T" in value or " " in value.strip()):
         # Date-only has no time: midnight would fabricate a
@@ -2715,6 +2762,8 @@ def _parse_ts_uncached(value) -> datetime | None:
         return None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
+    elif abs(ts.utcoffset()) > timedelta(hours=14):
+        return None  # no real zone: fresh-day mint
     # 1970/9999 stamps are epoch/fabrication artifacts, never a
     # journal close that belongs in a recap window.
     if not 1980 <= ts.year <= 2100:
@@ -2735,6 +2784,18 @@ def _coerce_day(day):
     ValueError, never an AttributeError deep in a recap."""
     from datetime import date as _date
     if isinstance(day, datetime):
+        if day.tzinfo is not None:
+            try:
+                _off1 = day.utcoffset()
+                _off2 = day.utcoffset()
+            except (Exception, SystemExit) as exc:
+                raise ValueError(
+                    "expected a date, got evil tzinfo"
+                ) from exc
+            if _off1 is None or _off1 != _off2 or abs(
+                    _off1) > timedelta(hours=14):
+                raise ValueError(
+                    "expected a date, got evil tzinfo")
         return day.date()
     if isinstance(day, _date):
         return day

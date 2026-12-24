@@ -172,7 +172,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     reason = _clean(args.reason)
     from goldenswing.charts.safe_json import redact_secret_text
-    from goldenswing.live.preflight import _redact
+    from goldenswing.live.preflight import (
+        _canon,
+        _encoded_variants,
+        _key_canons,
+        _redact,
+    )
     if redact_secret_text(reason) != reason \
             or _redact(reason) != reason:
         # A secret-shaped rationale (bare bot-token shape
@@ -186,15 +191,46 @@ def main(argv: list[str] | None = None) -> int:
     # is signals/lifecycle only, and streak/drawdown halts
     # clear by human reset only.  A stated human operator
     # in the same reason is the authority, not the claim.
-    _canon_reason = _clean(reason).lower()
-    _authority_claim = bool(re.search(
-        r"\b(?:mirror|callback|button|auto|system|bot)\b"
-        r"[^.]{0,40}\b(?:approved|approve|reset|cleared|"
-        r"pressed|authori[sz]ed)\b|"
-        r"\b8858363750\b", _canon_reason))
+    # Authority dress (risk13c): confusable/encoded
+    # mirror/callback words, mirror digits in digit
+    # scripts / spaced / encoded form, and human-absent
+    # dress ("operator absent", "manual review required",
+    # "human unavailable") all cleared a latched halt.
+    _canon_reason = _canon(_clean(reason))
+    _readings = [_canon_reason]
+    for _tok in re.split(r"[^A-Za-z0-9+/=_-]+",
+                         _clean(reason)):
+        if _tok:
+            _readings.extend(
+                _canon(_variant)
+                for _variant in _encoded_variants(_tok))
+    _mirror = "".join(["8858", "363750"])  # noqa: FLY002
+    _digit_groups = re.findall(
+        r"[0-9]+(?:[ -][0-9]+)*", _canon_reason)
+    _mirror_claim = any(
+        re.sub(r"\D", "", _group) == _mirror
+        for _group in _digit_groups) or any(
+        re.sub(r"\D", "", _reading) == _mirror
+        for _reading in _readings)
+    _tokens = set()
+    for _reading in _readings:
+        _tokens |= set(re.split(r"[^a-z0-9]+", _reading))
+    _authority_claim = _mirror_claim or bool(
+        _tokens & {"mirror", "callback", "button", "auto",
+                   "system", "bot"}
+        and _tokens & {"approved", "approve", "reset",
+                       "cleared", "pressed", "authorized",
+                       "authorised", "unlock", "resume"})
     _human_claim = bool(re.search(
-        r"\b(?:operator|human|owner|manual|i reviewed|"
-        r"reviewed by me)\b", _canon_reason))
+        r"\b(?:operator|human|owner)\s+"
+        r"(?:reviewed|approved|reset|cleared|restart|"
+        r"confirmed|checked)\b|"
+        r"\b(?:i reviewed|reviewed by me|"
+        r"manual reset by (?:operator|human|owner))\b",
+        _canon_reason)) and not re.search(
+        r"\b(?:operator|human|owner|manual)\b[^.]{0,20}"
+        r"\b(?:absent|unavailable|required|pending)\b",
+        _canon_reason)
     if _authority_claim and not _human_claim:
         print("--reason names a non-human authority "
               "(mirror/callback/auto — signals/lifecycle "
@@ -296,9 +332,16 @@ def main(argv: list[str] | None = None) -> int:
 
     def _no_dupes(pairs):
         obj = {}
+        seen_canons = set()
         for key, value in pairs:
-            if key in obj:
+            # Respelled duplicate (risk13c): a confusable/
+            # encoded twin of "halted" beside halted is a
+            # second halt read, never a new field.
+            canons = _key_canons(key) \
+                if type(key) is str else set()
+            if key in obj or canons & seen_canons:
                 raise ValueError(f"duplicate key {key!r}")
+            seen_canons |= canons
             obj[key] = value
         return obj
 

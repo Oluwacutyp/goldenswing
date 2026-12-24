@@ -934,6 +934,45 @@ _KEY_CONFUSABLES = {
     # Order13b dotless-i / barred-s twins (s\u0131de /
     # \u01a8ide beside the exact identity placed).
     "\u0131": "i", "\u01a8": "s", "\u01a9": "s",
+    # Risk13b confusable scripts (Cherokee/Coptic/
+    # Armenian/Canadian/IPA) twins of halt/demo/authority
+    # keys placed beside proven demo fields.
+    "\u13a0": "d", "\u13a1": "e", "\u13a2": "i",
+    "\u13a4": "u", "\u13ac": "e", "\u13b3": "l",
+    "\u13b7": "m", "\u13bb": "h", "\u13c0": "g",
+    "\u13c1": "n", "\u13cd": "s", "\u13da": "s",
+    "\u13d4": "t", "\u13e9": "w", "\u13f1": "y",
+    "\u13c8": "q", "\u13d2": "r", "\u13ee": "v",
+    "\uab70": "d", "\uab71": "e", "\uab72": "i",
+    "\uab74": "u", "\uab7c": "e", "\uab83": "l",
+    "\uab87": "m", "\uab8b": "h", "\uab90": "g",
+    "\uab91": "n", "\uab9d": "s", "\uabaa": "s",
+    "\uaba4": "t", "\uabb9": "w", "\uabc1": "y",
+    "\uab98": "q", "\uaba2": "r", "\uabbe": "v",
+    "\u2c81": "a", "\u2c83": "b", "\u2c89": "e",
+    "\u2c93": "i", "\u2c95": "l", "\u2c97": "k",
+    "\u2c99": "m", "\u2c9b": "n", "\u2c9f": "o",
+    "\u2ca3": "p", "\u2ca5": "c", "\u2ca7": "t",
+    "\u2ca9": "u", "\u2cad": "x", "\u2cb1": "w",
+    "\u03e9": "h", "\u03e5": "f",
+    "\u0565": "e", "\u056b": "i", "\u056c": "l",
+    "\u056d": "x", "\u056f": "k", "\u0570": "h",
+    "\u0574": "m", "\u0576": "n", "\u0578": "n",
+    "\u057c": "r", "\u057e": "v", "\u057f": "t",
+    "\u0580": "r", "\u0581": "c", "\u0582": "u",
+    "\u0583": "p", "\u0584": "q", "\u0586": "f",
+    "\u1401": "d", "\u1403": "i", "\u1405": "o",
+    "\u1408": "i", "\u140a": "a", "\u140b": "h",
+    "\u025b": "e", "\u0283": "s", "\u0292": "z",
+    "\u014b": "n", "\u027e": "r", "\u0288": "t",
+    "\u0272": "n", "\u028e": "y", "\u0299": "b",
+    "\u0262": "g", "\u029c": "h", "\u00f0": "d",
+    "\u0263": "y", "\u0127": "h", "\u0279": "r",
+    "\u028d": "w", "\u0265": "y", "\u028f": "y",
+    "\u028a": "u", "\u026a": "i", "\u0258": "e",
+    "\u028c": "v", "\u0252": "a", "\u00e6": "a",
+    "\u0250": "a", "\u025a": "e", "\u025c": "e",
+    "\u0260": "g", "\u017f": "s", "\u0192": "f",
 }
 
 
@@ -957,8 +996,22 @@ def _norm_acct_key(value) -> str:
     # Order13b: NFKD, never NFKC — NFKC composed
     # s+combining-acute into one letter (\u015b) before the
     # mark strip could see it, and s\u0301ide placed.
+    # Risk13b invisible-tag letters spell the letter
+    # (halt<tag-e>d is halted), never strip to haltd.
+    _src13 = str.__str__(value)
+    _stored = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E
+            and 0 < i < len(_src13) - 1
+            and _src13[i - 1].isascii()
+            and _src13[i - 1].isalpha()
+            and _src13[i + 1].isascii()
+            and _src13[i + 1].isalpha()
+        else "" if 0xE0020 <= ord(c) <= 0xE007E
+        else c
+        for i, c in enumerate(_src13))
     text = unicodedata.normalize(
-        "NFKD", str.__str__(value).translate(_SMALLCAPS))
+        "NFKD", _stored.translate(_SMALLCAPS))
     # Separators stay: this normalizer is shared with slot /
     # gate-counter keys ("next_ts", "gate_news") whose exact
     # spelling is the field name.  Separator folding lives in
@@ -1230,6 +1283,19 @@ def _decoded_note_fields(value):
                 r"(?:[A-Za-z] )*[A-Za-z]", text)):
         return None
     candidates = [text, text[::-1]]
+    # Risk13b atbash / quoted-printable dress of the same
+    # dissent record placed unread.
+    def _atbash13(s):
+        return "".join(
+            chr(219 - ord(c)) if "a" <= c <= "z"
+            else chr(155 - ord(c)) if "A" <= c <= "Z"
+            else c for c in s)
+    candidates.append(_atbash13(text))
+    candidates.append(_atbash13(text[::-1]))
+    if "=" in text:
+        candidates.append(re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text))
     try:
         candidates.append(codecs.decode(text, "rot_13"))
         candidates.append(
@@ -2284,17 +2350,83 @@ _PHRASE_EXEMPT = ("name", "server", "company", "symbol",
                   "instrument", "playbook", "session")
 
 
+def _phrase_variants13(value):
+    """Encoded dress variants of a note (risk13b):
+    atbash/rot13/reversed/base32/base64/hex/QP/percent
+    "account is real" placed unread at every boundary."""
+    import base64 as _b64
+    import codecs as _codecs
+    stored = str.__str__(value).strip()
+    variants = [stored]
+    if not stored or len(stored) > 512:
+        return variants
+    variants.append(stored[::-1])
+    try:
+        variants.append(_codecs.decode(stored, "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13
+        pass
+    variants.append("".join(
+        chr(219 - ord(c)) if "a" <= c <= "z"
+        else chr(155 - ord(c)) if "A" <= c <= "Z" else c
+        for c in stored))
+    if "=" in stored or "%" in stored:
+        variants.append(re.sub(
+            r"[=%]([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), stored))
+    compact = re.sub(r"\s+", "", stored)
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            variants.append(bytes.fromhex(
+                compact).decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not hex
+            pass
+    if len(compact) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        for _dec in (_b64.b32decode, _b64.b64decode):
+            try:
+                variants.append(_dec(
+                    compact + "=" * (-len(compact) % 8)
+                ).decode("utf-8", "strict"))
+            except Exception:  # noqa: BLE001,S112
+                continue
+    return variants
+
+
 def _phrase_dissent_text(value) -> bool:
     if not isinstance(value, str):
         return False
-    text = re.sub(r"[^a-z0-9]+", " ",
-                  str.__str__(value).casefold()
-                  .replace("'", "")).strip()
-    padded = f" {text} "
-    for safe in _PHRASE_SAFE:
-        padded = padded.replace(f" {safe} ", " ")
-    return any(f" {phrase} " in padded
-               for phrase in _PHRASE_DISSENT)
+    for _cand in _phrase_variants13(value):
+        # Confusable/tag/VS/bidi dress folds before the
+        # phrase scan (risk13b: h<coptic-a>lted placed).
+        _src13 = _cand
+        _stored = "".join(
+            chr(ord(c) - 0xE0000)
+            if 0xE0020 <= ord(c) <= 0xE007E
+                and 0 < i < len(_src13) - 1
+                and _src13[i - 1].isascii()
+                and _src13[i - 1].isalpha()
+                and _src13[i + 1].isascii()
+                and _src13[i + 1].isalpha()
+            else "" if 0xE0020 <= ord(c) <= 0xE007E
+            else c
+        for i, c in enumerate(_src13))
+        _folded = "".join(
+            _KEY_CONFUSABLES.get(c, c)
+            for c in unicodedata.normalize(
+                "NFKD", _stored.translate(_SMALLCAPS))
+            if unicodedata.category(c)
+            not in ("Cf", "Mn", "Me"))
+        text = re.sub(r"[^a-z0-9]+", " ",
+                      _folded.casefold()
+                      .replace("'", "")).strip()
+        padded = f" {text} "
+        for safe in _PHRASE_SAFE:
+            padded = padded.replace(f" {safe} ", " ")
+        if any(f" {phrase} " in padded
+               for phrase in _PHRASE_DISSENT):
+            return True
+    return False
 
 
 def _true_claim12(value) -> bool:
@@ -2560,6 +2692,40 @@ _SECRET_PHRASE_RE = re.compile(
     r"(?i:\b(password|pass[ _-]?code|credentials?)"
     r"\s*(?:is|are|was|were|[:=])\s*(?:[^.;\n]|\.(?=[A-Za-z0-9]{4,}))+)")
 
+def _fold_secret_label13(text: str) -> str:
+    """Risk13b confusable/tag secret-label dress:
+    p\u2c81ssword / pass<tag-w>ord / p\u13bbassword /
+    password\ufe0f / passw\u0585rd leaked the tail
+    past the ASCII label regexes."""
+    _src13 = text
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E
+            and 0 < i < len(_src13) - 1
+            and _src13[i - 1].isascii()
+            and _src13[i - 1].isalpha()
+            and _src13[i + 1].isascii()
+            and _src13[i + 1].isalpha()
+        else "" if 0xE0020 <= ord(c) <= 0xE007E
+        else c
+            for i, c in enumerate(_src13))
+    kept = []
+    for i, c in enumerate(text):
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        prev = text[i - 1] if i else ""
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        flanked = (prev.isascii() and prev.isalpha()) \
+            or (nxt.isascii() and nxt.isalpha())
+        if flanked and c not in ("\u13bb", "\uab8b", "\u1401", "\u140b",):
+            c = _KEY_CONFUSABLES.get(c, c)
+        if flanked and not c.isascii() \
+                and c.isalpha():
+            continue
+        kept.append(c)
+    return "".join(kept)
+
+
 def _redact_secret_dress(text: str) -> str:
     """Secret dress the label/run patterns missed (exec11b):
     a spaced-out keyword (``p a s s w o r d = ...``), otp/pin/
@@ -2570,6 +2736,7 @@ def _redact_secret_dress(text: str) -> str:
     verbatim in the journal/mirror).  Identity facts (ticket,
     price, playbook) carry no digit+letter chunk sequence and
     stand."""
+    text = _fold_secret_label13(text)
     # Exec13b encoded dress: a rot13/base32/base64 token
     # decoding to a credential label=value leaked whole.
     def _encoded_secret(m):
@@ -6727,6 +6894,14 @@ class MT5Runner:
         self.cfg = config if config is not None \
             else MT5RunnerConfig()
         self.cfg.validate()
+        # Risk13b allow-live construction pin (mirrors the
+        # executor's exec10a pin): explicit allow_live at
+        # construction is the only arming.  A callback
+        # inside place_order mutating cfg.allow_live=True
+        # cannot arm the next send on a real account;
+        # disarming after construction still binds.
+        self._allow_live_pin13 = \
+            self.cfg.allow_live is True
         self.feed = feed
         self.executor = executor
         self.senders = _checked_senders(senders)
@@ -13993,7 +14168,7 @@ class MT5Runner:
             # AttributeError masking the refusal (config4c);
             # allow_live is literal-True only.
             if not _is_proven_demo(acct) \
-                    and self.cfg.allow_live is not True:
+                    and not self._allow_live_effective():
                 _mode = acct.get("trade_mode") \
                     if isinstance(acct, dict) else None
                 raise RuntimeError(
@@ -14034,7 +14209,7 @@ class MT5Runner:
             print(f"MT5 startup: executor connected in "
                   f"{time.perf_counter() - _exec_t0:.1f}s",
                   flush=True)
-            if self.cfg.allow_live is True and hasattr(
+            if self._allow_live_effective() and hasattr(
                     executor, "allow_live") \
                     and executor.allow_live is not True:
                 # Loud, never silent: the runner gate armed
@@ -30947,6 +31122,26 @@ class MT5Runner:
             f"budget {decision.get('shared_risk_budget_money')})")
         return True
 
+    def _allow_live_effective(self) -> bool:
+        """Pinned allow_live (risk13b): construction pin
+        AND current cfg.  Arming after construction never
+        binds; an observed disarm ratchets the pin off so
+        re-arming cannot revive live.  Demo-only default
+        stays absolute."""
+        pin = getattr(self, "_allow_live_pin13", None)
+        current = getattr(
+            self.cfg, "allow_live", None) is True
+        if pin is None:
+            # Bare construction (no __init__): the first
+            # gate observation pins, before any callback
+            # inside place_order can arm the next send.
+            pin = current
+            self._allow_live_pin13 = pin
+        if not current:
+            self._allow_live_pin13 = False
+            return False
+        return pin is True
+
     def _max_positions(self) -> int:
         """Sanitized max_positions (order4c): junk config
         (str/NaN/bool) reads as the standing default 3, a real
@@ -30964,8 +31159,34 @@ class MT5Runner:
             _raw_value = None
         raw = _layer_num(_raw_value)
         if raw is None or raw != int(raw):
-            return 3
-        return max(1, min(3, int(raw)))
+            _sanitized = 3
+        else:
+            _sanitized = max(1, min(3, int(raw)))
+        # Risk13b cap min-pin: a tightened cap binds for
+        # the life of the guards object — loosening
+        # max_positions after a refusal (callback or
+        # otherwise) cannot re-open the cap.  The pin
+        # rides the guards so every reader (gate, layer,
+        # callback handler) judges the same cap, and a
+        # loosened cfg is written back tightened.
+        _guards = getattr(self, "guards", None)
+        _holder = _guards if _guards is not None else self
+        _pin = getattr(_holder, "_cap_pin13", None)
+        _pin = _sanitized if type(_pin) is not int \
+            else min(_pin, _sanitized)
+        try:
+            _holder._cap_pin13 = _pin
+        except Exception:  # noqa: BLE001 - frozen holder
+            pass
+        _gcfg = getattr(_guards, "cfg", None)
+        if _gcfg is not None and type(
+                getattr(_gcfg, "max_positions", None)) is int \
+                and _gcfg.max_positions > _pin:
+            try:
+                _gcfg.max_positions = _pin
+            except Exception:  # noqa: BLE001 - frozen cfg
+                pass
+        return _pin
 
     def _order_room(self) -> bool:
         """Room for a NEW base order under max_positions."""
@@ -34135,8 +34356,7 @@ class MT5Runner:
                             "blocked until restart/reconcile, "
                             "refused",
                     reason_code="path.halt")
-            _allow_live = getattr(
-                self.cfg, "allow_live", None) is True
+            _allow_live = self._allow_live_effective()
             _modes = []
             _demo_unknown = False
             _identity: dict = {}

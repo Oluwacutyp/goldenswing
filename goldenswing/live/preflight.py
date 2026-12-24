@@ -95,8 +95,14 @@ def _exact_decimal(value):
     if type(value) is fractions.Fraction:
         if abs(value) > 10**18:
             return None
-        return decimal.Decimal(value.numerator) \
-            / decimal.Decimal(value.denominator)
+        # Written precision (risk13c): the default 28-digit
+        # context rounded 0.15-1e-30 onto the halt line.
+        prec = (len(str(abs(value.numerator)))
+                + len(str(value.denominator)) + 10)
+        with decimal.localcontext() as ctx:
+            ctx.prec = max(50, prec)
+            return decimal.Decimal(value.numerator) \
+                / decimal.Decimal(value.denominator)
     if type(value) is int:
         return decimal.Decimal(value)
     if type(value) is float and math.isfinite(value):
@@ -178,9 +184,65 @@ _HOMOGLYPHS = str.maketrans({
     "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
     "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ꜱ": "s",
     "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+    # Armenian/Coptic/IPA/Cherokee/Canadian lookalikes
+    # (risk13c): confusable-script dress read PASS and
+    # rode reports verbatim -- shape is the identity.
+    "ա": "a", "բ": "b", "գ": "q", "դ": "d", "ե": "e", "զ": "z",
+    "է": "e", "ը": "e", "թ": "p", "ի": "i", "լ": "l", "խ": "x",
+    "ծ": "c", "կ": "k", "հ": "h", "ղ": "r", "մ": "m", "յ": "j",
+    "ն": "n", "շ": "w", "ո": "n", "պ": "p", "ջ": "j", "ռ": "r",
+    "ս": "u", "վ": "v", "տ": "t", "ր": "r", "ց": "g", "ւ": "w",
+    "փ": "p", "ք": "q", "օ": "o", "ֆ": "f", "Ա": "A", "Բ": "B",
+    "Գ": "G", "Դ": "D", "Ե": "E", "Զ": "Z", "Է": "E", "Թ": "P",
+    "Ի": "I", "Լ": "L", "Խ": "X", "Կ": "K", "Հ": "H", "Մ": "M",
+    "Ն": "N", "Ո": "O", "Պ": "P", "Ռ": "R", "Ս": "S", "Վ": "V",
+    "Տ": "T", "Ր": "R", "Ց": "C", "Փ": "P", "Ք": "Q", "Օ": "O",
+    "Ֆ": "F", "ⲁ": "a", "ⲃ": "b", "ⲅ": "r", "ⲇ": "d", "ⲉ": "e",
+    "ⲍ": "z", "ⲏ": "h", "ⲓ": "i", "ⲕ": "k", "ⲗ": "l", "ⲙ": "m",
+    "ⲛ": "n", "ⲟ": "o", "ⲡ": "p", "ⲣ": "p", "ⲥ": "c", "ⲧ": "t",
+    "ⲩ": "y", "ⲭ": "x", "ⲱ": "w", "ϥ": "f", "ϩ": "h", "ϫ": "j",
+    "Ⲁ": "A", "Ⲃ": "B", "Ⲅ": "R", "Ⲇ": "D", "Ⲉ": "E", "Ⲋ": "Z",
+    "Ⲍ": "Z", "Ⲏ": "H", "Ⲓ": "I", "Ⲕ": "K", "Ⲗ": "L", "Ⲙ": "M",
+    "Ⲛ": "N", "Ⲟ": "O", "Ⲡ": "P", "Ⲣ": "P", "Ⲥ": "C", "Ⲧ": "T",
+    "Ⲩ": "Y", "Ⲭ": "X", "Ⲱ": "W", "ɑ": "a", "ɐ": "a", "ɒ": "o",
+    "æ": "ae", "ɓ": "b", "ɔ": "o", "ɕ": "c", "ɖ": "d", "ð": "d",
+    "ə": "e", "ɛ": "e", "ɜ": "e", "ɟ": "j", "ɡ": "g", "ɦ": "h",
+    "ɨ": "i", "ʝ": "j", "ɭ": "l", "ɬ": "l",     "ɱ": "m", "ɲ": "n", "ɳ": "n", "ɵ": "o", "θ": "o",
+    "ɹ": "r", "ɾ": "r", "ʂ": "s", "ʃ": "s", "ʈ": "t",
+    "ʉ": "u", "ʊ": "u", "ʋ": "v", "ʌ": "v", "ɣ": "y", "ʍ": "w",
+    "ʎ": "y", "ʐ": "z", "ʑ": "z", "ʒ": "z",
+    "ʰ": "h", "ʲ": "j", "ʳ": "r", "ʷ": "w", "Ꭺ": "A", "Ᏼ": "B",
+    "Ꭰ": "D", "Ꭼ": "E", "Ꮋ": "H", "Ꭵ": "I", "Ꮧ": "J", "Ꮶ": "K",
+    "Ꮮ": "L", "Ꮇ": "M", "Ꮑ": "N", "Ꮎ": "O", "Ꮲ": "P", "Ꮐ": "R",
+    "Ꮝ": "S", "Ꮦ": "T", "Ꮩ": "U", "Ꮙ": "V", "Ꮿ": "W", "Ᏺ": "Y",
+    "Ꮓ": "Z", "Ꭱ": "R", "Ꭲ": "I", "Ꭳ": "O", "Ꭴ": "U", "Ꭶ": "K",
+    "Ꭷ": "K", "Ꭸ": "K", "Ꭹ": "K", "Ꭻ": "K", "Ꭽ": "H", "Ꭾ": "H",
+    "Ꭿ": "H", "Ꮀ": "H", "Ꮁ": "H", "Ꮂ": "H", "Ꮃ": "L", "Ꮄ": "L",
+    "Ꮅ": "L", "Ꮆ": "L", "Ꮈ": "L", "Ꮉ": "L", "Ꮊ": "L", "Ꮌ": "M",
+    "Ꮍ": "M", "Ꮏ": "N", "Ꮒ": "N", "Ꮔ": "N", "Ꮕ": "N", "Ꮖ": "Q",
+    "Ꮗ": "Q", "Ꮘ": "Q", "Ꮚ": "Q", "Ꮛ": "Q", "Ꮜ": "S", "Ꮞ": "S",
+    "Ꮟ": "S", "Ꮠ": "S", "Ꮡ": "S", "Ꮢ": "S", "Ꮣ": "D", "Ꮤ": "T",
+    "Ꮥ": "D", "Ꮨ": "T", "Ꮪ": "D", "Ꮫ": "D", "Ꮬ": "D", "Ꮭ": "L",
+    "Ꮯ": "C", "Ꮰ": "L", "Ꮱ": "L", "Ꮳ": "C", "Ꮴ": "C", "Ꮵ": "C",
+    "Ꮷ": "C", "Ꮸ": "C", "Ꮹ": "C", "Ꮺ": "W", "Ꮻ": "W", "Ꮼ": "W",
+    "Ꮽ": "W", "Ꮾ": "W", "Ᏸ": "Y", "Ᏹ": "Y", "Ᏻ": "Y", "Ᏽ": "Y",
+    "᏶": "Y", "᏷": "Y", "ᐊ": "a", "ᐁ": "e", "ᐃ": "i", "ᐅ": "o",
+    "ᐸ": "p", "ᑕ": "t", "ᓀ": "n", "ᒐ": "c", "ᐱ": "p", "ᑎ": "t",
+    "ᓂ": "n", "ᓄ": "n", "ᐳ": "p", "ᑯ": "k", "ᑲ": "k", "ᐯ": "p",
+    "ᓭ": "s", "ᓴ": "s", "ᐟ": "t", "ᕽ": "x", "ᖽ": "x", "ᐗ": "w",
+    "ᐛ": "w", "ᐜ": "w", "ᐝ": "w", "ᐞ": "w", "ᐠ": "k", "ᐡ": "k",
+    "ᐢ": "s", "ᐣ": "n", "ᐤ": "w", "ᐥ": "w", "ᐦ": "h", "ᐧ": "w",
+    "ᐨ": "c", "ᐩ": "p", "ᐪ": "t", "ᐫ": "k", "ᐬ": "k", "ᐭ": "k",
+    "ᐮ": "k", "ᐰ": "p", "ᐲ": "p", "ᐴ": "p", "ᐶ": "p", "ᐷ": "p",
+    "ᐹ": "p", "ᐺ": "p", "ᐻ": "p", "ᐼ": "p", "ᐽ": "p", "ᐾ": "p",
+    "ᐿ": "p",
 })
 _INVISIBLE = re.compile(
-    "[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+    "[\u00ad\u061c\u180e\u200b-\u200f"
+    "\u202a-\u202e\u2060-\u2069"
+    "\ufe00-\ufe0f\ufeff"
+    "\U000e0000-\U000e007f"
+    "\U000e0100-\U000e01ef]")
 
 
 _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
@@ -195,6 +257,21 @@ _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 _ROT13 = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
     "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
+# Atbash (risk13c): "szogvw" / "xzooyzxp" / mirror digits
+# "1141637259" are halted/callback/the mirror id mirrored.
+_ATBASH = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "abcdefghijklmnopqrstuvwxyz0123456789",
+    "ZYXWVUTSRQPONMLKJIHGFEDCBA"
+    "zyxwvutsrqponmlkjihgfedcba9876543210")
+# Quoted-printable letter dress (risk13c): "h=61lted" /
+# "t=6fken=" -- only =XX decoding to a letter, letter-flanked,
+# so an honest "token=62..." value is never QP-mangled.
+_QP_RE = re.compile(r"(?<=[A-Za-z])=([0-9a-fA-F]{2})"
+                    r"(?=[A-Za-z])")
+_B32_RE = re.compile(r"[A-Za-z2-7]+={0,6}")
+_HEX_SPACED_RE = re.compile(
+    r"[0-9a-fA-F]{2}(?:[ _:-][0-9a-fA-F]{2})+")
 
 
 def _decode_text(text: str) -> str:
@@ -209,11 +286,21 @@ def _decode_text(text: str) -> str:
     # every round below is the identity.  Exact str only — a
     # subclass could lie about its contents via overrides.
     if type(text) is str and "%" not in text \
-            and "&" not in text and "\\" not in text:
+            and "&" not in text and "\\" not in text \
+            and "=" not in text:
         return text
     out = text
     for _ in range(3):
         decoded = html.unescape(_unquote(out))
+        decoded = re.sub(
+            "[\U000e0020-\U000e007e]",
+            lambda m: chr(ord(m.group(0)) - 0xE0000),
+            decoded)
+        decoded = _QP_RE.sub(
+            lambda m: chr(int(m.group(1), 16))
+            if chr(int(m.group(1), 16)).isascii()
+            and chr(int(m.group(1), 16)).isalpha()
+            else m.group(0), decoded)
         decoded = _LONG_ESCAPE_RE.sub(
             lambda m: chr(int(m.group(1), 16))
             if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
@@ -264,10 +351,35 @@ def _encoded_variants(text: str, _depth: int = 0,
                 out.append(decoded)
         except (ValueError, UnicodeDecodeError):
             pass
+    if len(token) >= 8 and _B32_RE.fullmatch(token):
+        # Base32 (risk13c): "NB2HI4DTHIXS6===" is halted.
+        try:
+            raw = base64.b32decode(
+                token.upper()
+                + "=" * (-len(token) % 8))
+            decoded = raw.decode("ascii")
+            if len(decoded) >= 3 and _PLAIN_WORD_RE.fullmatch(
+                    decoded):
+                out.append(decoded)
+        except (ValueError, UnicodeDecodeError,
+                binascii.Error):
+            pass
+    if _HEX_SPACED_RE.fullmatch(token):
+        # Hex-spaced (risk13c): "68 61 6c 74 65 64".
+        try:
+            decoded = bytes.fromhex(
+                re.sub(r"[ _:-]", "", token)).decode("ascii")
+            if _PLAIN_WORD_RE.fullmatch(decoded):
+                out.append(decoded)
+        except (ValueError, UnicodeDecodeError):
+            pass
     if _ASCII_LETTER_RE.search(token):
         # rot_13 touches only ASCII letters; the table is
         # its exact equivalent without the codec dispatch.
         out.append(token.translate(_ROT13))
+        out.append(token.translate(_ATBASH))
+    elif token.isdigit() and len(token) >= 6:
+        out.append(token.translate(_ATBASH))
     if token and _PLAIN_WORD_RE.fullmatch(token):
         # Reversed dress: "detlah" is the halt word read
         # backwards; it only matters when the reversal IS
@@ -313,12 +425,19 @@ def _canon(text: str) -> str:
     # characters (all non-ASCII), and casefolds to lower().
     if type(text) is str and text.isascii() \
             and "%" not in text and "&" not in text \
-            and "\\" not in text:
+            and "\\" not in text and "=" not in text:
         return text.lower()
     folded = unicodedata.normalize("NFKD", _decode_text(text))
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M"))
+    # Digit scripts are the same number (risk13c):
+    # Arabic-Indic/Devanagari/fullwidth mirror digits and
+    # a "drawdown <arabic 15>%" detail read as no number.
+    folded = "".join(
+        str(unicodedata.digit(ch))
+        if unicodedata.category(ch) == "Nd" else ch
+        for ch in folded)
     return _INVISIBLE.sub("", folded).translate(
         _HOMOGLYPHS).casefold()
 
@@ -334,7 +453,7 @@ def _key_canon(text: str) -> str:
     # plain ASCII with no encoding dress (see _canon).
     if type(text) is str and text.isascii() \
             and "%" not in text and "&" not in text \
-            and "\\" not in text:
+            and "\\" not in text and "=" not in text:
         return text.translate(_KEY_CANON_TABLE)
     folded = _decode_text(text).replace("I", "l") \
         .replace("1", "l").replace("|", "l").replace("!", "l") \
@@ -604,7 +723,7 @@ def _key_tokens_uncached(text: str) -> list:
     decoded = _decode_text(text)
     spaced = _CAMEL_SPLIT_RE.sub(" ", decoded)
     return [_key_canon(tok) for tok in
-            _TOKEN_SPLIT_RE.split(spaced) if tok]
+            _TOKEN_SPLIT_RE.split(_canon(spaced)) if tok]
 
 
 _STAMP_TOKENS = frozenset({
@@ -638,14 +757,23 @@ def _contra_key_verdict(key: str):
     """Per-key contradiction classification (perf20a): a
     pure function of the key spelling, repeated for every
     field of every journal record in summary/recap scans.
-    (names, tokens, flag, state, enable, stamp_history,
-    text_key, stamp_key, reason_key)"""
+    (names, plain_tokens, tokens, flag, state, enable,
+    stamp_history, text_key, stamp_key, reason_key)"""
     names = _key_canons(key)
-    tokens = frozenset(_key_tokens(key))
+    # Encoded compound dress (risk13c): atbash/base32
+    # "callback_reset" tokens join for membership checks;
+    # subset checks (stamp history, bare "losses") judge
+    # the plain spelling only, or variant tokens pollute
+    # them into false contradictions / missed streaks.
+    plain_tokens = frozenset(_key_tokens(key))
+    _tok = set(plain_tokens)
+    for _variant in _encoded_variants(key):
+        _tok |= set(_key_tokens(_variant))
+    tokens = frozenset(_tok)
     squashed = _key_canon(key)
-    stamp_history = bool(tokens) \
-        and tokens <= _STAMP_TOKENS \
-        and bool(tokens & _STAMP_MARK_TOKENS)
+    stamp_history = bool(plain_tokens) \
+        and plain_tokens <= _STAMP_TOKENS \
+        and bool(plain_tokens & _STAMP_MARK_TOKENS)
     flag = bool(names & _CONTRA_FLAG_KEYS) or bool(
         tokens & _CONTRA_FLAG_TOKENS) or any(
         sub in squashed for sub in _CONTRA_FLAG_SUBSTRINGS) \
@@ -664,7 +792,8 @@ def _contra_key_verdict(key: str):
         bool(tokens & {"enabled", "allowed"})
         and bool(tokens & {"entries", "trading", "risk",
                            "new", "entry"}))
-    return (names, tokens, flag, state, enable,
+    return (names, plain_tokens, tokens, flag, state,
+            enable,
             stamp_history,
             bool(tokens & _CONTRA_TEXT_KEYS),
             bool(names & _CONTRA_STAMP_KEYS),
@@ -773,16 +902,22 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
             if depth == 0 and key == "halted":
                 continue  # exact field; its own seam judges it
             if len(key) <= 128:
-                (names, tokens, flag, state, enable,
-                 _stamp_history, _text_key, _stamp_key,
+                (names, plain_tokens, tokens, flag, state,
+                 enable, _stamp_history, _text_key,
+                 _stamp_key,
                  _reason_key) = _contra_key_verdict(key)
             else:
                 names = _key_canons(key)
-                tokens = frozenset(_key_tokens(key))
+                plain_tokens = frozenset(_key_tokens(key))
+                _tok = set(plain_tokens)
+                for _variant in _encoded_variants(key):
+                    _tok |= set(_key_tokens(_variant))
+                tokens = frozenset(_tok)
                 _squashed = _key_canon(key)
-                _stamp_history = bool(tokens) \
-                    and tokens <= _STAMP_TOKENS \
-                    and bool(tokens & _STAMP_MARK_TOKENS)
+                _stamp_history = bool(plain_tokens) \
+                    and plain_tokens <= _STAMP_TOKENS \
+                    and bool(plain_tokens
+                             & _STAMP_MARK_TOKENS)
                 flag = bool(names & _CONTRA_FLAG_KEYS) or bool(
                     tokens & _CONTRA_FLAG_TOKENS) or any(
                     sub in _squashed
@@ -873,8 +1008,9 @@ def _contradiction_fields(section, _depth: int = 0) -> list:
                     or text_bad:
                 out.append(label)
             elif (tokens & {"streak", "row"}
-                  or tokens <= {"losses", "loss", "count"}
-                  and tokens & {"losses", "loss"}
+                  or plain_tokens <= {"losses", "loss",
+                                      "count"}
+                  and plain_tokens & {"losses", "loss"}
                   or {"consecutive", "loss"} <= tokens
                   or {"consecutive", "losses"} <= tokens
                   or {"straight", "losses"} <= tokens
@@ -963,7 +1099,7 @@ _SECRET_VALUE_RE = re.compile(
     # redacted as if the count/open were a credential).
     + r")s?(?![._\-](?:count|open|close|opening|closing|"
     r"index|bar|level|pair|targets|digits|mode|range|"
-    r"high|low)\b)[\"']?\s*"
+    r"high|low)(?:\b|_))[\"']?\s*"
     r"(?:(?:[:=]|%3d|&#61;|&#x3d;|-|_)\s*" + _SECRET_FILLER
     + r"|\s+" + _SECRET_FILLER + r")"
     r"[\"']?\S+")
@@ -1000,6 +1136,21 @@ _BOT_TOKEN_RE = re.compile(
     r"\b[0-9]{8,12}\s*:\s*[A-Za-z0-9_-]{30,}\b")
 
 
+@functools.lru_cache(maxsize=8192)
+def _encoded_secret_keyword(word: str) -> bool:
+    """A secret keyword in encoded dress only (risk13c):
+    plain spellings are the regexes' own seam (honest
+    compounds stand there); atbash/base32/hex/rot13
+    readings that ARE a keyword are the keyword."""
+    squash = re.sub(r"[^a-z0-9]", "", _canon(word))
+    if squash in _SECRET_KEYWORDS:
+        return False
+    readings = {
+        re.sub(r"[^a-z0-9]", "", _canon(variant))
+        for variant in _encoded_variants(word)}
+    return bool(readings & set(_SECRET_KEYWORDS))
+
+
 def _redact(text: str) -> str:
     """Secrets never ride a rendered verdict (modes7c): a
     token in an autostart line / halt reason / code version
@@ -1010,7 +1161,7 @@ def _redact(text: str) -> str:
     bot token all rode verbatim)."""
     if type(text) is str and text.isascii() \
             and "%" not in text and "&" not in text \
-            and "\\" not in text:
+            and "\\" not in text and "=" not in text:
         # NFKC/homoglyph/invisible folds are all identity
         # on plain ASCII with no encoding dress.
         folded = text
@@ -1018,10 +1169,55 @@ def _redact(text: str) -> str:
         folded = unicodedata.normalize(
             "NFKC", _decode_text(text)).translate(_HOMOGLYPHS)
         folded = _INVISIBLE.sub("", folded)
+    # Encoded keyword dress (risk13c): atbash/base32/hex/
+    # rot13 "token" before =/space rode verbatim; honest
+    # compounds (token_count, fencing_token, session_open)
+    # decode to no secret keyword and stand.
+    def _encoded_keyword(match):
+        word = match.group(1)
+        if _encoded_secret_keyword(word):
+            return f"{word}=<redacted>"
+        return match.group(0)
+    folded = re.sub(
+        r"\b([A-Za-z0-9+/=_-]{3,})\s*[:=]\s*\S+",
+        _encoded_keyword, folded)
+    _parts = re.split(r"(\s+)", folded)
+    for _i, _part in enumerate(_parts):
+        if not _part or _part.isspace():
+            continue
+        _word = _part.rstrip(":=")
+        if len(_word) >= 3 \
+                and _encoded_secret_keyword(_word):
+            for _j in range(_i + 1, len(_parts)):
+                if _parts[_j] and not _parts[_j].isspace():
+                    _parts[_j] = "<redacted>"
+                    break
+    folded = "".join(_parts)
+    # Honest compounds stand (risk13c): session_* playbook
+    # names (session_drive_reversal) and counters/clocks
+    # are vocabulary, never credentials; protect the
+    # compound token itself, its value still scans.
+    _honest = []
+
+    def _protect(match):
+        _honest.append(match.group(0))
+        return f"\x00{len(_honest) - 1}\x00"
+    folded = re.sub(
+        r"\b(?:session_(?!id(?:\b|_))[a-z]+"
+        r"(?:_[a-z0-9]+)*|token_count|pin_bar|"
+        r"fencing_token|sweep_index|planned_targets|"
+        r"margin_[a-z]+(?:_[a-z0-9]+)*|"
+        r"currency_[a-z]+(?:_[a-z0-9]+)*|stop_loss)\b",
+        _protect, folded)
     folded = _BOT_TOKEN_RE.sub("<redacted>", folded)
     folded = _AUTH_SCHEME_RE.sub(r"\1=<redacted>", folded)
     folded = _SECRET_VALUE_RE.sub(r"\1=<redacted>", folded)
-    return _BEARER_RE.sub("Bearer <redacted>", folded)
+    folded = _BEARER_RE.sub("Bearer <redacted>", folded)
+    return re.sub(
+        r"\x00([0-9]+)\x00",
+        lambda m: _honest[int(m.group(1))]
+        if int(m.group(1)) < len(_honest) else m.group(0),
+        folded)
 
 
 def _pct_text(value, thresholds=(0.10, 0.15)) -> str:
@@ -1036,14 +1232,17 @@ def _pct_text(value, thresholds=(0.10, 0.15)) -> str:
         exact = decimal.Decimal(repr(float(value)))
     lines = [decimal.Decimal(repr(t)) if not isinstance(
         t, decimal.Decimal) else t for t in thresholds]
-    for places in (2, 3, 4, 5, 6, 9, 12, 15, 18):
+    for places in (2, 3, 4, 5, 6, 9, 12, 15, 18, 24, 30,
+                   40, 50, 60):
         text = f"{exact * 100:.{places}f}%"
         parsed = decimal.Decimal(text.rstrip("%")) / 100
         if all((exact < t) == (parsed < t)
                and (exact > t) == (parsed > t)
                for t in lines):
             return text
-    return f"{exact * 100:.18f}%"
+    # Hair past print precision (risk13c): the exact
+    # written value, never a rounded line-crossing.
+    return f"{exact * 100}%"
 
 
 def _limit_text(value) -> str:
@@ -1779,6 +1978,9 @@ def _authority_fields(section, _depth: int = 0) -> list:
             if not isinstance(k, str):
                 continue
             tokens = set(_key_tokens(str.__str__(k)))
+            for _variant in _encoded_variants(
+                    str.__str__(k)):
+                tokens |= set(_key_tokens(_variant))
             tokens |= {tok[:-1] for tok in list(tokens)
                        if tok.endswith("s")
                        and len(tok) > 2}
@@ -1788,10 +1990,22 @@ def _authority_fields(section, _depth: int = 0) -> list:
                               "reset", "owner", "authority",
                               "approver"}
                     or len(tokens) == 1):
-                digits = re.sub(r"\D", "", str(v)) \
-                    if isinstance(v, (str, int)) \
-                    and not isinstance(v, bool) else ""
-                if digits.lstrip("0") == _MIRROR_ID:
+                # Mirror digits in any dress (risk13c):
+                # digit scripts, encoded (b64/b32/hex/
+                # atbash) and spaced forms are the id.
+                _readings = []
+                if isinstance(v, (str, int)) \
+                        and not isinstance(v, bool):
+                    _text = str.__str__(v) \
+                        if isinstance(v, str) else str(v)
+                    _readings.append(_canon(_text))
+                    _readings.extend(
+                        _canon(_variant)
+                        for _variant in _encoded_variants(
+                            _text.strip()))
+                if any(re.sub(r"\D", "", _reading)
+                       .lstrip("0") == _MIRROR_ID
+                       for _reading in _readings):
                     out.append(label)
             if tokens & _CALLBACK_TOKENS:
                 text = ""
@@ -1800,6 +2014,8 @@ def _authority_fields(section, _depth: int = 0) -> list:
                 elif isinstance(v, (dict, list, tuple)):
                     text = repr(v)[:500]
                 vtokens = set(_key_tokens(text))
+                for _variant in _encoded_variants(text):
+                    vtokens |= set(_key_tokens(_variant))
                 if vtokens & _CALLBACK_ACTION_TOKENS:
                     out.append(label)
     return out
@@ -2092,6 +2308,8 @@ def _parse_stamp(value) -> datetime | None:
         return None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
+    elif abs(ts.utcoffset()) > timedelta(hours=14):
+        return None  # no real zone (risk13c fresh-day mint)
     return ts
 
 
@@ -2753,6 +2971,17 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     name = getattr(c, "name", None)
                     status = getattr(c, "status", None)
                     detail = getattr(c, "detail", "")
+                    # Descriptor flip (risk13c): a status
+                    # property alternating PASS/FAIL rendered
+                    # green on the lucky read; disagreement
+                    # between reads is corrupt evidence.
+                    if getattr(c, "name", None) != name \
+                            or getattr(c, "status", None) \
+                            != status \
+                            or getattr(c, "detail", "") \
+                            != detail:
+                        name, status, detail = "?", FAIL, \
+                            "check row flips between reads"
                 except (Exception, SystemExit):  # noqa: BLE001
                     rows.append(Check("?", FAIL,
                                       "check row unreadable"))
@@ -2857,6 +3086,13 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                         r"consecutive losses)\s*[:=]?\s*"
                         r"([0-9]+)\b|\b([0-9]+)\s+"
                         r"consecutive losses\b",
+                        _numeric_text)) or any(
+                    # Past max_positions=3 beside PASS
+                    # (risk13c: "open positions 4" green).
+                    int(m.group(1)) > 3
+                    for m in re.finditer(
+                        r"\b(?:open\s+)?positions?\s*[:=]?\s*"
+                        r"([0-9]+)(?:\s*/\s*[0-9]+)?\b",
                         _numeric_text))
                 # Unknown/corrupt/stale beside PASS is the
                 # same contradiction (risk8c: every one of

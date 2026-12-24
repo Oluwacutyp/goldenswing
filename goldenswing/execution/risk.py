@@ -75,6 +75,23 @@ _PATH_LOCKS_GUARD = threading.Lock()
 _CALLBACK_TLS = threading.local()
 
 
+class _callback_mark:
+    """Mark operator-code execution on the shared TLS
+    (risk13a): descriptor getters, forged numpy item()
+    and spec properties ran outside any mark and reset a
+    latched halt through a second instance mid-check.
+    The reentry guard reads this mark on every instance."""
+
+    def __enter__(self):
+        self._depth = getattr(_CALLBACK_TLS, "depth", 0)
+        _CALLBACK_TLS.depth = self._depth + 1
+        return self
+
+    def __exit__(self, *exc):
+        _CALLBACK_TLS.depth = self._depth
+        return False
+
+
 def _path_lock(path: Path, _locks=_PATH_LOCKS,
                _guard=_PATH_LOCKS_GUARD) -> threading.RLock:
     """One RLock per state file, shared by every instance on
@@ -258,15 +275,19 @@ _NUMPY_SCALARS = frozenset({
     "int64", "uint8", "uint16", "uint32", "uint64", "bool_"})
 
 
-def _numpy_item(v):
+def _numpy_item(v, _scalars=_NUMPY_SCALARS):
     """Plain Python value of a numpy scalar, or None: exact
     numpy type names only, item() result type-checked — a
-    forged module/name pair still cannot mint a value."""
+    forged module/name pair still cannot mint a value.
+    item() is operator code (risk13a): it runs under the
+    shared callback mark, so it cannot reset a halt, and
+    the scalar vocabulary is a captured default."""
     cls = type(v)
-    if cls.__module__ != "numpy" or cls.__name__ not in _NUMPY_SCALARS:
+    if cls.__module__ != "numpy" or cls.__name__ not in _scalars:
         return None
     try:
-        item = v.item()
+        with _callback_mark():
+            item = v.item()
     except Exception:  # noqa: BLE001 - unreadable scalar
         return None
     if type(item) in (bool, int, float):
@@ -293,7 +314,7 @@ _CONTAINER_KEYS = frozenset({
     "outcome"})
 
 
-def _unwrap_container(v, _depth=0):
+def _unwrap_container(v, _depth=0, _keys=_CONTAINER_KEYS):
     """Single-value container dress unwrapped (risk12a):
     [2] / (2,) / {2} / {"value": 2} / a one-shot generator
     yielding 2 all dropped a tighter config limit, a loss
@@ -309,16 +330,16 @@ def _unwrap_container(v, _depth=0):
     if type(v) in (list, tuple, set, frozenset):
         if len(v) == 1:
             return _unwrap_container(
-                next(iter(v)), _depth + 1)
+                next(iter(v)), _depth + 1, _keys)
         return v
     if type(v) is dict:
         if len(v) == 1:
             return _unwrap_container(
-                next(iter(v.values())), _depth + 1)
+                next(iter(v.values())), _depth + 1, _keys)
         known = [v[k] for k in v
-                 if type(k) is str and k in _CONTAINER_KEYS]
+                 if type(k) is str and k in _keys]
         if len(known) == 1:
-            return _unwrap_container(known[0], _depth + 1)
+            return _unwrap_container(known[0], _depth + 1, _keys)
         return v
     if getattr(type(v), "__next__", None) is not None:
         items = []
@@ -334,7 +355,7 @@ def _unwrap_container(v, _depth=0):
         finally:
             _CALLBACK_TLS.depth = depth
         if len(items) == 1:
-            return _unwrap_container(items[0], _depth + 1)
+            return _unwrap_container(items[0], _depth + 1, _keys)
     return v
 
 
@@ -354,30 +375,33 @@ _CURRENCY_WORDS = (
 _CURRENCY_SYMS = "$\u20ac\u00a3\u00a5\u20a6\u20b9\u20bd\u20a9\u20ba"
 
 
-def _word_number(text: str) -> Decimal | None:
+def _word_number(text: str, _nums=dict(_WORD_NUMS),  # noqa: B006
+                 _scales=dict(_WORD_SCALES)) -> Decimal | None:  # noqa: B006
     """Plain-English number words as Decimal (risk12a):
     "eight thousand" balance dress read as absent and the
     -20% day never latched.  Bounded vocabulary only."""
     tokens = [t for t in re.split(r"[\s-]+", text.lower())
               if t and t != "and"]
     if not tokens or any(
-            t not in _WORD_NUMS and t not in _WORD_SCALES
+            t not in _nums and t not in _scales
             for t in tokens):
         return None
     total = current = 0
     for tok in tokens:
-        if tok in _WORD_NUMS:
-            current += _WORD_NUMS[tok]
+        if tok in _nums:
+            current += _nums[tok]
         elif tok == "hundred":
             current = max(current, 1) * 100
         else:
-            total += max(current, 1) * _WORD_SCALES[tok]
+            total += max(current, 1) * _scales[tok]
             current = 0
     return Decimal(total + current)
 
 
-def _parse_dressed_text(text: str,
-                        _num_re=_DRESSED_NUM_RE) -> Decimal | None:
+def _parse_dressed_text(
+        text: str, _num_re=_DRESSED_NUM_RE,
+        _cur_words=_CURRENCY_WORDS,
+        _cur_syms=_CURRENCY_SYMS) -> Decimal | None:
     """Foreign/plain-English numeric dress as Decimal
     (risk11a, widened risk12a): accounting parentheses
     "($100)", currency marks/codes affixed either side
@@ -393,6 +417,7 @@ def _parse_dressed_text(text: str,
     a callback rebinding it cannot blind the parse."""
     text = unicodedata.normalize("NFKC", text.strip())
     text = text.replace("\u2212", "-").replace("\u2013", "-")
+    text = text.replace("\u2044", "/")
     negative = False
     divisor = Decimal(1)
     if len(text) >= 2 and text[0] == "(" and text[-1] == ")":
@@ -405,6 +430,11 @@ def _parse_dressed_text(text: str,
     if text.endswith("%"):
         divisor = Decimal(100)
         text = text[:-1].strip()
+    elif text.endswith("\u2030"):
+        # Per-mille dress (risk13a): "10\u2030" governed at
+        # the looser 15% default instead of the 1% stated.
+        divisor = Decimal(1000)
+        text = text[:-1].strip()
     if re.search(r"(?i)(?:\s|^)dr$", text) or \
             re.search(r"(?i)\ddr$", text):
         negative = True
@@ -415,13 +445,22 @@ def _parse_dressed_text(text: str,
     if len(text) > 1 and text.endswith("-"):
         negative = True
         text = text[:-1].strip()
-    text = re.sub(r"(?i)\s*(?:" + _CURRENCY_WORDS + r")\s*$",
+    text = re.sub(r"(?i)\s*(?:" + _cur_words + r")\s*$",
                   "", text)
-    text = re.sub(r"(?i)^\s*(?:" + _CURRENCY_WORDS + r")\s*",
+    text = re.sub(r"(?i)^\s*(?:" + _cur_words + r")\s*",
                   "", text)
-    text = text.strip().strip(_CURRENCY_SYMS).strip()
-    text = re.sub(r"^([+-])[" + _CURRENCY_SYMS + r"]\s*",
+    text = text.strip().strip(_cur_syms).strip()
+    text = re.sub(r"^([+-])[" + _cur_syms + r"]\s*",
                   r"\1", text)
+    # Magnitude suffix dress (risk13a): "8k" equity at -20%
+    # and a "-2k" loss read as absent and never latched /
+    # counted.  Bounded numeric shape only.
+    multiplier = Decimal(1)
+    _mag = re.fullmatch(r"([+-]?[\d.,_]+)([kKmM])", text)
+    if _mag:
+        multiplier = Decimal(
+            1000 if _mag.group(2) in "kK" else 1_000_000)
+        text = _mag.group(1)
     if "/" in text and text.count("/") == 1:
         num, den = (_parse_dressed_text(part)
                     for part in text.split("/"))
@@ -429,11 +468,11 @@ def _parse_dressed_text(text: str,
             return None
         with localcontext() as ctx:
             ctx.prec = 50
-            out = num / den / divisor
+            out = num / den / divisor * multiplier
         return -abs(out) if negative else out
     words = _word_number(text)
     if words is not None:
-        out = words / divisor
+        out = words / divisor * multiplier
         return -abs(out) if negative else out
     text = re.sub(r"(?<=\d)_(?=\d)", "", text)
     if "," in text and "." in text:
@@ -451,7 +490,7 @@ def _parse_dressed_text(text: str,
     if not _num_re.fullmatch(text):
         return None
     try:
-        out = Decimal(text) / divisor
+        out = Decimal(text) / divisor * multiplier
     except Exception:  # noqa: BLE001 - unreadable dress
         return None
     if negative:
@@ -691,7 +730,165 @@ def _multiple_reached(value: float, base: float,
         return Decimal(str(value)) >= multiple * Decimal(str(base))
 
 
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0456": "i",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0443": "y",
+    "\u043a": "k", "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u0455": "s", "\u0458": "j", "\u0501": "d",
+    "\u0261": "g", "\u2113": "i", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    "\u03c9": "w", "\u04bb": "h", "\u04cf": "i",
+    "\u0131": "i", "\u017f": "s",
+    # Leet fold widened (risk9a): "h4lt3d" / "h@lted" /
+    # "hal7ed" loaded as unknown keys beside a missing
+    # "halted" and opened.  1/i/l fold together — "ha1ted"
+    # and "c0nsecut1ve" are the same respelling trick.
+    "0": "o", "1": "i", "l": "i", "3": "e", "5": "s",
+    "4": "a", "7": "t", "8": "b", "2": "z", "6": "g",
+    "9": "g", "@": "a", "$": "s", "!": "i", "+": "t",
+    # Small-caps dress (risk11a): NFKC leaves these, so
+    # the small-caps spelling of a critical key loaded
+    # as an unknown extra and opened.
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "i",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u02e3": "x",
+    "\u028f": "y", "\u1d22": "z",
+    # Confusable scripts (risk13a): accented Latin folds by
+    # NFKD in _norm_vocab; these have no decomposition.
+    # Latin Extended / IPA / Greek / Cyrillic remainder.
+    "\u00e6": "ae", "\u0153": "oe", "\u00f8": "o",
+    "\u0111": "d", "\u0127": "h", "\u0142": "i",
+    "\u014b": "n", "\u0167": "t", "\u00fe": "p",
+    "\u00f0": "d", "\u0133": "ij", "\u0138": "k",
+    "\u0192": "f", "\u0180": "b", "\u0181": "b",
+    "\u0182": "b", "\u0183": "b", "\u0186": "o",
+    "\u0187": "c", "\u0188": "c", "\u0189": "d",
+    "\u018a": "d", "\u018b": "d", "\u018e": "e",
+    "\u018f": "e", "\u0190": "e", "\u0191": "f",
+    "\u0193": "g", "\u0194": "y", "\u0196": "i",
+    "\u0197": "i", "\u0198": "k", "\u0199": "k",
+    "\u019a": "i", "\u019c": "m", "\u019d": "n",
+    "\u019e": "n", "\u019f": "o", "\u01a0": "o",
+    "\u01a4": "p", "\u01a5": "p", "\u01a7": "s",
+    "\u01a8": "s", "\u01ab": "t", "\u01ac": "t",
+    "\u01ad": "t", "\u01ae": "t", "\u01af": "u",
+    "\u01b1": "u", "\u01b2": "v", "\u01b3": "y",
+    "\u01b4": "y", "\u01b5": "z", "\u01b6": "z",
+    "\u01b7": "z", "\u01bd": "z", "\u01bf": "w",
+    "\u0250": "a", "\u0251": "a", "\u0252": "a",
+    "\u0254": "o", "\u0259": "e", "\u0258": "e",
+    "\u025b": "e", "\u025c": "e", "\u025e": "e",
+    "\u025f": "j", "\u0263": "y",
+    "\u0264": "o", "\u0266": "h", "\u0268": "i",
+    "\u026b": "i", "\u026c": "i",
+    "\u026f": "u", "\u0271": "m", "\u0272": "n",
+    "\u0273": "n", "\u0275": "o",
+    "\u0276": "oe", "\u0277": "u", "\u0278": "o",
+    "\u0279": "r", "\u027e": "r", 
+    "\u0282": "s", "\u0283": "s", "\u0287": "t",
+    "\u0288": "t", "\u0289": "u", "\u028a": "u",
+    "\u028b": "v", "\u028c": "v", "\u028d": "w",
+    "\u028e": "y", "\u0290": "z",
+    "\u0291": "z", "\u0292": "z", 
+    "\u029d": "j", "\u029e": "k",
+    "\u03b2": "b", "\u03b3": "r",
+    "\u03b4": "d", "\u03b6": "z", "\u03b7": "h",
+    "\u03b8": "o", "\u03bb": "i", "\u03bc": "u",
+    "\u03c0": "n", "\u03c3": "o", "\u03c2": "o",
+    "\u03c6": "o", "\u03c8": "y", "\u0433": "r",
+    "\u0434": "d", "\u0436": "x", "\u0437": "z",
+    "\u0438": "n", "\u043b": "n", "\u043f": "n",
+    "\u0444": "o", "\u0446": "u", "\u0447": "y",
+    "\u0448": "w", "\u0449": "w", "\u044a": "b",
+    "\u044b": "b", "\u044c": "b", "\u044d": "e",
+    "\u044e": "io", "\u044f": "r", "\u0454": "e",
+    "\u0457": "i", 
+    # Armenian / Coptic (phonetic initial fold).
+    "\u0561": "a",     "\u0562": "b",     "\u0563": "g",     "\u0564": "d",
+    "\u0565": "e",     "\u0566": "z",     "\u0567": "e",     "\u0568": "e",
+    "\u0569": "t",     "\u056a": "z",     "\u056b": "i",     "\u056c": "i",
+    "\u056d": "x",     "\u056e": "c",     "\u056f": "k",     "\u0570": "h",
+    "\u0571": "z",     "\u0572": "g",     "\u0573": "c",     "\u0574": "m",
+    "\u0575": "y",     "\u0576": "n",     "\u0577": "s",     "\u0578": "o",
+    "\u0579": "c",     "\u057a": "p",     "\u057b": "j",     "\u057c": "r",
+    "\u057d": "s",     "\u057e": "v",     "\u057f": "t",     "\u0580": "r",
+    "\u0581": "c",     "\u0582": "w",     "\u0583": "p",     "\u0584": "q",
+    "\u0585": "o",     "\u0586": "f",
+    "\u2c81": "a",     "\u2c83": "b",     "\u2c85": "g",     "\u2c87": "d",
+    "\u2c89": "e",     "\u2c8b": "s",     "\u2c8d": "z",     "\u2c8f": "h",
+    "\u2c91": "o",     "\u2c93": "i",     "\u2c95": "k",     "\u2c97": "i",
+    "\u2c99": "m",     "\u2c9b": "n",     "\u2c9d": "x",     "\u2c9f": "o",
+    "\u2ca1": "p",     "\u2ca3": "r",     "\u2ca5": "s",     "\u2ca7": "t",
+    "\u2ca9": "u",     "\u2cab": "o",     "\u2cad": "x",     "\u2caf": "o",
+    "\u2cb1": "w",     "\u03e3": "s",     "\u03e5": "f",     "\u03e7": "h",
+    "\u03e9": "h",     "\u03eb": "j",     "\u03ed": "c",     "\u03ef": "t",
+    # Cherokee syllabary (initial-letter fold).
+    "\u13a0": "a",     "\u13a1": "e",     "\u13a2": "i",     "\u13a3": "o",
+    "\u13a4": "u",     "\u13a5": "v",     "\u13a6": "g",     "\u13a7": "k",
+    "\u13a8": "g",     "\u13a9": "g",     "\u13aa": "g",     "\u13ab": "g",
+    "\u13ac": "g",     "\u13ad": "h",     "\u13ae": "h",     "\u13af": "h",
+    "\u13b0": "h",     "\u13b1": "h",     "\u13b2": "h",     "\u13b3": "l",
+    "\u13b4": "l",     "\u13b5": "l",     "\u13b6": "l",     "\u13b7": "l",
+    "\u13b8": "l",     "\u13b9": "m",     "\u13ba": "m",     "\u13bb": "m",
+    "\u13bc": "m",     "\u13bd": "m",     "\u13be": "n",     "\u13bf": "h",
+    "\u13c0": "n",     "\u13c1": "n",     "\u13c2": "n",     "\u13c3": "n",
+    "\u13c4": "n",     "\u13c5": "n",     "\u13c6": "q",     "\u13c7": "q",
+    "\u13c8": "q",     "\u13c9": "q",     "\u13ca": "q",     "\u13cb": "q",
+    "\u13cc": "s",     "\u13cd": "s",     "\u13ce": "s",     "\u13cf": "s",
+    "\u13d0": "s",     "\u13d1": "s",     "\u13d2": "s",     "\u13d3": "d",
+    "\u13d4": "t",     "\u13d5": "d",     "\u13d6": "t",     "\u13d7": "d",
+    "\u13d8": "t",     "\u13d9": "d",     "\u13da": "d",     "\u13db": "d",
+    "\u13dc": "d",     "\u13dd": "t",     "\u13de": "t",     "\u13df": "t",
+    "\u13e0": "t",     "\u13e1": "t",     "\u13e2": "t",     "\u13e3": "c",
+    "\u13e4": "c",     "\u13e5": "c",     "\u13e6": "c",     "\u13e7": "c",
+    "\u13e8": "c",     "\u13e9": "w",     "\u13ea": "w",     "\u13eb": "w",
+    "\u13ec": "w",     "\u13ed": "w",     "\u13ee": "w",     "\u13ef": "y",
+    "\u13f0": "y",     "\u13f1": "y",     "\u13f2": "y",     "\u13f3": "y",
+    "\u13f4": "y",
+    # Canadian syllabics (initial-letter fold).
+    "\u1401": "e",     "\u1403": "i",     "\u1405": "o",     "\u140a": "a",
+    "\u142f": "p",     "\u1431": "p",     "\u1433": "p",     "\u1438": "p",
+    "\u144c": "t",     "\u144e": "t",     "\u1450": "t",     "\u1455": "t",
+    "\u146b": "k",     "\u146d": "k",     "\u146f": "k",     "\u1472": "k",
+    "\u1489": "c",     "\u148b": "c",     "\u148d": "c",     "\u1490": "c",
+    "\u14a3": "m",     "\u14a5": "m",     "\u14a7": "m",     "\u14aa": "m",
+    "\u14c0": "n",     "\u14c2": "n",     "\u14c4": "n",     "\u14c7": "n",
+    "\u14ed": "s",     "\u14ef": "s",     "\u14f1": "s",     "\u14f4": "s",
+    "\u1526": "y",     "\u1528": "y",     "\u152a": "y",     "\u152d": "y",
+    "\u1542": "r",     "\u1546": "r",     "\u1548": "r",     "\u154b": "r",
+    "\u140c": "w",     "\u140e": "w",     "\u1412": "w",     "\u1417": "w",
+    "\u1466": "h",
+})
+
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+
+
 _SECRET_PATTERNS = (
+    # Multi-word secret tails (risk13a): "password: correct
+    # horse battery staple" redacted only the first word and
+    # persisted the rest of the passphrase; an unterminated
+    # PEM block persisted whole.  Strong keys redact to the
+    # end, like the recovery-phrase pattern below.
+    (re.compile(
+        r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
+        r"client[_-]?secret|private[ _-]?key|pass[_-]?phrase|"
+        r"password|passwd|credentials?|secret|cookie|"
+        r"authorization)(\s*[:=]\s*|\s+(?:is|are)[:]?\s+).+"),
+     r"\1\2<redacted>"),
+    (re.compile(
+        r"-----BEGIN[^-]*PRIVATE KEY-----.*"),
+     "<redacted>"),
     # Authorization scheme + credential (risk10a): the old
     # key pattern redacted only "Basic", leaving the secret.
     # Any scheme word before a long credential (risk11a:
@@ -807,7 +1004,11 @@ _SECRET_PATTERNS = (
 
 
 def _clean_display(text, cap: int = 2000,
-                   _patterns=_SECRET_PATTERNS) -> str:
+                   _patterns=_SECRET_PATTERNS,
+                   _homo={k: v for k, v in _HOMOGLYPHS.items()  # noqa: B006,B008
+                          if k > 127},
+                   _rot13=dict(_ROT13),  # noqa: B006
+                   _atbash=dict(_ATBASH)) -> str:  # noqa: B006
     """Display text safe to persist and render (risk9a).
 
     A forged halt_reason carried a secret-shaped token, ANSI
@@ -872,8 +1073,65 @@ def _clean_display(text, cap: int = 2000,
 
     out = re.sub(r"(?i)\b(?:fencing[_-]token|pin[_-]bar)\b",
                  _shield, out)
-    for pattern, replacement in _patterns:
-        out = pattern.sub(replacement, out)
+
+    def _scrub(value):
+        for pattern, replacement in _patterns:
+            value = pattern.sub(replacement, value)
+        return value
+
+    cleaned = _scrub(out)
+    # Confusable secret keys (risk13a): "pässword=<secret>"
+    # and the Cyrillic-е "api_kеy=<secret>" matched no ASCII
+    # pattern and persisted verbatim.  A folded copy is
+    # scrubbed too; it governs only when it redacts MORE
+    # than the original, so honest accented text survives.
+    folded = unicodedata.normalize("NFKD", out)
+    folded = "".join(
+        c for c in folded
+        if unicodedata.category(c) not in ("Mn", "Me"))
+    folded = folded.translate(_homo)
+    if folded != out:
+        folded_cleaned = _scrub(folded)
+        if folded_cleaned.count("<redacted>") \
+                > cleaned.count("<redacted>"):
+            cleaned = folded_cleaned
+    out = cleaned
+    # Encoded secret tokens (risk13a): base64 / rot13 /
+    # atbash / reversed "api_key=<secret>" persisted as an
+    # opaque blob anyone can decode.  A token whose decode
+    # carries a secret shape redacts whole; honest long
+    # tokens decode to gibberish and survive.
+    def _token_clean(token):
+        if len(token) < 12 or len(token) > 256:
+            return token
+        variants = [token.translate(_rot13),
+                    token.translate(_atbash), token[::-1]]
+        compact = token.strip(".,;:()[]{}<>\"'")
+        stripped = compact.rstrip("=")
+        if len(stripped) >= 8 and len(stripped) % 4 != 1 \
+                and all(c.isalnum() or c in "+/_-"
+                        for c in stripped):
+            try:
+                variants.append(base64.urlsafe_b64decode(
+                    stripped + "=" * (-len(stripped) % 4)
+                ).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if len(compact) >= 12 and len(compact) % 2 == 0 \
+                and all(c in "0123456789abcdefABCDEF"
+                        for c in compact):
+            try:
+                variants.append(
+                    bytes.fromhex(compact).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        for variant in variants:
+            if variant != token \
+                    and _scrub(variant) != variant:
+                return "<redacted>"
+        return token
+
+    out = " ".join(_token_clean(tok) for tok in out.split(" "))
     for i, word in enumerate(_honest):
         out = out.replace(f"\x01{i}\x01", word)
     return out[:cap]
@@ -889,37 +1147,6 @@ def _safe_exc(exc: BaseException) -> str:
     except Exception:  # noqa: BLE001 - evil __str__
         return type(exc).__name__
     return _clean_display(text, cap=300) or type(exc).__name__
-
-
-_HOMOGLYPHS = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0456": "i",
-    "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0443": "y",
-    "\u043a": "k", "\u043c": "m", "\u043d": "h", "\u0442": "t",
-    "\u0432": "b", "\u0455": "s", "\u0458": "j", "\u0501": "d",
-    "\u0261": "g", "\u2113": "i", "\u03bf": "o", "\u03b1": "a",
-    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
-    "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
-    "\u03c9": "w", "\u04bb": "h", "\u04cf": "i",
-    "\u0131": "i", "\u017f": "s",
-    # Leet fold widened (risk9a): "h4lt3d" / "h@lted" /
-    # "hal7ed" loaded as unknown keys beside a missing
-    # "halted" and opened.  1/i/l fold together — "ha1ted"
-    # and "c0nsecut1ve" are the same respelling trick.
-    "0": "o", "1": "i", "l": "i", "3": "e", "5": "s",
-    "4": "a", "7": "t", "8": "b", "2": "z", "6": "g",
-    "9": "g", "@": "a", "$": "s", "!": "i", "+": "t",
-    # Small-caps dress (risk11a): NFKC leaves these, so
-    # the small-caps spelling of a critical key loaded
-    # as an unknown extra and opened.
-    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
-    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
-    "\u0262": "g", "\u029c": "h", "\u026a": "i",
-    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "i",
-    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
-    "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
-    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
-    "\u1d20": "v", "\u1d21": "w", "\u02e3": "x",
-    "\u028f": "y", "\u1d22": "z"})
 
 
 def _norm_vocab(v, _homo=dict(_HOMOGLYPHS)) -> str:  # noqa: B006 - captured copy, never mutated
@@ -944,6 +1171,11 @@ def _norm_vocab(v, _homo=dict(_HOMOGLYPHS)) -> str:  # noqa: B006 - captured cop
         folded.append(c)
     v = "".join(folded)
     out = unicodedata.normalize("NFKC", v)
+    # Accented dress (risk13a): NFKC keeps "à" composed, so
+    # "hàlted" / "kill_swïtch" never folded to the critical
+    # vocabulary.  NFKD + mark strip folds every accented
+    # spelling to its base letters.
+    out = unicodedata.normalize("NFKD", out)
     out = "".join(c for c in out
                   if unicodedata.category(c) not in ("Mn", "Me"))
     # Captured copy (risk12a): a clock callback clearing
@@ -953,13 +1185,11 @@ def _norm_vocab(v, _homo=dict(_HOMOGLYPHS)) -> str:  # noqa: B006 - captured cop
     return "".join(c for c in out if c.isalnum())
 
 
-_ROT13 = str.maketrans(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
 _DECODED_KEY_RE = re.compile(r"[A-Za-z0-9 _.\-/%#&;\\]+")
 
 
-def _decoded_key_text(raw: bytes):
+def _decoded_key_text(raw: bytes,
+                      _re=_DECODED_KEY_RE):
     """Decoded bytes as a readable key text, or None: an
     encoded critical key decodes to an identifier shape;
     gibberish decodes of ordinary keys never match."""
@@ -968,13 +1198,14 @@ def _decoded_key_text(raw: bytes):
     except UnicodeDecodeError:
         return None
     if text and any(c.isalpha() for c in text) \
-            and _DECODED_KEY_RE.fullmatch(text):
+            and _re.fullmatch(text):
         return text
     return None
 
 
-def _key_text_variants(key: str,
-                       _rot13=dict(_ROT13)) -> set:  # noqa: B006 - captured copy
+def _key_text_variants(
+        key: str, _rot13=dict(_ROT13),  # noqa: B006
+        _atbash=dict(_ATBASH)) -> set:  # noqa: B006 - captured copies
     """Every text an encoded key could be hiding (risk9a,
     recursive risk10a): percent-encoding, HTML entities,
     literal \\uXXXX / \\xXX escapes, rot13, reversal,
@@ -996,12 +1227,22 @@ def _key_text_variants(key: str,
                 lambda m: chr(int(m.group(1), 16)), text)
             step = html.unescape(step)
             step = re.sub(
+                r"\\U([0-9a-fA-F]{8})",
+                lambda m: chr(int(m.group(1), 16))
+                if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
+                step)
+            step = re.sub(
                 r"\\u([0-9a-fA-F]{4})",
                 lambda m: chr(int(m.group(1), 16)), step)
+            # Octal escape dress (risk13a): "\\150alted".
+            step = re.sub(
+                r"\\([0-7]{3})",
+                lambda m: chr(int(m.group(1), 8)), step)
             step = re.sub(
                 r"\\x([0-9a-fA-F]{2})",
                 lambda m: chr(int(m.group(1), 16)), step)
             candidates = [step, text.translate(_rot13),
+                          text.translate(_atbash),
                           text[::-1]]
             # Quoted-printable dress (risk11a): "=68alted".
             qp = re.sub(
@@ -1012,12 +1253,16 @@ def _key_text_variants(key: str,
             compact = "".join(text.split()).replace(".", "")
             if compact[:2] in ("0x", "0X"):
                 compact = compact[2:]
-            if len(compact) >= 6 and len(compact) % 2 == 0 \
+            # Separator-dressed hex (risk13a):
+            # "68:61:6c:74:65:64" / "68-61-...".
+            hex_compact = re.sub(r"[:\-_]", "", compact)
+            if len(hex_compact) >= 6 \
+                    and len(hex_compact) % 2 == 0 \
                     and all(c in "0123456789abcdefABCDEF"
-                            for c in compact):
+                            for c in hex_compact):
                 try:
                     decoded = _decoded_key_text(
-                        bytes.fromhex(compact))
+                        bytes.fromhex(hex_compact))
                 except ValueError:
                     decoded = None
                 if decoded:
@@ -1057,6 +1302,15 @@ def _key_text_variants(key: str,
                     decoded = None
                 if decoded:
                     candidates.append(decoded)
+                # Ascii85 dress (risk13a), composed by the
+                # same bounded BFS.
+                try:
+                    decoded = _decoded_key_text(
+                        base64.a85decode(compact))
+                except ValueError:
+                    decoded = None
+                if decoded:
+                    candidates.append(decoded)
             for cand in candidates:
                 if cand not in seen and len(cand) <= 256:
                     seen.add(cand)
@@ -1078,8 +1332,11 @@ def _key_tokens(text: str) -> set:
     and separators split, each token respelling-folded —
     "tradingDay" -> {trading, day}, "today" -> {today}."""
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    # Unicode tokens (risk13a): the ASCII split shattered
+    # "kill_swïtch" into kill/sw/tch and the synonym phrase
+    # never matched; each token folds confusables instead.
     return {_norm_vocab(tok) for tok in
-            re.split(r"[^A-Za-z0-9]+", spaced) if tok}
+            re.findall(r"[^\W_]+", spaced) if tok}
 
 
 def _stem_token(tok: str) -> str:
@@ -1202,17 +1459,23 @@ def _value_claims_on(v):
     if plain is not None:
         return plain != 0
     if isinstance(v, str):
-        norm = _norm_vocab(v)
-        if norm in {_norm_vocab(w) for w in (
-                "true", "yes", "on", "active", "halted", "1",
-                "enabled", "engaged", "tripped", "suspended",
-                "locked", "live", "real", "production")}:
-            return True
-        if norm in {_norm_vocab(w) for w in (
-                "false", "no", "off", "0", "", "disabled",
-                "inactive", "cleared", "released", "demo",
-                "paper")}:
-            return False
+        # Encoded/accented claims (risk13a): demo="trüe" and
+        # demo=base64("true") read unknown and halted an
+        # honest guard; paused=base64("false") likewise.
+        # Every decode variant is judged, same vocabulary.
+        for text in _key_text_variants(v):
+            norm = _norm_vocab(text)
+            if norm in {_norm_vocab(w) for w in (
+                    "true", "yes", "on", "active", "halted",
+                    "1", "enabled", "engaged", "tripped",
+                    "suspended", "locked", "live", "real",
+                    "production")}:
+                return True
+            if norm in {_norm_vocab(w) for w in (
+                    "false", "no", "off", "0", "", "disabled",
+                    "inactive", "cleared", "released", "demo",
+                    "paper")}:
+                return False
     return None
 
 
@@ -1240,11 +1503,23 @@ def _key_contradiction(key, value,
         if tokens and tokens <= {_norm_vocab(w) for w in (
                 "mode", "account", "type", "environment",
                 "env", "trading")} and isinstance(value, str):
-            norm = _norm_vocab(value)
-            if norm in {_norm_vocab(w) for w in (
-                    "live", "real", "production", "prod",
-                    "realmoney", "livetrading")}:
-                return True
+            # Encoded/compound/accented mode values
+            # (risk13a): mode=base64("live"), "live-money"
+            # and "pröduction" claimed live trading on a
+            # demo-only guard and loaded open.
+            for variant in _key_text_variants(value):
+                norm = _norm_vocab(variant)
+                if norm in {_norm_vocab(w) for w in (
+                        "live", "real", "production", "prod",
+                        "realmoney", "livetrading",
+                        "livemoney")}:
+                    return True
+                value_tokens = {
+                    _stem_token(tok)
+                    for tok in _key_tokens(variant)}
+                if value_tokens & {_norm_vocab(w) for w in (
+                        "live", "real", "production", "prod")}:
+                    return True
     return False
 
 
@@ -1256,14 +1531,42 @@ _PHRASE_DISSENT = (
     "drawdown breached", "six consecutive losses",
     "consecutive losses limit", "account suspended",
     "trading suspended", "kill switch active",
-    "account halted", "halted", "suspended", "blown")
+    "account halted", "halted", "suspended", "blown",
+    # Wider plain-English dissent (risk13a).
+    "trading paused", "trading disabled", "account frozen",
+    "trading frozen", "emergency stop", "circuit breaker",
+    "drawdown limit breached", "drawdown limit hit",
+    "max drawdown hit", "max drawdown breached",
+    "loss limit hit", "loss limit breached",
+    "streak limit hit", "six losses in a row",
+    "stopped trading", "trading is stopped",
+    "no trading allowed", "trading prohibited",
+    "trading forbidden", "account liquidated",
+    "margin call liquidation")
 _PHRASE_HONEST = (
     "not halted", "no halt", "halt cleared", "cleared",
     "recovered", "resumed", "not blown", "not suspended",
     "trading open", "back to trading", "halt lifted")
 
 
-def _phrase_dissent(text) -> bool:
+def _phrase_norm(text: str) -> str:
+    text = "".join(
+        c for c in text
+        if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+    return " ".join(
+        _norm_vocab(tok)
+        for tok in re.findall(r"[^\W_]+", text) if tok)
+
+
+_PHRASE_DISSENT_NORM = tuple(
+    _phrase_norm(p) for p in _PHRASE_DISSENT)
+_PHRASE_HONEST_NORM = tuple(
+    _phrase_norm(p) for p in _PHRASE_HONEST)
+
+
+def _phrase_dissent(
+        text, _dissent=_PHRASE_DISSENT_NORM,
+        _honest=_PHRASE_HONEST_NORM) -> bool:
     """Plain-English halt phrase as a VALUE (risk12a):
     {"note": "halted for drawdown"} / {"meta": {"status":
     "trading stopped"}} beside halted=false loaded
@@ -1271,15 +1574,24 @@ def _phrase_dissent(text) -> bool:
     Negated/recovered phrases and honest registry text
     ("session_opening_breakout is live") stay open: the
     honest check runs first, and dissent needs a whole
-    phrase, never a lone desk word like "stop"."""
-    if not isinstance(text, str) or len(text) > 256:
+    phrase, never a lone desk word like "stop".
+
+    Encoded/obfuscated values (risk13a): base64 / rot13 /
+    atbash / hex / reversed / accented / zero-width phrase
+    dress loaded open, and a callback rebinding the phrase
+    vocabularies opened dissent — variants are judged with
+    captured, confusable-folded phrase norms."""
+    if not isinstance(text, str) or len(text) > 512:
         return False
-    norm = " ".join(re.split(
-        r"[^a-z0-9]+", text.lower())).strip()
-    if not norm or any(h in norm for h in _PHRASE_HONEST):
-        return False
-    return any(f" {d} " in f" {norm} "
-               for d in _PHRASE_DISSENT)
+    for variant in _key_text_variants(text):
+        norm = _phrase_norm(variant)
+        if not norm:
+            continue
+        if any(h in norm for h in _honest):
+            continue
+        if any(f" {d} " in f" {norm} " for d in _dissent):
+            return True
+    return False
 
 
 def _exposure_dissent(key, value) -> bool:
@@ -1291,18 +1603,20 @@ def _exposure_dissent(key, value) -> bool:
     stop_loss, sweep_index) name different facts."""
     if not isinstance(key, str):
         return False
-    norm = _norm_vocab(key)
+    # Encoded/confusable exposure keys (risk13a):
+    # base64/atbash "open_positions" at the cap loaded open.
+    norms = _key_norm_variants(key)
     count = _count_dressed(value)
     if count is None and type(value) in (list, tuple) \
             and len(value) <= 64:
         count = len(value)
     if count is None:
         return False
-    if norm in {_norm_vocab(k) for k in (
+    if norms & {_norm_vocab(k) for k in (
             "open_positions", "positions_open", "open_count",
             "positions_count", "open_position_count")}:
         return count >= 3
-    if norm in {_norm_vocab(k) for k in (
+    if norms & {_norm_vocab(k) for k in (
             "unstopped_positions", "unstopped",
             "positions_without_stop", "no_stop_positions")}:
         return count >= 1
@@ -1339,9 +1653,12 @@ class SymbolSpec:
         # or tick_value crashed the helper).  A finite-input
         # result that overflows to inf is unreadable money: 0.0,
         # the established unreadable return.
+        with _callback_mark():
+            _tick_size, _tick_value = (
+                self.tick_size, self.tick_value)
         dist, tick_size, tick_value = (
-            _plain_num(stop_distance), _plain_num(self.tick_size),
-            _plain_num(self.tick_value))
+            _plain_num(stop_distance), _plain_num(_tick_size),
+            _plain_num(_tick_value))
         if dist is None or tick_size is None or tick_value is None \
                 or tick_size <= 0 or tick_value <= 0:
             return 0.0
@@ -1358,9 +1675,12 @@ class SymbolSpec:
 
     def money_for_move(self, distance: float, volume: float) -> float:
         """Money value of a price move of ``distance`` at ``volume``."""
+        with _callback_mark():
+            _tick_size, _tick_value = (
+                self.tick_size, self.tick_value)
         dist, vol, tick_size, tick_value = (
             _plain_num(distance), _plain_num(volume),
-            _plain_num(self.tick_size), _plain_num(self.tick_value))
+            _plain_num(_tick_size), _plain_num(_tick_value))
         if dist is None or vol is None or tick_size is None \
                 or tick_value is None or tick_size <= 0 \
                 or tick_value <= 0 or vol < 0:
@@ -1393,7 +1713,8 @@ class SizingResult:
     def ok(self) -> bool:
         # Forged lots ("x"/NaN) read not-ok, never a crash or a
         # NaN comparison leaking downstream (size4a).
-        lots = _plain_num(self.lots)
+        with _callback_mark():
+            lots = _plain_num(self.lots)
         return lots is not None and lots > 0
 
 
@@ -1415,12 +1736,17 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     # order path (exec3).  Fields read via getattr so a
     # duck-typed spec with the same fields still sizes.
     try:
-        tick_value = getattr(spec, "tick_value", None)
-        tick_size = getattr(spec, "tick_size", None)
-        volume_min = getattr(spec, "volume_min", None)
-        volume_max = getattr(spec, "volume_max", None)
-        volume_step = getattr(spec, "volume_step", None)
-        raw_name = getattr(spec, "name", None)
+        # Spec descriptors are operator code (risk13a): a
+        # tick_value property resetting a latched halt
+        # mid-sizing ran outside any callback mark.
+        with _callback_mark():
+            tick_value = getattr(spec, "tick_value", None)
+            tick_size = getattr(spec, "tick_size", None)
+            volume_min = getattr(spec, "volume_min", None)
+            volume_max = getattr(spec, "volume_max", None)
+            volume_step = getattr(spec, "volume_step", None)
+            raw_name = getattr(spec, "name", None)
+            raw_name = str(raw_name) if raw_name else None
     except Exception:  # noqa: BLE001 - raising property = unreadable spec
         return SizingResult(0.0, 0.0, "unreadable symbol spec refused")
     try:
@@ -1430,7 +1756,7 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
         # too (risk9a): a secret-shaped / surrogate / ANSI
         # name rode verbatim into the rendered refusal.
         spec_name = _clean_display(
-            str(raw_name), cap=64) if raw_name else "unknown"
+            raw_name, cap=64) if raw_name else "unknown"
         spec_name = spec_name or "unknown"
     except Exception:  # noqa: BLE001
         spec_name = "unknown"
@@ -1632,7 +1958,68 @@ class RiskConfig:
         # Stored fields only (risk6a): a subclass property
         # claiming max_drawdown_pct=0.99 / max_positions=100
         # while storing nothing governed at the claimed values.
-        return _config_from_stored(_stored_fields(self))
+        # But a descriptor stating a TIGHTER limit was never
+        # read either (risk13a) and governed at the looser
+        # calibrated default — the same fail-closed asymmetry
+        # as dressed/respelled config: tighter binds, weaker
+        # never does.  Each descriptor is read ONCE, so a
+        # flipping descriptor's first answer governs the
+        # snapshot the caller fixes for the whole operation.
+        stored = _stored_fields(self)
+        cfg = _config_from_stored(stored)
+        _honour_tighter_attrs(self, cfg, stored)
+        return cfg
+
+
+def _calibrated_config() -> RiskConfig:
+    """Calibrated defaults, explicit positional values
+    (risk13a): a callback poisoning
+    RiskConfig.__init__.__defaults__ made every bare
+    RiskConfig() fallback govern at 0.99/100/100."""
+    return RiskConfig(0.15, 6, 3, 0.03, True)
+
+
+def _honour_tighter_attrs(obj, cfg, stored=None) -> None:
+    """Honour tighter limits stated by descriptor /
+    __getattr__ / duck attributes on ``obj`` (risk13a),
+    never weaker ones.  Attribute reads are operator code;
+    callers run this inside the callback mark.  A field
+    present in stored fields already governed — its
+    descriptor is not re-read (no second, flipping read)."""
+    fields = (("max_drawdown_pct", 0.15, "num"),
+              ("max_consecutive_losses", 6, "count"),
+              ("max_positions", 3, "count"),
+              ("max_total_risk_pct", 0.03, "num"),
+              ("require_stops", True, "bool"))
+    for name, default, kind in fields:
+        if stored is not None and name in stored:
+            continue
+        descriptor = None
+        for klass in type(obj).__mro__:
+            if name in klass.__dict__:
+                descriptor = klass.__dict__[name]
+                break
+        try:
+            if descriptor is not None \
+                    and hasattr(descriptor, "__get__"):
+                value = descriptor.__get__(obj, type(obj))
+            elif descriptor is None:
+                value = getattr(obj, name)
+            else:
+                continue
+        except Exception:  # noqa: BLE001,S112 - unreadable = calibrated
+            continue
+        current = getattr(cfg, name)
+        if kind == "num":
+            parsed = _config_num(value, default)
+            if parsed is not None and 0 < parsed < current:
+                setattr(cfg, name, parsed)
+        elif kind == "count":
+            parsed = _config_count(value, default)
+            if parsed is not None and 0 < parsed < current:
+                setattr(cfg, name, parsed)
+        elif _config_bool(value) is True:
+            cfg.require_stops = True
 
 
 _CONFIG_FIELDS = (
@@ -1802,7 +2189,8 @@ class RiskGuards:
         # kill-switch path silently disabled the switch or
         # crashed.  Junk kill path stays junk: the active
         # check fails closed on it.
-        self.cfg = config if config is not None else RiskConfig()
+        self.cfg = config if config is not None \
+            else _calibrated_config()
         if kill_switch_path is None:
             self.kill_switch_path = None
         elif isinstance(kill_switch_path, (str, Path)):
@@ -1868,7 +2256,13 @@ class RiskGuards:
         depth = getattr(self._local, "callback_depth", 0)
         self._local.callback_depth = depth + 1
         try:
-            return fn(*args)
+            # Shared mark too (risk13a): the per-instance
+            # mark alone let a today_fn reset the halt
+            # through a SECOND instance on the same file
+            # mid-check; the reentry guard reads the TLS
+            # mark on every instance.
+            with _callback_mark():
+                return fn(*args)
         finally:
             self._local.callback_depth = depth
 
@@ -2082,7 +2476,7 @@ class RiskGuards:
             # _cfg) recursed without bound and hung the order
             # path (risk9a): the nested read binds defaults,
             # never another sanitized() call.
-            return RiskConfig()
+            return _calibrated_config()
         self._local.cfg_depth = 1
         try:
             # Attribute access itself is operator code
@@ -2094,13 +2488,25 @@ class RiskGuards:
             def _read_cfg():
                 cfg = self.cfg.sanitized()
                 if not isinstance(cfg, RiskConfig):
-                    return None
+                    # Duck config (risk13a): __getattr__
+                    # stating a tighter cap was discarded
+                    # for the calibrated defaults.  Tighter
+                    # stated limits bind; weaker never do.
+                    duck = _calibrated_config()
+                    _honour_tighter_attrs(self.cfg, duck)
+                    return duck
                 return _config_from_stored(
                     _stored_fields(cfg))
 
             cfg = self._external_call(_read_cfg)
         except Exception:  # noqa: BLE001 - unreadable config
-            return RiskConfig()
+            fallback = _calibrated_config()
+            try:
+                with _callback_mark():
+                    _honour_tighter_attrs(self.cfg, fallback)
+            except Exception:  # noqa: BLE001,S110 - calibrated binds
+                pass
+            return fallback
         finally:
             self._local.cfg_depth = 0
         # A sanitized() returning junk (forged config object)
@@ -2108,7 +2514,7 @@ class RiskGuards:
         # A RiskConfig subclass whose properties claim weaker
         # limits than it stores is re-read from stored fields
         # only (risk6a), then re-validated by construction.
-        return cfg if cfg is not None else RiskConfig()
+        return cfg if cfg is not None else _calibrated_config()
 
     def _cfg(self) -> RiskConfig:
         if self._active_cfg is not None:
@@ -2261,6 +2667,20 @@ class RiskGuards:
             nodes = [0]
 
             def _scan_extra(key, value, depth):
+                # Secret dress in unknown extras (risk13a):
+                # {"api_key": <secret>} / {"note":
+                # "api_key=<secret>"} loaded open and the
+                # secret stayed in the state file — extras
+                # are dropped from the in-memory state, but
+                # nothing re-persisted the sanitised state.
+                # Mark display-cleaned so the roll save
+                # purges it; honest extras (registry names,
+                # token_count, session_*) clean to themselves
+                # and stay on disk for forward compat.
+                _probe = f"{key}={value}" \
+                    if isinstance(value, str) else str(key)
+                if _clean_display(_probe) != _probe:
+                    self._display_cleaned = True
                 if _key_matches_critical(key, _critical_norm):
                     critical.append("respelled_critical_key")
                 elif _key_contradiction(key, value):
@@ -2353,11 +2773,20 @@ class RiskGuards:
                         critical.append(key)
         if isinstance(raw.get("day"), str) and raw["day"]:
             try:
-                date.fromisoformat(raw["day"])
+                _parsed_day = date.fromisoformat(raw["day"])
             except ValueError:
                 # An unparseable stored day cannot prove the
                 # anchor/halt belong to yesterday (risk6a).
                 critical.append("day")
+            else:
+                # Basic/week-date dress (risk13a):
+                # "20261216" / "2026-W51-3" parse but are
+                # not the ISO day key every other reader
+                # (reset token, status, roll compare)
+                # expects — normalise and re-persist.
+                if _parsed_day.isoformat() != raw["day"]:
+                    state["day"] = _parsed_day.isoformat()
+                    self._display_cleaned = True
         anchor_invalid = not _num("day_start_balance",
                                   positive=True)
         _num("week_start_balance", positive=True)

@@ -86,6 +86,18 @@ _SECRET_KEY_NORMS = frozenset((
 
 def _key_norm(key) -> str:
     import unicodedata
+    _src13 = key
+    key = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E
+            and 0 < i < len(_src13) - 1
+            and _src13[i - 1].isascii()
+            and _src13[i - 1].isalpha()
+            and _src13[i + 1].isascii()
+            and _src13[i + 1].isalpha()
+        else "" if 0xE0020 <= ord(c) <= 0xE007E
+        else c
+        for i, c in enumerate(_src13))
     text = unicodedata.normalize("NFKC", key).casefold()
     # Homoglyph + leet folds (exec10c): pass\u0430word /
     # p4ssword leaked past the secret-key set.
@@ -102,6 +114,10 @@ def _key_norm(key) -> str:
                   "\u057d": "u", "\u0251": "a", "\u0261": "g",
                   "\u1d0f": "o", "\u1d1b": "t", "\u1d0b": "k",
                   "\u0274": "n", "\u1d18": "p", "\u1d04": "c",
+                  "\u2c81": "a", "\u2c89": "e",
+                  "\u2c9f": "o", "\u2ca3": "p",
+                  "\u2cb1": "w", "\u0565": "e",
+                  "\u0259": "e", "\u03e9": "h",
                   "\u1d07": "e", "\u03bf": "o", "\u03b1": "a"}
     leet = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "@": "a", "$": "s"}
@@ -164,6 +180,13 @@ _CONFUSABLE_TEXT = {
     "\u03ba": "k", "\u03b9": "i", "\u0131": "i",
     "\u043f": "n", "\u0433": "r", "\u0501": "d",
     "\u03bf": "o", "\u03b1": "a",
+    "\u2c81": "a", "\u2c83": "b", "\u2c89": "e",
+    "\u2c93": "i", "\u2c95": "l", "\u2c97": "k",
+    "\u2c99": "m", "\u2c9b": "n", "\u2c9f": "o",
+    "\u2ca3": "p", "\u2ca5": "c", "\u2ca7": "t",
+    "\u2ca9": "u", "\u2cad": "x", "\u2cb1": "w",
+    "\u0565": "e", "\u0561": "a", "\u0259": "e",
+    "\u03e9": "h", "\u03b5": "e", "\u03b1": "a",
 }
 
 
@@ -172,16 +195,33 @@ def _fold_secret_text(text: str) -> str:
     pass\u202eword / password<tag>= / passw\u0585rd leaked
     past the ASCII label regex."""
     import unicodedata
+    # Risk13b tag letters spell the label letter.
+    _src13 = text
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E
+            and 0 < i < len(_src13) - 1
+            and _src13[i - 1].isascii()
+            and _src13[i - 1].isalpha()
+            and _src13[i + 1].isascii()
+            and _src13[i + 1].isalpha()
+        else "" if 0xE0020 <= ord(c) <= 0xE007E
+        else c
+        for i, c in enumerate(_src13))
     kept = []
     for i, c in enumerate(text):
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
             continue
-        if c in _CONFUSABLE_TEXT:
-            prev = text[i - 1] if i else ""
-            nxt = text[i + 1] if i + 1 < len(text) else ""
-            if (prev.isascii() and prev.isalpha()) or \
-                    (nxt.isascii() and nxt.isalpha()):
-                c = _CONFUSABLE_TEXT[c]
+        prev = text[i - 1] if i else ""
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        flanked = (prev.isascii() and prev.isalpha()) \
+            or (nxt.isascii() and nxt.isalpha())
+        if flanked:
+            c = _CONFUSABLE_TEXT.get(c, c)
+        # Unknown non-ASCII letter inside an ASCII label
+        # is dress (p\u13bbassword), never prose.
+        if flanked and not c.isascii() and c.isalpha():
+            continue
         kept.append(c)
     return "".join(kept)
 
@@ -205,7 +245,9 @@ def _scrub_error(text: str, known_pw) -> str:
         r"otp[ _-]code|cvv|cvc|iban|card[ _-]number|"
         r"sort[ _-]code|wallet[ _-]seed)"
         r"\s*(?:\((?:base32|base64|rot13|reversed|hex|"
+        r"atbash|quoted[-_ ]printable|qp|percent|"
         r"encoded)\)|\[(?:base32|base64|rot13|reversed|"
+        r"atbash|quoted[-_ ]printable|qp|percent|"
         r"hex|encoded)\])?"
         r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+",
         r"\1 is <redacted>", text)

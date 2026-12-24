@@ -43,6 +43,7 @@ from .preflight import (
     _canon,
     _clean_text,
     _contradiction_fields,
+    _encoded_variants,
     _respelled_keys,
 )
 
@@ -85,6 +86,10 @@ def _parse_stamp(value):
         return None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
+    else:
+        from datetime import timedelta
+        if abs(ts.utcoffset()) > timedelta(hours=14):
+            return None  # fresh-day mint (risk13c)
     return ts
 
 
@@ -141,8 +146,16 @@ def _trade_key_parts(key) -> list:
 def _trade_phrase_dissent(text) -> bool:
     if type(text) is not str or len(text) > 4096:
         return False
-    low = text.casefold().replace("\u2019", "'")
-    return any(pat.search(low)
+    # Confusable/encoded dress (risk13c): the phrase in
+    # Armenian/Coptic/IPA or atbash/base32/QP is the phrase.
+    readings = [_canon(text)]
+    readings.extend(_canon(variant)
+                    for variant in _encoded_variants(text))
+    readings.extend(_canon(variant)
+                    for tok in text.split()
+                    for variant in _encoded_variants(tok))
+    return any(pat.search(low.replace("\u2019", "'"))
+               for low in readings
                for pat in _TRADE_DISSENT_RES)
 
 
@@ -187,10 +200,12 @@ def _trade_dissent(d: dict) -> bool:
                         return True
                     if joined in _TRADE_VERDICT_KEYS \
                             and type(value) is str:
-                        compact = re.sub(
-                            r"[^a-z]", "",
-                            value.casefold())
-                        if compact in _TRADE_DISSENT_VALUES \
+                        compacts = {
+                            re.sub(r"[^a-z0-9]", "",
+                                   _canon(reading))
+                            for reading in [value]
+                            + _encoded_variants(value)}
+                        if compacts & _TRADE_DISSENT_VALUES \
                                 or _trade_phrase_dissent(
                                     value):
                             return True
@@ -936,15 +951,26 @@ def _snapshot_live(live) -> LiveStats | None:
                     or first != second:
                 return None
             fields[name] = _plain_number(first)
-        recent = getattr(live, "recent_rs", [])
-        fields["recent_rs"] = list(recent) \
-            if type(recent) is list else recent
-        records = getattr(live, "recent_records", [])
-        fields["recent_records"] = list(records) \
-            if type(records) is list else records
-        counts = getattr(live, "field_counts", {})
-        fields["field_counts"] = dict(counts) \
-            if type(counts) is dict else counts
+        # Container fields flip too (risk13c): a
+        # recent_records property returning [] on the
+        # snapshot read and halt evidence after judged
+        # NOMINAL; read twice, disagreement is corrupt.
+        for _name, _default in (
+                ("recent_rs", []), ("recent_records", []),
+                ("field_counts", {})):
+            _first = getattr(live, _name, _default)
+            _second = getattr(live, _name, _default)
+            if type(_first) is not type(_second) \
+                    or _first != _second:
+                return None
+            if type(_first) is list:
+                fields[_name] = [
+                    dict(item) if type(item) is dict
+                    else item for item in _first]
+            elif type(_first) is dict:
+                fields[_name] = dict(_first)
+            else:
+                fields[_name] = _first
         return LiveStats(**fields)
     except (Exception, SystemExit):  # noqa: BLE001 — raising
         return None  # property; KeyboardInterrupt propagates
@@ -1022,13 +1048,13 @@ def _metric_text(value: float, other: float) -> str:
     """Metric display that never rounds across the other
     side (risk10c: live 0.3996 printed "0.400" beside
     baseline 0.400 — worse dressed as equal)."""
-    for places in (3, 4, 5, 6):
+    for places in (3, 4, 5, 6, 9, 12, 15):
         text = f"{value:.{places}f}"
         parsed = float(text)
         if (value < other) == (parsed < other) and \
                 (value > other) == (parsed > other):
             return text
-    return f"{value:.6f}"
+    return repr(value)
 
 
 class DivergenceMonitor:
@@ -1173,9 +1199,7 @@ class DivergenceMonitor:
         # snapshot window is corrupt evidence, not a judgement
         # on numbers that no longer exist (risk7c TOCTOU).
         _again = _snapshot_live(_orig)
-        if _again is None or any(
-                getattr(_again, f) != getattr(live, f)
-                for f in _LIVE_CRITICAL):
+        if _again is None or _again != live:
             return Status.HALT, []
         if _snapshot_baseline(self.baseline) != baseline:
             return Status.HALT, []

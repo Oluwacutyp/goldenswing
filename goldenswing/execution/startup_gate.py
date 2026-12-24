@@ -121,16 +121,35 @@ def _redact(text: str) -> str:
     # Invisible/confusable label dress (exec13c):
     # pass\u202eword / password<tag>= / passw\u0585rd
     # leaked past the ASCII label regexes.
+    # Risk13b tag letters spell the label letter.
+    _src13 = text
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E
+            and 0 < i < len(_src13) - 1
+            and _src13[i - 1].isascii()
+            and _src13[i - 1].isalpha()
+            and _src13[i + 1].isascii()
+            and _src13[i + 1].isalpha()
+        else "" if 0xE0020 <= ord(c) <= 0xE007E
+        else c
+        for i, c in enumerate(_src13))
     _kept = []
     for _i, _c in enumerate(text):
         if unicodedata.category(_c) in ("Cf", "Mn", "Me"):
             continue
-        if _c in _CONFUSABLES:
-            _prev = text[_i - 1] if _i else ""
-            _nxt = text[_i + 1] if _i + 1 < len(text) else ""
-            if (_prev.isascii() and _prev.isalpha()) or \
-                    (_nxt.isascii() and _nxt.isalpha()):
-                _c = _CONFUSABLES[_c]
+        _prev = text[_i - 1] if _i else ""
+        _nxt = text[_i + 1] if _i + 1 < len(text) else ""
+        _flanked = (_prev.isascii() and _prev.isalpha()) \
+            or (_nxt.isascii() and _nxt.isalpha())
+        # Risk13b: positional halt/demo twins are dress
+        # inside a secret label (p\u13bbassword), never an
+        # h; unknown flanked non-ASCII letters drop too.
+        if _flanked and _c not in (
+                "\u13bb", "\uab8b", "\u1401", "\u140b"):
+            _c = _CONFUSABLES.get(_c, _c)
+        if _flanked and not _c.isascii() and _c.isalpha():
+            continue
         _kept.append(_c)
     folded = "".join(_kept).translate(_SMALLCAPS)
     for _ in range(3):
@@ -298,9 +317,49 @@ _CONFUSABLES = {
     "\u03b9": "i", "\u0131": "i", "\u043f": "n",
     "\u0433": "r", "\u0501": "d", "\u04c0": "l",
     "\u0578": "n", "\u0561": "a", "\u057d": "u",
-    "\u0251": "a", "\u0261": "g", "\u1d0f": "o",
+    "\u0251": "a", "\u0259": "e", "\u0261": "g",
+    "\u1d0f": "o",
     "\u1d1b": "t", "\u1d0b": "k", "\u0274": "n",
     "\u1d18": "p", "\u1d04": "c", "\u1d07": "e",
+    # Risk13b confusable scripts (Cherokee/Coptic/
+    # Armenian/Canadian/IPA) twins of halt/demo/authority
+    # keys placed beside proven demo fields.
+    "\u13a0": "d", "\u13a1": "e", "\u13a2": "i",
+    "\u13a4": "u", "\u13ac": "e", "\u13b3": "l",
+    "\u13b7": "m", "\u13bb": "h", "\u13c0": "g",
+    "\u13c1": "n", "\u13cd": "s", "\u13da": "s",
+    "\u13d4": "t", "\u13e9": "w", "\u13f1": "y",
+    "\u13c8": "q", "\u13d2": "r", "\u13ee": "v",
+    "\uab70": "d", "\uab71": "e", "\uab72": "i",
+    "\uab74": "u", "\uab7c": "e", "\uab83": "l",
+    "\uab87": "m", "\uab8b": "h", "\uab90": "g",
+    "\uab91": "n", "\uab9d": "s", "\uabaa": "s",
+    "\uaba4": "t", "\uabb9": "w", "\uabc1": "y",
+    "\uab98": "q", "\uaba2": "r", "\uabbe": "v",
+    "\u2c81": "a", "\u2c83": "b", "\u2c89": "e",
+    "\u2c93": "i", "\u2c95": "l", "\u2c97": "k",
+    "\u2c99": "m", "\u2c9b": "n", "\u2c9f": "o",
+    "\u2ca3": "p", "\u2ca5": "c", "\u2ca7": "t",
+    "\u2ca9": "u", "\u2cad": "x", "\u2cb1": "w",
+    "\u03e9": "h", "\u03e5": "f",
+    "\u0565": "e", "\u056b": "i", "\u056c": "l",
+    "\u056d": "x", "\u056f": "k", "\u0570": "h",
+    "\u0574": "m", "\u0576": "n", "\u0578": "n",
+    "\u057c": "r", "\u057e": "v", "\u057f": "t",
+    "\u0580": "r", "\u0581": "c", "\u0582": "u",
+    "\u0583": "p", "\u0584": "q", "\u0586": "f",
+    "\u1401": "d", "\u1403": "i", "\u1405": "o",
+    "\u1408": "i", "\u140a": "a", "\u140b": "h",
+    "\u025b": "e", "\u0283": "s", "\u0292": "z",
+    "\u014b": "n", "\u027e": "r", "\u0288": "t",
+    "\u0272": "n", "\u028e": "y", "\u0299": "b",
+    "\u0262": "g", "\u029c": "h", "\u00f0": "d",
+    "\u0263": "y", "\u0127": "h", "\u0279": "r",
+    "\u028d": "w", "\u0265": "y", "\u028f": "y",
+    "\u028a": "u", "\u026a": "i", "\u0258": "e",
+    "\u028c": "v", "\u0252": "a", "\u00e6": "a",
+    "\u0250": "a", "\u025a": "e", "\u025c": "e",
+    "\u0260": "g", "\u017f": "s", "\u0192": "f",
 }
 
 
@@ -318,8 +377,20 @@ def _norm_token(value) -> str:
     different record.  Leet folds only in word position."""
     if not isinstance(value, str):
         return ""
+    _src13 = str.__str__(value)
+    _stored13 = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E
+            and 0 < i < len(_src13) - 1
+            and _src13[i - 1].isascii()
+            and _src13[i - 1].isalpha()
+            and _src13[i + 1].isascii()
+            and _src13[i + 1].isalpha()
+        else "" if 0xE0020 <= ord(c) <= 0xE007E
+        else c
+        for i, c in enumerate(_src13))
     raw = unicodedata.normalize(
-        "NFKD", str.__str__(value).translate(_SMALLCAPS))
+        "NFKD", _stored13.translate(_SMALLCAPS))
     # Fixpoint: a fold can put a neighbour in word position
     # ("S1@T1"); the canon must be idempotent or stored
     # identities drift on re-canonicalization.
@@ -950,17 +1021,93 @@ _PHRASE_EXEMPT = ("name", "server", "company", "symbol",
                   "instrument", "playbook", "session")
 
 
+_CANON13 = {_norm_token(_f): _f for _f in (*_HALT_CLAIM_FIELDS, *_CCY_CLAIM_FIELDS,
+    "trade_mode", "currency", "is_demo", "demo", "paper",
+    "is_paper", "simulated", "practice", "sandbox", "live",
+    "is_live", "real", "is_real", "funded", "is_funded",
+    "production", "mainnet", "note", "message", "warning",
+    "meta", "detail", "details", "account", "wrapper",
+    "data", "result", "payload", "state", "info",
+    "context", "environment", "env")}
+
+
+def _phrase_variants13(value):
+    """Encoded dress variants of a note (risk13b):
+    atbash/rot13/reversed/base32/base64/hex/QP/percent
+    "account is real" placed unread at every boundary."""
+    import base64 as _b64
+    import codecs as _codecs
+    stored = str.__str__(value).strip()
+    variants = [stored]
+    if not stored or len(stored) > 512:
+        return variants
+    variants.append(stored[::-1])
+    try:
+        variants.append(_codecs.decode(stored, "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13
+        pass
+    variants.append("".join(
+        chr(219 - ord(c)) if "a" <= c <= "z"
+        else chr(155 - ord(c)) if "A" <= c <= "Z" else c
+        for c in stored))
+    if "=" in stored or "%" in stored:
+        variants.append(re.sub(
+            r"[=%]([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), stored))
+    compact = re.sub(r"\s+", "", stored)
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            variants.append(bytes.fromhex(
+                compact).decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not hex
+            pass
+    if len(compact) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        for _dec in (_b64.b32decode, _b64.b64decode):
+            try:
+                variants.append(_dec(
+                    compact + "=" * (-len(compact) % 8)
+                ).decode("utf-8", "strict"))
+            except Exception:  # noqa: BLE001,S112
+                continue
+    return variants
+
+
 def _phrase_dissent_text(value) -> bool:
     if not isinstance(value, str):
         return False
-    text = re.sub(r"[^a-z0-9]+", " ",
-                  str.__str__(value).casefold()
-                  .replace("'", "")).strip()
-    padded = f" {text} "
-    for safe in _PHRASE_SAFE:
-        padded = padded.replace(f" {safe} ", " ")
-    return any(f" {phrase} " in padded
-               for phrase in _PHRASE_DISSENT)
+    for _cand in _phrase_variants13(value):
+        # Confusable/tag/VS/bidi dress folds before the
+        # phrase scan (risk13b: h<coptic-a>lted placed).
+        _src13 = _cand
+        _stored = "".join(
+            chr(ord(c) - 0xE0000)
+            if 0xE0020 <= ord(c) <= 0xE007E
+                and 0 < i < len(_src13) - 1
+                and _src13[i - 1].isascii()
+                and _src13[i - 1].isalpha()
+                and _src13[i + 1].isascii()
+                and _src13[i + 1].isalpha()
+            else "" if 0xE0020 <= ord(c) <= 0xE007E
+            else c
+                for i, c in enumerate(_src13))
+        _folded = "".join(
+            _CONFUSABLES.get(c, c)
+            for c in unicodedata.normalize(
+                "NFKD", _stored.translate(_SMALLCAPS))
+            if unicodedata.category(c)
+            not in ("Cf", "Mn", "Me"))
+        text = re.sub(r"[^a-z0-9]+", " ",
+                      _folded.casefold()
+                      .replace("'", "")).strip()
+        padded = f" {text} "
+        for safe in _PHRASE_SAFE:
+            padded = padded.replace(f" {safe} ", " ")
+        if any(f" {phrase} " in padded
+               for phrase in _PHRASE_DISSENT):
+            return True
+    return False
 
 
 def _true_claim12(value) -> bool:
@@ -969,6 +1116,59 @@ def _true_claim12(value) -> bool:
         isinstance(value, str)
         and str.__str__(value).strip().casefold() in (
             "true", "yes", "on", "1", "active", "engaged"))
+
+
+def _decoded_note_dissent13(value) -> bool:
+    """Encoded/duplicate-key kv dissent in a note (risk13b):
+    atbash/rot13/reversed/base32/hex/QP trade_mode=2 and
+    duplicate-key JSON placed at this boundary while the
+    runner gate refused the same record."""
+    import json as _json
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return False
+    if not isinstance(value, str):
+        return False
+    for _cand in _phrase_variants13(value):
+        _cand = _cand.strip()
+        if _cand.startswith("{"):
+            _dup = []
+
+            def _pairs(pairs, _dup=_dup):
+                _keys = [k for k, _v in pairs]
+                if len(_keys) != len(set(_keys)):
+                    _dup.append(True)
+                return dict(pairs)
+
+            try:
+                _parsed = _json.loads(
+                    _cand, object_pairs_hook=_pairs)
+            except Exception:  # noqa: BLE001,S112
+                _parsed = None
+            if _dup:
+                return True
+            if isinstance(_parsed, dict) and \
+                    _acct_phrase_dissent(_parsed, 1):
+                return True
+            continue
+        _kv = {}
+        for _m in re.finditer(
+                r"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*"
+                r"([^\s;,&]+)", _cand):
+            _k, _v = _m.group(1), _m.group(2)
+            _low = _v.strip().casefold()
+            if _low in ("true", "false"):
+                _v = _low == "true"
+            elif re.fullmatch(r"[+-]?[0-9]+", _low):
+                _v = int(_low)
+            if _k in _kv and _kv[_k] != _v:
+                return True
+            _kv.setdefault(_k, _v)
+        if _kv and _acct_phrase_dissent(_kv, 1):
+            return True
+    return False
 
 
 def _acct_phrase_dissent(fields, depth=0) -> bool:
@@ -981,6 +1181,14 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
     for key, value in fields.items():
         if value is None or key in _PHRASE_EXEMPT:
             continue
+        if type(key) is str:
+            # Risk13b confusable/tag twin keys bind as the
+            # field they spell, never a harmless extra row.
+            key = _CANON13.get(_norm_token(key), key)
+        if key in ("note", "message", "warning") \
+                and depth < 2 \
+                and _decoded_note_dissent13(value):
+            return True
         if key in _HALT_CLAIM_FIELDS \
                 and _true_claim12(value):
             return True
@@ -1144,7 +1352,9 @@ def _demo_proof(executor):
                       "paper", "sandbox", "details",
                       "account", "meta", "is_demo", "demo",
                       "live", "is_live", "real", "is_real",
-                      "server"):
+                      "server", *_HALT_CLAIM_FIELDS,
+                      *_CCY_CLAIM_FIELDS, "note", "message",
+                      "warning", "status"):
             try:
                 _desc[_name] = getattr(acct, _name)
             except Exception:  # noqa: BLE001,S112 - absent
@@ -1168,7 +1378,9 @@ def _demo_proof(executor):
                "trade_disabled", "online", "is_connected",
                "disconnected", "offline",
                "available_margin", "usable_margin",
-               "margin_mode")
+               "margin_mode", *_HALT_CLAIM_FIELDS,
+               *_CCY_CLAIM_FIELDS, "note", "message",
+               "warning", "status", "meta", "detail")
     if isinstance(acct, dict):
         stored = dict(dict.items(acct))
         if len(stored) > 10000:
