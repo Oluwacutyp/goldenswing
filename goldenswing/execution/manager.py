@@ -471,7 +471,33 @@ class ExitStepper:
                 r"XAUUSD([A-Za-z]|[._-][A-Za-z0-9]{1,3})?",
                 str.__str__(symbol))) and fill is not None \
             and fill < 100.0
-        if _gold_foreign or tkt is None or tkt <= 0 \
+        # Order13c: a synonym SL/TP leg dissenting from the
+        # exact leg, or a targets container that is not the
+        # producer list/tuple (dict/set/generator/str), was
+        # ignored and the position booked on ambiguous
+        # geometry — refuse the open, never guess the leg.
+        _raw_targets = getattr(request, "targets", None)
+        _targets_dissent = _raw_targets is not None and not isinstance(
+            _raw_targets, (list, tuple))
+        _leg_dissent = False
+        for _name in ("stop_price", "protective_stop",
+                      "sl_price", "stop_loss_price",
+                      "stop_value", "sl_value"):
+            _syn = _pos_fin(getattr(request, _name, None))
+            if _syn is not None and (
+                    stop_loss is None or _syn != stop_loss):
+                _leg_dissent = True
+        _tp_exact = _pos_fin(getattr(request, "take_profit", None))
+        for _name in ("target_price", "tp_price",
+                      "take_profit_price", "profit_target",
+                      "target_level", "tp_value", "target_value"):
+            _syn = _pos_fin(getattr(request, _name, None))
+            if _syn is not None and _syn != _tp_exact and all(
+                    _syn != _t for _t in _clean_targets(
+                        _raw_targets)):
+                _leg_dissent = True
+        if _targets_dissent or _leg_dissent or _gold_foreign \
+                or tkt is None or tkt <= 0 \
                 or tkt >= 2 ** 63 or d is None or fill is None \
                 or not 1e-4 <= fill <= 1e7 or stop_loss is None \
                 or not 1e-4 <= stop_loss <= 1e7 or volume is None \

@@ -122,7 +122,9 @@ _HOMOGLYPHS = str.maketrans({
     "һ": "h", "ԁ": "d", "А": "a", "В": "b", "Е": "e",
     "К": "k", "М": "m", "Н": "h", "О": "o", "Р": "p",
     "С": "c", "Т": "t", "Х": "x", "α": "a", "ο": "o",
-    "ρ": "p", "τ": "t", "ν": "v", "κ": "k"})
+    "ρ": "p", "τ": "t", "ν": "v", "κ": "k",
+    # Order13b dotless-i / barred-s twins.
+    "ı": "i", "ƨ": "s", "Ʃ": "s"})
 
 
 
@@ -254,10 +256,20 @@ def _fold_label_uncached(p: str):
     p = _decode_encoded_word(_decode_dress(p[:8192]))
     p = unicodedata.normalize("NFKD", p).translate(
         _HOMOGLYPHS).translate(_SMALLCAPS)
-    p = "".join(
-        ch for ch in p
-        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
-        and ch not in "\u034f\u115f\u1160\uffa0")
+    _kept = []
+    for ch in p:
+        if unicodedata.category(ch) in ("Cf", "Mn", "Me") \
+                or ch in "\u034f\u115f\u1160\uffa0":
+            continue
+        if ord(ch) > 127:
+            _m = re.search(
+                r"(?:LATIN (?:CAPITAL|SMALL) LETTER|"
+                r"REGIONAL INDICATOR SYMBOL LETTER) ([A-Z])",
+                unicodedata.name(ch, ""))
+            if _m:
+                ch = _m.group(1).lower()
+        _kept.append(ch)
+    p = "".join(_kept)
     p = p.strip().casefold()
     p = re.sub(r"[\s_\-/+]+", ".", p)
     p = re.sub(r"\.+", ".", p).strip(".!?;:,")
@@ -1099,23 +1111,57 @@ def terminal_decision(decision: dict | None) -> dict | None:
 def _decoded_note_fields(value):
     """JSON/encoded note fields (exec13b): a duplicate-key
     JSON note beside a fill minted ordered; rot13/base32
-    dress of the same dissent decodes bounded."""
+    dress of the same dissent decodes bounded.  Order13b:
+    hex / reversed / single-quote JSON / colon form /
+    semicolon multi-pair dress and folded duplicate keys
+    minted ordered unread."""
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
     if not isinstance(value, str):
         return None
     text = str.__str__(value).strip()
     if not text or len(text) > 4096:
         return None
-    if not (text.startswith(("{", "["))
-            or "=" in text
+    # Whole-note dress only: honest prose carrying a
+    # "key: value" / "decision=abstain" fragment inside a
+    # sentence is discussion, never an encoded dissent
+    # record (rebuild funnel judgment reason).
+    if not (text.startswith(("{", "[", "}", "]"))
+            or " " not in text
             or re.fullmatch(
-                r"[A-Z2-7]{16,}={0,6}", text)):
+                r"[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*\S+"
+                r"(?:\s*[;&]\s*[A-Za-z_][A-Za-z0-9_]*"
+                r"\s*[:=]\s*\S+)*", text)
+            or re.fullmatch(
+                r"(?:[A-Za-z] ){2,}[A-Za-z]\s*=\s*"
+                r"(?:[A-Za-z] )*[A-Za-z]", text)):
         return None
-    candidates = [text]
+    candidates = [text, text[::-1]]
     try:
         candidates.append(_codecs.decode(text, "rot_13"))
+        candidates.append(
+            _codecs.decode(text[::-1], "rot_13"))
     except Exception:  # noqa: BLE001,S110 - not rot13
         pass
+    candidates.append("".join(
+        c for c in unicodedata.normalize("NFKD", text)
+        if unicodedata.category(c)
+        not in ("Cf", "Mn", "Me")))
+    candidates.append(re.sub(
+        r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
+        lambda m: m.group(0).replace(" ", ""), text))
+    candidates.append(_html.unescape(_unquote(text)))
     compact = re.sub(r"\s+", "", text)
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            candidates.append(bytes.fromhex(
+                compact).decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not hex
+            pass
     for decoder in (_base64.b32decode, _base64.b64decode):
         try:
             candidates.append(decoder(
@@ -1130,16 +1176,19 @@ def _decoded_note_fields(value):
             dup = []
 
             def _pairs(pairs, dup=dup):
-                keys = [k for k, _v in pairs]
+                keys = [_fold_key(k) for k, _v in pairs]
                 if len(keys) != len(set(keys)):
                     dup.append(True)
                 return dict(pairs)
 
-            try:
-                parsed = _json.loads(
-                    cand, object_pairs_hook=_pairs)
-            except Exception:  # noqa: BLE001,S112 - not JSON
-                continue
+            parsed = None
+            for _try in (cand, cand.replace("'", '"')):
+                try:
+                    parsed = _json.loads(
+                        _try, object_pairs_hook=_pairs)
+                    break
+                except Exception:  # noqa: BLE001,S112
+                    continue
             if dup:
                 return {"__duplicate_json__": True}
             if isinstance(parsed, dict):
@@ -1151,11 +1200,13 @@ def _decoded_note_fields(value):
             if isinstance(parsed, list):
                 merged.setdefault("nested", parsed)
                 continue
-        match = re.fullmatch(
-            r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)", cand)
-        if match:
-            merged.setdefault(
-                match.group(1), match.group(2))
+        for match in re.finditer(
+                r"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*"
+                r"([^\s;,&]+)", cand):
+            _k, _v = match.group(1), match.group(2)
+            if _k in merged and merged[_k] != _v:
+                return {"__duplicate_json__": True}
+            merged.setdefault(_k, _v)
     return merged or None
 
 
@@ -1173,7 +1224,11 @@ _DISSENT_FALSE_KEYS = _dissent_keys(
     # Order12b eligibility/feed/demo synonyms beside a fill.
     "is_filled", "approved", "allowed", "enabled",
     "ready", "gate_passed", "connected",
-    "feed_connected", "demo", "is_demo")
+    "feed_connected", "demo", "is_demo",
+    # Order13b eligibility synonyms beside a fill.
+    "can_trade", "may_trade", "permitted", "authorized",
+    "authorised", "cleared", "sanctioned", "demo_account",
+    "practice", "sandbox")
 _DISSENT_TRUE_KEYS = _dissent_keys(
     "veto", "vetoes", "blocked", "blocked_by", "denied",
     "declined", "rejected", "ineligible", "not_eligible",
@@ -1187,7 +1242,13 @@ _DISSENT_TRUE_KEYS = _dissent_keys(
     "no_trade", "skip", "watch_only", "observe_only",
     "monitor_only", "shadow", "paper_only", "test_only",
     "dry_run", "is_live", "is_stale", "disconnected",
-    "offline", "real_money")
+    "offline", "real_money",
+    # Order13b veto synonyms beside a fill.
+    "vetoed", "blacklisted", "banned", "suspended",
+    "quarantined", "kill_switch", "emergency_stop",
+    "circuit_breaker", "risk_halt", "disqualified",
+    "unqualified", "stand_down", "frozen",
+    "rate_limited")
 _DISSENT_LABEL_KEYS = _dissent_keys(
     "verdict", "verdicts", "outcome", "outcomes",
     "status", "statuses", "decision", "decisions",
@@ -1314,11 +1375,22 @@ def _dissent_scalar(value, depth=0):
         return False, True
     if isinstance(value, bool):
         return False, False
-    if depth <= 3 and isinstance(
-            value, (set, frozenset, list, tuple)):
-        rows = list(value)[:2001] \
-            if isinstance(value, (set, frozenset)) \
-            else _rows(value)[:2001]
+    # Order13b deque/bytes container dress.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return True, True
+    if depth <= 3 and (isinstance(
+            value, (set, frozenset, list, tuple))
+            or (hasattr(value, "__iter__")
+                and not isinstance(value, (str, dict)))):
+        try:
+            rows = list(value)[:2001] \
+                if not isinstance(value, (list, tuple)) \
+                else _rows(value)[:2001]
+        except Exception:  # noqa: BLE001 - unreadable
+            return True, True
         if len(rows) > 2000:
             return True, True
         pairs = [_dissent_scalar(v, depth + 1) for v in rows]
@@ -1369,10 +1441,23 @@ def _dissent_scalar(value, depth=0):
 def _is_dissent_label(value) -> bool:
     # Exec12b: set/generator dissent labels beside a fill
     # read clean (only list/tuple/dict scanned).
-    if isinstance(value, (set, frozenset)):
+    # Order13b deque/bytes label dress.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return True
+    if isinstance(value, (set, frozenset)) or (
+            hasattr(value, "__iter__")
+            and not isinstance(
+                value, (str, dict, list, tuple))):
+        try:
+            _rows13 = list(value)
+        except Exception:  # noqa: BLE001 - unreadable
+            return True
         return any(_is_dissent_label(item)
-                   for item in list(value)[:2000]) \
-            or len(value) > 2000
+                   for item in _rows13[:2000]) \
+            or len(_rows13) > 2000
     if hasattr(value, "__next__"):
         rows = []
         try:
@@ -1478,7 +1563,8 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 if isinstance(key, str) and str.__str__(
                         key).strip().casefold() in (
                         "environment", "account_type",
-                        "env") and isinstance(value, str) \
+                        "env", "provenance",
+                        "broker_env") and isinstance(value, str) \
                         and str.__str__(
                             value).strip().casefold() in (
                             "live", "real", "production",
@@ -1488,8 +1574,26 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 if isinstance(key, str) and str.__str__(
                         key).strip().casefold() in (
                         "filled_volume",
-                        "executed_volume") and type(value) \
-                        in (int, float) and value == 0:
+                        "executed_volume") and (
+                        (type(value) in (int, float)
+                         and value == 0)
+                        # Order13b Decimal/Fraction/str zero
+                        # filled volume minted ordered.
+                        or (type(value).__name__ in (
+                                "Decimal", "Fraction")
+                            and value == 0)
+                        or (isinstance(value, str)
+                            and str.__str__(
+                                value).strip() in (
+                                "0", "0.0", "0.00"))):
+                    return True
+                if isinstance(key, str) and str.__str__(
+                        key).strip().casefold() in (
+                        "veto_reason", "block_reason",
+                        "halt_reason", "refusal_reason",
+                        "ineligible_reason") and isinstance(
+                        value, str) and str.__str__(
+                        value).strip():
                     return True
                 # Affix economics twins (jrnl12b): pnl_usd<0
                 # / win_rate2=0 / losses2=5 / wins_usd=0 /
@@ -1583,8 +1687,15 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                     _code(code))
                                 != CATEGORY_ACCEPTED):
                             return True
-                if isinstance(value, (set, frozenset)):
-                    value = list(value)[:2001]
+                if isinstance(value, (set, frozenset)) or (
+                        hasattr(value, "__iter__")
+                        and not isinstance(
+                            value, (str, bytes, bytearray,
+                                    dict, list, tuple))):
+                    try:
+                        value = list(value)[:2001]
+                    except Exception:  # noqa: BLE001
+                        return True
                 elif hasattr(value, "__next__"):
                     _gen_rows = []
                     try:

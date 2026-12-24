@@ -53,6 +53,7 @@ trigger handoff; runner flag ``h1_trigger_handoff_enabled``):
 """
 from __future__ import annotations
 
+import base64
 import copy
 import html
 import math
@@ -127,11 +128,15 @@ _ALL_STAGES = frozenset({
 
 
 _SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|api[_-]?key|access[_-]?token|"
-    r"auth[_-]?token|bot[_-]?token|private[_-]?key|"
+    r"(?i)\b(password|passwd|passcode|pass[-_ ]?phrase|"
+    r"seed[-_ ]?phrase|mnemonic|api[_-]?key|"
+    r"access[_-]?token|auth[_-]?token|bot[_-]?token|"
+    r"private[_-]?key|signing[-_ ]?key|master[-_ ]?key|"
     r"authorization|credentials?|secret|token|bearer|cookie|"
+    r"pin|otp|totp|mfa|jwt|csrf|"
     r"session(?:[_-]?id)?|chat[_-]?id|owner[_-]?id|"
-    r"account[_-]?id)\b\s*(?:[:=]|\s+is\s+|\s+)\s*\S+")
+    r"account[_-]?id)\b\s*(?:[:=]|\s+is\s+|\s+)\s*"
+    r"(?!(?:<redacted>|\[redacted\]))\S+")
 
 _NUMBER_WORDS = {
     "zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3,
@@ -142,61 +147,301 @@ _NUMBER_WORDS = {
     "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
     "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
     "ninety": 90}
+_ORDINAL_WORDS = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4,
+    "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
+    "ninth": 9, "tenth": 10, "eleventh": 11, "twelfth": 12,
+    "thirteenth": 13, "fourteenth": 14, "fifteenth": 15,
+    "sixteenth": 16, "seventeenth": 17, "eighteenth": 18,
+    "nineteenth": 19, "twentieth": 20, "thirtieth": 30,
+    "fortieth": 40, "fiftieth": 50, "sixtieth": 60,
+    "seventieth": 70, "eightieth": 80, "ninetieth": 90,
+    "hundredth": 100, "thousandth": 1000}
+for _tens, _tv in (("twenty", 20), ("thirty", 30),
+                   ("forty", 40), ("fifty", 50),
+                   ("sixty", 60), ("seventy", 70),
+                   ("eighty", 80), ("ninety", 90)):
+    for _unit, _uv in (("first", 1), ("second", 2),
+                       ("third", 3), ("fourth", 4),
+                       ("fifth", 5), ("sixth", 6),
+                       ("seventh", 7), ("eighth", 8),
+                       ("ninth", 9)):
+        _ORDINAL_WORDS[_tens + _unit] = _tv + _uv
+_ROMAN_RE = re.compile(
+    r"m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})"
+    r"(?:ix|iv|v?i{0,3})")
+_ROMAN_VALUES = {"i": 1, "v": 5, "x": 10, "l": 50,
+                 "c": 100, "d": 500, "m": 1000}
+_NUMBER_VOCAB = sorted(
+    set(_NUMBER_WORDS) | set(_ORDINAL_WORDS)
+    | {"hundred", "thousand", "dozen"},
+    key=len, reverse=True)
+_LEET_WORD = str.maketrans(
+    {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+     "7": "t", "8": "b", "@": "a", "$": "s"})
+
+
+def _roman_value(token: str) -> int | None:
+    if not token or not _ROMAN_RE.fullmatch(token):
+        return None
+    total, prev = 0, 0
+    for char in reversed(token):
+        value = _ROMAN_VALUES[char]
+        total = total - value if value < prev else total + value
+        prev = max(prev, value)
+    return total or None
+
+
+def _segment_number(token: str) -> list[str] | None:
+    """Concatenated number words ("twentyone", "onehundred",
+    "onetwo") segmented whole — order13c: the concatenated
+    spelling armed beside the digit identity."""
+    out, rest = [], token
+    while rest:
+        for word in _NUMBER_VOCAB:
+            if rest.startswith(word) and len(word) < len(token):
+                out.append(word)
+                rest = rest[len(word):]
+                break
+        else:
+            return None
+    return out if len(out) > 1 else None
+
+
+def _number_at(tokens, i):
+    """(value, consumed) for a number-word / ordinal / roman /
+    dozen / hundred-thousand composition at tokens[i]."""
+    token = tokens[i]
+    if token == "a" and i + 1 < len(tokens) \
+            and tokens[i + 1] == "dozen":
+        return 12, 2
+    if token == "dozen":
+        return 12, 1
+    if token in _ORDINAL_WORDS:
+        return _ORDINAL_WORDS[token], 1
+    roman = _roman_value(token)
+    if roman is not None:
+        return roman, 1
+    if token not in _NUMBER_WORDS \
+            and token not in ("hundred", "thousand"):
+        segments = _segment_number(token)
+        if segments is None:
+            return None
+        if all(s in _NUMBER_WORDS and _NUMBER_WORDS[s] < 10
+               for s in segments):
+            return int("".join(
+                str(_NUMBER_WORDS[s]) for s in segments)), 1
+        parsed = _number_at(segments, 0)
+        if parsed is None or parsed[1] != len(segments):
+            return None
+        return parsed[0], 1
+    total, current, consumed, seen = 0, 0, 0, False
+    while i + consumed < len(tokens):
+        word = tokens[i + consumed]
+        if word == "and" and seen and i + consumed + 1 < len(
+                tokens) and tokens[i + consumed + 1] \
+                in _NUMBER_WORDS:
+            consumed += 1
+            continue
+        if word in _NUMBER_WORDS:
+            value = _NUMBER_WORDS[word]
+            current += value
+            consumed += 1
+            seen = True
+            nxt = tokens[i + consumed] \
+                if i + consumed < len(tokens) else ""
+            if value >= 20 and _ORDINAL_WORDS.get(nxt, 99) < 10:
+                current += _ORDINAL_WORDS[nxt]
+                consumed += 1
+            continue
+        if word == "hundred":
+            current = (current or 1) * 100
+            consumed += 1
+            seen = True
+            continue
+        if word == "thousand":
+            total += (current or 1) * 1000
+            current = 0
+            consumed += 1
+            seen = True
+            continue
+        if seen and _ORDINAL_WORDS.get(word, 99) < 10:
+            current += _ORDINAL_WORDS[word]
+            consumed += 1
+        break
+    return (total + current, consumed) if seen else None
 
 
 def _plain_number_canon(text: str) -> str:
-    """Identity with plain-English numbers folded (order12c:
-    "hs-one" and "hs-1" armed twice; "fill one"/"fill 1"
-    adopted twice).  Whole tokens only — registry names
-    carrying "one" as a substring never fold."""
-    tokens = re.findall(r"[a-z]+|[0-9]+", text)
+    """Identity with number dress folded (order12c plain
+    English; order13c roman/ordinal/hundred/dozen/
+    concatenated/leet-number spellings: "hs-i", "hs-first",
+    "hs-one-hundred" and "hs-0ne" are "hs-1" armed twice).
+    Whole tokens only — registry names carrying "one" as a
+    substring never fold."""
+    chunks = re.findall(r"[a-z0-9]+", text)
+    tokens: list[str] = []
+    for chunk in chunks:
+        if chunk.isdigit() or chunk.isalpha():
+            tokens.append(chunk)
+            continue
+        leet = chunk.translate(_LEET_WORD)
+        if leet.isalpha() and (leet in _NUMBER_WORDS
+                               or leet in _ORDINAL_WORDS):
+            tokens.append(leet)
+        else:
+            tokens.extend(re.findall(r"[a-z]+|[0-9]+", chunk))
     out, i = [], 0
     while i < len(tokens):
-        tok = tokens[i]
-        if tok in _NUMBER_WORDS:
-            value = _NUMBER_WORDS[tok]
-            if value >= 20 and i + 1 < len(tokens) \
-                    and _NUMBER_WORDS.get(tokens[i + 1], 99) < 10:
-                value += _NUMBER_WORDS[tokens[i + 1]]
-                i += 1
-            out.append(str(value))
-        elif tok.isdigit():
-            out.append(str(int(tok)))
-        else:
-            out.append(tok)
+        token = tokens[i]
+        if token.isdigit():
+            out.append(str(int(token)))
+            i += 1
+            continue
+        parsed = _number_at(tokens, i)
+        if parsed is not None:
+            out.append(str(parsed[0]))
+            i += parsed[1]
+            continue
+        if len(token) > 2:
+            token = token.replace("rn", "m") \
+                .replace("vv", "w").replace("cl", "d")
+        out.append(token)
         i += 1
     return "".join(out)
+
+
+def _encoded_identity(text: str) -> str | None:
+    """Base64/hex identity dress decoded (order13c:
+    "aHMtb25l" / "68732d6f6e65" armed beside "hs-one").
+    Only readings that decode to a plain identity shape
+    count; a hash-shaped id decoding to junk stands."""
+    token = text.strip()
+    decoded = None
+    if len(token) >= 6 and len(token) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", token) \
+            and any(c.isdigit() for c in token) \
+            and any(c in "abcdefABCDEF" for c in token):
+        try:
+            decoded = bytes.fromhex(token).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            decoded = None
+    elif len(token) >= 8 and len(token) % 4 == 0 \
+            and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+        try:
+            raw = base64.b64decode(token, validate=True)
+            decoded = raw.decode("ascii")
+            if base64.b64encode(raw).decode("ascii") \
+                    .rstrip("=") != token.rstrip("="):
+                decoded = None
+        except (ValueError, UnicodeDecodeError):
+            decoded = None
+    if decoded is None or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded) \
+            or not any(c.isalpha() for c in decoded) \
+            or not (any(c in decoded for c in "-_ ")
+                    or any(c.isdigit() for c in decoded)):
+        return None
+    return decoded.casefold()
+
+
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u043f": "n",
+    "\u0433": "r", "\u0501": "d", "\u04c0": "l",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E",
+    "\u041a": "K", "\u041c": "M", "\u041d": "H",
+    "\u041e": "O", "\u0420": "P", "\u0421": "C",
+    "\u0422": "T", "\u0425": "X", "\u0405": "S",
+    "\u0406": "I", "\u0408": "J", "\u0404": "E",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E",
+    "\u0397": "H", "\u0399": "I", "\u039a": "K",
+    "\u039c": "M", "\u039d": "N", "\u039f": "O",
+    "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0396": "Z", "\u0585": "o", "\u0578": "n",
+    "\u0561": "a", "\u057d": "u", "\u0251": "a",
+    "\u0261": "g", "\u0131": "i", "\u1d21": "w",
+    "\u0280": "r", "\u1d0f": "o", "\u1d1b": "t",
+    "\u1d0b": "k", "\u0274": "n", "\u1d18": "p",
+    "\u1d04": "c", "\u1d07": "e", "\u1d00": "a",
+    "\u0299": "b", "\u1d05": "d", "\u1d06": "e",
+    "\u0493": "f", "\u0262": "g", "\u029c": "h",
+    "\u026a": "i", "\u1d0a": "j", "\u029f": "l",
+    "\u1d0d": "m", "\u1d0e": "n", "\u1d19": "r",
+    "\u1d1c": "u", "\u1d20": "v",
+    "\u028f": "y", "\u1d22": "z"})
+_INVISIBLE_FILLERS = frozenset(
+    "\u3164\u2800\u034f\u115f\u1160\uffa0")
+
+
+def _fold_text(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        c for c in folded
+        if not unicodedata.category(c).startswith("M")
+        and unicodedata.category(c) != "Cf"
+        and c not in _INVISIBLE_FILLERS)
+    return folded.translate(_CONFUSABLES).casefold()
+
+
+def _dup_key_canon(key: str) -> str:
+    """Respelled field-name identity for duplicate-key
+    dissent: homoglyph/invisible/separator/leet dress of
+    one field beside the exact spelling is two truths."""
+    folded = _fold_text(key)
+    folded = folded.translate(str.maketrans(
+        {"1": "l", "0": "o", "4": "a", "3": "e", "5": "s",
+         "7": "t", "@": "a", "$": "s", "|": "l", "!": "l"}))
+    return re.sub(r"[^a-z0-9]", "", folded)
+
 
 _HONEST_KEYS = frozenset({
     "tokencount", "fencingtoken", "sweepindex",
     "plannedtargets", "pinbar"})
 _STRONG_SECRET_PARTS = (
-    "password", "passwd", "passphrase", "apikey",
-    "accesstoken", "authtoken", "bottoken", "privatekey",
-    "authorization", "credential", "secret", "cookie",
-    "sessionid", "chatid", "ownerid", "mirrorid",
-    "accountid")
+    "password", "passwd", "passphrase", "passcode",
+    "apikey", "accesstoken", "authtoken", "bottoken",
+    "privatekey", "signingkey", "masterkey",
+    "encryptionkey", "sessionkey", "authkey", "accesskey",
+    "seedphrase", "mnemonic", "authorization",
+    "credential", "secret", "cookie", "sessionid",
+    "chatid", "ownerid", "mirrorid", "accountid")
 _WEAK_SECRET_SEGMENTS = frozenset({
-    "pwd", "auth", "bearer", "token", "session", "passwd"})
+    "pwd", "auth", "bearer", "token", "session", "passwd",
+    "pin", "otp", "totp", "mfa", "jwt", "csrf", "xsrf",
+    "passcode", "mnemonic"})
 
 
 def _is_secret_key(key: str) -> bool:
     """Secret key dress without eating honest names
-    (order12c: pass_phrase/pwd/auth/bearer persisted
-    verbatim while token_count/fencing_token/session_*
-    registry names were redacted/dropped)."""
-    canon = re.sub(r"[^a-z0-9]", "", key.lower())
+    (order12c pass_phrase/pwd/auth/bearer; order13c
+    passcode/pin/otp/seed_phrase/jwt/signing_key and
+    homoglyph/fullwidth/leet key spellings persisted
+    verbatim while token_count/fencing_token/session_*/
+    pin_bar must survive)."""
+    folded = _fold_text(key)
+    canon = re.sub(r"[^a-z0-9]", "", folded)
     if canon in _HONEST_KEYS:
         return False
+    if canon in ("key", "seed"):
+        return True
+    leet_canon = canon.translate(_LEET_WORD)
     segments = [s for s in re.split(
-        r"[^a-z0-9]+|(?<=[a-z])(?=[A-Z])", key) if s]
-    segments = [s.lower() for s in segments]
+        r"[^a-z0-9]+|(?<=[a-z])(?=[A-Z])", folded) if s]
     if segments and segments[0] == "session" and not (
             set(segments[1:]) & _WEAK_SECRET_SEGMENTS
-            or any(part in canon
+            or any(part in canon or part in leet_canon
                    for part in _STRONG_SECRET_PARTS)):
         return False  # session_london / session_range names
-    if any(part in canon for part in _STRONG_SECRET_PARTS):
+    if any(part in canon or part in leet_canon
+           for part in _STRONG_SECRET_PARTS):
         return True
     if canon in _WEAK_SECRET_SEGMENTS:
         return True
@@ -210,6 +455,23 @@ _HONEST_PHRASES = re.compile(
     r"(?i)\b(token count|fencing token|pin bar|sweep index|"
     r"planned targets|session (?:london|new york|asia|"
     r"tokyo|open|range|drive|scope|opening))\b")
+_SECRET_SHAPE_RE = re.compile(
+    r"(?i)\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{16}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"\.[A-Za-z0-9_-]{8,})")
+_BEARER_GLUED_RE = re.compile(
+    r"(?i)\bBearer(?=[A-Za-z0-9_-]{8,}(?:\s|$|[^A-Za-z0-9_-]))"
+    r"[A-Za-z0-9_-]+")
+
+
+def _redact_shapes(text: str) -> str:
+    """Token-shaped secrets with no label (order13c: sk-/
+    ghp_/AKIA/JWT shapes and Bearer-glued values persisted
+    verbatim; the <redacted> placeholder stands)."""
+    text = _SECRET_SHAPE_RE.sub("<redacted>", text)
+    return _BEARER_GLUED_RE.sub("Bearer=<redacted>", text)
 
 
 def _protect_honest(text, redact):
@@ -228,15 +490,6 @@ def _protect_honest(text, redact):
         out = out.replace(f"\ue000{i}\ue001", phrase)
     return out
 
-_HOMOGLYPHS = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0445": "x",
-    "\u0443": "y", "\u0456": "i", "\u0458": "j",
-    "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
-    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
-    "\u03bd": "v", "\u03bf": "o", "\u03c1": "p",
-    "\u03c4": "t", "\u03c7": "x"})
-
 
 def _identity_canon(value) -> str:
     if type(value) is not str:
@@ -247,32 +500,93 @@ def _identity_canon(value) -> str:
         if decoded == text:
             break
         text = decoded
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(c for c in text
-                   if not unicodedata.category(c).startswith("M")
-                   and unicodedata.category(c) != "Cf")
-    return _plain_number_canon(
-        text.translate(_HOMOGLYPHS).casefold())
+    encoded = _encoded_identity(text)
+    if encoded is not None:
+        text = encoded
+    return _plain_number_canon(_fold_text(text))
 
 
 def _redact_text(value: str) -> str:
     return _protect_honest(
-        value, lambda t: _SECRET_RE.sub(r"\1=<redacted>", t))
+        value, lambda t: _redact_shapes(
+            _SECRET_RE.sub(r"\1=<redacted>", t)))
 
 
 def _scrub_secrets(value, depth=0):
+    """Plain-data copy with secret dress redacted.  Order13c:
+    bytes/set/generator/object context values and respelled
+    duplicate keys persisted verbatim (or crashed the save
+    seam) beside the exact field."""
     if depth > 12:
         raise ValueError("setup context is too deep")
+    if value is None or type(value) is bool:
+        return value
     if type(value) is str:
-        return _redact_text(value)[:10000]
+        if len(value) > 10000:
+            raise ValueError("setup context string is oversized")
+        return _redact_text(value)
+    if isinstance(value, int):
+        value = int(value)
+        if abs(value) > 10 ** 15:
+            raise ValueError("setup context integer is foreign")
+        return value
+    if isinstance(value, float):
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError("setup context number is not finite")
+        return value
     if type(value) in (list, tuple):
+        if len(value) > 1000:
+            raise ValueError("setup context list is oversized")
         return [_scrub_secrets(v, depth + 1) for v in value]
     if type(value) is dict:
-        return {k: ("<redacted>" if type(k) is str
-                    and _is_secret_key(k)
-                    else _scrub_secrets(v, depth + 1))
-                for k, v in value.items()}
-    return value
+        if len(value) > 1000:
+            raise ValueError("setup context mapping is oversized")
+        out, seen = {}, set()
+        for key, item in value.items():
+            if type(key) is not str or not key or len(key) > 128:
+                raise ValueError("setup context key is corrupt")
+            canon = _dup_key_canon(key)
+            if canon in seen:
+                raise ValueError(
+                    "setup context has respelled duplicate keys")
+            seen.add(canon)
+            out[key] = ("<redacted>" if _is_secret_key(key)
+                        else _scrub_secrets(item, depth + 1))
+        return out
+    raise ValueError(
+        f"setup context is not plain data: {type(value).__name__}")
+
+
+_TERMINAL_CONTEXT_WORDS = frozenset({
+    "filled", "invalidated", "blocked", "orderreconciled",
+    "rejected", "expired", "cancelled", "canceled", "closed",
+    "executed", "done", "complete", "completed",
+    "terminated", "dead", "killed", "settled"})
+_STATUS_CONTEXT_KEYS = frozenset({
+    "status", "stage", "state", "phase", "disposition",
+    "lifecycle", "outcome"})
+
+
+def _terminal_context_refusal(value, depth=0) -> None:
+    """A terminal status nested in live_context/management
+    beside a detected stage is a resurrected setup
+    (order13c); honest status="ok"/state="open" stand."""
+    if depth > 12:
+        raise ValueError("setup context is too deep")
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is str and _dup_key_canon(key) \
+                    in _STATUS_CONTEXT_KEYS \
+                    and type(item) is str and re.sub(
+                        r"[^a-z0-9]", "", _fold_text(item)) \
+                    in _TERMINAL_CONTEXT_WORDS:
+                raise ValueError(
+                    "setup context carries a terminal status")
+            _terminal_context_refusal(item, depth + 1)
+    elif type(value) in (list, tuple):
+        for item in value:
+            _terminal_context_refusal(item, depth + 1)
 
 
 def _exact_int(value) -> int | None:
@@ -395,6 +709,15 @@ class TrackedSetup:
                     or ("detail" in event
                         and type(event["detail"]) is not str):
                 raise ValueError("setup history event is corrupt")
+        # Order13c: a terminal history under a detected
+        # stage (or any history disagreeing with the stage)
+        # resurrects a finished setup as active.
+        if self.history and (
+                self.history[-1].get("stage") != self.stage
+                or any(h.get("stage") in TERMINAL_STAGES
+                       for h in self.history[:-1])):
+            raise ValueError(
+                "setup history disagrees with its stage")
         if self.ticket is not None:
             ticket = _exact_int(self.ticket)
             if ticket is None or ticket <= 0:
@@ -553,10 +876,24 @@ class TrackedSetup:
                      "live_context", "management", "history"):
             setattr(self, name,
                     copy.deepcopy(getattr(self, name)))
-        # Secret dress never persists with the setup (order11c).
+        # Secret dress never persists with the setup (order11c;
+        # order13c conviction_detail/factors/kind carried it
+        # verbatim and secret-shaped identities persisted).
         self.live_context = _scrub_secrets(self.live_context)
         self.management = _scrub_secrets(self.management)
         self.history = _scrub_secrets(self.history)
+        _terminal_context_refusal(self.live_context)
+        _terminal_context_refusal(self.management)
+        self.conviction_detail = _redact_text(
+            self.conviction_detail)[:2000]
+        self.factors = [_redact_text(f)[:2000]
+                        for f in self.factors]
+        self.kind = _redact_text(self.kind)[:2000]
+        for name in ("setup_id", "parent_setup_id", "playbook",
+                     "route", "alert_id", "thesis_id"):
+            value = getattr(self, name)
+            if type(value) is str and _redact_text(value) != value:
+                raise ValueError(f"setup {name} is not a name")
         # The trigger kind always names the setup's own trigger
         # clock — never a hardcoded H1 default.  An explicit
         # kind (from the registry spec) is kept; an empty one
@@ -633,7 +970,10 @@ def sanitize_context(ctx) -> tuple[dict, int]:
         if isinstance(v, (list, tuple)):
             seen = seen | {id(v)}
             out = []
-            for item in v:
+            stored = list(list.__iter__(v)) \
+                if isinstance(v, list) \
+                else list(tuple.__iter__(v))
+            for item in stored:
                 ok, cv = clean(item, depth + 1, seen)
                 if not ok:
                     return False, None
@@ -642,13 +982,18 @@ def sanitize_context(ctx) -> tuple[dict, int]:
         if isinstance(v, dict):
             seen = seen | {id(v)}
             out = {}
-            for k, item in v.items():
+            canons = set()
+            for k, item in dict.items(v):
                 try:
                     ks = str(k)
                 except Exception:  # noqa: BLE001 hostile key
                     return False, None
                 if _is_secret_key(ks):
                     return False, None
+                canon = _dup_key_canon(ks)
+                if canon in canons:
+                    return False, None
+                canons.add(canon)
                 ok, cv = clean(item, depth + 1, seen)
                 if not ok or ks in out:
                     return False, None
@@ -662,13 +1007,23 @@ def sanitize_context(ctx) -> tuple[dict, int]:
         return {}, 1
     out: dict = {}
     dropped = 0
-    for k, v in ctx.items():
+    # Respelled duplicate keys at the top level: both
+    # spellings drop (order13c) — keeping the first is
+    # still one of two truths.
+    canon_counts: dict = {}
+    for k, _v in dict.items(ctx):
+        if type(k) is not str:
+            continue
+        canon = _dup_key_canon(k)
+        canon_counts[canon] = canon_counts.get(canon, 0) + 1
+    for k, v in dict.items(ctx):
         try:
             ks = str(k)
         except Exception:  # noqa: BLE001 hostile key
             dropped += 1
             continue
-        if _is_secret_key(ks):
+        if _is_secret_key(ks) or canon_counts.get(
+                _dup_key_canon(ks), 0) > 1:
             dropped += 1
             continue
         ok, cv = clean(v, 0, set())

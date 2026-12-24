@@ -1826,45 +1826,175 @@ def _pin_entry(executor, *, create: bool = False):
         return None
 
 
-def _snapshot_module_globals():
+def _container_copy(value):
+    """(value, shallow copy, nested copies) for a mutable
+    container, else (value, None, ()) — order13a: a callback
+    mutating a NESTED dict (a pin entry, dataclass fields)
+    survived the shallow globals snapshot."""
+    if isinstance(value, dict):
+        nested = tuple(
+            (v, dict(v) if isinstance(v, dict)
+             else set(v) if isinstance(v, set)
+             else list(v))
+            for v in value.values()
+            if isinstance(v, (dict, set, list)))
+        return value, dict(value), nested
+    if isinstance(value, set):
+        return value, set(value), ()
+    if isinstance(value, list):
+        nested = tuple(
+            (v, dict(v) if isinstance(v, dict)
+             else set(v) if isinstance(v, set)
+             else list(v))
+            for v in value
+            if isinstance(v, (dict, set, list)))
+        return value, list(value), nested
+    return value, None, ()
+
+
+def _container_restore(entry) -> None:
+    value, copy, nested = entry
+    for _nested, _nested_copy in nested:
+        if isinstance(_nested, (dict, set)):
+            _nested.clear()
+            _nested.update(_nested_copy)
+        else:
+            _nested[:] = _nested_copy
+    if copy is not None:
+        if isinstance(value, (dict, set)):
+            value.clear()
+            value.update(copy)
+        else:
+            value[:] = copy
+
+
+def _snapshot_module_globals(executor=None):
     """Snapshot executor+mt5 module globals (order12a): a
     callback inside order_send clearing vocabularies,
     rebinding phrase/synonym/redact/ticket helpers, growing
     _MAX_ID/_COMMENT_MAX or rewriting the retcode map /
     canonical constants re-judged the answer it had just
-    produced.  Restored before any judging of the reply."""
+    produced.  Restored before any judging of the reply.
+
+    Order13a: the same callback mutating helper __defaults__/
+    __code__, rebinding class methods (MT5Executor.
+    _demo_refusal, OrderResult.__post_init__), mutating pin
+    entries or flipping instance allow_live survived the
+    globals-only snapshot and armed the NEXT send.  Class
+    vars, function defaults/code, pin entries and the
+    executor instance dict snapshot/restore with it."""
     import sys as _sys
     snap = []
+    classes = []
+    functions = []
     for _mod in (_executor_module, _sys.modules[__name__]):
         _items = {}
         for _k, _v in list(vars(_mod).items()):
-            if isinstance(_v, dict):
-                _items[_k] = (_v, dict(_v))
-            elif isinstance(_v, set):
-                _items[_k] = (_v, set(_v))
-            elif isinstance(_v, list):
-                _items[_k] = (_v, list(_v))
-            else:
-                _items[_k] = (_v, None)
+            _items[_k] = _container_copy(_v)
+            if isinstance(_v, type) \
+                    and getattr(_v, "__module__", None) \
+                    == _mod.__name__:
+                classes.append(_v)
+            elif callable(_v) and hasattr(_v, "__defaults__"):
+                functions.append(_v)
         snap.append((_mod, _items))
-    return snap
+    if executor is not None:
+        for _klass in type(executor).__mro__:
+            if _klass is not object \
+                    and _klass not in classes:
+                classes.append(_klass)
+    class_snap = []
+    for _klass in classes:
+        _items = {}
+        for _k, _v in list(vars(_klass).items()):
+            _items[_k] = _container_copy(_v)
+            _fn = getattr(_v, "__func__", _v)
+            if callable(_fn) and hasattr(_fn, "__defaults__"):
+                functions.append(_fn)
+        class_snap.append((_klass, _items))
+    function_snap = []
+    _seen_fn = set()
+    for _fn in functions:
+        if id(_fn) in _seen_fn:
+            continue
+        _seen_fn.add(id(_fn))
+        function_snap.append((
+            _fn, _fn.__defaults__,
+            dict(_fn.__kwdefaults__)
+            if _fn.__kwdefaults__ else None,
+            _fn.__code__))
+    try:
+        pin_snap = [
+            (_key, _entry, dict(_entry))
+            for _key, _entry in list(_EXECUTOR_PINS.items())]
+    except Exception:  # noqa: BLE001 - pins unreadable
+        pin_snap = []
+    instance_snap = None
+    if executor is not None:
+        try:
+            instance_snap = (
+                executor,
+                {k: _container_copy(v)
+                 for k, v in list(vars(executor).items())})
+        except Exception:  # noqa: BLE001 - no instance dict
+            instance_snap = None
+    return snap, class_snap, function_snap, pin_snap, \
+        instance_snap
 
 
 def _restore_module_globals(snap) -> None:
-    for _mod, _items in snap:
+    (module_snap, class_snap, function_snap, pin_snap,
+     instance_snap) = snap
+    for _mod, _items in module_snap:
         _globals = vars(_mod)
         for _k in list(_globals):
             if _k not in _items:
                 del _globals[_k]
-        for _k, (_v, _copy) in _items.items():
-            if _copy is not None:
-                if isinstance(_v, (dict, set)):
-                    _v.clear()
-                    _v.update(_copy)
-                else:
-                    _v[:] = _copy
-            if _globals.get(_k) is not _v:
-                _globals[_k] = _v
+        for _k, _entry in _items.items():
+            _container_restore(_entry)
+            if _globals.get(_k) is not _entry[0]:
+                _globals[_k] = _entry[0]
+    for _klass, _items in class_snap:
+        for _k in list(vars(_klass)):
+            if _k not in _items:
+                try:
+                    delattr(_klass, _k)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        for _k, _entry in _items.items():
+            _container_restore(_entry)
+            if vars(_klass).get(_k) is not _entry[0]:
+                try:
+                    setattr(_klass, _k, _entry[0])
+                except Exception:  # noqa: BLE001,S110
+                    pass
+    for _fn, _defaults, _kwdefaults, _code in function_snap:
+        try:
+            _fn.__defaults__ = _defaults
+            _fn.__kwdefaults__ = _kwdefaults
+            _fn.__code__ = _code
+        except Exception:  # noqa: BLE001,S110 - builtin shape
+            pass
+    try:
+        _EXECUTOR_PINS.clear()
+        for _key, _entry, _copy in pin_snap:
+            _entry.clear()
+            _entry.update(_copy)
+            _EXECUTOR_PINS[_key] = _entry
+    except Exception:  # noqa: BLE001,S110 - pins unreadable
+        pass
+    if instance_snap is not None:
+        _executor, _items = instance_snap
+        try:
+            _dict = vars(_executor)
+            for _k in list(_dict):
+                if _k not in _items:
+                    del _dict[_k]
+            for _k, _entry in _items.items():
+                _container_restore(_entry)
+                _dict[_k] = _entry[0]
+        except Exception:  # noqa: BLE001,S110 - no dict
+            pass
 
 
 class MT5Executor(Executor):
@@ -2392,6 +2522,33 @@ class MT5Executor(Executor):
                 f"{spec.volume_max}, digits "
                 f"{_safe_repr(getattr(info, 'digits', None))}, point "
                 f"{spec.point}) — sizing on it would be fabricated")
+        # Order13a descriptor flipping: volume/point/digits/
+        # tick claims answering sane on the judged read and
+        # foreign on the next sized the send.  Confirmation
+        # re-read must agree exactly.
+        if (_exact_int(getattr(info, "digits", None))
+                != spec.digits
+                or _num_or_zero(
+                    getattr(info, "trade_tick_value", None))
+                != spec.tick_value
+                or _num_or_zero(
+                    getattr(info, "trade_tick_size", None))
+                != spec.tick_size
+                or _num_or_zero(
+                    getattr(info, "volume_min", None))
+                != spec.volume_min
+                or _num_or_zero(
+                    getattr(info, "volume_max", None))
+                != spec.volume_max
+                or _num_or_zero(
+                    getattr(info, "volume_step", None))
+                != spec.volume_step
+                or _num_or_zero(getattr(info, "point", None))
+                != spec.point
+                or not _info_matches(info, symbol)):
+            raise MT5Unavailable(
+                f"symbol_info({symbol}) claims flip on "
+                "re-read — sizing on it would be fabricated")
         return spec
 
     def _volume_refusal(self, symbol: str,
@@ -3168,7 +3325,8 @@ class MT5Executor(Executor):
                 f"currency {_safe_repr(currency)}")
         # Optional identity facts degrade to None, never invented:
         # leverage -500 was kept verbatim, login -5/huge likewise.
-        leverage = _strict_num(getattr(info, "leverage", None))
+        _lev_raw = _strict_num(getattr(info, "leverage", None))
+        leverage = _lev_raw
         if leverage is None or not 0 < leverage <= 1_000_000:
             leverage = None
         # Junk/missing trade_mode is the UNKNOWN sentinel -1,
@@ -3197,9 +3355,49 @@ class MT5Executor(Executor):
             raise MT5Unavailable(
                 "account_info corrupt: identity/money claims "
                 "flip on re-read — ambiguous demo identity")
+        # Order13a descriptor flipping beyond identity/money:
+        # leverage/trade flags/server/company/name/margin/
+        # margin_mode answering demo-clean on the judged read
+        # and dissent on the next booked clean.  Confirmation
+        # re-read of every judged account/terminal claim.
+        _ta_raw = getattr(info, "trade_allowed", None)
+        _te_raw = getattr(info, "trade_expert", None)
+        _server_raw = getattr(info, "server", None)
+        _company_raw = getattr(info, "company", None)
+        _name_raw = getattr(info, "name", None)
+        _term_ta = getattr(term, "trade_allowed", True) \
+            if term is not None else True
+        _term_connected = getattr(term, "connected", False) \
+            if term is not None else False
+        if (_strict_num(getattr(info, "leverage", None))
+                != _lev_raw
+                or getattr(info, "trade_allowed", None)
+                is not _ta_raw
+                or getattr(info, "trade_expert", None)
+                is not _te_raw
+                or _stored_str(getattr(info, "server", None))
+                != _stored_str(_server_raw)
+                or _stored_str(getattr(info, "company", None))
+                != _stored_str(_company_raw)
+                or _stored_str(getattr(info, "name", None))
+                != _stored_str(_name_raw)
+                or _stored_num(getattr(info, "margin", None))
+                != margin
+                or _exact_int(
+                    getattr(info, "margin_mode", None))
+                != _mmode
+                or (term is not None and (
+                    getattr(term, "trade_allowed", True)
+                    is not _term_ta
+                    or getattr(term, "connected", False)
+                    is not _term_connected))):
+            raise MT5Unavailable(
+                "account_info corrupt: leverage/flag/identity "
+                "claims flip on re-read — ambiguous demo "
+                "identity")
         # Terminal twin (exec10a): c0nnected beside connected
         # is ambiguous — not proven connected.
-        _connected = getattr(term, "connected", False) is True \
+        _connected = _term_connected is True \
             and _respelled_attr(term, _TERMINAL_FIELDS) is None \
             if term else False
         return AccountState(
@@ -3224,13 +3422,12 @@ class MT5Executor(Executor):
             # (the AutoTrading button off) sent anyway.
             trade_allowed=(
                 False if term is not None
-                and getattr(term, "trade_allowed", True)
-                is not True
-                else getattr(info, "trade_allowed", None)),
-            trade_expert=getattr(info, "trade_expert", None),
-            server=getattr(info, "server", None),
-            company=getattr(info, "company", None),
-            name=getattr(info, "name", None),
+                and _term_ta is not True
+                else _ta_raw),
+            trade_expert=_te_raw,
+            server=_server_raw,
+            company=_company_raw,
+            name=_name_raw,
             margin_mode=_mmode)
 
     def _position_rows(self, symbol: str | None = None,
@@ -3716,7 +3913,7 @@ class MT5Executor(Executor):
             # before the reply is judged — a terminal callback
             # clearing _DETAIL_FIELDS or rebinding the phrase /
             # synonym / redact helpers cannot forge done_ok.
-            _globals_snap = _snapshot_module_globals()
+            _globals_snap = _snapshot_module_globals(self)
             try:
                 res = mt5.order_send(current)
             except BaseException as exc:  # noqa: BLE001
@@ -3741,7 +3938,7 @@ class MT5Executor(Executor):
             # + field in request): a non-None corrupt retcode
             # beside a stale -2 was resent — a duplicate order
             # if the first send had executed (order4 audit).
-            _globals_snap = _snapshot_module_globals()
+            _globals_snap = _snapshot_module_globals(self)
             parsed = _local_invalid(mt5, res, sent_snapshot)
             _restore_module_globals(_globals_snap)
             if parsed is None:
@@ -3757,7 +3954,7 @@ class MT5Executor(Executor):
             # on the local rejection rode the stale gate.
             if field in ("comment", "deviation") \
                     and pre_resend is not None:
-                _globals_snap = _snapshot_module_globals()
+                _globals_snap = _snapshot_module_globals(self)
                 try:
                     _guard = pre_resend()
                 except BaseException as exc:
@@ -4601,6 +4798,18 @@ class MT5Executor(Executor):
                 _flags = _exact_int(_flags_raw)
                 if _flags is None or not 0 <= _flags <= 0xFF:
                     _tick_ok = False
+            # Order13a descriptor flipping on the dissent
+            # fields themselves (last/time_msc/volume/flags
+            # sane on the judged read, foreign on the next).
+            for _field, _raw in (
+                    ("time_msc", _msc_raw),
+                    ("last", _last_raw),
+                    ("flags", _flags_raw)):
+                if _raw is not _absent and _raw is not None:
+                    _again = getattr(tick, _field, _absent)
+                    if type(_again) is not type(_raw) \
+                            or _again != _raw:
+                        _tick_ok = False
         import time as _time
         _now = _time.time()
         if not _tick_ok or tick is None or bid is None \

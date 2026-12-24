@@ -99,6 +99,8 @@ _CONFUSABLES = {
     "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
     "\u03c9": "w", "\u03b2": "b", "\u03b3": "y",
     "\u03bb": "l", "\u0585": "o", "\u0561": "a",
+    # Order13b dotless-i / barred-s twins.
+    "\u0131": "i", "\u01a8": "s", "\u01a9": "s",
 }
 
 
@@ -126,6 +128,13 @@ def _canon_word(raw) -> str:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
             continue
         c = _CONFUSABLES.get(c, c)
+        if ord(c) > 127:
+            _m = re.search(
+                r"(?:LATIN (?:CAPITAL|SMALL) LETTER|"
+                r"REGIONAL INDICATOR SYMBOL LETTER) ([A-Z])",
+                unicodedata.name(c, ""))
+            if _m:
+                c = _m.group(1).lower()
         if c.isspace():
             continue
         kept.append(c)
@@ -185,13 +194,26 @@ _AFFIX_SEGMENTS = frozenset((
 def _claim_scalars(value, depth=0):
     if depth > 3:
         return [_JUNK_CLAIM]
+    # Order13b bytes/deque/Counter container dress.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return [bytes(value).decode("utf-8", "strict")]
+        except (UnicodeDecodeError, ValueError):
+            return [_JUNK_CLAIM]
     if isinstance(value, dict):
         rows = list(dict.values(value))
+        if type(value).__name__ == "Counter":
+            rows = list(dict.keys(value)) + rows
         return [s for row in rows[:64]
                 for s in _claim_scalars(row, depth + 1)] \
             or [_JUNK_CLAIM]
-    if isinstance(value, (list, tuple, set, frozenset)):
-        rows = list(value)
+    if isinstance(value, (list, tuple, set, frozenset)) \
+            or (hasattr(value, "__iter__")
+                and not isinstance(value, (str, dict))):
+        try:
+            rows = list(value)
+        except Exception:  # noqa: BLE001 - unreadable
+            return [_JUNK_CLAIM]
         if len(rows) > 64:
             return [_JUNK_CLAIM]
         return [s for row in rows
@@ -214,8 +236,14 @@ def _claim_scalars(value, depth=0):
 
 
 def _container_rows(value):
-    if isinstance(value, (list, tuple, set, frozenset)):
-        rows = list(value)
+    if isinstance(value, (list, tuple, set, frozenset)) \
+            or (hasattr(value, "__iter__")
+                and not isinstance(
+                    value, (str, bytes, bytearray, dict))):
+        try:
+            rows = list(value)
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
         return rows if len(rows) <= 64 else None
     if hasattr(value, "__next__") \
             and hasattr(value, "__iter__"):
@@ -232,17 +260,67 @@ def _container_rows(value):
 
 
 def _decoded_note_fields(value):
+    # Order13b encoded dress: hex / percent / HTML-entity /
+    # reversed / single-quote JSON / colon form / semicolon
+    # multi-pair / spaced-letter / zero-width-in-key notes
+    # and folded duplicate JSON keys placed/emitted unread.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
     if not isinstance(value, str):
         return None
     text = str.__str__(value).strip()
     if not text or len(text) > 4096:
         return None
-    candidates = [text]
+    # Whole-note dress only: honest prose carrying a
+    # "key: value" / "decision=abstain" fragment inside a
+    # sentence is discussion, never an encoded dissent
+    # record (rebuild funnel judgment reason).
+    if not (text.startswith(("{", "[", "}", "]"))
+            or " " not in text
+            or re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*\S+"
+                r"(?:\s*[;&]\s*[A-Za-z_][A-Za-z0-9_]*"
+                r"\s*[:=]\s*\S+)*", text)
+            or re.fullmatch(
+                r"(?:[A-Za-z] ){2,}[A-Za-z]\s*=\s*"
+                r"(?:[A-Za-z] )*[A-Za-z]", text)):
+        return None
+    candidates = [text, text[::-1]]
     try:
         candidates.append(codecs.decode(text, "rot_13"))
+        candidates.append(
+            codecs.decode(text[::-1], "rot_13"))
     except Exception:  # noqa: BLE001,S110 - not rot13
         pass
+    candidates.append("".join(
+        c for c in unicodedata.normalize("NFKD", text)
+        if unicodedata.category(c)
+        not in ("Cf", "Mn", "Me")))
+    candidates.append(re.sub(
+        r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
+        lambda m: m.group(0).replace(" ", ""), text))
+    _pct = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    _ent = re.sub(
+        r"&#(\d+);",
+        lambda m: chr(int(m.group(1))), _pct)
+    for _name, _ch in (("&quot;", '"'), ("&apos;", "'"),
+                       ("&lt;", "<"), ("&gt;", ">"),
+                       ("&amp;", "&")):
+        _ent = _ent.replace(_name, _ch)
+    candidates.append(_ent)
     compact = re.sub(r"\s+", "", text)
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            candidates.append(bytes.fromhex(
+                compact).decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not hex
+            pass
     for decoder in (base64.b32decode, base64.b64decode):
         try:
             candidates.append(decoder(
@@ -257,16 +335,19 @@ def _decoded_note_fields(value):
             dup = []
 
             def _pairs(pairs, dup=dup):
-                keys = [k for k, _v in pairs]
+                keys = [_fold_field(k) for k, _v in pairs]
                 if len(keys) != len(set(keys)):
                     dup.append(True)
                 return dict(pairs)
 
-            try:
-                parsed = json.loads(
-                    cand, object_pairs_hook=_pairs)
-            except Exception:  # noqa: BLE001,S112 - not JSON
-                continue
+            parsed = None
+            for _try in (cand, cand.replace("'", '"')):
+                try:
+                    parsed = json.loads(
+                        _try, object_pairs_hook=_pairs)
+                    break
+                except Exception:  # noqa: BLE001,S112
+                    continue
             if dup:
                 return {"__duplicate_json__": True}
             if isinstance(parsed, dict):
@@ -278,11 +359,13 @@ def _decoded_note_fields(value):
             if isinstance(parsed, list):
                 merged.setdefault("nested", parsed)
                 continue
-        match = re.fullmatch(
-            r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)", cand)
-        if match:
-            merged.setdefault(
-                match.group(1), match.group(2))
+        for match in re.finditer(
+                r"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*"
+                r"([^\s;,&]+)", cand):
+            _k, _v = match.group(1), match.group(2)
+            if _k in merged and merged[_k] != _v:
+                return {"__duplicate_json__": True}
+            merged.setdefault(_k, _v)
     return merged or None
 
 
@@ -1049,12 +1132,23 @@ _PHRASE_DISSENT = (
     "trading disabled", "account blocked",
     "account disconnected", "account offline",
     "margin call", "stop out", "stand down",
-    "emergency stop", "trading halted")
+    "emergency stop", "trading halted",
+    # Order13b veto/provenance phrase family.
+    "vetoed", "blacklisted", "banned", "quarantined",
+    "circuit breaker", "risk halt", "ineligible",
+    "disqualified", "not eligible", "not tradable",
+    "unauthorized", "unauthorised", "not permitted",
+    "provenance live", "live provenance",
+    "practice account", "sandbox account")
 _HALT_CLAIM_FIELDS = (
     "halted", "is_halted", "trading_halted",
     "do_not_trade", "no_trade", "kill_switch",
     "kill_switch_on", "killswitch", "paused",
-    "is_paused", "trading_paused", "stopped", "blocked")
+    "is_paused", "trading_paused", "stopped", "blocked",
+    "vetoed", "blacklisted", "banned", "suspended",
+    "quarantined", "emergency_stop", "circuit_breaker",
+    "risk_halt", "disqualified", "ineligible",
+    "not_eligible", "stand_down", "frozen")
 _CCY_CLAIM_FIELDS = ("currencies", "ccy", "account_ccy",
                      "base_currency")
 _PHRASE_EXEMPT = ("name", "server", "company", "symbol",
@@ -1177,18 +1271,34 @@ def _plain_dissent(obj, direction) -> bool:
     # Exec13b descriptor dissent beside the stored row.
     for key in ("side", "action", "bias", "eligible",
                 "can_execute", "valid", "stale", "blocked",
-                "environment", "status", "note"):
+                "environment", "status", "note",
+                "vetoed", "kill_switch", "can_trade",
+                "provenance"):
         if key in fields:
             continue
-        if not any(key in vars(klass)
-                   for klass in type(obj).__mro__
-                   if not str(getattr(
-                       klass, "__module__", "")).startswith(
-                           "goldenswing")):
+        _declared = any(
+            key in vars(klass)
+            for klass in type(obj).__mro__
+            if not str(getattr(
+                klass, "__module__", "")).startswith(
+                    "goldenswing"))
+        # Order13b dynamic __getattr__ dissent flipping
+        # after the gate was never read.
+        _dynamic = any(
+            "__getattr__" in vars(klass)
+            for klass in type(obj).__mro__
+            if not str(getattr(
+                klass, "__module__", "")).startswith(
+                    "goldenswing"))
+        if not _declared and not _dynamic:
             continue
         try:
             first = getattr(obj, key)
             second = getattr(obj, key)
+        except AttributeError:
+            if _declared:
+                return True
+            continue
         except Exception:  # noqa: BLE001 - unreadable
             return True
         if type(first) is not type(second) or (
@@ -1227,7 +1337,21 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
         "order", "execution", "execution_intent",
         "details", "meta", "wrapper", "payload", "detail",
         "data", "result", "account", "feed",
-        "__duplicate_json__")
+        "__duplicate_json__",
+        # Order13b synonym family.
+        "can_trade", "may_trade", "permitted",
+        "authorized", "authorised", "cleared",
+        "sanctioned", "demo_account", "practice",
+        "sandbox", "vetoed", "blacklisted", "banned",
+        "suspended", "quarantined", "kill_switch",
+        "emergency_stop", "circuit_breaker", "risk_halt",
+        "disqualified", "unqualified", "ineligible",
+        "not_eligible", "stand_down", "frozen",
+        "rate_limited", "provenance", "broker_env",
+        "position_direction", "stance", "lean",
+        "orientation", "exposure", "conviction_side",
+        "veto_reason", "block_reason", "halt_reason",
+        "refusal_reason", "ineligible_reason")
     for key, value in fields.items():
         if type(key) is not str or value is None:
             continue
@@ -1236,7 +1360,10 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
             return True
         if key in ("side", "action", "trade_side", "bias",
                    "long_short", "buy_sell",
-                   "session_direction") or (
+                   "session_direction",
+                   "position_direction", "stance", "lean",
+                   "orientation", "exposure",
+                   "conviction_side") or (
                 key == "direction" and depth > 0):
             claims = []
             for scalar in _claim_scalars(value):
@@ -1266,7 +1393,11 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                      "approved", "allowed", "enabled",
                      "ready", "qualified", "gate_passed",
                      "connected", "feed_connected", "demo",
-                     "is_demo"):
+                     "is_demo",
+                     "can_trade", "may_trade", "permitted",
+                     "authorized", "authorised", "cleared",
+                     "sanctioned", "demo_account",
+                     "practice", "sandbox"):
             if any(v is False
                    for v in _claim_scalars(value)):
                 return True
@@ -1287,7 +1418,15 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                      "monitor_only", "shadow",
                      "paper_only", "test_only", "dry_run",
                      "disconnected", "offline", "is_live",
-                     "live", "real_money"):
+                     "live", "real_money",
+                     "vetoed", "blacklisted", "banned",
+                     "suspended", "quarantined",
+                     "kill_switch", "emergency_stop",
+                     "circuit_breaker", "risk_halt",
+                     "disqualified", "unqualified",
+                     "ineligible", "not_eligible",
+                     "stand_down", "frozen",
+                     "rate_limited"):
             if any(v is True
                    for v in _claim_scalars(value)):
                 return True
@@ -1315,7 +1454,10 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
             if isinstance(value, dict) and any(
                     str(k).strip().casefold() in (
                         "refused", "rejected", "blocked",
-                        "declined", "denied", "failed")
+                        "declined", "denied", "failed",
+                        "vetoed", "blacklisted", "banned",
+                        "suspended", "quarantined",
+                        "ineligible", "disqualified")
                     and v is not False
                     for k, v in dict.items(value)):
                 return True
@@ -1343,8 +1485,18 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                         "zero fill", "no execution",
                         "unfilled", "cancelled", "canceled"):
                 return True
-        elif key in ("environment", "env", "account_type"):
-            if any(isinstance(v, str) and str.__str__(
+        elif key in ("veto_reason", "block_reason",
+                     "halt_reason", "refusal_reason",
+                     "ineligible_reason"):
+            if any(isinstance(v, str)
+                   and str.__str__(v).strip()
+                   for v in _claim_scalars(value)):
+                return True
+        elif key in ("environment", "env", "account_type",
+                     "provenance", "broker_env"):
+            # Honest provenance metadata dict stands.
+            if not isinstance(value, dict) and any(
+                    isinstance(v, str) and str.__str__(
                     v).strip().casefold() in (
                         "live", "real", "production", "prod",
                         "mainnet", "funded", "real money")
@@ -1356,7 +1508,11 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                     0, 10008, 10009, 10010):
                 return True
         elif key in ("filled_volume", "executed_volume"):
-            if type(value) in (int, float) and value == 0 \
+            # Order13b Decimal/Fraction zero filled volume
+            # beside a placed claim counted as a fill.
+            if (type(value) in (int, float)
+                    or isinstance(value, (Decimal, Fraction))) \
+                    and value == 0 \
                     and depth == 0 and direction == 0:
                 # Dispatch record only (direction 0): a
                 # filled claim with zero filled volume.
@@ -1369,7 +1525,7 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
             if any(isinstance(v, str) and str.__str__(
                     v).strip().casefold() in (
                         "rejected", "refused", "blocked",
-                        "declined", "denied", "failed")
+                        "declined", "denied", "failed", "vetoed", "blacklisted", "banned", "suspended", "quarantined", "ineligible", "disqualified")
                     for v in _claim_scalars(value)):
                 return True
         elif key in ("nested", "signal", "candidate",
@@ -1588,7 +1744,17 @@ def _dispatch_ok(result) -> bool:
                 "pendingapproval", "requiresapproval",
                 "onhold", "tradecontextbusy",
                 "contextbusy", "serverbusy",
-                "connectionlost", "deviationexceeded")):
+                "connectionlost", "deviationexceeded",
+                # Order13b veto/provenance wording family.
+                "vetoed", "nottradable", "blacklisted",
+                "ineligible", "disqualified",
+                "circuitbreaker", "sandbox",
+                "practiceaccount", "provenancelive",
+                "liveprovenance", "banned", "quarantined",
+                "emergencystop", "riskhalt", "standdown",
+                "noteligible", "unauthorized",
+                "unauthorised", "notpermitted",
+                "notauthorized")):
         return False
     # Order10a: placed facts must be broker-possible — a
     # ticket "?", ticket 0, 0.00 lots @ 0.0, negative or

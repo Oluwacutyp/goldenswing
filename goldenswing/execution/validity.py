@@ -461,6 +461,8 @@ _CONFUSABLES = str.maketrans({
     # Small capitals (geo10c: "ᴀɢᴇ" / "ꜱᴛᴀʟᴇ" argued as
     # fresh clock voices, "ʙᴏᴛᴛᴏᴍ" hid the zone).
     "ɑ": "a", "ɡ": "g", "ꭰ": "d", "ɩ": "i", "ℓ": "l",
+    # Order13b dotless-i / barred-s twins.
+    "ı": "i", "ƨ": "s", "Ʃ": "s",
     "ʂ": "s", "ʐ": "z", "ɵ": "o",
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
@@ -3379,13 +3381,26 @@ _JUNK_CLAIM13 = object()
 def _claim_scalars13(value, depth=0):
     if depth > 3:
         return [_JUNK_CLAIM13]
+    # Order13b bytes/deque/Counter container dress.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return [bytes(value).decode("utf-8", "strict")]
+        except (UnicodeDecodeError, ValueError):
+            return [_JUNK_CLAIM13]
     if isinstance(value, dict):
         rows = list(dict.values(value))
+        if type(value).__name__ == "Counter":
+            rows = list(dict.keys(value)) + rows
         return [s for row in rows[:64]
                 for s in _claim_scalars13(row, depth + 1)] \
             or [_JUNK_CLAIM13]
-    if isinstance(value, (list, tuple, set, frozenset)):
-        rows = list(value)
+    if isinstance(value, (list, tuple, set, frozenset)) \
+            or (hasattr(value, "__iter__")
+                and not isinstance(value, (str, dict))):
+        try:
+            rows = list(value)
+        except Exception:  # noqa: BLE001 - unreadable
+            return [_JUNK_CLAIM13]
         if len(rows) > 64:
             return [_JUNK_CLAIM13]
         return [s for row in rows
@@ -3408,8 +3423,14 @@ def _claim_scalars13(value, depth=0):
 
 
 def _container_rows13(value):
-    if isinstance(value, (list, tuple, set, frozenset)):
-        rows = list(value)
+    if isinstance(value, (list, tuple, set, frozenset)) \
+            or (hasattr(value, "__iter__")
+                and not isinstance(
+                    value, (str, bytes, bytearray, dict))):
+        try:
+            rows = list(value)
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
         return rows if len(rows) <= 64 else None
     if hasattr(value, "__next__") \
             and hasattr(value, "__iter__"):
@@ -3426,17 +3447,67 @@ def _container_rows13(value):
 
 
 def _decoded_note_fields13(value):
+    # Order13b encoded dress: hex / percent / HTML-entity /
+    # reversed / single-quote JSON / colon form / semicolon
+    # multi-pair / spaced-letter notes and folded duplicate
+    # JSON keys argued support unread.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
     if not isinstance(value, str):
         return None
     text = str.__str__(value).strip()
     if not text or len(text) > 4096:
         return None
-    candidates = [text]
+    # Whole-note dress only: honest prose carrying a
+    # "key: value" / "decision=abstain" fragment inside a
+    # sentence is discussion, never an encoded dissent
+    # record (rebuild funnel judgment reason).
+    if not (text.startswith(("{", "[", "}", "]"))
+            or " " not in text
+            or re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*\S+"
+                r"(?:\s*[;&]\s*[A-Za-z_][A-Za-z0-9_]*"
+                r"\s*[:=]\s*\S+)*", text)
+            or re.fullmatch(
+                r"(?:[A-Za-z] ){2,}[A-Za-z]\s*=\s*"
+                r"(?:[A-Za-z] )*[A-Za-z]", text)):
+        return None
+    candidates = [text, text[::-1]]
     try:
         candidates.append(codecs.decode(text, "rot_13"))
+        candidates.append(
+            codecs.decode(text[::-1], "rot_13"))
     except Exception:  # noqa: BLE001,S110 - not rot13
         pass
+    candidates.append("".join(
+        c for c in unicodedata.normalize("NFKD", text)
+        if unicodedata.category(c)
+        not in ("Cf", "Mn", "Me")))
+    candidates.append(re.sub(
+        r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
+        lambda m: m.group(0).replace(" ", ""), text))
+    _pct = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    _ent = re.sub(
+        r"&#(\d+);",
+        lambda m: chr(int(m.group(1))), _pct)
+    for _name, _ch in (("&quot;", '"'), ("&apos;", "'"),
+                       ("&lt;", "<"), ("&gt;", ">"),
+                       ("&amp;", "&")):
+        _ent = _ent.replace(_name, _ch)
+    candidates.append(_ent)
     compact = re.sub(r"\s+", "", text)
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            candidates.append(bytes.fromhex(
+                compact).decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not hex
+            pass
     for decoder in (base64.b32decode, base64.b64decode):
         try:
             candidates.append(decoder(
@@ -3451,16 +3522,20 @@ def _decoded_note_fields13(value):
             dup = []
 
             def _pairs(pairs, dup=dup):
-                keys = [k for k, _v in pairs]
+                keys = [_canonical_name(k)
+                        for k, _v in pairs]
                 if len(keys) != len(set(keys)):
                     dup.append(True)
                 return dict(pairs)
 
-            try:
-                parsed = json.loads(
-                    cand, object_pairs_hook=_pairs)
-            except Exception:  # noqa: BLE001,S112 - not JSON
-                continue
+            parsed = None
+            for _try in (cand, cand.replace("'", '"')):
+                try:
+                    parsed = json.loads(
+                        _try, object_pairs_hook=_pairs)
+                    break
+                except Exception:  # noqa: BLE001,S112
+                    continue
             if dup:
                 return {"__duplicate_json__": True}
             if isinstance(parsed, dict):
@@ -3472,11 +3547,13 @@ def _decoded_note_fields13(value):
             if isinstance(parsed, list):
                 merged.setdefault("nested", parsed)
                 continue
-        match = re.fullmatch(
-            r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)", cand)
-        if match:
-            merged.setdefault(
-                match.group(1), match.group(2))
+        for match in re.finditer(
+                r"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*"
+                r"([^\s;,&]+)", cand):
+            _k, _v = match.group(1), match.group(2)
+            if _k in merged and merged[_k] != _v:
+                return {"__duplicate_json__": True}
+            merged.setdefault(_k, _v)
     return merged or None
 
 
@@ -3551,6 +3628,9 @@ def _gather_evidence(ctx: dict) -> list:
                     "side", "action", "trade_side", "bias",
                     "long_short", "buy_sell",
                     "session_direction", "direction",
+                    "position_direction", "stance", "lean",
+                    "orientation", "exposure",
+                    "conviction_side",
                     "nested", "signal", "candidate", "meta",
                     "details", "wrapper", "payload", "note",
                     "message", "warning",
@@ -3560,7 +3640,10 @@ def _gather_evidence(ctx: dict) -> list:
                 if _canon in (
                         "side", "action", "trade_side",
                         "bias", "long_short", "buy_sell",
-                        "session_direction") or (
+                        "session_direction",
+                        "position_direction", "stance",
+                        "lean", "orientation", "exposure",
+                        "conviction_side") or (
                         _canon == "direction" and depth > 0):
                     for _scalar in _claim_scalars13(_v):
                         _claim = _dir(_scalar)
@@ -3628,7 +3711,22 @@ def _gather_evidence(ctx: dict) -> list:
                 "candidate", "meta", "details", "detail",
                 "wrapper", "payload", "data", "note",
                 "message", "warning", "flags", "tags",
-                "__duplicate_json__")) or _k
+                "__duplicate_json__",
+                # Order13b synonym family.
+                "can_trade", "may_trade", "permitted",
+                "authorized", "authorised", "cleared",
+                "sanctioned", "demo_account", "practice",
+                "sandbox", "vetoed", "blacklisted",
+                "banned", "suspended", "quarantined",
+                "kill_switch", "emergency_stop",
+                "circuit_breaker", "risk_halt",
+                "disqualified", "unqualified",
+                "ineligible", "not_eligible",
+                "stand_down", "frozen", "rate_limited",
+                "provenance", "broker_env",
+                "veto_reason", "block_reason",
+                "halt_reason", "refusal_reason",
+                "ineligible_reason")) or _k
             if _k == "__duplicate_json__":
                 return True
             if _k in ("eligible", "is_eligible", "approved",
@@ -3636,7 +3734,12 @@ def _gather_evidence(ctx: dict) -> list:
                       "qualified", "valid", "is_valid",
                       "can_execute", "execution_allowed",
                       "tradable", "demo", "is_demo",
-                      "connected", "feed_connected"):
+                      "connected", "feed_connected",
+                      "can_trade", "may_trade",
+                      "permitted", "authorized",
+                      "authorised", "cleared",
+                      "sanctioned", "demo_account",
+                      "practice", "sandbox"):
                 if any(v is False
                        for v in _claim_scalars13(_v)):
                     return True
@@ -3648,7 +3751,15 @@ def _gather_evidence(ctx: dict) -> list:
                         "shadow", "paper_only", "dry_run",
                         "do_not_trade", "is_live", "live",
                         "real_money", "disconnected",
-                        "offline"):
+                        "offline",
+                        "vetoed", "blacklisted", "banned",
+                        "suspended", "quarantined",
+                        "kill_switch", "emergency_stop",
+                        "circuit_breaker", "risk_halt",
+                        "disqualified", "unqualified",
+                        "ineligible", "not_eligible",
+                        "stand_down", "frozen",
+                        "rate_limited"):
                 if any(v is True
                        for v in _claim_scalars13(_v)):
                     return True
@@ -3668,13 +3779,26 @@ def _gather_evidence(ctx: dict) -> list:
                 if isinstance(_v, dict) and any(
                         str(k).strip().casefold() in (
                             "refused", "rejected", "blocked",
-                            "declined", "denied", "failed")
+                            "declined", "denied", "failed",
+                            "vetoed", "blacklisted",
+                            "banned", "suspended",
+                            "quarantined", "ineligible",
+                            "disqualified")
                         and v is not False
                         for k, v in dict.items(_v)):
                     return True
+            elif _k in ("veto_reason", "block_reason",
+                        "halt_reason", "refusal_reason",
+                        "ineligible_reason"):
+                if any(isinstance(v, str)
+                       and str.__str__(v).strip()
+                       for v in _claim_scalars13(_v)):
+                    return True
             elif _k in ("environment", "env",
-                        "account_type"):
-                if any(isinstance(v, str) and str.__str__(
+                        "account_type", "provenance",
+                        "broker_env"):
+                if not isinstance(_v, dict) and any(
+                        isinstance(v, str) and str.__str__(
                         v).strip().casefold() in (
                             "live", "real", "production",
                             "prod", "mainnet", "funded",
@@ -3690,7 +3814,7 @@ def _gather_evidence(ctx: dict) -> list:
                 if any(isinstance(v, str) and str.__str__(
                         v).strip().casefold() in (
                             "rejected", "refused", "blocked",
-                            "declined", "denied", "failed")
+                            "declined", "denied", "failed", "vetoed", "blacklisted", "banned", "suspended", "quarantined", "ineligible", "disqualified")
                         for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("nested", "signal", "candidate",

@@ -26,6 +26,7 @@ only when ALL items are resolved — never forced by a command.
 """
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import html
@@ -49,21 +50,16 @@ def _exact_int(value) -> int | None:
     return None
 
 
-_HOMOGLYPHS = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0445": "x",
-    "\u0443": "y", "\u0456": "i", "\u0458": "j",
-    "\u0455": "s", "\u04bb": "h",
-    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
-    "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
-    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
-})
 _SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|api[_-]?key|access[_-]?token|"
-    r"auth[_-]?token|bot[_-]?token|private[_-]?key|"
+    r"(?i)\b(password|passwd|passcode|pass[-_ ]?phrase|"
+    r"seed[-_ ]?phrase|mnemonic|api[_-]?key|"
+    r"access[_-]?token|auth[_-]?token|bot[_-]?token|"
+    r"private[_-]?key|signing[-_ ]?key|master[-_ ]?key|"
     r"authorization|credentials?|secret|token|bearer|cookie|"
+    r"pin|otp|totp|mfa|jwt|csrf|"
     r"session(?:[_-]?id)?|chat[_-]?id|owner[_-]?id|"
-    r"account[_-]?id)\b\s*(?:[:=]|\s+is\s+|\s+)\s*\S+")
+    r"account[_-]?id)\b\s*(?:[:=]|\s+is\s+|\s+)\s*"
+    r"(?!(?:<redacted>|\[redacted\]))\S+")
 
 _NUMBER_WORDS = {
     "zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3,
@@ -74,61 +70,301 @@ _NUMBER_WORDS = {
     "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
     "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
     "ninety": 90}
+_ORDINAL_WORDS = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4,
+    "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
+    "ninth": 9, "tenth": 10, "eleventh": 11, "twelfth": 12,
+    "thirteenth": 13, "fourteenth": 14, "fifteenth": 15,
+    "sixteenth": 16, "seventeenth": 17, "eighteenth": 18,
+    "nineteenth": 19, "twentieth": 20, "thirtieth": 30,
+    "fortieth": 40, "fiftieth": 50, "sixtieth": 60,
+    "seventieth": 70, "eightieth": 80, "ninetieth": 90,
+    "hundredth": 100, "thousandth": 1000}
+for _tens, _tv in (("twenty", 20), ("thirty", 30),
+                   ("forty", 40), ("fifty", 50),
+                   ("sixty", 60), ("seventy", 70),
+                   ("eighty", 80), ("ninety", 90)):
+    for _unit, _uv in (("first", 1), ("second", 2),
+                       ("third", 3), ("fourth", 4),
+                       ("fifth", 5), ("sixth", 6),
+                       ("seventh", 7), ("eighth", 8),
+                       ("ninth", 9)):
+        _ORDINAL_WORDS[_tens + _unit] = _tv + _uv
+_ROMAN_RE = re.compile(
+    r"m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})"
+    r"(?:ix|iv|v?i{0,3})")
+_ROMAN_VALUES = {"i": 1, "v": 5, "x": 10, "l": 50,
+                 "c": 100, "d": 500, "m": 1000}
+_NUMBER_VOCAB = sorted(
+    set(_NUMBER_WORDS) | set(_ORDINAL_WORDS)
+    | {"hundred", "thousand", "dozen"},
+    key=len, reverse=True)
+_LEET_WORD = str.maketrans(
+    {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+     "7": "t", "8": "b", "@": "a", "$": "s"})
+
+
+def _roman_value(token: str) -> int | None:
+    if not token or not _ROMAN_RE.fullmatch(token):
+        return None
+    total, prev = 0, 0
+    for char in reversed(token):
+        value = _ROMAN_VALUES[char]
+        total = total - value if value < prev else total + value
+        prev = max(prev, value)
+    return total or None
+
+
+def _segment_number(token: str) -> list[str] | None:
+    """Concatenated number words ("twentyone", "onehundred",
+    "onetwo") segmented whole — order13c: the concatenated
+    spelling armed beside the digit identity."""
+    out, rest = [], token
+    while rest:
+        for word in _NUMBER_VOCAB:
+            if rest.startswith(word) and len(word) < len(token):
+                out.append(word)
+                rest = rest[len(word):]
+                break
+        else:
+            return None
+    return out if len(out) > 1 else None
+
+
+def _number_at(tokens, i):
+    """(value, consumed) for a number-word / ordinal / roman /
+    dozen / hundred-thousand composition at tokens[i]."""
+    token = tokens[i]
+    if token == "a" and i + 1 < len(tokens) \
+            and tokens[i + 1] == "dozen":
+        return 12, 2
+    if token == "dozen":
+        return 12, 1
+    if token in _ORDINAL_WORDS:
+        return _ORDINAL_WORDS[token], 1
+    roman = _roman_value(token)
+    if roman is not None:
+        return roman, 1
+    if token not in _NUMBER_WORDS \
+            and token not in ("hundred", "thousand"):
+        segments = _segment_number(token)
+        if segments is None:
+            return None
+        if all(s in _NUMBER_WORDS and _NUMBER_WORDS[s] < 10
+               for s in segments):
+            return int("".join(
+                str(_NUMBER_WORDS[s]) for s in segments)), 1
+        parsed = _number_at(segments, 0)
+        if parsed is None or parsed[1] != len(segments):
+            return None
+        return parsed[0], 1
+    total, current, consumed, seen = 0, 0, 0, False
+    while i + consumed < len(tokens):
+        word = tokens[i + consumed]
+        if word == "and" and seen and i + consumed + 1 < len(
+                tokens) and tokens[i + consumed + 1] \
+                in _NUMBER_WORDS:
+            consumed += 1
+            continue
+        if word in _NUMBER_WORDS:
+            value = _NUMBER_WORDS[word]
+            current += value
+            consumed += 1
+            seen = True
+            nxt = tokens[i + consumed] \
+                if i + consumed < len(tokens) else ""
+            if value >= 20 and _ORDINAL_WORDS.get(nxt, 99) < 10:
+                current += _ORDINAL_WORDS[nxt]
+                consumed += 1
+            continue
+        if word == "hundred":
+            current = (current or 1) * 100
+            consumed += 1
+            seen = True
+            continue
+        if word == "thousand":
+            total += (current or 1) * 1000
+            current = 0
+            consumed += 1
+            seen = True
+            continue
+        if seen and _ORDINAL_WORDS.get(word, 99) < 10:
+            current += _ORDINAL_WORDS[word]
+            consumed += 1
+        break
+    return (total + current, consumed) if seen else None
 
 
 def _plain_number_canon(text: str) -> str:
-    """Identity with plain-English numbers folded (order12c:
-    "hs-one" and "hs-1" armed twice; "fill one"/"fill 1"
-    adopted twice).  Whole tokens only — registry names
-    carrying "one" as a substring never fold."""
-    tokens = re.findall(r"[a-z]+|[0-9]+", text)
+    """Identity with number dress folded (order12c plain
+    English; order13c roman/ordinal/hundred/dozen/
+    concatenated/leet-number spellings: "hs-i", "hs-first",
+    "hs-one-hundred" and "hs-0ne" are "hs-1" armed twice).
+    Whole tokens only — registry names carrying "one" as a
+    substring never fold."""
+    chunks = re.findall(r"[a-z0-9]+", text)
+    tokens: list[str] = []
+    for chunk in chunks:
+        if chunk.isdigit() or chunk.isalpha():
+            tokens.append(chunk)
+            continue
+        leet = chunk.translate(_LEET_WORD)
+        if leet.isalpha() and (leet in _NUMBER_WORDS
+                               or leet in _ORDINAL_WORDS):
+            tokens.append(leet)
+        else:
+            tokens.extend(re.findall(r"[a-z]+|[0-9]+", chunk))
     out, i = [], 0
     while i < len(tokens):
-        tok = tokens[i]
-        if tok in _NUMBER_WORDS:
-            value = _NUMBER_WORDS[tok]
-            if value >= 20 and i + 1 < len(tokens) \
-                    and _NUMBER_WORDS.get(tokens[i + 1], 99) < 10:
-                value += _NUMBER_WORDS[tokens[i + 1]]
-                i += 1
-            out.append(str(value))
-        elif tok.isdigit():
-            out.append(str(int(tok)))
-        else:
-            out.append(tok)
+        token = tokens[i]
+        if token.isdigit():
+            out.append(str(int(token)))
+            i += 1
+            continue
+        parsed = _number_at(tokens, i)
+        if parsed is not None:
+            out.append(str(parsed[0]))
+            i += parsed[1]
+            continue
+        if len(token) > 2:
+            token = token.replace("rn", "m") \
+                .replace("vv", "w").replace("cl", "d")
+        out.append(token)
         i += 1
     return "".join(out)
+
+
+def _encoded_identity(text: str) -> str | None:
+    """Base64/hex identity dress decoded (order13c:
+    "aHMtb25l" / "68732d6f6e65" armed beside "hs-one").
+    Only readings that decode to a plain identity shape
+    count; a hash-shaped id decoding to junk stands."""
+    token = text.strip()
+    decoded = None
+    if len(token) >= 6 and len(token) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", token) \
+            and any(c.isdigit() for c in token) \
+            and any(c in "abcdefABCDEF" for c in token):
+        try:
+            decoded = bytes.fromhex(token).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            decoded = None
+    elif len(token) >= 8 and len(token) % 4 == 0 \
+            and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+        try:
+            raw = base64.b64decode(token, validate=True)
+            decoded = raw.decode("ascii")
+            if base64.b64encode(raw).decode("ascii") \
+                    .rstrip("=") != token.rstrip("="):
+                decoded = None
+        except (ValueError, UnicodeDecodeError):
+            decoded = None
+    if decoded is None or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded) \
+            or not any(c.isalpha() for c in decoded) \
+            or not (any(c in decoded for c in "-_ ")
+                    or any(c.isdigit() for c in decoded)):
+        return None
+    return decoded.casefold()
+
+
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u043f": "n",
+    "\u0433": "r", "\u0501": "d", "\u04c0": "l",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E",
+    "\u041a": "K", "\u041c": "M", "\u041d": "H",
+    "\u041e": "O", "\u0420": "P", "\u0421": "C",
+    "\u0422": "T", "\u0425": "X", "\u0405": "S",
+    "\u0406": "I", "\u0408": "J", "\u0404": "E",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E",
+    "\u0397": "H", "\u0399": "I", "\u039a": "K",
+    "\u039c": "M", "\u039d": "N", "\u039f": "O",
+    "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0396": "Z", "\u0585": "o", "\u0578": "n",
+    "\u0561": "a", "\u057d": "u", "\u0251": "a",
+    "\u0261": "g", "\u0131": "i", "\u1d21": "w",
+    "\u0280": "r", "\u1d0f": "o", "\u1d1b": "t",
+    "\u1d0b": "k", "\u0274": "n", "\u1d18": "p",
+    "\u1d04": "c", "\u1d07": "e", "\u1d00": "a",
+    "\u0299": "b", "\u1d05": "d", "\u1d06": "e",
+    "\u0493": "f", "\u0262": "g", "\u029c": "h",
+    "\u026a": "i", "\u1d0a": "j", "\u029f": "l",
+    "\u1d0d": "m", "\u1d0e": "n", "\u1d19": "r",
+    "\u1d1c": "u", "\u1d20": "v",
+    "\u028f": "y", "\u1d22": "z"})
+_INVISIBLE_FILLERS = frozenset(
+    "\u3164\u2800\u034f\u115f\u1160\uffa0")
+
+
+def _fold_text(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        c for c in folded
+        if not unicodedata.category(c).startswith("M")
+        and unicodedata.category(c) != "Cf"
+        and c not in _INVISIBLE_FILLERS)
+    return folded.translate(_CONFUSABLES).casefold()
+
+
+def _dup_key_canon(key: str) -> str:
+    """Respelled field-name identity for duplicate-key
+    dissent: homoglyph/invisible/separator/leet dress of
+    one field beside the exact spelling is two truths."""
+    folded = _fold_text(key)
+    folded = folded.translate(str.maketrans(
+        {"1": "l", "0": "o", "4": "a", "3": "e", "5": "s",
+         "7": "t", "@": "a", "$": "s", "|": "l", "!": "l"}))
+    return re.sub(r"[^a-z0-9]", "", folded)
+
 
 _HONEST_KEYS = frozenset({
     "tokencount", "fencingtoken", "sweepindex",
     "plannedtargets", "pinbar"})
 _STRONG_SECRET_PARTS = (
-    "password", "passwd", "passphrase", "apikey",
-    "accesstoken", "authtoken", "bottoken", "privatekey",
-    "authorization", "credential", "secret", "cookie",
-    "sessionid", "chatid", "ownerid", "mirrorid",
-    "accountid")
+    "password", "passwd", "passphrase", "passcode",
+    "apikey", "accesstoken", "authtoken", "bottoken",
+    "privatekey", "signingkey", "masterkey",
+    "encryptionkey", "sessionkey", "authkey", "accesskey",
+    "seedphrase", "mnemonic", "authorization",
+    "credential", "secret", "cookie", "sessionid",
+    "chatid", "ownerid", "mirrorid", "accountid")
 _WEAK_SECRET_SEGMENTS = frozenset({
-    "pwd", "auth", "bearer", "token", "session", "passwd"})
+    "pwd", "auth", "bearer", "token", "session", "passwd",
+    "pin", "otp", "totp", "mfa", "jwt", "csrf", "xsrf",
+    "passcode", "mnemonic"})
 
 
 def _is_secret_key(key: str) -> bool:
     """Secret key dress without eating honest names
-    (order12c: pass_phrase/pwd/auth/bearer persisted
-    verbatim while token_count/fencing_token/session_*
-    registry names were redacted/dropped)."""
-    canon = re.sub(r"[^a-z0-9]", "", key.lower())
+    (order12c pass_phrase/pwd/auth/bearer; order13c
+    passcode/pin/otp/seed_phrase/jwt/signing_key and
+    homoglyph/fullwidth/leet key spellings persisted
+    verbatim while token_count/fencing_token/session_*/
+    pin_bar must survive)."""
+    folded = _fold_text(key)
+    canon = re.sub(r"[^a-z0-9]", "", folded)
     if canon in _HONEST_KEYS:
         return False
+    if canon in ("key", "seed"):
+        return True
+    leet_canon = canon.translate(_LEET_WORD)
     segments = [s for s in re.split(
-        r"[^a-z0-9]+|(?<=[a-z])(?=[A-Z])", key) if s]
-    segments = [s.lower() for s in segments]
+        r"[^a-z0-9]+|(?<=[a-z])(?=[A-Z])", folded) if s]
     if segments and segments[0] == "session" and not (
             set(segments[1:]) & _WEAK_SECRET_SEGMENTS
-            or any(part in canon
+            or any(part in canon or part in leet_canon
                    for part in _STRONG_SECRET_PARTS)):
         return False  # session_london / session_range names
-    if any(part in canon for part in _STRONG_SECRET_PARTS):
+    if any(part in canon or part in leet_canon
+           for part in _STRONG_SECRET_PARTS):
         return True
     if canon in _WEAK_SECRET_SEGMENTS:
         return True
@@ -142,6 +378,23 @@ _HONEST_PHRASES = re.compile(
     r"(?i)\b(token count|fencing token|pin bar|sweep index|"
     r"planned targets|session (?:london|new york|asia|"
     r"tokyo|open|range|drive|scope|opening))\b")
+_SECRET_SHAPE_RE = re.compile(
+    r"(?i)\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{16}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"\.[A-Za-z0-9_-]{8,})")
+_BEARER_GLUED_RE = re.compile(
+    r"(?i)\bBearer(?=[A-Za-z0-9_-]{8,}(?:\s|$|[^A-Za-z0-9_-]))"
+    r"[A-Za-z0-9_-]+")
+
+
+def _redact_shapes(text: str) -> str:
+    """Token-shaped secrets with no label (order13c: sk-/
+    ghp_/AKIA/JWT shapes and Bearer-glued values persisted
+    verbatim; the <redacted> placeholder stands)."""
+    text = _SECRET_SHAPE_RE.sub("<redacted>", text)
+    return _BEARER_GLUED_RE.sub("Bearer=<redacted>", text)
 
 
 def _protect_honest(text, redact):
@@ -164,8 +417,8 @@ def _protect_honest(text, redact):
 def _redact_text(value) -> str:
     text = value if type(value) is str else str(value)
     return _protect_honest(
-        text, lambda t: _SECRET_RE.sub(
-            r"\1=<redacted>", t))[:2000]
+        text, lambda t: _redact_shapes(_SECRET_RE.sub(
+            r"\1=<redacted>", t)))[:2000]
 
 
 def _scrub(value, depth=0):
@@ -194,9 +447,15 @@ def _scrub(value, depth=0):
         return [_scrub(v, depth + 1) for v in value]
     if type(value) is dict:
         out = {}
+        seen = set()
         for key, item in value.items():
             if type(key) is not str or len(key) > 128:
                 raise ValueError("order data key is corrupt")
+            canon = _dup_key_canon(key)
+            if canon in seen:
+                raise ValueError(
+                    "order data has respelled duplicate keys")
+            seen.add(canon)
             out[key] = ("<redacted>" if _is_secret_key(key)
                         else _scrub(item, depth + 1))
         return out
@@ -219,11 +478,10 @@ def _id_canon(value) -> str | None:
         if decoded == text:
             break
         text = decoded
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(c for c in text
-                   if not unicodedata.category(c).startswith("M")
-                   and unicodedata.category(c) != "Cf")
-    text = text.translate(_HOMOGLYPHS).casefold().strip()
+    encoded = _encoded_identity(text)
+    if encoded is not None:
+        text = encoded
+    text = _fold_text(text).strip()
     if re.fullmatch(r"\+?\d+(?:\.0+)?", text):
         return str(int(text.split(".")[0]))
     canon = _plain_number_canon(text)
@@ -416,16 +674,22 @@ class Reconciler:
         """Whole-book fingerprint (order12c: callbacks that
         mutated the book DIRECTLY — holding append, sibling
         rewrite, entry.data rewrite — bumped no generation
-        and drained/adopted on the stale verdict)."""
+        and drained/adopted on the stale verdict; order13c:
+        last_error / holding_capacity / fence flag rewrites
+        and swapping the entry OBJECT for an equal copy
+        adopted the same way)."""
         try:
             return (
                 self._generation, self.phase,
-                tuple((k, e.status, copy.deepcopy(e.data),
+                self.reconciliation_complete,
+                self.holding_capacity, self.started_at,
+                tuple((k, id(e), e.idempotency_key, e.status,
+                       copy.deepcopy(e.data),
                        e.broker_order_id, e.broker_fill_id,
-                       e.attempts)
+                       e.attempts, e.last_error)
                       for k, e in self.outbox.items()),
                 tuple(sorted(self.seen_fill_ids)),
-                tuple((e.idempotency_key, e.priority,
+                tuple((id(e), e.idempotency_key, e.priority,
                        copy.deepcopy(e.data), e.enqueued_at)
                       for e in self.holding),
                 tuple(sorted(self.processed_override_ids)))
@@ -468,8 +732,14 @@ class Reconciler:
                 # Callback TOCTOU (order11c): the book moved
                 # during the query, so its verdict was judged
                 # against a stale book — hold, never adopt.
+                # Hold the CURRENT book entry: a callback
+                # that swapped the entry object left the new
+                # copy UNCONFIRMED while the orphaned old
+                # object took the UNKNOWN (order13c).
+                current = self.outbox.get(
+                    entry.idempotency_key, entry)
                 outcomes.append(self._hold(
-                    entry, entry.idempotency_key,
+                    current, entry.idempotency_key,
                     "broker book changed during query"))
                 continue
             outcomes.append(self.reconcile_one(
@@ -647,8 +917,17 @@ class Reconciler:
                     # against the stale book drains, and every
                     # held entry (including callback-added
                     # ones) survives.
+                    # Order13c: extras were read against the
+                    # snapshot TUPLE, so every held entry was
+                    # an "extra" and h1 duplicated in the
+                    # book — the next drain drained it twice.
                     extras = [e for e in self.holding
-                              if e not in snapshot]
+                              if all(e is not o
+                                     and _id_canon(
+                                         e.idempotency_key)
+                                     != _id_canon(
+                                         o.idempotency_key)
+                                     for o in ordered)]
                     self.holding = (kept + batch[index:] + rest
                                     + extras)
                     out.append({"action": "hold_revalidate_error",

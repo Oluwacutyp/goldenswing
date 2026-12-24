@@ -218,24 +218,19 @@ def _safe_repr(value, cap: int = 80) -> str:
 _CONFUSE = {
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
-    "\u0443": "y", "\u0456": "i", "\u0458": "j",
-    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u0443": "y", "\u0456": "i", "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
-    "\u0432": "b", "\u0454": "e", "\u0455": "s",
-    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "\u0432": "b", "\u0454": "e", "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "@": "a", "$": "s",
     # Order10a: small-caps / dotless-i / long-s respellings
     # NFKC does not fold — a small-caps twin beside the
     # canonical field booked clean.
-    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d00": "a", "\u1d04": "c",
     "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
-    "\u0262": "g", "\u029c": "h", "\u026a": "i",
-    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
-    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d0a": "j", "\u1d0b": "k", "\u1d0d": "m", "\u1d0f": "o",
     "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
     "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
-    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
-    "\u1d22": "z", "\u0131": "i", "\u017f": "s",
+    "\u1d20": "v", "\u1d21": "w", "\u1d22": "z", "\u0131": "i", "\u017f": "s",
     # Order11a: Greek / Coptic / modifier-letter respellings
     # (tau-ticket, epsilon in ticket/retcode, Coptic ti) folded
     # onto nothing and booked clean beside the canonical.
@@ -258,21 +253,160 @@ _CONFUSE = {
     # clean beside the canonical field.
     "\u0585": "o", "\u0561": "a", "\u057d": "u",
     "\u0580": "r", "\u057f": "t", "\u0576": "n",
-    "\u0574": "m", "\u0570": "h", "\u0581": "c",
-    "\u0578": "n", "\u0582": "u", "\u0586": "g",
-    "\u0565": "e", "\u0567": "e", "\u0562": "b",
+    "\u0574": "m", "\u0570": "h", "\u0578": "n", "\u0582": "u", "\u0565": "e", "\u0567": "e", "\u0562": "b",
     "\u13aa": "a", "\u13a0": "a", "\u13df": "c",
-    "\u13f4": "b", "\u13ac": "d", "\u13ac".lower(): "d",
+    "\u13f4": "b", "\u13ac".lower(): "d",
     "\u00f8": "o", "\u0111": "d", "\u0142": "l",
     "\u00e6": "ae", "\u0153": "oe", "\u00fe": "p",
-    "\u00f0": "d", "\u04bb": "h", "\u04d9": "a",
-    "\u04e9": "o", "\u04af": "y", "\u0493": "r",
+    "\u00f0": "d", "\u04bb": "h", "\u04af": "y", "\u0493": "r",
     "\u03b6": "z", "\u03b4": "d", "\u03bb": "a",
     "\u03b3": "y", "\u03c8": "y", "\u03c6": "o",
     "\u03b8": "o",
     "\u1d50": "m", "\u1d3a": "n", "\u1d3c": "o",
     "\u1d3e": "p", "\u1d3f": "r", "\u1d58": "u",
-    "\u1d65": "v", "\u02b3": "r", "\u02e3": "x"}
+    "\u1d65": "v", "\u02b3": "r", "\u02e3": "x",
+    # Order13a: turned/IPA, Georgian, Canadian Aboriginal,
+    # Cherokee, Armenian, Cyrillic and Greek lookalikes a
+    # state/retcode/ticket twin or a phrase word can wear
+    # (st<turned-a>te, order r<georgian-e>jected) folded onto
+    # nothing and booked clean.
+    "\u0250": "a", "\u0251": "a", "\u0252": "a",
+    "\u0259": "e", "\u0258": "e", "\u025a": "e",
+    "\u025b": "e", "\u025c": "e", "\u025d": "e",
+    "\u0261": "g", "\u0262": "g", "\u029b": "g",
+    "\u0265": "h", "\u0266": "h", "\u0267": "h",
+    "\u0268": "i", "\u0269": "i", "\u026a": "i",
+    "\u026b": "l", "\u026c": "l", "\u026d": "l",
+    "\u029f": "l", "\u0271": "m", "\u0272": "n",
+    "\u0273": "n", "\u0274": "n", "\u0275": "o",
+    "\u0276": "oe", "\u0278": "o", "\u0279": "r",
+    "\u027a": "r", "\u027b": "r", "\u027c": "r",
+    "\u027d": "r", "\u027e": "r", "\u0282": "s",
+    "\u0287": "t", "\u0288": "t", "\u0289": "u",
+    "\u028a": "u", "\u028b": "v", "\u028c": "v",
+    "\u028d": "w", "\u028e": "y", "\u028f": "y",
+    "\u0290": "z", "\u0291": "z", "\u0299": "b",
+    "\u029c": "h", "\u029d": "j", "\u029e": "k",
+    "\u02a0": "q", "\u02a3": "dz", "\u02a6": "ts",
+    "\u10d0": "a", "\u10d1": "b", "\u10d2": "g",
+    "\u10d3": "d", "\u10d4": "e", "\u10d5": "v",
+    "\u10d6": "z", "\u10d7": "t", "\u10d8": "i",
+    "\u10d9": "k", "\u10da": "l", "\u10db": "m",
+    "\u10dc": "n", "\u10dd": "o", "\u10de": "p",
+    "\u10e0": "r", "\u10e1": "s", "\u10e2": "t",
+    "\u10e3": "u", "\u10e4": "p", "\u10e7": "q",
+    "\u10ea": "c", "\u10eb": "dz", "\u10ec": "ts",
+    "\u10ee": "x", "\u10ef": "j", "\u10f0": "h",
+    "\u1401": "a", "\u1403": "i", "\u1405": "o",
+    "\u140a": "a", "\u140f": "e", "\u1410": "e",
+    "\u141f": "p", "\u142f": "p", "\u144e": "t",
+    "\u1455": "t", "\u146d": "k", "\u1472": "k",
+    "\u148b": "c", "\u1490": "c", "\u1495": "c",
+    "\u14aa": "m", "\u14ab": "m", "\u14b0": "m",
+    "\u14b5": "m", "\u14c0": "n", "\u14c2": "n",
+    "\u14c7": "n", "\u14cc": "n", "\u14cd": "n",
+    "\u14ef": "s", "\u14f0": "s", "\u14f5": "s",
+    "\u14fa": "s", "\u1515": "r", "\u154b": "r",
+    "\u1550": "r", "\u1559": "r", "\u157f": "q",
+    "\u1581": "q", "\u1583": "q", "\u15e9": "y",
+    "\u15ea": "y", "\u15e8": "y", "\u15eb": "y",
+    "\u15d9": "v", "\u15d7": "v", "\u15d8": "v",
+    "\u15da": "v",
+    "\u13a1": "e", "\u13a2": "i", "\u13a3": "o",
+    "\u13a4": "u", "\u13a5": "v", "\u13a6": "g",
+    "\u13a7": "g", "\u13a8": "g", "\u13a9": "g",
+    "\u13ab": "g", "\u13ac": "d", "\u13ad": "h",
+    "\u13ae": "h", "\u13af": "h", "\u13b0": "h",
+    "\u13b1": "h", "\u13b2": "h", "\u13b3": "l",
+    "\u13b4": "l", "\u13b5": "l", "\u13b6": "l",
+    "\u13b7": "l", "\u13b8": "l", "\u13b9": "m",
+    "\u13ba": "m", "\u13bb": "m", "\u13bc": "m",
+    "\u13bd": "m", "\u13be": "n", "\u13bf": "n",
+    "\u13c0": "n", "\u13c1": "n", "\u13c2": "n",
+    "\u13c3": "n", "\u13c4": "n", "\u13c5": "n",
+    "\u13c6": "q", "\u13c7": "q", "\u13c8": "q",
+    "\u13c9": "q", "\u13ca": "q", "\u13cb": "q",
+    "\u13cc": "s", "\u13cd": "s", "\u13ce": "s",
+    "\u13cf": "s", "\u13d0": "s", "\u13d1": "s",
+    "\u13d2": "s", "\u13d3": "d", "\u13d4": "t",
+    "\u13d5": "d", "\u13d6": "t", "\u13d7": "d",
+    "\u13d8": "t", "\u13d9": "d", "\u13da": "d",
+    "\u13db": "d", "\u13dc": "d", "\u13dd": "t",
+    "\u13de": "t", "\u13e0": "t", "\u13e1": "t",
+    "\u13e2": "t", "\u13e3": "c", "\u13e4": "c",
+    "\u13e5": "c", "\u13e6": "c", "\u13e7": "c",
+    "\u13e8": "c", "\u13e9": "w", "\u13ea": "w",
+    "\u13eb": "w", "\u13ec": "w", "\u13ed": "w",
+    "\u13ee": "w", "\u13ef": "y",
+    "\u0563": "g", "\u0564": "d", "\u0566": "z",
+    "\u0569": "t", "\u056b": "i", "\u056c": "l",
+    "\u056d": "x", "\u056e": "c", "\u056f": "k",
+    "\u0571": "dz", "\u0573": "c", "\u0575": "y",
+    "\u0577": "sh", "\u057a": "p", "\u057b": "j",
+    "\u057c": "r", "\u057e": "v", "\u0581": "c",
+    "\u0583": "p", "\u0584": "q", "\u0586": "f",
+    "\u0452": "g", "\u0453": "g", "\u0455": "s",
+    "\u0457": "i", "\u0458": "j", "\u045a": "n",
+    "\u045b": "h", "\u045c": "k", "\u045e": "u",
+    "\u0491": "g", "\u0492": "g", "\u0494": "g",
+    "\u0496": "z", "\u0498": "z", "\u049a": "k",
+    "\u049c": "k", "\u049e": "k", "\u04a0": "k",
+    "\u04a2": "n", "\u04a4": "n", "\u04a6": "p",
+    "\u04aa": "c", "\u04ac": "t", "\u04ae": "y",
+    "\u04b0": "y", "\u04b2": "x", "\u04b4": "c",
+    "\u04b6": "c", "\u04b8": "c", "\u04ba": "h",
+    "\u04bc": "e", "\u04be": "e", "\u04c0": "i",
+    "\u04c1": "g", "\u04c3": "k", "\u04c5": "l",
+    "\u04c7": "n", "\u04c9": "n", "\u04cb": "c",
+    "\u04cd": "m", "\u04d1": "a", "\u04d3": "a",
+    "\u04d5": "ae", "\u04d7": "e", "\u04d9": "a",
+    "\u04db": "e", "\u04dd": "z", "\u04df": "z",
+    "\u04e1": "i", "\u04e3": "i", "\u04e5": "i",
+    "\u04e7": "o", "\u04e9": "o", "\u04eb": "o",
+    "\u04ed": "e", "\u04ef": "u", "\u04f1": "u",
+    "\u04f3": "u", "\u04f5": "c", "\u04f7": "g",
+    "\u04f9": "y", "\u04fb": "g", "\u04fd": "x",
+    "\u04ff": "x",
+    "\u03ac": "a", "\u03ad": "e", "\u03ae": "n",
+    "\u03af": "i", "\u03cc": "o", "\u03cd": "u",
+    "\u03ce": "w", "\u03ca": "i", "\u03cb": "u",
+    "\u03d0": "b", "\u03d1": "o", "\u03d2": "u",
+    "\u03d5": "o", "\u03d6": "n", "\u03dc": "f",
+    "\u03dd": "f", "\u03de": "k", "\u03df": "k",
+    "\u03e8": "h", "\u03e9": "h", "\u03f0": "k",
+    "\u03f1": "p",
+    "\u03f4": "o", "\u03f5": "e", "\u03f6": "e",
+    "\u03f9": "c", "\u03fa": "m", "\u03fb": "m",
+    "\u03fc": "p", "\u03fd": "c", "\u03fe": "c",
+    "\u03ff": "c"}
+
+
+def _dress_normalize(text: str, _confuse=MappingProxyType(
+        dict(_CONFUSE))) -> str:
+    """Visible-text normal form (order13a): invisible tag
+    characters decode to the ASCII they encode, bidi/format/
+    variation-selector/soft-hyphen dress drops (joining the
+    word it split), NFKC folds fullwidth/math/circled dress,
+    combining marks drop, and confusable letters map to the
+    ASCII they twin.  Honest ASCII text is unchanged."""
+    import unicodedata as _ud
+    out = []
+    for c in text:
+        code = ord(c)
+        if 0xE0020 <= code <= 0xE007E:
+            out.append(chr(code - 0xE0000))
+        elif code in (0xE0001, 0xE007F) or _ud.category(c) in (
+                "Cf", "Mn", "Me"):
+            continue
+        else:
+            out.append(c)
+    text = _ud.normalize("NFKC", "".join(out))
+    text = _ud.normalize("NFD", text)
+    return "".join(
+        _confuse.get(c, _confuse.get(c.casefold(), c))
+        if not c.isascii() else c
+        for c in text
+        if _ud.category(c) not in ("Cf", "Mn", "Me"))
 
 
 def _fold_field_name(text, _confuse=MappingProxyType(
@@ -305,11 +439,10 @@ def _fold_field_name(text, _confuse=MappingProxyType(
         if decoded == text:
             break
         text = decoded
-    text = _ud.normalize("NFKC", text).casefold()
-    # Exec13a: accented letters (a-umlaut, e-acute, combining
-    # acute) decompose and the mark drops, so an accented
-    # twin folds onto the canonical field it respells.
-    text = _ud.normalize("NFD", text)
+    # Exec13a accented dress + order13a tag/bidi/confusable
+    # dress (st<tag-a>te, st<turned-a>te) fold onto the
+    # canonical field they twin.
+    text = _dress_normalize(text).casefold()
     return "".join(
         _confuse.get(c, c) for c in text
         if c.isalnum() and _ud.category(c)
@@ -527,23 +660,72 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
         r"; resent once with (?:minimal comment 'gs'|"
         r"conservative deviation 20)",
         " ", msg, flags=_re.IGNORECASE)
-    _orig = msg
-    # Exec13a: a setup identity ending in _rejection
-    # (auction_value_rejection, a registry name) is a name,
-    # not broker dissent; order_/broker_ rejection stands.
-    msg = _re.sub(
-        r"(?i)\b(?!order_|broker_|fill_|execution_|trade_)"
-        r"[a-z]+(?:_[a-z]+)*_rejection(?:_[a-z]+)*\b", " ", msg)
-    msg = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", msg)
-    msg = _re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", msg)
-    msg = msg.lower().replace("\u2019", "'")
-    msg = _re.sub(r"n['\u2019]t\b", " not", msg)
-    msg = _re.sub(r"\b(didnt|couldnt|wasnt|werent|isnt|arent|"
-                  r"hasnt|havent)\b",
-                  lambda m: m.group(1)[:-2] + " not", msg)
-    msg = _re.sub(r"[_/\\-]+", " ", msg)
-    msg = _re.sub(r"\s+", " ", msg)
-    negative = _re.search(
+    # Order13a dress/encoding dress: homoglyph, bidi, tag,
+    # variation-selector, fullwidth/math/circled, percent,
+    # entity, literal-escape and quoted-printable respellings
+    # of a dissent phrase ("order r<cyrillic-e>jected",
+    # "order=20rejected") booked clean — only plain ASCII
+    # wording was judged.  Decode + dress-normalize first;
+    # invisibles judge both joined (inside a word) and spaced
+    # (between words).
+    import html as _html
+    from urllib.parse import unquote as _unquote
+    for _ in range(3):
+        _decoded = _unquote(_html.unescape(msg))
+        _decoded = _re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), _decoded)
+        _decoded = _re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), _decoded)
+        _decoded = _re.sub(r"=\r?\n", "", _decoded)
+        _decoded = _re.sub(
+            r"=([0-9a-fA-F]{2})(?=[A-Za-z=]|$)",
+            lambda m: chr(int(m.group(1), 16))
+            if 32 <= int(m.group(1), 16) < 127 else m.group(0),
+            _decoded)
+        if _decoded == msg:
+            break
+        msg = _decoded
+    _orig = _dress_normalize(msg)
+    _spaced = _dress_normalize(_re.sub(
+        r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064"
+        r"\ufe00-\ufe0f\U000e0001\U000e0020-\U000e007f]",
+        " ", msg))
+
+    def _pipeline(text):
+        # Exec13a: a setup identity ending in _rejection
+        # (auction_value_rejection, a registry name) is a
+        # name, not broker dissent; order_/broker_ stands.
+        text = _re.sub(
+            r"(?i)\b(?!order_|broker_|fill_|execution_|trade_)"
+            r"[a-z]+(?:_[a-z]+)*_rejection(?:_[a-z]+)*\b",
+            " ", text)
+        text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+        text = _re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+        text = text.lower().replace("\u2019", "'")
+        text = _re.sub(r"n['\u2019]t\b", " not", text)
+        text = _re.sub(
+            r"\b(didnt|couldnt|wasnt|werent|isnt|arent|"
+            r"hasnt|havent)\b",
+            lambda m: m.group(1)[:-2] + " not", text)
+        # Leet dress inside an alphabetic token (r3j3ct3d).
+        _leet = str.maketrans(
+            {"0": "o", "1": "i", "3": "e", "4": "a",
+             "5": "s", "7": "t", "@": "a", "$": "s"})
+        text = _re.sub(
+            r"[a-z0-9@$]+",
+            lambda m: m.group(0).translate(_leet)
+            if any(c.isalpha() for c in m.group(0))
+            and any(c in "013457@$"
+                    for c in m.group(0))
+            else m.group(0), text)
+        text = _re.sub(r"[_/\\-]+", " ", text)
+        return _re.sub(r"\s+", " ", text)
+
+    _variants = {_pipeline(_orig), _pipeline(_spaced)}
+    msg = _pipeline(_orig)
+    negative = any(_re.search(
         r"\b(rejected|rejections?|cancelled|canceled|"
         r"cancellations?|denied|refused|refusal|expired|"
         r"unfilled|void(?:ed)?|requote|"
@@ -576,9 +758,11 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
         r"declined|not accepted|unaccepted|bounced|aborted|"
         r"killed|dropped|never went through|"
         r"did not go through|broker said no|"
-        r"position not found|fill zero)\b",
-        msg) is not None
-    positive = _re.search(
+        r"position not found|fill zero|notfilled|"
+        r"neverfilled|notexecuted|orderejected|"
+        r"orderrejected)\b",
+        _variant) is not None for _variant in _variants)
+    positive = any(_re.search(
         r"\b(done|filled successfully|order filled|"
         r"order executed|executed successfully|"
         r"partially filled|position opened|trade opened|"
@@ -604,17 +788,22 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
         r"(?:open|live|active|working|resting)|"
         r"order (?:submitted|queued)|now (?:resting|working)|"
         r"position live)\b",
-        msg) is not None
+        _variant) is not None for _variant in _variants)
     # Exec13a duplicate-key JSON dress: {"retcode":10006,
     # "retcode":10009} / {"ok":false,"ok":true} booked clean —
     # a JSON reader keeps the last key, the dissent key is
     # still a claim.  Every key:value pair judges.
+    # Order13a: respelled/homoglyph/tag keys, single-quoted,
+    # unquoted, equals and yaml dress, nested pairs, and
+    # zero/null fill facts booked clean the same way.
     for _k, _v in _re.findall(
-            r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*'
-            r'(true|false|null|-?\d+(?:\.\d+)?|"[^"]*")',
-            msg):
-        _key = _k.replace("_", "")
-        _val = _v.strip('"')
+            r'["\']?([^\s:,={}\[\]"\']+)["\']?'
+            r'(?:\s*[:=]\s*|\s+)'
+            r'(true|false|null|none|-?\d+(?:\.\d+)?'
+            r'|"[^"]*"|\'[^\']*\'|[A-Za-z_][A-Za-z0-9_]*)',
+            _orig.lower()):
+        _key = _fold_field_name(_k)
+        _val = _v.strip('"\'')
         if _key in ("retcode", "errorcode", "returncode",
                     "brokercode", "responsecode", "statuscode"):
             try:
@@ -636,6 +825,9 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
             if _val == "true":
                 negative = True
         elif _key in ("ticket", "deal", "order"):
+            if _val in ("null", "none"):
+                negative = True
+                continue
             try:
                 _fact = float(_val)
             except ValueError:
@@ -644,47 +836,107 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                 negative = True
             elif _fact > 0:
                 positive = True
-        elif _key in ("state", "status", "outcome", "result"):
-            if _val in ("rejected", "cancelled", "canceled",
-                        "failed", "expired", "denied", "refused"):
+        elif _key in ("volume", "price"):
+            # Zero fill fact beside DONE dissents; a positive
+            # echo is request narration, never a positive
+            # claim beside a refusal.
+            try:
+                if float(_val) == 0:
+                    negative = True
+            except ValueError:
+                if _val in ("null", "none"):
+                    negative = True
+        elif _key in ("state", "status", "outcome", "result",
+                      "verdict", "disposition", "execution"):
+            _word = _fold_field_name(_val)
+            if _word in ("rejected", "cancelled", "canceled",
+                         "failed", "expired", "denied",
+                         "refused", "unfilled"):
                 negative = True
-            elif _val in ("filled", "executed", "done",
-                          "placed", "success", "opened"):
+            elif _word in ("filled", "executed", "done",
+                           "placed", "success", "opened",
+                           "open", "resting", "working",
+                           "active", "accepted", "confirmed"):
                 positive = True
     # Exec13a encoded dress: rot13/base32/base64/hex of a
     # dissent word/phrase under an innocent detail booked
     # clean.  Bounded whole-token decode, depth-capped so
     # rot13-of-rot13 cannot loop; gibberish abstains.
-    if _depth == 0 and len(msg) <= 512:
-        for _tok in _re.findall(r"[A-Za-z0-9+/=_-]{4,}", _orig):
-            _decoded = []
+    # Order13a: atbash, reversed, spaced/colon hex and
+    # split-token (space/newline) encoded dress likewise.
+    if _depth == 0 and len(_orig) <= 512:
+        def _atbash(_text):
+            return "".join(
+                chr(219 - ord(c)) if "a" <= c <= "z"
+                else chr(155 - ord(c)) if "A" <= c <= "Z"
+                else c for c in _text)
+
+        _tokens = _re.findall(r"[A-Za-z0-9+/=_-]{4,}", _orig)
+        _candidates = list(_tokens)
+        for _i in range(len(_tokens)):
+            for _j in range(_i + 2,
+                            min(len(_tokens), _i + 5) + 1):
+                _joined = "".join(_tokens[_i:_j])
+                # Split encoded dress carries a digit, pad
+                # or symbol; plain prose windows are judged
+                # by the whole-text transforms below.
+                if any(c.isdigit() or c in "+/="
+                       for c in _joined):
+                    _candidates.append(_joined)
+        import codecs as _codecs_whole
+        _whole = [_atbash(_orig), _orig[::-1],
+                  _codecs_whole.decode(_orig, "rot_13")]
+        for _hexrun in _re.findall(
+                r"(?:[0-9a-fA-F]{2}[\s:\-]){3,}"
+                r"[0-9a-fA-F]{2}", _orig):
+            try:
+                _whole.append(bytes.fromhex(
+                    _re.sub(r"[\s:\-]", "", _hexrun)
+                ).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110 - not hex
+                pass
+        _stems = ("reject", "cancel", "fail", "expir", "deni",
+                  "refus", "unfill", "void", "requote",
+                  "filled", "execut", "done", "placed",
+                  "success", "opened", "accepted", "confirm",
+                  "resting", "working", "retcode", "1000")
+        for _tok in _candidates[:400]:
+            _decoded = [_atbash(_tok), _tok[::-1]]
             try:
                 import codecs as _codecs
                 _decoded.append(
                     _codecs.decode(_tok, "rot_13"))
             except Exception:  # noqa: BLE001,S110 - not rot13
                 pass
-            try:
-                import base64 as _b64
-                _pad = _tok + "=" * (-len(_tok) % 8)
-                _decoded.append(
-                    _b64.b32decode(_pad, casefold=True).decode("utf-8"))
-            except Exception:  # noqa: BLE001,S110 - not base32
-                pass
-            try:
-                import base64 as _b64
-                _pad = _tok + "=" * (-len(_tok) % 4)
-                _decoded.append(
-                    _b64.urlsafe_b64decode(_pad).decode("utf-8"))
-            except Exception:  # noqa: BLE001,S110 - not base64
-                pass
-            try:
-                if len(_tok) % 2 == 0 and _re.fullmatch(
-                        r"[0-9a-fA-F]+", _tok):
+            # Base32/64/hex dress carries digits, padding,
+            # symbols or mixed case; plain prose tokens skip
+            # the decode attempts entirely.
+            if any(c.isdigit() or c in "+/=" for c in _tok) \
+                    or (any(c.isupper() for c in _tok)
+                        and any(c.islower() for c in _tok)):
+                try:
+                    import base64 as _b64
+                    _pad = _tok + "=" * (-len(_tok) % 8)
                     _decoded.append(
-                        bytes.fromhex(_tok).decode("utf-8"))
-            except Exception:  # noqa: BLE001,S110 - not hex
-                pass
+                        _b64.b32decode(
+                            _pad, casefold=True).decode("utf-8"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+                try:
+                    import base64 as _b64
+                    _pad = _tok + "=" * (-len(_tok) % 4)
+                    _decoded.append(
+                        _b64.urlsafe_b64decode(
+                            _pad).decode("utf-8"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+                try:
+                    if len(_tok) % 2 == 0 and _re.fullmatch(
+                            r"[0-9a-fA-F]+", _tok):
+                        _decoded.append(
+                            bytes.fromhex(_tok).decode("utf-8"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
             for _text in _decoded:
                 if not _text or not all(
                         c.isprintable() for c in _text):
@@ -698,11 +950,19 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                 elif _word in ("filled", "executed", "done",
                                "placed", "success", "opened"):
                     positive = True
-                else:
+                elif any(_stem in _text.lower()
+                         for _stem in _stems):
                     _n2, _p2 = _phrase_claims(
                         _text, _depth=1)
                     negative = negative or _n2
                     positive = positive or _p2
+        for _text in _whole:
+            if _text and all(c.isprintable() for c in _text) \
+                    and any(_stem in _text.lower()
+                            for _stem in _stems):
+                _n2, _p2 = _phrase_claims(_text, _depth=1)
+                negative = negative or _n2
+                positive = positive or _p2
     return negative, positive
 
 
@@ -1245,6 +1505,10 @@ def _synonym_claims(obj, context="result",
                     return
                 v = dict.__getitem__(value, k)
                 if not isinstance(k, (str, bytes)):
+                    # Order13a: a retcode key ({10006: "x"})
+                    # is itself the dissent claim.
+                    if not _retcode_claim(k):
+                        walk(k, depth + 1)
                     walk(v, depth + 1)
                     continue
                 _ktext = k.decode("utf-8", "ignore") \
@@ -1268,10 +1532,24 @@ def _synonym_claims(obj, context="result",
                 elif name in _claim_names or \
                         name == "trademode":
                     judge(name, v)
-                elif name in neg_words and v is True:
-                    negative = True
-                elif name in pos_words and v is True:
-                    positive = True
+                elif name in neg_words or name in pos_words:
+                    # Order13a: {"rejected": 1} / {"rejected":
+                    # "yes"} claimed dissent in a truthy dress
+                    # the exact-True leg abstained on.
+                    _truthy = v is True or (
+                        type(v) in (int, float) and v > 0) or (
+                        isinstance(v, str)
+                        and fold_fn(v) in ("yes", "true", "1"))
+                    if _truthy and name in neg_words:
+                        negative = True
+                    elif _truthy:
+                        positive = True
+                    elif v is not False and v is not None \
+                            and not (type(v) in (int, float)
+                                     and v == 0) \
+                            and not (isinstance(v, str)
+                                     and not str.__str__(v)):
+                        junk = True
                 elif name in detail_fields and \
                         isinstance(v, (str, bytes, bytearray)):
                     if not _retcode_claim(v):
@@ -1384,6 +1662,43 @@ def _synonym_claims(obj, context="result",
                                         value, _slot)
                             except Exception:  # noqa: BLE001,S112
                                 continue
+            # Order13a custom container: a Sequence/Iterable
+            # extra (detail=Seq(["rejected"])) left no dict/
+            # class item to judge and abstained — a corrupt
+            # broker shape whose dissent cannot be proven
+            # absent, like the generator precedent.
+            if any("__iter__" in vars(_klass)
+                   or "__next__" in vars(_klass)
+                   for _klass in type(value).__mro__
+                   if _klass is not object):
+                junk = True
+            # Order13a nested dynamic wrapper: a __getattr__
+            # answering state=rejected under an innocent
+            # detail left no item to scan (the top-level
+            # dynamic-provider precedent, nested).
+            if any("__getattr__" in vars(_klass)
+                   or "__getattribute__" in vars(_klass)
+                   for _klass in type(value).__mro__
+                   if _klass is not object):
+                _seen_folded = {
+                    fold_fn(_k) for _k in _obj_items}
+                for _pname in (
+                        "state", "status", "outcome", "result",
+                        "verdict", "executed", "filled",
+                        "rejected", "cancelled", "failed",
+                        "is_demo", "account_type", "detail",
+                        "error", "error_code", "environment",
+                        "blocked", "watch_only", "deal",
+                        "fill_price"):
+                    if fold_fn(_pname) in _seen_folded:
+                        continue
+                    try:
+                        _obj_items[_pname] = getattr(
+                            value, _pname)
+                    except AttributeError:
+                        continue
+                    except Exception:  # noqa: BLE001
+                        junk = True
             if _obj_items:
                 walk(_obj_items, depth + 1)
 
@@ -1504,7 +1819,8 @@ _REDACT_TRIGGERS = (
 
 
 def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
-                    _state=_REDACT_STATE) -> str:
+                    _state=_REDACT_STATE,
+                    _dress_fn=_dress_normalize) -> str:
     """Secret shapes out of broker/refusal text (order9a): a
     result message carrying ``password=...`` / ``login 12345678``
     / a bot-token shape rode verbatim into journals, alerts and
@@ -1537,7 +1853,9 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
         import re as _re_fast
         if all(_t not in _lower for _t in _triggers) \
                 and not _re_fast.search(
-                    r"[A-Za-z0-9+/=_-]{20,}", text):
+                    r"[A-Za-z0-9+/=_-]{20,}"
+                    r"|(?:[0-9a-fA-F]{2}[\s:\-]){7,}"
+                    r"[0-9a-fA-F]{2}", text):
             return text
     global _SECRET_RE, _SECRET_RE2, _SECRET_RE3, _SECRET_RE4
     if _state[0] is None:
@@ -1722,6 +2040,17 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
         if decoded == text:
             break
         text = decoded
+    # Order13a: quoted-printable key letters (pass=77ord=...)
+    # and homoglyph/tag/math key dress (passw<armenian-o>rd=,
+    # pass<tag-w>ord=) leaked the plain secret — decode and
+    # dress-normalize before every leg.  Honest ASCII stands.
+    text = _re.sub(r"=\r?\n", "", text)
+    text = _re.sub(
+        r"=([0-9a-fA-F]{2})(?=[A-Za-z=]|$)",
+        lambda m: chr(int(m.group(1), 16))
+        if 32 <= int(m.group(1), 16) < 127 else m.group(0),
+        text)
+    text = _dress_fn(text)
     # Spaced login/account digits ("login: 1234 5678") are one
     # identifier; the first group alone redacting left the rest.
     text = _re.sub(
@@ -1809,15 +2138,39 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
     text = _re.sub(
         r"(?i)\b(password|passwd|token|secret)(\d{6,})\b",
         r"\1<redacted>", text)
+    # Order13a joined phrase dress: seed_<value> /
+    # recovery-<value> / passphrase_<value> rode readable in
+    # identity text; a secret-shaped tail is required, so
+    # seed_candle / recovery_rally stand.
+    text = _re.sub(
+        r"(?i)(?P<prefix>\b(?:seed|recovery|passphrase|"
+        r"mnemonic)[_-])"
+        r"(?P<value>" + _secret_val + r")",
+        lambda m: m.group("prefix") + "<redacted>", text)
 
-    def _encoded_secret(m):
-        # Exec13a: rot13 / base32 dress of a secret assignment
+    _secret_assign = _re.compile(
+        r"(?i)(password|passwd|pwd|token|secret|"
+        r"api[_-]?key|auth|passcode|seed|recovery|"
+        r"credential|private[_-]?key|login|account)"
+        r"\s*[:=_-]")
+
+    def _decodes_to_secret(token):
+        # Exec13a rot13/base32 + order13a atbash/reversed/
+        # quoted-printable dress of a secret assignment
         # leaked readable beside the base64/hex leg.
-        token = m.group(0)
-        _candidates = []
+        _candidates = [
+            "".join(
+                chr(219 - ord(c)) if "a" <= c <= "z"
+                else chr(155 - ord(c)) if "A" <= c <= "Z"
+                else c for c in token),
+            token[::-1],
+            _re.sub(
+                r"=([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), token)]
         try:
             import codecs as _codecs
-            _candidates.append(_codecs.decode(token, "rot_13"))
+            _candidates.append(
+                _codecs.decode(token, "rot_13"))
         except Exception:  # noqa: BLE001,S110 - not rot13
             pass
         try:
@@ -1831,13 +2184,6 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
                 .decode("utf-8"))
         except Exception:  # noqa: BLE001,S110 - not base32
             pass
-        for _cand in _candidates:
-            if _re.search(
-                    r"(?i)(password|passwd|pwd|token|secret|"
-                    r"api[_-]?key|auth|passcode|seed|recovery|"
-                    r"credential|private[_-]?key|login|account)"
-                    r"\s*[:=]", _cand):
-                return "<redacted>"
         try:
             if _re.fullmatch(r"[0-9a-fA-F]+", token) \
                     and len(token) % 2 == 0:
@@ -1846,19 +2192,47 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
                 import base64 as _b64
                 padded = token + "=" * (-len(token) % 4)
                 raw = _b64.urlsafe_b64decode(padded)
-            decoded = raw.decode("utf-8")
-        except Exception:  # noqa: BLE001 - not encoded dress
-            return token
-        if _re.search(
-                r"(?i)(password|passwd|pwd|token|secret|"
-                r"api[_-]?key|auth|passcode|seed|recovery|"
-                r"credential|private[_-]?key|login|account)"
-                r"\s*[:=]", decoded):
-            return "<redacted>"
-        return token
+            _candidates.append(raw.decode("utf-8"))
+        except Exception:  # noqa: BLE001,S110 - not encoded
+            pass
+        return any(
+            _cand and _cand != token
+            and all(c.isprintable() for c in _cand)
+            and _secret_assign.search(_cand)
+            for _cand in _candidates)
 
-    text = _re.sub(r"[A-Za-z0-9+/=_-]{20,}",
-                   _encoded_secret, text)
+    # Spaced/colon hex of a secret assignment.
+    def _spaced_hex_secret(m):
+        try:
+            decoded = bytes.fromhex(
+                _re.sub(r"[\s:\-]", "", m.group(0))
+            ).decode("utf-8")
+        except Exception:  # noqa: BLE001 - not hex dress
+            return m.group(0)
+        return "<redacted>" \
+            if _secret_assign.search(decoded) else m.group(0)
+
+    text = _re.sub(
+        r"(?:[0-9a-fA-F]{2}[\s:\-]){7,}[0-9a-fA-F]{2}",
+        _spaced_hex_secret, text)
+    # Whole tokens and split-token windows (space/newline
+    # joined base64/base32/rot13/atbash dress).
+    _token_matches = list(_re.finditer(
+        r"[A-Za-z0-9+/=_-]{4,}", text))
+    _spans = []
+    for _i in range(len(_token_matches)):
+        for _j in range(_i + 1,
+                        min(len(_token_matches), _i + 4) + 1):
+            _joined = "".join(
+                _m.group(0)
+                for _m in _token_matches[_i:_j])
+            if len(_joined) >= 12 \
+                    and _decodes_to_secret(_joined):
+                _spans.append((_token_matches[_i].start(),
+                               _token_matches[_j - 1].end()))
+                break
+    for _start, _end in sorted(_spans, reverse=True):
+        text = text[:_start] + "<redacted>" + text[_end:]
     if _held:
         text = _re.sub(
             r"\x00(\d+)\x00",
@@ -1870,11 +2244,14 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
     # digit-bearing tail standing.  A secret-shaped token
     # directly after a redaction is part of the secret;
     # ordinary wording ("extra", "tail") stands.
+    # Order13a: punctuation-joined tails (comma/semicolon/
+    # bracket/quote) and pure-digit / pure-letter second
+    # halves leaked the same way.
     for _ in range(4):
         _tailed = _re.sub(
-            r"(<redacted>)(\s+)"
-            r"(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
-            r"[A-Za-z0-9]{4,}\b",
+            r"(<redacted>)([\s,;:\[\]'\"]+)"
+            r"(?:(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
+            r"[A-Za-z0-9]{4,}|\d{4,}|[A-Za-z]{6,})\b",
             r"\1\2<redacted>", text)
         if _tailed == text:
             break
@@ -2451,7 +2828,8 @@ class OrderResult:
                       _redact_fn=_redact_message,  # noqa: RUF033
                       _phrase_fn=_phrase_claims,  # noqa: RUF033
                       _safe_fn=_safe_repr,  # noqa: RUF033
-                      _fact_fn=_raw_fact_present):  # noqa: RUF033
+                      _fact_fn=_raw_fact_present,  # noqa: RUF033
+                      _dress_fn=_dress_normalize):  # noqa: RUF033
         # Captured helpers (order12a): rebinding the module
         # phrase/redact/number helpers inside order_send
         # cannot re-judge the result it produced.
@@ -2499,11 +2877,15 @@ class OrderResult:
             # Control/format/surrogate injection (exec9a): a
             # newline in a result message forged TAKE lines in
             # journals/alerts.  Printable text only.
+            # Order13a: format/tag/bidi dress normalizes
+            # (joining the word it split) instead of spacing
+            # it — "rej<bidi>ected" spaced to "rej ected" and
+            # the dissent phrase no longer read.
             import unicodedata as _ud
-            message = "".join(
+            message = _dress_fn("".join(
                 " " if _ud.category(c) in
-                ("Cc", "Cf", "Cs", "Zl", "Zp") else c
-                for c in message)
+                ("Cc", "Cs", "Zl", "Zp") else c
+                for c in message))
         self.message = _redact_fn(message[:10_000]) \
             if message else ""
         reason = _stored_fn(self.reason_code)

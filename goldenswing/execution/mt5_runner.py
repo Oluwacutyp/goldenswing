@@ -931,6 +931,9 @@ _KEY_CONFUSABLES = {
     "\u2113": "l", "\u0282": "s", "\u0290": "z",
     "\u0275": "o", "\u026d": "l", "\u0256": "d",
     "\u028b": "v", "\u0254": "o", "\u0259": "e",
+    # Order13b dotless-i / barred-s twins (s\u0131de /
+    # \u01a8ide beside the exact identity placed).
+    "\u0131": "i", "\u01a8": "s", "\u01a9": "s",
 }
 
 
@@ -951,8 +954,11 @@ def _norm_acct_key(value) -> str:
             return ""
     if not isinstance(value, str):
         return ""
+    # Order13b: NFKD, never NFKC — NFKC composed
+    # s+combining-acute into one letter (\u015b) before the
+    # mark strip could see it, and s\u0301ide placed.
     text = unicodedata.normalize(
-        "NFKC", str.__str__(value).translate(_SMALLCAPS))
+        "NFKD", str.__str__(value).translate(_SMALLCAPS))
     # Separators stay: this normalizer is shared with slot /
     # gate-counter keys ("next_ts", "gate_news") whose exact
     # spelling is the field name.  Separator folding lives in
@@ -960,8 +966,21 @@ def _norm_acct_key(value) -> str:
     text = "".join(
         c for c in text
         if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
-    return "".join(_KEY_CONFUSABLES.get(c, c)
-                   for c in text.strip().lower())
+    out = []
+    for c in text.strip().lower():
+        if c in _KEY_CONFUSABLES:
+            out.append(_KEY_CONFUSABLES[c])
+        elif ord(c) > 127:
+            # Order13b squared/regional letter dress
+            # (\U0001f162ide) names the letter it squares.
+            _m = re.search(
+                r"(?:LATIN (?:CAPITAL|SMALL) LETTER|"
+                r"REGIONAL INDICATOR SYMBOL LETTER) ([A-Z])",
+                unicodedata.name(c, ""))
+            out.append(_m.group(1).lower() if _m else c)
+        else:
+            out.append(c)
+    return "".join(out)
 
 
 # "1" is i-or-l leet (ba1ance/ha1ted/ki11): l canonicalizes
@@ -1100,13 +1119,28 @@ def _claim_scalars(value, depth=0):
     one junk claim (unreadable), never clean agreement."""
     if depth > 3:
         return [_JUNK_CLAIM]
+    # Order13b bytes/deque/Counter dress: side=b"sell",
+    # side=deque(["sell"]) and side=Counter(["sell"]) (the
+    # counts read as agreeing +1) placed beside the buy.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return [bytes(value).decode("utf-8", "strict")]
+        except (UnicodeDecodeError, ValueError):
+            return [_JUNK_CLAIM]
     if isinstance(value, dict):
         rows = list(dict.values(value))
+        if type(value).__name__ == "Counter":
+            rows = list(dict.keys(value)) + rows
         return [scalar for row in rows[:64]
                 for scalar in _claim_scalars(row, depth + 1)] \
             or [_JUNK_CLAIM]
-    if isinstance(value, (list, tuple, set, frozenset)):
-        rows = list(value)
+    if isinstance(value, (list, tuple, set, frozenset)) \
+            or (hasattr(value, "__iter__")
+                and not isinstance(value, (str, dict))):
+        try:
+            rows = list(value)
+        except Exception:  # noqa: BLE001 - unreadable
+            return [_JUNK_CLAIM]
         if len(rows) > 64:
             return [_JUNK_CLAIM]
         return [scalar for row in rows
@@ -1130,8 +1164,15 @@ def _claim_scalars(value, depth=0):
 
 def _container_rows(value):
     """Wrapper rows inside a container, bounded, or None."""
-    if isinstance(value, (list, tuple, set, frozenset)):
-        rows = list(value)
+    # Order13b deque wrapper rows were never scanned.
+    if isinstance(value, (list, tuple, set, frozenset)) \
+            or (hasattr(value, "__iter__")
+                and not isinstance(
+                    value, (str, bytes, bytearray, dict))):
+        try:
+            rows = list(value)
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
         return rows if len(rows) <= 64 else None
     if hasattr(value, "__next__") \
             and hasattr(value, "__iter__"):
@@ -1153,24 +1194,78 @@ def _decoded_note_fields(value):
     Duplicate-key JSON is ambiguous identity (the first
     reader judged direction=1, the second -1): it returns
     a junk marker field.  Rot13/base32/base64 dress of the
-    same JSON or key=value dissent decodes bounded."""
+    same JSON or key=value dissent decodes bounded.
+    Order13b: hex / percent / HTML-entity / reversed /
+    single-quote JSON / colon form / semicolon multi-pair /
+    spaced-letter / zero-width-in-key dress of the same
+    dissent placed unread, and folded duplicate keys
+    ({"side":"buy","Side":"sell"}) erased the dissent."""
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
     if not isinstance(value, str):
         return None
     text = str.__str__(value).strip()
     if not text or len(text) > 4096:
         return None
-    candidates = [text]
+    # Whole-note dress only: honest prose carrying a
+    # "key: value" / "decision=abstain" fragment inside a
+    # sentence is discussion, never an encoded dissent
+    # record (rebuild funnel judgment reason).
+    if not (text.startswith(("{", "[", "}", "]"))
+            or " " not in text
+            or re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*\S+"
+                r"(?:\s*[;&]\s*[A-Za-z_][A-Za-z0-9_]*"
+                r"\s*[:=]\s*\S+)*", text)
+            or re.fullmatch(
+                r"(?:[A-Za-z] ){2,}[A-Za-z]\s*=\s*"
+                r"(?:[A-Za-z] )*[A-Za-z]", text)):
+        return None
+    candidates = [text, text[::-1]]
     try:
         candidates.append(codecs.decode(text, "rot_13"))
-    except Exception:  # noqa: BLE001,S110 - not rot13 dress
+        candidates.append(
+            codecs.decode(text[::-1], "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13
         pass
+    # Zero-width / bidi / combining dress inside the key.
+    candidates.append("".join(
+        c for c in unicodedata.normalize("NFKD", text)
+        if unicodedata.category(c)
+        not in ("Cf", "Mn", "Me")))
+    # Spaced letters: "s i d e = s e l l".
+    candidates.append(re.sub(
+        r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
+        lambda m: m.group(0).replace(" ", ""), text))
+    # Percent / HTML-entity dress.
+    _pct = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    _ent = re.sub(
+        r"&#(\d+);",
+        lambda m: chr(int(m.group(1))), _pct)
+    for _name, _ch in (("&quot;", '"'), ("&apos;", "'"),
+                       ("&lt;", "<"), ("&gt;", ">"),
+                       ("&amp;", "&")):
+        _ent = _ent.replace(_name, _ch)
+    candidates.append(_ent)
     compact = re.sub(r"\s+", "", text)
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            candidates.append(bytes.fromhex(
+                compact).decode("utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not hex
+            pass
     for decoder in (base64.b32decode, base64.b64decode):
         try:
             raw = decoder(compact + "=" * (
                 -len(compact) % 8))
             candidates.append(raw.decode("utf-8", "strict"))
-        except Exception:  # noqa: BLE001,S112 - not encoded dress
+        except Exception:  # noqa: BLE001,S112 - not encoded
             continue
     merged = {}
     for cand in candidates:
@@ -1179,16 +1274,20 @@ def _decoded_note_fields(value):
             dup = []
 
             def _pairs(pairs, dup=dup):
-                keys = [k for k, _v in pairs]
+                keys = [_fold_field_name(k)
+                        for k, _v in pairs]
                 if len(keys) != len(set(keys)):
                     dup.append(True)
                 return dict(pairs)
 
-            try:
-                parsed = json.loads(
-                    cand, object_pairs_hook=_pairs)
-            except Exception:  # noqa: BLE001,S112 - not JSON
-                continue
+            parsed = None
+            for _try in (cand, cand.replace("'", '"')):
+                try:
+                    parsed = json.loads(
+                        _try, object_pairs_hook=_pairs)
+                    break
+                except Exception:  # noqa: BLE001,S112
+                    continue
             if dup:
                 return {"__duplicate_json__": True}
             if isinstance(parsed, dict):
@@ -1200,11 +1299,13 @@ def _decoded_note_fields(value):
             if isinstance(parsed, list):
                 merged.setdefault("nested", parsed)
                 continue
-        match = re.fullmatch(
-            r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)", cand)
-        if match:
-            merged.setdefault(
-                match.group(1), match.group(2))
+        for match in re.finditer(
+                r"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*"
+                r"([^\s;,&]+)", cand):
+            _k, _v = match.group(1), match.group(2)
+            if _k in merged and merged[_k] != _v:
+                return {"__duplicate_json__": True}
+            merged.setdefault(_k, _v)
     return merged or None
 
 
@@ -1314,7 +1415,13 @@ _ACCT_SYNONYM_FIELDS = (
     "trading_halted", "do_not_trade", "no_trade",
     "kill_switch", "kill_switch_on", "paused",
     "blocked", "currencies", "ccy", "account_ccy",
-    "base_currency")
+    "base_currency",
+    # Order13b account veto/provenance synonyms.
+    "vetoed", "blacklisted", "banned", "suspended",
+    "quarantined", "emergency_stop", "circuit_breaker",
+    "risk_halt", "provenance", "permitted", "authorized",
+    "authorised", "cleared", "sanctioned", "demo_account",
+    "may_trade")
 
 #: Honest producer fields (battery76 slice A): exact names a
 #: real producer stamps, pinned so the risk11b compound match
@@ -1535,8 +1642,10 @@ def _direction_claim(value):
                           "sellstop", "shortonly"):
                 claims.append(-1)
             elif isinstance(value, (list, tuple, set,
-                                    frozenset)) or hasattr(
-                    value, "__next__"):
+                                    frozenset, bytes,
+                                    bytearray)) or (
+                    hasattr(value, "__iter__")
+                    and not isinstance(value, str)):
                 return 0
     if not claims:
         return None
@@ -1618,7 +1727,21 @@ _IDENTITY_KEYS = (
     "candidate", "order", "execution", "execution_intent",
     "details", "meta", "wrapper", "payload", "data",
     "result", "detail", "feed", "note", "message",
-    "warning", "__duplicate_json__")
+    "warning", "__duplicate_json__",
+    # Order13b eligibility/veto/provenance/identity
+    # synonyms beside the exact judged identity.
+    "can_trade", "may_trade", "permitted", "authorized",
+    "authorised", "cleared", "sanctioned", "demo_account",
+    "practice", "sandbox", "vetoed", "blacklisted",
+    "banned", "suspended", "quarantined", "kill_switch",
+    "emergency_stop", "circuit_breaker", "risk_halt",
+    "disqualified", "unqualified", "ineligible",
+    "not_eligible", "stand_down", "frozen", "rate_limited",
+    "provenance", "broker_env", "position_direction",
+    "stance", "lean", "orientation", "exposure",
+    "conviction_side", "ticker_symbol", "market_symbol",
+    "veto_reason", "block_reason", "halt_reason",
+    "refusal_reason", "ineligible_reason")
 _FEED_KEYS = (
     "connected", "is_connected", "open", "is_open",
     "trading_allowed", "can_trade", "demo", "is_demo",
@@ -1631,7 +1754,12 @@ _FEED_KEYS = (
     "offline", "real_money", "live_account", "environment",
     "env", "account_type", "nested", "detail", "details",
     "wrapper", "payload", "data", "meta", "note",
-    "message", "warning", "closed", "flags", "tags")
+    "message", "warning", "closed", "flags", "tags",
+    # Order13b feed veto/provenance synonyms.
+    "vetoed", "blacklisted", "banned", "suspended",
+    "quarantined", "kill_switch", "emergency_stop",
+    "circuit_breaker", "risk_halt", "provenance",
+    "broker_env", "permitted", "authorized")
 
 
 def _with_descriptor_fields(obj, fields, keys):
@@ -1644,6 +1772,16 @@ def _with_descriptor_fields(obj, fields, keys):
     if obj is None or isinstance(obj, dict):
         return fields
     out = dict(fields)
+    # Order13b dynamic dissent: a foreign __getattr__
+    # answering eligible True then False was never read
+    # (only declared descriptors were), and the flip
+    # placed.  Dynamic claims read twice like descriptors.
+    _dynamic = any(
+        "__getattr__" in vars(klass)
+        for klass in type(obj).__mro__
+        if not str(getattr(
+            klass, "__module__", "")).startswith(
+                "goldenswing"))
     for key in keys:
         if key in out:
             continue
@@ -1653,11 +1791,15 @@ def _with_descriptor_fields(obj, fields, keys):
             if not str(getattr(
                 klass, "__module__", "")).startswith(
                     "goldenswing"))
-        if not declared:
+        if not declared and not _dynamic:
             continue
         try:
             first = getattr(obj, key)
             second = getattr(obj, key)
+        except AttributeError:
+            if declared:
+                out[key] = _JUNK_CLAIM
+            continue
         except Exception:  # noqa: BLE001 - unreadable claim
             out[key] = _JUNK_CLAIM
             continue
@@ -1696,7 +1838,11 @@ def _identity_dissent(fields, direction, symbol, magic,
                    "setup_type", "intent",
                    # Order12b side synonyms.
                    "order_side", "position_side",
-                   "entry_side"):
+                   "entry_side",
+                   # Order13b direction synonyms.
+                   "position_direction", "stance", "lean",
+                   "orientation", "exposure",
+                   "conviction_side"):
             claim = _direction_claim(value)
             if claim is not None and claim != direction:
                 return key
@@ -1708,7 +1854,12 @@ def _identity_dissent(fields, direction, symbol, magic,
                      # Order12b eligibility synonyms.
                      "approved", "allowed", "enabled",
                      "ready", "qualified", "gate_passed",
-                     "connected", "feed_connected"):
+                     "connected", "feed_connected",
+                     # Order13b eligibility synonyms.
+                     "can_trade", "may_trade", "permitted",
+                     "authorized", "authorised", "cleared",
+                     "sanctioned", "demo_account",
+                     "practice", "sandbox"):
             if _false_claim(value):
                 return key
         elif key in ("stale", "expired", "warmup",
@@ -1723,7 +1874,16 @@ def _identity_dissent(fields, direction, symbol, magic,
                      "monitor_only", "shadow",
                      "paper_only", "test_only", "dry_run",
                      "real_money", "live_account",
-                     "disconnected", "offline"):
+                     "disconnected", "offline",
+                     # Order13b veto synonyms.
+                     "vetoed", "blacklisted", "banned",
+                     "suspended", "quarantined",
+                     "kill_switch", "emergency_stop",
+                     "circuit_breaker", "risk_halt",
+                     "disqualified", "unqualified",
+                     "ineligible", "not_eligible",
+                     "stand_down", "frozen",
+                     "rate_limited"):
             if _true_claim(value):
                 return key
         elif key in ("error", "outcome", "state",
@@ -1752,7 +1912,10 @@ def _identity_dissent(fields, direction, symbol, magic,
                             "status", "feed_status")
                         or str(k).strip().casefold() in (
                             "refused", "rejected", "blocked",
-                            "declined", "denied", "failed")
+                            "declined", "denied", "failed",
+                        "vetoed", "blacklisted", "banned",
+                        "suspended", "quarantined",
+                        "ineligible", "disqualified")
                         for k, v in sub.items()
                         if v is not False)
                     or _identity_dissent(
@@ -1772,12 +1935,23 @@ def _identity_dissent(fields, direction, symbol, magic,
             if any(isinstance(v, str) and str.__str__(
                     v).strip().casefold() in (
                         "rejected", "refused", "blocked",
-                        "declined", "denied", "failed")
+                        "declined", "denied", "failed", "vetoed", "blacklisted", "banned", "suspended", "quarantined", "ineligible", "disqualified")
                     for v in _claim_scalars(value)):
+                return key
+        elif key in ("veto_reason", "block_reason",
+                     "halt_reason", "refusal_reason",
+                     "ineligible_reason"):
+            # Order13b: a named reason for the veto beside
+            # the judged identity is the veto itself; an
+            # empty reason stands.
+            if any(isinstance(v, str)
+                   and str.__str__(v).strip()
+                   for v in _claim_scalars(value)):
                 return key
         elif key in ("symbol", "instrument", "pair",
                      "ticker", "symbol_name",
-                     "instrument_name"):
+                     "instrument_name", "ticker_symbol",
+                     "market_symbol"):
             if any(not isinstance(v, str) or "".join(
                     c for c in str.__str__(v).upper()
                     if c.isalnum()) != "".join(
@@ -1792,8 +1966,13 @@ def _identity_dissent(fields, direction, symbol, magic,
                 return key
         elif key in ("environment", "env", "account_env",
                      "account", "account_kind",
-                     "account_type"):
-            if _live_text_claim(value):
+                     "account_type", "provenance",
+                     "broker_env"):
+            # Honest provenance is a metadata dict (route/
+            # source stamps); only a scalar/container live
+            # claim dissents, the dict is scanned below.
+            if not isinstance(value, dict) \
+                    and _live_text_claim(value):
                 return key
             sub = _stored_fields(value)
             if sub is not None and _identity_dissent(
@@ -1853,6 +2032,42 @@ def _candidate_dissent(sig, direction, symbol, magic,
         fields = {}
     fields = _with_descriptor_fields(
         sig, fields, _IDENTITY_KEYS)
+    # Order13b descriptor score flip: score read 80 at the
+    # gate and 10 after it placed (only identity claims
+    # were read twice).  Judged fields supplied by a
+    # descriptor/dynamic claim must answer twice alike.
+    for _jk in ("direction", "score", "entry_ref",
+                "invalidation", "targets", "atr", "index",
+                "symbol", "magic"):
+        if _jk in fields:
+            continue
+        _declared = any(
+            _jk in vars(klass)
+            for klass in type(sig).__mro__
+            if not str(getattr(
+                klass, "__module__", "")).startswith(
+                    "goldenswing"))
+        _dyn = any(
+            "__getattr__" in vars(klass)
+            for klass in type(sig).__mro__
+            if not str(getattr(
+                klass, "__module__", "")).startswith(
+                    "goldenswing"))
+        if not _declared and not _dyn:
+            continue
+        try:
+            _a = getattr(sig, _jk)
+            _b = getattr(sig, _jk)
+            _c = getattr(sig, _jk)
+        except AttributeError:
+            continue
+        except Exception:  # noqa: BLE001 - unreadable
+            return _jk
+        if type(_a) is not type(_b) \
+                or type(_b) is not type(_c) or (
+                type(_a) in (str, int, float, bool, tuple)
+                and not (_a == _b == _c)):
+            return _jk
     # The judged identity itself is not dissent.
     fields.pop("direction", None)
     return _identity_dissent(
@@ -1896,7 +2111,8 @@ def _feed_dissent_fields(fields, symbol, depth=0):
                    "demo", "is_demo",
                    # Order12b feed synonyms.
                    "market_open", "trading_enabled",
-                   "enabled", "feed_connected"):
+                   "enabled", "feed_connected",
+                   "permitted", "authorized"):
             if _false_claim(value):
                 return key
         elif key in ("market_status", "state", "status",
@@ -1931,10 +2147,17 @@ def _feed_dissent_fields(fields, symbol, depth=0):
                      # Order12b feed synonyms.
                      "is_stale", "halted", "paused",
                      "disconnected", "offline",
-                     "real_money", "live_account"):
+                     "real_money", "live_account",
+                     # Order13b feed veto synonyms.
+                     "vetoed", "blacklisted", "banned",
+                     "suspended", "quarantined",
+                     "kill_switch", "emergency_stop",
+                     "circuit_breaker", "risk_halt"):
             if _true_claim(value):
                 return key
-        elif key in ("environment", "env", "account_type") \
+        elif key in ("environment", "env", "account_type",
+                     "provenance", "broker_env") \
+                and not isinstance(value, dict) \
                 and _live_text_claim(value):
             return key
         elif key in ("nested", "detail", "details",
@@ -1964,7 +2187,9 @@ def _tick_dissent(tick, symbol):
             if type(key) is str else None
         fields[canon or key] = value
     for key in ("stale", "closed", "is_stale",
-                "disconnected", "offline", "halted"):
+                "disconnected", "offline", "halted",
+                "vetoed", "kill_switch", "blacklisted",
+                "suspended"):
         if _true_claim(fields.get(key)):
             return key
     for key in ("connected", "is_connected",
@@ -2038,7 +2263,13 @@ _HALT_CLAIM_FIELDS = (
     "halted", "is_halted", "trading_halted",
     "do_not_trade", "no_trade", "kill_switch",
     "kill_switch_on", "killswitch", "paused",
-    "is_paused", "trading_paused", "stopped", "blocked")
+    "is_paused", "trading_paused", "stopped", "blocked",
+    # Order13b veto synonyms beside proven demo fields.
+    "vetoed", "blacklisted", "banned", "suspended",
+    "quarantined", "emergency_stop", "circuit_breaker",
+    "risk_halt", "disqualified", "unqualified",
+    "ineligible", "not_eligible", "stand_down", "frozen",
+    "rate_limited")
 _CCY_CLAIM_FIELDS = ("currencies", "ccy", "account_ccy",
                      "base_currency")
 _PHRASE_EXEMPT = ("name", "server", "company", "symbol",
@@ -2088,6 +2319,9 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                 "result", "payload", "state", "info",
                 "context", "note", "message", "warning",
                 "environment", "env", "account_type",
+                "provenance", "broker_env", "can_trade",
+                "permitted", "authorized", "authorised",
+                "cleared", "sanctioned", "demo_account",
                 "__duplicate_json__")) or key
         if key == "__duplicate_json__":
             return True
@@ -2113,8 +2347,16 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                 == "usd"):
             return True
         if key in ("is_demo", "demo", "paper", "is_paper",
-                   "simulated", "practice", "sandbox") \
+                   "simulated", "practice", "sandbox",
+                   # Order13b eligibility synonyms.
+                   "can_trade", "permitted", "authorized",
+                   "authorised", "cleared", "sanctioned",
+                   "demo_account") \
                 and value is False:
+            return True
+        if key in ("provenance", "broker_env") \
+                and not isinstance(value, dict) \
+                and _live_text_claim(value):
             return True
         if key in ("live", "is_live", "real", "is_real",
                    "funded", "is_funded", "production",
@@ -2192,7 +2434,8 @@ def _acct_plain_dissent(fields) -> bool:
                 "margin_level", "account", "data", "result",
                 "state", "details", "payload", "wrapper",
                 "meta", "detail", "note", "message",
-                "warning", "__duplicate_json__")) or key
+                "warning", "provenance",
+                "__duplicate_json__")) or key
         if key == "__duplicate_json__":
             return True
         if key in ("note", "message", "warning"):
@@ -2204,7 +2447,13 @@ def _acct_plain_dissent(fields) -> bool:
         if key in ("environment", "env", "account_env",
                    "broker_env", "account_kind", "kind",
                    "type", "classification",
-                   "account_type"):
+                   "account_type", "provenance"):
+            if key == "provenance" \
+                    and isinstance(value, dict):
+                if _acct_plain_dissent(
+                        dict(dict.items(value))):
+                    return True
+                continue
             scalars = _claim_scalars(value)
             if not all(
                     (isinstance(v, str)
@@ -2367,6 +2616,23 @@ def _redact_secret_dress(text: str) -> str:
         r"(?i)([?&](?:sig|signature|key|auth|token|secret|"
         r"password|api[_-]?key)=)[^&\s]+",
         r"\1<redacted>", text)
+    # Order13b secret dress: URL userinfo password,
+    # "pass word=", card= long digits and a token phrase
+    # tail leaked whole beside the refusal.
+    text = re.sub(
+        r"(://[^:/\s@]+:)[^@\s]+(@)",
+        r"\1<redacted>\2", text)
+    text = re.sub(
+        r"(?i)\bpass\s+word\s*[:=]\s*\S+",
+        "password=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(card(?:[_-]number)?|cc)\s*[:=]\s*"
+        r"[0-9][0-9 \-]{11,}[0-9]",
+        r"\1=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(token|secret)\s+"
+        r"(?:[a-z]{3,}\s+){2,}[a-z]{3,}\b",
+        r"\1 <redacted>", text)
     # Risk11b synonym/plural/compound/reversed/small-caps/
     # encoded labels: passwords:, seed phrase:, private
     # key:, credentials are, secret_key_value=, drowssap=
@@ -2471,16 +2737,23 @@ def _safe_refusal_text(value, cap: int = 300) -> str:
     text = re.sub(
         r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?:=\d{1,6})?\b",
         _protect, text)
-    text = _redact_text(text)
     # Exec13b honest-identifier overreach: 69/139 registry
     # names (qm_m15_daily) are digit+letter runs and the
     # final secret-run pass redacted them in refusal text.
     # Exact registry / honest counter names stay shielded
     # through that pass; generic identifiers do not.
+    # Order13b: fencing_token=3 was eaten by the shared
+    # redactor before the shield (only =12345 stood), so
+    # honest ids shield through both passes.
     _honest_ids = {spec.name for spec in PLAYBOOK_REGISTRY}
-    _honest_ids.update(("token_count", "fencing_token"))
+    _honest_ids.update((
+        "token_count", "fencing_token", "sweep_index",
+        "planned_targets", "session_label", "pin_bar",
+        "margin_level", "margin_free", "currency_digits",
+        "stop_loss"))
     _keep = {k: v for k, v in _protected.items()
              if v.split("=")[0] in _honest_ids}
+    text = _redact_text(text)
     for _key, _value in _protected.items():
         if _key not in _keep:
             text = text.replace(_key, _value)
@@ -34046,11 +34319,19 @@ class MT5Runner:
                 _eq = _bal = None
                 if _eq_raw is not _absent:
                     _eq = _layer_num(_eq_raw)
+                    # Order13b Decimal hair past the money
+                    # cap floated to the cap and placed.
+                    if isinstance(_eq_raw, (Decimal, Fraction)) \
+                            and not 0 < _eq_raw <= 10 ** 12:
+                        _eq = None
                     if _eq is None or not 0.0 < _eq <= 1e12:
                         _money_unknown.append("equity")
                         _eq = None
                 if _bal_raw is not _absent:
                     _bal = _layer_num(_bal_raw)
+                    if isinstance(_bal_raw, (Decimal, Fraction)) \
+                            and not 0 <= _bal_raw <= 10 ** 12:
+                        _bal = None
                     if _bal is None or not 0.0 <= _bal <= 1e12:
                         _money_unknown.append("balance")
                         _bal = None
@@ -34084,6 +34365,9 @@ class MT5Runner:
                 _free = None
                 if _free_raw is not _absent:
                     _free = _layer_num(_free_raw)
+                    if isinstance(_free_raw, (Decimal, Fraction)) \
+                            and not 0 <= _free_raw <= 10 ** 12:
+                        _free = None
                     if _free is None or _free < 0 \
                             or _free > 1e12:
                         _money_unknown.append("free_margin")
@@ -34093,6 +34377,10 @@ class MT5Runner:
                 if _margin_raw is not _absent \
                         and _margin_raw is not None:
                     _margin = _layer_num(_margin_raw)
+                    if isinstance(_margin_raw,
+                                  (Decimal, Fraction)) \
+                            and not 0 <= _margin_raw <= 10 ** 12:
+                        _margin = None
                     if _margin is None or _margin < 0 \
                             or _margin > 1e12:
                         _money_unknown.append("margin")
