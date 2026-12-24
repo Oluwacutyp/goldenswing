@@ -215,9 +215,15 @@ def _exact_str(v):
 
 
 def _dict(v):
-    if not isinstance(v, dict) or dict.__len__(v) > 10000:
-        return {}
-    return dict(dict.items(v))
+    if isinstance(v, dict):
+        if dict.__len__(v) > 10000:
+            return {}
+        return dict(dict.items(v))
+    # A mappingproxy is the mapping it views (judge13c).
+    from types import MappingProxyType
+    if isinstance(v, MappingProxyType) and len(v) <= 10000:
+        return dict(v)
+    return {}
 
 
 def _seq(v, cap):
@@ -235,11 +241,13 @@ def _seq(v, cap):
         if len(v) > cap:
             return None
         return list(set.__iter__(v))
-    if v is not None and hasattr(v, "__next__") \
+    if v is not None and not isinstance(
+            v, (str, bytes, bytearray, dict)) \
             and hasattr(v, "__iter__"):
-        # An honest generator is consumed, bounded
-        # (judge12c): dissent inside it must not hide,
-        # and an endless one mints nothing.
+        # An honest generator / deque / view / custom
+        # iterable is consumed, bounded (judge12c/13c):
+        # dissent inside it must not hide, and an endless
+        # one mints nothing.
         rows = []
         try:
             for item in v:
@@ -329,7 +337,8 @@ _SECRET_TEXT = re.compile(
     r"(?i)(?:[a-z0-9]+[_\-])?"
     r"(token|secret|password|passwd|pwd|credential|"
     r"passphrase|pass[_\- ]?phrase|passcode|"
-    r"pass[_\- ]?code|auth[_\- ]?code|seed[_\- ]?phrase|"
+    r"pass[_\- ]?code|pass[_\- ]?word|auth[_\- ]?code|"
+    r"seed[_\- ]?phrase|seed|cookie|session[_\- ]?id|"
     r"mnemonic|api[_\- ]?key|authorization|bearer|"
     r"private[_\- ]?key|access[_\- ]?key|"
     r"secret[_\- ]?key|session[_\- ]?cookie|"
@@ -339,8 +348,8 @@ _SECRET_TEXT = re.compile(
     # "otp is ...", "auth is ...", "the key is ..." and
     # "login code is ..." are secret clauses; the bare
     # honest names (pin_bar, token_count) are not.
-    r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
-    r"|\b(?:pin|otp|auth|key|code)\s+(?:is|was)\s+\S+"
+    r"(?:\s*[^A-Za-z0-9_\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+    r"|\b(?:pin|otp|auth|key|code|cookie|seed)\s+(?:is|was)\s+\S+"
     r"|\b(?:pin|otp)\s*[:=]\s*\S+"
     # battery74: the separator is required — an
     # underscore-joined identifier (the session
@@ -362,8 +371,44 @@ _SECRET_TEXT = re.compile(
 _HONEST_NAME = re.compile(
     r"(?i)(?:session(?:[_\-][a-z0-9]+)+|pin[_\-]bar"
     r"(?:[_\-][a-z0-9]+)*|token[_\-]count|fencing[_\-]token|"
-    r"sweep[_\-]index|planned[_\-]targets)"
-    r"(?:[ :=]+-?\d+(?:\.\d+)?)?")
+    r"sweep[_\-]index|planned[_\-]targets|"
+    r"margin(?:[_\-][a-z0-9]+)+|"
+    r"currency(?:[_\-][a-z0-9]+)+|"
+    r"stop[_\-]loss(?:[_\-][a-z0-9]+)*)"
+    r"(?:[ :=]+(?:-?\d+(?:\.\d+)?|[a-z]{3}))?")
+
+def _secret_hit(text: str) -> bool:
+    """Secret clause in any dress (judge13c): fullwidth /
+    combining-mark / spaced-letter spellings, and the
+    rot13 / reversed clause, are the clause they encode."""
+    import codecs
+    folded = unicodedata.normalize(
+        "NFKC", text).translate(_CONFUSABLES)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    spaced = re.sub(
+        r"(?:\b[a-zA-Z] )+[a-zA-Z]\b",
+        lambda m: m.group(0).replace(" ", ""), folded)
+    for candidate in (text, folded, spaced,
+                      codecs.encode(folded, "rot_13"),
+                      folded[::-1]):
+        if _SECRET_TEXT.search(candidate):
+            return True
+    # Spaced hex pairs are the bytes they spell.
+    for run in re.findall(
+            r"(?:\b[0-9A-Fa-f]{2}\b[ ]+){7,}"
+            r"\b[0-9A-Fa-f]{2}\b", text):
+        try:
+            plain = bytes(
+                int(part, 16)
+                for part in run.split()).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if _SECRET_TEXT.search(plain):
+            return True
+    return False
+
 
 def _secret_shaped(value) -> bool:
     text = _exact_str(value)
@@ -371,18 +416,28 @@ def _secret_shaped(value) -> bool:
         return False
     if _HONEST_NAME.fullmatch(text.strip()):
         return False
+    # An honest field assigned a non-numeric, non-code
+    # value is a secret channel in field dress (judge13c:
+    # margin_level=<value> rode the honest prefix).
+    if re.match(
+            r"(?i)(?:session[_\-]|pin[_\-]bar|"
+            r"token[_\-]count|fencing[_\-]token|"
+            r"sweep[_\-]index|planned[_\-]targets|"
+            r"margin[_\-]|currency[_\-]|stop[_\-]loss)"
+            r"[a-z0-9_\-]*\s*[:=]\s*\S+", text.strip()):
+        return True
     decoded = _decode_encoded(text).translate(_CONFUSABLES)
     decoded = "".join(
         ch for ch in decoded
         if unicodedata.category(ch) != "Cf")
     # Raw spelling too: quoted-printable decoding turns
     # "session=ab..." into a mangled word (judge11c).
-    if _SECRET_TEXT.search(text) or \
-            _SECRET_TEXT.search(decoded):
+    if _secret_hit(text) or _secret_hit(decoded):
         return True
     # A whole encoded secret clause is secret-shaped, at
     # any encoding depth (judge11c: compound/session/
-    # cookie/Basic dress and double-base64 rode through).
+    # cookie/Basic dress and double-base64 rode through;
+    # judge13c: base32 and hex dress likewise).
     frontier = [decoded]
     for _ in range(3):
         nxt = []
@@ -390,19 +445,38 @@ def _secret_shaped(value) -> bool:
             for token in re.findall(
                     r"[A-Za-z0-9+/=_\-]{8,}", chunk):
                 word = _encoded_word(token)
-                if word and _SECRET_TEXT.search(word):
+                if word and _secret_hit(word):
                     return True
+                plains = []
                 _pad = "=" * (-len(token.rstrip("=")) % 4)
                 try:
-                    plain = base64.b64decode(
+                    plains.append(base64.b64decode(
                         token.rstrip("=") + _pad,
-                        altchars=b"-_").decode("ascii")
+                        altchars=b"-_").decode("ascii"))
                 except (binascii.Error, ValueError,
                         UnicodeDecodeError):
-                    continue
-                if _SECRET_TEXT.search(plain):
-                    return True
-                nxt.append(plain)
+                    pass
+                if re.fullmatch(r"[A-Za-z2-7]+={0,6}", token):
+                    _b32 = token.upper().rstrip("=")
+                    try:
+                        plains.append(base64.b32decode(
+                            _b32 + "=" * (-len(_b32) % 8)
+                        ).decode("ascii"))
+                    except (binascii.Error, ValueError,
+                            UnicodeDecodeError):
+                        pass
+                if len(token) >= 16 and len(token) % 2 == 0 \
+                        and re.fullmatch(
+                            r"[0-9A-Fa-f]+", token):
+                    try:
+                        plains.append(bytes.fromhex(
+                            token).decode("ascii"))
+                    except (ValueError, UnicodeDecodeError):
+                        pass
+                for plain in plains:
+                    if _secret_hit(plain):
+                        return True
+                    nxt.append(plain)
         frontier = nxt
     return False
 
@@ -461,7 +535,7 @@ def _prob(v) -> float | None:
 
 
 _AFFIX_JUNK = frozenset({
-    "x", "xx", "xxx", "1", "2", "3", "a", "b", "copy",
+    "x", "xx", "xxx", "1", "2", "3", "a", "b", "p", "copy",
     "dup", "duplicate", "twin", "alt", "extra", "second",
     "other", "new", "old", "v2", "final", "rate", "rates",
     "prob", "probability", "pct", "percent", "value"})
@@ -523,6 +597,107 @@ def _outcome_word(v) -> str | None:
     }.get(word)
 
 
+def _decision_word_ext(v) -> str | None:
+    """Decision vocabulary beyond validation's own
+    (judge13c): proceed/approve/taken is a take,
+    reject/avoid/stand-down an abstain, in this layer's
+    counts and fold signatures."""
+    word = _decision_word(v)
+    if word is not None:
+        return word
+    canon = _affix_stripped(_canon_label(_unwrap_word(v)))
+    return {
+        "proceed": "take", "approve": "take",
+        "approved": "take", "yes": "take",
+        "taketrade": "take", "taken": "take",
+        "reject": "abstain", "avoid": "abstain",
+        "stayout": "abstain", "standdown": "abstain",
+        "abstained": "abstain",
+    }.get(canon)
+
+
+_HARD_GATE_PHRASES = (
+    ("insufficient", "funds"), ("insufficient", "margin"),
+    ("no", "margin"), ("margin", "insufficient"),
+    ("hard", "refusal"), ("refused", "hard"),
+    ("circuit", "breaker"), ("daily", "loss"),
+    ("loss", "limit"), ("exposure", "cap"),
+    ("exposure", "limit"), ("position", "limit"),
+    ("position", "cap"), ("spread", "too"),
+    ("wide", "spread"), ("spread", "excessive"),
+    ("risk", "refused"), ("risk", "veto"),
+    ("cost", "blocked"), ("not", "solvent"),
+    ("max", "drawdown"),
+)
+_HARD_GATE_WORDS = frozenset({
+    "friction", "insolvency", "insolvent", "drawdown",
+    "halt", "halted", "rejected", "declined", "veto",
+    "vetoed", "blocked", "refused", "denied",
+})
+
+
+def _gate_texts(value, _depth=0):
+    if _depth > 8:
+        return
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            yield bytes(value).decode("ascii")
+        except UnicodeDecodeError:
+            return
+        return
+    if isinstance(value, str):
+        yield str.__str__(value)
+        return
+    if isinstance(value, dict):
+        for key, item in _dict(value).items():
+            yield from _gate_texts(key, _depth + 1)
+            yield from _gate_texts(item, _depth + 1)
+        return
+    rows = _seq(value, 64)
+    if rows is not None:
+        for item in rows:
+            yield from _gate_texts(item, _depth + 1)
+
+
+def _hard_gate_dissent(record) -> bool:
+    """Hard-refusal dissent in plain/bytes/container
+    dress beside a fill (judge13c): the calibration
+    layer never counts it executed, whatever spelling
+    the gate code arrived in."""
+    record = _dict(record)
+    texts = []
+    for field in ("gate_reason_code", "gate_reason",
+                  "reason_code", "gate"):
+        if field in record:
+            texts.extend(_gate_texts(record.get(field)))
+    for text in texts:
+        tokens = [t for t in re.split(
+            r"[^a-z0-9]+", text.lower()) if t]
+        joined = "".join(tokens)
+        if any(word in joined for word in (
+                "gatefriction", "frictiongate",
+                "spreadgate")):
+            return True
+        for i, token in enumerate(tokens):
+            if i and tokens[i - 1] in ("not", "no", "never") \
+                    and token in ("blocked", "refused",
+                                  "denied", "halted"):
+                continue
+            if token in _HARD_GATE_WORDS:
+                return True
+        if any(tuple(tokens[i:i + 2]) in _HARD_GATE_PHRASES
+               for i in range(len(tokens) - 1)):
+            return True
+    return False
+
+
+def _gate_class_ext(shadow) -> str:
+    base = gate_class(shadow)
+    if base != "refused_hard" and _hard_gate_dissent(shadow):
+        return "refused_hard"
+    return base
+
+
 def _priors(v) -> dict | None:
     """A validated probability distribution over OUTCOMES, or
     None: {continuation: 5, reversal: -1, chop: NaN} and
@@ -542,10 +717,17 @@ def _priors(v) -> dict | None:
                    for k, val in v.items()}
     out = {}
     for name in OUTCOMES:
-        p = _prob(_by_outcome.get(name))
+        p = _fin(_by_outcome.get(name))
         if p is None:
             return None
         out[name] = p
+    # A percent distribution (42/38/20) is the same
+    # distribution in percent dress (judge13c).
+    if all(1.0 < p <= 100.0 for p in out.values()) \
+            and abs(sum(out.values()) - 100.0) <= 0.2:
+        out = {name: p / 100.0 for name, p in out.items()}
+    if any(not 0.0 <= p <= 1.0 for p in out.values()):
+        return None
     # 6dp-rounded priors sum to 1 within 2e-6; 1.009 served
     # as a distribution is forged (intel4c).  Journaled
     # scenario probs (4dp) stay inside 0.002.
@@ -611,12 +793,14 @@ def rel_direction(regime_direction, direction) -> str:
                 "up", "upward", "upwards", "bullish", "long",
                 "rising", "uptrend", "higher", "north",
                 "buy", "buying", "bull", "ascending",
-                "climbing", "rallying")},
+                "climbing", "rallying", "green", "riskon",
+                "positive")},
             **{w: -1 for w in (
                 "down", "downward", "downwards", "bearish",
                 "short", "falling", "downtrend", "lower",
                 "south", "sell", "selling", "bear",
-                "descending", "dropping", "tanked")}}.get(_w)
+                "descending", "dropping", "tanked", "red",
+                "riskoff", "negative")}}.get(_w)
     _d = _fin(direction)
     sign = int(_d) if _d in (1.0, -1.0) else 0
     if word is None or sign not in (1, -1):
@@ -651,9 +835,14 @@ def cell_key(structure, rel_dir) -> str:
          "directionless": "range",
          "sidewaysmarket": "range",
          "choppymarket": "choppy",
+         "breakout": "trend", "expansion": "trend",
+         "expanding": "trend", "volatile": "choppy",
+         "quiet": "range", "calm": "range",
          "compressing": "compression",
-         "compressed": "compression",
+         "compressed": "compression", "squeeze": "compression",
+         "contracting": "compression",
          "reversing": "reversal", "reversed": "reversal",
+         "turning": "reversal",
          "reversals": "reversal"}.get(s, s)
     r = _affix_stripped(_canon_label(_unwrap_word(rel_dir)))
     r = {"withbias": "with_bias", "aligned": "with_bias",
@@ -816,18 +1005,32 @@ def _scenarios_of(judgment: dict) -> dict:
     else:
         raw = _seq(raw_scenarios, 64) or []
     for raw_scen in raw:
-        scen = _dict(raw_scen)
+        # Pair-row dress (judge13c): ["continuation", .42]
+        # is the scenario it declares.
+        pair_row = _seq(raw_scen, 4) \
+            if not isinstance(raw_scen, dict) else None
+        if pair_row is not None and len(pair_row) == 2:
+            scen = {"name": pair_row[0], "p": pair_row[1]}
+        else:
+            scen = _dict(raw_scen)
         # Respelled name/p voices are duplicates (judge8b).
         _ckeys = [_canon_label(k) for k in scen]
         if len(_ckeys) != len(set(_ckeys)):
             return {}
-        name = _unwrap_word(scen.get("name"))
+        _by_canon = {_canon_label(k): v
+                     for k, v in scen.items()}
+        name = _unwrap_word(
+            _by_canon.get("name", _by_canon.get("label")))
         if name is not None and _outcome_word(name) in OUTCOMES:
             name = _outcome_word(name)
             if name in seen:
                 return {}
             seen.add(name)
-            p_leaves = _leaf_values(scen.get("p"))
+            _p_raw = next(
+                (_by_canon[k] for k in
+                 ("p", "probability", "prob", "value")
+                 if k in _by_canon), None)
+            p_leaves = _leaf_values(_p_raw)
             p = _prob(p_leaves[0]) if len(p_leaves) == 1 \
                 else None
             if p is not None:
@@ -961,7 +1164,7 @@ def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
                    _fin(pair.get("realized_r")),
                    _canon_label(pair.get("structure")),
                    _canon_label(pair.get("rel_dir")),
-                   _decision_word(
+                   _decision_word_ext(
                        pair.get("judgment_decision")),
                    _canon_label(pair.get("gate")),
                    _fin(pair.get("confidence")),
@@ -1073,15 +1276,18 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
         "n_unclassed": len(pairs) - len(classed),
         "verdict_take": sum(
             1 for p in pairs
-            if _decision_word(p.get("judgment_decision"))
+            if _decision_word_ext(p.get("judgment_decision"))
             == "take"),
         "verdict_abstain": sum(
             1 for p in pairs
-            if _decision_word(p.get("judgment_decision"))
+            if _decision_word_ext(p.get("judgment_decision"))
             == "abstain"),
         "gate_executed": sum(
             1 for p in pairs
-            if _exact_str(p.get("gate")) == "executed"),
+            if _affix_stripped(_canon_label(
+                _unwrap_word(p.get("gate"))))
+            in ("executed", "filled")
+            and not _hard_gate_dissent(p)),
         "shadow_only": sum(
             1 for p in pairs if p.get("shadow_only") is True),
         "excluded_degenerate_r": sum(
@@ -1650,44 +1856,56 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
         realized = None
     _dir = _fin(recon.get("direction"))
     direction = int(_dir) if _dir in (1.0, -1.0) else None
-    structure = _word(market.get("structure"), 128) or "unknown"
+    # Wrapped voices compact like the pair join reads
+    # them (judge13c): one identity, never an unknown
+    # cell beside the trend cell the join derived.
+    structure = _word(
+        _unwrap_word(market.get("structure")), 128) \
+        or "unknown"
     rel = rel_direction(market.get("regime_direction"), direction)
     scenarios = _scenarios_of(judgment)
-    _playbook = _word(shadow.get("playbook"))
-    if _secret_shaped(shadow.get("playbook")):
+    _playbook = _word(_unwrap_word(shadow.get("playbook")))
+    if _secret_shaped(_unwrap_word(shadow.get("playbook"))):
         _digest = hashlib.sha256(
             _playbook.encode("utf-8", "replace")
         ).hexdigest()[:8]
         _playbook = f"redacted-{_digest}"
     return {
-        "ts": _word(shadow.get("ts"), 64),
+        "ts": _word(_unwrap_word(shadow.get("ts")), 64),
         "playbook": _playbook,
-        "intended_tf": (_word(shadow.get("intended_tf"), 16)
+        "intended_tf": (_word(
+            _unwrap_word(shadow.get("intended_tf")), 16)
                         or None),
         "direction": direction,
         "structure": structure,
         "regime_direction": (
-            _word(market.get("regime_direction"), 32) or None),
-        "volatility": (_word(market.get("volatility"), 64)
+            _word(_unwrap_word(
+                market.get("regime_direction")), 32) or None),
+        "volatility": (_word(
+            _unwrap_word(market.get("volatility")), 64)
                        or None),
         "rel_dir": rel,
         "cell": cell_key(structure, rel),
-        "judgment_decision": _decision_word(
+        "judgment_decision": _decision_word_ext(
             judgment.get("decision")),
         "expected_r": _bounded_expected_r(judgment),
         "confidence": _prob(judgment.get("confidence")),
-        "gate": gate_class(shadow),
+        "gate": _gate_class_ext(shadow),
         "realized_r": realized,
         "r_excluded": r_excluded,
         "hit": (realized > 0 if realized is not None
                 else None),
         "outcome": classify_outcome(realized),
-        "mode": _word(judgment.get("mode"), 64) or None,
-        "authority": (_word(judgment.get("authority"), 64)
+        "mode": _word(
+            _unwrap_word(judgment.get("mode")), 64) or None,
+        "authority": (_word(
+            _unwrap_word(judgment.get("authority")), 64)
                       or None),
         "shadow_only": (
-            _exact_str(judgment.get("mode")) == "shadow"
-            or _exact_str(judgment.get("authority"))
+            _exact_str(_unwrap_word(judgment.get("mode")))
+            == "shadow"
+            or _exact_str(_unwrap_word(
+                judgment.get("authority")))
             == "shadow_declared"),
         "situation_id": _sit_id(shadow.get("situation_id")),
         "scenarios": scenarios,
@@ -1851,10 +2069,22 @@ def _fold(state: dict, records: list[dict]) -> None:
     _deduped_pairs = []
     for _p in state["pairs"]:
         _k = _fold_key(_p.get("ts"), _p.get("playbook"))
+        # The whole compact identity (judge13c): a copy
+        # contradicting only gate/decision/scenarios is
+        # still a contradiction, never first-voice.
         _sig = (_outcome_word(_p.get("outcome")),
                 _fin(_p.get("realized_r")),
                 _canon_label(_p.get("structure")),
-                _canon_label(_p.get("rel_dir")))
+                _canon_label(_p.get("rel_dir")),
+                _decision_word_ext(
+                    _p.get("judgment_decision")),
+                _canon_label(_p.get("gate")),
+                _fin(_p.get("confidence")),
+                _fin(_p.get("expected_r")),
+                tuple(sorted(
+                    (_canon_label(k), _fin(v))
+                    for k, v in _dict(
+                        _p.get("scenarios")).items())))
         if _k in _pair_sigs:
             if _pair_sigs[_k] != _sig:
                 _pair_ambiguous.add(_k)
@@ -1927,10 +2157,21 @@ def _fold(state: dict, records: list[dict]) -> None:
                 continue  # empty identity joins nothing
             key = _fold_key(row.get("ts"), row.get("playbook"))
             _judgment = _dict(row.get("judgment"))
-            _sig = (_decision_word(
+            _market = _dict(_judgment.get("market_state"))
+            # Structure/gate/scenario contradiction is a
+            # contradiction (judge13c): copies differing
+            # only there poison the candidate whole.
+            _sig = (_decision_word_ext(
                         _judgment.get("decision")),
                     _fin(_judgment.get("expected_r")),
-                    _fin(_judgment.get("confidence")))
+                    _fin(_judgment.get("confidence")),
+                    _canon_label(_unwrap_word(
+                        _market.get("structure"))),
+                    _canon_label(_unwrap_word(
+                        _market.get("regime_direction"))),
+                    _gate_class_ext(row),
+                    tuple(sorted(
+                        _scenarios_of(_judgment).items())))
             if key in _shadow_sigs \
                     and _shadow_sigs[key] != _sig:
                 _poison(key)
@@ -2098,15 +2339,25 @@ def cycle(state: dict, records: list[dict], *, now=None,
             text = str.__str__(value)[:4096]
             return "<redacted>" if _secret_shaped(text) \
                 else text
+        if isinstance(value, (bytes, bytearray)):
+            try:
+                text = bytes(value).decode("ascii")[:4096]
+            except UnicodeDecodeError:
+                return "<redacted>"
+            return "<redacted>" if _secret_shaped(text) \
+                else text
         if isinstance(value, dict):
             return {
                 "<redacted>" if isinstance(k, str)
                 and _secret_shaped(k) else k:
                 _redact_deep(v, _depth + 1)
                 for k, v in dict.items(value)}
-        if isinstance(value, (list, tuple)):
+        rows = _seq(value, 10000)
+        if rows is not None:
+            # Tuple/set/deque dress redacts like a list
+            # (judge13c): the container is not a channel.
             return [_redact_deep(v, _depth + 1)
-                    for v in _seq(value, 10000) or []]
+                    for v in rows]
         return value
 
     if isinstance(bar, str):

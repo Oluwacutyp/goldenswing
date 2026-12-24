@@ -358,6 +358,14 @@ def _epoch(v) -> float | None:
 
 
 def _direction(v) -> int:
+    if isinstance(v, (list, tuple, set, frozenset)):
+        # Container voices (judge13b): both signs stated
+        # is no direction; one voice is that direction.
+        dirs = {_direction(x) for x in _values_of(v)}
+        dirs.discard(0)
+        return dirs.pop() if len(dirs) == 1 else 0
+    if isinstance(v, (bytes, bytearray)):
+        v = _dressed_text(v)
     if isinstance(v, dict):
         # Nested dress (judge12b): {"value": 1}.
         v = _dict(v)
@@ -372,7 +380,8 @@ def _direction(v) -> int:
     if isinstance(v, str) and str.__str__(v).strip() in (
             "-1", "-1.0"):
         return -1
-    word = _vocab(v) if isinstance(v, str) else ""
+    word = _vocab(_dressed_text(v)) \
+        if isinstance(v, str) else ""
     if word in ("long", "longs", "bullish", "bull", "up",
                 "upward", "rising", "north", "1",
                 # Plain-English dress (judge12b).
@@ -510,6 +519,202 @@ def _decode_encoded(text: str) -> str:
     return text
 
 
+
+# ------------------------------------------- dressed dissent (judge13b)
+#: Dressed / encoded / container / descriptor / callback
+#: dissent beside an exact claim is ambiguous evidence,
+#: never the first voice alone: a regime2 "down/trend", a
+#: bytes/hex/base32/rot13/spaced spelling, a container
+#: holding both voices, or a callable/descriptor standing
+#: where stored evidence belongs funded the claim it
+#: contradicted.  Callbacks/descriptors are never invoked
+#: to read them -- their presence beside a claim poisons
+#: that input.  Dressed spellings of a known word are the
+#: word a reader decodes.
+_DRESSED_KNOWN = {
+    "down", "up", "trend", "clean_trend", "range",
+    "reversal", "breakout", "compression", "divergence",
+    "confirmation", "defensive", "riskoff", "bearish",
+    "bullish", "long", "short", "abstain", "take",
+    "seed", "phrase", "password", "secret", "token",
+    "competing", "invalidated", "accumulation",
+    "distribution", "manipulation", "exhausted"}
+
+
+def _callbackish(v) -> bool:
+    """A callable/descriptor/non-plain object where stored
+    evidence belongs (judge13b): never invoked."""
+    if v is None or isinstance(
+            v, (str, bytes, bytearray, bool, int, float,
+                dict, list, tuple, set, frozenset)):
+        return False
+    from decimal import Decimal
+    from fractions import Fraction
+    return not isinstance(v, (Decimal, Fraction))
+
+
+def _spaced_collapse(text: str) -> str:
+    """Single-letter runs are the word they spell:
+    "d o w n/trend" and "s e e d  p h r a s e" (judge13b)."""
+    out = []
+    run = []
+
+    def flush():
+        if run:
+            out.append("".join(run))
+            run.clear()
+
+    for tok in re.split(r"(\s+)", text):
+        if len(tok) == 1 and tok.isalpha():
+            run.append(tok)
+        elif tok.isspace() and len(tok) == 1 and run:
+            continue
+        else:
+            flush()
+            out.append(tok)
+    flush()
+    return "".join(out)
+
+
+def _dressed_candidates(text: str) -> list:
+    """Decodings of a dressed spelling (judge13b): hex /
+    base32 / base64 whole tokens, rot13, reversed, and
+    spaced-letter collapse.  Bounded, plain text only."""
+    import base64 as _b64
+    import codecs as _codecs
+    out = []
+    stripped = text.strip()
+    if re.fullmatch(r"(?:[0-9A-Fa-f]{2}){2,}", stripped):
+        try:
+            out.append(bytes.fromhex(stripped).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", stripped) \
+            and len(stripped) >= 8:
+        _pad = "=" * (-len(stripped) % 8)
+        try:
+            out.append(_b64.b32decode(
+                stripped + _pad).decode("ascii"))
+        except Exception:  # noqa: BLE001, S110 - not base32
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", stripped) \
+            and len(stripped) >= 4:
+        try:
+            _raw = _b64.b64decode(
+                stripped.rstrip("=")
+                + "=" * (-len(stripped.rstrip("=")) % 4),
+                altchars=b"-_")
+            if _b64.b64encode(_raw).decode().rstrip("=") \
+                    == stripped.rstrip("=").replace(
+                        "-", "+").replace("_", "/"):
+                out.append(_raw.decode("ascii"))
+        except Exception:  # noqa: BLE001, S110 - not base64
+            pass
+    out.append(_codecs.encode(text, "rot13"))
+    out.append(text[::-1])
+    out.append(_spaced_collapse(text))
+    return [c for c in out
+            if c and c != text
+            and all(32 <= ord(ch) < 127 or ch in "\n\t"
+                    for ch in c)]
+
+
+def _dressed_text(v):
+    """The plain text a dressed value states, or None:
+    bytes decode, and an encoded/rot13/reversed/spaced
+    spelling decoding to known vocabulary is that text
+    (judge13b).  Unknown dress stays itself."""
+    if isinstance(v, (bytes, bytearray)):
+        try:
+            return bytes(v).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(v, str):
+        return None
+    text = str.__str__(v)
+    words = set(re.findall(r"[a-z_]+", text.lower()))
+    if words & _DRESSED_KNOWN:
+        return _spaced_collapse(text) \
+            if _spaced_collapse(text) != text else text
+    for cand in _dressed_candidates(text):
+        cand_words = set(
+            re.findall(r"[a-z_]+", cand.lower()))
+        if cand_words & _DRESSED_KNOWN:
+            return cand
+    return text
+
+
+def _values_of(v, _depth=0) -> list:
+    """Flattened voices of a container value (judge13b):
+    a list/tuple/set holding both voices states both."""
+    if _depth > 8:
+        return [v]
+    if isinstance(v, (list, tuple, set, frozenset)):
+        rows = _seq(v, 1000) if not isinstance(
+            v, (set, frozenset)) else sorted(
+                (set.__iter__(v) if isinstance(v, set)
+                 else frozenset.__iter__(v)), key=repr)
+        out = []
+        for row in rows or []:
+            out.extend(_values_of(row, _depth + 1))
+        return out
+    return [v]
+
+
+def _canon_key(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "_",
+                  str.__str__(key).lower()).strip("_")
+
+
+def _twin_base(canon: str) -> str:
+    base = re.sub(r"_?\d+$", "", canon)
+    base = re.sub(r"_(callback|descriptor|fn|func)$", "",
+                  base)
+    if base.startswith("x") and len(base) > 1:
+        base = base[1:]
+    return base
+
+
+def _dressed_plain(v, _depth=0):
+    """Raw input with dressed bytes read as their text
+    (judge13b): _plain_state drops bytes to None, so a
+    bytes "down/trend" / b"BTCUSD" read absent and the
+    exact claim beside it funded alone."""
+    if _depth > 16:
+        return v
+    if isinstance(v, (bytes, bytearray)):
+        return _dressed_text(v)
+    if isinstance(v, dict):
+        return {k: _dressed_plain(val, _depth + 1)
+                for k, val in dict.items(v)}
+    if isinstance(v, (list, tuple)):
+        rows = _seq(v, 10000) or []
+        return [_dressed_plain(x, _depth + 1) for x in rows]
+    if isinstance(v, (set, frozenset)):
+        return [_dressed_plain(x, _depth + 1)
+                for x in _values_of(v)]
+    return v
+
+
+def _voice_key(v) -> str:
+    """Comparable identity of one evidence voice."""
+    if _callbackish(v):
+        return "<callback>"
+    dressed = _dressed_text(v)
+    if dressed is not None:
+        return _vocab(dressed)
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return "|".join(sorted(
+            _voice_key(x) for x in _values_of(v)))
+    if isinstance(v, dict):
+        return "|".join(sorted(
+            f"{_canon_key(k)}={_voice_key(val)}"
+            for k, val in dict.items(v)))
+    return repr(v)
+
+
 #: Secret-shaped text never journals (judge9a/10a): compound,
 #: camel, leet, homoglyph and encoded keys, quoted / "is"
 #: values, bearer/basic, known token formats, and base64/hex
@@ -621,6 +826,15 @@ def _blob_is_secret(token: str, _depth: int = 0) -> bool:
 
 
 def _redact_secrets(text: str) -> str:
+    # A dressed secret phrase (judge13b: rot13 / hex /
+    # base32 / reversed / spaced "seed phrase is ...")
+    # is the secret it decodes to: redact whole, the
+    # dressed value beside the keyword is the secret.
+    for _cand in _dressed_candidates(text):
+        _plain_cand = _decode_encoded(_cand).translate(
+            _CONFUSABLES)
+        if _SECRET_RE.search(_plain_cand):
+            return "[redacted]"
     text = _decode_encoded(text).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
@@ -864,18 +1078,36 @@ def _regime_text(label):
     if isinstance(label, dict):
         label = _dict(label)
         for key in ("label", "regime", "value", "name"):
-            if isinstance(label.get(key), str):
-                return label[key]
-        parts = [label.get(k) for k in (
+            dressed = _dressed_text(label.get(key))
+            if dressed is not None:
+                # A label beside a dissenting direction
+                # field is ambiguous (judge13b), never
+                # the label alone.
+                stated = _direction(label.get("direction"))
+                parsed = _parse_regime_label(dressed)
+                label_dir = {"up": 1, "down": -1}.get(
+                    parsed.get("direction") or "", 0)
+                if stated and label_dir \
+                        and stated != label_dir:
+                    return None
+                return dressed
+        parts = [_dressed_text(label.get(k)) for k in (
             "direction", "structure", "volatility",
             "phase", "session")]
-        parts = [p for p in parts if isinstance(p, str)]
+        parts = [p for p in parts if p]
         return "/".join(parts) if parts else None
-    if isinstance(label, (list, tuple)):
-        rows = _seq(label, 16) or []
-        parts = [p for p in rows if isinstance(p, str)]
+    if isinstance(label, (list, tuple, set, frozenset)):
+        rows = _values_of(label)
+        parts = [_dressed_text(r) for r in rows]
+        parts = [p for p in parts if p]
+        dirs = {_direction(p) for p in parts}
+        dirs.discard(0)
+        if len(dirs) > 1:
+            # Both directions in one container (judge13b)
+            # is ambiguous, never the first voice.
+            return None
         return "/".join(parts) if parts else None
-    return label if isinstance(label, str) else None
+    return _dressed_text(label)
 
 
 def _parse_regime_label(label) -> dict:
@@ -932,6 +1164,16 @@ def _parse_regime_label(label) -> dict:
         text = re.sub(
             r"(?i)(?<![A-Za-z])" + re.escape(_phrase)
             + r"(?![A-Za-z])", _canon, text)
+    # Spaced/dotted letter dress (judge13b):
+    # "d o w n/trend" / "d.o.w.n/trend" is the label.
+    text = _spaced_collapse(text)
+    text = re.sub(
+        r"(?<![A-Za-z])(?:[A-Za-z]\.){2,}[A-Za-z]"
+        r"(?![A-Za-z])",
+        lambda m: m.group(0).replace(".", ""), text)
+    dressed = _dressed_text(text)
+    if dressed is not None:
+        text = dressed
     parts = [p for p in re.split(r"[/|.\s]+", text) if p]
     for key, part in zip(out, parts):
         out[key] = _vocab(part) or None
@@ -1012,10 +1254,68 @@ def assess_market(*, context: dict | None,
        "qualified_long": n, "qualified_short": n}`` — the desk's
     own engines voting with their feet.  Absent inputs abstain.
     """
-    context = _plain_state(context)
+    # Dissent beside an exact claim poisons that input
+    # (judge13b): an affix/callback/descriptor twin, an
+    # explicit direction/structure field contradicting
+    # the regime label, or a callback standing where a
+    # count belongs is ambiguous evidence -- the exact
+    # claim must not fund alone.  Scanned raw, before
+    # _plain_state drops bytes/callbacks to absent.
+    _poison = set()
+    _flow_poison = False
+    _raw_ctx = dict(dict.items(context)) \
+        if isinstance(context, dict) else {}
+    _load = ("regime", "posture", "smt", "adr_state",
+             "adr_pct", "day_type")
+    for _key, _val in _raw_ctx.items():
+        _canon = _canon_key(_key)
+        _base = _twin_base(_canon)
+        if _canon in _load and _callbackish(_val):
+            _poison.add(_canon)
+        elif _base in _load and _canon != _base and (
+                _callbackish(_val) or _voice_key(_val)
+                != _voice_key(_raw_ctx.get(_base))):
+            _poison.add(_base)
+    _regime_dir_raw = {"up": 1, "down": -1}.get(
+        _parse_regime_label(
+            _regime_text(_raw_ctx.get("regime"))).get(
+                "direction") or "", 0)
+    for _field in ("direction", "bias"):
+        _stated = _direction(_raw_ctx.get(_field))
+        if _stated and _regime_dir_raw \
+                and _stated != _regime_dir_raw:
+            _poison.add("regime")
+    _parsed_raw = _parse_regime_label(
+        _regime_text(_raw_ctx.get("regime")))
+    for _field in ("structure", "phase", "volatility"):
+        _stated_word = _vocab(_dressed_text(
+            _raw_ctx.get(_field)))
+        if _stated_word and _parsed_raw.get(_field) \
+                and _stated_word != _parsed_raw[_field]:
+            _poison.add("regime")
+    _raw_flow = dict(dict.items(flow)) \
+        if isinstance(flow, dict) else {}
+    _flow_keys = ("evaluated_long", "evaluated_short",
+                  "qualified_long", "qualified_short")
+    for _key, _val in _raw_flow.items():
+        _canon = _canon_key(_key)
+        _base = _twin_base(_canon)
+        if (_canon in _flow_keys and _callbackish(_val)) \
+                or (_base in _flow_keys
+                    and _canon != _base
+                    and (_callbackish(_val)
+                         or _voice_key(_val)
+                         != _voice_key(
+                             _raw_flow.get(_base)))):
+            _flow_poison = True
+    context = _plain_state(_dressed_plain(context))
     context = context if isinstance(context, dict) else {}
-    flow = _plain_state(flow)
+    for _key in _poison:
+        context[_key] = None
+    flow = _plain_state(_dressed_plain(flow))
     flow = flow if isinstance(flow, dict) else {}
+    if _flow_poison:
+        flow = {}
     regime = _parse_regime_label(context.get("regime"))
     direction_word = regime.get("direction")
     regime_dir = {"up": 1, "down": -1}.get(direction_word or "")
@@ -1423,8 +1723,8 @@ def _invalidation_for(winner: str, win_dir: int) -> list[dict]:
 def _triggers_fired(thesis: dict, assessment: dict) -> list[str]:
     """Which of the thesis's invalidation triggers the new
     assessment's inputs satisfy."""
-    thesis = _plain_state(thesis)
-    assessment = _plain_state(assessment)
+    thesis = _plain_state(_dressed_plain(thesis))
+    assessment = _plain_state(_dressed_plain(assessment))
     if not isinstance(thesis, dict) or not isinstance(assessment, dict):
         return []
     inputs = assessment.get("inputs")
@@ -1500,8 +1800,17 @@ def _unwrap_candidate(cand: dict) -> dict:
     for wrap in ("candidate", "data", "record"):
         nested = cand.get(wrap)
         if isinstance(nested, dict) and nested:
-            cand = {**nested, **{
+            # Inner dissent beside the outer exact claim
+            # stays visible as a twin (judge13b): outer
+            # direction 1 over inner -1 seeded the plan.
+            merged = {**nested, **{
                 k: v for k, v in cand.items() if k != wrap}}
+            for key, value in nested.items():
+                if key in cand and key != wrap \
+                        and _voice_key(value) \
+                        != _voice_key(cand[key]):
+                    merged[str(key) + "2"] = value
+            cand = merged
     for wrap in ("geometry", "prices", "levels"):
         nested = cand.get(wrap)
         if isinstance(nested, dict) and nested:
@@ -1518,10 +1827,71 @@ def _candidate_geometry(cand) -> tuple | None:
     None: exact direction, positive bounded prices, stop on
     the loss side, every target ahead — a wrong-side or
     huge-int candidate never seeds a plan or a child."""
-    cand = _plain_state(cand)
+    # Callback/descriptor dissent beside the exact
+    # geometry (judge13b), scanned raw before
+    # _plain_state drops it to absent; never invoked.
+    if isinstance(cand, dict):
+        for _key, _val in dict.items(cand):
+            _canon = _canon_key(_key)
+            if _callbackish(_val) and _twin_base(_canon) in (
+                    "direction", "entry", "stop", "targets",
+                    "symbol", "decision", "verdict",
+                    "state", "currency", "margin_call",
+                    "stop_loss", "planned_targets"):
+                return None
+    cand = _plain_state(_dressed_plain(cand))
     if not isinstance(cand, dict):
         return None
     cand = _unwrap_candidate(cand)
+    # Honest alias fields are the geometry they name
+    # (judge13b): stop_loss / planned_targets /
+    # take_profit / entry_price seed when alone and
+    # dissent when they contradict the exact field.
+    for _alias, _main in (("stop_loss", "stop"),
+                          ("entry_price", "entry"),
+                          ("planned_targets", "targets")):
+        if _alias in cand:
+            if _main in cand and _voice_key(
+                    cand[_alias]) != _voice_key(cand[_main]):
+                return None
+            cand.setdefault(_main, cand[_alias])
+    if "take_profit" in cand:
+        _tp = _price(cand.get("take_profit"))
+        _stated = cand.get("targets")
+        if _tp is None:
+            return None
+        if _stated is not None and _tp not in [
+                _price(x) for x in _values_of(_stated)]:
+            return None
+        cand.setdefault("targets", [_tp])
+    # Dissent fields beside exact geometry (judge13b):
+    # an abstain verdict, a dead state, a foreign
+    # currency, or a margin call never seeds a plan.
+    for _key in ("decision", "verdict"):
+        for _voice in _values_of(cand.get(_key)):
+            if _vocab(_dressed_text(_voice)) in (
+                    "abstain", "pass", "skip", "wait",
+                    "flat", "reject", "rejected", "vetoed",
+                    "blocked", "no_trade", "stand_aside"):
+                return None
+    for _voice in _values_of(cand.get("state")):
+        if _vocab(_dressed_text(_voice)) in (
+                "invalidated", "closed", "expired",
+                "dead", "rejected", "cancelled",
+                "canceled"):
+            return None
+    for _key in ("currency", "currency_pair"):
+        _cur = cand.get(_key)
+        if _cur is not None and _vocab(
+                _dressed_text(_cur)).replace("_", "") \
+                not in ("usd", "xau", "gold", "xauusd",
+                        "xauusdm", "gc"):
+            return None
+    _mc = cand.get("margin_call")
+    if _mc is True or _mc == 1 or _vocab(
+            _dressed_text(_mc)) in (
+            "margin_call", "yes", "true", "called"):
+        return None
     # Affix twins (judge12b): direction2 / symbol2 /
     # entry2 dissenting beside the load-bearing key is
     # ambiguous evidence, never the first voice alone.
@@ -1548,7 +1918,8 @@ def _candidate_geometry(cand) -> tuple | None:
             _sym = next((_sym[k] for k in (
                 "name", "symbol", "value") if k in _sym),
                 None)
-        if _sym is not None and _vocab(_sym).replace(
+        if _sym is not None and _vocab(
+                _dressed_text(_sym)).replace(
                 "_", "") not in (
                 "xauusd", "xau", "gold", "gc", "xauusdm"):
             return None
@@ -1584,15 +1955,57 @@ def _candidate_geometry(cand) -> tuple | None:
     return entry, stop, targets
 
 
+def _assessment_dissent(a) -> bool:
+    """Dissent beside an exact assessment claim
+    (judge13b): a winner2/direction2 twin, an abstain
+    decision, a nested wrapper dissenting, or a
+    callback/descriptor twin is ambiguous evidence --
+    it never mints a thesis or seeds a plan."""
+    if not isinstance(a, dict):
+        return False
+    raw = dict(dict.items(a))
+    for key, val in raw.items():
+        canon = _canon_key(key)
+        base = _twin_base(canon)
+        if canon in ("winner", "direction") \
+                and _callbackish(val):
+            return True
+        if base in ("winner", "direction") \
+                and canon != base and (
+                    _callbackish(val)
+                    or _voice_key(val)
+                    != _voice_key(raw.get(base))):
+            return True
+        if canon in ("decision", "verdict"):
+            for voice in _values_of(val):
+                if _vocab(_dressed_text(voice)) in (
+                        "abstain", "pass", "skip", "wait",
+                        "flat", "rejected", "vetoed"):
+                    return True
+        if canon in ("data", "record") \
+                and isinstance(val, dict):
+            nested = dict(dict.items(val))
+            for field in ("winner", "direction",
+                          "decision"):
+                if field in nested and _voice_key(
+                        nested[field]) != _voice_key(
+                        raw.get(field)):
+                    return True
+    return False
+
+
 def build_plan(*, assessment: dict, candidate: dict | None,
                playbook: str = "") -> dict:
     """The actionable plan for a directional thesis.  Prices and
     method come from the freshest ALIGNED candidate when the desk
     has one; without one the plan is scenario-only and says so —
     levels are never invented."""
-    assessment = _plain_state(assessment)
+    _dissent = _assessment_dissent(assessment)
+    assessment = _plain_state(_dressed_plain(assessment))
     assessment = assessment if isinstance(assessment, dict) else {}
     winner = _vocab(assessment.get("winner")) or None
+    if _dissent:
+        winner = None
     direction = _direction(assessment.get("direction"))
     _expect = {"bullish": (1,), "bearish": (-1,),
                "range": (0,), "continuation": (1, -1, 0),
@@ -1617,10 +2030,10 @@ def build_plan(*, assessment: dict, candidate: dict | None,
         "playbook": "",
         "basis": "scenario only — no aligned candidate this cycle",
     }
-    cand = _plain_state(candidate)
+    cand = _plain_state(_dressed_plain(candidate))
     cand = _unwrap_candidate(cand) \
         if isinstance(cand, dict) else {}
-    geo = _candidate_geometry(cand)
+    geo = _candidate_geometry(candidate)
     if geo is not None and _direction(cand.get("direction")) \
             == direction and direction != 0:
         entry, stop, targets = geo
@@ -1686,6 +2099,8 @@ def _valid_assessment(a) -> bool:
     match the stated winner, invalidation/inputs shaped.
     assess_market's own output (4dp-rounded) passes."""
     if not isinstance(a, dict):
+        return False
+    if _assessment_dissent(a):
         return False
     a = _dict(a)
     winner = _exact_str(a.get("winner"))

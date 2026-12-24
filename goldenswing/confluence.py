@@ -124,16 +124,17 @@ def _secret_shaped_text(value: str) -> bool:
             r"(?i)(?:[a-z0-9]+[_\-])?"
             r"(?:token|secret|password|passwd|pwd|"
             r"passphrase|pass[_\- ]?phrase|passcode|"
-            r"pass[_\- ]?code|auth[_\- ]?code|"
-            r"seed[_\- ]?phrase|mnemonic|"
+            r"pass[_\- ]?code|pass[_\- ]?word|"
+            r"auth[_\- ]?code|seed[_\- ]?phrase|seed|"
+            r"cookie|session[_\- ]?id|mnemonic|"
             r"api[_\- ]?key|authorization|bearer|"
             r"credential|private[_\- ]?key|"
             r"access[_\- ]?key|secret[_\- ]?key|"
             r"session[_\- ]?cookie|"
             r"terces|nekot|drowssap)"
             r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh|cookie|phrase|code))*s?"
-            r"(?:\s*[^A-Za-z0-9_\-\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
-            r"|\b(?:pin|otp|auth|key|code)\s+(?:is|was)\s+\S+"
+            r"(?:\s*[^A-Za-z0-9_\s]+\s*(?:is\b\s*[:=]?\s*)?|\s+(?:is\b\s*[:=]?\s*)?|[_\-]is[_\-])\S+"
+            r"|\b(?:pin|otp|auth|key|code|cookie|seed)\s+(?:is|was)\s+\S+"
             r"|\b(?:pin|otp)\s*[:=]\s*\S+"
             # battery74: separator required (see
             # judgment_validation) — session_* names
@@ -152,10 +153,20 @@ def _secret_shaped_text(value: str) -> bool:
             r"(?i)(?:session(?:[_\-][a-z0-9]+)+|"
             r"pin[_\-]bar(?:[_\-][a-z0-9]+)*|"
             r"token[_\-]count|fencing[_\-]token|"
-            r"sweep[_\-]index|planned[_\-]targets)"
-            r"(?:[ :=]+-?\d+(?:\.\d+)?)?",
+            r"sweep[_\-]index|planned[_\-]targets|"
+            r"margin(?:[_\-][a-z0-9]+)+|"
+            r"currency(?:[_\-][a-z0-9]+)+|"
+            r"stop[_\-]loss(?:[_\-][a-z0-9]+)*)"
+            r"(?:[ :=]+(?:-?\d+(?:\.\d+)?|[a-z]{3}))?",
             value.strip()):
         return False
+    if _re.match(
+            r"(?i)(?:session[_\-]|pin[_\-]bar|"
+            r"token[_\-]count|fencing[_\-]token|"
+            r"sweep[_\-]index|planned[_\-]targets|"
+            r"margin[_\-]|currency[_\-]|stop[_\-]loss)"
+            r"[a-z0-9_\-]*\s*[:=]\s*\S+", value.strip()):
+        return True
     text = value
     for _ in range(3):
         decoded = _html.unescape(text)
@@ -171,10 +182,38 @@ def _secret_shaped_text(value: str) -> bool:
         if decoded == text:
             break
         text = decoded
-    text = text.translate(_SMALL_CAPS)
-    text = "".join(ch for ch in text
-                   if _ud.category(ch) != "Cf")
-    if _SECRET_TEXT.search(text):
+    text = _ud.normalize("NFKC", text).translate(_SMALL_CAPS)
+    text = "".join(
+        ch for ch in text
+        if _ud.category(ch) not in ("Cf", "Mn", "Me"))
+
+    def _hit(candidate):
+        # Fullwidth/combining/spaced-letter and rot13 /
+        # reversed dress is the clause it encodes
+        # (judge13c).
+        import codecs as _codecs
+        spaced = _re.sub(
+            r"(?:\b[a-zA-Z] )+[a-zA-Z]\b",
+            lambda m: m.group(0).replace(" ", ""), candidate)
+        if any(_SECRET_TEXT.search(c) for c in (
+                candidate, spaced,
+                _codecs.encode(candidate, "rot_13"),
+                candidate[::-1])):
+            return True
+        for run in _re.findall(
+                r"(?:\b[0-9A-Fa-f]{2}\b[ ]+){7,}"
+                r"\b[0-9A-Fa-f]{2}\b", candidate):
+            try:
+                plain = bytes(
+                    int(part, 16)
+                    for part in run.split()).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if _SECRET_TEXT.search(plain):
+                return True
+        return False
+
+    if _hit(text) or _hit(value):
         return True
     frontier = [text]
     for _ in range(3):
@@ -182,17 +221,36 @@ def _secret_shaped_text(value: str) -> bool:
         for chunk in frontier:
             for token in _re.findall(
                     r"[A-Za-z0-9+/=_\-]{8,}", chunk):
+                plains = []
                 _pad = "=" * (-len(token.rstrip("=")) % 4)
                 try:
-                    plain = _b64.b64decode(
+                    plains.append(_b64.b64decode(
                         token.rstrip("=") + _pad,
-                        altchars=b"-_").decode("ascii")
+                        altchars=b"-_").decode("ascii"))
                 except (_binascii.Error, ValueError,
                         UnicodeDecodeError):
-                    continue
-                if _SECRET_TEXT.search(plain):
-                    return True
-                nxt.append(plain)
+                    pass
+                if _re.fullmatch(r"[A-Za-z2-7]+={0,6}", token):
+                    _b32 = token.upper().rstrip("=")
+                    try:
+                        plains.append(_b64.b32decode(
+                            _b32 + "=" * (-len(_b32) % 8)
+                        ).decode("ascii"))
+                    except (_binascii.Error, ValueError,
+                            UnicodeDecodeError):
+                        pass
+                if len(token) >= 16 and len(token) % 2 == 0 \
+                        and _re.fullmatch(
+                            r"[0-9A-Fa-f]+", token):
+                    try:
+                        plains.append(bytes.fromhex(
+                            token).decode("ascii"))
+                    except (ValueError, UnicodeDecodeError):
+                        pass
+                for plain in plains:
+                    if _hit(plain):
+                        return True
+                    nxt.append(plain)
         frontier = nxt
     return False
 
@@ -307,6 +365,8 @@ def _canon_level(value) -> str:
         "session_london": "london",
         "london_open": "london",
         "european": "london", "europe": "london",
+        "european_session": "london",
+        "overlap_session": "overlap",
         "newyork_session": "newyork",
         "new_york": "newyork", "ny": "newyork",
         "asia_session": "asia", "asian": "asia",
@@ -327,17 +387,25 @@ def _edge_word(value) -> str:
         "low": "low", "lows": "low", "lower": "low",
         "low_edge": "low", "low_edges": "low",
         "lower_edge": "low", "low_side": "low",
+        "support_edge": "low", "lower_boundary": "low",
+        "bottom_edge": "low", "low_boundary": "low",
         "bottom": "low", "high": "high",
         "highs": "high", "higher": "high",
         "high_edge": "high", "high_edges": "high",
         "higher_edge": "high", "high_side": "high",
+        "resistance_edge": "high",
+        "upper_boundary": "high", "top_edge": "high",
+        "high_boundary": "high",
         "top": "high"}).get(word, word)
 
 
 def _session_word(value) -> str:
     word = _canon_level(value)
     return _folded_map(
-        {"any": "any", "all": "any"}).get(word, word)
+        {"any": "any", "all": "any",
+         "any_session": "any", "all_sessions": "any",
+         "all_session": "any", "any_sessions": "any",
+         "every_session": "any"}).get(word, word)
 
 
 def _regime_word(value) -> str:
@@ -350,7 +418,9 @@ def _regime_word(value) -> str:
         "range_bound": "range", "choppy": "range",
         "sideways_market": "range",
         "consolidating": "range", "flat": "range",
-        "quiet": "range", "trending_market": "trend",
+        "quiet": "range", "volatile": "range",
+        "breakout": "trend", "expansion": "trend",
+        "trending_market": "trend",
         "breakout_trend": "breakout_trend",
         "breakout_trending": "breakout_trend",
         "both": "both", "all": "both",
@@ -366,9 +436,11 @@ def _stored_items(value, cap=100000):
         return list(tuple.__getitem__(value, slice(cap)))
     if isinstance(value, (set, frozenset)):
         return list(set.__iter__(value))[:cap]
-    if value is not None and hasattr(value, "__next__") \
+    if value is not None and not isinstance(
+            value, (str, bytes, bytearray, dict)) \
             and hasattr(value, "__iter__"):
-        # Honest generator consumed, bounded (judge12c).
+        # Honest generator/deque/view/custom iterable
+        # consumed, bounded (judge12c/13c).
         rows = []
         try:
             for item in value:
@@ -527,13 +599,33 @@ def _signal_bonuses(signal_index: int, direction: int, signal,
     fs = getattr(s, "features", None)
     total = 0.0
     notes: list[str] = []
+    # Every fact the bonus reads is snapshotted BEFORE
+    # the AOC callback (judge13c): rewriting divergence /
+    # active_fvgs / atr / close mid-call minted the very
+    # bonuses being judged.
+    _dv = _get(fs, "divergence") if fs is not None else None
+    _divs_before = _get(_dv, "divergences")
+    _stored_divs = (
+        list.__getitem__(_divs_before, slice(256))
+        if isinstance(_divs_before, list) else
+        list(tuple.__getitem__(_divs_before, slice(256)))
+        if isinstance(_divs_before, tuple) else [])
+    _fvgs_before = _get(s, "active_fvgs")
+    _stored_fvgs = (
+        list.__getitem__(_fvgs_before, slice(256))
+        if isinstance(_fvgs_before, list) else
+        list(tuple.__getitem__(_fvgs_before, slice(256)))
+        if isinstance(_fvgs_before, tuple) else [])
+    _atr_before = _finite(_get(s, "atr"))
+    _close_before = _finite(_get(s, "close"))
+    _entry_before = _finite(_get(signal, "entry_ref"))
+    _kind_before = _get(signal, "kind")
 
     if fs is not None:
         _factors_before = _stored_items(
             _get(signal, "factors"), 100000) or []
         try:
-            aoc = gating.aoc_gate(
-                s, fs, d, _get(signal, "kind"))
+            aoc = gating.aoc_gate(s, fs, d, _kind_before)
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001 - corrupt state
@@ -568,13 +660,6 @@ def _signal_bonuses(signal_index: int, direction: int, signal,
                 # items each re-added +bonus_aoc (judge6c
                 # score minting).
                 break
-        dv = _get(fs, "divergence")
-        _divs = _get(dv, "divergences")
-        _stored_divs = (
-            list.__getitem__(_divs, slice(256))
-            if isinstance(_divs, list) else
-            list(tuple.__getitem__(_divs, slice(256)))
-            if isinstance(_divs, tuple) else [])
         sound = [x for x in _stored_divs
                  if _sound_divergence(x, signal_index)]
         if sound:
@@ -585,18 +670,12 @@ def _signal_bonuses(signal_index: int, direction: int, signal,
             notes.append(f"+{bonus_div:g} divergence present "
                          f"({kinds}) — energy marker, direction ignored")
 
-    atr = _finite(_get(s, "atr"))
+    atr = _atr_before
     if atr is not None and atr > 0:
-        entry_ref = _finite(_get(signal, "entry_ref"))
+        entry_ref = _entry_before
         if entry_ref is None or entry_ref <= 0:
-            entry_ref = _finite(_get(s, "close"))
-        _fvgs = _get(s, "active_fvgs")
+            entry_ref = _close_before
         tol = _cfg(cfg, "magnet_tol_atr") * atr
-        _stored_fvgs = (
-            list.__getitem__(_fvgs, slice(256))
-            if isinstance(_fvgs, list) else
-            list(tuple.__getitem__(_fvgs, slice(256)))
-            if isinstance(_fvgs, tuple) else [])
         for g in _stored_fvgs:
             _mid = _finite(_get(g, "midpoint"))
             if entry_ref is not None and entry_ref > 0 \
@@ -824,22 +903,37 @@ def forecast_agreement(signal_index: int, direction: int, table,
     seen_horizons: set[int] = set()
     seen_tag_concat: set = set()
     seen_tag_tokens: set = set()
-    # Stored entries only, exact-int horizon keys: a lying
-    # dict's get() / a 24.0 respelled key minted horizons
-    # the table never held (judge7c).
-    stored = {k: v for k, v in list(dict.items(scores))
-              if type(k) is int}
-    # Duplicate horizon under an affix key (judge12c):
-    # "24h" beside 24 is a second voice for the horizon;
-    # that horizon votes nothing.
+    # Stored entries only.  A horizon in 1d/3d, 24h,
+    # Decimal or integral-float dress is the horizon it
+    # names (judge13c); two voices for one horizon void
+    # it (judge12c: "24h" beside 24 voted nothing).
     import re as _re_dup
-    for _k in list(dict.keys(scores)):
-        if type(_k) is str:
+
+    def _horizon_of(key):
+        if type(key) is int:
+            return key if key in _FORECAST_HORIZONS else None
+        value = _finite(key)
+        if value is not None and value == int(value) \
+                and int(value) in _FORECAST_HORIZONS:
+            return int(value)
+        if type(key) is str:
+            text = str.__str__(key).strip().lower()
             _m = _re_dup.fullmatch(
-                r"(?:h[_\-]?)?(24|72)(?:h|[_\-]x|_x)?",
-                str.__str__(_k).strip().lower())
+                r"(?:h[_\-]?)?(24|72)(?:h|[_\-]x)?", text)
             if _m:
-                stored.pop(int(_m.group(1)), None)
+                return int(_m.group(1))
+            _m = _re_dup.fullmatch(r"([13])d(?:[_\-]x)?", text)
+            if _m:
+                return 24 * int(_m.group(1))
+        return None
+
+    _voices: dict = {}
+    for _k, _v in list(dict.items(scores)):
+        _h = _horizon_of(_k)
+        if _h is not None:
+            _voices.setdefault(_h, []).append(_v)
+    stored = {h: rows[0] for h, rows in _voices.items()
+              if len(rows) == 1}
     # Snapshot every horizon's identity BEFORE any rank()
     # callback runs: the 1d rank() relabelled the 3d table's
     # tag mid-scan and one forecaster voted twice (judge9c).
@@ -850,6 +944,18 @@ def forecast_agreement(signal_index: int, direction: int, table,
             continue
         declared = _get(hs, "horizon")
         tag = _get(hs, "tag")
+        # Tag dress (judge13c): bytes / single-leaf
+        # container tag is the identity it carries.
+        if isinstance(tag, (bytes, bytearray)):
+            try:
+                tag = bytes(tag).decode("ascii")
+            except UnicodeDecodeError:
+                tag = None
+        elif tag is not None and not isinstance(
+                tag, (str, int)):
+            _tag_rows = _stored_items(tag, 8)
+            tag = _tag_rows[0] if _tag_rows is not None \
+                and len(_tag_rows) == 1 else object()
         # Greek / leet respellings are one forecaster
         # (judge10c: Cyrillic-only folding let it vote
         # twice); plural / reversed-compound / numeric
@@ -901,8 +1007,7 @@ def forecast_agreement(signal_index: int, direction: int, table,
         if id(hs) in seen_horizons:
             continue
         seen_horizons.add(id(hs))
-        if declared is not None and (
-                type(declared) is not int or declared != h):
+        if declared is not None and _horizon_of(declared) != h:
             continue  # a 1d table relabelled as 3d
         if tag_concat is not None:
             if tag_concat in seen_tag_concat \
@@ -1091,6 +1196,18 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
     from decimal import Decimal
     ahead = []
     for _t in targets:
+        # A wrapped target is the target it wraps
+        # (judge13c); a contradictory wrapper is corrupt.
+        for _ in range(4):
+            _rows = _stored_items(_t, 8) \
+                if not isinstance(_t, (str, bytes, dict)) \
+                else None
+            if _rows is None:
+                break
+            if len(_rows) != 1:
+                _t = None
+                break
+            _t = _rows[0]
         if isinstance(_t, Decimal):
             try:
                 _v = float(_t)
@@ -1118,9 +1235,15 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
         # Exact kind identity: substring matching let
         # "not_choch_fvg_fake" mint the 2R fallback
         # (judge7c).  The sleeve's kind is sleeve_choch_fvg.
+        # Kind identity in separator dress is the kind
+        # it names (judge13c: choch-fvg), never a
+        # substring claim.
         is_fvg = (type(playbook) is str
-                  and playbook == "fvg_midline") or kind in (
-            "choch_fvg", "sleeve_choch_fvg")
+                  and _canon_word(playbook)
+                  == _canon_word("fvg_midline")) \
+            or _canon_word(kind) in (
+                _canon_word("choch_fvg"),
+                _canon_word("sleeve_choch_fvg"))
         tp1_r = 2.0 if is_fvg else 1.5
         tp1_src = ("fvg-fixed-2R-fallback" if is_fvg
                    else "pine-tp1RR-default")
@@ -1227,16 +1350,33 @@ def _gate_result(result, what: str) -> tuple[bool, str]:
     if len(result) == 2 and type(result[0]) is bool \
             and type(result[1]) is str:
         reason = _clean_text(result[1], 500)
-        if result[0] and any(word in reason.lower()
-                             for word in (
-                                 "blocked", "refused",
-                                 "refusal", "veto", "denied",
-                                 "rejected", "cooldown",
-                                 "halted", "hard risk",
-                                 "friction")):
-            # A pass carrying a refusal word is a
-            # refusal (judge12c callback vocabulary).
-            return False, reason
+        if result[0]:
+            import re as _re_gate
+            _tokens = [tok for tok in _re_gate.split(
+                r"[^a-z0-9]+", reason.lower()) if tok]
+            _joined = " ".join(_tokens)
+            _phrases = (
+                "blocked", "refused", "refusal", "veto",
+                "denied", "rejected", "cooldown", "halted",
+                "hard risk", "friction", "not allowed",
+                "no trade", "stand aside", "skip",
+                "avoid", "insufficient margin",
+                "insufficient funds", "spread too",
+                "risk limit", "drawdown", "do not trade",
+                "no go", "nogo", "position limit",
+                "exposure limit", "hard refusal",
+                "circuit breaker")
+            # Negated honest reasons ("no cooldown",
+            # "risk approved") are not refusals.
+            _negated = _joined in (
+                "no cooldown", "not blocked", "no block")
+            if not _negated and any(
+                    phrase in _joined
+                    for phrase in _phrases):
+                # A pass carrying a refusal word is a
+                # refusal (judge12c/13c callback
+                # vocabulary).
+                return False, reason
         return result[0], reason
     return False, f"{what} returned an unreadable verdict"
 
@@ -1250,6 +1390,124 @@ def _call_gate(fn, what: str, *args) -> tuple[bool, str]:
         # SystemExit from a gate callback is a failed gate,
         # never an engine exit (judge9c).
         return False, f"{what} raised {type(exc).__name__}"
+
+
+def _facts_capture(signal, ctx, pb, signal_index):
+    """Scoring facts before a bonus callback (judge13c):
+    a callback rewriting the state session / hunting
+    ground / signal geometry mid-score minted the bonus
+    it was being judged for.  Stages run on captured
+    facts; a mutated stage earns nothing and the facts
+    are restored for the next stage."""
+    states = _get(ctx, "states")
+    stored_states = _stored_items(states, 1000000)
+    state = (stored_states[int(signal_index)]
+             if stored_states is not None
+             and _index_ok(signal_index, len(stored_states))
+             else None)
+    hg = _get(pb, "hunting_ground")
+    phase = _get(_get(state, "features"), "phase")
+    return {
+        "signal": signal, "ctx": ctx, "pb": pb,
+        "state": state, "hg": hg, "phase": phase,
+        "sig": tuple(_get(signal, f) for f in (
+            "direction", "index", "entry_ref",
+            "invalidation", "kind", "score")),
+        "targets": _stored_items(
+            _get(signal, "targets"), 1001),
+        "factors": _stored_items(
+            _get(signal, "factors"), 100000),
+        "state_fields": tuple(_get(state, f) for f in (
+            "session", "killzone", "vol_regime", "trend",
+            "daily_bias", "close", "atr", "features")),
+        "phase_value": _get(phase, "phase"),
+        "pb_fields": tuple(_get(pb, f) for f in (
+            "name", "session_scope", "regime_scope",
+            "hunting_ground")),
+        "excluded": _stored_items(_get(hg, "excluded")),
+        "bonuses": (dict(dict.items(_get(hg, "bonuses")))
+                    if isinstance(_get(hg, "bonuses"), dict)
+                    else _get(hg, "bonuses")),
+        "states": stored_states,
+        "forecast_table": _get(ctx, "forecast_table"),
+    }
+
+
+def _facts_mutated(cap) -> bool:
+    signal, ctx, pb = cap["signal"], cap["ctx"], cap["pb"]
+    state, hg, phase = cap["state"], cap["hg"], cap["phase"]
+    states_now = _stored_items(_get(ctx, "states"), 1000000)
+    bonuses_now = _get(hg, "bonuses")
+    bonuses_now = (dict(dict.items(bonuses_now))
+                   if isinstance(bonuses_now, dict)
+                   else bonuses_now)
+    return (
+        tuple(_get(signal, f) for f in (
+            "direction", "index", "entry_ref",
+            "invalidation", "kind", "score")) != cap["sig"]
+        or _stored_items(_get(signal, "targets"), 1001)
+        != cap["targets"]
+        or _stored_items(_get(signal, "factors"), 100000)
+        != cap["factors"]
+        or tuple(_get(state, f) for f in (
+            "session", "killzone", "vol_regime", "trend",
+            "daily_bias", "close", "atr", "features"))
+        != cap["state_fields"]
+        or _get(phase, "phase") != cap["phase_value"]
+        or tuple(_get(pb, f) for f in (
+            "name", "session_scope", "regime_scope",
+            "hunting_ground")) != cap["pb_fields"]
+        or _stored_items(_get(hg, "excluded"))
+        != cap["excluded"]
+        or bonuses_now != cap["bonuses"]
+        or (states_now is None) != (cap["states"] is None)
+        or (states_now is not None
+            and cap["states"] is not None
+            and (len(states_now) != len(cap["states"])
+                 or any(a is not b for a, b in zip(
+                     states_now, cap["states"]))))
+        or _get(ctx, "forecast_table")
+        is not cap["forecast_table"])
+
+
+def _facts_restore(cap) -> None:
+    signal, ctx, pb = cap["signal"], cap["ctx"], cap["pb"]
+    state, hg, phase = cap["state"], cap["hg"], cap["phase"]
+    for obj, fields, values in (
+            (signal, ("direction", "index", "entry_ref",
+                      "invalidation", "kind", "score"),
+             cap["sig"]),
+            (state, ("session", "killzone", "vol_regime",
+                     "trend", "daily_bias", "close", "atr",
+                     "features"), cap["state_fields"]),
+            (pb, ("name", "session_scope", "regime_scope",
+                  "hunting_ground"), cap["pb_fields"])):
+        if obj is None:
+            continue
+        for _field, value in zip(fields, values):
+            try:
+                setattr(obj, _field, value)
+            except BaseException:  # noqa: BLE001,S110
+                pass
+    for obj, _field, value in (
+            (signal, "targets", cap["targets"]),
+            (signal, "factors", cap["factors"]),
+            (hg, "excluded", cap["excluded"]),
+            (hg, "bonuses", cap["bonuses"])):
+        if obj is None or value is None:
+            continue
+        try:
+            setattr(obj, _field, value)
+        except BaseException:  # noqa: BLE001,S110
+            pass
+    try:
+        if phase is not None:
+            phase.phase = cap["phase_value"]
+        if cap["states"] is not None:
+            ctx.states = cap["states"]
+        ctx.forecast_table = cap["forecast_table"]
+    except BaseException:  # noqa: BLE001,S110
+        pass
 
 
 class ConfluenceEngine:
@@ -1311,14 +1569,26 @@ class ConfluenceEngine:
         base = base if base is not None \
             and abs(base) <= 1000.0 else 0.0
         cfg, cfg_values = self._cfg_snapshot()
+        cap = _facts_capture(sig, ctx, pb, sig_index)
+        pb_name = _get(pb, "name")
+        forecast_table = _get(ctx, "forecast_table")
+
+        def _stage(fn):
+            value, stage_notes = fn()
+            if _facts_mutated(cap):
+                _facts_restore(cap)
+                return 0.0, []
+            return value, stage_notes
+
         try:
-            bonus, notes = context_bonuses(cand, ctx, cfg)
-            mb, mnotes = map_bonuses(cand, pb, ctx)
-            tb, tnotes = trap_bonuses(
-                sig_index, sig_dir, _get(pb, "name"), ctx, cfg)
-            fb, fnotes = forecast_bonuses(
-                sig_index, sig_dir,
-                _get(ctx, "forecast_table"), cfg)
+            bonus, notes = _stage(
+                lambda: context_bonuses(cand, ctx, cfg))
+            mb, mnotes = _stage(
+                lambda: map_bonuses(cand, pb, ctx))
+            tb, tnotes = _stage(lambda: trap_bonuses(
+                sig_index, sig_dir, pb_name, ctx, cfg))
+            fb, fnotes = _stage(lambda: forecast_bonuses(
+                sig_index, sig_dir, forecast_table, cfg))
         finally:
             self._cfg_restore(cfg_values)
         total = base + bonus + mb + tb + fb
@@ -1758,16 +2028,27 @@ class ConfluenceEngine:
         # forecast rank() rewriting signal.score minted it).
         base = _finite(_get(signal, "score"))
         cfg, cfg_values = self._cfg_snapshot()
+        cap = _facts_capture(signal, ctx, pb, idx)
+        pb_name = _get(pb, "name")
+        forecast_table = _get(ctx, "forecast_table")
+
+        def _stage(fn):
+            value, stage_notes = fn()
+            if _facts_mutated(cap):
+                _facts_restore(cap)
+                return 0.0, []
+            return value, stage_notes
+
         try:
-            bonus, notes = _signal_bonuses(
-                idx, direction, signal, ctx, cfg)
-            mb, mnotes = self._map_bonuses_signal(pb, signal, ctx)
-            tb, tnotes = trap_bonuses(idx, direction,
-                                      _get(pb, "name"),
-                                      ctx, cfg)
-            fb, fnotes = forecast_bonuses(
-                idx, direction, _get(ctx, "forecast_table"),
-                cfg)
+            bonus, notes = _stage(lambda: _signal_bonuses(
+                idx, direction, signal, ctx, cfg))
+            mb, mnotes = _stage(
+                lambda: self._map_bonuses_signal(
+                    pb, signal, ctx))
+            tb, tnotes = _stage(lambda: trap_bonuses(
+                idx, direction, pb_name, ctx, cfg))
+            fb, fnotes = _stage(lambda: forecast_bonuses(
+                idx, direction, forecast_table, cfg))
         finally:
             self._cfg_restore(cfg_values)
         if isinstance(hierarchy_verdict, dict):

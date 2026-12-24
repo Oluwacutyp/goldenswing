@@ -146,6 +146,239 @@ def _target(value):
     return target if target is not None and target > 0 else None
 
 
+# ---- judgment-category dress (judge13c) ----
+# The wrong-judgment / weak-setup / bar-miss categories
+# hear dressed voices: a judgment in affix/plain/container/
+# Decimal dress is the judgment it declares, never skipped
+# into agreement.  Helpers are judgment-local; the other
+# categories keep their exact reads.
+
+_J_SECRET_RE = re.compile(
+    r"(?i)\b(?:token|secret|password|passwd|pwd|credential|"
+    r"passphrase|pass[_\- ]?phrase|passcode|pass[_\- ]?code|"
+    r"pass[_\- ]?word|auth[_\- ]?code|seed[_\- ]?phrase|"
+    r"seed|cookie|session[_\- ]?id|mnemonic|api[_\- ]?key|"
+    r"authorization|bearer|private[_\- ]?key|"
+    r"access[_\- ]?key|secret[_\- ]?key|session[_\- ]?cookie)"
+    r"\s*(?:[:=\-]|\bis\b)?\s*\S+"
+    r"|\b(?:pin|otp|auth|key|code|cookie|seed)"
+    r"\s+(?:is|was)\s+\S+"
+    r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}")
+
+
+def _jclean(value) -> str:
+    """Judgment item text: secret clauses in plain or
+    encoded dress redact whole; honest fields render."""
+    if type(value) is not str:
+        return ""
+    text = str.__str__(value)
+    if re.fullmatch(
+            r"(?i)(?:session(?:[_\-][a-z0-9]+)+|"
+            r"pin[_\-]bar(?:[_\-][a-z0-9]+)*|"
+            r"token[_\-]count|fencing[_\-]token|"
+            r"sweep[_\-]index|planned[_\-]targets|"
+            r"margin(?:[_\-][a-z0-9]+)+|"
+            r"currency(?:[_\-][a-z0-9]+)+|"
+            r"stop[_\-]loss(?:[_\-][a-z0-9]+)*)"
+            r"(?:[ :=]+(?:-?\d+(?:\.\d+)?|[a-z]{3}))?",
+            text.strip()):
+        return " ".join(text.split())[:200]
+    import base64
+    import binascii
+    import codecs
+    folded = unicodedata.normalize("NFKC", text)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    spaced = re.sub(
+        r"(?:\b[a-zA-Z] )+[a-zA-Z]\b",
+        lambda m: m.group(0).replace(" ", ""), folded)
+    secret = any(_J_SECRET_RE.search(c) for c in (
+        text, folded, spaced,
+        codecs.encode(folded, "rot_13"), folded[::-1]))
+    if not secret:
+        for token in re.findall(r"[A-Za-z0-9+/=]{8,}", folded):
+            plains = []
+            _pad = "=" * (-len(token.rstrip("=")) % 4)
+            try:
+                plains.append(base64.b64decode(
+                    token.rstrip("=") + _pad).decode("ascii"))
+            except (binascii.Error, ValueError,
+                    UnicodeDecodeError):
+                pass
+            if re.fullmatch(r"[A-Za-z2-7]+={0,6}", token):
+                _b32 = token.upper().rstrip("=")
+                try:
+                    plains.append(base64.b32decode(
+                        _b32 + "=" * (-len(_b32) % 8)
+                    ).decode("ascii"))
+                except (binascii.Error, ValueError,
+                        UnicodeDecodeError):
+                    pass
+            if len(token) >= 16 and len(token) % 2 == 0 \
+                    and re.fullmatch(r"[0-9A-Fa-f]+", token):
+                try:
+                    plains.append(bytes.fromhex(
+                        token).decode("ascii"))
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            if any(_J_SECRET_RE.search(p) for p in plains):
+                secret = True
+                break
+    if secret:
+        return "<redacted>"
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+    return " ".join(text.split())[:200]
+
+
+def _jrows(value, cap=10000):
+    if isinstance(value, (list, tuple)):
+        return list(value)[:cap] if len(value) <= cap else None
+    if isinstance(value, (set, frozenset)):
+        return list(value) if len(value) <= cap else None
+    if value is not None and not isinstance(
+            value, (str, bytes, bytearray, dict)) \
+            and hasattr(value, "__iter__"):
+        rows = []
+        try:
+            for item in value:
+                rows.append(item)
+                if len(rows) > cap:
+                    return None
+        except Exception:  # noqa: BLE001 - junk evidence
+            return None
+        return rows
+    return None
+
+
+def _jdict(value):
+    from types import MappingProxyType
+    if isinstance(value, dict):
+        return dict(dict.items(value)) \
+            if dict.__len__(value) <= 10000 else {}
+    if isinstance(value, MappingProxyType) \
+            and len(value) <= 10000:
+        return dict(value)
+    return {}
+
+
+def _jget(row, name):
+    body = _jdict(row)
+    if name in body:
+        return body[name]
+    wanted = _norm_key(name)
+    for key, value in body.items():
+        if type(key) is str and _norm_key(key) == wanted:
+            return value
+    return None
+
+
+def _jword(value):
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("ascii")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(value, dict):
+        for key in ("value", "name", "code", "result",
+                    "decision", "type"):
+            if key in _jdict(value):
+                return _jword(_jdict(value)[key])
+        return None
+    rows = _jrows(value, 64)
+    if rows is not None:
+        words = {_jword(r) for r in rows}
+        words.discard(None)
+        return words.pop() if len(words) == 1 else None
+    return str.__str__(value) if type(value) is str else None
+
+
+def _jcanon(value) -> str:
+    word = _jword(value)
+    if word is None:
+        return ""
+    tokens = [t for t in re.split(
+        r"[^a-z0-9]+", word.lower()) if t]
+    junk = {"x", "xx", "1", "2", "copy", "dup", "twin",
+            "alt", "extra"}
+    while len(tokens) > 1 and tokens[0] in junk:
+        tokens.pop(0)
+    while len(tokens) > 1 and tokens[-1] in junk:
+        tokens.pop()
+    return "".join(tokens)
+
+
+def _jf(value):
+    from decimal import Decimal
+    from fractions import Fraction
+    if type(value) is Decimal:
+        if not value.is_finite():
+            return None
+        out = float(value)
+        return out if math.isfinite(out) else None
+    if type(value) is Fraction:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
+    return _f(value)
+
+
+def _jdirection(value):
+    canon = _jcanon(value)
+    if canon in ("long", "buy", "bullish", "bull", "up"):
+        return 1
+    if canon in ("short", "sell", "bearish", "bear", "down"):
+        return -1
+    number = _jf(value)
+    return int(number) if number in (1.0, -1.0) else None
+
+
+def _jtarget(value, direction=None, entry=None):
+    rows = _jrows(value, 1001)
+    if rows is None:
+        single = _jf(value)
+        return single if single is not None \
+            and single > 0 else None
+    targets = []
+    for row in rows:
+        nested = _jrows(row, 8)
+        if nested is not None and len(nested) == 1:
+            row = nested[0]
+        number = _jf(row)
+        if number is None or number <= 0:
+            return None
+        targets.append(number)
+    if not targets:
+        return None
+    if direction in (1, -1) and entry is not None:
+        ahead = [t for t in targets
+                 if (t - entry) * direction > 0]
+        if not ahead:
+            return None
+        return min(ahead, key=lambda t: abs(t - entry))
+    return targets[0]
+
+
+def _jbars_by_ts(bars):
+    rows = []
+    seen = set()
+    for b in bars:
+        ts = _ts(_jget(b, "ts"))
+        high, low = _jf(_jget(b, "high")), _jf(_jget(b, "low"))
+        if ts is None or high is None or low is None \
+                or high < low or low <= 0 or ts in seen:
+            continue
+        seen.add(ts)
+        rows.append((ts, high, low))
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
 def _bucket(decision: dict | None) -> str:
     """The terminal bucket a candidate's decision falls in."""
     dec = decision if _exact_dict(decision) else {}
@@ -250,19 +483,24 @@ def _missed(records):
     items = []
     for row in records:
         rtype = row.get("type")
-        if _exact_str(rtype, ("judgment_audit_event",)) \
-                and _exact_str(row.get("kind"),
-                               ("missed_opportunity",)):
-            if _direction(row.get("direction")) is None \
-                    or _f(row.get("move_atr")) is None \
-                    or not _exact_str(row.get("bar")):
+        if _jcanon(_jget(row, "type")) \
+                == "judgmentauditevent" \
+                and _jcanon(_jget(row, "kind")) \
+                == "missedopportunity":
+            if _jdirection(_jget(row, "direction")) is None \
+                    or _jf(_jget(row, "move_atr")) is None \
+                    or not _jword(_jget(row, "bar")):
                 continue
             items.append({"kind": "bar_miss",
-                          "bar": _clean(row.get("bar")),
-                          "direction": row.get("direction"),
-                          "move_atr": _f(row.get("move_atr")),
-                          "reason_code": _clean(
-                              row.get("reason_code") or "")})
+                          "bar": _jclean(
+                              _jword(_jget(row, "bar"))),
+                          "direction": _jdirection(
+                              _jget(row, "direction")),
+                          "move_atr": _jf(
+                              _jget(row, "move_atr")),
+                          "reason_code": _jclean(
+                              _jword(_jget(
+                                  row, "reason_code")) or "")})
             continue
         if not _exact_str(rtype, ("evaluation",)):
             continue
@@ -299,28 +537,39 @@ def _missed(records):
 def _wrong(records, bar_rows):
     items = []
     for row in records:
-        if not _exact_str(row.get("type"),
-                          ("judgment", "judgment_shadow")):
+        if _jcanon(_jget(row, "type")) not in (
+                "judgment", "judgmentshadow", "shadow"):
             continue
-        candidate = row.get("candidate")
-        judgment = row.get("judgment")
-        if not _exact_dict(candidate) or not _exact_dict(judgment):
+        candidate = _jget(row, "candidate")
+        judgment = _jget(row, "judgment")
+        if not _jdict(candidate) or not _jdict(judgment):
             continue
-        decision = judgment.get("decision")
-        if not _exact_str(decision, ("take", "abstain")):
+        decision = {
+            "take": "take", "buy": "take", "long": "take",
+            "enter": "take", "execute": "take",
+            "proceed": "take", "approve": "take",
+            "approved": "take", "taken": "take",
+            "abstain": "abstain", "skip": "abstain",
+            "pass": "abstain", "wait": "abstain",
+            "hold": "abstain", "decline": "abstain",
+            "reject": "abstain", "avoid": "abstain",
+            "standaside": "abstain",
+        }.get(_jcanon(_jget(judgment, "decision")))
+        if decision is None:
             continue
-        ts = _ts(row.get("ts"))
+        ts = _ts(_jget(row, "ts"))
         if ts is None:
             continue
-        direction = _direction(candidate.get("direction"))
-        entry = _f(candidate.get("entry"))
-        stop = _f(candidate.get("stop"))
-        targets = candidate.get("targets")
+        direction = _jdirection(_jget(candidate, "direction"))
+        entry = _jf(_jget(candidate, "entry"))
+        stop = _jf(_jget(candidate, "stop"))
+        target = _jtarget(
+            _jget(candidate, "targets"), direction, entry)
         if direction is None or entry is None \
-                or stop is None or _target(targets) is None:
+                or stop is None or target is None:
             continue
         outcome, _hit = _grade_from_bars(
-            bar_rows, ts, direction, entry, stop, targets)
+            bar_rows, ts, direction, entry, stop, [target])
         if outcome == "unresolved":
             continue
         wrong = (decision == "take" and outcome == "lost") \
@@ -333,42 +582,57 @@ def _wrong(records, bar_rows):
             if outcome == "lost":
                 realized = -1.0
             else:
-                realized = abs(_target(targets) - entry) / stop_dist
-        items.append({"ts": row.get("ts"),
-                      "playbook": _clean(row.get("playbook") or "?"),
-                      "decision": decision,
-                      "realized_r": realized,
-                      "expected_r": _f(judgment.get("expected_r"))})
+                realized = abs(target - entry) / stop_dist
+        items.append({
+            "ts": _jget(row, "ts"),
+            "playbook": _jclean(
+                _jword(_jget(row, "playbook"))) or "?",
+            "decision": decision,
+            "realized_r": realized,
+            "expected_r": _jf(_jget(judgment, "expected_r"))})
     return items
 
 
 def _weak(records):
     items = []
     for row in records:
-        if not _exact_str(row.get("type"),
-                          ("judgment", "judgment_shadow")):
+        if _jcanon(_jget(row, "type")) not in (
+                "judgment", "judgmentshadow", "shadow"):
             continue
-        if not _exact_str(row.get("gate_order_result"),
-                          ORDERED_RESULTS):
+        if _jcanon(_jget(row, "gate_order_result")) not in (
+                "filled", "placedpending", "layerfilled",
+                "layerpending", "executed", "fill"):
             continue
-        judgment = row.get("judgment")
-        structure = judgment.get("structure") \
-            if _exact_dict(judgment) else None
-        reads = structure.get("reads") if _exact_dict(structure) \
-            else None
-        if type(reads) is not list:
+        judgment = _jget(row, "judgment")
+        structure = _jget(judgment, "structure") \
+            if _jdict(judgment) else None
+        reads = _jget(structure, "reads") \
+            if _jdict(structure) else None
+        read_rows = _jrows(reads, 1000)
+        if read_rows is None:
             continue
-        known = {r["name"] for r in reads
-                 if _exact_dict(r)
-                 and _exact_str(r.get("name"), tuple(KNOWN_READS))
-                 and _direction(r.get("direction")) is not None}
+        known = set()
+        for read in read_rows:
+            if not _jdict(read):
+                continue
+            name = {
+                "displacement": "displacement",
+                "acceptance": "acceptance",
+                "followthrough": "follow_through",
+                "htfbias": "htf_bias",
+            }.get(_jcanon(_jget(read, "name")))
+            if name is not None and _jdirection(
+                    _jget(read, "direction")) is not None:
+                known.add(name)
         if len(known) > WEAK_MAX_KNOWN_READS:
             continue
-        items.append({"ts": row.get("ts"),
-                      "playbook": _clean(row.get("playbook") or "?"),
-                      "known_reads": len(known),
-                      "reads_present": sorted(known),
-                      "reads_missing": sorted(KNOWN_READS - known)})
+        items.append({
+            "ts": _jget(row, "ts"),
+            "playbook": _jclean(
+                _jword(_jget(row, "playbook"))) or "?",
+            "known_reads": len(known),
+            "reads_present": sorted(known),
+            "reads_missing": sorted(KNOWN_READS - known)})
     return items
 
 
@@ -586,6 +850,29 @@ def _compare(category: str, engine_items, independent_items,
                  and engine_found == len(independent_items)
                  and engine_found == sum(engine_counter.values())
                  and not unreproducible and not mismatched)
+    if category in ("wrong_judgments", "weak_setups"):
+        # Judgment item text never renders a secret
+        # clause (judge13c), engine side included; the
+        # comparison above ran on the raw identity.
+        def _redact(value, _depth=0):
+            if _depth > 8:
+                return None
+            if type(value) is str:
+                return _jclean(value)
+            if isinstance(value, dict):
+                return {
+                    _jclean(k) if type(k) is str else k:
+                    _redact(v, _depth + 1)
+                    for k, v in _jdict(value).items()}
+            rows = _jrows(value, 1000)
+            if rows is not None:
+                return [_redact(v, _depth + 1) for v in rows]
+            return value
+
+        unreproducible = _redact(unreproducible)
+        engine_items = _redact(engine_items)
+        independent_items = _redact(independent_items)
+        mismatched = _redact(mismatched)
     return {
         "engine_found": engine_found,
         "independent_found": len(independent_items),
@@ -622,7 +909,8 @@ def validate_labels(records, bars, audit_record, *, now=None):
         "premature_exits", "execution_failures"}
     independent = {
         "missed_opportunities": _missed(records),
-        "wrong_judgments": _wrong(records, bar_rows),
+        "wrong_judgments": _wrong(
+            records, _jbars_by_ts(bar_list)),
         "weak_setups": _weak(records),
         "premature_exits": _premature(records, bar_rows, now_ts),
         "execution_failures": _execution(records),
@@ -631,10 +919,20 @@ def validate_labels(records, bars, audit_record, *, now=None):
                     for r in records)
     evidence_ok = not junk_records and not junk_bars and cats_ok \
         and (now_ts is not None or not has_close)
+    # Judgment bars in Decimal dress are evidence for
+    # the wrong-judgment category (judge13c); other
+    # categories keep the exact bar read.
+    _judgment_junk_bars = len(bar_list) \
+        - len(_jbars_by_ts(bar_list))
     categories = {}
     for name, items in independent.items():
         engine_cat = engine_cats.get(name) if cats_ok else None
         valid = evidence_ok and _exact_dict(engine_cat)
+        if name == "wrong_judgments" and junk_bars \
+                and not _judgment_junk_bars \
+                and not junk_records and cats_ok \
+                and (now_ts is not None or not has_close):
+            valid = _exact_dict(engine_cat)
         engine_items = []
         found = None
         if valid:

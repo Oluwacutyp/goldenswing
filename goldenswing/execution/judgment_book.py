@@ -143,10 +143,158 @@ def _exact_str(value):
     return str.__str__(value) if isinstance(value, str) else None
 
 
+# ------------------------------------------- dressed dissent (judge13b)
+_DRESSED_KNOWN = {
+    "competing", "independent", "take", "abstain",
+    "ready", "trend", "range", "reversal", "long",
+    "short", "seed", "phrase", "password", "secret",
+    "token", "invalidated", "triggered", "intact",
+    "weakened", "conflicting", "aligned", "nested"}
+
+
+def _callbackish(v) -> bool:
+    """Callable/descriptor/non-plain where stored evidence
+    belongs (judge13b): never invoked."""
+    if v is None or isinstance(
+            v, (str, bytes, bytearray, bool, int, float,
+                dict, list, tuple, set, frozenset)):
+        return False
+    from decimal import Decimal
+    from fractions import Fraction
+    return not isinstance(v, (Decimal, Fraction))
+
+
+def _values_of(v, _depth=0) -> list:
+    """Flattened voices of a container (judge13b)."""
+    if _depth > 8:
+        return [v]
+    if isinstance(v, (list, tuple, set, frozenset)):
+        rows = _seq(v, 1000) or []
+        out = []
+        for row in rows:
+            out.extend(_values_of(row, _depth + 1))
+        return out
+    return [v]
+
+
+def _spaced_collapse(text: str) -> str:
+    out, run = [], []
+    for tok in re.split(r"(\s+)", text):
+        if len(tok) == 1 and tok.isalpha():
+            run.append(tok)
+        elif tok.isspace() and len(tok) == 1 and run:
+            continue
+        else:
+            if run:
+                out.append("".join(run))
+                run = []
+            out.append(tok)
+    if run:
+        out.append("".join(run))
+    return "".join(out)
+
+
+def _dressed_candidates(text: str) -> list:
+    import codecs as _codecs
+    out = []
+    stripped = text.strip()
+    if re.fullmatch(r"(?:[0-9A-Fa-f]{2}){2,}", stripped):
+        try:
+            out.append(bytes.fromhex(stripped).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", stripped) \
+            and len(stripped) >= 8:
+        try:
+            out.append(base64.b32decode(
+                stripped.rstrip("=")
+                + "=" * (-len(stripped.rstrip("=")) % 8)
+            ).decode("ascii"))
+        except Exception:  # noqa: BLE001, S110 - not base32
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", stripped) \
+            and len(stripped) >= 4:
+        try:
+            _raw = base64.b64decode(
+                stripped.rstrip("=")
+                + "=" * (-len(stripped.rstrip("=")) % 4),
+                altchars=b"-_")
+            if base64.b64encode(_raw).decode().rstrip("=") \
+                    == stripped.rstrip("=").replace(
+                        "-", "+").replace("_", "/"):
+                out.append(_raw.decode("ascii"))
+        except Exception:  # noqa: BLE001, S110 - not base64
+            pass
+    out.append(_codecs.encode(text, "rot13"))
+    out.append(text[::-1])
+    out.append(_spaced_collapse(text))
+    return [c for c in out if c and c != text
+            and all(32 <= ord(ch) < 127 or ch in "\n\t"
+                    for ch in c)]
+
+
+def _dressed_text(v):
+    """Plain text a dressed value states (judge13b)."""
+    if isinstance(v, (bytes, bytearray)):
+        try:
+            return bytes(v).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(v, str):
+        return None
+    text = str.__str__(v)
+    if set(re.findall(r"[a-z_]+", text.lower())) \
+            & _DRESSED_KNOWN:
+        return text
+    for cand in _dressed_candidates(text):
+        if set(re.findall(r"[a-z_]+", cand.lower())) \
+                & _DRESSED_KNOWN:
+            return cand
+    return text
+
+
+def _canon_key(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "_",
+                  str.__str__(key).lower()).strip("_")
+
+
+def _twin_base(canon: str) -> str:
+    base = re.sub(r"_?\d+$", "", canon)
+    base = re.sub(r"_(callback|descriptor|fn|func)$", "",
+                  base)
+    if base.startswith("x") and len(base) > 1:
+        base = base[1:]
+    return base
+
+
+def _voice_key(v) -> str:
+    if _callbackish(v):
+        return "<callback>"
+    dressed = _dressed_text(v)
+    if dressed is not None:
+        return _canon_word(dressed)
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return "|".join(sorted(
+            _voice_key(x) for x in _values_of(v)))
+    if isinstance(v, dict):
+        return "|".join(sorted(
+            f"{_canon_key(k)}={_voice_key(val)}"
+            for k, val in dict.items(v)))
+    return repr(v)
+
+
 def _direction_of(value):
     """Direction as stated: exact +/-1 number (Decimal/
     Fraction dress included) or plain-English word
     (judge11b: "long" read directionless)."""
+    if isinstance(value, (list, tuple, set, frozenset)):
+        dirs = {_direction_of(x) for x in _values_of(value)}
+        dirs.discard(None)
+        return dirs.pop() if len(dirs) == 1 else None
+    if isinstance(value, (bytes, bytearray)):
+        value = _dressed_text(value)
     f = _exact_f(value)
     if f in (1.0, -1.0):
         return f
@@ -165,7 +313,8 @@ def _direction_of(value):
             "value", "direction", "side") if k in value),
             None)
         return _direction_of(value)
-    word = _canon_word(value) if isinstance(value, str) else ""
+    word = _canon_word(_dressed_text(value)) \
+        if isinstance(value, str) else ""
     if word in ("long", "longs", "bullish", "bull", "up",
                 "upward", "rising", "north", "1",
                 # Plain dress (judge12b).
@@ -347,6 +496,8 @@ def _encoded_word(text, _depth=0):
 
 def _identity_key(value):
     """Canonical identity for a scenario/group/config name."""
+    if isinstance(value, (bytes, bytearray)):
+        value = _dressed_text(value)
     value = _exact_str(value)
     if value is None or len(value) > 4096:
         return None
@@ -452,10 +603,22 @@ def _vocab_word(value, known) -> str:
         # A canonical encoded spelling of a known word is
         # that word (judge9b/10b: unpadded/base32 too).
         raw = _exact_str(value)
+        if raw is None and isinstance(
+                value, (bytes, bytearray)):
+            raw = _dressed_text(value)
         if raw is not None:
             plain = _encoded_word(raw.strip())
             if plain and _canon_word(plain) in known:
                 return _canon_word(plain)
+            # Dressed spellings (judge13b): hex / base32 /
+            # rot13 / reversed / spaced known words.
+            for cand in _dressed_candidates(raw):
+                if _canon_word(cand) in known:
+                    return _canon_word(cand)
+            dressed = _dressed_text(raw)
+            if dressed is not None \
+                    and _canon_word(dressed) in known:
+                return _canon_word(dressed)
     return word
 
 
@@ -537,11 +700,23 @@ def _clean_cfg(cfg) -> BookJudgmentConfig:
     cannot take.  Anything unreadable is the stated default."""
     if cfg is None:
         return BookJudgmentConfig()
+    # Stored fields only (judge13b): a descriptor/
+    # property answering lower bars beside the stored
+    # exact bars minted takes the stored config refused.
+    # Descriptors are never invoked to read the bars.
     try:
+        _stored = vars(cfg)
+    except Exception:  # noqa: BLE001 - no stored fields
+        _stored = {}
+    if isinstance(_stored, dict) and _stored:
+        fields = [_stored.get(name) for name in (
+            "min_expected_r", "min_confidence", "pair_epsilon",
+            "coverage_window")]
+    elif type(cfg) is BookJudgmentConfig:
         fields = [getattr(cfg, name, None) for name in (
             "min_expected_r", "min_confidence", "pair_epsilon",
             "coverage_window")]
-    except Exception:  # noqa: BLE001 - lying config = defaults
+    else:
         fields = [None, None, None, None]
     return BookJudgmentConfig(**_validated_fields(*fields))
 
@@ -585,6 +760,13 @@ def _s1_view(scenario: dict) -> dict | None:
         # expected_r is no evidence a bar can clear (journal7c).
         expected = None
     _dec = s1.get("decision")
+    if isinstance(_dec, (list, tuple, set, frozenset)):
+        _voices = {_vocab_word(x, {"take", "abstain"})
+                   for x in _values_of(_dec)}
+        _voices.discard("")
+        _dec = _voices.pop() if len(_voices) == 1 else None
+    if isinstance(_dec, (bytes, bytearray)):
+        _dec = _dressed_text(_dec)
     if isinstance(_dec, dict):
         _dec = _dict(_dec)
         _dec = next((_dec[k] for k in (
@@ -669,6 +851,14 @@ def _blob_is_secret(token, _depth=0):
 def _redact(text):
     if text is None:
         return None
+    if isinstance(text, (bytes, bytearray)):
+        text = _dressed_text(text)
+        if text is None:
+            return "<redacted>"
+    # Dressed secret phrase (judge13b) redacts whole.
+    for _cand in _dressed_candidates(text):
+        if _SECRET_TEXT.search(_decode_encoded(_cand)):
+            return "<redacted>"
     if _SECRET_TEXT.search(_decode_encoded(text)):
         # Encoded secret keyword (judge10b): redact whole,
         # the token beside it is the secret.
@@ -860,7 +1050,43 @@ def _unjudgeable(scenario) -> str | None:
                 "_", "") not in (
                 "xauusd", "xau", "gold", "gc", "xauusdm"):
             return "scenario names a foreign instrument"
+    # Dissent beside the exact claim (judge13b): a
+    # standing twin, a top-level abstain verdict, a
+    # foreign currency, a margin call, or a callback/
+    # descriptor twin never takes.  Never invoked.
+    for _key, _val in scenario.items():
+        _canon = _canon_key(_key)
+        if _callbackish(_val) and _twin_base(_canon) in (
+                "s1", "decision", "verdict", "direction",
+                "state", "standing", "geometry", "symbol"):
+            return "callback/descriptor dissent beside claim"
+    for _key in ("decision", "verdict"):
+        for _voice in _values_of(scenario.get(_key)):
+            if _vocab_word(_voice, {"take", "abstain"}) \
+                    == "abstain":
+                return "top-level verdict dissents from S1 take"
+    for _key in ("currency", "currency_pair"):
+        _cur = scenario.get(_key)
+        if _cur is not None and _canon_word(
+                _dressed_text(_cur)).replace("_", "") \
+                not in ("usd", "xau", "gold", "xauusd",
+                        "xauusdm", "gc"):
+            return "scenario names a foreign currency"
+    _mc = scenario.get("margin_call")
+    if _mc is True or _mc == 1 or _canon_word(
+            _dressed_text(_mc)) in (
+            "margin_call", "yes", "true", "called"):
+        return "margin call on record"
     standing = _standing_of(scenario)
+    for _key, _val in standing.items():
+        _canon = _canon_key(_key)
+        _base = _twin_base(_canon)
+        if _base in ("state", "p", "peak_p") \
+                and _canon != _base and (
+                    _callbackish(_val)
+                    or _voice_key(_val) != _voice_key(
+                        standing.get(_base))):
+            return "standing twin dissents beside claim"
     standing_state = _vocab_word(
         standing.get("state"),
         {"intact", "weakened", "invalidated"})
@@ -897,6 +1123,19 @@ def _unjudgeable(scenario) -> str | None:
         direction = _direction_of(scenario.get("direction"))
         entry = _exact_f(geometry.get("entry"))
         stop = _exact_f(geometry.get("stop"))
+        # Alias dissent (judge13b): stop_loss /
+        # planned_targets contradicting stop/targets.
+        if geometry.get("stop_loss") is not None and (
+                stop is None or _exact_f(
+                    geometry.get("stop_loss")) != stop):
+            return "scenario geometry is insane"
+        if geometry.get("planned_targets") is not None:
+            _planned = [_exact_f(x) for x in _values_of(
+                geometry.get("planned_targets"))]
+            _stated = [_exact_f(x) for x in _values_of(
+                geometry.get("targets"))]
+            if _planned != _stated:
+                return "scenario geometry is insane"
         targets = _seq(geometry.get("targets"), 64)
         if entry is None or stop is None or not targets \
                 or entry < 50.0 or stop <= 0 \
@@ -1189,7 +1428,8 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
     if sid is None:
         verdict = "abstain"
         reasons.append("scenario identity unreadable — abstain")
-    elif _exact_str(scenario.get("state")) != "triggered":
+    elif {_dressed_text(_voice) for _voice in _values_of(
+            scenario.get("state"))} != {"triggered"}:
         # Exact state only (judge6b): evaluate_book finds a
         # respelled "Triggered" via the vocab fold so it is
         # recorded, but a lone TAKE needs the book's own
@@ -1316,7 +1556,25 @@ def configurations_of(situation: dict) -> list[dict]:
                 state = {**_nested, **{
                     k: v for k, v in state.items()
                     if k != _wrap}}
-        if not state \
+        # Dissent beside the exact state (judge13b): a
+        # bias2/readiness twin or callback voice makes
+        # the configuration ambiguous, never presented.
+        _dissent = False
+        for _key, _val in state.items():
+            _canon = _canon_key(_key)
+            _base = _twin_base(_canon)
+            if _base in ("readiness", "bias",
+                         "structure_phase") \
+                    and _canon != _base and (
+                        _callbackish(_val)
+                        or _voice_key(_val) != _voice_key(
+                            state.get(_base))):
+                _dissent = True
+            if _canon in ("readiness", "bias",
+                          "structure_phase") \
+                    and _callbackish(_val):
+                _dissent = True
+        if _dissent or not state \
                 or _vocab_word(state.get("readiness"),
                                {"ready"}) != "ready":
             continue
@@ -1331,7 +1589,7 @@ def configurations_of(situation: dict) -> list[dict]:
         if bias_f not in (-1.0, 0.0, 1.0):
             continue
         bias = int(bias_f)
-        phase = _exact_str(state.get("structure_phase"))
+        phase = _dressed_text(state.get("structure_phase"))
         if phase is None or not phase.strip() \
                 or len(phase) > 64:
             continue
@@ -1396,10 +1654,17 @@ def configurations_of(situation: dict) -> list[dict]:
         # Kind is vocabulary: "Independent" is the absence of
         # a relationship, never a coverage configuration,
         # and "Competing" is the competing kind (judge6b).
-        kind = _vocab_word(
-            rel.get("kind"),
+        _kinds = {_vocab_word(
+            _voice,
             {"independent", "competing", "conflicting",
              "aligned", "nested", "parent_child"})
+            for _k, _v in rel.items()
+            if _twin_base(_canon_word(_k)) == "kind"
+            for _voice in _values_of(_v)}
+        _kinds.discard("")
+        kind = ("competing" if "competing" in _kinds
+                else next(iter(_kinds)) if len(_kinds) == 1
+                else "")
         if not kind or len(kind) > 64:
             continue
         if kind == "independent":
@@ -1917,6 +2182,21 @@ def _relationship_rows(book, rels=None, _given=False):
             return []
     rows = []
     for raw_rel in raw_rows:
+        if _callbackish(raw_rel):
+            # Callback-delivered row (judge13b): never
+            # invoked; ambiguous vocabulary cannot clear
+            # dissent for a lone take.
+            rows.append({"_ambiguous_vocab": True})
+            continue
+        if isinstance(raw_rel, (bytes, bytearray)):
+            _text = _dressed_text(raw_rel) or ""
+            _parts = _text.split()
+            if len(_parts) == 3:
+                raw_rel = {"kind": _parts[0],
+                           "a": _parts[1], "b": _parts[2]}
+            else:
+                rows.append({"_ambiguous_vocab": True})
+                continue
         expanded = _seq(raw_rel, 10000) if isinstance(
             raw_rel, (list, tuple, set, frozenset)) else None
         # A tuple row (kind, a, b) / (a, b) is one pairing,
@@ -1992,7 +2272,11 @@ def evaluate_book(book, *, ts, situation_id=None,
         and "relationships" in _vars) and any(
         hasattr(vars(_klass).get("relationships"),
                 "__get__")
-        for _klass in type(book).__mro__)
+        or "__getattr__" in vars(_klass)
+        or "__getattribute__" in vars(_klass)
+        for _klass in type(book).__mro__
+        if _klass is not object)
+    _ambiguous_vocab = _callback_vocab
     try:
         live_raw = book.live()
     except Exception:  # noqa: BLE001 - unreadable book
@@ -2071,8 +2355,17 @@ def evaluate_book(book, *, ts, situation_id=None,
         # "Kind": "competing" beside "kind": "independent",
         # and {"A": .., "B": ..} / {"a_id": ..} endpoints
         # must never fall through to two lone takes.
+        if rel.get("_ambiguous_vocab"):
+            _ambiguous_vocab = True
+            continue
+        for _k, _v in rel.items():
+            if _twin_base(_canon_word(_k)) in (
+                    "kind", "a", "b", "pair") \
+                    and any(_callbackish(x)
+                            for x in _values_of(_v)):
+                _ambiguous_vocab = True
         kinds = {_vocab_word(
-            v, {"competing", "competing_pair", "conflicting",
+            _voice, {"competing", "competing_pair", "conflicting",
                 "opposing", "opposed", "contesting",
                 "conflict", "versus", "vs", "against",
                 "rival", "rivalry", "head_to_head", "opposite",
@@ -2085,6 +2378,7 @@ def evaluate_book(book, *, ts, situation_id=None,
                 "independent", "aligned", "nested",
                 "parent_child"})
             for k, v in rel.items()
+            for _voice in _values_of(v)
             # Affix twins (judge12b): kind2 / xkind /
             # kind_2 competing beside kind independent.
             if _canon_word(k) == "kind"
@@ -2138,7 +2432,7 @@ def evaluate_book(book, *, ts, situation_id=None,
                         v = None
                         break
                     v = _next
-                values.append(v)
+                values.extend(_values_of(v))
             identities = {_identity_key(v) for v in values}
             identities.discard(None)
             ambiguous.extend(identities)
@@ -2153,12 +2447,21 @@ def evaluate_book(book, *, ts, situation_id=None,
                         "sides", "scenario_ids", "ids",
                         "pair_ids", "endpoints",
                         "participants", "both"):
-                    listed = _seq(v, 10000)
+                    listed = _values_of(v) \
+                        if isinstance(v, (list, tuple,
+                                          set, frozenset)) \
+                        else None
                     if listed is not None and len(listed) == 2:
                         sides = list(listed)
                         ambiguous.extend(
                             x for x in (_identity_key(sides[0]),
                                         _identity_key(sides[1]))
+                            if x is not None)
+                    elif listed is not None and len(listed) > 2:
+                        ambiguous.extend(
+                            x for x in (
+                                _identity_key(s)
+                                for s in listed)
                             if x is not None)
                     elif isinstance(v, dict):
                         # Pair object (judge12b):
@@ -2209,8 +2512,10 @@ def evaluate_book(book, *, ts, situation_id=None,
                else "pairs_abstained"] += 1
     seen_lone: set = set()
     for scenario in live:
-        if _vocab_word(scenario.get("state"),
-                       set(_LIVE_STATES)) != "triggered":
+        if "triggered" not in {
+                _vocab_word(_voice, set(_LIVE_STATES))
+                for _voice in _values_of(
+                    scenario.get("state"))}:
             continue
         # A respelled triggered state is recorded (judged
         # abstain on the exact state), never silently
@@ -2273,7 +2578,7 @@ def evaluate_book(book, *, ts, situation_id=None,
                         and 0 <= int.__int__(
                             clean_strongest.get("cycles"))
                         <= 10000 else 0)}
-    if _callback_vocab:
+    if _ambiguous_vocab:
         for record in records:
             if record.get("scope") == "lone_triggered" \
                     and record.get("verdict") == "take":
@@ -2285,9 +2590,9 @@ def evaluate_book(book, *, ts, situation_id=None,
                 record["reasons"] = list(
                     record.get("reasons", [])) + [(
                     "relationships vocabulary is "
-                    "callback-delivered, not stored: it "
-                    "cannot clear dissent for a lone "
-                    "take — abstain")]
+                    "callback/container-delivered, not "
+                    "stored plain: it cannot clear "
+                    "dissent for a lone take — abstain")]
                 counts["lone_taken"] -= 1
                 counts["lone_abstained"] += 1
     return records, extras

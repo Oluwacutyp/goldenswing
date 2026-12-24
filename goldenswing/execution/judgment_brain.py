@@ -106,6 +106,120 @@ def _exact_str(value):
     return str.__str__(value) if isinstance(value, str) else None
 
 
+# ------------------------------------------- dressed dissent (judge13b)
+_DRESSED_KNOWN = {
+    "buy", "sell", "take", "pass", "abstain", "long",
+    "short", "enter", "trade", "gold", "seed", "phrase",
+    "password", "secret", "token", "invalidated",
+    "competing", "direction"}
+
+
+def _callbackish(v) -> bool:
+    """Callable/descriptor/non-plain where stored evidence
+    belongs (judge13b): never invoked."""
+    if v is None or isinstance(
+            v, (str, bytes, bytearray, bool, int, float,
+                dict, list, tuple, set, frozenset)):
+        return False
+    from decimal import Decimal
+    from fractions import Fraction
+    return not isinstance(v, (Decimal, Fraction))
+
+
+def _values_of(v, _depth=0) -> list:
+    if _depth > 8:
+        return [v]
+    if isinstance(v, (list, tuple, set, frozenset)):
+        if isinstance(v, list):
+            rows = [list.__getitem__(v, i)
+                    for i in range(list.__len__(v))]
+        elif isinstance(v, tuple):
+            rows = [tuple.__getitem__(v, i)
+                    for i in range(tuple.__len__(v))]
+        else:
+            _iter = set.__iter__ if isinstance(v, set) \
+                else frozenset.__iter__
+            rows = sorted(_iter(v), key=repr)
+        out = []
+        for row in rows:
+            out.extend(_values_of(row, _depth + 1))
+        return out
+    return [v]
+
+
+def _dressed_text(v):
+    """Plain text a dressed value states (judge13b):
+    bytes, hex/base32/base64, rot13, reversed, spaced."""
+    import codecs as _codecs
+    if isinstance(v, (bytes, bytearray)):
+        try:
+            return bytes(v).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(v, str):
+        return None
+    text = str.__str__(v)
+    words = set(re.findall(r"[a-z]+", text.lower()))
+    if words & _DRESSED_KNOWN:
+        return text
+    stripped = text.strip()
+    candidates = []
+    if re.fullmatch(r"(?:[0-9A-Fa-f]{2}){2,}", stripped):
+        try:
+            candidates.append(
+                bytes.fromhex(stripped).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", stripped) \
+            and len(stripped) >= 8:
+        try:
+            candidates.append(base64.b32decode(
+                stripped + "=" * (-len(stripped) % 8)
+            ).decode("ascii"))
+        except Exception:  # noqa: BLE001, S110 - not base32
+            pass
+    candidates.append(_codecs.encode(text, "rot13"))
+    candidates.append(text[::-1])
+    for cand in candidates:
+        if set(re.findall(r"[a-z]+", cand.lower())) \
+                & _DRESSED_KNOWN:
+            return cand
+    return text
+
+
+def _canon_key(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "_",
+                  str.__str__(key).lower()).strip("_")
+
+
+def _twin_base(canon: str) -> str:
+    base = re.sub(r"_?\d+$", "", canon)
+    base = re.sub(r"_(callback|descriptor|fn|func)$", "",
+                  base)
+    if base.startswith("x") and len(base) > 1:
+        base = base[1:]
+    return base
+
+
+def _voice_key(v) -> str:
+    if _callbackish(v):
+        return "<callback>"
+    dressed = _dressed_text(v)
+    if dressed is not None:
+        return "".join(
+            ch for ch in dressed.lower() if ch.isalnum())
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return "|".join(sorted(
+            _voice_key(x) for x in _values_of(v)))
+    if isinstance(v, dict):
+        return "|".join(sorted(
+            f"{_canon_key(k)}={_voice_key(val)}"
+            for k, val in dict.items(v)))
+    return repr(v)
+
+
 def _decode_encoded(text: str) -> str:
     """Entity/percent/literal-escape spellings are the
     words they encode (judge9b: "&#66;uy" / "%42uy" /
@@ -185,7 +299,23 @@ def _decode_encoded(text: str) -> str:
         try:
             word = raw.decode("ascii")
         except UnicodeDecodeError:
-            continue
+            word = ""
+        if not re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9 .'_:=/-]*", word) \
+                and re.fullmatch(r"[A-Z2-7]+={0,6}", token):
+            # Base64-canonical dress shadowed the base32
+            # word (judge13b: "IJ2XSLQ=" is b64 gibberish
+            # and base32 "Buy."): try the other alphabet.
+            try:
+                _b32 = base64.b32decode(
+                    token.rstrip("=")
+                    + "=" * (-len(token.rstrip("=")) % 8)
+                ).decode("ascii")
+            except Exception:  # noqa: BLE001 - not base32
+                _b32 = ""
+            if re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9 .'_:=/-]*", _b32):
+                word = _b32
         if re.fullmatch(
                 r"[A-Za-z][A-Za-z0-9 .'_:=/-]*", word):
             extras.append(word)
@@ -194,6 +324,41 @@ def _decode_encoded(text: str) -> str:
                     (t, _depth + 1) for t in re.findall(
                         r"[A-Za-z0-9+/=_-]{4,}", word)
                     if t != token)
+    # Dressed whole-text spellings (judge13b): rot13 /
+    # reversed / spaced-hex instructions and secret
+    # phrases ride as their own clause when they decode
+    # to known vocabulary the plain text does not state.
+    import codecs as _codecs
+    _plain_words = set(re.findall(r"[a-z]+", text.lower()))
+    _run, _collapsed = [], []
+    for _tok in re.split(r"(\s+)", text):
+        if len(_tok) == 1 and _tok.isalpha():
+            _run.append(_tok)
+        elif _tok.isspace() and len(_tok) == 1 and _run:
+            continue
+        else:
+            if _run:
+                _collapsed.append("".join(_run))
+                _run = []
+            _collapsed.append(_tok)
+    if _run:
+        _collapsed.append("".join(_run))
+    _dressed = [_codecs.encode(text, "rot13"), text[::-1],
+                "".join(_collapsed)]
+    _hex_pairs = re.findall(r"\b[0-9A-Fa-f]{2}\b", text)
+    if len(_hex_pairs) >= 3 and len(_hex_pairs) == len(
+            text.split()):
+        try:
+            _dressed.append(bytes.fromhex(
+                "".join(_hex_pairs)).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for _cand in _dressed:
+        _cand_words = set(
+            re.findall(r"[a-z]+", _cand.lower()))
+        if (_cand_words & _DRESSED_KNOWN) \
+                and not (_plain_words & _DRESSED_KNOWN):
+            extras.append(re.sub(r"\s+", " ", _cand))
     if extras:
         text = text + ". " + ". ".join(extras) + "."
     return text
@@ -715,6 +880,61 @@ def _contradicts(text: str, verdict: dict) -> bool:
     low = re.sub(r"\s+", " ", low)
     verdict = dict(dict.items(verdict)) \
         if isinstance(verdict, dict) else {}
+    # Dissent beside the exact verdict (judge13b): a
+    # direction2/verdict2 twin, a nested wrapper
+    # dissenting, a container holding both voices, a
+    # bytes/descriptor/callback twin, or a dead state
+    # is ambiguous -- no explanation clears it.
+    # Callbacks/descriptors are never invoked.
+    for _key, _val in list(verdict.items()):
+        _canon = _canon_key(_key)
+        _base = _twin_base(_canon)
+        if _canon in ("decision", "direction") \
+                and _callbackish(_val):
+            return True
+        if _base in ("decision", "direction", "verdict") \
+                and _canon != _base and (
+                    _callbackish(_val)
+                    or _voice_key(_val) != _voice_key(
+                        verdict.get(_base))):
+            return True
+        if _canon in ("data", "record", "verdict") \
+                and isinstance(_val, dict):
+            _nested = dict(dict.items(_val))
+            for _field in ("decision", "direction"):
+                if _field in _nested and _field in verdict \
+                        and _voice_key(_nested[_field]) \
+                        != _voice_key(verdict[_field]):
+                    return True
+        if _canon == "state":
+            for _voice in _values_of(_val):
+                if "".join(
+                        ch for ch in (
+                            _dressed_text(_voice) or "")
+                        .lower() if ch.isalnum()) in (
+                        "invalidated", "closed", "expired",
+                        "dead", "rejected"):
+                    return True
+    # Container voices (judge13b): decision/direction
+    # holding both voices is no verdict at all; one
+    # voice is that voice.
+    for _field in ("decision", "direction"):
+        if isinstance(verdict.get(_field),
+                      (list, tuple, set, frozenset)):
+            _voices = {_voice_key(x) for x in _values_of(
+                verdict[_field])}
+            if len(_voices) != 1:
+                return True
+            verdict[_field] = _values_of(
+                verdict[_field])[0]
+    if isinstance(verdict.get("decision"),
+                  (bytes, bytearray)):
+        verdict["decision"] = _dressed_text(
+            verdict["decision"])
+    if isinstance(verdict.get("direction"),
+                  (bytes, bytearray)):
+        verdict["direction"] = _dressed_text(
+            verdict["direction"])
     # Nested/wrapper dress (judge12b): {"verdict": {...}}
     # and {"decision": {"value": "abstain"}} read unknown
     # and refused every honest explanation.

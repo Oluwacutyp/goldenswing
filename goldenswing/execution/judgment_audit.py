@@ -122,12 +122,30 @@ def _exact_count(value):
     return value if 0 <= value <= 10_000_000 else None
 
 
+def _exact_frac(value, fallback):
+    """Exact rational for Decimal/Fraction inputs, else
+    the float's exact value (judge13c hair)."""
+    from decimal import Decimal
+    from fractions import Fraction
+    if type(value) is Decimal and value.is_finite():
+        return Fraction(value)
+    if type(value) is Fraction:
+        return value
+    return Fraction(fallback)
+
+
 def _dict(value):
-    """Plain copy of underlying dict storage, or {}."""
-    if not isinstance(value, dict) \
-            or dict.__len__(value) > 10000:
-        return {}
-    return dict(dict.items(value))
+    """Plain copy of underlying dict storage, or {}.
+    A mappingproxy is the mapping it views (judge13c)."""
+    if isinstance(value, dict):
+        if dict.__len__(value) > 10000:
+            return {}
+        return dict(dict.items(value))
+    from types import MappingProxyType
+    if isinstance(value, MappingProxyType) \
+            and len(value) <= 10000:
+        return dict(value)
+    return {}
 
 
 _CONFUSABLES = str.maketrans({
@@ -208,13 +226,42 @@ def _canon_key(value) -> str:
 
 _SLOT_SYNONYMS = {
     "n": "n", "count": "n", "total": "n",
+    "samplesize": "n", "samplecount": "n",
     "hits": "hits", "hit": "hits", "wins": "hits",
+    "wincount": "hits", "hitcount": "hits",
     "expectedn": "expected_n", "expectedcount": "expected_n",
     "sumexpectedr": "sum_expected_r",
     "sumexpected": "sum_expected_r",
     "sumrealizedr": "sum_realized_r",
     "sumrealized": "sum_realized_r",
 }
+
+
+def _unwrap_slot_value(value):
+    """A single-leaf wrapped slot value is the value it
+    wraps (judge13c); a contradictory wrapper is junk."""
+    for _ in range(4):
+        if isinstance(value, (list, tuple, set, frozenset)):
+            rows = list(value)
+            if len(rows) != 1:
+                return None
+            value = rows[0]
+            continue
+        if hasattr(value, "__next__"):
+            rows = []
+            try:
+                for item in value:
+                    rows.append(item)
+                    if len(rows) > 1:
+                        return None
+            except Exception:  # noqa: BLE001 - unreadable
+                return None
+            if len(rows) != 1:
+                return None
+            value = rows[0]
+            continue
+        return value
+    return value
 
 
 def _slot_fields(slot):
@@ -244,7 +291,7 @@ def _slot_fields(slot):
             continue
         if canon in fields:
             return None
-        fields[canon] = value
+        fields[canon] = _unwrap_slot_value(value)
     return fields
 
 
@@ -328,7 +375,13 @@ def forward_outcome(direction: int, entry_price: float,
         # "exit" is another instrument's price, not a
         # forward outcome in this geometry.
         return {"move": None, "move_atr": None, "hit": None}
-    move = (exit_f - entry_f) * int(_dir_f)
+    # Exact sign/magnitude (judge13c): a Decimal exit a
+    # hair past entry rounded onto it in float and read
+    # as no move beside a direction it did take.
+    move_x = (_exact_frac(exit_price, exit_f)
+              - _exact_frac(entry_price, entry_f)) \
+        * int(_dir_f)
+    move = float(move_x)
     if not math.isfinite(move):
         return {"move": None, "move_atr": None, "hit": None}
     atr_f = _exact_f(atr)
@@ -342,7 +395,7 @@ def forward_outcome(direction: int, entry_price: float,
             and math.isfinite(move / atr_f):
         move_atr = round(move / atr_f, 4) or (move / atr_f)
     return {"move": move_out, "move_atr": move_atr,
-            "hit": move > 0}
+            "hit": move_x > 0}
 
 
 def band_for(confidence: float) -> str:
@@ -353,9 +406,12 @@ def band_for(confidence: float) -> str:
     if conf is None or not 0.0 <= conf <= 1.0:
         return "invalid"
     from decimal import Decimal as _Dec
-    if type(confidence) is _Dec and confidence > 1:
-        # A Decimal hair past 1.0 rounded onto it in
-        # float (judge12c) is past the band.
+    from fractions import Fraction as _Frac
+    if (type(confidence) is _Dec and not 0 <= confidence <= 1) \
+            or (type(confidence) is _Frac
+                and not 0 <= confidence <= 1):
+        # A Decimal/Fraction hair past the range rounded
+        # onto it in float (judge12c/13c) is past it.
         return "invalid"
     # Exact band edge (judge11c): a Decimal a hair below
     # 0.75 rounded into the certainty band in float.
@@ -374,7 +430,8 @@ def band_for(confidence: float) -> str:
 
 
 def _slot_ok(slot) -> bool:
-    if not isinstance(slot, dict):
+    from types import MappingProxyType
+    if not isinstance(slot, (dict, MappingProxyType)):
         return False
     # Respelled duplicate voices void the slot (judge8b):
     # {"n": 1, "N": 100} carried two counts; a small-caps
@@ -483,10 +540,13 @@ def calibration_view(buckets: dict) -> dict:
     between what the core expected and what it got.  Corrupt
     or unknown-band slots are skipped, never averaged in."""
     out = {}
-    if not isinstance(buckets, dict) \
-            or dict.__len__(buckets) > 1000:
+    from types import MappingProxyType
+    if not isinstance(buckets, (dict, MappingProxyType)) \
+            or len(buckets) > 1000:
         return out
+    buckets = _dict(buckets)
     known = {f"{lo:.2f}-{hi:.2f}" for lo, hi in CONFIDENCE_BANDS}
+    _known_by_canon = {_canon_key(b): b for b in known}
     # Duplicate respelled band voices are ambiguous
     # evidence: the band reads as nothing (judge8b).
     _band_voices = {}
@@ -501,6 +561,10 @@ def calibration_view(buckets: dict) -> dict:
             if len(_tokens) > 1 and _tokens[-1] in (
                     "x", "xx", "copy", "dup", "twin"):
                 _c = _canon_key("_".join(_tokens[:-1]))
+            if len(_tokens) > 1 and _tokens[0] in (
+                    "x", "xx", "copy", "dup", "twin"):
+                # Affix-prefix band dress (judge13c).
+                _c = _canon_key("_".join(_tokens[1:]))
             _band_voices[_c] = _band_voices.get(_c, 0) + 1
     _dup_bands = {c for c, n in _band_voices.items() if n > 1}
     for band, raw_slot in sorted(
@@ -509,6 +573,20 @@ def calibration_view(buckets: dict) -> dict:
             if isinstance(kv[0], str) else ""):
         band = str.__str__(band) if isinstance(band, str) else band
         slot = _clean_slot(raw_slot)
+        # Band dress (judge13c): "0.75 - 1.01" / affix
+        # spellings are the band they name; a duplicate
+        # voice beside it still voids the band.
+        _tokens = [tok for tok in re.split(
+            r"[^a-z0-9.\-]+", band.lower()) if tok] \
+            if isinstance(band, str) else []
+        if len(_tokens) > 1 and _tokens[0] in (
+                "x", "xx", "copy", "dup", "twin"):
+            _tokens = _tokens[1:]
+        if len(_tokens) > 1 and _tokens[-1] in (
+                "x", "xx", "copy", "dup", "twin"):
+            _tokens = _tokens[:-1]
+        band = _known_by_canon.get(
+            _canon_key("_".join(_tokens)), band)
         if band not in known or slot is None \
                 or _canon_key(band) in _dup_bands:
             continue
@@ -555,15 +633,21 @@ def missed_opportunity(*, bar_open: float, bar_close: float,
         return None
     if not 0.5 <= close_f / open_f <= 2.0:
         return None  # foreign-scale bar beside gold
-    move = close_f - open_f
+    move_x = (_exact_frac(bar_close, close_f)
+              - _exact_frac(bar_open, open_f))
+    move = float(move_x)
+    # Exact threshold (judge13c): a Decimal close a hair
+    # under the material-move line rounded onto it.
+    from fractions import Fraction
     if not math.isfinite(move) \
-            or abs(move) < MISSED_MOVE_ATR * atr_f:
+            or abs(move_x) < Fraction(str(MISSED_MOVE_ATR)) \
+            * _exact_frac(atr, atr_f):
         return None
     move_atr = abs(move) / atr_f
     if not math.isfinite(move_atr):
         return None
     return {
-        "direction": 1 if move > 0 else -1,
+        "direction": 1 if move_x > 0 else -1,
         "move": round(move, 5) or move,
         "move_atr": round(move_atr, 4) or move_atr,
         "reason_code": "audit.no_evaluation_on_material_bar",

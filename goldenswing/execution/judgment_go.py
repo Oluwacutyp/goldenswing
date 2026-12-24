@@ -65,11 +65,32 @@ def _seq(v, cap):
             return None
         return [tuple.__getitem__(v, i)
                 for i in range(tuple.__len__(v))]
+    if v is not None and not isinstance(
+            v, (str, bytes, bytearray, dict)) \
+            and hasattr(v, "__iter__"):
+        # Deque/view/custom-iterable dress is the
+        # container it carries (judge13c), bounded.
+        rows = []
+        try:
+            for item in v:
+                rows.append(item)
+                if len(rows) > cap:
+                    return None
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        return rows
     return None
 
 
 def _fin(v):
     from decimal import Decimal
+    from fractions import Fraction
+    if type(v) is Fraction:
+        try:
+            out = float(v)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     if type(v) is Decimal:
         if not v.is_finite():
             return None
@@ -150,7 +171,13 @@ def _plain_snapshot(value, _depth=0, _budget=None):
             return None
         return {k: _plain_snapshot(v, _depth + 1, _budget)
                 for k, v in dict.items(value)}
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple)) or (
+            value is not None and not isinstance(
+                value, (str, bytes, bytearray, dict, set,
+                        frozenset))
+            and hasattr(value, "__iter__")
+            and not hasattr(value, "isoformat")
+            and not hasattr(value, "item")):
         rows = _seq(value, 10000)
         if rows is None:
             return None
@@ -282,7 +309,9 @@ def _jsonable(value, _seen=None, _depth=0):
             _canon_seen.add(_canon)
             out[key] = _jsonable(v, _seen, _depth + 1)
         return out
-    if isinstance(value, (list, tuple, set, frozenset)):
+    if isinstance(value, (list, tuple, set, frozenset)) or (
+            not isinstance(value, (str, bytes, bytearray))
+            and hasattr(value, "__iter__")):
         if id(value) in _seen:
             return None
         _seen = _seen | {id(value)}
@@ -402,17 +431,44 @@ def _reader_plain(reader):
         return {}
     reader = _dict(_plain_snapshot(reader))
     chart_reads = _dict(reader.get("chart_reads"))
+    # Snapshot every read object's own fields BEFORE any
+    # to_dict callback runs (judge13c): one read's
+    # to_dict relabelling a sibling rewrote that
+    # sibling's plain form.  Each read is restored to
+    # its captured fields before its own to_dict, and
+    # the result is plain-copied.
+    _read_states = {}
+    for _read in chart_reads.values():
+        try:
+            _read_states[id(_read)] = (
+                _read, dict(vars(_read)))
+        except Exception:  # noqa: BLE001 - no __dict__
+            _read_states[id(_read)] = (_read, None)
+
+    def _restore_reads():
+        for _obj, _fields in _read_states.values():
+            if _fields is None:
+                continue
+            try:
+                vars(_obj).clear()
+                vars(_obj).update(_fields)
+            except Exception:  # noqa: BLE001,S110
+                pass
+
     plain_reads = {}
     for raw_tf, read in chart_reads.items():
         tf = _exact_str(raw_tf)
         if tf is None:
             continue
+        _restore_reads()
         to_dict = getattr(read, "to_dict", None)
         try:
-            plain_reads[tf] = (to_dict() if callable(to_dict)
-                               else read)
+            plain_reads[tf] = _plain_snapshot(
+                to_dict() if callable(to_dict) else read)
         except Exception:  # noqa: BLE001 - junk read absent
             plain_reads.pop(tf, None)
+        finally:
+            _restore_reads()
     return {
         "chart_reads": plain_reads,
         "tf_agreement": _dict(reader.get("tf_agreement")),
@@ -565,12 +621,13 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
     _secret = re.compile(
         r"(?i)\b(token|secret|password|passwd|pwd|credential|"
         r"passphrase|pass[_\- ]?phrase|passcode|"
-        r"pass[_\- ]?code|auth[_\- ]?code|seed[_\- ]?phrase|"
+        r"pass[_\- ]?code|pass[_\- ]?word|auth[_\- ]?code|"
+        r"seed[_\- ]?phrase|seed|cookie|session[_\- ]?id|"
         r"mnemonic|api[_\- ]?key|authorization|bearer|"
         r"private[_\- ]?key|access[_\- ]?key|"
         r"secret[_\- ]?key|session[_\- ]?cookie)"
-        r"\s*(?:[:=]|\bis\b)?\s*\S+"
-        r"|\b(?:pin|otp|auth|key|code)\s+(?:is|was)\s+\S+"
+        r"\s*(?:[:=\-]|\bis\b)?\s*\S+"
+        r"|\b(?:pin|otp|auth|key|code|cookie|seed)\s+(?:is|was)\s+\S+"
         r"|\b(?:pin|otp)\s*[:=]\s*\S+"
         r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
         r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
@@ -581,6 +638,17 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
         r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
     def _secret_hit(text):
+        if re.fullmatch(
+                r"(?i)(?:session(?:[_\-][a-z0-9]+)+|"
+                r"pin[_\-]bar(?:[_\-][a-z0-9]+)*|"
+                r"token[_\-]count|fencing[_\-]token|"
+                r"sweep[_\-]index|planned[_\-]targets|"
+                r"margin(?:[_\-][a-z0-9]+)+|"
+                r"currency(?:[_\-][a-z0-9]+)+|"
+                r"stop[_\-]loss(?:[_\-][a-z0-9]+)*)"
+                r"(?:[ :=]+(?:-?\d+(?:\.\d+)?|[a-z]{3}))?",
+                text.strip()):
+            return False
         decoded = html.unescape(text)
         decoded = re.sub(
             r"%([0-9A-Fa-f]{2})",
@@ -593,7 +661,49 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
         decoded = re.sub(
             r"\\u([0-9A-Fa-f]{4})",
             lambda m: chr(int(m.group(1), 16)), decoded)
-        return bool(_secret.search(decoded))
+        decoded = unicodedata.normalize("NFKC", decoded)
+        decoded = "".join(
+            ch for ch in decoded
+            if unicodedata.category(ch)
+            not in ("Cf", "Mn", "Me"))
+        import codecs as _codecs
+        spaced = re.sub(
+            r"(?:\b[a-zA-Z] )+[a-zA-Z]\b",
+            lambda m: m.group(0).replace(" ", ""), decoded)
+        if any(_secret.search(c) for c in (
+                text, decoded, spaced,
+                _codecs.encode(decoded, "rot_13"),
+                decoded[::-1])):
+            return True
+        for token in re.findall(
+                r"[A-Za-z0-9+/=]{8,}", decoded):
+            plains = []
+            _pad = "=" * (-len(token.rstrip("=")) % 4)
+            try:
+                plains.append(base64.b64decode(
+                    token.rstrip("=") + _pad).decode("ascii"))
+            except (binascii.Error, ValueError,
+                    UnicodeDecodeError):
+                pass
+            if re.fullmatch(r"[A-Za-z2-7]+={0,6}", token):
+                _b32 = token.upper().rstrip("=")
+                try:
+                    plains.append(base64.b32decode(
+                        _b32 + "=" * (-len(_b32) % 8)
+                    ).decode("ascii"))
+                except (binascii.Error, ValueError,
+                        UnicodeDecodeError):
+                    pass
+            if len(token) >= 16 and len(token) % 2 == 0 \
+                    and re.fullmatch(r"[0-9A-Fa-f]+", token):
+                try:
+                    plains.append(bytes.fromhex(
+                        token).decode("ascii"))
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            if any(_secret.search(plain) for plain in plains):
+                return True
+        return False
 
     def _scan_secret(value, _depth=0):
         if _depth > 32:
@@ -828,7 +938,8 @@ def _verdicts_equal(a: dict, b: dict) -> tuple[bool, str]:
                 if not ok:
                     return False, why
             return True, ""
-        if isinstance(x, list) and isinstance(y, list):
+        if isinstance(x, (list, tuple)) \
+                and isinstance(y, (list, tuple)):
             xl, yl = _seq(x, 100000), _seq(y, 100000)
             if xl is None or yl is None or len(xl) != len(yl):
                 return False, f"{path}: list shape differs"
@@ -841,8 +952,13 @@ def _verdicts_equal(a: dict, b: dict) -> tuple[bool, str]:
         if isinstance(x, bool) or isinstance(y, bool):
             return (x is y, f"{path}: {x!r} != {y!r}"
                     if x is not y else "")
-        if isinstance(x, (int, float)) \
-                and isinstance(y, (int, float)):
+        if _fin(x) is not None and _fin(y) is not None \
+                and not isinstance(x, (str, bytes, dict,
+                                       list, tuple)) \
+                and not isinstance(y, (str, bytes, dict,
+                                       list, tuple)):
+            # Decimal/Fraction dress is the number it
+            # states (judge13c).
             xf, yf = _fin(x), _fin(y)
             if xf is not None and xf == yf:
                 return True, ""
