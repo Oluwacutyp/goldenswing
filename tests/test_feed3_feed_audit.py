@@ -337,8 +337,12 @@ def test_future_bars_dropped_everywhere():
                          (TS + 86400, 3700.0, 3710.0, 3690.0,
                           3705.0, 10, 24)])
     assert len(_feed(fake).bars("H1", 5)) == 1
+    # Fresh clock (battery85): module NOW ages past the
+    # 299s horizon during a long battery batch, and the
+    # candle stops being future-dated before it is judged.
     payload = {"candles": [_candle(
-        (NOW + timedelta(seconds=299)).isoformat())]}
+        (datetime.now(timezone.utc)
+         + timedelta(seconds=299)).isoformat())]}
     assert len(normalize_oanda_candles(payload)) == 0
 
 

@@ -357,14 +357,19 @@ def test_lying_tf_string_never_misroutes():
         def __hash__(self):
             return hash("H1")
 
+    # One fresh clock for frame and judgement (battery85):
+    # module NOW ages across an hour boundary during a long
+    # battery batch while the frame is built from wall now,
+    # and the closed count drops to 3 on the stale clock.
+    now = datetime.now(timezone.utc)
     frame = _bars(5)
     frame.index = pd.date_range(
-        pd.Timestamp.now(tz="UTC").floor("h")
+        pd.Timestamp(now).floor("h")
         - pd.Timedelta(hours=4), periods=5, freq="1h", tz="UTC")
-    closed = MT5Feed._closed_only(frame, EqTF("H1"), NOW)
+    closed = MT5Feed._closed_only(frame, EqTF("H1"), now)
     assert len(closed) == 4  # H1 rule, not the MN1 branch
     assert MT5Feed.closed_bar_close(
-        EqTF("H1"), NOW) == pd.Timestamp(NOW).floor("1h")
+        EqTF("H1"), now) == pd.Timestamp(now).floor("1h")
     feed = _feed()
     assert feed._grid_error(EqTF("H1"), frame) is None
     assert feed._warm_stale_after(EqTF("H1")) == \

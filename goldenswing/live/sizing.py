@@ -1731,8 +1731,14 @@ def _decode_once(text: str, *, rot13: bool) -> list:
         # shaped decode, or a canonically padded source,
         # is an encoded respelling (size13b).
         if "=" in stripped:
+            # Battery85: a double-encoded twin decodes first
+            # to its padded inner encoding ("cl9uZXQ="), whose
+            # "=" padding the word shape refused — the second
+            # decode round never ran and the twin counted as
+            # clean evidence.  Base64/32 alphabet in the
+            # decode is still an encoded respelling.
             return bool(re.fullmatch(
-                r"[A-Za-z][A-Za-z0-9_ -]*", dec))
+                r"[A-Za-z][A-Za-z0-9_ +/=-]*", dec))
         return bool(re.fullmatch(
             r"[A-Za-z][A-Za-z0-9_ -]+", dec))
     if re.fullmatch(r"[A-Za-z0-9+/=_-]{2,}", stripped):

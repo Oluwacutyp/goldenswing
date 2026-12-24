@@ -189,6 +189,23 @@ def _exact(value):
     and absurd magnitudes are absent, never a measurement.
     Exact int/float (underlying value), numpy and Fraction
     exact forms ride."""
+    # Battery85: exact float/int is its own stored value —
+    # no vocab-dependent seam to restore, and the per-field
+    # restore scan made a 12k-row flood quadratic-adjacent
+    # under load (3.6s vs the 3.0s bound).  Dressed types
+    # (Decimal/Fraction/numpy/custom Real) still ride the
+    # shared seam below.
+    kind = type(value)
+    if kind is float:
+        if not math.isfinite(value) or abs(value) >= 1e15:
+            return None
+        return value + 0.0 if value == 0 else value
+    if kind is int:
+        try:
+            v = float(value)
+        except OverflowError:
+            return None
+        return v if math.isfinite(v) and abs(v) < 1e15 else None
     if isinstance(value, (bool, str, bytes)) or (
             type(value).__module__ == "numpy"
             and type(value).__name__ == "bool_"):
