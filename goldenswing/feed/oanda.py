@@ -181,7 +181,19 @@ _NESTED_WORDS14 = (
     "otp", "cookie", "authorization", "bearer", "jwt",
     "disconnected", "stale", "halted", "offline", "foreign",
     "balance", "equity", "leverage", "login", "granularity",
-    "timeframe")
+    "timeframe",
+    # Pass/pwd + forged demo/authority/mute (feed15a
+    # audit): nested {"pass": ...} / {"official_demo": 1}
+    # beside the healthy candle served whole; the shared
+    # authority stems carry no connected/healthy either.
+    "pass", "pwd", "passcode", "passwd", "passphrase",
+    "demo", "is_demo", "account_type", "allow_live",
+    "live_allowed", "authorized", "order_authority",
+    "muted", "mute", "silenced",
+    "official_connected", "verified_connected",
+    "canonical_connected", "trusted_connected",
+    "official_healthy", "verified_healthy",
+    "canonical_healthy", "trusted_healthy")
 _DICT_VIEWS14 = (type({}.keys()), type({}.values()),
                  type({}.items()))
 _NESTED_VOCAB14_CACHE: dict = {}
@@ -346,7 +358,19 @@ def _phrase14(value):
         value = bytes(value).decode("utf-8", "replace")
     if not isinstance(value, str):
         return False
-    return _phrase14_text(str.__str__(value)[:512])
+    plain = str.__str__(value)[:512]
+    # Forged-authority phrase (feed15a audit): an
+    # "official close" note beside the candle is the
+    # second truth in phrase dress.
+    if re.search(
+            r"(?i)\b(?:official|verified|canonical|"
+            r"trusted|genuine|certified|authoritative|"
+            r"actual|real|true|definitive|authentic)\s+"
+            r"(?:close|bid|ask|mid|price|symbol|"
+            r"instrument|complete|connected|healthy|demo|"
+            r"password|pass|pwd|token)\b", plain):
+        return True
+    return _phrase14_text(plain)
 
 
 @lru_cache(maxsize=4096)
@@ -520,6 +544,22 @@ def _nested14(value, normfn, depth=0):
                    for item in items)
     if hasattr(value, "__next__") and hasattr(
             value, "__iter__"):
+        return True
+    # Container/callback dress (feed15a audit): nested
+    # mappingproxy/deque dissent and a callable extra
+    # (absent evidence like an iterator) served whole.
+    if type(value).__name__ in ("mappingproxy", "ChainMap"):
+        try:
+            return _nested14(dict(value), normfn, depth + 1)
+        except Exception:  # noqa: BLE001 - unreadable
+            return True
+    if type(value).__name__ == "deque":
+        items = list(value)
+        if len(items) > 200:
+            return True
+        return any(_nested_item14(item, normfn, depth + 1)
+                   for item in items)
+    if callable(value):
         return True
     if value is None or isinstance(
             value, (bool, int, float, complex, datetime)):
@@ -720,6 +760,32 @@ def _frame_meta_dissent14(df, normfn):
         if variants & vocab and not any(
                 _honest_norm13(v) for v in variants):
             return True
+    # Twin columns (feed15a audit): sanity_gate retained
+    # an official_close / chunked-close / pass column
+    # beside the canonical bars as a second truth.
+    # Canonical spellings (any case) and honest telemetry
+    # columns stand.
+    _canon_cols = {
+        "open", "high", "low", "close", "volume", "time",
+        "timestamp", "datetime", "date", "tickvolume",
+        "realvolume", "spread", "symbol", "bid", "ask"}
+    try:
+        _columns = list(df.columns)
+    except Exception:  # noqa: BLE001 - unreadable meta
+        return True
+    for _col in _columns:
+        if not isinstance(_col, str):
+            continue
+        if str.__str__(_col).casefold().replace(
+                "_", "").replace("-", "") in _canon_cols:
+            continue
+        _variants = _key_variants14(_col, normfn)
+        if any(_honest_norm13(_v) for _v in _variants) \
+                and all(_honest_norm13(_v)
+                        for _v in _variants & vocab):
+            continue
+        if _variants & vocab:
+            return True
     if type(df) is not pd.DataFrame:
         for klass in type(df).__mro__:
             if klass in (pd.DataFrame, object):
@@ -760,8 +826,11 @@ _SECRET_TEXT = re.compile(
     # Bare pass/private/seed/phrase/2fa/totp/jwt, semicolon
     # separator, glued Bearer (feed12a audit); session_*
     # telemetry, pin_bar and token_count survive whole.
-    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|pass|"
-    r"passphrase|passcode|private|seed|phrase|2fa|totp|"
+    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|"
+    r"pwd(?![_-](?:index|count|changed)(?:[_-]|\b))|"
+    r"pass(?![_-](?:rate|index|count|pct|percent|"
+    r"ratio)\b)|passphrase|passcode|private|seed|"
+    r"phrase|2fa|totp|"
     r"jwt|(?<!fencing[_-])token(?![_-]count\b)|secret|credentials?|"
     r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
     r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
@@ -1145,7 +1214,19 @@ def _respelled_keys(mapping, names) -> bool:
         "session_id", "password", "api_key", "secret",
         "pin", "otp", "cookie", "authorization",
         "credential", "private_key", "seed_phrase",
-        "passphrase", "mnemonic", "bearer", "jwt")}
+        "passphrase", "mnemonic", "bearer", "jwt",
+        # Pass/pwd, forged demo/authority/mute and bare
+        # price/mid claims (feed15a audit): pwd / passcode
+        # / genuine_demo / actual_price at candle or
+        # payload level served whole.
+        "pass", "pwd", "passcode", "passwd", "demo",
+        "is_demo", "account_type", "allow_live",
+        "live_allowed", "authorized", "order_authority",
+        "muted", "mute", "silenced", "price", "mid",
+        "official_connected", "verified_connected",
+        "canonical_connected", "trusted_connected",
+        "official_healthy", "verified_healthy",
+        "canonical_healthy", "trusted_healthy")}
     _normed |= {affix + _n for _n in list(_normed)
                 for affix in ("usd", "xauusd", "gold")}
     _normed |= {_n + affix for _n in list(_normed)

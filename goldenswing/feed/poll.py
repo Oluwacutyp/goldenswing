@@ -161,6 +161,7 @@ _NESTED_WORDS14 = (
     "ticker", "pair", "complete", "forming", "tradeable",
     "tradable", "volume", "spread", "token", "password",
     "pass", "pwd", "passcode", "passwd", "passphrase",
+    "pass_value", "pwd_value",
     "secret", "credential", "api_key", "session_id", "pin",
     "otp", "cookie", "authorization", "bearer", "jwt",
     "disconnected", "stale", "halted", "offline", "foreign",
@@ -309,6 +310,134 @@ def _decoded14(plain, _braille=_BRAILLE14, _morse=_MORSE14,
     return result
 
 
+# Round15 local dress past _dissent.py (feed15b audit,
+# shared file read-only this slice): chunk separators
+# _ . / : ; |, NATO alfa/whisky spellings, and forged
+# authority composed with either.  Authority only
+# dissents over a dissent stem: official_volume /
+# verified_session / true_range stay honest extras.
+_NATO15_LOCAL = _MappingProxy({
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"})
+_AUTHORITY15_LOCAL = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_STEMS15_LOCAL = frozenset((
+    "open", "high", "low", "close", "opening", "closing",
+    "highest", "lowest", "bid", "ask", "mid", "price",
+    "symbol", "instrument", "ticker", "pair", "complete",
+    "forming", "tradeable", "tradable", "token",
+    "password", "passwd", "pwd", "pass", "passphrase",
+    "passcode", "secret", "credential", "credentials",
+    "apikey", "sessionid", "authorization", "bearer",
+    "cookie", "otp", "pin", "jwt", "time", "timestamp",
+    "spread", "balance", "equity", "leverage", "login",
+    "demo", "granularity", "timeframe", "disconnected",
+    "stale", "halted", "offline", "foreign"))
+_CHUNK_SEPS15_LOCAL = " \t\r\n-_/.:;|"
+
+
+def _chunk_readings15(text):
+    out = set()
+    joined = "".join(c for c in text.strip()
+                     if c not in _CHUNK_SEPS15_LOCAL)
+    if not joined or len(joined) > 128:
+        return out
+    if len(joined) >= 6 and len(joined) % 2 == 0 and \
+            re.fullmatch(r"[0-9a-fA-F]+", joined):
+        word = _printable14(bytes.fromhex(joined))
+        if word:
+            out.add(word)
+    body = joined.rstrip("=")
+    for decoder, encoder, pad, pattern in (
+            (base64.b64decode, base64.b64encode, 4,
+             r"[A-Za-z0-9+/]+"),
+            (base64.b32decode, base64.b32encode, 8,
+             r"[A-Z2-7]+"),
+            (base64.b32hexdecode, base64.b32hexencode, 8,
+             r"[0-9A-V]+")):
+        cand = body.upper() if pad == 8 else body
+        if len(cand) < 4 or not re.fullmatch(pattern, cand):
+            continue
+        try:
+            raw = decoder(cand + "=" * (-len(cand) % pad))
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+        if encoder(raw).decode().rstrip("=") == cand:
+            word = _printable14(raw)
+            if word:
+                out.add(word)
+    return out
+
+
+def _nato_reading15(text, _nato=_NATO15_LOCAL):
+    tokens = [t for t in re.split(r"[^A-Za-z]+", text) if t]
+    if len(tokens) >= 3 and all(
+            t.casefold() in _nato for t in tokens):
+        return "".join(_nato[t.casefold()] for t in tokens)
+    low = text.strip().casefold()
+    if len(low) >= 9 and low.isalpha() and any(
+            low.startswith(w) for w in _nato):
+        states = {0: ""}
+        for pos in range(len(low)):
+            letters = states.get(pos)
+            if letters is None:
+                continue
+            for word, letter in _nato.items():
+                if low.startswith(word, pos):
+                    states[pos + len(word)] = letters + letter
+        joined = states.get(len(low))
+        if joined and len(joined) >= 3:
+            return joined
+    return None
+
+
+def _local_readings15(text):
+    out = set()
+    candidates = [(text, False)]
+    tokens = [t for t in re.split(r"[^A-Za-z0-9=+/]+", text)
+              if t]
+    if any(t.casefold() in _AUTHORITY15_LOCAL
+           for t in tokens):
+        rest = [t for t in tokens
+                if t.casefold() not in _AUTHORITY15_LOCAL
+                and t.casefold() not in ("price", "value",
+                                         "the")]
+        if rest:
+            candidates.append((" ".join(rest), True))
+            candidates.append(("".join(rest), True))
+    low = text.strip().casefold()
+    for word in _AUTHORITY15_LOCAL:
+        if low.startswith(word) and len(low) > len(word):
+            candidates.append(
+                (text.strip()[len(word):], True))
+        if low.endswith(word) and len(low) > len(word):
+            candidates.append(
+                (text.strip()[:-len(word)], True))
+    for cand, authority in candidates:
+        readings = _chunk_readings15(cand)
+        nato = _nato_reading15(cand)
+        if nato:
+            readings.add(nato)
+        if authority:
+            readings.add(cand)
+            readings = {
+                r for r in readings
+                if re.sub(r"[^a-z]", "", r.casefold())
+                in _STEMS15_LOCAL}
+        out |= readings
+    return out
+
+
 _VARIANTS14_CACHE: dict = {}
 
 
@@ -338,6 +467,9 @@ def _key_variants14(name, normfn,
         for decoded in _decoded(form):
             variants.add(normfn(decoded))
             variants.add(normfn(_fold(decoded)))
+        for reading in _local_readings15(form):
+            variants.add(normfn(reading))
+            variants.add(normfn(_fold(reading)))
     variants = {v for v in variants if v}
     if len(_cache) > 8192:
         _cache.clear()
@@ -478,7 +610,9 @@ def _object_dissent14(value, normfn, depth, _judges=None):
                     return True
             elif name_dissent or (
                     isinstance(attr, (str, bytes))
-                    and _phrase(attr)) or (
+                    and (_phrase(attr) or _nested(
+                        attr, normfn, depth + 1,
+                        _judges or _POLL_JUDGES15))) or (
                     isinstance(attr, (dict, list, tuple,
                                        set, frozenset))
                     and _nested(attr, normfn, depth + 1,
@@ -513,7 +647,34 @@ def _nested14(value, normfn, depth=0, _judges=None):
         return True
     if isinstance(value, (str, bytes, bytearray,
                           memoryview)):
-        return _phrase(value)
+        if _phrase(value):
+            return True
+        # Bare dissent word as a nested value (feed15b):
+        # attrs {"meta": "official_close"} beside honest
+        # bars was dropped whole; honest telemetry stands.
+        text = value if isinstance(value, str) else bytes(
+            value).decode("utf-8", "ignore")
+        variants = _variants(text, normfn)
+        return bool(variants & _vocab(normfn)) and not any(
+            _honest(v) for v in variants)
+    from collections import deque as _deque
+
+    if isinstance(value, _deque):
+
+        items = list(_deque.__iter__(value))
+        if len(items) > 200:
+            return True
+        return any(_nested_item14(
+            item, normfn, depth + 1,
+            _judges or _POLL_JUDGES15) for item in items)
+    if type(value).__name__ == "mappingproxy":
+        return _nested(dict(value), normfn, depth + 1,
+                       _judges or _POLL_JUDGES15)
+    if type(value).__name__ == "ChainMap":
+        maps = vars(value).get("maps") or []
+        return any(_nested(
+            dict(m), normfn, depth + 1,
+            _judges or _POLL_JUDGES15) for m in maps[:50])
     if isinstance(value, dict):
         items = list(dict.items(value))
         if len(items) > 200:
@@ -595,7 +756,9 @@ def _descriptor_dissent14(obj, normfn, _judges=None):
                     return True
             elif name_dissent or (
                     isinstance(attr, (str, bytes))
-                    and _phrase(attr)) or (
+                    and (_phrase(attr) or _nested(
+                        attr, normfn, 0,
+                        _judges or _POLL_JUDGES15))) or (
                     isinstance(attr, (dict, list, tuple,
                                        set, frozenset))
                     and _nested(attr, normfn, 0,
@@ -629,6 +792,64 @@ _ENCODED_LABEL14_RE = re.compile(
     r"base32hex|caesar|braille|morse|leet)\])"
     r"\s*(?:is\s+)?[:=]?\s*\S+")
 
+_NATO_WORDS15_RE = "|".join(sorted(_NATO15_LOCAL))
+_NATO_SEQ15_RE = re.compile(
+    r"(?i)\b(?:" + _NATO_WORDS15_RE + r")"
+    r"(?:[ \-_]+(?:" + _NATO_WORDS15_RE + r")){2,}\b")
+_BRAILLE_WORD15_RE = re.compile(r"[\u2800-\u28ff]{3,}")
+_CHUNK_SEQ15_RE = re.compile(
+    r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/][A-Za-z0-9+/=]{2,})+")
+_SECRET_ASSIGN15_RE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|passcode|pwd|"
+    r"pass|secret|token|credential|api[_-]?key)\s*[:=]")
+
+
+def _chunk_decoded15(seq):
+    """Canonical chunk-joined decoding allowing '=' inside
+    the decoded assignment (feed15b)."""
+    joined = "".join(c for c in seq
+                     if c not in _CHUNK_SEPS15_LOCAL)
+    body = joined.rstrip("=")
+    for decoder, encoder, pad, pattern in (
+            (base64.b64decode, base64.b64encode, 4,
+             r"[A-Za-z0-9+/]+"),
+            (base64.b32decode, base64.b32encode, 8,
+             r"[A-Z2-7]+"),
+            (base64.b32hexdecode, base64.b32hexencode, 8,
+             r"[0-9A-V]+")):
+        cand = body.upper() if pad == 8 else body
+        if len(cand) < 4 or not re.fullmatch(pattern, cand):
+            continue
+        try:
+            raw = decoder(cand + "=" * (-len(cand) % pad))
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+        if encoder(raw).decode().rstrip("=") == cand:
+            word = _printable14(raw, phrase=True)
+            if word:
+                return word
+    if len(joined) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", joined):
+        return _printable14(
+            bytes.fromhex(joined), phrase=True)
+    return None
+
+
+def _chunk_spans15(text):
+    """(span, decoded) for chunk sequences, trying token
+    suffixes: "again UzNj cjN0 ..." must not let the
+    honest lead word poison the decode (feed15b)."""
+    for match in _CHUNK_SEQ15_RE.finditer(text):
+        tokens = list(re.finditer(
+            r"[A-Za-z0-9+/=]{2,}", match.group(0)))
+        for i in range(len(tokens)):
+            start = match.start() + tokens[i].start()
+            seq = text[start:match.end()]
+            decoded = _chunk_decoded15(seq)
+            if decoded:
+                yield (start, match.end()), decoded
+                break
+
 
 def _redact_dress14(text, normfn, _label=None,
                     _atbash=None, _encoded=None):
@@ -638,7 +859,44 @@ def _redact_dress14(text, normfn, _label=None,
     _label = _label or _label_secret14
     _atbash = _atbash or _atbash14
     _encoded = _encoded or _encoded_forms14
+    # Multi-token encoded-label tails (feed15b): the
+    # chunked/NATO value after "pass (chunked)" rode past
+    # the one-token label redactor.
+    text = re.sub(
+        r"(?i)\b(?:password|passwd|passphrase|passcode|"
+        r"pwd|pass|secret|credential|api[_-]?key|token)"
+        r"\s*\((?:chunked|nato|braille)\)\s*(?:is\s+)?"
+        r"[:=]?\s*(?:[A-Za-z0-9+/=]{2,}"
+        r"(?:[ _.\-/][A-Za-z0-9+/=]{2,})*"
+        r"|(?:" + _NATO_WORDS15_RE + r")"
+        r"(?:[ \-_]+(?:" + _NATO_WORDS15_RE + r"))*"
+        r"|[\u2800-\u28ff]+)",
+        "[redacted]", text)
     text = _ENCODED_LABEL14_RE.sub("[redacted]", text)
+    # NATO/braille secret label assignments (feed15b).
+    for pattern in (
+            re.compile(
+                r"(" + _NATO_SEQ15_RE.pattern[4:] + r")"
+                r"\s*[:=]\s*\S+", re.IGNORECASE),
+            re.compile(
+                r"([\u2800-\u28ff]{3,})"
+                r"(?:\s*[:=]\s*|\s+)"
+                r"(?=[A-Za-z0-9_\-]{6,}\b)(?=\S*\d)\S+")):
+        spans15 = [(m.start(), m.end())
+                   for m in pattern.finditer(text)
+                   if _label(m.group(1), normfn)]
+        for start, end in sorted(spans15, reverse=True):
+            text = text[:start] + "[redacted]" + text[end:]
+    # Chunked whole encoded assignment (feed15b).
+    for (start, end), decoded in list(_chunk_spans15(text)):
+        if _SECRET_ASSIGN15_RE.search(decoded):
+            text = text[:start] + "[redacted]" + text[end:]
+    # pass/pwd telemetry word + secret-shaped value is a
+    # credential claim, not a rate (feed15b).
+    text = re.sub(
+        r"(?i)(\b(?:pass|pwd)\s+(?:rate|index|count)\s+)"
+        r"(?=[A-Za-z0-9_\-]{8,}\b)(?=\S*\d)\S+",
+        r"\1[redacted]", text)
     values = []
     spans = []
     for pattern in (_ASSIGN14_RE, _LABEL_IS14_RE):
@@ -689,6 +947,21 @@ def _redact_dress14(text, normfn, _label=None,
         for copy in copies:
             if len(copy) >= 6:
                 text = text.replace(copy, "[redacted]")
+    # Chunked/NATO/braille secret tails (feed15b): a
+    # second copy in chunk dress, or the secret label
+    # itself spelled NATO/braille, never rides verbatim.
+    for (start, end), decoded in list(_chunk_spans15(text)):
+        if decoded in values or any(
+                v in decoded for v in values):
+            text = text[:start] + "[redacted]" + text[end:]
+    for match in list(_NATO_SEQ15_RE.finditer(text)):
+        reading = _nato_reading15(match.group(0))
+        if reading in ("secret", "password", "pass", "pwd",
+                       "token", "credential", "passphrase"):
+            text = text.replace(match.group(0), "[redacted]")
+    for match in list(_BRAILLE_WORD15_RE.finditer(text)):
+        if _label(match.group(0), normfn):
+            text = text.replace(match.group(0), "[redacted]")
     return text
 
 

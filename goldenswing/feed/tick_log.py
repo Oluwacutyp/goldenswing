@@ -284,7 +284,7 @@ _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS) | frozense
         "credential", "private_key", "seed_phrase",
         "passphrase", "mnemonic", "bearer", "jwt",
         "pass", "pwd", "passwd", "passcode", "pass_code",
-        "pwd_value", "opening", "closing", "highest",
+        "pwd_value", "pass_value", "opening", "closing", "highest",
         "lowest",
         "bid_usd", "usd_bid", "ask_usd", "usd_ask",
         "xauusd_bid", "gold_bid", "price_usd",
@@ -322,6 +322,143 @@ _NATO14 = _MappingProxy({
     "uniform": "u", "victor": "v", "whiskey": "w",
     "xray": "x", "yankee": "y", "zulu": "z",
 })
+
+# Round15 local dress past _dissent.py (feed15b audit,
+# shared file read-only this slice): chunk separators
+# _ . / : ; |, NATO alfa/whisky, forged authority
+# composed with either.  Authority only over a dissent
+# stem: official_volume / verified_session stand honest.
+_NATO15_LOCAL = _MappingProxy({
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"})
+_AUTHORITY15_LOCAL = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_STEMS15_LOCAL = frozenset((
+    "open", "high", "low", "close", "opening", "closing",
+    "highest", "lowest", "bid", "ask", "mid", "price",
+    "symbol", "instrument", "ticker", "pair", "complete",
+    "forming", "tradeable", "tradable", "token",
+    "password", "passwd", "pwd", "pass", "passphrase",
+    "passcode", "secret", "credential", "credentials",
+    "apikey", "sessionid", "authorization", "bearer",
+    "cookie", "otp", "pin", "jwt", "time", "timestamp",
+    "spread", "balance", "equity", "leverage", "login",
+    "demo", "granularity", "timeframe", "disconnected",
+    "stale", "halted", "offline", "foreign"))
+_CHUNK_SEPS15_LOCAL = " \t\r\n-_/.:;|"
+
+
+def _local_readings15(text):
+    import base64 as _b64
+
+    def chunk(cand):
+        out = set()
+        joined = "".join(c for c in cand.strip()
+                         if c not in _CHUNK_SEPS15_LOCAL)
+        if not joined or len(joined) > 128:
+            return out
+        if len(joined) >= 6 and len(joined) % 2 == 0 and \
+                re.fullmatch(r"[0-9a-fA-F]+", joined):
+            try:
+                word = bytes.fromhex(joined).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                word = None
+            if word and re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_ -]*", word):
+                out.add(word)
+        body = joined.rstrip("=")
+        for decoder, encoder, pad, pattern in (
+                (_b64.b64decode, _b64.b64encode, 4,
+                 r"[A-Za-z0-9+/]+"),
+                (_b64.b32decode, _b64.b32encode, 8,
+                 r"[A-Z2-7]+"),
+                (_b64.b32hexdecode, _b64.b32hexencode, 8,
+                 r"[0-9A-V]+")):
+            cand2 = body.upper() if pad == 8 else body
+            if len(cand2) < 4 or not re.fullmatch(
+                    pattern, cand2):
+                continue
+            try:
+                raw = decoder(
+                    cand2 + "=" * (-len(cand2) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112 - not encoded
+                continue
+            if encoder(raw).decode().rstrip("=") == cand2 \
+                    and re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9_ -]*", word):
+                out.add(word)
+        return out
+
+    def nato(cand):
+        tokens = [t for t in re.split(r"[^A-Za-z]+", cand)
+                  if t]
+        if len(tokens) >= 3 and all(
+                t.casefold() in _NATO15_LOCAL
+                for t in tokens):
+            return "".join(
+                _NATO15_LOCAL[t.casefold()] for t in tokens)
+        low = cand.strip().casefold()
+        if len(low) >= 9 and low.isalpha() and any(
+                low.startswith(w) for w in _NATO15_LOCAL):
+            states = {0: ""}
+            for pos in range(len(low)):
+                letters = states.get(pos)
+                if letters is None:
+                    continue
+                for word, letter in _NATO15_LOCAL.items():
+                    if low.startswith(word, pos):
+                        states[pos + len(word)] = \
+                            letters + letter
+            joined = states.get(len(low))
+            if joined and len(joined) >= 3:
+                return joined
+        return None
+
+    out = set()
+    candidates = [(text, False)]
+    tokens = [t for t in re.split(r"[^A-Za-z0-9=+/]+", text)
+              if t]
+    if any(t.casefold() in _AUTHORITY15_LOCAL
+           for t in tokens):
+        rest = [t for t in tokens
+                if t.casefold() not in _AUTHORITY15_LOCAL
+                and t.casefold() not in ("price", "value",
+                                         "the")]
+        if rest:
+            candidates.append((" ".join(rest), True))
+            candidates.append(("".join(rest), True))
+    low = text.strip().casefold()
+    for word in _AUTHORITY15_LOCAL:
+        if low.startswith(word) and len(low) > len(word):
+            candidates.append(
+                (text.strip()[len(word):], True))
+        if low.endswith(word) and len(low) > len(word):
+            candidates.append(
+                (text.strip()[:-len(word)], True))
+    for cand, authority in candidates:
+        readings = chunk(cand)
+        reading = nato(cand)
+        if reading:
+            readings.add(reading)
+        if authority:
+            readings.add(cand)
+            readings = {
+                r for r in readings
+                if re.sub(r"[^a-z]", "", r.casefold())
+                in _STEMS15_LOCAL}
+        out |= readings
+    return out
 
 
 def _key_variants14(name, _variants13=_key_norm_variants13,
@@ -379,6 +516,8 @@ def _key_variants14(name, _variants13=_key_norm_variants13,
                     if "A" <= c <= "Z" else c
                     for c in form))
     variants.update(_norm(form) for form in forms)
+    for reading in _local_readings15(plain):
+        variants.add(_norm(reading))
     return {v for v in variants if v}
 
 
@@ -466,6 +605,10 @@ def _dissent14(value, _depth=0, _seen=None,
     if value is None or isinstance(
             value, (bool, int, float, datetime, date)):
         return False
+    # Exact Decimal/Fraction are honest numerics (web13c
+    # hairs); subclasses still face the object scan.
+    if type(value) in (Decimal, Fraction):
+        return False
     if isinstance(value, str):
         if _text_dissent14(value, _variants=_variants):
             return True
@@ -489,18 +632,43 @@ def _dissent14(value, _depth=0, _seen=None,
     if isinstance(value, dict):
         if _nested13(value, _norm_name):
             return True
+        judges = _judges or _TICK_JUDGES15
         return any(
-            _dissent14(k, _depth + 1, _seen,
-                       _judges or _TICK_JUDGES15)
-            or _dissent14(v, _depth + 1, _seen,
-                          _judges or _TICK_JUDGES15)
+            _dissent14(k, _depth + 1, _seen, judges)
+            or _dissent14(v, _depth + 1, _seen, judges)
             for k, v in list(dict.items(value))[:200])
+    judges = _judges or _TICK_JUDGES15
+    from collections import deque as _deque
+
+    if isinstance(value, _deque):
+
+        items = list(_deque.__iter__(value))
+        if len(items) > 200:
+            return True
+        return any(_dissent14(item, _depth + 1, _seen, judges)
+                   for item in items)
+    if type(value).__name__ == "mappingproxy":
+        return _dissent14(dict(value), _depth + 1, _seen,
+                          judges)
+    if type(value).__name__ == "ChainMap":
+        maps = vars(value).get("maps") or []
+        return any(_dissent14(dict(m), _depth + 1, _seen,
+                              judges) for m in maps[:50])
     if hasattr(value, "__next__") and hasattr(
             value, "__iter__"):
         return True
     items = None
     if isinstance(value, (list, tuple, set, frozenset)):
-        items = list(value)
+        # Stored contents (feed15b): a subclass __iter__
+        # claiming healthy over stored dissent was believed.
+        if isinstance(value, list):
+            items = list(list.__iter__(value))
+        elif isinstance(value, tuple):
+            items = list(tuple.__iter__(value))
+        elif isinstance(value, frozenset):
+            items = list(frozenset.__iter__(value))
+        else:
+            items = list(set.__iter__(value))
     elif hasattr(value, "__iter__"):
         try:
             items = []
@@ -514,9 +682,6 @@ def _dissent14(value, _depth=0, _seen=None,
         if len(items) > 200:
             return True
         for item in items:
-            # Bare vocab word in a container (data15c):
-            # [("Y2xv c2U=",)] / ["official_close"] is the
-            # dissent key itself, not an ignorable string.
             if isinstance(item, (str, bytes, bytearray)):
                 text = item if isinstance(item, str) else \
                     bytes(item).decode("utf-8", "ignore")
@@ -526,28 +691,75 @@ def _dissent14(value, _depth=0, _seen=None,
                             "pinbar", "tokencount",
                             "passrate", "pwdindex")):
                     return True
-            if _dissent14(item, _depth + 1, _seen,
-                          _judges or _TICK_JUDGES15):
+            if _dissent14(item, _depth + 1, _seen, judges):
                 return True
         return False
-    stored = []
+    # Descriptor/class-attr/stored-key dissent (feed15b):
+    # NoteProp(official_close=...), NoteAttr(note="feed
+    # disconnected"), SimpleNamespace(official_close=1)
+    # beside the exact tick were dropped whole.  Judges
+    # are the captured tuple: a descriptor callback
+    # rebinding the module vocab must not widen them.
+    def _name_dissent(name):
+        if not isinstance(name, str) or name.startswith("__"):
+            return False
+        plain = str.__str__(name)
+        return bool(_variants(plain) & _known) and \
+            plain.casefold().replace("_", "") not in (
+                "sessionopen", "sessionclose", "pinbar",
+                "tokencount", "passrate", "pwdindex")
+
     try:
         namespace = vars(value)
-        if isinstance(namespace, dict):
-            stored.extend(namespace.values())
-    except Exception:  # noqa: BLE001,S110 - no stored attrs
-        pass
+    except Exception:  # noqa: BLE001 - no stored attrs
+        namespace = {}
+    if isinstance(namespace, dict):
+        for key, item in list(dict.items(namespace))[:200]:
+            if _name_dissent(key) or _dissent14(
+                    item, _depth + 1, _seen, judges):
+                return True
     for klass in type(value).__mro__:
+        if klass in (object, dict, list, tuple, set,
+                     frozenset, str, bytes, int, float,
+                     bool):
+            continue
         slots = vars(klass).get("__slots__")
         if isinstance(slots, str):
             slots = (slots,)
         if slots:
             for slot in slots:
-                if hasattr(value, slot):
-                    stored.append(getattr(value, slot))
-    return any(_dissent14(item, _depth + 1, _seen,
-                          _judges or _TICK_JUDGES15)
-               for item in stored[:200])
+                if _name_dissent(slot):
+                    return True
+                if hasattr(value, slot) and _dissent14(
+                        getattr(value, slot), _depth + 1,
+                        _seen, judges):
+                    return True
+        for name, attr in list(vars(klass).items())[:200]:
+            if name.startswith("__"):
+                continue
+            name_dissent = _name_dissent(name)
+            if isinstance(attr, property) or (
+                    hasattr(attr, "__get__")
+                    and not callable(attr)):
+                try:
+                    val = getattr(value, name)
+                except Exception:  # noqa: BLE001
+                    if name_dissent:
+                        return True
+                    continue
+                if name_dissent or _dissent14(
+                        val, _depth + 1, _seen, judges):
+                    return True
+            elif name_dissent or (
+                    isinstance(attr, (str, bytes))
+                    and _dissent14(attr, _depth + 1, _seen,
+                                   judges)) or (
+                    isinstance(attr, (dict, list, tuple,
+                                       set, frozenset))
+                    and _dissent14(attr, _depth + 1, _seen,
+                                   judges)):
+                return True
+    return False
 
 _TICK_JUDGES15 = (_key_variants14, _KNOWN_TICK_NORM,
                   _nested_dissent13)
@@ -2678,6 +2890,18 @@ def _secret_export_path(path: Path) -> bool:
         for token in re.split(r"[^A-Za-z0-9+/=_-]+", name):
             if token:
                 norms.update(_key_variants14(token))
+        # Whole-stem chunked/NATO/braille dress (feed15b):
+        # splitting destroyed the spelling before judging.
+        stem = name.rsplit(".", 1)[0] if "." in name else name
+        for cand in (name, stem):
+            norms.update(_key_variants14(cand))
+        if norms & {_norm_name(k) for k in (
+                "pass", "pwd", "password", "passwd",
+                "passphrase", "passcode", "secret", "token",
+                "credential", "api_key", "private_key",
+                "session_id", "authorization", "bearer",
+                "cookie", "otp", "pin", "jwt")}:
+            return True
         if any(_SECRET_EXPORT_RE.search(norm)
                for norm in norms):
             return True

@@ -622,7 +622,10 @@ _SECRET14_KEYS = frozenset({
     "authcode", "logincode", "seedphrase", "bearer",
     "jwt", "headers", "header", "digest", "xapikey",
     "session", "oauth", "accesstoken", "refreshtoken",
-    "clientsecret", "secretkey", "pincode", "walletkey"})
+    "clientsecret", "secretkey", "pincode", "walletkey",
+    # Pass/pwd dress (feed15c): bare pass/pwd/passwd/
+    # passcode beside the wire record served whole.
+    "pass", "pwd"})
 _HONEST14_KEYS = frozenset({
     "pinbar", "tokencount", "fencingtoken", "sweepindex",
     "plannedtargets", "marginused", "marginfree",
@@ -634,7 +637,10 @@ _HONEST14_KEYS = frozenset({
     "sessionticks", "sessionspread", "sessionmid",
     "sessionbid", "sessionask", "sessionprice",
     "sessionchange", "sessionpnl", "sessionprofit",
-    "sessiontrades"})
+    "sessiontrades",
+    # Pass/pwd telemetry survives (feed15c); the bare
+    # pass/pwd secret label beside it still dissents.
+    "passrate", "pwdindex", "pwdchangedat"})
 
 
 def _norm14_key(name):
@@ -900,9 +906,15 @@ _SECRET14_ASSIGN_RE = _re13.compile(
     r"\s*(?:[:=]|\bis\b|\s)\s*\S+")
 _SECRET14_LABEL_ENC_RE = _re13.compile(
     r"(?i)\b(password|passwd|passphrase|passcode|secret|"
-    r"token|api[ _-]?key|pin[ _-]?code|auth[ _-]?code)"
-    r"\s*\((?:rot47|caesar|morse|binary|utf-?7|base85|"
-    r"ascii85|a85|b85|base64|base32|hex|encoded)\)"
+    r"token|api[ _-]?key|pin[ _-]?code|auth[ _-]?code|"
+    r"pass|pwd)"
+    r"\s*[\(\[](?:rot47|caesar|morse|binary|utf-?7|"
+    r"base85|ascii85|a85|b85|base64|base32|hex|encoded|"
+    # Round15 label dress (feed15c): password (nato) /
+    # (braille) / (chunked) / (base32hex) ate only the
+    # label parenthetical and left the secret standing.
+    r"nato|braille|chunked|base32hex|rot13|atbash|"
+    r"reverse|quoted-printable|qp)[\)\]]"
     r"\s*(?:is\s+)?[:=]?\s*.*")
 _SECRET14_SPACED_RE = _re13.compile(
     r"(?i)\b(password|passwd|passphrase|passcode|secret|"
@@ -967,6 +979,57 @@ def _scrub14(clean: str) -> str:
             and any(_SECRET14_ASSIGN_RE.search(v)
                     for v in _variants14(clean)):
         return "[redacted]"
+    # NATO/braille secret label (feed15c): the phonetic /
+    # braille spelling of password/pwd/pass followed by a
+    # value is the same credential claim.
+    def _nato_label(m):
+        word = "".join(_NATO14[t.casefold()]
+                       for t in m.group(1).split())
+        return "[redacted]" if word in (
+            "password", "passwd", "passphrase", "passcode",
+            "secret", "token", "pwd", "pass") else m.group(0)
+
+    clean = _re13.sub(
+        r"(?i)\b((?:alpha|bravo|charlie|delta|echo|"
+        r"foxtrot|golf|hotel|india|juliett?|kilo|lima|"
+        r"mike|november|oscar|papa|quebec|romeo|sierra|"
+        r"tango|uniform|victor|whiskey|xray|yankee|zulu)"
+        r"(?:\s+(?:alpha|bravo|charlie|delta|echo|foxtrot|"
+        r"golf|hotel|india|juliett?|kilo|lima|mike|"
+        r"november|oscar|papa|quebec|romeo|sierra|tango|"
+        r"uniform|victor|whiskey|xray|yankee|zulu)){2,})"
+        r"\s*(?:[:=]\s*)?\S+", _nato_label, clean)
+
+    def _braille_label(m):
+        word = "".join(_BRAILLE14.get(c, c)
+                       for c in m.group(1))
+        return "[redacted]" if word in (
+            "password", "passwd", "passphrase", "passcode",
+            "secret", "token", "pwd", "pass") else m.group(0)
+
+    clean = _re13.sub(
+        r"([\u2801-\u28ff]{3,})\s*(?:[:=]\s*)?\S+",
+        _braille_label, clean)
+    # Chunked assignment (feed15c): space/dash-joined
+    # base64 or hex chunks decoding to password=<v> /
+    # pwd=<v> are the credential in another alphabet.
+    for match in list(_re13.finditer(
+            r"[A-Za-z0-9+/=]{4,}(?:[ \-][A-Za-z0-9+/=]{2,})+"
+            r"|[0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){7,}", clean)):
+        joined = _re13.sub(r"[ \-]", "", match.group(0))
+        candidates = list(_decoded13(joined))
+        if len(joined) % 2 == 0 and _re13.fullmatch(
+                r"[0-9a-fA-F]+", joined):
+            try:
+                candidates.append(bytes.fromhex(
+                    joined).decode("ascii", "ignore"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+        if any(_SECRET14_ASSIGN_RE.search(c)
+               or _re13.search(
+                   r"(?i)\b(?:pass|pwd)\s*[:=]", c)
+               for c in candidates):
+            clean = clean.replace(match.group(0), "[redacted]")
     # Tail copies: every later bare copy of an assigned
     # secret value is the same secret.
     values = []
@@ -1020,6 +1083,15 @@ def _container14(value, _depth=0, _seen=None) -> bool:
                     norm in _AUTH14_KEYS
                     or norm in _SECRET14_KEYS):
                 return True
+            # Chunked/NATO/braille/forged-authority key
+            # dress (feed15c): {"official_close": ...} /
+            # {"Y2xv c2U=": ...} nested beside the claim.
+            variants = _key_variants14(key)
+            if variants and not variants & _HONEST14_KEYS \
+                    and variants & (_AUTH14_KEYS
+                                    | _SECRET14_KEYS
+                                    | _WT_KNOWN_NORM):
+                return True
             if _container14(item, _depth + 1, _seen):
                 return True
         return False
@@ -1054,9 +1126,11 @@ def _container14(value, _depth=0, _seen=None) -> bool:
         return any(_container14(item, _depth + 1, _seen)
                    for item in items)
     stored = []
+    names = []
     try:
         namespace = vars(value)
         if isinstance(namespace, dict):
+            names.extend(namespace.keys())
             stored.extend(namespace.values())
     except Exception:  # noqa: BLE001,S110
         pass
@@ -1066,8 +1140,24 @@ def _container14(value, _depth=0, _seen=None) -> bool:
             slots = (slots,)
         if slots:
             for slot in slots:
+                names.append(slot)
                 if hasattr(value, slot):
                     stored.append(getattr(value, slot))
+    # Stored names are claims (feed15c): a namespace /
+    # dataclass / slots / plain-object extra carrying
+    # official_close/pwd beside the wire record served
+    # whole because only its values were judged.
+    for name in names[:200]:
+        if not isinstance(name, str) or (
+                name.startswith("__")
+                and name.endswith("__")):
+            continue
+        variants = _key_variants14(name)
+        if variants and not variants & _HONEST14_KEYS \
+                and variants & (_AUTH14_KEYS
+                                | _SECRET14_KEYS
+                                | _WT_KNOWN_NORM):
+            return True
     return any(_container14(item, _depth + 1, _seen)
                for item in stored[:200])
 
@@ -1280,7 +1370,7 @@ _SECRET_KV_RE = re.compile(
     r"jwt|private|auth|authorization|"
     r"master[-_]?key|encryption[-_]?key|accountkey|"
     r"verification[-_]?code|recovery[-_]?code|"
-    r"password|passwd|pwd|secret|(?<!fencing[_-])token(?![_-]count\b))"
+    r"password|passwd|pwd(?![_-](?:index|count|changed)(?![a-z])|\s+(?:index|count)\b)|secret|(?<!fencing[_-])token(?![_-]count\b))"
     r"(?:[_-][A-Za-z0-9]+)*)"
     r"(\s*(?::=|=>|->|[:=|;]|%3[dDaA]|&#0*61;|&#x0*3[dD];|"
     r"\bis\b)\s*|\s+)\S+")
@@ -1344,7 +1434,7 @@ _QUOTED_KV_RE = re.compile(
     r"jwt|private|auth|authorization|"
     r"master[-_]?key|encryption[-_]?key|accountkey|"
     r"verification[-_]?code|recovery[-_]?code|"
-    r"password|passwd|pwd|secret|(?<!fencing[_-])token(?![_-]count\b))"
+    r"password|passwd|pwd(?![_-](?:index|count|changed)(?![a-z])|\s+(?:index|count)\b)|secret|(?<!fencing[_-])token(?![_-]count\b))"
     r"(?:[_-][A-Za-z0-9]+)*)"
     r"([\"']?\s*(?::=|=>|[:=;]|%3[dDaA])\s*|\s+is\s+)"
     r"(\"[^\"]*\"|'[^']*')")
@@ -1379,7 +1469,7 @@ _SECRET_KV2_RE = re.compile(
     r"sessiontoken|auth[_-]?code|login[_-]?code|mfa[_-]?code|"
     r"wallet[_-]?seed|recovery[_-]?phrase|seed[_-]?words|"
     r"pass\s+phrase|authcode|connection[_-]?uri|keystore|"
-    r"auth|authorization|pass|private|seed|phrase|2fa|"
+    r"auth|authorization|pass(?![_-](?:rate|index|count|pct|percent|ratio)(?![a-z])|\s+(?:rate|index|count)\b)|private|seed|phrase|2fa|"
     r"sdrowssap|yek[_-]?ipa|nekot[_-]?ssecca|cnffjbeq|frperg|"
     r"gbxra|ncvxrl|ornere|perqragvny|cnffcunenfr|cevingr|"
     r"password|passwd|secret|(?<!fencing[_-])token(?![_-]count\b)|"
@@ -1689,7 +1779,15 @@ _WT_KNOWN_NORM = frozenset(
         "official_source", "boss", "root", "whitelisted",
         "allowlisted", "commanded_by", "mirror_chat",
         "mirror_id", "chat_id", "owner_id",
-        "destination"))
+        "destination",
+        # Pass/pwd dress (feed15c): pass/pwd/passwd/
+        # passcode and their chunked/NATO/braille/forged-
+        # authority spellings (official_pwd, cHdk) beside
+        # the wire record served whole; pass_rate /
+        # pwd_index telemetry survives.
+        "pass", "pwd", "passwd", "passcode", "pass_code",
+        "pwd_value", "pass_value", "pwd_hash", "pass_hash",
+        "user_pass", "login_pwd"))
 
 
 
@@ -1869,6 +1967,10 @@ def _respelled_attr(obj) -> bool:
                     # answer flips after any finite number
                     # of gate reads; absent evidence whole.
                     return True
+    # A descriptor read above may have mutated the
+    # vocab/judges (feed15c callback dress): restore
+    # the import-time originals before judging values.
+    _restore_vocab()
     return any(_phrase_dissent(v)
                or _phrase_dissent13(v)
                or _dressed_dissent13(v)

@@ -278,8 +278,11 @@ _SECRET_PATTERNS = (
         # semicolon separator (feed12a audit); session_*
         # telemetry, pin_bar and token_count are honest
         # names and survive — session_id/token/pin do not.
-        r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
-        r"pass|passphrase|passcode|private|seed|phrase|2fa|"
+        r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|"
+        r"pwd(?![_-](?:index|count|changed)(?:[_-]|\b))|"
+        r"pass(?![_-](?:rate|index|count|pct|percent|"
+        r"ratio)\b)|passphrase|passcode|private|seed|"
+        r"phrase|2fa|"
         r"totp|jwt|(?<!fencing[_-])token(?![_-]count\b)|secret|credentials?|"
         r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
         r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
@@ -878,9 +881,25 @@ def _respelled_key(keys, canonical) -> object:
         "authorized", "authorised", "authority",
         "orderauthority", "canorder", "muted", "mute",
         "silenced", "suppresswarnings"}
+    # Forged-authority health claims (feed15a audit):
+    # official_connected / verified_healthy beside the
+    # canonical connected flag minted a live terminal;
+    # the shared authority stems carry no connected/
+    # healthy, so the combos judge here.
+    folded |= {
+        _a + _s for _a in (
+            "official", "verified", "canonical", "trusted",
+            "genuine", "certified", "authoritative",
+            "actual", "real", "true", "definitive",
+            "authentic")
+        for _s in ("connected", "healthy", "ok")}
     folded |= {
         "token", "sessionid", "sessiontoken", "password",
-        "passwd", "pwd", "passphrase", "passcode",
+        # Bare pass (feed15a audit): pass / official_pass /
+        # chunked-NATO-braille pass served whole beside the
+        # print; pass_rate telemetry stays honest via the
+        # honest-norm exemption.
+        "passwd", "pwd", "pass", "passphrase", "passcode",
         "apikey", "secret", "clientsecret", "accesstoken",
         "refreshtoken", "pin", "otp", "totp", "cookie",
         "authorization", "credential", "credentials",
@@ -973,12 +992,41 @@ def _obj_keys(obj) -> list:
     return keys
 
 
+_AUTHORITY_PHRASE15 = re.compile(
+    r"(?i)\b(?:official|verified|canonical|trusted|"
+    r"genuine|certified|authoritative|actual|real|true|"
+    r"definitive|authentic)\s+(?:close|bid|ask|mid|price|"
+    r"symbol|instrument|complete|connected|healthy|demo|"
+    r"password|pass|pwd|token)\b")
+
+
+def _extra_dissent15(value, depth=0) -> bool:
+    """Callback/descriptor/authority-phrase extra (feed15a
+    audit): a callable extra is absent evidence like an
+    iterator (its return is the second truth, unjudged), a
+    descriptor object carrying official_close was dropped
+    whole, and an "official close" note beside the print
+    is the forged-authority claim in phrase dress."""
+    if callable(value):
+        return True
+    if isinstance(value, str):
+        return bool(_AUTHORITY_PHRASE15.search(
+            str.__str__(value)[:512]))
+    if depth <= 4 and value is not None and not isinstance(
+            value, (bool, int, float, str, bytes, bytearray,
+                    list, tuple, set, frozenset, dict)) \
+            and hasattr(value, "__dict__"):
+        return _respelled_attr(value, set(), depth + 1) \
+            is not None
+    return False
+
+
 def _single_norm13(name) -> str:
     variants = _key_variants(name)
     return min(variants) if variants else ""
 
 
-def _respelled_attr(obj, canonical):
+def _respelled_attr(obj, canonical, _depth=0):
     """Respelled twin field on a broker object, else None."""
     if obj is None or isinstance(
             obj, (bool, int, float, str, bytes, list, tuple)):
@@ -990,6 +1038,7 @@ def _respelled_attr(obj, canonical):
         for _k, _v in dict.items(obj):
             if _k not in canonical and (
                     _phrase_dissent13(_v)
+                    or _extra_dissent15(_v, _depth)
                     or _nested_dissent13(
                         _v, _single_norm13)):
                 return "nested-dissent"
@@ -1026,8 +1075,9 @@ def _respelled_attr(obj, canonical):
             elif isinstance(_v, str):
                 values.append(_v)
     for _v in values[:500]:
-        if _phrase_dissent13(_v) or _nested_dissent13(
-                _v, _single_norm13):
+        if _phrase_dissent13(_v) \
+                or _extra_dissent15(_v, _depth) \
+                or _nested_dissent13(_v, _single_norm13):
             return "nested-dissent"
     return None
 
@@ -1228,7 +1278,12 @@ def _strict_json_load(f):
         if _all_variants & {
                 "demo", "isdemo", "accounttype", "allowlive",
                 "liveallowed", "authorized", "muted",
-                "mute", "silenced"}:
+                "mute", "silenced",
+                # Pass/pwd secret dress (feed15a audit): a
+                # bare pass / official_pass in a sidecar
+                # object loaded whole.
+                "pass", "pwd", "passcode", "passwd",
+                "password", "token", "secret"}:
             raise ValueError("authority claim in JSON object")
         if _all_variants & {"healthy", "ok", "statusok"} \
                 and _all_variants & {"connected",
@@ -6978,6 +7033,7 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
     for _k, _v in dict.items(tick):
         if _k not in _TICK_CANONICAL and (
                 _phrase_dissent13(_v)
+                or _extra_dissent15(_v)
                 or _nested_dissent13(_v, _single_norm13)):
             return False
     ts = dict.get(tick, "time")
