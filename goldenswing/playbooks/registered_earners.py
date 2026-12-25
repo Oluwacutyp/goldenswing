@@ -87,6 +87,7 @@ from .owner_method import Trigger, simulate
 from .owner_shape import SLEEVE_BASE_SCORE, floor_legs
 from .sequence_composition import conviction_sequence_triggers, mm2_triggers
 from .signal_sanity import (
+    _pinned_machinery,
     clean_text,
     facts_keys_ok,
     frame_meta_ok,
@@ -609,7 +610,15 @@ class _EarnerBase(Playbook):
             scan = _norm(frame.iloc[offset:])
             scan = scan.reset_index(drop=True)
         try:
-            pairs = self._triggers(scan)
+            # Pin judges/vocab (play15c): collector
+            # rebinding them mid-scan restores before
+            # the threaded/evidence re-judgement.
+            import sys
+            with _pinned_machinery(
+                    sys.modules[__name__],
+                    sys.modules[
+                        "goldenswing.playbooks.signal_sanity"]):
+                pairs = self._triggers(scan)
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException as exc:  # noqa: BLE001 - journaled via last_error
@@ -1617,7 +1626,13 @@ class _RosterHierBase(_EarnerBase):
                 self._thread_inner(pb)
                 return pb.candidates(ctx)
 
-            inner = _roster_inner_cached(key, _build_inner)
+            import sys
+            with _pinned_machinery(
+                    sys.modules[__name__],
+                    sys.modules[
+                        "goldenswing.playbooks.signal_sanity"]):
+                inner = _roster_inner_cached(
+                    key, _build_inner)
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException as exc:  # noqa: BLE001 - journaled via last_error

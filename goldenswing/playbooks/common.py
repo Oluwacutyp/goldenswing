@@ -27,7 +27,10 @@ relabeled.  The reading informs the owner; it does not gate the
 """
 from __future__ import annotations
 
+import base64 as _b64
+import re
 import sys
+from types import MappingProxyType
 
 import numpy as np
 
@@ -39,6 +42,221 @@ _EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
                   np.uint8, np.uint16, np.uint32, np.uint64)
 _EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
                np.uint8, np.uint16, np.uint32, np.uint64)
+
+
+#: Encoded/forged summary dissent (round15): chunked
+#: (space/newline/tab/hyphen) base64/hex, NATO, braille
+#: and base32hex spellings of a summary stem, forged-
+#: authority twins composed with them, container dress,
+#: and pass/pwd/passwd secret dress beside the exact
+#: summary are a second, contradictory reading / the
+#: credential itself.  Only a decoding landing exactly
+#: on a stem dissents; honest pass_rate survives.  Vocab
+#: is immutable and captured by reference (layering:
+#: common cannot import base, so the decoder pattern is
+#: copied small with summary stems).
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "genuine", "trusted",
+    "definitive", "authentic"))
+_DRESS_STEMS15 = frozenset((
+    "trades", "total_r", "pf", "wins", "losses",
+    "win_rate", "avg_r", "trade_count", "trades_count",
+    "profit_factor", "pf_value", "win_rate_value",
+    "avg_r_value", "best_r", "worst_r", "max_dd_r",
+    "pass", "pwd", "passwd", "passphrase", "password",
+    "passcode"))
+_DRESS_SQUASH15 = frozenset(
+    re.sub(r"[^a-z0-9]", "", stem)
+    for stem in _DRESS_STEMS15)
+_NATO15 = MappingProxyType({
+    "alpha": "a", "bravo": "b", "charlie": "c", "delta": "d",
+    "echo": "e", "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n", "oscar": "o",
+    "papa": "p", "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z"})
+_BRAILLE15 = MappingProxyType(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+_CHUNK_SEPS15 = " \t\r\n-_"
+_SECRET_DRESS_RE15 = re.compile(
+    r"(?i)(?<![a-z])(?:passphrase|passwd|password|passcode"
+    r"|pass|pwd)(?![a-z])\s*(?:is|was|:|=)\s*[^\s\"\',}]{4,}"
+    r"|(?<![a-z=])(?:pass|pwd|passwd)"
+    r"(?:\s+|[-_](?!(?:rate|changed|count|length|policy)"
+    r"(?![a-z])))"
+    r"(?=[^\s]*\d|[^\s]*[-_][^\s]*[a-z])"
+    r"[^\s\"\',}()]{8,}")
+_SECRET_KEY_RE15 = re.compile(
+    r"(?i)^(?:pass|pwd|passwd|passphrase|password|passcode)"
+    r"(?:[_-]?(?:value|data|code|text|secret))?$")
+
+
+def _secret_dress15(text, _re=_SECRET_DRESS_RE15) -> bool:
+    return type(text) is str and bool(_re.search(text))
+
+
+def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
+                _b64decode=_b64.b64decode,
+                _b64encode=_b64.b64encode,
+                _urlencode=_b64.urlsafe_b64encode,
+                _b32hexdecode=_b64.b32hexdecode,
+                _b32hexencode=_b64.b32hexencode):
+    out = set()
+    if not text or len(text) > 256:
+        return out
+    if any(c in _braille for c in text):
+        letters, ok = [], True
+        for c in text:
+            if c in _braille:
+                letters.append(_braille[c])
+            elif c == "⠠" or c in _CHUNK_SEPS15:
+                continue
+            elif c.isascii() and c.isalpha():
+                letters.append(c.lower())
+            else:
+                ok = False
+                break
+        if ok and letters:
+            out.add("".join(letters))
+    tokens = [tok for tok in re.split(r"[^A-Za-z]+", text)
+              if tok]
+    if len(tokens) >= 2 and all(
+            tok.casefold() in _nato for tok in tokens):
+        out.add("".join(_nato[tok.casefold()]
+                        for tok in tokens))
+    joined = "".join(c for c in text.strip()
+                     if c not in _CHUNK_SEPS15)
+    if joined and len(joined) <= 128:
+        if len(joined) >= 4 and len(joined) % 2 == 0 and all(
+                c in "0123456789abcdefABCDEF" for c in joined):
+            try:
+                raw = bytes.fromhex(joined)
+            except ValueError:
+                raw = b""
+            if raw and raw.hex() == joined.lower():
+                out.add(raw.decode("ascii", "ignore").lower())
+        body = joined.rstrip("=")
+        if len(body) >= 3 and len(body) % 4 != 1 and all(
+                c.isalnum() or c in "+/" for c in body):
+            try:
+                raw = _b64decode(
+                    body + "=" * (-len(body) % 4),
+                    altchars=b"-_", validate=False)
+            except Exception:  # noqa: BLE001 - not encoded
+                raw = b""
+            if raw and joined in (
+                    _b64encode(raw).decode(),
+                    _b64encode(raw).decode().rstrip("="),
+                    _urlencode(raw).decode(),
+                    _urlencode(raw).decode().rstrip("=")):
+                out.add(raw.decode("ascii", "ignore").lower())
+        upper = joined.upper()
+        if len(upper) >= 4 and all(
+                c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
+                for c in upper):
+            padded = upper.rstrip("=")
+            padded += "=" * (-len(padded) % 8)
+            try:
+                raw = _b32hexdecode(padded)
+            except Exception:  # noqa: BLE001 - not encoded
+                raw = b""
+            if raw and upper in (
+                    _b32hexencode(raw).decode(),
+                    _b32hexencode(raw).decode().rstrip("=")):
+                out.add(raw.decode("ascii", "ignore").lower())
+    return out
+
+
+def _summary_key_dissent15(key, _stems=_DRESS_STEMS15,
+                           _squash=_DRESS_SQUASH15,
+                           _authority=_AUTHORITY15,
+                           _secret_key=_SECRET_KEY_RE15,
+                           _readings=_readings15,
+                           _secret_dress=_secret_dress15,
+                           _depth=0) -> bool:
+    """One summary key/value is encoded/authority/
+    container/secret dress (round15).  Plain exact
+    spellings and honest pass_rate ride."""
+    if isinstance(key, str):
+        text = str.__str__(key)
+        if _secret_dress(text) or _secret_key.match(
+                text.strip()):
+            return True
+        squash = re.sub(r"[^a-z0-9]", "", text.casefold())
+        if squash in _squash:
+            return text not in _stems
+        if _readings(text) & _stems:
+            return True
+        low = text.strip().casefold()
+        for word in _authority:
+            for remainder in (
+                    text.strip()[len(word):]
+                    if low.startswith(word)
+                    and len(low) > len(word) else "",
+                    text.strip()[:-len(word)]
+                    if low.endswith(word)
+                    and len(low) > len(word) else ""):
+                if not remainder:
+                    continue
+                plain = re.sub(r"[^a-z0-9]", "",
+                               remainder.casefold())
+                if plain in _squash or \
+                        _readings(remainder) & _stems:
+                    return True
+        tokens = [tok for tok in
+                  re.split(r"[^A-Za-z0-9=+/]+", text) if tok]
+        if any(tok.casefold() in _authority for tok in tokens):
+            rest = [tok for tok in tokens
+                    if tok.casefold() not in _authority]
+            if rest and (re.sub(
+                    r"[^a-z0-9]", "",
+                    "".join(rest).casefold()) in _squash
+                    or _readings(" ".join(rest)) & _stems):
+                return True
+        return False
+    if isinstance(key, (bytes, bytearray)):
+        return _summary_key_dissent15(
+            bytes(key).decode("utf-8", "ignore"),
+            _depth=_depth + 1)
+    if _depth > 8:
+        return True
+    if type(key) is tuple:
+        stored = tuple.__iter__(key)
+    elif type(key) is list:
+        stored = list.__iter__(key)
+    elif type(key) is frozenset:
+        stored = frozenset.__iter__(key)
+    elif type(key) is set:
+        stored = set.__iter__(key)
+    elif isinstance(key, dict):
+        try:
+            items = list(key.items())
+        except Exception:  # noqa: BLE001 - dying container
+            return True
+        return any(
+            _summary_key_dissent15(k, _depth=_depth + 1)
+            or _summary_key_dissent15(v, _depth=_depth + 1)
+            for k, v in items)
+    elif hasattr(type(key), "__iter__"):
+        try:
+            stored = iter(key)
+        except Exception:  # noqa: BLE001 - dying container
+            return True
+    else:
+        return False
+    try:
+        return any(
+            _summary_key_dissent15(item, _depth=_depth + 1)
+            or (isinstance(item, str)
+                and re.sub(r"[^a-z0-9]", "",
+                           item.casefold()) in _squash)
+            for item in stored)
+    except Exception:  # noqa: BLE001 - dying container
+        return True
+
 
 
 def _plain_num(value) -> float | None:
@@ -452,7 +670,7 @@ def confirmed_swings(high, low, up_to: int, n: int = 3,
     return highs, lows
 
 
-def promotion_verdict(summary: dict) -> tuple[bool, str]:
+def _promotion_verdict_inner(summary: dict) -> tuple[bool, str]:
     """Historical-bar reading of a validation summary: does the
     measured window clear the reference bar (PF >= 1.10 AND total
     R > 0 AND >= 30 trades)?  A MAP reading, not a promotion gate —
@@ -487,6 +705,11 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
         raise
     except BaseException:  # noqa: BLE001 - evil dict unreadable
         return False, "no readable summary"
+    # Encoded/authority/container/secret dress twins
+    # (round15) anywhere in the summary refuse whole;
+    # honest pass_rate beside the exact fields rides.
+    if _summary_key_dissent15(summary):
+        return False, "summary carries respelled facts"
     # Synonym/wrapper summary twins (round12): a
     # trade_count/profit_factor or meta={trades:...} beside
     # the exact summary is a second, contradictory reading
@@ -590,6 +813,43 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
     if pf_f < MIN_PF:
         return False, f"PF {pf_f:.2f} (bar >= {MIN_PF})"
     return True, "clears the historical bar"
+
+def promotion_verdict(summary: dict) -> tuple[bool, str]:
+    """Promotion reading with callback containment
+    (round15): an evil summary dict whose items()
+    rebinds _plain_num / signal_sanity.normalize_key
+    mid-read poisoned every later gate while its own
+    summary cleared.  Snapshot the gate helpers, restore
+    them, and refuse a summary minted under mutation."""
+    from . import signal_sanity as _ss
+    specs = [(sys.modules[__name__], name) for name in (
+        "_plain_num", "_float_array", "_scale_ok",
+        "_EXACT_NUMBERS", "_EXACT_INTS",
+        "_summary_key_dissent15", "_secret_dress15",
+        "_readings15", "_NATO15", "_BRAILLE15",
+        "_AUTHORITY15", "_DRESS_STEMS15", "_b64")]
+    specs += [(_ss, name) for name in (
+        "normalize_key", "secret_free_facts",
+        "facts_keys_ok", "secret_shaped", "clean_text")
+        if hasattr(_ss, name)]
+    snap = [(mod, name, vars(mod).get(name),
+             name in vars(mod)) for mod, name in specs]
+    try:
+        result = _promotion_verdict_inner(summary)
+    finally:
+        changed = False
+        for mod, name, want, present in snap:
+            namespace = vars(mod)
+            if not present:
+                if name in namespace:
+                    changed = True
+                    del namespace[name]
+            elif namespace.get(name) is not want:
+                changed = True
+                namespace[name] = want
+    if changed:
+        return False, "summary carries respelled facts"
+    return result
 
 #: Geometry-floor legs (execution/geometry_floor.py — measured,
 #: fail-closed, NOT loosened by producer-side repair): a setup

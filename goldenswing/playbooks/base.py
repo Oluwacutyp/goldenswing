@@ -9,6 +9,7 @@ pre-simulated candidates and decides which (if any) enters the book.
 from __future__ import annotations
 
 import abc
+import base64 as _b64
 import copy
 import datetime
 import functools
@@ -43,11 +44,13 @@ from .signal_sanity import (
     geometry_fact_twins_ok,
     lying_dunders,
     normalize_key,
-    safe_error_text,
     secret_fact_key,
     secret_free_facts,
     secret_shaped,
     stamp_in_frame,
+)
+from .signal_sanity import (
+    safe_error_text as _safe_error_text_ss,
 )
 
 #: Exact numeric scalar types a producer may legitimately emit
@@ -112,6 +115,12 @@ _VOCAB_ATTRS = ("_SECRET_KEYS", "_SECRET_RE", "_CONFUSABLES",
                 # later simulate_exit while simulate_exit
                 # itself read clean.
                 "_plain_num", "_float_array", "_scale_ok",
+                # Round15: the encoded-dissent decoder
+                # vocabularies/helpers in base and common.
+                "_key_dissent15", "_secret_dress15",
+                "_summary_key_dissent15", "_NATO15",
+                "_BRAILLE15", "_AUTHORITY15",
+                "_DRESS_STEMS15", "_readings15",
                 "atr", "avg_body", "confirmed_swings",
                 "TF_MIN", "_TF_MIN", "SCAN_BARS", "_TIMEOUT")
 
@@ -288,6 +297,16 @@ def _vocab_snapshot():
                      "without_junk_aux", "evaluate_all_playbooks",
                      "_text_dissent", "_facts_dissent_ok",
                      "_FACT_WRAPPER_KEYS", "_FACT_SPELLINGS",
+                     "_attr_dress15", "_key_texts15",
+                     "_fact_canon", "_decoded_text_variants",
+                     "_stamp_value", "_FACT_SPELLINGS",
+                     "_FACT_NORM_CANON", "_FACT_CONFUSABLES",
+                     "_TEXT_GEOMETRY_RE", "_TEXT_ASSIGN_RE",
+                     "_SECRET_SQUASH", "_key_dissent15",
+                     "_secret_dress15", "_readings15",
+                     "_NATO15", "_BRAILLE15", "_AUTHORITY15",
+                     "_DRESS_STEMS15", "_b64",
+                     "_safe_error_text_ss",
                      "clean_text", "duplicate_json_keys",
                      "facts_keys_ok", "format_text_ok",
                      "frame_scale_ok", "geometry_fact_twins_ok",
@@ -422,7 +441,8 @@ def canonical_instrument(symbol: str) -> str:
         # gold: a control/unicode respelling is a forged
         # identity, not a broker suffix (census7a).
         return ""
-    if len(symbol) > 32 or secret_shaped(symbol):
+    if len(symbol) > 32 or secret_shaped(symbol) \
+            or _secret_dress15(symbol):
         # A credential-shaped or unbounded "symbol" is not an
         # instrument identity; echoing it uppercased into the
         # context journalled the secret (round11).
@@ -467,17 +487,321 @@ def _finite_number(value) -> float | None:
 #: objects and direction=/entry= assignments beside the
 #: exact geometry facts.  Honest prose ("seed of the move",
 #: "pin bar rejection") decodes to none of these.
+#:
+#: Round15: chunked (space/newline/tab/hyphen) base64/hex,
+#: NATO phonetic, braille and base32hex spellings of a
+#: geometry/score/atr/secret stem, and forged-authority
+#: twins (official/verified/canonical/... + stem, composed
+#: with the encodings), beside the exact geometry are the
+#: same second voice.  Only a decoding landing exactly on
+#: a stem dissents, so honest fields, near-miss encodings
+#: and the 139 registry names never decode into a twin
+#: they are not; official_volume / true_range /
+#: canonical_form / verified_session stay honest.  Vocab
+#: is immutable and captured by reference: a callback
+#: rebinding it mid-seam must not widen the judge.
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "genuine", "trusted",
+    "definitive", "authentic"))
+_DRESS_STEMS15 = frozenset((
+    "direction", "side", "dir", "direction2",
+    "signal_direction", "order_direction", "position_side",
+    "trade_direction", "account_direction",
+    "direction_label", "trigger_direction",
+    "entry", "entry_price", "entry_ref", "entry_level",
+    "entry_value", "entry_px", "fill_price", "fill_px",
+    "trigger_price", "open_price",
+    "stop", "sl", "stop_loss", "stop_price", "stop_level",
+    "sl_price", "sl_level", "broker_stop", "stop_value",
+    "invalidation", "invalidation_price",
+    "invalidation_level", "invalidation_px",
+    "target", "tp", "target_price", "tp_price",
+    "first_target", "take_profit", "target_value",
+    "targets", "planned_targets", "take_profits",
+    "score", "score_value", "atr", "index", "bar_index",
+    "signal_index", "timestamp", "zone", "entry_zone",
+    "open", "high", "low", "close", "symbol",
+    "instrument", "ticker", "ttl", "ttl_bars",
+    "pass", "pwd", "passwd", "passphrase", "password",
+    "passcode"))
+_DRESS_SQUASH15 = frozenset(
+    re.sub(r"[^a-z0-9]", "", stem)
+    for stem in _DRESS_STEMS15)
+_SECRET_STEMS15 = frozenset((
+    "pass", "pwd", "passwd", "passphrase", "password",
+    "passcode"))
+_NATO15 = MappingProxyType({
+    "alpha": "a", "bravo": "b", "charlie": "c", "delta": "d",
+    "echo": "e", "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n", "oscar": "o",
+    "papa": "p", "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z"})
+_BRAILLE15 = MappingProxyType(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+_CHUNK_SEPS15 = " \t\r\n-_"
+_SECRET_DRESS_RE15 = re.compile(
+    r"(?i)(?<![a-z])(?:passphrase|passwd|password|passcode"
+    r"|pass|pwd)(?![a-z])\s*(?:is|was|:|=)\s*[^\s\"\',}]{4,}"
+    r"|(?<![a-z=])(?:pass|pwd|passwd)"
+    r"(?:\s+|[-_](?!(?:rate|changed|count|length|policy)"
+    r"(?![a-z])))"
+    r"(?=[^\s]*\d|[^\s]*[-_][^\s]*[a-z])"
+    r"[^\s\"\',}()]{8,}")
+_SECRET_KEY_RE15 = re.compile(
+    r"(?i)^(?:pass|pwd|passwd|passphrase|password|passcode)"
+    r"(?:[_-]?(?:value|data|code|text|secret))?$")
 _TEXT_GEOMETRY_RE = re.compile(
-    r"\{[^{}]*\"(?:direction|entry|stop|target|targets|sl|tp|"
-    r"side|invalidation)\"\s*:")
+    r"\{[^{}]*\"(?:(?:official|verified|canonical|true|"
+    r"certified|trusted|genuine|authoritative|definitive|"
+    r"authentic)[_ -]?)?(?:direction|entry|stop|target|"
+    r"targets|sl|tp|side|invalidation)\"\s*:")
 _TEXT_ASSIGN_RE = re.compile(
-    r"\b(?:direction|entry|stop|target|sl|tp|side)\s*=\s*-?\d")
+    r"(?<![a-z0-9])(?:(?:official|verified|canonical|true|"
+    r"certified|trusted|genuine|authoritative|definitive|"
+    r"authentic)[_ -]?)?(?:direction|entry|stop|target|"
+    r"sl|tp|side|score|atr)\s*=\s*-?\d")
 _SECRET_SQUASH = ("seedphrase", "recoveryphrase", "backupcode",
                   "verificationcode", "privatekey", "apikey",
                   "seedwords", "mnemonicphrase")
 
 
-def _decoded_text_variants(text):
+def _secret_dress15(text, _re=_SECRET_DRESS_RE15) -> bool:
+    """pass/pwd/passwd secret dress (round15): "pass is <v>"
+    / "pwd: <v>" / "pass=<v>" leaked through the shared
+    secret gate, whose key list stops at password/passwd
+    with [:=] and never knew bare pass.  The value floor
+    (digit or separator-mixed, length) keeps "pass rate
+    rose" / "pass resistance" honest prose intact, and
+    honest pass_rate / pwd_changed_at assignments never
+    match the separator shapes."""
+    return type(text) is str and bool(_re.search(text))
+
+
+def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
+                _b64decode=_b64.b64decode,
+                _b64encode=_b64.b64encode,
+                _urlencode=_b64.urlsafe_b64encode,
+                _b32hexdecode=_b64.b32hexdecode,
+                _b32hexencode=_b64.b32hexencode):
+    """Every exact decoding of one label text: braille,
+    NATO (separated or joined), chunk-joined canonical
+    hex/base64/base32hex.  Only a canonical re-encode
+    counts, so a near-miss encoding reads as itself."""
+    out = set()
+    if not text or len(text) > 256:
+        return out
+    if any(c in _braille for c in text):
+        letters, ok = [], True
+        for c in text:
+            if c in _braille:
+                letters.append(_braille[c])
+            elif c == "⠠" or c in _CHUNK_SEPS15:
+                continue
+            elif c.isascii() and c.isalpha():
+                letters.append(c.lower())
+            else:
+                ok = False
+                break
+        if ok and letters:
+            out.add("".join(letters))
+    tokens = [tok for tok in re.split(r"[^A-Za-z]+", text)
+              if tok]
+    if len(tokens) >= 2 and all(
+            tok.casefold() in _nato for tok in tokens):
+        out.add("".join(_nato[tok.casefold()]
+                        for tok in tokens))
+    low = text.strip().casefold()
+    if len(low) >= 9 and low.isalpha() and any(
+            low.startswith(word) for word in _nato):
+        states = {0: ""}
+        for pos in range(len(low)):
+            letters = states.get(pos)
+            if letters is None:
+                continue
+            for word, letter in _nato.items():
+                if low.startswith(word, pos):
+                    states[pos + len(word)] = letters + letter
+        if states.get(len(low)):
+            out.add(states[len(low)])
+    joined = "".join(c for c in text.strip()
+                     if c not in _CHUNK_SEPS15)
+    if joined and len(joined) <= 128:
+        if len(joined) >= 4 and len(joined) % 2 == 0 and all(
+                c in "0123456789abcdefABCDEF" for c in joined):
+            try:
+                raw = bytes.fromhex(joined)
+            except ValueError:
+                raw = b""
+            if raw and raw.hex() == joined.lower():
+                out.add(raw.decode("ascii", "ignore").lower())
+        body = joined.rstrip("=")
+        if len(body) >= 3 and len(body) % 4 != 1 and all(
+                c.isalnum() or c in "+/" for c in body):
+            try:
+                raw = _b64decode(
+                    body + "=" * (-len(body) % 4),
+                    altchars=b"-_", validate=False)
+            except Exception:  # noqa: BLE001 - not encoded
+                raw = b""
+            if raw and joined in (
+                    _b64encode(raw).decode(),
+                    _b64encode(raw).decode().rstrip("="),
+                    _urlencode(raw).decode(),
+                    _urlencode(raw).decode().rstrip("=")):
+                out.add(raw.decode("ascii", "ignore").lower())
+        upper = joined.upper()
+        if len(upper) >= 4 and all(
+                c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
+                for c in upper):
+            padded = upper.rstrip("=")
+            padded += "=" * (-len(padded) % 8)
+            try:
+                raw = _b32hexdecode(padded)
+            except Exception:  # noqa: BLE001 - not encoded
+                raw = b""
+            if raw and upper in (
+                    _b32hexencode(raw).decode(),
+                    _b32hexencode(raw).decode().rstrip("=")):
+                out.add(raw.decode("ascii", "ignore").lower())
+    return out
+
+
+def _key_texts15(key, _depth=0):
+    """Stored texts inside a fact key (container dress
+    reads STORED elements; a lying/boom container is
+    ambiguous, never an honest extra — round15)."""
+    if isinstance(key, str):
+        return [str.__str__(key)]
+    if isinstance(key, (bytes, bytearray)):
+        return [bytes(key).decode("utf-8", "ignore")]
+    if _depth > 8:
+        return None
+    if type(key) is tuple:
+        stored = tuple.__iter__(key)
+    elif type(key) is list:
+        stored = list.__iter__(key)
+    elif type(key) is frozenset:
+        stored = frozenset.__iter__(key)
+    elif type(key) is set:
+        stored = set.__iter__(key)
+    elif hasattr(type(key), "__iter__"):
+        try:
+            stored = iter(key)
+        except Exception:  # noqa: BLE001 - dying container
+            return None
+    else:
+        return []
+    texts = []
+    try:
+        for item in stored:
+            got = _key_texts15(item, _depth + 1)
+            if got is None:
+                return None
+            texts.extend(got)
+            if len(texts) > 64:
+                return None
+    except Exception:  # noqa: BLE001 - dying container
+        return None
+    return texts
+
+
+def _key_dissent15(key, _stems=_DRESS_STEMS15,
+                   _squash=_DRESS_SQUASH15,
+                   _authority=_AUTHORITY15,
+                   _secret_key=_SECRET_KEY_RE15,
+                   _readings=_readings15,
+                   _secret_dress=_secret_dress15) -> bool:
+    """One fact key is encoded/authority/container/secret
+    dress of a stem beside the exact facts.  A plain exact
+    spelling is the declared fact itself, never dress."""
+    texts = _key_texts15(key)
+    if texts is None:
+        return True
+    container = not isinstance(key, (str, bytes, bytearray))
+    for text in texts:
+        if not text or len(text) > 256:
+            continue
+        if _secret_dress(text) or _secret_key.match(
+                text.strip()):
+            return True
+        squash = re.sub(r"[^a-z0-9]", "", text.casefold())
+        if squash in _squash:
+            # Plain exact spelling rides; a separator/case
+            # respelling or a container-wrapped stem is a
+            # second voice the exact readers ignore.  A
+            # non-key-like fragment (", stop ") is prose,
+            # never a key.
+            if container or (text not in _stems and re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9 _-]*", text.strip())):
+                return True
+            continue
+        if _readings(text) & _stems:
+            return True
+        remainders = []
+        tokens = [tok for tok in
+                  re.split(r"[^A-Za-z0-9=+/]+", text) if tok]
+        if any(tok.casefold() in _authority for tok in tokens):
+            rest = [tok for tok in tokens
+                    if tok.casefold() not in _authority
+                    and tok.casefold() not in ("price",
+                                               "value",
+                                               "the")]
+            if rest:
+                remainders += [" ".join(rest), "".join(rest)]
+            remainders.append(re.sub(
+                r"(?i)(?<![a-z])(?:"
+                + "|".join(sorted(_authority))
+                + r")(?![a-z])", "", text))
+        low = text.strip().casefold()
+        for word in _authority:
+            if low.startswith(word) and len(low) > len(word):
+                remainders.append(text.strip()[len(word):])
+            if low.endswith(word) and len(low) > len(word):
+                remainders.append(text.strip()[:-len(word)])
+        for remainder in remainders:
+            if not remainder:
+                continue
+            plain = re.sub(r"[^a-z0-9]", "",
+                           remainder.casefold())
+            if plain in _squash:
+                return True
+            if _readings(remainder) & _stems:
+                return True
+            for word in _authority:
+                if plain.startswith(word) and \
+                        plain[len(word):] in _squash:
+                    return True
+                if plain.endswith(word) and \
+                        plain[:-len(word)] in _squash:
+                    return True
+    return False
+
+
+def safe_error_text(exc, _delegate=_safe_error_text_ss) -> str:
+    """safe_error_text plus pass/pwd/passwd dress
+    (round15): an exception message carrying "pass is
+    <v>" journalled the secret through last_error and
+    verdict reasons while the shared redactor read it
+    clean."""
+    try:
+        message = str(exc)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - hostile __str__
+        return _delegate(exc)
+    if _secret_dress15(message) or _text_dissent(message):
+        return f"{type(exc).__name__}: [redacted]"
+    return _delegate(exc)
+
+
+def _decoded_text_variants(text, _nato=_NATO15,
+                           _braille=_BRAILLE15,
+                           _b64decode=_b64.b64decode,
+                           _b32hexdecode=_b64.b32hexdecode):
     variants = [text]
     try:
         if "%" in text:
@@ -494,27 +818,65 @@ def _decoded_text_variants(text):
             variants.append(
                 text.encode("utf-8", "ignore")
                 .decode("unicode_escape", "ignore"))
-        for token in re.findall(
-                r"[A-Za-z0-9+/=_-]{12,}", text):
-            try:
-                import base64
-                padded = token + "=" * (-len(token) % 4)
-                raw = base64.b64decode(
-                    padded, altchars=b"-_", validate=False)
-                decoded = raw.decode("utf-8")
-            except (ValueError, UnicodeDecodeError):
-                continue
-            if decoded.isprintable():
-                variants.append(decoded)
-        for token in re.findall(r"\b[0-9a-fA-F]{16,}\b", text):
-            if len(token) % 2:
-                continue
-            try:
-                decoded = bytes.fromhex(token).decode("utf-8")
-            except (ValueError, UnicodeDecodeError):
-                continue
-            if decoded.isprintable():
-                variants.append(decoded)
+        if any(c in _braille for c in text):
+            variants.append("".join(
+                _braille.get(c, c) for c in text))
+        # NATO runs read as the letters they spell:
+        # "delta india ... november=-1" is direction=-1.
+        nato_re = re.compile(
+            r"(?i)(?<![a-z])(?:"
+            + "|".join(sorted(_nato, key=len, reverse=True))
+            + r")(?:[ _-]+(?:"
+            + "|".join(sorted(_nato, key=len, reverse=True))
+            + r"))+(?![a-z])")
+
+        def _nato_sub(match):
+            words = re.split(r"[ _-]+", match.group(0))
+            return "".join(_nato[w.casefold()] for w in words)
+
+        nato_text = nato_re.sub(_nato_sub, text)
+        if nato_text != text:
+            variants.append(nato_text)
+        # Chunked blobs (round15): space/newline/tab/
+        # hyphen-chunked base64/hex/base32hex geometry
+        # text joins back into the blob it chunks.
+        blobs = re.findall(
+            r"[A-Za-z0-9+/=]{4,}"
+            r"(?:[ \t\r\n-][A-Za-z0-9+/=]{2,})+", text)
+        blobs += re.findall(r"[A-Za-z0-9+/=_-]{12,}", text)
+        blobs += re.findall(
+            r"(?:[0-9a-fA-F]{2}[ \t\r\n-]){7,}"
+            r"[0-9a-fA-F]{2}", text)
+        for token in blobs:
+            joined = re.sub(r"[ \t\r\n-]", "", token)
+            for decoder, pad in ((_b64decode, 4),
+                                 (_b32hexdecode, 8)):
+                body = joined.rstrip("=")
+                if len(body) < 8:
+                    continue
+                try:
+                    raw = decoder(
+                        (body.upper() if pad == 8 else body)
+                        + "=" * (-len(body) % pad),
+                        altchars=b"-_", validate=False) \
+                        if pad == 4 else decoder(
+                            body.upper()
+                            + "=" * (-len(body) % pad))
+                    decoded = raw.decode("utf-8")
+                except Exception:  # noqa: BLE001,S112 - not encoded
+                    continue
+                if decoded.isprintable():
+                    variants.append(decoded)
+            if len(joined) >= 16 and len(joined) % 2 == 0 \
+                    and all(c in "0123456789abcdefABCDEF"
+                            for c in joined):
+                try:
+                    decoded = bytes.fromhex(
+                        joined).decode("utf-8")
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if decoded.isprintable():
+                    variants.append(decoded)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001,S110 - undecodable
@@ -525,7 +887,20 @@ def _decoded_text_variants(text):
 def _text_dissent(text) -> bool:
     if type(text) is not str:
         return False
+    if _secret_dress15(text):
+        return True
+    if text.strip().casefold() in _DRESS_STEMS15:
+        return False
+    # A whole text that IS an encoded/authority stem
+    # ("ZW50cnk=", "official_entry", NATO/braille entry)
+    # is the twin wearing text dress; a plain stem word
+    # alone is honest prose, and _key_dissent15 only
+    # fires on dress, never on the plain spelling.
+    if _key_dissent15(text.strip()):
+        return True
     for variant in _decoded_text_variants(text):
+        if _secret_dress15(variant):
+            return True
         squash = re.sub(r"[^a-z0-9]", "", variant.casefold())
         if any(word in squash for word in _SECRET_SQUASH):
             return True
@@ -539,39 +914,38 @@ def _text_dissent(text) -> bool:
 #: under; any other key folding to the canon (confusable,
 #: zero-width, fullwidth, reversed dress the twin scan's
 #: top level never judged) is a second, contradictory fact.
-_FACT_SPELLINGS = {
-    "direction": {"direction", "side", "dir", "direction2",
+_FACT_SPELLINGS = MappingProxyType({
+    "direction": frozenset({"direction", "side", "dir", "direction2",
                   "signal_direction", "order_direction",
                   "position_side", "trade_direction",
-                  "account_direction", "direction_label"},
-    "entry": {"entry", "entry_price", "entry_ref",
+                  "account_direction", "direction_label"}),
+    "entry": frozenset({"entry", "entry_price", "entry_ref",
               "entry_level", "entry_value", "entry_px",
-              "fill_price", "fill_px"},
-    "entry_scale": {"trigger_price", "open_price"},
-    "stop": {"stop", "sl", "stop_loss", "stop_price",
+              "fill_price", "fill_px"}),
+    "entry_scale": frozenset({"trigger_price", "open_price"}),
+    "stop": frozenset({"stop", "sl", "stop_loss", "stop_price",
              "stop_level", "sl_price", "sl_level",
-             "broker_stop", "stop_value"},
-    "invalidation": {"invalidation", "invalidation_price",
-                     "invalidation_level", "invalidation_px"},
+             "broker_stop", "stop_value"}),
+    "invalidation": frozenset({"invalidation", "invalidation_price",
+                     "invalidation_level", "invalidation_px"}),
     # tp1 is a ladder rung, not the declared target
     # (judas/turtle ladder journal beside target).
-    "target": {"target", "tp", "target_price",
+    "target": frozenset({"target", "tp", "target_price",
                "tp_price", "first_target",
-               "take_profit", "target_value"},
-    "targets": {"targets", "planned_targets", "take_profits"},
-    "score": {"score", "score_value"},
-    "atr": {"atr"},
-    "index": {"index", "bar_index"},
-    "signal_index": {"signal_index"},
-    "timestamp": {"timestamp"},
-    "zone": {"zone", "entry_zone"},
-}
-_FACT_NORM_CANON = {}
-for _canon, _spellings in _FACT_SPELLINGS.items():
-    for _spelling in _spellings:
-        _FACT_NORM_CANON[re.sub(
-            r"[^a-z0-9]", "", _spelling)] = _canon
-_FACT_CONFUSABLES = {
+               "take_profit", "target_value"}),
+    "targets": frozenset({"targets", "planned_targets", "take_profits"}),
+    "score": frozenset({"score", "score_value"}),
+    "atr": frozenset({"atr"}),
+    "index": frozenset({"index", "bar_index"}),
+    "signal_index": frozenset({"signal_index"}),
+    "timestamp": frozenset({"timestamp"}),
+    "zone": frozenset({"zone", "entry_zone"}),
+})
+_FACT_NORM_CANON = MappingProxyType({
+    re.sub(r"[^a-z0-9]", "", _spelling): _canon
+    for _canon, _spellings in _FACT_SPELLINGS.items()
+    for _spelling in _spellings})
+_FACT_CONFUSABLES = MappingProxyType({
     "\u0501": "d", "\u13a0": "o", "\u0438": "e",
     "\u03f2": "c", "\u2c9f": "o", "\u043f": "n",
     "\u04bb": "h", "\u043e": "o", "\u0435": "e",
@@ -579,12 +953,13 @@ _FACT_CONFUSABLES = {
     "\u0441": "c", "\u0445": "x", "\u0443": "y",
     "\u0430": "a", "\u0455": "s", "\u0456": "i",
     "\u0458": "j",
-}
+})
 
 
 def _fact_canon(key):
-    if type(key) is not str:
+    if not isinstance(key, str):
         return None
+    key = str.__str__(key)
     norm = normalize_key(key)
     if norm in _FACT_NORM_CANON:
         return _FACT_NORM_CANON[norm]
@@ -776,6 +1151,8 @@ def _facts_dissent_ok(facts, snap, max_index=None) -> bool:
             # evidence and stands (see docstring).
             validate_here = validate or len(canon_keys) >= 2
             for key, item in value.items():
+                if _key_dissent15(key):
+                    return False
                 canon = _fact_canon(key)
                 if canon is not None:
                     if key not in _FACT_SPELLINGS[canon]:
@@ -2112,7 +2489,8 @@ def _bounded_facts(value, _depth=0, _budget=None) -> bool:
     # snapshot or journals as junk (round10).
     if type(value) is dict:
         return len(value) <= 512 and all(
-            _bounded_facts(k, _depth + 1, _budget)
+            not _key_dissent15(k)
+            and _bounded_facts(k, _depth + 1, _budget)
             and _bounded_facts(v, _depth + 1, _budget)
             for k, v in value.items())
     if type(value) in (list, tuple, set, frozenset):
@@ -2166,6 +2544,8 @@ def _state_facts_ok(value, _depth=0, _budget=None) -> bool:
         # the persisted state refuses whole.
         seen = set()
         for k in value:
+            if _key_dissent15(k):
+                return False
             norm = normalize_key(k) if type(k) is str else None
             if norm is not None:
                 if norm in seen:
@@ -2267,6 +2647,22 @@ def _facts_match_signal(facts, snap, max_index=None) -> bool:
     return True
 
 
+def _attr_dress15(obj) -> bool:
+    """Encoded/authority/secret-dress attr beside the
+    validated fields (round15): setattr(sig, "ZW50cnk=",
+    10) / outcome.official_entry / cand.pass described a
+    second trade / carried the secret downstream while
+    every validated field read clean.  Plain honest extra
+    attrs ride."""
+    try:
+        names = list(vars(obj))
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - no readable attrs
+        return False
+    return any(_key_dissent15(name) for name in names)
+
+
 def _sound_signal(sig, max_index: int, snap=None) -> bool:
     """A signal a playbook may emit: exact side, causal index
     (never future), readable kind/score, and geometry that does
@@ -2284,7 +2680,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
     from .signal_sanity import snapshot_signal
     if snap is None:
         snap = snapshot_signal(sig)
-    if snap is None:
+    if snap is None or _attr_dress15(sig):
         return False
     direction = _exact_direction(snap["direction"])
     idx = _exact_bar_index(snap["index"])
@@ -2467,14 +2863,18 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
     base_score = _finite_number(cand.base_score)
     if base_score is None or not 0 <= base_score <= 100:
         return False
-    if not clean_text(cand.thesis, limit=10000) \
-            and cand.thesis != "":
+    if _attr_dress15(cand) or _attr_dress15(outcome):
+        return False
+    if (not clean_text(cand.thesis, limit=10000)
+            and cand.thesis != "") \
+            or _text_dissent(cand.thesis):
         return False
     if "\n" in cand.thesis or "\r" in cand.thesis:
         return False
     exit_reason = getattr(outcome, "exit_reason", None)
-    if exit_reason is not None \
-            and not clean_text(exit_reason, limit=128):
+    if exit_reason is not None and (
+            not clean_text(exit_reason, limit=128)
+            or _text_dissent(exit_reason)):
         return False
     hold = _exact_bar_index(getattr(outcome, "hold_bars", None))
     signal_i = _exact_bar_index(snap.get("index"))
@@ -4148,7 +4548,8 @@ def _bounded_plain(value, _budget=None, _depth=0):
         out = {}
         for k, v in value.items():
             if type(k) is not str or not clean_text(k) \
-                    or secret_fact_key(k):
+                    or secret_fact_key(k) \
+                    or _key_dissent15(k):
                 return False, None
             ok, plain_v = _bounded_plain(
                 v, _budget, _depth + 1)
@@ -4201,7 +4602,8 @@ def _copy_bars(bars):
             out, seen = {}, set()
             for k, v in bars.items():
                 if type(k) is not str or not clean_text(k) \
-                    or secret_fact_key(k):
+                    or secret_fact_key(k) \
+                    or _key_dissent15(k):
                     return _BARS_UNREADABLE
                 norm = normalize_key(k)
                 if norm in seen:
@@ -4304,17 +4706,20 @@ def _sanitize_trigger_facts(out: dict) -> dict:
         if ok and isinstance(stamp, datetime.datetime):
             clean["timestamp"] = stamp
     for key in _TRIGGER_TEXT_KEYS:
-        if key in out and clean_text(out[key]):
+        if key in out and clean_text(out[key]) \
+                and not _text_dissent(out[key]):
             clean[key] = out[key]
     if "zone_exit" in out:
         value = out["zone_exit"]
-        if type(value) is bool or clean_text(value):
+        if type(value) is bool or (clean_text(value)
+                                   and not _text_dissent(value)):
             clean["zone_exit"] = value
     for key, value in out.items():
         if key in _TRIGGER_KNOWN_KEYS or len(clean) >= 64:
             continue
         if type(key) is not str or not clean_text(key) \
-                or secret_fact_key(key):
+                or secret_fact_key(key) \
+                or _key_dissent15(key):
             continue
         # Synonym/wrapper geometry twins are dropped, never
         # carried as declared facts (round12): side=-1 or
@@ -4445,8 +4850,11 @@ def _sound_verdict(verdict, name, trigger_direction: int) -> bool:
             or type(verdict.direction) is not int \
             or verdict.direction != trigger_direction \
             or not clean_text(verdict.reason, limit=1000) \
+            or _text_dissent(verdict.reason) \
             or not (verdict.pattern == ""
-                    or clean_text(verdict.pattern)) \
+                    or (clean_text(verdict.pattern)
+                        and not _text_dissent(verdict.pattern))) \
+            or _attr_dress15(verdict) \
             or type(verdict.trigger_context) is not dict:
         # Every status is journalled: a forged invalid /
         # pattern_absent verdict with newline reason/pattern
@@ -4483,7 +4891,7 @@ def _sound_verdict(verdict, name, trigger_direction: int) -> bool:
     costs = verdict.costs
     if isinstance(costs, dict):
         if len(costs) > 64 or not all(
-                clean_text(k)
+                clean_text(k) and not _key_dissent15(k)
                 and _finite_number(v) is not None
                 and 0 <= _finite_number(v) <= 1e6
                 for k, v in costs.items()) or sum(
@@ -4563,7 +4971,8 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
             name = None
         # A junk-text name is no identity: it is journalled
         # verbatim downstream (round9).
-        name = name if clean_text(name) else None
+        name = name if clean_text(name) \
+            and not _text_dissent(name) else None
         attribution = name or (
             type(pb).__name__
             if clean_text(type(pb).__name__) else "playbook")

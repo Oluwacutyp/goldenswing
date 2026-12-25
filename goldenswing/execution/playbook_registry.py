@@ -406,10 +406,10 @@ def _junk(value) -> str:
 #: so a declaration that only differs from a reserved /
 #: registered name by leet digits shadows it in every such
 #: read while the census counts a distinct playbook.
-_LEET = str.maketrans({"0": "o", "1": "l", "2": "z",
+_LEET = MappingProxyType(str.maketrans({"0": "o", "1": "l", "2": "z",
                        "3": "e", "4": "a", "5": "s",
                        "6": "g", "7": "t", "8": "b",
-                       "9": "g"})
+                       "9": "g"}))
 
 
 def _leet_squash(name: str) -> str:
@@ -443,13 +443,13 @@ _RESERVED_SQUASH: frozenset = frozenset(
 #: identity; sharing a key under a different exact name is
 #: a twin, never an additive earner.  An affixed variant
 #: (``qm_m5_hier``) shares no key and stays a variant.
-_SMALL_CAPS = str.maketrans({
+_SMALL_CAPS = MappingProxyType(str.maketrans({
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
     "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
     "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
-    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
-_SYNONYM_TOKENS = {
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"}))
+_SYNONYM_TOKENS = MappingProxyType({
     "scalping": "scalp", "scalper": "scalp",
     "area": "zone", "region": "zone", "band": "zone",
     "order": "limit", "orders": "limit",
@@ -482,11 +482,11 @@ _SYNONYM_TOKENS = {
     "5m": "m5", "15m": "m15", "1m": "m1", "3m": "m3",
     "30m": "m30", "1h": "h1", "2h": "h2", "4h": "h4",
     "1d": "d1", "5min": "m5", "15min": "m15",
-    "60min": "h1", "240min": "h4", "1440min": "d1"}
+    "60min": "h1", "240min": "h4", "1440min": "d1"})
 #: Multi-token plain-English expansions, folded on the raw
 #: tokens before single-token synonyms (order_block is ob,
 #: not limit_block).
-_SEQUENCE_TOKENS = {
+_SEQUENCE_TOKENS = MappingProxyType({
     ("fair", "value", "gap"): "fvg",
     ("exponential", "moving", "average"): "ema",
     ("order", "block"): "ob",
@@ -502,7 +502,7 @@ _SEQUENCE_TOKENS = {
     ("four", "hour"): "h4",
     ("one", "day"): "d1",
     ("version", "1"): "v1",
-    ("v", "1"): "v1"}
+    ("v", "1"): "v1"})
 #: Generic wrappers (census11a): qm_m5_playbook /
 #: the_qm_m5 / strategy_sweep_reversal is the playbook it
 #: wraps, not a variant — a wrapper token distinguishes
@@ -630,7 +630,7 @@ def _caesar(text: str, shift: int) -> str:
 #: NATO / phonetic / number-word spellings (census14a):
 #: quebec_mike_m5 and queue_em_five are qm_m5 read aloud,
 #: not variants.  Folded to the letters/digits they name.
-_NATO_TOKENS = {
+_NATO_TOKENS = MappingProxyType({
     "alfa": "a", "alpha": "a", "bravo": "b",
     "charlie": "c", "delta": "d", "echo": "e",
     "foxtrot": "f", "golf": "g", "hotel": "h",
@@ -651,7 +651,46 @@ _NATO_TOKENS = {
     "zero": "0", "one": "1", "two": "2", "three": "3",
     "four": "4", "five": "5", "six": "6", "seven": "7",
     "eight": "8", "nine": "9", "fifteen": "15",
-    "thirty": "30"}
+    "thirty": "30"})
+
+#: Braille spellings (play15a): the letters in braille
+#: cells, with the number sign turning a-j into 1-0.
+_BRAILLE_LETTERS = MappingProxyType(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+#: Forged-authority words beside a census identity in
+#: prose (play15a): "official qm_m5" claims an authority
+#: no declaration field grants.  Narrower than the name
+#: affix set: "live on demo" / "live trend_momentum
+#: route" is honest prose, never a forged claim.
+_FORGED_AUTHORITY_WORDS = frozenset({
+    "official", "verified", "certified", "canonical",
+    "authoritative", "genuine", "trusted", "definitive",
+    "authentic", "authorized", "authorised", "approved",
+    "exempt", "owner", "unkillable", "permanent"})
+#: pass/pwd/passwd secret dress (play15a, data15a shape):
+#: "pass is <v>" / "pwd: <v>" / "pass=<v>" / "pass_<v>"
+#: leaked past the shared scanner, whose key list stops
+#: at password/passwd with [:=].  The value floor (length
+#: or a digit) and the honest-suffix guard keep
+#: pass_rate / pwd_changed_at / "pass rate rose" intact.
+_PASS_DRESS_RE = re.compile(
+    r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
+    r"(?:\s*(?:is|:|=)\s*"
+    r"(?=[^\s\"\',}()\[\]<>]{4,})"
+    r"[^\s\"\',}()\[\]<>]{4,}"
+    r"|\s+(?=[^\s\"\',}()\[\]<>]*[\d._~+/=-])"
+    r"[^\s\"\',}()\[\]<>]{4,}"
+    r"|[-_](?!(?:rate|changed|count|length|policy)"
+    r"(?![a-z]))"
+    r"(?=[^\s\"\',}()\[\]<>]{4,})"
+    r"[^\s\"\',}()\[\]<>]{4,})")
+#: Secret-bearing attr labels (play15a): a class/instance
+#: attr wearing one of these labels with a text value is
+#: a credential stored on the declaration.
+_SECRET_LABELS = frozenset({
+    "pass", "pwd", "passwd", "passphrase", "password",
+    "pass_code", "passcode", "pwd_value", "pass_value"})
 
 _B58_ALPHABET = (
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -728,6 +767,15 @@ def _decoded_identities(name: str, _depth: int = 0) -> tuple:
                     padded, validate=False))
                 try:
                     raws.append(base64.b32decode(
+                        cand.upper()
+                        + "=" * (-len(cand) % 8)))
+                except (ValueError, binascii.Error):
+                    pass
+                # Base32hex spelling (play15a): e5mlur9l
+                # is qm_m5 in the hex alphabet, declared
+                # beside the exact census.
+                try:
+                    raws.append(base64.b32hexdecode(
                         cand.upper()
                         + "=" * (-len(cand) % 8)))
                 except (ValueError, binascii.Error):
@@ -809,6 +857,8 @@ def _vocabulary_keys(name, _depth: int = 0) -> frozenset:
         base64.b64encode(folded.encode()).decode()
         .rstrip("=").lower(),
         base64.b32encode(folded.encode()).decode()
+        .rstrip("=").lower(),
+        base64.b32hexencode(folded.encode()).decode()
         .rstrip("=").lower(),
         folded.encode().hex(),
         "x" + folded.encode().hex(),
@@ -1079,11 +1129,13 @@ _DISSENT_MARKERS = (
     "simulation", "readonly", "dryrun", "testonly",
     "inactive", "retired", "deprecated", "deactivated")
 _DISSENT_MARKER_RE = re.compile("|".join(_DISSENT_MARKERS))
-_DISSENT_BY_FIRST: dict = {}
-for _phrase in _DISSENT_PHRASES:
-    _DISSENT_BY_FIRST.setdefault(_phrase[0], []).append(
-        _phrase)
-del _phrase
+# Immutable index (play15a): a construction callback
+# clearing the per-first-word lists in place declared
+# clean and left every later dissent judgement blind.
+_DISSENT_BY_FIRST = MappingProxyType({
+    first: tuple(phrase for phrase in _DISSENT_PHRASES
+                 if phrase[0] == first)
+    for first in {phrase[0] for phrase in _DISSENT_PHRASES}})
 #: Wider negation (census14a): "not in any way shadow
 #: only" negates across intensifiers only — a negator
 #: separated by real words ("not live, shadow only")
@@ -1108,7 +1160,7 @@ _LIVE_AFFIRMATIONS = (
 #: [a-z] word scan ("shádow ónly", "shadօw only",
 #: "sécret key ...").  Curated per script family, not
 #: full Unicode confusables.txt.
-_CONFUSABLE_FOLD = str.maketrans({
+_CONFUSABLE_FOLD = MappingProxyType(str.maketrans({
     # Armenian
     "ա": "a", "բ": "b", "գ": "g", "դ": "d", "ե": "e",
     "զ": "z", "է": "e", "ը": "e", "թ": "t", "ժ": "zh",
@@ -1182,7 +1234,7 @@ _CONFUSABLE_FOLD = str.maketrans({
     "ᛋ": "s", "ᛏ": "t", "ᛒ": "b", "ᛖ": "e", "ᛗ": "m",
     "ᛚ": "l", "ᛟ": "o", "ᚢ": "u", "ʂ": "s", "ʐ": "z",
     "ɖ": "d", "ʈ": "t", "ɭ": "l", "ɳ": "n", "ɽ": "r",
-})
+}))
 _LEET_DIGIT_RE = re.compile(r"(?<=[a-z])[0-9](?=[a-z])")
 _HEX_TOKEN_RE = re.compile(r"[0-9a-fA-F]+")
 _B32_TOKEN_RE = re.compile(r"[A-Z2-7]+")
@@ -1261,6 +1313,130 @@ def _leet_readings(text: str) -> tuple:
     return tuple(out)
 
 
+
+_NATO_RUN_RE = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(
+        _NATO_TOKENS, key=len, reverse=True))
+    + r")(?:[ \t\r\n_-]+(?:"
+    + "|".join(sorted(_NATO_TOKENS, key=len, reverse=True))
+    + r")){2,}\b")
+
+
+def _nato_reading(text: str):
+    """NATO/phonetic runs embedded in prose (play15a):
+    "note sierra hotel alfa ..." is the dissent it
+    spells, not only a whole-text spelling."""
+    def _sub(match):
+        words = re.findall(r"[a-z]+", match.group().lower())
+        return "".join(_NATO_TOKENS[word] for word in words)
+    cand = _NATO_RUN_RE.sub(_sub, text)
+    return cand if cand != text else None
+
+
+def _braille_reading(text: str):
+    """Braille cells read as the letters they spell
+    (play15a); the number sign turns a-j into 1-0."""
+    if not any(ch in _BRAILLE_LETTERS or ch == "⠼"
+               for ch in text):
+        return None
+    out, numeric = [], False
+    for ch in text:
+        if ch == "⠼":
+            numeric = True
+            continue
+        if ch in _BRAILLE_LETTERS:
+            letter = _BRAILLE_LETTERS[ch]
+            if numeric and letter in "abcdefghij":
+                out.append(str(
+                    ("abcdefghij".index(letter) + 1) % 10))
+            else:
+                numeric = False
+                out.append(letter)
+        elif ch == "⠤":
+            numeric = False
+            out.append("-")
+        else:
+            numeric = False
+            out.append(ch)
+    return "".join(out)
+
+
+def _canonical_decodings(candidate: str) -> list:
+    """Canonical hex/base64/base32/base32hex decodings
+    of one candidate (play15a, data15a pattern): only a
+    decoding whose re-encoding is the candidate (case
+    dress aside) claims anything, so honest words whose
+    bytes happen to decode to junk claim nothing."""
+    out, raws = [], []
+    if not 4 <= len(candidate) <= 1024:
+        return out
+    if len(candidate) % 2 == 0 \
+            and _HEX_TOKEN_RE.fullmatch(candidate):
+        raw = bytes.fromhex(candidate)
+        if raw.hex() == candidate.lower():
+            raws.append(raw)
+    body = candidate.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", candidate):
+        try:
+            raw = base64.b64decode(
+                body.translate(str.maketrans("-_", "+/"))
+                + "=" * (-len(body) % 4), validate=True)
+        except (ValueError, binascii.Error):
+            raw = None
+        if raw is not None:
+            forms = {
+                base64.b64encode(raw).decode(),
+                base64.b64encode(raw).decode().rstrip("="),
+                base64.urlsafe_b64encode(raw).decode(),
+                base64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")}
+            if candidate in forms or candidate.lower() in {
+                    form.lower() for form in forms}:
+                raws.append(raw)
+    upper = candidate.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (base64.b32decode, base64.b32encode,
+                 _B32_TOKEN_RE),
+                (base64.b32hexdecode, base64.b32hexencode,
+                 re.compile(r"[0-9A-V]+"))):
+            if not alphabet.fullmatch(upper):
+                continue
+            try:
+                raw = decode(padded)
+            except (ValueError, binascii.Error):
+                continue
+            forms = {encode(raw).decode(),
+                     encode(raw).decode().rstrip("=")}
+            if candidate.upper() in forms:
+                raws.append(raw)
+    for raw in raws:
+        try:
+            cand = raw.decode("ascii", "strict")
+        except UnicodeDecodeError:
+            continue
+        if cand.isprintable() and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _decoded_candidate_ok(cand: str) -> bool:
+    """A decoding still declares with no space in it
+    (play15a): "disabled" / "shadowonly" / a census
+    identity / a secret assignment is judged, not only
+    spaced prose."""
+    if not cand.isascii() or not cand.isprintable():
+        return False
+    if any(ch in cand for ch in " {=:_"):
+        return True
+    words = re.findall(r"[a-z0-9]+", cand.lower())
+    return _phrase_dissent_words(words) \
+        or secret_shaped(cand) \
+        or bool(_PASS_DRESS_RE.search(cand))
+
+
 def _decoded_texts(text: str) -> tuple:
     # perf23a: pure decodings, judged by both the secret
     # and dissent gates on the same exact text.
@@ -1309,65 +1485,81 @@ def _decoded_texts_uncached(text: str) -> tuple:
                 out.append(cand)
         except (ValueError, UnicodeDecodeError):
             pass
-    # Chunked / spaced encoding (census14a): base64 in
-    # 4-char chunks or hex byte-by-byte with spaces is
-    # the same payload with the seams showing.
-    chunks = text.split()
-    if len(chunks) >= 3 and all(
-            len(chunk) <= 8 and re.fullmatch(
-                r"[A-Za-z0-9+/=]+", chunk)
-            for chunk in chunks):
-        squashed = "".join(chunks)
-        decoders = []
-        if len(squashed) % 2 == 0 \
-                and _HEX_TOKEN_RE.fullmatch(squashed):
-            decoders.append(
-                lambda t=squashed: bytes.fromhex(t))
-        decoders.append(lambda t=squashed: base64.b64decode(
-            t + "=" * (-len(t) % 4), validate=False))
-        for decode in decoders:
-            try:
-                cand = decode().decode("utf-8", "strict")
-            except (ValueError, binascii.Error,
-                    UnicodeDecodeError):
+    # Braille / NATO readings (play15a): spelled-out
+    # dissent/secret prose embedded beside honest words.
+    for cand in (_braille_reading(text),
+                 _nato_reading(text)):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+    # Chunked encoding (play15a): base64/hex/base32hex
+    # in chunks seamed by space/newline/tab/hyphen/
+    # underscore, two chunks or many, embedded in prose
+    # beside the exact fields, is the same payload.
+    # Canonical re-encode (above) keeps honest prose
+    # from decoding into a twin it is not.
+    tokens = [tok for tok in re.split(
+        r"[ \t\r\n\-_]+", text.strip()) if tok]
+    if len(tokens) >= 2:
+        for i, start in enumerate(tokens[:64]):
+            if not 2 <= len(start) <= 64 or not re.fullmatch(
+                    r"[A-Za-z0-9+/=]+", start):
                 continue
-            if cand.isprintable() and any(
-                    ch in cand for ch in " {=:") \
-                    and cand not in out:
-                out.append(cand)
+            joined = start
+            for j in range(i + 1, min(len(tokens), i + 24)):
+                tok = tokens[j]
+                if not re.fullmatch(r"[A-Za-z0-9+/=]+", tok) \
+                        or len(tok) > 64 \
+                        or (j > i + 1 and len(tok) > 16):
+                    break
+                joined += tok
+                if len(joined) > 512:
+                    break
+                if joined.isalpha() and joined.islower():
+                    continue
+                for cand in _canonical_decodings(joined):
+                    if _decoded_candidate_ok(cand) \
+                            and cand not in out:
+                        out.append(cand)
     for token in _TOKEN_RE.findall(text)[:64]:
-        decoders = []
-        if len(token) % 2 == 0 \
-                and _HEX_TOKEN_RE.fullmatch(token):
-            decoders.append(
-                lambda t=token: bytes.fromhex(t))
-        decoders.append(lambda t=token: base64.b64decode(
-            t.translate(str.maketrans("-_", "+/"))
-            + "=" * (-len(t) % 4), validate=False))
-        # perf23a exact prefilter: base32 only decodes
-        # A-Z2-7 payloads whose length mod 8 is a valid
-        # quantum (0/2/4/5/7); every other token raised
-        # and was skipped, identically.
-        _b32 = token.rstrip("=").upper()
-        if len(_b32) % 8 in (0, 2, 4, 5, 7) \
-                and _B32_TOKEN_RE.fullmatch(_b32):
-            decoders.append(lambda t=token: base64.b32decode(
-                t.rstrip("=").upper()
-                + "=" * (-len(t.rstrip("=")) % 8)))
-        for decode in decoders:
-            try:
-                cand = decode().decode("utf-8", "strict")
-            except (ValueError, binascii.Error,
-                    UnicodeDecodeError):
-                continue
-            # A decoding with no space still declares:
-            # base64 duplicate-key JSON / token=... is
-            # judged, not only spaced prose (census14a).
-            if cand.isprintable() and any(
-                    ch in cand for ch in " {=:") \
+        for cand in _canonical_decodings(token):
+            if _decoded_candidate_ok(cand) \
                     and cand not in out:
                 out.append(cand)
     return tuple(out)
+
+
+def _identity_names() -> set:
+    declared = set(_DECLARED_VOCAB.values()) \
+        if "_DECLARED_VOCAB" in globals() else set()
+    return (declared | set(RESERVED_PLAYBOOK_NAMES)) \
+        - set(ROUTES)
+
+
+def _authority_identity(other: str, names: set) -> bool:
+    if other in names:
+        return True
+    if len(other) < 3:
+        return False
+    keys = _vocabulary_keys(other)
+    return bool(keys & _RESERVED_VOCAB) or any(
+        key in _DECLARED_VOCAB for key in keys)
+
+
+def _forged_authority_prose(folded: str) -> bool:
+    """Authority word beside a census identity (play15a):
+    "official qm_m5" / "qm_m5 official" claims what no
+    declaration field grants, beside the exact census."""
+    tokens = re.findall(r"[a-z][a-z0-9_]*", folded)
+    if not any(tok in _FORGED_AUTHORITY_WORDS
+               for tok in tokens):
+        return False
+    names = _identity_names()
+    return any(
+        auth in _FORGED_AUTHORITY_WORDS
+        and _authority_identity(other, names)
+        for pair in ((tokens[i], tokens[i + 1])
+                     for i in range(len(tokens) - 1))
+        for auth, other in (pair, pair[::-1]))
 
 
 def _phrase_dissent(text, _depth: int = 0) -> bool:
@@ -1390,7 +1582,8 @@ def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
         "can't", "cannot").replace(
             "won't", "will not").replace("n't", " not")
     words = re.findall(r"[a-z0-9]+", folded)
-    result = _phrase_dissent_words(words)
+    result = _phrase_dissent_words(words) \
+        or _forged_authority_prose(folded)
     if not result and _depth < 2:
         # Encoded dissent: rot13 / atbash / reversed /
         # entity / url / qp / base64 / base32 / hex.
@@ -1405,13 +1598,45 @@ def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
                for shift in range(1, 26) if shift != 13):
             return True
         # NATO / phonetic dress: the letters spelled
-        # out join into the phrase they name.
-        if len(words) >= 3 and all(
-                w in _NATO_TOKENS for w in words):
-            variants.append("".join(
-                _NATO_TOKENS[w] for w in words))
+        # out join into the phrase they name.  A run
+        # embedded in prose ("note delta india ...")
+        # is the same dissent (play15a).
+        run: list = []
+        for w in words + [None]:
+            if w in _NATO_TOKENS:
+                run.append(_NATO_TOKENS[w])
+            else:
+                if len(run) >= 3:
+                    variants.append("".join(run))
+                run = []
         variants.extend(_decoded_texts(text))
         variants.extend(_leet_readings(text))
+        # Forged authority composed with an encoding
+        # (play15a): "official <chunked b64 of qm_m5>"
+        # decodes to the identity alone; the authority
+        # word beside it in the plain text is the claim.
+        if any(tok in _FORGED_AUTHORITY_WORDS for tok in
+               re.findall(r"[a-z][a-z0-9_]*", folded)):
+            names = _identity_names()
+            if any(
+                    re.fullmatch(r"[a-z][a-z0-9_]*",
+                                 variant.strip().lower())
+                    and _authority_identity(
+                        variant.strip().lower(), names)
+                    for variant in variants):
+                return True
+        # A decoded single-word dissent embedded in
+        # prose ("note <braille disabled>") refuses
+        # even though plain "note disabled" needs a
+        # dissent phrase around it (play15a).
+        plain_words = set(words)
+        if _depth == 0 and any(
+                w in ("disabled", "shadowonly")
+               and w not in plain_words
+               for v in variants if v != text
+               for w in re.findall(r"[a-z0-9]+",
+                                   v.lower())):
+            return True
         result = any(_phrase_dissent_inner(v, _depth + 1, _seen)
                      for v in variants if v != text)
     if not result and _seen.get(text, 99) > _depth:
@@ -1531,17 +1756,23 @@ def _phrase_dissent_words(words) -> bool:
 def _secret_dressed(text: str) -> bool:
     """Secret prose in confusable/invisible/encoded
     dress (census13a) is the same leak as plain."""
-    if secret_shaped(text):
+    if secret_shaped(text) \
+            or _PASS_DRESS_RE.search(text):
         return True
     folded = _fold_text(text)
-    if folded != text and secret_shaped(folded):
+    if folded != text and (secret_shaped(folded)
+                           or _PASS_DRESS_RE.search(folded)):
         return True
     # Atbash / rot13 dress (census14a): the credential
     # key reflected or rotated is the same leak.
     if secret_shaped(_atbash(folded)) \
-            or secret_shaped(codecs.encode(folded, "rot_13")):
+            or secret_shaped(codecs.encode(folded, "rot_13")) \
+            or _PASS_DRESS_RE.search(_atbash(folded)) \
+            or _PASS_DRESS_RE.search(
+                codecs.encode(folded, "rot_13")):
         return True
     return any(secret_shaped(v)
+               or _PASS_DRESS_RE.search(v)
                for v in _decoded_texts(text)
                + _leet_readings(text))
 
@@ -1656,6 +1887,61 @@ def _hunting_cell_ok(cell) -> bool:
         and type(cell[0]) is str and cell[0] in DIMENSIONS \
         and type(cell[1]) is str and len(cell[1]) <= 32 \
         and bool(_LEVEL_RE.fullmatch(cell[1]))
+
+
+def _attr_dress_refused(label: str, mapping) -> None:
+    """Extra class/instance attrs are declarations too
+    (play15a): a secret label carrying a text value, or
+    dissent/secret prose in a label, a plain attr, or a
+    container attr, is a second truth stored beside the
+    exact fields.  Stored values only (vars), never a
+    descriptor read; errors name the label by type, so
+    a secret-bearing label/value never leaks.  Honest
+    pass_rate / pwd_changed_at attrs stand."""
+    try:
+        items = list(mapping.items())[:512]
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - junk mapping
+        raise ValueError(
+            f"{label}: playbook attrs unreadable") from None
+    for key, value in items:
+        if type(key) is not str:
+            continue
+        if key.lower() in _SECRET_LABELS \
+                and type(value) is str and value:
+            raise ValueError(
+                f"{label}: secret-bearing attr {_junk(key)}")
+        if _secret_dressed(key) or _phrase_dissent(key):
+            raise ValueError(
+                f"{label}: dressed attr label {_junk(key)}")
+        stack, seen = [(value, 0)], 0
+        while stack and seen < 256:
+            item, depth = stack.pop()
+            seen += 1
+            if type(item) is str:
+                if _secret_dressed(item) \
+                        or _phrase_dissent(item):
+                    raise ValueError(
+                        f"{label}: dressed prose attr "
+                        f"{_junk(key)}")
+            elif depth < 4 and type(item) in (
+                    tuple, list, set, frozenset):
+                stack.extend((part, depth + 1)
+                             for part in list(item)[:64])
+            elif depth < 4 and type(item) is dict:
+                for sub_key, sub_value in \
+                        list(item.items())[:64]:
+                    if type(sub_key) is str \
+                            and sub_key.lower() \
+                            in _SECRET_LABELS \
+                            and type(sub_value) is str \
+                            and sub_value:
+                        raise ValueError(
+                            f"{label}: secret-bearing attr "
+                            f"{_junk(key)}")
+                    stack.append((sub_key, depth + 1))
+                    stack.append((sub_value, depth + 1))
 
 
 def _validate_gate_attrs(label: str, obj) -> None:
@@ -1853,6 +2139,13 @@ def _declaration_vocab_snapshot():
         "_snapshot_item", "_clear_gate_caches",
         "_rollback_tables", "_warm_lazy_caches",
         "_leet_readings", "_LEET_TOKEN_RE",
+        "_BRAILLE_LETTERS", "_FORGED_AUTHORITY_WORDS",
+        "_PASS_DRESS_RE", "_SECRET_LABELS",
+        "_nato_reading", "_braille_reading",
+        "_canonical_decodings", "_decoded_candidate_ok",
+        "_identity_names", "_authority_identity",
+        "_forged_authority_prose", "_attr_dress_refused",
+        "_NATO_RUN_RE",
         "_HEX_TOKEN_RE", "_B32_TOKEN_RE", "_TOKEN_RE",
         "_ASCII_CONTROL_RE", "_DECLARED_LOCK",
         "abc", "base64", "binascii", "codecs", "copy",
@@ -1895,7 +2188,11 @@ _PINNED_FUNC_NAMES = (
     "_snapshot_item", "_clear_gate_caches",
     "_rollback_tables", "_warm_lazy_caches",
     "_module_vocab_snapshot", "_module_vocab_restore",
-    "_pin_ok_class", "_seam_is_wrapped")
+    "_pin_ok_class", "_seam_is_wrapped",
+    "_nato_reading", "_braille_reading",
+    "_canonical_decodings", "_decoded_candidate_ok",
+    "_identity_names", "_authority_identity",
+    "_forged_authority_prose", "_attr_dress_refused")
 _PINNED_CLASS_METHODS = (
     ("PlaybookSpec", (
         "_validate_declaration", "__post_init__",
@@ -2523,13 +2820,30 @@ class PlaybookSpec:
         _VALIDATING_SPECS[id(self)] = weakref.ref(self)
         try:
             self._validate_declaration()
-        except BaseException:
-            _integrity_restore(
-                snap, own_name=self.__dict__.get("name"),
-                own_id=id(self),
-                own_class=self.__dict__.get("playbook_class"))
-            _rollback_tables(snap)
-            raise
+        except BaseException as exc:
+            # Callback rebinding the judge/vocab/spec
+            # mid-construction (play15a) must refuse as a
+            # declaration, never crash construction with
+            # the rebound binding's TypeError/AttributeError
+            # after the restore has already run.
+            try:
+                _integrity_restore(
+                    snap, own_name=self.__dict__.get("name"),
+                    own_id=id(self),
+                    own_class=self.__dict__.get(
+                        "playbook_class"))
+                _rollback_tables(snap)
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
+                pass
+            if isinstance(exc, (ValueError,
+                                KeyboardInterrupt,
+                                GeneratorExit)):
+                raise
+            raise ValueError(
+                "construction rewrote the registry "
+                "vocabularies or gate functions") from None
         finally:
             _VALIDATING_SPECS.pop(id(self), None)
         # Success path: this declaration's own additive
@@ -2590,6 +2904,14 @@ class PlaybookSpec:
             raise ValueError(
                 f"playbook name must be bounded snake_case text "
                 f"outside the route namespace: {_junk(self.name)}")
+        if _secret_dressed(self.name) \
+                or _phrase_dissent(self.name):
+            # A secret/dissent-bearing name (play15a)
+            # leaks through every later error that names
+            # the declaration; refuse it by type only.
+            raise ValueError(
+                "playbook name is dressed prose: "
+                f"{_junk(self.name)}")
         if self.name in RESERVED_PLAYBOOK_NAMES \
                 or not _vocabulary_keys(self.name) \
                 or _vocabulary_keys(self.name) & _RESERVED_VOCAB \
@@ -2623,6 +2945,13 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: playbook_class identity is not "
                 f"the pinned plain declaration")
+        # Extra-attr dress (play15a): secret labels /
+        # dissent prose stored on the class or an
+        # ancestor beside the exact gate attrs.
+        for klass in cls.__mro__:
+            if klass is Playbook:
+                break
+            _attr_dress_refused(self.name, vars(klass))
         # Renamed subclass (census14a): subclassing a
         # declared class and changing only identity/gate
         # attrs double-fires the declared scanner under a
@@ -2958,6 +3287,8 @@ class PlaybookSpec:
                 f"name={_junk(inst_name)} live={_junk(inst_live)} or a "
                 f"junk seam")
         _validate_gate_attrs(f"{self.name} instance", instance)
+        _attr_dress_refused(
+            f"{self.name} instance", vars(instance))
         # Instance gate attrs must EQUAL the class declaration,
         # not merely be individually sound: an __init__
         # shadowing live_threshold=0.0 (valid range) executes
@@ -3141,6 +3472,12 @@ class PlaybookSpec:
                 _DECLARED_VOCAB[key] = self.name
             _DECLARED_FACTS[self.name] = facts
             _DECLARED_CLASSES[cls] = self.name
+        if type(self) is not PlaybookSpec:
+            # A callback swapping the validating spec's
+            # __class__ mid-construction (play15a) pins a
+            # subclass declaration the census never read.
+            raise ValueError(
+                "PlaybookSpec subclass is not a declaration")
         # Pin the validated facts (see __getattribute__).
         _register_spec_pin(self)
 
@@ -4143,6 +4480,12 @@ _POLICY_PARAMS_RAW: dict[str, dict] = {
 #: still reported the declared policy.
 POLICY_PARAMS = MappingProxyType({
     pid: MappingProxyType(copy.deepcopy(params))
+    for pid, params in _POLICY_PARAMS_RAW.items()})
+# The raw table itself is immutable too (play15a): a
+# construction callback restamping an inner policy dict
+# declared clean while the proxy copy read honest.
+_POLICY_PARAMS_RAW = MappingProxyType({
+    pid: MappingProxyType(params)
     for pid, params in _POLICY_PARAMS_RAW.items()})
 
 if set(POLICY_PARAMS) != set(MANAGEMENT_POLICIES):

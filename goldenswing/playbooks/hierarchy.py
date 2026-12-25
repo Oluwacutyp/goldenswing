@@ -91,6 +91,7 @@ from .owner_method import Trigger, bos_events, bos_events_levels, simulate, swin
 from .owner_shape import SLEEVE_BASE_SCORE, OwnerShapePlaybook, floor_legs
 from .qm_m5 import QMM5Playbook
 from .signal_sanity import (
+    _pinned_machinery,
     clean_text,
     facts_keys_ok,
     frame_meta_ok,
@@ -1749,7 +1750,15 @@ class _HierarchyBase(Playbook):
                             instrument="XAUUSD")
         out = []
         try:
-            inner = list(pb.candidates(ctx) or [])[:100000]
+            # Callback rebinding (play15c): inner producer
+            # rebinding judges/vocab mid-scan must not
+            # change the gates or poison the next scan.
+            import sys
+            with _pinned_machinery(
+                    sys.modules[__name__],
+                    sys.modules[
+                        "goldenswing.playbooks.signal_sanity"]):
+                inner = list(pb.candidates(ctx) or [])[:100000]
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001 - junk producer
@@ -2304,8 +2313,16 @@ class _HierarchyBase(Playbook):
         try:
             # Materialize (round14): a generator collector
             # flipped instrument/identity between yields,
-            # after every entry gate had passed.
-            raw_setups = list(self._setups(fr) or [])[:100000]
+            # after every entry gate had passed.  Pin
+            # judges/vocab (play15c): collector rebinding
+            # them mid-scan restores before re-judging.
+            import sys
+            with _pinned_machinery(
+                    sys.modules[__name__],
+                    sys.modules[
+                        "goldenswing.playbooks.signal_sanity"]):
+                raw_setups = list(
+                    self._setups(fr) or [])[:100000]
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException as exc:  # noqa: BLE001 — fail closed
@@ -2322,6 +2339,22 @@ class _HierarchyBase(Playbook):
                 or instrument not in ("XAUUSD", "GC=F"):
             self.last_error = "collector rebound scan identity"
             return []
+        # Frame-meta/scale recheck (play15c): collector
+        # mutated threaded attrs to a foreign/encoded
+        # claim after the entry gate had passed.
+        for tf, df in need.items():
+            if df is None:
+                continue
+            times = pd.DatetimeIndex(df["time"])
+            at = int(times.searchsorted(scan_end,
+                                         side="right")) - 1
+            if at < 0 or not frame_meta_ok(df, tf) \
+                    or not scale_coherent(
+                        anchor,
+                        [float(df["close"].iloc[at])]):
+                self.last_error = (
+                    f"foreign-scale/meta frame: {tf}")
+                return []
         # Every threaded frame must actually be its labelled
         # TF (checked after setup collection so a collector
         # defect still surfaces as itself): a mislabelled HTF

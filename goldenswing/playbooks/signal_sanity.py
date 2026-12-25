@@ -29,8 +29,9 @@ import json
 import math
 import re
 import unicodedata
-from functools import lru_cache
-from types import SimpleNamespace
+from contextlib import contextmanager
+from functools import lru_cache, wraps
+from types import MappingProxyType, SimpleNamespace
 from urllib.parse import unquote
 
 import numpy as np
@@ -182,6 +183,380 @@ def _decoded_text(plain: str) -> str:
     return text
 
 
+#: Encoded/forged dissent (play15c, after data15a/15c):
+#: chunked (space/newline/tab/hyphen) base64/hex, NATO
+#: phonetic, braille and base32hex spellings of a geometry/
+#: identity/secret stem, and forged-authority twins
+#: (official/verified/canonical/true/... + stem, composed
+#: with the encodings), beside the honest key are the same
+#: second voice.  Only a decoding landing exactly on a
+#: stem dissents, so honest fields, near-miss encodings
+#: and the 139 registry names never decode into a twin
+#: they are not; official_volume / true_range /
+#: canonical_form / verified_session stay honest extras.
+#: Vocab is immutable and captured by reference in the
+#: decoder defaults: a container/collector callback
+#: rebinding it mid-scan must not widen the judge.
+_NATO15 = MappingProxyType({
+    "alpha": "a", "bravo": "b", "charlie": "c", "delta": "d",
+    "echo": "e", "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n", "oscar": "o",
+    "papa": "p", "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z"})
+_BRAILLE15 = MappingProxyType(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_STEMS15 = frozenset((
+    "direction", "entry", "stop", "invalidation", "target",
+    "targets", "score", "index", "zone", "side", "action",
+    "ordertype", "orderkind", "tradeaction", "buyorsell",
+    "longshort", "buysell", "stoploss", "takeprofit",
+    "entryprice", "entryref", "stopprice", "targetprice",
+    "signalindex", "entryzone", "payload", "data",
+    "context", "meta", "geometry", "execution", "setup",
+    "signal", "trade", "order", "facts", "details",
+    "orderpayload", "tradepayload", "signalpayload",
+    "dispatch", "brokerorder", "mt5order", "routing",
+    "params", "attributes", "properties", "record",
+    "body", "content", "info", "symbol", "instrument",
+    "ticker", "asset", "pair", "currency", "units",
+    "unit", "timezone", "timeframe", "tf", "interval",
+    "period", "open", "high", "low", "close", "opening",
+    "closing", "highest", "lowest", "bid", "ask",
+    "token", "secret", "password", "passphrase",
+    "passcode", "passwd", "pwd", "pass", "credential",
+    "credentials", "apikey", "sessionid", "authorization",
+    "cookie", "bearer", "otp", "pin", "jwt", "seed",
+    "mnemonic", "recovery", "cvv", "iban", "privatekey",
+    "accesstoken", "authtoken", "sessiontoken",
+    "long", "short", "buy", "sell"))
+_AUTHORITY_STEMS15 = frozenset(
+    s for s in _STEMS15 if s not in (
+        "long", "short", "buy", "sell", "data", "meta",
+        "info", "body", "content", "record", "details"))
+_CHUNK_SEPS15 = " \t\r\n-"
+
+
+def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
+    """Plain readings of one dressed text: braille, NATO
+    (separated or concatenated) and chunk-joined hex/
+    base64/base32/base32hex, canonical re-encode only."""
+    out = set()
+    if not text or len(text) > 256:
+        return out
+    if any(c in _braille for c in text):
+        letters, ok = [], True
+        for c in text:
+            if c in _braille:
+                letters.append(_braille[c])
+            elif c == "⠠" or c in _CHUNK_SEPS15 or c == "_":
+                continue
+            elif c.isascii() and c.isalpha():
+                letters.append(c.lower())
+            else:
+                ok = False
+                break
+        if ok and letters:
+            out.add("".join(letters))
+    tokens = [t for t in re.split(r"[^A-Za-z]+", text) if t]
+    if len(tokens) >= 2 and all(
+            t.casefold() in _nato for t in tokens):
+        out.add("".join(_nato[t.casefold()] for t in tokens))
+    low = text.strip().casefold()
+    if len(low) >= 9 and low.isalpha() and any(
+            low.startswith(w) for w in _nato):
+        states = {0: ""}
+        for pos in range(len(low)):
+            letters = states.get(pos)
+            if letters is None:
+                continue
+            for word, letter in _nato.items():
+                if low.startswith(word, pos):
+                    states[pos + len(word)] = letters + letter
+        if states.get(len(low)):
+            out.add(states[len(low)])
+    for joined in {
+            "".join(c for c in text.strip()
+                    if c not in _CHUNK_SEPS15),
+            "".join(c for c in text.strip()
+                    if c not in _CHUNK_SEPS15 and c != "_")}:
+        if not joined or len(joined) > 128:
+            continue
+        if len(joined) >= 4 and len(joined) % 2 == 0 and \
+                re.fullmatch(r"[0-9a-fA-F]+", joined):
+            try:
+                out.add(bytes.fromhex(joined).decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        body = joined.rstrip("=")
+        for decoder, encoder, cand in (
+                (base64.b64decode, base64.b64encode, body),
+                (base64.urlsafe_b64decode,
+                 base64.urlsafe_b64encode, body),
+                (base64.b32decode, base64.b32encode,
+                 body.upper()),
+                (base64.b32hexdecode, base64.b32hexencode,
+                 body.upper())):
+            if len(cand) < 3:
+                continue
+            pad = 4 if "b64" in decoder.__name__ else 8
+            try:
+                raw = decoder(cand + "=" * (-len(cand) % pad))
+            except Exception:  # noqa: BLE001,S112 - not encoded
+                continue
+            if encoder(raw).decode().rstrip("=") == cand:
+                try:
+                    out.add(raw.decode("ascii"))
+                except UnicodeDecodeError:
+                    pass
+    return out
+
+
+def _authority_readings15(text, _authority=_AUTHORITY15,
+                          _stems=_AUTHORITY_STEMS15,
+                          _readings=_readings15):
+    out = set()
+    remainders = []
+    tokens = [t for t in re.split(r"[^A-Za-z0-9=+/]+", text)
+              if t]
+    if any(t.casefold() in _authority for t in tokens):
+        rest = [t for t in tokens
+                if t.casefold() not in _authority
+                and t.casefold() not in ("price", "value",
+                                         "the")]
+        if rest:
+            remainders += [" ".join(rest), "".join(rest)]
+        remainders.append(re.sub(
+            r"(?i)(?<![a-z])(?:"
+            + "|".join(sorted(_authority)) + r")(?![a-z])",
+            "", text))
+    low = text.strip().casefold()
+    for word in _authority:
+        if low.startswith(word) and len(low) > len(word):
+            remainders.append(text.strip()[len(word):])
+        if low.endswith(word) and len(low) > len(word):
+            remainders.append(text.strip()[:-len(word)])
+    remainders += list(_readings(text))
+    for remainder in remainders:
+        if not remainder:
+            continue
+        for reading in _readings(remainder) | {remainder}:
+            plain = re.sub(r"[^a-z]", "", reading.casefold())
+            if plain in _stems:
+                out.add(plain)
+            for word in _authority:
+                if plain.startswith(word) and \
+                        plain[len(word):] in _stems:
+                    out.add(plain[len(word):])
+                if plain.endswith(word) and \
+                        plain[:-len(word)] in _stems:
+                    out.add(plain[:-len(word)])
+    return out
+
+
+def _round15_identity(text, _stems=_STEMS15,
+                      _readings=_readings15,
+                      _authority=_authority_readings15):
+    """The stem one dressed key claims, else None."""
+    if not text or len(text) > 256:
+        return None
+    for reading in _readings(text):
+        plain = re.sub(r"[^a-z0-9]", "", reading.casefold())
+        if plain in _stems:
+            return plain
+    hits = _authority(text)
+    return min(hits) if hits else None
+
+
+def _label_texts15(label):
+    """Stored texts inside a container label (play15c):
+    container dress reads STORED elements; a lying
+    __iter__/__str__ answers for a different identity
+    than the one stored.  None = ambiguous container,
+    never an honest extra.  Recursion is a closure: a
+    callback rebinding this name mid-extraction must
+    not judge the remaining stored texts."""
+    def _rec(part, depth):
+        if isinstance(part, str):
+            return [str.__str__(part)]
+        if isinstance(part, (bytes, bytearray)):
+            return [bytes(part).decode("utf-8", "ignore")]
+        if depth > 8:
+            return None
+        if isinstance(part, tuple):
+            stored = tuple.__iter__(part)
+        elif isinstance(part, list):
+            stored = list.__iter__(part)
+        elif isinstance(part, frozenset):
+            stored = frozenset.__iter__(part)
+        elif isinstance(part, set):
+            stored = set.__iter__(part)
+        elif hasattr(type(part), "__iter__"):
+            try:
+                stored = iter(part)
+            except Exception:  # noqa: BLE001 - dying container
+                return None
+        else:
+            return []
+        texts = []
+        try:
+            for item in stored:
+                got = _rec(item, depth + 1)
+                if got is None:
+                    return None
+                texts.extend(got)
+                if len(texts) > 64:
+                    return None
+        except Exception:  # noqa: BLE001 - dying container
+            return None
+        return texts
+    return _rec(label, 0)
+
+
+@contextmanager
+def _pinned_machinery(*modules, _names=None):
+    """Snapshot module vocab/judges/code before an
+    external callback (collector, inner producer,
+    container label, evil dict): a callback rebinding a
+    judge or vocab mid-scan must not change the gates
+    the scan is judged by, or the next scan (play15c,
+    after data15a).  Entry state is pinned, so a
+    caller's own monkeypatch before the call stands."""
+    import sys
+    modules = list(modules)
+    for _name in (
+            "goldenswing.playbooks.signal_sanity",
+            "goldenswing.playbooks.hierarchy",
+            "goldenswing.playbooks.registered_earners",
+            "goldenswing.playbooks.qm_m5",
+            "goldenswing.playbooks.killzone_open"):
+        _mod = sys.modules.get(_name)
+        if _mod is not None and _mod not in modules:
+            modules.append(_mod)
+    pins = []
+    for mod in modules:
+        g = vars(mod)
+        pinned = {}
+        for name, value in list(g.items()):
+            if name.startswith("__") or (
+                    _names is not None and name not in _names):
+                continue
+            copied = type(value)(value) if type(value) in (
+                dict, list, set) else None
+            pinned[name] = (value, copied)
+        fns = {}
+        for value, _copied in list(pinned.values()):
+            for fn in (value, getattr(value, "__wrapped__",
+                                      None)):
+                if callable(fn) and getattr(
+                        fn, "__module__", None) == mod.__name__ \
+                        and hasattr(fn, "__code__"):
+                    fns[id(fn)] = (fn, fn.__code__,
+                                   fn.__defaults__,
+                                   fn.__kwdefaults__)
+        pins.append((mod, pinned, fns))
+    try:
+        yield
+    finally:
+        changed = False
+        for mod, pinned, fns in pins:
+            g = vars(mod)
+            for name in list(g):
+                if _names is None and name not in pinned \
+                        and not name.startswith("__"):
+                    del g[name]
+                    changed = True
+            for name, (value, copied) in pinned.items():
+                if g.get(name) is not value:
+                    changed = True
+                    g[name] = value
+                if copied is not None and value != copied:
+                    changed = True
+                    if type(value) is dict:
+                        value.clear()
+                        value.update(copied)
+                    elif type(value) is list:
+                        value[:] = copied
+                    else:
+                        value.clear()
+                        value.update(copied)
+            for fn, code, defaults, kwdefaults in fns.values():
+                if fn.__code__ is not code:
+                    changed = True
+                fn.__code__ = code
+                fn.__defaults__ = defaults
+                fn.__kwdefaults__ = kwdefaults
+        if changed:
+            # A verdict cached under poisoned vocab is
+            # poison too (normalize/secret caches).
+            for name in ("_normalize_key_plain",
+                         "_secret_shaped_cached",
+                         "_secret_fact_key_cached"):
+                fn = globals().get(name)
+                clear = getattr(fn, "cache_clear", None)
+                if clear is not None:
+                    clear()
+
+
+#: Judge/vocab names a callback must not rebind
+#: mid-judgement (play15c); scan-level pins snapshot
+#: whole modules, judge-level pins stay cheap.
+_JUDGE_NAMES15 = frozenset((
+    "normalize_key", "facts_keys_ok",
+    "geometry_fact_twins_ok", "secret_free_facts",
+    "secret_fact_key", "secret_shaped", "clean_text",
+    "duplicate_json_keys", "format_text_ok",
+    "frame_meta_ok", "snapshot_signal",
+    "_GEOMETRY_SYNONYMS", "_GEOMETRY_CANON",
+    "_WRAPPER_KEYS", "_SECRET_KEYS", "_SECRET_RE",
+    "_PLAIN_SECRET_RE", "_PASS_DRESS_RE", "_REDACTED_RE",
+    "_SYMBOL_KEYS", "_TF_KEYS", "_TF_VOCAB", "_STEMS15",
+    "_NATO15", "_BRAILLE15", "_AUTHORITY15",
+    "_CONFUSABLES", "_LEET", "_SMALL_CAPS", "_ENCLOSED",
+    "_NORM_ASCII_TABLE", "_SIGNAL_ATTRS", "_DUP_YAML_KEYS",
+    "_readings15", "_round15_identity", "_label_texts15",
+    "_decoded_blobs", "_secret_key_dress_text",
+    "_normalize_key_plain", "_secret_shaped_cached",
+    "_secret_fact_key_cached", "_plain_copy",
+    "_folded_for_secret", "_blob_texts"))
+
+
+def _pinned_judge(fn):
+    """Judge entry pin: an evil dict/container callback
+    during the judgement cannot rebind the judge/vocab
+    for the remaining facts or the next scan."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if fn.__name__ == "secret_fact_key" and args and \
+                type(args[0]) in (str, bytes, bytearray):
+            return fn(*args, **kwargs)
+        if kwargs.get("_depth") or (
+                len(args) > 1 and type(args[1]) is int
+                and args[1] > 0
+                and fn.__name__ == "secret_free_facts"):
+            return fn(*args, **kwargs)
+        import sys
+        modules = [sys.modules[__name__]]
+        for name in (
+                "goldenswing.playbooks.hierarchy",
+                "goldenswing.playbooks.registered_earners",
+                "goldenswing.playbooks.qm_m5",
+                "goldenswing.playbooks.killzone_open"):
+            mod = sys.modules.get(name)
+            if mod is not None:
+                modules.append(mod)
+        with _pinned_machinery(
+                *modules, _names=_JUDGE_NAMES15):
+            return fn(*args, **kwargs)
+    return wrapper
+
+
 def normalize_key(key) -> str | None:
     """The identity a fact key claims, respellings folded:
     encoded (percent/entity/escape/bytes), NFKC, casefold,
@@ -209,14 +584,26 @@ def _normalize_key_plain(plain: str) -> str:
     return _normalize_key_plain_uncached(plain)
 
 
-def _normalize_key_plain_uncached(plain: str) -> str:
+def _normalize_key_plain_uncached(
+        plain: str, _stems=_STEMS15,
+        _identity=_round15_identity,
+        _table=_NORM_ASCII_TABLE, _untag_fn=_untag,
+        _decoded_fn=_decoded_text, _small=_SMALL_CAPS,
+        _enclosed=_ENCLOSED, _conf=_CONFUSABLES,
+        _leet=_LEET) -> str:
     if plain.isascii() and not any(
             ch in plain for ch in "%&\\="):
         # perf18 fast path, leet/separator fold included.
         # perf20b: one translate (leet + delete non-alnum)
         # instead of a per-char genexpr; identical on ASCII.
-        return plain.lower().translate(_NORM_ASCII_TABLE)
-    text = _untag(_decoded_text(plain))
+        folded = plain.lower().translate(_table)
+        if folded in _stems:
+            return folded
+        # Encoded/authority dress (play15c): only a
+        # decoding landing exactly on a stem renames the
+        # key; honest keys keep their folded identity.
+        return _identity(plain) or folded
+    text = _untag_fn(_decoded_fn(plain))
     # Casefold FIRST: the confusable map is lowercase, so a
     # capital Cyrillic/Greek homoglyph ("directi\u041en")
     # casefolded after mapping stayed Cyrillic and slipped
@@ -224,8 +611,8 @@ def _normalize_key_plain_uncached(plain: str) -> str:
     # Combining marks and format chars (soft hyphen) are
     # respelling too, never a distinct fact identity.
     text = unicodedata.normalize("NFKC", text).casefold()
-    text = text.translate(_SMALL_CAPS).translate(_ENCLOSED)
-    text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
+    text = text.translate(_small).translate(_enclosed)
+    text = "".join(_conf.get(ch, ch) for ch in text)
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text
                    if unicodedata.category(ch)
@@ -233,10 +620,14 @@ def _normalize_key_plain_uncached(plain: str) -> str:
     # Separators and leet are respelling, not identity:
     # "direc_tion" / "directi0n" beside "direction" is a
     # second, contradictory fact (round10).
-    text = text.translate(_LEET)
-    return "".join(ch for ch in text if ch.isalnum())
+    text = text.translate(_leet)
+    folded = "".join(ch for ch in text if ch.isalnum())
+    if folded in _stems:
+        return folded
+    return _identity(plain) or folded
 
 
+@_pinned_judge
 def facts_keys_ok(context: dict, known) -> bool:
     """No respelled/duplicate twin of a known fact key: a key
     that normalizes to a known key but is not that exact key
@@ -248,8 +639,9 @@ def facts_keys_ok(context: dict, known) -> bool:
         raise
     except BaseException:  # noqa: BLE001 - evil dict unreadable
         return False
+    _normalize = normalize_key
     known = set(known)
-    known_norm = {normalize_key(k) for k in known}
+    known_norm = {_normalize(k) for k in known}
     seen = set()
     for key in keys:
         if type(key) is not str:
@@ -259,7 +651,7 @@ def facts_keys_ok(context: dict, known) -> bool:
             # contradictory twin.  Nested data maps keep
             # their int keys — this gate is the top level.
             return False
-        norm = normalize_key(key)
+        norm = _normalize(key)
         if norm is None:
             continue
         if norm in known_norm and key not in known:
@@ -380,6 +772,7 @@ _WRAPPER_KEYS = frozenset({
     "content", "info"})
 
 
+@_pinned_judge
 def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                            invalidation=None, stop=None,
                            target=None, targets=None,
@@ -401,6 +794,16 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
     session_* names (not geometry vocabulary at all)."""
     if not isinstance(facts, dict):
         return False
+    # Captured judges/vocab (play15c): a callback during
+    # the plain copy / container extraction rebinding
+    # module globals must not judge the remaining facts.
+    _normalize = normalize_key
+    _synonyms = _GEOMETRY_SYNONYMS
+    _canon_set = _GEOMETRY_CANON
+    _wrappers = _WRAPPER_KEYS
+    _label_texts = _label_texts15
+    _readings = _readings15
+    _authority = _authority_readings15
     # Snapshot first (round14): an evil dict answered
     # clean on the secret/keys reads and dissent on the
     # plain-copy read; judge one plain copy only.
@@ -449,24 +852,34 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
             # dead-lived honest auction/session/reversion
             # emission (battery78).
             return True
-        if canon == "direction_soft":
-            if type(value) is not str:
-                return True
-            want = {"long": 1, "buy": 1, "short": -1,
-                    "sell": -1}.get(
-                        value.strip().casefold())
-            return want is None or d == 0 or want == d
-        if canon == "direction":
+        if canon in ("direction_soft", "direction"):
             if type(value) is str:
                 text = value.strip().casefold()
-                if text in ("support", "resistance"):
+                if canon == "direction" and text in (
+                        "support", "resistance"):
                     # A zone's side (narrative HTF zone), not
                     # a trade direction claim (battery78).
                     return True
-                want = {"long": 1, "buy": 1, "short": -1,
-                        "sell": -1}.get(text)
+                sides = {"long": 1, "buy": 1, "short": -1,
+                         "sell": -1}
+                want = sides.get(text)
+                if want is None:
+                    # Encoded side value (play15c): chunked
+                    # base64/hex, NATO, braille, base32hex
+                    # or authority dress of sell/buy is the
+                    # side it encodes.
+                    for reading in _readings(value) | \
+                            _authority(value):
+                        want = sides.get(
+                            reading.strip().casefold())
+                        if want is not None:
+                            break
+                if canon == "direction_soft":
+                    return want is None or d == 0 or want == d
                 return want is not None and (d == 0
                                              or want == d)
+            if canon == "direction_soft":
+                return True
             got = direction_of(value)
             return got != 0 and (d == 0 or got == d)
         if canon == "entry":
@@ -588,14 +1001,32 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
         geo_keys = 0
         interesting = wrapper
         for key, value in items:
-            norm = normalize_key(key) \
-                if type(key) is str else None
-            normed.append((norm, value))
-            if norm in _GEOMETRY_CANON or \
-                    norm in _GEOMETRY_SYNONYMS:
+            if type(key) is str:
+                norm = _normalize(key)
+            elif isinstance(key, (bytes, bytearray, tuple,
+                                  list, set, frozenset)) or \
+                    hasattr(type(key), "__iter__"):
+                # Container dress (play15c): stored texts
+                # claim the identity; an ambiguous
+                # container is never an honest extra.
+                texts = _label_texts(key)
+                if texts is None:
+                    return False
+                norm = None
+                for text in texts:
+                    got = _normalize(text)
+                    if got in _canon_set or \
+                            got in _synonyms or \
+                            got in _wrappers:
+                        norm = got
+                        break
+            else:
+                norm = None
+            normed.append((key, norm, value))
+            if norm in _canon_set or norm in _synonyms:
                 geo_keys += 1
-            if norm in _GEOMETRY_SYNONYMS or \
-                    norm in _WRAPPER_KEYS or norm == "zone" \
+            if norm in _synonyms or norm in _wrappers \
+                    or norm in _canon_set or norm == "zone" \
                     or norm == "sweepindex" or \
                     isinstance(value, (dict, list, tuple)):
                 interesting = True
@@ -603,11 +1034,14 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                                     and not top)
         if not interesting and not validate_here:
             return True
-        for norm, value in normed:
+        for key, norm, value in normed:
             budget[0] -= 1
             if budget[0] < 0:
                 return False
             if norm is None:
+                if isinstance(value, dict) and not _scan(
+                        value, False, depth + 1, budget):
+                    return False
                 continue
             if norm == "sweepindex":
                 got = bar_index(value) \
@@ -617,22 +1051,27 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                                            and got > index_i)):
                     return False
                 continue
-            canon = _GEOMETRY_SYNONYMS.get(norm)
+            canon = _synonyms.get(norm)
             strict = canon is not None or wrapper
-            if canon is None and norm in _GEOMETRY_CANON \
-                    and (validate_here or norm == "zone"):
+            if canon is None and norm in _canon_set and (
+                    validate_here or norm == "zone"
+                    # Dressed canon (play15c): an encoded/
+                    # authority/container direction beside
+                    # the exact key is a twin to judge, not
+                    # the caller's own exact fact.
+                    or not (type(key) is str and key == norm)):
                 canon = norm
             if canon is not None and not _value_ok(
                     canon, value, strict=strict):
                 return False
             if isinstance(value, dict):
-                if not _scan(value, norm in _WRAPPER_KEYS,
+                if not _scan(value, norm in _wrappers,
                              depth + 1, budget):
                     return False
             elif type(value) in (list, tuple):
                 for item in value[:512]:
                     if isinstance(item, dict) and not _scan(
-                            item, norm in _WRAPPER_KEYS,
+                            item, norm in _wrappers,
                             depth + 1, budget):
                         return False
         return True
@@ -650,6 +1089,11 @@ _SECRET_KEYS = frozenset({
     "bearertoken", "apikey", "secret", "secrets",
     "secretkey", "clientsecret", "password", "passwords",
     "passphrase", "passcode", "passwd", "pwd",
+    # Bare pass (play15c, after data15a): pass/pwd/passwd
+    # labels carried the credential while password reset;
+    # honest pass_rate / pwd_changed_at are different
+    # folded names and survive (no generic pass prefix).
+    "pass", "passvalue", "pwdvalue", "passwdvalue",
     "credential", "credentials", "privatekey",
     "accesskey", "authkey", "signingkey", "sessionid",
     "cookie", "authorization", "bearer", "mnemonic",
@@ -809,6 +1253,83 @@ def _blob_texts(raw: bytes):
     return out
 
 
+#: pass/pwd/passwd dress (play15c): "pass is <v>" /
+#: "pwd: <v>" / "pass=<v>" / "pass_<v>" leaked through
+#: the shared pattern, whose key list stops at
+#: password/passwd with [:=].  The value floor (length
+#: or a digit) keeps "pass rate rose" honest prose
+#: intact, and honest pass_rate / pwd_changed_at /
+#: pass_count assignments are sheltered by the
+#: negative lookahead.
+_PASS_DRESS_RE = re.compile(
+    r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
+    r"(?:\s*(?:is|:|=)\s*"
+    r"(?=[^\s\"\',}()\[\]<>]{4,})"
+    r"[^\s\"\',}()\[\]<>]{4,}"
+    r"|\s+(?=[^\s\"\',}()\[\]<>]*[\d._~+/=-])"
+    r"[^\s\"\',}()\[\]<>]{4,}"
+    r"|[-_](?!(?:rate|changed|count|length|policy)"
+    r"(?![a-z]))"
+    r"(?=[^\s\"\',}()\[\]<>]{4,})"
+    r"[^\s\"\',}()\[\]<>]{4,})")
+_SECRET_STEMS15 = frozenset((
+    "pass", "pwd", "passwd", "password", "passphrase",
+    "passcode", "token", "secret", "credential",
+    "credentials", "apikey", "sessionid", "cookie",
+    "bearer", "otp", "pin", "jwt", "seed", "mnemonic"))
+
+
+def _secret_key_dress_text(value, _nato=_NATO15,
+                           _braille=_BRAILLE15,
+                           _stems=_SECRET_STEMS15,
+                           _readings=_readings15,
+                           _authority=_authority_readings15):
+    """Text with encoded secret-key dress spelled plain
+    (play15c): chunked base64/hex, NATO, braille,
+    base32hex or authority spelling of pass/token/...
+    beside a value is the assignment it encodes."""
+    if len(value) > 4096:
+        return value
+    out = value
+    # Braille runs.
+    def _braille_sub(m):
+        letters = "".join(_braille.get(c, "")
+                          for c in m.group(0))
+        return letters if letters in _stems else m.group(0)
+    out = re.sub(r"[⠁-⠵⠠][⠁-⠵⠠ _\-]*[⠁-⠵]",
+                 _braille_sub, out)
+    # NATO word sequences.
+    nato_alt = "|".join(sorted(_nato, key=len, reverse=True))
+    def _nato_sub(m):
+        words = re.findall(r"[A-Za-z]+", m.group(0).casefold())
+        letters = "".join(_nato[w] for w in words)
+        return letters if letters in _stems else m.group(0)
+    out = re.sub(
+        r"(?i)(?<![A-Za-z])(?:(?:" + nato_alt
+        + r")[ _\-])+(?:" + nato_alt + r")(?![A-Za-z])",
+        _nato_sub, out)
+    # Chunked / single encoded tokens decoding to a stem.
+    def _chunk_sub(m):
+        text = m.group(0)
+        parts = re.split(r"([ \t\r\n\-])", text)
+        chunks = parts[::2]
+        for k in range(len(chunks), 0, -1):
+            prefix = "".join(parts[:2 * k - 1])
+            for reading in _readings(prefix) | \
+                    _authority(prefix):
+                plain = re.sub(
+                    r"[^a-z]", "", reading.casefold())
+                if plain in _stems:
+                    return plain + "".join(parts[2 * k - 1:])
+        return text
+    out = re.sub(
+        r"[A-Za-z0-9+/=]{2,}(?:[ \t\r\n\-]"
+        r"[A-Za-z0-9+/=]{2,})+"
+        r"|[A-Za-z0-9+/]{4,}={0,6}",
+        _chunk_sub, out)
+    return out
+
+
 def _decoded_blobs(text: str):
     """Encoded blobs in text, decoded: an encoded
     credential assignment is the credential it encodes.
@@ -833,7 +1354,28 @@ def _decoded_blobs(text: str):
             if encoder(raw).decode() != token:
                 continue
             yield from _blob_texts(raw)
+    # Chunked dress (play15c): space/newline/tab/hyphen
+    # split base64/hex/base32hex is the blob it chunks;
+    # canonical re-encode + printable only.
+    for seq in re.findall(
+            r"[A-Za-z0-9+/=]{2,}(?:[ \t\r\n\-]"
+            r"[A-Za-z0-9+/=]{2,})+", text)[:64]:
+        joined = re.sub(r"[ \t\r\n\-]", "", seq)
+        for reading in _readings15(joined):
+            if reading.isprintable() and len(reading) >= 4:
+                yield reading
     for blob in _BLOB_RE.findall(text)[:256]:
+        # Base32hex dress (play15c).
+        if re.fullmatch(r"[0-9A-V]+={0,6}", blob) \
+                and len(blob) % 8 == 0:
+            try:
+                raw_hex32 = base64.b32hexdecode(blob)
+            except (binascii.Error, ValueError):
+                raw_hex32 = None
+            if raw_hex32 is not None and \
+                    base64.b32hexencode(
+                        raw_hex32).decode() == blob:
+                yield from _blob_texts(raw_hex32)
         # Base32 dress (round13): canonical re-encode only.
         if re.fullmatch(r"[A-Z2-7]+={0,6}", blob) \
                 and len(blob) % 8 == 0:
@@ -932,6 +1474,17 @@ def _secret_shaped_uncached(value, _depth=0,
         return True
     if _SECRET_RE.search(_folded_for_secret(value)):
         return True
+    # pass/pwd/passwd + encoded secret-key dress
+    # (play15c), judged on the plain-spelled reading.
+    dressed = _secret_key_dress_text(value)
+    for candidate in {value, dressed}:
+        if _PASS_DRESS_RE.search(candidate):
+            return True
+        if candidate != value and (
+                _PLAIN_SECRET_RE.search(candidate.casefold())
+                or _SECRET_RE.search(
+                    _folded_for_secret(candidate))):
+            return True
     # Rot13 dress (round13): "gbxra=..." is token= rotated;
     # the key gate already knew rot13, the text gate did not.
     if value.isascii() and _depth == 0:
@@ -970,6 +1523,7 @@ def _secret_shaped_uncached(value, _depth=0,
     return False
 
 
+@_pinned_judge
 def secret_fact_key(key) -> bool:
     if type(key) is str and len(key) <= 256:
         return _secret_fact_key_cached(key)
@@ -982,6 +1536,17 @@ def _secret_fact_key_cached(key: str) -> bool:
 
 
 def _secret_fact_key_uncached(key) -> bool:
+    if not isinstance(key, (str, bytes, bytearray)):
+        # Container dress (play15c): stored texts claim
+        # the identity; ambiguous refuses.
+        if isinstance(key, (tuple, list, set, frozenset)) \
+                or hasattr(type(key), "__iter__"):
+            texts = _label_texts15(key)
+            if texts is None:
+                return True
+            return any(_secret_fact_key_uncached(text)
+                       for text in texts)
+        return False
     norm = normalize_key(key)
     if norm is None:
         return False
@@ -1001,7 +1566,7 @@ def _secret_fact_key_uncached(key) -> bool:
                            "recoveryphrase", "cvv",
                            "iban", "jwtvalue",
                            "hmacvalue", "pinvalue",
-                           "otpvalue"))
+                           "otpvalue", "passwd", "pwd"))
             or norm.startswith(("token", "secret",
                                 "password", "passphrase",
                                 "privatekey", "seedphrase",
@@ -1025,6 +1590,7 @@ def _secret_fact_key_uncached(key) -> bool:
                for c in candidates if c)
 
 
+@_pinned_judge
 def secret_free_facts(value, _depth=0, _budget=None) -> bool:
     """No credential key/value anywhere in a fact payload."""
     if _budget is None:
@@ -1450,6 +2016,7 @@ def _same_value(a, b) -> bool:
         return False
 
 
+@_pinned_judge
 def snapshot_signal(signal) -> dict | None:
     """One consistent read of a signal's gate attrs, or None
     when the signal answers differently per read (flipping
@@ -1513,6 +2080,13 @@ def snapshot_signal(signal) -> dict | None:
                     "pinbar") or norm.startswith("session"):
             continue
         if norm in _GEOMETRY_SYNONYMS:
+            return None
+        # Dressed canon/secret twin (play15c): encoded/
+        # authority direction/token attr beside the gate
+        # fields is a second identity; exact producer
+        # fields keep their standing.
+        if attr != norm and (norm in _GEOMETRY_CANON
+                             or norm in _SECRET_KEYS):
             return None
     snap = {}
     try:
@@ -2077,7 +2651,8 @@ _TF_VOCAB = frozenset({
     "MN1"})
 
 
-def _tf_norm(value):
+def _tf_norm(value, _small=_SMALL_CAPS,
+             _enclosed=_ENCLOSED, _conf=_CONFUSABLES):
     """Timeframe claim identity: digits are identity
     here (the leet fold would read M5 as "ms"), dressed
     spelling still folds."""
@@ -2085,20 +2660,64 @@ def _tf_norm(value):
         return None
     text = unicodedata.normalize(
         "NFKC", _untag(_decoded_text(value))).casefold()
-    text = text.translate(_SMALL_CAPS).translate(_ENCLOSED)
-    text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
+    text = text.translate(_small).translate(_enclosed)
+    text = "".join(_conf.get(ch, ch) for ch in text)
     return "".join(ch for ch in text if ch.isalnum()).upper()
+
+
 _TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30,
                "H1": 60, "H4": 240, "D1": 1440}
+_DIGIT_WORDS15 = MappingProxyType({
+    "zero": "0", "one": "1", "two": "2", "three": "3",
+    "four": "4", "five": "5", "fifteen": "15",
+    "thirty": "30"})
+
+
+def _claim_readings15(value, _nato=_NATO15,
+                      _braille=_BRAILLE15,
+                      _digits=_DIGIT_WORDS15,
+                      _readings=_readings15,
+                      _authority=_authority_readings15):
+    """Plain readings of a symbol/timeframe claim value
+    in encoded dress (play15c), NATO/braille digit
+    forms included ("hotel one" / braille H1)."""
+    out = set(_readings(value)) | set(_authority(value))
+    tokens = [t.casefold() for t in
+              re.split(r"[^A-Za-z]+", value) if t]
+    if len(tokens) >= 2 and all(
+            t in _nato or t in _digits for t in tokens):
+        out.add("".join(_nato.get(t) or _digits[t]
+                        for t in tokens))
+    if any(c in _braille for c in value):
+        letters = [_braille[c] for c in value
+                   if c in _braille]
+        if len(letters) >= 2:
+            # Braille a-j double as digits 1-0 after a
+            # letter: H + a is H1, M + e is M5.
+            digit = {c: str((i + 1) % 10) for i, c in
+                     enumerate("abcdefghij")}
+            out.add(letters[0] + "".join(
+                digit.get(c, c) for c in letters[1:]))
+    return out
 
 
 def _gold_symbol(value) -> bool:
     if type(value) is not str:
         return False
     norm = normalize_key(value)
-    return bool(norm) and (
-        norm.startswith(("xauusd", "gold"))
-        or norm in ("xau", "gcf", "gc"))
+    if bool(norm) and (
+            norm.startswith(("xauusd", "gold"))
+            or norm in ("xau", "gcf", "gc")):
+        return True
+    # Encoded claim value (play15c): decoded gold is
+    # gold, decoded foreign is foreign; plain foreign
+    # already refused above.
+    for reading in _claim_readings15(value):
+        got = normalize_key(reading)
+        if got and (got.startswith(("xauusd", "gold"))
+                    or got in ("xau", "gcf", "gc")):
+            return True
+    return False
 
 
 def _tf_claim_ok(value, tf) -> bool:
@@ -2107,45 +2726,85 @@ def _tf_claim_ok(value, tf) -> bool:
     want = _tf_norm(tf)
     if type(value) is str:
         norm = _tf_norm(value)
-        return norm not in _TF_VOCAB or norm == want
+        if norm in _TF_VOCAB:
+            return norm == want
+        # Encoded wrong-clock claim (play15c) is the
+        # clock it encodes, not honest junk text.
+        for reading in _claim_readings15(value):
+            got = _tf_norm(reading)
+            if got in _TF_VOCAB:
+                return got == want
+        return True
     if type(value) is int and type(tf) is str:
         return _TF_MINUTES.get(tf) in (None, value)
     return False
 
 
+@_pinned_judge
 def frame_meta_ok(df, tf=None) -> bool:
     """No foreign symbol / wrong-clock claim in frame
-    attrs or symbol/timeframe columns."""
+    attrs or symbol/timeframe columns, in encoded/
+    authority/container dress alike (play15c)."""
+    _normalize = normalize_key
+    _symbol_keys = _SYMBOL_KEYS
+    _tf_keys = _TF_KEYS
+    _label_texts = _label_texts15
+    _secret_key = secret_fact_key
+    _secret_shaped = secret_shaped
+    _secret_free = secret_free_facts
+
+    def _key_norms(key):
+        if isinstance(key, str):
+            return [_normalize(str.__str__(key))]
+        if isinstance(key, (bytes, bytearray, tuple, list,
+                            set, frozenset)) or \
+                hasattr(type(key), "__iter__"):
+            texts = _label_texts(key)
+            if texts is None:
+                return None
+            return [_normalize(text) for text in texts]
+        return []
+
     try:
         attrs = getattr(df, "attrs", None)
         if isinstance(attrs, dict):
             for key, value in list(attrs.items())[:64]:
-                norm = normalize_key(key) \
-                    if type(key) is str else None
-                if norm in _SYMBOL_KEYS \
+                norms = _key_norms(key)
+                if norms is None:
+                    return False
+                if _secret_key(key):
+                    return False
+                if any(n in _symbol_keys for n in norms) \
                         and not _gold_symbol(value):
                     return False
-                if norm in _TF_KEYS \
+                if any(n in _tf_keys for n in norms) \
                         and not _tf_claim_ok(value, tf):
                     return False
                 if type(value) is str and len(value) <= 512 \
-                        and secret_shaped(value):
+                        and _secret_shaped(value):
+                    return False
+                if isinstance(value, (dict, list, tuple,
+                                      set, frozenset)) and \
+                        not _secret_free(value):
                     return False
         columns = list(getattr(df, "columns", []))
         for col in columns:
-            norm = normalize_key(col) \
-                if type(col) is str else None
-            if norm not in _SYMBOL_KEYS | _TF_KEYS:
+            norms = _key_norms(col)
+            if norms is None:
+                return False
+            if _secret_key(col):
+                return False
+            symbol = any(n in _symbol_keys for n in norms)
+            clock = any(n in _tf_keys for n in norms)
+            if not symbol and not clock:
                 continue
             values = df[col].tolist()
             for value in values[:100000]:
                 if value is None:
                     continue
-                if norm in _SYMBOL_KEYS \
-                        and not _gold_symbol(value):
+                if symbol and not _gold_symbol(value):
                     return False
-                if norm in _TF_KEYS \
-                        and not _tf_claim_ok(value, tf):
+                if clock and not _tf_claim_ok(value, tf):
                     return False
     except (KeyboardInterrupt, GeneratorExit):
         raise
