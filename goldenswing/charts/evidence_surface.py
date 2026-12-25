@@ -521,8 +521,12 @@ def _phrase12(value) -> bool:
     if not isinstance(value, str):
         return False
     plain = " ".join(str.__str__(value).split())[:512]
+    # Dress14 halt phrases (census14c), plain and dressed —
+    # same decoder as state_io/census/assessment.
+    from ..state_io import _dress14_dissent
     return bool(_PHRASE12.search(plain)) \
-        or _dressed_dissent13(value)
+        or _dressed_dissent13(value) \
+        or _dress14_dissent(value)
 
 
 def _protect12(clean):
@@ -1547,6 +1551,12 @@ def _text(value) -> str:
                     lambda m: m.group(0).replace(" ", ""),
                     folded)
     _restore12()
+    # Dress14 secret labels/phrases (census14c): the field
+    # is absent, never partial, like web13c dress.
+    from ..state_io import _dress14_secret
+    if _dress14_secret(
+            _HONEST12.sub("honest", clean)):
+        return ""
     # Plain-phrase scrub (chart12c): spaced cvv / bare
     # spaced IBAN rode evidence text whole — this seam
     # never applied _scrub12.

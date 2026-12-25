@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import base64
 import bisect
+import fnmatch
 import functools
 import html
 import importlib.util
@@ -46,9 +47,26 @@ from goldenswing.execution.playbook_registry import (
 ROOT = Path(__file__).resolve().parents[1]
 README = (ROOT / "README.md").read_text()
 
+
+def _readme_text():
+    # Census14b: re-read on every check — the import-time
+    # snapshot let an invisible post-import mutation of the
+    # README pass against the stale copy forever.
+    return (ROOT / "README.md").read_text()
+
+
+# Invisible dress (census14b): soft hyphen, LRM/RLM, word
+# joiner family, Mongolian vowel separator, Hangul/braille
+# fillers, Arabic letter mark and the tag block render as
+# nothing (or blank) between a count and its noun.
 _INVISIBLE = dict.fromkeys(
-    map(ord, "\u200b\u200c\u200d\u2060\ufeff"
-             "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"),
+    [ord(c) for c in
+     "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e"
+     "\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d"
+     "\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068"
+     "\u2069\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164"
+     "\ufeff\uffa0"]
+    + list(range(0xE0000, 0xE0080)),
     None)
 
 _ONES = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
@@ -89,8 +107,12 @@ _GAP_ADJ = (
 _SEP = r"[\s\-_/|\u2013\u2014]+"
 # Nested dress (census11c): "31 (live) playbooks" hides the
 # claim behind a parenthesised adjective exactly like a bare one.
-_GAP = (r"(?:[\(\[]?(?:" + _GAP_ADJ + r")(?:-[a-z]+)?"
-        r"[\)\]]?" + _SEP + r")")
+_GAP = (r"(?:(?:[\(\[]?(?:" + _GAP_ADJ + r")(?:-[a-z]+)?"
+        r"[\)\]]?" + _SEP + r")"
+        # "31 of the playbooks" (census14b): the partitive
+        # hides the count exactly like a gap adjective.
+        r"|(?:(?:out\s+)?of\s+(?:the|our|these|those|all)"
+        r"\s+))")
 
 
 _SPELLED_SPLIT_RE = re.compile(r"[\s-]+")
@@ -273,6 +295,27 @@ def _digit_claim(raw: str):
             decoded = ""
         if _DIGITS_ONLY_RE.fullmatch(decoded):
             return int(decoded), True
+        # Double-encoded count (census14b): the decoded
+        # layer is itself a base64 count ("TXpFPQ==").
+        if decoded and decoded != cleaned:
+            inner = _digit_claim(decoded)
+            if inner is not None and inner[1]:
+                return inner[0], True
+    # Base85/ascii85 count (census14b): "Gcf"/"1GJ" is 31.
+    # Only a token carrying an uppercase, digit or symbol
+    # is tried, so an ordinary lowercase word before the
+    # noun never decodes into a phantom count.
+    if len(cleaned) >= 2 and not cleaned.islower() \
+            and any(c.isupper() or c.isdigit() or not c.isalnum()
+                    for c in cleaned):
+        for decoder in (base64.b85decode, base64.a85decode):
+            try:
+                decoded = decoder(
+                    cleaned.encode("ascii")).decode("ascii")
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if _DIGITS_ONLY_RE.fullmatch(decoded):
+                return int(decoded), True
     # perf21b: ASCII digits map to themselves.
     digits = cleaned if cleaned.isascii() else "".join(
         str(unicodedata.digit(c)) if c.isdigit() else c
@@ -298,8 +341,11 @@ def _noun_pattern(noun: str):
     # ("31playbooks", "playbooks31") does not un-name it.
     # Letter boundaries only: digits/underscore may adjoin.
     plural_dress = r"(?:e?s)?" if noun.endswith("s") else ""
+    # Census14b: an invisible character standing where the
+    # space was ("test<braille-blank>functions") folds to
+    # no space at all, so the noun's own space is optional.
     return r"(?<![A-Za-z])" + r"[\u200b\u200c\u200d\ufeff-]?".join(
-        re.escape(c) if c != " " else r"\s+"
+        re.escape(c) if c != " " else r"\s*"
         for c in noun) + plural_dress + r"(?![A-Za-z])"
 
 
@@ -367,6 +413,44 @@ _ESC_BIG_U_RE = re.compile(r"\\U([0-9a-fA-F]{8})")
 _ESC_U_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _ESC_X_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
 _SPACED_LETTER_RE = re.compile(r"\b(?:[A-Za-z] ){4,}[A-Za-z]\b")
+# Enclosed letters (census14b): squared / negative-squared /
+# parenthesized / circled / regional-indicator spellings of
+# the noun fold to the letters a reader sees; NFKC alone
+# leaves squared and negative-squared forms untouched.
+_ENCLOSED = {}
+for _base in (0x1F170, 0x1F150, 0x249C, 0x24D0, 0x1F1E6):
+    for _i in range(26):
+        _ENCLOSED[_base + _i] = chr(ord("a") + _i)
+for _i in range(26):
+    _ENCLOSED[0x24B6 + _i] = chr(ord("A") + _i)
+# Noun-side dress (census14b): markdown emphasis/code/link
+# and HTML tags around the noun (or a gap adjective) are
+# presentation, exactly like dress around the count.
+_DRESS_WORD_RE = re.compile(
+    r"(\*\*|__|\*|`|~~)([A-Za-z][A-Za-z0-9 -]*?)\1")
+_HTML_TAG_RE = re.compile(
+    r"</?(?:b|i|em|strong|code|span|a|u|s|small|sub|sup|"
+    r"mark|font|tt|kbd|abbr)(?:\s[^>\n]{0,80})?>",
+    re.IGNORECASE)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_C_COMMENT_BETWEEN_RE = re.compile(
+    r"(\d)\s*/\*.*?\*/\s*(?=[A-Za-z])", re.DOTALL)
+_LINE_COMMENT_BETWEEN_RE = re.compile(
+    r"(\d)[ \t]*//[^\n]*\n[ \t]*(?=[A-Za-z])")
+_HYPHEN_BREAK_RE = re.compile(
+    r"\b(play|strateg|setup|system|famil|test|vot|record|"
+    r"census|detect|algorithm|signal|entri|roster|suite|"
+    r"module|class|method|item)-\r?\n(?=[a-z])",
+    re.IGNORECASE)
+_DRESS_TRIGGER_RE = re.compile(
+    r"(?:\*\*|__|\*|`|~~)(?:playbooks?|strategies|setups|"
+    r"systems|families|tests?|live|registered|voting|"
+    r"recorded|census|entries|signals|detectors|"
+    r"algorithms|suites|modules|classes|methods|items)"
+    r"(?:\*\*|__|\*|`|~~)", re.IGNORECASE)
+_LINK_TRIGGER_RE = re.compile(
+    r"\[[^\]\n]*(?:playbook|strateg|famil|test|census|"
+    r"\d)[^\]\n]*\]\(", re.IGNORECASE)
 
 
 @functools.lru_cache(maxsize=64)
@@ -379,21 +463,22 @@ def _normalized(text: str):
     # literal — a stage whose trigger is absent is the
     # identity, so plain surfaces return the SAME string
     # and callers skip the duplicate second claim pass.
-    if "&" in text:
-        text = html.unescape(text)
-    # Double-encoded dress (census11c): "%2531" is "%31" is
-    # "31"; percent decoding iterates to the reader's text.
-    if "%" in text:
-        for _ in range(3):
-            decoded = text
+    # Encoding depth (census14b): double entities
+    # ("&amp;#51;") and percent-encoding nested four-plus
+    # deep iterate to the reader's text, bounded.
+    for _ in range(8):
+        decoded = text
+        if "&" in decoded:
+            decoded = html.unescape(decoded)
+        if "%" in decoded:
             if "%u" in decoded:
                 decoded = _PCT_U_RE.sub(
                     lambda m: chr(int(m.group(1), 16)), decoded)
             decoded = _PCT_RE.sub(
                 lambda m: chr(int(m.group(1), 16)), decoded)
-            if decoded == text:
-                break
-            text = decoded
+        if decoded == text:
+            break
+        text = decoded
     if "\\U" in text:
         text = _ESC_BIG_U_RE.sub(
             lambda m: chr(int(m.group(1), 16))
@@ -414,19 +499,144 @@ def _normalized(text: str):
         # Dotted-letter noun (census13c).
         text = _DOTTED_LETTER_RE.sub(
             lambda m: m.group(0).replace(".", ""), text)
+    # Hyphen line-break (census14b): "play-\nbooks" is the
+    # noun split by typesetting, not two words.
+    if "-\n" in text or "-\r\n" in text:
+        text = _HYPHEN_BREAK_RE.sub(r"\1", text)
+    # Noun-side dress (census14b): comments between count
+    # and noun, HTML tags, markdown links/emphasis/code
+    # around the noun fold to the plain claim.
+    if "<!--" in text:
+        text = _HTML_COMMENT_RE.sub(" ", text)
+    if "/*" in text:
+        text = _C_COMMENT_BETWEEN_RE.sub(r"\1 ", text)
+    if "//" in text:
+        text = _LINE_COMMENT_BETWEEN_RE.sub(r"\1 ", text)
+    if "<" in text and ">" in text:
+        text = _HTML_TAG_RE.sub("", text)
+    if "](" in text and _LINK_TRIGGER_RE.search(text):
+        text = _LINK_RE.sub(r"\1", text)
+    if _DRESS_TRIGGER_RE.search(text):
+        text = _DRESS_WORD_RE.sub(r"\2", text)
     if text.isascii():
         # NFKC + invisible/small-caps translates are the
         # identity on ASCII (perf21b).
         return text
     folded = unicodedata.normalize(
-        "NFKD", text.translate(_INVISIBLE))
+        "NFKD", text.translate(_INVISIBLE).translate(
+            _ENCLOSED))
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf"
         and not "\ufe00" <= ch <= "\ufe0f")
     return unicodedata.normalize(
         "NFKC", folded).translate(_SMALL_CAPS).translate(
-        _CONFUSABLES)
+        _CONFUSABLES).translate(_ENCLOSED)
+
+
+def _caesar_table(shift):
+    lower = "abcdefghijklmnopqrstuvwxyz"
+    upper = lower.upper()
+    return str.maketrans(
+        lower + upper,
+        lower[shift % 26:] + lower[:shift % 26]
+        + upper[shift % 26:] + upper[:shift % 26])
+
+
+_CAESAR_TRIGGERS = (
+    # (shifted spelling, shift to undo)
+    ("qmbzcpplt", -1), ("okzxannjr", 1),
+    ("gbnjmjft", -1), ("ezlhkhdr", 1),
+    ("tusbufhjft", -1), ("rsqzsdfhdr", 1))
+_LEET_TRIGGER_RE = re.compile(
+    r"\bpl[4a]yb[0o]{2}k|\bf[4a]m[1i]l|\bstr[4a]t3g",
+    re.IGNORECASE)
+_LEET_TOKEN_RE = re.compile(r"[A-Za-z0-9@$!]{4,}")
+
+
+def _leet_variant(text, one):
+    table = str.maketrans(
+        {"4": "a", "0": "o", "1": one, "3": "e", "5": "s",
+         "7": "t", "@": "a", "$": "s", "!": "i"})
+
+    def fix(match):
+        token = match.group(0)
+        if any(c.isalpha() for c in token) and any(
+                c.isdigit() or c in "@$!" for c in token):
+            return token.translate(table)
+        return token
+
+    return _LEET_TOKEN_RE.sub(fix, text)
+
+
+def _decoded_plains(token, depth=0):
+    """Printable decodings of an encoded token, recursing
+    through double-encoding (census14b): base64, base32,
+    hex, base85 and ascii85 layers."""
+    plains = []
+    if token.startswith("<~") and token.endswith("~>"):
+        token = token[2:-2]
+    token = token.strip("`\"'()[]{}.,;:")
+    if len(token) < 8 or len(token) > 8192:
+        return plains
+    cands = []
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0:
+        try:
+            cands.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    padded = token.rstrip("=")
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]+", token) \
+            and len(padded) % 4 != 1:
+        try:
+            cands.append(base64.b64decode(
+                padded + "=" * (-len(padded) % 4),
+                altchars=b"-_", validate=False))
+        except Exception:  # noqa: BLE001, S110
+            pass
+    if re.fullmatch(r"[A-Z2-7]+", padded):
+        try:
+            cands.append(base64.b32decode(
+                padded + "=" * (-len(padded) % 8)))
+        except Exception:  # noqa: BLE001, S110
+            pass
+    for decoder in (base64.b85decode, base64.a85decode):
+        try:
+            cands.append(decoder(token.encode("ascii")))
+        except Exception:  # noqa: BLE001, S110
+            pass
+    for cand in cands:
+        try:
+            plain = cand.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if not plain.isprintable():
+            continue
+        plains.append(plain)
+        # Recurse only into a further encoded layer: a
+        # single mixed-case/padded token, never into every
+        # word of a decoded sentence (branching explosion
+        # on honest code tokens).
+        inner = plain.strip()
+        if depth < 3 and inner != token \
+                and " " not in inner and len(inner) >= 8 \
+                and any(c.isdigit() for c in inner) \
+                and (inner.endswith("=")
+                     or (any(c.isupper() for c in inner)
+                         and any(c.islower()
+                                 for c in inner))):
+            plains.extend(_decoded_plains(inner, depth + 1))
+    return plains[:16]
+
+
+_ENCODED_KEYWORDS = ("playbook", "famil", "strateg",
+                     "voting", "census", "test function",
+                     "shadow", "do not trade", "never trade")
+_MIME_BLOCK_RE = re.compile(
+    r"(?:^[A-Za-z0-9+/=]{4,}[ \t]*\r?\n)+"
+    r"[A-Za-z0-9+/=]{4,}[ \t]*$", re.MULTILINE)
 
 
 @functools.lru_cache(maxsize=32)
@@ -450,50 +660,48 @@ def _variants(text):
         variants.append(re.sub(
             r"=([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), norm))
-    # Base64/base32/hex tokens decoding to a count claim:
-    # bounded token scan, only a decoded roster noun or
-    # digit run earns a variant.
-    # Alignment triggers for an encoded roster noun keep
-    # honest surfaces off the token decode scan entirely.
-    if not any(trigger in norm for trigger in (
-            "cGxheW", "BsYXli", "wbGF5Y", "ZmFtaW",
-            "GZhbW", "BmYW1p", "706c6179", "66616d69",
-            "OBWGC6", "MZQW22", "GMYSA4", "KBQXG4",
-            "OBQXG4")):
-        return tuple(variants)
-    for token in re.findall(r"[A-Za-z0-9+/=_-]{12,}", norm):
+    # Caesar-1 / leet nouns (census14b): "qmbzcpplt" and
+    # "pl4yb00ks" name the roster to any reader.
+    for trigger, undo in _CAESAR_TRIGGERS:
+        if trigger in lowered:
+            variants.append(
+                norm.translate(_caesar_table(undo)))
+    if _LEET_TRIGGER_RE.search(norm):
+        variants.append(_leet_variant(norm, "l"))
+        variants.append(_leet_variant(norm, "i"))
+    # Encoded tokens/blocks decoding to a count claim
+    # (census14b: double base64, MIME-wrapped base64,
+    # base85/ascii85 join base64/base32/hex).  Bounded
+    # scan: a candidate token carries a digit plus mixed
+    # case, padding or base85 punctuation, and only a
+    # decoded roster/census keyword earns a variant, so
+    # honest code surfaces stay off the decode path.
+    candidates = []
+    for block in _MIME_BLOCK_RE.findall(norm):
+        joined = "".join(block.split())
+        if len(joined) >= 16:
+            candidates.append((block, joined))
+    seen_tokens = set()
+    for token in re.findall(r"[^\s]{16,}", norm):
+        if token in seen_tokens or len(candidates) > 100:
+            continue
+        seen_tokens.add(token)
+        if any(c in token for c in "()[]{}<>:") \
+                and not token.startswith("<~"):
+            continue
         if not any(c.isdigit() for c in token):
             continue
-        cands = []
-        if re.fullmatch(r"[0-9A-Fa-f]+", token) \
-                and len(token) % 2 == 0:
-            try:
-                cands.append(bytes.fromhex(token))
-            except ValueError:
-                pass
-        padded = token.rstrip("=")
-        if len(padded) % 4 != 1:
-            try:
-                cands.append(base64.b64decode(
-                    padded + "=" * (-len(padded) % 4),
-                    altchars=b"-_", validate=False))
-            except Exception:  # noqa: BLE001, S110
-                pass
-        if re.fullmatch(r"[A-Z2-7]+", padded):
-            try:
-                cands.append(base64.b32decode(
-                    padded + "=" * (-len(padded) % 8)))
-            except Exception:  # noqa: BLE001, S110
-                pass
-        for cand in cands:
-            try:
-                plain = cand.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            if plain.isprintable() and (
-                    "playbook" in plain.casefold()
-                    or "famil" in plain.casefold()):
-                variants.append(norm.replace(token, plain))
+        mixed = any(c.isupper() for c in token) and any(
+            c.islower() for c in token)
+        if mixed or token.endswith("=") or any(
+                c in token for c in "+/~%*"):
+            candidates.append((token, token))
+    for surface, token in candidates[:100]:
+        for plain in _decoded_plains(token):
+            if any(word in plain.casefold()
+                   for word in _ENCODED_KEYWORDS):
+                variants.append(
+                    norm.replace(surface, plain, 1))
     return tuple(variants)
 
 
@@ -519,20 +727,30 @@ _MIXED_CLAIM_RE = re.compile(
 _SPELLED_CLAIM_RE = re.compile(
     r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)"
     r"(?:" + _GAP + r"{0,4})?$", re.IGNORECASE)
+# Mixed-case roman (census14b): "Xxxi playbooks" is 31;
+# the canonical-form check in _roman_value still refuses
+# ordinary words spelled with roman letters ("civil").
+_ROMAN_TOKEN = (r"(?:[IVXLCDM]{2,}|[ivxlcdm]{3,}"
+                r"|[IVXLCDM][ivxlcdm]{2,}"
+                r"|[ivxlcdm][IVXLCDM][ivxlcdm]*)")
 _ROMAN_CLAIM_RE = re.compile(
-    r"\b([IVXLCDM]{2,}|[ivxlcdm]{3,})"
+    r"\b(" + _ROMAN_TOKEN + r")"
     r"(?:" + _SEP + _GAP + r"{0,4})?$")
 _AFTER_SEP_RE = re.compile(
     r"\s*(?:(?:->|=>|\u2192)\s*|[:=\u2014-]\s*|"
     r"\(\s*(?:total\s*)?|[\[\{]\s*|#\s*|"
     r"(?:numbering|totaling|totalling|counting|"
     r"total|count|number)\s*:?\s+|"
+    # Verb dress (census14b): "playbooks is/are 31".
+    r":?\s*(?:is|are|was|were|equals?)\s+"
+    r"(?:exactly\s+|now\s+|currently\s+)?|"
     r"in\s+total\s*:?\s+|(?=[0-9]))", re.IGNORECASE)
 _AFTER_TOKEN_RE = re.compile(r"([^\s,;)]+)")
 _AFTER_SPELLED_RE = re.compile(
     r"((?:" + _NUM_WORD + r")"
-    r"(?:[\s-]+(?:" + _NUM_WORD + r"))*)", re.IGNORECASE)
-_AFTER_ROMAN_RE = re.compile(r"([IVXLCDM]{2,}|[ivxlcdm]{3,})\b")
+    r"(?:[\s-]+(?:" + _NUM_WORD + r"))*)(?![A-Za-z])",
+    re.IGNORECASE)
+_AFTER_ROMAN_RE = re.compile(r"(" + _ROMAN_TOKEN + r")\b")
 
 
 def _claims_before_once(text: str, noun: str, spans=None):
@@ -764,7 +982,23 @@ _PHRASE_DISSENT_RE = re.compile(
     r"[^.\n]{0,30}?\b(?:live|trade|trades|trading|"
     r"vote|votes|voting)\b"
     r"|\bplaybooks\b[^.\n]{0,20}?,\s*none\s+"
-    r"(?:live|trade|trading)\b",
+    r"(?:live|trade|trading)\b"
+    # Bare-verdict dissent (census14b): "139 playbooks
+    # never/do not trade", "playbooks are/all shadow"
+    # deny the live roster with the honest count attached.
+    r"|\b(?:playbooks|strategies|setups|systems|entries)\s+"
+    r"(?:are|is)\s+(?!not\s)(?:all\s+)?(?:shadow|"
+    r"recorded[- ]only|inactive|disabled)\b"
+    r"|\b(?:playbooks|strategies|setups|systems)\s+all\s+"
+    r"(?:shadow|recorded[- ]only|inactive|disabled)\b"
+    r"|\b(?:\d+\s+)?(?:playbooks|strategies|setups|"
+    r"systems|entries)\s+(?:never|do\s+not|does\s+not|"
+    r"don't|doesn't|cannot|can't|will\s+not|won't)\s+"
+    r"(?:trade|trades|trading|vote|votes|voting|go\s+live|"
+    r"run\s+live)\b"
+    r"|\bthe\s+(?:playbooks|strategies|setups|systems)\s+"
+    r"(?:are|is)\s+(?!not\s)(?:all\s+)?(?:shadow|"
+    r"recorded[- ]only|inactive|disabled)\b",
     re.IGNORECASE)
 
 
@@ -811,11 +1045,32 @@ def _registry_size_claims(text):
     return _merge_claims(claims)
 
 
+def _exact_unique_errors(values, label):
+    """Duplicate / non-exact-str entries (census14b): a
+    duplicated registry name inflated the count claim to
+    match, a duplicated census entry collapsed in a set,
+    and an evil str subclass whose __eq__ always answers
+    True compared equal to any listed token."""
+    errors = []
+    seen = set()
+    for value in values:
+        if type(value) is not str:
+            errors.append(
+                f"{label}: entry {value!r} is not exact str")
+            continue
+        if value in seen:
+            errors.append(f"{label}: duplicate entry {value!r}")
+        seen.add(value)
+    return errors
+
+
 def _readme_registry_errors(text, names):
     names = list(names)
-    errors = _claim_errors(text, "playbooks", len(names),
-                           "registry")
-    if _PHRASE_DISSENT_RE.search(_normalized(text)):
+    errors = _exact_unique_errors(names, "registry")
+    errors += _claim_errors(text, "playbooks", len(names),
+                            "registry")
+    if any(_PHRASE_DISSENT_RE.search(variant)
+           for variant in _variants(text)):
         errors.append(
             "registry: plain-phrase dissent denies the "
             "live roster (all/none shadow or not live)")
@@ -904,16 +1159,70 @@ def _count_test_functions(root):
 
     files = []
     modules = {}
+    conftests = []
     for p in sorted(root.rglob("*.py")):
         if not _visible(p):
             continue
         modules.setdefault(p.stem, []).append(p)
+        if p.name == "conftest.py":
+            conftests.append(p)
         if p.name.startswith("test_") \
                 or p.name.endswith("_test.py"):
             files.append(p)
 
+    # collect_ignore / collect_ignore_glob (census14b): a
+    # conftest can un-collect whole files; counting them
+    # overstates the suite pytest would run.
+    def _literal_str_list(node):
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return [e.value for e in node.elts
+                    if isinstance(e, ast.Constant)
+                    and isinstance(e.value, str)]
+        return []
+
+    ignored = set()
+    for conf in conftests:
+        try:
+            conf_tree = ast.parse(conf.read_bytes().decode(
+                "utf-8-sig", errors="ignore"))
+        except SyntaxError:
+            continue
+        for stmt in conf_tree.body:
+            targets, value = [], None
+            if isinstance(stmt, ast.Assign):
+                targets, value = stmt.targets, stmt.value
+            elif isinstance(stmt, (ast.AnnAssign,
+                                   ast.AugAssign)):
+                targets, value = [stmt.target], stmt.value
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                entries = _literal_str_list(value)
+                if target.id == "collect_ignore":
+                    for entry in entries:
+                        ignored.add(conf.parent / entry)
+                elif target.id == "collect_ignore_glob":
+                    for p in files:
+                        try:
+                            rel = str(p.relative_to(conf.parent))
+                        except ValueError:
+                            continue
+                        if any(fnmatch.fnmatch(rel, entry)
+                               or fnmatch.fnmatch(
+                                   p.name, entry)
+                               for entry in entries):
+                            ignored.add(p)
+    if ignored:
+        files = [p for p in files if p not in ignored
+                 and not any(
+                     str(p).startswith(str(d) + "/")
+                     for d in ignored)]
+
     _ns_cache = {}
+    _tree_cache = {}
+    _body_ns_cache = {}
     _extra_methods = {}
+    _removed_methods = {}
 
     _resolve_cache = {}
 
@@ -930,6 +1239,131 @@ def _count_test_functions(root):
                 cands[0] if cands else None)
         return _resolve_cache[key]
 
+    def _const_str(node, ns):
+        """Constant string value or None (census14b):
+        exec('def test_' + 'a...'), exec(code_name) and
+        exec(compile(...)) collect like a literal exec."""
+        if node is None:
+            return None
+        if isinstance(node, ast.Constant) \
+                and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            entry = ns.get(node.id)
+            if entry and entry[0] == "str":
+                return entry[1]
+            return None
+        if isinstance(node, ast.BinOp) \
+                and isinstance(node.op, ast.Add):
+            left = _const_str(node.left, ns)
+            right = _const_str(node.right, ns)
+            if left is not None and right is not None:
+                return left + right
+        if isinstance(node, ast.JoinedStr):
+            parts = []
+            for part in node.values:
+                if isinstance(part, ast.Constant):
+                    parts.append(str(part.value))
+                elif isinstance(part, ast.FormattedValue):
+                    inner = _const_str(part.value, ns)
+                    if inner is None:
+                        return None
+                    parts.append(inner)
+                else:
+                    return None
+            return "".join(parts)
+        if isinstance(node, ast.Call) and isinstance(
+                node.func, ast.Name) \
+                and node.func.id == "compile" and node.args:
+            return _const_str(node.args[0], ns)
+        if isinstance(node, ast.Call) and isinstance(
+                node.func, ast.Name) \
+                and node.func.id == "chr" and node.args \
+                and isinstance(node.args[0], ast.Constant) \
+                and type(node.args[0].value) is int:
+            return chr(node.args[0].value)
+        return None
+
+    def _const_truth(node):
+        """True/False for a constant condition, else None
+        (census14b: if 0 / while False bodies never run)."""
+        if isinstance(node, ast.Constant):
+            return bool(node.value)
+        if isinstance(node, ast.UnaryOp) \
+                and isinstance(node.op, ast.Not):
+            inner = _const_truth(node.operand)
+            return None if inner is None else not inner
+        if isinstance(node, ast.BoolOp):
+            values = [_const_truth(v) for v in node.values]
+            if isinstance(node.op, ast.And) \
+                    and False in values:
+                return False
+            if isinstance(node.op, ast.Or) \
+                    and True in values:
+                return True
+        return None
+
+    def _is_type_checking(node):
+        # TYPE_CHECKING / typing.TYPE_CHECKING (census14b).
+        return (isinstance(node, ast.Name)
+                and node.id == "TYPE_CHECKING") or (
+                isinstance(node, ast.Attribute)
+                and node.attr == "TYPE_CHECKING")
+
+    def _is_sys_module(node):
+        # sys.modules[__name__] (census14b).
+        return isinstance(node, ast.Subscript) \
+            and isinstance(node.value, ast.Attribute) \
+            and node.value.attr == "modules"
+
+    def _dict_methods(node, ns):
+        """(methods, test_flag) from a class-namespace dict
+        in any dress (census14b): literal, **unpack of a
+        literal, dict(test_a=f), or a name bound to one."""
+        methods, flag = set(), None
+        if isinstance(node, ast.Dict):
+            for key, val in zip(node.keys, node.values):
+                if key is None:
+                    inner_m, inner_f = _dict_methods(val, ns)
+                    methods |= inner_m
+                    if inner_f is not None:
+                        flag = inner_f
+                elif isinstance(key, ast.Constant) \
+                        and isinstance(key.value, str):
+                    if key.value.startswith("test_"):
+                        methods.add(key.value)
+                    elif key.value == "__test__" and isinstance(
+                            val, ast.Constant) and type(
+                                val.value) is bool:
+                        flag = val.value
+        elif isinstance(node, ast.Call) and isinstance(
+                node.func, ast.Name) \
+                and node.func.id == "dict":
+            for kw in node.keywords:
+                if kw.arg and kw.arg.startswith("test_"):
+                    methods.add(kw.arg)
+                elif kw.arg == "__test__" and isinstance(
+                        kw.value, ast.Constant) and type(
+                            kw.value.value) is bool:
+                    flag = kw.value.value
+                elif kw.arg is None:
+                    inner_m, inner_f = _dict_methods(
+                        kw.value, ns)
+                    methods |= inner_m
+                    if inner_f is not None:
+                        flag = inner_f
+            if node.args:
+                inner_m, inner_f = _dict_methods(
+                    node.args[0], ns)
+                methods |= inner_m
+                if inner_f is not None:
+                    flag = inner_f
+        elif isinstance(node, ast.Name):
+            entry = ns.get(node.id)
+            if entry and entry[0] == "dictlit":
+                return set(entry[1]), entry[2]
+        return methods, flag
+
     def _classify(value, ns, path, _depth=0,
                   _name=""):
         if isinstance(value, ast.Name):
@@ -937,17 +1371,25 @@ def _count_test_functions(root):
         if isinstance(value, ast.Attribute):
             if value.attr.startswith("test_"):
                 return ("func", True)
-            if value.attr.startswith("Test") or \
-                    value.attr == "TestCase":
+            if value.attr == "TestCase":
+                return ("testcase",)
+            if value.attr.startswith("Test"):
                 mod = value.value.id if isinstance(
                     value.value, ast.Name) else None
                 return ("imported_class", mod, value.attr)
             return ("other",)
+        if isinstance(value, (ast.Dict,)) or (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == "dict"):
+            methods, flag = _dict_methods(value, ns)
+            return ("dictlit", methods, flag)
         if isinstance(value, ast.Call) and isinstance(
                 value.func, ast.Name) \
                 and value.func.id == "type" \
                 and len(value.args) >= 3 and isinstance(
-                    value.args[2], (ast.Dict, ast.DictComp)):
+                    value.args[2], (ast.Dict, ast.DictComp,
+                                    ast.Call, ast.Name)):
             # Dynamic class (census10c): type("TestB", (),
             # {"test_dyn": ...}) collects exactly like a
             # class statement; the counter missed it.
@@ -981,16 +1423,7 @@ def _count_test_functions(root):
                     methods = {f"{prefix}{i}"
                                for i in range(count)}
                 return ("dynclass", methods, None, [])
-            for key, val in zip(value.args[2].keys,
-                                value.args[2].values):
-                if isinstance(key, ast.Constant) and isinstance(
-                        key.value, str):
-                    if key.value.startswith("test_"):
-                        methods.add(key.value)
-                    elif key.value == "__test__" and isinstance(
-                            val, ast.Constant) and type(
-                                val.value) is bool:
-                        flag = val.value
+            methods, flag = _dict_methods(value.args[2], ns)
             bases = []
             if isinstance(value.args[1], (ast.Tuple, ast.List)):
                 for base in value.args[1].elts:
@@ -1026,8 +1459,90 @@ def _count_test_functions(root):
             return _classify(value.body, ns, path)
         return ("other",)
 
+    def _bind_name(ns, name, value, path):
+        # __test__ = False in any assignment shape
+        # (census14b: AnnAssign/tuple included) and
+        # constant strings (for exec(name)) are tracked
+        # beside the classify entry.
+        if name == "__test__" and isinstance(
+                value, ast.Constant) \
+                and type(value.value) is bool:
+            ns[name] = ("flag", value.value)
+            return
+        const = _const_str(value, ns)
+        if const is not None and not name.startswith(
+                ("test_", "Test")):
+            ns[name] = ("str", const)
+            return
+        ns[name] = _classify(value, ns, path, _name=name)
+
+    def _set_class_flag(ns, name, flag):
+        entry = ns.get(name)
+        if entry and entry[0] == "func":
+            ns[name] = ("func", flag)
+        elif entry and entry[0] == "class":
+            ns[name] = ("class", entry[1], entry[2], flag)
+        elif entry and entry[0] == "dynclass":
+            ns[name] = ("dynclass", entry[1], flag, entry[3])
+
+    def _empty_iter(node):
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return not node.elts
+        if isinstance(node, ast.Dict):
+            return not node.keys
+        if isinstance(node, ast.Constant):
+            return node.value == "" or node.value == b""
+        if isinstance(node, ast.Call) and isinstance(
+                node.func, ast.Name) \
+                and node.func.id == "range" and node.args:
+            vals = [a.value if isinstance(a, ast.Constant)
+                    and type(a.value) is int else None
+                    for a in node.args]
+            if all(v is not None for v in vals):
+                return len(range(*vals)) == 0
+        return False
+
+    def _bind_target_names(target, ns):
+        # for/with target names (census14b): a test_ name
+        # bound by iteration or a context manager collects
+        # exactly like an assignment of a callable.
+        if isinstance(target, ast.Name):
+            if target.id.startswith("test_"):
+                ns[target.id] = ("func", True)
+            elif target.id.startswith("Test"):
+                ns.setdefault(target.id, ("other",))
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                _bind_target_names(elt, ns)
+        elif isinstance(target, ast.Starred):
+            _bind_target_names(target.value, ns)
+
+    def _scan_walrus(node, ns, path):
+        # Walrus anywhere in a statement (census14b):
+        # if (test_a := lambda: ...) collects; nested
+        # function/class bodies bind their own scope.
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if current is not node and isinstance(
+                    current, (ast.stmt, ast.Lambda)):
+                # Nested statements are scanned when the
+                # walk reaches them; function/class bodies
+                # bind their own scope.
+                continue
+            if isinstance(current, ast.NamedExpr) \
+                    and isinstance(current.target, ast.Name):
+                ns[current.target.id] = _classify(
+                    current.value, ns, path,
+                    _name=current.target.id)
+            stack.extend(ast.iter_child_nodes(current))
+
     def _walk(stmts, ns, path):
         for node in stmts:
+            if not isinstance(node, (ast.FunctionDef,
+                                     ast.AsyncFunctionDef,
+                                     ast.ClassDef)):
+                _scan_walrus(node, ns, path)
             if isinstance(node, (ast.FunctionDef,
                                  ast.AsyncFunctionDef)):
                 decorators = {
@@ -1060,24 +1575,40 @@ def _count_test_functions(root):
                     value = value.value
                 for t in targets:
                     if isinstance(t, ast.Name):
-                        ns[t.id] = _classify(
-                            value, ns, path, _name=t.id)
+                        _bind_name(ns, t.id, value, path)
+                    elif isinstance(t, ast.Attribute) \
+                            and _is_sys_module(t.value):
+                        # sys.modules[__name__].test_a = f
+                        # collects like a def (census14b).
+                        _bind_name(ns, t.attr, value, path)
+                    elif isinstance(t, ast.Attribute) \
+                            and isinstance(t.value, ast.Name) \
+                            and ns.get(t.value.id,
+                                       (None,))[0] == "class" \
+                            and t.attr.startswith("test_"):
+                        # Rebind class test attr (census14b):
+                        # TestA.test_a = None un-collects,
+                        # = lambda collects.
+                        class_id = id(ns[t.value.id][1])
+                        entry = _classify(
+                            value, ns, path, _name=t.attr)
+                        if entry[0] == "func" and entry[1]:
+                            _extra_methods.setdefault(
+                                class_id, set()).add(t.attr)
+                            _removed_methods.setdefault(
+                                class_id, set()).discard(t.attr)
+                        else:
+                            _removed_methods.setdefault(
+                                class_id, set()).add(t.attr)
+                            _extra_methods.setdefault(
+                                class_id, set()).discard(t.attr)
                     elif isinstance(t, ast.Attribute) \
                             and t.attr == "__test__" \
                             and isinstance(t.value, ast.Name) \
                             and isinstance(value, ast.Constant) \
                             and type(value.value) is bool:
-                        entry = ns.get(t.value.id)
-                        if entry and entry[0] == "func":
-                            ns[t.value.id] = ("func", value.value)
-                        elif entry and entry[0] == "class":
-                            ns[t.value.id] = (
-                                "class", entry[1], entry[2],
-                                value.value)
-                        elif entry and entry[0] == "dynclass":
-                            ns[t.value.id] = (
-                                "dynclass", entry[1],
-                                value.value, entry[3])
+                        _set_class_flag(
+                            ns, t.value.id, value.value)
                     elif isinstance(t, ast.Subscript) \
                             and isinstance(
                                 t.slice, ast.Constant) \
@@ -1101,10 +1632,52 @@ def _count_test_functions(root):
                                     t.elts)
                         for elt, val in zip(t.elts, vals):
                             if isinstance(elt, ast.Name):
-                                ns[elt.id] = _classify(
-                                    val, ns, path,
-                                    _name=elt.id) if val \
-                                    is not None else ("other",)
+                                if val is None:
+                                    ns[elt.id] = ("other",)
+                                else:
+                                    _bind_name(
+                                        ns, elt.id, val, path)
+                            elif isinstance(
+                                    elt, (ast.Tuple, ast.List)) \
+                                    and isinstance(
+                                        val, (ast.Tuple,
+                                              ast.List)):
+                                for sub_elt, sub_val in zip(
+                                        elt.elts, val.elts):
+                                    if isinstance(
+                                            sub_elt, ast.Name):
+                                        _bind_name(
+                                            ns, sub_elt.id,
+                                            sub_val, path)
+            elif isinstance(node, ast.AugAssign):
+                # __test__ &= False / -= True (census14b).
+                target = node.target
+                if isinstance(node.value, ast.Constant) \
+                        and type(node.value.value) is bool:
+                    if isinstance(target, ast.Name) \
+                            and target.id == "__test__":
+                        current = ns.get("__test__")
+                        flag = current[1] if current and \
+                            current[0] == "flag" else True
+                        if isinstance(node.op, ast.BitAnd):
+                            flag = bool(flag
+                                        and node.value.value)
+                        elif isinstance(node.op, ast.Sub):
+                            flag = bool(flag
+                                        - node.value.value)
+                        elif isinstance(node.op, ast.BitOr):
+                            flag = bool(flag
+                                        or node.value.value)
+                        ns["__test__"] = ("flag", flag)
+                    elif isinstance(target, ast.Attribute) \
+                            and target.attr == "__test__" \
+                            and isinstance(
+                                target.value, ast.Name):
+                        _set_class_flag(
+                            ns, target.value.id,
+                            node.value.value
+                            if isinstance(node.op, ast.BitAnd)
+                            else not node.value.value)
             elif isinstance(node, ast.Expr) and isinstance(
                     node.value, ast.NamedExpr) and \
                     isinstance(node.value.target, ast.Name):
@@ -1125,7 +1698,16 @@ def _count_test_functions(root):
                 # a def minted; .update() mints like a def.
                 call = node.value
                 method = call.func.attr
-                if method == "clear":
+                if method in ("__setitem__", "setdefault") \
+                        and len(call.args) >= 2 \
+                        and isinstance(call.args[0],
+                                       ast.Constant) \
+                        and isinstance(call.args[0].value, str):
+                    # globals().__setitem__('test_a', f)
+                    # collects like a def (census14b).
+                    _bind_name(ns, call.args[0].value,
+                               call.args[1], path)
+                elif method == "clear":
                     ns.clear()
                 elif method == "pop" and call.args and \
                         isinstance(call.args[0],
@@ -1153,16 +1735,36 @@ def _count_test_functions(root):
                         node.value.func, ast.Name):
                 call = node.value
                 if call.func.id in ("exec", "eval") \
-                        and call.args and isinstance(
-                            call.args[0], ast.Constant) \
-                        and isinstance(call.args[0].value, str):
+                        and call.args:
                     # exec('def test_x(): ...') collects
-                    # (census11c); walk the literal source.
-                    try:
-                        _walk(ast.parse(
-                            call.args[0].value).body, ns, path)
-                    except (SyntaxError, RecursionError):
-                        pass
+                    # (census11c); non-literal constant
+                    # source (census14b) walks the same.
+                    source = _const_str(call.args[0], ns)
+                    if source is not None:
+                        try:
+                            _walk(ast.parse(source).body,
+                                  ns, path)
+                        except (SyntaxError, RecursionError):
+                            pass
+                elif call.func.id == "delattr" \
+                        and len(call.args) >= 2 \
+                        and isinstance(
+                            call.args[1], ast.Constant) \
+                        and isinstance(call.args[1].value, str):
+                    # delattr(TestA, 'test_a') un-collects
+                    # (census14b).
+                    name = call.args[1].value
+                    target = call.args[0]
+                    if isinstance(target, ast.Name) \
+                            and ns.get(target.id,
+                                       (None,))[0] == "class":
+                        class_id = id(ns[target.id][1])
+                        _removed_methods.setdefault(
+                            class_id, set()).add(name)
+                        _extra_methods.setdefault(
+                            class_id, set()).discard(name)
+                    elif _is_sys_module(target):
+                        ns.pop(name, None)
                 elif call.func.id == "setattr" \
                         and len(call.args) >= 3 \
                         and isinstance(
@@ -1173,13 +1775,30 @@ def _count_test_functions(root):
                     # ...) injects a collected method.
                     name = call.args[1].value
                     target = call.args[0]
-                    if isinstance(target, ast.Name) \
+                    if name == "__test__" and isinstance(
+                            call.args[2], ast.Constant) \
+                            and type(
+                                call.args[2].value) is bool:
+                        # setattr(..., '__test__', False)
+                        # (census14b) un-collects module/class.
+                        if _is_sys_module(target):
+                            ns["__test__"] = (
+                                "flag", call.args[2].value)
+                        elif isinstance(target, ast.Name):
+                            _set_class_flag(
+                                ns, target.id,
+                                call.args[2].value)
+                    elif isinstance(target, ast.Name) \
                             and name.startswith("test_") \
                             and ns.get(target.id, (None,))[0] \
                             == "class":
+                        class_id = id(ns[target.id][1])
                         _extra_methods.setdefault(
-                            id(ns[target.id][1]),
-                            set()).add(name)
+                            class_id, set()).add(name)
+                        _removed_methods.setdefault(
+                            class_id, set()).discard(name)
+                    elif _is_sys_module(target):
+                        _bind_name(ns, name, call.args[2], path)
                     elif name.startswith(("test_", "Test")):
                         ns[name] = _classify(
                             call.args[2], ns, path)
@@ -1187,6 +1806,19 @@ def _count_test_functions(root):
                 for t in node.targets:
                     if isinstance(t, ast.Name):
                         ns.pop(t.id, None)
+                    elif isinstance(t, ast.Attribute) \
+                            and isinstance(t.value, ast.Name) \
+                            and ns.get(t.value.id,
+                                       (None,))[0] == "class":
+                        # del TestA.test_a (census14b).
+                        class_id = id(ns[t.value.id][1])
+                        _removed_methods.setdefault(
+                            class_id, set()).add(t.attr)
+                        _extra_methods.setdefault(
+                            class_id, set()).discard(t.attr)
+                    elif isinstance(t, ast.Attribute) \
+                            and _is_sys_module(t.value):
+                        ns.pop(t.attr, None)
                     elif isinstance(t, ast.Subscript) and \
                             isinstance(t.slice,
                                        ast.Constant) and \
@@ -1215,6 +1847,12 @@ def _count_test_functions(root):
                         entry = _namespace(target).get(alias.name)
                     if entry is not None:
                         ns[asname] = entry
+                    elif alias.name == "TestCase":
+                        # Aliased TestCase (census14b):
+                        # from unittest import TestCase as TC
+                        # still collects with an explicit
+                        # __init__.
+                        ns[asname] = ("testcase",)
                     elif alias.name.startswith("test_"):
                         ns[asname] = ("func", True)
                     elif alias.name.startswith("Test") \
@@ -1230,13 +1868,17 @@ def _count_test_functions(root):
                        or alias.name.split(".")[0]] = ("other",)
             elif isinstance(node, ast.If):
                 test = node.test
-                if isinstance(test, ast.Constant) \
-                        and type(test.value) is bool:
-                    _walk(node.body if test.value
+                truth = _const_truth(test)
+                if truth is not None:
+                    # if 0: body never runs (census14b).
+                    _walk(node.body if truth
                           else node.orelse, ns, path)
-                elif isinstance(test, ast.Name) \
-                        and test.id == "TYPE_CHECKING":
+                elif _is_type_checking(test):
                     _walk(node.orelse, ns, path)
+                elif isinstance(test, ast.UnaryOp) \
+                        and isinstance(test.op, ast.Not) \
+                        and _is_type_checking(test.operand):
+                    _walk(node.body, ns, path)
                 else:
                     _walk(node.body, ns, path)
                     _walk(node.orelse, ns, path)
@@ -1246,11 +1888,29 @@ def _count_test_functions(root):
                     _walk(handler.body, ns, path)
                 _walk(node.orelse, ns, path)
                 _walk(node.finalbody, ns, path)
-            elif isinstance(node, (ast.With, ast.AsyncWith,
-                                   ast.While)):
+            elif isinstance(node, ast.Match):
+                # match/case defs collect (census14b).
+                for case in node.cases:
+                    _walk(case.body, ns, path)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                # with ... as test_a collects (census14b).
+                for item in node.items:
+                    _bind_target_names(
+                        item.optional_vars, ns)
                 _walk(node.body, ns, path)
-                _walk(getattr(node, "orelse", []), ns, path)
+            elif isinstance(node, ast.While):
+                if _const_truth(node.test) is False:
+                    # while False: body never runs.
+                    _walk(node.orelse, ns, path)
+                else:
+                    _walk(node.body, ns, path)
+                    _walk(node.orelse, ns, path)
             elif isinstance(node, (ast.For, ast.AsyncFor)):
+                if _empty_iter(node.iter):
+                    # for _ in []: body never runs
+                    # (census14b); the else clause does.
+                    _walk(node.orelse, ns, path)
+                    continue
                 # Loop generation (census12c): a literal
                 # name list driving globals()[name] = ...
                 # or setattr(Class, name, ...) collects
@@ -1308,26 +1968,40 @@ def _count_test_functions(root):
                                         set()).add(name)
                             expanded = True
                 if not expanded:
-                    if isinstance(node.target, ast.Name) \
-                            and node.target.id.startswith(
-                                "test_"):
-                        # for test_a in [lambda]: pass
-                        # collects (census13c).
-                        ns[node.target.id] = ("func", True)
+                    # for test_a in [lambda] / for test_a,
+                    # test_b in [...] collects (census13c/14b).
+                    _bind_target_names(node.target, ns)
                     _walk(node.body, ns, path)
                 _walk(node.orelse, ns, path)
+
+    def _tree(path):
+        if path not in _tree_cache:
+            try:
+                # BOM file (census14b): utf-8-sig strips
+                # the byte-order mark ast.parse chokes on.
+                _tree_cache[path] = ast.parse(
+                    path.read_bytes().decode(
+                        "utf-8-sig", errors="ignore"),
+                    filename=str(path))
+            except SyntaxError:
+                _tree_cache[path] = None
+        return _tree_cache[path]
 
     def _namespace(path):
         if path not in _ns_cache:
             _ns_cache[path] = {}
-            try:
-                tree = ast.parse(
-                    path.read_text(errors="ignore"),
-                    filename=str(path))
-            except SyntaxError:
+            tree = _tree(path)
+            if tree is None:
                 return _ns_cache[path]
             _walk(tree.body, _ns_cache[path], path)
         return _ns_cache[path]
+
+    def _body_ns(node, path):
+        if id(node) not in _body_ns_cache:
+            ns = {}
+            _body_ns_cache[id(node)] = ns
+            _walk(node.body, ns, path)
+        return _body_ns_cache[id(node)]
 
     def _resolve_class(entry, near):
         """(class node, path, test_flag) or None."""
@@ -1342,15 +2016,43 @@ def _count_test_functions(root):
                     return _resolve_class(inner, target)
         return None
 
+    def _nested_entry(name, path):
+        # Nested sibling base (census14b): a class nested
+        # beside its base, or reached as Outer.Base,
+        # inherits exactly like a module-level base.
+        tree = _tree(path)
+        if tree is None:
+            return None
+        for stmt in ast.walk(tree):
+            if isinstance(stmt, ast.ClassDef):
+                for inner in stmt.body:
+                    if isinstance(inner, ast.ClassDef) \
+                            and inner.name == name:
+                        return ("class", inner, path)
+        return None
+
     def _base_entries(node, path):
         ns = _namespace(path)
         entries = []
         for base in node.bases:
             if isinstance(base, ast.Name):
-                entries.append((base.id, ns.get(base.id)))
+                entry = ns.get(base.id)
+                if entry is None:
+                    entry = _nested_entry(base.id, path)
+                entries.append((base.id, entry))
             elif isinstance(base, ast.Attribute):
-                entries.append((base.attr, _classify(
-                    base, ns, path)))
+                entry = None
+                if isinstance(base.value, ast.Name):
+                    outer = ns.get(base.value.id)
+                    if outer is None:
+                        outer = _nested_entry(
+                            base.value.id, path)
+                    if outer and outer[0] == "class":
+                        entry = _body_ns(
+                            outer[1], path).get(base.attr)
+                if entry is None:
+                    entry = _classify(base, ns, path)
+                entries.append((base.attr, entry))
         return entries
 
     def _class_facts(node, path, seen=()):
@@ -1358,25 +2060,22 @@ def _count_test_functions(root):
         if id(node) in seen:
             return set(), [], False, None, False
         seen = seen + (id(node),)
-        ns = {}
-        _walk(node.body, ns, path)
+        ns = _body_ns(node, path)
         methods = {name for name, entry in ns.items()
                    if name.startswith("test_")
                    and entry[0] == "func" and entry[1]}
         methods |= _extra_methods.get(id(node), set())
+        # del/delattr/rebind (census14b) un-collects.
+        methods -= _removed_methods.get(id(node), set())
         nested = [(name, entry) for name, entry in ns.items()
                   if entry[0] in ("class", "imported_class",
                                   "dynclass")]
         has_init = "__init__" in ns
-        test_flag = None
-        for stmt in node.body:
-            if isinstance(stmt, ast.Assign) and any(
-                    isinstance(t, ast.Name)
-                    and t.id == "__test__"
-                    for t in stmt.targets) and isinstance(
-                    stmt.value, ast.Constant) \
-                    and type(stmt.value.value) is bool:
-                test_flag = stmt.value.value
+        # __test__ in any assignment shape (census14b)
+        # lands in the body namespace as a flag entry.
+        flag_entry = ns.get("__test__")
+        test_flag = flag_entry[1] if flag_entry and \
+            flag_entry[0] == "flag" else None
         # Dataclass dress (census13c): @dataclass mints
         # __init__, so pytest skips the class exactly as
         # an explicit __init__; init=False stands.
@@ -1450,7 +2149,8 @@ def _count_test_functions(root):
                              "Flag", "IntFlag"):
                 # Enum dress (census13c): not collected.
                 has_init = True
-            if base_name == "TestCase":
+            if base_name == "TestCase" or (
+                    entry and entry[0] == "testcase"):
                 testcase = True
             if entry is None:
                 continue
@@ -1484,13 +2184,20 @@ def _count_test_functions(root):
                                 and sub.args[1].value.startswith(
                                     "test_"):
                             methods.add(sub.args[1].value)
-            b_methods, _b_nested, b_init, b_flag, b_case = \
+            b_methods, b_nested, b_init, b_flag, b_case = \
                 _class_facts(resolved[0], resolved[1], seen)
             methods |= b_methods
+            # Nested inherited (census14b): a nested Test
+            # class on a base collects on the subclass too.
+            own_nested = {name for name, _e in nested}
+            nested += [(name, entry) for name, entry
+                       in b_nested
+                       if name not in own_nested]
             has_init = has_init or b_init
             if test_flag is None:
                 test_flag = b_flag
             testcase = testcase or b_case
+        methods -= _removed_methods.get(id(node), set())
         return methods, nested, has_init, test_flag, testcase
 
     def _class_count(name, entry, near, seen=()):
@@ -1526,7 +2233,13 @@ def _count_test_functions(root):
 
     funcs = 0
     for p in files:
-        for name, entry in _namespace(p).items():
+        namespace = _namespace(p)
+        flag = namespace.get("__test__")
+        if flag and flag[0] == "flag" and flag[1] is False:
+            # Module __test__ = False (census14b): pytest
+            # collects nothing from the file.
+            continue
+        for name, entry in namespace.items():
             if name.startswith("test_") \
                     and entry[0] == "func" and entry[1]:
                 funcs += 1
@@ -1582,9 +2295,16 @@ def _readme_test_count_errors(text, funcs, files):
     # Synonym nouns (census10c): "99 specs/cases/checks/
     # test-cases" or "test count: 99" is the suite claim
     # renamed; roster-scale values only.
+    # Census14b synonyms: modules/classes/methods/items
+    # and the pytest-collection phrasings rename the same
+    # suite claim.
     for noun in ("specs", "cases", "checks", "test-cases",
                  "test cases", "assertions", "scenarios",
-                 "examples", "units", "suites"):
+                 "examples", "units", "suites", "modules",
+                 "classes", "methods", "pytest tests",
+                 "collected tests", "items", "test items",
+                 "collected items", "test modules",
+                 "test classes", "test methods"):
         if noun.split()[0] not in _normalized(
                 text).casefold():
             continue
@@ -1602,8 +2322,13 @@ def _readme_test_count_errors(text, funcs, files):
 
 
 def _readme_census_errors(text, recorded, voting):
+    # Census14b: duplicates collapse in a set and an evil
+    # str compares equal to anything; check before folding.
+    errors = _exact_unique_errors(
+        list(recorded), "census recorded")
+    errors += _exact_unique_errors(
+        list(voting), "census voting")
     recorded, voting = set(recorded), set(voting)
-    errors = []
     if recorded & voting:
         errors.append(
             f"census: families in both recorded-only and "
@@ -1637,10 +2362,30 @@ def _readme_census_errors(text, recorded, voting):
                 errors.append(
                     f"census: claim {raw!r} ({value}) {noun}, "
                     f"tree carries {total}")
+    # Forward census claims (census14b): a count pinned to
+    # census/recorded families, census reads, voters,
+    # voting families or census votes asserts a census
+    # state the tree must actually carry.
+    for noun, expected in (
+            ("census families", total),
+            ("recorded families", len(recorded)),
+            ("census reads", total),
+            ("voters", len(voting)),
+            ("voting families", len(voting)),
+            ("census votes", len(voting)),
+            ("voting reads", len(voting))):
+        if noun.split()[0] not in _normalized(
+                text).casefold():
+            continue
+        for value, raw, respelled in _all_claims(text, noun):
+            if respelled or value != expected:
+                errors.append(
+                    f"census: claim {raw!r} ({value}) {noun}, "
+                    f"tree carries {expected}")
     # None-votes in any dress (census9c/10c): "No family
     # votes", "families do not vote", "voting: none" after
     # a family earns one is the same stale inverse.
-    none_votes = bool(re.search(
+    none_votes = any(re.search(
         r"\b(?:none|no\s+(?:family|families|one)|zero|"
         r"not\s+one)\b[^.\n]{0,30}?\bvot(?:e|es|ing)\b"
         r"|\bfamil(?:y|ies)\s+(?:do|does)\s+not\s+vote\b"
@@ -1669,16 +2414,28 @@ def _readme_census_errors(text, recorded, voting):
         r"|\bno\s+(?:census\s+)?famil(?:y|ies)\s+"
         r"(?:carries|carry)\s+(?:decision\s+)?weight\b"
         r"|\bzero\s+families\s+(?:carry|carries)\s+"
-        r"(?:decision\s+)?weight\b",
-        text, re.IGNORECASE))
-    voting_claim = bool(re.search(
+        r"(?:decision\s+)?weight\b"
+        # Census14b inverse dress: bare cast/voting-family
+        # forms and families-all-shadow.
+        r"|\bno\s+votes?\s+cast\b"
+        r"|\b0\s+votes?\s+cast\b"
+        r"|\bvotes?\s*:\s*(?:none|zero|0)\b"
+        r"|\b(?:0|no|zero|none)\s+voting\s+families\b"
+        r"|\bfamilies\s+all\s+(?:shadow|recorded[- ]only)\b",
+        variant, re.IGNORECASE)
+        for variant in _variants(text))
+    voting_claim = any(re.search(
         r"(?<!0 )(?<!zero )(?<!no )(?<!none )"
         r"\b(?:playbooks|families|family)\s+"
         r"(?:now\s+|all\s+)?vot(?:e|es|ing)\b"
         r"(?!\s*:\s*(?:none|zero|0)\b)"
         r"|\b(?:one|two|three|[1-9]\d*)\s+"
-        r"(?:families|family|playbooks)\s+vot\w*\b",
-        text, re.IGNORECASE))
+        r"(?:families|family|playbooks)\s+vot\w*\b"
+        # Census14b forward dress: voting switched on.
+        r"|\bvoting\s+(?:is\s+)?(?:enabled|on|active|live)\b"
+        r"|\bcensus\s+voting\s+(?:is\s+)?(?:enabled|on)\b",
+        variant, re.IGNORECASE)
+        for variant in _variants(text))
     if not voting and voting_claim:
         errors.append(
             "census: README claims a vote but no voting "
@@ -1705,12 +2462,23 @@ def _readme_census_errors(text, recorded, voting):
 
 def _family_word_errors():
     families = set(RECORDED_ONLY_REASONS) | set(CENSUS_READ_NAMES)
-    errors = []
+    errors = _exact_unique_errors(
+        list(_FAMILY_WORDS), "family words keys")
+    errors += _exact_unique_errors(
+        list(RECORDED_ONLY_REASONS), "census recorded")
+    errors += _exact_unique_errors(
+        list(CENSUS_READ_NAMES), "census voting")
     if set(_FAMILY_WORDS) != families:
         errors.append(
             f"family words: keys {sorted(_FAMILY_WORDS)} != "
             f"census families {sorted(families)}")
-    values = list(_FAMILY_WORDS.values())
+    # Census14b: case/space/NBSP respellings of the same
+    # plain words collapse two families into one row just
+    # like an exact duplicate.
+    values = [" ".join(
+        str(words).translate(_INVISIBLE)
+        .replace("\u00a0", " ").casefold().split())
+        for words in _FAMILY_WORDS.values()]
     if len(values) != len(set(values)):
         errors.append("family words: duplicate plain words "
                       "collapse two families into one row")
@@ -1725,17 +2493,20 @@ def _family_word_errors():
 
 
 def test_readme_registry_count_and_list_match_registry():
-    assert _readme_registry_errors(README, PLAYBOOK_NAMES) == []
+    assert _readme_registry_errors(
+        _readme_text(), PLAYBOOK_NAMES) == []
 
 
 def test_readme_test_counts_match_tree():
     funcs, files = _count_test_functions(ROOT / "tests")
-    assert _readme_test_count_errors(README, funcs, files) == []
+    assert _readme_test_count_errors(
+        _readme_text(), funcs, files) == []
 
 
 def test_readme_census_count_matches_census_reads():
     assert _readme_census_errors(
-        README, RECORDED_ONLY_REASONS, CENSUS_READ_NAMES) == []
+        _readme_text(), RECORDED_ONLY_REASONS,
+        CENSUS_READ_NAMES) == []
 
 def test_playbooks_command_count_is_computed():
     _desc, handler = MT5_COMMANDS["/playbooks"]
@@ -1754,7 +2525,7 @@ _ALL_DIGIT_PLAYBOOKS_RE = re.compile(
     r"\ball\s+(\d[\d,]*)\s+playbooks\b", re.IGNORECASE)
 
 
-def _banned_near(lowered, banned_spans, word):
+def _banned_near(lowered, banned_spans, word, window=60):
     """Exact equivalent of the census11c synonym prefilter
     regex ``banned[^.\n]{0,60}word|word[^.\n]{0,60}banned``
     (perf21b): that search backtracked over every surface
@@ -1770,7 +2541,7 @@ def _banned_near(lowered, banned_spans, word):
     for b_start, b_end in banned_spans:
         # banned ... word
         i = bisect.bisect_left(starts, b_end)
-        if i < len(starts) and starts[i] - b_end <= 60:
+        if i < len(starts) and starts[i] - b_end <= window:
             gap = lowered[b_end:starts[i]]
             if "." not in gap and "\n" not in gap:
                 return True
@@ -1781,11 +2552,55 @@ def _banned_near(lowered, banned_spans, word):
             starts, b_start - len(word)) - 1
         if j >= 0:
             w_end = starts[j] + len(word)
-            if b_start - w_end <= 60:
+            if b_start - w_end <= window:
                 gap = lowered[w_end:b_start]
                 if "." not in gap and "\n" not in gap:
                     return True
     return False
+
+
+_ROSTER_SYNONYMS = frozenset((
+    "strategies", "systems", "algorithms", "detectors",
+    "roster entries"))
+_MEASURE_SYNONYMS = frozenset(("setups", "signals", "entries"))
+_NUMBER_SPAN_RE = re.compile(
+    r"\b\d[\d,]*\b|\b(?:" + "|".join(
+        list(_ONES) + list(_TENS) + ["hundred"]) + r")\b")
+
+
+def _roster_context(text, noun, raw):
+    """Live/registry context around a measurement-noun
+    claim (census14b): "138 setups are live" is a roster
+    claim; "101 setups armed" is a measurement."""
+    raw_pat = re.escape(raw).replace(r"\-", r"[- ]")
+    noun_pat = re.escape(noun).replace(r"\ ", r"\s+")
+    context = (r"(?:live|registered|roster|registry|"
+               r"on\s+demo|in\s+total)")
+    return bool(re.search(
+        r"\ball\s+" + raw_pat + r"\s+" + noun_pat + r"\b"
+        r"|\b" + raw_pat + r"\s+(?:\w+\s+){0,2}?" + noun_pat
+        + r"\b[^.\n]{0,30}?\b" + context + r"\b"
+        r"|\b" + noun_pat + r"\b[^.\n]{0,20}?\b" + raw_pat
+        + r"\b[^.\n]{0,30}?\b" + context + r"\b",
+        _normalized(text), re.IGNORECASE))
+
+
+def _current_surfaces(root):
+    """Every current surface (census14b widening): root
+    docs, docs/, specs/, package markdown, gs-core docs,
+    all scripts, and root config/code — a stale count in
+    any of them rots silently if the guard never reads it."""
+    root = Path(root)
+    surfaces = set(root.glob("*.md"))
+    surfaces |= set((root / "docs").rglob("*.md"))
+    surfaces |= set((root / "specs").glob("*.md"))
+    surfaces |= set((root / "goldenswing").rglob("*.md"))
+    surfaces |= set((root / "goldenswing").rglob("*.py"))
+    surfaces |= set((root / "gs-core").glob("*.md"))
+    surfaces |= set((root / "scripts").rglob("*.py"))
+    surfaces |= set(root.glob("*.toml"))
+    surfaces |= set(root.glob("*.py"))
+    return sorted(surfaces)
 
 
 def _stale_count_hits(surfaces, root, expected=None):
@@ -1839,25 +2654,46 @@ def _stale_count_hits(surfaces, root, expected=None):
                 hits.append(
                     f"{p.relative_to(root)}: stale count "
                     f"{m.group(1)!r} playbook")
-        # Synonym nouns in surfaces (census11c): banned
-        # values only — "67 signals" / "38 methods" are
-        # legit non-roster counts in code and docs.
+        # Synonym nouns in surfaces (census11c/14b): roster
+        # synonyms (strategies/systems/algorithms/
+        # detectors/roster entries) are roster claims at
+        # roster scale — "138 strategies" / "thirty-eight
+        # strategies" beside a 139 registry is stale.
+        # Measurement nouns (setups/signals/entries) carry
+        # legit counts ("467 signals", "101 setups armed"),
+        # so they bite only at banned values or near-roster
+        # scale in live/registry context ("138 setups are
+        # live").  Weak synonyms stay banned-only.
         lowered = text.casefold()
         # perf21b: banned spans once per surface, not a
         # backtracking search per synonym noun.
         banned_spans = [(m.start(), m.end()) for m in
                         _BANNED_COUNT_RE.finditer(lowered)]
+        number_spans = [(m.start(), m.end()) for m in
+                        _NUMBER_SPAN_RE.finditer(lowered)]
         for noun in _SYNONYM_NOUNS:
-            # Banned values only: no banned count near the
-            # noun, no claim to read (keeps the surface
-            # scan cheap on large code files).
-            if not banned_spans or not _banned_near(
-                    lowered, banned_spans, noun.split()[0]):
+            word = noun.split()[0]
+            if word not in lowered:
+                continue
+            roster_noun = noun in _ROSTER_SYNONYMS
+            measure_noun = noun in _MEASURE_SYNONYMS
+            if not _banned_near(lowered, banned_spans, word) \
+                    and not ((roster_noun or measure_noun)
+                             and _banned_near(
+                                 lowered, number_spans, word,
+                                 window=30)):
                 continue
             for value, raw, _r in (
                     _claims_before(text, noun)
                     + _claims_after(text, noun)):
-                if value in banned:
+                stale = value in banned or (
+                    roster_noun and value >= 20
+                    and value != expected) or (
+                    measure_noun and value != expected
+                    and 0.8 * expected <= value
+                    <= 1.25 * expected
+                    and _roster_context(text, noun, raw))
+                if stale:
                     hits.append(
                         f"{p.relative_to(root)}: stale count "
                         f"{raw!r} {noun}")
@@ -1900,10 +2736,7 @@ def test_no_stale_playbook_counts_in_current_surfaces():
     # subdirectories are current surfaces too — the guard
     # scanned only README + docs/*.md, so a stale count in
     # SPEC.md or docs/mining/ rotted silently.
-    surfaces = sorted(ROOT.glob("*.md"))
-    surfaces += sorted((ROOT / "docs").rglob("*.md"))
-    surfaces += sorted((ROOT / "goldenswing").rglob("*.py"))
-    surfaces += sorted((ROOT / "scripts").glob("*.py"))
+    surfaces = _current_surfaces(ROOT)
     hits = _stale_count_hits(surfaces, ROOT)
     assert not hits, "\n".join(hits)
 

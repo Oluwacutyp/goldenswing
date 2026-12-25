@@ -95,7 +95,7 @@ def _a85(s):
 def _req(**kw):
     base = {"symbol": "XAUUSD", "direction": 1, "volume": 0.01,
             "stop_loss": 3990.0, "entry_ref": 4000.0,
-            "targets": [4010.0], "alert_id": "a1",
+            "targets": [4016.0], "alert_id": "a1",
             "bar_index": 0, "atr": 4.0}
     base.update(kw)
     return OrderRequest(**base)

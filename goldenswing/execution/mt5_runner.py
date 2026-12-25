@@ -285,9 +285,12 @@ from .command_latency import (ACK_AFTER_S, CommandLatency,
 from .mt5_commands import (mt5_back_keyboard, mt5_confirm_keyboard,
                            mt5_control_keyboard, mt5_nav_keyboard,
                            mt5_router, parse_mt5_callback)
+from . import mt5_config as _mt5_config14
 from .mt5_config import (ALL_PLAYBOOK_NAMES, LiveConfigStore,
+                         _container_items14,
                          _encoded_scalar, _encoded_variants,
-                         _kill_names, _phrase_in_value,
+                         _gate_twins14, _kill_names,
+                         _phrase_in_value,
                          _restore_pin13, _secret_shaped,
                          _twin_dissent13,
                          canonical_token,
@@ -5732,6 +5735,89 @@ class MT5RunnerConfig:
         cfg.validate()
         return cfg
 
+    def _final_authority_verify14(self, want: dict) -> None:
+        """Final verify loop (census14c): a subclass
+        ``__setattr__`` loosening allow_live / paused /
+        disabled / risk during validate's reapply left
+        the loosened config armed — no readback ever
+        judged it.  Loosening disarms + pauses fail-closed
+        (validated authority rewritten bypassing setters);
+        a descriptor still loosening after the loop is a
+        named refusal, never an armed config."""
+        want = dict(want)
+        missing = object()
+
+        def got(name):
+            try:
+                return getattr(self, name)
+            except Exception:  # noqa: BLE001 - forged gate
+                return missing
+
+        def loosened() -> bool:
+            if "allow_live" in want:
+                value = got("allow_live")
+                if want["allow_live"] is not True \
+                        and value:
+                    return True
+                if value is missing:
+                    return True
+            if want.get("paused") is True \
+                    and got("paused") is not True:
+                return True
+            if want.get("disabled_playbooks"):
+                value = got("disabled_playbooks")
+                try:
+                    present = set(value or ())
+                except Exception:  # noqa: BLE001
+                    return True
+                if set(want["disabled_playbooks"]) \
+                        - present:
+                    return True
+            for name in ("risk_pct", "max_positions",
+                         "layer_max_layers"):
+                if name in want and want[name] is not None:
+                    value = got(name)
+                    if value is missing or isinstance(
+                            value, bool) or not isinstance(
+                            value, (int, float)):
+                        return True
+                    if value > want[name] + 1e-12:
+                        return True
+            return False
+
+        for _attempt in range(5):
+            _restore_pin13(full=True)
+            if len(ALL_PLAYBOOK_NAMES) != 139:
+                globals()["ALL_PLAYBOOK_NAMES"] = \
+                    _mt5_config14.ALL_PLAYBOOK_NAMES
+            if not loosened():
+                return
+            want["allow_live"] = False
+            want["paused"] = True
+            try:
+                self.__dict__["_pin13_allow"] = False
+            except Exception:  # noqa: BLE001,S110
+                pass
+            for name in ("allow_live", "paused",
+                         "disabled_playbooks", "risk_pct",
+                         "max_positions",
+                         "layer_max_layers"):
+                if name in want:
+                    try:
+                        object.__setattr__(
+                            self, name, want[name])
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+                    try:
+                        self.__dict__[name] = want[name]
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+        if loosened():
+            raise ValueError(
+                "config authority could not land "
+                "fail-closed (setter/descriptor loosens "
+                "allow_live/paused/disabled/risk)")
+
     def validate(self) -> None:
         """Fail-closed field validation (config lane): direct
         construction and post-construction assignment (CLI
@@ -5832,6 +5918,28 @@ class MT5RunnerConfig:
                 continue
             del self.__dict__[_k]
             _entry.pop(_k, None)
+        # Class/property/__getattr__ gate twins (census14c):
+        # only __dict__ was judged, so a subclass
+        # kill_switch class attr / halted property /
+        # __getattr__ demo_only armed beside allow_live.
+        _g_dis, _g_pause, _g_rcap, _g_pcap = _gate_twins14(
+            self, self.__dataclass_fields__,
+            base=MT5RunnerConfig)
+        if _g_dis:
+            _twin_disarm = True
+            _twin_pause = _twin_pause or _g_pause
+        if _g_rcap is not None:
+            _twin_risk_cap = _g_rcap \
+                if _twin_risk_cap is None else min(
+                    _twin_risk_cap, _g_rcap)
+        if _g_pcap is not None:
+            _twin_pos_cap = _g_pcap \
+                if _twin_pos_cap is None else min(
+                    _twin_pos_cap, _g_pcap)
+        _restore_pin13(full=True)
+        if len(ALL_PLAYBOOK_NAMES) != 139:
+            globals()["ALL_PLAYBOOK_NAMES"] = \
+                _mt5_config14.ALL_PLAYBOOK_NAMES
         if _twin_disarm:
             _entry["allow_live"] = False
             self.__dict__["_pin13_allow"] = False
@@ -5985,14 +6093,55 @@ class MT5RunnerConfig:
                 if isinstance(node, (bytes, bytearray)):
                     items.append(bytes(node))
                     continue
-                if depth > 4:
+                if depth > 6:
                     truncated = True
                     continue
                 if isinstance(node, dict):
+                    # Wrapper dict (census14c): {"name":
+                    # qm_m5} flattened to "name" and the
+                    # kill dropped unpaused.
+                    _items = list(dict.items(node))
+                    _wrappers = [
+                        v for k, v in _items
+                        if isinstance(k, str)
+                        and canonical_token(k) in (
+                            "name", "playbook", "value",
+                            "entry", "id", "playbook_name",
+                            "disabled", "kill")]
                     stack.extend(
-                        (k, depth + 1)
-                        for k in dict.keys(node))
+                        (n, depth + 1) for n in (
+                            _wrappers if _wrappers else
+                            [k for k, _v in _items]))
                     continue
+                if not isinstance(node, (list, tuple, set,
+                                         frozenset)):
+                    # Container dress (census14c): UserDict
+                    # / mappingproxy / namespace / deque
+                    # wrappers.
+                    _kind, _citems = _container_items14(
+                        node, cap=1000)
+                    if _kind == "map":
+                        _wrappers = [
+                            v for k, v in _citems
+                            if isinstance(k, str)
+                            and canonical_token(k) in (
+                                "name", "playbook", "value",
+                                "entry", "id",
+                                "playbook_name",
+                                "disabled", "kill")]
+                        stack.extend(
+                            (n, depth + 1) for n in (
+                                _wrappers if _wrappers else
+                                [k for k, _v in _citems]))
+                        continue
+                    if _kind == "seq":
+                        stack.extend(
+                            (n, depth + 1)
+                            for n in reversed(_citems))
+                        continue
+                    if _kind == "unreadable":
+                        truncated = True
+                        continue
                 if isinstance(node, list):
                     seq = list.copy(node)
                 elif isinstance(node, tuple):
@@ -6022,15 +6171,28 @@ class MT5RunnerConfig:
             names = []
             for n in items:
                 if isinstance(n, (bytes, bytearray)):
+                    # UTF-16-BOM name bytes (census14c)
+                    # decode in _kill_names; plain utf-8
+                    # keeps the exact-name path below.
                     try:
                         text = bytes(n).decode(
-                            "utf-8", "strict").strip()
+                            "utf-8-sig", "strict").strip()
+                        if "\x00" in text:
+                            raise UnicodeDecodeError(
+                                "utf-8", bytes(n), 0, 1,
+                                "nul dress")
                     except (UnicodeDecodeError, ValueError):
-                        # Undecodable name bytes name no
-                        # playbook: skipped, never matched.
+                        resolved = _kill_names(bytes(n))
+                        if resolved and (
+                                attr != "execute_playbooks"
+                                or len(resolved) == 1):
+                            names.extend(resolved)
                         continue
                 elif isinstance(n, str):
-                    if len(n) > 128:
+                    if len(n) > 128 and not any(
+                            c in n for c in ",;/\n\t {[\""):
+                        continue
+                    if len(n) > 8192:
                         continue
                     text = str.__str__(n).strip()
                 else:
@@ -6511,9 +6673,23 @@ class MT5RunnerConfig:
                 setattr(self, _attr,
                         dict(_value)
                         if isinstance(_value, dict) else _value)
+        # Final verify (census14c): the reapply setters
+        # themselves are the TOCTOU — read authority back
+        # and disarm+pause if it loosened past validated.
+        self._final_authority_verify14({
+            name: _validated[name] for name in (
+                "allow_live", "paused",
+                "disabled_playbooks", "risk_pct",
+                "max_positions", "layer_max_layers")
+            if name in _validated})
 
     def __post_init__(self) -> None:
         self.validate()
+        _authority14 = {
+            name: getattr(self, name, None) for name in (
+                "allow_live", "paused",
+                "disabled_playbooks", "risk_pct",
+                "max_positions", "layer_max_layers")}
         # Env switches for the sleeves: only an explicit true
         # word enables; anything else (incl. typos) disables —
         # fail closed for live authority.
@@ -6556,6 +6732,8 @@ class MT5RunnerConfig:
                         in _ENV_TRUE_FROZEN)
         if self.hot_scalp_db_path is None:
             self.hot_scalp_db_path = self.journal_path.parent / "hot_scalp_setups.db"
+        # Sleeve setters are the same TOCTOU (census14c).
+        self._final_authority_verify14(_authority14)
 
 
 def _flip_premise_for(pb_name: str) -> str:

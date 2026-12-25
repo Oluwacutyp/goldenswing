@@ -359,6 +359,15 @@ def _judged_variants(text):
 
 
 def _secret_or_dissent(text):
+    # Dress14 (census14c): Caesar/braille/NATO/morse/code/
+    # pig-latin/roman/keyboard secret labels, plain secret
+    # phrases and fresh halt phrases — same decoder as
+    # state_io / assessment / evidence surface.  Honest
+    # fields are scrubbed first so token_count stands.
+    from ..state_io import _dress14_secret_or_dissent
+    if _dress14_secret_or_dissent(
+            _HONEST_FIELD_RE.sub(" ", text)):
+        return True
     for variant in _judged_variants(text):
         if _PLACEHOLDER_ONLY_RE.fullmatch(variant.strip()):
             continue

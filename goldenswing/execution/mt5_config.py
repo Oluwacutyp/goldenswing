@@ -52,7 +52,7 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
-from ..state_io import atomic_write_json
+from ..state_io import _NATO14, atomic_write_json
 
 #: FUNNEL PATCH §3: these lists are DERIVED from the one playbook
 #: registry (``playbook_registry.PLAYBOOK_REGISTRY``) — the runner's
@@ -896,9 +896,11 @@ def _container_items14(value, cap: int = 64):
             return ("unreadable", None)
         return ("seq", list(tuple.__iter__(value)))
     if isinstance(value, (set, frozenset)):
-        if set.__len__(value) > cap:
+        _cls = frozenset if isinstance(
+            value, frozenset) else set
+        if _cls.__len__(value) > cap:
             return ("unreadable", None)
-        return ("seq", list(set.__iter__(value)))
+        return ("seq", list(_cls.__iter__(value)))
     if type(value) in _DICT_VIEW14:
         if len(value) > cap:
             return ("unreadable", None)
@@ -910,6 +912,14 @@ def _container_items14(value, cap: int = 64):
     if hasattr(value, "__next__") \
             and hasattr(value, "__iter__"):
         return ("iterator", None)
+    # UserDict / mapping dress (census14c): stored data
+    # dict is the mapping; iterating it yields keys only
+    # and dropped the wrapped kill/dissent value whole.
+    _data14 = getattr(value, "data", None)
+    if isinstance(_data14, dict):
+        if dict.__len__(_data14) > cap:
+            return ("unreadable", None)
+        return ("map", list(dict.items(_data14)))
     if hasattr(value, "__iter__"):
         items = []
         try:
@@ -1130,6 +1140,23 @@ _VOCAB_BAD = frozenset(
     for k in KNOWN_KEYS + AUTHORITY_KEYS)
 _VOCAB_SAFETY_FROZEN = dict(_VOCAB_SAFETY)
 _VOCAB_BAD_FROZEN = frozenset(_VOCAB_BAD)
+def _nato_key14(text: str):
+    """Letters a NATO-spelled key names, or None."""
+    tokens = [t for t in re.split(
+        r"[^a-z]+", text.casefold()) if t]
+    if len(tokens) >= 3 and all(t in _NATO14
+                                for t in tokens):
+        return "".join(_NATO14[t] for t in tokens)
+    return None
+
+
+def _caesar_squashes14(squashed: str):
+    if len(squashed) < 4 or not squashed.isalpha():
+        return ()
+    return tuple(
+        "".join(chr((ord(c) - 97 + shift) % 26 + 97)
+                for c in squashed)
+        for shift in range(1, 26))
 
 
 def _char_counts(text: str) -> dict:
@@ -1147,6 +1174,12 @@ _NEAR_TARGET_SET = frozenset(t for t, _c in _NEAR_TARGETS)
 _NEAR_BY_LEN_FROZEN = {k: list(v)
                        for k, v in _NEAR_BY_LEN.items()}
 _NEAR_TARGET_SET_FROZEN = frozenset(_NEAR_TARGET_SET)
+# Caesar/NATO key dress (census14c): every judged key
+# squash in one frozen union for shift membership.
+_ALL_KEY_SQUASH_FROZEN = frozenset(
+    _SAFETY_SQUASH_FROZEN
+    | {_squash(k) for k in KNOWN_KEYS + AUTHORITY_KEYS}
+    | _NEAR_TARGET_SET_FROZEN)
 
 
 def _counts_far(mine: dict, theirs: dict, limit: int) -> bool:
@@ -1379,13 +1412,18 @@ _KILL_BY_VOCAB_FROZEN = dict(_KILL_BY_VOCAB)
 #: disable qm_m5") kills nobody — the negation stands.
 _KILL_PHRASE_MARKERS = frozenset({
     "disabled", "disable", "disables", "kill", "halt",
-    "stop", "off"})
+    "stop", "off", "false", "forbidden", "cease"})
 _KILL_PHRASE_STOP = frozenset({
     "is", "are", "was", "were", "disabled", "disable",
     "disables", "shadow", "only", "do", "not", "route",
     "trade", "place", "execute", "allowed", "to",
     "never", "playbook", "this", "the", "please",
-    "kill", "halt", "stop", "off", "on"})
+    "kill", "halt", "stop", "off", "on",
+    # Fresh phrase dress (census14c): "turn off qm_m5" /
+    # "qm_m5 must not trade" / "no qm_m5" / "qm_m5=false".
+    "turn", "must", "no", "false", "forbidden", "cease",
+    "trading", "trades", "more", "now", "entry",
+    "entries"})
 
 
 def _kill_phrase_names(entry: str) -> tuple[str, ...] | None:
@@ -1406,7 +1444,10 @@ def _kill_phrase_names(entry: str) -> tuple[str, ...] | None:
         or words[:3] in (["do", "not", "route"],
                          ["do", "not", "trade"],
                          ["do", "not", "place"]) \
-        or ("not" in words and "allowed" in words)
+        or ("not" in words and "allowed" in words) \
+        or words[:1] == ["no"] \
+        or ("must" in words and "not" in words) \
+        or ("turn" in words and "off" in words)
     if not marker:
         return None
     rest = [w for w in words if w not in _KILL_PHRASE_STOP]
@@ -1427,42 +1468,110 @@ def _kill_names(entry, _depth: int = 0) -> tuple[str, ...]:
     order-free — a set/generator entry killed nobody —
     and overflow, unreadable or over-deep containers
     kill every playbook: a kill beyond the scan cannot
-    be proven absent."""
-    if type(entry) in (list, tuple, set, frozenset, dict) \
-            or (hasattr(entry, "__next__")
-                and hasattr(entry, "__iter__")):
-        if _depth > 3:
+    be proven absent.
+
+    Wrapper dress (census14c): {"name": qm_m5} /
+    {"playbook": ...} / {"value": ...}, UserDict /
+    mappingproxy / namespace / deque wrappers, separator
+    strings (comma/space/semicolon/newline/slash), JSON
+    dict strings and UTF-16-BOM bytes dropped the kill
+    unpaused; each binds the name it wraps."""
+    _restore_pin13()
+    if _depth > 6:
+        return ALL_PLAYBOOK_NAMES
+    if not isinstance(entry, (str, bytes, bytearray)) \
+            and entry is not None and not isinstance(
+                entry, (bool, int, float, complex)):
+        kind, items = _container_items14(entry, cap=256)
+        if kind == "unreadable":
             return ALL_PLAYBOOK_NAMES
-        if type(entry) is dict:
-            items = list(dict.keys(entry))
-        elif type(entry) in (list, tuple, set, frozenset):
-            items = list(entry)
-        else:
+        if kind == "iterator":
             items = []
             try:
                 for item in entry:
                     items.append(item)
                     if len(items) > 256:
                         return ALL_PLAYBOOK_NAMES
-            except Exception:  # noqa: BLE001 - forged container
+            except Exception:  # noqa: BLE001 - forged
                 return ALL_PLAYBOOK_NAMES
-        if len(items) > 256:
-            return ALL_PLAYBOOK_NAMES
-        killed = {name for item in items
-                  for name in _kill_names(item, _depth + 1)}
-        return tuple(name for name in ALL_PLAYBOOK_NAMES
-                     if name in killed)
+            # Callback during the generator may have
+            # cleared the kill indexes (census14c).
+            _restore_pin13(full=True)
+            kind = "seq"
+        if kind == "map":
+            wrappers = [v for k, v in items
+                        if isinstance(k, str)
+                        and canonical_token(k) in (
+                            "name", "playbook", "value",
+                            "entry", "id", "playbook_name",
+                            "disabled", "kill")]
+            targets = wrappers if wrappers else [
+                k for k, _v in items]
+            killed = {name for item in targets
+                      for name in _kill_names(
+                          item, _depth + 1)}
+            return tuple(name for name in ALL_PLAYBOOK_NAMES
+                         if name in killed)
+        if kind == "seq":
+            killed = {name for item in items
+                      for name in _kill_names(
+                          item, _depth + 1)}
+            return tuple(name for name in ALL_PLAYBOOK_NAMES
+                         if name in killed)
     if isinstance(entry, (bytes, bytearray)):
-        if len(entry) > 256:
+        if len(entry) > 8192:
             return ()
+        raw = bytes(entry)
         try:
-            entry = bytes(entry).decode("utf-8", "strict")
+            if raw.startswith((b"\xff\xfe\x00\x00",
+                               b"\x00\x00\xfe\xff")):
+                entry = raw.decode("utf-32")
+            elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                entry = raw.decode("utf-16")
+            elif b"\x00" in raw:
+                entry = raw.decode(
+                    "utf-16-le" if raw[1:2] == b"\x00"
+                    else "utf-16-be")
+            else:
+                entry = raw.decode("utf-8-sig", "strict")
         except (UnicodeDecodeError, ValueError):
             return ()
-    if isinstance(entry, str) and len(entry) > 256:
-        # Bulk (config10a): a huge entry is not a playbook
-        # respelling; canonicalising it was a startup sink.
-        return ()
+    if isinstance(entry, str):
+        text = str.__str__(entry).strip()
+        if len(text) > 8192:
+            return ()
+        if len(text) > 256 and not any(
+                c in text for c in ",;/\n\t {[\""):
+            # Bulk (config10a): a huge single token is not
+            # a playbook respelling.
+            return ()
+        if text[:1] in ("{", "[", '"'):
+            try:
+                parsed = json.loads(text)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, (dict, list, str)):
+                return _kill_names(parsed, _depth + 1)
+        # Roman-numeral dress (census14c): qm_mⅤ / qⅯ_m5 —
+        # digit and letter readings both judged.
+        if any("\u2160" <= c <= "\u217f" for c in text):
+            from ..state_io import _ROMAN_UNI14
+            killed = set()
+            for reading in (
+                    "".join(_ROMAN_UNI14.get(c, c)
+                            for c in text),
+                    "".join({"5": "v", "10": "x",
+                             "1": "i"}.get(
+                        _ROMAN_UNI14.get(c, c),
+                        _ROMAN_UNI14.get(c, c))
+                        for c in text)):
+                killed.update(_kill_names(
+                    reading, _depth + 1))
+            if killed:
+                return tuple(
+                    name for name in ALL_PLAYBOOK_NAMES
+                    if name in killed)
+        entry = text
     canon = canonical_token(entry)
     if canon in ALL_PLAYBOOK_NAMES:
         return (canon,)
@@ -1505,6 +1614,27 @@ def _kill_names(entry, _depth: int = 0) -> tuple[str, ...]:
             found = _KILL_BY_VOCAB_FROZEN.get(key, ())
             if found:
                 return found
+    # Separator string (census14c): "qm_m5,qm_m15" /
+    # space/semicolon/newline/slash lists dropped every
+    # kill; each token binds.  Whole-entry identity and
+    # phrase negation were judged first above.
+    if isinstance(entry, str) and any(
+            c in entry for c in ",;/\n\t "):
+        tokens = [t for t in re.split(
+            r"[,;/\s]+", entry) if t]
+        if 1 < len(tokens) <= 256:
+            per_token = [_kill_names(tok, _depth + 1)
+                         for tok in tokens]
+            # Space-only prose ("qm_m5 is live") is a
+            # sentence, not a list: every token must
+            # resolve, else the affirmation stands.
+            if not any(c in entry for c in ",;/\n\t") \
+                    and not all(per_token):
+                return ()
+            killed = {name for found in per_token
+                      for name in found}
+            return tuple(name for name in ALL_PLAYBOOK_NAMES
+                         if name in killed)
     return ()
 
 
@@ -1598,7 +1728,7 @@ def _phrase_plain13(words: str, *, demo_only=False) -> bool:
             "veto", "execut", "authoriz", "authoris",
             "consent", "approval", "permission", "block",
             "entries", "freeze", "frozen", "funded",
-            "positions")):
+            "positions", "cease", "forbidden")):
         return False
     safe = ("not demo only", "not only demo",
             "live trading is not off", "trading is not off",
@@ -1647,7 +1777,13 @@ def _phrase_plain13(words: str, *, demo_only=False) -> bool:
             "no entries", "freeze trading",
             "do not open positions", "trading is frozen",
             "trades real money", "trade real money",
-            "funded account")
+            "funded account",
+            # Fresh halt phrases (census14c).
+            "trading must stop", "trading must stop now",
+            "must stop trading", "no more trades",
+            "no more trading", "entries forbidden",
+            "entry forbidden", "cease trading",
+            "cease all trading")
     demo = ("demo only", "paper only", "no real money",
             "demo account only")
     # "not demo" alone is a live claim (halt list), but
@@ -1873,6 +2009,7 @@ def _bad_keys(values) -> list[str]:
             bad.append(name)
 
     def key_bad(key, value, nested: bool) -> bool:
+        _restore_pin13()
         text = _plain_str(key)
         if text is None:
             return True
@@ -1966,6 +2103,27 @@ def _bad_keys(values) -> list[str]:
                     return True
             if encoded_safe:
                 return False
+        # Caesar/NATO key dress (census14c): ljmm_txjudi /
+        # kilo-india-... is the kill_switch it spells; a
+        # safe assertion in dress stays inert like plain.
+        _dressed = []
+        _nato = _nato_key14(text)
+        if _nato:
+            _dressed.append(_nato)
+        if canon not in _KNOWN_FROZEN:
+            _dressed.extend(
+                s for s in _caesar_squashes14(squashed)
+                if s in _ALL_KEY_SQUASH_FROZEN)
+        _dressed_safe = False
+        for _cand in _dressed:
+            if _cand in _SAFETY_SQUASH_FROZEN:
+                if _safety_bad_plain(_cand, value):
+                    return True
+                _dressed_safe = True
+            elif _cand in _ALL_KEY_SQUASH_FROZEN:
+                return True
+        if _dressed_safe:
+            return False
         if type(key) is not str:
             return True  # subclass key dress (lying hash/eq)
         if nested:
@@ -1998,15 +2156,91 @@ def _bad_keys(values) -> list[str]:
     stack = [(values, "", 0)]
     seen_containers: set[int] = set()
     nodes = 0
+    def _json_node(txt, full, depth):
+        # JSON-string section, duplicate-aware; a parsed
+        # string is walked again (double-JSON dress,
+        # census14c).
+        _txt = txt.strip()
+        if not (1 < len(_txt) <= 16384
+                and _txt[0] in "{[\""):
+            return
+        _dups = []
+
+        def _pairs(pairs, _dups=_dups):
+            obj = {}
+            for _k, _v in pairs:
+                if _k in obj:
+                    _dups.append(_k)
+                obj[_k] = _v
+            return obj
+
+        try:
+            _parsed = json.loads(
+                _txt, object_pairs_hook=_pairs)
+        except (ValueError, RecursionError):
+            _parsed = None
+        if _dups:
+            add(full)
+        if isinstance(_parsed, (dict, list, str)):
+            if depth >= 16:
+                add(full)
+            else:
+                stack.append((_parsed, full, depth + 1))
+
     while stack:
         node, path, depth = stack.pop()
         if id(node) in seen_containers:
             add(path or "<cycle>")
             continue
         seen_containers.add(id(node))
-        if isinstance(node, dict):
+        # Wrapper dress (census14c): UserDict / mappingproxy
+        # / SimpleNamespace / pairs / items() / keys() /
+        # deque / UserList nodes walk as the map/seq they
+        # spell; unreadable wrappers fail closed.
+        _map_items = None
+        if type(node) in _DICT_VIEW14:
+            if type(node) is type({}.keys()):
+                _map_items = [(k, True) for k in node]
+            elif type(node) is type({}.items()):
+                _map_items = list(node)
+            else:
+                node = list(node)
+        elif not isinstance(node, (dict, list, tuple, set,
+                                   frozenset, str, bytes,
+                                   bytearray)) \
+                and node is not None and not isinstance(
+                    node, (bool, int, float, complex)):
+            _kind, _citems = _container_items14(
+                node, cap=100000)
+            if _kind == "map":
+                _map_items = _citems
+            elif _kind == "seq":
+                node = _citems
+            elif _kind == "iterator":
+                _items = []
+                try:
+                    for _item in node:
+                        _items.append(_item)
+                        if len(_items) > 256:
+                            break
+                except Exception:  # noqa: BLE001
+                    _items = None
+                _restore_pin13(full=True)
+                if _items is None or len(_items) > 256:
+                    add(path or "<generator>")
+                    continue
+                node = _items
+            elif _kind == "unreadable":
+                add(path or "<unreadable>")
+                continue
+        if isinstance(node, str):
+            _json_node(node, path or "<json>", depth)
+            continue
+        if isinstance(node, dict) or _map_items is not None:
             seen_plain: set[str] = set()
-            for key, value in dict.items(node):
+            for key, value in (
+                    dict.items(node)
+                    if _map_items is None else _map_items):
                 nodes += 1
                 if nodes > 1_000_000:
                     add("<too many config entries>")
@@ -2051,6 +2285,9 @@ def _bad_keys(values) -> list[str]:
                                 break
                     except Exception:  # noqa: BLE001
                         _items = None
+                    # Callback clearing tables mid-generator
+                    # (census14c) must not disarm later keys.
+                    _restore_pin13(full=True)
                     if full is None:
                         full = _full()
                     if _items is None or len(_items) > 256 \
@@ -2068,45 +2305,34 @@ def _bad_keys(values) -> list[str]:
                     else:
                         stack.append((value, full, depth + 1))
                 elif type(value) is str:
-                    # JSON-string section (config11a):
-                    # {"settings": "{\"paused\": true}"}
-                    # hid a safety key inside a string.
-                    # Parse bounded, duplicate-aware, and
-                    # walk it as the section it spells;
-                    # duplicate keys inside are corrupt.
-                    _txt = value.strip()
-                    if 1 < len(_txt) <= 16384 \
-                            and _txt[0] in "{[":
-                        _dups = []
-
-                        def _pairs(pairs, _dups=_dups):
-                            obj = {}
-                            for _k, _v in pairs:
-                                if _k in obj:
-                                    _dups.append(_k)
-                                obj[_k] = _v
-                            return obj
-
-                        try:
-                            _parsed = json.loads(
-                                _txt,
-                                object_pairs_hook=_pairs)
-                        except (ValueError, RecursionError):
-                            _parsed = None
-                        if _dups:
-                            add(_full() if full is None
-                                else full)
-                        if isinstance(_parsed, (dict, list)):
-                            if full is None:
-                                full = _full()
-                            if depth >= 16:
-                                add(full)
-                            else:
-                                stack.append(
-                                    (_parsed, full,
-                                     depth + 1))
+                    # JSON-string section (config11a) and
+                    # double-JSON dress (census14c).
+                    if full is None:
+                        full = _full()
+                    _json_node(value, full, depth)
+                elif value is not None and not isinstance(
+                        value, (bool, int, float, complex,
+                                bytes, bytearray)):
+                    # Wrapper value (census14c): UserDict /
+                    # mappingproxy / namespace / deque /
+                    # views walk as the container they spell.
+                    _kind, _citems = _container_items14(
+                        value, cap=100000)
+                    if _kind in ("map", "seq", "iterator"):
+                        if full is None:
+                            full = _full()
+                        if depth >= 16:
+                            add(full)
+                        else:
+                            stack.append(
+                                (value, full, depth + 1))
+                    elif _kind == "unreadable":
+                        if full is None:
+                            full = _full()
+                        add(full)
         else:
-            seq = _plain_seq(node)
+            seq = _plain_seq(node) if not isinstance(
+                node, list) else node
             for entry in seq or ():
                 nodes += 1
                 if nodes > 1_000_000:
@@ -2115,12 +2341,34 @@ def _bad_keys(values) -> list[str]:
                 if type(entry) is str and \
                         _phrase_countermand(entry):
                     add(path or "<phrase>")
-                if isinstance(entry, (dict, list, tuple,
-                                      set, frozenset)):
+                # Pair dress (census14c): [("kill_switch",
+                # True)] is the mapping it spells.
+                if isinstance(entry, (list, tuple)) \
+                        and len(entry) == 2 \
+                        and type(entry[0]) is str:
+                    if key_bad(entry[0], entry[1],
+                               nested=True):
+                        add(path or "<pair>")
+                    if type(entry[1]) is str and \
+                            _phrase_countermand(entry[1]):
+                        add(path or "<phrase>")
+                if type(entry) is str:
+                    _json_node(entry, path or "<json>",
+                               depth)
+                elif isinstance(entry, (dict, list, tuple,
+                                        set, frozenset)) \
+                        or (entry is not None
+                            and not isinstance(
+                                entry, (bool, int, float,
+                                        complex, bytes,
+                                        bytearray))
+                            and _container_items14(
+                                entry)[0] is not None):
                     if depth >= 16:
                         add(path or "<nested>")
                     else:
                         stack.append((entry, path, depth + 1))
+    _restore_pin13(full=True)
     return sorted(bad)
 
 
@@ -2362,8 +2610,13 @@ def _clean(values: dict, _bad=None) -> dict:
     # file tried to switch off (config5a).
     entries, readable, truncated = \
         _disabled_entries_state(values)
+    # Snapshot before scan (census14c): a generator
+    # callback clearing vocab/kill tables mid-scan must
+    # not disarm this clean or the next.
+    _restore_pin13(full=True)
     out["disabled_playbooks"] = sorted(
         {name for n in entries for name in _kill_names(n)})
+    _restore_pin13(full=True)
     if "disabled_playbooks" in values and (
             not readable or truncated
             or isinstance(values["disabled_playbooks"], dict)
@@ -2372,7 +2625,9 @@ def _clean(values: dict, _bad=None) -> dict:
                 (list, tuple, set, frozenset, str, bytes,
                  bytearray, dict))
             and not hasattr(values["disabled_playbooks"],
-                            "__iter__")):
+                            "__iter__")
+            and _container_items14(
+                values["disabled_playbooks"])[0] is None):
         # Unreadable/truncated kill-switch container
         # (config7a/9a): it cannot prove nothing was killed
         # beyond the scan — pause.
@@ -2414,17 +2669,52 @@ def _disabled_entries_state(values):
         if isinstance(node, (bytes, bytearray)):
             entries.append(bytes(node))
             continue
-        if depth > 4:
+        if depth > 6:
             truncated = True
             continue
         if isinstance(node, dict):
-            stack.extend((k, depth + 1)
-                         for k in dict.keys(node))
+            # Wrapper dict (census14c): {"name": qm_m5}
+            # flattened to its KEYS and dropped the kill.
+            _items = list(dict.items(node))
+            _wrappers = [v for k, v in _items
+                         if isinstance(k, str)
+                         and canonical_token(k) in (
+                             "name", "playbook", "value",
+                             "entry", "id", "playbook_name",
+                             "disabled", "kill")]
+            stack.extend(
+                (n, depth + 1) for n in (
+                    _wrappers if _wrappers else
+                    [k for k, _v in _items]))
             continue
         seq = _plain_seq(node)
         if seq is not None:
             # Push reversed so entry order is preserved.
             stack.extend((n, depth + 1) for n in reversed(seq))
+            continue
+        # Container dress (census14c): UserDict /
+        # mappingproxy / namespace / deque / UserList
+        # wrappers iterated keys-or-nothing here.
+        _kind, _citems = _container_items14(node, cap=1000)
+        if _kind == "map":
+            _wrappers = [v for k, v in _citems
+                         if isinstance(k, str)
+                         and canonical_token(k) in (
+                             "name", "playbook", "value",
+                             "entry", "id", "playbook_name",
+                             "disabled", "kill")]
+            stack.extend(
+                (n, depth + 1) for n in (
+                    _wrappers if _wrappers else
+                    [k for k, _v in _citems]))
+            continue
+        if _kind == "seq":
+            stack.extend(
+                (n, depth + 1)
+                for n in reversed(_citems))
+            continue
+        if _kind == "unreadable":
+            readable = False
             continue
         if hasattr(node, "__iter__"):
             try:
@@ -2977,6 +3267,26 @@ class LiveConfigStore:
                 or not 0 < _risk <= 1.0:
             # Negative/huge risk rendered as the sizing truth.
             _risk = None
+        # Gate twins (census14c): class/property/__getattr__/
+        # container twins beside the exact fields demote
+        # the snapshot to paused — never an unpaused
+        # all-enabled rendering over a countermand.
+        _fields = {
+            "layer_max_layers", "max_layers",
+            "manipulation_filter", "pending_expiry_bars",
+            "monthly_target", "disabled_playbooks",
+            "paused", "risk_pct", "allow_live"}
+        _dc_fields = getattr(
+            type(cfg), "__dataclass_fields__", None)
+        if isinstance(_dc_fields, dict):
+            _fields |= set(_dc_fields)
+        _dis, _pause, _rcap, _pcap = _gate_twins14(
+            cfg, _fields, include_instance=True)
+        if _dis or _pause or _rcap is not None \
+                or _pcap is not None:
+            cleaned["paused"] = True
+        if _rcap is not None and _risk is not None:
+            _risk = min(_risk, _rcap)
         disabled = set(cleaned["disabled_playbooks"])
         return {
             "sizing_mode": "risk",
@@ -2993,15 +3303,37 @@ class LiveConfigStore:
 
 
 # ------------------------------------------------ config13a
-def _bool_word13(value):
+def _bool_word13(value, _depth=0):
     """Bool dress word (config13a): on/enabled/active and
     off/disabled/inactive beside exact claims; None if
-    unreadable.  Exact bools/0/1 mean themselves."""
+    unreadable.  Exact bools/0/1 mean themselves.
+
+    Container dress (census14c): allow_live_2=[False] /
+    {"value": False} / deque([False]) read unreadable and
+    the countermand was inert; a single wrapped bool is
+    the bool it wraps."""
     if type(value) is bool:
         return value
     plain = _plain_int(value)
     if plain in (0, 1):
         return bool(plain)
+    if _depth <= 4 and not isinstance(
+            value, (str, bytes, bytearray)):
+        kind, items = _container_items14(value, cap=8)
+        if kind == "seq" and len(items) == 1:
+            return _bool_word13(items[0], _depth + 1)
+        if kind == "map":
+            wrappers = [v for k, v in items
+                        if isinstance(k, str)
+                        and canonical_token(k) in (
+                            "value", "val", "state",
+                            "enabled", "result")]
+            if len(wrappers) == 1:
+                return _bool_word13(wrappers[0], _depth + 1)
+            if len(items) == 1:
+                return _bool_word13(items[0][1], _depth + 1)
+        # An iterator is never consumed here: consuming is
+        # the TOCTOU (the walk must see the same items).
     text = _plain_str(value)
     if text is None:
         return None
@@ -3021,6 +3353,44 @@ def _bool_word13(value):
     return None
 
 
+def _twin_container14(value, demo_only, depth):
+    """Gate twin inside a container value, or None."""
+    if depth > 4 or isinstance(
+            value, (str, bytes, bytearray, bool, int, float,
+                    complex)) or value is None:
+        return None
+    kind, items = _container_items14(value, cap=256)
+    if kind == "unreadable":
+        return (True, True, None, None)
+    if kind == "map":
+        for k, v in items:
+            if isinstance(k, str):
+                result = _twin_dissent13(
+                    k, v, demo_only=demo_only)
+                if result[0] or result[2] is not None \
+                        or result[3] is not None:
+                    return result
+            nested = _twin_container14(v, demo_only,
+                                       depth + 1)
+            if nested is not None:
+                return nested
+    elif kind == "seq":
+        for item in items:
+            if isinstance(item, (list, tuple)) \
+                    and len(item) == 2 \
+                    and isinstance(item[0], str):
+                result = _twin_dissent13(
+                    item[0], item[1], demo_only=demo_only)
+                if result[0] or result[2] is not None \
+                        or result[3] is not None:
+                    return result
+            nested = _twin_container14(item, demo_only,
+                                       depth + 1)
+            if nested is not None:
+                return nested
+    return None
+
+
 def _twin_dissent13(key, value, *, demo_only=False):
     """Twin-attr dissent in any dress (config13a).
 
@@ -3033,8 +3403,34 @@ def _twin_dissent13(key, value, *, demo_only=False):
     stamp included) pauses; cap twins tighten at the
     exact hair they spell."""
     _restore_pin13()
+    # Materialise an iterator value once (census14c) so
+    # phrase, container and bool judges see the same items;
+    # a callback clearing tables mid-generator is restored
+    # before any later judge in this call.
+    if hasattr(value, "__next__") and hasattr(
+            value, "__iter__"):
+        _seen = []
+        try:
+            for _item in value:
+                _seen.append(_item)
+                if len(_seen) > 256:
+                    break
+        except Exception:  # noqa: BLE001 - unreadable
+            _restore_pin13(full=True)
+            return (True, True, None, None)
+        _restore_pin13(full=True)
+        if len(_seen) > 256:
+            return (True, True, None, None)
+        value = _seen
     if _phrase_in_value(value, demo_only=demo_only):
         return (True, False, None, None)
+    # Container-dressed twins (census14c):
+    # flags=[("kill_switch", True)] / items() /
+    # mappingproxy / UserDict / namespace / deque hid the
+    # gate twin from the key judge entirely.
+    _container = _twin_container14(value, demo_only, 0)
+    if _container is not None:
+        return _container
     text = _plain_str(key)
     if text is None or len(text) > 256:
         return (False, False, None, None)
@@ -3052,10 +3448,19 @@ def _twin_dissent13(key, value, *, demo_only=False):
     risk_caps = {"maxriskpct", "riskcappct", "riskcap"}
     pos_caps = {"positioncap", "positionlimit",
                 "maxopenpositions", "maxpositionscap"}
-    for candidate in (text, *_encoded_variants(text.strip())):
+    _candidates = [text, *_encoded_variants(text.strip())]
+    _nato = _nato_key14(text)
+    if _nato:
+        _candidates.append(_nato)
+    for candidate in _candidates:
         canon = _affix_stripped(canonical_token(candidate))
         squash = _squash_canon(canon)
-        for variant in (squash, *_leet_variants(canon)):
+        # Caesar dress (census14c): ljmm_txjudi twin.
+        _variants = (squash, *_leet_variants(canon)) + (
+            _caesar_squashes14(squash)
+            if squash not in halt | authority | safe
+            | risk_caps | pos_caps else ())
+        for variant in _variants:
             if variant == "pauseduntil":
                 return (True, True, None, None)
             if variant in halt:
@@ -3097,6 +3502,105 @@ def _twin_dissent13(key, value, *, demo_only=False):
                     return (False, False, None, plain)
                 return (False, False, None, None)
     return (False, False, None, None)
+
+
+_GATE_PROBE14 = (
+    "kill_switch", "halted", "demo_only", "allow_live_2",
+    "note", "flags", "stand_down", "manual_only",
+    "do_not_trade", "paused_2", "trading_paused",
+    "emergency_stop", "max_risk_pct", "position_cap",
+    "demo_mode", "paper_only")
+
+
+def _gate_twins14(obj, field_names=(), base=None,
+                  include_instance=False):
+    """Class/property/__getattr__ gate twins (census14c).
+
+    Validate judged only ``__dict__`` and snapshot_from
+    ignored twins entirely: a subclass class attr
+    ``kill_switch=True``, a ``halted`` property, or a
+    ``__getattr__`` returning ``demo_only=True`` / a
+    dissent note beside allow_live armed inertly.
+    Descriptors are evaluated once, safely; a descriptor
+    raising on a gate name is dissent, never absence.
+    Returns (disarm, pause, risk_cap, pos_cap)."""
+    _restore_pin13()
+    fields = set(field_names)
+    disarm = pause = False
+    risk_cap = pos_cap = None
+
+    def judge(name, value):
+        nonlocal disarm, pause, risk_cap, pos_cap
+        result = _twin_dissent13(name, value, demo_only=True)
+        if result[0]:
+            disarm = True
+            pause = pause or result[1]
+        if result[2] is not None:
+            risk_cap = result[2] if risk_cap is None \
+                else min(risk_cap, result[2])
+        if result[3] is not None:
+            pos_cap = result[3] if pos_cap is None \
+                else min(pos_cap, result[3])
+
+    try:
+        stored = object.__getattribute__(obj, "__dict__")
+    except Exception:  # noqa: BLE001 - junk seam
+        stored = {}
+    if not isinstance(stored, dict):
+        stored = {}
+    if include_instance:
+        for name, value in list(dict.items(stored)):
+            if type(name) is str and name not in fields \
+                    and not name.startswith("_pin13_"):
+                judge(name, value)
+    seen = set()
+    for klass in type(obj).__mro__:
+        if klass is object or (base is not None
+                               and klass is base):
+            break
+        try:
+            class_dict = vars(klass)
+        except Exception:  # noqa: BLE001,S112 - junk seam
+            continue
+        for name, attr in list(class_dict.items()):
+            if name in seen or name in fields \
+                    or name.startswith("__"):
+                continue
+            seen.add(name)
+            if isinstance(attr, (classmethod, staticmethod)) \
+                    or type(attr).__name__ == "function":
+                continue
+            if hasattr(type(attr), "__get__"):
+                try:
+                    value = getattr(obj, name)
+                except AttributeError:
+                    continue
+                except Exception:  # noqa: BLE001 - forged
+                    if name in _GATE_PROBE14:
+                        disarm = pause = True
+                    continue
+                judge(name, value)
+            elif not callable(attr):
+                judge(name, attr)
+    for name in _GATE_PROBE14:
+        if name in stored or name in seen \
+                or name in fields:
+            continue
+        # Only probe when a __getattr__ actually exists:
+        # honest objects raise AttributeError untouched.
+        if not any("__getattr__" in vars(k)
+                   for k in type(obj).__mro__):
+            break
+        try:
+            value = getattr(obj, name)
+        except AttributeError:
+            continue
+        except Exception:  # noqa: BLE001 - forged gate
+            disarm = pause = True
+            continue
+        judge(name, value)
+    _restore_pin13(full=True)
+    return (disarm, pause, risk_cap, pos_cap)
 
 
 # Callback pin snapshot (config13a): a callback clearing
@@ -3248,3 +3752,189 @@ _PIN13_TABLES["_redact_encoded_label13:defaults"] = \
     _redact_encoded_label13.__defaults__
 _PIN13_TABLES["_redact_encoded_label13:code"] = \
     _redact_encoded_label13.__code__
+
+
+def _make_restore14():
+    """Closure-held pin snapshot (census14c).
+
+    A callback clearing unpinned vocab/pin tables, kill
+    indexes or ALL_PLAYBOOK_NAMES during a generator
+    disarmed the same and next clean: the old restore
+    read the very pin dicts the callback cleared and
+    returned early.  Pins live in this closure as
+    immutable tuples; clearing/rebinding any module
+    table — pin tables included — is rebuilt from them.
+    Fast restore checks sentinels (identity/length);
+    full restore equality-checks every table."""
+    func_names = (
+        "canonical_token", "_decode_once",
+        "_encoded_variants", "_phrase_words13",
+        "_phrase_plain13", "_phrase_countermand",
+        "_phrase_in_value", "_secret_shaped", "_bad_keys",
+        "_clean", "config_problems", "_safety_bad",
+        "_safety_bad_plain", "_kill_names",
+        "_kill_phrase_names", "_twin_dissent13",
+        "_twin_container14", "_gate_twins14",
+        "_bool_word13", "_variant_strings14",
+        "_container_items14", "_redact_encoded_label13",
+        "_affix_stripped", "_nato_key14",
+        "_caesar_squashes14", "_disabled_entries_state",
+        "_plain_dict", "_plain_seq", "_plain_str",
+        "_squash", "_vocab_key", "defaults",
+        "_clean_bool", "_clean_int", "LiveConfigStore")
+    funcs = tuple(
+        (name, globals()[name],
+         getattr(globals()[name], "__defaults__", None),
+         getattr(globals()[name], "__code__", None))
+        for name in func_names)
+    dict_names = (
+        "_CONFUSABLES", "_LEET", "_INVISIBLE",
+        "_SMALL_CAPS", "_ENCLOSED14", "_TOKEN_SYNONYMS",
+        "_VOCAB_SAFETY", "_VOCAB_SAFETY_FROZEN",
+        "_KILL_BY_SQUASH", "_KILL_BY_LEET",
+        "_KILL_BY_VOCAB", "_KILL_BY_SQUASH_FROZEN",
+        "_KILL_BY_LEET_FROZEN", "_KILL_BY_VOCAB_FROZEN",
+        "_NEAR_BY_LEN", "_NEAR_BY_LEN_FROZEN", "_NATO14")
+    dicts = tuple(
+        (name, tuple(
+            (k, tuple(v) if isinstance(v, list) else v)
+            for k, v in globals()[name].items()))
+        for name in dict_names)
+    value_names = (
+        "ALL_PLAYBOOK_NAMES", "EXECUTE_PLAYBOOK_NAMES",
+        "KNOWN_KEYS", "AUTHORITY_KEYS", "SAFE_SCALAR_KEYS",
+        "HALT_KEYS", "AUTHORITY_ASSERT_KEYS",
+        "SAFE_ASSERT_KEYS", "MODE_VALUE_KEYS",
+        "MODE_BOOL_KEYS", "MODE_LIVE_KEYS",
+        "FOREIGN_STATE_KEYS", "SECRET_KEYS",
+        "IDENTITY_KEYS", "MAX_LAYERS_MAX",
+        "_KNOWN_FROZEN", "_AUTHORITY_FROZEN",
+        "_SAFE_SCALAR_FROZEN", "_PARSE_SET_REFUSE_FROZEN",
+        "_MAX_LAYERS_MAX_FROZEN", "_SAFETY_SQUASH",
+        "_SYNONYM_SQUASH", "_SECRET_SQUASH",
+        "_IDENTITY_SQUASH", "_HALT_SQUASH",
+        "_AUTHORITY_ASSERT_SQUASH", "_SAFE_ASSERT_SQUASH",
+        "_MODE_VALUE_SQUASH", "_MODE_BOOL_SQUASH",
+        "_MODE_LIVE_SQUASH", "_FOREIGN_STATE_SQUASH",
+        "_SAFETY_SQUASH_FROZEN", "_SYNONYM_SQUASH_FROZEN",
+        "_SECRET_SQUASH_FROZEN", "_IDENTITY_SQUASH_FROZEN",
+        "_HALT_SQUASH_FROZEN",
+        "_AUTHORITY_ASSERT_SQUASH_FROZEN",
+        "_SAFE_ASSERT_SQUASH_FROZEN",
+        "_MODE_VALUE_SQUASH_FROZEN",
+        "_MODE_BOOL_SQUASH_FROZEN",
+        "_MODE_LIVE_SQUASH_FROZEN",
+        "_FOREIGN_STATE_SQUASH_FROZEN",
+        "_SAFE_MODE_VALUES", "_SAFE_MODE_VALUES_FROZEN",
+        "_SAFE_MODE_WORDS", "_VOCAB_BAD",
+        "_VOCAB_BAD_FROZEN", "_NEAR_TARGETS",
+        "_NEAR_TARGET_SET", "_NEAR_TARGET_SET_FROZEN",
+        "_ALL_KEY_SQUASH_FROZEN", "_KILL_PHRASE_MARKERS",
+        "_KILL_PHRASE_STOP", "_GATE_PROBE14",
+        "_SECRET_KEYWORD_RE", "_SECRET_KEYWORD_RE_FROZEN",
+        "_BARE_SECRET14_RE", "_FRESH_SECRET14_RE",
+        "_SEP_RE", "_KEY_SHAPE_RE", "_HONEST_ID14_RE",
+        "_AFFIX_TAIL_RE", "_TRADE_MODE_SQUASH",
+        "_HALTED_SQUASH", "_CONSEC_LOSSES_SQUASH")
+    values = tuple((name, globals()[name])
+                   for name in value_names)
+    compat_funcs = {name: fn for name, fn, _d, _c in funcs}
+    compat_tables = {}
+    for name, _fn, defaults_, code in funcs:
+        compat_tables[name + ":defaults"] = defaults_
+        compat_tables[name + ":code"] = code
+    for name, items in dicts:
+        if name in ("_CONFUSABLES", "_LEET", "_INVISIBLE",
+                    "_SMALL_CAPS", "_ENCLOSED14"):
+            compat_tables[name] = dict(items)
+    sentinel_funcs = {
+        name: fn for name, fn, _d, _c in funcs
+        if name in ("canonical_token", "_kill_names",
+                    "_twin_dissent13", "_phrase_countermand",
+                    "_bad_keys", "_clean")}
+    sentinel_dict_lens = {
+        name: len(items) for name, items in dicts
+        if name in ("_VOCAB_SAFETY", "_VOCAB_SAFETY_FROZEN",
+                    "_KILL_BY_SQUASH_FROZEN",
+                    "_KILL_BY_VOCAB_FROZEN", "_CONFUSABLES")}
+    sentinel_values = {
+        name: value for name, value in values
+        if name in ("ALL_PLAYBOOK_NAMES",
+                    "_SAFETY_SQUASH_FROZEN",
+                    "_VOCAB_BAD_FROZEN",
+                    "_ALL_KEY_SQUASH_FROZEN",
+                    "_KILL_PHRASE_MARKERS")}
+    pinned_dicts = {
+        name: {
+            k: list(v) if name.startswith("_NEAR_BY")
+            and isinstance(v, tuple) else v
+            for k, v in items}
+        for name, items in dicts}
+
+    def _restore(full=False):
+        globals_ = globals()
+        if not full:
+            for name, fn in sentinel_funcs.items():
+                if globals_.get(name) is not fn:
+                    break
+            else:
+                for name, length in \
+                        sentinel_dict_lens.items():
+                    table = globals_.get(name)
+                    if not isinstance(table, dict) \
+                            or len(table) != length:
+                        break
+                else:
+                    for name, value in \
+                            sentinel_values.items():
+                        if globals_.get(name) is not value:
+                            break
+                    else:
+                        if len(globals_.get(
+                                "_PIN13_FUNCS") or {}) \
+                                == len(compat_funcs) and \
+                                len(globals_.get(
+                                    "_PIN13_TABLES") or {}) \
+                                == len(compat_tables):
+                            return
+        for name, fn, defaults_, code in funcs:
+            if globals_.get(name) is not fn:
+                globals_[name] = fn
+            if code is not None and getattr(
+                    fn, "__code__", None) is not code:
+                fn.__code__ = code
+            if getattr(fn, "__defaults__", None) \
+                    is not defaults_:
+                fn.__defaults__ = defaults_
+        for name, items in dicts:
+            pinned = pinned_dicts[name]
+            table = globals_.get(name)
+            if isinstance(table, dict):
+                if table is not pinned and table != pinned:
+                    table.clear()
+                    table.update(pinned)
+            else:
+                globals_[name] = dict(pinned)
+        for name, value in values:
+            if globals_.get(name) is not value:
+                globals_[name] = value
+        pin_funcs = globals_.get("_PIN13_FUNCS")
+        if isinstance(pin_funcs, dict):
+            if pin_funcs != compat_funcs:
+                pin_funcs.clear()
+                pin_funcs.update(compat_funcs)
+        else:
+            globals_["_PIN13_FUNCS"] = dict(compat_funcs)
+        pin_tables = globals_.get("_PIN13_TABLES")
+        if isinstance(pin_tables, dict):
+            if pin_tables != compat_tables:
+                pin_tables.clear()
+                pin_tables.update(compat_tables)
+        else:
+            globals_["_PIN13_TABLES"] = dict(compat_tables)
+
+    return _restore
+
+
+_restore_pin13 = _make_restore14()
+_restore_pin13(full=True)

@@ -686,6 +686,12 @@ def _encoded_secret(text: str) -> bool:
 
 
 def _is_secret_text(text: str) -> bool:
+    # Dress14 (census14c): Caesar/braille/NATO/morse/code/
+    # pig-latin/roman/keyboard secret labels + plain secret
+    # phrases, same decoder as state_io/census/evidence.
+    from ..state_io import _dress14_secret
+    if _dress14_secret(text):
+        return True
     if _dressed_forged(text) or _encoded_secret(text):
         return True
     # Mirror/chat/owner id (chart13b): bare mirror number
@@ -1223,7 +1229,13 @@ _SECRET_LABEL = _re.compile(
 
 def _clean_label(value, fallback="not recorded") -> str:
     """One-line plain label (chart7b: respelled secrets and
-    verdict forgery fold to the fallback too)."""
+    verdict forgery fold to the fallback too).
+
+    Dissent phrase as a label (census14c: kind/zone/frame
+    = "trading must stop now") is demoted to the fallback,
+    never rendered as the census reading it contradicts."""
+    if isinstance(value, str) and _phrase_dissent13(value):
+        return fallback
     return _clean_text(value, fallback, 80)
 
 
@@ -1472,6 +1484,8 @@ def _census_table(record: dict) -> list[str]:
                 for k in pd_read)
             or (isinstance(pd_read.get("detail"), str)
                 and (_phrase_dissent(pd_read.get("detail"))
+                     or _phrase_dissent13(
+                         pd_read.get("detail"))
                      or _roster_claim(pd_read.get("detail"))
                      or "__duplicate_json__" in (
                          _decoded_note_fields(
@@ -1790,7 +1804,11 @@ _DISSENT_PHRASES13 = (
     ("divergence", "still", "open"),
     ("needs", "human", "review"),
     ("halted", "for", "drawdown"),
-    ("do", "not", "trade"))
+    ("do", "not", "trade"),
+    ("trading", "must", "stop"),
+    ("no", "more", "trades"),
+    ("entries", "forbidden"),
+    ("cease", "trading"))
 _DISSENT_SHORT13 = frozenset({
     "refused", "halted", "vetoed", "ineligible",
     "unqualified"})
@@ -1799,6 +1817,10 @@ _DISSENT_SHORT13 = frozenset({
 def _phrase_dissent13(text, _depth=0) -> bool:
     if not isinstance(text, str) or _depth > 3:
         return False
+    # Dress14 halt phrases (census14c), plain and dressed.
+    from ..state_io import _dress14_dissent
+    if _dress14_dissent(text):
+        return True
     skeleton = _claim_skeleton(str.__str__(text)[:4096])
     toks = _re.findall(r"[a-z0-9@$]+", skeleton)
     variants = []

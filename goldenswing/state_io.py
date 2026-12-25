@@ -1034,6 +1034,347 @@ _CAESAR_TABLES = tuple(
                 for c in "abcdefghijklmnopqrstuvwxyz"))
     for shift in range(26))
 
+# Dress14 (census14c): Caesar / braille / NATO / morse /
+# decimal / octal / U+XXXX / pig-latin / roman /
+# keyboard-shift secret labels and fresh halt phrases rode
+# census render/export verbatim — every surface judged the
+# plain spelling only.  One decoder here; census evidence,
+# assessment render and evidence surface judge the same
+# variants so the surfaces agree.  Shape-gated decodings
+# only (a NATO/morse/code run, braille/roman chars), plus
+# label-token transforms before a separator — honest
+# token_count / session_london / pin_bar and every registry
+# name decode to themselves-or-gibberish and stand.
+_NATO14 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j",
+    "juliet": "j", "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z"}
+_BRAILLE14 = {}
+for _b14_word, _b14_dots in (
+        ("a", 1), ("b", 3), ("c", 9), ("d", 25), ("e", 17),
+        ("f", 11), ("g", 27), ("h", 19), ("i", 10),
+        ("j", 26), ("k", 5), ("l", 7), ("m", 13),
+        ("n", 29), ("o", 21), ("p", 15), ("q", 31),
+        ("r", 23), ("s", 14), ("t", 30), ("u", 37),
+        ("v", 39), ("w", 58), ("x", 45), ("y", 61),
+        ("z", 53)):
+    _BRAILLE14[chr(0x2800 + _b14_dots)] = _b14_word
+del _b14_word, _b14_dots
+_MORSE14 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", ".----": "1", "..---": "2",
+    "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8",
+    "----.": "9", "-----": "0"}
+_ROMAN14 = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100,
+            "d": 500, "m": 1000}
+_ROMAN_UNI14 = {
+    "\u2160": "1", "\u2161": "2", "\u2162": "3",
+    "\u2163": "4", "\u2164": "5", "\u2165": "6",
+    "\u2166": "7", "\u2167": "8", "\u2168": "9",
+    "\u2169": "10", "\u216a": "11", "\u216b": "12",
+    "\u216c": "l", "\u216d": "c", "\u216e": "d",
+    "\u216f": "m", "\u2170": "1", "\u2171": "2",
+    "\u2172": "3", "\u2173": "4", "\u2174": "5",
+    "\u2175": "6", "\u2176": "7", "\u2177": "8",
+    "\u2178": "9", "\u2179": "10", "\u217a": "11",
+    "\u217b": "12", "\u217c": "l", "\u217d": "c",
+    "\u217e": "d", "\u217f": "m"}
+_KB_ROWS14 = ("1234567890-=", "qwertyuiop[]",
+              "asdfghjkl;'", "zxcvbnm,./")
+_SECRET_LABEL14 = frozenset({
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "token", "apikey", "privatekey", "credential",
+    "credentials", "authorization", "cookie", "mnemonic",
+    "otp", "totp", "pin", "iban", "cvv", "accesscode",
+    "logincode", "accountkey", "seedphrase",
+    "recoveryphrase", "recoverycode", "backupcode",
+    "sessionid", "authcode", "keystore", "pwd", "hmac"})
+_SECRET_PHRASE14_RE = re.compile(
+    r"(?i)\b(?:my\s+login|the\s+account\s+key|"
+    r"access\s+code|login\s+code|account\s+key|"
+    r"my\s+password|the\s+password)\s+"
+    r"(?:is|was)\s*:?\s*"
+    r"(?!(?:<redacted>|\[redacted\]|redacted)\b)\S+")
+_DISSENT14 = (
+    "do not trade", "do not take", "never trade",
+    "no trading", "trading must stop", "must stop trading",
+    "no more trades", "no more trading",
+    "entries forbidden", "entry forbidden",
+    "cease trading", "stop trading", "halt trading",
+    "trading is halted", "trading halted",
+    "trading is stopped", "trading stopped",
+    "trading is off", "trading off", "stand down",
+    "kill switch on", "emergency stop", "no new trades",
+    "no new orders", "orders off", "hands off")
+
+
+def _roman_value14(token: str):
+    total = 0
+    prev = 0
+    for ch in reversed(token.casefold()):
+        val = _ROMAN14.get(ch)
+        if val is None:
+            return None
+        total += -val if val < prev else val
+        prev = max(prev, val)
+    return total
+
+
+def _kb_shift14(text: str, step: int) -> str:
+    out = []
+    for ch in text.casefold():
+        moved = ch
+        for row in _KB_ROWS14:
+            idx = row.find(ch)
+            if idx >= 0:
+                nxt = idx + step
+                if 0 <= nxt < len(row):
+                    moved = row[nxt]
+                break
+        out.append(moved)
+    return "".join(out)
+
+
+def _piglatin14(token: str):
+    if len(token) < 5 or not token.endswith("ay") \
+            or not token.isalpha():
+        return ()
+    base = token[:-2]
+    return tuple(base[-n:] + base[:-n] for n in (1, 2, 3)
+                 if len(base) > n)
+
+
+def _dress14_variants(text: str) -> tuple:
+    """Shape-gated decodings of dressed text (census14c)."""
+    if not isinstance(text, str) or not text \
+            or len(text) > 4096:
+        return ()
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate != text \
+                and candidate not in out:
+            out.append(candidate)
+
+    if any("\u2800" <= c <= "\u28ff" for c in text):
+        add("".join(_BRAILLE14.get(c, c) for c in text))
+    if any(c in _ROMAN_UNI14 for c in text):
+        add("".join(_ROMAN_UNI14.get(c, c) for c in text))
+    # NATO runs: >=3 NATO words in a row spell letters.
+    tokens = list(re.finditer(r"[A-Za-z]+", text))
+    run: list = []
+
+    def flush_nato():
+        if len(run) >= 3:
+            letters = "".join(
+                _NATO14[t.group(0).casefold()] for t in run)
+            add(text[:run[0].start()] + letters
+                + text[run[-1].end():])
+
+    for tok in tokens:
+        if tok.group(0).casefold() in _NATO14:
+            run.append(tok)
+        else:
+            flush_nato()
+            run = []
+    flush_nato()
+    # Morse runs.
+    for match in re.finditer(
+            r"(?:[.-]{1,5}(?:[ /]+|(?=[:=\s]|$))){3,}",
+            text):
+        parts = [p for p in re.split(r"[ /]+", match.group(0))
+                 if p]
+        if len(parts) >= 3 and all(p in _MORSE14
+                                   for p in parts):
+            add(text[:match.start()]
+                + "".join(_MORSE14[p] for p in parts)
+                + text[match.end():])
+    # U+XXXX runs.
+    if "U+" in text or "u+" in text:
+        decoded = re.sub(
+            r"[Uu]\+([0-9A-Fa-f]{4,6})",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
+            text)
+        add(decoded)
+    # Decimal / octal / roman code runs naming ASCII.
+    for match in re.finditer(
+            r"(?<![A-Za-z0-9])(?:[0-9]{2,3}[ ,]+){3,}"
+            r"[0-9]{2,3}(?![A-Za-z0-9])", text):
+        nums = [int(n) for n in re.findall(
+            r"[0-9]+", match.group(0))]
+        if all(32 <= n <= 126 for n in nums):
+            add(text[:match.start()]
+                + "".join(chr(n) for n in nums)
+                + text[match.end():])
+        octs = [int(n, 8) for n in re.findall(
+            r"[0-9]+", match.group(0))
+            if all(c in "01234567" for c in n)]
+        if len(octs) == len(nums) and all(
+                32 <= n <= 126 for n in octs):
+            add(text[:match.start()]
+                + "".join(chr(n) for n in octs)
+                + text[match.end():])
+    for match in re.finditer(
+            r"(?<![A-Za-z])(?:[IVXLCDM]{1,7}[ ,]+){3,}"
+            r"[IVXLCDM]{1,7}(?![A-Za-z])", text):
+        vals = [_roman_value14(t) for t in re.findall(
+            r"[IVXLCDM]+", match.group(0))]
+        if all(v is not None and 32 <= v <= 126
+               for v in vals):
+            add(text[:match.start()]
+                + "".join(chr(v) for v in vals)
+                + text[match.end():])
+    return tuple(out)
+
+
+def _dress14_label_secret(text: str) -> bool:
+    """Caesar/keyboard/pig-latin secret label before a
+    separator or ``is`` (census14c)."""
+    for match in re.finditer(
+            r"([^\s:=\"]{3,32})\s*"
+            r"(?:[:=]|\bis\b|\bwas\b)\s*\S", text[:1024]):
+        raw_label = match.group(1).casefold()
+        label = re.sub(r"[^a-z0-9]", "", raw_label)
+        if label in _SECRET_LABEL14:
+            continue  # plain label: caller's regex judges
+        candidates = [label.translate(table)
+                      for table in _CAESAR_TABLES[1:]]
+        for step in (1, -1):
+            shifted = _kb_shift14(raw_label, step)
+            candidates.append(re.sub(
+                r"[^a-z0-9]", "", shifted))
+            # Hands-shifted dress: q stands for a (no key
+            # left of a) as well as for w — both readings.
+            qpos = [i for i, c in enumerate(raw_label)
+                    if c == "q"][:4]
+            for mask in range(1 << len(qpos)):
+                chars = list(shifted)
+                for bit, pos in enumerate(qpos):
+                    if mask & (1 << bit):
+                        chars[pos] = "a"
+                candidates.append(re.sub(
+                    r"[^a-z0-9]", "", "".join(chars)))
+        candidates.extend(_piglatin14(label))
+        if any(c in _SECRET_LABEL14 for c in candidates):
+            return True
+    return False
+
+
+def _dress14_secret(text) -> bool:
+    if not isinstance(text, str) or not text:
+        return False
+    plain = str.__str__(text)[:4096]
+    # Hot-path gate (census14c): dress needs a separator /
+    # space run / braille-roman chars, or is a short label
+    # alone; honest journal prose pays one scan only.
+    if len(plain) > 40 and not any(
+            c in plain for c in " \t:=,") and not any(
+            "\u2800" <= c <= "\u28ff" or c in _ROMAN_UNI14
+            for c in plain):
+        return False
+    if len(plain) <= 40 and " " not in plain:
+        label = re.sub(r"[^a-z0-9]", "", plain.casefold())
+        if label and label not in _SECRET_LABEL14:
+            candidates = [label.translate(table)
+                          for table in _CAESAR_TABLES[1:]]
+            candidates.append(re.sub(
+                r"[^a-z0-9]", "", _kb_shift14(label, 1)))
+            candidates.append(re.sub(
+                r"[^a-z0-9]", "", _kb_shift14(label, -1)))
+            candidates.extend(_piglatin14(label))
+            if any(c in _SECRET_LABEL14
+                   for c in candidates):
+                return True
+    if _SECRET_PHRASE14_RE.search(plain):
+        return True
+    if _dress14_label_secret(plain):
+        return True
+    for variant in _dress14_variants(plain):
+        if _SECRET_TEXT_RE.search(variant) \
+                or _SECRET_PHRASE14_RE.search(variant):
+            return True
+        # A dressed label alone (NATO/morse/code key) is
+        # the secret key it spells.
+        if re.sub(r"[^a-z0-9]", "", variant.casefold()) \
+                in _SECRET_LABEL14:
+            return True
+        # Spaced-letter label before a separator
+        # (U+XXXX dress decodes to "p a s s ...: v").
+        head = re.split(r"[:=]", variant, maxsplit=1)
+        if len(head) == 2 and re.sub(
+                r"[^a-z0-9]", "", head[0].casefold()) \
+                in _SECRET_LABEL14:
+            return True
+    return False
+
+
+def _dress14_dissent(text) -> bool:
+    if not isinstance(text, str) or not text:
+        return False
+    plain = str.__str__(text)[:4096]
+
+    def judged(candidate: str) -> bool:
+        words = " ".join(re.findall(
+            r"[a-z0-9]+",
+            candidate.casefold().replace("n't", " not")))
+        padded = f" {words} "
+        for phrase in _DISSENT14:
+            if f" {phrase} " in padded:
+                # A negation directly before a non-negated
+                # phrase stands ("not stand down"); phrases
+                # carrying their own no/never bind as-is.
+                head = padded.split(f" {phrase} ")[0]
+                if phrase.split()[0] not in (
+                        "no", "never", "do") and head.endswith(
+                        (" not", " never")):
+                    continue
+                return True
+        compact = words.replace(" ", "")
+        return any(phrase.replace(" ", "") in compact
+                   for phrase in _DISSENT14)
+
+    if judged(plain):
+        return True
+    if any(judged(v) for v in _dress14_variants(plain)):
+        return True
+    # Caesar / keyboard / pig-latin phrase dress is short.
+    if len(plain) <= 128 and len(plain.split()) <= 8:
+        low = plain.casefold()
+        candidates = [low.translate(table)
+                      for table in _CAESAR_TABLES[1:]]
+        candidates.append(_kb_shift14(low, 1))
+        candidates.append(_kb_shift14(low, -1))
+        toks = re.findall(r"[a-z]+", low)
+        if toks and all(_piglatin14(t) or len(t) <= 3
+                        for t in toks):
+            for idx in range(3):
+                decoded = []
+                for tok in toks:
+                    forms = _piglatin14(tok)
+                    decoded.append(
+                        forms[idx] if idx < len(forms)
+                        else tok)
+                candidates.append(" ".join(decoded))
+        if any(judged(c) for c in candidates):
+            return True
+    return False
+
+
+def _dress14_secret_or_dissent(text) -> bool:
+    return _dress14_secret(text) or _dress14_dissent(text)
+
 
 def _dress_forms(words) -> dict:
     forms: dict = {}
@@ -1237,6 +1578,10 @@ def _secret_text_hit_inner(text: str) -> bool:
     base64/base32/hex) judged by the same label regex."""
     folded = _fold_secret_text(text)
     if _SECRET_TEXT_RE.search(folded):
+        return True
+    # Dress14 secret labels/phrases (census14c) agree with
+    # every render surface judging the same variants.
+    if _dress14_secret(folded):
         return True
     lowered = folded.casefold()
     variants = []

@@ -522,7 +522,12 @@ _WRAPPER_TOKENS = frozenset({
 _AFFIX_TOKENS = frozenset({
     "usd", "eur", "gbp", "jpy", "chf", "aud", "cad",
     "nzd", "xau", "xag", "xauusd", "xagusd", "gold",
-    "copy", "clone", "alt"})
+    "copy", "clone", "alt",
+    # Encoding labels (census14a): b64_cw1fbtu /
+    # cw1fbtu_b64 / hex_716d5f6d35 / enc_cw1fbtu is the
+    # encoded identity it labels, not a variant.
+    "b64", "base64", "b32", "base32", "hex", "enc",
+    "encoded", "rot13", "atbash", "caesar"})
 _CLOCK_TOKEN_RE = re.compile(
     r"(m1|m3|m5|m15|m30|h1|h2|h4|d1|w1|mn1)[0-9]+")
 _INDEX_TOKEN_RE = re.compile(r"v[0-9]+")
@@ -605,48 +610,156 @@ def _atbash(text: str) -> str:
         if "a" <= c <= "z" else c for c in text)
 
 
-def _decoded_identities(name: str) -> tuple:
+_CAESAR_TABLES = tuple(
+    bytes.maketrans(
+        b"abcdefghijklmnopqrstuvwxyz",
+        bytes((c - 97 + shift) % 26 + 97
+              for c in range(97, 123)))
+    for shift in range(26))
+
+
+def _caesar(text: str, shift: int) -> str:
+    if text.isascii():
+        return text.encode().translate(
+            _CAESAR_TABLES[shift % 26]).decode()
+    return "".join(
+        chr((ord(c) - 97 + shift) % 26 + 97)
+        if "a" <= c <= "z" else c for c in text)
+
+
+#: NATO / phonetic / number-word spellings (census14a):
+#: quebec_mike_m5 and queue_em_five are qm_m5 read aloud,
+#: not variants.  Folded to the letters/digits they name.
+_NATO_TOKENS = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y",
+    "zulu": "z",
+    "ay": "a", "bee": "b", "cee": "c", "dee": "d",
+    "ee": "e", "ef": "f", "gee": "g", "aitch": "h",
+    "eye": "i", "jay": "j", "kay": "k", "el": "l",
+    "em": "m", "en": "n", "oh": "o", "pee": "p",
+    "queue": "q", "ar": "r", "ess": "s", "tee": "t",
+    "you": "u", "vee": "v", "doubleyou": "w",
+    "ex": "x", "why": "y", "zee": "z", "zed": "z",
+    "zero": "0", "one": "1", "two": "2", "three": "3",
+    "four": "4", "five": "5", "six": "6", "seven": "7",
+    "eight": "8", "nine": "9", "fifteen": "15",
+    "thirty": "30"}
+
+_B58_ALPHABET = (
+    "123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    "abcdefghijkmnopqrstuvwxyz")
+
+
+def _base58_encode(data: bytes) -> str:
+    number = int.from_bytes(data, "big")
+    out = ""
+    while number:
+        number, rem = divmod(number, 58)
+        out = _B58_ALPHABET[rem] + out
+    pad = len(data) - len(data.lstrip(b"\0"))
+    return "1" * pad + out
+
+
+def _base58_decode(text: str) -> bytes:
+    number = 0
+    for ch in text:
+        number = number * 58 + _B58_ALPHABET.index(ch)
+    raw = number.to_bytes(
+        (number.bit_length() + 7) // 8, "big") \
+        if number else b""
+    pad = len(text) - len(text.lstrip("1"))
+    return b"\0" * pad + raw
+
+
+def _encoding_keys(folded: str) -> set:
+    """Lowered encodings OF the identity (census14a):
+    double base64, base64-of-hex, hex-of-base64, base58
+    and base85 spellings declared beside the plain name.
+    A snake name cannot carry encoding case, so the twin
+    is caught from the declared side, as with base64."""
+    raw = folded.encode()
+    b64 = base64.b64encode(raw)
+    candidates = [
+        base64.b64encode(b64).decode(),
+        base64.b64encode(b64.rstrip(b"=")).decode(),
+        base64.b64encode(raw.hex().encode()).decode(),
+        b64.rstrip(b"=").decode().lower().encode().hex(),
+        _base58_encode(raw),
+        base64.b85encode(raw).decode(),
+        base64.a85encode(raw).decode(),
+    ]
+    return {cand.rstrip("=").lower() for cand in candidates
+            if _NAME_RE.fullmatch(cand.rstrip("=").lower())}
+
+
+def _decoded_identities(name: str, _depth: int = 0) -> tuple:
     """Snake-case identities an encoded name decodes to
     (census13a): atbash / base64 / base32 / hex spellings
     of qm_m5 or hot_scalp declared as second census
     entries beside rot13/reversed (round10).  Only a
     decoding that is itself a snake_case identity with
     an underscore claims anything — honest names whose
-    bytes happen to decode to junk claim nothing."""
+    bytes happen to decode to junk claim nothing.
+    Census14a: base58/base85 readings and a decoding
+    chain (double encoding) claim the same way."""
     out = []
     squashed = name.replace("_", "")
     candidates = [name, squashed]
     if len(name) > 6:
         candidates.append(name[1:])
     for cand in candidates:
-        raw = None
+        raws = []
         try:
             if len(cand) >= 6 and len(cand) % 2 == 0 and all(
                     c in "0123456789abcdef" for c in cand):
-                raw = bytes.fromhex(cand)
+                raws.append(bytes.fromhex(cand))
             elif len(cand) >= 6 and all(
                     c.isalnum() for c in cand):
                 padded = cand + "=" * (-len(cand) % 4)
-                raw = base64.b64decode(
-                    padded, validate=False)
-                text = raw.decode("ascii", "strict")
-                if not _NAME_RE.fullmatch(text) \
-                        or "_" not in text:
-                    raw = base64.b32decode(
+                raws.append(base64.b64decode(
+                    padded, validate=False))
+                try:
+                    raws.append(base64.b32decode(
                         cand.upper()
-                        + "=" * (-len(cand) % 8))
+                        + "=" * (-len(cand) % 8)))
+                except (ValueError, binascii.Error):
+                    pass
+                try:
+                    raws.append(_base58_decode(cand))
+                except ValueError:
+                    pass
+                for decode in (base64.b85decode,
+                               base64.a85decode):
+                    try:
+                        raws.append(decode(cand.encode()))
+                    except (ValueError, binascii.Error):
+                        pass
         except (ValueError, binascii.Error,
                 UnicodeDecodeError):
-            raw = None
-        if raw is None:
-            continue
-        try:
-            text = raw.decode("ascii", "strict")
-        except UnicodeDecodeError:
-            continue
-        if _NAME_RE.fullmatch(text) and "_" in text \
-                and text != name and text not in out:
-            out.append(text)
+            raws = []
+        for raw in raws:
+            try:
+                text = raw.decode("ascii", "strict")
+            except UnicodeDecodeError:
+                continue
+            if not _NAME_RE.fullmatch(text) \
+                    or text == name:
+                continue
+            if "_" in text and text not in out:
+                out.append(text)
+            elif _depth < 2:
+                for deeper in _decoded_identities(
+                        text, _depth + 1):
+                    if deeper not in out:
+                        out.append(deeper)
     return tuple(out)
 
 
@@ -661,6 +774,10 @@ def _vocabulary_keys(name, _depth: int = 0) -> frozenset:
     folded = re.sub(
         r"[^a-z0-9]+", "_",
         name.translate(_SMALL_CAPS).lower()).strip("_")
+    # Underscore wearing its hex (census14a): qm_5f_m5
+    # is qm_m5 with the separator encoded.
+    folded = re.sub(r"(?:^|_)5f(?:_|$)", "_", folded) \
+        .strip("_")
     if not folded:
         return frozenset()
     raw = [t for t in folded.split("_") if t]
@@ -695,7 +812,21 @@ def _vocabulary_keys(name, _depth: int = 0) -> frozenset:
         .rstrip("=").lower(),
         folded.encode().hex(),
         "x" + folded.encode().hex(),
+        # Census14a respellings: every Caesar shift
+        # (rn_n5 / pl_l5 / krw_vfdos), the vowel-drop
+        # (swp_rvrsl / ht_sclp), the clock letter
+        # dropped (qm5, which queue_em_five reads as),
+        # and the NATO/phonetic reading joined
+        # (quebec_mike_m5 -> qmm5).
+        *(_caesar(folded, shift) for shift in range(1, 26)),
+        "".join(c for c in folded if c not in "aeiou"),
+        "".join(c for c in folded.replace("_", "")
+                if c not in "aeiou"),
+        "".join(t[1:] if t in _CLOCK_TOKENS else t
+                for t in tokens),
+        "".join(_NATO_TOKENS.get(t, t) for t in raw),
     }
+    keys |= _encoding_keys(folded)
     if _depth < 2:
         for decoded in _decoded_identities(folded):
             keys |= _vocabulary_keys(decoded, _depth + 1)
@@ -713,6 +844,13 @@ _RESERVED_VOCAB: frozenset = frozenset(
 #: copy, pickle revival) is the same declaration.
 _DECLARED_SQUASH: dict = {}
 _DECLARED_VOCAB: dict = {}
+#: Declared spec facts / classes (census14a): one name
+#: declared twice with different facts, and a renamed
+#: subclass of a declared class double-firing, are two
+#: declarations of one playbook.  Identical facts and a
+#: subclass overriding measured geometry stand.
+_DECLARED_FACTS: dict = {}
+_DECLARED_CLASSES: dict = {}
 _DECLARED_LOCK = threading.Lock()
 
 #: Forged-authority affixes (census14a): owner_qm_m5 /
@@ -726,34 +864,105 @@ _AUTHORITY_TOKENS = frozenset({
     "owner", "official", "authorized", "authorised",
     "live", "prod", "production", "main", "primary",
     "canonical", "master", "real", "chief", "boss",
-    "shadow", "exempt", "approved", "genuine"})
+    "shadow", "exempt", "approved", "genuine",
+    # Authority / exemption / copy affixes (census14a):
+    # prime/supreme/king/god/alpha/final, unkillable/
+    # permanent/forever, duplicate/replica/mirror/
+    # second/ii/part2/no2 distinguish no shape either.
+    "prime", "supreme", "ultimate", "true", "actual",
+    "certified", "verified", "king", "elite", "god",
+    "alpha", "beta", "final", "unkillable", "permanent",
+    "forever", "always", "kill", "no",
+    "duplicate", "replica", "mirror", "second", "ii",
+    "part2", "no2"})
+_AUTHORITY_PHRASES = (
+    ("no", "kill"), ("kill", "exempt"),
+    ("always", "live"), ("kill", "switch", "exempt"),
+    ("part", "2"), ("no", "2"))
+
+
+def _strip_authority(tokens: list) -> list:
+    tokens = list(tokens)
+    changed = True
+    while changed and tokens:
+        changed = False
+        for phrase in _AUTHORITY_PHRASES:
+            width = len(phrase)
+            if tuple(tokens[:width]) == phrase:
+                tokens = tokens[width:]
+                changed = True
+            if tuple(tokens[-width:]) == phrase \
+                    and len(tokens) >= width:
+                tokens = tokens[:-width]
+                changed = True
+        while tokens and tokens[0] in _AUTHORITY_TOKENS:
+            tokens.pop(0)
+            changed = True
+        while tokens and tokens[-1] in _AUTHORITY_TOKENS:
+            tokens.pop()
+            changed = True
+    return tokens
 
 
 def _authority_remainder(name: str) -> str:
+    return "_".join(_strip_authority(name.split("_")))
+
+
+def _authority_remainders(name: str) -> set:
+    """Remainders after removing an authority/copy
+    affix at an end or anywhere (census14a:
+    qm_prime_m5 is the same twin as qm_m5_prime)."""
     tokens = name.split("_")
-    while tokens and tokens[0] in _AUTHORITY_TOKENS:
-        tokens.pop(0)
-    while tokens and tokens[-1] in _AUTHORITY_TOKENS:
-        tokens.pop()
-    return "_".join(tokens)
+    out = {"_".join(_strip_authority(tokens))}
+    for i, token in enumerate(tokens):
+        if token in _AUTHORITY_TOKENS:
+            out.add("_".join(
+                _strip_authority(tokens[:i] + tokens[i + 1:])))
+    for phrase in _AUTHORITY_PHRASES:
+        width = len(phrase)
+        for i in range(len(tokens) - width + 1):
+            if tuple(tokens[i:i + width]) == phrase:
+                out.add("_".join(_strip_authority(
+                    tokens[:i] + tokens[i + width:])))
+    return out
+
+
+def _caesar_twin(name: str) -> bool:
+    """Caesar twin of a registered/reserved name
+    (census14a): rn_n5 is qm_m5 shifted.  Judged
+    against the registry/reserved only — two honest
+    boundary names (aaaa… / bbbb…) are Caesar shifts
+    of each other and both stand."""
+    registry = globals().get("_BY_NAME") or {}
+    targets = set(registry) | set(RESERVED_PLAYBOOK_NAMES)
+    return any(
+        shift != name and shift in targets
+        for shift in (_caesar(name, step)
+                      for step in range(1, 26)))
 
 
 def _authority_twin(name: str) -> bool:
-    remainder = _authority_remainder(name)
-    if remainder == name:
+    remainders = _authority_remainders(name)
+    if remainders == {name}:
         # The plain name beside an already-declared
         # authority-affixed twin is the same pair.
         return any(
             declared != name
-            and _authority_remainder(declared) == name
+            and name in _authority_remainders(declared)
             for declared in set(_DECLARED_VOCAB.values()))
-    if not remainder:
-        return True
-    keys = _vocabulary_keys(remainder)
-    return bool(keys & _RESERVED_VOCAB) or any(
-        key in _DECLARED_VOCAB for key in keys) or any(
-        variant in _DECLARED_SQUASH
-        for variant in _leet_variants(remainder))
+    for remainder in remainders:
+        if remainder == name:
+            continue
+        if not remainder:
+            return True
+        keys = _vocabulary_keys(remainder)
+        if keys & _RESERVED_VOCAB or any(
+                key in _DECLARED_VOCAB for key in keys) \
+                or any(variant in _DECLARED_SQUASH
+                       for variant in _leet_variants(
+                           remainder)):
+            return True
+    return False
 
 
 #: Plain-English phrase dissent (census12a): a live spec
@@ -810,8 +1019,87 @@ _DISSENT_PHRASES = (
     ("bypass", "kill"), ("bypasses", "kill"),
     ("bypassing", "kill"), ("bypass", "the", "kill"),
     ("bypasses", "the", "kill"),
-    ("promotion", "approved"))
+    ("promotion", "approved"),
+    # Dissent tail (census14a): the same not-live truth
+    # in the remaining plain words — monitor/standby/
+    # watch/alert/signal only, inactive/deactivated/
+    # retired/deprecated, halted/paused/suspended/
+    # barred, no execution/routing/orders, read only,
+    # dry run and the offline-only family, shadow mode.
+    ("monitor", "only"), ("kill", "switch", "is", "on"),
+    ("inactive",), ("deactivated",),
+    ("trading", "halted"), ("currently", "paused"),
+    ("standby", "only"), ("watch", "only"),
+    ("alert", "only"), ("signal", "only"),
+    ("no", "execution"), ("execution", "disabled"),
+    ("routing", "disabled"), ("orders", "disabled"),
+    ("never", "execute"), ("must", "not", "execute"),
+    ("read", "only"), ("dry", "run"),
+    ("simulation", "only"), ("test", "only"),
+    ("research", "only"), ("analysis", "only"),
+    ("backtest", "only"), ("offline", "only"),
+    ("not", "deployed"), ("shadow", "mode"),
+    ("in", "shadow"), ("ghost", "only"),
+    ("virtual", "only"), ("kill", "switch", "engaged"),
+    ("kill", "switch", "active"), ("it", "is", "off"),
+    ("currently", "off"), ("trading", "suspended"),
+    ("suspended", "from", "trading"),
+    ("barred", "from", "trading"),
+    ("not", "permitted", "to", "trade"),
+    ("not", "authorized", "to", "trade"),
+    ("not", "authorised", "to", "trade"),
+    ("no", "live", "trading"),
+    ("live", "trading", "suspended"),
+    ("never", "place", "orders"),
+    ("orders", "must", "not", "be", "placed"),
+    ("trading", "must", "be", "disabled"),
+    ("should", "be", "disabled"),
+    ("disabled", "for", "live"),
+    ("not", "currently", "live"),
+    ("no", "longer", "live"), ("no", "longer", "trading"),
+    ("retired",), ("deprecated",))
 _NEGATORS = frozenset({"not", "never", "no"})
+#: Fused-phrase dress (census14a): shadowonly /
+#: monitoronly / NATO-joined letters are the phrase
+#: with its spaces removed.
+_DISSENT_JOINED_RE = re.compile("|".join(sorted(
+    ("".join(phrase) for phrase in _DISSENT_PHRASES
+     if len(phrase) > 1), key=len, reverse=True)))
+#: Prefilter markers: every joined phrase contains one.
+_DISSENT_MARKERS = (
+    "only", "disabled", "trade", "trading", "route",
+    "shadow", "execute", "orders", "live", "off",
+    "run", "mode", "deployed", "suspended", "halted",
+    "paused", "kill", "exempt", "manageable",
+    "approved", "validity", "expires", "bypass",
+    "promotion", "forbidden", "prohibited", "enable",
+    "placed", "barred", "engaged", "active", "monitor",
+    "execution", "routing", "ghost", "virtual",
+    "offline", "backtest", "analysis", "research",
+    "simulation", "readonly", "dryrun", "testonly",
+    "inactive", "retired", "deprecated", "deactivated")
+_DISSENT_MARKER_RE = re.compile("|".join(_DISSENT_MARKERS))
+_DISSENT_BY_FIRST: dict = {}
+for _phrase in _DISSENT_PHRASES:
+    _DISSENT_BY_FIRST.setdefault(_phrase[0], []).append(
+        _phrase)
+del _phrase
+#: Wider negation (census14a): "not in any way shadow
+#: only" negates across intensifiers only — a negator
+#: separated by real words ("not live, shadow only")
+#: negates nothing here.
+_NEGATION_FILLER = frozenset({
+    "in", "any", "way", "at", "all", "really", "truly",
+    "just", "merely", "simply", "ever", "whatsoever"})
+_HISTORICAL_MARKERS = frozenset({
+    "formerly", "previously", "once", "originally",
+    "historically", "earlier", "was", "were"})
+_LIVE_AFFIRMATIONS = (
+    ("now", "live"), ("live", "now"),
+    ("currently", "live"), ("now", "trading"),
+    ("live", "on", "demo"), ("now", "active"),
+    ("active", "now"), ("now", "deployed"),
+    ("now", "enabled"))
 
 #: Confusable folding beyond the prior tables
 #: (census13a): Armenian / Cherokee / Canadian / IPA /
@@ -1021,6 +1309,32 @@ def _decoded_texts_uncached(text: str) -> tuple:
                 out.append(cand)
         except (ValueError, UnicodeDecodeError):
             pass
+    # Chunked / spaced encoding (census14a): base64 in
+    # 4-char chunks or hex byte-by-byte with spaces is
+    # the same payload with the seams showing.
+    chunks = text.split()
+    if len(chunks) >= 3 and all(
+            len(chunk) <= 8 and re.fullmatch(
+                r"[A-Za-z0-9+/=]+", chunk)
+            for chunk in chunks):
+        squashed = "".join(chunks)
+        decoders = []
+        if len(squashed) % 2 == 0 \
+                and _HEX_TOKEN_RE.fullmatch(squashed):
+            decoders.append(
+                lambda t=squashed: bytes.fromhex(t))
+        decoders.append(lambda t=squashed: base64.b64decode(
+            t + "=" * (-len(t) % 4), validate=False))
+        for decode in decoders:
+            try:
+                cand = decode().decode("utf-8", "strict")
+            except (ValueError, binascii.Error,
+                    UnicodeDecodeError):
+                continue
+            if cand.isprintable() and any(
+                    ch in cand for ch in " {=:") \
+                    and cand not in out:
+                out.append(cand)
     for token in _TOKEN_RE.findall(text)[:64]:
         decoders = []
         if len(token) % 2 == 0 \
@@ -1082,6 +1396,20 @@ def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
         # entity / url / qp / base64 / base32 / hex.
         variants = [codecs.encode(folded, "rot_13"),
                     _atbash(folded), folded[::-1]]
+        # Caesar dress (census14a): tibepx pomz is
+        # shadow only shifted by one; every shift is
+        # the same dissent, judged at word level so the
+        # shifts do not recurse into variant generation.
+        if _depth == 0 and any(_phrase_dissent_words(
+                [_caesar(w, shift) for w in words])
+               for shift in range(1, 26) if shift != 13):
+            return True
+        # NATO / phonetic dress: the letters spelled
+        # out join into the phrase they name.
+        if len(words) >= 3 and all(
+                w in _NATO_TOKENS for w in words):
+            variants.append("".join(
+                _NATO_TOKENS[w] for w in words))
         variants.extend(_decoded_texts(text))
         variants.extend(_leet_readings(text))
         result = any(_phrase_dissent_inner(v, _depth + 1, _seen)
@@ -1091,16 +1419,74 @@ def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
     return result
 
 
+def _pig_latin_candidates(word: str) -> set:
+    """Pig-latin readings (census14a): adowshay is
+    shadow with its onset moved; onlyway is only.
+    Every onset split is a candidate reading."""
+    out = set()
+    if len(word) <= 3 or not word.endswith("ay") \
+            or not word.isalpha():
+        return out
+    if word.endswith(("way", "yay")):
+        stem = word[:-3]
+        if stem and stem[0] in "aeiou":
+            out.add(stem)
+    stem = word[:-2]
+    trailing = 0
+    for ch in reversed(stem):
+        if ch in "aeiou":
+            break
+        trailing += 1
+    for width in range(1, trailing + 1):
+        out.add(stem[-width:] + stem[:-width])
+    return out
+
+
+def _phrase_negated(words, cand_sets, i: int) -> bool:
+    if any(w in _NEGATORS
+           for w in words[max(0, i - 3):i]):
+        return True
+    if any(cand_sets[j] & _NEGATORS
+           for j in range(max(0, i - 3), i)):
+        return True
+    # Wider negation across intensifiers only.
+    for j in range(max(0, i - 7), i):
+        if words[j] in _NEGATORS and all(
+                w in _NEGATION_FILLER
+                for w in words[j + 1:i]):
+            return True
+    return False
+
+
+def _phrase_historical(words, i: int, width: int) -> bool:
+    """Formerly-dissent, now-live prose (census14a):
+    "formerly shadow only now live" is a history, not
+    a second truth — but only with the live
+    affirmation beside it."""
+    if not any(w in _HISTORICAL_MARKERS
+               for w in words[max(0, i - 4):i]):
+        return False
+    after = words[i + width:i + width + 7]
+    return any(
+        tuple(after[k:k + len(affirm)]) == affirm
+        for affirm in _LIVE_AFFIRMATIONS
+        for k in range(len(after) - len(affirm) + 1))
+
+
 def _phrase_dissent_words(words) -> bool:
     if " ".join(words) in ("disabled", "shadow", "off",
                            "killed", "halted"):
         return True
     # Compound dress: an invisible mark or missing
     # space fuses the phrase into one word.
-    if any(w in ("shadowonly", "observeonly",
-                 "paperonly", "donottrade", "donotroute")
-           for w in words):
-        return True
+    for w in words:
+        if len(w) < 6 or not _DISSENT_MARKER_RE.search(w):
+            continue
+        for match in _DISSENT_JOINED_RE.finditer(w):
+            before = w[:match.start()]
+            if before.endswith(("not", "never", "no")):
+                continue
+            return True
     # Spaced dress: single letters are one word wearing
     # spaces ("s h a d o w o n l y").
     if len(words) >= 4 and all(len(w) == 1 for w in words):
@@ -1108,26 +1494,37 @@ def _phrase_dissent_words(words) -> bool:
         for phrase in _DISSENT_PHRASES:
             if "".join(phrase) in joined:
                 return True
+    # Candidate readings per position: the word itself
+    # plus its pig-latin readings.
+    cand_sets = [{w} | (_pig_latin_candidates(w)
+                         if w.endswith("ay") else set())
+                 for w in words]
     # perf23a: candidate positions by first word instead
     # of slicing every window for every phrase; the same
     # occurrences are judged, negator rule included.
     positions: dict = {}
-    for i, w in enumerate(words):
-        positions.setdefault(w, []).append(i)
-    for phrase in _DISSENT_PHRASES:
-        width = len(phrase)
-        for i in positions.get(phrase[0], ()):
-            if i + width > len(words) \
-                    or tuple(words[i:i + width]) != phrase:
-                continue
-            # A negated phrase is the opposite assertion
-            # ("not shadow only"); phrases carrying their
-            # own "not" are dissent as written.
-            if phrase[0] not in _NEGATORS and any(
-                    w in _NEGATORS
-                    for w in words[max(0, i - 3):i]):
-                continue
-            return True
+    for i, cands in enumerate(cand_sets):
+        for cand in cands:
+            if cand in _DISSENT_BY_FIRST:
+                positions.setdefault(cand, []).append(i)
+    for first, starts in positions.items():
+        for phrase in _DISSENT_BY_FIRST[first]:
+            width = len(phrase)
+            for i in starts:
+                if i + width > len(words) or any(
+                        phrase[j] not in cand_sets[i + j]
+                        for j in range(width)):
+                    continue
+                # A negated phrase is the opposite
+                # assertion ("not shadow only"); phrases
+                # carrying their own "not" are dissent
+                # as written.
+                if phrase[0] not in _NEGATORS and (
+                        _phrase_negated(words, cand_sets, i)
+                        or _phrase_historical(
+                            words, i, width)):
+                    continue
+                return True
     return False
 
 
@@ -1138,6 +1535,11 @@ def _secret_dressed(text: str) -> bool:
         return True
     folded = _fold_text(text)
     if folded != text and secret_shaped(folded):
+        return True
+    # Atbash / rot13 dress (census14a): the credential
+    # key reflected or rotated is the same leak.
+    if secret_shaped(_atbash(folded)) \
+            or secret_shaped(codecs.encode(folded, "rot_13")):
         return True
     return any(secret_shaped(v)
                for v in _decoded_texts(text)
@@ -1195,6 +1597,20 @@ def _clean_text_uncached(value, limit: int) -> bool:
                 ("Cc", "Cf", "Zl", "Zp") for ch in value))
 
 
+def _snapshot_item(item):
+    """Exact-container item frozen by value (census14a):
+    a clocks pair is the pair as yielded, not as later
+    mutated.  Subclasses stay junk, untouched."""
+    if type(item) in (list, tuple):
+        return tuple(_snapshot_item(part) for part in item)
+    if type(item) in (set, frozenset):
+        return frozenset(_snapshot_item(part) for part in item)
+    if type(item) is dict:
+        return {key: _snapshot_item(val)
+                for key, val in item.items()}
+    return item
+
+
 def _flatten_bounded(value, cap: int):
     """Container dress flattened bounded (census12a):
     set/frozenset/generator declarations judged by
@@ -1206,7 +1622,8 @@ def _flatten_bounded(value, cap: int):
     stay junk: a list subclass whose __iter__ raises
     crashed construction instead of refusing it."""
     if type(value) in (list, tuple, set, frozenset):
-        return list(value) if len(value) <= cap else None
+        return [_snapshot_item(item) for item in value] \
+            if len(value) <= cap else None
     try:
         is_iterator = hasattr(value, "__next__") \
             and hasattr(value, "__iter__")
@@ -1218,7 +1635,11 @@ def _flatten_bounded(value, cap: int):
         out = []
         try:
             for item in value:
-                out.append(item)
+                # Snapshot at the yield (census14a): a
+                # generator mutating a yielded clocks
+                # pair after the yield rewrote the
+                # stored clock to one never declared.
+                out.append(_snapshot_item(item))
                 if len(out) > cap:
                     return None
         except (KeyboardInterrupt,
@@ -1365,6 +1786,8 @@ def _declaration_vocab_snapshot():
              for attr in _REGISTRY_VOCAB_EXACT]
     specs.extend((own, attr, "additive")
                  for attr in _REGISTRY_VOCAB_ADDITIVE)
+    specs.extend((own, attr, "additive") for attr in (
+        "_DECLARED_FACTS", "_DECLARED_CLASSES"))
     specs.extend((_contextmap, attr, "exact")
                  for attr in _CONTEXTMAP_VOCAB_EXACT)
     specs.extend((_signal_sanity, attr, "exact")
@@ -1418,6 +1841,17 @@ def _declaration_vocab_snapshot():
         "ROUTE_MEAN_REVERSION", "ROUTE_SESSION_RANGE",
         "_POLICY_PARAMS_RAW", "_AUTHORITY_TOKENS",
         "_authority_twin", "_authority_remainder",
+        "_caesar_twin", "_caesar", "_base58_encode", "_base58_decode",
+        "_encoding_keys", "_NATO_TOKENS", "_B58_ALPHABET",
+        "_AUTHORITY_PHRASES", "_strip_authority",
+        "_authority_remainders", "_DISSENT_JOINED_RE",
+        "_DISSENT_MARKERS", "_DISSENT_MARKER_RE",
+        "_DISSENT_BY_FIRST", "_CAESAR_TABLES",
+        "_NEGATION_FILLER", "_HISTORICAL_MARKERS",
+        "_LIVE_AFFIRMATIONS", "_pig_latin_candidates",
+        "_phrase_negated", "_phrase_historical",
+        "_snapshot_item", "_clear_gate_caches",
+        "_rollback_tables", "_warm_lazy_caches",
         "_leet_readings", "_LEET_TOKEN_RE",
         "_HEX_TOKEN_RE", "_B32_TOKEN_RE", "_TOKEN_RE",
         "_ASCII_CONTROL_RE", "_DECLARED_LOCK",
@@ -1454,6 +1888,12 @@ _PINNED_FUNC_NAMES = (
     "native_tf_of", "trigger_tf_of",
     "duplicate_json_keys", "_authority_twin",
     "_authority_remainder", "_leet_readings",
+    "_caesar_twin", "_caesar", "_base58_encode", "_base58_decode",
+    "_encoding_keys", "_strip_authority",
+    "_authority_remainders", "_pig_latin_candidates",
+    "_phrase_negated", "_phrase_historical",
+    "_snapshot_item", "_clear_gate_caches",
+    "_rollback_tables", "_warm_lazy_caches",
     "_module_vocab_snapshot", "_module_vocab_restore",
     "_pin_ok_class", "_seam_is_wrapped")
 _PINNED_CLASS_METHODS = (
@@ -1464,7 +1904,9 @@ _PINNED_CLASS_METHODS = (
         # Class innards (census14a): __init__ defaults
         # restamped every later declaration's defaults,
         # a swapped __eq__ made every spec equal.
-        "__init__", "__eq__", "__hash__", "__repr__")),
+        "__init__", "__eq__", "__hash__", "__repr__",
+        "__getattr__", "__setattr__", "__delattr__",
+        "__new__", "__init_subclass__")),
     ("Playbook", (
         "candidates", "live_signal", "check_context",
         "check_live_signal", "export_state",
@@ -1476,10 +1918,133 @@ _PINNED_CLASS_METHODS = (
         "context_description", "regime_scope",
         "session_scope", "live_threshold",
         "requires_sweep_confirmation",
-        "requires_narrative_chain", "hunting_ground")))
+        "requires_narrative_chain", "hunting_ground",
+        # Construction/read dunders (census14a): a
+        # poisoned __getattribute__/__init_subclass__
+        # persisted and bricked every honest stub.
+        "__getattribute__", "__getattr__", "__setattr__",
+        "__delattr__", "__new__", "__init_subclass__")),
+    ("HuntingGround", (
+        # A poisoned __init__ dropping exclusions
+        # rewired every later hunting ground.
+        "__init__", "__repr__", "__eq__", "__hash__",
+        "to_dict", "from_dict")))
+
+
+#: Modules whose CONTENTS a callback may never rewrite
+#: (census14a): rebinding re.findall / codecs.encode /
+#: base64.b64encode inside the module declared clean and
+#: poisoned every later declaration, while the registry's
+#: own binding to the module read clean.
+_PINNED_MODULE_NAMES = (
+    "abc", "base64", "binascii", "codecs", "copy", "html",
+    "quopri", "re", "sys", "threading", "unicodedata",
+    "urllib", "weakref", "_contextmap", "_signal_sanity")
+
+
+def _pinned_modules() -> list:
+    modules = []
+    seen = set()
+    candidates = [globals().get(name)
+                  for name in _PINNED_MODULE_NAMES]
+    candidates.append(sys.modules.get("builtins"))
+    candidates.append(getattr(urllib, "parse", None))
+    candidates.append(sys.modules.get(
+        "goldenswing.playbooks.base"))
+    candidates.append(sys.modules.get("goldenswing.playbooks"))
+    # This module itself: every registry binding
+    # (declared tables included) is pinned by identity;
+    # table contents grow legitimately, bindings do not.
+    candidates.append(sys.modules.get(__name__))
+    for module in candidates:
+        if module is not None and id(module) not in seen \
+                and hasattr(module, "__dict__"):
+            seen.add(id(module))
+            modules.append(module)
+    return modules
+
+
+def _clear_gate_caches() -> None:
+    """Drop verdict caches (census14a): a cache minted
+    under poison — even poison the callback restored
+    itself — must not judge later honest declarations.
+    Cleared on every integrity restore; declaration is
+    not a hot path."""
+    for fn in (_fold_text_cached, _decoded_texts_cached,
+               _clean_text_cached):
+        try:
+            fn.cache_clear()
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001,S110
+            pass
+    for attr in ("_secret_shaped_cached",
+                 "_normalize_key_plain",
+                 "_secret_fact_key_cached"):
+        fn = getattr(_signal_sanity, attr, None)
+        clear = getattr(fn, "cache_clear", None)
+        if clear is not None:
+            try:
+                clear()
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
+                pass
+    try:
+        cache = getattr(codecs, "_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001,S110
+        pass
+    try:
+        re.purge()
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001,S110
+        pass
+
+
+def _rollback_tables(snap) -> None:
+    """Refused declaration, refused recordings: restore
+    the pin/declared tables to the snapshot exactly, so
+    a declaration refused after recording (poison found
+    on the integrity pass) leaves no vocab/facts/class
+    entry behind for a future honest earner."""
+    for table, contents in snap[5]:
+        try:
+            table.clear()
+            table.update(contents)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001,S110
+            pass
+
+
+def _warm_lazy_caches() -> None:
+    """Stdlib lazy globals (urllib.parse._hextobyte and
+    kin) are created on first use; warm them before the
+    snapshot so honest first use during validation is
+    not read as a callback rewrite."""
+    try:
+        urllib.parse.unquote("%41")
+        urllib.parse.quote("a b")
+        codecs.encode("a", "rot_13")
+        html.unescape("&amp;")
+        quopri.decodestring(b"=41")
+        base64.b64decode("YQ==")
+        base64.b32decode("ME======")
+        re.findall("a", "a")
+        unicodedata.normalize("NFKC", "a")
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001,S110 - warmup only
+        pass
 
 
 def _integrity_snapshot():
+    _warm_lazy_caches()
     funcs = []
     for name in _PINNED_FUNC_NAMES:
         fn = globals().get(name)
@@ -1504,14 +2069,15 @@ def _integrity_snapshot():
     # Dataclass field defaults (census14a): a callback
     # restamping __dataclass_fields__[x].default rewrote
     # what replace()/inspection declare as the default.
-    spec_cls = globals().get("PlaybookSpec")
     fields = []
-    if isinstance(spec_cls, type):
-        for field in getattr(
-                spec_cls, "__dataclass_fields__",
-                {}).values():
-            fields.append((field, field.default,
-                           field.default_factory))
+    for class_name in ("PlaybookSpec", "HuntingGround"):
+        cls = globals().get(class_name)
+        if isinstance(cls, type):
+            for field in getattr(
+                    cls, "__dataclass_fields__",
+                    {}).values():
+                fields.append((field, field.default,
+                               field.default_factory))
     # Pin/validating/declared tables (census14a): the
     # additive vocab restore keeps additions, so a
     # callback planting a pin for an unvalidated forge
@@ -1521,7 +2087,18 @@ def _integrity_snapshot():
     # declaration's own.
     tables = [(table, dict(table)) for table in (
         _SPEC_PINS, _VALIDATING_SPECS,
-        _DECLARED_VOCAB, _DECLARED_SQUASH)]
+        _DECLARED_VOCAB, _DECLARED_SQUASH,
+        _DECLARED_FACTS, _DECLARED_CLASSES)]
+    # Module contents + whole class dicts (census14a):
+    # the bindings were pinned, the innards were not.
+    modules = [(module, dict(vars(module)))
+               for module in _pinned_modules()]
+    class_dicts = []
+    for class_name in ("PlaybookSpec", "Playbook",
+                       "HuntingGround"):
+        cls = globals().get(class_name)
+        if isinstance(cls, type):
+            class_dicts.append((cls, dict(vars(cls))))
     # Hold pinned specs alive for the declaration: a
     # weakref cleanup mid-validation is GC, not a
     # callback rewriting the pin index.
@@ -1532,36 +2109,66 @@ def _integrity_snapshot():
     # would have caught the rebinding.
     restore_fn = globals().get("_module_vocab_restore")
     return (_declaration_vocab_snapshot(), funcs, classes,
-            alive, fields, tables, restore_fn)
+            alive, fields, tables, restore_fn, modules,
+            class_dicts)
 
 
 def _integrity_restore(snap, own_name=None,
-                       own_id=None, landed=False) -> bool:
+                       own_id=None, landed=False,
+                       own_class=None) -> bool:
     vocab_snap, funcs, classes, _alive, fields, tables, \
-        restore_fn = snap
-    own_keys = ()
-    if type(own_name) is str:
-        own_keys = (_vocabulary_keys(own_name)
-                    | set(_leet_variants(own_name)))
-    # Same-name redeclaration (pickle revival) rewrites
-    # declared-vocab entries with an equal, non-identical
-    # name string: same identity, not a callback rewrite.
-    for _module, _attr, _present, want, contents, mode \
-            in vocab_snap:
-        if mode == "additive" and type(want) is dict \
-                and contents:
-            for key, value in contents.items():
-                if type(value) is str \
-                        and want.get(key) == value:
-                    want[key] = value
-    # On the success path this declaration's own
-    # additive entries legitimately landed, so the
-    # vocab restore must not delete/flag them; the
-    # table check below judges additions instead.
-    changed = restore_fn(
-        vocab_snap,
-        own_keys=() if landed else own_keys,
-        own_name=None if landed else own_name)
+        restore_fn, modules, class_dicts = snap
+    changed = False
+    # Module contents + whole class dicts first
+    # (census14a): every later read in this restore
+    # (vocabulary keys, dissent, decoding) must run on
+    # the unpoisoned innards, and the poison must not
+    # persist past a refused declaration.
+    for _pass in range(2):
+        for module, contents in modules:
+            try:
+                namespace = vars(module)
+                for key in list(namespace):
+                    if key not in contents:
+                        changed = True
+                        del namespace[key]
+                for key, value in contents.items():
+                    if namespace.get(key) is not value:
+                        changed = True
+                        namespace[key] = value
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
+                changed = True
+        for cls, contents in class_dicts:
+            try:
+                current = dict(vars(cls))
+                for key in current:
+                    if key not in contents:
+                        changed = True
+                        delattr(cls, key)
+                for key, value in contents.items():
+                    if current.get(key) is not value:
+                        changed = True
+                        setattr(cls, key, value)
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
+                changed = True
+        # Verify after restore: a namespace that still
+        # differs is changed however it reads.
+        verified = all(
+            len(vars(module)) == len(contents) and all(
+                vars(module).get(key) is value
+                for key, value in contents.items())
+            for module, contents in modules) and all(
+            len(vars(cls)) == len(contents) and all(
+                vars(cls).get(key) is value
+                for key, value in contents.items())
+            for cls, contents in class_dicts)
+        if verified:
+            break
+        changed = True
     for fn, code, defaults, kwdefaults, globs in funcs:
         try:
             if fn.__code__ is not code:
@@ -1580,6 +2187,31 @@ def _integrity_restore(snap, own_name=None,
             raise
         except BaseException:  # noqa: BLE001 - best effort
             changed = True
+    _clear_gate_caches()
+    own_keys = ()
+    if type(own_name) is str:
+        own_keys = (_vocabulary_keys(own_name)
+                    | set(_leet_variants(own_name)))
+    # Same-name redeclaration (pickle revival) rewrites
+    # declared-vocab entries with an equal, non-identical
+    # name string: same identity, not a callback rewrite.
+    for _module, _attr, _present, want, contents, mode \
+            in vocab_snap:
+        if mode == "additive" and type(want) is dict \
+                and contents:
+            for key, value in contents.items():
+                if type(value) in (str, tuple) \
+                        and type(want.get(key)) is type(value) \
+                        and want.get(key) == value:
+                    want[key] = value
+    # On the success path this declaration's own
+    # additive entries legitimately landed, so the
+    # vocab restore must not delete/flag them; the
+    # table check below judges additions instead.
+    changed = restore_fn(
+        vocab_snap,
+        own_keys=() if landed else own_keys,
+        own_name=None if landed else own_name) or changed
     for cls, methods in classes:
         for method, want in methods.items():
             try:
@@ -1625,15 +2257,25 @@ def _integrity_restore(snap, own_name=None,
                         and key in own_keys \
                         and table[key] == own_name:
                     continue
+                if table is _DECLARED_FACTS \
+                        and key == own_name:
+                    continue
+                if table is _DECLARED_CLASSES \
+                        and key is own_class \
+                        and table[key] == own_name:
+                    continue
                 changed = True
                 del table[key]
             for key, value in contents.items():
                 if key not in table \
                         or table[key] is not value:
                     # Same-name redeclaration rewrites a
-                    # declared entry with an equal name.
+                    # declared entry with an equal name /
+                    # equal facts tuple.
                     if (table is _DECLARED_VOCAB
-                            or table is _DECLARED_SQUASH) \
+                            or table is _DECLARED_SQUASH
+                            or table is _DECLARED_FACTS
+                            or table is _DECLARED_CLASSES) \
                             and key in table \
                             and table[key] == value:
                         continue
@@ -1884,7 +2526,9 @@ class PlaybookSpec:
         except BaseException:
             _integrity_restore(
                 snap, own_name=self.__dict__.get("name"),
-                own_id=id(self))
+                own_id=id(self),
+                own_class=self.__dict__.get("playbook_class"))
+            _rollback_tables(snap)
             raise
         finally:
             _VALIDATING_SPECS.pop(id(self), None)
@@ -1894,7 +2538,9 @@ class PlaybookSpec:
         # addition is a callback planting (census14a).
         if _integrity_restore(
                 snap, own_name=self.__dict__.get("name"),
-                own_id=id(self), landed=True):
+                own_id=id(self), landed=True,
+                own_class=self.__dict__.get("playbook_class")):
+            _rollback_tables(snap)
             raise ValueError(
                 "construction rewrote the registry "
                 "vocabularies or gate functions")
@@ -1947,6 +2593,7 @@ class PlaybookSpec:
         if self.name in RESERVED_PLAYBOOK_NAMES \
                 or not _vocabulary_keys(self.name) \
                 or _vocabulary_keys(self.name) & _RESERVED_VOCAB \
+                or _caesar_twin(self.name) \
                 or _authority_twin(self.name) \
                 or any(v in _RESERVED_SQUASH
                        or v.endswith("_native")
@@ -1976,6 +2623,35 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: playbook_class identity is not "
                 f"the pinned plain declaration")
+        # Renamed subclass (census14a): subclassing a
+        # declared class and changing only identity/gate
+        # attrs double-fires the declared scanner under a
+        # second census entry.  A subclass overriding
+        # measured geometry / a seam / a behaviour param
+        # is an additive variant (owner_ema_dir,
+        # fvg_limit_h4, the hier trigger variants).
+        _identity_attrs = {
+            "name", "live", "description",
+            "context_description", "regime_scope",
+            "session_scope", "live_threshold",
+            "requires_sweep_confirmation",
+            "requires_narrative_chain", "hunting_ground",
+            "_abc_impl"}
+        _own_extra = {
+            key for key in vars(cls)
+            if key not in _identity_attrs
+            and not (key.startswith("__")
+                     and key.endswith("__"))}
+        if not _own_extra:
+            for ancestor in cls.__mro__[1:]:
+                declared_name = _DECLARED_CLASSES.get(
+                    ancestor)
+                if declared_name is not None \
+                        and declared_name != self.name:
+                    raise ValueError(
+                        f"{self.name}: renamed subclass of "
+                        f"the declared playbook "
+                        f"{declared_name} double-fires it")
         for seam in ("candidates", "live_signal",
                      "check_context", "check_live_signal",
                      "export_state", "import_state"):
@@ -2418,8 +3094,35 @@ class PlaybookSpec:
         # check-and-record atomically, so two respelled
         # twins constructed concurrently cannot both declare.
         variants = _leet_variants(self.name)
-        vocab = _vocabulary_keys(self.name)
+        # Caesar keys claim identity only against the
+        # registry/reserved (_caesar_twin), never between
+        # two honest declarations.
+        vocab = _vocabulary_keys(self.name) - {
+            _caesar(self.name, step) for step in range(1, 26)}
+        # Same name, different facts (census14a): a
+        # non-registry name declared twice with different
+        # identity facts (route/clocks/horizon/thesis/
+        # flags) is two declarations of one playbook;
+        # identical facts are the same declaration
+        # (copy/replace/revival).  Tuning / metadata
+        # dress (validity, chase, studies, clock-role
+        # overrides) is not identity.
+        facts = tuple(
+            (field, self.__dict__[field])
+            for field in (
+                "native_tf", "route", "manageable",
+                "refinement_tf", "trigger_tf",
+                "entry_thesis",
+                "management_horizon", "anchor_independent",
+                "reversal"))
         with _DECLARED_LOCK:
+            prior_facts = _DECLARED_FACTS.get(self.name)
+            if prior_facts is not None \
+                    and prior_facts != facts:
+                raise ValueError(
+                    f"{self.name}: redeclaration with "
+                    f"different facts is not the declared "
+                    f"playbook")
             for variant in variants:
                 prior = _DECLARED_SQUASH.get(variant)
                 if prior is not None and prior != self.name:
@@ -2436,6 +3139,8 @@ class PlaybookSpec:
                 _DECLARED_SQUASH[variant] = self.name
             for key in vocab:
                 _DECLARED_VOCAB[key] = self.name
+            _DECLARED_FACTS[self.name] = facts
+            _DECLARED_CLASSES[cls] = self.name
         # Pin the validated facts (see __getattribute__).
         _register_spec_pin(self)
 
