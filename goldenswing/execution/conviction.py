@@ -76,6 +76,7 @@ gate-failed strategies.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 import re
@@ -110,6 +111,11 @@ def _bounded(v, lo: float, hi: float) -> float | None:
     if type(v) is float and math.isfinite(v) \
             and lo <= v <= hi:
         return v
+    # Fraction hair (judgment14b): exact bound check, then
+    # truncated rendering -- a hair below hi never reads hi.
+    exact = _j14_exact(v)
+    if exact is not None and lo <= exact <= hi:
+        return _j14_float_trunc(exact)
     return None
 
 
@@ -229,6 +235,630 @@ def _decode_encoded(text: str) -> str:
     return text
 
 
+# ------------------------------------------------- judgment14b twins
+# Fresh encoded/confusable spellings are the word a reader
+# decodes (judgment14b): Morse/uu/ROT47/Caesar/NATO/Braille/
+# Bacon/base58/binary/octal/leet/atbash/reverse/punycode/
+# UTF-7 identities dropped dissent, minted twin scenarios /
+# evidence votes, or fell back to a wrong measurement cell.
+# Ambiguous transforms (Caesar/ROT47/atbash/reverse) only
+# resolve against a KNOWN vocabulary or a plain counterpart,
+# so honest names that merely could decode somewhere survive.
+_J14_MORSE = {v: k for k, v in {
+    "a": ".-", "b": "-...", "c": "-.-.", "d": "-..",
+    "e": ".", "f": "..-.", "g": "--.", "h": "....",
+    "i": "..", "j": ".---", "k": "-.-", "l": ".-..",
+    "m": "--", "n": "-.", "o": "---", "p": ".--.",
+    "q": "--.-", "r": ".-.", "s": "...", "t": "-",
+    "u": "..-", "v": "...-", "w": ".--", "x": "-..-",
+    "y": "-.--", "z": "--..", "0": "-----", "1": ".----",
+    "2": "..---", "3": "...--", "4": "....-",
+    "5": ".....", "6": "-....", "7": "--...",
+    "8": "---..", "9": "----.", "_": "..--.-"}.items()}
+_J14_NATO = {w: c for c, w in zip(
+    "abcdefghijklmnopqrstuvwxyz",
+    ["alfa", "bravo", "charlie", "delta", "echo",
+     "foxtrot", "golf", "hotel", "india", "juliett",
+     "kilo", "lima", "mike", "november", "oscar", "papa",
+     "quebec", "romeo", "sierra", "tango", "uniform",
+     "victor", "whiskey", "xray", "yankee", "zulu"])}
+_J14_NATO.update({"alpha": "a", "juliet": "j",
+                  "x-ray": "x", "underscore": "_"})
+_J14_BRAILLE = {}
+for _i, _c in enumerate("abcdefghij"):
+    _J14_BRAILLE[chr(0x2800 + [1, 3, 9, 25, 17, 11, 27,
+                               19, 10, 26][_i])] = _c
+for _i, _c in enumerate("klmnopqrst"):
+    _base = next(k for k, v in _J14_BRAILLE.items()
+                 if v == chr(97 + _i))
+    _J14_BRAILLE[chr(ord(_base) + 4)] = _c
+for _c, _v in zip("uvwxyz", [0x25, 0x27, 0x3a, 0x2d,
+                             0x3d, 0x35]):
+    _J14_BRAILLE[chr(0x2800 + _v)] = _c
+_J14_B58 = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+            "abcdefghijkmnopqrstuvwxyz")
+_J14_FOLD_EXTRA = str.maketrans({
+    # Armenian / Cherokee / Coptic lookalikes
+    "\u0561": "a", "\u0565": "e", "\u0585": "o",
+    "\u0578": "n", "\u0580": "p", "\u057d": "u",
+    "\u057f": "t", "\u056d": "x", "\u0570": "h",
+    "\u056f": "k", "\u0574": "m", "\u0576": "n",
+    "\u0562": "b", "\u0563": "q", "\u0564": "d",
+    "\u0566": "q", "\u0567": "e", "\u0568": "n",
+    "\u0569": "p", "\u056a": "d", "\u056b": "h",
+    "\u0571": "d", "\u0572": "n", "\u0573": "z",
+    "\u0575": "j", "\u0577": "z",
+    "\u0579": "w", "\u057a": "u", "\u057b": "z",
+    "\u057c": "n", "\u057e": "v", "\u0581": "g",
+    "\u0582": "g", "\u0583": "f", "\u0584": "e",
+    "\u13aa": "a", "\u13a0": "d", "\u13a1": "r",
+    "\u13a2": "i", "\u13a3": "o", "\u13a4": "u",
+    "\u13a5": "v", "\u13ad": "h", "\u13af": "h",
+    "\u13cd": "s", "\u13b3": "w", "\u13b9": "y",
+    "\u13c0": "g", "\u13c2": "l", "\u13c3": "l",
+    "\u13c4": "l", "\u13c5": "l", "\u13c6": "l",
+    "\u13d2": "d", "\u13d4": "b", "\u13d5": "b",
+    "\u13d6": "b", "\u13d7": "b", "\u13d8": "b",
+    "\u13d9": "b", "\u13da": "b", "\u13db": "b",
+    "\u13dc": "b", "\u13dd": "b", "\u13de": "b",
+    "\u2c80": "a", "\u2c81": "a", "\u2c82": "b",
+    "\u2c83": "b", "\u2c84": "g", "\u2c85": "g",
+    "\u2c86": "d", "\u2c87": "d", "\u2c88": "e",
+    "\u2c89": "e", "\u2c8a": "f", "\u2c8b": "f",
+    "\u2c8c": "z", "\u2c8d": "z", "\u2c8e": "h",
+    "\u2c8f": "h", "\u2c90": "i", "\u2c91": "i",
+    "\u2c92": "k", "\u2c93": "k", "\u2c94": "l",
+    "\u2c95": "l", "\u2c96": "m", "\u2c97": "m",
+    "\u2c98": "n", "\u2c99": "n", "\u2c9a": "x",
+    "\u2c9b": "x", "\u2c9c": "o", "\u2c9d": "o",
+    "\u2c9e": "p", "\u2c9f": "p", "\u2ca0": "r",
+    "\u2ca1": "r", "\u2ca2": "s", "\u2ca3": "s",
+    "\u2ca4": "t", "\u2ca5": "t", "\u2ca6": "y",
+    "\u2ca7": "y", "\u2ca8": "f", "\u2ca9": "f",
+    "\u2caa": "h", "\u2cab": "h", "\u2cac": "j",
+    "\u2cad": "j", "\u2cae": "x", "\u2caf": "x",
+    "\u2cb0": "h", "\u2cb1": "h", "\u2cb2": "h",
+    "\u2cb3": "h", "\u2cb4": "h", "\u2cb5": "h",
+    "\u2cb6": "h", "\u2cb7": "h", "\u2cb8": "h",
+    "\u2cb9": "h", "\u2cba": "h", "\u2cbb": "h",
+    "\u2cbc": "h", "\u2cbd": "h", "\u2cbe": "h",
+    "\u2cbf": "h", "\u2cc0": "h", "\u2cc1": "h",
+    "\u2cc2": "h", "\u2cc3": "h", "\u2cc4": "h",
+    "\u2cc5": "h", "\u2cc6": "h", "\u2cc7": "h",
+    "\u2cc8": "h", "\u2cc9": "h", "\u2cca": "h",
+    "\u2ccb": "h", "\u2ccc": "h", "\u2ccd": "h",
+    "\u2cce": "h", "\u2ccf": "h",
+    # superscript / subscript letters
+    "\u1d2c": "a", "\u1d2e": "b", "\u1d30": "d",
+    "\u1d31": "e", "\u1d33": "g", "\u1d34": "h",
+    "\u1d35": "i", "\u1d36": "j", "\u1d37": "k",
+    "\u1d38": "l", "\u1d39": "m", "\u1d3a": "n",
+    "\u1d3c": "o", "\u1d3e": "p", "\u1d3f": "r",
+    "\u1d40": "t", "\u1d41": "u", "\u1d42": "w",
+    "\u2090": "a", "\u2091": "e", "\u2092": "o",
+    "\u2093": "x", "\u2095": "h", "\u2096": "k",
+    "\u2097": "l", "\u2098": "m", "\u2099": "n",
+    "\u209a": "p", "\u209b": "s", "\u209c": "t",
+    "\u02e1": "l", "\u02e2": "s", "\u02e3": "x",
+    "\u1d9c": "c", "\u1da0": "f", "\u1dbb": "z",
+    "\u1d78": "n", "\u1d79": "g", "\u1d7a": "p",
+    "\u1d7b": "r", "\u1d7c": "r", "\u1d7d": "s",
+    "\u1d7e": "t", "\u1d7f": "u"})
+
+
+def _j14_fold(text: str) -> str:
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 0x1F130 <= code <= 0x1F149:      # squared
+            out.append(chr(97 + code - 0x1F130))
+        elif 0x1F150 <= code <= 0x1F169:    # neg circled
+            out.append(chr(97 + code - 0x1F150))
+        elif 0x1F170 <= code <= 0x1F189:    # neg squared
+            out.append(chr(97 + code - 0x1F170))
+        elif 0x1F1E6 <= code <= 0x1F1FF:    # regional
+            out.append(chr(97 + code - 0x1F1E6))
+        else:
+            out.append(ch)
+    return "".join(out).translate(_J14_FOLD_EXTRA)
+
+
+@functools.lru_cache(maxsize=8192)
+def _j14_plain(text) -> str:
+    if type(text) is not str:
+        return ""
+    text = _j14_fold(_decode_encoded(text.strip()))
+    text = unicodedata.normalize("NFKD", text)
+    text = text.translate(_CONFUSABLES)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text).casefold()
+    out = []
+    for ch in text:
+        if ch.isalnum():
+            out.append(ch)
+        elif out and out[-1] != "_":
+            out.append("_")
+    return "".join(out).strip("_")
+
+
+def _j14_compact(text) -> str:
+    return _j14_plain(text).replace("_", "")
+
+
+def _j14_printable(raw: bytes) -> str | None:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    text = text.strip()
+    if text and all(32 <= ord(c) < 127 for c in text):
+        return text
+    return None
+
+
+@functools.lru_cache(maxsize=8192)
+def _j14_decoded_texts(text: str) -> frozenset:
+    """Raw texts a format-recognizable encoding spells."""
+    out = set()
+    if type(text) is not str or not text.strip() \
+            or len(text) > 512:
+        return frozenset(out)
+    raw = text.strip()
+    low = raw.casefold()
+    # UTF-7 shifted sequences (+AGEAcwBpAGEAbg-)
+    if "+" in raw:
+        try:
+            decoded = raw.encode("ascii").decode("utf-7")
+            if decoded != raw:
+                out.add(decoded)
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    # punycode tokens
+    if "xn--" in low:
+        try:
+            out.add(raw.encode("ascii").decode("idna"))
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+        for token in re.split(r"[\s_]+", raw):
+            if token.casefold().startswith("xn--"):
+                try:
+                    out.add(token.encode(
+                        "ascii").decode("idna"))
+                except (UnicodeEncodeError,
+                        UnicodeDecodeError):
+                    pass
+    tokens = raw.replace("/", " / ").split()
+    # Morse
+    if tokens and all(
+            t in _J14_MORSE or t == "/" for t in tokens) \
+            and any(t in _J14_MORSE for t in tokens):
+        out.add("".join(
+            "_" if t == "/" else _J14_MORSE[t]
+            for t in tokens))
+    # NATO phonetic
+    nato = [t.strip(".,-").casefold() for t in raw.split()]
+    if len(nato) >= 2 and all(t in _J14_NATO for t in nato):
+        out.add("".join(_J14_NATO[t] for t in nato))
+    # Braille
+    if raw and all(c in _J14_BRAILLE for c in raw):
+        out.add("".join(_J14_BRAILLE[c] for c in raw))
+    # Bacon A/B groups of five
+    bacon = raw.replace(" ", "")
+    if len(bacon) >= 5 and len(bacon) % 5 == 0 \
+            and set(bacon) <= {"A", "B"}:
+        chars = []
+        for i in range(0, len(bacon), 5):
+            value = 0
+            for c in bacon[i:i + 5]:
+                value = value * 2 + (c == "B")
+            if value >= 26:
+                chars = []
+                break
+            chars.append(chr(97 + value))
+        if chars:
+            out.add("".join(chars))
+    # binary / octal byte groups
+    for pattern, base in ((r"[01]{8}", 2), (r"[0-7]{3}", 8)):
+        groups = raw.split()
+        if len(groups) >= 2 and all(
+                re.fullmatch(pattern, g) for g in groups):
+            decoded = _j14_printable(bytes(
+                int(g, base) for g in groups))
+            if decoded:
+                out.add(decoded)
+    compact = raw.replace(" ", "")
+    if len(compact) >= 16 and len(compact) % 8 == 0 \
+            and set(compact) <= {"0", "1"}:
+        decoded = _j14_printable(bytes(
+            int(compact[i:i + 8], 2)
+            for i in range(0, len(compact), 8)))
+        if decoded:
+            out.add(decoded)
+    # uuencoded line(s)
+    uu_lines = [ln for ln in raw.splitlines()
+                if not ln.startswith("begin ")]
+    if uu_lines and all(
+            32 <= ord(c) <= 96 for ln in uu_lines for c in ln):
+        import binascii as _binascii
+        try:
+            decoded = _j14_printable(b"".join(
+                _binascii.a2b_uu(ln.encode())
+                for ln in uu_lines if ln))
+            if decoded:
+                out.add(decoded)
+        except Exception:  # noqa: BLE001 - not uu
+            decoded = None
+    # base58 single token
+    if len(raw) >= 3 and " " not in raw \
+            and all(c in _J14_B58 for c in raw):
+        number = 0
+        for c in raw:
+            number = number * 58 + _J14_B58.index(c)
+        size = (number.bit_length() + 7) // 8
+        if 0 < size <= 256:
+            decoded = _j14_printable(
+                number.to_bytes(size, "big"))
+            if decoded:
+                out.add(decoded)
+    # hex / base64 / base32 single token
+    if " " not in raw and len(raw) >= 4:
+        import base64 as _b64
+        if len(raw) % 2 == 0 and all(
+                c in "0123456789abcdefABCDEF" for c in raw):
+            try:
+                decoded = _j14_printable(bytes.fromhex(raw))
+            except ValueError:
+                decoded = None
+            if decoded:
+                out.add(decoded)
+        for decoder in (_b64.b64decode, _b64.b32decode):
+            try:
+                decoded = _j14_printable(decoder(
+                    raw + "=" * (-len(raw) % 8),
+                    validate=False))
+            except Exception:  # noqa: BLE001 - not encoded
+                decoded = None
+            if decoded and decoded != raw:
+                out.add(decoded)
+    return frozenset(out)
+
+
+@functools.lru_cache(maxsize=8192)
+def _j14_candidates(text) -> frozenset:
+    """Plain forms this spelling could decode to."""
+    if type(text) is not str:
+        return frozenset()
+    out = {_j14_plain(t) for t in _j14_decoded_texts(text)}
+    raw = text.strip()
+    plain = _j14_plain(raw)
+    if plain:
+        out.add(plain[::-1])
+        out.add(plain.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "zyxwvutsrqponmlkjihgfedcba")))
+        _leet_opts = {"0": "o", "1": "il", "3": "e",
+                      "4": "a", "5": "s", "7": "t",
+                      "8": "b", "2": "z", "6": "g",
+                      "9": "g", "@": "a", "$": "s"}
+        _variants = [""]
+        for _ch in plain:
+            _opts = _leet_opts.get(_ch, _ch)
+            _variants = [v + o for v in _variants
+                         for o in _opts][:64]
+        out.update(_variants)
+        for shift in range(1, 26):
+            out.add("".join(
+                chr((ord(c) - 97 - shift) % 26 + 97)
+                if "a" <= c <= "z" else c for c in plain))
+    # ROT47 over the raw printable spelling
+    if raw and all(33 <= ord(c) <= 126 for c in raw):
+        out.add(_j14_plain("".join(
+            chr(33 + (ord(c) - 33 + 47) % 94) for c in raw)))
+    out.discard("")
+    return frozenset(out)
+
+
+@functools.lru_cache(maxsize=256)
+def _j14_known_plain(known: tuple) -> dict:
+    out = {}
+    for word in known:
+        out.setdefault(_j14_plain(word), word)
+        out.setdefault(_j14_compact(word), word)
+    return out
+
+
+def _j14_resolve(value, known, synonyms=None):
+    """Known word this spelling/synonym names, else None.
+    Ambiguous decodings naming two known words resolve to
+    neither (a wrong cell/reason is worse than absent)."""
+    if type(value) is not str:
+        return None
+    synonyms = synonyms or {}
+    known_plain = _j14_known_plain(tuple(sorted(known)))
+    plain = _j14_plain(value)
+    if plain in known_plain:
+        return known_plain[plain]
+    if plain in synonyms and synonyms[plain] in known:
+        return synonyms[plain]
+    compact = plain.replace("_", "")
+    if compact in known_plain:
+        return known_plain[compact]
+    if compact in synonyms and synonyms[compact] in known:
+        return synonyms[compact]
+    hits = set()
+    for candidate in _j14_candidates(value):
+        if candidate in known_plain:
+            hits.add(known_plain[candidate])
+        elif candidate in synonyms \
+                and synonyms[candidate] in known:
+            hits.add(synonyms[candidate])
+        elif candidate.replace("_", "") in known_plain:
+            hits.add(known_plain[candidate.replace("_", "")])
+    return hits.pop() if len(hits) == 1 else None
+
+
+@functools.lru_cache(maxsize=16384)
+def _j14_is_twin(a, b) -> bool:
+    if type(a) is not str or type(b) is not str:
+        return False
+    plain_a, plain_b = _j14_plain(a), _j14_plain(b)
+    decoded_a = {_j14_plain(t)
+                 for t in _j14_decoded_texts(a)}
+    decoded_b = {_j14_plain(t)
+                 for t in _j14_decoded_texts(b)}
+    if not plain_a:
+        plain_a = next(iter(decoded_a), "")
+    if not plain_b:
+        plain_b = next(iter(decoded_b), "")
+    if not plain_a or not plain_b:
+        return False
+    if plain_a == plain_b or plain_a.replace("_", "") \
+            == plain_b.replace("_", ""):
+        return True
+    if plain_a in decoded_b or plain_b in decoded_a \
+            or (decoded_a & decoded_b):
+        return True
+    # Caesar has 25 readings: only a word-length plain
+    # counts, else honest short ids ("e1"/"s1") merge.
+    # Deterministic dress (reverse/atbash/ROT47/leet)
+    # counts at any length.
+    def _deterministic(raw, plain):
+        out = {plain[::-1], plain.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "zyxwvutsrqponmlkjihgfedcba"))}
+        if raw and all(33 <= ord(c) <= 126
+                       for c in raw.strip()):
+            decoded = "".join(
+                chr(33 + (ord(c) - 33 + 47) % 94)
+                for c in raw.strip())
+            # Lossy plain ("sc-0"/"sc-1" both -> "d4")
+            # never merges honest ids: ROT47 dress only
+            # counts when it spells a plain identity.
+            if all(c.isalnum() or c in "_-"
+                   for c in decoded) \
+                    and len(_j14_plain(decoded)) \
+                    == len(decoded):
+                out.add(_j14_plain(decoded))
+        return out
+    if plain_a in _deterministic(b, plain_b) \
+            or plain_b in _deterministic(a, plain_a):
+        return True
+    if max(len(plain_a), len(plain_b)) >= 4:
+        return plain_a in _j14_candidates(b) \
+            or plain_b in _j14_candidates(a)
+    return False
+
+
+def _j14_exact(value):
+    """Exact Fraction for int/float/Fraction, else None.
+    Floats read at decimal intent (str), Fractions exact:
+    a hair below a threshold never rounds across it."""
+    from fractions import Fraction as _Fraction
+    if type(value) is int:
+        return _Fraction(value) if abs(value) <= 10 ** 30 \
+            else None
+    if type(value) is float:
+        return _Fraction(str(value)) \
+            if math.isfinite(value) else None
+    if type(value) is _Fraction:
+        if value.numerator.bit_length() > 4096 \
+                or value.denominator.bit_length() > 4096:
+            return None
+        return value
+    return None
+
+
+def _j14_float_trunc(value, places=9) -> float:
+    """Float rendered toward zero: a hair below a whole
+    number/probability never journals as the whole."""
+    from fractions import Fraction as _Fraction
+    exact = value if type(value) is _Fraction \
+        else _j14_exact(value)
+    if exact is None:
+        return 0.0
+    scale = 10 ** places
+    scaled = exact * scale
+    whole = scaled.numerator // scaled.denominator \
+        if scaled >= 0 else -(
+            (-scaled).numerator // (-scaled).denominator)
+    return float(_Fraction(whole, scale))
+
+
+_J14_SECRET_SUBSTR = (
+    "secret", "password", "passwd", "passphrase",
+    "passcode", "apikey", "privatekey", "credential",
+    "authorization", "bearer", "sessionid", "phpsessid",
+    "connectsid", "seedphrase", "mnemonic", "csrf",
+    "accesskey", "clientsecret", "signingkey",
+    "masterkey", "walletkey", "recoverycode",
+    "backupcode", "authcode", "authkey", "sessionkey",
+    "otp", "totp", "cookie")
+_J14_SECRET_EXACT = frozenset({
+    "auth", "session", "private", "pin", "jwt", "hmac",
+    "key", "token", "pwd", "otp", "totp"})
+_J14_HONEST_SUFFIX = (
+    "count", "open", "closed", "bar", "index", "name",
+    "type", "status", "length", "size", "total",
+    "policy", "mode")
+
+
+def _j14_secret_compact(compact: str) -> bool:
+    if not compact:
+        return False
+    if compact in _J14_SECRET_EXACT:
+        return True
+    if any(compact.endswith(suffix)
+           and len(compact) > len(suffix)
+           for suffix in _J14_HONEST_SUFFIX):
+        # token_count / session_open / pin_bar are facts,
+        # not credentials -- unless the stem itself is a
+        # compound secret name (aws_secret_access_key).
+        stem = compact
+        for suffix in _J14_HONEST_SUFFIX:
+            if stem.endswith(suffix):
+                stem = stem[:-len(suffix)]
+                break
+        if not any(word in stem for word in (
+                "secret", "password", "credential",
+                "privatekey", "apikey")):
+            return False
+    if "token" in compact:
+        return True
+    return any(word in compact
+               for word in _J14_SECRET_SUBSTR)
+
+
+def _j14_secret_key_text(text) -> bool:
+    if type(text) is not str:
+        return False
+    if _j14_secret_compact(_j14_compact(text)):
+        return True
+    # encoded key: rot47/morse/base58/... "password"
+    for candidate in _j14_candidates(text):
+        if _j14_secret_compact(candidate.replace("_", "")):
+            return True
+    return False
+
+
+_J14_TOKEN_FORMATS = re.compile(
+    r"\b(?:glpat|gho|ghp|ghu|ghs|ghr|github_pat|xox[baprs]|"
+    r"sk-ant|sk-proj|sk|pk|rk_live|whsec|hf|npm|pypi|"
+    r"dop_v1|xai|SG|AIza|AKIA|ASIA)"
+    r"[-_][A-Za-z0-9_-]{6,}"
+    r"|\bAIza[A-Za-z0-9_-]{10,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{12,}\b"
+    r"|\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    r"\.[A-Za-z0-9_-]{4,}"
+    r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b")
+_J14_URL_CRED = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@")
+_J14_IBAN = re.compile(
+    r"\b[A-Z]{2}\d{2}(?:[ ]?\d{4}){3,}(?:[ ]?\d{1,3})?\b")
+
+
+def _j14_secret_hit(text) -> bool:
+    if type(text) is not str or not text:
+        return False
+    if _J14_TOKEN_FORMATS.search(text) \
+            or _J14_URL_CRED.search(text) \
+            or _J14_IBAN.search(text):
+        return True
+    if "PRIVATE KEY-----" in text:
+        return True
+    for match in re.finditer(
+            r"([^=:\n;]{1,220}?)\s*[:=]\s*"
+            r"(?:\"[^\"]*\"|'[^']*'|\S+)", text):
+        prefix = match.group(1)
+        # the key is the last phrase before the separator,
+        # or the whole encoded prefix (morse/NATO/...)
+        _parts = re.split(r"[\s,;]+", prefix.strip())
+        tail = _parts[-1] if _parts else ""
+        if _j14_secret_key_text(prefix) \
+                or (tail and _j14_secret_key_text(tail)):
+            return True
+        if _j14_secret_compact(_j14_compact(prefix)):
+            return True
+    for match in re.finditer(
+            r"(?i)\b(seed[ _-]?phrase|mnemonic|otp|totp|"
+            r"sessionid|phpsessid|connect\.sid|"
+            r"aws[_-]?secret[_-]?access[_-]?key|"
+            r"aws[_-]?access[_-]?key[_-]?id|"
+            r"csrf[_-]?token|api[_-]?secret|"
+            r"client[_-]?secret|private[_-]?key|"
+            r"password|passwd|passphrase|secret|token|"
+            r"credential|authorization|bearer|cookie)"
+            r"\b\s+(?:is\s+)?\S+", text):
+        if not _j14_secret_compact(
+                _j14_compact(match.group(0).split()[0])) \
+                and "phrase" not in match.group(0):
+            continue
+        return True
+    # encoded blob spelling a secret assignment
+    for token in re.split(r"\s+", text):
+        if len(token) < 8:
+            continue
+        for decoded in _j14_decoded_texts(token):
+            if decoded != token and (
+                    _J14_TOKEN_FORMATS.search(decoded)
+                    or re.search(
+                        r"(?i)(api[_-]?key|secret|password|"
+                        r"token|credential)\s*[:=]",
+                        decoded)):
+                return True
+    return False
+
+
+def _j14_redact_fresh(text: str) -> str:
+    if type(text) is not str or not text:
+        return text
+    text = _J14_URL_CRED.sub(r"\1[redacted]@", text)
+    text = _J14_IBAN.sub("[redacted]", text)
+    text = _J14_TOKEN_FORMATS.sub("[redacted]", text)
+    text = re.sub(
+        r"-----BEGIN[^-]*PRIVATE KEY-----.*",
+        "[redacted]", text, flags=re.DOTALL)
+
+    def _assignment(match):
+        prefix, sep = match.group(1), match.group(2)
+        _parts = re.split(r"[\s,;]+", prefix.strip())
+        tail = _parts[-1] if _parts else ""
+        if _j14_secret_key_text(prefix) \
+                or (tail and _j14_secret_key_text(tail)) \
+                or _j14_secret_compact(_j14_compact(prefix)):
+            return f"{prefix}{sep}[redacted]"
+        return match.group(0)
+
+    text = re.sub(
+        r"([^=:\n;]{1,220}?)\s*([:=])\s*"
+        r"(?:(?i:bearer|basic)\s+)?"
+        r"(?:\"[^\"]*\"|'[^']*'|\S+)", _assignment, text)
+    text = re.sub(
+        r"(?i)\b(seed[ _-]?phrase|mnemonic|otp|totp|"
+        r"sessionid|phpsessid|connect\.sid|"
+        r"aws[_-]?secret[_-]?access[_-]?key|"
+        r"aws[_-]?access[_-]?key[_-]?id|"
+        r"csrf[_-]?token|api[_-]?secret|"
+        r"client[_-]?secret|private[_-]?key|cookie)"
+        r"(\s+(?:is\s+)?)\S+",
+        r"\1\2[redacted]", text)
+    # encoded blob spelling a secret assignment
+    def _blob(match):
+        token = match.group(0)
+        for decoded in _j14_decoded_texts(token):
+            if decoded != token and (
+                    _J14_TOKEN_FORMATS.search(decoded)
+                    or re.search(
+                        r"(?i)(api[_-]?key|secret|password|"
+                        r"token|credential)\s*[:=]",
+                        decoded)):
+                return "[redacted]"
+        return token
+
+    return re.sub(r"[A-Za-z0-9+/=_-]{8,}", _blob, text)
+
+
 #: Secret-shaped text never journals (judge9a/10a): compound,
 #: camel, leet, homoglyph and encoded keys, quoted / "is"
 #: values, bearer/basic, known token formats, and base64/hex
@@ -291,10 +921,12 @@ def _blob_is_secret(token: str) -> bool:
 
 
 def _redact_secrets(text: str) -> str:
+    text = _j14_redact_fresh(text)
     text = _decode_encoded(text).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = _j14_redact_fresh(text)
     text = _PEM_RE.sub("[redacted]", text)
     text = _SECRET_RE.sub(
         lambda m: f"{m.group(1) or m.group(2)}=[redacted]"
@@ -311,7 +943,8 @@ def _identity(v) -> str | None:
     if type(v) is not str or len(v) > 128:
         return None
     v = _redact_secrets(v)
-    text = unicodedata.normalize("NFKD", v).translate(_CONFUSABLES)
+    text = unicodedata.normalize(
+        "NFKD", _j14_fold(v)).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
@@ -442,17 +1075,39 @@ def conviction_for(playbook: str, session: str,
     # Exact types: str(session)/str(regime) coercion turned
     # 123/None/object() into cell keys and fell back to the
     # overall measurement as if a real cell had been asked.
-    playbook = _identity(playbook)
-    session = _identity(session)
-    regime = _identity(regime)
-    if playbook is None or session is None or regime is None:
+    if type(playbook) is not str or type(session) is not str \
+            or type(regime) is not str:
         return None
     if not _tables_intact():
         return None  # runtime-forged table: no measurement
     if not isinstance(CALIBRATION, dict):
         return None
-    # Respelled identity resolves to the stored key it
-    # spells (leet/separator/homoglyph — judge7a).
+    # Encoded/synonym identity resolves to the stored key
+    # it spells (judgment14b): Morse/ROT47/... "asian" is
+    # the asian cell, "asia"/"tokyo" its synonym, "up" the
+    # d1_up regime -- never a fallback to a wrong cell.
+    _sessions = {"asian", "london", "new_york", "late_ny"}
+    _regimes = {"d1_up", "d1_down"}
+    session = _j14_resolve(session, _sessions, {
+        "asia": "asian", "tokyo": "asian",
+        "asian_session": "asian", "asia_pacific": "asian",
+        "ny": "new_york", "nyc": "new_york",
+        "new_york_city": "new_york",
+        "new_york_session": "new_york",
+        "london_open": "london", "london_session": "london",
+        "late_new_york": "late_ny", "ny_close": "late_ny",
+        "new_york_close": "late_ny"}) or _identity(session)
+    regime = _j14_resolve(regime, _regimes, {
+        "up": "d1_up", "bullish": "d1_up", "bull": "d1_up",
+        "uptrend": "d1_up", "daily_up": "d1_up",
+        "down": "d1_down", "bearish": "d1_down",
+        "bear": "d1_down", "downtrend": "d1_down",
+        "daily_down": "d1_down"}) or _identity(regime)
+    playbook = _j14_resolve(
+        playbook, list(dict.keys(CALIBRATION))) \
+        or _identity(playbook)
+    if playbook is None or session is None or regime is None:
+        return None
     playbook = _resolve_key(
         CALIBRATION, _canon_identity(playbook)) or playbook
     entry = _stored_seq(_stored_get(CALIBRATION, playbook))
@@ -825,7 +1480,10 @@ class ConvictionResult:
         # Revalidate from stored fields: a result forged
         # after construction must not journal junk either.
         try:
-            f = self.__dict__
+            # Storage copy: a descriptor/__class__ swap or a
+            # lying __dict__ subclass never journals its
+            # flipped fields (judgment14b TOCTOU).
+            f = dict(dict.items(self.__dict__))
             sound = ConvictionResult(
                 f.get("playbook"), f.get("score"),
                 f.get("conviction"), f.get("multiplier"),
@@ -863,9 +1521,13 @@ class ConvictionResult:
         })
 
 
-def _score_bin_label(score: float, edges: list[float]) -> str:
+def _score_bin_label(score, edges: list[float]) -> str:
+    # Exact edge comparison (judgment14b): a Fraction hair
+    # below an edge bins below it, never rounds up a bin.
+    exact = _j14_exact(score)
     b = 0
-    while b < 3 and score >= edges[b]:
+    while b < 3 and exact is not None \
+            and exact >= _j14_exact(edges[b]):
         b += 1
     return f"Q{b + 1}"
 
@@ -1025,7 +1687,13 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     # Exact types: a non-str playbook was str()-coerced into
     # a fake identity ("123", "['x']") with a passthrough
     # conviction attached.
-    playbook = _identity(playbook)
+    if type(playbook) is not str:
+        return None
+    playbook = _j14_resolve(
+        playbook,
+        list(dict.keys(MEASURED_TABLES))
+        if isinstance(MEASURED_TABLES, dict) else []) \
+        or _identity(playbook)
     if playbook is None:
         return None
     # A corrupt score is no score: NaN binned Q1 with NaN (fixed)
@@ -1034,23 +1702,30 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     # (-20 -> -0.2, 150 -> 1.5).  Absent, like None — the caller
     # attaches nothing.  A huge int is refused by range, never
     # float()-converted (OverflowError crashed the caller).
-    score = _bounded(score, 0.0, 100.0)
-    if score is None:
+    exact_score = _j14_exact(score)
+    if exact_score is None or not 0 <= exact_score <= 100:
         return None
-    # Encoded/respelled mode is the mode a reader sees
-    # (judge10a), like every other identity here.
-    calibrated = _identity(mode) == "calibrated"
+    score = _j14_float_trunc(exact_score)
+    # Encoded/synonym mode is the mode a reader sees
+    # (judge10a/judgment14b), like every identity here.
+    calibrated = _j14_resolve(
+        mode, {"calibrated", "fixed"},
+        {"calibration": "calibrated",
+         "measured": "calibrated",
+         "raw": "fixed",
+         "uncalibrated": "fixed"}) == "calibrated"
     if isinstance(MEASURED_TABLES, dict):
         playbook = _resolve_key(
             MEASURED_TABLES,
             _canon_identity(playbook)) or playbook
     table = _stored_get(MEASURED_TABLES, playbook)
-    parsed = _measured_row(table, score) \
+    parsed = _measured_row(table, exact_score) \
         if _tables_intact() else None
     if parsed is None:
         return _issued(ConvictionResult(
             playbook=playbook, score=score,
-            conviction=score / 100.0, multiplier=1.0,
+            conviction=_j14_float_trunc(exact_score / 100),
+            multiplier=1.0,
             bin_label="unmeasured", n=0,
             status="fixed — no measured table for this playbook"))
     label, n, conv, mult, row_status, overall_win = parsed
@@ -1080,7 +1755,8 @@ def calibrated_conviction(playbook: str, score: float | None, *,
                       "(conviction = score/100)")
         return _issued(ConvictionResult(
             playbook=playbook, score=score,
-            conviction=score / 100.0, multiplier=1.0,
+            conviction=_j14_float_trunc(exact_score / 100),
+            multiplier=1.0,
             bin_label=label, n=n, status=status))
     # Calibrated mode, gate passed: the measured bin value — with
     # the small-n rule still applied (n < 20 -> overall win rate).

@@ -387,13 +387,18 @@ def _direction(v) -> int:
                 # Plain-English dress (judge12b).
                 "net_long", "long_biased", "buy_side",
                 "bullish_bias", "upside", "northbound",
-                "climbing", "advancing", "rallying"):
+                "climbing", "advancing", "rallying",
+                "soaring", "skyrocketing", "mooning",
+                "lifting", "ascending", "surging"):
         return 1
     if word in ("short", "shorts", "bearish", "bear",
                 "down", "downward", "falling", "south",
                 "net_short", "short_biased", "sell_side",
                 "bearish_bias", "downside", "southbound",
-                "declining", "sinking", "downhill"):
+                "declining", "sinking", "downhill",
+                "plummeting", "nosediving", "freefalling",
+                "collapsing", "cratering", "sliding",
+                "tumbling", "descending"):
         return -1
     return 0
 
@@ -432,7 +437,7 @@ _CONFUSABLES = str.maketrans({
     "\u056f": "k", "\u0570": "h", "\u0574": "m", "\u0575": "y",
     "\u0576": "n", "\u057a": "p", "\u057c": "r", "\u057f": "t",
     "\u0580": "r", "\u0581": "c", "\u0582": "u", "\u0583": "p",
-    "\u0586": "f", "\u13a0": "d", "\u13a2": "i", "\u13aa": "a",
+    "\u0586": "f", "\u13a0": "d", "\u13a2": "t", "\u13aa": "a",
     "\u13b3": "w", "\u13bb": "h", "\u13cd": "s", "\u13d2": "r",
     "\u1d00": "a", "\u1d04": "c", "\u1d0a": "j", "\u1d0b": "k",
     "\u1d0d": "m", "\u1d0f": "o", "\u1d18": "p", "\u1d1b": "t",
@@ -463,6 +468,20 @@ _CONFUSABLES = str.maketrans({
     "\u01bc": "t",
     # judge7a: latin/ipa lookalikes still missing ("fo\u0142low"
     # dissent dropped, "đown" bypassed thesis invalidation).
+    # judgment14c fresh confusables.
+    "\u0585": "o", "\u0578": "n", "\u0564": "d",
+    "\u0391": "a", "\u0392": "b", "\u0395": "e",
+    "\u0397": "h", "\u0399": "i", "\u039a": "k",
+    "\u039c": "m", "\u039d": "n", "\u039f": "o",
+    "\u03a1": "p", "\u03a4": "t", "\u03a7": "x",
+    "\u0396": "z", "\u2c81": "a", "\u2c83": "b",
+    "\u2c87": "d", "\u2c89": "e", "\u2c8f": "h",
+    "\u2c93": "i", "\u2c95": "k", "\u2c99": "m",
+    "\u2c9b": "n", "\u2c9f": "o", "\u2ca1": "p",
+    "\u2ca3": "r", "\u2ca5": "c", "\u2ca7": "t",
+    "\u2ca9": "u", "\u2cab": "x", "\u0250": "a",
+    "\u13d4": "t", "\u13df": "c", "\u13e9": "w",
+    "\u13ef": "y", "\u13f4": "b",
 })
 
 
@@ -520,6 +539,250 @@ def _decode_encoded(text: str) -> str:
 
 
 
+# Fresh encoded identities (judgment14c): Morse / uu /
+# ROT47 / Caesar / NATO / Braille / Bacon / base58 /
+# binary / octal / leet / atbash / reverse / punycode /
+# UTF-7 spellings are the word a reader decodes.  Marker
+# encodings (unambiguous shape) fold identity anywhere;
+# ambiguous ones (Caesar/atbash/base58/leet/reverse/
+# ROT47) are only read against a known vocabulary, so an
+# honest name is never mangled into another identity.
+_MORSE = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0",
+    ".----": "1", "..---": "2", "...--": "3",
+    "....-": "4", ".....": "5", "-....": "6",
+    "--...": "7", "---..": "8", "----.": "9",
+    "-..-.": "/", "..--.-": "_", ".-.-.-": ".",
+    "-....-": "-"}
+_NATO = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y",
+    "zulu": "z", "slash": "/", "underscore": "_",
+    "period": ".", "dot": ".", "hyphen": "-",
+    "space": " ", "zero": "0", "one": "1", "two": "2",
+    "three": "3", "four": "4", "five": "5", "six": "6",
+    "seven": "7", "eight": "8", "nine": "9"}
+_BRAILLE = {
+    "⠁": "a", "⠃": "b", "⠉": "c", "⠙": "d", "⠑": "e",
+    "⠋": "f", "⠛": "g", "⠓": "h", "⠊": "i", "⠚": "j",
+    "⠅": "k", "⠇": "l", "⠍": "m", "⠝": "n", "⠕": "o",
+    "⠏": "p", "⠟": "q", "⠗": "r", "⠎": "s", "⠞": "t",
+    "⠥": "u", "⠧": "v", "⠺": "w", "⠭": "x", "⠽": "y",
+    "⠵": "z", "⠌": "/", "⠸": "_", "⠨": ".", " ": " "}
+
+
+def _fresh_marker(text):
+    """Decodings with an unambiguous marker shape."""
+    out = []
+    stripped = text.strip()
+    if not stripped or len(stripped) > 4096:
+        return out
+    # Morse: dot/dash groups, slash word breaks.
+    morse = stripped.replace("·", ".").replace("−", "-") \
+        .replace("–", "-")
+    if re.fullmatch(r"[.\-/ ]+", morse) and (
+            " " in morse or "/" in morse):
+        words = []
+        ok = True
+        for word in re.split(r"\s*/\s*|\s{2,}", morse):
+            letters = []
+            for tok in word.split():
+                if tok == "/":
+                    letters.append(" ")
+                elif tok in _MORSE:
+                    letters.append(_MORSE[tok])
+                else:
+                    ok = False
+                    break
+            if not ok:
+                break
+            words.append("".join(letters))
+        if ok and words and any(words):
+            out.append(" ".join(words).strip())
+    # NATO: two or more phonetic words.
+    nato_toks = [t for t in re.split(
+        r"[^a-z]+", stripped.lower()) if t]
+    if len(nato_toks) >= 2 and all(
+            t in _NATO or t == "x" for t in nato_toks):
+        merged = []
+        skip = False
+        for i, tok in enumerate(nato_toks):
+            if skip:
+                skip = False
+                continue
+            if tok == "x" and i + 1 < len(nato_toks) \
+                    and nato_toks[i + 1] == "ray":
+                merged.append("x")
+                skip = True
+            elif tok in _NATO:
+                merged.append(_NATO[tok])
+        if merged:
+            out.append("".join(merged))
+    # Braille patterns.
+    if any("\u2800" <= ch <= "\u28ff" for ch in stripped) \
+            and all(ch in _BRAILLE for ch in stripped):
+        out.append("".join(_BRAILLE[ch] for ch in stripped))
+    # Bacon: A/B groups of five, separators preserved.
+    bacon_words = re.split(r"\s{2,}", stripped)
+    bacon_toks = [t for word in bacon_words
+                  for t in word.split()]
+    if len(bacon_toks) >= 2 and all(
+            re.fullmatch(r"[ABab]{5}", t)
+            or t in ("/", "_", ".", "-")
+            for t in bacon_toks):
+        decoded_words = []
+        for word in bacon_words:
+            letters = []
+            for tok in word.split():
+                if tok in ("/", "_", ".", "-"):
+                    letters.append(tok)
+                    continue
+                idx = 0
+                for ch in tok:
+                    idx = idx * 2 + (ch in "Bb")
+                letters.append(
+                    chr(97 + idx) if idx < 26 else "?")
+            decoded_words.append("".join(letters))
+        out.append(" ".join(decoded_words))
+    # Binary / octal byte groups.
+    for pattern, base in ((r"[01]{8}", 2), (r"[0-7]{3}", 8)):
+        toks = stripped.split()
+        if len(toks) >= 2 and all(
+                re.fullmatch(pattern, t) for t in toks):
+            try:
+                out.append("".join(
+                    chr(int(t, base)) for t in toks))
+            except ValueError:
+                pass
+    if re.fullmatch(r"(?:[01]{8}){2,}", stripped):
+        out.append("".join(
+            chr(int(stripped[i:i + 8], 2))
+            for i in range(0, len(stripped), 8)))
+    # uuencode lines (length char + 4-char groups).
+    uu_lines = [ln for ln in stripped.splitlines()
+                if ln and not ln.startswith("begin")
+                and ln != "end"]
+    if uu_lines and all(
+            32 <= ord(ln[0]) <= 95 for ln in uu_lines):
+        try:
+            raw = b""
+            for ln in uu_lines:
+                count = (ord(ln[0]) - 32) & 63
+                body = ln[1:]
+                vals = [((ord(c) - 32) & 63) for c in body]
+                chunk = b""
+                for i in range(0, len(vals) - 3, 4):
+                    a, b, c, d = vals[i:i + 4]
+                    chunk += bytes([
+                        (a << 2) | (b >> 4),
+                        ((b & 15) << 4) | (c >> 2),
+                        ((c & 3) << 6) | d])
+                raw += chunk[:count]
+            plain = raw.decode("ascii")
+            if plain and all(
+                    32 <= ord(c) < 127 or c in "\n\t"
+                    for c in plain):
+                out.append(plain)
+        except (ValueError, UnicodeDecodeError):
+            pass
+    # UTF-7 shifted sequences.
+    if "+" in stripped and "-" in stripped:
+        try:
+            plain = stripped.encode("ascii").decode("utf-7")
+            if plain != stripped:
+                out.append(plain)
+        except (UnicodeError, ValueError):
+            pass
+    # Punycode labels.
+    if "xn--" in stripped.lower():
+        labels = []
+        ok = True
+        for label in re.split(r"([/.\s]+)", stripped):
+            if label.lower().startswith("xn--"):
+                try:
+                    labels.append(label[4:].encode(
+                        "ascii").decode("punycode"))
+                except (UnicodeError, ValueError):
+                    ok = False
+                    break
+            else:
+                labels.append(label)
+        if ok:
+            out.append("".join(labels))
+    # Spaced single letters are the word they spell.
+    if re.fullmatch(r"(?:[A-Za-z] )+[A-Za-z]", stripped):
+        out.append(stripped.replace(" ", ""))
+    return [c for c in out if c and c != text]
+
+
+def _fresh_candidates(text):
+    """Every fresh decoding, ambiguous ones included;
+    callers read these only against known vocabulary
+    or a secret clause, never as generic identity."""
+    if not isinstance(text, str) or len(text) > 4096:
+        return []
+    out = list(_fresh_marker(text))
+    stripped = text.strip()
+    # ROT47.
+    out.append("".join(
+        chr(33 + (ord(c) - 33 + 47) % 94)
+        if 33 <= ord(c) <= 126 else c for c in text))
+    # Caesar, every shift.
+    for shift in range(1, 26):
+        out.append("".join(
+            chr((ord(c) - 97 + shift) % 26 + 97)
+            if "a" <= c <= "z" else
+            chr((ord(c) - 65 + shift) % 26 + 65)
+            if "A" <= c <= "Z" else c for c in text))
+    # Atbash.
+    out.append("".join(
+        chr(219 - ord(c)) if "a" <= c <= "z" else
+        chr(155 - ord(c)) if "A" <= c <= "Z" else c
+        for c in text))
+    # Reverse.
+    out.append(text[::-1])
+    # Leet dress.
+    out.append(text.translate(str.maketrans({
+        "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+        "7": "t", "8": "b", "2": "z", "@": "a", "$": "s",
+        "+": "t", "!": "i", "|": "l", "6": "g"})))
+    # Base58 whole token.
+    alpha = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+             "abcdefghijkmnopqrstuvwxyz")
+    if re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{2,}", stripped):
+        num = 0
+        for ch in stripped:
+            num = num * 58 + alpha.index(ch)
+        raw = num.to_bytes(
+            (num.bit_length() + 7) // 8, "big") if num \
+            else b""
+        try:
+            plain = raw.decode("ascii")
+        except UnicodeDecodeError:
+            plain = ""
+        if plain and all(32 <= ord(c) < 127 for c in plain):
+            out.append(plain)
+    seen = []
+    for cand in out:
+        if cand and cand != text and cand not in seen:
+            seen.append(cand)
+    return seen
+
+
+
 # ------------------------------------------- dressed dissent (judge13b)
 #: Dressed / encoded / container / descriptor / callback
 #: dissent beside an exact claim is ambiguous evidence,
@@ -538,19 +801,74 @@ _DRESSED_KNOWN = {
     "bullish", "long", "short", "abstain", "take",
     "seed", "phrase", "password", "secret", "token",
     "competing", "invalidated", "accumulation",
-    "distribution", "manipulation", "exhausted"}
+    "distribution", "manipulation", "exhausted",
+    "continuation", "choppy", "sideways", "winner",
+    "winning", "losing", "loss", "valid", "invalid",
+    "void", "defeated", "victorious", "prevailing",
+    "plummeting", "soaring", "stand", "fold", "watch",
+    "engage", "measured", "wins", "prevails", "holds",
+    "hiddenvalue", "is", "are"}
 
 
 def _callbackish(v) -> bool:
     """A callable/descriptor/non-plain object where stored
-    evidence belongs (judge13b): never invoked."""
-    if v is None or isinstance(
+    evidence belongs (judge13b): never invoked.  Honest
+    containers (deque/generator/custom iterable/
+    mappingproxy, judgment14c) are their contents."""
+    if v is None or v is _CALLBACK or isinstance(
             v, (str, bytes, bytearray, bool, int, float,
                 dict, list, tuple, set, frozenset)):
-        return False
+        return v is _CALLBACK
     from decimal import Decimal
     from fractions import Fraction
-    return not isinstance(v, (Decimal, Fraction))
+    from types import MappingProxyType
+    if isinstance(v, (Decimal, Fraction, MappingProxyType)):
+        return False
+    if callable(v) or hasattr(v, "__get__"):
+        return True
+    return not hasattr(v, "__iter__")
+
+
+#: Marker for a callable/descriptor voice in a snapshot.
+_CALLBACK = object()
+
+
+def _snapshot(v, _depth=0, _stack=None):
+    """One plain snapshot, read exactly once
+    (judgment14c TOCTOU): flipping iterables state
+    one voice to every check; descriptors/callables
+    become _CALLBACK dissent, never invoked."""
+    if _depth > 32:
+        return None
+    if v is None or type(v) is bool or v is _CALLBACK:
+        return v
+    if isinstance(v, str):
+        return str.__str__(v)[:100000]
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v)
+    from decimal import Decimal
+    from fractions import Fraction
+    if isinstance(v, (Decimal, Fraction)):
+        f = _fin(v)
+        return f if f is not None else _CALLBACK
+    if isinstance(v, int):
+        return int.__int__(v)
+    if isinstance(v, float):
+        return float.__float__(v)
+    _stack = set() if _stack is None else _stack
+    if id(v) in _stack:
+        return None
+    items = _dict(v)
+    if items or isinstance(v, dict):
+        _stack = _stack | {id(v)}
+        return {k: _snapshot(val, _depth + 1, _stack)
+                for k, val in items.items()}
+    rows = _seq(v, 100000)
+    if rows is not None:
+        _stack = _stack | {id(v)}
+        return [_snapshot(x, _depth + 1, _stack)
+                for x in rows]
+    return _CALLBACK
 
 
 def _spaced_collapse(text: str) -> str:
@@ -613,6 +931,8 @@ def _dressed_candidates(text: str) -> list:
     out.append(_codecs.encode(text, "rot13"))
     out.append(text[::-1])
     out.append(_spaced_collapse(text))
+    # Fresh encodings (judgment14c).
+    out.extend(_fresh_candidates(text))
     return [c for c in out
             if c and c != text
             and all(32 <= ord(ch) < 127 or ch in "\n\t"
@@ -630,8 +950,21 @@ def _dressed_text(v):
         except UnicodeDecodeError:
             return None
     if not isinstance(v, str):
+        rows = _seq(v, 64)
+        if rows is not None:
+            texts = {_dressed_text(row) for row in rows}
+            texts.discard(None)
+            return texts.pop() if len(texts) == 1 else None
         return None
     text = str.__str__(v)
+    # Marker encodings win first (judgment14c):
+    # xn--down-trend- contains the known words it
+    # encodes, yet is not itself the label.
+    for cand in _fresh_marker(text.strip()):
+        cand_words = set(
+            re.findall(r"[a-z_]+", cand.lower()))
+        if cand_words & _DRESSED_KNOWN:
+            return cand
     words = set(re.findall(r"[a-z_]+", text.lower()))
     if words & _DRESSED_KNOWN:
         return _spaced_collapse(text) \
@@ -649,13 +982,12 @@ def _values_of(v, _depth=0) -> list:
     a list/tuple/set holding both voices states both."""
     if _depth > 8:
         return [v]
-    if isinstance(v, (list, tuple, set, frozenset)):
-        rows = _seq(v, 1000) if not isinstance(
-            v, (set, frozenset)) else sorted(
-                (set.__iter__(v) if isinstance(v, set)
-                 else frozenset.__iter__(v)), key=repr)
+    rows = _seq(v, 1000)
+    if rows is not None:
+        if isinstance(v, (set, frozenset)):
+            rows = sorted(rows, key=repr)
         out = []
-        for row in rows or []:
+        for row in rows:
             out.extend(_values_of(row, _depth + 1))
         return out
     return [v]
@@ -670,8 +1002,11 @@ def _canon_key(key) -> str:
 
 def _twin_base(canon: str) -> str:
     base = re.sub(r"_?\d+$", "", canon)
-    base = re.sub(r"_(callback|descriptor|fn|func)$", "",
-                  base)
+    base = re.sub(
+        r"_?(callback|descriptor|fn|func|getter|accessor|"
+        r"property|lazy|thunk|promise|future|callable|"
+        r"handler|provider|resolver|reader|source|"
+        r"voice|claim|ref|handle)$", "", base)
     if base.startswith("x") and len(base) > 1:
         base = base[1:]
     return base
@@ -686,15 +1021,13 @@ def _dressed_plain(v, _depth=0):
         return v
     if isinstance(v, (bytes, bytearray)):
         return _dressed_text(v)
-    if isinstance(v, dict):
+    items = _dict(v)
+    if items or isinstance(v, dict):
         return {k: _dressed_plain(val, _depth + 1)
-                for k, val in dict.items(v)}
-    if isinstance(v, (list, tuple)):
-        rows = _seq(v, 10000) or []
+                for k, val in items.items()}
+    rows = _seq(v, 10000)
+    if rows is not None:
         return [_dressed_plain(x, _depth + 1) for x in rows]
-    if isinstance(v, (set, frozenset)):
-        return [_dressed_plain(x, _depth + 1)
-                for x in _values_of(v)]
     return v
 
 
@@ -755,6 +1088,17 @@ _SECRET_KEY = (
     r"(?:c[o0]d[e3]|p[a4][s5][s5]w[o0]rd)"
     r"|c[a4]rd[_\-\s]+numb[e3]r"
     r"|b[a4]ckup[_\-\s]+phr[a4][s5][e3]"
+    r"|[s5][i1]gn[i1]ng[_\-\s]+k[e3]y"
+    r"|m[a4][s5]t[e3]r[_\-\s]+k[e3]y"
+    r"|[e3]ncrypt[i1][o0]n[_\-\s]+k[e3]y"
+    r"|b[a4]ckup[_\-\s]+c[o0]d[e3][s5]?"
+    r"|r[e3]c[o0]v[e3]ry[_\-\s]+c[o0]d[e3][s5]?"
+    r"|c[o0]nn[e3]ct[i1][o0]n[_\-\s]+[s5]tr[i1]ng"
+    r"|t[o0]tp(?:[_\-\s]+[s5][e3]cr[e3]t)?"
+    r"|2f[a4](?:[_\-\s]+[s5][e3]cr[e3]t)?"
+    r"|[a4]uth[e3]nt[i1]c[a4]t[o0]r[_\-\s]+[s5][e3]cr[e3]t"
+    r"|[a4]cc[o0]unt[_\-\s]*k[e3]y"
+    r"|[s5]h[a4]r[e3]d[_\-\s]*[a4]cc[e3][s5][s5][_\-\s]*k[e3]y"
     r"|w[a4]ll[e3]t[_\-\s]+[s5][e3][e3]d)")
 _SECRET_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"',;]+)"""
 _SECRET_RE = re.compile(
@@ -786,7 +1130,16 @@ _SECRET_RE = re.compile(
     r"[-_][A-Za-z0-9_-]{8,}"
     r"|\b(?:AKIA|ASIA)[0-9A-Z]{12,}\b"
     r"|\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
-    r"\.[A-Za-z0-9_-]{4,}")
+    r"\.[A-Za-z0-9_-]{4,}"
+    r"|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"
+    r"|\b\d{8,}:AA[A-Za-z0-9_-]{10,}"
+    r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|hooks\.slack\.com/services/\S+"
+    r"|discord(?:app)?\.com/api/webhooks/\S+"
+    r"|\b(?:npm|hf|shpat|dop_v1|r8|gsk)_[A-Za-z0-9_-]{8,}"
+    r"|\bglpat-[A-Za-z0-9_-]{8,}"
+    r"|\bpypi-[A-Za-z0-9_-]{8,}"
+    r"|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}")
 _PEM_RE = re.compile(
     r"-----BEGIN[^-]*PRIVATE KEY-----.*", re.DOTALL)
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
@@ -830,16 +1183,49 @@ def _redact_secrets(text: str) -> str:
     # base32 / reversed / spaced "seed phrase is ...")
     # is the secret it decodes to: redact whole, the
     # dressed value beside the keyword is the secret.
-    for _cand in _dressed_candidates(text):
+    for _cand in _fresh_marker(text.strip()):
         _plain_cand = _decode_encoded(_cand).translate(
             _CONFUSABLES)
         if _SECRET_RE.search(_plain_cand):
+            return "[redacted]"
+    for _cand in _dressed_candidates(text):
+        if len(_cand.split()) > 16:
+            continue
+        _plain_cand = _decode_encoded(_cand).translate(
+            _CONFUSABLES)
+        _match = _SECRET_RE.search(_plain_cand)
+        if _match and any(
+                word in _match.group(0).lower()
+                for word in (
+                    "seed", "password", "secret", "token",
+                    "api", "signing", "master",
+                    "encryption", "backup", "recovery",
+                    "connection", "mnemonic",
+                    "credential", "private")):
             return "[redacted]"
     text = _decode_encoded(text).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
     text = _PEM_RE.sub("[redacted]", text)
+
+    def _card(m):
+        digits = re.sub(r"\D", "", m.group(0))
+        if not 13 <= len(digits) <= 19:
+            return m.group(0)
+        total = 0
+        for i, ch in enumerate(reversed(digits)):
+            d = int(ch)
+            if i % 2:
+                d = d * 2 - 9 if d * 2 > 9 else d * 2
+            total += d
+        return "[redacted]" if total % 10 == 0 \
+            else m.group(0)
+
+    text = re.sub(r"\b(?:\d[ -]?){12,18}\d\b",
+                  _card, text)
+    text = re.sub(r"\b\d{3}-\d{2}-\d{4}\b",
+                  "[redacted]", text)
     text = _SECRET_RE.sub(
         lambda m: f"{m.group(1) or m.group(2)}=[redacted]"
         if m.group(1) or m.group(2) else "[redacted]", text)
@@ -905,6 +1291,11 @@ def _plain_key(key):
 
 
 def _dict(v):
+    from types import MappingProxyType
+    if isinstance(v, MappingProxyType):
+        if len(v) > 10000:
+            return {}
+        v = dict(v)
     if not isinstance(v, dict) or dict.__len__(v) > 10000:
         return {}
     out = {}
@@ -926,6 +1317,29 @@ def _seq(v, cap):
             return None
         return [tuple.__getitem__(v, i)
                 for i in range(tuple.__len__(v))]
+    if isinstance(v, (set, frozenset)):
+        if len(v) > cap:
+            return None
+        _iter = set.__iter__ if isinstance(v, set) \
+            else frozenset.__iter__
+        return list(_iter(v))
+    if v is not None and not isinstance(
+            v, (str, bytes, bytearray, dict)) \
+            and hasattr(v, "__iter__") \
+            and not callable(v) \
+            and not hasattr(v, "__get__"):
+        from types import MappingProxyType
+        if isinstance(v, MappingProxyType):
+            return None
+        rows = []
+        try:
+            for item in v:
+                rows.append(item)
+                if len(rows) > cap:
+                    return None
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        return rows
     return None
 
 
@@ -943,11 +1357,12 @@ def _plain(v, _depth=0):
     _f = _fin(v)
     if _f is not None:
         return _f
-    if isinstance(v, dict):
-        if dict.__len__(v) > 10000:
+    _items = _dict(v)
+    if _items or isinstance(v, dict):
+        if len(_items) > 10000:
             return {}
         out = {}
-        for k, val in dict.items(v):
+        for k, val in _items.items():
             if isinstance(k, str):
                 plain = str.__str__(k)
                 if plain not in out:  # first voice wins
@@ -961,7 +1376,8 @@ def _plain(v, _depth=0):
 
 _LEET = str.maketrans({
     "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
-    "7": "t", "8": "b", "2": "z"})
+    "7": "t", "8": "b", "2": "z", "@": "a", "$": "s",
+    "+": "t", "!": "i", "|": "l", "6": "g"})
 
 
 def _vocab(v) -> str:
@@ -1018,12 +1434,13 @@ def _plain_state(v, _depth=0, _stack=None):
     _stack = set() if _stack is None else _stack
     if id(v) in _stack:
         return None
-    if isinstance(v, dict):
-        if dict.__len__(v) > 200000:
+    _items = _dict(v)
+    if _items or isinstance(v, dict):
+        if len(_items) > 200000:
             return None
         _stack = _stack | {id(v)}
         out = {}
-        for k, val in dict.items(v):
+        for k, val in _items.items():
             if isinstance(k, str):
                 plain = str.__str__(k)
                 # First voice wins a normalised collision:
@@ -1075,7 +1492,7 @@ def _regime_text(label):
     ["down", "trend"] read directionless and bypassed
     invalidation.  Journaled inputs carry this text, so
     the recompute validator reproduces it exactly."""
-    if isinstance(label, dict):
+    if isinstance(label, dict) or _dict(label):
         label = _dict(label)
         for key in ("label", "regime", "value", "name"):
             dressed = _dressed_text(label.get(key))
@@ -1096,7 +1513,7 @@ def _regime_text(label):
             "phase", "session")]
         parts = [p for p in parts if p]
         return "/".join(parts) if parts else None
-    if isinstance(label, (list, tuple, set, frozenset)):
+    if _seq(label, 1000) is not None:
         rows = _values_of(label)
         parts = [_dressed_text(r) for r in rows]
         parts = [p for p in parts if p]
@@ -1205,6 +1622,12 @@ def _parse_regime_label(label) -> dict:
         "declining": "down", "sinking": "down",
         "tumbling": "down", "southbound": "down",
         "downwardly": "down", "bearishly": "down",
+        "plummeting": "down", "nosediving": "down",
+        "freefalling": "down", "collapsing": "down",
+        "cratering": "down", "descending": "down",
+        "soaring": "up", "skyrocketing": "up",
+        "mooning": "up", "lifting": "up",
+        "ascending": "up",
     }
     _word_dir = out["direction"] or ""
     out["direction"] = _dirs.get(
@@ -1263,6 +1686,8 @@ def assess_market(*, context: dict | None,
     # _plain_state drops bytes/callbacks to absent.
     _poison = set()
     _flow_poison = False
+    context = _snapshot(context)
+    flow = _snapshot(flow)
     _raw_ctx = dict(dict.items(context)) \
         if isinstance(context, dict) else {}
     _load = ("regime", "posture", "smt", "adr_state",
@@ -1295,6 +1720,15 @@ def assess_market(*, context: dict | None,
             _poison.add("regime")
     _raw_flow = dict(dict.items(flow)) \
         if isinstance(flow, dict) else {}
+    # Synonym direction/bias voices (judgment14c).
+    for _key, _val in _raw_ctx.items():
+        _canon = _canon_key(_key)
+        if _canon in ("direction", "bias", "lean",
+                      "tilt", "stance"):
+            _stated = _direction(_val)
+            if _stated and _regime_dir_raw \
+                    and _stated != _regime_dir_raw:
+                _poison.add("regime")
     _flow_keys = ("evaluated_long", "evaluated_short",
                   "qualified_long", "qualified_short")
     for _key, _val in _raw_flow.items():
@@ -1329,13 +1763,20 @@ def assess_market(*, context: dict | None,
     # reproduces this assessment exactly.
     def _bounded_input(key):
         raw = _exact_str(context.get(key))
-        if raw is not None and len(raw.strip()) > 128:
+        if raw is not None and len(raw.strip()) > 4096:
             return None, ""
-        return _word(context.get(key)), \
-            (_word(context.get(key)) or "").lower()
+        dressed = _dressed_text(context.get(key))
+        value = dressed if isinstance(dressed, str) \
+            and len(dressed.strip()) <= 128 else \
+            context.get(key)
+        if raw is not None and len(raw.strip()) > 128 \
+                and value is context.get(key):
+            return None, ""
+        return _word(value), (_word(value) or "").lower()
 
     posture_input, posture = _bounded_input("posture")
-    adr_state = _vocab(context.get("adr_state"))
+    adr_state = _vocab(_dressed_text(
+        context.get("adr_state")))
     _adr = _fin(context.get("adr_pct"))
     adr_pct = _adr if _adr is not None and 0 <= _adr <= 1000 else None
     smt_input, smt = _bounded_input("smt")
@@ -1666,9 +2107,11 @@ def assess_market(*, context: dict | None,
             "regime": _word(
                 _regime_text(context.get("regime")), 256),
             "posture": posture_input,
-            "day_type": _word(context.get("day_type")),
+            "day_type": _word(_dressed_text(
+                context.get("day_type"))),
             "adr_pct": adr_pct,
-            "adr_state": _word(context.get("adr_state")),
+            "adr_state": _word(_dressed_text(
+                context.get("adr_state"))),
             "smt": smt_input,
             "flow": counts,
         },
@@ -1960,10 +2403,14 @@ def _assessment_dissent(a) -> bool:
     (judge13b): a winner2/direction2 twin, an abstain
     decision, a nested wrapper dissenting, or a
     callback/descriptor twin is ambiguous evidence --
-    it never mints a thesis or seeds a plan."""
+    it never mints a thesis or seeds a plan.
+    Synonym winner/loser/valid/invalid voices and
+    accessor twins (judgment14c) dissent likewise."""
+    a = _snapshot(a)
     if not isinstance(a, dict):
         return False
     raw = dict(dict.items(a))
+    winner_voice = _voice_key(raw.get("winner"))
     for key, val in raw.items():
         canon = _canon_key(key)
         base = _twin_base(canon)
@@ -1976,13 +2423,41 @@ def _assessment_dissent(a) -> bool:
                     or _voice_key(val)
                     != _voice_key(raw.get(base))):
             return True
-        if canon in ("decision", "verdict"):
+        if canon in ("champion", "victor",
+                     "prevailing_scenario",
+                     "dominant_scenario",
+                     "leading_scenario", "winning_scenario") \
+                and (_callbackish(val)
+                     or _voice_key(val) != winner_voice):
+            return True
+        if canon in ("loser", "losing_scenario",
+                     "defeated_scenario") \
+                and (_callbackish(val)
+                     or _voice_key(val) == winner_voice):
+            return True
+        if canon in ("valid", "is_valid", "validity",
+                     "status", "state"):
+            if val is False or _callbackish(val):
+                return True
+            for voice in _values_of(val):
+                if _vocab(_dressed_text(voice)) in (
+                        "invalid", "void", "annulled",
+                        "revoked", "nullified",
+                        "invalidated", "defeated",
+                        "losing", "false", "no"):
+                    return True
+        if canon in ("decision", "verdict", "outcome"):
             for voice in _values_of(val):
                 if _vocab(_dressed_text(voice)) in (
                         "abstain", "pass", "skip", "wait",
-                        "flat", "rejected", "vetoed"):
+                        "flat", "rejected", "vetoed",
+                        "stand_down", "fold", "bail",
+                        "watch", "observe", "defeated",
+                        "losing", "loss", "invalid",
+                        "void"):
                     return True
-        if canon in ("data", "record") \
+        if canon in ("data", "record", "payload",
+                     "body", "wrapper", "envelope") \
                 and isinstance(val, dict):
             nested = dict(dict.items(val))
             for field in ("winner", "direction",
@@ -1993,17 +2468,25 @@ def _assessment_dissent(a) -> bool:
                     return True
     return False
 
-
 def build_plan(*, assessment: dict, candidate: dict | None,
                playbook: str = "") -> dict:
     """The actionable plan for a directional thesis.  Prices and
     method come from the freshest ALIGNED candidate when the desk
     has one; without one the plan is scenario-only and says so —
     levels are never invented."""
+    assessment = _snapshot(assessment)
+    candidate = _snapshot(candidate)
     _dissent = _assessment_dissent(assessment)
     assessment = _plain_state(_dressed_plain(assessment))
     assessment = assessment if isinstance(assessment, dict) else {}
-    winner = _vocab(assessment.get("winner")) or None
+    winner = _vocab(_dressed_text(
+        assessment.get("winner"))) or None
+    winner = {"long": "bullish", "bull": "bullish",
+              "uptrend": "bullish", "short": "bearish",
+              "bear": "bearish", "downtrend": "bearish",
+              "sideways": "range", "choppy": "range",
+              "trending": "continuation",
+              "turning": "reversal"}.get(winner, winner)
     if _dissent:
         winner = None
     direction = _direction(assessment.get("direction"))
@@ -2061,13 +2544,23 @@ def build_plan(*, assessment: dict, candidate: dict | None,
 
 def _scenario_probs(assessment: dict) -> dict:
     """Scenario name -> probability from one assessment."""
-    assessment = _dict(assessment)
-    rows = _seq(assessment.get("scenarios"), 64) or []
+    assessment = _dict(_snapshot(assessment))
+    raw_scen = _snapshot(assessment.get("scenarios"))
+    if isinstance(raw_scen, dict):
+        rows = [{"name": k, "p": v}
+                for k, v in _dict(raw_scen).items()]
+    else:
+        rows = _seq(raw_scen, 64) or []
     out = {}
     for raw_row in rows:
+        if isinstance(raw_row, (list, tuple)) \
+                and len(raw_row) == 2:
+            raw_row = {"name": raw_row[0], "p": raw_row[1]}
         row = _dict(raw_row)
-        name = _vocab(row.get("name"))
+        name = _vocab(_dressed_text(row.get("name")))
         if name in SCENARIOS:
+            if name in out:
+                return {}
             p = _prob(row.get("p"))
             if p is not None:
                 out[name] = p
@@ -2098,6 +2591,7 @@ def _valid_assessment(a) -> bool:
     probabilities a real distribution whose argmax/margin
     match the stated winner, invalidation/inputs shaped.
     assess_market's own output (4dp-rounded) passes."""
+    a = _snapshot(a)
     if not isinstance(a, dict):
         return False
     if _assessment_dissent(a):
@@ -3799,8 +4293,8 @@ class ThesisKeeper:
         # Stored storage only (judge6a): a lying assessment /
         # candidate dict claimed a winner/geometry its
         # storage contradicted.
-        assessment = _plain_state(assessment)
-        candidate = _plain_state(candidate)
+        assessment = _snapshot(assessment)
+        candidate = _plain_state(_snapshot(candidate))
         if not _valid_assessment(assessment):
             return []  # forged assessment: no mutation at all
         # Canonicalise (judge9a): the validator's rounding

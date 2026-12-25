@@ -353,8 +353,16 @@ def test_decimal_fraction_generator_never_mint():
             {"direction": value, "entry": 3900.0,
              "stop": 3890.0})
         assert verdict["decision"] == "abstain"
-        assert C.calibrated_conviction(
-            "inversion", value * 90, mode="calibrated") is None
+        # judgment14b moved pin: an exact Fraction score
+        # calibrates at its exact bin (hair-safe); Decimal
+        # dress still never mints.
+        result = C.calibrated_conviction(
+            "inversion", value * 90, mode="calibrated")
+        if isinstance(value, Fraction):
+            assert result is not None
+            assert result.bin_label == "Q4"
+        else:
+            assert result is None
     verdict = J.verdict_from_structure(
         J.DecisionStructure(
             reads=(r for r in TAKE_READS)), CAND)

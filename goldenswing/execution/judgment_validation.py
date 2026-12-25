@@ -93,21 +93,70 @@ _R_MAX = 1e6
 _PRICE_MAX = 1e15
 
 
-def _fin(v) -> float | None:
+def _exact_fraction(v):
+    """Exact rational a numeric dress states, or None."""
     from decimal import Decimal
     from fractions import Fraction
-    if type(v) is Decimal:
-        # A huge Decimal is finite yet float()s to inf
-        # (judge12c): inf is not a measured number.
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, Decimal):
         if not v.is_finite():
             return None
-        out = float(v)
-        return out if math.isfinite(out) else None
-    if type(v) is Fraction:
+        if v == 0:
+            return Fraction(0)
+        # Cap astronomic/tiny Decimals: exact ordering
+        # against every stated bound is preserved
+        # without minting a 10000-digit ratio.
+        if v.adjusted() > 400:
+            return Fraction(10 ** 401) if v > 0 \
+                else Fraction(-10 ** 401)
+        if v.adjusted() < -400:
+            return Fraction(1, 10 ** 401) if v > 0 \
+                else Fraction(-1, 10 ** 401)
         try:
-            return float(v)
+            return Fraction(*v.as_integer_ratio())
+        except (OverflowError, ValueError):
+            return None
+    if isinstance(v, Fraction):
+        try:
+            return Fraction(int.__int__(v.numerator),
+                            int.__int__(v.denominator))
+        except (OverflowError, ValueError,
+                ZeroDivisionError):
+            return None
+    if isinstance(v, int):
+        return Fraction(int.__int__(v))
+    if isinstance(v, float):
+        f = float.__float__(v)
+        return Fraction(f) if math.isfinite(f) else None
+    return None
+
+
+def _fin(v) -> float | None:
+    # Decimal/Fraction dress is the number it states,
+    # converted ordering-preservingly (judgment14c): a
+    # hair below a threshold whose float rounding lands
+    # ON it steps one ulp back, never over it; a hair
+    # above steps up.  Subclasses state their stored
+    # ratio, never a lying __float__.
+    from decimal import Decimal
+    from fractions import Fraction
+    if isinstance(v, (Decimal, Fraction)) \
+            and not isinstance(v, bool):
+        exact = _exact_fraction(v)
+        if exact is None:
+            return None
+        try:
+            f = float(exact)
         except OverflowError:
             return None
+        if not math.isfinite(f):
+            return None
+        if Fraction(f) > exact:
+            f = math.nextafter(f, -math.inf)
+        elif Fraction(f) < exact:
+            f = math.nextafter(f, math.inf)
+        return f if math.isfinite(f) else None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
@@ -123,9 +172,14 @@ def _exact_str(v):
 
 
 def _dict(v):
-    if not isinstance(v, dict) or dict.__len__(v) > 10000:
-        return {}
-    return dict(dict.items(v))
+    if isinstance(v, dict):
+        if dict.__len__(v) > 10000:
+            return {}
+        return dict(dict.items(v))
+    from types import MappingProxyType
+    if isinstance(v, MappingProxyType) and len(v) <= 10000:
+        return dict(v)
+    return {}
 
 
 def _seq(v, cap):
@@ -142,12 +196,22 @@ def _seq(v, cap):
     if isinstance(v, (set, frozenset)):
         if len(v) > cap:
             return None
-        return list(set.__iter__(v))
-    if v is not None and hasattr(v, "__next__") \
-            and hasattr(v, "__iter__"):
-        # An honest generator is consumed, bounded
-        # (judge12c): dissent inside it must not hide,
-        # and an endless one mints nothing.
+        _iter = set.__iter__ if isinstance(v, set) \
+            else frozenset.__iter__
+        return list(_iter(v))
+    if v is not None and not isinstance(
+            v, (str, bytes, bytearray, dict)) \
+            and hasattr(v, "__iter__") \
+            and not callable(v) \
+            and not hasattr(v, "__get__"):
+        # An honest generator/deque/custom iterable is
+        # consumed, bounded (judge12c/14c): dissent
+        # inside it must not hide, and an endless one
+        # mints nothing.  Callables/descriptors are
+        # never invoked to read them.
+        from types import MappingProxyType
+        if isinstance(v, MappingProxyType):
+            return None
         rows = []
         try:
             for item in v:
@@ -158,6 +222,54 @@ def _seq(v, cap):
             return None
         return rows
     return None
+
+
+#: Marker for a callable/descriptor/non-plain voice in a
+#: snapshot: present as dissent, never invoked.
+_CALLBACK = object()
+
+
+def _snapshot(v, _depth=0, _stack=None):
+    """One plain snapshot of a record/container, read
+    exactly once (judgment14c TOCTOU): a flipping
+    iterable/descriptor cannot state one voice to the
+    duplicate check and another to the gate.  Honest
+    deque/generator/mappingproxy/custom containers are
+    their contents; callables/descriptors become the
+    _CALLBACK marker; lying subclasses read stored."""
+    if _depth > 32:
+        return None
+    if v is None or type(v) is bool or v is _CALLBACK:
+        return v
+    if isinstance(v, str):
+        return str.__str__(v)[:100000]
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v)
+    from decimal import Decimal
+    from fractions import Fraction
+    if isinstance(v, (Decimal, Fraction)):
+        exact = _exact_fraction(v)
+        return exact if exact is not None else _CALLBACK
+    if isinstance(v, int):
+        return int.__int__(v)
+    if isinstance(v, float):
+        return float.__float__(v)
+    _stack = set() if _stack is None else _stack
+    if id(v) in _stack:
+        return None
+    if isinstance(v, dict) or _dict(v):
+        items = _dict(v)
+        if not items and not isinstance(v, dict):
+            return _CALLBACK
+        _stack = _stack | {id(v)}
+        return {k: _snapshot(val, _depth + 1, _stack)
+                for k, val in items.items()}
+    rows = _seq(v, 100000)
+    if rows is not None:
+        _stack = _stack | {id(v)}
+        return [_snapshot(x, _depth + 1, _stack)
+                for x in rows]
+    return _CALLBACK
 
 
 def _records_seq(v):
@@ -193,6 +305,47 @@ _CONFUSABLES = str.maketrans({
     "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
     "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
     "\u1d22": "z",
+    # judgment14c fresh confusables: Armenian / Greek
+    # capitals / Coptic / turned+IPA / Cherokee shapes
+    # respelled a decision/gate word past every check.
+    "\u0585": "o", "\u0578": "n", "\u0564": "d",
+    "\u057f": "t", "\u0565": "e", "\u0580": "r",
+    "\u0561": "a", "\u056b": "i", "\u056f": "k",
+    "\u0570": "h", "\u0574": "m", "\u057a": "p",
+    "\u057d": "s", "\u057e": "v", "\u0562": "b",
+    "\u0391": "a", "\u0392": "b", "\u0395": "e",
+    "\u0397": "h", "\u0399": "i", "\u039a": "k",
+    "\u039c": "m", "\u039d": "n", "\u039f": "o",
+    "\u03a1": "p", "\u03a4": "t", "\u03a7": "x",
+    "\u0396": "z", 
+    "\u03b7": "n", "\u03ba": "k",
+    "\u2c81": "a", "\u2c83": "b", "\u2c87": "d",
+    "\u2c89": "e", "\u2c8f": "h", "\u2c93": "i",
+    "\u2c95": "k", "\u2c99": "m", "\u2c9b": "n",
+    "\u2c9f": "o", "\u2ca1": "p", "\u2ca3": "r",
+    "\u2ca5": "c", "\u2ca7": "t", "\u2ca9": "u",
+    "\u2cab": "x", "\u0250": "a", "\u0254": "o",
+    "\u0259": "e", "\u025f": "j", "\u0265": "h",
+    "\u026f": "m", "\u0279": "r", "\u0287": "t",
+    "\u028c": "v", "\u028d": "w", "\u028e": "y",
+    "\u0256": "d", "\u0261": "g", 
+    "\u0282": "s",
+    "\u0290": "z", "\u13a0": "d", "\u13a2": "t",
+    "\u13aa": "a", "\u13bb": "h", "\u13cd": "s",
+    "\u13d2": "r", "\u13d4": "t", "\u13df": "c",
+    "\u13e9": "w", "\u13ef": "y", "\u13f4": "b",
+    "\u043f": "n", "\u044d": "e", "\u048f": "r",
+    "\u0501": "d", "\u051d": "w", "\u051b": "q",
+    "\u0525": "p", "\u04bb": "h", 
+    "\u028a": "u",
+    "\u0252": "a", "\u0263": "y", "\u0266": "h",
+    "\u0271": "m", "\u0272": "n", "\u014b": "n",
+    "\u0288": "t", "\u03b2": "b", "\u03b3": "y",
+    "\u03b4": "d", "\u03bb": "l", "\u03c0": "n",
+    "\u03c3": "o", "\u03c2": "c", "\u03c6": "o",
+    "\u0142": "l", "\u0111": "d", "\u00f8": "o",
+    "\u00e6": "ae", "\u0153": "oe", "\u00df": "s",
+    "\u0131": "i", "\u0192": "f",
 })
 
 
@@ -289,6 +442,250 @@ def _b64_word(text: str) -> str:
     return word if re.fullmatch(r"[A-Za-z0-9_.-]+", word) else ""
 
 
+# Fresh encoded identities (judgment14c): Morse / uu /
+# ROT47 / Caesar / NATO / Braille / Bacon / base58 /
+# binary / octal / leet / atbash / reverse / punycode /
+# UTF-7 spellings are the word a reader decodes.  Marker
+# encodings (unambiguous shape) fold identity anywhere;
+# ambiguous ones (Caesar/atbash/base58/leet/reverse/
+# ROT47) are only read against a known vocabulary, so an
+# honest name is never mangled into another identity.
+_MORSE = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0",
+    ".----": "1", "..---": "2", "...--": "3",
+    "....-": "4", ".....": "5", "-....": "6",
+    "--...": "7", "---..": "8", "----.": "9",
+    "-..-.": "/", "..--.-": "_", ".-.-.-": ".",
+    "-....-": "-"}
+_NATO = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y",
+    "zulu": "z", "slash": "/", "underscore": "_",
+    "period": ".", "dot": ".", "hyphen": "-",
+    "space": " ", "zero": "0", "one": "1", "two": "2",
+    "three": "3", "four": "4", "five": "5", "six": "6",
+    "seven": "7", "eight": "8", "nine": "9"}
+_BRAILLE = {
+    "⠁": "a", "⠃": "b", "⠉": "c", "⠙": "d", "⠑": "e",
+    "⠋": "f", "⠛": "g", "⠓": "h", "⠊": "i", "⠚": "j",
+    "⠅": "k", "⠇": "l", "⠍": "m", "⠝": "n", "⠕": "o",
+    "⠏": "p", "⠟": "q", "⠗": "r", "⠎": "s", "⠞": "t",
+    "⠥": "u", "⠧": "v", "⠺": "w", "⠭": "x", "⠽": "y",
+    "⠵": "z", "⠌": "/", "⠸": "_", "⠨": ".", " ": " "}
+
+
+def _fresh_marker(text):
+    """Decodings with an unambiguous marker shape."""
+    out = []
+    stripped = text.strip()
+    if not stripped or len(stripped) > 4096:
+        return out
+    # Morse: dot/dash groups, slash word breaks.
+    morse = stripped.replace("·", ".").replace("−", "-") \
+        .replace("–", "-")
+    if re.fullmatch(r"[.\-/ ]+", morse) and (
+            " " in morse or "/" in morse):
+        words = []
+        ok = True
+        for word in re.split(r"\s*/\s*|\s{2,}", morse):
+            letters = []
+            for tok in word.split():
+                if tok == "/":
+                    letters.append(" ")
+                elif tok in _MORSE:
+                    letters.append(_MORSE[tok])
+                else:
+                    ok = False
+                    break
+            if not ok:
+                break
+            words.append("".join(letters))
+        if ok and words and any(words):
+            out.append(" ".join(words).strip())
+    # NATO: two or more phonetic words.
+    nato_toks = [t for t in re.split(
+        r"[^a-z]+", stripped.lower()) if t]
+    if len(nato_toks) >= 2 and all(
+            t in _NATO or t == "x" for t in nato_toks):
+        merged = []
+        skip = False
+        for i, tok in enumerate(nato_toks):
+            if skip:
+                skip = False
+                continue
+            if tok == "x" and i + 1 < len(nato_toks) \
+                    and nato_toks[i + 1] == "ray":
+                merged.append("x")
+                skip = True
+            elif tok in _NATO:
+                merged.append(_NATO[tok])
+        if merged:
+            out.append("".join(merged))
+    # Braille patterns.
+    if any("\u2800" <= ch <= "\u28ff" for ch in stripped) \
+            and all(ch in _BRAILLE for ch in stripped):
+        out.append("".join(_BRAILLE[ch] for ch in stripped))
+    # Bacon: A/B groups of five, separators preserved.
+    bacon_words = re.split(r"\s{2,}", stripped)
+    bacon_toks = [t for word in bacon_words
+                  for t in word.split()]
+    if len(bacon_toks) >= 2 and all(
+            re.fullmatch(r"[ABab]{5}", t)
+            or t in ("/", "_", ".", "-")
+            for t in bacon_toks):
+        decoded_words = []
+        for word in bacon_words:
+            letters = []
+            for tok in word.split():
+                if tok in ("/", "_", ".", "-"):
+                    letters.append(tok)
+                    continue
+                idx = 0
+                for ch in tok:
+                    idx = idx * 2 + (ch in "Bb")
+                letters.append(
+                    chr(97 + idx) if idx < 26 else "?")
+            decoded_words.append("".join(letters))
+        out.append(" ".join(decoded_words))
+    # Binary / octal byte groups.
+    for pattern, base in ((r"[01]{8}", 2), (r"[0-7]{3}", 8)):
+        toks = stripped.split()
+        if len(toks) >= 2 and all(
+                re.fullmatch(pattern, t) for t in toks):
+            try:
+                out.append("".join(
+                    chr(int(t, base)) for t in toks))
+            except ValueError:
+                pass
+    if re.fullmatch(r"(?:[01]{8}){2,}", stripped):
+        out.append("".join(
+            chr(int(stripped[i:i + 8], 2))
+            for i in range(0, len(stripped), 8)))
+    # uuencode lines (length char + 4-char groups).
+    uu_lines = [ln for ln in stripped.splitlines()
+                if ln and not ln.startswith("begin")
+                and ln != "end"]
+    if uu_lines and all(
+            32 <= ord(ln[0]) <= 95 for ln in uu_lines):
+        try:
+            raw = b""
+            for ln in uu_lines:
+                count = (ord(ln[0]) - 32) & 63
+                body = ln[1:]
+                vals = [((ord(c) - 32) & 63) for c in body]
+                chunk = b""
+                for i in range(0, len(vals) - 3, 4):
+                    a, b, c, d = vals[i:i + 4]
+                    chunk += bytes([
+                        (a << 2) | (b >> 4),
+                        ((b & 15) << 4) | (c >> 2),
+                        ((c & 3) << 6) | d])
+                raw += chunk[:count]
+            plain = raw.decode("ascii")
+            if plain and all(
+                    32 <= ord(c) < 127 or c in "\n\t"
+                    for c in plain):
+                out.append(plain)
+        except (ValueError, UnicodeDecodeError):
+            pass
+    # UTF-7 shifted sequences.
+    if "+" in stripped and "-" in stripped:
+        try:
+            plain = stripped.encode("ascii").decode("utf-7")
+            if plain != stripped:
+                out.append(plain)
+        except (UnicodeError, ValueError):
+            pass
+    # Punycode labels.
+    if "xn--" in stripped.lower():
+        labels = []
+        ok = True
+        for label in re.split(r"([/.\s]+)", stripped):
+            if label.lower().startswith("xn--"):
+                try:
+                    labels.append(label[4:].encode(
+                        "ascii").decode("punycode"))
+                except (UnicodeError, ValueError):
+                    ok = False
+                    break
+            else:
+                labels.append(label)
+        if ok:
+            out.append("".join(labels))
+    # Spaced single letters are the word they spell.
+    if re.fullmatch(r"(?:[A-Za-z] )+[A-Za-z]", stripped):
+        out.append(stripped.replace(" ", ""))
+    return [c for c in out if c and c != text]
+
+
+def _fresh_candidates(text):
+    """Every fresh decoding, ambiguous ones included;
+    callers read these only against known vocabulary
+    or a secret clause, never as generic identity."""
+    if not isinstance(text, str) or len(text) > 4096:
+        return []
+    out = list(_fresh_marker(text))
+    stripped = text.strip()
+    # ROT47.
+    out.append("".join(
+        chr(33 + (ord(c) - 33 + 47) % 94)
+        if 33 <= ord(c) <= 126 else c for c in text))
+    # Caesar, every shift.
+    for shift in range(1, 26):
+        out.append("".join(
+            chr((ord(c) - 97 + shift) % 26 + 97)
+            if "a" <= c <= "z" else
+            chr((ord(c) - 65 + shift) % 26 + 65)
+            if "A" <= c <= "Z" else c for c in text))
+    # Atbash.
+    out.append("".join(
+        chr(219 - ord(c)) if "a" <= c <= "z" else
+        chr(155 - ord(c)) if "A" <= c <= "Z" else c
+        for c in text))
+    # Reverse.
+    out.append(text[::-1])
+    # Leet dress.
+    out.append(text.translate(str.maketrans({
+        "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+        "7": "t", "8": "b", "2": "z", "@": "a", "$": "s",
+        "+": "t", "!": "i", "|": "l", "6": "g"})))
+    # Base58 whole token.
+    alpha = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+             "abcdefghijkmnopqrstuvwxyz")
+    if re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{2,}", stripped):
+        num = 0
+        for ch in stripped:
+            num = num * 58 + alpha.index(ch)
+        raw = num.to_bytes(
+            (num.bit_length() + 7) // 8, "big") if num \
+            else b""
+        try:
+            plain = raw.decode("ascii")
+        except UnicodeDecodeError:
+            plain = ""
+        if plain and all(32 <= ord(c) < 127 for c in plain):
+            out.append(plain)
+    seen = []
+    for cand in out:
+        if cand and cand != text and cand not in seen:
+            seen.append(cand)
+    return seen
+
+
+
 def _word(v, limit: int = 256) -> str:
     v = _exact_str(v)
     if v is None or len(v) > 100000:
@@ -312,6 +709,14 @@ def _canon_label(v) -> str:
     _decoded_word = _b64_word(v.strip())
     if _decoded_word and _decoded_word != v.strip():
         v = _decoded_word
+    else:
+        # Marker-encoded identity (judgment14c): a
+        # Morse/NATO/Braille/Bacon/binary/octal/uu/
+        # punycode/UTF-7 playbook or key is the identity
+        # it encodes, never a second candidate.
+        _marker = _fresh_marker(v.strip())
+        if _marker:
+            v = _marker[0]
     text = unicodedata.normalize(
         "NFKD", _decode_encoded(
             v.replace("\x00", ""))).translate(_CONFUSABLES)
@@ -330,7 +735,13 @@ _AFFIX_JUNK = frozenset({
     "x", "xx", "xxx", "1", "2", "3", "a", "b", "copy",
     "dup", "duplicate", "twin", "alt", "extra", "second",
     "other", "new", "old", "v2", "final", "rate", "rates",
-    "prob", "probability", "pct", "percent", "value"})
+    "prob", "probability", "pct", "percent", "value",
+    # judgment14c accessor/descriptor twin suffixes.
+    "getter", "accessor", "property", "lazy", "thunk",
+    "promise", "future", "callable", "handler",
+    "provider", "resolver", "reader", "source",
+    "voice", "claim", "descriptor", "callback", "fn",
+    "func", "ref", "handle"})
 
 
 def _leaf_values(v, _depth=0):
@@ -357,12 +768,33 @@ def _leaf_values(v, _depth=0):
 
 
 def _unwrap_word(v):
-    leaves = [leaf for leaf in _leaf_values(v)
+    leaves = _leaf_values(v)
+    if any(leaf is _CALLBACK or callable(leaf)
+           or hasattr(leaf, "__get__") for leaf in leaves):
+        return None
+    leaves = [leaf for leaf in leaves
               if isinstance(leaf, str)]
     canon = {_canon_label(leaf) for leaf in leaves}
     if len(canon) != 1:
         return None
     return leaves[0]
+
+
+def _known_word(v, vocab):
+    """Vocabulary word a dressed/synonym voice names:
+    exact canon, affix twin, or a fresh decoding that
+    lands in the known vocabulary (judgment14c)."""
+    word = _unwrap_word(v)
+    if word is None:
+        return None
+    canon = _affix_stripped(_canon_label(word))
+    if canon in vocab:
+        return vocab[canon]
+    for cand in _fresh_candidates(word.strip()):
+        canon = _affix_stripped(_canon_label(cand))
+        if canon in vocab:
+            return vocab[canon]
+    return None
 
 
 def _affix_stripped(word: str) -> str:
@@ -381,19 +813,28 @@ def _decision_word(v) -> str | None:
     """The judgment decision a plain-English word names
     (judge11c): takes/entering is take, passing/skipping
     is abstain -- never a third, uncounted decision."""
-    word = _affix_stripped(_canon_label(_unwrap_word(v)))
-    if word in ("take", "takes", "taking", "enter",
+    vocab = {**{w: "take" for w in (
+                "take", "takes", "taking", "enter",
                 "entering", "entry", "go", "long", "buy",
                 "sell", "short", "execute", "executing",
-                "trade", "trading"):
-        return "take"
-    if word in ("abstain", "abstains", "abstaining", "pass",
+                "trade", "trading", "engage", "engaging",
+                "participate", "participating",
+                "entertrade", "golong", "goshort",
+                "proceed", "approve", "approved", "yes",
+                "taketrade", "taken", "commit",
+                "committed", "act", "acting")},
+             **{w: "abstain" for w in (
+                "abstain", "abstains", "abstaining", "pass",
                 "passing", "skip", "skipped", "skipping",
                 "notrade", "hold", "wait", "waiting",
                 "decline", "declined", "nogo", "standaside",
-                "sitout", "refuse", "refused", "refusing"):
-        return "abstain"
-    return None
+                "sitout", "refuse", "refused", "refusing",
+                "fold", "bail", "standpat", "sittight",
+                "watch", "observe", "observing",
+                "waitandsee", "standdown", "stayout",
+                "reject", "avoid", "abstained", "pause",
+                "paused", "defer", "deferred")}}
+    return _known_word(v, vocab)
 
 
 def _type_word(v) -> str | None:
@@ -401,17 +842,19 @@ def _type_word(v) -> str | None:
     plural / reversed-compound judgment and reconciliation
     types join the same candidate, never a second record
     the joins cannot see."""
-    word = _affix_stripped(_canon_label(_unwrap_word(v)))
-    if word in ("judgment", "judgments", "judgmentshadow",
+    vocab = {**{w: "judgment" for w in (
+                "judgment", "judgments", "judgmentshadow",
                 "shadowjudgment", "judgmentrecord",
-                "judgmentsrecord", "shadow", "shadows"):
-        return "judgment"
-    if word in ("judgmentreconciliation",
+                "judgmentsrecord", "shadow", "shadows",
+                "shadowrecord", "judgmententry",
+                "verdictrecord")},
+             **{w: "judgment_reconciliation" for w in (
+                "judgmentreconciliation",
                 "judgmentreconciliations", "reconciliation",
                 "reconciliations", "reconciledjudgment",
-                "recon", "recons"):
-        return "judgment_reconciliation"
-    return None
+                "recon", "recons", "reconciliationrecord",
+                "outcomerecord")}}
+    return _known_word(v, vocab)
 
 
 # Secret dress (judge11c): compound keys (auth_token /
@@ -426,6 +869,13 @@ _SECRET_TEXT = re.compile(
     r"mnemonic|api[_\- ]?key|authorization|bearer|"
     r"private[_\- ]?key|access[_\- ]?key|"
     r"secret[_\- ]?key|session[_\- ]?cookie|"
+    # Fresh secret phrases (judgment14c).
+    r"signing[_\- ]?key|master[_\- ]?key|"
+    r"encryption[_\- ]?key|backup[_\- ]?codes?|"
+    r"recovery[_\- ]?codes?|connection[_\- ]?string|"
+    r"totp(?:[_\- ]?secret)?|2fa(?:[_\- ]?secret)?|"
+    r"authenticator[_\- ]?secret|account[_\- ]?key|"
+    r"shared[_\- ]?access[_\- ]?key|"
     r"terces|nekot|drowssap)"
     r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh|cookie|phrase|code))*s?"
     # Plain secret phrases (judge12c): "pin is ...",
@@ -448,6 +898,20 @@ _SECRET_TEXT = re.compile(
     r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
+    # Fresh token shapes (judgment14c): URL credentials,
+    # telegram/sendgrid/slack/discord/npm/hf/gitlab/
+    # shopify/digitalocean/pypi/replicate/groq/stripe.
+    r"|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"
+    r"|\b\d{8,}:AA[A-Za-z0-9_-]{10,}"
+    r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|hooks\.slack\.com/services/\S+"
+    r"|discord(?:app)?\.com/api/webhooks/\S+"
+    r"|\b(?:npm|hf|shpat|dop_v1|r8|gsk)_[A-Za-z0-9_-]{8,}"
+    r"|\bglpat-[A-Za-z0-9_-]{8,}"
+    r"|\bpypi-[A-Za-z0-9_-]{8,}"
+    r"|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}"
+    r"|\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){3,}"
+    r"(?:[ ]?[A-Z0-9]{1,3})?\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
@@ -473,6 +937,47 @@ def _secret_shaped(text) -> bool:
     if _SECRET_TEXT.search(text) or \
             _SECRET_TEXT.search(decoded):
         return True
+    # Card / SSN shapes (judgment14c), Luhn-checked so
+    # an honest grouped number is not a secret.
+    for run in re.findall(
+            r"\b(?:\d[ -]?){12,18}\d\b", text):
+        digits = re.sub(r"\D", "", run)
+        if 13 <= len(digits) <= 19:
+            total = 0
+            for i, ch in enumerate(reversed(digits)):
+                d = int(ch)
+                if i % 2:
+                    d = d * 2 - 9 if d * 2 > 9 else d * 2
+                total += d
+            if total % 10 == 0:
+                return True
+    if re.search(r"\b\d{3}-\d{2}-\d{4}\b", text):
+        return True
+    # A fresh-encoded secret clause is the clause it
+    # decodes to (judgment14c).
+    for cand in _fresh_marker(text.strip()):
+        plain = _decode_encoded(cand).translate(
+            _CONFUSABLES)
+        if _SECRET_TEXT.search(plain):
+            return True
+    # Ambiguous dress (Caesar/atbash/ROT47/reverse)
+    # only as a short strong clause: a Caesar shift of
+    # honest prose containing "pwd." is not a secret.
+    for cand in _fresh_candidates(text.strip()):
+        if len(cand.split()) > 16:
+            continue
+        plain = _decode_encoded(cand).translate(
+            _CONFUSABLES)
+        match = _SECRET_TEXT.search(plain)
+        if match and any(word in match.group(0).lower()
+                         for word in (
+                             "seed", "password", "secret",
+                             "token", "api", "signing",
+                             "master", "encryption",
+                             "backup", "recovery",
+                             "connection", "mnemonic",
+                             "credential", "private")):
+            return True
     # A whole encoded secret clause is secret-shaped, at
     # any encoding depth a journal could carry (judge11c:
     # double-base64 rode through single-decode checks).
@@ -662,10 +1167,23 @@ def _skeleton(v) -> str:
                    if ch.isalnum()).translate(_leet)
 
 
-def _category_of(shadow: dict) -> int | None:
+def _category_of(shadow: dict, _depth=0) -> int | None:
+    shadow = _snapshot(shadow)
     if not isinstance(shadow, dict):
         return None
     code = _dict(shadow).get("gate_reason_code")
+    if isinstance(code, (list, tuple)):
+        leaves = [x for x in _leaf_values(code)
+                  if x is not None]
+        if len(leaves) == 1:
+            code = leaves[0]
+        elif leaves:
+            cats = {_category_of({"gate_reason_code": x})
+                    for x in leaves}
+            cats.discard(None)
+            return CATEGORY_HARD_RISK \
+                if CATEGORY_HARD_RISK in cats else \
+                next(iter(cats)) if len(cats) == 1 else None
     if isinstance(code, bool):
         return None
     if isinstance(code, int):
@@ -772,7 +1290,11 @@ def _category_of(shadow: dict) -> int | None:
                        # (judge12c) beside a fill.
                        "blocked", "vetoed", "denied",
                        "insolvent", "halted", "hardblock",
-                       "gateblocked", "frictiongate"}
+                       "gateblocked", "frictiongate",
+                       # judgment14c synonyms.
+                       "margincall", "liquidationrisk",
+                       "exposurebreach", "drawdownbreach",
+                       "marginbreach", "riskbreach"}
         _hard_phrases = (
             "blockedbyrisk", "riskblock", "spreadtoowide",
             "spreadblocked", "drawdownhalt",
@@ -796,6 +1318,32 @@ def _category_of(shadow: dict) -> int | None:
                 skeleton in _hard_words or \
                 _variants.intersection(_hard_words):
             return CATEGORY_HARD_RISK
+        # Valid/invalid synonyms (judgment14c): a
+        # malformed/void geometry or an unevaluated row
+        # beside a fill is not an executed decision.
+        if skeleton in (
+                "malformedgeometry", "degenerategeometry",
+                "badgeometry", "geometryvoid",
+                "invalidgeometry", "geometryinvalid",
+                "voidgeometry", "brokengeometry"):
+            return CATEGORY_INVALID_GEOMETRY
+        if skeleton in (
+                "unevaluated", "unscored", "notassessed",
+                "notevaluated", "pendingvaluation",
+                "pendingvaluation".replace("valuation",
+                                           "evaluation")):
+            return CATEGORY_NOT_EVALUATED
+        # Fresh-encoded code (judgment14c): Morse/NATO/
+        # Bacon/Caesar/... "gate.friction" or "8" is
+        # the code it decodes to.
+        for _cand in _fresh_candidates(code.strip()) \
+                if _depth == 0 else []:
+            if _canon_label(_cand) == text:
+                continue
+            _cat = _category_of(
+                {"gate_reason_code": _cand}, _depth + 1)
+            if _cat is not None:
+                return _cat
         # A bare suffix word ("friction", "solvency",
         # "max_positions", "sizing_mode") names its code
         # (judge8b); where suffixes span categories, hard
@@ -815,6 +1363,7 @@ def _category_of(shadow: dict) -> int | None:
 
 def gate_class(shadow: dict) -> str:
     """What the gate stack actually did with this candidate."""
+    shadow = _snapshot(shadow)
     if not isinstance(shadow, dict):
         return GATE_UNCLASSIFIED
     shadow = _dict(shadow)
@@ -871,9 +1420,16 @@ def gate_class(shadow: dict) -> str:
                 {"refusedhard", "hardrefusal", "hardrisk",
                  "refusedhardrisk", "hardveto"}):
         return GATE_REFUSED_HARD
+    # Fresh-encoded result voices are the result they
+    # decode to (judgment14c).
+    for _voice in list(_voices("gateresult")):
+        if isinstance(_voice, str):
+            for _cand in _fresh_candidates(_voice.strip()):
+                results.add(_skeleton(_cand))
     refused_result = bool(results.intersection(
         {"refused", "rejected", "denied", "blocked",
-         "vetoed", "declined", "turneddown", "skipped"}))
+         "vetoed", "declined", "turneddown", "skipped",
+         "turnedaway", "bounced", "refusal"}))
     if orders.intersection(
             {_skeleton(v) for v in ORDERED_RESULTS}):
         # Filled beside an execution/invalid/not-evaluated
@@ -900,7 +1456,8 @@ def gate_class(shadow: dict) -> str:
     if results.intersection(
             {"accepted", "promoted", "executed", "filled",
              "approved", "opened", "entered", "traded",
-             "placed"}) \
+             "placed", "completed", "booked", "livetrade",
+             "done"}) \
             and not refused_result:
         return GATE_EXECUTED
     if results:
@@ -930,8 +1487,8 @@ def build_pairs(records: list[dict],
     horizon_h = _horizon(horizon_h)
     if horizon_h is None:
         return []
-    records = [r for r in _records_seq(records)
-               if isinstance(r, dict)]
+    records = [_snapshot(r) for r in _records_seq(records)]
+    records = [r for r in records if isinstance(r, dict)]
     outcomes: dict[tuple[str, str], dict] = {}
     outcome_idx: dict[tuple[str, str], int] = {}
     for idx, row in enumerate(records):
@@ -1092,8 +1649,11 @@ def build_pairs(records: list[dict],
                 and 0 <= _grc <= 100
                 else _display_word(_grc, 64) or None),
             "realized_r": realized_r,
-            "hit": ((realized_r > 0) if realized_r is not None
-                    else None),
+            "hit": ((_exact_fraction(raw_r) > 0)
+                    if realized_r is not None
+                    and _exact_fraction(raw_r) is not None
+                    else (realized_r > 0)
+                    if realized_r is not None else None),
             "r_excluded": r_excluded,
             "implied_stop_distance": (
                 round(implied_stop, 4)
@@ -1119,8 +1679,26 @@ def _mean(values: list[float]) -> float | None:
         if math.isfinite(total) else None
 
 
+def _exact_mean(rows):
+    """Exact mean R as a float stepped ordering-
+    preservingly, or None (judgment14c: a 4dp tie
+    dressed a tiny win/loss as neither)."""
+    vals = []
+    for row in rows:
+        exact = _exact_fraction(
+            _dict(row).get("realized_r"))
+        if exact is None or abs(exact) > _R_MAX:
+            return None
+        vals.append(exact)
+    if not vals:
+        return None
+    mean = sum(vals) / len(vals)
+    return _fin(mean)
+
+
 def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
-    pairs = [_dict(p) for p in _records_seq(pairs)
+    _snapped = [_snapshot(p) for p in _records_seq(pairs)]
+    pairs = [_dict(p) for p in _snapped
              if isinstance(p, dict)]
     # One candidate identity counts once (journal4c):
     # duplicated pair rows manufactured bar-clearing n.
@@ -1174,6 +1752,7 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
         return {"n": len(rows),
                 "mean_r": _mean([float(p["realized_r"])
                                  for p in rows]),
+                "mean_r_exact": _exact_mean(rows),
                 # Hit is derived from realized_r, never the
                 # stated flag (a forged hit=True on -1R
                 # manufactured a 100% hit rate -- judge4a).
@@ -1205,6 +1784,7 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             "take_n": len(takes),
             "take_mean_r": _mean([float(p["realized_r"])
                                   for p in takes]),
+            "take_mean_r_exact": _exact_mean(takes),
             "take_hit_rate": (round(
                 sum(1 for p in takes
                     if float(p["realized_r"]) > 0)
@@ -1213,14 +1793,18 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             "abstain_n": len(abstains),
             "abstain_mean_r": _mean([float(p["realized_r"])
                                      for p in abstains]),
+            "abstain_mean_r_exact": _exact_mean(abstains),
         },
         "gates": {
             "executed_n": len(executed),
             "executed_mean_r": _mean([float(p["realized_r"])
                                       for p in executed]),
+            "executed_mean_r_exact": _exact_mean(executed),
             "refused_weighed_n": len(refused_w),
             "refused_weighed_mean_r": _mean(
                 [float(p["realized_r"]) for p in refused_w]),
+            "refused_weighed_mean_r_exact": _exact_mean(
+                refused_w),
         },
         "cells": {
             "take_executed": cell("take", GATE_EXECUTED),
@@ -1235,6 +1819,7 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             "judgment_take_n": sum(
                 1 for p in hard if _decision(p) == "take"),
             "mean_r": _mean([float(p["realized_r"]) for p in hard]),
+            "mean_r_exact": _exact_mean(hard),
         },
         "execution_failed_n": sum(
             1 for p in done if _gate(p) == GATE_EXECUTION_FAILED),
@@ -1307,23 +1892,31 @@ def validate(records: list[dict], *, horizon_h: int = 4,
         return (judgment["take_n"] >= BAR_MIN_ARM_N
                 and judgment["abstain_n"] >= BAR_MIN_ARM_N)
 
+    def _exact(body, key):
+        value = body.get(key + "_exact", body.get(key))
+        return value if _fin(value) is not None else None
+
     bars = {
         "coverage": _bar(
             evaluation["with_outcome"] >= BAR_MIN_PAIRS
             if evaluation["with_outcome"] else False),
         "discrimination_eval": _bar(_gt(
-            ej["take_mean_r"], ej["abstain_mean_r"])
+            _exact(ej, "take_mean_r"),
+            _exact(ej, "abstain_mean_r"))
             if _arms(ej) else None),
         "discrimination_holdout": _bar(_gt(
-            hj["take_mean_r"], hj["abstain_mean_r"])
+            _exact(hj, "take_mean_r"),
+            _exact(hj, "abstain_mean_r"))
             if holdout["with_outcome"] >= BAR_MIN_HOLDOUT
             and _arms(hj) else None),
         "left_on_table": _bar(_gt(
-            cells["take_refused_weighed"]["mean_r"], 0.0)
+            _exact(cells["take_refused_weighed"], "mean_r"),
+            0.0)
             if cells["take_refused_weighed"]["n"] >= BAR_MIN_ARM_N
             else None),
         "protection": _bar(_lt(
-            cells["abstain_executed"]["mean_r"], ej["take_mean_r"])
+            _exact(cells["abstain_executed"], "mean_r"),
+            _exact(ej, "take_mean_r"))
             if cells["abstain_executed"]["n"] >= BAR_MIN_ARM_N
             and ej["take_n"] >= BAR_MIN_ARM_N else None),
         "calibration": _bar(
@@ -1393,6 +1986,24 @@ def render_markdown(result: dict[str, Any]) -> str:
     # A junk result renders as insufficient data, never a crash
     # and never a fabricated verdict.
     try:
+        # Win/loss verdict synonyms are the verdict they
+        # name (judgment14c); bars below still decide
+        # whether a ready claim is supported.
+        if isinstance(result, dict):
+            _verdict_word = _known_word(
+                result.get("verdict"), {
+                    "readyforownerdecision":
+                        "ready_for_owner_decision",
+                    "approvedforownerdecision":
+                        "ready_for_owner_decision",
+                    "ready": "ready_for_owner_decision",
+                    "notready": "not_ready",
+                    "failed": "not_ready",
+                    "defeated": "not_ready",
+                    "insufficientdata": "insufficient_data",
+                    "insufficient": "insufficient_data"})
+            if _verdict_word is not None:
+                result = {**result, "verdict": _verdict_word}
         ev, ho = result["evaluation"], result["holdout"]
         ej, hj = ev["judgment"], ho["judgment"]
         cells = ev["cells"]
@@ -1478,30 +2089,52 @@ def render_markdown(result: dict[str, Any]) -> str:
         if _bars["discrimination_eval"] == "met":
             assert ej["take_n"] >= BAR_MIN_ARM_N \
                 and ej["abstain_n"] >= BAR_MIN_ARM_N \
-                and ej["take_mean_r"] is not None \
-                and ej["abstain_mean_r"] is not None \
-                and ej["take_mean_r"] > ej["abstain_mean_r"]
+                and ej.get("take_mean_r_exact",
+                           ej["take_mean_r"]) is not None \
+                and ej.get("abstain_mean_r_exact",
+                           ej["abstain_mean_r"]) is not None \
+                and ej.get("take_mean_r_exact",
+                           ej["take_mean_r"]) > ej.get(
+                               "abstain_mean_r_exact",
+                               ej["abstain_mean_r"])
         if _bars["discrimination_holdout"] == "met":
             assert ho["with_outcome"] >= BAR_MIN_HOLDOUT \
                 and hj["take_n"] >= BAR_MIN_ARM_N \
                 and hj["abstain_n"] >= BAR_MIN_ARM_N \
-                and hj["take_mean_r"] is not None \
-                and hj["abstain_mean_r"] is not None \
-                and hj["take_mean_r"] > hj["abstain_mean_r"]
+                and hj.get("take_mean_r_exact",
+                           hj["take_mean_r"]) is not None \
+                and hj.get("abstain_mean_r_exact",
+                           hj["abstain_mean_r"]) is not None \
+                and hj.get("take_mean_r_exact",
+                           hj["take_mean_r"]) > hj.get(
+                               "abstain_mean_r_exact",
+                               hj["abstain_mean_r"])
         if _bars["left_on_table"] == "met":
             assert cells["take_refused_weighed"]["n"] \
                 >= BAR_MIN_ARM_N \
-                and cells["take_refused_weighed"]["mean_r"] \
+                and cells["take_refused_weighed"].get(
+                    "mean_r_exact",
+                    cells["take_refused_weighed"]["mean_r"]) \
                 is not None \
-                and cells["take_refused_weighed"]["mean_r"] > 0
+                and cells["take_refused_weighed"].get(
+                    "mean_r_exact",
+                    cells["take_refused_weighed"][
+                        "mean_r"]) > 0
         if _bars["protection"] == "met":
             assert cells["abstain_executed"]["n"] \
                 >= BAR_MIN_ARM_N \
                 and ej["take_n"] >= BAR_MIN_ARM_N \
-                and cells["abstain_executed"]["mean_r"] \
-                is not None and ej["take_mean_r"] is not None \
-                and cells["abstain_executed"]["mean_r"] \
-                < ej["take_mean_r"]
+                and cells["abstain_executed"].get(
+                    "mean_r_exact",
+                    cells["abstain_executed"]["mean_r"]) \
+                is not None and ej.get(
+                    "take_mean_r_exact",
+                    ej["take_mean_r"]) is not None \
+                and cells["abstain_executed"].get(
+                    "mean_r_exact",
+                    cells["abstain_executed"]["mean_r"]) \
+                < ej.get("take_mean_r_exact",
+                         ej["take_mean_r"])
         # Counts must account for each other (judge6b: a
         # ready verdict whose take+abstain covered a third
         # of its with_outcome, cells floating free of the

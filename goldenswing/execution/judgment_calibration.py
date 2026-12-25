@@ -114,11 +114,16 @@ from typing import Any
 
 from .judgment_audit import degenerate_stop
 from .judgment_validation import (
+    _CALLBACK,
     BAR_MIN_HOLDOUT,
     _decision_word,
     _display_name,
+    _exact_fraction,
+    _fresh_candidates,
+    _fresh_marker,
     _identity,
     _instant,
+    _snapshot,
     _type_word,
     build_pairs,
     gate_class,
@@ -185,30 +190,36 @@ _R_MAX = 1e6
 
 
 def _fin(v) -> float | None:
+    # Ordering-preserving exact conversion
+    # (judgment14c), as in validation: a Fraction/
+    # Decimal hair below a threshold never rounds
+    # onto it, a hair above never rounds down to it.
     from decimal import Decimal
     from fractions import Fraction
-    if type(v) is Decimal:
-        # A huge Decimal is finite yet float()s to inf
-        # (judge12c): inf is not a measured number.
-        if not v.is_finite():
+    if isinstance(v, (Decimal, Fraction)) \
+            and not isinstance(v, bool):
+        exact = _exact_fraction(v)
+        if exact is None:
             return None
-        out = float(v)
-        return out if math.isfinite(out) else None
-    if type(v) is Fraction:
         try:
-            return float(v)
+            f = float(exact)
         except OverflowError:
             return None
+        if not math.isfinite(f):
+            return None
+        if Fraction(f) > exact:
+            f = math.nextafter(f, -math.inf)
+        elif Fraction(f) < exact:
+            f = math.nextafter(f, math.inf)
+        return f if math.isfinite(f) else None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
-        # Underlying stored number (intel6c lying subclasses).
         f = float.__float__(v) if isinstance(v, float) \
             else float(int.__int__(v))
     except OverflowError:
         return None
     return f if math.isfinite(f) else None
-
 
 def _exact_str(v):
     return str.__str__(v) if isinstance(v, str) else None
@@ -243,7 +254,9 @@ def _seq(v, cap):
         return list(set.__iter__(v))
     if v is not None and not isinstance(
             v, (str, bytes, bytearray, dict)) \
-            and hasattr(v, "__iter__"):
+            and hasattr(v, "__iter__") \
+            and not callable(v) \
+            and not hasattr(v, "__get__"):
         # An honest generator / deque / view / custom
         # iterable is consumed, bounded (judge12c/13c):
         # dissent inside it must not hide, and an endless
@@ -342,6 +355,12 @@ _SECRET_TEXT = re.compile(
     r"mnemonic|api[_\- ]?key|authorization|bearer|"
     r"private[_\- ]?key|access[_\- ]?key|"
     r"secret[_\- ]?key|session[_\- ]?cookie|"
+    r"signing[_\- ]?key|master[_\- ]?key|"
+    r"encryption[_\- ]?key|backup[_\- ]?codes?|"
+    r"recovery[_\- ]?codes?|connection[_\- ]?string|"
+    r"totp(?:[_\- ]?secret)?|2fa(?:[_\- ]?secret)?|"
+    r"authenticator[_\- ]?secret|account[_\- ]?key|"
+    r"shared[_\- ]?access[_\- ]?key|"
     r"terces|nekot|drowssap)"
     r"(?:[_\-]?(?:value|hash|id|key|token|secret|access|auth|refresh|cookie|phrase|code))*s?"
     # Plain secret phrases (judge12c): "pin is ...",
@@ -364,6 +383,17 @@ _SECRET_TEXT = re.compile(
     r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
+    r"|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"
+    r"|\b\d{8,}:AA[A-Za-z0-9_-]{10,}"
+    r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|hooks\.slack\.com/services/\S+"
+    r"|discord(?:app)?\.com/api/webhooks/\S+"
+    r"|\b(?:npm|hf|shpat|dop_v1|r8|gsk)_[A-Za-z0-9_-]{8,}"
+    r"|\bglpat-[A-Za-z0-9_-]{8,}"
+    r"|\bpypi-[A-Za-z0-9_-]{8,}"
+    r"|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}"
+    r"|\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){3,}"
+    r"(?:[ ]?[A-Z0-9]{1,3})?\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
@@ -392,8 +422,22 @@ def _secret_hit(text: str) -> bool:
         lambda m: m.group(0).replace(" ", ""), folded)
     for candidate in (text, folded, spaced,
                       codecs.encode(folded, "rot_13"),
-                      folded[::-1]):
+                      folded[::-1],
+                      *_fresh_marker(text.strip())):
         if _SECRET_TEXT.search(candidate):
+            return True
+    for candidate in _fresh_candidates(text.strip()):
+        if len(candidate.split()) > 16:
+            continue
+        match = _SECRET_TEXT.search(candidate)
+        if match and any(word in match.group(0).lower()
+                         for word in (
+                             "seed", "password", "secret",
+                             "token", "api", "signing",
+                             "master", "encryption",
+                             "backup", "recovery",
+                             "connection", "mnemonic",
+                             "credential", "private")):
             return True
     # Spaced hex pairs are the bytes they spell.
     for run in re.findall(
@@ -433,6 +477,20 @@ def _secret_shaped(value) -> bool:
     # Raw spelling too: quoted-printable decoding turns
     # "session=ab..." into a mangled word (judge11c).
     if _secret_hit(text) or _secret_hit(decoded):
+        return True
+    for run in re.findall(
+            r"\b(?:\d[ -]?){12,18}\d\b", text):
+        digits = re.sub(r"\D", "", run)
+        if 13 <= len(digits) <= 19:
+            total = 0
+            for i, ch in enumerate(reversed(digits)):
+                d = int(ch)
+                if i % 2:
+                    d = d * 2 - 9 if d * 2 > 9 else d * 2
+                total += d
+            if total % 10 == 0:
+                return True
+    if re.search(r"\b\d{3}-\d{2}-\d{4}\b", text):
         return True
     # A whole encoded secret clause is secret-shaped, at
     # any encoding depth (judge11c: compound/session/
@@ -526,6 +584,43 @@ _CONFUSABLES = str.maketrans({
     "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
     "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
     "\u1d22": "z",
+    "\u0585": "o", "\u0578": "n", "\u0564": "d",
+    "\u057f": "t", "\u0565": "e", "\u0580": "r",
+    "\u0561": "a", "\u056b": "i", "\u056f": "k",
+    "\u0570": "h", "\u0574": "m", "\u057a": "p",
+    "\u057d": "s", "\u057e": "v", "\u0562": "b",
+    "\u0391": "a", "\u0392": "b", "\u0395": "e",
+    "\u0397": "h", "\u0399": "i", "\u039a": "k",
+    "\u039c": "m", "\u039d": "n", "\u039f": "o",
+    "\u03a1": "p", "\u03a4": "t", "\u03a7": "x",
+    "\u0396": "z", 
+    "\u03b7": "n", "\u03ba": "k",
+    "\u2c81": "a", "\u2c83": "b", "\u2c87": "d",
+    "\u2c89": "e", "\u2c8f": "h", "\u2c93": "i",
+    "\u2c95": "k", "\u2c99": "m", "\u2c9b": "n",
+    "\u2c9f": "o", "\u2ca1": "p", "\u2ca3": "r",
+    "\u2ca5": "c", "\u2ca7": "t", "\u2ca9": "u",
+    "\u2cab": "x", "\u0250": "a", "\u0254": "o",
+    "\u0259": "e", "\u025f": "j", "\u0265": "h",
+    "\u026f": "m", "\u0279": "r", "\u0287": "t",
+    "\u028c": "v", "\u028d": "w", "\u028e": "y",
+    "\u0256": "d", "\u0261": "g", 
+    "\u0282": "s", "\u0290": "z",
+    "\u13a0": "d", "\u13a2": "t", "\u13aa": "a",
+    "\u13bb": "h", "\u13cd": "s", "\u13d2": "r",
+    "\u13d4": "t", "\u13df": "c", "\u13e9": "w",
+    "\u13ef": "y", "\u13f4": "b", "\u043f": "n",
+    "\u044d": "e", "\u048f": "r", "\u0501": "d",
+    "\u051d": "w", "\u051b": "q", "\u0525": "p",
+    "\u04bb": "h", 
+    "\u028a": "u", "\u0252": "a", "\u0263": "y",
+    "\u0266": "h", "\u0271": "m", "\u0272": "n",
+    "\u014b": "n", "\u0288": "t", "\u03b2": "b",
+    "\u03b3": "y", "\u03b4": "d", "\u03bb": "l",
+    "\u03c0": "n", "\u03c3": "o", "\u03c2": "c",
+    "\u03c6": "o", "\u0142": "l", "\u0111": "d",
+    "\u00f8": "o", "\u00e6": "ae", "\u0153": "oe",
+    "\u00df": "s", "\u0131": "i", "\u0192": "f",
 })
 
 
@@ -538,7 +633,12 @@ _AFFIX_JUNK = frozenset({
     "x", "xx", "xxx", "1", "2", "3", "a", "b", "p", "copy",
     "dup", "duplicate", "twin", "alt", "extra", "second",
     "other", "new", "old", "v2", "final", "rate", "rates",
-    "prob", "probability", "pct", "percent", "value"})
+    "prob", "probability", "pct", "percent", "value",
+    "getter", "accessor", "property", "lazy", "thunk",
+    "promise", "future", "callable", "handler",
+    "provider", "resolver", "reader", "source",
+    "voice", "claim", "descriptor", "callback", "fn",
+    "func", "ref", "handle"})
 
 
 def _leaf_values(v, _depth=0):
@@ -563,11 +663,31 @@ def _leaf_values(v, _depth=0):
 
 
 def _unwrap_word(v):
-    leaves = [leaf for leaf in _leaf_values(v)
+    leaves = _leaf_values(v)
+    if any(leaf is _CALLBACK or callable(leaf)
+           or hasattr(leaf, "__get__") for leaf in leaves):
+        return None
+    leaves = [leaf for leaf in leaves
               if isinstance(leaf, str)]
     if len({_canon_label(leaf) for leaf in leaves}) != 1:
         return None
     return leaves[0]
+
+
+def _known_word(v, vocab):
+    """Known-vocabulary word a dressed/synonym voice
+    names (judgment14c fresh encodings)."""
+    word = _unwrap_word(v)
+    if word is None:
+        return None
+    canon = _affix_stripped(_canon_label(word))
+    if canon in vocab:
+        return vocab[canon]
+    for cand in _fresh_candidates(word.strip()):
+        canon = _affix_stripped(_canon_label(cand))
+        if canon in vocab:
+            return vocab[canon]
+    return None
 
 
 def _affix_stripped(word: str) -> str:
@@ -583,19 +703,26 @@ def _outcome_word(v) -> str | None:
     """The outcome a plain-English word names (judge11c):
     continuations/continued, reversals/reversed and
     choppy/sideways are the outcomes they name, never a
-    fourth unclassed voice."""
-    word = _affix_stripped(_canon_label(_unwrap_word(v)))
-    return {
-        "continuation": "continuation",
-        "continuations": "continuation",
-        "continued": "continuation",
-        "continuing": "continuation",
-        "reversal": "reversal", "reversals": "reversal",
-        "reversed": "reversal", "reversing": "reversal",
-        "chop": "chop", "choppy": "chop",
-        "sideways": "chop",
-    }.get(word)
-
+    fourth unclassed voice.  Win/loss/flat synonyms
+    (judgment14c) class by the realized R they ride in
+    calibrate(): a winning label on a -1R pair is a
+    dressed loss and classifies nothing."""
+    vocab = {**{w: "continuation" for w in (
+                "continuation", "continuations",
+                "continued", "continuing", "winning",
+                "winner", "win", "wins", "profitable",
+                "gain", "gains", "victorious", "victory",
+                "prevailing", "triumph", "triumphant",
+                "positive")},
+             **{w: "reversal" for w in (
+                "reversal", "reversals", "reversed",
+                "reversing", "losing", "loss", "losses",
+                "loser", "defeat", "defeated", "negative")},
+             **{w: "chop" for w in (
+                "chop", "choppy", "sideways", "flat",
+                "breakeven", "draw", "stalemate",
+                "unchanged")}}
+    return _known_word(v, vocab)
 
 def _decision_word_ext(v) -> str | None:
     """Decision vocabulary beyond validation's own
@@ -610,10 +737,20 @@ def _decision_word_ext(v) -> str | None:
         "proceed": "take", "approve": "take",
         "approved": "take", "yes": "take",
         "taketrade": "take", "taken": "take",
+        "engage": "take", "participate": "take",
+        "entertrade": "take", "commit": "take",
         "reject": "abstain", "avoid": "abstain",
         "stayout": "abstain", "standdown": "abstain",
-        "abstained": "abstain",
-    }.get(canon)
+        "abstained": "abstain", "fold": "abstain",
+        "bail": "abstain", "standpat": "abstain",
+        "sittight": "abstain", "watch": "abstain",
+        "observe": "abstain",
+    }.get(canon) or _known_word(v, {
+        "engage": "take", "participate": "take",
+        "fold": "abstain", "bail": "abstain",
+        "standpat": "abstain", "sittight": "abstain",
+        "watch": "abstain", "observe": "abstain",
+        "take": "take", "abstain": "abstain"})
 
 
 _HARD_GATE_PHRASES = (
@@ -633,6 +770,7 @@ _HARD_GATE_WORDS = frozenset({
     "friction", "insolvency", "insolvent", "drawdown",
     "halt", "halted", "rejected", "declined", "veto",
     "vetoed", "blocked", "refused", "denied",
+    "liquidation", "margincall",
 })
 
 
@@ -670,13 +808,18 @@ def _hard_gate_dissent(record) -> bool:
                   "reason_code", "gate"):
         if field in record:
             texts.extend(_gate_texts(record.get(field)))
+    texts = texts + [cand for text in texts
+                     for cand in _fresh_candidates(
+                         text.strip())]
     for text in texts:
         tokens = [t for t in re.split(
             r"[^a-z0-9]+", text.lower()) if t]
         joined = "".join(tokens)
         if any(word in joined for word in (
                 "gatefriction", "frictiongate",
-                "spreadgate")):
+                "spreadgate", "margincall",
+                "liquidationrisk", "exposurebreach",
+                "drawdownbreach")):
             return True
         for i, token in enumerate(tokens):
             if i and tokens[i - 1] in ("not", "no", "never") \
@@ -702,6 +845,7 @@ def _priors(v) -> dict | None:
     """A validated probability distribution over OUTCOMES, or
     None: {continuation: 5, reversal: -1, chop: NaN} and
     {0.9, 0.9, 0.9} were served as "measured priors"."""
+    v = _snapshot(v)
     if not isinstance(v, dict):
         return None
     v = _dict(v)
@@ -730,8 +874,18 @@ def _priors(v) -> dict | None:
         return None
     # 6dp-rounded priors sum to 1 within 2e-6; 1.009 served
     # as a distribution is forged (intel4c).  Journaled
-    # scenario probs (4dp) stay inside 0.002.
-    if abs(sum(out.values()) - 1.0) > 0.002:
+    # scenario probs (4dp) stay inside 0.002.  Exact sum
+    # (judgment14c): a hair past the tolerance whose
+    # float sum rounds onto it is still forged.
+    from fractions import Fraction
+    exact = [_exact_fraction(_by_outcome.get(name))
+             for name in OUTCOMES]
+    if all(e is not None for e in exact) and not (
+            all(1 < e <= 100 for e in exact)
+            and abs(sum(exact) - 100) <= Fraction(1, 5)):
+        if abs(sum(exact) - 1) > Fraction(2, 1000):
+            return None
+    elif abs(sum(out.values()) - 1.0) > 0.002:
         return None
     return out
 
@@ -761,6 +915,10 @@ def _canon_label(v) -> str:
     _decoded_word = _encoded_word(v.strip())
     if _decoded_word and _decoded_word != v.strip():
         v = _decoded_word
+    else:
+        _marker = _fresh_marker(v.strip())
+        if _marker:
+            v = _marker[0]
     text = unicodedata.normalize(
         "NFKD", _decode_encoded(
             v.replace("\x00", ""))).translate(_CONFUSABLES)
@@ -787,20 +945,24 @@ def rel_direction(regime_direction, direction) -> str:
     """The pair's direction axis from two journaled facts:
     the judgment record's market direction word and the
     candidate's signed direction."""
-    _w = _affix_stripped(
-        _canon_label(_unwrap_word(regime_direction)))
-    word = {**{w: 1 for w in (
+    word = _known_word(regime_direction, {
+        **{w: 1 for w in (
                 "up", "upward", "upwards", "bullish", "long",
                 "rising", "uptrend", "higher", "north",
                 "buy", "buying", "bull", "ascending",
                 "climbing", "rallying", "green", "riskon",
-                "positive")},
-            **{w: -1 for w in (
+                "positive", "soaring", "skyrocketing",
+                "mooning", "lifting", "surging",
+                "northbound", "advancing")},
+        **{w: -1 for w in (
                 "down", "downward", "downwards", "bearish",
                 "short", "falling", "downtrend", "lower",
                 "south", "sell", "selling", "bear",
                 "descending", "dropping", "tanked", "red",
-                "riskoff", "negative")}}.get(_w)
+                "riskoff", "negative", "plummeting",
+                "nosediving", "freefalling", "collapsing",
+                "cratering", "southbound", "sinking",
+                "declining", "sliding", "tumbling")}})
     _d = _fin(direction)
     sign = int(_d) if _d in (1.0, -1.0) else 0
     if word is None or sign not in (1, -1):
@@ -824,8 +986,19 @@ def cell_key(structure, rel_dir) -> str:
     "with_bias\\u200b") are the one cell, and a forged
     vocabulary word ("victim|with_bias") pools into
     unknown|no_bias, never a victim cell (intel5c)."""
-    s = _affix_stripped(
-        _canon_label(_unwrap_word(structure)))
+    s = _known_word(structure, {
+        w: w for w in (
+            "trend", "range", "compression", "choppy",
+            "reversal", "unknown", "trending", "trends",
+            "ranging", "ranges", "sideways", "rangebound",
+            "consolidating", "consolidation", "trendless",
+            "directionless", "sidewaysmarket",
+            "choppymarket", "breakout", "expansion",
+            "expanding", "volatile", "quiet", "calm",
+            "compressing", "compressed", "squeeze",
+            "contracting", "reversing", "reversed",
+            "turning", "reversals", "directional",
+            "meanreverting", "boxed", "coiling")}) or ""
     s = {"trending": "trend", "trends": "trend",
          "ranging": "range", "ranges": "range",
          "sideways": "range", "rangebound": "range",
@@ -843,15 +1016,22 @@ def cell_key(structure, rel_dir) -> str:
          "contracting": "compression",
          "reversing": "reversal", "reversed": "reversal",
          "turning": "reversal",
-         "reversals": "reversal"}.get(s, s)
-    r = _affix_stripped(_canon_label(_unwrap_word(rel_dir)))
-    r = {"withbias": "with_bias", "aligned": "with_bias",
-         "againstbias": "against_bias",
-         "counterbias": "against_bias",
-         "nobias": "no_bias", "neutral": "no_bias",
-         "with_bias": "with_bias",
-         "against_bias": "against_bias",
-         "no_bias": "no_bias"}.get(r, r)
+         "reversals": "reversal",
+         "directional": "trend",
+         "meanreverting": "range", "boxed": "range",
+         "coiling": "compression"}.get(s, s)
+    r = _known_word(rel_dir, {
+        "withbias": "with_bias", "aligned": "with_bias",
+        "withthebias": "with_bias",
+        "againstbias": "against_bias",
+        "counterbias": "against_bias",
+        "opposing": "against_bias",
+        "countertrend": "against_bias",
+        "nobias": "no_bias", "neutral": "no_bias",
+        "unbiased": "no_bias",
+        "with_bias": "with_bias",
+        "against_bias": "against_bias",
+        "no_bias": "no_bias"}) or ""
     return (f"{s if s in _STRUCTURES else 'unknown'}|"
             f"{r if r in _REL_DIRS else 'no_bias'}")
 
@@ -870,13 +1050,9 @@ def classify_outcome(realized_r) -> str | None:
     # Exact band edge (judge11c): a Decimal/Fraction a
     # hair inside the band rounded onto it in float and
     # classified a continuation it never reached.
-    from decimal import Decimal
     from fractions import Fraction
-    if type(realized_r) is Decimal:
-        r_x = Fraction(realized_r)
-    elif type(realized_r) is Fraction:
-        r_x = realized_r
-    else:
+    r_x = _exact_fraction(realized_r)
+    if r_x is None:
         r_x = Fraction(r)
     if r_x >= Fraction(1, 2):
         return "continuation"
@@ -894,7 +1070,7 @@ def episode_key(pair: dict) -> str:
     space separators (and a Z suffix) as the same hour."""
     if not isinstance(pair, dict):
         return "hour:"
-    pair = _dict(pair)
+    pair = _dict(_snapshot(pair))
     sit = pair.get("situation_id")
     from decimal import Decimal
     if type(sit) is Decimal and sit.is_finite() \
@@ -996,8 +1172,11 @@ def _scenarios_of(judgment: dict) -> dict:
     forged probabilities by duplication, judge4a)."""
     out: dict = {}
     seen: set = set()
+    judgment = _snapshot(judgment)
     raw_scenarios = _dict(judgment).get("scenarios")
-    if isinstance(raw_scenarios, dict):
+    raw_scenarios = _snapshot(raw_scenarios)
+    if isinstance(raw_scenarios, dict) or _dict(
+            raw_scenarios):
         # Dict-form scenarios are the same probabilities
         # (judge12c), duplicate twins included.
         raw = [{"name": k, "p": v}
@@ -1065,7 +1244,9 @@ def build_calibration_pairs(records: list[dict],
     candidate direction onto each pair by the same
     (ts, playbook) key, and derives the cell + outcome class.
     """
-    records = [_dict(r) for r in _seq(records, 1_000_000) or []
+    records = [_snapshot(r)
+               for r in _seq(records, 1_000_000) or []]
+    records = [_dict(r) for r in records
                if isinstance(r, dict)]
     base = build_pairs(records, horizon_h=horizon_h)
     shadows: dict = {}
@@ -1150,6 +1331,9 @@ def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
     copies under forged situation ids manufactured effective
     n and holdout wins (journal4c).  Empty-identity rows keep
     their coverage rows, as in build_pairs."""
+    pairs = [_snapshot(pair) for pair in pairs]
+    pairs = [pair for pair in pairs
+             if isinstance(pair, dict)]
     seen: dict = {}
     ambiguous: set = set()
     out: list[dict] = []
@@ -1217,8 +1401,10 @@ def _cell_stats(pairs: list[dict]) -> dict[str, Any]:
 def calibrate(pairs: list[dict]) -> dict[str, Any]:
     """The calibration body over a pair set (the caller adds
     type/bar/run_id).  Pure: same pairs in, same body out."""
+    _snapped = [_snapshot(p)
+                for p in _seq(pairs, 1_000_000) or []]
     pairs = _dedupe_pairs(
-        [_dict(p) for p in _seq(pairs, 1_000_000) or []
+        [_dict(p) for p in _snapped
          if isinstance(p, dict)])
     # Outcome is derived from realized_r, never believed:
     # a forged outcome with no realized R classifies nothing.
@@ -1375,9 +1561,11 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
     # against a calibration priced on later pairs --
     # lookahead that flipped the verdict.  Pairs with no
     # instant place in neither segment.
+    _snapped = [_snapshot(q)
+                for q in _seq(pairs, 1_000_000) or []]
     classed = sorted(
         (p for p in _dedupe_pairs(
-            [_dict(q) for q in _seq(pairs, 1_000_000) or []
+            [_dict(q) for q in _snapped
              if isinstance(q, dict)])
          if isinstance(p, dict)
          and _outcome_word(p.get("outcome")) in OUTCOMES
@@ -1444,9 +1632,25 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
         measured_rows.append((measured_probs, outcome))
     stated = _scores(stated_rows)
     measured = _scores(measured_rows)
+
+    def _exact_loss(rows):
+        total = 0.0
+        for probs, outcome in rows:
+            if _priors(probs) is None \
+                    or outcome not in OUTCOMES:
+                continue
+            total += -math.log(max(probs[outcome], 1e-9))
+        return total / len(rows) if rows else None
+
+    # Exact losses decide (judgment14c): a measured win
+    # a hair under stated, rounded to a 6dp tie, is a
+    # win; a hair over is a loss either way.
     if measured["n"] < BAR_MIN_HOLDOUT:
         verdict = VERDICT_INSUFFICIENT
-    elif measured["log_loss"] < stated["log_loss"]:
+    elif _exact_loss(measured_rows) is not None \
+            and _exact_loss(stated_rows) is not None \
+            and _exact_loss(measured_rows) \
+            < _exact_loss(stated_rows):
         verdict = VERDICT_MEASURED_WINS
     else:
         verdict = VERDICT_FIXED_HOLDS
@@ -1479,11 +1683,14 @@ def _cell_servable(cell) -> tuple:
     aggregate and never serves measured priors (judge4a)."""
     if not isinstance(cell, dict):
         return None, None
-    cell = _dict(cell)
+    cell = _dict(_snapshot(cell))
     priors = _priors(cell.get("priors"))
     eff_n = _eff_n(cell.get("eff_n"))
+    _eff_exact = _exact_fraction(cell.get("eff_n"))
     if priors is None or not eff_n or eff_n < 1 \
-            or eff_n != int(eff_n):
+            or eff_n != int(eff_n) \
+            or _eff_exact is None \
+            or _eff_exact != int(_eff_exact):
         # eff_n is an episode count: fractional/near-zero
         # evidence served extreme measured priors (journal4c).
         return None, eff_n
@@ -1572,6 +1779,71 @@ def _sub_cells_consistent(cal) -> bool:
     return True
 
 
+def _verdict_word(v) -> str | None:
+    """Win/loss verdict a synonym/encoded voice names
+    (judgment14c): measured_prevails / fixed_loses is
+    a measured win, measured_loses / fixed_holds is
+    not, insufficient synonyms stay insufficient."""
+    return _known_word(v, {
+        **{w: VERDICT_MEASURED_WINS for w in (
+            "measuredwins", "measuredprevails",
+            "measuredtriumphs", "measuredvictorious",
+            "measuredvictory", "fixedloses",
+            "fixeddefeated", "measuredwin")},
+        **{w: VERDICT_FIXED_HOLDS for w in (
+            "fixedholds", "measuredloses",
+            "measureddefeated", "fixedprevails",
+            "fixedwins", "measuredholds")},
+        **{w: VERDICT_INSUFFICIENT for w in (
+            "insufficientdata", "insufficient",
+            "notready", "defeated", "losing")}})
+
+
+def _verdict_dissent(verdict) -> bool:
+    """A twin/outcome/valid voice contradicting a
+    measured win (judgment14c) poisons it: the exact
+    claim never serves beside its own contradiction."""
+    verdict = _dict(_snapshot(verdict))
+    for key, val in verdict.items():
+        canon = _canon_label(key).replace("-", "_")
+        base = canon
+        for suffix in ("getter", "accessor", "property",
+                       "lazy", "thunk", "promise",
+                       "future", "descriptor",
+                       "callback", "voice", "claim"):
+            if base.endswith("_" + suffix):
+                base = base[:-(len(suffix) + 1)]
+                break
+            if base.endswith(suffix) and len(base) > len(
+                    suffix):
+                base = base[:-len(suffix)]
+                break
+        base = base.rstrip("0123456789_")
+        # An identical honest twin is fine only when
+        # it also states the win.
+        if base in ("verdict", "outcome", "result") \
+                and canon != "verdict" and (
+                    val is _CALLBACK or callable(val)
+                    or _verdict_word(val)
+                    != VERDICT_MEASURED_WINS) and (
+                    _verdict_word(val) is not None
+                    or val is _CALLBACK or callable(val)
+                    or (isinstance(val, str)
+                        and val.strip())):
+            return True
+        if canon.replace("_", "") in (
+                "valid", "isvalid", "validity",
+                "status", "state") and (
+                val is False or _known_word(val, {
+                    "invalid": 1, "void": 1,
+                    "annulled": 1, "revoked": 1,
+                    "nullified": 1, "defeated": 1,
+                    "losing": 1, "false": 1,
+                    "no": 1}) is not None):
+            return True
+    return False
+
+
 # ------------------------------------------------------------ the provider
 class PriorsProvider:
     """The one priors source the assessor consults.
@@ -1590,17 +1862,25 @@ class PriorsProvider:
                  version: Any = None):
         # Plain underlying copies: lying dict/str/number
         # subclasses never steer the provider (intel6c).
+        calibration = _snapshot(calibration)
+        verdict = _snapshot(verdict)
         self._calibration = _plain(calibration) \
             if isinstance(calibration, dict) else {}
-        self._verdict = _plain(verdict) \
+        # Verdict twins/descriptors survive as dissent
+        # evidence (judgment14c), never dropped to absent.
+        self._verdict = verdict \
             if isinstance(verdict, dict) else {}
         if not isinstance(self._calibration, dict):
             self._calibration = {}
         if not isinstance(self._verdict, dict):
             self._verdict = {}
-        mode = _exact_str(mode)
-        self._mode = mode if mode in ("stated", "calibrated") \
-            else "stated"
+        mode_word = _known_word(mode, {
+            "stated": "stated", "fixed": "stated",
+            "calibrated": "calibrated",
+            "measured": "calibrated",
+            "fitted": "calibrated",
+            "learned": "calibrated"})
+        self._mode = mode_word or "stated"
         if isinstance(version, str) and not _secret_shaped(
                 version):
             version = str.__str__(version)[:128]
@@ -1724,8 +2004,10 @@ class PriorsProvider:
                 and isinstance(cells, dict) and any(
                     _cell_servable(c)[0] is not None
                     for c in dict.values(cells)) \
-                and _exact_str(_dict(self._verdict).get("verdict")) \
+                and _verdict_word(
+                    _dict(self._verdict).get("verdict")) \
                 == VERDICT_MEASURED_WINS \
+                and not _verdict_dissent(self._verdict) \
                 and self._body_consistent():
             return "measured"
         return "stated"
@@ -1817,7 +2099,9 @@ def new_state() -> dict:
 
 
 def _compact_pair(shadow: dict, recon: dict) -> dict | None:
-    if not isinstance(shadow, dict) or not isinstance(recon, dict):
+    shadow, recon = _snapshot(shadow), _snapshot(recon)
+    if not isinstance(shadow, dict) \
+            or not isinstance(recon, dict):
         return None
     shadow, recon = _dict(shadow), _dict(recon)
     judgment = _dict(shadow.get("judgment"))
@@ -2046,7 +2330,9 @@ def _fold_key(ts, playbook) -> str:
 
 
 def _fold(state: dict, records: list[dict]) -> None:
-    records = [_dict(r) for r in _seq(records, 1_000_000) or []
+    _snapped = [_snapshot(r)
+                for r in _seq(records, 1_000_000) or []]
+    records = [_dict(r) for r in _snapped
                if isinstance(r, dict)]
     # Stored state bodies only (judge7b): a lying
     # dict/list subclass in the standing state must not
@@ -2421,6 +2707,8 @@ def _strict_state_body(calibration, verdict) -> bool:
     if not cal or not ver:
         return False
     if _exact_str(ver.get("verdict")) != VERDICT_MEASURED_WINS:
+        return False
+    if _verdict_dissent(ver):
         return False
     stated = _priors(cal.get("stated_priors"))
     if stated is None or any(
