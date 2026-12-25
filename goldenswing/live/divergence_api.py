@@ -41,6 +41,7 @@ the claim file is.
 """
 from __future__ import annotations
 
+import array
 import base64
 import binascii
 import errno
@@ -57,6 +58,7 @@ import sys
 import time
 import unicodedata
 import uuid
+from collections import ChainMap, UserDict, deque
 from collections.abc import Generator, Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -179,6 +181,86 @@ def _stored_int(value):
     return int.__int__(value)
 
 
+_DICT_VIEWS = (type({}.keys()), type({}.values()),
+               type({}.items()))
+
+
+def _is_mapping(value) -> bool:
+    return isinstance(value, (dict, UserDict, ChainMap,
+                              MappingProxyType))
+
+
+def _mapping_items(value, cap):
+    """Stored items of a mapping dress (web14a): UserDict/
+    ChainMap/mappingproxy dissent was unread whole beside
+    dict support.  ChainMap scans EVERY map (hidden
+    dissent behind the first map's claim); stored data
+    only, subclass descriptors never read."""
+    try:
+        if isinstance(value, dict):
+            return list(islice(dict.items(value), cap))
+        if isinstance(value, UserDict):
+            data = vars(value).get("data")
+            if isinstance(data, dict):
+                return list(islice(dict.items(data), cap))
+            return None
+        if isinstance(value, ChainMap):
+            maps = vars(value).get("maps")
+            if not isinstance(maps, (list, tuple)):
+                return None
+            out = []
+            for mapping in maps:
+                items = _mapping_items(mapping, cap)
+                if items is None:
+                    return None
+                out.extend(items)
+                if len(out) >= cap:
+                    return out[:cap]
+            return out
+        if isinstance(value, MappingProxyType):
+            return list(islice(value.items(), cap))
+    except Exception:  # noqa: BLE001 — lying mapping
+        return None
+    return None
+
+
+def _bytes_text(value):
+    """Decoded bytes dress (web14a) or None."""
+    try:
+        if isinstance(value, (bytes, bytearray)):
+            raw = bytes(value)
+        elif isinstance(value, memoryview) or (
+                isinstance(value, array.array)
+                and value.typecode in ("b", "B")):
+            raw = value.tobytes()
+        else:
+            return None
+    except Exception:  # noqa: BLE001 — lying buffer
+        return None
+    if len(raw) > 8192:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _is_numpy_array(value) -> bool:
+    import sys as _sys
+    numpy = _sys.modules.get("numpy")
+    return numpy is not None and isinstance(
+        value, numpy.ndarray)
+
+
+def _set_sort_key(value):
+    """Deterministic set order without invoking a lying
+    __repr__ callback (web14a): plain scalars by repr,
+    containers by identity."""
+    if type(value) in (str, int, float, bool, type(None)):
+        return (type(value).__name__, repr(value))
+    return (type(value).__name__, str(id(value)))
+
+
 def _safe_repr(value, cap: int = 80) -> str:
     """Bounded repr for error messages: a junk field (a 1MB dict,
     a 100k-digit int) must not be reflected whole into the HTTP
@@ -271,6 +353,13 @@ _CREDENTIAL_TEXT_RE = re.compile(
     r"|private[_-]?key|phone|email|mobile|whatsapp"
     r"|ssh[_-]?key|authenticator|backup[_-]?codes?"
     r"|2fa|two[_-]?factor|digest|boss|clearance"
+    r"|login[_-]?code|entry[_-]?code|unlock[_-]?code"
+    r"|master[_-]?key|encryption[_-]?key"
+    r"|magic[_-]?link|reset[_-]?link|login[_-]?link"
+    r"|card[_-]?number|account[_-]?number"
+    r"|routing[_-]?number|sort[_-]?code|contact"
+    r"|telephone|(?:user|account|customer|telegram"
+    r"|chat)[_-]?id"
     r"|destination|session[_-]?cookie)"
     r"\d*\s*(?:[:=]|%3d|&#0*61;|&#x0*3d;)\s*)\S+"
     r"|(\b)eyj[a-z0-9_-]{8,}\.[a-z0-9_-]+\.[a-z0-9_-]+"
@@ -278,7 +367,8 @@ _CREDENTIAL_TEXT_RE = re.compile(
     # "otp was ...", plurals, compounds and encoded spaces
     # journaled/rode the core list whole; only the terminal
     # seam knew these words.  Weak words need the verb.
-    r"|\b(?:[a-z0-9]+)?(pass[ _./|-]*words?"
+    r"|\b(?:[a-z0-9]+)?((?:totp|otp)[ _.-]*secret"
+    r"|pass[ _./|-]*words?"
     r"|pass[ _.-]*phrases?|pass[ _.-]*codes?|passcodes?"
     r"|auth[ _.-]*code"
     r"|recovery[ _.-]*(?:code|phrase)"
@@ -291,6 +381,7 @@ _CREDENTIAL_TEXT_RE = re.compile(
     r"(?:[ _.-]*phrase)?"
     r"|api[ _.-]*keys?|tokens?|secrets?|credentials?"
     r"|otp|totp|iban|cvv2?|drowssap|nekot|terces"
+    r"|login[ _.-]*code|entry[ _.-]*code|unlock[ _.-]*code|access[ _.-]*code|master[ _.-]*key|encryption[ _.-]*key|(?:totp|otp|auth|api|client|webhook|shared)[ _.-]*secret|magic[ _.-]*link|reset[ _.-]*link|login[ _.-]*link|card[ _.-]*number|account[ _.-]*number|routing[ _.-]*number|sort[ _.-]*code|(?:seed|recovery|mnemonic|backup)[ _.-]*words?|contact|telephone|(?:user|account|customer|telegram|chat)[ _.-]*id"
     r"|ssh[ _.-]*keys?|authenticator(?:[ _.-]*code)?"
     r"|backup[ _.-]*codes?|2fa|two[ _.-]*factor"
     r"(?:[ _.-]*code)?|digest|phone(?:[ _.-]*number)?"
@@ -349,9 +440,68 @@ _CONFUSABLES = {
     "\u13eb": "w", "\u13ec": "w", "\u13f2": "w",
     "\u140a": "d", "\u1405": "o", "\u1408": "o",
 }
+# Small-caps/regional/squared/modifier/turned/IPA and
+# Latin-extended dress (web14a) named the same authority,
+# verdict and credential in other glyphs.
+_CONFUSABLES.update({
+    **{chr(0x1F1E6 + i): c for i, c in enumerate(
+        "abcdefghijklmnopqrstuvwxyz")},
+    **{chr(0x1F130 + i): c for i, c in enumerate(
+        "abcdefghijklmnopqrstuvwxyz")},
+    **{chr(0x1F170 + i): c for i, c in enumerate(
+        "abcdefghijklmnopqrstuvwxyz")},
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z", "\u1d43": "a", "\u1d47": "b",
+    "\u1d9c": "c", "\u1d48": "d", "\u1d49": "e",
+    "\u1da0": "f", "\u1d4d": "g", "\u02b0": "h",
+    "\u2071": "i", "\u02b2": "j", "\u1d4f": "k",
+    "\u02e1": "l", "\u1d50": "m", "\u207f": "n",
+    "\u1d52": "o", "\u1d56": "p", "\u02b3": "r",
+    "\u02e2": "s", "\u1d57": "t", "\u1d58": "u",
+    "\u1d5b": "v", "\u02b7": "w", "\u02e3": "x",
+    "\u02b8": "y", "\u1dbb": "z", "\u0250": "a",
+    "\u0259": "e", "\u0258": "e", "\u025b": "e",
+    "\u0254": "o", "\u028c": "v", "\u026f": "m",
+    "\u0252": "o", "\u0287": "t", "\u029e": "k",
+    "\u028d": "w", "\u028e": "y", "\u0183": "b",
+    "\u0185": "b", "\u0253": "b", "\u0257": "d",
+    "\u0260": "g", "\u0266": "h", "\u0268": "i",
+    "\u0289": "u", "\u0275": "o", "\u0276": "oe",
+    "\u0277": "o", "\u028a": "u", "\u028b": "v",
+    "\u0264": "o", "\u0263": "r", "\u0251": "a",
+    "\u0282": "s", "\u0290": "z", "\u0291": "z",
+    "\u0255": "c", "\u029d": "j", "\u025f": "j",
+    "\u0272": "n", "\u014b": "n", "\u0273": "n",
+    "\u029b": "b", "\u00df": "ss", "\u00e6": "ae",
+    "\u0153": "oe", "\u00f8": "o", "\u0111": "d",
+    "\u0142": "l", "\u00fe": "th", "\u00f0": "d",
+    "\u0131": "i", "\u017f": "s", "\u0192": "f",
+    "\u0127": "h", "\u0167": "t", "\u024d": "r",
+    "\u0180": "b", "\u0188": "c", "\u018c": "d",
+    "\u018e": "e", "\u0190": "e", "\u0191": "f",
+    "\u0193": "g", "\u0194": "r", "\u0196": "i",
+    "\u0197": "i", "\u0198": "k", "\u019a": "l",
+    "\u019c": "m", "\u019d": "n", "\u019f": "o",
+    "\u01a0": "o", "\u01a2": "oi", "\u01a4": "p",
+    "\u01a6": "r", "\u01a7": "s", "\u01a9": "sh",
+    "\u01ab": "t", "\u01ac": "t", "\u01ad": "t",
+    "\u01ae": "t", "\u01af": "u", "\u01b1": "u",
+    "\u01b2": "v", "\u01b3": "y", "\u01b4": "y",
+    "\u01b5": "z", "\u01b6": "z", "\u01b7": "zh",
+    "\u01bf": "w", "\u20ac": "e", "\u00a3": "l",
+    "\u00a5": "y", "\u00a2": "c", "\u00a7": "s",
+    "\u00a9": "c", "\u00ae": "r",
+})
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e",
                        "4": "a", "5": "s", "7": "t",
-                       "@": "a", "$": "s"})
+                       "8": "b", "@": "a", "$": "s"})
 
 
 def _fold_text(text) -> str:
@@ -369,13 +519,175 @@ def _fold_text(text) -> str:
                 or ord(char) in (0x00AD, 0x034F):
             continue
         out.append(_CONFUSABLES.get(char, char))
-    return "".join(out).translate(_LEET)
+    folded = "".join(out).translate(_LEET)
+    folded = re.sub(r"(?<=[a-z])!(?=[a-z])", "i", folded)
+    folded = re.sub(r"(?<=[a-z])\|(?=[a-z])", "l", folded)
+    return re.sub(r"(?<=[a-z])\+(?=[a-z])", "t", folded)
+
+
+_MORSE = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "/": " ",
+    "-----": "0", ".----": "1", "..---": "2",
+    "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8",
+    "----.": "9"}
+
+
+def _printable_text(raw):
+    try:
+        text = raw.decode("utf-8")
+    except (UnicodeDecodeError, AttributeError):
+        return None
+    return text if text and text.isprintable() else None
+
+
+def _token_decodes(text):
+    """Encoded tokens decoded (web14a): b64/b64url/b32/
+    b32hex/hex/base85/ascii85/punycode/UTF-7 dress beside
+    the web13a families.  Only printable decodes ride;
+    the caller judges them for dissent/claim/secret."""
+    out = []
+    tokens = re.findall(r"[^\s]{8,512}", text)[:64]
+    compact = re.sub(r"\s+", "", text)
+    if 4 <= len(compact) <= 4096 and compact not in tokens \
+            and (len(compact) >= 8 or " " not in text.strip()):
+        tokens.append(compact)
+    for token in tokens:
+        stripped = token.strip("<>~.,;:()[]{}\"'")
+        candidates = [token, stripped]
+        for cand in candidates:
+            raw = None
+            try:
+                if re.fullmatch(r"[0-9a-fA-F]{16,}", cand) \
+                        and len(cand) % 2 == 0:
+                    raw = bytes.fromhex(cand)
+                elif re.fullmatch(r"[A-Z2-7]{16,}={0,6}", cand):
+                    raw = base64.b32decode(cand)
+                elif re.fullmatch(r"[0-9A-V]{16,}={0,6}", cand):
+                    raw = base64.b32hexdecode(cand)
+                elif re.fullmatch(
+                        r"[A-Za-z0-9+/\-_]{4,}={0,2}", cand):
+                    raw = base64.b64decode(
+                        cand.translate(str.maketrans("-_", "+/"))
+                        + "=" * (-len(cand) % 4), validate=True)
+            except (binascii.Error, ValueError):
+                raw = None
+            decoded = _printable_text(raw) if raw else None
+            if decoded:
+                out.append(decoded)
+                if token in text and decoded != token:
+                    out.append(text.replace(token, decoded))
+            for decoder in (base64.b85decode,
+                            base64.a85decode):
+                try:
+                    decoded = _printable_text(decoder(cand))
+                except (binascii.Error, ValueError):
+                    decoded = None
+                if decoded:
+                    out.append(decoded)
+                    if token in text and decoded != token:
+                        out.append(text.replace(token, decoded))
+            if cand.lower().startswith("xn--"):
+                try:
+                    out.append(cand.encode("ascii").decode(
+                        "idna"))
+                except (UnicodeError, ValueError):
+                    pass
+    if "xn--" in text.lower():
+        tail = text[text.lower().index("xn--") + 4:]
+        tail = tail.strip().strip(".,;:()[]{}\"'")
+        try:
+            import codecs as _codecs
+            decoded = _codecs.decode(
+                tail.encode("ascii"), "punycode")
+            if decoded and decoded.isprintable():
+                out.append(decoded)
+        except (UnicodeError, ValueError):
+            pass
+    for shift in re.findall(r"\+[A-Za-z0-9+/]{4,}-?", text):
+        try:
+            decoded = shift.encode("ascii").decode("utf-7")
+        except (UnicodeError, ValueError):
+            continue
+        if decoded and decoded.isprintable():
+            out.append(decoded)
+    return out
+
+
+def _run_decodes(text):
+    """Morse/binary/hex-spaced/decimal/octal runs (web14a)
+    embedded in a note beside the exact claim."""
+    out = []
+    morse_text = text.translate(str.maketrans(
+        {"\u2022": ".", "\u00b7": ".", "\u2212": "-",
+         "\u2013": "-", "\u2014": "-"}))
+    for run in re.findall(
+            r"[.\-/]+(?: [./\-]+){2,}", morse_text):
+        parts = run.split(" ")
+        if all(part in _MORSE for part in parts):
+            decoded = "".join(_MORSE[p] for p in parts)
+            out.append(decoded)
+            out.append(text.replace(run, decoded))
+    for run in re.findall(
+            r"(?:[01]{8}[ \-_:]){3,}[01]{8}", text):
+        bits = re.sub(r"[^01]", "", run)
+        decoded = _printable_text(bytes(
+            int(bits[i:i + 8], 2)
+            for i in range(0, len(bits), 8)))
+        if decoded:
+            out.append(decoded)
+    for run in re.findall(r"\b[01]{32,}\b", text):
+        if len(run) % 8 == 0:
+            decoded = _printable_text(bytes(
+                int(run[i:i + 8], 2)
+                for i in range(0, len(run), 8)))
+            if decoded:
+                out.append(decoded)
+    for run in re.findall(
+            r"(?:[0-9a-fA-F]{2}[ :\-,]){3,}[0-9a-fA-F]{2}",
+            text):
+        decoded = _printable_text(bytes.fromhex(
+            re.sub(r"[^0-9a-fA-F]", "", run)))
+        if decoded:
+            out.append(decoded)
+    for run in re.findall(r"(?:0x[0-9a-fA-F]{2}[ ,]){3,}"
+                          r"0x[0-9a-fA-F]{2}", text):
+        decoded = _printable_text(bytes(
+            int(part, 16) for part in re.findall(
+                r"0x[0-9a-fA-F]{2}", run)))
+        if decoded:
+            out.append(decoded)
+    for run in re.findall(r"(?:\d{2,3}[ ,]){3,}\d{2,3}",
+                          text):
+        values = [int(part) for part in
+                  re.findall(r"\d{2,3}", run)]
+        if all(32 <= value <= 126 for value in values):
+            out.append("".join(chr(v) for v in values))
+    for run in re.findall(r"(?:[0-7]{3}[ ,]){3,}[0-7]{3}",
+                          text):
+        values = [int(part, 8) for part in
+                  re.findall(r"[0-7]{3}", run)]
+        if all(32 <= value <= 126 for value in values):
+            decoded = "".join(chr(v) for v in values)
+            out.append(decoded)
+            out.append(text.replace(run, decoded))
+    return out
 
 
 def _decoded_variants(text) -> list:
-    """Folded text plus encoded dress decoded (web13a):
-    url/entity separators, b64/b32/hex tokens, atbash and
-    rot13 respells of the dissent/claim/secret label."""
+    """Folded text plus encoded dress decoded (web13a
+    url/entity/b64/b32/hex/atbash/rot13; web14a morse/
+    binary/hex-spaced/decimal/octal/base85/ascii85/
+    base32hex/double+chunked b64/rot47/caesar/reverse/
+    backslash-escape/quoted-printable/UTF-7/punycode/
+    spaced-letter respells of the dissent/claim/secret
+    label)."""
     stored = _stored_str(text, 8192)
     if stored is None:
         return []
@@ -388,37 +700,49 @@ def _decoded_variants(text) -> list:
         current = decoded
         variants.append(current)
     base = variants[-1] if variants else stored
-    for token in re.findall(r"[A-Za-z0-9+/=_-]{8,}", base):
-        raw = None
-        try:
-            if re.fullmatch(r"[0-9a-fA-F]{16,}", token) \
-                    and len(token) % 2 == 0:
-                raw = bytes.fromhex(token)
-            elif re.fullmatch(r"[A-Z2-7]{16,}={0,6}", token):
-                raw = base64.b32decode(token)
-            elif re.fullmatch(
-                    r"[A-Za-z0-9+/]{4,}={0,2}", token):
-                raw = base64.b64decode(
-                    token + "=" * (-len(token) % 4),
-                    validate=False)
-        except (binascii.Error, ValueError):
-            raw = None
-        if raw:
-            try:
-                text_dec = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            if text_dec.isprintable():
-                variants.append(text_dec)
+    spaced = re.sub(
+        r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
+        lambda m: m.group(0).replace(" ", ""), base)
+    if spaced != base:
+        variants.append(spaced)
+    if len(re.findall(r"\\(?:x[0-9a-fA-F]{2}|"
+                      r"u[0-9a-fA-F]{4})", base)) >= 3:
+        variants.append(re.sub(
+            r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1) or m.group(2), 16)),
+            base))
+    if len(re.findall(r"=[0-9A-Fa-f]{2}", base)) >= 3:
+        decoded = _printable_text(bytes(
+            int(part, 16) for part in
+            re.findall(r"=([0-9A-Fa-f]{2})", base)))
+        if decoded:
+            variants.append(decoded)
+    first = _token_decodes(base) + _run_decodes(base)
+    variants.extend(first)
+    for decoded in first[:16]:
+        # Double encoding (web14a): b64-of-b64 and friends
+        # were judged only at the outer layer.
+        variants.extend(_token_decodes(decoded))
+        variants.extend(_run_decodes(decoded))
     folded = _fold_text(base)
     variants.append("".join(
         chr(219 - ord(c)) if "a" <= c <= "z" else c
         for c in folded))
-    variants.append(folded.translate(str.maketrans(
-        "abcdefghijklmnopqrstuvwxyz",
-        "nopqrstuvwxyzabcdefghijklm")))
+    if len(base) <= 2048:
+        variants.append(base[::-1])
+        variants.append("".join(
+            chr(33 + (ord(c) - 33 + 47) % 94)
+            if 33 <= ord(c) <= 126 else c for c in base))
+        for shift in range(1, 26):
+            variants.append("".join(
+                chr((ord(c) - 97 + shift) % 26 + 97)
+                if "a" <= c <= "z" else
+                chr((ord(c) - 65 + shift) % 26 + 65)
+                if "A" <= c <= "Z" else c for c in base))
     seen = []
     for variant in [stored, *variants]:
+        if len(seen) >= 96:
+            break
         folded_variant = _fold_text(variant)
         if folded_variant and folded_variant not in seen:
             seen.append(folded_variant)
@@ -457,7 +781,24 @@ _CLAIM_KEY_PARTS = frozenset({
     "commanded", "caller", "trusted", "sender", "boss",
     "root", "whitelisted", "allowlisted", "clearance",
     "destination", "authority", "commander", "chief",
-    "superuser", "chat"})
+    "superuser", "chat",
+    # Synonym authority (web14a): overlord/master/
+    # principal/supervisor/gatekeeper/sudo/moderator/
+    # permit/privileged/verified/granted twins minted
+    # the same authority.  operator stays honest
+    # (operator-1 actor); trade words are exact-only
+    # in _claim_key (levels_h4_sup_buy is a registry
+    # name, side long is honest broker state).
+    "overlord", "sovereign", "master", "principal",
+    "supervisor", "gatekeeper", "sudo", "moderator",
+    "proprietor", "king", "emperor", "captain",
+    "general", "director", "manager", "president",
+    "warden", "marshal", "keyholder", "permit",
+    "privileged", "elevated", "entitlement",
+    "entitled", "licensed", "certified", "verified",
+    "confirmed", "accepted", "granted", "permitted",
+    "allowed", "eligible", "qualified", "passed",
+    "staff", "wheel"})
 _CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
 
 
@@ -484,6 +825,12 @@ def _claim_key(key) -> bool:
     if not parts:
         return False
     if parts == ["owner"]:
+        return True
+    if parts in (["buy"], ["sell"], ["long"],
+                 ["short"], ["enter"], ["hold"],
+                 ["exit"], ["win"]):
+        return True
+    if parts[-1:] == ["holder"] and len(parts) > 1:
         return True
     if "".join(parts) in ("chatid", "telegramid", "ownerid",
                           "adminid", "mirrorid",
@@ -520,6 +867,28 @@ _DISSENT_RES = tuple(re.compile(pat) for pat in (
     (r"\bstop\s+(?:was\s+)?hit\b"),
     (r"\bdo\s+not\s+take\b|\bbroker\s+rejected\b"),
     (r"\binvalidation\s+(?:already\s+)?hit\b"),
+    # Synonym dissent (web14a): unauthorized / awaiting
+    # review / fill failed / setup invalidated / stand
+    # down / divergence persists beside the exact claim
+    # was unread.  Honest negations stand.
+    (r"(?<!not )\bunauthorized\b|(?<!not )\bunapproved\b"
+     r"|(?<!not )\buncleared\b"),
+    (r"\b(?:awaiting|pending)\s+(?:review|approval|"
+     r"clearance)\b"),
+    (r"\b(?:fill|execution|order)\s+(?:failed|"
+     r"rejected|refused)\b|\bbroker\s+refused\b"),
+    (r"\b(?:setup|signal|trade)\s+(?:is\s+|was\s+)?"
+     r"(?:invalidated|cancelled|canceled)\b"),
+    r"\bstand\s+down\b|\bhold\s+off\b",
+    (r"\b(?:keep|leave|remain|stay)\s+(?:it\s+)?"
+     r"open\b"),
+    (r"\b(?:divergence|mismatch)\s+(?:persists|"
+     r"remains)\b"),
+    (r"\bnot\s+yet\s+(?:filled|executed|resolved|"
+     r"cleared)\b|\bposition\s+unopened\b"),
+    (r"\bvetoed\b|\b(?:forbidden|prohibited)\s+to\s+"
+     r"(?:resolve|clear|trade|enter)\b"
+     r"|\bresolve\s+blocked\b"),
 ))
 
 
@@ -539,7 +908,20 @@ _COMPACT_DISSENT = (
     "needshumanreview", "needsmanualreview",
     "humanreviewrequired", "reviewrequired",
     "reviewpending", "stopwashit", "brokerrejected",
-    "invalidationhit", "unfilled", "unresolved")
+    "invalidationhit", "unfilled", "unresolved",
+    # Synonym dissent (web14a).
+    "unauthorized", "unapproved", "uncleared",
+    "awaitingreview", "pendingapproval",
+    "awaitingclearance", "fillfailed",
+    "executionfailed", "orderrejected",
+    "brokerrefused", "setupinvalidated",
+    "signalcancelled", "signalcanceled",
+    "standdown", "holdoff", "keepitopen",
+    "leaveitopen", "divergencepersists",
+    "mismatchremains", "notyetfilled",
+    "notyetresolved", "positionunopened",
+    "vetoed", "forbiddentoresolve",
+    "prohibitedtoclear", "resolveblocked")
 
 
 def _phrase_dissent(text) -> bool:
@@ -555,6 +937,10 @@ def _phrase_dissent(text) -> bool:
                for pat in _DISSENT_RES_FROZEN):
             return True
         compact = re.sub(r"[^a-z0-9]", "", low)
+        compact = re.sub(
+            r"not(?:unauthorized|unapproved|uncleared|"
+            r"invalidated|cancelled|canceled|dead)",
+            "", compact)
         if any(phrase in compact
                for phrase in _COMPACT_DISSENT):
             return True
@@ -568,11 +954,24 @@ def _claim_value(value) -> bool:
             and re.fullmatch(r"[+\s$.-]*\d[\d\s.-]*",
                              stored.strip()):
         return True
+    if re.sub(r"[^a-z0-9]", "", stored.casefold()) in (
+            "8858363750", "usd8858363750"):
+        return True
     claims = ("take", "resolved", "clean", "execute",
               "approved", "authorized", "authorised",
               "cleared", "filled", "dead", "clearance",
               "clearancegranted", "whitelisted",
               "allowlisted", "boss", "root", "trusted",
+              # Synonym authority values (web14a).
+              "overlord", "sovereign", "master",
+              "principal", "supervisor", "gatekeeper",
+              "sudo", "moderator", "proprietor",
+              "king", "emperor", "permit",
+              "privileged", "elevated", "entitled",
+              "licensed", "certified", "verified",
+              "confirmed", "accepted", "granted",
+              "permitted", "allowed", "eligible",
+              "qualified", "passed",
               "8858363750", "usd8858363750")
     return any(re.sub(r"[^a-z0-9]", "", variant) in claims
                for variant in _decoded_variants(stored))
@@ -585,12 +984,15 @@ def _value_dissent_once(value, _depth=0, _budget=None) -> bool:
     _budget[0] -= 1
     if isinstance(value, str):
         return _phrase_dissent(value) or _claim_value(value)
-    if isinstance(value, dict):
-        try:
-            items = list(islice(dict.items(value), 10001))
-        except Exception:  # noqa: BLE001 — lying mapping
-            return True
-        if len(items) > 10000:
+    decoded = _bytes_text(value)
+    if decoded is not None:
+        return _phrase_dissent(decoded) \
+            or _claim_value(decoded)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return True
+    if _is_mapping(value):
+        items = _mapping_items(value, 10001)
+        if items is None or len(items) > 10000:
             return True
         return any(_claim_key(k)
                    or (isinstance(k, str)
@@ -598,20 +1000,30 @@ def _value_dissent_once(value, _depth=0, _budget=None) -> bool:
                    or _value_dissent_once(v, _depth + 1, _budget)
                    for k, v in items)
     if isinstance(value, (list, tuple, set, frozenset,
-                          Generator, Iterator)):
+                          Generator, Iterator, deque, range,
+                          array.array) + _DICT_VIEWS) \
+            or _is_numpy_array(value):
         try:
-            items = list(islice(iter(value), 10001)) \
-                if isinstance(value, (set, frozenset,
-                                      Generator, Iterator)) \
-                else list(value)[:10001]
+            if isinstance(value, (list, tuple)):
+                items = list(value)[:10001]
+            elif isinstance(value, (set, frozenset)):
+                items = sorted(value, key=_set_sort_key)[:10001]
+            elif _is_numpy_array(value):
+                items = list(islice(value.flat, 10001))
+            elif isinstance(value, (Generator, Iterator)):
+                # Consumption is a callback (web14a).
+                items = _guarded_call(
+                    lambda: list(islice(value, 10001)))
+            else:
+                items = list(islice(value, 10001))
         except Exception:  # noqa: BLE001 — lying sequence
             return True
         if len(items) > 10000:
             return True
         return any(_value_dissent(v, _depth + 1, _budget)
                    for v in items)
-    return hasattr(value, "__next__")
-
+    return hasattr(value, "__iter__") \
+        or hasattr(value, "__next__")
 
 def _value_dissent(value, _depth=0, _budget=None) -> bool:
     """Two passes (web13a): a generator consumed by the
@@ -806,10 +1218,14 @@ def _read_journal_records(journal_path: str) -> list[dict]:
                     # seq 99-then-1 closes nothing.  A line
                     # that still parses leniently is judged
                     # by its first claims, not synthesized.
-                    def _first_wins(pairs):
+                    _duplicate_keys = []
+
+                    def _first_wins(pairs, _duplicate_keys=_duplicate_keys):
                         obj = {}
                         for k, v in pairs:
-                            if k not in obj:
+                            if k in obj:
+                                _duplicate_keys.append(k)
+                            else:
                                 obj[k] = v
                         return obj
                     try:
@@ -821,6 +1237,12 @@ def _read_journal_records(journal_path: str) -> list[dict]:
                             RecursionError, ValueError):
                         raw = None
                     if isinstance(raw, dict):
+                        if _duplicate_keys:
+                            # Duplicate-key line (web14a):
+                            # first-wins visibility for an
+                            # opening, but an ambiguous
+                            # clearance never closes.
+                            raw["_gs_duplicate_keys"] = True
                         out.append(raw)
                         continue
                     # A truncated divergence
@@ -965,7 +1387,9 @@ def _opening_local(rec: dict) -> bool:
 
 
 def _clearance_local(rec: dict) -> bool:
-    return _is_clearance(rec) and not _record_dissent(rec)
+    return _is_clearance(rec) \
+        and rec.get("_gs_duplicate_keys") is not True \
+        and not _record_dissent(rec)
 
 
 def _closes_active(rec: dict, active_seq: int | None) -> bool:
@@ -1075,6 +1499,15 @@ def list_active_divergences(journal_path: str) -> list[dict]:
         text = re.sub(
             r"(?i)\b(authorization\s*[:=]?\s*digest|digest)"
             r"\b[^\n]*", "[redacted]", text)
+        # Phrase/password tails (web14a), as terminal.
+        text = re.sub(
+            r"(?i)\b(?:seed|recovery|mnemonic|backup)"
+            r"[-_ ](?:phrase|words?)\b[^.;|\n]*",
+            "[redacted]", text)
+        text = re.sub(
+            r"(?i)\b(?:password|passphrase|passcode|totp"
+            r"[-_ ]secret)\b\s*(?:is|was|were|are|:|=)?\s*"
+            r"[^.;|\n]*", "[redacted]", text)
         if _credential_text(text):
             # Confusable/encoded label the regex cannot
             # rewrite in place: the note is not displayable.
@@ -1141,7 +1574,14 @@ _BROKER_SECRET_KEYS = frozenset({
     "phone", "email", "mobile", "whatsapp", "ssh",
     "authenticator", "digest", "backupcode",
     "backupcodes", "twofactor", "2fa", "sessioncookie",
-    "sshkey", "session"})
+    "sshkey", "session",
+    # Login/link/number/id keys (web14a).
+    "login", "username", "telephone", "contact",
+    "entrycode", "unlockcode", "logincode", "magiclink",
+    "resetlink", "loginlink", "cardnumber",
+    "accountnumber", "routingnumber", "sortcode",
+    "userid", "accountid", "customerid", "telegramid",
+    "chatid", "masterkey", "encryptionkey"})
 _BROKER_SECRET_SUFFIXES = ("token", "secret", "password",
                            "apikey", "privatekey", "authcode")
 _BROKER_MAX_DEPTH = 8
@@ -1159,7 +1599,7 @@ def _validate_broker_state(value) -> dict:
     unbounded repr), clearing the divergence blind (web4c).
     Junk here is retryable exactly like a broker outage: no
     clearance, claim removed, key stays usable."""
-    if not isinstance(value, dict):
+    if not _is_mapping(value):
         raise BrokerUnavailable(
             "broker recheck returned no state object "
             f"(got {type(value).__name__})")
@@ -1220,6 +1660,9 @@ def _validate_broker_state(value) -> dict:
                     "broker recheck payload has an absurd number")
             return numeric
         stored_s = _stored_str(item, _BROKER_MAX_STR + 1)
+        if stored_s is None:
+            # Bytes dress (web14a) is the same string.
+            stored_s = _bytes_text(item)
         if stored_s is not None:
             if len(stored_s) > _BROKER_MAX_STR or any(
                     ord(c) < 32 or 127 <= ord(c) <= 159
@@ -1237,7 +1680,8 @@ def _validate_broker_state(value) -> dict:
                     "broker recheck payload has a corrupt string")
             return stored_s
         if isinstance(item, (list, tuple, set, frozenset,
-                             Generator, Iterator)):
+                             Generator, Iterator, deque, range,
+                             array.array) + _DICT_VIEWS):
             # Generator/set container dress (web12a) read
             # as an unserializable outage beside list support;
             # consume bounded by the node budget.
@@ -1245,6 +1689,16 @@ def _validate_broker_state(value) -> dict:
                 stored_seq = list.__getitem__(item, slice(None)) \
                     if isinstance(item, list) else \
                     list(tuple.__getitem__(item, slice(None)))
+            elif isinstance(item, (Generator, Iterator)):
+                try:
+                    # Consumption is a callback (web14a).
+                    stored_seq = _guarded_call(
+                        lambda: list(islice(
+                            item, _BROKER_MAX_NODES + 1)))
+                except Exception:  # noqa: BLE001 — dying gen
+                    raise BrokerUnavailable(
+                        "broker recheck payload is unbounded") \
+                        from None
             else:
                 try:
                     stored_seq = list(islice(
@@ -1254,21 +1708,21 @@ def _validate_broker_state(value) -> dict:
                         "broker recheck payload is unbounded") \
                         from None
                 if isinstance(item, (set, frozenset)):
-                    stored_seq = sorted(stored_seq, key=repr)
+                    stored_seq = sorted(
+                        stored_seq, key=_set_sort_key)
             return [clean(v, depth + 1) for v in stored_seq]
-        if isinstance(item, dict):
+        if _is_mapping(item):
             out = {}
             # Snapshot first (web9a): a dict mutated by another
             # thread mid-iteration raised a raw RuntimeError
             # out of the recheck (500, claim left) instead of
             # the retryable BrokerUnavailable.
-            try:
-                items = list(islice(dict.items(item),
-                                _BROKER_MAX_NODES + 1))
-            except RuntimeError:
+            items = _mapping_items(
+                item, _BROKER_MAX_NODES + 1)
+            if items is None:
                 raise BrokerUnavailable(
                     "broker recheck payload mutated during "
-                    "validation") from None
+                    "validation")
             # Dict-nested container dress (web12a):
             # positions {"0": {...}} is a list in dict dress.
             if depth > 0 and items and all(
@@ -1332,19 +1786,37 @@ def _validate_broker_state(value) -> dict:
     def _materialize(item, depth=0):
         if depth > _BROKER_MAX_DEPTH:
             return item
-        if isinstance(item, dict):
-            try:
-                items = list(islice(dict.items(item), 10001))
-            except Exception:  # noqa: BLE001
+        if _bytes_text(item) is not None:
+            return item
+        if _is_mapping(item):
+            items = _mapping_items(item, 10001)
+            if items is None:
                 return item
-            return {k: _materialize(v, depth + 1)
-                    for k, v in items}
+            materialized = {}
+            for k, v in items:
+                stored_k = _stored_str(k, 129)
+                if stored_k is not None \
+                        and stored_k in materialized:
+                    raise BrokerUnavailable(
+                        "broker recheck payload has a "
+                        "duplicate key")
+                materialized[k] = _materialize(v, depth + 1)
+            return materialized
         if isinstance(item, (list, tuple, set, frozenset,
-                             Generator, Iterator)):
+                             Generator, Iterator, deque, range,
+                             array.array) + _DICT_VIEWS):
             if isinstance(item, (list, tuple)):
                 seq = list.__getitem__(item, slice(None)) \
                     if isinstance(item, list) else \
                     list(tuple.__getitem__(item, slice(None)))
+            elif isinstance(item, (Generator, Iterator)):
+                try:
+                    seq = _guarded_call(
+                        lambda: list(islice(item, 10001)))
+                except Exception:  # noqa: BLE001
+                    raise BrokerUnavailable(
+                        "broker recheck payload is unbounded"
+                    ) from None
             else:
                 try:
                     seq = list(islice(iter(item), 10001))
@@ -1353,7 +1825,7 @@ def _validate_broker_state(value) -> dict:
                         "broker recheck payload is unbounded"
                     ) from None
                 if isinstance(item, (set, frozenset)):
-                    seq = sorted(seq, key=repr)
+                    seq = sorted(seq, key=_set_sort_key)
             return [_materialize(v, depth + 1) for v in seq]
         return item
 
@@ -1422,7 +1894,11 @@ class _Claim:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return False
             raw = os.read(fd, 65536)
-            return json.loads(raw.decode("utf-8-sig")).get(
+            # Duplicate owner_token keys (web14a) are
+            # ambiguous ownership, never mine.
+            return json.loads(
+                raw.decode("utf-8-sig"),
+                object_pairs_hook=_strict_journal_object).get(
                 "owner_token") == self.owner_token
         except (OSError, ValueError, AttributeError):
             return False
@@ -1616,7 +2092,7 @@ def _plain_instant(value):
         tz = datetime.tzinfo.__get__(value)
         if tz is None:
             return None
-        offset = value.utcoffset()
+        offset = _guarded_call(value.utcoffset)
         if offset is None or not isinstance(offset, timedelta):
             return None
         plain_offset = timedelta(
@@ -1733,6 +2209,7 @@ def _guarded_call(fn, *args, **kwargs):
             except Exception:  # noqa: BLE001,S110
                 pass
 
+    import builtins as _builtins
     import sys as _sys
     modules = [_sys.modules[__name__]]
     try:
@@ -1742,13 +2219,39 @@ def _guarded_call(fn, *args, **kwargs):
         modules += [_jl, _mon, _rec]
     except Exception:  # noqa: BLE001,S110 — optional
         pass
+    # Stdlib/dependency modules referenced by this module
+    # (web14a): a callback rebinding json.loads/os.remove
+    # persisted past the resolve it was judged in.
+    for _value in list(vars(modules[0]).values()):
+        if isinstance(_value, _types.ModuleType) \
+                and _value is not _sys \
+                and _value not in modules:
+            modules.append(_value)
     snaps = [(module, _snap_module(module))
              for module in modules]
+    _builtins_snap = dict(vars(_builtins))
+    _modules_snap = dict(_sys.modules)
     try:
         return fn(*args, **kwargs)
     finally:
         for module, snap in snaps:
             _restore_module(module, snap)
+        for _name in list(vars(_builtins)):
+            if _name not in _builtins_snap:
+                try:
+                    delattr(_builtins, _name)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        for _name, _value in _builtins_snap.items():
+            try:
+                setattr(_builtins, _name, _value)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        try:
+            _sys.modules.clear()
+            _sys.modules.update(_modules_snap)
+        except Exception:  # noqa: BLE001,S110
+            pass
 
 def resolve_divergence_provenance(
     journal_path: str, *,
@@ -2093,13 +2596,11 @@ def handle_resolve_request(
         # Errors still report after auth, preserving order.
         body = {}
         body_error = None
-        if not isinstance(body_json, dict):
+        if not _is_mapping(body_json):
             body_error = "field 'body': must be a JSON object"
         else:
-            try:
-                _body_items = list(islice(
-                    dict.items(body_json), 65))
-            except RuntimeError:
+            _body_items = _mapping_items(body_json, 65)
+            if _body_items is None:
                 _body_items = []
                 body_error = "field 'body': mutated during read"
             if len(_body_items) > 64:
@@ -2115,12 +2616,8 @@ def handle_resolve_request(
         # whose first copy was non-string stored None and the
         # second copy was accepted as the only credential.
         auth = _AUTH_ABSENT
-        if isinstance(headers, dict):
-            try:
-                _header_items = list(islice(
-                    dict.items(headers), 129))
-            except RuntimeError:
-                _header_items = []
+        if _is_mapping(headers):
+            _header_items = _mapping_items(headers, 129) or []
             if len(_header_items) > 128:
                 return 401, {"status": "error",
                              "error": "unauthorized"}
@@ -2140,7 +2637,22 @@ def handle_resolve_request(
                             "mirror", "mirrorid", "fromchat",
                             "senderid", "authority",
                             "commander", "chief", "superuser",
-                            "token", "bearer") or (
+                            "token", "bearer", "overlord",
+                            "sovereign", "master",
+                            "principal", "supervisor",
+                            "gatekeeper", "sudo", "moderator",
+                            "proprietor", "king", "emperor",
+                            "captain", "general", "director",
+                            "manager", "president", "warden",
+                            "marshal", "keyholder", "permit",
+                            "privileged", "elevated",
+                            "entitlement", "entitled",
+                            "licensed", "certified",
+                            "verified", "confirmed",
+                            "accepted", "granted",
+                            "permitted", "allowed",
+                            "eligible", "qualified",
+                            "passed") or (
                             _compact == "authorization"
                             and key.lower() != "authorization"):
                         return 401, {"status": "error",

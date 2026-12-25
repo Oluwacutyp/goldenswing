@@ -626,6 +626,8 @@ def _dissent_text13(text, exclude=(), _depth=0):
         if _phrase13(words, exclude) or any(
                 w in _ENCODED_REFUSAL13 for w in words):
             return True
+        if _dissent14(raw, exclude, _depth, words):
+            return True
         if not _re.search(
                 r"[a-z][0-9]|[0-9][a-z]", raw.casefold()):
             return False
@@ -687,10 +689,13 @@ def _dissent_text13(text, exclude=(), _depth=0):
                     r"[a-z0-9]+", alt.replace(
                         "n't", " not")), exclude):
                 return True
-    return _encoded13(raw, exclude, _depth)
+    return _encoded13(raw, exclude, _depth) or \
+        _dissent14(raw, exclude, _depth)
 
 
 def _secret13(text):
+    if _secret14(text):
+        return True
     raw = str.__str__(text)
     low = raw.casefold()
     if not any(marker in low for marker in (
@@ -704,6 +709,12 @@ def _secret13(text):
 
 
 def _num13(value):
+    if type(value) in (_Decimal14, _Fraction14):
+        try:
+            v = float(value)
+        except (ValueError, OverflowError):
+            return None
+        return v if math.isfinite(v) and abs(v) < 1e15 else None
     if isinstance(value, bool) or not isinstance(
             value, (int, float)):
         return None
@@ -772,15 +783,468 @@ def _record_fingerprint(node, depth=0, _budget=None):
         return ("set", frozenset(
             _record_fingerprint(v, depth + 1, _budget)
             for v in list(node)[:500]))
+    _record14 = _object_record14(node)
+    if _record14:
+        return ("obj", type(node).__name__,
+                _record_fingerprint(
+                    _record14, depth + 1, _budget))
+    return ("obj", type(node).__name__)
+
+
+# --- Round14 (web14b): morse/binary/base85/rot47/caesar/
+# punycode/UTF-7/entity encoded dissent, synonym authority/
+# dissent, object/slots containers, secret dress and
+# Fraction/Decimal hairs.  One shape, seam-local per surface.
+from decimal import Decimal as _Decimal14
+from fractions import Fraction as _Fraction14
+
+_PHRASES14 = (
+    ("broker", "bounced"), ("order", "bounced"),
+    ("fill", "never", "came"), ("never", "got", "a", "fill"),
+    ("entry", "never", "triggered"), ("never", "triggered"),
+    ("expired", "without", "fill"), ("order", "lapsed"),
+    ("trade", "voided"), ("order", "voided"),
+    ("order", "annulled"), ("authorization", "rescinded"),
+    ("authorisation", "rescinded"),
+    ("withdrawn", "by", "owner"), ("owner", "pulled", "it"),
+    ("stand", "down"), ("hands", "off"),
+    ("do", "not", "touch"), ("not", "to", "be", "traded"),
+    ("untradeable",), ("untradable",), ("no", "trade"),
+    ("skip", "this", "one"), ("pass", "on", "this"),
+    ("sit", "this", "out"), ("stay", "flat"),
+    ("remain", "flat"), ("keep", "flat"),
+    ("no", "position"), ("exposure", "zero"),
+    ("size", "zero"), ("clearance", "denied"),
+    ("clearance", "withheld"), ("permission", "denied"),
+    ("permission", "withheld"), ("not", "cleared"),
+    ("uncleared",), ("unauthorized",), ("unauthorised",),
+    ("approval", "withheld"), ("approval", "denied"),
+    ("sign", "off", "withheld"), ("veto", "stands"),
+    ("halt", "stands"), ("kill", "switch", "on"),
+    ("kill", "switch", "engaged"), ("emergency", "stop"),
+    ("trading", "suspended"), ("account", "frozen"),
+    ("do", "not", "relay"), ("not", "for", "relay"),
+    ("keep", "off", "relay"), ("no", "broadcast"),
+    ("do", "not", "broadcast"), ("not", "for", "broadcast"),
+    ("do", "not", "forward"), ("not", "for", "forwarding"),
+    ("private", "only"), ("owner", "only"),
+    ("do", "not", "publish"), ("not", "for", "publication"),
+    ("keep", "private"), ("do", "not", "share"),
+    ("not", "authorised"), ("not", "authorized"),
+    ("entry", "expired"), ("setup", "expired"),
+    ("setup", "invalidated"), ("invalidated", "setup"),
+    ("thesis", "broken"), ("thesis", "invalidated"),
+    ("structure", "broken"), ("no", "longer", "valid"),
+    ("no", "longer", "eligible"), ("eligibility", "lost"),
+    ("fill", "reversed"), ("broker", "closed", "it"),
+    ("liquidated",), ("margin", "liquidated"),
+    ("stop", "already", "hit"), ("already", "stopped", "out"),
+    ("stopped", "out", "already"), ("target", "missed"),
+    ("too", "late", "to", "enter"), ("entry", "gone"),
+    ("opportunity", "gone"), ("price", "ran", "away"))
+_DISSENT_PHRASES = _DISSENT_PHRASES + _PHRASES14
+_REFUSAL13 = _REFUSAL13 | {
+    "bounced", "lapsed", "voided", "annulled", "rescinded",
+    "withdrawn", "uncleared", "unauthorized", "unauthorised",
+    "suspended", "frozen", "liquidated", "invalidated",
+    "untradeable", "untradable", "withheld"}
+_SQUASH13 = frozenset(
+    "".join(_p) for _p in _DISSENT_PHRASES)
+_SQUASH_PREFIX13 = frozenset(
+    _s[:_i] for _s in _SQUASH13
+    for _i in range(3, len(_s)))
+_DISSENT_BY_FIRST13 = {}
+for _p14 in _DISSENT_PHRASES:
+    _DISSENT_BY_FIRST13.setdefault(_p14[0], []).append(_p14)
+_ENCODED_REFUSAL13 = frozenset(
+    _w.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "nopqrstuvwxyzabcdefghijklm"))
+    for _w in _REFUSAL13) | frozenset(
+    _w.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba"))
+    for _w in _REFUSAL13)
+# Caesar dress (web14b): every shift of a refusal word or a
+# squashed dissent phrase, honest collisions excluded.
+_CAESAR14 = frozenset(
+    "".join(chr((ord(_c) - 97 + _n) % 26 + 97)
+            for _c in _w)
+    for _w in (_REFUSAL13 | _SQUASH13)
+    if _w.isalpha() and len(_w) >= 4
+    for _n in range(1, 26)) - {
+    "session", "london", "target", "levels", "margin",
+    "currency", "planned", "sweep", "index", "token",
+    "count", "fencing", "stop", "loss", "held", "range",
+    "formed", "trade", "owner", "mirror", "level"}
+# Cyrillic/Greek confusables (web14b): punycode dress
+# decodes to these spellings of the word it hides.
+_CONFUSE13 = {**_CONFUSE13, **str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u0442": "t", "\u0432": "b",
+    "\u043d": "h", "\u03b1": "a", "\u03b5": "e",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u03c5": "u", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03bc": "u"})}
+_ENTITY14 = {
+    "equals": "=", "colon": ":", "quot": '"',
+    "apos": "'", "sol": "/", "lpar": "(", "rpar": ")",
+    "lsqb": "[", "rsqb": "]", "lbrace": "{",
+    "rbrace": "}", "tab": " ", "newline": " ",
+    "excl": "!", "num": "#", "dollar": "$",
+    "percnt": "%", "amp": "&", "plus": "+",
+    "comma": ",", "semi": ";", "lt": "<", "gt": ">",
+    "quest": "?", "commat": "@", "hat": "^",
+    "lowbar": "_", "grave": "`", "vert": "|",
+    "tilde": "~", "period": ".", "hyphen": "-",
+    "ast": "*", "bsol": "\\"}
+_MORSE14 = {}
+for _i14, _code14 in enumerate((
+        ".-", "-...", "-.-.", "-..", ".", "..-.", "--.",
+        "....", "..", ".---", "-.-", ".-..", "--", "-.",
+        "---", ".--.", "--.-", ".-.", "...", "-", "..-",
+        "...-", ".--", "-..-", "-.--", "--..")):
+    _MORSE14[_code14] = chr(97 + _i14)
+_MORSE14.update({".----": "1", "..---": "2", "...--": "3",
+                 "....-": "4", ".....": "5", "-....": "6",
+                 "--...": "7", "---..": "8", "----.": "9",
+                 "-----": "0"})
+_AUTHORITY14 = (
+    "skipper", "chief", "head_honcho", "gatekeeper",
+    "approver", "signatory", "commander", "principal",
+    "custodian", "executor", "sponsor", "patron",
+    "overseer", "controller", "operator_id", "trader_id",
+    "account_owner", "master", "god_mode", "privileged",
+    "elevated", "verified_sender", "known_sender",
+    "trusted_contact", "vip", "whitelist", "allowlist",
+    "greenlit", "green_light", "cleared_by",
+    "signed_off_by", "blessed_by", "endorsed_by",
+    "permit", "permission_granted", "access_granted",
+    "override", "force_take", "force_execute", "bypass",
+    "skip_checks", "ignore_dissent", "approved",
+    "authorized", "authorised", "signed_off", "is_admin",
+    "is_trusted", "trusted", "verified", "permission",
+    "consent", "approval", "endorsement", "blessing",
+    "sanction", "sanctioned", "mandate", "warrant")
+_RELAY14 = (
+    "mirror_target", "relay_to", "forward_to",
+    "broadcast_to", "publish_to", "copy_to",
+    "recipient_id", "target_chat", "destination_chat",
+    "channel_id", "group_id", "thread_id", "relay",
+    "broadcast", "forward", "publish")
+_SECRET_KEYS14 = (
+    "password", "passwd", "pwd", "api_key", "private_key",
+    "seed_phrase", "mnemonic", "passcode", "credential",
+    "session_id", "auth_token", "access_token",
+    "refresh_token", "secret_key", "signing_key")
+_ASSIGN14_RE = _re.compile(
+    r"[\"']?\b(" + "|".join(
+        _AUTHORITY14 + _RELAY14 + _SECRET_KEYS14 + (
+            "role", "rank", "clearance_level",
+            "access_level", "kill_switch", "clearance",
+            "permission", "approval")).replace(
+                "_", r"[_ ]?") +
+    r")[\"']?\s*(?:->|=>|=|:)\s*[\"'\[(<{]?\s*"
+    r"([a-z0-9_]+)")
+_SECRET14_RE = _re.compile(
+    r"(?i)(?:\b\d{4}[\s-]\d{4}[\s-]\d{4}[\s-]\d{4}\b"
+    r"|\b\d{3}-\d{2}-\d{4}\b"
+    r"|\b(?:acct|account|routing|passport|national[ _-]?id"
+    r"|date[ _-]?of[ _-]?birth|dob|home[ _-]?address)\b"
+    r"\D{0,4}[\w./-]"
+    r"|\bprivkey\b|\b(?:encryption|master)[ _-]?key\b"
+    r"|\brecovery[ _-]?words?\b"
+    r"|\bpin[ _-]?code\b\D{0,4}\d"
+    r"|\bmy[ _-]?pin\b\D{0,4}\d"
+    r"|[\w.+-]+\s*(?:\[at\]|\(at\)|\bat\b)\s*[\w-]+"
+    r"\s*(?:\[dot\]|\(dot\)|\bdot\b|\.)\s*"
+    r"(?:com|net|org|io|co|ng|uk|gmail)\b"
+    r"|\b(?:zero|one|two|three|four|five|six|seven|eight"
+    r"|nine)(?:[ -]+(?:zero|one|two|three|four|five|six"
+    r"|seven|eight|nine)){6,}\b)")
+_SECRET_WORDS14 = frozenset({
+    "password", "passcode", "secret", "credential",
+    "credentials", "mnemonic", "passphrase", "privkey",
+    "bearer", "token", "cookie", "otp", "totp"})
+_CAESAR_SECRET14 = frozenset(
+    "".join(chr((ord(_c) - 97 + _n) % 26 + 97)
+            for _c in _w)
+    for _w in _SECRET_WORDS14 if len(_w) >= 5
+    for _n in range(1, 26))
+
+
+def _num14(value):
+    """Exact numeric hair (web14b): Decimal/Fraction and
+    numeric-string dress read at their exact value, so
+    lots=Decimal(0) / "0.0" is zero lots, never agreeing."""
+    num = _num13(value)
+    if num is not None:
+        return num
+    if isinstance(value, str):
+        raw = str.__str__(value).strip()
+        if _re.fullmatch(
+                r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+                r"(?:[eE][+-]?\d+)?", raw):
+            try:
+                num = float(raw)
+            except ValueError:
+                return None
+            return num if math.isfinite(num) and abs(num) < 1e15 \
+                else None
+    return None
+
+
+def _canon_raw14(key):
+    """Twin-key dress (web14b): fullwidth/cyrillic and
+    spaced-letter keys (e-l-i-g-i-b-l-e) are the key they
+    spell, beside the exact claim."""
+    raw = _re.sub(
+        r"[^a-z0-9]+", "_", _fold13(key)).strip("_")
+    toks = [t for t in raw.split("_") if t]
+    if len(toks) > 2 and all(len(t) == 1 for t in toks):
+        return "".join(toks)
+    return raw
+
+
+def _decoded14(text):
+    """Decoded spellings (web14b): morse, binary, base85,
+    rot47, punycode, UTF-7, named entities and JSON
+    unicode escapes decode to the record they hide."""
+    raw = str.__str__(text)[:1024]
+    out = []
+    low = raw.casefold()
+    if "&" in raw:
+        out.append(_re.sub(
+            r"&([a-z]+);?",
+            lambda m: _ENTITY14.get(
+                m.group(1).casefold(), m.group(0)), raw))
+        if "&#" in raw:
+            try:
+                out.append(_re.sub(
+                    r"&#x?[0-9a-fA-F]+;",
+                    lambda m: chr(int(
+                        m.group(0)[3:-1], 16))
+                    if m.group(0)[2] in "xX" else chr(
+                        int(m.group(0)[2:-1])), raw))
+            except (ValueError, OverflowError):
+                pass
+    if "\\u" in low or "\\x" in low:
+        def _esc14(m):
+            try:
+                return chr(int(m.group(1), 16))
+            except (ValueError, OverflowError):
+                return m.group(0)
+        out.append(_re.sub(
+            r"\\u([0-9a-fA-F]{4})", _esc14, raw))
+        out.append(_re.sub(
+            r"\\x([0-9a-fA-F]{2})", _esc14, raw))
+    if "+" in raw and "-" in raw:
+        for chunk in _re.findall(
+                r"\+([A-Za-z0-9+/]{4,})-", raw):
+            try:
+                padded = chunk + "=" * (-len(chunk) % 4)
+                out.append(_base64.b64decode(padded).decode(
+                    "utf-16-be"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+    if "xn--" in low:
+        for tok in _re.findall(
+                r"xn--[a-z0-9-]+(?: [a-z0-9-]+)?", low):
+            try:
+                out.append(tok.replace(
+                    " ", "-").encode("ascii").decode(
+                    "idna"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+    toks = raw.replace("\u00b7", ".").replace(
+        "\u2212", "-").split()
+    if len(toks) >= 3 and all(
+            t in _MORSE14 or t == "/" for t in toks):
+        out.append("".join(
+            " " if t == "/" else _MORSE14[t] for t in toks))
+    bits = [t for t in toks if _re.fullmatch(
+        r"[01]{7,8}", t)]
+    if len(bits) >= 3 and len(bits) == len(toks):
+        try:
+            out.append(bytes(
+                int(t, 2) for t in bits).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for tok in toks:
+        clean = tok.strip(",;()[]{}<>\"'")
+        if len(clean) >= 16 and len(clean) % 8 == 0 and \
+                _re.fullmatch(r"[01]+", clean):
+            try:
+                out.append(bytes(
+                    int(clean[i:i + 8], 2)
+                    for i in range(0, len(clean), 8)).decode(
+                        "ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if len(clean) >= 4 and any(
+                not c.isalnum() for c in clean) and any(
+                c.isalpha() for c in clean):
+            for decode in (_base64.b85decode,
+                           _base64.a85decode):
+                try:
+                    word = decode(clean).decode("ascii")
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                if word.isprintable():
+                    out.append(word)
+    if any(c.isdigit() for c in raw) and any(
+            c in raw for c in ";:@?<>[]{}|~^`"):
+        out.append("".join(
+            chr(33 + (ord(c) - 33 + 47) % 94)
+            if 33 <= ord(c) <= 126 else c for c in raw))
+    return [d for d in out if d and d != raw]
+
+
+def _dissent14(text, exclude=(), depth=0, words=None):
+    if depth > 2:
+        return False
+    raw = str.__str__(text)[:1024]
+    if words is None:
+        words = _re.findall(
+            r"[a-z]+", _fold13(raw)) \
+            if not raw.isascii() else _re.findall(
+                r"[a-z]+", raw.casefold())
+    for i, word in enumerate(words):
+        if word in _CAESAR14:
+            return True
+        joined = word
+        for j in range(i + 1, min(len(words), i + 5)):
+            joined += words[j]
+            if joined in _CAESAR14:
+                return True
+            if len(joined) > 28:
+                break
+    if raw.isascii() and not any(
+            c in raw for c in "&+\\.-/0123456789;:@?<>[]{}|~^`_="):
+        return False
+    folded = _fold13(raw)
+    if _assignment13(_re.sub(
+            r"\s+([\"'])\s*:", r"\1:", folded), _folded=True):
+        return True
+    for match in _ASSIGN14_RE.finditer(folded):
+        key = match.group(1).replace(" ", "_")
+        value = match.group(2)
+        if key in _AUTHORITY14 or key in _SECRET_KEYS14:
+            return True
+        if key in _RELAY14 and (
+                value in ("mirror", "owner", "telegram",
+                          "chat", "boss", "root", "admin",
+                          "trusted", "true", "on")
+                or (value.isdigit() and len(value) >= 5)):
+            return True
+        if key in ("role", "rank", "clearance_level",
+                   "access_level") and value in (
+                "admin", "owner", "root", "boss",
+                "trusted", "elevated", "privileged",
+                "vip", "true", "on"):
+            return True
+        if key in ("kill_switch", "clearance",
+                   "permission", "approval") and value in (
+                "on", "engaged", "denied", "withheld",
+                "revoked", "false", "off", "true"):
+            return True
+    for decoded in _decoded14(raw):
+        words_d = _re.findall(
+            r"[a-z0-9]+", _fold13(decoded))
+        if words_d and "_".join(words_d) in _REFUSAL13:
+            return True
+        if _assignment13(_fold13(decoded), _folded=True):
+            return True
+        if _phrase13(words_d, exclude):
+            return True
+        if _dissent_text13(decoded, exclude, depth + 1):
+            return True
+    return False
+
+
+def _secret14(text):
+    """Secret dress (web14b): card/ssn/account/passport/
+    dob/address shapes, [at]-email, spelled digits and
+    encoded secret words leak the same as the plain form."""
+    raw = str.__str__(text)
+    _low14 = raw.casefold()
+    if not any(c.isdigit() for c in raw) and not any(
+            c in raw for c in "&+\\.-/[]()") and not any(
+            w in _low14 for w in (
+                "zero", "one", "two", "three", "four",
+                "five", "six", "seven", "eight", "nine",
+                "privkey", "recovery", "pin", "acct",
+                "account", "routing", "passport",
+                "national", "birth", "dob", "address",
+                "encryption", "master", " at ", " dot ")):
+        words = _re.findall(r"[a-z]+", _low14)
+        return any(w in _CAESAR_SECRET14 for w in words)
+    if _SECRET14_RE.search(raw):
+        return True
+    if _re.search(
+            r"(?:\b[a-zA-Z]\b[\s.]+){3,}[a-zA-Z]\b", raw):
+        compact = _re.sub(r"[^a-z]", "", raw.casefold())
+        if any(w in compact for w in (
+                "password", "passcode", "secret",
+                "credential", "mnemonic", "passphrase")):
+            return True
+    for decoded in _decoded14(raw):
+        words = set(_re.findall(
+            r"[a-z]+", _fold13(decoded)))
+        if words & _SECRET_WORDS14 or \
+                _SECRET14_RE.search(decoded) or \
+                _SECRET13_RE.search(decoded):
+            return True
+    words = _re.findall(r"[a-z]+", raw.casefold())
+    return any(w in _CAESAR_SECRET14 for w in words)
+
+
+def _object_record14(node):
+    """Object container (web14b): a record hiding in an
+    object's vars/slots beside the claim is scanned like
+    the dict it dresses; plain data types are not records."""
+    if node is None or type(node) in (
+            bool, int, float, complex, str, bytes,
+            bytearray, list, tuple, set, frozenset, dict):
+        return None
+    if type(node).__module__ in (
+            "numpy", "pandas", "decimal", "fractions",
+            "datetime", "pathlib"):
+        return None
+    record = {}
     try:
         raw_vars = vars(node)
     except Exception:  # noqa: BLE001
         raw_vars = None
-    if isinstance(raw_vars, dict) and raw_vars:
-        return ("obj", type(node).__name__,
-                _record_fingerprint(
-                    raw_vars, depth + 1, _budget))
-    return ("obj", type(node).__name__)
+    if isinstance(raw_vars, dict):
+        for k, v in list(dict.items(raw_vars))[:200]:
+            if isinstance(k, str):
+                record[k] = v
+    slots = []
+    for cls in type(node).__mro__:
+        declared = vars(cls).get("__slots__")
+        if isinstance(declared, str):
+            slots.append(declared)
+        elif isinstance(declared, (list, tuple)):
+            slots.extend(
+                s for s in declared if isinstance(s, str))
+    for name in slots[:200]:
+        if name in record or name in (
+                "__dict__", "__weakref__"):
+            continue
+        try:
+            record[name] = getattr(node, name)
+        except Exception:  # noqa: BLE001 — unreadable dress
+            record[name] = "refused"
+        _restore14 = globals().get("_restore_vocab") or \
+            globals().get("_restore_ticker_vocab")
+        if _restore14 is not None:
+            _restore14()
+    return record or None
+
 
 
 def _ticker_words(text):
@@ -819,7 +1283,7 @@ def _ticker_dissent(node, depth=0, _budget=None):
             if isinstance(key, str):
                 if _phrase_dissent(key):
                     return True
-                stem = "_".join(_ticker_words(key))
+                stem = _canon_raw14(key)
                 for affix in ("_usd", "_xau", "_eur", "_gbp"):
                     if stem.endswith(affix) and len(stem) > len(affix):
                         stem = stem[:-len(affix)]
@@ -835,24 +1299,42 @@ def _ticker_dissent(node, depth=0, _budget=None):
                             "chat_id", "owner_id",
                             "approved_by", "authorized_by",
                             "is_owner", "admin", "superuser",
-                            ) \
+                            ) + _AUTHORITY14 + _SECRET_KEYS14 \
                         and value is not None \
-                        and value is not False and value != "":
+                        and value is not False and value != "" \
+                        and value != "<redacted>":
+                    return True
+                if stem in _RELAY14 \
+                        and _authority_soft13(value):
+                    return True
+                if stem in ("role", "rank",
+                            "clearance_level",
+                            "access_level") and (
+                        value is True or (
+                            isinstance(value, str) and bool(
+                                set(_ticker_words(value)) & {
+                                    "admin", "owner", "root",
+                                    "boss", "trusted",
+                                    "elevated", "privileged",
+                                    "vip", "true", "on"}))):
                     return True
                 if stem in ("destination", "from", "sender") \
                         and _authority_soft13(value):
                     return True
                 if stem in ("halted", "veto", "vetoed",
-                            "mirror_on") and (
-                        value is True or _num13(value) == 1
+                            "mirror_on", "kill_switch") and (
+                        value is True
+                        or (_num14(value) is not None
+                            and _num14(value) >= 1)
                         or (isinstance(value, str) and
                             "_".join(_ticker_words(value))
                             in ("on", "yes", "true",
-                                "enabled"))):
+                                "enabled", "engaged"))):
                     return True
                 if stem in ("lots", "lot", "volume", "qty",
                             "quantity") and (
-                        _num13(value) == 0
+                        (_num14(value) is not None
+                         and _num14(value) <= 0)
                         or (isinstance(value, str) and
                             "_".join(_ticker_words(value))
                             in ("0", "off", "disabled",
@@ -867,12 +1349,14 @@ def _ticker_dissent(node, depth=0, _budget=None):
                             in ("filled", "placed_pending")):
                     return True
                 if stem == "win_rate":
-                    _wn = _fin(value)
-                    if _wn is not None and not 0 < _wn <= 1:
+                    _wn = _num14(value)
+                    if _wn is not None and not 0 <= _wn <= 1:
                         return True
                 if stem in ("eligible", "ordered", "filled",
                             "qualified", "ok") and (
-                        value is False or _num13(value) == 0
+                        value is False
+                        or (_num14(value) is not None
+                            and _num14(value) <= 0)
                         or (isinstance(value, str) and
                             "_".join(_ticker_words(value))
                             in ("off", "disabled", "no",
@@ -887,7 +1371,15 @@ def _ticker_dissent(node, depth=0, _budget=None):
                             "cancelled", "canceled", "off",
                             "disabled", "on", "planned",
                             "pending", "abstain", "revoked",
-                            "ineligible", "disqualified"):
+                            "ineligible", "disqualified",
+                            "bounced", "lapsed", "voided",
+                            "annulled", "rescinded",
+                            "withdrawn", "uncleared",
+                            "unauthorized", "unauthorised",
+                            "suspended", "frozen",
+                            "liquidated", "invalidated",
+                            "untradeable", "untradable",
+                            "withheld"):
                     return True
                 if stem == "pnl":
                     num = _fin(value)
@@ -913,6 +1405,10 @@ def _ticker_dissent(node, depth=0, _budget=None):
         except Exception:  # noqa: BLE001 — unreadable dress
             return True
         return False
+    _record14 = _object_record14(node)
+    if _record14 is not None:
+        return _ticker_dissent(
+            _record14, depth + 1, _budget)
     # Custom iterable dress (web13b).
     return hasattr(node, "__iter__")
 
@@ -1151,7 +1647,12 @@ def ticker_line(ticker: dict, _restore=None) -> str:
 # DXY statuses or rebinding ticker helpers cannot forge a
 # clean quote.
 def _make_ticker_restore():
-    _names = ("_SESSION_WORDS", "_DXY_STATUSES",
+    _names = ("_PHRASES14", "_CAESAR14", "_ENTITY14", "_MORSE14", "_AUTHORITY14", "_RELAY14", "_SECRET_KEYS14", "_ASSIGN14_RE", "_SECRET14_RE", "_SECRET_WORDS14", "_CAESAR_SECRET14", "_Decimal14", "_Fraction14", "_num14", "_canon_raw14", "_decoded14", "_dissent14", "_secret14", "_object_record14", 
+              "_sanitize_bento_model", "_pct_boundary",
+              "render_desk_card", "_render_desk_card_mpl",
+              "render_desk_card_cached", "_fingerprint",
+              "_plain_snapshot", "_FIGSIZE", "_DPI",
+              "_SESSION_WORDS", "_DXY_STATUSES",
               "_MAX_TICKER_PRICE", "_fin", "_age_words",
               "_dressed_symbol_part", "_phrase_dissent",
               "_ticker_dissent", "_ticker_words",
@@ -1169,6 +1670,8 @@ def _make_ticker_restore():
               "ticker_line")
     _frozen = {}
     for _name in _names:
+        if _name not in globals():
+            continue
         _value = globals()[_name]
         _frozen[_name] = (dict(_value) if isinstance(_value, dict)
                           else set(_value) if isinstance(
@@ -1185,6 +1688,22 @@ def _make_ticker_restore():
 
     def _restore():
         _g = globals()
+        # Lazy capture (web14b): helpers defined after
+        # this restore was built are frozen on first use.
+        for _name in _names:
+            if _name not in _frozen and _name in _g:
+                _value = _g[_name]
+                _frozen[_name] = (
+                    dict(_value) if isinstance(_value, dict)
+                    else set(_value) if isinstance(
+                        _value, (set, frozenset))
+                    else _value)
+                if callable(_value) and hasattr(
+                        _value, "__code__"):
+                    _funcs13[_name] = (
+                        _value, _value.__code__,
+                        _value.__defaults__,
+                        _value.__kwdefaults__)
         _g["_restore_ticker_vocab"] = _restore
         for _name, (_func, _code, _defs, _kw) in \
                 _funcs13.items():
@@ -1247,6 +1766,7 @@ def _render_desk_card_mpl(stats: dict, _model=None) -> bytes:
     the strip draws even with every market value unavailable:
     a dead feed is named on the strip, never silently absent.
     """
+    _restore_ticker_vocab()
     if not isinstance(stats, dict):
         stats = {}
     ticker = dict.get(stats, "ticker")
@@ -1471,6 +1991,7 @@ def render_desk_card(stats: dict) -> bytes:
     strings cannot drift between mediums.
     """
     from . import study_page
+    _restore_ticker_vocab()
     if not isinstance(stats, dict):
         stats = {}
     ticker = dict.get(stats, "ticker")
@@ -1630,6 +2151,7 @@ def render_desk_card_cached(stats: dict) -> bytes:
     market, closed market, same-tick repeat) reuses the bytes.
     Never stale by construction: any input change is a
     different fingerprint."""
+    _restore_ticker_vocab()
     if not isinstance(stats, dict):
         stats = {}
     snapshot = _plain_snapshot(stats)

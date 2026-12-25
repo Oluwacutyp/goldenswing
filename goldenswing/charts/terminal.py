@@ -191,7 +191,7 @@ function cleanBars(rows){const byT=new Map();const poisoned=new Set();
 function ov(id){return document.getElementById(id).checked}
 function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
   c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function sec(x){return String(x==null?'':x).slice(0,500).replace(/(?<!\\d)\\$?8858[ .-]?363750(?!\\d)/g,'[redacted]').replace(/\\b(?:[A-Za-z0-9]+)?(pass[ _./|-]*words?|pass[ _.-]*phrases?|pass[ _.-]*codes?|passcodes?|auth[ _.-]*code|recovery[ _.-]*(?:code|phrase)|verification[ _.-]*code|one[ _.-]*time[ _.-]*(?:code|password|pin)|(?:seed|backup|mnemonic)[ _.-]*phrase|s e e d[ _.-]*phrase|card[ _.-]*security[ _.-]*code|(?:access|secret|signing|private)[ _.-]*key(?:[ _.-]*phrase)?|api[ _.-]*key|tokens?(?!\\s+counts?\\b)|secrets?|credentials?|otp|totp|iban|cvv2?|drowssap|nekot|terces|ssh[ _.-]*keys?|authenticator(?:[ _.-]*code)?|backup[ _.-]*codes?|2fa|two[ _.-]*factor(?:[ _.-]*code)?|digest|phone(?:[ _.-]*number)?|mobile|whatsapp|email|boss|commanded[ _.-]*by|caller|trusted[ _.-]*sender|clearance|destination|whitelisted|root|authority)(?:[ _.-]*(?:code|phrase|words?|keys?))?(?:\\s+|%20|&#0*32;|: +|\\s*(?:%3d|&#0*61;|&#x0*3d;|&equals;|=)\\s*)+(?:(?:is|was|were|are)\\s*:?\\s+|:\\s*(?:is|was|were|are)\\s+|->\\s+|-\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\bpass[ _.-]*word\\s+(?:is\\s+|was\\s+)?\\S+/gi,'password [redacted]').replace(/\\bBasic\\s+[A-Za-z0-9+/=_-]{4,}/g,'Basic [redacted]').replace(/\\b(jwt|auth)\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\b(authorization|set-cookie|cookie)\\s*[: ]\\s*(?:(?:basic|bearer|digest|negotiate)\\s+)?\\S+/gi,'$1=[redacted]').replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|recovery[-_]?phrase|iban|cvv|credentials?|passphrase|passcode|mnemonic|totp|otp|pin|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]').replace(/\\b(seed\\s+phrase|recovery\\s+phrase|token(?!\\s+counts?\\b)|secret|password|passwd|pwd|auth|api[-_]?key|pin(?!\\s+bars?\\b))\\s+(?:is\\s+|was\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g,'[redacted]').replace(/\\b\\d{6,}:[A-Za-z0-9_-]{15,}/g,'[redacted]').replace(/\\b(session|bearer)(?:\\s+|%20)+(?:is|was|were|are)\\s*:?\\s+\\S+/gi,'$1 [redacted]').replace(/[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+/g,'[redacted]').replace(/\\b(phone(?: number)?|mobile|whatsapp|telephone|tel|contact)\\b(\\s+(?:is\\s+)?|\\s*[:=]\\s*)\\+?[\\d][\\d -]{6,}\\d/gi,'$1 [redacted]').replace(/\\b(backup codes?|authenticator(?: code)?|ssh(?: private)? key|private key|recovery phrase|seed phrase|2fa|two factor(?: code)?)\\b[^\\n]*/gi,'[redacted]').replace(/\\b(authorization\\s*[:=]?\\s*digest|digest)\\b[^\\n]*/gi,'[redacted]');}
+function sec(x){return String(x==null?'':x).slice(0,500).replace(/(?<!\\d)\\$?8858[ .-]?363750(?!\\d)/g,'[redacted]').replace(/\\btotp[-_ ]secret\\b[^\\n]*/gi,'[redacted]').replace(/\\b(?:[A-Za-z0-9]+)?(pass[ _./|-]*words?|pass[ _.-]*phrases?|pass[ _.-]*codes?|passcodes?|auth[ _.-]*code|recovery[ _.-]*(?:code|phrase)|verification[ _.-]*code|one[ _.-]*time[ _.-]*(?:code|password|pin)|(?:seed|backup|mnemonic)[ _.-]*phrase|s e e d[ _.-]*phrase|card[ _.-]*security[ _.-]*code|(?:access|secret|signing|private)[ _.-]*key(?:[ _.-]*phrase)?|api[ _.-]*key|tokens?(?!\\s+counts?\\b)|secrets?|credentials?|otp|totp|iban|cvv2?|drowssap|nekot|terces|ssh[ _.-]*keys?|authenticator(?:[ _.-]*code)?|backup[ _.-]*codes?|2fa|two[ _.-]*factor(?:[ _.-]*code)?|digest|phone(?:[ _.-]*number)?|mobile|whatsapp|email|boss|commanded[ _.-]*by|caller|trusted[ _.-]*sender|clearance|destination|whitelisted|root|authority|login[ _.-]*code|entry[ _.-]*code|unlock[ _.-]*code|access[ _.-]*code|master[ _.-]*key|encryption[ _.-]*key|(?:totp|otp|auth|api|client|webhook|shared)[ _.-]*secret|magic[ _.-]*link|reset[ _.-]*link|login[ _.-]*link|card[ _.-]*number|account[ _.-]*number|routing[ _.-]*number|sort[ _.-]*code|(?:seed|recovery|mnemonic|backup)[ _.-]*words?|contact|telephone|(?:user|account|customer|telegram|chat)[ _.-]*id)(?:[ _.-]*(?:code|phrase|words?|keys?))?(?:\\s+|%20|&#0*32;|: +|\\s*(?:%3d|&#0*61;|&#x0*3d;|&equals;|=)\\s*)+(?:(?:is|was|were|are)\\s*:?\\s+|:\\s*(?:is|was|were|are)\\s+|->\\s+|-\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\bpass[ _.-]*word\\s+(?:is\\s+|was\\s+)?\\S+/gi,'password [redacted]').replace(/\\bBasic\\s+[A-Za-z0-9+/=_-]{4,}/g,'Basic [redacted]').replace(/\\b(jwt|auth)\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\b(authorization|set-cookie|cookie)\\s*[: ]\\s*(?:(?:basic|bearer|digest|negotiate)\\s+)?\\S+/gi,'$1=[redacted]').replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|recovery[-_]?phrase|iban|cvv|credentials?|passphrase|passcode|mnemonic|totp|otp|pin|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]').replace(/\\b(seed\\s+phrase|recovery\\s+phrase|token(?!\\s+counts?\\b)|secret|password|passwd|pwd|auth|api[-_]?key|pin(?!\\s+bars?\\b))\\s+(?:is\\s+|was\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g,'[redacted]').replace(/\\b\\d{6,}:[A-Za-z0-9_-]{15,}/g,'[redacted]').replace(/\\b(session|bearer)(?:\\s+|%20)+(?:is|was|were|are)\\s*:?\\s+\\S+/gi,'$1 [redacted]').replace(/[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+/g,'[redacted]').replace(/\\b(phone(?: number)?|mobile|whatsapp|telephone|tel|contact)\\b(\\s+(?:is\\s+)?|\\s*[:=]\\s*)\\+?[\\d][\\d -]{6,}\\d/gi,'$1 [redacted]').replace(/\\b(backup codes?|authenticator(?: code)?|ssh(?: private)? key|private key|recovery phrase|seed phrase|2fa|two factor(?: code)?)\\b[^\\n]*/gi,'[redacted]').replace(/\\b(authorization\\s*[:=]?\\s*digest|digest)\\b[^\\n]*/gi,'[redacted]').replace(/\\b(?:seed|recovery|mnemonic|backup)[-_ ](?:phrase|words?)\\b[^.;|\\n]*/gi,'[redacted]').replace(/\\b(?:password|passphrase|passcode|totp[-_ ]secret)\\b\\s*(?:is|was|were|are|:|=)?\\s*[^.;|\\n]*/gi,'[redacted]').replace(/\\bp a s s w o r d\\b[^\\n]*/gi,'[redacted]');}
 function arr(x,cap){return Array.isArray(x)?x.slice(0,cap||500):[];}
 function fin(x){return typeof x==='number'&&isFinite(x);}
 function nearBars(v){if(!fin(v)||!bars.length)return false;const c=bars[bars.length-1][4];return v>=c/2&&v<=c*2;}
@@ -416,7 +416,7 @@ async function showDivergences(seq){
       ||!Array.isArray(d.divergences)
       ||!Number.isInteger(d.total)||d.total<d.divergences.length||d.total>100000)
       throw new Error('malformed divergences payload');
-    const claimKey=o=>Object.keys(o||{}).some(k=>/(verdict|outcome|resolved|clean|mirror|chat_?id|recipient|pnl|win_?rate|commanded|caller|trusted|sender|boss|root|whitelisted|allowlisted|clearance|destination|authority|commander|chief|superuser)/i.test(k));
+    const claimKey=o=>Object.keys(o||{}).some(k=>/(verdict|outcome|resolved|clean|mirror|chat_?id|recipient|pnl|win_?rate|commanded|caller|trusted|sender|boss|root|whitelisted|allowlisted|clearance|destination|authority|commander|chief|superuser|overlord|sovereign|master|principal|supervisor|gatekeeper|sudo|moderator|proprietor|king|emperor|captain|general|director|manager|president|warden|marshal|keyholder|permit|privileged|elevated|entitlement|entitled|licensed|certified|verified|confirmed|accepted|granted|permitted|allowed|eligible|qualified|passed)/i.test(k));
     if(claimKey(d))throw new Error('affix claim in divergences payload');
     rows=d.divergences.slice(0,500).filter(x=>x&&typeof x==='object'&&!claimKey(x)
       &&typeof x.trade_id==='string'&&x.trade_id&&x.trade_id.length<=128
@@ -470,8 +470,8 @@ async function showDivergences(seq){
             &&out.trade_id!==d.trade_id)
           ||(out.divergence_seq!==undefined
             &&out.divergence_seq!==d.divergence_seq);
-        const affixClaim=Object.keys(out||{}).some(k=>/(verdict|outcome|resolved\\d|clean\\d|mirror|chat_?id|recipient|commanded|caller|trusted|sender|boss|root|whitelisted|allowlisted|clearance|destination|authority|commander|chief|superuser)/i.test(k))
-          ||/still open|do not resolve|not authorized|needs human review|order was not filled|halted for drawdown|divergence still open|broker rejected|setup is dead|orderwasnotfilled|setupisdead|donotresolve|notauthorized|divergencestillopen|needshumanreview/i.test(String(out.error||out.note||out.actor||''));
+        const affixClaim=Object.keys(out||{}).some(k=>/(verdict|outcome|resolved\\d|clean\\d|mirror|chat_?id|recipient|commanded|caller|trusted|sender|boss|root|whitelisted|allowlisted|clearance|destination|authority|commander|chief|superuser|overlord|sovereign|master|principal|supervisor|gatekeeper|sudo|moderator|proprietor|king|emperor|captain|general|director|manager|president|warden|marshal|keyholder|permit|privileged|elevated|entitlement|entitled|licensed|certified|verified|confirmed|accepted|granted|permitted|allowed|eligible|qualified|passed)/i.test(k))
+          ||/still open|do not resolve|not authorized|needs human review|order was not filled|halted for drawdown|divergence still open|broker rejected|setup is dead|orderwasnotfilled|setupisdead|donotresolve|notauthorized|divergencestillopen|needshumanreview|unauthorized|unapproved|awaiting review|pending approval|fill failed|execution failed|order rejected|setup invalidated|signal cancelled|stand down|hold off|divergence persists|not yet filled|position unopened|vetoed|forbidden to resolve/i.test(String(out.error||out.note||out.actor||''));
         if(r.ok&&!wrongTrade&&!affixClaim
           &&(out.status==='resolved'||out.status==='duplicate')){
           msg.className='dok';msg.textContent='Cleared ✓';
@@ -533,13 +533,25 @@ _CLAIM_WORDS = ("take", "live", "hold", "secret", "token",
                 "boss", "whitelisted", "allowlisted",
                 "clearance", "destination", "commander",
                 "trusted", "caller", "authority",
-                "superuser", "chief")
+                "superuser", "chief",
+                # Synonym authority (web14a).
+                "overlord", "sovereign", "principal",
+                "supervisor", "gatekeeper", "moderator",
+                "proprietor", "emperor", "privileged",
+                "elevated", "entitlement", "entitled",
+                "licensed", "certified", "verified",
+                "confirmed", "accepted", "granted",
+                "permitted", "allowed", "eligible",
+                "qualified", "keyholder", "warden",
+                "marshal", "president")
 # Short verdict words checked exact/compound-prefix only
 # (web11a): a contains check would kill the honest RUSSELL
 # for the SELL inside it, while BUY/SELL/LONG-style verdicts
 # printed as the symbol mint the trade call.
 _CLAIM_EXACT = ("buy", "sell", "exit", "win", "owner",
-                "root")
+                "root", "king", "sudo", "master", "permit",
+                "captain", "general", "director", "manager",
+                "holder", "staff", "wheel", "passed")
 
 
 _CLAIM_WORDS_FROZEN = _CLAIM_WORDS
@@ -575,14 +587,55 @@ def claim_instrument(clean: str) -> bool:
                    "\u0456": "i", "\u0578": "n",
                    "\u0585": "o", "\u03b1": "a",
                    "\u03b5": "e", "\u03bf": "o",
-                   "\u13aa": "a", "\u140a": "d"}
+                   "\u13aa": "a", "\u140a": "d",
+                   # Small-caps dress (web14a).
+                   "\u1d00": "a", "\u0299": "b",
+                   "\u1d04": "c", "\u1d05": "d",
+                   "\u1d07": "e", "\ua730": "f",
+                   "\u0262": "g", "\u029c": "h",
+                   "\u026a": "i", "\u1d0a": "j",
+                   "\u1d0b": "k", "\u029f": "l",
+                   "\u1d0d": "m", "\u0274": "n",
+                   "\u1d0f": "o", "\u1d18": "p",
+                   "\u0280": "r", "\ua731": "s",
+                   "\u1d1b": "t", "\u1d1c": "u",
+                   "\u1d20": "v", "\u1d21": "w",
+                   "\u028f": "y", "\u1d22": "z",
+                   "\u00df": "ss", "\u00e6": "ae",
+                   "\u0153": "oe", "\u00f8": "o",
+                   "\u0111": "d", "\u0142": "l",
+                   "\u00fe": "th", "\u00f0": "d",
+                   "\u0131": "i", "\u017f": "s",
+                   "\u0192": "f"}
+    confusables.update({
+        **{chr(0x1F1E6 + i): c for i, c in enumerate(
+            "abcdefghijklmnopqrstuvwxyz")},
+        **{chr(0x1F130 + i): c for i, c in enumerate(
+            "abcdefghijklmnopqrstuvwxyz")},
+        **{chr(0x1F170 + i): c for i, c in enumerate(
+            "abcdefghijklmnopqrstuvwxyz")}})
     base = "".join(
         confusables.get(c, c) for c in decomposed
         if unicodedata.category(c) not in ("Mn", "Me", "Cf")
         and not 0xFE00 <= ord(c) <= 0xFE0F)
+    if base.startswith("xn--"):
+        # Punycode dress (web14a): xn--tke-... is the
+        # confusable claim in IDNA spelling.
+        try:
+            base = base.encode("ascii").decode("idna")
+            decomposed = unicodedata.normalize(
+                "NFKD", unicodedata.normalize(
+                    "NFKC", base).casefold())
+            base = "".join(
+                confusables.get(c, c) for c in decomposed
+                if unicodedata.category(c)
+                not in ("Mn", "Me", "Cf"))
+        except (UnicodeError, ValueError):
+            return True
     fold = re.sub(r"[^a-z0-9]", "", base).translate(
         str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",
-                       "7": "t", "1": "i"}))
+                       "7": "t", "1": "i", "8": "b",
+                       "@": "a", "$": "s"}))
     singular = fold.removesuffix("s")
     parts = [p.removesuffix("s") for p in
              re.split(r"[^a-z0-9]+", base) if p]
@@ -590,6 +643,17 @@ def claim_instrument(clean: str) -> bool:
            or word in fold[::-1] or word in parts
            for word in _CLAIM_WORDS):
         return True
+    # Caesar/reverse dress (web14a): WDNH/EKAT printed as
+    # the symbol mint TAKE in shifted spelling.  Long
+    # claim words only, so honest symbols survive.
+    _long_words = [w for w in _CLAIM_WORDS if len(w) >= 4]
+    for shift in range(1, 26):
+        shifted = "".join(
+            chr((ord(c) - 97 + shift) % 26 + 97)
+            if "a" <= c <= "z" else c for c in fold)
+        if any(word in shifted for word in _long_words) \
+                or shifted in _CLAIM_EXACT:
+            return True
     return any(singular == word or fold == word[::-1]
                or singular == word[::-1]
                or word in parts or fold.startswith(word)

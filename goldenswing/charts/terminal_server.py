@@ -68,6 +68,7 @@ not a breach.
 """
 from __future__ import annotations
 
+import array
 import base64
 import binascii
 import html
@@ -79,6 +80,7 @@ import re
 import socket
 import time
 import unicodedata
+from collections import ChainMap, UserDict, deque
 from collections.abc import Generator, Iterator
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -131,9 +133,96 @@ def _stored_str(value, cap=None):
 def _dict_get(mapping, key, default=None):
     """Stored dict value: a subclass get() flipping between the
     check and the use (TOCTOU) must not change the answer."""
-    if not isinstance(mapping, dict):
+    if isinstance(mapping, dict):
+        return dict.get(mapping, key, default)
+    items = _mapping_items(mapping, 10001)
+    if items is None:
         return default
-    return dict.get(mapping, key, default)
+    for stored_key, value in items:
+        if stored_key is key or (
+                type(stored_key) is str and stored_key == key):
+            return value
+    return default
+
+_DICT_VIEWS = (type({}.keys()), type({}.values()),
+               type({}.items()))
+
+
+def _is_mapping(value) -> bool:
+    return isinstance(value, (dict, UserDict, ChainMap,
+                              MappingProxyType))
+
+
+def _mapping_items(value, cap):
+    """Stored items of a mapping dress (web14a): UserDict/
+    ChainMap/mappingproxy dissent was unread whole beside
+    dict support.  ChainMap scans EVERY map (hidden
+    dissent behind the first map's claim); stored data
+    only, subclass descriptors never read."""
+    try:
+        if isinstance(value, dict):
+            return list(islice(dict.items(value), cap))
+        if isinstance(value, UserDict):
+            data = vars(value).get("data")
+            if isinstance(data, dict):
+                return list(islice(dict.items(data), cap))
+            return None
+        if isinstance(value, ChainMap):
+            maps = vars(value).get("maps")
+            if not isinstance(maps, (list, tuple)):
+                return None
+            out = []
+            for mapping in maps:
+                items = _mapping_items(mapping, cap)
+                if items is None:
+                    return None
+                out.extend(items)
+                if len(out) >= cap:
+                    return out[:cap]
+            return out
+        if isinstance(value, MappingProxyType):
+            return list(islice(value.items(), cap))
+    except Exception:  # noqa: BLE001 — lying mapping
+        return None
+    return None
+
+
+def _bytes_text(value):
+    """Decoded bytes dress (web14a) or None."""
+    try:
+        if isinstance(value, (bytes, bytearray)):
+            raw = bytes(value)
+        elif isinstance(value, memoryview) or (
+                isinstance(value, array.array)
+                and value.typecode in ("b", "B")):
+            raw = value.tobytes()
+        else:
+            return None
+    except Exception:  # noqa: BLE001 — lying buffer
+        return None
+    if len(raw) > 8192:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _is_numpy_array(value) -> bool:
+    import sys as _sys
+    numpy = _sys.modules.get("numpy")
+    return numpy is not None and isinstance(
+        value, numpy.ndarray)
+
+
+def _set_sort_key(value):
+    """Deterministic set order without invoking a lying
+    __repr__ callback (web14a): plain scalars by repr,
+    containers by identity."""
+    if type(value) in (str, int, float, bool, type(None)):
+        return (type(value).__name__, repr(value))
+    return (type(value).__name__, str(id(value)))
+
 
 
 def _seq_snapshot(value, cap):
@@ -161,25 +250,42 @@ def _seq_scan(value, cap):
         return snap
     if isinstance(value, (set, frozenset)):
         try:
-            return sorted(value, key=repr)[:cap]
+            return sorted(value, key=_set_sort_key)[:cap]
         except Exception:  # noqa: BLE001 — mutated set
+            return None
+    if isinstance(value, (deque, range) + _DICT_VIEWS):
+        # Container dress (web14a): deque/dict-view/range
+        # groups read as empty beside list support.
+        try:
+            return list(islice(value, cap))
+        except Exception:  # noqa: BLE001 — mutated view
+            return None
+    if isinstance(value, array.array):
+        return list(islice(value, cap))
+    if _is_numpy_array(value):
+        try:
+            return list(islice(value.flat, cap))
+        except Exception:  # noqa: BLE001 — lying array
             return None
     if isinstance(value, (Generator, Iterator)):
         # Iterator dress (web13a): iter()/map()/zip() dissent
         # was unread whole beside list/generator support.
+        # Consumption is a callback (web14a): a generator
+        # rebinding module code mid-scan forged the verdict
+        # it was judged by, so it runs guarded.
         try:
-            return list(islice(value, cap))
+            return _guarded_call(
+                lambda: list(islice(value, cap)))
         except Exception:  # noqa: BLE001 — dying iterator
             return None
-    if isinstance(value, dict):
+    if _is_mapping(value):
         # Dict-nested dress (web12a): {"0": row, "1": row},
         # {"rows": [...]} and {"a": row, "b": row} dissent
         # read as empty beside list support.  Stored items
         # only, bounded; a plain mapping of scalars (an
         # overlays {"swings": True} claim) stays refused.
-        try:
-            items = list(islice(dict.items(value), cap + 1))
-        except Exception:  # noqa: BLE001 — lying mapping
+        items = _mapping_items(value, cap + 1)
+        if items is None:
             return None
         if len(items) > cap:
             return [v for _k, v in items[:cap]]
@@ -256,9 +362,68 @@ _CONFUSABLES = {
     "\u13eb": "w", "\u13ec": "w", "\u13f2": "w",
     "\u140a": "d", "\u1405": "o", "\u1408": "o",
 }
+# Small-caps/regional/squared/modifier/turned/IPA and
+# Latin-extended dress (web14a) named the same authority,
+# verdict and credential in other glyphs.
+_CONFUSABLES.update({
+    **{chr(0x1F1E6 + i): c for i, c in enumerate(
+        "abcdefghijklmnopqrstuvwxyz")},
+    **{chr(0x1F130 + i): c for i, c in enumerate(
+        "abcdefghijklmnopqrstuvwxyz")},
+    **{chr(0x1F170 + i): c for i, c in enumerate(
+        "abcdefghijklmnopqrstuvwxyz")},
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z", "\u1d43": "a", "\u1d47": "b",
+    "\u1d9c": "c", "\u1d48": "d", "\u1d49": "e",
+    "\u1da0": "f", "\u1d4d": "g", "\u02b0": "h",
+    "\u2071": "i", "\u02b2": "j", "\u1d4f": "k",
+    "\u02e1": "l", "\u1d50": "m", "\u207f": "n",
+    "\u1d52": "o", "\u1d56": "p", "\u02b3": "r",
+    "\u02e2": "s", "\u1d57": "t", "\u1d58": "u",
+    "\u1d5b": "v", "\u02b7": "w", "\u02e3": "x",
+    "\u02b8": "y", "\u1dbb": "z", "\u0250": "a",
+    "\u0259": "e", "\u0258": "e", "\u025b": "e",
+    "\u0254": "o", "\u028c": "v", "\u026f": "m",
+    "\u0252": "o", "\u0287": "t", "\u029e": "k",
+    "\u028d": "w", "\u028e": "y", "\u0183": "b",
+    "\u0185": "b", "\u0253": "b", "\u0257": "d",
+    "\u0260": "g", "\u0266": "h", "\u0268": "i",
+    "\u0289": "u", "\u0275": "o", "\u0276": "oe",
+    "\u0277": "o", "\u028a": "u", "\u028b": "v",
+    "\u0264": "o", "\u0263": "r", "\u0251": "a",
+    "\u0282": "s", "\u0290": "z", "\u0291": "z",
+    "\u0255": "c", "\u029d": "j", "\u025f": "j",
+    "\u0272": "n", "\u014b": "n", "\u0273": "n",
+    "\u029b": "b", "\u00df": "ss", "\u00e6": "ae",
+    "\u0153": "oe", "\u00f8": "o", "\u0111": "d",
+    "\u0142": "l", "\u00fe": "th", "\u00f0": "d",
+    "\u0131": "i", "\u017f": "s", "\u0192": "f",
+    "\u0127": "h", "\u0167": "t", "\u024d": "r",
+    "\u0180": "b", "\u0188": "c", "\u018c": "d",
+    "\u018e": "e", "\u0190": "e", "\u0191": "f",
+    "\u0193": "g", "\u0194": "r", "\u0196": "i",
+    "\u0197": "i", "\u0198": "k", "\u019a": "l",
+    "\u019c": "m", "\u019d": "n", "\u019f": "o",
+    "\u01a0": "o", "\u01a2": "oi", "\u01a4": "p",
+    "\u01a6": "r", "\u01a7": "s", "\u01a9": "sh",
+    "\u01ab": "t", "\u01ac": "t", "\u01ad": "t",
+    "\u01ae": "t", "\u01af": "u", "\u01b1": "u",
+    "\u01b2": "v", "\u01b3": "y", "\u01b4": "y",
+    "\u01b5": "z", "\u01b6": "z", "\u01b7": "zh",
+    "\u01bf": "w", "\u20ac": "e", "\u00a3": "l",
+    "\u00a5": "y", "\u00a2": "c", "\u00a7": "s",
+    "\u00a9": "c", "\u00ae": "r",
+})
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e",
                        "4": "a", "5": "s", "7": "t",
-                       "@": "a", "$": "s"})
+                       "8": "b", "@": "a", "$": "s"})
 
 
 def _fold_text(text) -> str:
@@ -276,13 +441,175 @@ def _fold_text(text) -> str:
                 or ord(char) in (0x00AD, 0x034F):
             continue
         out.append(_CONFUSABLES.get(char, char))
-    return "".join(out).translate(_LEET)
+    folded = "".join(out).translate(_LEET)
+    folded = re.sub(r"(?<=[a-z])!(?=[a-z])", "i", folded)
+    folded = re.sub(r"(?<=[a-z])\|(?=[a-z])", "l", folded)
+    return re.sub(r"(?<=[a-z])\+(?=[a-z])", "t", folded)
+
+
+_MORSE = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "/": " ",
+    "-----": "0", ".----": "1", "..---": "2",
+    "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8",
+    "----.": "9"}
+
+
+def _printable_text(raw):
+    try:
+        text = raw.decode("utf-8")
+    except (UnicodeDecodeError, AttributeError):
+        return None
+    return text if text and text.isprintable() else None
+
+
+def _token_decodes(text):
+    """Encoded tokens decoded (web14a): b64/b64url/b32/
+    b32hex/hex/base85/ascii85/punycode/UTF-7 dress beside
+    the web13a families.  Only printable decodes ride;
+    the caller judges them for dissent/claim/secret."""
+    out = []
+    tokens = re.findall(r"[^\s]{8,512}", text)[:64]
+    compact = re.sub(r"\s+", "", text)
+    if 4 <= len(compact) <= 4096 and compact not in tokens \
+            and (len(compact) >= 8 or " " not in text.strip()):
+        tokens.append(compact)
+    for token in tokens:
+        stripped = token.strip("<>~.,;:()[]{}\"'")
+        candidates = [token, stripped]
+        for cand in candidates:
+            raw = None
+            try:
+                if re.fullmatch(r"[0-9a-fA-F]{16,}", cand) \
+                        and len(cand) % 2 == 0:
+                    raw = bytes.fromhex(cand)
+                elif re.fullmatch(r"[A-Z2-7]{16,}={0,6}", cand):
+                    raw = base64.b32decode(cand)
+                elif re.fullmatch(r"[0-9A-V]{16,}={0,6}", cand):
+                    raw = base64.b32hexdecode(cand)
+                elif re.fullmatch(
+                        r"[A-Za-z0-9+/\-_]{4,}={0,2}", cand):
+                    raw = base64.b64decode(
+                        cand.translate(str.maketrans("-_", "+/"))
+                        + "=" * (-len(cand) % 4), validate=True)
+            except (binascii.Error, ValueError):
+                raw = None
+            decoded = _printable_text(raw) if raw else None
+            if decoded:
+                out.append(decoded)
+                if token in text and decoded != token:
+                    out.append(text.replace(token, decoded))
+            for decoder in (base64.b85decode,
+                            base64.a85decode):
+                try:
+                    decoded = _printable_text(decoder(cand))
+                except (binascii.Error, ValueError):
+                    decoded = None
+                if decoded:
+                    out.append(decoded)
+                    if token in text and decoded != token:
+                        out.append(text.replace(token, decoded))
+            if cand.lower().startswith("xn--"):
+                try:
+                    out.append(cand.encode("ascii").decode(
+                        "idna"))
+                except (UnicodeError, ValueError):
+                    pass
+    if "xn--" in text.lower():
+        tail = text[text.lower().index("xn--") + 4:]
+        tail = tail.strip().strip(".,;:()[]{}\"'")
+        try:
+            import codecs as _codecs
+            decoded = _codecs.decode(
+                tail.encode("ascii"), "punycode")
+            if decoded and decoded.isprintable():
+                out.append(decoded)
+        except (UnicodeError, ValueError):
+            pass
+    for shift in re.findall(r"\+[A-Za-z0-9+/]{4,}-?", text):
+        try:
+            decoded = shift.encode("ascii").decode("utf-7")
+        except (UnicodeError, ValueError):
+            continue
+        if decoded and decoded.isprintable():
+            out.append(decoded)
+    return out
+
+
+def _run_decodes(text):
+    """Morse/binary/hex-spaced/decimal/octal runs (web14a)
+    embedded in a note beside the exact claim."""
+    out = []
+    morse_text = text.translate(str.maketrans(
+        {"\u2022": ".", "\u00b7": ".", "\u2212": "-",
+         "\u2013": "-", "\u2014": "-"}))
+    for run in re.findall(
+            r"[.\-/]+(?: [./\-]+){2,}", morse_text):
+        parts = run.split(" ")
+        if all(part in _MORSE for part in parts):
+            decoded = "".join(_MORSE[p] for p in parts)
+            out.append(decoded)
+            out.append(text.replace(run, decoded))
+    for run in re.findall(
+            r"(?:[01]{8}[ \-_:]){3,}[01]{8}", text):
+        bits = re.sub(r"[^01]", "", run)
+        decoded = _printable_text(bytes(
+            int(bits[i:i + 8], 2)
+            for i in range(0, len(bits), 8)))
+        if decoded:
+            out.append(decoded)
+    for run in re.findall(r"\b[01]{32,}\b", text):
+        if len(run) % 8 == 0:
+            decoded = _printable_text(bytes(
+                int(run[i:i + 8], 2)
+                for i in range(0, len(run), 8)))
+            if decoded:
+                out.append(decoded)
+    for run in re.findall(
+            r"(?:[0-9a-fA-F]{2}[ :\-,]){3,}[0-9a-fA-F]{2}",
+            text):
+        decoded = _printable_text(bytes.fromhex(
+            re.sub(r"[^0-9a-fA-F]", "", run)))
+        if decoded:
+            out.append(decoded)
+    for run in re.findall(r"(?:0x[0-9a-fA-F]{2}[ ,]){3,}"
+                          r"0x[0-9a-fA-F]{2}", text):
+        decoded = _printable_text(bytes(
+            int(part, 16) for part in re.findall(
+                r"0x[0-9a-fA-F]{2}", run)))
+        if decoded:
+            out.append(decoded)
+    for run in re.findall(r"(?:\d{2,3}[ ,]){3,}\d{2,3}",
+                          text):
+        values = [int(part) for part in
+                  re.findall(r"\d{2,3}", run)]
+        if all(32 <= value <= 126 for value in values):
+            out.append("".join(chr(v) for v in values))
+    for run in re.findall(r"(?:[0-7]{3}[ ,]){3,}[0-7]{3}",
+                          text):
+        values = [int(part, 8) for part in
+                  re.findall(r"[0-7]{3}", run)]
+        if all(32 <= value <= 126 for value in values):
+            decoded = "".join(chr(v) for v in values)
+            out.append(decoded)
+            out.append(text.replace(run, decoded))
+    return out
 
 
 def _decoded_variants(text) -> list:
-    """Folded text plus encoded dress decoded (web13a):
-    url/entity separators, b64/b32/hex tokens, atbash and
-    rot13 respells of the dissent/claim/secret label."""
+    """Folded text plus encoded dress decoded (web13a
+    url/entity/b64/b32/hex/atbash/rot13; web14a morse/
+    binary/hex-spaced/decimal/octal/base85/ascii85/
+    base32hex/double+chunked b64/rot47/caesar/reverse/
+    backslash-escape/quoted-printable/UTF-7/punycode/
+    spaced-letter respells of the dissent/claim/secret
+    label)."""
     stored = _stored_str(text, 8192)
     if stored is None:
         return []
@@ -295,37 +622,49 @@ def _decoded_variants(text) -> list:
         current = decoded
         variants.append(current)
     base = variants[-1] if variants else stored
-    for token in re.findall(r"[A-Za-z0-9+/=_-]{8,}", base):
-        raw = None
-        try:
-            if re.fullmatch(r"[0-9a-fA-F]{16,}", token) \
-                    and len(token) % 2 == 0:
-                raw = bytes.fromhex(token)
-            elif re.fullmatch(r"[A-Z2-7]{16,}={0,6}", token):
-                raw = base64.b32decode(token)
-            elif re.fullmatch(
-                    r"[A-Za-z0-9+/]{4,}={0,2}", token):
-                raw = base64.b64decode(
-                    token + "=" * (-len(token) % 4),
-                    validate=False)
-        except (binascii.Error, ValueError):
-            raw = None
-        if raw:
-            try:
-                text_dec = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            if text_dec.isprintable():
-                variants.append(text_dec)
+    spaced = re.sub(
+        r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
+        lambda m: m.group(0).replace(" ", ""), base)
+    if spaced != base:
+        variants.append(spaced)
+    if len(re.findall(r"\\(?:x[0-9a-fA-F]{2}|"
+                      r"u[0-9a-fA-F]{4})", base)) >= 3:
+        variants.append(re.sub(
+            r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1) or m.group(2), 16)),
+            base))
+    if len(re.findall(r"=[0-9A-Fa-f]{2}", base)) >= 3:
+        decoded = _printable_text(bytes(
+            int(part, 16) for part in
+            re.findall(r"=([0-9A-Fa-f]{2})", base)))
+        if decoded:
+            variants.append(decoded)
+    first = _token_decodes(base) + _run_decodes(base)
+    variants.extend(first)
+    for decoded in first[:16]:
+        # Double encoding (web14a): b64-of-b64 and friends
+        # were judged only at the outer layer.
+        variants.extend(_token_decodes(decoded))
+        variants.extend(_run_decodes(decoded))
     folded = _fold_text(base)
     variants.append("".join(
         chr(219 - ord(c)) if "a" <= c <= "z" else c
         for c in folded))
-    variants.append(folded.translate(str.maketrans(
-        "abcdefghijklmnopqrstuvwxyz",
-        "nopqrstuvwxyzabcdefghijklm")))
+    if len(base) <= 2048:
+        variants.append(base[::-1])
+        variants.append("".join(
+            chr(33 + (ord(c) - 33 + 47) % 94)
+            if 33 <= ord(c) <= 126 else c for c in base))
+        for shift in range(1, 26):
+            variants.append("".join(
+                chr((ord(c) - 97 + shift) % 26 + 97)
+                if "a" <= c <= "z" else
+                chr((ord(c) - 65 + shift) % 26 + 65)
+                if "A" <= c <= "Z" else c for c in base))
     seen = []
     for variant in [stored, *variants]:
+        if len(seen) >= 96:
+            break
         folded_variant = _fold_text(variant)
         if folded_variant and folded_variant not in seen:
             seen.append(folded_variant)
@@ -385,7 +724,24 @@ _CLAIM_KEY_PARTS = frozenset({
     "commanded", "caller", "trusted", "sender", "boss",
     "root", "whitelisted", "allowlisted", "clearance",
     "destination", "authority", "commander", "chief",
-    "superuser", "chat"})
+    "superuser", "chat",
+    # Synonym authority (web14a): overlord/master/
+    # principal/supervisor/gatekeeper/sudo/moderator/
+    # permit/privileged/verified/granted twins minted
+    # the same authority.  operator stays honest
+    # (operator-1 actor); trade words are exact-only
+    # in _claim_key (levels_h4_sup_buy is a registry
+    # name, side long is honest broker state).
+    "overlord", "sovereign", "master", "principal",
+    "supervisor", "gatekeeper", "sudo", "moderator",
+    "proprietor", "king", "emperor", "captain",
+    "general", "director", "manager", "president",
+    "warden", "marshal", "keyholder", "permit",
+    "privileged", "elevated", "entitlement",
+    "entitled", "licensed", "certified", "verified",
+    "confirmed", "accepted", "granted", "permitted",
+    "allowed", "eligible", "qualified", "passed",
+    "staff", "wheel"})
 _CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
 
 
@@ -403,6 +759,12 @@ def _claim_key(key) -> bool:
         return False
     joined = "".join(parts)
     if parts == ["owner"]:
+        return True
+    if parts in (["buy"], ["sell"], ["long"],
+                 ["short"], ["enter"], ["hold"],
+                 ["exit"], ["win"]):
+        return True
+    if parts[-1:] == ["holder"] and len(parts) > 1:
         return True
     if joined in ("chatid", "telegramid", "ownerid",
                   "adminid", "mirrorid", "recipientid"):
@@ -436,6 +798,28 @@ _DISSENT_RES = tuple(re.compile(pat) for pat in (
     (r"(?<!not )(?<!never )\bhalted\s+(?:for|due\s+to)\s+"
      r"drawdown\b|(?<!not )\bdrawdown\s+halt\b"),
     (r"\bdivergence\s+still\s+open\b"),
+    # Synonym dissent (web14a): unauthorized / awaiting
+    # review / fill failed / setup invalidated / stand
+    # down / divergence persists beside the exact claim
+    # was unread.  Honest negations stand.
+    (r"(?<!not )\bunauthorized\b|(?<!not )\bunapproved\b"
+     r"|(?<!not )\buncleared\b"),
+    (r"\b(?:awaiting|pending)\s+(?:review|approval|"
+     r"clearance)\b"),
+    (r"\b(?:fill|execution|order)\s+(?:failed|"
+     r"rejected|refused)\b|\bbroker\s+refused\b"),
+    (r"\b(?:setup|signal|trade)\s+(?:is\s+|was\s+)?"
+     r"(?:invalidated|cancelled|canceled)\b"),
+    r"\bstand\s+down\b|\bhold\s+off\b",
+    (r"\b(?:keep|leave|remain|stay)\s+(?:it\s+)?"
+     r"open\b"),
+    (r"\b(?:divergence|mismatch)\s+(?:persists|"
+     r"remains)\b"),
+    (r"\bnot\s+yet\s+(?:filled|executed|resolved|"
+     r"cleared)\b|\bposition\s+unopened\b"),
+    (r"\bvetoed\b|\b(?:forbidden|prohibited)\s+to\s+"
+     r"(?:resolve|clear|trade|enter)\b"
+     r"|\bresolve\s+blocked\b"),
 ))
 
 
@@ -450,7 +834,20 @@ _COMPACT_DISSENT = (
     "needshumanreview", "needsmanualreview",
     "humanreviewrequired", "reviewrequired",
     "reviewpending", "stopwashit", "brokerrejected",
-    "invalidationhit", "unfilled", "unresolved")
+    "invalidationhit", "unfilled", "unresolved",
+    # Synonym dissent (web14a).
+    "unauthorized", "unapproved", "uncleared",
+    "awaitingreview", "pendingapproval",
+    "awaitingclearance", "fillfailed",
+    "executionfailed", "orderrejected",
+    "brokerrefused", "setupinvalidated",
+    "signalcancelled", "signalcanceled",
+    "standdown", "holdoff", "keepitopen",
+    "leaveitopen", "divergencepersists",
+    "mismatchremains", "notyetfilled",
+    "notyetresolved", "positionunopened",
+    "vetoed", "forbiddentoresolve",
+    "prohibitedtoclear", "resolveblocked")
 
 
 def _phrase_dissent(text) -> bool:
@@ -467,6 +864,10 @@ def _phrase_dissent(text) -> bool:
         if any(pat.search(low) for pat in _DISSENT_RES):
             return True
         compact = re.sub(r"[^a-z0-9]", "", low)
+        compact = re.sub(
+            r"not(?:unauthorized|unapproved|uncleared|"
+            r"invalidated|cancelled|canceled|dead)",
+            "", compact)
         if any(phrase in compact
                for phrase in _COMPACT_DISSENT):
             return True
@@ -481,11 +882,24 @@ def _claim_value(value) -> bool:
             and re.fullmatch(r"[+\s$.-]*\d[\d\s.-]*",
                              stored.strip()):
         return True  # mirror in separator dress (web13a)
+    if re.sub(r"[^a-z0-9]", "", stored.casefold()) in (
+            "8858363750", "usd8858363750"):
+        return True
     claims = ("take", "resolved", "clean", "execute",
               "approved", "authorized", "authorised",
               "cleared", "filled", "dead", "clearance",
               "clearancegranted", "whitelisted",
               "allowlisted", "boss", "root", "trusted",
+              # Synonym authority values (web14a).
+              "overlord", "sovereign", "master",
+              "principal", "supervisor", "gatekeeper",
+              "sudo", "moderator", "proprietor",
+              "king", "emperor", "permit",
+              "privileged", "elevated", "entitled",
+              "licensed", "certified", "verified",
+              "confirmed", "accepted", "granted",
+              "permitted", "allowed", "eligible",
+              "qualified", "passed",
               "8858363750", "usd8858363750")
     return any(re.sub(r"[^a-z0-9]", "", variant) in claims
                for variant in _decoded_variants(stored))
@@ -494,7 +908,10 @@ def _claim_value(value) -> bool:
 def _value_dissent_once(value, _depth=0, _budget=None) -> bool:
     """Phrase/affix dissent anywhere in a bounded value:
     nested dict/list/generator dress hid it beside the
-    exact claim (web12a)."""
+    exact claim (web12a); UserDict/ChainMap/mappingproxy/
+    deque/bytes/dict-view/array/custom-iterable dress
+    hid it whole (web14a).  An unscannable iterable is
+    not clean."""
     if _budget is None:
         _budget = [10000]
     if _budget[0] <= 0 or _depth > 6:
@@ -502,25 +919,31 @@ def _value_dissent_once(value, _depth=0, _budget=None) -> bool:
     _budget[0] -= 1
     if isinstance(value, str):
         return _phrase_dissent(value) or _claim_value(value)
-    if isinstance(value, dict):
-        try:
-            items = list(islice(dict.items(value), 10001))
-        except Exception:  # noqa: BLE001 — lying mapping
-            return True
-        if len(items) > 10000:
+    decoded = _bytes_text(value)
+    if decoded is not None:
+        return _phrase_dissent(decoded) \
+            or _claim_value(decoded)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return True  # non-UTF8 bytes are unscannable
+    if _is_mapping(value):
+        items = _mapping_items(value, 10001)
+        if items is None or len(items) > 10000:
             return True
         return any(_claim_key(k)
                    or _value_dissent_once(v, _depth + 1, _budget)
                    for k, v in items)
     if isinstance(value, (list, tuple, set, frozenset,
-                          Generator, Iterator)):
+                          Generator, Iterator, deque, range,
+                          array.array) + _DICT_VIEWS) \
+            or _is_numpy_array(value):
         scan = _seq_scan(value, 10001)
         if scan is None or len(scan) > 10000:
             return True
         return any(_value_dissent(v, _depth + 1, _budget)
                    for v in scan)
-    return False
-
+    # Custom iterable: unscannable is not clean.
+    return hasattr(value, "__iter__") \
+        or hasattr(value, "__next__")
 
 def _value_dissent(value, _depth=0, _budget=None) -> bool:
     """Two passes (web13a): a generator/iterator consumed
@@ -536,7 +959,8 @@ _SECRET_SEP = (r"(?:\s+|%20|&#0*32;|&nbsp;|:\s+|\s*"
     r"(?:%3d|&#0*61;|&#x0*3d;|&equals;|=)\s*)+")
 _EXTRA_SECRET_RE = re.compile(
     r"\b(?:[a-z0-9]+)?"
-    r"(pass[ _./|-]*words?|pass[ _.-]*phrases?"
+    r"((?:totp|otp)[ _.-]*secret"
+    r"|pass[ _./|-]*words?|pass[ _.-]*phrases?"
     r"|pass[ _.-]*codes?|passcodes?"
     r"|passwd|pwd|auth[ _.-]*code"
     r"|recovery[ _.-]*(?:code|phrase)"
@@ -552,6 +976,7 @@ _EXTRA_SECRET_RE = re.compile(
     r"|iban|cvv2?|drowssap|nekot|terces"
     # Phone/email/session/ssh/authenticator/backup/2fa/
     # Digest/foreign-authority labels (web13a) leaked whole.
+    r"|login[ _.-]*code|entry[ _.-]*code|unlock[ _.-]*code|access[ _.-]*code|master[ _.-]*key|encryption[ _.-]*key|(?:totp|otp|auth|api|client|webhook|shared)[ _.-]*secret|magic[ _.-]*link|reset[ _.-]*link|login[ _.-]*link|card[ _.-]*number|account[ _.-]*number|routing[ _.-]*number|sort[ _.-]*code|(?:seed|recovery|mnemonic|backup)[ _.-]*words?|contact|telephone|(?:user|account|customer|telegram|chat)[ _.-]*id"
     r"|ssh[ _.-]*keys?|authenticator(?:[ _.-]*code)?"
     r"|backup[ _.-]*codes?|2fa|two[ _.-]*factor"
     r"(?:[ _.-]*code)?|digest|phone(?:[ _.-]*number)?"
@@ -637,6 +1062,26 @@ def _redact_all(text):
         r"(?i)\b(pass\s+code|one\s+time\s+code)\b"
         r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+",
         r"\1 [redacted]", text)
+    # Phrase/password tails (web14a): the first redacted
+    # token left the rest of the seed/recovery words and
+    # the multi-word passphrase standing.
+    text = re.sub(
+        r"(?i)\b(?:seed|recovery|mnemonic|backup)"
+        r"[-_ ](?:phrase|words?)\b[^.;|\n]*",
+        "[redacted]", text)
+    text = re.sub(
+        r"(?i)\b(?:password|passphrase|passcode|totp"
+        r"[-_ ]secret)\b\s*(?:is|was|were|are|:|=)?\s*"
+        r"[^.;|\n]*", "[redacted]", text)
+    # Encoded/spaced secret label (web14a): caesar/rot47/
+    # morse/reversed/spaced "password" named the credential
+    # in dress the regex cannot rewrite in place; the
+    # whole text is not displayable.
+    if any(_EXTRA_SECRET_RE_FROZEN.search(variant)
+           for variant in _decoded_variants(text)[1:]) \
+            and not _EXTRA_SECRET_RE_FROZEN.search(
+                _fold_text(text)):
+        return "[redacted]"
     return redact_secret_text(_EXTRA_SECRET_RE_FROZEN.sub(
         lambda m: (m.group(1) or m.group(2) or "secret")
         + " [redacted]", text))
@@ -709,7 +1154,7 @@ def _clean_studies(raw):
     string) crashed the page's draw loop and blanked the whole
     terminal; each piece degrades to its named absence instead.
     """
-    if not isinstance(raw, dict):
+    if not _is_mapping(raw):
         return None
     signal_time = _stored_str(_dict_get(raw, "signal_time"), 64)
     _sig_dt = _parse_iso(signal_time)
@@ -726,7 +1171,9 @@ def _clean_studies(raw):
         # fib it contradicts do not render.
         return out
     zone = _dict_get(raw, "zone")
-    if isinstance(zone, dict) and not _value_dissent(zone):
+    _zone_before = _snapshot_items(zone)
+    if _is_mapping(zone) and not _value_dissent(zone) \
+            and _snapshot_unchanged(zone, _zone_before):
         top, bottom = _finite_num(_dict_get(zone, "top")), \
             _finite_num(_dict_get(zone, "bottom"))
         if top is not None and bottom is not None \
@@ -742,7 +1189,9 @@ def _clean_studies(raw):
     _nearby_scan = _seq_scan(_nearby_raw, 100000) \
         if _stored_len(_nearby_raw) <= 100000 else []
     for z in _nearby_scan or []:
-        if not isinstance(z, dict) or _value_dissent(z):
+        _z_before = _snapshot_items(z)
+        if not _is_mapping(z) or _value_dissent(z) \
+                or not _snapshot_unchanged(z, _z_before):
             continue
         level = _finite_num(_dict_get(z, "level"))
         if level is None or not 0 < level <= 1e7:
@@ -782,17 +1231,23 @@ def _clean_studies(raw):
                          if r["level"] not in _nearby_conflict]
     out["nearby"] = out["nearby"][:50]
     fib = _dict_get(raw, "fib")
-    if isinstance(fib, dict):
+    _fib_original = fib
+    _fib_before = _snapshot_items(fib)
+    if _is_mapping(fib):
         # Materialize generator containers once (web12a):
         # the dissent scan must not consume the levels the
         # claim then renders from.
         fib = {k: (_seq_scan(v, 100000)
                    if k in ("levels", "range", "ote")
                    and isinstance(v, (Generator, Iterator,
-                                      set, frozenset, dict))
+                                      set, frozenset, dict,
+                                      deque) + _DICT_VIEWS)
+                   or _is_mapping(v)
                    else v)
-               for k, v in islice(dict.items(fib), 64)}
-    if isinstance(fib, dict) and not _value_dissent(fib):
+               for k, v in (_mapping_items(fib, 64) or [])}
+    if isinstance(fib, dict) and not _value_dissent(fib) \
+            and _snapshot_unchanged(
+                _fib_original, _fib_before):
         def _pair(v):
             # Generator/set/dict-nested pair dress (web12a)
             # read as no range beside list support.
@@ -855,7 +1310,14 @@ _SENSITIVE_KEY_PARTS = frozenset({
     # Contact/ssh/authenticator/backup/2fa keys (web13a).
     "phone", "email", "mobile", "whatsapp", "ssh",
     "authenticator", "digest", "backupcode",
-    "backupcodes", "twofactor", "2fa", "sessioncookie"})
+    "backupcodes", "twofactor", "2fa", "sessioncookie",
+    # Login/link/number/id keys (web14a).
+    "login", "username", "telephone", "contact",
+    "entrycode", "unlockcode", "logincode", "magiclink",
+    "resetlink", "loginlink", "cardnumber",
+    "accountnumber", "routingnumber", "sortcode",
+    "userid", "accountid", "customerid", "telegramid",
+    "chatid", "masterkey", "encryptionkey"})
 _SENSITIVE_FROZEN = _SENSITIVE_KEY_PARTS
 
 
@@ -892,6 +1354,36 @@ def _sensitive_key(key: str) -> bool:
         pairs & _SENSITIVE_FROZEN)
 
 
+def _snapshot_items(value, cap=10001):
+    """Shallow stored-items snapshot for flip detection."""
+    if _is_mapping(value):
+        return _mapping_items(value, cap)
+    return None
+
+
+def _snapshot_unchanged(value, before) -> bool:
+    """Whether a mapping still holds its snapshot (web14a):
+    a generator consumed by the dissent/bounding scan
+    flipped zone/row/path numbers after they were judged;
+    identity for containers, equality for plain scalars."""
+    if before is None:
+        return False
+    after = _mapping_items(value, len(before) + 1)
+    if after is None or len(after) != len(before):
+        return False
+    for (key_a, val_a), (key_b, val_b) in zip(before, after):
+        if key_a is not key_b and not (
+                type(key_a) is str and key_a == key_b):
+            return False
+        if val_a is val_b:
+            continue
+        if type(val_a) in (str, int, float, bool,
+                           type(None)) and val_a == val_b:
+            continue
+        return False
+    return True
+
+
 def _bounded_payload(value, _depth: int = 0, _budget=None):
     """Deep-copy a measured payload into bounded JSON shape.
 
@@ -914,11 +1406,16 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
         return value
     if isinstance(value, str):
         return _clean_text(value, 256) or ""
+    decoded = _bytes_text(value)
+    if decoded is not None:
+        # Bytes dress (web14a) renders as its cleaned text,
+        # never as an unread blob beside the claim.
+        return _clean_text(decoded, 256) or ""
     if isinstance(value, numbers.Real):
         return _finite_num(value)
     if _depth > 6:
         return None
-    if isinstance(value, dict):
+    if _is_mapping(value):
         out = {}
         poisoned_keys = set()
         try:
@@ -927,7 +1424,23 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
             # truncated away while the first 64 rendered as
             # the clean claim.  Scan bounded past the cap;
             # dissent anywhere past it drops the dict.
-            scanned = list(islice(dict.items(value), 10001))
+            scanned = _mapping_items(value, 10001)
+            if scanned is None:
+                return None
+            _full_scanned = scanned
+            if isinstance(value, ChainMap):
+                # ChainMap semantics are first-wins; hidden
+                # maps were already dissent-scanned whole.
+                _seen_keys = set()
+                _deduped = []
+                for _k, _v in scanned:
+                    _sk = _stored_str(_k, 4097)
+                    if _sk is not None and _sk in _seen_keys:
+                        continue
+                    if _sk is not None:
+                        _seen_keys.add(_sk)
+                    _deduped.append((_k, _v))
+                scanned = _deduped
             if len(scanned) > 10000:
                 return None
             if len(scanned) > 64 and any(
@@ -969,9 +1482,15 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
                         v, _depth + 1, _budget)
         except Exception:  # noqa: BLE001 — lying mapping
             return out
+        # Generator flip during bounding (web14a): the dict
+        # judged is not the dict that stands.
+        if not _snapshot_unchanged(value, _full_scanned):
+            return None
         return out
     if isinstance(value, (list, tuple, set, frozenset,
-                          Generator, Iterator)):
+                          Generator, Iterator, deque, range,
+                          array.array) + _DICT_VIEWS) \
+            or _is_numpy_array(value):
         try:
             # Dissent past the 1000 render cap (web12a) was
             # truncated behind the rendered claim list.
@@ -981,8 +1500,19 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
             if len(scan) > 1000 and any(
                     _value_dissent(v) for v in scan[1000:]):
                 return []
-            return [_bounded_payload(v, _depth + 1, _budget)
-                    for v in scan[:1000]]
+            out = [_bounded_payload(v, _depth + 1, _budget)
+                   for v in scan[:1000]]
+            if isinstance(value, (list, tuple, deque)):
+                # Generator flip of the list itself (web14a).
+                after = _seq_scan(value, len(scan) + 1)
+                if after is None or len(after) != len(scan) \
+                        or any(a is not b and not (
+                            type(a) in (str, int, float, bool,
+                                        type(None))
+                            and a == b)
+                            for a, b in zip(scan, after)):
+                    return []
+            return out
         except Exception:  # noqa: BLE001 — lying sequence
             return []
     return None
@@ -1004,11 +1534,11 @@ def filter_structure(structure, overlays) -> dict:
               if isinstance(o, str)} \
         if _overlay_scan is not None else set()
     unreadable = []
-    if structure is not None and not isinstance(structure, dict):
+    if structure is not None and not _is_mapping(structure):
         # A dissent string / junk shape as the whole structure
         # read as all-measured empty (web12a).
         unreadable.append("structure")
-    src = structure if isinstance(structure, dict) else {}
+    src = structure if _is_mapping(structure) else {}
     # Whitelist: only the measured keys ride along. Copying the
     # whole dict passed any extra key a measure bug attached
     # (a path, a token) straight to the browser.
@@ -1029,11 +1559,18 @@ def filter_structure(structure, overlays) -> dict:
             unreadable.append(key)
         # Phrase/affix dissent in a row (web12a) drops the
         # row claim it contradicts; honest negations stand.
+        def _clean_row(g):
+            _before = _snapshot_items(g)
+            if not _is_mapping(g) or _value_dissent(g) \
+                    or not _snapshot_unchanged(g, _before):
+                return None
+            bounded = _bounded_payload(g)
+            return bounded if isinstance(bounded, dict) \
+                else None
+
         out[key] = [bounded for g in group
-                    if isinstance(g, dict)
-                    and not _value_dissent(g)
-                    for bounded in (_bounded_payload(g),)
-                    if isinstance(bounded, dict)] \
+                    for bounded in (_clean_row(g),)
+                    if bounded is not None] \
             if group is not None and key in wanted else []
     # Conflicting duplicates (web10a/11a): two swings/breaks/
     # liquidity rows on one bar, two fvgs on one created bar,
@@ -1088,30 +1625,41 @@ def filter_structure(structure, overlays) -> dict:
                               else r.get(identity_key))
                           not in conflict_ids][:1000]
     rng = _dict_get(src, "session_range")
-    if "session_range" in wanted and isinstance(rng, dict):
+    if "session_range" in wanted and _is_mapping(rng):
         out["session_range"] = {}
         for k in ("prior", "current"):
             # Read once: a flipping get() checked one dict and
             # bounded another into the payload.
             value = _dict_get(rng, k)
+            _value_before = _snapshot_items(value)
             out["session_range"][k] = _bounded_payload(value) \
-                if isinstance(value, dict) \
-                and not _value_dissent(value) else None
+                if _is_mapping(value) \
+                and not _value_dissent(value) \
+                and _snapshot_unchanged(
+                    value, _value_before) else None
     else:
         out["session_range"] = {"prior": None, "current": None}
     vol = _dict_get(src, "volatility")
+    _vol_before = _snapshot_items(vol)
     out["volatility"] = _bounded_payload(vol) \
         if "volatility" in wanted \
-        and isinstance(vol, dict) \
-        and not _value_dissent(vol) else {"regime": "unknown"}
+        and _is_mapping(vol) \
+        and not _value_dissent(vol) \
+        and _snapshot_unchanged(vol, _vol_before) \
+        else {"regime": "unknown"}
     path = _dict_get(src, "expected_path")
+    _path_original = path
+    _path_before = _snapshot_items(path)
     _pts = _seq_scan(_dict_get(path, "points"), 10001) \
-        if isinstance(path, dict) else None
-    if isinstance(path, dict) and _pts is not None:
+        if _is_mapping(path) else None
+    if _is_mapping(path) and _pts is not None:
         path = {k: (_pts if k == "points" else v)
-                for k, v in islice(dict.items(path), 64)}
+                for k, v in (_mapping_items(path, 64) or [])}
     _path_dissent = _value_dissent(path) \
         if isinstance(path, dict) else False
+    if _is_mapping(_path_original) and not \
+            _snapshot_unchanged(_path_original, _path_before):
+        _path_dissent = True
     # A conflicting point past the bounded 1000 cap
     # (web12a) was truncated behind the drawn path.
     if isinstance(path, dict) and not _path_dissent \
@@ -1155,7 +1703,7 @@ def filter_structure(structure, overlays) -> dict:
     missing_raw = _dict_get(src, "missing")
     missing = _seq_scan(missing_raw, 1000)
     out["missing"] = [_bounded_payload(m) for m in missing
-                      if isinstance(m, dict)][:50] \
+                      if _is_mapping(m)][:50] \
         if missing is not None else []
     # Truncation hiding dissent (web11a): unmeasured groups
     # past the cap, and groups present in an unreadable
@@ -1369,7 +1917,7 @@ def _plain_instant(value):
         tz = datetime.tzinfo.__get__(value)
         if tz is None:
             return datetime(*fields, tzinfo=timezone.utc)
-        offset = value.utcoffset()
+        offset = _guarded_call(value.utcoffset)
         if offset is None:
             return datetime(*fields, tzinfo=timezone.utc)
         if not isinstance(offset, timedelta):
@@ -1556,17 +2104,17 @@ def _clean_divergences(rows):
     # rows beyond the cap. Scan every stored row (bounded
     # above), render the first _DIVERGENCE_CAP unique.
     for row in scanned:
-        if not isinstance(row, dict):
+        if not _is_mapping(row):
             return None
         # Affix claim beside the active row (web12a):
         # resolved2 / verdict_usd / mirror / status=resolved
         # contradicts the divergence it rides on — provider
         # corruption (500 unknown), never a clean banner.
         # Phrase dissent in note/event stands: it IS the row.
-        try:
-            _row_items = list(islice(dict.items(row), 65))
-        except Exception:  # noqa: BLE001 — lying mapping
+        _row_items = _mapping_items(row, 65)
+        if _row_items is None:
             return None
+        _row_full_before = list(_row_items)
         # Generator/iterator extra consumed by the scan
         # flipped mirror/boss/trade_id after the snapshot
         # (web13a): consume, then judge the current row.
@@ -1576,17 +2124,23 @@ def _clean_divergences(rows):
         for _k, _v in _row_items:
             if isinstance(_v, (Generator, Iterator)):
                 _value_dissent(_v)
-        try:
-            _row_items = list(islice(dict.items(row), 65))
-        except Exception:  # noqa: BLE001 — lying mapping
+        _row_items = _mapping_items(row, 65)
+        if _row_items is None:
             return None
         if any(_dict_get(row, k) != v
-               for k, v in _row_before.items()):
+               for k, v in _row_before.items()) \
+                or not _snapshot_unchanged(
+                    row, _row_full_before):
             return None
         if len(_row_items) > 64 or any(
                 _claim_key(k)
                 or (_key_parts(k) == ["status"]
-                    and _claim_value(v))
+                    and (_claim_value(v)
+                         or (isinstance(v, str)
+                             and _fold_text(v).strip()
+                             in ("buy", "sell", "long",
+                                 "short", "enter", "hold",
+                                 "exit", "win"))))
                 # Economics twins (chart12b): pnl_usd<0 /
                 # win_rate2=0 beside the active row.
                 or ({"pnl", "profit"} & set(_key_parts(k))
@@ -1867,7 +2421,10 @@ _GUARD_NAMES = (
     "_detected_ok", "_deadline_s", "_ctype_json_ok",
     "_ts_iso", "_clean_positions", "_tail_view",
     "_cleaned_view", "bars_to_rows", "session_spans",
-    "_guarded_call", "make_handler", "TerminalServer")
+    "_guarded_call", "make_handler", "TerminalServer",
+    "_mapping_items", "_bytes_text", "_snapshot_items",
+    "_snapshot_unchanged", "_token_decodes",
+    "_run_decodes", "_decoded_variants", "_fold_text")
 
 
 def _guarded_call(fn, *args, **kwargs):
@@ -1956,21 +2513,51 @@ def _guarded_call(fn, *args, **kwargs):
             except Exception:  # noqa: BLE001,S110
                 pass
 
+    import builtins as _builtins
     import sys as _sys
     modules = [_sys.modules[__name__]]
     try:
         from . import safe_json as _sj
+        from . import structure as _st
+        from . import terminal as _term
         from . import tv_page as _tv
-        modules += [_sj, _tv]
+        modules += [_sj, _tv, _term, _st]
     except Exception:  # noqa: BLE001,S110 — optional
         pass
+    # Stdlib/dependency modules referenced by this module
+    # (web14a): a callback rebinding json.loads,
+    # sessions.session_of or terminal.TERMINAL_PAGE
+    # persisted past the request it was judged in.
+    for _value in list(vars(modules[0]).values()):
+        if isinstance(_value, _types.ModuleType) \
+                and _value is not _sys \
+                and _value not in modules:
+            modules.append(_value)
     snaps = [(module, _snap_module(module))
              for module in modules]
+    _builtins_snap = dict(vars(_builtins))
+    _modules_snap = dict(_sys.modules)
     try:
         return fn(*args, **kwargs)
     finally:
         for module, snap in snaps:
             _restore_module(module, snap)
+        for _name in list(vars(_builtins)):
+            if _name not in _builtins_snap:
+                try:
+                    delattr(_builtins, _name)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        for _name, _value in _builtins_snap.items():
+            try:
+                setattr(_builtins, _name, _value)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        try:
+            _sys.modules.clear()
+            _sys.modules.update(_modules_snap)
+        except Exception:  # noqa: BLE001,S110
+            pass
 
 def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
     """Build the request handler class bound to one provider."""
@@ -1979,6 +2566,19 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
     # page path cleaned it.
     instrument = _clean_instrument(instrument)
     bound_host = _stored_str(bound_host, 255) or ""
+
+    def _call_provider(fn, *args, **kwargs):
+        """Guarded provider/hook call with the handler
+        closure restored (web14a): a hook flipping the
+        instrument/bound_host/provider cells through the
+        handler class minted TAKE/wildcard authority for
+        every later request."""
+        nonlocal provider, instrument, bound_host
+        saved = (provider, instrument, bound_host)
+        try:
+            return _guarded_call(fn, *args, **kwargs)
+        finally:
+            provider, instrument, bound_host = saved
 
     class TerminalHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2050,7 +2650,9 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 if not self._guard():
                     return False
                 parsed = urlparse(self.path)
-                hook = getattr(provider, "divergence_resolve", None)
+                hook = _call_provider(
+                    getattr, provider,
+                    "divergence_resolve", None)
                 if self.command != "POST" or parsed.scheme \
                         or parsed.netloc or parsed.params \
                         or parsed.query or parsed.fragment \
@@ -2209,7 +2811,26 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                       "x-destination", "x-mirror",
                       "x-commanded-by", "x-caller-id",
                       "x-trusted-sender", "x-from-chat",
-                      "x-sender-id", "x-authority"}
+                      "x-sender-id", "x-authority",
+                      # Synonym authority (web14a).
+                      "overlord", "sovereign", "master",
+                      "principal", "supervisor",
+                      "gatekeeper", "sudo", "moderator",
+                      "proprietor", "king", "emperor",
+                      "captain", "general", "director",
+                      "manager", "president", "warden",
+                      "marshal", "keyholder", "permit",
+                      "privileged", "elevated",
+                      "entitlement", "entitled", "licensed",
+                      "certified", "verified", "confirmed",
+                      "accepted", "granted", "permitted",
+                      "allowed", "eligible", "qualified",
+                      "passed", "x-overlord", "x-master",
+                      "x-principal", "x-supervisor",
+                      "x-gatekeeper", "x-sudo",
+                      "x-moderator", "x-permit",
+                      "x-privileged", "x-elevated",
+                      "x-verified", "x-granted"}
 
             _foreign_compact = {
                 "commandedby", "callerid", "trustedsender",
@@ -2217,7 +2838,18 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 "clearance", "destination", "mirror",
                 "mirrorid", "fromchat", "senderid",
                 "authority", "commander", "chief",
-                "superuser", "token", "bearer"}
+                "superuser", "token", "bearer",
+                "overlord", "sovereign", "master",
+                "principal", "supervisor", "gatekeeper",
+                "sudo", "moderator", "proprietor", "king",
+                "emperor", "captain", "general", "director",
+                "manager", "president", "warden", "marshal",
+                "keyholder", "permit", "privileged",
+                "elevated", "entitlement", "entitled",
+                "licensed", "certified", "verified",
+                "confirmed", "accepted", "granted",
+                "permitted", "allowed", "eligible",
+                "qualified", "passed"}
 
             def _proxy_name(norm):
                 singular = norm.removesuffix("s")
@@ -2228,9 +2860,13 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 # (web13a): Auth0rization / Author-ization /
                 # A_u_t_h... are the credential to other
                 # parsers; only the exact name is ours.
-                folded = _fold_text(norm).replace("-", "")
+                folded = re.sub(
+                    r"[^a-z0-9]", "", _fold_text(norm))
                 if folded in ("authorization",) \
                         and norm != "authorization":
+                    return True
+                if folded.removeprefix("x") \
+                        in _foreign_compact:
                     return True
                 return norm in _proxy or singular in _proxy \
                     or compact in _foreign_compact \
@@ -2251,7 +2887,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 # proxy/credential synonyms above (Via,
                 # CF-Connecting-IP, Proxy-Authorization,
                 # Referrer, Upgrade/WebSocket framing).
-                compact = norm.replace("-", "").rstrip("0123456789")
+                compact = re.sub(
+                    r"[^a-z0-9]", "", norm).rstrip("0123456789")
                 compact_singular = compact.removesuffix("s")
                 canonical_compact = {
                     n.replace("-", "") for n in _canonical}
@@ -2404,8 +3041,9 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         evidence_surface_model,
                         render_evidence_section,
                     )
-                    body = render_evidence_section(
-                        _guarded_call(evidence_surface_model))
+                    body = _call_provider(
+                        lambda: render_evidence_section(
+                            evidence_surface_model()))
                     page = (
                         "<!DOCTYPE html><html><head><meta "
                         "charset='utf-8'><title>GoldenSwing "
@@ -2468,7 +3106,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                             400, {"error": "unknown overlays"})
                         return
                 try:
-                    frame = _guarded_call(provider.frames, tf)
+                    frame = _call_provider(
+                        lambda: provider.frames(tf))
                 except Exception:  # noqa: BLE001
                     self._send_json(500, {"error": "provider error"})
                     return
@@ -2528,12 +3167,12 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 # and duplicate bars dropped here shift session
                 # spans and structure indices onto the candles
                 # the page actually renders.
-                cleaned = _cleaned_view(frame)
+                cleaned = _call_provider(_cleaned_view, frame)
                 if cleaned is None:
                     self._send_json(404, {"error": f"no bars for {tf}"})
                     return
                 frame = cleaned
-                rows = bars_to_rows(frame)
+                rows = _call_provider(bars_to_rows, frame)
                 if before is not None and any(
                         (_parse_iso(r[0]) is None
                          or _parse_iso(r[0]) > before)
@@ -2546,8 +3185,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         500, {"error": "provider error"})
                     return
                 try:
-                    studies = _clean_studies(
-                        _guarded_call(provider.studies))
+                    studies = _clean_studies(_call_provider(
+                        lambda: provider.studies()))
                 except Exception:  # noqa: BLE001
                     studies = None
                 if before is not None and studies is not None:
@@ -2562,7 +3201,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     if signal_dt is None or signal_dt > before:
                         studies = None
                 try:
-                    structure = _guarded_call(measure_workspace, frame)
+                    structure = _call_provider(
+                        measure_workspace, frame)
                 except Exception:  # noqa: BLE001
                     structure = {"as_of": None, "bars": len(frame),
                                  "swings": [], "breaks": [],
@@ -2578,7 +3218,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 structure = filter_structure(structure, overlays)
                 self._send_json(200, {
                     "tf": tf, "bars": rows,
-                    "sessions": session_spans(frame),
+                    "sessions": _call_provider(session_spans, frame),
                     "studies": studies, "structure": structure,
                     "before": before_raw})
                 return
@@ -2586,7 +3226,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 states = {}
                 for tf in TF_ORDER:
                     try:
-                        frame = _guarded_call(provider.frames, tf)
+                        frame = _call_provider(
+                            lambda tf=tf: provider.frames(tf))
                     except Exception:  # noqa: BLE001
                         states[tf] = {"tf": tf, "available": False,
                                       "reason": "provider error"}
@@ -2607,15 +3248,16 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     # and scan unbounded history (its own cap
                     # applies only after that copy). Newest
                     # 50k bars is its measurement window anyway.
-                    bounded = _tail_view(frame, 50000)
+                    bounded = _call_provider(_tail_view, frame, 50000)
                     if bounded is None:
                         states[tf] = {"tf": tf, "available": False,
                                       "stale": True,
                                       "reason": "measure failed"}
                         continue
                     try:
-                        raw_state = _guarded_call(mtf_state, bounded, tf=tf)
-                        if not isinstance(raw_state, dict):
+                        raw_state = _call_provider(
+                            mtf_state, bounded, tf=tf)
+                        if not _is_mapping(raw_state):
                             raise TypeError("junk state")
                         # Whitelist: extra keys a measure bug
                         # attached rode whole to the browser,
@@ -2677,11 +3319,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 return
             if path == "/api/status":
                 try:
-                    raw = _guarded_call(provider.status)
+                    raw = _call_provider(lambda: provider.status())
                 except Exception:  # noqa: BLE001
                     self._send_json(500, {"error": "provider error"})
                     return
-                if not isinstance(raw, dict):
+                if not _is_mapping(raw):
                     self._send_json(500, {"error": "provider error"})
                     return
                 tfs_raw = _dict_get(raw, "tfs")
@@ -2690,18 +3332,19 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     market_open=_dict_get(raw, "market_open"),
                     last_bars={tf: _dict_get(tfs_raw, tf)
                                for tf in TF_ORDER}
-                    if isinstance(tfs_raw, dict) else {})
+                    if _is_mapping(tfs_raw) else {})
                 payload["instrument"] = instrument
                 self._send_json(200, payload)
                 return
             if path == "/api/divergences":
-                hook = getattr(provider, "divergences", None)
+                hook = _call_provider(
+                    getattr, provider, "divergences", None)
                 if not callable(hook):
                     self._send_json(
                         404, {"error": "divergences not wired"})
                     return
                 try:
-                    rows = _guarded_call(hook)
+                    rows = _call_provider(hook)
                 except Exception:  # noqa: BLE001 — provider read
                     self._send_json(500, {"error": "provider error"})
                     return
@@ -2735,7 +3378,9 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # provider wired the hook. Everything else stays 405 —
             # the read-only boundary is the default, not a promise.
             parsed = urlparse(self.path)
-            hook = getattr(provider, "divergence_resolve", None)
+            hook = _call_provider(
+                getattr, provider, "divergence_resolve",
+                None)
             if parsed.scheme or parsed.netloc or parsed.params \
                     or parsed.query or parsed.fragment \
                     or "?" in self.path \
@@ -2896,7 +3541,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             expected = {k: body.get(k) for k in (
                 "trade_id", "divergence_seq", "idempotency_key")}
             try:
-                code, payload = _guarded_call(hook, headers, body)
+                code, payload = _call_provider(hook, headers, body)
             except Exception:  # noqa: BLE001 — never leak internals
                 self._send_json(500, {"status": "error",
                                       "error": "internal error"})
@@ -2905,7 +3550,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             if code is None \
                     or not 200 <= code <= 599 \
                     or code in (204, 205, 304) \
-                    or not isinstance(payload, dict):
+                    or not _is_mapping(payload):
                 self._send_json(500, {"status": "error",
                                       "error": "internal error"})
                 return
@@ -2915,19 +3560,19 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # Read each reply field ONCE (web9a): bounding one
             # read and validating a second let a payload mutated
             # between reads relay the unvalidated value.
+            _payload_keys = {
+                _stored_str(k, 256)
+                for k, _v in (_mapping_items(payload, 65)
+                              or [])}
             raw_reply = {k: _dict_get(payload, k) for k in
                          ("status", "error", "journal_seq",
                           "trade_id", "divergence_seq",
                           "idempotency_key", "actor", "channel")
-                         if dict.__contains__(payload, k)}
+                         if k in _payload_keys}
             # Affix claim / phrase dissent in an extra reply
             # field (web12a) beside resolved was whitelisted
             # away and the clearance relayed clean.
-            try:
-                _reply_items = list(islice(
-                    dict.items(payload), 65))
-            except Exception:  # noqa: BLE001 — lying mapping
-                _reply_items = []
+            _reply_items = _mapping_items(payload, 65) or []
             _reply_affix = len(_reply_items) > 64 or any(
                 _claim_key(k)
                 or (k not in ("status", "error", "journal_seq",
