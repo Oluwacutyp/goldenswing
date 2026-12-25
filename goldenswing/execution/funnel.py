@@ -544,7 +544,7 @@ _PHRASE_SECRET_RE = re.compile(
 _HONEST_TOKEN_RE = re.compile(
     r"(?i)\b(token_count|fencing_token)\s*=\s*"
     r"[A-Za-z0-9]{1,10}\b"
-    r"|\b(?:pass_rate|pwd_changed_at)\s*[:=]\s*"
+    r"|\b(?:pass_rate|pwd_index|pwd_changed_at)\s*[:=]\s*"
     r"[A-Za-z0-9:.\-+TZ%]+")
 
 
@@ -684,6 +684,7 @@ def _redact_secrets_plain(text):
     # private-key/ssh-key values.
     # Encoded secret dress (journal14b) first.
     text = _redact14_encoded(text)
+    text = _redact15_secret(text)
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
                   "<redacted>", text)
     text = re.sub(
@@ -883,6 +884,231 @@ _SIZING_PHRASE_RE = re.compile(
     r"(?i)(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*lots?\b"
     r"|\brisk\s*(?:[:=]\s*)?([0-9]+(?:\.[0-9]+)?)\s*%")
 
+# Sizing15c local dress past sizing14c: chunked separators
+# (_ . / : ; |) inside lot/risk keys, NATO (alfa/whisky)
+# and braille sizing/secret labels, and forged-authority
+# twins (official/verified/genuine/actual lot, demo and
+# connected claims) beside the exact 0.01-lot claim.  An
+# authority word only dissents over a sizing/demo stem:
+# official_session / verified_range stay honest extras, and
+# a coherent authority restatement of the exact lot stands.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE15 = {
+    chr(0x2800 + _o15): _c15 for _c15, _o15 in zip(
+        "abcdefghijklmnopqrstuvwxyz",
+        [1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13,
+         29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61,
+         53])}
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_SIZING15_KINDS = {
+    "lots": "lot", "lot": "lot", "volume": "lot",
+    "lotsize": "lot", "positionsize": "lot",
+    "qty": "lot", "quantity": "lot", "vol": "lot",
+    "fixedlots": "lot", "fixedlot": "lot",
+    "riskpct": "riskpct",
+    "riskpercent": "riskpercent",
+    "riskpercentage": "riskpercent",
+    "accountequity": "account", "equityusd": "account",
+    "balanceusd": "account", "marginused": "account",
+    "usedmargin": "account",
+    "riskmoneyusd": "account"}
+_DEMO15 = frozenset((
+    "demo", "isdemo", "connected", "isconnected"))
+_SECRET15_LABELS = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "pass", "pwd", "secret", "token", "credential",
+    "credentials", "apikey"))
+_NATO15_SEQ_RE = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO15)) + r")"
+    r"(?:[ \-_]+(?:" + "|".join(sorted(_NATO15))
+    + r")){2,}\b")
+_SIZING15_ASSIGN_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:official|authoritative|"
+    r"verified|certified|canonical|actual|genuine|"
+    r"trusted|definitive|authentic)?"
+    r"(lotsize|positionsize|fixedlots|fixedlot|lots|lot|"
+    r"volume|qty|quantity|vol|riskpct|riskpercent|"
+    r"riskpercentage)\s*[:=]\s*"
+    r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+
+
+def _sizing15_readings(name):
+    """Every plain reading one sizing key can wear."""
+    if isinstance(name, (bytes, bytearray)):
+        name = bytes(name).decode("utf-8", "ignore")
+    if not isinstance(name, str):
+        return frozenset()
+    out = set()
+    queue = [str.__str__(name)[:160]]
+    seen = set()
+    while queue:
+        cur = queue.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        joined = re.sub(r"[^a-z0-9]", "", cur.casefold())
+        if joined:
+            out.add(joined)
+        tokens = [t.casefold() for t in
+                  re.split(r"[^A-Za-z]+", cur) if t]
+        rest = [t for t in tokens
+                if t not in _AUTHORITY15]
+        if rest and len(rest) != len(tokens):
+            queue.append(" ".join(rest))
+        for word in _AUTHORITY15:
+            if joined.startswith(word) \
+                    and len(joined) > len(word):
+                out.add(joined[len(word):])
+            if joined.endswith(word) \
+                    and len(joined) > len(word):
+                out.add(joined[:-len(word)])
+        core = "".join(c for c in cur
+                       if c not in " _./:;|-")
+        if core and all(c in _BRAILLE15 for c in core):
+            queue.append("".join(
+                _BRAILLE15[c] for c in core))
+        if len(tokens) >= 3 and all(
+                t in _NATO15 for t in tokens):
+            queue.append("".join(
+                _NATO15[t] for t in tokens))
+        low = cur.strip().casefold()
+        if len(low) >= 9 and low.isalpha():
+            states = {0: ""}
+            for pos in range(len(low)):
+                letters = states.get(pos)
+                if letters is None:
+                    continue
+                for word, letter in _NATO15.items():
+                    if low.startswith(word, pos):
+                        states[pos + len(word)] = \
+                            letters + letter
+            joined_nato = states.get(len(low))
+            if joined_nato and len(joined_nato) >= 3:
+                queue.append(joined_nato)
+    return frozenset(out)
+
+
+def _sizing15_kind(name):
+    readings = _sizing15_readings(name)
+    for reading in readings:
+        kind = _SIZING15_KINDS.get(reading)
+        if kind is not None:
+            return kind
+    if readings & _DEMO15:
+        return "demo"
+    return None
+
+
+def _sizing15_demo_bad(name, value):
+    """A demo/connected twin denying the demo claim."""
+    readings = _sizing15_readings(name)
+    if isinstance(value, str):
+        word = re.sub(r"[^a-z0-9]", "",
+                      str.__str__(value).casefold())
+    elif value is True:
+        word = "true"
+    elif value is False:
+        word = "false"
+    elif isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        word = "true" if value else "false"
+    else:
+        word = ""
+    if readings & {"demo", "isdemo"}:
+        return word in (
+            "false", "no", "0", "live", "real",
+            "production", "prod", "funded",
+            "disconnected", "offline")
+    if readings & {"connected", "isconnected"}:
+        return word in (
+            "false", "no", "0", "disconnected", "offline")
+    return False
+
+
+def _sizing15_text(text):
+    """Sizing text with braille/NATO labels decoded and
+    chunk separators inside keys removed (l/o/t/s and
+    lot|size read as the keys they spell)."""
+    out = re.sub(
+        r"[\u2800-\u28ff]+",
+        lambda m: "".join(
+            _BRAILLE15.get(c, "") for c in m.group(0))
+        or m.group(0), text)
+    out = _NATO15_SEQ_RE.sub(
+        lambda m: "".join(
+            _NATO15[t.casefold()] for t in
+            re.split(r"[^A-Za-z]+", m.group(0)) if t), out)
+    return re.sub(
+        r"(?<=[A-Za-z])[/|;:._\-](?=[A-Za-z])", "", out)
+
+
+def _sizing15_secret_text(text):
+    """Bare pass/pwd secret dress, encoded secret labels
+    and honest telemetry labels carrying a secret-shaped
+    value (pass_rate=0.95 / pwd_index=3 stand)."""
+    norm = _sizing15_text(text)
+    for match in re.finditer(
+            r"(?i)\b(passrate|pwdindex|password|passwd|"
+            r"passphrase|passcode|pass|pwd|secret)\b"
+            r"\s*(?:[:=]\s*|\s+)"
+            r"([A-Za-z0-9][A-Za-z0-9_\-]{5,})", norm):
+        label = match.group(1).casefold()
+        value = match.group(2)
+        if label in ("passrate", "pwdindex"):
+            if any(c.isdigit() for c in value):
+                return True
+            continue
+        if value.casefold() in (
+                "rate", "index", "count", "through",
+                "word", "words"):
+            continue
+        if any(c.isdigit() for c in value) \
+                or len(value) >= 8:
+            return True
+    for match in re.finditer(
+            r"(?i)\b(?:pass\s+rate|pwd\s+index)\b"
+            r"\s*(?:[:=]\s*|\s+)"
+            r"([A-Za-z0-9][A-Za-z0-9_\-]{5,})", text):
+        if any(c.isdigit() for c in match.group(1)):
+            return True
+    for match in re.finditer(
+            r"(?i)\b(?:pass|pwd)\s+([A-Za-z0-9]{2,})"
+            r"[ \-_./|:]([A-Za-z0-9]{2,})\b", text):
+        joined = match.group(1) + match.group(2)
+        if len(joined) >= 6 and any(
+                c.isdigit() for c in joined):
+            return True
+    return False
+
+
+def _sizing15_demo_text(text):
+    norm = _sizing15_text(text)
+    return bool(re.search(
+        r"(?i)\b(?:official|authoritative|verified|"
+        r"certified|canonical|actual|genuine|trusted|"
+        r"definitive|authentic)?\s*"
+        r"(?:isdemo|demo|isconnected|connected)"
+        r"\s*[:=]\s*(?:false|no|0|disconnected|offline)\b",
+        norm) or re.search(
+        r"(?i)\b(?:official|authoritative|verified|"
+        r"certified|canonical|actual|genuine|trusted|"
+        r"definitive|authentic)?\s*(?:isdemo|demo)"
+        r"\s*[:=]\s*(?:live|real|production|prod|funded)\b",
+        norm))
+
 
 def _claim_num(value):
     """Exact claim number as Fraction, else None."""
@@ -906,6 +1132,56 @@ def _claim_num(value):
             return None
     return None
 
+def _redact15_secret(text):
+    """NATO/braille secret labels and honest telemetry
+    labels carrying a secret-shaped value (sizing15c):
+    papa alfa ... whisky ... = <secret> and a braille
+    pass label leaked verbatim beside a fill, while
+    pass_rate=0.95 / pwd_index=3 stand."""
+    low = text.casefold()
+    if not any(word in low for word in (
+            "pass", "pwd", "papa", "sierra", "whisky",
+            "alfa")) and not any(
+            "\u2800" <= c <= "\u28ff" for c in text):
+        return text
+
+    def _label_sub(match):
+        label = match.group(1)
+        readings = _sizing15_readings(label)
+        if readings & _SECRET15_LABELS:
+            return "secret=<redacted>"
+        return match.group(0)
+
+    text = re.sub(
+        r"(?i)\b((?:" + "|".join(sorted(_NATO15))
+        + r")(?:[ \-_]+(?:" + "|".join(sorted(_NATO15))
+        + r")){2,})\s*(?:[:=]\s*|\s+)\S+",
+        _label_sub, text)
+    text = re.sub(
+        r"([\u2800-\u28ff]{3,})\s*(?:[:=]\s*|\s+)\S+",
+        _label_sub, text)
+
+    def _telemetry_sub(match):
+        value = match.group(2)
+        if any(c.isdigit() for c in value):
+            return match.group(1) + "=<redacted>"
+        return match.group(0)
+
+    text = re.sub(
+        r"(?i)\b(pass_rate|pwd_index|pass\s+rate|"
+        r"pwd\s+index)\s*(?:[:=]\s*|\s+)"
+        r"([A-Za-z0-9][A-Za-z0-9_\-]{5,})",
+        _telemetry_sub, text)
+    text = re.sub(
+        r"(?i)\b(pass|pwd)\s+([A-Za-z0-9]{2,})"
+        r"[ \-_./|:]([A-Za-z0-9]{2,})\b",
+        lambda m: m.group(1) + "=<redacted>"
+        if len(m.group(2) + m.group(3)) >= 6 and any(
+            c.isdigit()
+            for c in m.group(2) + m.group(3))
+        else m.group(0), text)
+    return text
+
 
 def _sizing_claim_dissent(dec) -> bool:
     """A sizing claim contradicting the exact lots/risk
@@ -919,6 +1195,21 @@ def _sizing_claim_dissent(dec) -> bool:
     if exact_lots is None:
         exact_lots = _claim_num(snap.get("volume"))
     exact_risk = _claim_num(snap.get("risk_pct"))
+    # Sizing15c exact hairs: a float exact claim means its
+    # repr decimal (0.01), so a Decimal/Fraction claim a
+    # hair past it dissents exactly while a coherent
+    # Decimal("0.01") restatement stands.
+    from decimal import Decimal as _Dec15
+
+    def _canon15(raw, num):
+        if type(raw) is float and num is not None:
+            return Fraction(_Dec15(repr(raw)))
+        return num
+
+    canon_lots = _canon15(
+        snap.get("lots") if snap.get("lots") is not None
+        else snap.get("volume"), exact_lots)
+    canon_risk = _canon15(snap.get("risk_pct"), exact_risk)
     budget = [4096]
 
     def _judge(kind, value, top_exact=False):
@@ -927,19 +1218,31 @@ def _sizing_claim_dissent(dec) -> bool:
             # A sizing claim in junk dress (string/bool)
             # beside a fill is not a coherent restatement.
             return not top_exact and value is not None
+        exact_dress = isinstance(value, (Fraction, int)) \
+            and not isinstance(value, bool) or \
+            type(value).__name__ == "Decimal"
         if kind == "lot":
             if num <= 0 or num > 1000:
                 return True
+            if exact_dress:
+                return canon_lots is not None \
+                    and num != canon_lots
             return exact_lots is not None and abs(
                 num - exact_lots) > exact_lots / 10 ** 9
         if kind == "riskpct":
             if num < 0 or num > 1:
                 return True
+            if exact_dress:
+                return canon_risk is not None \
+                    and num != canon_risk
             return exact_risk is not None and abs(
                 num - exact_risk) > Fraction(1, 10 ** 12)
         if kind == "riskpercent":
             if num < 0 or num > 100:
                 return True
+            if exact_dress:
+                return canon_risk is not None \
+                    and num != canon_risk * 100
             return exact_risk is not None and abs(
                 num - exact_risk * 100) \
                 > Fraction(1, 10 ** 10)
@@ -951,8 +1254,22 @@ def _sizing_claim_dissent(dec) -> bool:
         low = text.casefold()
         if not any(word in low for word in (
                 "lot", "qty", "quantity", "volume",
-                "risk", "vol")):
+                "risk", "vol", "lima", "quebec", "victor",
+                "demo", "connected")) and not any(
+                "\u2800" <= c <= "\u28ff" for c in text) \
+                and not re.search(
+                    r"[a-z][/|;:][a-z]", low):
             return False
+        # Sizing15c encoded/chunked/authority sizing and
+        # demo/connected dress in note text, judged exact.
+        if _sizing15_demo_text(text):
+            return True
+        for match in _SIZING15_ASSIGN_RE.finditer(
+                _sizing15_text(text)):
+            kind = _SIZING15_KINDS.get(
+                match.group(1).casefold(), "lot")
+            if _judge(kind, _Dec15(match.group(2))):
+                return True
         for match in _SIZING_ASSIGN_RE.finditer(text):
             name = match.group(1).casefold()
             kind = _SIZING_CLAIM_KINDS.get(
@@ -972,11 +1289,21 @@ def _sizing_claim_dissent(dec) -> bool:
         if budget[0] <= 0 or depth > 8:
             return budget[0] <= 0
         budget[0] -= 1
+        if type(value).__name__ == "mappingproxy":
+            return _walk(dict(value), depth + 1)
+        if type(value).__name__ == "ChainMap":
+            maps = vars(value).get("maps") or []
+            return any(_walk(dict(m), depth + 1)
+                       for m in list(maps)[:50])
         if isinstance(value, dict):
             for key, item in _snap(value).items():
                 kind = _SIZING_CLAIM_KINDS.get(
-                    _fold_key(key))
-                if kind is not None and _judge(
+                    _fold_key(key)) or _sizing15_kind(key)
+                if kind == "demo" and _sizing15_demo_bad(
+                        key, item):
+                    return True
+                if kind is not None and kind != "demo" \
+                        and _judge(
                         kind, item,
                         top_exact=top and key in (
                             "lots", "volume", "risk_pct")):
@@ -986,6 +1313,11 @@ def _sizing_claim_dissent(dec) -> bool:
             return False
         if isinstance(value, str):
             return _judge_text(str.__str__(value)[:4096])
+        if callable(value):
+            # Callback dissent (sizing15c): a callable
+            # beside a fill is an unreadable sizing claim,
+            # never invoked and never coherent by default.
+            return True
         rows = _stored_rows14(value)
         if rows is None and hasattr(value, "__next__"):
             rows = _rows(value)
@@ -1001,23 +1333,42 @@ def _sizing_claim_dissent(dec) -> bool:
         if hasattr(value, "__dict__") and not isinstance(
                 value, (int, float, bool, bytes)):
             stored = getattr(value, "__dict__", None)
-            if isinstance(stored, dict) and stored:
-                return _walk(stored, depth + 1)
-            # Descriptor-only sizing twin: read twice, a
-            # flip between reads is dissent (TOCTOU).
+            if isinstance(stored, dict) and stored \
+                    and _walk(stored, depth + 1):
+                return True
+            # Descriptor sizing twin (sizing15c: beside
+            # stored attrs too, authority dress included):
+            # read twice, a flip is dissent (TOCTOU).
             for klass in type(value).__mro__:
                 for name in vars(klass):
                     kind = _SIZING_CLAIM_KINDS.get(
-                        _fold_key(name))
-                    if kind is None:
+                        _fold_key(name)) \
+                        or _sizing15_kind(name)
+                    if kind is None and name not in (
+                            "meta", "note", "detail",
+                            "details", "data", "payload",
+                            "wrapper", "sizing", "flags"):
+                        continue
+                    if isinstance(
+                            vars(klass).get(name),
+                            (classmethod, staticmethod)):
                         continue
                     try:
                         first = getattr(value, name)
                         second = getattr(value, name)
                     except Exception:  # noqa: BLE001
                         return True
-                    if first != second or _judge(
-                            kind, first):
+                    if type(first) is not type(second) \
+                            or first != second:
+                        return True
+                    if kind == "demo":
+                        if _sizing15_demo_bad(name, first):
+                            return True
+                    elif kind is not None:
+                        if _judge(kind, first) or _walk(
+                                first, depth + 1):
+                            return True
+                    elif _walk(first, depth + 1):
                         return True
         return False
 
@@ -1035,10 +1386,16 @@ def _sanitize_sizing(value, depth=0):
                 lo, hi = _SIZING_RANGES[key]
                 out[key] = num if num is not None \
                     and lo <= num <= hi else None
-            elif _fold_key(key) in _SIZING_SYNONYM_FOLDS:
-                # Synonym sizing read (sizing14c): never
-                # recorded as fact beside the exact field.
+            elif _fold_key(key) in _SIZING_SYNONYM_FOLDS \
+                    or _sizing15_kind(key) in (
+                        "lot", "riskpct", "riskpercent",
+                        "account"):
+                # Synonym sizing read (sizing14c/15c):
+                # never recorded as fact beside the
+                # exact field.
                 out[key] = None
+            elif _sizing15_readings(key) & _SECRET15_LABELS:
+                out[key] = "<redacted>"
             elif isinstance(out[key], (dict, list)):
                 out[key] = _sanitize_sizing(
                     _snap(value).get(key), depth + 1)
@@ -2071,8 +2428,13 @@ def terminal_decision(decision: dict | None) -> dict | None:
             lo, hi = _SIZING_RANGES[key]
             out[key] = num if num is not None \
                 and lo <= num <= hi else None
-        elif _fold_key(key) in _SIZING_SYNONYM_FOLDS:
+        elif _fold_key(key) in _SIZING_SYNONYM_FOLDS \
+                or _sizing15_kind(key) in (
+                    "lot", "riskpct", "riskpercent",
+                    "account"):
             out[key] = None
+        elif _sizing15_readings(key) & _SECRET15_LABELS:
+            out[key] = "<redacted>"
     twins = _twin_keys(dec)
     if twins:
         # Ambiguous verdict/sizing identity (size9c): neither

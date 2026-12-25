@@ -427,6 +427,37 @@ def _unwrap_container(v, _depth=0, _keys=_CONTAINER_KEYS):
         if len(items) == 1:
             return _unwrap_container(items[0], _depth + 1, _keys)
         return v
+    if type(v).__name__ == "mappingproxy":
+        # mappingproxy dress (sizing15b): a tighter limit
+        # stored behind a read-only view dropped to the
+        # looser default.  Bounded stored entries only.
+        try:
+            entries = list(v.items())
+        except Exception:  # noqa: BLE001 - unreadable dress
+            return v
+        if len(entries) > 64:
+            return v
+        if len(entries) == 1:
+            return _unwrap_container(entries[0][1], _depth + 1,
+                                     _keys)
+        known = [value for key, value in entries
+                 if type(key) is str and key in _keys]
+        if len(known) == 1 or (known and _same_values(known)):
+            return _unwrap_container(known[0], _depth + 1, _keys)
+        return v
+    if callable(v) and not isinstance(v, type):
+        # Callback dress (sizing15b): a callable stating a
+        # tighter limit / a breach fact was dropped whole.
+        # Operator code under the callback mark, honoured
+        # only in the fail-closed direction by callers.
+        try:
+            with _callback_mark():
+                produced = v()
+        except Exception:  # noqa: BLE001 - unreadable dress
+            return v
+        if produced is v:
+            return v
+        return _unwrap_container(produced, _depth + 1, _keys)
     if isinstance(v, dict):
         entries = list(dict.items(v))
         if len(entries) == 1:
@@ -878,6 +909,47 @@ def _dressed_dd_breach(value, anchor: float,
         return value <= start * (1 - Decimal(str(limit)))
 
 
+def _config_candidates(v, _depth=0):
+    """Every value a config dress states (sizing15b):
+    ChainMap maps disagreeing on the limit, a mappingproxy
+    view and a callback each stated a tighter limit that
+    governed at the looser default.  All stated values are
+    judged; the tighter binds, a looser twin never does."""
+    if _depth > 4:
+        return [v]
+    if type(v).__name__ == "ChainMap":
+        try:
+            maps = object.__getattribute__(v, "maps")
+        except Exception:  # noqa: BLE001 - unreadable dress
+            return [v]
+        out = []
+        for m in list(maps)[:16]:
+            out.extend(_config_candidates(m, _depth + 1))
+        return out or [v]
+    if type(v).__name__ == "mappingproxy" or callable(v) \
+            or isinstance(v, dict):
+        unwrapped = _unwrap_container(v)
+        if unwrapped is not v:
+            return _config_candidates(unwrapped, _depth + 1)
+        if isinstance(v, dict) or \
+                type(v).__name__ == "mappingproxy":
+            try:
+                entries = list(dict.items(v)) \
+                    if isinstance(v, dict) else list(v.items())
+            except Exception:  # noqa: BLE001 - unreadable
+                return [v]
+            known = [val for key, val in entries
+                     if type(key) is str
+                     and key in _CONTAINER_KEYS]
+            if known:
+                out = []
+                for val in known[:16]:
+                    out.extend(
+                        _config_candidates(val, _depth + 1))
+                return out
+    return [v]
+
+
 def _config_num(v, default: float) -> float | None:
     """Config number, exact dress honoured only tighter
     (risk8a): Decimal / Fraction / numpy config silently
@@ -890,6 +962,11 @@ def _config_num(v, default: float) -> float | None:
     float/int config keeps its documented semantics;
     arbitrary objects still refuse (money reads keep
     refusing Decimal — see _plain_num)."""
+    candidates = _config_candidates(v)
+    if len(candidates) > 1 or candidates[0] is not v:
+        parsed = [_config_num(c, default) for c in candidates]
+        parsed = [p for p in parsed if p is not None]
+        return min(parsed) if parsed else None
     plain = _plain_num(v)
     if plain is not None:
         return plain
@@ -949,6 +1026,12 @@ def _config_count(v, default: int):
     Decimal(2) streak at 6; looser dress and dressed 0
     (disable) bind the calibrated default (risk7a pin).
     Non-integral / negative counts stay unreadable."""
+    candidates = _config_candidates(v)
+    if len(candidates) > 1 or candidates[0] is not v:
+        parsed = [_config_count(c, default)
+                  for c in candidates]
+        parsed = [p for p in parsed if p is not None]
+        return min(parsed) if parsed else None
     count = _count_value(v)
     if count is not None:
         return count
@@ -967,6 +1050,11 @@ def _config_count(v, default: int):
 
 
 def _config_bool(v):
+    candidates = _config_candidates(v)
+    if len(candidates) > 1 or candidates[0] is not v:
+        return True if any(
+            _config_bool(c) is True
+            for c in candidates) else None
     unwrapped = _unwrap_container(v)
     if unwrapped is not v:
         # Container dress honoured only fail-closed
@@ -1207,6 +1295,12 @@ _SECRET_PATTERNS = (
         r"password|passwd|credentials?|secret|cookie|"
         r"authorization)(\s*[:=]\s*|\s+(?:is|are)[:]?\s+).+"),
      r"\1\2<redacted>"),
+    # Bare pass/pwd assignment (sizing15b): "pass=<secret>"
+    # / "pass: correct horse ..." persisted verbatim —
+    # only the long forms were strong keys.  Honest
+    # pass_rate / pwd_index are shielded before the pass.
+    (re.compile(r"(?i)\b(pass|pwd)(\s*[:=]\s*).+"),
+     r"\1\2<redacted>"),
     (re.compile(
         r"-----BEGIN[^-]*PRIVATE KEY-----.*"),
      "<redacted>"),
@@ -1240,7 +1334,7 @@ _SECRET_PATTERNS = (
         r"(?i)([A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|"
         r"access[ _-]?key|auth[_-]?token|authorization|"
         r"client[_-]?secret|private[ _-]?key|pass[_-]?phrase|"
-        r"password|passwd|credentials?|secret|pwd|pin|otp)"
+        r"password|passwd|credentials?|secret|pwd|pass|pin|otp)"
         r"(?:[_-][A-Za-z0-9_-]*|\d+|s|key)?"
         r"|[A-Za-z0-9_-]*?(?:token|cookie)"
         r"(?:[_-]?(?:id|key|token|secret|value))?"
@@ -1256,7 +1350,7 @@ _SECRET_PATTERNS = (
     (re.compile(
         r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
         r"client[_-]?secret|private[ _-]?key|pass[_-]?phrase|"
-        r"password|secret)\s+[A-Za-z0-9_\-]{12,}"),
+        r"password|secret|pass|pwd)\s+[A-Za-z0-9_\-]{12,}"),
      r"\1 <redacted>"),
     (re.compile(r"(?i)\bbearer(?:\s+|\s*[:=]\s*)\S+"),
      "bearer <redacted>"),
@@ -1396,8 +1490,21 @@ def _clean_display(text, cap: int = 2000,
         _honest.append(m.group(0))
         return f"\x01{len(_honest) - 1}\x01"
 
-    out = re.sub(r"(?i)\b(?:fencing[_-]token|pin[_-]bar)\b",
-                 _shield, out)
+    # pass/pwd telemetry (sizing15b): pass_rate / pwd_index
+    # / pwd_changed_at are honest desk facts, never a
+    # credential — but the same label carrying a
+    # secret-shaped value is a credential claim.
+    out = re.sub(
+        r"(?i)(\b(?:pass|pwd)[_-](?:rate|index|count)"
+        r"\s*[:=]?\s*)"
+        r"(?=[A-Za-z0-9_\-]{8,}\b)(?=\S*[A-Za-z])"
+        r"(?=\S*\d)\S+",
+        r"\1<redacted>", out)
+    out = re.sub(
+        r"(?i)\b(?:fencing[_-]token|pin[_-]bar"
+        r"|pass[_-]rate|pwd[_-]index"
+        r"|pwd[_-]changed[_-]at)\b",
+        _shield, out)
 
     def _scrub(value):
         for pattern, replacement in _patterns:
@@ -1509,6 +1616,94 @@ def _clean_display(text, cap: int = 2000,
         return token
 
     out = " ".join(_token_clean(tok) for tok in out.split(" "))
+    # Chunked / NATO / label-dress secret spans (sizing15b):
+    # a base64 secret assignment split by _ . / : ; | or
+    # spaces, a NATO-spelled pass label, and
+    # "pass (chunked) <chunks>" all rode verbatim — the
+    # single-token decode never saw the joined shape.
+    _nato15 = {
+        "alfa": "a", "alpha": "a", "bravo": "b",
+        "charlie": "c", "delta": "d", "echo": "e",
+        "foxtrot": "f", "golf": "g", "hotel": "h",
+        "india": "i", "juliett": "j", "juliet": "j",
+        "kilo": "k", "lima": "l", "mike": "m",
+        "november": "n", "oscar": "o", "papa": "p",
+        "quebec": "q", "romeo": "r", "sierra": "s",
+        "tango": "t", "uniform": "u", "victor": "v",
+        "whiskey": "w", "whisky": "w", "xray": "x",
+        "yankee": "y", "zulu": "z"}
+    _nato_words = "|".join(sorted(_nato15))
+    out = re.sub(
+        r"(?i)\b(?:password|passwd|passphrase|passcode|"
+        r"pwd|pass|secret|credential|api[_-]?key|token)"
+        r"\s*\((?:chunked|nato|braille)\)\s*(?:is\s+)?"
+        r"[:=]?\s*(?:[A-Za-z0-9+/=]{2,}"
+        r"(?:[ _.\-/][A-Za-z0-9+/=]{2,})*"
+        r"|(?:" + _nato_words + r")"
+        r"(?:[ \-_]+(?:" + _nato_words + r"))*"
+        r"|[⠀-⣿]+)",
+        "<redacted>", out)
+    for _m in list(re.finditer(
+            r"(?i)\b((?:" + _nato_words + r")"
+            r"(?:[ \-_]+(?:" + _nato_words + r")){2,})"
+            r"\s*[:=]\s*\S+", out)):
+        _label = "".join(
+            _nato15[t] for t in re.split(
+                r"[^a-z]+", _m.group(1).lower()) if t)
+        if _label in ("pass", "pwd", "password", "secret",
+                      "token", "credential", "passphrase",
+                      "passcode"):
+            out = out.replace(_m.group(0), "<redacted>")
+
+    def _chunk_decoded(seq):
+        joined = "".join(
+            c for c in seq if c not in " \t\r\n-_/.:;|")
+        body = joined.rstrip("=")
+        for decoder, encoder, pad, pattern in (
+                (base64.b64decode, base64.b64encode, 4,
+                 r"[A-Za-z0-9+/]+"),
+                (base64.b32decode, base64.b32encode, 8,
+                 r"[A-Z2-7]+"),
+                (base64.b32hexdecode, base64.b32hexencode, 8,
+                 r"[0-9A-V]+")):
+            cand = body.upper() if pad == 8 else body
+            if len(cand) < 8 or not re.fullmatch(pattern, cand):
+                continue
+            try:
+                raw = decoder(cand + "=" * (-len(cand) % pad))
+            except Exception:  # noqa: BLE001,S112 - not encoded
+                continue
+            if encoder(raw).decode().rstrip("=") == cand:
+                try:
+                    return raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    pass
+        if len(joined) >= 12 and len(joined) % 2 == 0 \
+                and re.fullmatch(r"[0-9a-fA-F]+", joined):
+            try:
+                return bytes.fromhex(joined).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                pass
+        return None
+
+    _spans = []
+    for _m in re.finditer(
+            r"[A-Za-z0-9+/=]{2,}"
+            r"(?:[ _.\-/:;|][A-Za-z0-9+/=]{2,})+", out):
+        if len(_m.group(0)) > 320:
+            continue
+        _tokens = list(re.finditer(
+            r"[A-Za-z0-9+/=]{2,}", _m.group(0)))
+        if len(_tokens) > 16:
+            continue
+        for _i in range(len(_tokens)):
+            _start = _m.start() + _tokens[_i].start()
+            _decoded = _chunk_decoded(out[_start:_m.end()])
+            if _decoded and _scrub(_decoded) != _decoded:
+                _spans.append((_start, _m.end()))
+                break
+    for _start, _end in sorted(_spans, reverse=True):
+        out = out[:_start] + "<redacted>" + out[_end:]
     for i, word in enumerate(_honest):
         out = out.replace(f"\x01{i}\x01", word)
     return out[:cap]
@@ -1635,7 +1830,11 @@ def _key_text_variants(
             # NATO / morse dress (risk14a): "hotel alpha
             # lima tango echo delta" and its morse spelling
             # named a critical key and loaded open.
-            _words = text.lower().split()
+            # Separators _ . / : ; |, the whisky spelling
+            # and the concatenated form are the same dress
+            # (sizing15b).
+            _words = [w for w in re.split(
+                r"[^a-z]+", text.lower()) if w]
             _nato = {
                 "alfa": "a", "alpha": "a", "bravo": "b",
                 "charlie": "c", "delta": "d", "echo": "e",
@@ -1645,14 +1844,50 @@ def _key_text_variants(
                 "november": "n", "oscar": "o", "papa": "p",
                 "quebec": "q", "romeo": "r", "sierra": "s",
                 "tango": "t", "uniform": "u", "victor": "v",
-                "whiskey": "w", "xray": "x", "yankee": "y",
-                "zulu": "z"}
+                "whiskey": "w", "whisky": "w", "xray": "x",
+                "yankee": "y", "zulu": "z"}
             if len(_words) >= 3 and all(
                     w in _nato for w in _words):
                 candidates.append(
                     "".join(_nato[w] for w in _words))
+            _low = text.strip().lower()
+            if len(_low) >= 9 and _low.isalpha() and any(
+                    _low.startswith(w) for w in _nato):
+                _states = {0: ""}
+                for _pos in range(len(_low)):
+                    _letters = _states.get(_pos)
+                    if _letters is None:
+                        continue
+                    for _word, _letter in _nato.items():
+                        if _low.startswith(_word, _pos):
+                            _states[_pos + len(_word)] = \
+                                _letters + _letter
+                _joined_nato = _states.get(len(_low))
+                if _joined_nato and len(_joined_nato) >= 3:
+                    candidates.append(_joined_nato)
+            # Braille dress as a VALUE (sizing15b): the
+            # braille phrase "trading stopped" tokenised
+            # to nothing and loaded open.
+            if any("⠀" <= c <= "⣿" for c in text):
+                _braille = {
+                    chr(0x2800 + v): c for c, v in zip(
+                        "abcdefghijklmnopqrstuvwxyz",
+                        [1, 3, 9, 25, 17, 11, 27, 19, 10,
+                         26, 5, 7, 13, 29, 21, 15, 31, 23,
+                         14, 30, 37, 39, 58, 45, 61, 53])}
+                candidates.append("".join(
+                    _braille.get(c, c) for c in text))
+            # Chunked encoded dress (sizing15b): separators
+            # _ . / : ; | inside a base64/base32/hex key
+            # stopped every decode; the joined form is one
+            # more candidate the bounded BFS decodes.
+            _chunk_joined = re.sub(
+                r"[\s\-_\/.:;|]+", "", text)
+            if _chunk_joined and _chunk_joined != text:
+                candidates.append(_chunk_joined)
+            _morse_words = text.split()
             if re.fullmatch(r"[.\- ]+", text.strip()) \
-                    and len(_words) >= 3:
+                    and len(_morse_words) >= 3:
                 _morse = {
                     ".-": "a", "-...": "b", "-.-.": "c",
                     "-..": "d", ".": "e", "..-.": "f",
@@ -1663,9 +1898,10 @@ def _key_text_variants(
                     "...": "s", "-": "t", "..-": "u",
                     "...-": "v", ".--": "w", "-..-": "x",
                     "-.--": "y", "--..": "z"}
-                if all(w in _morse for w in _words):
+                if all(w in _morse for w in _morse_words):
                     candidates.append(
-                        "".join(_morse[w] for w in _words))
+                        "".join(_morse[w]
+                                for w in _morse_words))
             # Quoted-printable dress (risk11a): "=68alted".
             qp = re.sub(
                 r"=([0-9a-fA-F]{2})",
@@ -1926,19 +2162,33 @@ def _value_claims_on(v):
         # demo=base64("true") read unknown and halted an
         # honest guard; paused=base64("false") likewise.
         # Every decode variant is judged, same vocabulary.
+        # The exact spelling governs first and conflicting
+        # variants are unreadable (sizing15b): "no" reversed
+        # is "on", so set-order variant judging read the
+        # same claim on or off by hash seed.
+        _on = {_norm_vocab(w) for w in (
+            "true", "yes", "on", "active", "halted",
+            "1", "enabled", "engaged", "tripped",
+            "suspended", "locked", "live", "real",
+            "production")}
+        _off = {_norm_vocab(w) for w in (
+            "false", "no", "off", "0", "", "disabled",
+            "inactive", "cleared", "released", "demo",
+            "paper")}
+        exact = _norm_vocab(v)
+        if exact in _on:
+            return True
+        if exact in _off:
+            return False
+        claims = set()
         for text in _key_text_variants(v):
             norm = _norm_vocab(text)
-            if norm in {_norm_vocab(w) for w in (
-                    "true", "yes", "on", "active", "halted",
-                    "1", "enabled", "engaged", "tripped",
-                    "suspended", "locked", "live", "real",
-                    "production")}:
-                return True
-            if norm in {_norm_vocab(w) for w in (
-                    "false", "no", "off", "0", "", "disabled",
-                    "inactive", "cleared", "released", "demo",
-                    "paper")}:
-                return False
+            if norm in _on:
+                claims.add(True)
+            if norm in _off:
+                claims.add(False)
+        if len(claims) == 1:
+            return claims.pop()
     return None
 
 
@@ -1950,15 +2200,50 @@ def _key_contradiction(key, value,
     if not isinstance(key, str):
         return False
     claims = _value_claims_on(value)
+    _authority = {_norm_vocab(w) for w in (
+        "official", "verified", "genuine", "actual",
+        "authoritative", "certified", "canonical",
+        "trusted", "authentic", "definitive")}
+    _healthy = tuple(frozenset(
+        _stem_token(_norm_vocab(tok)) for tok in phrase.split())
+        for phrase in ("connected", "healthy", "ok"))
     for text in _key_text_variants(key):
         tokens = {_stem_token(tok)
                   for tok in _key_tokens(text)}
+        # Forged authority (sizing15b): official_demo /
+        # genuine_connected beside the exact claim minted
+        # the demo/connected fact, and verified_paused /
+        # genuine_live hid behind the authority token the
+        # filler vocabulary never named.  Authority over a
+        # guard stem is itself the contradiction; honest
+        # neighbours (official_volume, verified_session)
+        # name no guard stem and stay open.
+        if tokens & _authority:
+            rest = tokens - _authority
+            if _phrase_matches(rest, _halt) \
+                    or _phrase_matches(rest, _live) \
+                    or _phrase_matches(rest, _demo) \
+                    or _phrase_matches(rest, _healthy) \
+                    or rest & {_norm_vocab(w) for w in (
+                        "halted", "paused", "demo", "live",
+                        "connected", "healthy", "ok",
+                        "offline", "disconnected")}:
+                return True
+            tokens = rest
         if _phrase_matches(tokens, _halt):
             return claims is not False
         if _phrase_matches(tokens, _live):
             return claims is not False
         if _phrase_matches(tokens, _demo):
             return claims is not True
+        # Connected/healthy/ok facts (sizing15b):
+        # {"connected": false} beside halted=false loaded
+        # open — a disconnected/unhealthy account is not
+        # an open demo guard.
+        if _phrase_matches(tokens, _healthy):
+            return claims is not True
+        if tokens == {_norm_vocab("disconnected")}:
+            return claims is not False
         # Mode-value facts (risk11a): {"mode": "live"} /
         # {"environment": "production"} beside halted=false
         # claimed live trading on a demo-only guard; the
@@ -2060,6 +2345,17 @@ def _phrase_dissent(
         if any(h in norm for h in _honest):
             continue
         if any(f" {d} " in f" {norm} " for d in _dissent):
+            return True
+        # Spaceless phrase dress (sizing15b): the NATO
+        # spelling of "trading stopped" decodes to one
+        # word; judged compact against compact phrases,
+        # honest compact text still needs a whole phrase.
+        _compact = norm.replace(" ", "")
+        if any(h.replace(" ", "") in _compact
+               for h in _honest):
+            continue
+        if any(d.replace(" ", "") == _compact
+               for d in _dissent):
             return True
         # Numeric drawdown claim (risk14a): "account down
         # 20%" / "equity down 20 percent" / "down twenty
@@ -2548,6 +2844,59 @@ def _honour_tighter_attrs(obj, cfg, stored=None) -> None:
                 setattr(cfg, name, parsed)
         elif _config_bool(value) is True:
             cfg.require_stops = True
+    # Descriptor twin dress (sizing15b): a property named
+    # official_max_positions / chunked / NATO / braille
+    # stating a tighter limit was never read — only the
+    # exact descriptor name was honoured.  Twin descriptors
+    # bind tighter only, read once under the callback mark.
+    _exact_names = {name for name, _, _ in fields}
+    _seen_attrs = set()
+    for klass in type(obj).__mro__:
+        if klass in (object, RiskConfig):
+            continue
+        for attr_name, attr in list(
+                vars(klass).items())[:128]:
+            if attr_name in _exact_names \
+                    or attr_name in _seen_attrs \
+                    or attr_name.startswith("__"):
+                continue
+            _seen_attrs.add(attr_name)
+            norms = _key_norm_variants(attr_name)
+            tokens = set()
+            for text in _key_text_variants(attr_name):
+                tokens |= {_stem_token(tok)
+                           for tok in _key_tokens(text)}
+            for name, default, kind, aliases in _CONFIG_FIELDS:
+                field_norm = _norm_vocab(name)
+                alias_sets = [
+                    {_stem_token(_norm_vocab(t)) for t in alias}
+                    for alias in aliases]
+                if not (any(field_norm in n for n in norms)
+                        or any(alias <= tokens
+                               for alias in alias_sets)):
+                    continue
+                try:
+                    with _callback_mark():
+                        value = attr.__get__(obj, type(obj)) \
+                            if hasattr(attr, "__get__") \
+                            else attr
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if callable(value):
+                    continue
+                current = getattr(cfg, name)
+                if kind == "num":
+                    parsed = _config_num(value, default)
+                    if parsed is not None \
+                            and 0 < parsed < current:
+                        setattr(cfg, name, parsed)
+                elif kind == "count":
+                    parsed = _config_count(value, default)
+                    if parsed is not None \
+                            and 0 < parsed < current:
+                        setattr(cfg, name, parsed)
+                elif _config_bool(value) is True:
+                    cfg.require_stops = True
 
 
 _CONFIG_FIELDS = (

@@ -51,6 +51,7 @@ import math
 import re
 import sys
 import unicodedata
+from collections import ChainMap, deque
 from datetime import date, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
@@ -126,6 +127,22 @@ _SECRET_RE = re.compile(
     r"\d{3,}"
     r"|\b(?:otp|cvv|pin)\d{3,}"
     r"|\biban\s*[:=]?\s*[A-Za-z]{2}\d{2}[A-Za-z0-9]{4,}"
+    # Bare pass/pwd dress (size15a): pass=<secret> served
+    # whole in the skip log.  Honest pass_rate / pwd_index /
+    # pass rate 95 telemetry survives; a secret-shaped value
+    # under the telemetry label, or an encoded-label tail
+    # (pass (chunked) ...), does not.
+    r"|\b(?:pass|pwd)\s*(?:is|=|:)\s*"
+    r"(?!<redacted>|\[redacted\]|redacted\b)\S+"
+    r"|\b(?:pass|pwd)\s+"
+    r"(?=[A-Za-z0-9_-]{8,}\b)(?=\S*\d)\S+"
+    r"|\b(?:pass|pwd)[ _](?:rate|index|count)\s+"
+    r"(?=[A-Za-z0-9_-]{8,}\b)(?=\S*\d)\S+"
+    r"|\b(?:password|passwd|passphrase|passcode|pwd|pass|"
+    r"secret|credential|api[_-]?key|token)\s*"
+    r"\((?:chunked|nato|braille)\)\s*(?:is\s+)?[:=]?\s*"
+    r"(?:[A-Za-z0-9+/=]{2,}(?:[ _.\-/][A-Za-z0-9+/=]{2,})*"
+    r"|[\u2800-\u28ff]+|\S+)"
     r"|-----BEGIN[^-]*PRIVATE KEY-----[\s\S]*)")
 
 
@@ -180,6 +197,124 @@ def _fold_text(text: str) -> str:
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
 
 
+# Round15 dress (size15a), mirroring sizing: NATO
+# alfa/whisky, braille cells and chunked encoded readings
+# respelled skip/FIXED_LOTS/pass past every fold here.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q", "romeo": "r",
+    "sierra": "s", "tango": "t", "uniform": "u",
+    "victor": "v", "whiskey": "w", "whisky": "w",
+    "xray": "x", "yankee": "y", "zulu": "z"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠀",
+    "abcdefghijklmnopqrstuvwxyz "))
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_NATO_SEQ15 = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO15, key=len,
+                                     reverse=True))
+    + r")(?:[^A-Za-z]+(?:"
+    + "|".join(sorted(_NATO15, key=len, reverse=True))
+    + r")){2,}\b")
+_CHUNK_SEQ15 = re.compile(
+    r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/:;|][A-Za-z0-9+/=]{2,})+")
+_TELEMETRY15 = ("pass_rate", "pwd_index", "pass_count",
+                "pwd_count", "pwd_changed_at")
+
+
+def _secret_shaped15(val) -> bool:
+    return isinstance(val, str) and bool(re.fullmatch(
+        r"[A-Za-z0-9_-]{8,128}", str.__str__(val))) and any(
+        c.isdigit() for c in str.__str__(val)) and any(
+        c.isalpha() for c in str.__str__(val))
+
+
+def _dress15_texts(text: str) -> list:
+    out = []
+    if any(c in _BRAILLE15 for c in text):
+        out.append("".join(_BRAILLE15.get(c, c) for c in text))
+    for match in _NATO_SEQ15.finditer(text):
+        tokens = [t for t in re.split(
+            r"[^A-Za-z]+", match.group(0)) if t]
+        reading = "".join(
+            _NATO15[t.casefold()] for t in tokens)
+        out.append(text[:match.start()] + reading
+                   + text[match.end():])
+        out.append(reading)
+    low = text.strip().casefold()
+    if len(low) >= 9 and low.isalpha():
+        states = {0: ""}
+        for pos in range(len(low)):
+            letters = states.get(pos)
+            if letters is None:
+                continue
+            for name, letter in _NATO15.items():
+                if low.startswith(name, pos):
+                    states[pos + len(name)] = letters + letter
+        joined = states.get(len(low))
+        if joined and len(joined) >= 3:
+            out.append(joined)
+    for match in _CHUNK_SEQ15.finditer(text):
+        tokens = list(re.finditer(
+            r"[A-Za-z0-9+/=]{2,}", match.group(0)))
+        for i in range(len(tokens)):
+            start = match.start() + tokens[i].start()
+            seq = text[start:match.end()]
+            joined = "".join(
+                c for c in seq if c not in " _.-/:;|")
+            if not 4 <= len(joined) <= 512:
+                continue
+            body = joined.rstrip("=")
+            dec = None
+            for decoder, encoder, pad, pattern in (
+                    (base64.b64decode, base64.b64encode, 4,
+                     r"[A-Za-z0-9+/]+"),
+                    (base64.b32decode, base64.b32encode, 8,
+                     r"[A-Z2-7]+"),
+                    (base64.b32hexdecode,
+                     base64.b32hexencode, 8, r"[0-9A-V]+")):
+                cand = body.upper() if pad == 8 else body
+                if len(cand) < 4 or not re.fullmatch(
+                        pattern, cand):
+                    continue
+                try:
+                    raw = decoder(
+                        cand + "=" * (-len(cand) % pad))
+                    text_dec = raw.decode("ascii")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if encoder(raw).decode().rstrip("=") == cand \
+                        and text_dec.isprintable() \
+                        and re.fullmatch(
+                            r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*",
+                            text_dec):
+                    dec = text_dec
+                    break
+            if dec is None and len(joined) % 2 == 0 \
+                    and re.fullmatch(r"[0-9a-fA-F]+", joined):
+                try:
+                    text_dec = bytes.fromhex(
+                        joined).decode("ascii")
+                except (ValueError, UnicodeDecodeError):
+                    text_dec = ""
+                if text_dec.isprintable() and re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*",
+                        text_dec):
+                    dec = text_dec
+            if dec:
+                out.append(text[:start] + dec
+                           + text[match.end():])
+                out.append(dec)
+                break
+    return out
+
+
 def _decoded_texts(text: str) -> list:
     """Bounded encoded respellings (size13a): rot13/base64/
     base32/hex/%/HTML dress of a phrase or secret."""
@@ -190,6 +325,7 @@ def _decoded_texts(text: str) -> list:
         for cand in frontier:
             decs = [unquote(cand), html.unescape(cand),
                     codecs.decode(cand, "rot_13")]
+            decs.extend(_dress15_texts(cand))
             # UTF-7 shifted segments (size14a).
             if "+" in cand and cand.isascii() and re.search(
                     r"\+[A-Za-z0-9+/]{2,}-", cand):
@@ -296,7 +432,13 @@ def _money_text(v: float) -> str:
     $15.004 as $15.00 beside the halt flag."""
     if v == 0:
         return "$0.00"
-    if abs(v) < 10000 and abs(v * 100 - round(v * 100)) > 1e-12:
+    if abs(v) < 10000 and (
+            abs(v * 100 - round(v * 100)) > 1e-12
+            or Decimal(repr(v)) != Decimal(repr(v)).quantize(
+                Decimal("0.01"))):
+        # Repr-exact hair (size15a): $15.000000000000002
+        # rendered $15.00 beside its own exceeds flag, and
+        # describe judged the rounded claim incoherent.
         # Hair past a cent (size14a): $15.000000000001
         # rendered $15.00 beside its own exceeds flag, and
         # describe then judged the warning's rounded claim
@@ -317,7 +459,12 @@ def _pct_text(frac: float) -> str:
     for bound in (10.0, 15.0, 50.0, 100.0):
         if pct != bound and (pct - bound) * (round(pct) - bound) <= 0 \
                 and abs(pct - bound) < 0.5:
-            return f"{pct:.13f}".rstrip("0").rstrip(".") + "%"
+            # Repr deciding digit (size15a): a 1e-18 hair
+            # past 15% formatted to "15%" at 13 decimals.
+            text = repr(pct)
+            if "e" in text or "E" in text:
+                text = f"{pct:.17f}".rstrip("0").rstrip(".")
+            return text + "%"
     if pct != 0 and abs(pct) < 0.5:
         return f"{pct:.3f}".rstrip("0").rstrip(".") + "%"
     return f"{pct:.0f}%"
@@ -466,6 +613,13 @@ def _canon_mode(mode) -> str | None:
             break
     text = _fold_text(unicodedata.normalize(
         "NFKC", _decode_mode(text)))
+    # Forged authority mode (size15a): official_FIXED_LOTS /
+    # verified fixed lots bypassed the one-trade guard as an
+    # unknown mode.
+    _tokens = [t for t in re.split(r"[^A-Za-z]+", text) if t]
+    if len(_tokens) > 1 and _tokens[0].casefold() \
+            in _AUTHORITY15:
+        text = " ".join(_tokens[1:])
     kept = []
     for ch in text:
         if unicodedata.category(ch) in ("Cf", "Mn", "Me"):
@@ -732,7 +886,8 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
 _DESCRIBE_HONEST = ("pin_bar", "token_count", "sweep_index",
                     "planned_targets", "fencing_token")
 _DESCRIBE_SECRET = (
-    "token", "session_id", "password", "passwd", "api_key",
+    "token", "session_id", "password", "passwd", "pass",
+    "pwd", "api_key",
     "apikey", "secret", "pin", "otp", "cookie",
     "authorization", "credential", "credentials",
     "private_key", "seed_phrase", "recovery_phrase",
@@ -746,11 +901,20 @@ _DESCRIBE_NEGATIVE = re.compile(
     r"not tradable|do not trade|don'?t trade|"
     r"skip(?:ped)? (?:this|the) trade|declin\w+|"
     r"reject\w+|real account|live account|"
-    r"not (?:a )?demo|"
+    r"not (?:a )?demo|disconnected|not connected|not ok|"
+    r"unhealthy|not healthy|offline|connection lost|"
     r"(?:decision|verdict|status|outcome|state)\s*"
     r"(?:is|=|:)?\s*(?:skip|declin\w+|reject\w+|disabled|"
     r"closed))\b|^\s*(?:skip|declined|rejected|disabled)"
     r"\s*$")
+_DESCRIBE_NEGATIVE_SQUASHED = re.compile(
+    r"insufficientmargin|margininsufficient|"
+    r"insufficientfunds|notconnected|notok|disconnected|"
+    r"unhealthy|nothealthy|notdemo|realaccount|"
+    r"liveaccount|marketclosed|tradingdisabled|"
+    r"donottrade|nottradable|margincall|"
+    r"decision(skip|declin|reject)|"
+    r"verdict(skip|declin|reject)")
 _DESCRIBE_POSITIVE = re.compile(
     r"\b(accept(?:ed|ing)? (?:the|this|0\.01)|"
     r"trade placed|position opened|fill confirmed|"
@@ -796,6 +960,48 @@ def _describe_stored(obj):
                             obj, k)
                     except Exception:  # noqa: BLE001,S112
                         continue
+    return items
+
+
+def _descriptor_items15(obj, exclude=()):
+    """Descriptor claims (size15a), mirroring sizing: a
+    property decision="skip" beside the exact accept was
+    dropped whole.  Read twice; flip/raise is unreadable."""
+    items = {}
+    seen = set()
+    for cls in type(obj).__mro__:
+        if cls in (object, dict, list, tuple, set, frozenset,
+                   str, bytes, bytearray, bool, int, float,
+                   Decimal, Fraction, deque, ChainMap):
+            continue
+        for name, attr in vars(cls).items():
+            if name in seen or name in exclude \
+                    or name.startswith("_") \
+                    or not isinstance(name, str) \
+                    or len(name) > 128:
+                continue
+            seen.add(name)
+            if isinstance(attr, (classmethod, staticmethod)) \
+                    or type(attr).__name__ == "function" \
+                    or not hasattr(attr, "__get__") or (
+                    callable(attr)
+                    and not isinstance(attr, property)
+                    and "__get__" not in vars(type(attr))):
+                continue
+            try:
+                first = getattr(obj, name)
+                second = getattr(obj, name)
+            except Exception:  # noqa: BLE001 - unreadable
+                return None
+            if type(first) is not type(second) or (
+                    isinstance(first, (str, bytes, bool, int,
+                                       float, Decimal,
+                                       Fraction, type(None)))
+                    and first != second):
+                return None
+            items[name] = first
+            if len(items) > 128:
+                return None
     return items
 
 
@@ -857,9 +1063,31 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     def _key_variants(text):
         # Encoded twin/secret keys (size13a): rot13/base64/
         # base32/hex spellings of lots/password rendered
-        # accept beside the exact decision.
-        return {_key_canon(cand)
-                for cand in _decoded_texts(text)}
+        # accept beside the exact decision.  Forged
+        # authority (size15a): official_lots / verified_pwd
+        # strips to the stem claim.
+        out = set()
+        for cand in _decoded_texts(text):
+            out.add(_key_canon(cand))
+            tokens = [t for t in re.split(
+                r"[^A-Za-z0-9]+",
+                re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", cand))
+                if t]
+            if len(tokens) > 1 and tokens[0].casefold() \
+                    in _AUTHORITY15:
+                out.add(_key_canon("".join(tokens[1:])))
+            if len(tokens) > 1 and tokens[-1].casefold() \
+                    in _AUTHORITY15:
+                out.add(_key_canon("".join(tokens[:-1])))
+            low = cand.casefold()
+            for word in _AUTHORITY15:
+                if low.startswith(word) \
+                        and len(low) > len(word) + 1:
+                    out.add(_key_canon(cand[len(word):]))
+                if low.endswith(word) \
+                        and len(low) > len(word) + 1:
+                    out.add(_key_canon(cand[:-len(word)]))
+        return out
     _canon_known = {_key_canon(k): k for k in _known}
     _canon_known.update(
         {_key_canon(k + "s"): k for k in _known})
@@ -948,6 +1176,7 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
         "exceeds_halt_allowance":
             _get("exceeds_halt_allowance"),
         "is_demo": True, "account_type": "demo",
+        "connected": True, "healthy": True, "ok": True,
         "max_trades": 1, "no_layering": True,
         "no_scaling_in": True, "margin_shield": True,
     }
@@ -964,6 +1193,9 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
              ("exceeds_halt_allowance", "exceeds_halt",
               "halt_exceeded")),
             ("is_demo", ("is_demo", "demo")),
+            ("connected", ("connected", "is_connected")),
+            ("healthy", ("healthy", "is_healthy")),
+            ("ok", ("ok", "is_ok", "status_ok")),
             ("account_type", ("account_type",)),
             ("max_trades", ("max_trades",)),
             ("no_layering", ("no_layering",)),
@@ -990,7 +1222,12 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
                 exact, str) and _canon_mode(raw) \
                 == _canon_mode(exact)
         if isinstance(exact, bool):
-            return type(raw) is bool and raw == exact
+            if type(raw) is bool:
+                return raw == exact
+            return exact is True and isinstance(raw, str) \
+                and _key_canon(str.__str__(raw)) in (
+                    "demo", "connected", "healthy", "ok",
+                    "onllne", "yes", "true", "actlve")
         if exact is None:
             return raw is None
         _a, _b = _exact(exact), _exact(raw)
@@ -1011,10 +1248,26 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             if secret and _SECRET_RE.search(
                     _fold_text(cand)):
                 return True
+            # Chunk separators (size15a): decision.skip /
+            # dis;connected respelled the phrase; only
+            # between letters, never inside 0.01.  The
+            # squashed reading judges dis_con_nected.
+            _lower = _fold_text(cand).lower()
             flat = re.sub(
                 r"[\"\'`]", " ",
                 re.sub(r"[_\-]+", " ",
-                       _fold_text(cand).lower()))
+                       re.sub(
+                           r"(?<=[a-z])[_\-./:;|]+(?=[a-z])",
+                           " ", _lower)))
+            squashed = re.sub(
+                r"\s+", "",
+                re.sub(r"(?<=[a-z])[_\-./:;|]+(?=[a-z])",
+                       "", _lower))
+            if _verdict0 == "accept" and (
+                    _DESCRIBE_NEGATIVE.search(squashed)
+                    or _DESCRIBE_NEGATIVE_SQUASHED.search(
+                        squashed)):
+                return True
             if _verdict0 == "accept" \
                     and _DESCRIBE_NEGATIVE.search(flat):
                 return True
@@ -1108,6 +1361,10 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             if _canons & _honest_canons or any(
                     c.startswith("session") for c in _canons):
                 continue
+            if _key_canon(_k) in {
+                    _key_canon(n) for n in _TELEMETRY15} \
+                    and _secret_shaped15(_raw):
+                return False
             _field = next((_claim_names[c] for c in _canons
                            if c in _claim_names), None)
             if _field is not None and not top:
@@ -1119,7 +1376,9 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
                     return False
                 continue
             if callable(_raw):
-                continue
+                # Callback extra (size15a): unreadable
+                # without running it; refuses whole.
+                return False
             if not _walk_value(
                     _raw, depth + 1,
                     secret=_k not in ("log", "warnings")):
@@ -1170,6 +1429,26 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
                 return False
             return _walk_container(raw, depth, lambda: list(
                 zip(type(raw)._fields, tuple.__iter__(raw))))
+        if isinstance(raw, deque):
+            if _container_lies(raw, deque):
+                return False
+            _els = list(deque.__iter__(raw))
+            if len(_els) > 512:
+                return False
+            return _walk_container(
+                raw, depth, lambda: [(None, v) for v in _els])
+        if type(raw).__name__ == "mappingproxy":
+            _pairs = list(raw.items())
+            if len(_pairs) > 512:
+                return False
+            return _walk_container(
+                raw, depth, lambda: _pairs)
+        if isinstance(raw, ChainMap):
+            _maps = vars(raw).get("maps") or []
+            if len(_maps) > 50:
+                return False
+            return _walk_container(
+                raw, depth, lambda: [(None, m) for m in _maps])
         if isinstance(raw, dict):
             if dict.__len__(raw) > 512 or _container_lies(
                     raw, dict):
@@ -1199,6 +1478,11 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
         _nested = _describe_stored(raw)
         if _nested is None:
             return False
+        _desc = _descriptor_items15(raw)
+        if _desc is None:
+            return False
+        for _name, _val in _desc.items():
+            _nested.setdefault(_name, _val)
         if not _nested:
             return True
         return _walk_container(
@@ -1231,6 +1515,10 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             for k in dict.keys(_decision_attrs)
             if isinstance(k, str)
             and len(str.__str__(k)) <= 128]
+    _top_desc = _descriptor_items15(decision, _known)
+    if _top_desc is None:
+        return "Risk: min lot n/a"
+    _top_pairs += list(_top_desc.items())
     if not _walk_items(_top_pairs, 0, True):
         return "Risk: min lot n/a"
     verdict = _get("decision")

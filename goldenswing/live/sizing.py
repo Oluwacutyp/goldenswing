@@ -97,7 +97,7 @@ import time
 import types
 import unicodedata
 import urllib.parse
-from collections import deque
+from collections import ChainMap, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -225,6 +225,14 @@ _TWIN_SYNONYMS = {
                    "trade_status", "symbol_status",
                    "market_status"),
     "is_demo": ("demo", "demo_account"),
+    # Demo/connected/healthy/ok synonyms (size15a): a
+    # connected=False / healthy=False / ok=False extra beside
+    # an ok size is the disconnected broker read in other
+    # words; forged authority (official_connected) strips to
+    # the same claim in _canon_variants.
+    "connected": ("is_connected", "connection_ok"),
+    "healthy": ("is_healthy", "health_ok"),
+    "ok": ("is_ok", "status_ok"),
     "account_type": ("trade_type", "account_mode",
                      "account_kind"),
     "verdict": ("decision", "status", "outcome", "verdicts",
@@ -242,7 +250,7 @@ _PAIRWISE_TWINS = frozenset(
      "currency_margin", "currency_base", "account_currency",
      "point", "digits", "spread", "swap_long", "swap_short",
      "spread_float", "trade_allowed", "trade_mode", "is_demo",
-     "account_type"})
+     "account_type", "connected", "healthy", "ok"})
 _TWIN_CANON_CACHE: dict = {}
 # Frozen copy captured in default arguments (size12a): a spec
 # getter clearing _TWIN_SYNONYMS / the canon cache / rebinding
@@ -324,11 +332,25 @@ def _stored_items(obj):
 _HONEST_EXTRA_NAMES = ("pin_bar", "token_count", "sweep_index",
                        "planned_targets", "fencing_token")
 _SECRET_EXTRA_NAMES = (
-    "token", "session_id", "password", "passwd", "api_key",
+    "token", "session_id", "password", "passwd", "pass",
+    "pwd", "api_key",
     "apikey", "secret", "pin", "otp", "cookie",
     "authorization", "credential", "credentials",
     "private_key", "seed_phrase", "recovery_phrase",
     "passcode", "cvv", "iban", "auth_code", "mnemonic")
+# Honest pass/pwd telemetry (size15a): pass_rate / pwd_index /
+# pass_count carry a rate/index/count, never a credential —
+# unless the value itself is secret-shaped, when the label
+# is credential dress.
+_TELEMETRY_NAMES = ("pass_rate", "pwd_index", "pass_count",
+                    "pwd_count", "pwd_changed_at")
+
+
+def _secret_shaped_value(val) -> bool:
+    return isinstance(val, str) and bool(re.fullmatch(
+        r"[A-Za-z0-9_-]{8,128}", str.__str__(val))) and any(
+        c.isdigit() for c in str.__str__(val)) and any(
+        c.isalpha() for c in str.__str__(val))
 # Plain-English sizing dissent (size12a): a note/message/
 # detail claim beside an ok size another reader refuses on.
 _PHRASE_NEGATIVE = re.compile(
@@ -341,10 +363,21 @@ _PHRASE_NEGATIVE = re.compile(
     r"don'?t trade|skip(?:ped)? (?:this|the) trade|"
     r"declin\w+|reject\w+|real account|live account|"
     r"not (?:a )?demo|volume limit exceeded|"
+    r"disconnected|not connected|not ok|unhealthy|"
+    r"not healthy|offline|connection lost|"
     r"(?:decision|verdict|status|outcome|state)\s*"
     r"(?:is|=|:)?\s*(?:skip|declin\w+|reject\w+|disabled|"
     r"closed))\b|^\s*(?:skip|declined|rejected|disabled)"
     r"\s*$")
+_PHRASE_NEGATIVE_SQUASHED = re.compile(
+    r"insufficientmargin|margininsufficient|"
+    r"insufficientfunds|notconnected|notok|disconnected|"
+    r"unhealthy|nothealthy|notdemo|realaccount|"
+    r"liveaccount|marketclosed|tradingdisabled|"
+    r"tradedisabled|donottrade|nottradable|marginall|"
+    r"margincall|decision(skip|declin|reject)|"
+    r"verdict(skip|declin|reject)|"
+    r"status(skip|declin|reject|disabled|closed)")
 # Plain numeric claims: phrase -> candidate value fields.
 _PHRASE_NUMERIC = (
     (("volume_max", "max_volume"),
@@ -383,12 +416,22 @@ _SECRET_PHRASE = re.compile(
     r"|(?:AKIA|ASIA)[A-Z0-9]{16}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
     r"\.[A-Za-z0-9_-]{4,})\b"
-    r"|\b(password|passwd|pwd|passcode|api[ _-]?key|secret|"
+    r"|\b(password|passwd|passcode|api[ _-]?key|secret|"
     r"cookie|credentials?|private[ _-]?key|seed phrase|"
     r"recovery phrase|mnemonic|"
     r"(?<!fencing[ _])token(?![ _]count))\b\s*"
     r"(?:is|=|:)?\s*"
-    r"(?!<redacted>|\[redacted\]|redacted\b)\S{4,}")
+    r"(?!<redacted>|\[redacted\]|redacted\b)\S{4,}"
+    # Bare pass/pwd dress (size15a): pass=<secret> rode
+    # beside an ok size; honest pass rate / pwd index
+    # telemetry (numeric value) survives, a secret-shaped
+    # value under the telemetry label does not.
+    r"|\b(?:pass|pwd)\s*(?:is|=|:)\s*"
+    r"(?!<redacted>|\[redacted\]|redacted\b)\S{4,}"
+    r"|\b(?:pass|pwd)\s+"
+    r"(?=[A-Za-z0-9_-]{8,}\b)(?=\S*\d)\S+"
+    r"|\b(?:pass|pwd) (?:rate|index|count)\s+"
+    r"(?=[A-Za-z0-9_-]{8,}\b)(?=\S*\d)\S+")
 
 
 def _phrase_flat(text: str) -> str:
@@ -402,7 +445,13 @@ def _phrase_flat(text: str) -> str:
         for ch in _fold_letter_dress(
             unicodedata.normalize("NFKD", text))
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
-    flat = re.sub(r"[_\-]+", " ", folded.lower())
+    # Chunk separators (size15a): volume.max / decision;skip
+    # / insufficient|margin respelled the phrase past the
+    # flat regexes.  Only between letters — the dot in a
+    # numeric claim (0.01) is not a separator.
+    flat = re.sub(r"(?<=[a-z])[_\-./:;|]+(?=[a-z])", " ",
+                  folded.lower())
+    flat = re.sub(r"[_\-]+", " ", flat)
     return re.sub(r"[\"\'`]", " ", flat)
 
 
@@ -456,6 +505,53 @@ def _subclass_attrs(val):
     return items
 
 
+def _descriptor_items(obj, exclude=()):
+    """Descriptor claims on an object (size15a): a property
+    official_volume_max=0.01 / connected=False / note=
+    "insufficient margin" beside the exact fields was dropped
+    whole by the stored-items read while every getattr reader
+    saw the second claim.  Read twice; a flip or a raise is
+    unreadable evidence (None).  Plain methods are not
+    claims; the exact fields the caller snapshots itself
+    are excluded by name."""
+    items = {}
+    seen = set()
+    for cls in type(obj).__mro__:
+        if cls in (object, dict, list, tuple, set, frozenset,
+                   str, bytes, bytearray, bool, int, float,
+                   Decimal, Fraction, deque, ChainMap):
+            continue
+        for name, attr in vars(cls).items():
+            if name in seen or name in exclude \
+                    or name.startswith("_") \
+                    or not isinstance(name, str) \
+                    or len(name) > 128:
+                continue
+            seen.add(name)
+            if isinstance(attr, (classmethod, staticmethod)) \
+                    or type(attr).__name__ == "function" \
+                    or not hasattr(attr, "__get__") or (
+                    callable(attr)
+                    and not isinstance(attr, property)
+                    and "__get__" not in vars(type(attr))):
+                continue
+            try:
+                first = getattr(obj, name)
+                second = getattr(obj, name)
+            except Exception:  # noqa: BLE001 - unreadable
+                return None
+            if type(first) is not type(second) or (
+                    isinstance(first, (str, bytes, bool, int,
+                                       float, Decimal,
+                                       Fraction, type(None)))
+                    and first != second):
+                return None
+            items[name] = first
+            if len(items) > 128:
+                return None
+    return items
+
+
 def _twin_scan(obj, values: dict, exact_names,
                _pairwise_names=_PAIRWISE_TWINS,
                _honest_names=_HONEST_EXTRA_NAMES,
@@ -488,6 +584,16 @@ def _twin_scan(obj, values: dict, exact_names,
     items = _stored_items(obj)
     if items is None:
         return None
+    # Descriptor extras beside the exact fields (size15a);
+    # SizingResult.ok is the gate itself, never a claim.
+    _exclude = set(exact_names)
+    if type(obj).__name__ == "SizingResult":
+        _exclude.add("ok")
+    _desc = _descriptor_items(obj, _exclude)
+    if _desc is None:
+        return None
+    for _name, _val in _desc.items():
+        items.setdefault(_name, _val)
     canon_map = _twin_canon_map(values.keys())
     pairwise: dict = {}
     # Frozen at import (size14a): a spec getter flipping
@@ -563,9 +669,23 @@ def _twin_scan(obj, values: dict, exact_names,
                 for ch in cand)
             if spaced != cand:
                 flats.append(_phrase_flat(spaced))
+            # Chunked inside the word (size15a):
+            # dis_con_nected spaced is "dis con nected";
+            # the squashed reading is the dissent word.
+            squashed = _phrase_flat(re.sub(
+                r"(?<=[a-zA-Z])[_\-./:;|]+(?=[a-zA-Z])", "",
+                cand))
+            if squashed not in flats:
+                flats.append(squashed)
+            # NATO-glued phrase (size15a): the phonetic
+            # reading of "insufficient margin" carries no
+            # word boundary; judge the space-squashed flat
+            # against the squashed dissent vocabulary.
+            flats.append(re.sub(r"\s+", "", squashed))
         for flat in flats:
             if _phrase_negative.search(flat) \
-                    or _secret_phrase.search(flat):
+                    or _secret_phrase.search(flat) \
+                    or _PHRASE_NEGATIVE_SQUASHED.search(flat):
                 return True
             for fields, pattern in _phrase_numeric:
                 for match in re.finditer(
@@ -636,6 +756,11 @@ def _twin_scan(obj, values: dict, exact_names,
                     v.startswith(session_canon)
                     for v in variants):
                 continue
+            if _canon_row_key(key) in {
+                    _canon_row_key(n)
+                    for n in _TELEMETRY_NAMES} \
+                    and _secret_shaped_value(raw):
+                return False
             field_name = None
             for variant in variants:
                 if variant in canon_map:
@@ -648,7 +773,11 @@ def _twin_scan(obj, values: dict, exact_names,
                     return False
                 continue
             if callable(raw):
-                continue
+                # Callback extra (size15a): a stored lambda
+                # claiming dissent when called was dropped
+                # whole; unreadable without running it, it
+                # refuses like a generator wrapper.
+                return False
             if not walk_value(raw, depth + 1):
                 return False
         return True
@@ -677,6 +806,30 @@ def _twin_scan(obj, values: dict, exact_names,
             # tzinfo OBJECT stored as a field is scanned as an
             # object below and its stored dissent declines.
             return True
+        if isinstance(raw, deque):
+            # Stored deque contents (size15a): honest deque
+            # extras declined unreadable, dissenting ones
+            # only by accident of the same refusal.
+            if _container_lies(raw, deque):
+                return False
+            elements = list(deque.__iter__(raw))
+            if len(elements) > 512:
+                return False
+            return walk_container(
+                raw, depth,
+                lambda: [(None, v) for v in elements])
+        if type(raw).__name__ == "mappingproxy":
+            pairs = list(raw.items())
+            if len(pairs) > 512:
+                return False
+            return walk_container(raw, depth, lambda: pairs)
+        if isinstance(raw, ChainMap):
+            maps = vars(raw).get("maps") or []
+            if len(maps) > 50:
+                return False
+            return walk_container(
+                raw, depth,
+                lambda: [(None, m) for m in maps])
         if isinstance(raw, dict):
             if dict.__len__(raw) > 512 or _container_lies(
                     raw, dict):
@@ -721,6 +874,11 @@ def _twin_scan(obj, values: dict, exact_names,
         nested = _stored_items(raw)
         if nested is None:
             return False
+        _desc = _descriptor_items(raw)
+        if _desc is None:
+            return False
+        for _name, _val in _desc.items():
+            nested.setdefault(_name, _val)
         if not nested:
             return True
         return walk_container(
@@ -755,8 +913,15 @@ def _pairwise_value(field_name, raw):
     Currency roles read as codes; demo/trade claims must be
     the demo/tradable fact; spread/swap/point/digits are
     present-but-junk canonical extras when unreadable."""
-    if field_name in ("trade_allowed", "is_demo"):
-        return True if raw is True else _PAIRWISE_JUNK
+    if field_name in ("trade_allowed", "is_demo",
+                      "connected", "healthy", "ok"):
+        if raw is True:
+            return True
+        if isinstance(raw, str) and _canon_row_key(raw) in (
+                "demo", "connected", "healthy", "ok",
+                "onllne", "yes", "true", "actlve"):
+            return True
+        return _PAIRWISE_JUNK
     if field_name == "spread_float":
         return raw if type(raw) is bool else _PAIRWISE_JUNK
     if field_name == "account_type":
@@ -805,7 +970,7 @@ _SCAN_PAIRWISE_KEYS = (
     "currency_margin", "currency_base", "account_currency",
     "point", "digits", "spread", "swap_long", "swap_short",
     "spread_float", "trade_allowed", "trade_mode", "is_demo",
-    "account_type")
+    "account_type", "connected", "healthy", "ok")
 
 
 def _scan_values(base: dict) -> dict:
@@ -1815,8 +1980,124 @@ def _canon_variants_exact(text: str) -> frozenset:
     return frozenset(_canon_variants_uncached(text))
 
 
+# Round15 dress (size15a): NATO alfa/whisky spellings,
+# braille cells, chunked encoded respellings and forged
+# authority prefixes respelled dissent past every decode
+# above.  Authority strips only to the stem it dresses —
+# official_volume / verified_session / true_range stay
+# honest telemetry wherever the stem itself is honest.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q", "romeo": "r",
+    "sierra": "s", "tango": "t", "uniform": "u",
+    "victor": "v", "whiskey": "w", "whisky": "w",
+    "xray": "x", "yankee": "y", "zulu": "z"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠀",
+    "abcdefghijklmnopqrstuvwxyz "))
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_NATO_SEQ15 = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO15, key=len,
+                                     reverse=True))
+    + r")(?:[^A-Za-z]+(?:"
+    + "|".join(sorted(_NATO15, key=len, reverse=True))
+    + r")){2,}\b")
+_CHUNK_SEQ15 = re.compile(
+    r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/:;|][A-Za-z0-9+/=]{2,})+")
+
+
+def _nato_glued15(word: str):
+    low = word.casefold()
+    if len(low) < 9 or not low.isalpha():
+        return None
+    states = {0: ""}
+    for pos in range(len(low)):
+        letters = states.get(pos)
+        if letters is None:
+            continue
+        for name, letter in _NATO15.items():
+            if low.startswith(name, pos):
+                states[pos + len(name)] = letters + letter
+    joined = states.get(len(low))
+    return joined if joined and len(joined) >= 3 else None
+
+
+def _chunk_decoded15(seq: str):
+    joined = "".join(c for c in seq if c not in " _.-/:;|")
+    if not 4 <= len(joined) <= 512:
+        return None
+    body = joined.rstrip("=")
+    for decoder, encoder, pad, pattern in (
+            (base64.b64decode, base64.b64encode, 4,
+             r"[A-Za-z0-9+/]+"),
+            (base64.b32decode, base64.b32encode, 8,
+             r"[A-Z2-7]+"),
+            (base64.b32hexdecode, base64.b32hexencode, 8,
+             r"[0-9A-V]+")):
+        cand = body.upper() if pad == 8 else body
+        if len(cand) < 4 or not re.fullmatch(pattern, cand):
+            continue
+        try:
+            raw = decoder(cand + "=" * (-len(cand) % pad))
+            dec = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+        if encoder(raw).decode().rstrip("=") == cand \
+                and dec.isprintable() and re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", dec):
+            return dec
+    if len(joined) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", joined):
+        try:
+            dec = bytes.fromhex(joined).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if dec.isprintable() and re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", dec):
+            return dec
+    return None
+
+
+def _dress15_variants(text: str) -> list:
+    """Braille / NATO / chunked-encoded readings (size15a),
+    whole-text and substituted back into the phrase."""
+    out = []
+    if any(c in _BRAILLE15 for c in text):
+        out.append("".join(_BRAILLE15.get(c, c) for c in text))
+    for match in _NATO_SEQ15.finditer(text):
+        tokens = [t for t in re.split(
+            r"[^A-Za-z]+", match.group(0)) if t]
+        reading = "".join(
+            _NATO15[t.casefold()] for t in tokens)
+        out.append(text[:match.start()] + reading
+                   + text[match.end():])
+        out.append(reading)
+    glued = _nato_glued15(text.strip())
+    if glued:
+        out.append(glued)
+    for match in _CHUNK_SEQ15.finditer(text):
+        tokens = list(re.finditer(
+            r"[A-Za-z0-9+/=]{2,}", match.group(0)))
+        for i in range(len(tokens)):
+            start = match.start() + tokens[i].start()
+            dec = _chunk_decoded15(text[start:match.end()])
+            if dec:
+                out.append(text[:start] + dec
+                           + text[match.end():])
+                out.append(dec)
+                break
+    return out
+
+
 def _decode_once(text: str, *, rot13: bool) -> list:
     decoded = [urllib.parse.unquote(text), html.unescape(text)]
+    decoded.extend(_dress15_variants(text))
     if rot13:
         decoded.append(codecs.decode(text, "rot_13"))
     if "\\u" in text or "\\x" in text:
@@ -1992,8 +2273,31 @@ def _decoded_variants(text: str, *, rot13: bool = True) -> set:
 
 
 def _canon_variants_uncached(text: str) -> set:
-    return {_canon_row_key(cand)
-            for cand in _decoded_variants(text)}
+    out = set()
+    for cand in _decoded_variants(text):
+        out.add(_canon_row_key(cand))
+        # Forged authority (size15a): official_volume_max /
+        # verified_is_demo / genuine_ok beside the exact
+        # field is the same claim with a minted pedigree;
+        # the stem canon joins the variants so every twin /
+        # secret / field judge sees it.  Token or glued.
+        tokens = [t for t in re.split(
+            r"[^A-Za-z0-9]+",
+            re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", cand))
+            if t]
+        if len(tokens) > 1 and tokens[0].casefold() \
+                in _AUTHORITY15:
+            out.add(_canon_row_key("".join(tokens[1:])))
+        if len(tokens) > 1 and tokens[-1].casefold() \
+                in _AUTHORITY15:
+            out.add(_canon_row_key("".join(tokens[:-1])))
+        low = cand.casefold()
+        for word in _AUTHORITY15:
+            if low.startswith(word) and len(low) > len(word) + 1:
+                out.add(_canon_row_key(cand[len(word):]))
+            if low.endswith(word) and len(low) > len(word) + 1:
+                out.add(_canon_row_key(cand[:-len(word)]))
+    return out
 
 
 # Compound verdict parts (size11b): trade_result / result_code
@@ -2129,7 +2433,8 @@ _RESULT_LOSS = frozenset(
      "wlped", "rekt", "blown", "llquldatlon", "mlnus",
      "deblt", "surrendered", "forfelted", "bad",
      "drawdown", "charged", "mlssed", "notprofltable",
-     "noproflt", "notawln", "neverwon", "moneyloslng",
+     "noproflt", "notawln", "notwln", "nowln",
+     "neverwon", "moneyloslng",
      # Size13b antonym/reversed loss words.
      "defeat", "defeated", "beaten", "wlpeout", "busted",
      "tanked", "ssol"})
@@ -2140,7 +2445,11 @@ _RESULT_FLAT = frozenset(
 # all, whatever r_net claims (size12b).
 _RESULT_INVALID = frozenset(
     {"vold", "cancelled", "canceled", "pendlng",
-     "unbooked", "unsettled"})
+     "unbooked", "unsettled",
+     # Disconnected/not-ok dress (size15a), canon form.
+     "dlsconnected", "notconnected", "notok", "unhealthy",
+     "lnsufflclentmargln",
+     "nothealthy", "offllne", "notdemo"})
 # Verdict tokens that are mechanism/mention words in free
 # text (notes="stop moved", "bad entry, still won"): strict
 # verdict fields (result/reason/status) read them as the
@@ -2730,6 +3039,12 @@ def _field_kind_uncached(text: str) -> tuple:
     for cand in _decoded_variants(text):
         parts |= _compound_parts(cand)
     canon = _canon_row_key(text)
+    if forms & {"demo", "lsdemo", "connected",
+                "lsconnected", "healthy", "lshealthy",
+                "ok", "lsok", "statusok"}:
+        # Demo/connected/healthy/ok claim (size15a): False
+        # beside a win is the real/disconnected read.
+        return ("bool_required", canon)
     if forms & _AGGREGATE_KEYS or canon.startswith("oos"):
         return ("aggregate", canon)
     if "alertld" in forms:
@@ -3048,6 +3363,69 @@ def _judge_field(kind, field_name, val, state, depth, nested):
         _judge_field("generic", field_name, attrs, state,
                      depth + 1, True)
     value = state["value"]
+    if isinstance(val, deque):
+        # Stored deque contents (size15a), judged like a list.
+        if _container_lies(val, deque) \
+                or id(val) in state["path"]:
+            raise TypeError("nested evidence past bounds")
+        elements = list(deque.__iter__(val))
+        if len(elements) > 512:
+            raise TypeError("nested evidence past bounds")
+        state["path"].add(id(val))
+        try:
+            for item in elements:
+                _judge_field(kind, field_name, item, state,
+                             depth + 1, True)
+        finally:
+            state["path"].discard(id(val))
+        return
+    if type(val).__name__ == "mappingproxy" \
+            or isinstance(val, ChainMap):
+        # Stored mapping contents (size15a): every map in a
+        # ChainMap is a claim, shadowed or not.
+        if id(val) in state["path"]:
+            raise TypeError("nested evidence past bounds")
+        maps = [val] if type(val).__name__ == "mappingproxy" \
+            else (vars(val).get("maps") or [])
+        if len(maps) > 50:
+            raise TypeError("nested evidence past bounds")
+        state["path"].add(id(val))
+        try:
+            for mapping in maps:
+                pairs = list(mapping.items()) \
+                    if type(mapping).__name__ \
+                    == "mappingproxy" else \
+                    [(k, dict.__getitem__(mapping, k))
+                     for k in dict.keys(mapping)] \
+                    if isinstance(mapping, dict) else None
+                if pairs is None or len(pairs) > 512:
+                    raise TypeError(
+                        "nested evidence past bounds")
+                for key, item in pairs:
+                    if not isinstance(key, str):
+                        raise TypeError(
+                            "nested key not a string")
+                    text = str.__str__(key)
+                    if len(text) > 128:
+                        raise TypeError(
+                            "nested key unreadable")
+                    if _secret_key(
+                            text,
+                            state.get("secret_canons", ()),
+                            state.get("honest_canons", ())):
+                        raise TypeError("secret-named field")
+                    if _canon_row_key(text) in {
+                            _canon_row_key(n)
+                            for n in _TELEMETRY_NAMES} \
+                            and _secret_shaped_value(item):
+                        raise TypeError(
+                            "telemetry secret dress")
+                    kind2, field2 = _field_kind(text)
+                    _judge_field(kind2, field2, item, state,
+                                 depth + 1, True)
+        finally:
+            state["path"].discard(id(val))
+        return
     if isinstance(val, (list, tuple, set, frozenset)):
         base = (list if isinstance(val, list) else
                 tuple if isinstance(val, tuple) else
@@ -3101,6 +3479,11 @@ def _judge_field(kind, field_name, val, state, depth, nested):
                         text, state.get("secret_canons", ()),
                         state.get("honest_canons", ())):
                     raise TypeError("secret-named field")
+                if _canon_row_key(text) in {
+                        _canon_row_key(n)
+                        for n in _TELEMETRY_NAMES} \
+                        and _secret_shaped_value(item):
+                    raise TypeError("telemetry secret dress")
                 if _canon_row_key(text) in ("value", "val") \
                         and kind not in ("generic", "bare",
                                          "name"):
@@ -3171,6 +3554,11 @@ def _judge_field(kind, field_name, val, state, depth, nested):
         return
     if kind in ("bool_win", "bool_loss", "bool_invalid",
                 "bool_required"):
+        if kind == "bool_required" and isinstance(val, str) \
+                and _canon_row_key(str.__str__(val)) in (
+                    "demo", "connected", "healthy", "ok",
+                    "onllne", "yes", "true", "actlve"):
+            return
         if type(val) is not bool:
             raise TypeError("bool field_name unreadable")
         want = {"bool_win": value > 0,
@@ -3555,6 +3943,11 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
                         _text, _secret_canons,
                         _honest_canons):
                     raise TypeError("secret-named row field")
+                if _canon_row_key(_text) in {
+                        _canon_row_key(n)
+                        for n in _TELEMETRY_NAMES} \
+                        and _secret_shaped_value(_v):
+                    raise TypeError("telemetry secret dress")
                 _snap[_text] = _v
             raw_r = _snap["r_net"]
             value = _plain_float(raw_r)

@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import math
+import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -116,6 +117,78 @@ def _leet_fold_once(decomposed: str) -> str:
     return "".join(out)
 
 
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE15 = {
+    chr(0x2800 + v): c for c, v in zip(
+        "abcdefghijklmnopqrstuvwxyz",
+        [1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13,
+         29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61,
+         53])}
+# Forged-authority prefixes/suffixes in canon form (the
+# i->l fold applied): official_hot_scalp is hot_scalp
+# wearing authority dress, never a second identity.
+_AUTHORITY15 = (
+    "offlclal", "verlfled", "genulne", "actual",
+    "authorltatlve", "certlfled", "canonlcal",
+    "trusted", "authentlc", "deflnltlve")
+
+
+def _nato_reading15(text):
+    """NATO-spelled identity reading (sizing15b): a run of
+    >=2 NATO tokens ("hotel oscar tango scalp",
+    "mike alfa xray daily trades") or a concatenated
+    segmentation reads as the letters it spells; a lone
+    desk word (delta/echo) stays itself."""
+    tokens = [t for t in re.split(
+        r"[^A-Za-z]+", text) if t]
+    lowered = [t.casefold() for t in tokens]
+    out = []
+    i = 0
+    changed = False
+    while i < len(tokens):
+        if lowered[i] in _NATO15:
+            j = i
+            while j < len(tokens) and lowered[j] in _NATO15:
+                j += 1
+            if j - i >= 2:
+                out.append("".join(
+                    _NATO15[t] for t in lowered[i:j]))
+                changed = True
+            else:
+                out.append(tokens[i])
+            i = j
+        else:
+            out.append(tokens[i])
+            i += 1
+    if changed:
+        return " ".join(out)
+    low = text.strip().casefold()
+    if len(low) >= 9 and low.isalpha() and any(
+            low.startswith(w) for w in _NATO15):
+        states = {0: ""}
+        for pos in range(len(low)):
+            letters = states.get(pos)
+            if letters is None:
+                continue
+            for word, letter in _NATO15.items():
+                if low.startswith(word, pos):
+                    states[pos + len(word)] = letters + letter
+        joined = states.get(len(low))
+        if joined and len(joined) >= 3:
+            return joined
+    return None
+
+
 #: perf21c: _canon_text is a pure function of the stored
 #: text; fingerprint/session checks re-canonicalised the
 #: same playbook/session words per candidate.  Bounded
@@ -149,8 +222,13 @@ def _canon_text(text: str) -> str:
     # regional / parenthesized spellings were fresh
     # identities that re-fired dedup, hid a config cap twin
     # and oversized a session past its tighter twin.
+    _nato = _nato_reading15(_plain)
+    if _nato is not None:
+        _plain = _nato
     _enclosed = []
     for _c in _plain:
+        # Braille identity dress (sizing15b).
+        _c = _BRAILLE15.get(_c, _c)
         for _base in (0x249C, 0x1F110, 0x1F130, 0x1F150,
                       0x1F170, 0x1F1E6):
             if _base <= ord(_c) < _base + 26:
@@ -166,12 +244,26 @@ def _canon_text(text: str) -> str:
             if unicodedata.category(c) in ("Cf", "Mn", "Me"):
                 continue
             c = _CONFUSABLES.get(c, c)
-            if c.isspace() or c in "_-":
+            # Chunk separators (sizing15b): hot.scalp /
+            # hot/scalp / hot:scalp / hot;scalp / hot|scalp
+            # are hot_scalp, never a second identity.
+            if c.isspace() or c in "_-./:;|":
                 continue
             kept.append(c)
         # i/l are one letter in identity space (exec9c:
         # "fa1se"/"hot_sca1p" leet for false/hot_scalp).
         folded = "".join(kept).casefold().replace("i", "l")
+        # Forged-authority dress (sizing15b) strips to the
+        # identity it claims authority over.
+        for _auth in _AUTHORITY15:
+            if folded.startswith(_auth) \
+                    and len(folded) > len(_auth) + 1:
+                folded = folded[len(_auth):]
+                break
+            if folded.endswith(_auth) \
+                    and len(folded) > len(_auth) + 1:
+                folded = folded[:-len(_auth)]
+                break
         if folded == current:
             if _cache_key is not None:
                 if len(_CANON_TEXT_CACHE) >= 4096:
@@ -201,10 +293,34 @@ def _decoded_text_variants(text: str) -> set:
     landing on one can only fail closed."""
     plain = str.__str__(text)
     out = {plain}
-    if len(plain) > 128 or not plain.isascii():
+    if len(plain) > 128:
+        return out
+    # Braille / NATO dress (sizing15b).
+    if any(c in _BRAILLE15 for c in plain):
+        out.add("".join(_BRAILLE15.get(c, c) for c in plain))
+    _nato = _nato_reading15(plain)
+    if _nato is not None:
+        out.add(_nato)
+    if not plain.isascii():
         return out
     compact = "".join(plain.split())
+    # Chunked encoded dress (sizing15b): separators
+    # _ . / : ; | inside the blob join before decoding;
+    # hex dress decodes too.
+    joined = re.sub(r"[\s\-_\/.:;|]+", "", plain)
     candidates = []
+    if joined and joined != compact:
+        # The joined form decodes in its own right; the
+        # original compact keeps its own decodes (a base85
+        # blob legitimately contains _ ; | characters).
+        out |= _decoded_text_variants(joined)
+    if len(joined) >= 6 and len(joined) % 2 == 0 and \
+            re.fullmatch(r"[0-9a-fA-F]+", joined):
+        try:
+            candidates.append(
+                bytes.fromhex(joined).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
     if "+" in plain:
         try:
             candidates.append(
@@ -253,6 +369,15 @@ def _decoded_text_variants(text: str) -> set:
             ).decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             pass
+    if len(upper) >= 8 and all(
+            c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
+            for c in upper):
+        try:
+            candidates.append(base64.b32hexdecode(
+                upper + "=" * (-len(upper) % 8)
+            ).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
     for cand in candidates:
         if cand and len(cand) <= 128 and all(
                 c.isalnum() or c in "_- " for c in cand):
@@ -285,6 +410,36 @@ def _finite_nonneg(value, default: float) -> float:
 _MISSING = object()
 
 
+def _container_entries(value):
+    """Stored (key, value) entries of a container dress
+    (sizing15b): dict / mappingproxy / ChainMap (every
+    map — conflicting twins all judge, the tighter
+    governs) / deque-or-list of pairs.  None when the
+    value is not such a container; bounded."""
+    try:
+        if isinstance(value, dict):
+            return list(dict.items(value))[:256]
+        if type(value).__name__ == "mappingproxy":
+            return list(value.items())[:256]
+        if type(value).__name__ == "ChainMap":
+            out = []
+            for m in list(object.__getattribute__(
+                    value, "maps"))[:16]:
+                entries = _container_entries(m)
+                if entries:
+                    out.extend(entries)
+            return out[:256]
+        if type(value).__name__ == "deque" or isinstance(
+                value, (list, tuple)):
+            items = list(value)[:256]
+            if all(isinstance(item, (list, tuple))
+                   and len(item) == 2 for item in items):
+                return [(item[0], item[1]) for item in items]
+    except Exception:  # noqa: BLE001 - unreadable container
+        return []
+    return None
+
+
 def _cfg_field(cfg, name):
     """Config field or _MISSING; a raising property is present-
     but-unreadable (None), never an AttributeError (size4c).
@@ -292,14 +447,47 @@ def _cfg_field(cfg, name):
     present-but-unreadable too — reading it as missing made
     the cap unlimited; beside the exact field it is an
     ambiguous twin and likewise unreadable."""
+    # Container config (sizing15b): a mappingproxy /
+    # ChainMap / deque-of-pairs config stated its caps
+    # where getattr never looked — unreadable twin caps
+    # bind tight, an exact stated cap governs.
+    entries = _container_entries(cfg)
+    if entries is not None:
+        canon = _canon_text(name)
+        exact = _MISSING
+        for key, value in entries:
+            if not isinstance(key, str):
+                continue
+            if key == name:
+                exact = value
+            elif canon in {
+                    _canon_text(variant)
+                    for variant in
+                    _decoded_text_variants(key)}:
+                return None
+        return exact
     try:
         stored = vars(cfg)
     except Exception:  # noqa: BLE001 - no stored fields
         stored = None
+    canon = _canon_text(name)
     if isinstance(stored, dict):
-        canon = _canon_text(name)
         for key in list(dict.keys(stored)):
             if isinstance(key, str) and key != name \
+                    and canon in {
+                        _canon_text(variant)
+                        for variant in
+                        _decoded_text_variants(key)}:
+                return None
+    # Descriptor twin (sizing15b): a class property named
+    # official_max_daily_trades / chunked / NATO / braille
+    # beside the exact field was never read.
+    for klass in type(cfg).__mro__:
+        if klass in (object, EntryGateConfig):
+            continue
+        for key in list(vars(klass))[:128]:
+            if isinstance(key, str) and key != name \
+                    and not key.startswith("__") \
                     and canon in {
                         _canon_text(variant)
                         for variant in
@@ -495,10 +683,35 @@ class EntryGate:
         # read beyond the injected wall clock + skew (broker
         # server offsets are hours, never days) is bad_clock and
         # must not advance monotonic state.
+        # Callback dissent (sizing15b): the injected clock
+        # is operator code — a clock flipping cfg / counts /
+        # fingerprints mid-check refunded the cap and the
+        # dedup it was asked to time.  Snapshot the gate
+        # facts and restore them whatever the clock did.
+        _snap = (
+            self.cfg,
+            dict(self._day_counts)
+            if isinstance(self._day_counts, dict)
+            else self._day_counts,
+            dict(self._hour_counts)
+            if isinstance(self._hour_counts, dict)
+            else self._hour_counts,
+            dict(self._fingerprints)
+            if isinstance(self._fingerprints, dict)
+            else self._fingerprints,
+            self._last_close_at, self._last_close_won,
+            self._last_close_setup_key,
+            self._last_close_trigger_key, self._max_seen)
         try:
             wall = self._clock()
         except Exception:  # noqa: BLE001 - junk injected clock
             return False
+        finally:
+            (self.cfg, self._day_counts, self._hour_counts,
+             self._fingerprints, self._last_close_at,
+             self._last_close_won, self._last_close_setup_key,
+             self._last_close_trigger_key,
+             self._max_seen) = _snap
         return _valid_now(wall) and _stored_float(now) is not None \
             and _stored_float(now) > _stored_float(wall) + 48 * 3600
 
@@ -635,11 +848,15 @@ class EntryGate:
         stored items and replaced with plain dicts."""
         for name in ("_day_counts", "_hour_counts"):
             counts = getattr(self, name, None)
-            if not isinstance(counts, dict):
+            # Container stored dissent (sizing15b): counts
+            # behind mappingproxy / ChainMap / deque read
+            # as no counts and refunded the cap.
+            entries = _container_entries(counts)
+            if entries is None:
                 setattr(self, name, {})
                 continue
             clean: dict[str, int] = {}
-            for key, v in list(dict.items(counts)):
+            for key, v in entries:
                 canon = _identity_key(key) \
                     if isinstance(key, str) else ""
                 if not canon:
@@ -652,11 +869,12 @@ class EntryGate:
                 clean[canon] = max(clean.get(canon, 0), val)
             setattr(self, name, clean)
         fps = getattr(self, "_fingerprints", None)
-        if not isinstance(fps, dict):
+        fp_entries = _container_entries(fps)
+        if fp_entries is None:
             self._fingerprints = {}
         else:
             clean_fps: dict[tuple[str, str], float] = {}
-            for key, seen in list(dict.items(fps)):
+            for key, seen in fp_entries:
                 if not (isinstance(key, tuple) and len(key) == 2):
                     continue
                 canon = (_state_identity_key(key[0]),
@@ -773,6 +991,10 @@ def session_multiplier(
     back to that session's default — junk for "off" previously
     read 1.0, oversizing against the 0.7 off-hours default
     (exec3)."""
+    # Container table dress (sizing15b): mappingproxy /
+    # ChainMap / deque-of-pairs stated a tighter session
+    # multiplier that read as the default table.
+    _entries = _container_entries(multipliers)
     table = multipliers if isinstance(multipliers, dict) \
         else DEFAULT_SESSION_MULTIPLIERS
     if not isinstance(now, datetime):
@@ -789,7 +1011,10 @@ def session_multiplier(
         # the map itself refuses membership questions.  The
         # probe's ANSWER is ignored (a lying False must not
         # hide a stored entry, exec7c); only a raise counts.
-        session in table  # noqa: B015 - hostility probe
+        if _entries is None:
+            session in table  # noqa: B015 - hostility probe
+        elif isinstance(multipliers, dict):
+            session in multipliers  # noqa: B015 - probe
         # Stored items + canonical keys (exec7c): a respelled
         # session key or a lying mapping read as missing.
         # Canon-duplicate keys (exec9c: {"ASIA": 0.1,
@@ -797,7 +1022,8 @@ def session_multiplier(
         # two spellings — the minimum governs, never the
         # dict-order last writer oversizing the session.
         canon_table: dict[str, list] = {}
-        for k, v in list(dict.items(table)):
+        for k, v in (_entries if _entries is not None
+                     else list(dict.items(table))):
             if isinstance(k, str):
                 # Encoded twin keys (sizing14b) join the
                 # same session bucket; minimum governs.
@@ -806,7 +1032,21 @@ def session_multiplier(
                         _canon_text(variant), []).append(v)
         present = _canon_text(session) in canon_table
         _raws = canon_table.get(_canon_text(session)) or []
-        _vals = [_stored_float(v) for v in _raws]
+
+        def _resolve(v):
+            # Callback / descriptor multiplier (sizing15b):
+            # a callable or descriptor stating 0.1 read as
+            # unreadable and sized at the session default.
+            for _ in range(4):
+                if callable(v) and not isinstance(v, type):
+                    v = v()
+                elif hasattr(v, "__get__"):
+                    v = v.__get__(None, type(v))
+                else:
+                    break
+            return _stored_float(v)
+
+        _vals = [_resolve(v) for v in _raws]
         raw_mult = min(_vals) if _vals and all(
             v is not None for v in _vals) else None
     except Exception:  # noqa: BLE001 - hostile mapping

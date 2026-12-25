@@ -1270,6 +1270,7 @@ _HONEST_COMPOUND_RE = re.compile(
     r"asia|asian|tokyo|high|low|range|index|count|number|"
     r"name|state|start|end|bar|bars)"
     r"|pin_bar(?:_[a-z]+)?|token_count|fencing_token"
+    r"|pass_rate|pwd_index"
     r"|sweep_index|planned_targets?|margin_[a-z]+"
     r"|currency_[a-z]{3}|stop_loss(?:_[a-z]+)?"
     r"|owner_(?:shape|ema)(?:_[a-z]+)*"
@@ -1277,7 +1278,8 @@ _HONEST_COMPOUND_RE = re.compile(
     r"(\s*[:=]\s*([A-Za-z0-9_.%+\-]+))?"
     r"(?![A-Za-z0-9_])", re.IGNORECASE)
 _HONEST_NUMERIC_ONLY = (
-    "token_count", "sweep_index", "planned_target",
+    "token_count", "pass_rate", "pwd_index",
+    "sweep_index", "planned_target",
     "stop_loss", "margin_", "pin_bar", "session_high",
     "session_low", "session_range", "session_index",
     "session_count", "session_number")
@@ -1707,6 +1709,227 @@ def _field_pairs(folded: str):
         values = set(_leet_variants(value))
         yield cores, values, sep.strip() in _STRONG_SEPS
 
+# Sizing15c local dress past sizing14c: chunked separators
+# (_ . / : ; |) inside lot/risk keys, NATO (alfa/whisky)
+# and braille sizing/secret labels, and forged-authority
+# twins (official/verified/genuine/actual lot, demo and
+# connected claims) beside the exact 0.01-lot claim.  An
+# authority word only dissents over a sizing/demo stem:
+# official_session / verified_range stay honest extras, and
+# a coherent authority restatement of the exact lot stands.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE15 = {
+    chr(0x2800 + _o15): _c15 for _c15, _o15 in zip(
+        "abcdefghijklmnopqrstuvwxyz",
+        [1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13,
+         29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61,
+         53])}
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_SIZING15_KINDS = {
+    "lots": "lot", "lot": "lot", "volume": "lot",
+    "lotsize": "lot", "positionsize": "lot",
+    "qty": "lot", "quantity": "lot", "vol": "lot",
+    "fixedlots": "lot", "fixedlot": "lot",
+    "riskpct": "riskpct",
+    "riskpercent": "riskpercent",
+    "riskpercentage": "riskpercent"}
+_DEMO15 = frozenset((
+    "demo", "isdemo", "connected", "isconnected"))
+_SECRET15_LABELS = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "pass", "pwd", "secret", "token", "credential",
+    "credentials", "apikey"))
+_NATO15_SEQ_RE = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO15)) + r")"
+    r"(?:[ \-_]+(?:" + "|".join(sorted(_NATO15))
+    + r")){2,}\b")
+_SIZING15_ASSIGN_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:official|authoritative|"
+    r"verified|certified|canonical|actual|genuine|"
+    r"trusted|definitive|authentic)?"
+    r"(lotsize|positionsize|fixedlots|fixedlot|lots|lot|"
+    r"volume|qty|quantity|vol|riskpct|riskpercent|"
+    r"riskpercentage)\s*[:=]\s*"
+    r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+
+
+def _sizing15_readings(name):
+    """Every plain reading one sizing key can wear."""
+    if isinstance(name, (bytes, bytearray)):
+        name = bytes(name).decode("utf-8", "ignore")
+    if not isinstance(name, str):
+        return frozenset()
+    out = set()
+    queue = [str.__str__(name)[:160]]
+    seen = set()
+    while queue:
+        cur = queue.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        joined = re.sub(r"[^a-z0-9]", "", cur.casefold())
+        if joined:
+            out.add(joined)
+        tokens = [t.casefold() for t in
+                  re.split(r"[^A-Za-z]+", cur) if t]
+        rest = [t for t in tokens
+                if t not in _AUTHORITY15]
+        if rest and len(rest) != len(tokens):
+            queue.append(" ".join(rest))
+        for word in _AUTHORITY15:
+            if joined.startswith(word) \
+                    and len(joined) > len(word):
+                out.add(joined[len(word):])
+            if joined.endswith(word) \
+                    and len(joined) > len(word):
+                out.add(joined[:-len(word)])
+        core = "".join(c for c in cur
+                       if c not in " _./:;|-")
+        if core and all(c in _BRAILLE15 for c in core):
+            queue.append("".join(
+                _BRAILLE15[c] for c in core))
+        if len(tokens) >= 3 and all(
+                t in _NATO15 for t in tokens):
+            queue.append("".join(
+                _NATO15[t] for t in tokens))
+        low = cur.strip().casefold()
+        if len(low) >= 9 and low.isalpha():
+            states = {0: ""}
+            for pos in range(len(low)):
+                letters = states.get(pos)
+                if letters is None:
+                    continue
+                for word, letter in _NATO15.items():
+                    if low.startswith(word, pos):
+                        states[pos + len(word)] = \
+                            letters + letter
+            joined_nato = states.get(len(low))
+            if joined_nato and len(joined_nato) >= 3:
+                queue.append(joined_nato)
+    return frozenset(out)
+
+
+def _sizing15_kind(name):
+    readings = _sizing15_readings(name)
+    for reading in readings:
+        kind = _SIZING15_KINDS.get(reading)
+        if kind is not None:
+            return kind
+    if readings & _DEMO15:
+        return "demo"
+    return None
+
+
+def _sizing15_demo_bad(name, value):
+    """A demo/connected twin denying the demo claim."""
+    readings = _sizing15_readings(name)
+    if isinstance(value, str):
+        word = re.sub(r"[^a-z0-9]", "",
+                      str.__str__(value).casefold())
+    elif value is True:
+        word = "true"
+    elif value is False:
+        word = "false"
+    elif isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        word = "true" if value else "false"
+    else:
+        word = ""
+    if readings & {"demo", "isdemo"}:
+        return word in (
+            "false", "no", "0", "live", "real",
+            "production", "prod", "funded",
+            "disconnected", "offline")
+    if readings & {"connected", "isconnected"}:
+        return word in (
+            "false", "no", "0", "disconnected", "offline")
+    return False
+
+
+def _sizing15_text(text):
+    """Sizing text with braille/NATO labels decoded and
+    chunk separators inside keys removed (l/o/t/s and
+    lot|size read as the keys they spell)."""
+    out = re.sub(
+        r"[\u2800-\u28ff]+",
+        lambda m: "".join(
+            _BRAILLE15.get(c, "") for c in m.group(0))
+        or m.group(0), text)
+    out = _NATO15_SEQ_RE.sub(
+        lambda m: "".join(
+            _NATO15[t.casefold()] for t in
+            re.split(r"[^A-Za-z]+", m.group(0)) if t), out)
+    return re.sub(
+        r"(?<=[A-Za-z])[/|;:._\-](?=[A-Za-z])", "", out)
+
+
+def _sizing15_secret_text(text):
+    """Bare pass/pwd secret dress, encoded secret labels
+    and honest telemetry labels carrying a secret-shaped
+    value (pass_rate=0.95 / pwd_index=3 stand)."""
+    norm = _sizing15_text(text)
+    for match in re.finditer(
+            r"(?i)\b(passrate|pwdindex|password|passwd|"
+            r"passphrase|passcode|pass|pwd|secret)\b"
+            r"\s*(?:[:=]\s*|\s+)"
+            r"([A-Za-z0-9][A-Za-z0-9_\-]{5,})", norm):
+        label = match.group(1).casefold()
+        value = match.group(2)
+        if label in ("passrate", "pwdindex"):
+            if any(c.isdigit() for c in value):
+                return True
+            continue
+        if value.casefold() in (
+                "rate", "index", "count", "through",
+                "word", "words"):
+            continue
+        if any(c.isdigit() for c in value) \
+                or len(value) >= 8:
+            return True
+    for match in re.finditer(
+            r"(?i)\b(?:pass\s+rate|pwd\s+index)\b"
+            r"\s*(?:[:=]\s*|\s+)"
+            r"([A-Za-z0-9][A-Za-z0-9_\-]{5,})", text):
+        if any(c.isdigit() for c in match.group(1)):
+            return True
+    for match in re.finditer(
+            r"(?i)\b(?:pass|pwd)\s+([A-Za-z0-9]{2,})"
+            r"[ \-_./|:]([A-Za-z0-9]{2,})\b", text):
+        joined = match.group(1) + match.group(2)
+        if len(joined) >= 6 and any(
+                c.isdigit() for c in joined):
+            return True
+    return False
+
+
+def _sizing15_demo_text(text):
+    norm = _sizing15_text(text)
+    return bool(re.search(
+        r"(?i)\b(?:official|authoritative|verified|"
+        r"certified|canonical|actual|genuine|trusted|"
+        r"definitive|authentic)?\s*"
+        r"(?:isdemo|demo|isconnected|connected)"
+        r"\s*[:=]\s*(?:false|no|0|disconnected|offline)\b",
+        norm) or re.search(
+        r"(?i)\b(?:official|authoritative|verified|"
+        r"certified|canonical|actual|genuine|trusted|"
+        r"definitive|authentic)?\s*(?:isdemo|demo)"
+        r"\s*[:=]\s*(?:live|real|production|prod|funded)\b",
+        norm))
+
 
 def _dissent_blocked(text) -> bool:
     """Plain-phrase / field=value dissent in this content."""
@@ -1804,6 +2027,35 @@ def _dissent_blocked(text) -> bool:
             r"risk_percent(?:age)?\s*[:=]\s*"
             r"([0-9]+(?:\.[0-9]+)?)", folded):
         if float(_m.group(1)) > 10:
+            return True
+    # Sizing15c chunked/NATO/braille/authority sizing,
+    # demo/connected twins and bare pass/pwd secret dress
+    # in the caption, judged exact: a hair past the
+    # headline lots or the risk cap never rounds onto it,
+    # while pass_rate/pwd_index/margin_used/token_count
+    # telemetry stands.
+    if _sizing15_demo_text(exact) \
+            or _sizing15_secret_text(exact):
+        return True
+    from decimal import Decimal as _Dec15
+    _headline_dec = {
+        _Dec15(_m.group(1)) for _m in re.finditer(
+            r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*lots?\b",
+            folded)}
+    for _m in _SIZING15_ASSIGN_RE.finditer(
+            _sizing15_text(exact)):
+        _kind15 = _SIZING15_KINDS.get(
+            _m.group(1).casefold(), "lot")
+        _value15 = _Dec15(_m.group(2))
+        if _kind15 == "lot" and (
+                _value15 <= 0 or _value15 > 100 or (
+                    _headline_dec
+                    and _value15 not in _headline_dec)):
+            return True
+        if _kind15 == "riskpct" and _value15 > _Dec15(
+                "0.10"):
+            return True
+        if _kind15 == "riskpercent" and _value15 > 10:
             return True
     for cores, values, _strong in _field_pairs(folded):
         if cores & _OUTCOME_FIELDS \

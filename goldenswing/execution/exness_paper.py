@@ -229,6 +229,13 @@ class ExnessPaperExecutor(PaperExecutor):
                 or type(leverage) is Fraction) and leverage > 0:
             _lev = 100000.0 if leverage > 100000 \
                 else float(leverage)
+            # Exact hair (sizing15b): leverage a hair under
+            # 2000 float-rounded onto it and minted the
+            # exactly-on margin; bind the next float inside
+            # the stated leverage.
+            if leverage <= 100000 and Fraction(leverage) \
+                    < Fraction(Decimal(repr(_lev))):
+                _lev = math.nextafter(_lev, 0.0)
         else:
             try:
                 _lev = float.__float__(leverage) \
@@ -258,11 +265,190 @@ class ExnessPaperExecutor(PaperExecutor):
         super().__init__(spec or gold_spec(), balance=balance,
                          spread_cost=spread_cost, exits=exits,
                          on_close=on_close, on_fill=on_fill)
+        # Exact hairs (sizing15b): a Fraction balance a
+        # hair under $2.20 float-rounded onto the
+        # margin+spread boundary and filled; a spread a
+        # hair over $0.20 rounded onto it the same way.
+        # Shave the stored float inside the stated exact
+        # value — exactly-on still passes, a hair past
+        # the boundary refuses.
+        if type(balance) in (Decimal, Fraction) \
+                and isinstance(self._balance, float) \
+                and math.isfinite(self._balance):
+            try:
+                if Fraction(balance) < Fraction(
+                        Decimal(repr(self._balance))):
+                    self._balance = math.nextafter(
+                        self._balance, -math.inf)
+            except (ValueError, OverflowError):
+                pass
+        if type(spread_cost) in (Decimal, Fraction) \
+                and isinstance(self._half_spread, float) \
+                and math.isfinite(self._half_spread):
+            try:
+                if Fraction(spread_cost) > 2 * Fraction(
+                        Decimal(repr(self._half_spread))):
+                    self._half_spread = math.nextafter(
+                        self._half_spread, math.inf)
+            except (ValueError, OverflowError):
+                pass
 
     # ------------------------------------------------------------ views
     @property
     def leverage(self) -> float:
         return self._leverage
+
+    def _pending_entries(self):
+        """Stored pending (ticket, request) entries in any
+        container dress (sizing15b): deque / mappingproxy /
+        ChainMap reserves read as an unreadable book or
+        were dropped; every stated reserve counts."""
+        pending = getattr(self, "_pending_orders", None)
+        try:
+            if isinstance(pending, list):
+                return list(list.__iter__(pending))[:256]
+            if isinstance(pending, dict):
+                return list(dict.items(pending))[:256]
+            if type(pending).__name__ == "mappingproxy":
+                return list(pending.items())[:256]
+            if type(pending).__name__ == "ChainMap":
+                out = []
+                for m in list(object.__getattribute__(
+                        pending, "maps"))[:16]:
+                    if isinstance(m, dict):
+                        out.extend(dict.items(m))
+                    elif type(m).__name__ == "mappingproxy":
+                        out.extend(m.items())
+                return out[:256]
+            if type(pending).__name__ == "deque" or \
+                    isinstance(pending, tuple):
+                return list(pending)[:256]
+        except Exception:  # noqa: BLE001 - unreadable book
+            return None
+        return None
+
+    def _tracked_positions(self):
+        """Stored tracked positions in any container dress
+        (sizing15b): used margin behind mappingproxy /
+        ChainMap / deque poisoned free margin whole."""
+        tracked = getattr(self, "_tracked", None)
+        try:
+            if isinstance(tracked, dict):
+                return list(dict.values(tracked))[:256]
+            if type(tracked).__name__ == "mappingproxy":
+                return list(tracked.values())[:256]
+            if type(tracked).__name__ == "ChainMap":
+                out = []
+                for m in list(object.__getattribute__(
+                        tracked, "maps"))[:16]:
+                    if isinstance(m, dict):
+                        out.extend(dict.values(m))
+                    elif type(m).__name__ == "mappingproxy":
+                        out.extend(m.values())
+                return out[:256]
+            if type(tracked).__name__ == "deque" or \
+                    isinstance(tracked, (list, tuple)):
+                return list(tracked)[:256]
+        except Exception:  # noqa: BLE001 - unreadable book
+            return None
+        return None
+
+    def _normalize_book(self) -> None:
+        """Container book dress (sizing15b) normalises to
+        the plain list/dict shapes every margin and
+        duplicate scan judges — a mappingproxy pending
+        book read unreadable in the base scan."""
+        if not isinstance(
+                getattr(self, "_pending_orders", None), list):
+            entries = self._pending_entries()
+            if entries is not None:
+                self._pending_orders = list(entries)
+        if not isinstance(getattr(self, "_tracked", None),
+                          dict):
+            tracked = getattr(self, "_tracked", None)
+            try:
+                if type(tracked).__name__ == "mappingproxy":
+                    self._tracked = dict(tracked)
+                elif type(tracked).__name__ == "ChainMap":
+                    merged = {}
+                    for m in reversed(list(
+                            object.__getattribute__(
+                                tracked, "maps"))[:16]):
+                        if isinstance(m, dict):
+                            merged.update(dict.items(m))
+                        elif type(m).__name__ == \
+                                "mappingproxy":
+                            merged.update(m.items())
+                    self._tracked = merged
+                else:
+                    positions = self._tracked_positions()
+                    if positions is not None:
+                        self._tracked = {
+                            i + 1: pos for i, pos in
+                            enumerate(positions)}
+            except Exception:  # noqa: BLE001,S110 - poisoned
+                pass
+
+    def _authority_dissent(self) -> bool:
+        """Forged-authority / dissent attrs stored on the
+        executor (sizing15b): official_leverage stating a
+        tighter leverage, genuine_connected=false beside
+        the book — authority dress over a margin stem is
+        itself the dissent, never minted, never ignored.
+        Plain credit/bonus policy is unchanged (ignored,
+        never margin); honest extras (official_volume)
+        name no margin stem."""
+        _known = {
+            "_balance", "_half_spread", "_leverage",
+            "_tracked", "_pending_orders", "_pending_closes",
+            "_spec", "_exits", "_callback_errors",
+            "_stepper", "_last_close", "_book_symbol_cache",
+            "on_fill", "on_close", "credit", "bonus"}
+        _authority = (
+            "official", "verified", "genuine", "actual",
+            "authoritative", "certified", "canonical",
+            "trusted", "authentic", "definitive")
+        _stems = (
+            "leverage", "balance", "equity", "free",
+            "margin", "demo", "connected", "healthy", "ok",
+            "credit", "bonus", "live", "halted", "paused",
+            "offline", "disconnected")
+        try:
+            stored = vars(self)
+        except Exception:  # noqa: BLE001 - no stored attrs
+            return False
+        if not isinstance(stored, dict):
+            return False
+        for key, value in list(dict.items(stored))[:128]:
+            if not isinstance(key, str) or key in _known:
+                continue
+            tokens = [t for t in key.lower().replace(
+                "-", "_").split("_") if t]
+            joined = "".join(tokens)
+            has_authority = any(
+                t in _authority for t in tokens) or any(
+                joined.startswith(a) or joined.endswith(a)
+                for a in _authority)
+            stem = any(t in _stems for t in tokens) or any(
+                s in joined for s in _stems)
+            if has_authority and stem:
+                return True
+            claim = value if isinstance(value, bool) else None
+            if claim is None and isinstance(value, str):
+                low = value.strip().lower()
+                claim = True if low in (
+                    "true", "yes", "on", "1") else False \
+                    if low in ("false", "no", "off", "0") \
+                    else None
+            if tokens and tokens[-1] in (
+                    "demo", "connected", "healthy", "ok") \
+                    and claim is False:
+                return True
+            if tokens and tokens[-1] in (
+                    "halted", "paused", "live", "offline",
+                    "disconnected") and claim is True:
+                return True
+        return False
 
     def _book_snapshot(self):
         """Stored book facts a margin verdict rests on
@@ -277,20 +463,20 @@ class ExnessPaperExecutor(PaperExecutor):
             if isinstance(v, int) and not isinstance(v, bool):
                 return ("int", int.__int__(v))
             return ("other", type(v).__name__)
-        pending = self._pending_orders             if isinstance(getattr(self, "_pending_orders", None),
-                          list) else None
-        tracked = self._tracked             if isinstance(getattr(self, "_tracked", None),
-                          dict) else None
+        pending = self._pending_entries()
+        tracked = self._tracked_positions()
         return (
             _stored(getattr(self, "_balance", None)),
             _stored(getattr(self, "_half_spread", None)),
             _stored(getattr(self, "_leverage", None)),
-            tuple(id(e) for e in list.__iter__(pending))
+            tuple((repr(e[0]), id(e[1]))
+                  if isinstance(e, (list, tuple))
+                  and len(e) == 2 else id(e)
+                  for e in pending)
             if pending is not None else None,
-            tuple(sorted(
-                (repr(k), id(v))
-                for k, v in dict.items(tracked)))
-            if tracked is not None else None)
+            tuple(sorted(id(v) for v in tracked))
+            if tracked is not None else None,
+            self._authority_dissent())
 
     def margin_for(self, entry: float, volume_lots: float,
                    _leverage=None) -> float:
@@ -349,12 +535,8 @@ class ExnessPaperExecutor(PaperExecutor):
                                 currency=currency,
                                 leverage=lev)
         used = 0.0
-        try:
-            tracked = list(dict.values(self._tracked)) \
-                if isinstance(self._tracked, dict) else None
-            if tracked is None:
-                raise TypeError("tracked book unreadable")
-        except Exception:  # noqa: BLE001 — poisoned below
+        tracked = self._tracked_positions()
+        if self._authority_dissent():
             tracked = None
         if tracked is None:
             used = 1e18
@@ -408,6 +590,7 @@ class ExnessPaperExecutor(PaperExecutor):
                                "refused, never converted to "
                                "market",
                 reason_code="order.invalid_request")
+        self._normalize_book()
         # Volume captured once, underlying value (size6b).
         _vol = _pos_fin(request.volume)
         if _vol is None or _vol < 1e-8:
@@ -479,10 +662,9 @@ class ExnessPaperExecutor(PaperExecutor):
                 entry_ref, _vol, _leverage=_snap_lev)
             try:
                 free = self.account_state().free_margin
-                pending = list(
-                    list.__iter__(self._pending_orders)) \
-                    if isinstance(self._pending_orders, list) \
-                    else list(self._pending_orders)
+                pending = self._pending_entries()
+                if pending is None:
+                    raise TypeError("pending book unreadable")
                 reserve_by_ticket = {}
                 for _entry in pending:
                     _t, _req = _entry
@@ -620,7 +802,16 @@ class ExnessPaperExecutor(PaperExecutor):
         self._last_close[self._book_symbol()] = c
         events: list[dict] = []
         pending_closes, self._pending_closes = self._pending_closes, []
-        pending_orders, self._pending_orders = self._pending_orders, []
+        # Container book dress (sizing15b) normalises to
+        # the plain shapes the pump judges.
+        _entries = self._pending_entries()
+        pending_orders = _entries if _entries is not None \
+            else self._pending_orders
+        self._pending_orders = []
+        if not isinstance(self._tracked, dict):
+            _pending_keep = self._pending_orders
+            self._normalize_book()
+            self._pending_orders = _pending_keep
         # Junk pending entries (exec11c) crashed the pump.
         if not isinstance(pending_closes, list):
             pending_closes = []
@@ -649,7 +840,29 @@ class ExnessPaperExecutor(PaperExecutor):
         # must still meet margin at the open price against
         # free margin, or it is refused named, never credited.
         _filled_tickets = set()
+        # Callback dissent (sizing15b): an on_fill callback
+        # flipping leverage/half-spread mid-pump minted the
+        # next fill on credit.  The pump's book facts are
+        # fixed at its start; a flip restores them and the
+        # fill it tried to mint refuses.
+        _pump_lev = self._leverage
+        _pump_half = self._half_spread
         for ticket, req in pending_orders:
+            if self._leverage != _pump_lev \
+                    or self._half_spread != _pump_half:
+                self._leverage = _pump_lev
+                self._half_spread = _pump_half
+                events.append({"kind": "fill_refused",
+                               "ticket": ticket, "price": o,
+                               "reason": "book flipped "
+                                         "mid-pump"})
+                continue
+            if self._authority_dissent():
+                events.append({"kind": "fill_refused",
+                               "ticket": ticket, "price": o,
+                               "reason": "forged authority "
+                                         "on book"})
+                continue
             # Duplicate ticket fills ONCE (size7b): the same
             # order copied in the queue is one reservation,
             # released exactly once — the copy is refused

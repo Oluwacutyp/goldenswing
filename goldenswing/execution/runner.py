@@ -2066,6 +2066,65 @@ def _dispatch_ok(result) -> bool:
             r"([0-9]+(?:\.[0-9]+)?)", text):
         if float(match.group(1)) > 10:
             return False
+    # Sizing15c chunked/NATO/braille/authority sizing,
+    # demo/connected twins and bare pass/pwd secret dress
+    # in dispatch text, judged exact (a hair past the
+    # placed lots or the risk cap never rounds onto it).
+    if _sizing15_demo_text(text) \
+            or _sizing15_secret_text(text):
+        return False
+    placed = Decimal(facts.group(1))
+    for match in _SIZING15_ASSIGN_RE.finditer(
+            _sizing15_text(text)):
+        kind = _SIZING15_KINDS.get(
+            match.group(1).casefold(), "lot")
+        value = Decimal(match.group(2))
+        if kind == "lot" and value != placed:
+            return False
+        if kind == "riskfrac" and value > Decimal("0.10"):
+            return False
+        if kind == "riskpercent" and value > 10:
+            return False
+    # Container/callback/descriptor sizing dissent on the
+    # result object, and a handled/message flip on
+    # re-read, never count as placed (sizing15c).
+    try:
+        if getattr(result, "handled", None) is not True \
+                or getattr(result, "message", "") != message:
+            return False
+        stored = vars(result)
+    except Exception:  # noqa: BLE001 - unreadable result
+        return False
+    if isinstance(stored, dict):
+        for key, value in list(dict.items(stored))[:100]:
+            if key in ("handled", "message"):
+                continue
+            _present, _bad = _sizing_extra14(
+                key, value, lots, 0.01)
+            if _bad:
+                return False
+    for klass in type(result).__mro__:
+        if klass is object:
+            continue
+        for name in vars(klass):
+            if name in ("handled", "message") \
+                    or name.startswith("__"):
+                continue
+            if _sizing15_kind(name) is None and name not in (
+                    "meta", "note", "sizing"):
+                continue
+            try:
+                first = getattr(result, name)
+                second = getattr(result, name)
+            except Exception:  # noqa: BLE001
+                return False
+            if type(first) is not type(second) \
+                    or first != second:
+                return False
+            _present, _bad = _sizing_extra14(
+                name, first, lots, 0.01)
+            if _bad:
+                return False
     return True
 
 
@@ -2157,6 +2216,230 @@ def _load_scorer(bundle_path, states):
         return scorer, why
     return ForecasterScorer.try_load(bundle_path, states)
 
+# Sizing15c local dress past sizing14c: chunked separators
+# (_ . / : ; |) inside lot/risk keys, NATO (alfa/whisky)
+# and braille sizing/secret labels, and forged-authority
+# twins (official/verified/genuine/actual lot, demo and
+# connected claims) beside the exact 0.01-lot claim.  An
+# authority word only dissents over a sizing/demo stem:
+# official_session / verified_range stay honest extras, and
+# a coherent authority restatement of the exact lot stands.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE15 = {
+    chr(0x2800 + _o15): _c15 for _c15, _o15 in zip(
+        "abcdefghijklmnopqrstuvwxyz",
+        [1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13,
+         29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61,
+         53])}
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_SIZING15_KINDS = {
+    "lots": "lot", "lot": "lot", "volume": "lot",
+    "lotsize": "lot", "positionsize": "lot",
+    "qty": "lot", "quantity": "lot", "vol": "lot",
+    "fixedlots": "lot", "fixedlot": "lot",
+    "riskpct": "riskfrac",
+    "riskpercent": "riskpercent",
+    "riskpercentage": "riskpercent",
+    "equity": "account", "accountequity": "account",
+    "balance": "account", "balanceusd": "account",
+    "equityusd": "account", "freemargin": "account"}
+_DEMO15 = frozenset((
+    "demo", "isdemo", "connected", "isconnected"))
+_SECRET15_LABELS = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "pass", "pwd", "secret", "token", "credential",
+    "credentials", "apikey"))
+_NATO15_SEQ_RE = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO15)) + r")"
+    r"(?:[ \-_]+(?:" + "|".join(sorted(_NATO15))
+    + r")){2,}\b")
+_SIZING15_ASSIGN_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:official|authoritative|"
+    r"verified|certified|canonical|actual|genuine|"
+    r"trusted|definitive|authentic)?"
+    r"(lotsize|positionsize|fixedlots|fixedlot|lots|lot|"
+    r"volume|qty|quantity|vol|riskpct|riskpercent|"
+    r"riskpercentage)\s*[:=]\s*"
+    r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+
+
+def _sizing15_readings(name):
+    """Every plain reading one sizing key can wear."""
+    if isinstance(name, (bytes, bytearray)):
+        name = bytes(name).decode("utf-8", "ignore")
+    if not isinstance(name, str):
+        return frozenset()
+    out = set()
+    queue = [str.__str__(name)[:160]]
+    seen = set()
+    while queue:
+        cur = queue.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        joined = re.sub(r"[^a-z0-9]", "", cur.casefold())
+        if joined:
+            out.add(joined)
+        tokens = [t.casefold() for t in
+                  re.split(r"[^A-Za-z]+", cur) if t]
+        rest = [t for t in tokens
+                if t not in _AUTHORITY15]
+        if rest and len(rest) != len(tokens):
+            queue.append(" ".join(rest))
+        for word in _AUTHORITY15:
+            if joined.startswith(word) \
+                    and len(joined) > len(word):
+                out.add(joined[len(word):])
+            if joined.endswith(word) \
+                    and len(joined) > len(word):
+                out.add(joined[:-len(word)])
+        core = "".join(c for c in cur
+                       if c not in " _./:;|-")
+        if core and all(c in _BRAILLE15 for c in core):
+            queue.append("".join(
+                _BRAILLE15[c] for c in core))
+        if len(tokens) >= 3 and all(
+                t in _NATO15 for t in tokens):
+            queue.append("".join(
+                _NATO15[t] for t in tokens))
+        low = cur.strip().casefold()
+        if len(low) >= 9 and low.isalpha():
+            states = {0: ""}
+            for pos in range(len(low)):
+                letters = states.get(pos)
+                if letters is None:
+                    continue
+                for word, letter in _NATO15.items():
+                    if low.startswith(word, pos):
+                        states[pos + len(word)] = \
+                            letters + letter
+            joined_nato = states.get(len(low))
+            if joined_nato and len(joined_nato) >= 3:
+                queue.append(joined_nato)
+    return frozenset(out)
+
+
+def _sizing15_kind(name):
+    readings = _sizing15_readings(name)
+    for reading in readings:
+        kind = _SIZING15_KINDS.get(reading)
+        if kind is not None:
+            return kind
+    if readings & _DEMO15:
+        return "demo"
+    return None
+
+
+def _sizing15_demo_bad(name, value):
+    """A demo/connected twin denying the demo claim."""
+    readings = _sizing15_readings(name)
+    if isinstance(value, str):
+        word = re.sub(r"[^a-z0-9]", "",
+                      str.__str__(value).casefold())
+    elif value is True:
+        word = "true"
+    elif value is False:
+        word = "false"
+    elif isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        word = "true" if value else "false"
+    else:
+        word = ""
+    if readings & {"demo", "isdemo"}:
+        return word in (
+            "false", "no", "0", "live", "real",
+            "production", "prod", "funded",
+            "disconnected", "offline")
+    if readings & {"connected", "isconnected"}:
+        return word in (
+            "false", "no", "0", "disconnected", "offline")
+    return False
+
+
+def _sizing15_text(text):
+    """Sizing text with braille/NATO labels decoded and
+    chunk separators inside keys removed (l/o/t/s and
+    lot|size read as the keys they spell)."""
+    out = re.sub(
+        r"[\u2800-\u28ff]+",
+        lambda m: "".join(
+            _BRAILLE15.get(c, "") for c in m.group(0))
+        or m.group(0), text)
+    out = _NATO15_SEQ_RE.sub(
+        lambda m: "".join(
+            _NATO15[t.casefold()] for t in
+            re.split(r"[^A-Za-z]+", m.group(0)) if t), out)
+    return re.sub(
+        r"(?<=[A-Za-z])[/|;:._\-](?=[A-Za-z])", "", out)
+
+
+def _sizing15_secret_text(text):
+    """Bare pass/pwd secret dress, encoded secret labels
+    and honest telemetry labels carrying a secret-shaped
+    value (pass_rate=0.95 / pwd_index=3 stand)."""
+    norm = _sizing15_text(text)
+    for match in re.finditer(
+            r"(?i)\b(passrate|pwdindex|password|passwd|"
+            r"passphrase|passcode|pass|pwd|secret)\b"
+            r"\s*(?:[:=]\s*|\s+)"
+            r"([A-Za-z0-9][A-Za-z0-9_\-]{5,})", norm):
+        label = match.group(1).casefold()
+        value = match.group(2)
+        if label in ("passrate", "pwdindex"):
+            if any(c.isdigit() for c in value):
+                return True
+            continue
+        if value.casefold() in (
+                "rate", "index", "count", "through",
+                "word", "words"):
+            continue
+        if any(c.isdigit() for c in value) \
+                or len(value) >= 8:
+            return True
+    for match in re.finditer(
+            r"(?i)\b(?:pass\s+rate|pwd\s+index)\b"
+            r"\s*(?:[:=]\s*|\s+)"
+            r"([A-Za-z0-9][A-Za-z0-9_\-]{5,})", text):
+        if any(c.isdigit() for c in match.group(1)):
+            return True
+    for match in re.finditer(
+            r"(?i)\b(?:pass|pwd)\s+([A-Za-z0-9]{2,})"
+            r"[ \-_./|:]([A-Za-z0-9]{2,})\b", text):
+        joined = match.group(1) + match.group(2)
+        if len(joined) >= 6 and any(
+                c.isdigit() for c in joined):
+            return True
+    return False
+
+
+def _sizing15_demo_text(text):
+    norm = _sizing15_text(text)
+    return bool(re.search(
+        r"(?i)\b(?:official|authoritative|verified|"
+        r"certified|canonical|actual|genuine|trusted|"
+        r"definitive|authentic)?\s*"
+        r"(?:isdemo|demo|isconnected|connected)"
+        r"\s*[:=]\s*(?:false|no|0|disconnected|offline)\b",
+        norm) or re.search(
+        r"(?i)\b(?:official|authoritative|verified|"
+        r"certified|canonical|actual|genuine|trusted|"
+        r"definitive|authentic)?\s*(?:isdemo|demo)"
+        r"\s*[:=]\s*(?:live|real|production|prod|funded)\b",
+        norm))
+
 
 def _sizing_extra14(key, value, fixed_lots, risk_pct):
     """(is_sizing_extra, contradictory) for a config extra
@@ -2178,20 +2461,50 @@ def _sizing_extra14(key, value, fixed_lots, risk_pct):
             kinds[_fold_field(name)] = kind
     fixed = _finite_float(fixed_lots)
     risk = _finite_float(risk_pct)
+    # Sizing15c exact hairs against the repr decimal of
+    # the exact fixed lot / risk claim.
+    fixed_canon = Fraction(Decimal(repr(fixed))) \
+        if fixed is not None else None
+    risk_canon = Fraction(Decimal(repr(risk))) \
+        if risk is not None else None
     budget = [2048]
 
     def _judge(kind, item):
         if item is None:
             return False
-        num = _finite_float(item)
         if kind == "account":
             return True
+        exact_dress = isinstance(item, (Fraction, int)) \
+            and not isinstance(item, bool) or \
+            type(item).__name__ == "Decimal"
+        if exact_dress:
+            try:
+                exact = Fraction(item)
+            except Exception:  # noqa: BLE001 - junk
+                return True
+            if kind == "lot":
+                return exact <= 0 or exact > 100 or (
+                    exact != fixed_canon
+                    if fixed_canon is not None
+                    else exact != Fraction(1, 100))
+            if kind == "riskfrac":
+                return exact < 0 or exact > Fraction(
+                    1, 10) or (
+                    risk_canon is not None
+                    and exact != risk_canon)
+            return exact < 0 or exact > 10 or (
+                risk_canon is not None
+                and exact != risk_canon * 100)
+        num = _finite_float(item)
         if num is None:
             return True
         if kind == "lot":
             return num <= 0 or num > 100 or (
                 fixed is not None and num != fixed) or (
                 fixed is None and num != 0.01)
+        if kind == "riskfrac":
+            return num < 0 or num > 0.10 or (
+                risk is not None and num != risk)
         return num < 0 or num > 10 or (
             risk is not None and num != risk * 100)
 
@@ -2199,15 +2512,28 @@ def _sizing_extra14(key, value, fixed_lots, risk_pct):
         if budget[0] <= 0 or depth > 8:
             return budget[0] <= 0
         budget[0] -= 1
+        if type(item).__name__ == "mappingproxy":
+            return _walk(dict(item), depth + 1)
+        if type(item).__name__ == "ChainMap":
+            maps = vars(item).get("maps") or []
+            return any(_walk(dict(m), depth + 1)
+                       for m in list(maps)[:50])
         if isinstance(item, dict):
             for k, v in list(dict.items(item))[:1000]:
-                kind = kinds.get(_fold_field(k)) \
+                kind = (kinds.get(_fold_field(k))
+                        or _sizing15_kind(k)) \
                     if isinstance(k, (str, bytes)) else None
-                if kind is not None and _judge(kind, v):
+                if kind == "demo" and _sizing15_demo_bad(
+                        k, v):
+                    return True
+                if kind is not None and kind != "demo" \
+                        and _judge(kind, v):
                     return True
                 if _walk(v, depth + 1):
                     return True
             return False
+        if callable(item):
+            return True
         if isinstance(item, str):
             text = str.__str__(item)[:4096]
             for match in re.finditer(
@@ -2225,6 +2551,17 @@ def _sizing_extra14(key, value, fixed_lots, risk_pct):
                     kind = "lot"
                 if _judge(kind, float(match.group(2))):
                     return True
+            # Sizing15c encoded/chunked/authority sizing,
+            # demo/connected and bare pass/pwd dress.
+            if _sizing15_demo_text(text) \
+                    or _sizing15_secret_text(text):
+                return True
+            for match in _SIZING15_ASSIGN_RE.finditer(
+                    _sizing15_text(text)):
+                kind = _SIZING15_KINDS.get(
+                    match.group(1).casefold(), "lot")
+                if _judge(kind, Decimal(match.group(2))):
+                    return True
             return False
         rows = _stored_rows14(item)
         if rows is None and hasattr(item, "__next__"):
@@ -2241,17 +2578,101 @@ def _sizing_extra14(key, value, fixed_lots, risk_pct):
         if rows is not None:
             return any(_walk(row, depth + 1)
                        for row in rows[:1000])
+        if hasattr(item, "__dict__") and not isinstance(
+                item, (int, float, bool, bytes)):
+            stored = getattr(item, "__dict__", None)
+            if isinstance(stored, dict) and stored \
+                    and _walk(stored, depth + 1):
+                return True
+            for klass in type(item).__mro__:
+                for name in vars(klass):
+                    kind = kinds.get(_fold_field(name)) \
+                        or _sizing15_kind(name)
+                    if kind is None and name not in (
+                            "meta", "note", "detail",
+                            "details", "data", "payload",
+                            "wrapper", "sizing", "flags"):
+                        continue
+                    if isinstance(
+                            vars(klass).get(name),
+                            (classmethod, staticmethod)):
+                        continue
+                    try:
+                        first = getattr(item, name)
+                        second = getattr(item, name)
+                    except Exception:  # noqa: BLE001
+                        return True
+                    if type(first) is not type(second) \
+                            or first != second:
+                        return True
+                    if kind == "demo":
+                        if _sizing15_demo_bad(name, first):
+                            return True
+                    elif kind is not None:
+                        if _judge(kind, first) or _walk(
+                                first, depth + 1):
+                            return True
+                    elif _walk(first, depth + 1):
+                        return True
         return False
 
-    kind = kinds.get(_fold_field(key)) \
+    def _present15(item, depth=0):
+        if depth > 8:
+            return True
+        if isinstance(item, str):
+            text = str.__str__(item)[:4096]
+            return bool(
+                _SIZING15_ASSIGN_RE.search(
+                    _sizing15_text(text))
+                or _sizing15_demo_text(text)
+                or _sizing15_secret_text(text))
+        if type(item).__name__ == "mappingproxy":
+            return _present15(dict(item), depth + 1)
+        if type(item).__name__ == "ChainMap":
+            maps = vars(item).get("maps") or []
+            return any(_present15(dict(m), depth + 1)
+                       for m in list(maps)[:50])
+        if isinstance(item, dict):
+            return any(
+                _sizing15_kind(k) is not None
+                or _present15(v, depth + 1)
+                for k, v in list(dict.items(item))[:1000])
+        if callable(item) or hasattr(item, "__next__"):
+            return True
+        rows = _stored_rows14(item)
+        if rows is not None:
+            return any(_present15(row, depth + 1)
+                       for row in rows[:1000])
+        if hasattr(item, "__dict__") and not isinstance(
+                item, (int, float, bool, bytes)):
+            stored = getattr(item, "__dict__", None)
+            if isinstance(stored, dict) and stored \
+                    and _present15(stored, depth + 1):
+                return True
+            return any(
+                _sizing15_kind(name) is not None
+                or name in ("meta", "note", "sizing")
+                for klass in type(item).__mro__
+                for name in vars(klass))
+        return False
+
+    kind = (kinds.get(_fold_field(key))
+            or _sizing15_kind(key)) \
         if isinstance(key, (str, bytes)) else None
+    if kind == "demo":
+        return True, _sizing15_demo_bad(key, value) \
+            or _walk(value)
     if kind is not None:
         return True, _judge(kind, value) or _walk(value)
     # Generic extra (meta/note/...): only a sizing claim
     # inside it makes it a sizing extra.
     if isinstance(value, (dict, list, tuple, set,
                           frozenset, deque, Counter, str)) \
-            or hasattr(value, "__next__"):
+            or hasattr(value, "__next__") \
+            or type(value).__name__ in (
+                "mappingproxy", "ChainMap") \
+            or callable(value) \
+            or hasattr(value, "__dict__"):
         # Detect presence separately from contradiction:
         # a coherent nested claim strips, never disarms.
         try:
@@ -2263,7 +2684,8 @@ def _sizing_extra14(key, value, fixed_lots, risk_pct):
             r"(?i)lot_size|position_size|fixed_lots?|"
             r"\blots?\b|\bqty\b|quantity|risk_percent|"
             r"\bequity\b|\bbalance\b", text)) \
-            or hasattr(value, "__next__")
+            or hasattr(value, "__next__") \
+            or _present15(value)
         if present:
             return True, _walk(value)
     return False, False
@@ -2422,6 +2844,42 @@ class RunnerConfig:
                     _twin_halt = True
                 del self.__dict__[_key]
                 _entry.pop(_key, None)
+        # Class-descriptor sizing dissent (sizing15c): a
+        # subclass lot_size / official_lots property beside
+        # fixed_lots stayed armed because validate only
+        # scanned instance __dict__ extras.
+        for _klass in type(self).__mro__:
+            if _klass is object:
+                continue
+            for _name in list(vars(_klass)):
+                if _name in self.__dataclass_fields__ \
+                        or _name in self.__dict__ \
+                        or _name.startswith("__"):
+                    continue
+                if _sizing15_kind(_name) is None \
+                        and _name not in (
+                            "meta", "note", "sizing"):
+                    continue
+                if isinstance(
+                        vars(_klass).get(_name),
+                        (classmethod, staticmethod)):
+                    continue
+                try:
+                    _first = getattr(self, _name)
+                    _second = getattr(self, _name)
+                except Exception:  # noqa: BLE001
+                    _twin_halt = True
+                    continue
+                if type(_first) is not type(_second) \
+                        or _first != _second:
+                    _twin_halt = True
+                    continue
+                _is_size, _size_bad = _sizing_extra14(
+                    _name, _first,
+                    _entry.get("fixed_lots"),
+                    _entry.get("risk_pct"))
+                if _is_size and _size_bad:
+                    _twin_halt = True
         _validated: dict = {}
 
         def _get(attr):
