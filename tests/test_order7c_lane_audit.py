@@ -280,11 +280,24 @@ def test_stacking_numpy_dress():
 
 # ------------------------------------------------- dress at runner
 def test_max_positions_dress_never_loosens(tmp_path):
-    runner = _fresh(tmp_path)
+    # Dress reads stored on a fresh runner each (battery89:
+    # risk13b cap min-pin ratchets a tightened cap for the
+    # life of the guards object, so raising 1 -> 2 on ONE
+    # runner now correctly stays 1 — cap raise requires
+    # restart by design; the dress-parse verdicts are
+    # pinned fresh, the ratchet pinned below).
     for value, want in ((Decimal(1), 1), (Fraction(2, 1), 2),
                         (Decimal(99), 3)):
+        runner = _fresh(tmp_path)
         runner.guards.cfg.max_positions = value
         assert runner._max_positions() == want
+    runner = _fresh(tmp_path)
+    runner.guards.cfg.max_positions = Decimal(1)
+    assert runner._max_positions() == 1
+    runner.guards.cfg.max_positions = Fraction(2, 1)
+    assert runner._max_positions() == 1  # ratchet: never loosens
+    runner.guards.cfg.max_positions = Decimal(99)
+    assert runner._max_positions() == 1
 
     class LyingInt(int):
         def __float__(self):

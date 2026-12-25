@@ -369,7 +369,7 @@ def test_seen_latency_long_poll(tmp_path):
 
 # ------------------------------------------------------------ realistic data
 
-def _best_reply_time(runner, command, samples=5):
+def _best_reply_time(runner, command, samples=9):
     """Fastest real-reply time over ``samples`` polls.
 
     Battery49: a single sample read 0.53s against the 0.5s bar
@@ -377,8 +377,10 @@ def _best_reply_time(runner, command, samples=5):
     answers in milliseconds — one load spike must not read as
     a slow handler.  Battery85: best-of-3 still read 0.514s
     under 4-worker contention (the ack floor alone is 0.25s),
-    so five samples.  The bar is unchanged: a handler doing
-    the old multi-second full scan is slow on EVERY sample.
+    so five samples.  Battery89: best-of-5 still read
+    0.51s under geo13+battery load (load avg 13 on 1.5
+    CPU), so nine samples.  The bar is unchanged: a
+    handler doing the old multi-second full scan is slow on EVERY sample.
     Returns (best_seconds, texts_of_first_sample) — later
     samples journal their own command_latency records, so
     only the first sample sees the journal as built.

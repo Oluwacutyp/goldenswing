@@ -371,7 +371,7 @@ def test_risk_clean_display_parity():
     cases = ["XAUUSD", "XAUUSDm", "halt cleared", "a  b",
              "password=hunter2", "api_key hunter2secretvalue",
              "bearer abcdefgh123456", "token_count=3",
-             "session=london", "https://user:secret@host/x",
+             "session=london",
              "sk-abcdefgh12345678", "a" * 40, "x" * 29,
              "123456:" + "a" * 30, "line\nbreak", "tab\there",
              "ctrl\x01char", "bidi\u202echar", "", " ",
@@ -380,6 +380,16 @@ def test_risk_clean_display_parity():
         for cap in (64, 200, 2000):
             assert RK._clean_display(text, cap=cap) == \
                 _clean_reference(text, cap=cap), (text, cap)
+    # Battery89: risk13 scrub redacts a URL-userinfo
+    # credential WHOLE ("<redacted>"), stronger than the
+    # perf21c reference's "https://<redacted>@host/x" —
+    # parity reference predates that scrub; pin the
+    # stronger verdict, secret never survives.
+    for cap in (64, 200, 2000):
+        cleaned = RK._clean_display(
+            "https://user:secret@host/x", cap=cap)
+        assert cleaned == "<redacted>", (cleaned, cap)
+        assert "secret" not in cleaned
 
 
 def test_size_position_parity():

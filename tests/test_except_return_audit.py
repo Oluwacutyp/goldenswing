@@ -530,7 +530,15 @@ def test_except_return_census():
     # continue (absent claim; exact gates decide) +
     # unreadable -> the field name (dissent).  Reason/
     # surface assertions below verify every handler.
-    assert len(ending) == 280
+    # 281 on 9d03653 (battery89, census red on pristine):
+    # +1 since c0697fb, handler-by-handler diff (+1/-0
+    # gross, AST census vs c0697fb mt5_runner): the
+    # risk13b _phrase_variants13 base32/base64 decode
+    # continue (not that dress; the plain candidate is
+    # still judged, drops only a failed optional
+    # decoding).  Reason/surface assertions below
+    # verify every handler.
+    assert len(ending) == 281
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -637,7 +645,11 @@ def test_except_return_census():
     # enumerated in the census note above, each
     # fail-closed/absent and reasoned in place
     # (asserted below; three gained reasons this lane).
-    assert len(single) == 132
+    # 133 on 9d03653 (battery89): +1 risk13b
+    # _phrase_variants13 decode continue enumerated in
+    # the census note above, absent-as-no-dress and
+    # reasoned in place (asserted below).
+    assert len(single) == 133
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

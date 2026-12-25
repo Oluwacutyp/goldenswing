@@ -1746,7 +1746,6 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
             volume_max = getattr(spec, "volume_max", None)
             volume_step = getattr(spec, "volume_step", None)
             raw_name = getattr(spec, "name", None)
-            raw_name = str(raw_name) if raw_name else None
     except Exception:  # noqa: BLE001 - raising property = unreadable spec
         return SizingResult(0.0, 0.0, "unreadable symbol spec refused")
     try:
@@ -1755,6 +1754,14 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
         # cannot bloat the order-path log (size4a).  Cleaned
         # too (risk9a): a secret-shaped / surrogate / ANSI
         # name rode verbatim into the rendered refusal.
+        # Battery89: str() conversion lives HERE, not in
+        # the unreadable-spec read above — a name whose
+        # __str__ raises is the size4a unknown-name shape
+        # (reason names it unknown), not an unreadable
+        # spec; risk13a moving it up lost that verdict.
+        # Still callback-marked: __str__ is operator code.
+        with _callback_mark():
+            raw_name = str(raw_name) if raw_name else None
         spec_name = _clean_display(
             raw_name, cap=64) if raw_name else "unknown"
         spec_name = spec_name or "unknown"

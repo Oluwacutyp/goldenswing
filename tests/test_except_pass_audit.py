@@ -305,7 +305,26 @@ def test_except_pass_census_is_the_benign_set_only():
     # is still judged; drops only a failed optional
     # decoding, never a judged fact).  Reason-carrying,
     # asserted below.
-    assert len(sites) == 63
+    # 67 on 9d03653 (battery89, census red on pristine):
+    # +4 since c0697fb, handler-by-handler diff (+4/-0
+    # gross, AST census vs c0697fb mt5_runner): risk13b
+    # _phrase_variants13 rot13 + hex decode guards (not
+    # that dress: the plain candidate is still judged;
+    # drops only a failed optional decoding, never a
+    # judged fact) and _max_positions cap-pin frozen
+    # holder + frozen cfg write-back guards (the pin
+    # itself is the local _pin returned either way;
+    # write-back is best-effort, never the verdict).
+    # Reason-carrying, asserted below.
+    # 68 on 9138848 (battery89 ship, census red on merged
+    # tree): +1 since 9d03653, handler-by-handler diff
+    # (+1/-0 gross): census13 _census12_vocab_restore
+    # pin-restore guard — restoring a function's
+    # defaults/code after a callback is best-effort pin
+    # repair; a frozen function refusing the write-back
+    # drops only that repair, never a judged fact.
+    # Reason-carrying, asserted below.
+    assert len(sites) == 68
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
