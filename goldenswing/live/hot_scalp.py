@@ -249,6 +249,19 @@ def _fold_kind(value) -> str:
     kind (m5) are not leet-folded away."""
     if not isinstance(value, str):
         return ""
+    # Confusable/encoded anchor dress (geo13b) binds as
+    # the anchor/source it spells.
+    for _cand13 in _fold13_candidates(str.__str__(value)):
+        _toks13 = set(_cand13.split("_"))
+        if _cand13 in ("htf_anchor", "anchor",
+                       "htf_objective", "objective") or \
+                _toks13 in ({"htf", "anchor"}, {"anchor"},
+                            {"htf", "objective"},
+                            {"objective"}):
+            return "htf_anchor"
+        if _cand13 in ("m15_swing_high", "m15_swing_low",
+                       "h1_swing_high", "h1_swing_low"):
+            return _cand13
     import html as _html
     import re as _re
     import unicodedata as _ud
@@ -344,7 +357,13 @@ def _clock_minutes(value):
                       lambda m: chr(int(m.group(1), 16)), raw)
         if raw == prev:
             break
+    raw = "".join(
+        chr(ord(ch) - 0xE0000)
+        if 0xE0001 <= ord(ch) <= 0xE007F else ch
+        for ch in raw)
     folded = _ud.normalize("NFKC", raw).lower()
+    folded = folded.translate(_SMALL13)
+    folded = "".join(_CONF13.get(ch, ch) for ch in folded)
     folded = folded.translate(str.maketrans({
         "\u043c": "m", "\u043d": "h", "\u0442": "t",
         "\u0430": "a", "\u0435": "e", "\u043e": "o",
@@ -416,72 +435,481 @@ _HS_PINNED = (
     "_phrase_dissent", "_direction", "HotScalpConfig",
     "_MAX_HIERARCHY", "_PRICE_MIN", "_PRICE_MAX",
     "_RISK_REL_MIN")
+_HS_PINNED = _HS_PINNED + ("_fold13_plain_cached", "_fold13_candidates_cached", "_secret13_shaped_cached", 
+    "_pin_snapshot", "_pin_restore", "_fold13_plain",
+    "_fold13_candidates", "_embedded13_pairs", "_secret13_shaped",
+    "_CONF13", "_CONF13_ALT", "_SMALL13", "_LEET13", "math",
+    "unicodedata", "np", "pd", "_direction", "_AFFIX_TOKENS",
+    "_HONEST_KEYS", "_DIRECTION_CORES", "_LEVEL_CORES",
+    "_VERDICT_CORES", "_fraction_pair", "_decimal_exact",
+    "_plan_targets_impl", "_plan_targets", "_snapshot_frame",
+)
 
 
 def _affix_core(key) -> str:
     if not isinstance(key, str):
         return ""
-    folded = "_".join(
-        part for part in "".join(
-            ch if ch.isalnum() else "_"
-            for ch in str.__str__(key).lower()).split("_")
-        if part)
+    folded = _fold13_plain(str.__str__(key))
     if folded in _HONEST_KEYS or folded.startswith(
             ("session_", "margin_", "currency_")):
         return folded
-    tokens = []
-    for tok in folded.split("_"):
-        core = tok.rstrip("0123456789")
-        if len(core) >= 3:
-            tok = core
-        if tok and tok not in _AFFIX_TOKENS:
-            tokens.append(tok)
-    return "_".join(tokens)
+
+    def _core_of(form):
+        tokens = []
+        for tok in form.split("_"):
+            core = tok.rstrip("0123456789")
+            if len(core) >= 3:
+                tok = core
+            if tok and tok not in _AFFIX_TOKENS:
+                tokens.append(tok)
+        return "_".join(tokens)
+
+    primary = _core_of(folded)
+    known = (_DIRECTION_CORES | _LEVEL_CORES
+             | _VERDICT_CORES | {
+                 "confirmation_candle", "confirmed",
+                 "extreme", "low", "high", "sweep",
+                 "price", "level", "poc", "poc_price",
+                 "point_of_control", "nodes",
+                 "high_vol_nodes", "high_volume_nodes",
+                 "volume_nodes", "close", "close_price"})
+    if primary in known:
+        return primary
+    for cand in _fold13_candidates(str.__str__(key)):
+        core = _core_of(cand)
+        if core in known:
+            return core
+    return primary
+
+
+
+# --- geo13b: confusable/encoded/invisible dress, JSON
+# two-truths, descriptor flips, callback pin hardening ---
+_CONF13 = {}
+for _lat13, _chars13 in (
+        ("a", "аαɑæӕⲁᐊա"),
+        ("b", "вβɓʙⲃ"),
+        ("c", "сϲⲥƈ"),
+        ("d", "дδđðɖⲇᎠ"),
+        ("e", "еεєэәɇəɛⲉեէᎬᐁ"),
+        ("f", "ֆϥƒ"),
+        ("g", "ɡɠγ"),
+        ("h", "нһηհħɦʜⲏᎭ"),
+        ("i", "іїɪɨıիⲓᎢᐃӏ"),
+        ("j", "јϳʝ"),
+        ("k", "кκƙĸկⲕʞ"),
+        ("l", "łɫʟլⲗ"),
+        ("m", "мմⲙɱᎷᕔ"),
+        ("n", "նⲛŋɳ"),
+        ("o", "оοօⲟøɔɵөӧᎣᐅո"),
+        ("p", "рρպⲡ"),
+        ("q", "գքϙ"),
+        ("r", "гґяɹʀռրⲣᎡ"),
+        ("s", "ѕսσςʃʂſⲥᏌ"),
+        ("t", "тτտⲧʇ"),
+        ("u", "υʊʉⲩᎤμ"),
+        ("v", "νվʋᎥ"),
+        ("w", "ωѡʍⲱᏔ"),
+        ("x", "хχխⲭˣ"),
+        ("y", "уўյʏɣ"),
+        ("z", "ζʒʐ"),
+):
+    for _ch13 in _chars13:
+        _CONF13[_ch13] = _lat13
+        _CONF13[_ch13.lower()] = _lat13
+_CONF13_ALT = {
+    "μ": "m", "ν": "n", "η": "n", "π": "n", "σ": "o",
+    "γ": "r", "υ": "y", "ո": "u", "ս": "u", "ա": "u",
+    "в": "v", "у": "u", "ρ": "r", "τ": "r", "χ": "y",
+}
+_SMALL13 = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+})
+_LEET13 = str.maketrans({"0": "o", "1": "i", "3": "e",
+                         "4": "a", "5": "s", "7": "t",
+                         "@": "a", "$": "s"})
+
+
+def _fold13_plain(text):
+    return _fold13_plain_cached(str.__str__(text)[:1024])
+
+
+import functools as _functools13
+
+
+@_functools13.lru_cache(maxsize=512)
+def _fold13_plain_cached(text):
+    """Folded underscore form (geo13b): tag characters
+    decode to the ASCII they tag, confusable-script
+    homoglyphs (Armenian/Cherokee/Canadian Aboriginal/
+    IPA/Coptic/Greek/Cyrillic/accented) fold to the
+    Latin they dress as, invisible bidi/VS/ZWSP/format
+    dress drops, leet folds."""
+    import unicodedata as _ud13
+
+    raw = "".join(
+        chr(ord(ch) - 0xE0000)
+        if 0xE0001 <= ord(ch) <= 0xE007F else ch
+        for ch in str.__str__(text)[:1024])
+    folded = _ud13.normalize("NFKC", raw).lower()
+    folded = folded.translate(_SMALL13)
+    folded = "".join(_CONF13.get(ch, ch) for ch in folded)
+    folded = _ud13.normalize("NFD", folded)
+    folded = "".join(
+        ch for ch in folded
+        if _ud13.category(ch) not in ("Mn", "Me", "Cf"))
+    folded = _ud13.normalize("NFC", folded)
+    folded = folded.translate(_LEET13)
+    out = "".join(ch if ch.isalnum() else "_" for ch in folded)
+    return "_".join(part for part in out.split("_") if part)
+
+
+def _embedded13_pairs(text):
+    """(key, value) pairs from JSON text, duplicates kept
+    (geo13b): duplicate-key JSON two-truths — the first
+    truth never hides the second."""
+    if not isinstance(text, str):
+        return []
+    raw = str.__str__(text).strip()[:4096]
+    if not raw.startswith(("{", "[")):
+        return []
+    import json as _json13
+
+    pairs = []
+
+    def _hook(items):
+        pairs.extend(items)
+        return dict(items)
+
+    try:
+        _json13.loads(raw, object_pairs_hook=_hook)
+    except Exception:  # noqa: BLE001 - not JSON evidence
+        return []
+    return pairs[:256]
+
+
+def _fold13_candidates(text):
+    if not isinstance(text, str):
+        return set()
+    return set(_fold13_candidates_cached(
+        str.__str__(text)[:1024]))
+
+
+@_functools13.lru_cache(maxsize=512)
+def _fold13_candidates_cached(text):
+    """Every folded reading of a dressed token (geo13b):
+    plain, ambiguous-confusable alternatives, spaced
+    letters, reversed, rot13/atbash, base64/base32/hex/
+    quoted-printable decodings, and JSON pair texts.
+    Callers bind only protective readings."""
+    if not isinstance(text, str):
+        return set()
+    raw = str.__str__(text)[:1024]
+    out = set()
+
+    def _add(value):
+        if isinstance(value, str) and value:
+            folded = _fold13_plain(value)
+            if folded:
+                out.add(folded)
+
+    _add(raw)
+    lowered = raw.lower()
+    alt_pos = [i for i, ch in enumerate(lowered)
+               if ch in _CONF13_ALT][:6]
+    for mask in range(1, 1 << len(alt_pos)):
+        chars = list(lowered)
+        for j, pos in enumerate(alt_pos):
+            if mask & (1 << j):
+                chars[pos] = _CONF13_ALT[lowered[pos]]
+        _add("".join(chars))
+    import re as _re13
+
+    tokens = [t for t in _re13.split(r"[^A-Za-z0-9]+", raw)
+              if t]
+    if len(tokens) >= 3 and all(len(t) == 1 for t in tokens):
+        _add("".join(tokens))
+    _add(raw[::-1])
+    if tokens:
+        _add(" ".join(t[::-1] for t in tokens))
+        _add(" ".join(tokens[::-1]))
+
+    def _rot13(value):
+        return "".join(
+            chr((ord(ch) - base + 13) % 26 + base)
+            if ch.isalpha() and ch.isascii() else ch
+            for ch in value
+            for base in (97 if ch.islower() else 65,))
+
+    def _atbash(value):
+        return "".join(
+            chr(219 - ord(ch)) if "a" <= ch <= "z"
+            else chr(155 - ord(ch)) if "A" <= ch <= "Z"
+            else ch for ch in value)
+
+    for _fn13 in (_rot13, _atbash):
+        _add(_fn13(raw))
+    if "=" in raw:
+        try:
+            import quopri as _qp13
+
+            _add(_qp13.decodestring(
+                raw.encode("utf-8", "ignore")).decode(
+                    "utf-8", "ignore"))
+        except Exception:  # noqa: BLE001,S110 - not QP dress
+            pass
+    decoded_texts = []
+    hex_raw = _re13.sub(r"[^0-9A-Fa-f]", "", raw)
+    if len(hex_raw) >= 6 and len(hex_raw) % 2 == 0 and \
+            _re13.fullmatch(r"[0-9A-Fa-f\s:._-]+", raw.strip()):
+        try:
+            decoded_texts.append(bytes.fromhex(hex_raw).decode(
+                "utf-8"))
+        except Exception:  # noqa: BLE001,S110 - not hex dress
+            pass
+    for token in _re13.findall(r"[A-Za-z0-9+/=_-]{4,}", raw)[:8]:
+        import base64 as _b6413
+
+        stripped = token.rstrip("=")
+        for _decoder13, _pad13 in (
+                (_b6413.b64decode, 4), (_b6413.b32decode, 8)):
+            try:
+                padded = stripped.upper() \
+                    if _pad13 == 8 else stripped
+                padded += "=" * (-len(padded) % _pad13)
+                decoded_texts.append(_decoder13(
+                    padded).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110 - not encoded
+                pass
+        try:
+            decoded_texts.append(_b6413.urlsafe_b64decode(
+                stripped + "=" * (-len(stripped) % 4)).decode(
+                    "utf-8"))
+        except Exception:  # noqa: BLE001,S110 - not encoded
+            pass
+    for decoded in decoded_texts:
+        if decoded and all(ch.isprintable() or ch.isspace()
+                           for ch in decoded):
+            _add(decoded)
+            _add(_rot13(decoded))
+            _add(_atbash(decoded))
+            _add(decoded[::-1])
+    for key, value in _embedded13_pairs(raw):
+        _add(key)
+        if isinstance(value, (str, int, float, bool)):
+            _add(str(value))
+    return frozenset(out)
+
+
+def _secret13_shaped(text):
+    if not isinstance(text, str):
+        return False
+    return _secret13_shaped_cached(str.__str__(text)[:512])
+
+
+@_functools13.lru_cache(maxsize=256)
+def _secret13_shaped_cached(text):
+    """Secret shape on normalized text (geo13b): invisible
+    /confusable/leet dress and head/tail shapes
+    (``hunter password``, ``my password hunter``,
+    spaced IBAN) redact like the plain phrase; honest
+    telemetry labels survive."""
+    import re as _re13
+
+    if not isinstance(text, str):
+        return False
+    raw = str.__str__(text)
+    if _re13.fullmatch(
+            r"(?i:\s*(session_(?:open|close|high|low|volume|"
+            r"score|label|name|range)|margin_(?:free|used|"
+            r"level|required)|currency_(?:usd|eur|gbp|jpy|"
+            r"code|pair)|pin_bar\w*|token_count|"
+            r"fencing_token|sweep_index|planned_targets|"
+            r"stop_loss|<redacted>)\s*([:=]\s*[\w.+-]+)?\s*)",
+            raw):
+        return False
+    import unicodedata as _ud13
+
+    raw = _re13.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)), raw)
+    raw = _re13.sub(
+        r"\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), raw)
+    norm = "".join(
+        chr(ord(ch) - 0xE0000)
+        if 0xE0001 <= ord(ch) <= 0xE007F else ch
+        for ch in raw[:512])
+    norm = _ud13.normalize("NFKC", norm).lower()
+    norm = "".join(_CONF13.get(ch, ch) for ch in norm)
+    norm = _ud13.normalize("NFD", norm)
+    norm = "".join(
+        ch for ch in norm
+        if _ud13.category(ch) not in ("Mn", "Me", "Cf"))
+    norm = norm.translate(_LEET13)
+    return bool(_re13.search(
+        r"(sk-[a-z0-9]|ghp_[a-z0-9]|github_pat_|"
+        r"akia[0-9a-z]{12}|xox[baprs]-|aiza[a-z0-9_-]{10}|"
+        r"-----begin|\b\d{6,}:[a-z0-9_-]{20,}\b|"
+        r"\b(basic|bearer)\s*[a-z0-9+/=_-]{8,}|"
+        r"[\w-]*(password|passwd|pwd|token|secret|"
+        r"api[_-]?key|private[_-]?key|session|cookie|"
+        r"credential|authorization|passphrase|passcode|"
+        r"otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|"
+        r"recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
+        r"\b(password|passwd|pwd|token|secret|api[_-]?key|"
+        r"private[_-]?key|session|cookie|credential|"
+        r"passphrase|passcode|seed\s+phrase|mnemonic)"
+        r"\s+(is\s+)?\S+|"
+        r"\S+\s+(is\s+(my\s+)?)?(password|passwd|passcode|"
+        r"secret|token)\b|"
+        r"\b(recovery|seed|secret|pass)\s*phrase\b\s*"
+        r"(is\s+)?\S+|"
+        r"\b(passcode|otp|cvv|cvc|iban|pin)\b\s*"
+        r"(code\s+)?(is\s+|[:=]\s*)?\S+|"
+        r"\b(private|api|secret|access)\s*key\s+(is\s+)?\S+|"
+        r"\b[a-z]{2}\d{2}(?:\s?[a-z0-9]{4}){3,7}"
+        r"(?:\s?[a-z0-9]{1,3})?\b)", norm))
 
 
 def _pin_snapshot(names):
-    import copy as _copy
-
+    """Module globals pinned at judgement entry (geo13b):
+    a callback rebinding helpers/constants/vocabularies,
+    helper __defaults__/__kwdefaults__/__code__, or class
+    methods/defaults mid-judgement re-judges nothing;
+    the snapshot restores all of it."""
     snap = {}
     for name in names:
         if name in globals():
             value = globals()[name]
-            copied = _copy.deepcopy(value) if isinstance(
-                value, (dict, set, list)) else None
-            snap[name] = (value, copied)
+            if isinstance(value, dict):
+                copied = {
+                    k: dict(v) if isinstance(v, dict)
+                    else list(v) if isinstance(v, list)
+                    else set(v) if isinstance(v, set) else v
+                    for k, v in value.items()}
+            elif isinstance(value, list):
+                copied = [
+                    dict(v) if isinstance(v, dict) else v
+                    for v in value]
+            elif isinstance(value, set):
+                copied = set(value)
+            else:
+                copied = None
+            extra = None
+            try:
+                if isinstance(value, type):
+                    extra = ("class", dict(vars(value)), {
+                        k: (getattr(v, "__defaults__", None),
+                            dict(v.__kwdefaults__)
+                            if getattr(v, "__kwdefaults__", None)
+                            else None,
+                            dict(getattr(v, "__dict__", {})))
+                        for k, v in vars(value).items()
+                        if callable(v)})
+                elif callable(value):
+                    extra = ("func",
+                             getattr(value, "__defaults__", None),
+                             dict(value.__kwdefaults__)
+                             if getattr(value, "__kwdefaults__",
+                                        None) else None,
+                             dict(getattr(value, "__dict__", {})),
+                             getattr(value, "__code__", None))
+            except Exception:  # noqa: BLE001 - unpinnable dress
+                extra = None
+            snap[name] = (value, copied, extra)
     return snap
 
 
 def _pin_restore(snap) -> None:
-    import copy as _copy
 
-    for name, (value, copied) in snap.items():
+    for name, entry in snap.items():
+        value, copied = entry[0], entry[1]
+        extra = entry[2] if len(entry) > 2 else None
         if copied is not None:
             try:
-                value.clear()
-                value.update(_copy.deepcopy(copied))
+                if isinstance(value, dict):
+                    value.clear()
+                    value.update({
+                        k: dict(v) if isinstance(v, dict)
+                        else list(v) if isinstance(v, list)
+                        else set(v) if isinstance(v, set)
+                        else v for k, v in copied.items()})
+                elif isinstance(value, list):
+                    value[:] = [
+                        dict(v) if isinstance(v, dict) else v
+                        for v in copied]
+                else:
+                    value.clear()
+                    value.update(copied)
+            except Exception:  # noqa: BLE001,S110 - rebind below
+                pass
+        if extra is not None:
+            try:
+                if extra[0] == "func":
+                    _d, _kw, _attrs, _code = extra[1:]
+                    if _code is not None:
+                        value.__code__ = _code
+                    value.__defaults__ = _d
+                    value.__kwdefaults__ = _kw
+                    value.__dict__.clear()
+                    value.__dict__.update(_attrs)
+                else:
+                    _saved, _methods = extra[1], extra[2]
+                    for _k in list(vars(value)):
+                        if _k not in _saved:
+                            try:
+                                delattr(value, _k)
+                            except Exception:  # noqa: BLE001,S110
+                                pass
+                    for _k, _v in _saved.items():
+                        if vars(value).get(_k) is not _v:
+                            try:
+                                setattr(value, _k, _v)
+                            except Exception:  # noqa: BLE001,S110
+                                pass
+                    for _k, (_d, _kw, _attrs) in \
+                            _methods.items():
+                        _fn = _saved.get(_k)
+                        try:
+                            _fn.__defaults__ = _d
+                            _fn.__kwdefaults__ = _kw
+                            _fn.__dict__.clear()
+                            _fn.__dict__.update(_attrs)
+                        except Exception:  # noqa: BLE001,S110
+                            pass
             except Exception:  # noqa: BLE001,S110 - rebind below
                 pass
         globals()[name] = value
 
 
-def _phrase_dissent(raw) -> bool:
-    if not isinstance(raw, str):
-        return False
+def _phrase13_tokens(form):
     tokens = []
-    for tok in str.__str__(raw).lower().replace(
-            "-", "_").replace(" ", "_").replace(
-            "'", "_").split("_"):
+    for tok in form.split("_"):
         if not tok:
             continue
-        tok = tok.rstrip("s") if len(tok) > 3 else tok
+        tok = tok.rstrip("s") if len(tok) > 3 \
+            and not tok.endswith("ss") else tok
         tokens.append({
             "waiting": "wait", "holding": "hold",
             "chasing": "chase", "chased": "chase",
             "needs": "need", "needed": "need",
             "don": "do"}.get(tok, tok))
-    tokens = [t for t in tokens if t != "t"]
+    return [t for t in tokens if t != "t"]
+
+
+def _phrase13_form_dissent(form) -> bool:
+    tokens = _phrase13_tokens(form)
     ts = set(tokens)
+    if form in ("chasingthemove", "entrytoofar",
+                "toolatetoenter", "noconfirmation",
+                "missingconfirmation", "waitingforretest",
+                "standaside"):
+        return True
     if any(tok in ("missed", "late", "stale", "invalid",
                    "gone") and any(
                 prev in ("not", "no", "never")
@@ -490,8 +918,13 @@ def _phrase_dissent(raw) -> bool:
             ts & {"chase", "enter", "confirmation",
                   "confirm", "confirmed", "candle"}):
         return False
+    if ts & {"not", "no", "never"} and ts & {
+            "missed", "late", "stale", "invalid", "gone"} \
+            and not (ts & {"chase", "enter", "confirmation",
+                           "confirm", "confirmed", "candle"}):
+        return False
     if ts & {"missed", "mitigated", "stale", "invalid",
-             "complex", "wait", "awaiting", "pending",
+             "complex", "wait", "hold", "awaiting", "pending",
              "expired", "dead", "cancelled", "canceled",
              "filled", "runaway", "gone", "unconfirmed",
              "chase", "skip"}:
@@ -502,6 +935,9 @@ def _phrase_dissent(raw) -> bool:
                              "move"}:
         return True
     if "left" in ts and ts & {"without", "behind", "us"}:
+        return True
+    if "already" in ts and ts & {"ran", "run", "running",
+                                 "moved", "gone", "left"}:
         return True
     if ts & {"do", "never", "not", "no"} and ts & {
             "enter", "entry", "confirmation", "confirm",
@@ -515,29 +951,57 @@ def _phrase_dissent(raw) -> bool:
             "retest", "pullback", "confirmation", "candle",
             "confirm", "structure", "fvg", "retracement"}:
         return True
+    if "retest" in ts and ts & {"need", "pending", "yet",
+                                "no", "not"}:
+        return True
     return {"stand", "aside"} <= ts or {"sit", "out"} <= ts \
         or {"stay", "out"} <= ts or {"no", "trade"} <= ts
 
-def _secret_shaped(text) -> bool:
-    import re as _re
 
-    if isinstance(text, str) and _re.fullmatch(
-            r"(?i:\s*(session_(?:open|close|high|low|volume|score|label|name|range)|margin_(?:free|used|level|required)|currency_(?:usd|eur|gbp|jpy|code|pair)|pin_bar\w*|token_count|fencing_token|sweep_index|planned_targets|stop_loss|<redacted>)\s*([:=]\s*[\w.+-]+)?\s*)", text):
+def _phrase_dissent(raw) -> bool:
+    """Protective phrase dissent (geo13b): confusable/
+    invisible/encoded readings bind like the plain
+    phrase; honest negations proceed."""
+    if not isinstance(raw, str):
         return False
-    return isinstance(text, str) and bool(_re.search(
-        r"(?i)(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|"
-        r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
-        r"AIza[A-Za-z0-9_-]{10}|-----BEGIN|"
-        r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b|"
-        # Compound/session/cookie/Basic/password-is dress
-        # (geo10b) rode past the geo9 label regex.
-        r"\b(basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}|"
-        r"[\w-]*(password|passwd|pwd|token|secret|"
-        r"api[_-]?key|private[_-]?key|session|cookie|"
-        r"credential|authorization|passphrase|passcode|otp|pin|mnemonic|ssh[_-]?key|login[_-]?code|recovery[_-]?code|jwt)[\w-]*\s*[:=]|"
-        r"\b(password|passwd|pwd|token|secret|"
-        r"api[_-]?key|private[_-]?key|session|cookie|"
-        r"credential|passphrase|passcode|seed\s+phrase|mnemonic)\s+is\s+\S+|\b(recovery|seed|secret|pass)\s+phrase\b\s*(is\s+)?\S+|\b(passcode|otp|cvv|cvc|iban|pin)\b\s*(code\s+)?(is\s+|[:=]\s*)?\S+|\b(private|api|secret|access)\s+key\s+(is\s+)?\S+|\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b)", text))
+    return any(_phrase13_form_dissent(cand)
+               for cand in _fold13_candidates(
+                   str.__str__(raw)))
+
+
+def _embedded13_dissent(text, direction) -> bool:
+    """Duplicate-key JSON two-truths (geo13b)."""
+    words = {"long": 1, "buy": 1, "bullish": 1, "bull": 1,
+             "short": -1, "sell": -1, "bearish": -1,
+             "bear": -1}
+    for key, value in _embedded13_pairs(text):
+        core = _affix_core(key)
+        if core in _DIRECTION_CORES:
+            word = value if type(value) is int else None
+            if word is None and isinstance(value, str):
+                word = words.get(_fold13_plain(value))
+                if word is None and any(
+                        words.get(cand) == -direction
+                        for cand in _fold13_candidates(value)):
+                    return True
+            num = _num(value)
+            if value is not None and not (
+                    num is not None and num == 0.0) and \
+                    word != direction:
+                return True
+        if core in _VERDICT_CORES and \
+                _phrase_dissent(value):
+            return True
+        if core in ("confirmation_candle", "confirmed") \
+                and value is False:
+            return True
+    return False
+
+
+def _secret_shaped(text) -> bool:
+    """Secret shape (geo13b): dress/tail shapes redact,
+    honest telemetry labels survive."""
+    return _secret13_shaped(text)
 
 
 def _snapshot_frame(frame, keep_extra=False):
@@ -564,8 +1028,21 @@ def _snapshot_frame(frame, keep_extra=False):
         # duplicated/spliced bar counted twice into armed
         # structure.
         for _prev, _cur in zip(index, index[1:]):  # noqa: RUF007
-            if isinstance(_prev, bool) \
-                    or isinstance(_cur, bool):
+            def _stamp13_ok(_v):
+                if type(_v) in (int, float, str):
+                    return True
+                _mod13 = type(_v).__module__
+                if _mod13.startswith(("pandas", "numpy")):
+                    return True
+                if _mod13 == "datetime":
+                    _tz13 = getattr(_v, "tzinfo", None)
+                    return _tz13 is None or \
+                        type(_tz13).__module__ in (
+                            "datetime", "zoneinfo", "pytz",
+                            "dateutil.tz.tz")
+                return False
+
+            if not _stamp13_ok(_prev) or not _stamp13_ok(_cur):
                 return None
             try:
                 _ok = _prev < _cur
@@ -1465,6 +1942,7 @@ def _plan_targets_impl(*, hierarchy_prices: list[float], direction: int,
     # epsilon geometry, a negative spread, a corrupt config
     # or a forged HTF anchor never plan — the plan blocks
     # with the defect on the legs, never coerces.
+    _restore13 = _pin_restore
     _pin = _pin_snapshot(_HS_PINNED)
     d = _direction(direction)
     mid = _price(entry_mid)
@@ -1477,7 +1955,20 @@ def _plan_targets_impl(*, hierarchy_prices: list[float], direction: int,
     floor = _num(_floor_raw)
     floor_e = _exact_frac(_floor_raw)
     step_r = _num(_cfg_field(cfg, "min_ladder_step_r", 1.0))
-    min_net_rr = _num(_cfg_field(cfg, "min_net_reward_risk", 1.20))
+    min_net_rr = _num(_cfg_field(
+        cfg, "min_net_reward_risk", 1.20))
+    # Descriptor flipping after the first probe (geo13b):
+    # a cfg field telling two truths is corrupt.
+    _cfg_flip13 = False
+    for _fname13, _fdefault13, _fseen13 in (
+            ("min_planned_net_rr", 1.50, _floor_raw),
+            ("min_ladder_step_r", 1.0,
+             _cfg_field(cfg, "min_ladder_step_r", 1.0)),
+            ("enabled", True,
+             _cfg_field(cfg, "enabled", True))):
+        _again13 = _cfg_field(cfg, _fname13, _fdefault13)
+        if _again13 is not _fseen13 and _again13 != _fseen13:
+            _cfg_flip13 = True
     # Config restore shapes the writer cannot produce
     # (geo10b): enabled must be exactly True — "false"/1
     # restored dress planned as if enabled.
@@ -1489,7 +1980,8 @@ def _plan_targets_impl(*, hierarchy_prices: list[float], direction: int,
         floor = 1.50
     if step_r is None or not 0 < step_r <= 100:
         step_r = 1.0
-    corrupt = not cfg_ok or d == 0 or mid is None \
+    corrupt = _cfg_flip13 or not cfg_ok or d == 0 \
+        or mid is None \
         or stop_f is None or spread_f is None \
         or spread_f < 0 or spread_f > _PRICE_MAX \
         or (mid is not None and spread_f is not None
@@ -1532,18 +2024,75 @@ def _plan_targets_impl(*, hierarchy_prices: list[float], direction: int,
     # unconfirmed confirmation candle beside the anchor
     # planned on the anchor as if it agreed.
     if htf_objective is not None:
+        def _verdict13_texts(v, depth=0):
+            if depth > 4:
+                return []
+            if isinstance(v, str):
+                return [str.__str__(v)]
+            if isinstance(v, dict):
+                snap = _stored_dict(v) or {}
+                out = []
+                for kk, vv in snap.items():
+                    if _affix_core(kk) in _VERDICT_CORES:
+                        out += _verdict13_texts(vv, depth + 1)
+                    elif isinstance(vv, str):
+                        out.append(kk)
+                        out += _verdict13_texts(vv, depth + 1)
+                return out[:101]
+            if isinstance(v, (list, tuple, set, frozenset)):
+                items = _stored_items(v)
+                if items is None:
+                    items = list(set.__iter__(v)) \
+                        if isinstance(v, set) else list(
+                            frozenset.__iter__(v))
+                out = []
+                for item in items[:101]:
+                    out += _verdict13_texts(item, depth + 1)
+                return out[:101]
+            if v is not None and not isinstance(
+                    v, (bool, int, float, bytes)):
+                out = []
+                for _walk13 in range(2):
+                    try:
+                        iterator = iter(v)
+                    except Exception:  # noqa: BLE001
+                        return ["invalid"]
+                    for _ in range(101):
+                        try:
+                            item = next(iterator)
+                        except StopIteration:
+                            break
+                        except Exception:  # noqa: BLE001
+                            out.append("invalid")
+                            break
+                        _restore13(_pin)
+                        out += _verdict13_texts(
+                            item, depth + 1)
+                return out[:101]
+            return []
+
         for _k in list(_anchor_src0):
+            if d in (1, -1) and \
+                    _embedded13_dissent(_k, d):
+                corrupt = True
             if _affix_core(_k) in _DIRECTION_CORES:
                 _av = _anchor_src0.get(_k)
+                if _av is None:
+                    continue
                 _aw = _direction(_av)
                 if _aw == 0 and isinstance(_av, str):
-                    _aw = {"long": 1, "buy": 1, "bullish": 1,
-                           "short": -1, "sell": -1,
-                           "bearish": -1}.get(
-                               str.__str__(_av).strip().lower(),
-                               0)
-                if (_aw != 0 and _aw != d) or (
-                        _aw == 0 and _num(_av) not in (None, 0.0)):
+                    _words13 = {
+                        "long": 1, "buy": 1, "bullish": 1,
+                        "short": -1, "sell": -1,
+                        "bearish": -1}
+                    _aw = _words13.get(_fold13_plain(_av), 0)
+                    if _aw == 0 and any(
+                            _words13.get(cand) == -d
+                            for cand in _fold13_candidates(_av)):
+                        corrupt = True
+                if _num(_av) == 0.0:
+                    continue
+                if _aw != d:
                     corrupt = True
         for _k, _v in _anchor_src0.items():
             if _affix_core(_k) in _LEVEL_CORES:
@@ -1555,14 +2104,13 @@ def _plan_targets_impl(*, hierarchy_prices: list[float], direction: int,
                     "confirmation_candle", "confirmed") \
                     and _v is False:
                 corrupt = True
-            if _affix_core(_k) in _VERDICT_CORES and (
-                    _phrase_dissent(_v) or (
-                        isinstance(_v, (list, tuple, set,
-                                        frozenset))
-                        and any(_phrase_dissent(x)
-                                for x in _v))):
+            if _affix_core(_k) in _VERDICT_CORES and any(
+                    _phrase_dissent(_t) or (
+                        d in (1, -1) and
+                        _embedded13_dissent(_t, d))
+                    for _t in _verdict13_texts(_v)):
                 corrupt = True
-        _pin_restore(_pin)
+        _restore13(_pin)
     # Hierarchy: bounded consumption, each element snapshot
     # AT YIELD (geo10b) — an element yielded sub-floor then
     # mutated to a clearing price selected on the claim.
@@ -1580,11 +2128,22 @@ def _plan_targets_impl(*, hierarchy_prices: list[float], direction: int,
     else:
         try:
             for _v in iter(hierarchy_prices):
-                _pin_restore(_pin)
+                _restore13(_pin)
                 _price_snap.append((_price(_v), _exact_frac(_v)))
                 if len(_price_snap) > _MAX_HIERARCHY:
                     corrupt = True
                     break
+            # Second walk (geo13b): a hierarchy container
+            # flipping its prices is corrupt evidence.
+            _again13 = []
+            for _v in iter(hierarchy_prices):
+                _restore13(_pin)
+                _again13.append((_price(_v), _exact_frac(_v)))
+                if len(_again13) > _MAX_HIERARCHY:
+                    corrupt = True
+                    break
+            if _again13 and _again13 != _price_snap:
+                corrupt = True
             _price_snap = _price_snap[:_MAX_HIERARCHY]
         except TypeError:
             _price_snap = [(_price(hierarchy_prices),
@@ -1622,13 +2181,25 @@ def _plan_targets_impl(*, hierarchy_prices: list[float], direction: int,
         try:
             stored_kinds = []
             for _k in iter(leg_kinds):
-                _pin_restore(_pin)
+                _restore13(_pin)
                 stored_kinds.append(
                     str.__str__(_k) if isinstance(_k, str)
                     else _k)
                 if len(stored_kinds) > 10000:
                     stored_kinds = None
                     break
+            if stored_kinds is not None:
+                _again13 = []
+                for _k in iter(leg_kinds):
+                    _restore13(_pin)
+                    _again13.append(
+                        str.__str__(_k)
+                        if isinstance(_k, str) else _k)
+                    if len(_again13) > 10000:
+                        _again13 = None
+                        break
+                if _again13 and _again13 != stored_kinds:
+                    stored_kinds = None
         except Exception:  # noqa: BLE001 - dying container
             stored_kinds = None
     if stored_kinds is not None \
@@ -1649,7 +2220,7 @@ def _plan_targets_impl(*, hierarchy_prices: list[float], direction: int,
         # evidence is corrupt, never an M5-only licence for
         # the near leg to select over the HTF objective.
         corrupt = True
-    _pin_restore(_pin)
+    _restore13(_pin)
     pairs = [(price, kind, exact)
              for (price, exact), kind
              in zip(raw_prices, kinds)]
@@ -1860,6 +2431,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                   htf_objective: dict | None = None) -> dict:
     """Public planner: globals pinned (geo12b) against
     callback rebinding mid-judgement."""
+    _restore13 = _pin_restore
     pin = _pin_snapshot(_HS_PINNED)
     try:
         return _plan_targets_impl(
@@ -1868,7 +2440,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
             spread=spread, stop=stop, cfg=cfg,
             leg_kinds=leg_kinds, htf_objective=htf_objective)
     finally:
-        _pin_restore(pin)
+        _restore13(pin)
 
 
 class HotScalpResearchEngine:

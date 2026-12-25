@@ -44,8 +44,11 @@ re-priced.
 from __future__ import annotations
 
 import array
+import base64
+import datetime
 import html
 import itertools
+import json
 import math
 import numbers
 import re
@@ -169,62 +172,247 @@ def _stored_str(value) -> str | None:
 _SECRET_RE = re.compile(
     r"(?i)(?:(?:mnemonic|seed[ _-]?phrase|"
     r"recovery[ _-]?phrase|wallet[ _-]?seed|"
-    r"pass[ _-]?phrase)\b[^.;\n]*|"
+    r"pass[ _-]?phrase|private[ _-]?key|"
+    r"seed[ _-]?words)\b[^.;\n]*|"
     r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
     r"sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
     r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
     r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
     r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
-    # Geo12: plain-phrase labels (passcode / iban / cvv /
-    # recovery code / backup code / verification code) and
-    # spaced key phrases (private key / api key) join.
+    # Geo13: secret tails redact to the end of the clause,
+    # and identity/financial labels (ssn / passport / bank
+    # account / routing / sort code / card / tax id) join
+    # the geo12 plain-phrase labels.  A label glued to a
+    # longer honest name (token_count / pin_bar /
+    # session_name) still does not match: the separator
+    # after the label is required.
     r"(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|"
     r"auth[ _-]?(?:token|code)|client[ _-]?(?:secret|id)|"
-    r"private[ _-]?key|secret[ _-]?key|"
+    r"secret[ _-]?key|"
     r"aws[ _-]?secret[ _-]?access[ _-]?key|"
     r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
     r"one[ _-]?time[ _-]?(?:code|password)|otp|pin|"
-    r"pass[ _-]?code|cvv|cvc|iban|"
+    r"pass[ _-]?code|pass[ _-]?word|cvv|cvc|iban|"
     r"recovery[ _-]?code|backup[ _-]?code|"
-    r"seed[ _-]?words|verification[ _-]?code|"
-    r"security[ _-]?code|"
+    r"verification[ _-]?code|security[ _-]?code|"
+    r"social[ _-]?security(?:[ _-]?number)?|ssn|passport|"
+    r"bank[ _-]?account|account[ _-]?number|"
+    r"routing[ _-]?number|sort[ _-]?code|"
+    r"(?:credit|debit)[ _-]?card|card[ _-]?number|"
+    r"tax[ _-]?id|driver'?s?[ _-]?licen[cs]e|"
+    r"national[ _-]?insurance|swift[ _-]?code|"
     r"credentials?|mnemonic|passphrase|seed|"
     r"authorization|auth|password|passwd|secret|token)"
-    r"\s*(?:[:=]\s*\S+|\s+is\s+\S+|\s+(?=\S*\d)\S{6,})|"
+    r"(?:\s*[:=]\s*[^.;\n]*|\s+(?:is|are)\s+[^.;\n]*|"
+    r"\s+(?=\S*\d)[^.;\n]*|\s+\S{6,}[^.;\n]*)|"
+    r"\b\d{3}-\d{2}-\d{4}\b|"
+    r"\b(?:\d[ -]?){14,18}\d\b|"
     r"\b[A-Fa-f0-9]{32,}\b|"
     r"\b(?=[A-Za-z0-9+/]*\d)(?=[A-Za-z0-9+/]*[A-Z])"
     r"(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])|"
     r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
     r"\b[A-Za-z0-9_+/=-]{40,}\b)")
 
-# Zero-width/format dress and Cyrillic/Greek homoglyphs fold
-# before the scrub (geo11): "pass\u200bword" and a Cyrillic
-# a in "password" are the same credential label.
-_SECRET_FOLD = str.maketrans({
-    "\u200b": None, "\u200c": None, "\u200d": None,
-    "\u2060": None, "\ufeff": None,
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0443": "y",
-    "\u0445": "x", "\u0410": "A", "\u0412": "B",
-    "\u0415": "E", "\u041a": "K", "\u041c": "M",
-    "\u041d": "H", "\u041e": "O", "\u0420": "P",
-    "\u0421": "C", "\u0422": "T", "\u0425": "X",
-    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
-})
+# Geo13 confusable fold: Armenian / Cherokee / Canadian
+# Aboriginal / IPA / Coptic / Greek / Cyrillic / accented
+# homoglyphs read as the Latin they impersonate, and
+# invisible dress (tag / bidi / variation-selector / ZWSP /
+# soft-hyphen / combining grapheme joiner) is stripped --
+# a respelled dissent/secret/key is the same word.
+_CONFUSE_PAIRS = (
+    "ÐDØOÞPßsæaçcðdøoþpĐDđdĦHħhıiĸkŁLłlŋnŦTŧtſsƈcƑFƒfƖiƗIƘKƙk"
+    "ƚlƜMƝNƞnƟoƠOƤpƥpƦrƧsƨsƩsƫtƬtƭtƮtƯuưuƱuƲvƳyƴyƵzƶzƷzƼTƽtƾt"
+    "ƿwǀiǁiǂ?ǃiǄdǅdǆdǇlǈlǉlǊnǋnǌnǍaǎaǏiǐiǑoǒoǓuǔuǝeǤgǥgǦgǧgǨk"
+    "ǩkǪoǫoǬoǭoǱdǲdǳdǴgǵgǶhǷpǸnǹnǺaǻaǾoǿoɐaɑaɒaɓbɔoɕcɖdɗdɘeəe"
+    "ɛeɜeɞeɟjɠgɡgɢgɣyɤoɥyɦhɧhɨiɩiɪiɫlɬlɭlɮlɯwɰmɱmɲnɳnɴnɵoɷwɸf"
+    "ɹrɺrɻrɼrɽrɾrɿrʀrʁrʂsʃsʄjʅsʆsʇtʈtʉuʊuʋvʌvʍwʎyʏyʐzʑzʒzʓzʔ?"
+    "ʕ?ʖ?ʗ?ʘ?ʙbʚeʜhʝjʞkʟlʠqʡgʢgΑAΒBΓGΔDΕEΖZΗHΘOΙIΚKΛLΜMΝNΞXΟO"
+    "ΠNΡPΣSΤTΥYΦOΧXΨYΩWαaβbγyδdεeζzηnθoιiκkλlμuνvξxοoπnρpςcσo"
+    "τtυuφoχxψyωwϐbϑoϒyϕoϖwϜfϝfϞkϟkϰkϱpϲcϳjϴoϵe϶eϷcϸcϹcϺmϻmϼp"
+    "ϽcϾcϿcЂHЃRЄEЅSІIЇIЈJЉHЊHЋHЌKЎYЏHАAВBГRДDЕEЖXЗEИNЙNКKЛNМM"
+    "НHОOПNРPСCТTУYФOХXЦUШWЩWЪBЫBЬBЭEЯRаaвbгrдdеeзeкkмmнhоoпn"
+    "рpсcтtуyхxъbыbьbэeяrёeђhѓrєeѕsіiїiјjљhњhћhќkўyџhҏrҐrҒfғf"
+    "ҔfҖxҘeҚkҜkҞhҠkҢhҤhҦxҨeҪcҬtҮyҰyҲxҴtҶcҸcҺhһhҼcҾcӀlӁxӂxӃkӄk"
+    "ӅhӆhӇhӈhӉhӊhӋhӌhӍmӎmӏlӐaӑaӒaӓaӖeӗeӘeәeӚeӛeӜxӝxӞxӟxӠxӡxӢi"
+    "ӣiӤiӥiӦoӧoӨoөoӪoӫoӬeӭeӮyӯyӰyӱyӲyӳyӴcӵcӶrӷrӸyӹyӺxӻxӼxӽxӾx"
+    "ӿxԁdԛqԝwԥpԱAԲBԳGԴDԵEԶZԷEԸEԹTԺJԻIԼLԽXԾCԿKՀHՁJՂRՃCՄMՅYՆNՇS"
+    "ՈUՉCՊPՋJՌRՍUՎVՏSՐRՑCՒWՓPՔQՕOՖFաaբbգgդdեeզzէeըeթtժjիiլlխx"
+    "ծcկkհhձjղrճcմmյyնnշsոnչcպpջjռrսuվvտtրrցcւwփpքqօoֆfᎠdᎡrᎢt"
+    "ᎣoᎤeᎥiᎦgᎧaᎨeᎩyᎪaᎫgᎬeᎭhᎮiᎯhᎰhᎱsᎲsᎳwᎴdᎵsᎶgᎷmᎸnᎹnᎺnᎻhᎼnᎽnᎾh"
+    "ᎿhᏀhᏁhᏂhᏃhᏄhᏅhᏆhᏇhᏈhᏉhᏊhᏋhᏌsᏍsᏎsᏏbᏐsᏑsᏒsᏓsᏔsᏕsᏖtᏗdᏘtᏙvᏚs"
+    "ᏛdᏜdᏝdᏞdᏟcᏠdᏡdᏢpᏣcᏤlᏥlᏦlᏧlᏨlᏩlᏪlᏫlᏬlᏭlᏮlᏯlᏰlᏱlᏲlᏳlᏴlᏵlᐁe"
+    "ᐃiᐅoᐊaᐟtᐯpᐱpᐳpᐸpᐼpᑎtᑐtᑕtᑖtᑭkᑯkᒉcᒋcᒍcᒐcᒑcᒥmᒪmᒫmᒬmᓀnᓂnᓄnᓇn"
+    "ᓈnᓉnᓋnᓌnᓕsᓗsᓚsᓭsᓰsᓴsᕋrᕐrᖽxᖾxᖿxᗀxᗁxᗂxᗃxᗄxᗅxᗆxᗇxᗈxᗉxᗊxᗋxᗌx"
+    "ᗍxᗎxᗏxᗐxᗑxᗒxᗓxᗔxᗕxᗖxᗗxᗘxᗙxᗚxᗛxᗜxᗝxᗞxᗟxᗠxᗡxᗢxᗣxᗤxᗥxᗦxᗧxᗨx"
+    "ᗩxᗪxᗫxᗬxᗭxᗮxᗯxᗰxᗱxᗲxᗳxᗴxᗵxᗶxᗷxᗸxᗹxᗺxᗻxᗼxᗽxᗾxᗿxᴀaᴄcᴅdᴇeᴊj"
+    "ᴋkᴍmᴏoᴘpᴛtᴜuᴠvᴡwᴢzℂcℇeℊgℋhℌhℍhℐiℑiℒl℘pℙpℚqℜrℝrℤzℨzℬbℭc℮e"
+    "ℯeℰeℱfℳmℴoⲀAⲁaⲂBⲃbⲄGⲅgⲆDⲇdⲈEⲉeⲊSⲋsⲌZⲍzⲎHⲏhⲐTⲑtⲒIⲓiⲔKⲕkⲖL"
+    "ⲗlⲘMⲙmⲚNⲛnⲜXⲝxⲞOⲟoⲠPⲡpⲢPⲣpⲤCⲥcⲦTⲧtⲨYⲩyⲪFⲫfⲬXⲭxⲮPⲯpⲰWⲱwꜰf"
+    "ꜱsﬀfﬁfﬂfﬃfﬄfﬅsﬆs𐒰d𐒱e𐒲f𐒳h𐒴i𐒵k𐒶l𐒷m𐒸n𐒹o𐒺p𐒻s𐒼t𐒽u𐒾w𐒿y")
+from types import MappingProxyType as _MappingProxyType
+
+_CONFUSABLES = _MappingProxyType({
+    ord(_CONFUSE_PAIRS[i]): _CONFUSE_PAIRS[i + 1]
+    for i in range(0, len(_CONFUSE_PAIRS), 2)})
+_SECRET_FOLD = _MappingProxyType({
+    **_CONFUSABLES,
+    **{c: None for c in (
+        *range(0x200B, 0x2010), *range(0x202A, 0x202F),
+        *range(0x2060, 0x2070), *range(0xFE00, 0xFE10),
+        *range(0xE0000, 0xE0080), *range(0xE0100, 0xE01F0),
+        0x00AD, 0x034F, 0x061C, 0x180E, 0xFEFF)}})
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_COMPACT_DISSENT = (
+    "targettooclose", "stoptootight", "spreadtoowide",
+    "notenoughreward", "notenoughroom", "geometryisinvalid",
+    "geometryinvalid", "rewardtoosmall", "rewardtoolow",
+    "donottrade", "skipthistrade", "standaside",
+    "notworthit", "noroomtotarget", "verdictrefused",
+    "decisionrefused", "targetinsidenoise",
+    "stopinsidethenoise")
+
+
+def _fold_text(text, _unicodedata=unicodedata,
+               _conf=_CONFUSABLES) -> str:
+    """Confusable/invisible/accent/digit-script fold."""
+    if text.isascii():
+        return text
+    out = []
+    for ch in _unicodedata.normalize("NFKD", text):
+        if _unicodedata.category(ch) in ("Cf", "Mn", "Me"):
+            continue
+        dec = _unicodedata.decimal(ch, None)
+        out.append(str(dec) if dec is not None else ch)
+    return "".join(out).translate(_conf)
+
+
+def _json_dup(text, _json=json) -> bool:
+    """Duplicate keys in a JSON object riding the text:
+    two readings of one record, however agreeing."""
+    start = min((i for i in (text.find("{"), text.find("["))
+                 if i >= 0), default=-1)
+    if start < 0:
+        return False
+    end = max(text.rfind("}"), text.rfind("]"))
+    if end <= start:
+        return False
+    dup = []
+
+    def _pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            dup.append(True)
+        return dict(items)
+
+    try:
+        _json.loads(text[start:end + 1],
+                    object_pairs_hook=_pairs)
+    except Exception:  # noqa: BLE001 - not JSON
+        return False
+    return bool(dup)
+
+
+def _text_variants(text, _re=re, _html=html,
+                   _base64=base64) -> list:
+    """Every plain reading of a dressed/encoded text
+    (geo13): confusable fold, dotted dress, spaced-letter
+    collapse, rot13, atbash, reversed, entity/url/quoted-
+    printable/escape decoding, and strict base64/base32/
+    hex token decoding.  An encoded dissent or secret is
+    the same verdict/credential in another alphabet."""
+    plain = _fold_text(text)
+    variants = [plain]
+    dotted = _re.sub(r"[./|\\]+", " ", plain)
+    if dotted != plain:
+        variants.append(dotted)
+    if len(_re.findall(r"\b[A-Za-z]\b", plain)) >= 4:
+        variants.append(_re.sub(
+            r"\b(?:[A-Za-z] )+[A-Za-z]\b",
+            lambda m: m.group(0).replace(" ", ""), plain))
+    for table in (_ROT13, _ATBASH):
+        variants.append(plain.translate(table))
+    variants.append(plain[::-1])
+    decoded = plain
+    for _ in range(4 if any(
+            m in plain for m in ("%", "&#", "=", "\\"))
+            else 0):
+        nxt = _html.unescape(decoded)
+        nxt = _re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = _re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = _re.sub(
+            r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1) or m.group(2), 16)),
+            nxt)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if decoded != plain:
+        variants.append(_fold_text(decoded))
+    tokens = _re.findall(r"[A-Za-z0-9+/=_-]{4,}", plain)
+    joined = _re.sub(r"\s+", "", plain)
+    if joined and joined not in tokens:
+        tokens.append(joined)
+    for tok in tokens[:32]:
+        if len(tok) < 12 and not any(
+                c.isdigit() or c == "=" for c in tok) \
+                and tok != joined:
+            continue
+        raw = None
+        try:
+            if _re.fullmatch(r"[0-9A-Fa-f]{6,}", tok) \
+                    and len(tok) % 2 == 0:
+                raw = bytes.fromhex(tok)
+            elif len(tok) % 8 == 0 and _re.fullmatch(
+                    r"[A-Z2-7]+={0,6}", tok):
+                raw = _base64.b32decode(tok)
+            elif len(tok) % 4 == 0 and _re.fullmatch(
+                    r"[A-Za-z0-9+/]+={0,2}", tok):
+                raw = _base64.b64decode(tok, validate=True)
+        except Exception:  # noqa: BLE001 - not encoded
+            raw = None
+        if raw:
+            try:
+                text_out = raw.decode("utf-8")
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if text_out and all(
+                    32 <= ord(c) < 127 or c in "\n\t"
+                    for c in text_out):
+                variants.append(_fold_text(text_out))
+    return variants
 
 
 def _scrub_text(text: str, _re=_SECRET_RE,
-                _fold=_SECRET_FOLD) -> str:
+                _fold=_SECRET_FOLD,
+                _free=None) -> str:
     """Secret-shaped substrings never ride a journaled
-    reason/detail/label (geo9/10/11): a forged detail or
-    extension source carrying a credential shape is
-    redacted, the verdict itself unchanged."""
-    return _re.sub("[redacted]", text.translate(_fold))
+    reason/detail/label: a forged detail or extension
+    source carrying a credential shape is redacted to the
+    end of its clause, the verdict itself unchanged.  An
+    encoded/confusable secret redacts whole -- its tail
+    is the credential too (geo13)."""
+    variants = _text_variants(text)
+    scrubbed = _re.sub("[redacted]", variants[0])
+    for variant in variants[1:]:
+        if _re.search(variant):
+            return "[redacted]"
+    return scrubbed
 
 
 def _has_secret(text: str, _re=_SECRET_RE,
-                _fold=_SECRET_FOLD) -> bool:
-    return _re.search(text.translate(_fold)) is not None
+                _fold=_SECRET_FOLD,
+                _free=None) -> bool:
+    return any(_re.search(variant)
+               for variant in _text_variants(text))
 
 
 _DISSENT_RE = re.compile(
@@ -244,31 +432,42 @@ _DISSENT_RE = re.compile(
     r"not enough (?:room|reward|upside|space)|"
     r"insufficient (?:room|reward|upside)|"
     r"inadequate (?:room|reward|upside)|"
-    r"geometry (?:is )?(?:invalid|broken|bad|poor|weak|"
-    r"degenerate)|reward (?:is )?too (?:small|low|thin)|"
-    r"reward does not pay|"
-    r"risk (?:is )?too (?:high|large|big)|"
+    r"geometry\s+(?:is\s+)?(?:invalid|broken|bad|poor|weak|"
+    r"degenerate)|reward\s+(?:is\s+)?too (?:small|low|thin)|"
+    r"reward\s+does\s+not\s+pay|"
+    r"risk\s+(?:is\s+)?too (?:high|large|big)|"
     r"(?:target|tp|take profit|stop|invalidation|spread|"
-    r"entry)(?:s| is)? too "
+    r"entry)(?:s|\s+is)?\s+too\s+"
     r"(?:close|near|tight|small|wide|low)|"
-    r"too close to (?:the )?target|"
-    r"(?:target|stop) (?:is )?(?:inside|within) "
+    r"too\s+close\s+to\s+(?:the\s+)?target|"
+    r"(?:target|stop)\s+(?:is\s+)?(?:inside|within)\s+"
     r"(?:the )?noise)\b|"
     r"\bthesis\s+(?:dead|broken|invalid)\b)")
 
 
 def _dissent_text(text, _re=_DISSENT_RE) -> bool:
-    """A verdict/decision dissent riding a label/detail
-    (geo10): "verdict: refused" beside a pass, or a
-    "census refuse" extension source, is a second verdict
-    contradicting the first — fail closed."""
-    # Geo12: hyphen/underscore/apostrophe dress is the
-    # same phrase ("target-too-close", "spread's too wide").
-    return isinstance(text, str) and _re.search(
-        str.__str__(text).translate(
+    """A verdict/decision dissent riding a label/detail:
+    "verdict: refused" beside a pass, or a "census refuse"
+    extension source, is a second verdict contradicting
+    the first -- fail closed.  Confusable, invisible and
+    encoded dress reads as the plain phrase (geo13), and
+    a duplicate-key JSON object is two verdicts at once."""
+    if not isinstance(text, str):
+        return False
+    stored = str.__str__(text)
+    if _json_dup(stored):
+        return True
+    for variant in _text_variants(stored):
+        plain = variant.translate(
             {45: " ", 95: " ", 39: None, 8217: None})
-    ) is not None
-
+        if _re.search(plain):
+            return True
+        if len(re.findall(r"\b[A-Za-z]\b", stored)) >= 4:
+            compact = re.sub(
+                r"[^a-z0-9]", "", plain.lower())
+            if any(p in compact for p in _COMPACT_DISSENT):
+                return True
+    return False
 
 def _exact_typed(value, _Fraction=Fraction,
                  _Decimal=Decimal) -> bool:
@@ -460,9 +659,21 @@ def _bounded_seq(values, cap=64,
         return None
     try:
         it = _stored_iter(values)
+        custom = it is None and not hasattr(values, "__next__")
         if it is None:
             it = iter(values)
         seq = list(_itertools.islice(it, cap + 1))
+        if custom:
+            # Geo13: a descriptor iterable flipping after
+            # the gate probe is two containers -- corrupt.
+            again = list(_itertools.islice(
+                iter(values), cap + 1))
+            if len(again) != len(seq) or any(
+                    type(a) is not type(b) or a != b
+                    or isinstance(a, float)
+                    and a.hex() != b.hex()
+                    for a, b in zip(again, seq)):
+                return None
     except TypeError:
         return [values]
     except Exception:  # noqa: BLE001 - hostile iterable
@@ -536,6 +747,12 @@ def _snapshot_value(value, registry=None,
 
     def snap(v, depth, setter):
         if depth > 6:
+            return _JUNK
+        if not isinstance(v, dict) and hasattr(v, "items") \
+                and hasattr(v, "keys"):
+            # Geo13: a UserDict/mappingproxy/descriptor
+            # mapping beside the honest fields is a second
+            # record the stored-item read cannot judge.
             return _JUNK
         if isinstance(v, dict):
             try:
@@ -639,6 +856,93 @@ def _resolve_roots(roots):
             for root, copied in roots]
 
 
+
+
+def _pin_machinery(names, module_globals):
+    """Identity pins for judging machinery (geo13): the
+    objects themselves, function __defaults__/__kwdefaults__/
+    __code__, class-method/descriptor entries (with their
+    own defaults/code), and dict pin-table lengths (mutable
+    table contents ride the contents snapshot).  A callback
+    rebinding any of them mid-judgement -- not only
+    replacing a module global -- changes the pin and fails
+    closed; ``restore`` puts the gate's own machinery back
+    so the refusal itself reads honestly."""
+    pins = []
+    append = pins.append
+    extend = pins.extend
+    for name in names:
+        value = module_globals.get(name)
+        append(id(value))
+        if isinstance(value, type):
+            items = vars(value).items() \
+                if value.__module__ == __name__ else (
+                    (k, vars(value)[k]) for k in (
+                        "__new__", "__init__", "__float__",
+                        "as_integer_ratio", "is_finite",
+                        "__getattribute__")
+                    if k in vars(value))
+            for key, item in items:
+                append((key, id(item)))
+                if callable(item):
+                    item_defaults = getattr(
+                        item, "__defaults__", None)
+                    if item_defaults:
+                        extend(id(v) for v in item_defaults)
+                    item_kw = getattr(
+                        item, "__kwdefaults__", None)
+                    if item_kw:
+                        extend((k, id(v))
+                               for k, v in item_kw.items())
+                    item_code = getattr(item, "__code__", None)
+                    if item_code is not None:
+                        append(id(item_code))
+        elif callable(value):
+            defaults = getattr(value, "__defaults__", None)
+            if defaults:
+                extend(id(v) for v in defaults)
+            kw = getattr(value, "__kwdefaults__", None)
+            if kw:
+                extend((k, id(v)) for k, v in kw.items())
+            code = getattr(value, "__code__", None)
+            if code is not None:
+                append(id(code))
+        elif isinstance(value, dict):
+            append(len(value))
+    return tuple(pins)
+
+
+def _machinery_restore(names, module_globals, saved):
+    """Put pinned machinery back after a callback tamper."""
+    for name, value, defaults, kw, code, class_vars, \
+            contents in saved:
+        module_globals[name] = value
+        try:
+            if code is not None:
+                value.__defaults__ = defaults
+                value.__kwdefaults__ = kw
+                value.__code__ = code
+        except Exception:  # noqa: BLE001, S110
+            pass
+        if class_vars is not None:
+            for key in list(vars(value)):
+                if key not in class_vars:
+                    try:
+                        delattr(value, key)
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+            for key, item in class_vars.items():
+                try:
+                    setattr(value, key, item)
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        if contents is not None and isinstance(value, dict):
+            try:
+                value.clear()
+                value.update(contents)
+            except Exception:  # noqa: BLE001, S110
+                pass
+
 def _machinery_snapshot():
     """Identity snapshot of the judging machinery (geo8).
 
@@ -694,24 +998,43 @@ def _machinery_snapshot():
         "html", "unicodedata", "itertools", "deque", "array",
         "localcontext",
     )
+    names = names + (
+        "_fold_text", "_text_variants", "_json_dup",
+        "_pin_machinery", "_machinery_restore",
+        "_CONFUSABLES", "_CONFUSE_PAIRS", "_ROT13",
+        "_ATBASH", "_COMPACT_DISSENT", "_json_parse", "_HONEST_SEMANTIC",
+        "_assess_r_floor_inner",
+        "_declare_ladder_inner",
+        "_ladder_progress_inner", "base64",
+        "html", "json", "unicodedata", "datetime")
     module_globals = globals()
-    snapshot = tuple(module_globals.get(name) for name in names)
-    # Geo11: CONTENTS too — a callback clearing the twin
-    # vocabulary dict in place keeps its identity while
-    # deleting every contradiction check that follows.
-    # Geo12: every vocabulary/fold table's contents, not
-    # only _TWIN_KEYS (_NESTED_HONEST cleared in place let a
-    # nested {"tp1": ...} wrapper bank).
+    snapshot = _pin_machinery(names, module_globals)
     _content_names = ("_TWIN_KEYS", "_NESTED_HONEST",
+                      "_HONEST_SEMANTIC",
                       "_TWIN_RAW", "_HOMOGLYPHS",
-                      "_SECRET_FOLD")
+                      "_HOMOGLYPHS")
+    saved = []
+    for _name in names:
+        _value = module_globals.get(_name)
+        saved.append((
+            _name, _value,
+            getattr(_value, "__defaults__", None),
+            dict(_value.__kwdefaults__)
+            if getattr(_value, "__kwdefaults__", None)
+            else None,
+            getattr(_value, "__code__", None),
+            {k: dict(v) if isinstance(v, dict) else v
+             for k, v in vars(_value).items()}
+            if isinstance(_value, type) else None,
+            dict(_value) if _name in _content_names
+            and isinstance(_value, dict) else None))
 
     def _contents():
         out = []
         for name in _content_names:
             table = module_globals.get(name)
             try:
-                out.append(frozenset(table.items())
+                out.append(dict(table)
                            if isinstance(table, dict)
                            else None)
             except Exception:  # noqa: BLE001 - hostile
@@ -721,10 +1044,13 @@ def _machinery_snapshot():
     contents_snapshot = _contents()
 
     def unchanged() -> bool:
-        return tuple(module_globals.get(name)
-                     for name in names) == snapshot \
-            and _contents() == contents_snapshot
+        return _pin_machinery(names, module_globals) \
+            == snapshot and _contents() == contents_snapshot
 
+    def restore() -> None:
+        _machinery_restore(names, module_globals, saved)
+
+    unchanged.restore = restore
     return unchanged
 
 
@@ -795,7 +1121,10 @@ def _dict_get_agrees(mapping, items) -> bool:
     # either way; the callback cannot rewrite it (geo7).
     for key, value in items:
         try:
-            if mapping.get(key) is not value:
+            # Geo13: probe twice -- a get flipping after
+            # the gate probe is two readings of one record.
+            if mapping.get(key) is not value \
+                    or mapping.get(key) is not value:
                 return False
         except Exception:  # noqa: BLE001 - hostile dict subclass
             return False
@@ -848,13 +1177,13 @@ def _canonical_key(key: str, _html=html, _re=re,
     percent/entity/literal-escape decoding, fullwidth and
     circled forms (NFKC), homoglyphs, combining marks and
     format characters, case, leet (tpI/tp|/leg5/fracti0ns),
-    and punctuation — every respelling of a known journal
+    and punctuation -- every respelling of a known journal
     field canonicalizes to the field itself, so a respelled
-    duplicate beside the real field is a forged journal."""
+    duplicate beside the real field is a forged journal.
+    Geo13: Armenian/Cherokee/Canadian/IPA/Coptic/accented
+    confusables, invisible tag/bidi/VS dress and foreign
+    digit scripts fold through _fold_text."""
     folded = key
-    # Geo10: double/triple-encoded twins (tp%25252531)
-    # decode all the way; small-caps and sub/superscript
-    # digits fold to the plain field too.
     for _ in range(8):
         decoded = _html.unescape(_re.sub(
             r"%([0-9A-Fa-f]{2})",
@@ -866,28 +1195,7 @@ def _canonical_key(key: str, _html=html, _re=re,
         if decoded == folded:
             break
         folded = decoded
-    folded = _unicodedata.normalize("NFKD", folded) \
-        .translate(str.maketrans({
-            "а": "a", "е": "e", "о": "o", "р": "p",
-            "с": "c", "у": "y", "х": "x", "А": "A",
-            "В": "B", "Е": "E", "К": "K", "М": "M",
-            "Н": "H", "О": "O", "Р": "P", "С": "C",
-            "Т": "T", "Х": "X", "ο": "o", "ρ": "p",
-            "τ": "t", "ν": "v", "ι": "i", "κ": "k",
-            "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d",
-            "ᴇ": "e", "ꜰ": "f", "ɢ": "g", "ʜ": "h",
-            "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
-            "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p",
-            "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
-            "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y",
-            "ᴢ": "z",
-            "₀": "0", "₁": "1", "₂": "2", "₃": "3",
-            "₄": "4", "₅": "5", "₆": "6", "₇": "7",
-            "₈": "8", "₉": "9",
-            "⁰": "0", "¹": "1", "²": "2", "³": "3",
-            "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7",
-            "⁸": "8", "⁹": "9",
-        })).casefold()
+    folded = _fold_text(folded).casefold()
     leet = str.maketrans({
         "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
         "7": "t", "8": "b", "@": "a", "$": "s", "|": "i",
@@ -911,7 +1219,8 @@ _TWIN_RAW = {
                "target_one", "take_profit_1",
                "take_profit_one", "profit_target_1",
                "primary_target", "tp1s", "1_tp", "one_tp",
-               "first_tp", "tp_1st", "target_price"),
+               "first_tp", "tp_1st", "target_price",
+               "target"),
     "price1": ("tp_two", "second_target", "target2",
                "target_two", "take_profit_2",
                "take_profit_two", "profit_target_2",
@@ -938,7 +1247,7 @@ _TWIN_RAW = {
                   "bank_fractions"),
     "entry": ("entry_price", "entry_fill", "fill_price",
               "entry_level", "open_price", "entry_ref",
-              "fill_level", "entry_point", "average_entry",
+              "fill_level", "entry_point", "average_entry", "entry",
               "avg_entry", "entry_avg", "fill",
               # Geo12 numbered twin.
               "entry2", "entry_2", "second_entry",
@@ -948,7 +1257,7 @@ _TWIN_RAW = {
              "protective_stop", "sl_price", "sl",
              "stop_loss_price", "invalidation_level",
              "invalidation_point", "protective_stop_price",
-             "exit_stop", "stop2", "second_stop"),
+             "exit_stop", "stop2", "second_stop", "stop"),
     "direction": ("direction", "side", "trade_direction",
                   "bias", "position_side", "order_side",
                   "trade_side", "position_direction",
@@ -1042,16 +1351,42 @@ for _semantic in ("price0", "price1", "price2", "legs",
                 _TWIN_KEYS.setdefault(
                     _canonical_key(_name[::-1]), _semantic)
 del _semantic, _raws, _raw, _honest, _affix, _name
+_HONEST_SEMANTIC = {
+    _canonical_key(k): v for k, v in (
+        ("tp1", "price0"), ("tp2", "price1"),
+        ("runner", "price2"), ("legs", "legs"),
+        ("fractions", "fractions"))}
 
 
 def _twin_semantic(key, _twin_keys=_TWIN_KEYS,
                    _canonical_key=_canonical_key):
     if type(key) is not str:
         return None
-    return _twin_keys.get(_canonical_key(key))
+    semantic = _twin_keys.get(_canonical_key(key))
+    if semantic is not None:
+        return semantic
+    semantic = _HONEST_SEMANTIC.get(_canonical_key(key))
+    if semantic is not None:
+        return semantic
+    # Geo13: an encoded key (rot13/atbash/base64/base32/
+    # hex/quoted-printable/reversed) naming a geometry
+    # field is that field, however it is dressed.
+    for variant in _text_variants(key)[1:]:
+        semantic = _twin_keys.get(_canonical_key(variant)) \
+            or _HONEST_SEMANTIC.get(_canonical_key(variant))
+        if semantic is not None:
+            return semantic
+    return None
 
 
 def _close(value, expected, _num=_num) -> bool:
+    # Geo13: an exact-typed claim agrees exactly -- a
+    # Fraction hair off the leg price/fraction/multiple
+    # does not round into agreement through float64.
+    if _exact_typed(value):
+        exact = _exact(value)
+        return exact is not None and expected is not None \
+            and exact == Fraction(expected)
     out = _num(value)
     return out is not None and expected is not None \
         and abs(out - expected) <= 1e-9 * max(1.0, abs(expected))
@@ -1090,7 +1425,10 @@ def _twin_agrees(semantic, value, ctx, key=None,
             return negative_key
         text = _stored_str(value)
         if text is None:
-            return _num(value) == 1.0
+            if _exact_typed(value):
+                return _exact(value) == 1 \
+                    and not negative_key
+            return _num(value) == 1.0 and not negative_key
         word = _canonical_key(text)
         assent = {_canonical_key(w) for w in (
             "trade", "passed", "pass", "approved", "approve",
@@ -1102,6 +1440,8 @@ def _twin_agrees(semantic, value, ctx, key=None,
         expected = ctx.get("direction")
         if not expected:
             return False
+        if _exact_typed(value):
+            return _exact(value) == expected
         num = _num(value)
         if num is not None:
             return num == expected
@@ -1132,15 +1472,17 @@ def _twin_agrees(semantic, value, ctx, key=None,
         vals = [_num(v) for v in seq]
         if any(v is None for v in vals):
             return False
+        raw = list(seq)
         if semantic == "legs":
             if unordered:
-                vals = sorted(vals)
+                raw = [v for _, v in sorted(
+                    zip(vals, raw), key=lambda pair: pair[0])]
                 prices = sorted(prices)
-            return len(vals) == len(prices) and all(
-                _close(v, p) for v, p in zip(vals, prices))
+            return len(raw) == len(prices) and all(
+                _close(v, p) for v, p in zip(raw, prices))
         # Declared targets may carry extra levels around the
         # ladder; the leg prices must ride in order.
-        it = iter(vals)
+        it = iter(raw)
         return all(any(_close(v, p) for v in it)
                    for p in prices)
     if semantic == "fractions":
@@ -1151,11 +1493,13 @@ def _twin_agrees(semantic, value, ctx, key=None,
         vals = [_num(v) for v in seq]
         if any(v is None for v in vals):
             return False
+        raw = list(seq)
         if unordered:
-            vals = sorted(vals)
+            raw = [v for _, v in sorted(
+                zip(vals, raw), key=lambda pair: pair[0])]
             expected = sorted(expected)
-        return len(vals) == len(expected) \
-            and all(_close(v, e) for v, e in zip(vals, expected))
+        return len(raw) == len(expected) \
+            and all(_close(v, e) for v, e in zip(raw, expected))
     if semantic in ("entry", "stop", "risk", "r0"):
         return _close(value, ctx.get(semantic))
     if semantic == "mults":
@@ -1168,11 +1512,13 @@ def _twin_agrees(semantic, value, ctx, key=None,
         vals = [_num(v) for v in seq]
         if any(v is None for v in vals):
             return False
+        raw = list(seq)
         if unordered:
-            vals = sorted(vals)
+            raw = [v for _, v in sorted(
+                zip(vals, raw), key=lambda pair: pair[0])]
             mults = sorted(mults)
-        return len(vals) == len(mults) \
-            and all(_close(v, m) for v, m in zip(vals, mults))
+        return len(raw) == len(mults) \
+            and all(_close(v, m) for v, m in zip(raw, mults))
     if semantic == "secret" or semantic == "unit_points":
         # A credential field riding the record, or a
         # points/pips-denominated claim with no point size
@@ -1185,10 +1531,19 @@ def _twin_agrees(semantic, value, ctx, key=None,
         # refuses execution, so it cannot ride a banking
         # ladder (geo11).  Zero is "unmeasured", as in the
         # r-floor gate.
-        out, risk = _num(value), ctx.get("risk")
+        risk = ctx.get("risk")
+        if _exact_typed(value):
+            exact = _exact(value)
+            return exact is not None and risk is not None \
+                and 0 <= exact <= Fraction(risk) / 10
+        out = _num(value)
         return out is not None and risk is not None \
             and 0 <= out <= 0.10 * risk * (1 + 1e-12)
     if semantic == "friction_ratio":
+        if _exact_typed(value):
+            exact = _exact(value)
+            return exact is not None \
+                and 0 <= exact <= Fraction(1, 10)
         out = _num(value)
         return out is not None \
             and 0 <= out <= 0.10 * (1 + 1e-12)
@@ -1196,7 +1551,12 @@ def _twin_agrees(semantic, value, ctx, key=None,
         # The geometry floor: invalidation >= 0.30x ATR, so
         # an ATR claim beyond risk/0.30 contradicts the
         # ladder it rides (geo11).
-        out, risk = _num(value), ctx.get("risk")
+        risk = ctx.get("risk")
+        if _exact_typed(value):
+            exact = _exact(value)
+            return exact is not None and risk is not None \
+                and 0 < exact <= Fraction(risk) * 10 / 3
+        out = _num(value)
         return out is not None and risk is not None \
             and 0 < out <= risk / 0.30 * (1 + 1e-9)
     if semantic == "dead":
@@ -1255,6 +1615,29 @@ _NESTED_HONEST = {
     "stop": "stop", "targets": "targets",
     "direction": "direction",
 }
+
+
+
+def _json_parse(text, _json=json):
+    """(parsed, duplicate) for a JSON object/array string,
+    or (None, False) when the text is not JSON (geo13)."""
+    stripped = text.strip()
+    if not stripped.startswith(("{", "[")):
+        return None, False
+    dup = []
+
+    def _pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            dup.append(True)
+        return dict(items)
+
+    try:
+        parsed = _json.loads(stripped,
+                             object_pairs_hook=_pairs)
+    except Exception:  # noqa: BLE001 - not JSON
+        return None, False
+    return parsed, bool(dup)
 
 
 def _nested_agrees(value, ctx, depth=0,
@@ -1316,6 +1699,11 @@ def _nested_agrees(value, ctx, depth=0,
             if not _recurse(item, depth + 1):
                 return False
         return True
+    if not isinstance(value, dict) and hasattr(value, "items") \
+            and hasattr(value, "keys"):
+        # Geo13: UserDict/mappingproxy/descriptor mapping
+        # is a second record, not a list of its keys.
+        return False
     it = _stored_iter(value)
     if it is not None:
         seq = list(_itertools.islice(it, 64 + 1))
@@ -1333,13 +1721,45 @@ def _nested_agrees(value, ctx, depth=0,
         seq = _bounded_seq(value, cap=64)
         return seq is not None and all(
             _recurse(item, depth + 1) for item in seq)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        # Geo13: bytes dress reads as the text it carries.
+        try:
+            text = bytes(value).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - hostile buffer
+            return False
+        return _recurse(text, depth + 1)
     if isinstance(value, str):
+        # Geo13: a JSON object/array string is judged as
+        # the record it carries -- duplicate keys are two
+        # truths, a contradicting tp1/entry is a second
+        # geometry, an agreeing record is honest metadata.
+        parsed, dup = _json_parse(str.__str__(value))
+        if dup:
+            return False
+        if isinstance(parsed, (dict, list)):
+            return _recurse(parsed, depth + 1)
         # Geometry cleaning scrubs secret strings and keeps
         # the record (geo9 contract); a banking journal
         # carrying one is forged (geo11).
         return not _dissent_text(value) and (
             scrub_strings or not _has_secret(value))
-    return True
+    if value is None or isinstance(
+            value, (bool, int, float, Fraction, Decimal)):
+        return True
+    if _num(value) is not None:
+        return True
+    if type(value) in (datetime.datetime, datetime.date,
+                       datetime.time):
+        # Geo13: an exact timestamp is honest metadata; an
+        # evil tzinfo (lying offset/name) or a datetime
+        # subclass flipping after the probe is not.
+        tz = getattr(value, "tzinfo", None)
+        return tz is None or type(tz) is datetime.timezone
+    # Geo13: an opaque descriptor/__getattr__/mapping/
+    # sequence object beside exact claims can flip its
+    # reading after the gate probe -- dissent the gate
+    # cannot read never banks.
+    return False
 
 
 def _twins_agree(record: dict, ctx, honest=(),
@@ -1506,7 +1926,32 @@ def _extension_levels(values=None, prepared=_JUNK,
     return out if unchanged() else []
 
 
-def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
+
+def assess_r_floor(*, entry_fill: float, stop: float,
+                   direction: int, targets, spread: float = 0.0,
+                   floor: float = 1.50,
+                   extension_levels=()) -> dict:
+    """The shared R-floor gate (see _assess_r_floor_inner);
+    a callback tampering with judging machinery -- helpers,
+    defaults, class methods, pin entries -- mid-read
+    restores it and refuses (geo13)."""
+    unchanged = _machinery_snapshot()
+    out = _assess_r_floor_inner(
+        entry_fill=entry_fill, stop=stop, direction=direction,
+        targets=targets, spread=spread, floor=floor,
+        extension_levels=extension_levels)
+    if not unchanged():
+        unchanged.restore()
+        return {"decision": "refuse", "first_target": None,
+                "first_net_r": 0.0, "planned_target": None,
+                "planned_net_r": 0.0,
+                "reason": "r_floor: judging machinery replaced "
+                          "mid-read -- fail closed, no trade"}
+    return out
+
+
+def _assess_r_floor_inner(*, entry_fill: float, stop: float,
+                          direction: int,
                    targets, spread: float = 0.0,
                    floor: float = 1.50,
                    extension_levels=()) -> dict:
@@ -2153,6 +2598,7 @@ class LadderDeclaration:
                 else {} if isinstance(leg, dict) else leg
                 for snap, leg in zip(snaps, seq)])
         if not unchanged():
+            unchanged.restore()
             # Geo8: a leg callback replaced the machinery
             # mid-declaration — declare no ladder.
             for name in ("tp1", "tp2", "runner"):
@@ -2172,7 +2618,18 @@ class LadderDeclaration:
                 stored, name, [] if name == "legs" else None)
         return object.__getattribute__(self, name)
 
-    def journal(self, _Fraction=Fraction) -> dict:
+    def journal(self) -> dict:
+        """JSON-safe ladder record; machinery tamper
+        mid-read restores it and journals no ladder."""
+        unchanged = _machinery_snapshot()
+        out = self._journal_inner()
+        if not unchanged():
+            unchanged.restore()
+            return {"tp1": None, "tp2": None, "runner": None,
+                    "legs": [], "fractions": [0.50, 0.25, 0.25]}
+        return out
+
+    def _journal_inner(self, _Fraction=Fraction) -> dict:
         """JSON-safe record for the management block / journal.
 
         Complete-or-empty (geo5): a forged/partial/mutated
@@ -2217,7 +2674,27 @@ class LadderDeclaration:
                 "runner": fields[2], "legs": legs,
                 "fractions": [0.50, 0.25, 0.25]}
 
-def declare_ladder(*, entry: float, stop: float, direction: int,
+
+def declare_ladder(*, entry: float, stop: float,
+                   direction: int, targets=(),
+                   structural_levels=(),
+                   spread: float = 0.0) -> LadderDeclaration:
+    """Declare the TP ladder (see _declare_ladder_inner);
+    machinery tamper mid-read restores it and declares
+    no ladder (geo13)."""
+    unchanged = _machinery_snapshot()
+    out = _declare_ladder_inner(
+        entry=entry, stop=stop, direction=direction,
+        targets=targets, structural_levels=structural_levels,
+        spread=spread)
+    if not unchanged():
+        unchanged.restore()
+        return LadderDeclaration(None, None, None, [])
+    return out
+
+
+def _declare_ladder_inner(*, entry: float, stop: float,
+                          direction: int,
                    targets=(), structural_levels=(),
                    spread: float = 0.0) -> LadderDeclaration:
     """Declare the TP1/TP2 + runner ladder for one setup.
@@ -2502,7 +2979,28 @@ def _banked_roles(banked) -> set | None:
         else None
 
 
+
 def ladder_progress(*, ladder, direction: int, price: float,
+                    banked=(), thesis_holds: bool) -> dict:
+    """Execute one declared ladder (see
+    _ladder_progress_inner); machinery tamper mid-read
+    restores it and banks nothing (geo13)."""
+    unchanged = _machinery_snapshot()
+    out = _ladder_progress_inner(
+        ladder=ladder, direction=direction, price=price,
+        banked=banked, thesis_holds=thesis_holds)
+    if not unchanged():
+        unchanged.restore()
+        return {"bank": [], "banked_roles": [],
+                "runner_lives": False,
+                "reason": "ladder: judging machinery replaced "
+                          "mid-read -- bank nothing, runner "
+                          "does not live"}
+    return out
+
+
+def _ladder_progress_inner(*, ladder, direction: int,
+                           price: float,
                     banked=(), thesis_holds: bool) -> dict:
     """Execute one declared ladder at one price: which legs
     bank now, and whether the runner lives.
@@ -2910,6 +3408,7 @@ def resolve_decision_geometry(*, trigger_geometry,
            "evidence": _clean_geometry(trigger_geometry)
            if isinstance(trigger_geometry, dict) else {}}
     if not unchanged():
+        unchanged.restore()
         return {"decision_geometry": "executed",
                 "decision": {}, "evidence": {}}
     return out

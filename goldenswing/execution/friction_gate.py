@@ -38,9 +38,13 @@ not a free pass.
 """
 from __future__ import annotations
 
+import base64
+import html
+import json
 import math
 import numbers
 import re
+import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -130,6 +134,10 @@ class FrictionAssessment:
         # float-normalizing a Fraction/longdouble hair
         # would launder it across the floor.
         _detail_before = dict.get(stored, "detail")
+        if dict.get(stored, "refused") is False and not isinstance(_detail_before, str):
+            # Geo13: a descriptor/bytes detail is dissent
+            # the gate cannot read -- never a pass.
+            dict.__setitem__(stored, "refused", True)
         _dissent_before = None
         if dict.get(stored, "refused") is False:
             _dissent_before = _dissent_text(_detail_before)
@@ -175,8 +183,11 @@ class FrictionAssessment:
                     "ratio", "detail"):
             stored = object.__getattribute__(self, "__dict__")
             if name == "refused":
+                detail = dict.get(stored, "detail")
                 return dict.get(stored, "refused") is not False \
-                    or not _pass_consistent(stored)
+                    or not _pass_consistent(stored) \
+                    or not isinstance(detail, str) \
+                    or _dissent_text(detail)
             if name == "detail":
                 detail = dict.get(stored, "detail")
                 return _scrub_text(str.__str__(detail))[:500] \
@@ -219,7 +230,7 @@ def _pass_consistent(stored: dict) -> bool:
             and stop_x > Fraction(37, 1000) \
             and spread_x <= 5000000 and stop_x <= 5000000 \
             and spread_x <= stop_x / 10 \
-            and 0 < ratio_x \
+            and 0 < ratio_x <= Fraction(1, 10) \
             and abs(ratio_x - spread_x / stop_x) \
             <= Fraction(1, 10**12) * max(Fraction(1), ratio_x)
     spread = spread_raw if type(spread_raw) is float \
@@ -251,48 +262,223 @@ def _pass_consistent(stored: dict) -> bool:
 _SECRET_RE = re.compile(
     r"(?i)(?:(?:mnemonic|seed[ _-]?phrase|"
     r"recovery[ _-]?phrase|wallet[ _-]?seed|"
-    r"pass[ _-]?phrase)\b[^.;\n]*|"
+    r"pass[ _-]?phrase|private[ _-]?key|"
+    r"seed[ _-]?words)\b[^.;\n]*|"
     r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
     r"sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
     r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
     r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
     r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
-    # Geo12: plain-phrase labels (passcode / iban / cvv /
-    # recovery code / backup code / verification code) and
-    # spaced key phrases (private key / api key) join.
+    # Geo13: secret tails redact to the end of the clause,
+    # and identity/financial labels (ssn / passport / bank
+    # account / routing / sort code / card / tax id) join
+    # the geo12 plain-phrase labels.  A label glued to a
+    # longer honest name (token_count / pin_bar /
+    # session_name) still does not match: the separator
+    # after the label is required.
     r"(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|"
     r"auth[ _-]?(?:token|code)|client[ _-]?(?:secret|id)|"
-    r"private[ _-]?key|secret[ _-]?key|"
+    r"secret[ _-]?key|"
     r"aws[ _-]?secret[ _-]?access[ _-]?key|"
     r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
     r"one[ _-]?time[ _-]?(?:code|password)|otp|pin|"
-    r"pass[ _-]?code|cvv|cvc|iban|"
+    r"pass[ _-]?code|pass[ _-]?word|cvv|cvc|iban|"
     r"recovery[ _-]?code|backup[ _-]?code|"
-    r"seed[ _-]?words|verification[ _-]?code|"
-    r"security[ _-]?code|"
+    r"verification[ _-]?code|security[ _-]?code|"
+    r"social[ _-]?security(?:[ _-]?number)?|ssn|passport|"
+    r"bank[ _-]?account|account[ _-]?number|"
+    r"routing[ _-]?number|sort[ _-]?code|"
+    r"(?:credit|debit)[ _-]?card|card[ _-]?number|"
+    r"tax[ _-]?id|driver'?s?[ _-]?licen[cs]e|"
+    r"national[ _-]?insurance|swift[ _-]?code|"
     r"credentials?|mnemonic|passphrase|seed|"
     r"authorization|auth|password|passwd|secret|token)"
-    r"\s*(?:[:=]\s*\S+|\s+is\s+\S+|\s+(?=\S*\d)\S{6,})|"
+    r"(?:\s*[:=]\s*[^.;\n]*|\s+(?:is|are)\s+[^.;\n]*|"
+    r"\s+(?=\S*\d)[^.;\n]*|\s+\S{6,}[^.;\n]*)|"
+    r"\b\d{3}-\d{2}-\d{4}\b|"
+    r"\b(?:\d[ -]?){14,18}\d\b|"
     r"\b[A-Fa-f0-9]{32,}\b|"
     r"\b(?=[A-Za-z0-9+/]*\d)(?=[A-Za-z0-9+/]*[A-Z])"
     r"(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])|"
     r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
     r"\b[A-Za-z0-9_+/=-]{40,}\b)")
 
-# Zero-width/format dress and Cyrillic/Greek homoglyphs fold
-# before the scrub (geo11): "pass\u200bword" and a Cyrillic
-# a in "password" are the same credential label.
-_SECRET_FOLD = str.maketrans({
-    "\u200b": None, "\u200c": None, "\u200d": None,
-    "\u2060": None, "\ufeff": None,
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0443": "y",
-    "\u0445": "x", "\u0410": "A", "\u0412": "B",
-    "\u0415": "E", "\u041a": "K", "\u041c": "M",
-    "\u041d": "H", "\u041e": "O", "\u0420": "P",
-    "\u0421": "C", "\u0422": "T", "\u0425": "X",
-    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
-})
+# Geo13 confusable fold: Armenian / Cherokee / Canadian
+# Aboriginal / IPA / Coptic / Greek / Cyrillic / accented
+# homoglyphs read as the Latin they impersonate, and
+# invisible dress (tag / bidi / variation-selector / ZWSP /
+# soft-hyphen / combining grapheme joiner) is stripped --
+# a respelled dissent/secret/key is the same word.
+_CONFUSE_PAIRS = (
+    "ÐDØOÞPßsæaçcðdøoþpĐDđdĦHħhıiĸkŁLłlŋnŦTŧtſsƈcƑFƒfƖiƗIƘKƙk"
+    "ƚlƜMƝNƞnƟoƠOƤpƥpƦrƧsƨsƩsƫtƬtƭtƮtƯuưuƱuƲvƳyƴyƵzƶzƷzƼTƽtƾt"
+    "ƿwǀiǁiǂ?ǃiǄdǅdǆdǇlǈlǉlǊnǋnǌnǍaǎaǏiǐiǑoǒoǓuǔuǝeǤgǥgǦgǧgǨk"
+    "ǩkǪoǫoǬoǭoǱdǲdǳdǴgǵgǶhǷpǸnǹnǺaǻaǾoǿoɐaɑaɒaɓbɔoɕcɖdɗdɘeəe"
+    "ɛeɜeɞeɟjɠgɡgɢgɣyɤoɥyɦhɧhɨiɩiɪiɫlɬlɭlɮlɯwɰmɱmɲnɳnɴnɵoɷwɸf"
+    "ɹrɺrɻrɼrɽrɾrɿrʀrʁrʂsʃsʄjʅsʆsʇtʈtʉuʊuʋvʌvʍwʎyʏyʐzʑzʒzʓzʔ?"
+    "ʕ?ʖ?ʗ?ʘ?ʙbʚeʜhʝjʞkʟlʠqʡgʢgΑAΒBΓGΔDΕEΖZΗHΘOΙIΚKΛLΜMΝNΞXΟO"
+    "ΠNΡPΣSΤTΥYΦOΧXΨYΩWαaβbγyδdεeζzηnθoιiκkλlμuνvξxοoπnρpςcσo"
+    "τtυuφoχxψyωwϐbϑoϒyϕoϖwϜfϝfϞkϟkϰkϱpϲcϳjϴoϵe϶eϷcϸcϹcϺmϻmϼp"
+    "ϽcϾcϿcЂHЃRЄEЅSІIЇIЈJЉHЊHЋHЌKЎYЏHАAВBГRДDЕEЖXЗEИNЙNКKЛNМM"
+    "НHОOПNРPСCТTУYФOХXЦUШWЩWЪBЫBЬBЭEЯRаaвbгrдdеeзeкkмmнhоoпn"
+    "рpсcтtуyхxъbыbьbэeяrёeђhѓrєeѕsіiїiјjљhњhћhќkўyџhҏrҐrҒfғf"
+    "ҔfҖxҘeҚkҜkҞhҠkҢhҤhҦxҨeҪcҬtҮyҰyҲxҴtҶcҸcҺhһhҼcҾcӀlӁxӂxӃkӄk"
+    "ӅhӆhӇhӈhӉhӊhӋhӌhӍmӎmӏlӐaӑaӒaӓaӖeӗeӘeәeӚeӛeӜxӝxӞxӟxӠxӡxӢi"
+    "ӣiӤiӥiӦoӧoӨoөoӪoӫoӬeӭeӮyӯyӰyӱyӲyӳyӴcӵcӶrӷrӸyӹyӺxӻxӼxӽxӾx"
+    "ӿxԁdԛqԝwԥpԱAԲBԳGԴDԵEԶZԷEԸEԹTԺJԻIԼLԽXԾCԿKՀHՁJՂRՃCՄMՅYՆNՇS"
+    "ՈUՉCՊPՋJՌRՍUՎVՏSՐRՑCՒWՓPՔQՕOՖFաaբbգgդdեeզzէeըeթtժjիiլlխx"
+    "ծcկkհhձjղrճcմmյyնnշsոnչcպpջjռrսuվvտtրrցcւwփpքqօoֆfᎠdᎡrᎢt"
+    "ᎣoᎤeᎥiᎦgᎧaᎨeᎩyᎪaᎫgᎬeᎭhᎮiᎯhᎰhᎱsᎲsᎳwᎴdᎵsᎶgᎷmᎸnᎹnᎺnᎻhᎼnᎽnᎾh"
+    "ᎿhᏀhᏁhᏂhᏃhᏄhᏅhᏆhᏇhᏈhᏉhᏊhᏋhᏌsᏍsᏎsᏏbᏐsᏑsᏒsᏓsᏔsᏕsᏖtᏗdᏘtᏙvᏚs"
+    "ᏛdᏜdᏝdᏞdᏟcᏠdᏡdᏢpᏣcᏤlᏥlᏦlᏧlᏨlᏩlᏪlᏫlᏬlᏭlᏮlᏯlᏰlᏱlᏲlᏳlᏴlᏵlᐁe"
+    "ᐃiᐅoᐊaᐟtᐯpᐱpᐳpᐸpᐼpᑎtᑐtᑕtᑖtᑭkᑯkᒉcᒋcᒍcᒐcᒑcᒥmᒪmᒫmᒬmᓀnᓂnᓄnᓇn"
+    "ᓈnᓉnᓋnᓌnᓕsᓗsᓚsᓭsᓰsᓴsᕋrᕐrᖽxᖾxᖿxᗀxᗁxᗂxᗃxᗄxᗅxᗆxᗇxᗈxᗉxᗊxᗋxᗌx"
+    "ᗍxᗎxᗏxᗐxᗑxᗒxᗓxᗔxᗕxᗖxᗗxᗘxᗙxᗚxᗛxᗜxᗝxᗞxᗟxᗠxᗡxᗢxᗣxᗤxᗥxᗦxᗧxᗨx"
+    "ᗩxᗪxᗫxᗬxᗭxᗮxᗯxᗰxᗱxᗲxᗳxᗴxᗵxᗶxᗷxᗸxᗹxᗺxᗻxᗼxᗽxᗾxᗿxᴀaᴄcᴅdᴇeᴊj"
+    "ᴋkᴍmᴏoᴘpᴛtᴜuᴠvᴡwᴢzℂcℇeℊgℋhℌhℍhℐiℑiℒl℘pℙpℚqℜrℝrℤzℨzℬbℭc℮e"
+    "ℯeℰeℱfℳmℴoⲀAⲁaⲂBⲃbⲄGⲅgⲆDⲇdⲈEⲉeⲊSⲋsⲌZⲍzⲎHⲏhⲐTⲑtⲒIⲓiⲔKⲕkⲖL"
+    "ⲗlⲘMⲙmⲚNⲛnⲜXⲝxⲞOⲟoⲠPⲡpⲢPⲣpⲤCⲥcⲦTⲧtⲨYⲩyⲪFⲫfⲬXⲭxⲮPⲯpⲰWⲱwꜰf"
+    "ꜱsﬀfﬁfﬂfﬃfﬄfﬅsﬆs𐒰d𐒱e𐒲f𐒳h𐒴i𐒵k𐒶l𐒷m𐒸n𐒹o𐒺p𐒻s𐒼t𐒽u𐒾w𐒿y")
+from types import MappingProxyType as _MappingProxyType
+
+_CONFUSABLES = _MappingProxyType({
+    ord(_CONFUSE_PAIRS[i]): _CONFUSE_PAIRS[i + 1]
+    for i in range(0, len(_CONFUSE_PAIRS), 2)})
+_SECRET_FOLD = _MappingProxyType({
+    **_CONFUSABLES,
+    **{c: None for c in (
+        *range(0x200B, 0x2010), *range(0x202A, 0x202F),
+        *range(0x2060, 0x2070), *range(0xFE00, 0xFE10),
+        *range(0xE0000, 0xE0080), *range(0xE0100, 0xE01F0),
+        0x00AD, 0x034F, 0x061C, 0x180E, 0xFEFF)}})
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_COMPACT_DISSENT = (
+    "targettooclose", "stoptootight", "spreadtoowide",
+    "notenoughreward", "notenoughroom", "geometryisinvalid",
+    "geometryinvalid", "rewardtoosmall", "rewardtoolow",
+    "donottrade", "skipthistrade", "standaside",
+    "notworthit", "noroomtotarget", "verdictrefused",
+    "decisionrefused", "targetinsidenoise",
+    "stopinsidethenoise")
+
+
+def _fold_text(text, _unicodedata=unicodedata,
+               _conf=_CONFUSABLES) -> str:
+    """Confusable/invisible/accent/digit-script fold."""
+    if text.isascii():
+        return text
+    out = []
+    for ch in _unicodedata.normalize("NFKD", text):
+        if _unicodedata.category(ch) in ("Cf", "Mn", "Me"):
+            continue
+        dec = _unicodedata.decimal(ch, None)
+        out.append(str(dec) if dec is not None else ch)
+    return "".join(out).translate(_conf)
+
+
+def _json_dup(text, _json=json) -> bool:
+    """Duplicate keys in a JSON object riding the text:
+    two readings of one record, however agreeing."""
+    start = min((i for i in (text.find("{"), text.find("["))
+                 if i >= 0), default=-1)
+    if start < 0:
+        return False
+    end = max(text.rfind("}"), text.rfind("]"))
+    if end <= start:
+        return False
+    dup = []
+
+    def _pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            dup.append(True)
+        return dict(items)
+
+    try:
+        _json.loads(text[start:end + 1],
+                    object_pairs_hook=_pairs)
+    except Exception:  # noqa: BLE001 - not JSON
+        return False
+    return bool(dup)
+
+
+def _text_variants(text, _re=re, _html=html,
+                   _base64=base64) -> list:
+    """Every plain reading of a dressed/encoded text
+    (geo13): confusable fold, dotted dress, spaced-letter
+    collapse, rot13, atbash, reversed, entity/url/quoted-
+    printable/escape decoding, and strict base64/base32/
+    hex token decoding.  An encoded dissent or secret is
+    the same verdict/credential in another alphabet."""
+    plain = _fold_text(text)
+    variants = [plain]
+    dotted = _re.sub(r"[./|\\]+", " ", plain)
+    if dotted != plain:
+        variants.append(dotted)
+    if len(_re.findall(r"\b[A-Za-z]\b", plain)) >= 4:
+        variants.append(_re.sub(
+            r"\b(?:[A-Za-z] )+[A-Za-z]\b",
+            lambda m: m.group(0).replace(" ", ""), plain))
+    for table in (_ROT13, _ATBASH):
+        variants.append(plain.translate(table))
+    variants.append(plain[::-1])
+    decoded = plain
+    for _ in range(4 if any(
+            m in plain for m in ("%", "&#", "=", "\\"))
+            else 0):
+        nxt = _html.unescape(decoded)
+        nxt = _re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = _re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = _re.sub(
+            r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1) or m.group(2), 16)),
+            nxt)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if decoded != plain:
+        variants.append(_fold_text(decoded))
+    tokens = _re.findall(r"[A-Za-z0-9+/=_-]{4,}", plain)
+    joined = _re.sub(r"\s+", "", plain)
+    if joined and joined not in tokens:
+        tokens.append(joined)
+    for tok in tokens[:32]:
+        if len(tok) < 12 and not any(
+                c.isdigit() or c == "=" for c in tok) \
+                and tok != joined:
+            continue
+        raw = None
+        try:
+            if _re.fullmatch(r"[0-9A-Fa-f]{6,}", tok) \
+                    and len(tok) % 2 == 0:
+                raw = bytes.fromhex(tok)
+            elif len(tok) % 8 == 0 and _re.fullmatch(
+                    r"[A-Z2-7]+={0,6}", tok):
+                raw = _base64.b32decode(tok)
+            elif len(tok) % 4 == 0 and _re.fullmatch(
+                    r"[A-Za-z0-9+/]+={0,2}", tok):
+                raw = _base64.b64decode(tok, validate=True)
+        except Exception:  # noqa: BLE001 - not encoded
+            raw = None
+        if raw:
+            try:
+                text_out = raw.decode("utf-8")
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if text_out and all(
+                    32 <= ord(c) < 127 or c in "\n\t"
+                    for c in text_out):
+                variants.append(_fold_text(text_out))
+    return variants
 
 
 #: perf21c sufficient secret-free condition for _SECRET_RE:
@@ -320,55 +506,36 @@ _SECRET_TRIGGERS = (
 
 
 def _secret_free(text: str) -> bool:
-    if not text.isascii():
-        return False
-    lower = text.lower()
-    for trigger in _SECRET_TRIGGERS:
-        if trigger in lower:
-            return False
-    # Bare-blob legs: padded base64 needs "=", the mixed
-    # segment needs 20+ chars with digit+letter (the regex
-    # is case-insensitive, so its [A-Z]/[a-z] lookaheads
-    # both read any letter), hex needs 32 hex chars, the
-    # token segment 40+ chars.  A token meeting none of
-    # those shapes ("invalidation") cannot carry a blob.
-    for tok in text.split():
-        if len(tok) < 12:
-            continue
-        if "=" in tok or len(tok) >= 40:
-            return False
-        if len(tok) >= 32:
-            _run = 0
-            for c in tok:
-                _run = _run + 1 if c in \
-                    "0123456789abcdefABCDEF" else 0
-                if _run >= 32:
-                    return False
-        if len(tok) >= 20 \
-                and any(c.isdigit() for c in tok) \
-                and any(c.isalpha() for c in tok):
-            return False
-    return True
+    """True only when the text is provably its own scrub
+    (geo13: encoded/confusable secrets included -- the
+    trigger pre-check alone waved rot13 dress through)."""
+    return isinstance(text, str) \
+        and _fold_text(str.__str__(text)) == str.__str__(text) \
+        and not _has_secret(text)
 
 
 def _scrub_text(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
-                _free=_secret_free) -> str:
+                _free=None) -> str:
     """Secret-shaped substrings never ride a journaled
-    reason/detail/label (geo9/10/11): a forged detail or
-    extension source carrying a credential shape is
-    redacted, the verdict itself unchanged."""
-    if _free(text):
-        return text
-    return _re.sub("[redacted]", text.translate(_fold))
+    reason/detail/label: a forged detail or extension
+    source carrying a credential shape is redacted to the
+    end of its clause, the verdict itself unchanged.  An
+    encoded/confusable secret redacts whole -- its tail
+    is the credential too (geo13)."""
+    variants = _text_variants(text)
+    scrubbed = _re.sub("[redacted]", variants[0])
+    for variant in variants[1:]:
+        if _re.search(variant):
+            return "[redacted]"
+    return scrubbed
 
 
 def _has_secret(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
-                _free=_secret_free) -> bool:
-    if _free(text):
-        return False
-    return _re.search(text.translate(_fold)) is not None
+                _free=None) -> bool:
+    return any(_re.search(variant)
+               for variant in _text_variants(text))
 
 
 _DISSENT_RE = re.compile(
@@ -388,15 +555,15 @@ _DISSENT_RE = re.compile(
     r"not enough (?:room|reward|upside|space)|"
     r"insufficient (?:room|reward|upside)|"
     r"inadequate (?:room|reward|upside)|"
-    r"geometry (?:is )?(?:invalid|broken|bad|poor|weak|"
-    r"degenerate)|reward (?:is )?too (?:small|low|thin)|"
-    r"reward does not pay|"
-    r"risk (?:is )?too (?:high|large|big)|"
+    r"geometry\s+(?:is\s+)?(?:invalid|broken|bad|poor|weak|"
+    r"degenerate)|reward\s+(?:is\s+)?too (?:small|low|thin)|"
+    r"reward\s+does\s+not\s+pay|"
+    r"risk\s+(?:is\s+)?too (?:high|large|big)|"
     r"(?:target|tp|take profit|stop|invalidation|spread|"
-    r"entry)(?:s| is)? too "
+    r"entry)(?:s|\s+is)?\s+too\s+"
     r"(?:close|near|tight|small|wide|low)|"
-    r"too close to (?:the )?target|"
-    r"(?:target|stop) (?:is )?(?:inside|within) "
+    r"too\s+close\s+to\s+(?:the\s+)?target|"
+    r"(?:target|stop)\s+(?:is\s+)?(?:inside|within)\s+"
     r"(?:the )?noise)\b|"
     r"\bthesis\s+(?:dead|broken|invalid)\b)")
 
@@ -437,18 +604,26 @@ def _dissent_text(text, _re=_DISSENT_RE,
     """A verdict/decision dissent riding a label/detail
     (geo10): "verdict: refused" beside a pass, or a
     "census refuse" extension source, is a second verdict
-    contradicting the first — fail closed."""
+    contradicting the first -- fail closed.  Confusable,
+    invisible and encoded dress reads as the plain phrase
+    (geo13), and a duplicate-key JSON object is two
+    verdicts at once."""
     if not isinstance(text, str):
         return False
-    # Geo12 separator dress folds to the plain phrase.
-    plain = str.__str__(text).translate(
-        {45: " ", 95: " ", 39: None, 8217: None})
-    lower = plain.lower()
-    if all(trigger not in lower
-           for trigger in _triggers):
-        return False
-    return _re.search(plain) is not None
-
+    stored = str.__str__(text)
+    if _json_dup(stored):
+        return True
+    for variant in _text_variants(stored):
+        plain = variant.translate(
+            {45: " ", 95: " ", 39: None, 8217: None})
+        if _re.search(plain):
+            return True
+        if len(re.findall(r"\b[A-Za-z]\b", stored)) >= 4:
+            compact = re.sub(
+                r"[^a-z0-9]", "", plain.lower())
+            if any(p in compact for p in _COMPACT_DISSENT):
+                return True
+    return False
 
 def _exact_typed(value, _Fraction=Fraction,
                  _Decimal=Decimal) -> bool:
@@ -663,6 +838,93 @@ def _safe_repr(value) -> str:
     return f"<{type(value).__name__}>"
 
 
+
+
+def _pin_machinery(names, module_globals):
+    """Identity pins for judging machinery (geo13): the
+    objects themselves, function __defaults__/__kwdefaults__/
+    __code__, class-method/descriptor entries (with their
+    own defaults/code), and dict pin-table lengths (mutable
+    table contents ride the contents snapshot).  A callback
+    rebinding any of them mid-judgement -- not only
+    replacing a module global -- changes the pin and fails
+    closed; ``restore`` puts the gate's own machinery back
+    so the refusal itself reads honestly."""
+    pins = []
+    append = pins.append
+    extend = pins.extend
+    for name in names:
+        value = module_globals.get(name)
+        append(id(value))
+        if isinstance(value, type):
+            items = vars(value).items() \
+                if value.__module__ == __name__ else (
+                    (k, vars(value)[k]) for k in (
+                        "__new__", "__init__", "__float__",
+                        "as_integer_ratio", "is_finite",
+                        "__getattribute__")
+                    if k in vars(value))
+            for key, item in items:
+                append((key, id(item)))
+                if callable(item):
+                    item_defaults = getattr(
+                        item, "__defaults__", None)
+                    if item_defaults:
+                        extend(id(v) for v in item_defaults)
+                    item_kw = getattr(
+                        item, "__kwdefaults__", None)
+                    if item_kw:
+                        extend((k, id(v))
+                               for k, v in item_kw.items())
+                    item_code = getattr(item, "__code__", None)
+                    if item_code is not None:
+                        append(id(item_code))
+        elif callable(value):
+            defaults = getattr(value, "__defaults__", None)
+            if defaults:
+                extend(id(v) for v in defaults)
+            kw = getattr(value, "__kwdefaults__", None)
+            if kw:
+                extend((k, id(v)) for k, v in kw.items())
+            code = getattr(value, "__code__", None)
+            if code is not None:
+                append(id(code))
+        elif isinstance(value, dict):
+            append(len(value))
+    return tuple(pins)
+
+
+def _machinery_restore(names, module_globals, saved):
+    """Put pinned machinery back after a callback tamper."""
+    for name, value, defaults, kw, code, class_vars, \
+            contents in saved:
+        module_globals[name] = value
+        try:
+            if code is not None:
+                value.__defaults__ = defaults
+                value.__kwdefaults__ = kw
+                value.__code__ = code
+        except Exception:  # noqa: BLE001, S110
+            pass
+        if class_vars is not None:
+            for key in list(vars(value)):
+                if key not in class_vars:
+                    try:
+                        delattr(value, key)
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+            for key, item in class_vars.items():
+                try:
+                    setattr(value, key, item)
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        if contents is not None and isinstance(value, dict):
+            try:
+                value.clear()
+                value.update(contents)
+            except Exception:  # noqa: BLE001, S110
+                pass
+
 def _machinery_snapshot():
     """Identity snapshot of the judging machinery (geo12,
     geometry_floor shape): a callback replacing a helper,
@@ -680,24 +942,54 @@ def _machinery_snapshot():
         "Fraction", "Decimal", "math", "numbers", "re",
         "localcontext",
     )
+    names = names + (
+        "_fold_text", "_text_variants", "_json_dup",
+        "_pin_machinery", "_machinery_restore",
+        "_CONFUSABLES", "_CONFUSE_PAIRS", "_ROT13",
+        "_ATBASH", "_COMPACT_DISSENT",
+        "_assess_entry_friction_inner", "base64",
+        "html", "json", "unicodedata")
     module_globals = globals()
-    _get = module_globals.get
-    snapshot = tuple(map(_get, names))
+    snapshot = _pin_machinery(names, module_globals)
+    _content_names = ()
+    saved = []
+    for _name in names:
+        _value = module_globals.get(_name)
+        saved.append((
+            _name, _value,
+            getattr(_value, "__defaults__", None),
+            dict(_value.__kwdefaults__)
+            if getattr(_value, "__kwdefaults__", None)
+            else None,
+            getattr(_value, "__code__", None),
+            {k: dict(v) if isinstance(v, dict) else v
+             for k, v in vars(_value).items()}
+            if isinstance(_value, type) else None,
+            dict(_value) if _name in _content_names
+            and isinstance(_value, dict) else None))
 
-    def _fold_contents():
-        fold = module_globals.get("_SECRET_FOLD")
-        try:
-            return frozenset(fold.items()) \
-                if isinstance(fold, dict) else None
-        except Exception:  # noqa: BLE001 - hostile dict
-            return None
+    def _contents():
+        out = []
+        for name in _content_names:
+            table = module_globals.get(name)
+            try:
+                out.append(dict(table)
+                           if isinstance(table, dict)
+                           else None)
+            except Exception:  # noqa: BLE001 - hostile
+                out.append(None)
+        return tuple(out)
 
-    fold_snapshot = _fold_contents()
+    contents_snapshot = _contents()
 
     def unchanged() -> bool:
-        return tuple(map(_get, names)) == snapshot \
-            and _fold_contents() == fold_snapshot
+        return _pin_machinery(names, module_globals) \
+            == snapshot and _contents() == contents_snapshot
 
+    def restore() -> None:
+        _machinery_restore(names, module_globals, saved)
+
+    unchanged.restore = restore
     return unchanged
 
 
@@ -710,6 +1002,7 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
         entry=entry, stop=stop, spread_price=spread_price,
         spread_points=spread_points, point=point)
     if not unchanged():
+        unchanged.restore()
         return _Fric(
             refused=True,
             detail="friction gate: judging machinery "

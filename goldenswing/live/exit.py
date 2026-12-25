@@ -138,13 +138,44 @@ _CONFUSABLES = str.maketrans({
     "α": "a", "ε": "e", "ι": "i", "κ": "k", "ο": "o",
     "ρ": "p", "τ": "t", "χ": "x",
     "ʟ": "l", "օ": "o", "ս": "s", "ɑ": "a", "ɪ": "i",
-    "ꮪ": "s", "ꮮ": "l",
+    "ꮪ": "s", "ꭰ": "a", "ꭱ": "e", "ꭲ": "i", "ꭳ": "o", "ꭴ": "u", "ꭵ": "v", "ꭺ": "a", "ꭼ": "v", "ꭽ": "h", "ꮋ": "h", "ꮐ": "g", "ꮝ": "s", "ꮟ": "b", "ꮭ": "c", "ꮳ": "g", "ꮮ": "l",
     # Small capitals (geo10c: "ꜱʟ" split the vocabulary).
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ᴊ": "j",
     "ᴋ": "k", "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p",
     "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t", "ᴜ": "u",
     "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+    # Geo13c confusable-script twins (see validity).
+    "ա": "a", "բ": "b", "ծ": "c", "դ": "d", "ե": "e",
+    "է": "e", "ֆ": "f", "ց": "g", "գ": "g", "հ": "h",
+    "ի": "i", "ջ": "j", "կ": "k", "լ": "l", "մ": "m",
+    "ն": "n", "ո": "n", "պ": "p", "փ": "p",
+    "ք": "q", "ր": "r", "ռ": "r", "տ": "t",
+    "վ": "v", "շ": "w", "խ": "x", "յ": "y", "զ": "z",
+    "Ꭺ": "a", "Ꭰ": "d", "Ꭱ": "r", "Ꭲ": "i", "Ꭳ": "o",
+    "Ꭼ": "v", "Ꭽ": "h", "Ꮋ": "h", "Ꮐ": "g", "Ꮝ": "s",
+    "Ꮟ": "b", "Ꮪ": "s", "Ꮭ": "c", "Ꮳ": "g",
+    "ᐊ": "a", "ᐸ": "b", "ᑕ": "c", "ᐁ": "e", "ᐦ": "h",
+    "ᐃ": "i", "ᑲ": "k", "ᓕ": "l", "ᒪ": "m", "ᓂ": "n",
+    "ᐅ": "o", "ᐯ": "p", "ᖁ": "q", "ᕋ": "r", "ᔕ": "s",
+    "ᑎ": "t", "ᕙ": "v", "ᐍ": "w", "ᔭ": "y",
+    "ⲁ": "a", "ⲃ": "b", "ⲥ": "s", "ⲇ": "d", "ⲉ": "e",
+    "ⲋ": "f", "ⲅ": "g", "ⲏ": "h", "ⲓ": "i", "ⲕ": "k",
+    "ⲗ": "l", "ⲙ": "m", "ⲛ": "n", "ⲟ": "o", "ⲣ": "p",
+    "ⲧ": "t", "ⲩ": "u", "ⲱ": "w", "ⲭ": "x", "ⲍ": "z",
+    "ɓ": "b", "ɔ": "c", "ɗ": "d", "ə": "e",
+    "ɦ": "h", "ʝ": "j", "ʞ": "k", "ɫ": "l", "ɱ": "m",
+    "ɳ": "n", "ɸ": "p", "ʠ": "q", "ɾ": "r", "ʂ": "s",
+    "ʇ": "t", "ʉ": "u", "ʋ": "v", "ʍ": "w", "ʎ": "y",
+    "ϲ": "c", "ϳ": "j", "ϰ": "k", "ϱ": "r", "δ": "d",
+    "γ": "r", "ζ": "z", "λ": "l", "π": "n", "σ": "o",
+    "φ": "o", "ξ": "x", "θ": "o", "г": "r", "д": "d",
+    "з": "z", "л": "l", "п": "n", "ф": "o", "ц": "u",
+    "ч": "y", "ш": "w", "щ": "w", "ѵ": "v", "ѡ": "w",
+    "ѥ": "e", "э": "e", "ю": "o", "я": "r",
+    "к": "k", "м": "m", "н": "h", "т": "t", "в": "b",
+    "μ": "u", "ν": "v", "ω": "w", "β": "b", "η": "n",
+    "ј": "j", "ԁ": "d",
 })
 
 
@@ -168,7 +199,10 @@ def _canonical_reason(v) -> str:
     text = text.lower().translate(_CONFUSABLES)
     if not text.isascii():
         return "unknown"
-    name = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    name = _spaced_collapse13(
+        re.sub(r"[^a-z0-9]+", "_", text).strip("_")) \
+        if "_spaced_collapse13" in globals() else \
+        re.sub(r"[^a-z0-9]+", "_", text).strip("_")
     # Leet/encoded known word is that word (geo9c: "s1" /
     # "st0p" / base64 "sl" split the journal vocabulary, and
     # leet journal keys hid wrong-side geometry).
@@ -238,7 +272,9 @@ _KNOWN_WORDS = frozenset(_EXIT_REASONS) | frozenset(_ALIASES) \
         "still_valid", "is_valid", "validity", "setup",
         "geometry", "plan", "trade", "breached",
         "invalidation_breached", "is_expired", "alive",
-        "valid", "expired", "note", "status", "verdict"})
+        "valid", "expired", "note", "status", "verdict",
+        "false", "true", "dead", "setup_is_dead",
+        "do_not_take_this"})
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
@@ -247,6 +283,18 @@ _ROT13 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyz",
     "nopqrstuvwxyzabcdefghijklm")
 _SECRET_RE = re.compile(
+    # Geo13c secret dress/tails (see validity).
+    r"(?i:authorization\s*[:=]?\s*(?:bearer|basic)\s+\S+)"
+    r"|(?i:[\"']?(?:password|passphrase|passcode|secret|"
+    r"token|api[_-]?key)[\"']?\s*[:=]\s*"
+    r"[\"'][^\"']*[\"'])"
+    r"|(?i:x[-_]?api[-_]?key\s*[:=]?\s*\S+)"
+    r"|(?i:\S+(?=\s+is\s+the\s+"
+    r"(?:password|secret|token|passcode)\b))"
+    r"|(?i:(?<![a-z0-9_])(?:passcode|pin|otp|totp)"
+    r"(?![a-z0-9_])\s*(?:is\s+|[:=]\s*)?"
+    r"(?:\d[\s-]?){3,}\d)"
+    r"|" +
     # Geo12c plain-phrase secrets journaled whole, honest
     # compounds (token_count / fencing_token /
     # session_london / api_key_count) redacted: a secret
@@ -289,13 +337,200 @@ _PHRASE_TRIGGERS = frozenset({
     "valid"})
 
 
+_ATBASH13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_ROT13_FULL13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+
+
+def _fold13(text):
+    # Invisible tag dress spells ASCII (U+E0020..E007E).
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E else c
+        for c in text)
+    text = unicodedata.normalize("NFD", text)
+    text = "".join(
+        c for c in text
+        if c.isspace()
+        or unicodedata.category(c)
+        not in ("Cf", "Cc", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text)
+    text = text.lower().translate(_CONFUSABLES)
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+
+
+def _decoded_texts13(text):
+    out = []
+    if not text or len(text) > 4096:
+        return out
+    out.append(text.translate(_ROT13_FULL13))
+    out.append(text.translate(_ATBASH13))
+    out.append(text[::-1])
+    out.append(" ".join(t[::-1] for t in text.split()))
+    if re.search(r"=[0-9a-fA-F]{2}", text):
+        out.append(re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text))
+    compact = re.sub(r"\s+", "", text)
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            out.append(bytes.fromhex(compact).decode(
+                "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    if len(compact) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        for decoder, pad in ((base64.b64decode, 4),
+                             (base64.b32decode, 8)):
+            for cand in (compact, compact.upper()):
+                try:
+                    out.append(decoder(
+                        cand + "=" * (-len(cand) % pad)
+                    ).decode("utf-8", "strict"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+    return out
+
+
+def _spaced_collapse13(name):
+    tokens = name.split("_") if name else []
+    if len(tokens) >= 3 and all(
+            len(t) == 1 for t in tokens):
+        return "".join(tokens)
+    out, run = [], []
+    for token in tokens + [""]:
+        if len(token) == 1:
+            run.append(token)
+        else:
+            if len(run) >= 2:
+                out.append("".join(run))
+            else:
+                out.extend(run)
+            run = []
+            if token:
+                out.append(token)
+    return "_".join(out)
+
+
+def _secret_dressed13(text):
+    if type(text) is not str or not text:
+        return False
+    candidates = []
+    folded = _fold13(text)
+    # Folded reading only when dress is present: honest
+    # snake_case compounds (pin_bar, session_*) must not
+    # unfold into secret keywords.
+    _tokens13 = folded.split("_")
+    _dressed = (not text.isascii() or any(
+        len(_tokens13[i]) == len(_tokens13[i + 1])
+        == len(_tokens13[i + 2]) == 1
+        for i in range(len(_tokens13) - 2)))
+    if folded and _dressed:
+        candidates.append(folded.replace("_", " "))
+        candidates.append(
+            _spaced_collapse13(folded).replace("_", " "))
+    for cand in _decoded_texts13(text.strip()):
+        if cand and cand.isascii():
+            candidates.append(cand)
+            candidates.append(_fold13(cand).replace("_", " "))
+    for cand in candidates:
+        match = _SECRET_RE.search(cand)
+        if match and "redacted" not in match.group(0):
+            return True
+    return False
+
+
+def _secret_clean13(text):
+    cleaned = _SECRET_RE.sub("[redacted]", text[:500])
+    if cleaned == text[:500] and _secret_dressed13(text):
+        return "[redacted]"
+    return cleaned
+
+
+def _items13(v, limit=10000):
+    if isinstance(v, dict):
+        return list(dict.items(v))[:limit]
+    if isinstance(v, MappingProxyType):
+        try:
+            return list(v.items())[:limit]
+        except Exception:  # noqa: BLE001
+            return []
+    return None
+
+
+def _is_mapping13(v):
+    return isinstance(v, (dict, MappingProxyType))
+
+
+def _compact_phrase13(compact):
+    for neg in ("invalidationnothit", "setupisstillvalid",
+                "setupisnotdead", "targetnotreached",
+                "stopnothit"):
+        if neg in compact:
+            return None
+    for phrase, category in (
+            ("setupisdead", "dead"),
+            ("tradeisdead", "dead"),
+            ("donottakethis", "veto"),
+            ("invalidationalreadyhit", "invalidation"),
+            ("stopalreadyhit", "sl"),
+            ("targetalreadyreached", "tp"),
+            ("alreadyinvalidated", "dead"),
+            ("nolongervalid", "dead")):
+        if phrase in compact:
+            return category
+    return None
+
+
 def _phrase_dead(text):
     """Category or None: invalidation / sl / tp / dead /
-    veto.  Negations stand; expiry phrases are clock."""
+    veto.  Negations stand; expiry phrases are clock.
+    Geo13c confusable/invisible/encoded dress included."""
     if type(text) is not str:
         return None
     raw = text.lower().replace("n't", " not")
-    name = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
+    name = _spaced_collapse13(_fold13(raw))
+    compact = name.replace("_", "")
+    if compact and "_" not in name:
+        for neg in ("invalidationnothit",
+                    "setupisstillvalid", "setupisnotdead",
+                    "targetnotreached", "stopnothit"):
+            if neg in compact:
+                return None
+        for phrase, category in (
+                ("setupisdead", "dead"),
+                ("tradeisdead", "dead"),
+                ("donottakethis", "veto"),
+                ("invalidationalreadyhit", "invalidation"),
+                ("stopalreadyhit", "sl"),
+                ("targetalreadyreached", "tp"),
+                ("alreadyinvalidated", "dead"),
+                ("nolongervalid", "dead")):
+            if phrase in compact:
+                return category
+    hit = _phrase_dead_plain(name)
+    if hit is not None:
+        return hit
+    for cand in _decoded_texts13(text.strip()):
+        if not cand or not cand.isascii():
+            continue
+        cand_name = _spaced_collapse13(_fold13(
+            cand.lower().replace("n't", " not")))
+        hit = _phrase_dead_plain(cand_name)
+        if hit is not None:
+            return hit
+        if "_" not in cand_name and cand_name:
+            hit = _compact_phrase13(cand_name)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _phrase_dead_plain(name):
     tokens = name.split("_")
     if not _PHRASE_TRIGGERS.intersection(tokens):
         return None
@@ -350,6 +585,12 @@ def _secret_name(name: str) -> bool:
     """Secret-shaped journal key (geo12c): honest
     compounds (token_count, session_london) stand."""
     tokens = name.split("_")
+    if name in ("password", "passphrase", "passcode",
+                "secret", "token", "api_key", "private_key",
+                "access_key", "session_id", "cookie",
+                "bearer", "otp", "totp", "cvv", "iban",
+                "mnemonic"):
+        return True
     pairs = {("recovery", "phrase"), ("seed", "phrase"),
              ("wallet", "phrase"), ("secret", "phrase"),
              ("api", "key"), ("private", "key"),
@@ -357,7 +598,7 @@ def _secret_name(name: str) -> bool:
     for pair in pairs:
         for i in range(len(tokens) - 1):
             if tuple(tokens[i:i + 2]) == pair \
-                    and len(tokens) > 2:
+                    and len(tokens) >= 2:
                 return True
     if "is" in tokens:
         before = tokens[:tokens.index("is")]
@@ -404,6 +645,19 @@ def _decoded_known(name: str):
             out.append(re.sub(
                 r"%([0-9a-fA-F]{2})",
                 lambda m: chr(int(m.group(1), 16)), word))
+        if re.search(r"=[0-9a-fA-F]{2}", word):
+            out.append(re.sub(
+                r"=([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), word))
+        if len(word) >= 3 and "_ATBASH13" in globals():
+            out.append(word.translate(_ATBASH13))
+        if re.fullmatch(r"[A-Za-z2-7=]{8,}", word):
+            try:
+                out.append(base64.b32decode(
+                    word.upper() + "=" * (-len(word) % 8)
+                ).decode("ascii"))
+            except Exception:  # noqa: BLE001,S110
+                pass
         if re.fullmatch(r"[0-9a-fA-F]{4,}", word) \
                 and len(word) % 2 == 0:
             try:
@@ -459,7 +713,11 @@ _FROZEN_GLOBALS = (
     "normalize_exit_reason", "partial_r", "realized_r",
     "_realized_r", "_clean_narrative",
     "build_journal_entry", "_build_journal_entry",
-    "_flatten_partials", "sanitize_finite",
+    "_flatten_partials", "_fold13", "_decoded_texts13",
+    "_spaced_collapse13", "_secret_dressed13",
+    "_secret_clean13", "_items13", "_is_mapping13",
+    "_phrase_dead_plain", "_ATBASH13", "_ROT13_FULL13",
+    "_namespace13", "sanitize_finite",
     "base64", "math", "re", "unicodedata", "Fraction",
     "MappingProxyType")
 
@@ -467,9 +725,41 @@ _FROZEN_GLOBALS = (
 class _FrozenConstants:
     """Module constants restored after a callback runs
     (geo10c: payload() flipping _SECRET_RE/_ALIASES_FROZEN
-    journaled a secret and relabelled later exits)."""
+    journaled a secret and relabelled later exits).
+    Geo13c: __defaults__/__kwdefaults__/__code__ too."""
+
+    _orig13 = None
+
+    @classmethod
+    def _capture13(cls):
+        if cls._orig13 is not None:
+            return cls._orig13
+        funcs = []
+        for value in list(globals().values()):
+            if callable(value) and hasattr(
+                    value, "__defaults__") and hasattr(
+                    value, "__code__"):
+                funcs.append((
+                    value, value.__defaults__,
+                    getattr(value, "__kwdefaults__", None),
+                    value.__code__))
+        cls._orig13 = funcs
+        return cls._orig13
+
+    @classmethod
+    def _restore13(cls):
+        for fn, defaults, kwdefaults, code in \
+                cls._capture13():
+            try:
+                fn.__defaults__ = defaults
+                fn.__kwdefaults__ = kwdefaults
+                fn.__code__ = code
+            except Exception:  # noqa: BLE001,S110
+                pass
 
     def __enter__(self):
+        self._capture13()
+        self._restore13()
         g = globals()
         self._saved = {}
         for name in _FROZEN_GLOBALS:
@@ -486,7 +776,56 @@ class _FrozenConstants:
 
     def __exit__(self, *exc):
         globals().update(self._saved)
+        self._restore13()
         return False
+
+def _namespace13(v):
+    """Class-attr/descriptor payload fields (geo13c):
+    a class-attr or descriptor entry hid wrong-side
+    geometry and journaled a claimed win."""
+    if _is_mapping13(v) or v is None:
+        return None
+    try:
+        fields = object.__getattribute__(v, "__dict__")
+    except Exception:  # noqa: BLE001
+        fields = None
+    out = dict(dict.items(fields)) \
+        if isinstance(fields, dict) else {}
+    corrupt = False
+    known = {"direction", "entry", "zone", "side",
+             "alive", "valid", "still_valid", "is_valid",
+             "note", "status", "verdict", "regime",
+             "narrative"}
+    for cls in reversed(type(v).__mro__):
+        if cls is object:
+            continue
+        for attr, member in list(cls.__dict__.items()):
+            if attr.startswith("_"):
+                continue
+            if hasattr(member, "__get__"):
+                if attr in known and attr not in out:
+                    corrupt = True
+                continue
+            if callable(member):
+                continue
+            out.setdefault(attr, member)
+    if any("__getattr__" in cls.__dict__
+           for cls in type(v).__mro__):
+        for attr in known:
+            if attr in out:
+                continue
+            try:
+                first = getattr(v, attr)
+                second = getattr(v, attr)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if type(first) is not type(second):
+                corrupt = True
+                continue
+            out[attr] = first
+    if corrupt:
+        out["__descriptor_corrupt13__"] = True
+    return out or None
 
 
 def _num(v):
@@ -551,9 +890,21 @@ def _stored_items(d, limit=1000):
 def normalize_exit_reason(reason: str) -> str:
     """Canonical exit reason.  Unknown reasons pass through
     lower-cased (never silently re-labelled as something else)."""
+    # Encoded phrase exit before secret dress: base64/hex
+    # phrase is the exit it spells, not a secret token.
+    _phrase13 = _phrase_dead(reason) \
+        if isinstance(reason, str) else None
+    if _phrase13 is not None and _canonical_reason(
+            reason) not in _EXIT_REASONS and \
+            _canonical_reason(reason) not in _ALIASES_FROZEN:
+        return {"invalidation": "invalidation",
+                "sl": "sl", "tp": "tp3",
+                "dead": "invalidation",
+                "veto": "unknown"}[_phrase13]
     # Secret-shaped reason never journals verbatim (geo9c).
-    if isinstance(reason, str) and _SECRET_RE.search(
-            str.__str__(reason).strip()):
+    if isinstance(reason, str) and (
+            _SECRET_RE.search(str.__str__(reason).strip())
+            or _secret_dressed13(str.__str__(reason))):
         return "unknown"
     if isinstance(reason, str) and "%" in reason:
         decoded = re.sub(
@@ -675,6 +1026,12 @@ def partial_r(*, entry_price: float, stop: float, direction: int,
                 * direction / exact_risk
             while out > 0 and Fraction(out) > exact_out:
                 out = math.nextafter(out, -math.inf)
+            # Geo13c dressed loss: exact exit a hair below
+            # entry rounded to 0.0 and read as breakeven.
+            if exact_out < 0 and out >= 0:
+                out = -5e-324
+            elif exact_out > 0 and out <= 0:
+                out = 5e-324
     return out
 
 
@@ -691,8 +1048,8 @@ def _flatten_partials(partials):
         if steps > 200000:
             return items, True
         item = stack.pop()
-        if isinstance(item, dict):
-            items.append(item)
+        if _is_mapping13(item):
+            items.append(dict(_items13(item, 10000) or []))
         elif isinstance(item, (list, tuple)):
             stored = _stored_seq(item, 10001)
             if stored is None:
@@ -762,12 +1119,12 @@ def _realized_r(partials, final_r: float) -> float:
     exact_claimed = False
     total = 0.0
     for p in items:
-        if not isinstance(p, dict):
+        if not _is_mapping13(p):
             raise TypeError(f"partial is not a dict: {p!r}")
-        if dict.__len__(p) > 10000:
+        if len(_items13(p, 10001) or []) > 10000:
             raise ValueError("partial dict too large")
         fields = {}
-        for k, v in _stored_items(p, 10000):
+        for k, v in _items13(p, 10000) or []:
             canon = _canonical_reason(k) \
                 if isinstance(k, str) else None
             if canon in ("fraction", "r"):
@@ -829,10 +1186,10 @@ def _clean_narrative(narrative) -> list:
         if steps > 100000:
             break
         item = stack.pop()
-        if isinstance(item, dict):
+        if _is_mapping13(item):
             stack.extend(
                 v for _k, v in reversed(
-                    _stored_items(item, 64)))
+                    _items13(item, 64) or []))
         elif isinstance(item, (list, tuple)):
             stored = _stored_seq(item, 200)
             if stored is not None:
@@ -859,13 +1216,34 @@ def _clean_narrative(narrative) -> list:
             except Exception:  # noqa: BLE001,S110
                 pass
             stack.extend(reversed(yielded))
+    # Geo13c split secret: keyword in one narrative item,
+    # value in the next, journaled the value whole.
+    _joined = " ".join(
+        str.__str__(x) for x in flat[:200]
+        if isinstance(x, str))
+    _split_secret = bool(_joined) and (
+        _SECRET_RE.search(_joined)
+        or _secret_dressed13(_joined))
+    _seen_keyword = False
     out = []
     for x in flat[:200]:
         if x is None or type(x) is bool:
             out.append(x)
         elif isinstance(x, str):
-            out.append(_clean_str(_SECRET_RE.sub(
-                "[redacted]", str.__str__(x)[:500])))
+            text = str.__str__(x)
+            if _split_secret and _seen_keyword:
+                out.append("[redacted]")
+                continue
+            if _split_secret and (
+                    _SECRET_RE.search(text)
+                    or _secret_dressed13(text)
+                    or any(word in _fold13(text).split("_")
+                           for word in (
+                               "password", "passcode",
+                               "secret", "token", "api",
+                               "bearer", "cookie"))):
+                _seen_keyword = True
+            out.append(_clean_str(_secret_clean13(text)))
         elif isinstance(x, (int, float)) \
                 or type(x) is Fraction:
             num = _num(x)
@@ -941,18 +1319,47 @@ def _build_journal_entry(state_payload, *, reason, realized,
                     _flatten_partials(partials)
             partials_corrupt = _corrupt
         for part in stored_parts:
-            if isinstance(part, dict):
-                if dict.__len__(part) > 10000:
+            if _is_mapping13(part):
+                if len(_items13(part, 10001) or []) > 10000:
                     partials_corrupt = True
                 partials_snap.append(
-                    dict(_stored_items(part, 10000)))
+                    dict(_items13(part, 10000) or []))
             else:
                 partials_corrupt = True
-    if hasattr(state_payload, "payload"):
+    _payload_corrupt13 = False
+    if isinstance(state_payload, (str, bytes)):
+        # Geo13c duplicate-key JSON payload two-truths
+        # journaled a claimed win; honest JSON reads.
+        import json as _json13
+
+        def _no_dup13(pairs):
+            out = {}
+            for _k, _v in pairs:
+                if _k in out:
+                    raise ValueError("duplicate key")
+                out[_k] = _v
+            return out
+
+        try:
+            raw_payload = _json13.loads(
+                state_payload, object_pairs_hook=_no_dup13)
+            if not isinstance(raw_payload, dict):
+                _payload_corrupt13 = True
+                raw_payload = {}
+        except Exception:  # noqa: BLE001
+            _payload_corrupt13 = True
+            raw_payload = {}
+    elif hasattr(state_payload, "payload"):
         with _FrozenConstants():
             raw_payload = state_payload.payload()
-    else:
+    elif _is_mapping13(state_payload):
         raw_payload = state_payload
+    else:
+        # Geo13c class-attr/descriptor payload fields.
+        raw_payload = _namespace13(state_payload) or {}
+        if raw_payload.get(
+                "__descriptor_corrupt13__") is True:
+            _payload_corrupt13 = True
     # Canonical payload keys (geo8c: a respelled "entry" key
     # hid incoherent geometry; a respelled duplicate entry
     # outvoted the coherent one).  Duplicate canonical known
@@ -968,20 +1375,23 @@ def _build_journal_entry(state_payload, *, reason, realized,
         "invalidation_breached", "is_expired", "alive",
         "valid", "expired", "note", "status", "verdict"}
     payload: dict = {}
-    payload_corrupt = False
-    if isinstance(raw_payload, dict):
-        if dict.__len__(raw_payload) > 10000:
+    payload_corrupt = _payload_corrupt13
+    if _is_mapping13(raw_payload):
+        if len(_items13(raw_payload, 10001) or []) > 10000:
             payload_corrupt = True
-        for k, v in _stored_items(raw_payload, 10000):
+        if isinstance(raw_payload, dict) and raw_payload.get(
+                "__descriptor_corrupt13__") is True:
+            payload_corrupt = True
+        for k, v in _items13(raw_payload, 10000) or []:
             canon = _canonical_reason(k) \
                 if isinstance(k, str) else None
             key = canon if canon in _known_keys else k
             if key in payload:
-                try:
-                    same = payload[key] is v \
-                        or payload[key] == v
-                except Exception:  # noqa: BLE001
-                    same = False
+                _old = payload[key]
+                same = _old is v or (
+                    type(_old) is type(v)
+                    and type(_old) in (int, float, str, bool)
+                    and _old == v)
                 if not same and canon in _known_keys:
                     payload_corrupt = True
                 continue
@@ -993,8 +1403,8 @@ def _build_journal_entry(state_payload, *, reason, realized,
     # fields from the wrapper; differing duplicates corrupt.
     for _wrap in ("setup", "geometry", "plan", "trade"):
         _wv = payload.get(_wrap)
-        if isinstance(_wv, dict):
-            for _k, _v in _stored_items(_wv, 10000):
+        if _is_mapping13(_wv):
+            for _k, _v in _items13(_wv, 10000) or []:
                 _canon = _canonical_reason(_k) \
                     if isinstance(_k, str) else None
                 if _canon in ("direction", "entry", "zone",
@@ -1014,15 +1424,21 @@ def _build_journal_entry(state_payload, *, reason, realized,
     for _vk in ("still_valid", "is_valid", "alive",
                 "valid"):
         _vv = payload.get(_vk)
-        if _vv is False or (type(_vv) in (int, float)
-                            and _vv == 0) or (
+        if _vv is False or (
+                isinstance(_vv, (int, float))
+                and not isinstance(_vv, bool)
+                and _num(_vv) == 0) or (
                 isinstance(_vv, str)
                 and _canonical_reason(_vv) in (
                     "false", "no", "dead", "invalid")):
             payload_corrupt = True
     for _vk in ("breached", "invalidation_breached",
                 "is_expired", "expired"):
-        if payload.get(_vk) is True:
+        _bv = payload.get(_vk)
+        if _bv is True or (
+                isinstance(_bv, (int, float))
+                and not isinstance(_bv, bool)
+                and _num(_bv) == 1):
             payload_corrupt = True
     if isinstance(payload.get("validity"), str) and \
             _canonical_reason(payload["validity"]) in (
@@ -1032,8 +1448,35 @@ def _build_journal_entry(state_payload, *, reason, realized,
     # take this" in note/status journaled a claimed win.
     for _pk in ("note", "status", "verdict", "validity"):
         if _phrase_dead(payload.get(_pk)) in (
-                "dead", "veto"):
+                "dead", "veto", "invalidation", "sl"):
             payload_corrupt = True
+        # Geo13c duplicate-key JSON note two-truths.
+        _nv = payload.get(_pk)
+        if isinstance(_nv, str) and _nv.strip().startswith(
+                "{"):
+            import json as _json13
+
+            def _no_dup13(pairs):
+                out = {}
+                for _k, _v in pairs:
+                    if _k in out:
+                        raise ValueError("duplicate key")
+                    out[_k] = _v
+                return out
+
+            try:
+                _parsed = _json13.loads(
+                    _nv, object_pairs_hook=_no_dup13)
+            except Exception:  # noqa: BLE001
+                payload_corrupt = True
+            else:
+                if isinstance(_parsed, dict) and any(
+                        _canonical_reason(_k) in (
+                            "alive", "valid", "still_valid",
+                            "is_valid")
+                        and (_v is False or _num(_v) == 0)
+                        for _k, _v in _parsed.items()):
+                    payload_corrupt = True
 
     def _clean_value(v, depth=0):
         # Stored scalars only: sanitize_finite would journal a
@@ -1045,15 +1488,15 @@ def _build_journal_entry(state_payload, *, reason, realized,
         if isinstance(v, str):
             from ..finite import _clean_str
             # Secret dress never journals (geo10c).
-            return _clean_str(_SECRET_RE.sub(
-                "[redacted]", str.__str__(v)[:500]))
+            return _clean_str(_secret_clean13(
+                str.__str__(v)))
         if isinstance(v, (int, float)) or type(v) is Fraction:
             out = _num(v)
             return out if out is not None \
                 and abs(out) <= 1e12 else None
-        if isinstance(v, dict):
+        if _is_mapping13(v):
             out = {}
-            for k, val in _stored_items(v, 64):
+            for k, val in _items13(v, 64) or []:
                 if isinstance(k, str):
                     canon_key = _canonical_reason(k) \
                         or str.__str__(k)
@@ -1074,15 +1517,14 @@ def _build_journal_entry(state_payload, *, reason, realized,
 
     def _section(name):
         v = payload.get(name)
-        return _clean_value(v) if isinstance(v, dict) else {}
+        return _clean_value(v) if _is_mapping13(v) else {}
 
     def _text(name, default):
         v = payload.get(name, default)
         if type(v) is not str:
             return default
         from ..finite import _clean_str
-        return _clean_str(_SECRET_RE.sub(
-            "[redacted]", v[:500]))
+        return _clean_str(_secret_clean13(v))
 
     def _flag(name):
         return payload.get(name) is True
@@ -1138,7 +1580,7 @@ def _build_journal_entry(state_payload, *, reason, realized,
     # with realized +2.5R).
     entry_section = _section("entry")
     raw_entry = payload.get("entry")
-    if isinstance(raw_entry, dict):
+    if _is_mapping13(raw_entry):
         # Canonical entry fields (geo8c: respelled "stop"
         # hid wrong-side geometry; string price / float
         # direction skipped the check entirely).
@@ -1150,18 +1592,20 @@ def _build_journal_entry(state_payload, *, reason, realized,
             "tp": "target", "tp1": "target",
             "take_profit": "target"}
         fields: dict = {}
-        geometry_corrupt = dict.__len__(raw_entry) > 10000
-        for k, v in _stored_items(raw_entry, 10000):
+        geometry_corrupt = len(
+            _items13(raw_entry, 10001) or []) > 10000
+        for k, v in _items13(raw_entry, 10000) or []:
             canon = _field_aliases.get(
                 _canonical_reason(k)
                 if isinstance(k, str) else "")
             if canon is None:
                 continue
             if canon in fields and fields[canon] is not v:
-                try:
-                    if fields[canon] != v:
-                        geometry_corrupt = True
-                except Exception:  # noqa: BLE001
+                _old = fields[canon]
+                if not (type(_old) is type(v)
+                        and type(_old) in (
+                            int, float, str, bool)
+                        and _old == v):
                     geometry_corrupt = True
                 continue
             fields[canon] = v
@@ -1182,8 +1626,8 @@ def _build_journal_entry(state_payload, *, reason, realized,
                         0.5 <= _val / entry_px <= 2.0):
                     geometry_corrupt = True
             _zone = payload.get("zone")
-            if isinstance(_zone, dict):
-                for _zk, _zv in _stored_items(_zone, 10000):
+            if _is_mapping13(_zone):
+                for _zk, _zv in _items13(_zone, 10000) or []:
                     if isinstance(_zk, str) and \
                             _canonical_reason(_zk) in (
                                 "bottom", "top", "low",
@@ -1209,7 +1653,24 @@ def _build_journal_entry(state_payload, *, reason, realized,
                 # below a long entry journaled +2.5R; banked
                 # partials exempt — they can carry the total).
                 move = (exit_snap - entry_px) * direction
-                if (move > 0 and realized_snap < 0) or \
+                # Geo13c exact hair: Fraction exit a hair
+                # below entry rounded onto it and a dressed
+                # loss journaled as a win.
+                _exact_move = None
+                try:
+                    _exact_move = (
+                        Fraction(exit_price)
+                        - Fraction(fields.get("price"))
+                    ) * direction
+                except Exception:  # noqa: BLE001
+                    _exact_move = None
+                if _exact_move is not None:
+                    if (_exact_move > 0
+                            and realized_snap < 0) or (
+                            _exact_move < 0
+                            and realized_snap > 0):
+                        realized_snap = None
+                elif (move > 0 and realized_snap < 0) or \
                         (move < 0 and realized_snap > 0):
                     realized_snap = None
     return sanitize_finite({

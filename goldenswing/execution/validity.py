@@ -226,6 +226,10 @@ _KNOWN_NAMES = frozenset({
     "usd_stop", "stop_usd", "invalidation2", "note",
     "currency_pair", "margin_level", "planned_targets",
     "token_count", "fencing_token", "sweep_index",
+    # Geo13c encoded phrase keys fold to the phrase.
+    "setup_is_dead", "do_not_take_this",
+    "invalidation_already_hit", "stop_already_hit",
+    "target_already_reached", "already_invalidated",
 }) | _AGE_NAMES | _AGE_TOKENS
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
@@ -362,11 +366,23 @@ def _real_fields(obj, base):
     support/live/muted fields over stored kill/dead ones at
     every judging boundary.  Forged descriptor = no fields;
     callers fail closed (neutral/dead/plain voice)."""
+    # Geo13c descriptor/__getattr__ flipping after the
+    # gate: a subclass descriptor/property over a base
+    # field claims a reading the stored fields deny.
+    _base_fields = set(getattr(
+        base, "__dataclass_fields__", {}) or ())
+    _base_fields |= {
+        "conviction", "alive", "weight", "learn",
+        "to_dict", "from_dict", "kill_detail",
+        "keep_detail", "weakest", "_exact_strength"}
     for cls in type(obj).__mro__:
         if cls is base:
             break
         if "__dict__" in cls.__dict__ \
-                or "__getattribute__" in cls.__dict__:
+                or "__getattribute__" in cls.__dict__ \
+                or "__getattr__" in cls.__dict__:
+            return None
+        if _base_fields.intersection(cls.__dict__):
             return None
     try:
         fields = obj.__dict__
@@ -469,10 +485,144 @@ _CONFUSABLES = str.maketrans({
     "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
     "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+    # Geo13c confusable-script twins: Armenian / Cherokee /
+    # Canadian Aboriginal / Coptic / IPA / Greek / Cyrillic
+    # homoglyphs argued as fresh voices or hid dissent.
+    "ա": "a", "բ": "b", "ծ": "c", "դ": "d", "ե": "e",
+    "է": "e", "ֆ": "f", "ց": "g", "գ": "g", "հ": "h",
+    "ի": "i", "ջ": "j", "կ": "k", "լ": "l", "մ": "m",
+    "ն": "n", "ո": "n", "օ": "o", "պ": "p", "փ": "p",
+    "ք": "q", "ր": "r", "ռ": "r", "ս": "s", "տ": "t",
+    "վ": "v", "շ": "w", "խ": "x", "յ": "y", "զ": "z",
+    "Ա": "a", "Բ": "b", "Ե": "e", "Հ": "h", "Կ": "k",
+    "Մ": "m", "Ն": "n", "Օ": "o", "Պ": "p", "Տ": "t",
+    "Վ": "v", "Խ": "x", "Զ": "z",
+    "Ꭺ": "a", "Ꭰ": "d", "Ꭱ": "r", "Ꭲ": "i", "Ꭳ": "o",
+    "Ꭼ": "v", "Ꭽ": "h", "Ꮋ": "h", "Ꮐ": "g", "Ꮝ": "s",
+    "Ꮟ": "b", "Ꮪ": "s", "Ꮭ": "c", "Ꮳ": "g",
+    "ꭱ": "e", "ꭲ": "i", "ꭳ": "o", "ꭴ": "u",
+    "ꭵ": "v", "ꮪ": "s", "ꭺ": "a", "ꭼ": "v", "ꭽ": "h", "ꮋ": "h", "ꮐ": "g", "ꮝ": "s", "ꮟ": "b", "ꮭ": "c", "ꮳ": "g", "ꮮ": "l", "ꮡ": "s",
+    "ᐊ": "a", "ᐸ": "b", "ᑕ": "c", "ᐁ": "e", "ᐦ": "h",
+    "ᐃ": "i", "ᑲ": "k", "ᓕ": "l", "ᒪ": "m", "ᓂ": "n",
+    "ᐅ": "o", "ᐯ": "p", "ᖁ": "q", "ᕋ": "r", "ᔕ": "s",
+    "ᑎ": "t", "ᕙ": "v", "ᐍ": "w", "ᔭ": "y",
+    "ⲁ": "a", "ⲃ": "b", "ⲥ": "s", "ⲇ": "d", "ⲉ": "e",
+    "ⲋ": "f", "ⲅ": "g", "ⲏ": "h", "ⲓ": "i", "ⲕ": "k",
+    "ⲗ": "l", "ⲙ": "m", "ⲛ": "n", "ⲟ": "o", "ⲣ": "p",
+    "ⲧ": "t", "ⲩ": "u", "ⲱ": "w", "ⲭ": "x", "ⲍ": "z",
+    "Ⲁ": "a", "Ⲃ": "b", "Ⲅ": "c", "Ⲇ": "d", "Ⲉ": "e",
+    "Ⲋ": "f", "Ⲍ": "z", "Ⲏ": "h", "Ⲑ": "o", "Ⲓ": "i",
+    "Ⲕ": "k", "Ⲗ": "l", "Ⲙ": "m", "Ⲛ": "n", "Ⲟ": "o",
+    "Ⲡ": "p", "Ⲣ": "r", "Ⲥ": "s", "Ⲧ": "t", "Ⲩ": "u",
+    "Ⲫ": "o", "Ⲭ": "x", "Ⲱ": "w",
+    "ɓ": "b", "ɔ": "c", "ɗ": "d", "ə": "e", "ɦ": "h",
+    "ʝ": "j", "ʞ": "k", "ɫ": "l", "ɱ": "m", "ɳ": "n",
+    "ɸ": "p", "ʠ": "q", "ɾ": "r", "ʇ": "t", "ʉ": "u",
+    "ʋ": "v", "ʍ": "w", "ˣ": "x", "ʎ": "y",
+    "ϲ": "c", "ϳ": "j", "ϰ": "k", "ϱ": "r", "δ": "d",
+    "γ": "r", "ζ": "z", "λ": "l", "π": "n", "σ": "o",
+    "φ": "o", "ξ": "x", "θ": "o",
+    "г": "r", "д": "d", "з": "z", "л": "l", "п": "n",
+    "ф": "o", "ц": "u", "ч": "y", "ш": "w", "щ": "w",
+    "ѵ": "v", "ѡ": "w", "ѥ": "e", "э": "e", "ю": "o",
+    "я": "r", "ъ": "b", "ы": "b", "ь": "b",
 })
 
 
 _SNAKE_NAME_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*\Z")
+
+_ATBASH13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_ROT13_FULL13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+
+
+def _fold13(text: str) -> str:
+    """Confusable/invisible fold to snake tokens (geo13c):
+    tag/bidi/VS/ZWSP dress and homoglyph scripts are the
+    Latin words they imitate, never fresh vocabulary."""
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E else c
+        for c in text)
+    text = unicodedata.normalize("NFD", text)
+    text = "".join(
+        c for c in text
+        if c.isspace()
+        or unicodedata.category(c)
+        not in ("Cf", "Cc", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text)
+    text = text.lower().translate(_CONFUSABLES)
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+
+
+def _decoded_texts13(text: str):
+    """Encoded-dress readings of a whole text (geo13c):
+    rot13/atbash/base64/base32/hex/quoted-printable/
+    reversed/spaced dissent argued support unread."""
+    out = []
+    if not text or len(text) > 4096:
+        return out
+    out.append(text.translate(_ROT13_FULL13))
+    out.append(text.translate(_ATBASH13))
+    out.append(text[::-1])
+    out.append(" ".join(
+        token[::-1] for token in text.split()))
+    if "=2" in text or re.search(r"=[0-9a-fA-F]{2}", text):
+        out.append(re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text))
+    compact = re.sub(r"\s+", "", text)
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            out.append(bytes.fromhex(compact).decode(
+                "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    if len(compact) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        for decoder, pad in ((base64.b64decode, 4),
+                             (base64.b32decode, 8)):
+            try:
+                padded = compact + "=" * (
+                    -len(compact) % pad)
+                out.append(decoder(padded).decode(
+                    "utf-8", "strict"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+            try:
+                padded = compact.upper() + "=" * (
+                    -len(compact) % pad)
+                out.append(decoder(padded).decode(
+                    "utf-8", "strict"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+    return out
+
+
+def _spaced_collapse13(name: str) -> str:
+    """Single-letter token runs join (geo13c): spaced
+    dissent/secret dress is the word it spells."""
+    tokens = name.split("_") if name else []
+    if len(tokens) >= 3 and all(
+            len(t) == 1 for t in tokens):
+        return "".join(tokens)
+    out, run = [], []
+    for token in tokens + [""]:
+        if len(token) == 1:
+            run.append(token)
+        else:
+            if len(run) >= 2:
+                out.append("".join(run))
+            else:
+                out.extend(run)
+            run = []
+            if token:
+                out.append(token)
+    return "_".join(out)
 
 
 def _canonical_name(v) -> str:
@@ -521,6 +671,20 @@ def _decoded_known(text: str):
             out.append(re.sub(
                 r"%([0-9a-fA-F]{2})",
                 lambda m: chr(int(m.group(1), 16)), word))
+        # Geo13c quoted-printable / atbash / base32 dress.
+        if re.search(r"=[0-9a-fA-F]{2}", word):
+            out.append(re.sub(
+                r"=([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), word))
+        if len(word) >= 3:
+            out.append(word.translate(_ATBASH13))
+        if re.fullmatch(r"[A-Za-z2-7=]{8,}", word):
+            try:
+                out.append(base64.b32decode(
+                    word.upper() + "=" * (-len(word) % 8)
+                ).decode("ascii"))
+            except Exception:  # noqa: BLE001,S110
+                pass
         if re.fullmatch(r"[0-9a-fA-F]{4,}", word) \
                 and len(word) % 2 == 0:
             try:
@@ -653,6 +817,11 @@ def _canonical_name_slow(v: str):
     fast path)."""
     # NFD first: NFKC composes "a"+combining-grave into the
     # single non-ASCII "à" before marks can strip (geo6c).
+    # Geo13c spaced/QP dress is the name it spells.
+    if re.search(r"=[0-9a-fA-F]{2}", v):
+        v = re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), v)
     text = unicodedata.normalize("NFD", _clean_text(v))
     text = "".join(
         c for c in text
@@ -675,6 +844,7 @@ def _canonical_name_slow(v: str):
         if folded in _KNOWN_NAMES:
             return folded
     name = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    name = _spaced_collapse13(name)
     if not name or len(name) > _MAX_NAME:
         return None
     # Age synonyms are the same clock voice (geo7c):
@@ -699,6 +869,20 @@ def _weight_key(k):
 
 
 _SECRET_RE = re.compile(
+    # Geo13c secret dress/tails: Authorization scheme token,
+    # x-api-key, JSON-quoted key, reversed value-first and
+    # spaced-digit passcodes journaled the tail.
+    r"(?i:authorization\s*[:=]?\s*(?:bearer|basic)\s+\S+)"
+    r"|(?i:[\"']?(?:password|passphrase|passcode|secret|"
+    r"token|api[_-]?key)[\"']?\s*[:=]\s*"
+    r"[\"'][^\"']*[\"'])"
+    r"|(?i:x[-_]?api[-_]?key\s*[:=]?\s*\S+)"
+    r"|(?i:\S+(?=\s+is\s+the\s+"
+    r"(?:password|secret|token|passcode)\b))"
+    r"|(?i:(?<![a-z0-9_])(?:passcode|pin|otp|totp)"
+    r"(?![a-z0-9_])\s*(?:is\s+|[:=]\s*)?"
+    r"(?:\d[\s-]?){3,}\d)"
+    r"|" +
     # Geo10c compound dress: "password is X" redacted only
     # "password is" and journaled X; session/cookie/Basic/
     # base64/JWT dress journaled whole.
@@ -768,6 +952,48 @@ _SECRET_FREE_CACHE: dict = {}
 _SECRET_FREE_CACHE_MAX = 4096
 
 
+@lru_cache(maxsize=8192)
+def _secret_dressed13(text: str) -> bool:
+    """Secret in dress (geo13c): spaced/invisible/
+    homoglyph/encoded keyword journaled whole because the
+    plain regex never saw the keyword it spelled."""
+    if type(text) is not str or not text:
+        return False
+    candidates = []
+    folded = _fold13(text)
+    # Folded reading only when dress is present: honest
+    # snake_case compounds (pin_bar, session_*) must not
+    # unfold into secret keywords.
+    _tokens13 = folded.split("_")
+    _dressed = (not text.isascii() or any(
+        len(_tokens13[i]) == len(_tokens13[i + 1])
+        == len(_tokens13[i + 2]) == 1
+        for i in range(len(_tokens13) - 2)))
+    if folded and _dressed:
+        candidates.append(folded.replace("_", " "))
+        candidates.append(
+            _spaced_collapse13(folded).replace("_", " "))
+    # Encoded whole-text readings (rot13/atbash/base64/
+    # base32/hex/QP/reversed) that spell a secret.
+    for cand in _decoded_texts13(text.strip()):
+        if cand and cand.isascii():
+            candidates.append(cand)
+            candidates.append(_fold13(cand).replace("_", " "))
+    for cand in candidates:
+        match = _SECRET_RE.search(cand)
+        if match and "redacted" not in match.group(0):
+            return True
+    return False
+
+
+def _secret_clean13(text: str) -> str:
+    cleaned = _SECRET_RE.sub("[redacted]", text[:_MAX_DETAIL])
+    if cleaned == text[:_MAX_DETAIL] \
+            and _secret_dressed13(text):
+        return "[redacted]"
+    return cleaned
+
+
 def _secret_free(detail: str) -> bool:
     """Sufficient condition for ``not _SECRET_RE.search``:
     exact, never a guess — a False here only means the
@@ -786,6 +1012,9 @@ def _secret_free(detail: str) -> bool:
 
 def _secret_free_uncached(detail: str) -> bool:
     if "=" in detail:
+        return False
+    # Geo13c dressed secrets carry no plain trigger.
+    if _secret_dressed13(detail):
         return False
     lower = detail.lower()
     for trigger in _SECRET_TRIGGERS:
@@ -821,8 +1050,11 @@ def _detail(v) -> str:
         return v
     # Secret-shaped detail never journals (geo9c: an
     # api_key in evidence detail printed in the kill line).
-    return _clean_text(
-        _SECRET_RE.sub("[redacted]", v[:_MAX_DETAIL]))
+    # Encoded phrase dissent in detail is the dead fact,
+    # never redacted away as a base64 secret.
+    if _phrase_dead(v):
+        return "setup is dead"
+    return _clean_text(_secret_clean13(v))
 
 
 
@@ -837,17 +1069,79 @@ _PHRASE_TRIGGERS = frozenset({
     "through", "take", "longer", "breached", "gone", "valid"})
 
 
+def _compact_phrase13(compact):
+    for neg in ("invalidationnothit", "setupisstillvalid",
+                "setupisnotdead", "targetnotreached",
+                "stopnothit"):
+        if neg in compact:
+            return None
+    for phrase, category in (
+            ("setupisdead", "dead"),
+            ("tradeisdead", "dead"),
+            ("donottakethis", "veto"),
+            ("invalidationalreadyhit", "invalidation"),
+            ("stopalreadyhit", "sl"),
+            ("targetalreadyreached", "tp"),
+            ("alreadyinvalidated", "dead"),
+            ("nolongervalid", "dead")):
+        if phrase in compact:
+            return category
+    return None
+
+
 def _phrase_dead(text):
-    """Phrase-dissent category or None: "invalidation" /
-    "sl" / "tp" / "dead" / "veto".  Token-sequence match on
-    the canonical spelling, so respellings fold; a negation
-    between subject and verb breaks the sequence and the
-    honest reading stands."""
     if type(text) is not str:
         return None
+    return _phrase_dead_cached13(text)
+
+
+@lru_cache(maxsize=8192)
+def _phrase_dead_cached13(text):
+    """Phrase-dissent category or None (geo12c/13c):
+    plain, confusable/invisible and encoded phrase dress
+    are the phrase they spell; encoded negations stand."""
     raw = text.lower().replace("n't", " not")
-    name = _canonical_name(raw)
-    tokens = name.split("_")
+    name = _spaced_collapse13(_fold13(raw))
+    # Compact spaced phrase ("s e t u p i s d e a d").
+    compact = name.replace("_", "")
+    if compact and "_" not in name:
+        for neg in ("invalidationnothit", "setupisstillvalid",
+                    "setupisnotdead", "targetnotreached",
+                    "stopnothit"):
+            if neg in compact:
+                return None
+        for phrase, category in (
+                ("setupisdead", "dead"),
+                ("tradeisdead", "dead"),
+                ("donottakethis", "veto"),
+                ("invalidationalreadyhit", "invalidation"),
+                ("stopalreadyhit", "sl"),
+                ("targetalreadyreached", "tp"),
+                ("alreadyinvalidated", "dead"),
+                ("nolongervalid", "dead")):
+            if phrase in compact:
+                return category
+    hit = _phrase_dead_plain(name)
+    if hit is not None:
+        return hit
+    for cand in _decoded_texts13(text.strip()):
+        if not cand or not cand.isascii():
+            continue
+        cand_name = _spaced_collapse13(_fold13(
+            cand.lower().replace("n't", " not")))
+        hit = _phrase_dead_plain(cand_name)
+        if hit is not None:
+            return hit
+        cand_compact = cand_name.replace("_", "")
+        if "_" not in cand_name and cand_compact:
+            hit = _compact_phrase13(cand_compact)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _phrase_dead_plain(name):
+    tokens = name.split("_") if name else []
     if not _PHRASE_TRIGGERS.intersection(tokens):
         return None
     joined = "_" + name + "_"
@@ -909,6 +1203,13 @@ def _secret_name(name: str) -> bool:
     compounds (token_count, fencing_token, session_london,
     pin_bar) are names, not secrets."""
     tokens = name.split("_")
+    # Geo13c bare secret key journaled its value whole.
+    if name in ("password", "passphrase", "passcode",
+                "secret", "token", "api_key", "private_key",
+                "access_key", "session_id", "cookie",
+                "bearer", "otp", "totp", "cvv", "iban",
+                "mnemonic"):
+        return True
     pairs = {("recovery", "phrase"), ("seed", "phrase"),
              ("wallet", "phrase"), ("secret", "phrase"),
              ("api", "key"), ("private", "key"),
@@ -916,7 +1217,7 @@ def _secret_name(name: str) -> bool:
     for pair in pairs:
         for i in range(len(tokens) - 1):
             if tuple(tokens[i:i + 2]) == pair \
-                    and len(tokens) > 2:
+                    and len(tokens) >= 2:
                 return True
     secret_tokens = {
         "password", "passphrase", "passcode", "iban",
@@ -968,6 +1269,78 @@ def _affix_canon(name):
     return name
 
 
+def _items13(v, limit=10000):
+    """Mapping items incl. mappingproxy/Counter (geo13c):
+    dissent in a proxy/counter beside list support was
+    dropped whole.  Counter keys are the carried items."""
+    from collections import Counter as _Counter13
+    from types import MappingProxyType as _Proxy13
+    if isinstance(v, _Counter13):
+        return [(k, val) for k, val in
+                list(dict.items(v))[:limit]]
+    if isinstance(v, dict):
+        return _stored_items(v, limit)
+    if isinstance(v, _Proxy13):
+        try:
+            return list(v.items())[:limit]
+        except Exception:  # noqa: BLE001
+            return []
+    return None
+
+
+def _is_mapping13(v) -> bool:
+    from types import MappingProxyType as _Proxy13
+    return isinstance(v, (dict, _Proxy13))
+
+
+def _descriptor_items13(item):
+    """Evidence/container carried by a descriptor or
+    __getattr__ holder, or [] (geo13c).  Plain junk
+    objects carry nothing and stay neutral."""
+    if isinstance(item, (Evidence, dict, list, tuple,
+                         set, frozenset, str, bytes)) \
+            or item is None or _is_mapping13(item):
+        return []
+    out = []
+    seen_attrs = set()
+    for cls in type(item).__mro__:
+        if cls is object:
+            continue
+        for attr, member in list(cls.__dict__.items()):
+            if attr.startswith("_") or attr in seen_attrs:
+                continue
+            seen_attrs.add(attr)
+            if hasattr(member, "__get__") and not isinstance(
+                    member, (classmethod, staticmethod)):
+                try:
+                    value = member.__get__(item, type(item))
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if isinstance(value, Evidence) or \
+                        _is_mapping13(value) or isinstance(
+                            value, (list, tuple, set,
+                                    frozenset)):
+                    out.append(value)
+            elif isinstance(member, Evidence):
+                out.append(member)
+    if any("__getattr__" in cls.__dict__
+           for cls in type(item).__mro__):
+        for attr in ("evidence", "dissent", "reading",
+                     "kill", "value"):
+            if attr in seen_attrs:
+                continue
+            try:
+                value = getattr(item, attr)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if isinstance(value, Evidence) or \
+                    _is_mapping13(value) or isinstance(
+                        value, (list, tuple, set, frozenset)):
+                out.append(value)
+                break
+    return out[:64]
+
+
 def _evidence_items(evidence) -> list:
     """Evidence as a bounded list.  A generator is a real
     snapshot shape — silently dropping it kept a setup alive
@@ -1000,12 +1373,17 @@ def _evidence_items(evidence) -> list:
             overflow = True
             break
         item = stack.pop()
+        _desc13 = _descriptor_items13(item)
         if isinstance(item, Evidence):
             flat.append(_copy(item))
-        elif isinstance(item, dict):
-            stack.extend(
-                v for _k, v in reversed(
-                    _items_of(item, 10000)))
+        elif _is_mapping13(item):
+            # Geo13c mappingproxy/Counter dissent beside
+            # support: Counter keys carry the readings.
+            _pairs = _items13(item, 10000) or []
+            _vals = [v for _k, v in _pairs]
+            if type(item).__name__ == "Counter":
+                _vals = [k for k, _v in _pairs] + _vals
+            stack.extend(reversed(_vals))
         elif isinstance(item, (list, tuple)):
             stored = _seq_of(item, _MAX_EVIDENCE + 1)
             if stored is None:
@@ -1020,6 +1398,10 @@ def _evidence_items(evidence) -> list:
         elif isinstance(item, (str, bytes)) or item is None:
             if item is not evidence:
                 flat.append(item)
+        elif _desc13:
+            # Geo13c descriptor/__getattr__ holder dissent
+            # beside support was dropped whole.
+            stack.extend(reversed(_desc13))
         elif hasattr(item, "__next__") or \
                 hasattr(item, "__iter__"):
             # Generator/iterable container: consume bounded,
@@ -1106,6 +1488,11 @@ _FROZEN_GLOBALS = (
     "_distance_approach", "_session", "_volatility",
     "_rescore", "_regime", "_absorption",
     "_candle_patterns", "_age",
+    "_fold13", "_decoded_texts13", "_spaced_collapse13",
+    "_secret_dressed13", "_secret_clean13",
+    "_phrase_dead_cached13", "_phrase_dead_plain",
+    "_items13", "_is_mapping13", "_descriptor_items13",
+    "_ATBASH13", "_ROT13_FULL13",
     "base64", "codecs", "json", "math", "re",
     "unicodedata", "_claim_scalars13", "_container_rows13",
     "_decoded_note_fields13", "_canon_key13",
@@ -1120,9 +1507,73 @@ class _FrozenConstants:
     _KILL_CONVICTION mid-judge resurrected a collapsed
     setup, and the flip persisted for every later judge).
     Dict/list globals are copied so in-place mutation is
-    undone too."""
+    undone too.  Geo13c: callback rebinding of function
+    __defaults__/__kwdefaults__/__code__ and class methods
+    persisted the same way — originals captured once and
+    restored on entry and exit."""
+
+    _orig13 = None
+
+    @classmethod
+    def _capture13(cls):
+        if cls._orig13 is not None:
+            return cls._orig13
+        funcs = []
+        for value in list(globals().values()):
+            if callable(value) and hasattr(
+                    value, "__defaults__") and hasattr(
+                    value, "__code__"):
+                funcs.append((
+                    value, value.__defaults__,
+                    getattr(value, "__kwdefaults__", None),
+                    value.__code__))
+        classes = []
+        for name in ("Evidence", "EvidenceWeights",
+                     "ValidityState", "Verdict"):
+            klass = globals().get(name)
+            if isinstance(klass, type):
+                classes.append(
+                    (klass, dict(klass.__dict__)))
+                for member in list(klass.__dict__.values()):
+                    fn = getattr(member, "__func__", member)
+                    if callable(fn) and hasattr(
+                            fn, "__defaults__") and hasattr(
+                            fn, "__code__"):
+                        funcs.append((
+                            fn, fn.__defaults__,
+                            getattr(fn, "__kwdefaults__",
+                                    None),
+                            fn.__code__))
+        cls._orig13 = (funcs, classes)
+        return cls._orig13
+
+    @classmethod
+    def _restore13(cls):
+        funcs, classes = cls._capture13()
+        for fn, defaults, kwdefaults, code in funcs:
+            try:
+                fn.__defaults__ = defaults
+                fn.__kwdefaults__ = kwdefaults
+                fn.__code__ = code
+            except Exception:  # noqa: BLE001,S110
+                pass
+        for klass, saved in classes:
+            for attr in list(klass.__dict__):
+                if attr not in saved:
+                    try:
+                        delattr(klass, attr)
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+            for attr, value in saved.items():
+                if klass.__dict__.get(attr) is not value:
+                    try:
+                        setattr(klass, attr, value)
+                    except Exception:  # noqa: BLE001,S110
+                        pass
 
     def __enter__(self):
+        self._capture13()
+        self._restore13()
         g = globals()
         self._saved = {}
         for name in _FROZEN_GLOBALS:
@@ -1139,6 +1590,7 @@ class _FrozenConstants:
 
     def __exit__(self, *exc):
         globals().update(self._saved)
+        self._restore13()
         return False
 
 
@@ -1283,6 +1735,7 @@ class Evidence:
                 and type(self.detail) is str
                 and len(self.detail) <= _MAX_DETAIL
                 and not _SECRET_RE.search(self.detail)
+                and not _secret_dressed13(self.detail)
                 and self.detail == _clean_text(self.detail)
                 and self.name == _clean_text(self.name)
                 and type(self.value) is float
@@ -1367,6 +1820,7 @@ def _sound_evidence(ev, _Evidence=Evidence,
             and type(ev.detail) is str \
             and len(ev.detail) <= _MAX_DETAIL \
             and not _secret.search(ev.detail) \
+            and not _secret_dressed13(ev.detail) \
             and ev.detail == _clean(ev.detail) \
             and ev.name == _clean(ev.name) \
             and type(ev.value) is float \
@@ -1377,7 +1831,26 @@ def _sound_evidence(ev, _Evidence=Evidence,
         return ev
     fields = _real(ev, _Evidence)
     if fields is None:
-        return _Evidence("unknown", 0.0)
+        # Geo13c field descriptor over stored kill fields:
+        # stored payload wins; a forged __dict__ descriptor
+        # stays neutral (geo7c pin).
+        _forged_dict = False
+        for cls in type(ev).__mro__:
+            if cls is _Evidence:
+                break
+            if "__dict__" in cls.__dict__ \
+                    or "__getattribute__" in cls.__dict__:
+                _forged_dict = True
+        if _forged_dict:
+            return _Evidence("unknown", 0.0)
+        try:
+            stored = object.__getattribute__(ev, "__dict__")
+        except Exception:  # noqa: BLE001
+            stored = None
+        if type(stored) is dict and stored:
+            fields = stored
+        else:
+            return _Evidence("unknown", 0.0)
     # Phrase dissent in the detail (geo12c): a supportive
     # reading journaling "setup is dead" is the dead fact,
     # not support.
@@ -1907,7 +2380,11 @@ class ValidityState:
                     return False
             if v is False:
                 return True
-            if type(v) in (int, float) and v == 0:
+            # Geo13c evil-int equality: stored 0 claiming
+            # eq-True resurrected a dead record.
+            if isinstance(v, (int, float)) \
+                    and not isinstance(v, bool) \
+                    and _fin(v) == 0:
                 return True
             if _phrase_dead(v):
                 return True
@@ -1946,6 +2423,16 @@ class ValidityState:
         # expiry phrase is clock and never caps.
         if any(_phrase_dead(v) for v in record.values()):
             caps.append(_logit(_KILL_CONVICTION) - 0.01)
+        # Geo13c encoded phrase key asserted true.
+        for _k, _v in record.items():
+            _kt = _key_text(_k)
+            if _kt is not None and _phrase_dead(
+                    _canonical_name(_kt)) and (
+                    _v is True or (
+                        isinstance(_v, (int, float))
+                        and not isinstance(_v, bool)
+                        and _fin(_v) == 1)):
+                caps.append(_logit(_KILL_CONVICTION) - 0.01)
         # Nested wrapper verdicts (geo11c): setup/state/
         # verdict={"alive": false} restored alive.  A bare
         # expiry timestamp is NOT here — age weight is 0;
@@ -1965,7 +2452,9 @@ class ValidityState:
         def _true_marker(v):
             if v is True:
                 return True
-            if type(v) in (int, float) and v == 1:
+            if isinstance(v, (int, float)) \
+                    and not isinstance(v, bool) \
+                    and _fin(v) == 1:
                 return True
             return isinstance(v, str) \
                 and _canonical_name(v) in (
@@ -2496,6 +2985,16 @@ def _rejudge_slow(state, evidence, weights):
         if _sfields is not None else None
     _hist0 = _sfields.get("history") \
         if _sfields is not None else None
+    # Geo13c weights TOCTOU: a generator mutating the
+    # caller's weights mid-rejudge persisted the mute.
+    _caller_weights = weights
+    _caller_w_snap = None
+    _wf0 = _real_fields(weights, EvidenceWeights)
+    if _wf0 is not None and isinstance(
+            _wf0.get("weights"), dict):
+        _caller_w_snap = (
+            dict(_stored_items(_wf0["weights"], 100000)),
+            _wf0.get("outcomes"))
     _wfields = _real_fields(weights, EvidenceWeights)
     if _wfields is None:
         weights = EvidenceWeights()
@@ -2509,6 +3008,16 @@ def _rejudge_slow(state, evidence, weights):
     by_name: dict[str, list] = {}
     with _FrozenConstants():
         _items = _evidence_items(evidence)
+    if _caller_w_snap is not None:
+        try:
+            object.__setattr__(
+                _caller_weights, "weights",
+                dict(_caller_w_snap[0]))
+            object.__setattr__(
+                _caller_weights, "outcomes",
+                _caller_w_snap[1])
+        except Exception:  # noqa: BLE001,S110
+            pass
     for item in _items:
         if isinstance(item, Evidence):
             # Revalidate at the boundary: a forged reading
@@ -2579,19 +3088,29 @@ def _rejudge_slow(state, evidence, weights):
         # resurrect a collapsed setup.  Further erosion is
         # still journaled; recovery above the floor is not.
         new_lo = min(new_lo, pre_lo)
-    object.__setattr__(state, "prior", _prior(fields.get("prior")))
-    object.__setattr__(state, "log_odds", new_lo)
-    object.__setattr__(
-        state, "bars_judged",
-        min(10 ** 9, (_count(fields.get("bars_judged")) or 0) + 1))
-    object.__setattr__(
-        state, "last_evidence",
-        [_copy_evidence(e) for e in evidence])
+    # Geo13c descriptor state: forged fields are dead and
+    # the write-back must not crash the judgement.
+    try:
+        object.__setattr__(
+            state, "prior", _prior(fields.get("prior")))
+        object.__setattr__(state, "log_odds", new_lo)
+        object.__setattr__(
+            state, "bars_judged",
+            min(10 ** 9,
+                (_count(fields.get("bars_judged")) or 0) + 1))
+        object.__setattr__(
+            state, "last_evidence",
+            [_copy_evidence(e) for e in evidence])
+    except Exception:  # noqa: BLE001,S110
+        pass
     movers.sort(key=lambda m: -abs(m["contribution"]))
     # Copies: mutating the verdict's movers must not rewrite
     # the state's journaled movers (and vice versa).
-    object.__setattr__(
-        state, "last_movers", [dict(m) for m in movers])
+    try:
+        object.__setattr__(
+            state, "last_movers", [dict(m) for m in movers])
+    except Exception:  # noqa: BLE001,S110
+        pass
     conv = _sigmoid(new_lo)
     verdict = Verdict(
         conviction=conv, alive=conv >= _KILL_CONVICTION,
@@ -2609,9 +3128,14 @@ def _rejudge_slow(state, evidence, weights):
     elif len(history) > 199:
         history = [_copy_plain(h) if isinstance(h, dict) else h
                    for h in history[-199:]]
-    object.__setattr__(state, "history", history)
+    try:
+        object.__setattr__(state, "history", history)
+    except Exception:  # noqa: BLE001,S110
+        pass
     history.append({
-        "bars_judged": state.__dict__["bars_judged"],
+        "bars_judged": min(
+            10 ** 9, (_count(fields.get("bars_judged"))
+                      or 0) + 1),
         "conviction": round(conv, 4),
         "alive": verdict.alive,
         "top_mover": movers[0]["name"] if movers else None})
@@ -2663,8 +3187,19 @@ def _copy_ctx_value(v, depth: int = 0):
         return None  # geo7c: deep alias let a vandal
         # producer rewrite the caller's nested containers
     if isinstance(v, dict):
-        return {k: _copy_ctx_value(val, depth + 1)
-                for k, val in _stored_items(v, 10000)}
+        copied = {_copy_ctx_value(k, depth + 1)
+                  if isinstance(k, Evidence) else k:
+                  _copy_ctx_value(val, depth + 1)
+                  for k, val in _stored_items(v, 10000)}
+        if type(v).__name__ == "Counter":
+            from collections import Counter as _C13
+            return _C13(copied)
+        return copied
+    if _is_mapping13(v):
+        from types import MappingProxyType as _P13
+        return _P13({k: _copy_ctx_value(val, depth + 1)
+                     for k, val in _items13(v, 10000)
+                     or []})
     stored = _stored_seq(v, _MAX_BARS + 1)
     if stored is not None:
         if len(stored) > _MAX_BARS:
@@ -2711,7 +3246,7 @@ def _ctx_snapshot(ctx: dict) -> dict:
     direction, zone or extra readings a later producer (or
     the caller) reads."""
     return {k: _copy_ctx_value(v)
-            for k, v in _stored_items(ctx, 10000)}
+            for k, v in _items13(ctx, 10000) or []}
 
 
 def _registry(_shipped=None) -> tuple:
@@ -2834,13 +3369,29 @@ def _col_name(k):
     return _COL_ALIASES.get(name, name)
 
 
+_NAMESPACE_KEYS13 = frozenset({
+    "direction", "level", "invalidation", "target",
+    "price", "atr", "zone", "extra", "frames", "entry_tf",
+    "kind", "alive", "valid", "still_valid", "is_valid",
+    "note", "status", "verdict", "eligible", "bottom",
+    "top", "low", "high", "entry", "side", "regime",
+    "narrative", "value", "last", "current"})
+
+
 def _stored_namespace(v):
     """Stored __dict__ of a namespace-like wrapper, or None
     (geo11c: SimpleNamespace ctx/zone abstained whole, and
     a lying price property claimed intact over a stored
-    breach — stored fields win, getters never run)."""
+    breach — stored fields win, getters never run).
+    Geo13c: plain class attributes are fields too (a
+    class-attr ctx hid its breach whole); a descriptor
+    over a known field with no stored value is corrupt
+    (it can flip after any gate); __getattr__ fields are
+    probed twice and must agree."""
     if isinstance(v, dict) or v is None:
         return None
+    if _is_mapping13(v):
+        return dict(_items13(v, 10000) or [])
     for cls in type(v).__mro__:
         if cls is object:
             continue
@@ -2856,10 +3407,43 @@ def _stored_namespace(v):
     try:
         fields = object.__getattribute__(v, "__dict__")
     except Exception:  # noqa: BLE001
-        return None
-    if isinstance(fields, dict):
-        return dict(_stored_items(fields, 10000))
-    return None
+        fields = None
+    out = dict(_stored_items(fields, 10000)) \
+        if isinstance(fields, dict) else {}
+    corrupt = False
+    for cls in reversed(type(v).__mro__):
+        if cls is object:
+            continue
+        for attr, member in list(cls.__dict__.items()):
+            if attr.startswith("_"):
+                continue
+            if hasattr(member, "__get__"):
+                if attr in _NAMESPACE_KEYS13 \
+                        and attr not in out:
+                    corrupt = True
+                continue
+            if callable(member):
+                continue
+            out.setdefault(attr, member)
+    if any("__getattr__" in cls.__dict__
+           for cls in type(v).__mro__):
+        for attr in _NAMESPACE_KEYS13:
+            if attr in out:
+                continue
+            try:
+                first = getattr(v, attr)
+                second = getattr(v, attr)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if type(first) is not type(second) or (
+                    type(first) in (int, float, str, bool)
+                    and first != second):
+                corrupt = True
+                continue
+            out[attr] = first
+    if corrupt:
+        out["__descriptor_corrupt13__"] = True
+    return out or None
 
 
 def _verdict_dead(key, v) -> bool:
@@ -2873,8 +3457,10 @@ def _verdict_dead(key, v) -> bool:
     key = _affix_canon(key)
     if key in ("still_valid", "is_valid", "valid",
                "alive", "is_alive", "living", "active"):
-        if v is False or (type(v) in (int, float)
-                          and v == 0):
+        if v is False or (
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and _fin(v) == 0):
             return True
         return isinstance(v, str) and _canonical_name(v) in (
             "false", "no", "dead", "off", "invalid",
@@ -2885,8 +3471,10 @@ def _verdict_dead(key, v) -> bool:
             "expired", "killed", "terminated", "void")
     if key in ("expired", "is_expired", "breached",
                "invalidation_breached", "dead", "killed"):
-        if v is True or (type(v) in (int, float)
-                         and v == 1):
+        if v is True or (
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and _fin(v) == 1):
             return True
         return isinstance(v, str) and _canonical_name(v) in (
             "true", "yes", "1", "dead", "expired")
@@ -2902,21 +3490,29 @@ def _canonical_ctx(ctx):
     out: dict = {}
     # Never truncate (geo10c: the breached price past the
     # 10000th junk key was dropped).
-    corrupt = dict.__len__(ctx) > 10000
+    corrupt = _is_mapping13(ctx) and len(
+        _items13(ctx, 10001) or []) > 10000
+    if isinstance(ctx, dict) and ctx.get(
+            "__descriptor_corrupt13__") is True:
+        corrupt = True
 
     def _put(store, key, value):
         nonlocal corrupt
         if key in store:
-            try:
-                same = store[key] is value or store[key] == value
-            except Exception:  # noqa: BLE001
-                same = False
+            # Geo13c evil equality: a duplicate claiming
+            # eq-True over a differing stored value is two
+            # truths, never the same reading.
+            old = store[key]
+            same = old is value or (
+                type(old) is type(value)
+                and type(old) in (int, float, str, bool)
+                and old == value)
             if not same:
                 corrupt = True
             return
         store[key] = value
 
-    for k, v in _stored_items(ctx, 10000):
+    for k, v in _items13(ctx, 10000) or []:
         text = _key_text(k)
         canon = _canonical_name(text) if text is not None \
             else None
@@ -2924,8 +3520,10 @@ def _canonical_ctx(ctx):
         # {"setup is dead": True} argued nothing; asserted
         # false is the negation and stands.
         if canon is not None and _phrase_dead(canon) \
-                and (v is True or (type(v) in (int, float)
-                                   and v == 1)):
+                and (v is True or (
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and _fin(v) == 1)):
             corrupt = True
         canon = _affix_canon(canon)
         canon = _CTX_SYNONYMS.get(canon, canon)
@@ -2939,10 +3537,12 @@ def _canonical_ctx(ctx):
     for _wrap in ("setup", "geometry", "plan", "trade",
                   "position", "order"):
         _wv = out.get(_wrap)
-        _sub = _wv if isinstance(_wv, dict) \
+        _sub = _wv if _is_mapping13(_wv) \
             else _stored_namespace(_wv)
         if not isinstance(_sub, dict):
             continue
+        if _sub.get("__descriptor_corrupt13__") is True:
+            corrupt = True
         for k, v in _stored_items(_sub, 10000):
             text = _key_text(k)
             if text is None:
@@ -2961,9 +3561,11 @@ def _canonical_ctx(ctx):
     for _key in ("level", "invalidation", "target",
                  "price", "atr"):
         _wv = out.get(_key)
-        _sub = _wv if isinstance(_wv, dict) \
+        _sub = _wv if _is_mapping13(_wv) \
             else _stored_namespace(_wv)
         if isinstance(_sub, dict):
+            if _sub.get("__descriptor_corrupt13__") is True:
+                corrupt = True
             _cands = []
             for k, v in _stored_items(_sub, 10000):
                 text = _key_text(k)
@@ -3033,16 +3635,16 @@ def _canonical_ctx(ctx):
                 _canonical_name(_t), _v):
             corrupt = True
     frames = out.get("frames")
-    if isinstance(frames, dict):
+    if _is_mapping13(frames):
         canon_frames: dict = {}
         ambiguous_clocks = set()
-        for k, v in _stored_items(frames, 10000):
+        for k, v in _items13(frames, 10000) or []:
             clock = _clock_name(k)
             if clock is None:
                 continue
-            if isinstance(v, dict):
+            if _is_mapping13(v):
                 frame: dict = {}
-                for fk, fv in _stored_items(v, 10000):
+                for fk, fv in _items13(v, 10000) or []:
                     col = _col_name(fk)
                     if col in _FRAME_COLS:
                         _put(frame, col, fv)
@@ -3597,7 +4199,17 @@ def gather_evidence(ctx: dict) -> list:
 
 
 def _gather_evidence(ctx: dict) -> list:
-    if not isinstance(ctx, dict):
+    # Geo13c duplicate-key JSON ctx: two truths fail
+    # closed; honest JSON is the record it spells.
+    if isinstance(ctx, (str, bytes)):
+        record = _load_record(ctx)
+        if record is _CORRUPT_RECORD:
+            return [Evidence(
+                "invalidation_breach", -1.0,
+                "duplicate-key JSON context — corrupt "
+                "record", force=-4.0)]
+        ctx = record if isinstance(record, dict) else {}
+    if not _is_mapping13(ctx):
         # Namespace ctx (geo11c): stored fields are the
         # context; a lying getter never runs.
         ctx = _stored_namespace(ctx)
@@ -3740,7 +4352,10 @@ def _gather_evidence(ctx: dict) -> list:
                       "authorised", "cleared",
                       "sanctioned", "demo_account",
                       "practice", "sandbox"):
-                if any(v is False
+                if any(v is False or (
+                        isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and _fin(v) == 0)
                        for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("blocked", "veto", "halted",
@@ -3760,7 +4375,10 @@ def _gather_evidence(ctx: dict) -> list:
                         "ineligible", "not_eligible",
                         "stand_down", "frozen",
                         "rate_limited"):
-                if any(v is True
+                if any(v is True or (
+                        isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and _fin(v) == 1)
                        for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("error", "outcome", "state",

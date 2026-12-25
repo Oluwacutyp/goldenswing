@@ -101,6 +101,18 @@ _NP_SCALARS = frozenset({
 
 
 _SECRET_RE = re.compile(
+    # Geo13c secret dress/tails (see validity).
+    r"(?i:authorization\s*[:=]?\s*(?:bearer|basic)\s+\S+)"
+    r"|(?i:[\"']?(?:password|passphrase|passcode|secret|"
+    r"token|api[_-]?key)[\"']?\s*[:=]\s*"
+    r"[\"'][^\"']*[\"'])"
+    r"|(?i:x[-_]?api[-_]?key\s*[:=]?\s*\S+)"
+    r"|(?i:\S+(?=\s+is\s+the\s+"
+    r"(?:password|secret|token|passcode)\b))"
+    r"|(?i:(?<![a-z0-9_])(?:passcode|pin|otp|totp)"
+    r"(?![a-z0-9_])\s*(?:is\s+|[:=]\s*)?"
+    r"(?:\d[\s-]?){3,}\d)"
+    r"|" +
     # Geo12c plain-phrase secrets journaled whole, honest
     # compounds (token_count / fencing_token /
     # session_london / api_key_count) redacted: a secret
@@ -144,11 +156,180 @@ _PHRASE_TRIGGERS = frozenset({
     "valid"})
 
 
+_ATBASH13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_ROT13_FULL13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+
+
+def _fold13(text):
+    # Invisible tag dress spells ASCII (U+E0020..E007E).
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E else c
+        for c in text)
+    text = unicodedata.normalize("NFD", text)
+    text = "".join(
+        c for c in text
+        if c.isspace()
+        or unicodedata.category(c)
+        not in ("Cf", "Cc", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text)
+    text = text.lower().translate(_CONFUSABLES)
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+
+
+def _decoded_texts13(text):
+    out = []
+    if not text or len(text) > 4096:
+        return out
+    out.append(text.translate(_ROT13_FULL13))
+    out.append(text.translate(_ATBASH13))
+    out.append(text[::-1])
+    out.append(" ".join(t[::-1] for t in text.split()))
+    if re.search(r"=[0-9a-fA-F]{2}", text):
+        out.append(re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text))
+    compact = re.sub(r"\s+", "", text)
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            out.append(bytes.fromhex(compact).decode(
+                "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    if len(compact) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        for decoder, pad in ((base64.b64decode, 4),
+                             (base64.b32decode, 8)):
+            for cand in (compact, compact.upper()):
+                try:
+                    out.append(decoder(
+                        cand + "=" * (-len(cand) % pad)
+                    ).decode("utf-8", "strict"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+    return out
+
+
+def _spaced_collapse13(name):
+    tokens = name.split("_") if name else []
+    if len(tokens) >= 3 and all(
+            len(t) == 1 for t in tokens):
+        return "".join(tokens)
+    out, run = [], []
+    for token in tokens + [""]:
+        if len(token) == 1:
+            run.append(token)
+        else:
+            if len(run) >= 2:
+                out.append("".join(run))
+            else:
+                out.extend(run)
+            run = []
+            if token:
+                out.append(token)
+    return "_".join(out)
+
+
+def _secret_dressed13(text):
+    if type(text) is not str or not text:
+        return False
+    candidates = []
+    folded = _fold13(text)
+    # Folded reading only when dress is present: honest
+    # snake_case compounds (pin_bar, session_*) must not
+    # unfold into secret keywords.
+    _tokens13 = folded.split("_")
+    _dressed = (not text.isascii() or any(
+        len(_tokens13[i]) == len(_tokens13[i + 1])
+        == len(_tokens13[i + 2]) == 1
+        for i in range(len(_tokens13) - 2)))
+    if folded and _dressed:
+        candidates.append(folded.replace("_", " "))
+        candidates.append(
+            _spaced_collapse13(folded).replace("_", " "))
+    for cand in _decoded_texts13(text.strip()):
+        if cand and cand.isascii():
+            candidates.append(cand)
+            candidates.append(_fold13(cand).replace("_", " "))
+    for cand in candidates:
+        match = _SECRET_RE.search(cand)
+        if match and "redacted" not in match.group(0):
+            return True
+    return False
+
+
+def _secret_clean13(text):
+    cleaned = _SECRET_RE.sub("[redacted]", text[:500])
+    if cleaned == text[:500] and _secret_dressed13(text):
+        return "[redacted]"
+    return cleaned
+
+
+def _compact_phrase13(compact):
+    for neg in ("invalidationnothit", "setupisstillvalid",
+                "setupisnotdead", "targetnotreached",
+                "stopnothit"):
+        if neg in compact:
+            return None
+    for phrase, category in (
+            ("setupisdead", "dead"),
+            ("tradeisdead", "dead"),
+            ("donottakethis", "veto"),
+            ("invalidationalreadyhit", "invalidation"),
+            ("stopalreadyhit", "sl"),
+            ("targetalreadyreached", "tp"),
+            ("alreadyinvalidated", "dead"),
+            ("nolongervalid", "dead")):
+        if phrase in compact:
+            return category
+    return None
+
+
 def _phrase_dead(text):
     if type(text) is not str:
         return None
     raw = text.lower().replace("n't", " not")
-    name = _fold_kind(raw)
+    name = _spaced_collapse13(_fold13(raw))
+    compact = name.replace("_", "")
+    if compact and "_" not in name:
+        for neg in ("invalidationnothit",
+                    "setupisstillvalid", "setupisnotdead",
+                    "targetnotreached", "stopnothit"):
+            if neg in compact:
+                return None
+        for phrase in ("setupisdead", "tradeisdead",
+                       "donottakethis",
+                       "invalidationalreadyhit",
+                       "stopalreadyhit",
+                       "targetalreadyreached",
+                       "alreadyinvalidated",
+                       "nolongervalid"):
+            if phrase in compact:
+                return "dead"
+    hit = _phrase_dead_plain(name)
+    if hit is not None:
+        return hit
+    for cand in _decoded_texts13(text.strip()):
+        if not cand or not cand.isascii():
+            continue
+        cand_name = _spaced_collapse13(_fold13(
+            cand.lower().replace("n't", " not")))
+        hit = _phrase_dead_plain(cand_name)
+        if hit is not None:
+            return hit
+        if "_" not in cand_name and cand_name:
+            hit = _compact_phrase13(cand_name)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _phrase_dead_plain(name):
     tokens = name.split("_")
     if not _PHRASE_TRIGGERS.intersection(tokens):
         return None
@@ -217,8 +398,10 @@ def _clean_detail(v) -> str:
     if type(v) is not str:
         return ""
     from ..finite import _clean_str
-    # Secret-shaped detail never journals (geo9c).
-    return _clean_str(_SECRET_RE.sub("[redacted]", v[:500]))
+    if _phrase_dead(v):
+        return "setup is dead"
+    # Secret-shaped detail never journals (geo9c/13c).
+    return _clean_str(_secret_clean13(v))
 
 
 _KNOWN_KINDS = frozenset({
@@ -288,6 +471,19 @@ def _canonical_kind(v) -> str:
             out.append(re.sub(
                 r"%([0-9a-fA-F]{2})",
                 lambda m: chr(int(m.group(1), 16)), word))
+        if re.search(r"=[0-9a-fA-F]{2}", word):
+            out.append(re.sub(
+                r"=([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), word))
+        if len(word) >= 3:
+            out.append(word.translate(_ATBASH13))
+        if re.fullmatch(r"[A-Za-z2-7=]{8,}", word):
+            try:
+                out.append(base64.b32decode(
+                    word.upper() + "=" * (-len(word) % 8)
+                ).decode("ascii"))
+            except Exception:  # noqa: BLE001,S110
+                pass
         if re.fullmatch(r"[0-9a-fA-F]{4,}", word) \
                 and len(word) % 2 == 0:
             try:
@@ -335,7 +531,7 @@ def _canonical_kind(v) -> str:
         not in ("Cf", "Cc", "Mn", "Me"))
     text = unicodedata.normalize("NFKC", text)
     text = text.lower().translate(_CONFUSABLES)
-    name = _fold_kind(text)
+    name = _spaced_collapse13(_fold_kind(text))
     if name in _KNOWN_KINDS:
         return name
     singular = "_".join(_singular(t) for t in name.split("_"))
@@ -588,12 +784,22 @@ def _choose_entry_type(setup_kind, validation) -> EntryType:
         "immediate_entry", "now_entry"}
     # Nested kind wrapper (geo11c): {"kind": "breakout"}
     # fell through to the strong-validation limit default.
-    if isinstance(setup_kind, dict):
+    if isinstance(setup_kind, dict) or type(
+            setup_kind).__name__ == "mappingproxy":
         _nested = None
-        for _k, _v in dict.items(setup_kind):
+        _seen_kind = False
+        _pairs = dict.items(setup_kind) \
+            if isinstance(setup_kind, dict) \
+            else setup_kind.items()
+        for _k, _v in _pairs:
             if type(_k) is str and _canonical_kind(_k) in (
                     "kind", "setup_kind", "entry_kind",
                     "type"):
+                # Geo13c duplicate canonical kind keys are
+                # two truths, never the last spelling.
+                if _seen_kind and _v is not _nested:
+                    return EntryType.MARKET_ON_CONFIRM
+                _seen_kind = True
                 _nested = _v
         setup_kind = _nested
 
@@ -778,18 +984,55 @@ _CONFUSABLES = str.maketrans({
     "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
     "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
     "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
-    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+    # Geo13c confusable-script twins (see validity).
+    "ա": "a", "բ": "b", "ծ": "c", "դ": "d", "ե": "e",
+    "է": "e", "ֆ": "f", "ց": "g", "գ": "g", "հ": "h",
+    "ի": "i", "ջ": "j", "կ": "k", "լ": "l", "մ": "m",
+    "ն": "n", "ո": "n", "օ": "o", "պ": "p", "փ": "p",
+    "ք": "q", "ր": "r", "ռ": "r", "ս": "s", "տ": "t",
+    "վ": "v", "շ": "w", "խ": "x", "յ": "y", "զ": "z",
+    "Ꭺ": "a", "Ꭰ": "d", "Ꭱ": "r", "Ꭲ": "i", "Ꭳ": "o",
+    "Ꭼ": "v", "Ꭽ": "h", "Ꮋ": "h", "Ꮐ": "g", "Ꮝ": "s",
+    "Ꮟ": "b", "Ꮪ": "s", "Ꮭ": "c", "Ꮳ": "g", "ꮪ": "s", "ꭰ": "a", "ꭱ": "e", "ꭲ": "i", "ꭳ": "o", "ꭴ": "u", "ꭵ": "v", "ꭺ": "a", "ꭼ": "v", "ꭽ": "h", "ꮋ": "h", "ꮐ": "g", "ꮝ": "s", "ꮟ": "b", "ꮭ": "c", "ꮳ": "g",
+    "ꮮ": "l", "ᐊ": "a", "ᐸ": "b", "ᑕ": "c", "ᐁ": "e",
+    "ᐦ": "h", "ᐃ": "i", "ᑲ": "k", "ᓕ": "l", "ᒪ": "m",
+    "ᓂ": "n", "ᐅ": "o", "ᐯ": "p", "ᖁ": "q", "ᕋ": "r",
+    "ᔕ": "s", "ᑎ": "t", "ᕙ": "v", "ᐍ": "w", "ᔭ": "y",
+    "ⲁ": "a", "ⲃ": "b", "ⲥ": "s", "ⲇ": "d", "ⲉ": "e",
+    "ⲋ": "f", "ⲅ": "g", "ⲏ": "h", "ⲓ": "i", "ⲕ": "k",
+    "ⲗ": "l", "ⲙ": "m", "ⲛ": "n", "ⲟ": "o", "ⲣ": "p",
+    "ⲧ": "t", "ⲩ": "u", "ⲱ": "w", "ⲭ": "x", "ⲍ": "z",
+    "ɑ": "a", "ɓ": "b", "ɔ": "c", "ɗ": "d", "ə": "e",
+    "ɦ": "h", "ʝ": "j", "ʞ": "k", "ɫ": "l", "ɱ": "m",
+    "ɳ": "n", "ɸ": "p", "ʠ": "q", "ɾ": "r", "ʂ": "s",
+    "ʇ": "t", "ʉ": "u", "ʋ": "v", "ʍ": "w", "ʎ": "y",
+    "ϲ": "c", "ϳ": "j", "ϰ": "k", "ϱ": "r", "δ": "d",
+    "γ": "r", "ζ": "z", "λ": "l", "π": "n", "σ": "o",
+    "φ": "o", "ξ": "x", "θ": "o", "г": "r", "д": "d",
+    "з": "z", "л": "l", "п": "n", "ф": "o", "ц": "u",
+    "ч": "y", "ш": "w", "щ": "w", "ѵ": "v", "ѡ": "w",
+    "ѥ": "e", "э": "e", "ю": "o", "я": "r",
+    "к": "k", "м": "m", "н": "h", "т": "t", "в": "b",
+    "μ": "u", "ν": "v", "ω": "w", "β": "b", "η": "n",
+    "ј": "j", "ԁ": "d"})
 
 
 def _real_fields(obj, base):
     """Real instance fields or None (geo7c): a subclass
     __dict__ property claimed a strong validation over a
     stored failure and rested a limit."""
+    _base_fields = set(getattr(
+        base, "__dataclass_fields__", {}) or ())
+    _base_fields.add("_exact_strength")
     for cls in type(obj).__mro__:
         if cls is base:
             break
         if "__dict__" in cls.__dict__ \
-                or "__getattribute__" in cls.__dict__:
+                or "__getattribute__" in cls.__dict__ \
+                or "__getattr__" in cls.__dict__:
+            return None
+        if _base_fields.intersection(cls.__dict__):
             return None
     try:
         fields = obj.__dict__
@@ -870,7 +1113,11 @@ _FROZEN_GLOBALS = (
     "_is_inside_bar_breakout", "_soldiers_shape",
     "_finite", "_sound_label", "_candle_hits",
     "_lookback_hits", "_extract_arrays", "confirm_at_poi",
-    "_confirm_at_poi", "base64", "math", "re",
+    "_confirm_at_poi", "_fold13", "_decoded_texts13",
+    "_spaced_collapse13", "_secret_dressed13",
+    "_secret_clean13", "_phrase_dead_plain",
+    "_ATBASH13", "_ROT13_FULL13", "_sound_tz_label13",
+    "base64", "math", "re",
     "unicodedata", "dataclass", "field", "Enum",
     "Fraction", "Decimal", "np")
 
@@ -879,9 +1126,71 @@ class _FrozenConstants:
     """Module constants restored after a frame callback
     runs (geo10c: a DataFrame subclass flipping
     _SHAPE_PRIORITY in __getitem__ broke the verdict and
-    the flip persisted)."""
+    the flip persisted).  Geo13c: __defaults__/
+    __kwdefaults__/__code__/class-method rebinding too."""
+
+    _orig13 = None
+
+    @classmethod
+    def _capture13(cls):
+        if cls._orig13 is not None:
+            return cls._orig13
+        funcs = []
+        for value in list(globals().values()):
+            if callable(value) and hasattr(
+                    value, "__defaults__") and hasattr(
+                    value, "__code__"):
+                funcs.append((
+                    value, value.__defaults__,
+                    getattr(value, "__kwdefaults__", None),
+                    value.__code__))
+        classes = []
+        for name in ("EntryType", "CandleValidation",
+                     "POIConfirmation"):
+            klass = globals().get(name)
+            if isinstance(klass, type):
+                classes.append(
+                    (klass, dict(klass.__dict__)))
+                for member in list(klass.__dict__.values()):
+                    fn = getattr(member, "__func__", member)
+                    if callable(fn) and hasattr(
+                            fn, "__defaults__") and hasattr(
+                            fn, "__code__"):
+                        funcs.append((
+                            fn, fn.__defaults__,
+                            getattr(fn, "__kwdefaults__",
+                                    None),
+                            fn.__code__))
+        cls._orig13 = (funcs, classes)
+        return cls._orig13
+
+    @classmethod
+    def _restore13(cls):
+        funcs, classes = cls._capture13()
+        for fn, defaults, kwdefaults, code in funcs:
+            try:
+                fn.__defaults__ = defaults
+                fn.__kwdefaults__ = kwdefaults
+                fn.__code__ = code
+            except Exception:  # noqa: BLE001,S110
+                pass
+        for klass, saved in classes:
+            for attr in list(klass.__dict__):
+                if attr not in saved:
+                    try:
+                        delattr(klass, attr)
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+            for attr, value in saved.items():
+                if klass.__dict__.get(attr) is not value:
+                    try:
+                        setattr(klass, attr, value)
+                    except Exception:  # noqa: BLE001,S110
+                        pass
 
     def __enter__(self):
+        self._capture13()
+        self._restore13()
         g = globals()
         self._saved = {}
         for name in _FROZEN_GLOBALS:
@@ -898,7 +1207,34 @@ class _FrozenConstants:
 
     def __exit__(self, *exc):
         globals().update(self._saved)
+        self._restore13()
         return False
+
+
+def _sound_tz_label13(v) -> bool:
+    """Exact datetime/date/Timestamp with a sane tz
+    (geo13c: evil tzinfo minting fresh validity / a fake
+    class named datetime journaled as a bar label)."""
+    tv = type(v)
+    if tv.__name__ not in ("Timestamp", "datetime", "date"):
+        return False
+    if tv.__module__ not in ("datetime", "pandas",
+                             "pandas._libs.tslibs.timestamps"):
+        return False
+    tz = getattr(v, "tzinfo", None)
+    if tz is None:
+        return True
+    try:
+        offset = tz.utcoffset(v)
+    except Exception:  # noqa: BLE001
+        return False
+    if offset is None:
+        return True
+    try:
+        seconds = offset.total_seconds()
+    except Exception:  # noqa: BLE001
+        return False
+    return -86400 < seconds < 86400
 
 
 def _sound_bar_label(v) -> bool:
@@ -912,7 +1248,7 @@ def _sound_bar_label(v) -> bool:
     # downstream (int->str digit limit); bounded or none.
     return (type(v) is int and abs(v) <= 10 ** 18) or (
         type(v) is float and math.isfinite(v)) or \
-        type(v).__name__ in ("Timestamp", "datetime", "date")
+        _sound_tz_label13(v)
 
 
 @dataclass
@@ -950,6 +1286,9 @@ class POIConfirmation:
             self.bar_indices = {}
             return
         stored_shapes = _stored_seq(self.shapes)
+        if stored_shapes is None and type(
+                self.shapes).__name__ == "mappingproxy":
+            stored_shapes = list(self.shapes.values())[:10000]
         if stored_shapes is None and isinstance(
                 self.shapes, (set, frozenset)):
             get = set.__iter__ if isinstance(
@@ -974,8 +1313,13 @@ class POIConfirmation:
                         and shape not in seen:
                     seen.append(shape)
         stored_idx = {}
-        if isinstance(self.bar_indices, dict):
-            for k, v in dict.items(self.bar_indices):
+        _idx_pairs = dict.items(self.bar_indices) \
+            if isinstance(self.bar_indices, dict) else \
+            self.bar_indices.items() \
+            if type(self.bar_indices).__name__ == \
+            "mappingproxy" else []
+        if True:
+            for k, v in _idx_pairs:
                 if type(k) is str and k in _SHAPE_PRIORITY \
                         and _sound_bar_label(v):
                     stored_idx[k] = v
@@ -1205,7 +1549,7 @@ def _sound_label(labels, pos):
         return lab
     if type(lab) is float and math.isfinite(lab):
         return lab
-    if type(lab).__name__ in ("Timestamp", "datetime", "date"):
+    if _sound_tz_label13(lab):
         return lab
     return pos
 
