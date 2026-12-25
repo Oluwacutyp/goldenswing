@@ -2752,6 +2752,10 @@ class MT5Executor(Executor):
         self._open_lock = None
         self._halt_pinned = None
         self._halt_pin_active = False
+        # Placement hook (wave82): runner-installed journal
+        # callback for rehearsed/placing transitions.  None =
+        # direct caller with no journal; rehearsal still gates.
+        self.placement_hook = None
         _entry = _pin_entry(self, create=True)
         if _entry is not None:
             _entry["allow_live"] = self.allow_live
@@ -4874,6 +4878,156 @@ class MT5Executor(Executor):
                     + suffix,
             reason_code="order.unknown_broker")
 
+
+    def _placement_hook_refusal(self, state: str):
+        """Journal a placement transition before the broker step
+        it authorises (wave82).  Hook absent = no journal on this
+        caller.  Hook raising or answering False is fail-closed:
+        no rehearsal credit, no send — the intent record the
+        runner wrote first would otherwise authorise a send the
+        journal never saw reach placing."""
+        hook = getattr(self, "placement_hook", None)
+        if hook is None:
+            return None
+        try:
+            verdict = hook(state)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return OrderResult(
+                False,
+                message=f"placement journal failed at {state} "
+                        f"({_exc_text(exc)}) — refused pre-send, "
+                        "setup stays alive",
+                reason_code="path.journal")
+        if verdict is False:
+            return OrderResult(
+                False,
+                message=f"placement journal refused at {state} "
+                        "— refused pre-send, setup stays alive",
+                reason_code="path.journal")
+        return None
+
+    def _rehearse_open(self, mt5, request: dict):
+        """Placement rehearsal gate (wave82): order_check the
+        EXACT wire dict before any order_send of an open.
+
+        Returns (refusal, corrected_request, filling_invalid).
+        A rehearsal refusal is definitive — order_check cannot
+        execute — so the setup stays alive and the idempotency
+        key frees.  Invalid filling is not a refusal of the
+        intent: the filling loop tries the next mode, each
+        rehearsed in turn.  Deterministic local corrections
+        (comment -> 'GS', deviation -> 20) mirror _order_send
+        and re-rehearse, so a comment shape still never kills a
+        qualified trade.  Closes never rehearse: an exit is
+        risk-reducing and no gate may trap a position."""
+        check = getattr(mt5, "order_check", None)
+        if not callable(check):
+            return OrderResult(
+                False,
+                message="placement rehearsal unavailable: "
+                        "terminal offers no order_check — "
+                        "refused pre-send, setup stays alive",
+                reason_code="order.invalid_request"), request, False
+        current = dict(request)
+        corrected = set()
+        for _attempt in range(3):
+            snapshot = dict(current)
+            try:
+                res = check(dict(current))
+            except Exception as exc:  # noqa: BLE001 - pre-send
+                return OrderResult(
+                    False,
+                    message="placement rehearsal raised "
+                            f"({_exc_text(exc)}) — refused "
+                            "pre-send, setup stays alive",
+                    reason_code="order.invalid_request"), \
+                    current, False
+            if res is None:
+                parsed = _local_invalid(mt5, res, snapshot)
+                if parsed is None:
+                    return OrderResult(
+                        False,
+                        message="placement rehearsal returned "
+                                "nothing "
+                                f"(last_error={_last_error(mt5)})"
+                                " — refused pre-send, setup "
+                                "stays alive",
+                        reason_code="order.invalid_request"), \
+                        current, False
+                field, err = parsed
+                if field == "type_filling":
+                    return OrderResult(
+                        False,
+                        message="placement rehearsal: filling "
+                                f"mode locally invalid ({err})",
+                        reason_code="order.invalid_fill"), \
+                        current, True
+                if field == "comment" and "comment" not in corrected \
+                        and snapshot.get("comment") not in (None, "GS"):
+                    corrected.add("comment")
+                    current = dict(snapshot, comment="GS")
+                    continue
+                if field == "deviation" \
+                        and "deviation" not in corrected \
+                        and snapshot.get("deviation") not in (None, 20):
+                    corrected.add("deviation")
+                    current = dict(snapshot, deviation=20)
+                    continue
+                return OrderResult(
+                    False,
+                    message=f"placement rehearsal: terminal "
+                            f"locally rejected {field} ({err}) "
+                            "— refused pre-send, setup stays "
+                            "alive",
+                    reason_code=_local_invalid_reason(field)), \
+                    current, False
+            retcode = _retcode_of(res)
+            if retcode is None or retcode in (10008, 10009, 10010):
+                return OrderResult(
+                    False,
+                    message="placement rehearsal returned no "
+                            "sane verdict (retcode "
+                            f"{_safe_repr(getattr(res, 'retcode', None))})"
+                            " — refused pre-send, setup stays "
+                            "alive",
+                    reason_code="order.invalid_request"), \
+                    current, False
+            if retcode == 10030:
+                return OrderResult(
+                    False,
+                    message="placement rehearsal: invalid "
+                            "filling mode (10030)",
+                    reason_code="order.invalid_fill"), current, True
+            if retcode != 0:
+                return OrderResult(
+                    False, retcode=retcode,
+                    message=f"placement rehearsal refused "
+                            f"pre-send: retcode {retcode} "
+                            f"{_res_comment(res)} — setup stays "
+                            "alive, nothing sent",
+                    reason_code=broker_reason_code(retcode)), \
+                    current, False
+            margin = _strict_num(getattr(res, "margin", None))
+            free = _strict_num(getattr(res, "margin_free", None))
+            if margin is not None and free is not None \
+                    and margin > free + 0.01:
+                return OrderResult(
+                    False, retcode=10019,
+                    message="placement rehearsal refused "
+                            f"pre-send: margin {margin:.2f} "
+                            f"exceeds free margin {free:.2f} — "
+                            "setup stays alive, nothing sent",
+                    reason_code="order.no_money"), current, False
+            refusal = self._placement_hook_refusal("rehearsed")
+            if refusal is not None:
+                return refusal, current, False
+            return None, current, False
+        return OrderResult(
+            False,
+            message="placement rehearsal corrections exhausted "
+                    "— refused pre-send, setup stays alive",
+            reason_code="order.invalid_request"), current, False
+
     def _send_with_fillings(self, base: dict,
                             margin_context=None,
                             _dispatch_internal=False) -> OrderResult:
@@ -5024,6 +5178,17 @@ class MT5Executor(Executor):
                 if refusal is not None:
                     return refusal
             request = dict(base, type_filling=filling)
+            if "position" not in base:
+                _refusal, request, _fill_bad = \
+                    self._rehearse_open(mt5, request)
+                if _fill_bad:
+                    last = _refusal
+                    continue
+                if _refusal is not None:
+                    return _refusal
+                _refusal = self._placement_hook_refusal("placing")
+                if _refusal is not None:
+                    return _refusal
             try:
                 res, note, exc = self._order_send(
                     mt5, request,
@@ -6206,6 +6371,12 @@ class MT5Executor(Executor):
                 request.alert_id, kind, request.is_layer)
 
         refusal = _pending_guard()
+        if refusal is not None:
+            return refusal
+        refusal, base, _fill_bad = self._rehearse_open(mt5, base)
+        if refusal is not None:
+            return refusal
+        refusal = self._placement_hook_refusal("placing")
         if refusal is not None:
             return refusal
         try:

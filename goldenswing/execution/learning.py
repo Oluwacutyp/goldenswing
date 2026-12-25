@@ -651,6 +651,12 @@ def _join_open_close(o: dict, r: dict) -> dict:
 #: consumers stream; the index is a bounded recent window.
 INDEX_CLOSED_CAP = 5000
 
+#: Placement intents retained in the journal index (latest
+#: state per idempotency key).  Bounded recent window: an
+#: unknown placement older than the window resolves by expiry
+#: against the fresh book, never by index memory alone.
+INDEX_PLACEMENT_CAP = 512
+
 
 #: Per-path append lock + chain tail cache (journal2 lane):
 #: every TradeJournal record carries "ch" —
@@ -803,6 +809,7 @@ class TradeJournal:
         self._index_closed_total = 0
         self._index_last_open: dict | None = None
         self._index_latest_eval: dict[str, dict] = {}
+        self._index_placements: dict[str, dict] = {}
         #: Subscribers fed each newly parsed record, inline
         #: (never materialized as a list): the lifecycle fold.
         #: A subscriber offers ``index_record(rec)`` and
@@ -981,7 +988,7 @@ class TradeJournal:
             append_jsonl(
                 self.path, record, default=str,
                 fsync=record.get("type") in (
-                    "open", "close", "skip"),
+                    "open", "close", "skip", "placement"),
                 _resolved=key,
                 _parent_before=_parent_before)
         except Exception as exc:
@@ -1351,6 +1358,7 @@ class TradeJournal:
         self._index_closed_total = 0
         self._index_last_open = None
         self._index_latest_eval = {}
+        self._index_placements = {}
         for sub in list(self._index_subscribers):
             fn = getattr(sub, "index_reset", None)
             if callable(fn):
@@ -1440,6 +1448,19 @@ class TradeJournal:
                         or (ts is not None and (
                             cur_ts is None or ts >= cur_ts)):
                     into["latest_eval"][name] = rec
+        if rtype == "placement":
+            # Latest state per idempotency key (wave82): the
+            # restart seed for the placement registry — an
+            # intended/unknown placement with no terminal record
+            # is a send whose outcome a crash hid, and it must
+            # block a blind retry after restart.
+            _pk = _field(_plain(rec), "placement_key")[0]
+            if type(_pk) is str and _pk:
+                _placements = into.setdefault("placements", {})
+                _placements.pop(_pk, None)
+                _placements[_pk] = rec
+                while len(_placements) > INDEX_PLACEMENT_CAP:
+                    _placements.pop(next(iter(_placements)))
         for sub in list(self._index_subscribers):
             fn = getattr(sub, "index_record", None)
             if callable(fn):
@@ -1582,6 +1603,7 @@ class TradeJournal:
             "last_record": None, "opens": {},
             "closed_ids": {}, "closed": [], "closed_total": 0,
             "last_open": None, "latest_eval": {},
+            "placements": {},
         }
         if not fresh:
             # Incremental: seed the scratch state with the live
@@ -1596,6 +1618,7 @@ class TradeJournal:
             into["closed_total"] = self._index_closed_total
             into["last_open"] = self._index_last_open
             into["latest_eval"] = dict(self._index_latest_eval)
+            into["placements"] = dict(self._index_placements)
         # The fold wraps the scratch dicts themselves, so the
         # merge below adopts exactly what it folded.
         into["fold"] = TradeBookFold(
@@ -1627,6 +1650,7 @@ class TradeJournal:
             self._index_closed_total = into.get("closed_total", 0)
             self._index_last_open = into["last_open"]
             self._index_latest_eval = into["latest_eval"]
+            self._index_placements = into.get("placements", {})
             self._index_offset = consumed
             self._index_dev, self._index_ino = identity
             self._index_stamp = (st2.st_mtime_ns, st2.st_ctime_ns)
@@ -1669,6 +1693,16 @@ class TradeJournal:
     def index_opens(self) -> dict:
         """alert_id -> open record (every open, closed or not)."""
         return copy.deepcopy(self._index_opens)
+
+    def index_ready(self) -> bool:
+        """Has the index built at least once?  Send-path readers
+        consult placements only when ready — a first full build
+        never runs on the order path."""
+        return self._index_ready is True
+
+    def index_placements(self) -> dict:
+        """placement_key -> latest placement record (deep copy)."""
+        return copy.deepcopy(self._index_placements)
 
     def index_latest_evaluations(self) -> dict:
         """playbook -> newest evaluation record."""

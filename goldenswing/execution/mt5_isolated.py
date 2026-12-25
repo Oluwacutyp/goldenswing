@@ -2757,6 +2757,43 @@ class IsolatedMT5Executor:
         else:
             done = (10009, 10010)
             placed_price = None
+        # Halt + placement journal at dispatch (wave82): the
+        # runner installs both hooks on this wrapper; before,
+        # neither reached the worker and a halt landing after
+        # the parent gate rode the dispatch.  Rehearsal gates
+        # inside the worker before order_send; placing is
+        # journaled here, before the RPC that can send.
+        _halt = getattr(self, "halt_check", None)
+        if callable(_halt):
+            try:
+                _halted = _halt()
+            except Exception:  # noqa: BLE001 - unknown = halt
+                _halted = True
+            if _halted is not False:
+                return OrderResult(
+                    False,
+                    message="risk halt active at isolated "
+                            "dispatch — refused pre-send",
+                    reason_code="order.halt")
+        _hook = getattr(self, "placement_hook", None)
+        if callable(_hook):
+            try:
+                _verdict = _hook("placing")
+            except Exception as exc:  # noqa: BLE001
+                return OrderResult(
+                    False,
+                    message="placement journal failed at "
+                            f"placing ({type(exc).__name__}) "
+                            "— refused pre-send, setup stays "
+                            "alive",
+                    reason_code="path.journal")
+            if _verdict is False:
+                return OrderResult(
+                    False,
+                    message="placement journal refused at "
+                            "placing — refused pre-send, "
+                            "setup stays alive",
+                    reason_code="path.journal")
         res = self._send_call(
             "executor.place_order", {"request": asdict(wire)},
             "place_order", need_fill=True,

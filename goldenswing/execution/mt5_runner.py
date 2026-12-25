@@ -248,7 +248,10 @@ from ..engine.runtime import DeterministicRuntime
 from .learning import TradeJournal
 from .source_snapshot import (capture_source_snapshot,
                              provenance_fields, save_source_snapshot)
-from .mt5 import MT5Executor, build_ladder, select_order_type
+from .mt5 import (MT5Executor, build_ladder, safe_order_comment,
+                  select_order_type)
+from .placement import (BLOCKING_STATES, BrokerFreshnessCache,
+                        Placement, match_adoption)
 from .mt5_isolated import NativeCallKilled, isolated_pair
 from . import funnel as _funnel
 from .funnel import (assessment_block as _assessment_block,
@@ -35361,6 +35364,152 @@ class MT5Runner:
                     'desk-evaluation failure note (journal write itself failed)', exc)
             return None
 
+    # ------------------------------------------------ placement machine
+    def _placement_registry(self) -> dict:
+        """Idempotency registry (wave82): in-memory placements
+        seeded from the journal index when it is ready, so a
+        restart remembers intended/unknown sends and never
+        blind-retries them.  Seeding never runs a first index
+        build on the send path."""
+        registry = getattr(self, "_placements82", None)
+        if type(registry) is not dict:
+            registry = {}
+            self._placements82 = registry
+        journal = getattr(self, "journal", None)
+        try:
+            if journal is not None \
+                    and not getattr(
+                        self, "_placements_seeded82", False) \
+                    and journal.index_ready():
+                journal.refresh_index()
+                self._placements_seeded82 = True
+                for key, rec in \
+                        journal.index_placements().items():
+                    if key not in registry:
+                        seeded = Placement.from_record(rec)
+                        if seeded is not None:
+                            registry[key] = seeded
+        except Exception:  # noqa: BLE001 - memory + book gate
+            pass
+        return registry
+
+    def _journal_placement(self, placement, state, *,
+                           ticket=None, reason_code=None) -> bool:
+        """Append (fsynced) + transition.  False = journal
+        failed; caller fail-closes pre-send, or post-send keeps
+        the placement blocking for adoption resolution."""
+        try:
+            record = placement.record(state)
+            if type(ticket) is int and ticket > 0:
+                record["ticket"] = ticket
+            if type(reason_code) is str and reason_code:
+                record["reason_code"] = reason_code
+            self.journal.append(record)
+        except Exception:  # noqa: BLE001 - named by caller
+            return False
+        if state != placement.state:
+            placement.transition(state, ticket=ticket,
+                                 reason_code=reason_code)
+        elif type(ticket) is int and ticket > 0:
+            placement.ticket = ticket
+        return True
+
+    def _placement_blocking_refusal(self, executor, placement):
+        """Duplicate-intent gate (wave82): a blocking placement
+        for this key (or this alert, geometry tweaks included)
+        refuses unless adoption matching against a FRESH broker
+        book proves it confirmed, or its bounded unknown window
+        expired against that fresh book with no matching row
+        (resolved refused, setup may re-fire).  Layers ride a
+        confirmed parent; an unknown parent blocks the layer."""
+        self._placement_resolved82 = False
+        registry = self._placement_registry()
+        blockers = []
+        for other in registry.values():
+            if other.state not in BLOCKING_STATES:
+                continue
+            if other.key == placement.key:
+                blockers.append(other)
+            elif placement.alert_id \
+                    and other.alert_id == placement.alert_id \
+                    and other.state != "confirmed":
+                # Unproven intent for this alert blocks any
+                # geometry tweak; a CONFIRMED placement is
+                # governed by the book gate (limit beside stop,
+                # second pending at a different level, layers).
+                blockers.append(other)
+        if not blockers:
+            return None
+        for other in blockers:
+            if other.state == "confirmed":
+                return OrderResult(
+                    False,
+                    message="duplicate dispatch refused: "
+                            "placement for alert "
+                            f"{_safe_refusal_text(other.alert_id, 64)}"
+                            " already confirmed (ticket "
+                            f"{other.ticket}) — exactly one "
+                            "order per intent",
+                    reason_code="order.duplicate_candidate")
+            cache = getattr(self, "_broker_cache82", None)
+            if cache is None:
+                cache = BrokerFreshnessCache()
+                self._broker_cache82 = cache
+
+            def _fresh_book():
+                return list(executor.positions()) \
+                    + list(executor.pending_orders())
+
+            rows, fresh = cache.get(_fresh_book)
+            matched = match_adoption(other, rows) \
+                if fresh and rows else None
+            if matched is not None:
+                ticket = getattr(matched, "ticket", None)
+                self._journal_placement(
+                    other, "confirmed",
+                    ticket=ticket if type(ticket) is int
+                    else None,
+                    reason_code="placement.adopted")
+                return OrderResult(
+                    False,
+                    message="duplicate dispatch refused: "
+                            "unknown placement for alert "
+                            f"{_safe_refusal_text(other.alert_id, 64)}"
+                            " adopted from the broker book "
+                            f"(ticket {ticket}) — no second "
+                            "order placed",
+                    reason_code="order.duplicate_candidate")
+            if fresh and other.unknown_expired(time.time()):
+                if self._journal_placement(
+                        other, "refused",
+                        reason_code="placement.window_expired"):
+                    self._placement_resolved82 = True
+                    _ledger = getattr(
+                        self, "_gated_send_ledger14", None)
+                    if type(_ledger) is set:
+                        _fold = re.sub(
+                            r"\d+",
+                            lambda m: str(int(m.group(0))),
+                            "".join(
+                                c for c in _norm_acct_key(
+                                    other.alert_id)
+                                if c.isalnum()))
+                        for _k in list(_ledger):
+                            if _k and _k[0] == _fold:
+                                _ledger.discard(_k)
+                    continue
+            return OrderResult(
+                False,
+                message="duplicate dispatch refused: placement "
+                        "for alert "
+                        f"{_safe_refusal_text(other.alert_id, 64)}"
+                        f" is {other.state} — outcome not "
+                        "proven, no blind retry inside the "
+                        "bounded unknown window; reconcile/"
+                        "adopt before any retry",
+                reason_code="order.duplicate_candidate")
+        return None
+
     def _place_order_gated(self, executor, request,
                            is_layer=False):
         """Broker send under every hard gate, re-checked at send.
@@ -36569,14 +36718,27 @@ class MT5Runner:
             _ledger14 = set()
             self._gated_send_ledger14 = _ledger14
         if _send_key14 in _ledger14:
-            return OrderResult(
-                False,
-                message="duplicate dispatch refused: "
-                        "identical order for alert "
-                        f"{_safe_refusal_text(_snap.alert_id, 64)} "
-                        "already sent — exactly one order "
-                        "per trigger, no second order placed",
-                reason_code="order.duplicate_candidate")
+            # Placement resolution first (wave82): an unknown
+            # placement adopts from the fresh book or expires
+            # here — the ledger alone would wedge both forever.
+            _probe82 = Placement.from_request(
+                _snap,
+                comment=safe_order_comment(
+                    f"GS:{_snap.alert_id}"))
+            _blocked82 = self._placement_blocking_refusal(
+                executor, _probe82)
+            if _blocked82 is not None:
+                return _blocked82
+            if not getattr(self, "_placement_resolved82",
+                           False):
+                return OrderResult(
+                    False,
+                    message="duplicate dispatch refused: "
+                            "identical order for alert "
+                            f"{_safe_refusal_text(_snap.alert_id, 64)} "
+                            "already sent — exactly one order "
+                            "per trigger, no second order placed",
+                    reason_code="order.duplicate_candidate")
         if getattr(self, "_order_send_inflight", False) \
                 is not False:
             return OrderResult(
@@ -36584,6 +36746,116 @@ class MT5Runner:
                 message="reentrant dispatch inside a broker "
                         "send — refused, one send in flight",
                 reason_code="order.duplicate_inflight")
+        # Placement machine (wave82): durable intent BEFORE the
+        # broker, journal flush fail-closed.  A crash after this
+        # record leaves intended/placing/unknown evidence the
+        # restart registry adopts or expires — never a silent
+        # orphan, never a blind retry.
+        if is_layer is True and getattr(_snap, "is_layer", False) \
+                is not True:
+            try:
+                _snap.is_layer = True
+            except Exception:  # noqa: BLE001 - snapshot is ours
+                pass
+        _placement = Placement.from_request(
+            _snap,
+            comment=safe_order_comment(f"GS:{_snap.alert_id}"))
+        _blocked = self._placement_blocking_refusal(
+            executor, _placement)
+        if _blocked is not None:
+            return _blocked
+        if not self._journal_placement(_placement, "intended"):
+            return OrderResult(
+                False,
+                message="placement journal flush failed before "
+                        "broker send — refused pre-send, setup "
+                        "stays alive, nothing sent",
+                reason_code="path.journal")
+        _registry82 = self._placement_registry()
+        _registry82[_placement.key] = _placement
+        if len(_registry82) > 512:
+            for _old_key in list(_registry82):
+                if len(_registry82) <= 512:
+                    break
+                if _registry82[_old_key].state == "refused":
+                    del _registry82[_old_key]
+
+        def _placement_hook(state):
+            return self._journal_placement(_placement, state)
+
+        try:
+            executor.placement_hook = _placement_hook
+            if getattr(executor, "placement_hook", None) \
+                    is not _placement_hook:
+                raise AttributeError(
+                    "placement_hook not installed")
+        except Exception as exc:  # noqa: BLE001 — refuse
+            self._journal_placement(
+                _placement, "refused",
+                reason_code="path.journal")
+            return OrderResult(
+                False,
+                message="placement journal hook could not be "
+                        "installed on the executor "
+                        f"({type(exc).__name__}) — refused "
+                        "pre-send, nothing sent",
+                reason_code="path.journal")
+        _definitive82 = (
+            "order.invalid_stops", "order.invalid_price",
+            "order.invalid_volume", "order.invalid_request",
+            "order.invalid_fill", "order.no_money",
+            "order.trade_disabled", "order.wrong_sided_price",
+            "order.insufficient_margin",
+            "order.limit_positions", "order.not_demo",
+            "order.duplicate_trigger", "order.halt",
+            "order.identity_mismatch", "order.no_tick",
+            "order.symbol_unavailable", "order.price_drifted",
+            "order.no_filling_mode", "path.journal",
+            "path.halt", "path.paused", "path.demo_gate",
+            "path.max_positions", "path.startup_gate",
+            "path.risk_check", "path.market_closed",
+            "path.feed_dissent", "risk.friction",
+            "risk.geometry")
+        _definitive_rc82 = (
+            10004, 10006, 10007, 10013, 10014, 10015, 10016,
+            10017, 10018, 10019, 10020, 10021, 10022, 10025,
+            10026, 10027, 10030, 10032, 10033, 10034, 10035,
+            10036, 10037, 10038, 10039, 10042, 10043, 10044,
+            10045)
+
+        def _placement_terminal(result):
+            _code = getattr(result, "reason_code", None)
+            _rc = getattr(result, "retcode", None)
+            _ticket = getattr(result, "ticket", None)
+            if getattr(result, "ok", False):
+                _state = "confirmed"
+            elif type(_ticket) is int and _ticket > 0 \
+                    and _code not in _definitive82:
+                _state = "unknown"
+            elif _code in _definitive82 \
+                    or _rc in _definitive_rc82:
+                _state = "refused"
+            else:
+                _state = "unknown"
+            if not self._journal_placement(
+                    _placement, _state,
+                    ticket=_ticket if type(_ticket) is int
+                    else None,
+                    reason_code=_code
+                    if type(_code) is str else None):
+                # Post-send journal failure never retries and
+                # never crashes booking: the placement stays
+                # blocking in the registry for adoption.
+                try:
+                    self._swallow_note(
+                        "placement_terminal_journal",
+                        "placement terminal journal failed; "
+                        "placement stays blocking for "
+                        "adoption resolution",
+                        OSError("journal append failed"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+
         # Risk9b: halt re-judged between filling-mode retries
         # (round8 residual) — the executor consults this hook
         # immediately before EACH send attempt, so a halt /
@@ -36613,6 +36885,8 @@ class MT5Runner:
             # — filling retries then rode without the full
             # send gate between attempts.  Uninstallable
             # retry authority is unproven authority.
+            self._journal_placement(
+                _placement, "refused", reason_code="path.halt")
             return OrderResult(
                 False,
                 message="retry halt gate could not be "
@@ -36640,7 +36914,22 @@ class MT5Runner:
                         "order.wrong_sided_price",
                         "order.insufficient_margin",
                         "order.limit_positions",
-                        "order.not_demo")
+                        "order.not_demo", "path.journal",
+                        # Definitive pre-send refusals free the
+                        # identical retry (wave82): friction /
+                        # halt / path gates keep the setup alive
+                        # — ledgering them wedged it forever.
+                        "risk.friction", "risk.geometry",
+                        "order.invalid_fill", "order.halt",
+                        "order.no_tick",
+                        "order.symbol_unavailable",
+                        "order.price_drifted",
+                        "order.no_filling_mode", "path.halt",
+                        "path.paused", "path.demo_gate",
+                        "path.max_positions",
+                        "path.startup_gate", "path.risk_check",
+                        "path.market_closed",
+                        "path.feed_dissent")
                     or _rc14 in (
                         10004, 10006, 10007, 10013, 10014,
                         10015, 10016, 10017, 10018, 10019,
@@ -36649,9 +36938,12 @@ class MT5Runner:
                         10035, 10036, 10037, 10038, 10039,
                         10042, 10043, 10044, 10045)):
                 _ledger14.add(_send_key14)
+            _placement_terminal(_sent14)
             return _sent14
         except NativeCallKilled as exc:
             _ledger14.add(_send_key14)
+            _placement_terminal(OrderResult(
+                False, reason_code="native.killed"))
             # Worker killed mid-send: named refusal, never
             # a retry — the order may or may not be live
             # and reconcile owns the truth (battery47).
@@ -36661,6 +36953,8 @@ class MT5Runner:
                 reason_code="native.killed")
         except Exception as exc:  # noqa: BLE001 - send unknown
             _ledger14.add(_send_key14)
+            _placement_terminal(OrderResult(
+                False, reason_code="order.send_unknown"))
             try:
                 self.journal.log_note(
                     "mt5: ORDER SEND UNKNOWN — executor raised "
@@ -36779,7 +37073,7 @@ class MT5Runner:
             "order.symbol_unavailable",
             "order.trade_disabled",
             "order.wrong_sided_price", "path.paused",
-            "path.halt", "path.demo_gate",
+            "path.halt", "path.demo_gate", "path.journal",
             "path.market_closed", "path.max_positions",
             "path.margin", "risk.friction", "risk.geometry")
         _definitive_rc = (
