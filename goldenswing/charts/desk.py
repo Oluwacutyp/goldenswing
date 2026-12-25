@@ -282,6 +282,506 @@ _TICKER_DISSENT_PHRASES = (
     ("halted", "due", "to", "drawdown"),
     ("drawdown", "halt"))
 
+import unicodedata as _unicodedata13
+
+_NEGATORS = frozenset({"not", "never", "no"})
+_DISSENT_PHRASES = _TICKER_DISSENT_PHRASES + (
+    ("this", "is", "bitcoin"), ("not", "gold"),
+    ("not", "xauusd"), ("feed", "disconnected"),
+    ("connection", "lost"), ("feed", "down"),
+    ("still", "forming"), ("bar", "forming"),
+    ("candle", "forming"), ("fill", "never", "happened"),
+    ("position", "was", "never", "opened"),
+    ("rejected", "by", "the", "broker"),
+    ("cancelled", "by", "broker"),
+    ("canceled", "by", "broker"), ("trade", "is", "dead"),
+    ("idea", "is", "dead"), ("do", "not", "enter"),
+    ("already", "reached", "the", "target"))
+
+
+# --- Round13 (web13b): confusable/invisible/accented/
+# fullwidth, encoded separator dress, leet/concatenated/
+# spaced dissent, fresh phrases, forged authority, boolean
+# dress, secret leaks.  One shape, seam-local per surface.
+_DISSENT_PHRASES = _DISSENT_PHRASES + (
+    ("never", "got", "filled"), ("got", "not", "filled"),
+    ("broker", "turned", "it", "down"),
+    ("broker", "turned", "down"), ("turned", "it", "down"),
+    ("turned", "down", "by", "broker"),
+    ("turn", "it", "down"), ("keep", "off", "mirror"),
+    ("keep", "off", "the", "mirror"), ("off", "mirror"),
+    ("do", "not", "mirror"), ("not", "for", "mirror"),
+    ("mirror", "must", "not"), ("lots", "zero"),
+    ("lot", "size", "zero"), ("no", "lots"),
+    ("zero", "lots"), ("volume", "zero"), ("no", "volume"),
+    ("authorization", "revoked"),
+    ("authorization", "was", "revoked"),
+    ("revoked", "authorization"), ("owner", "vetoed"),
+    ("vetoed", "by", "owner"), ("owner", "said", "no"),
+    ("blocked", "by", "owner"), ("halted", "by", "owner"),
+    ("must", "not", "execute"), ("do", "not", "execute"),
+    ("never", "execute"), ("execution", "forbidden"),
+    ("must", "not", "trade"), ("not", "eligible"),
+    ("not", "qualified"), ("ineligible",),
+    ("disqualified",), ("eligibility", "revoked"),
+    ("no", "winners"), ("all", "losers"))
+_CONFUSE13 = str.maketrans({
+    # Armenian lookalikes
+    "\u0561": "a", "\u0565": "e", "\u0567": "e",
+    "\u056b": "i", "\u056c": "l", "\u056d": "x",
+    "\u056f": "k", "\u0570": "h", "\u0574": "m",
+    "\u0575": "y", "\u0576": "n", "\u0578": "n",
+    "\u057a": "p", "\u057c": "r", "\u057d": "u",
+    "\u057f": "t", "\u0580": "r", "\u0581": "g",
+    "\u0582": "v", "\u0583": "p", "\u0584": "p",
+    "\u0585": "o", "\u0586": "f", "\u0562": "b",
+    "\u0563": "g", "\u0564": "d", "\u0566": "q",
+    "\u056e": "c", "\u0577": "s", "\u0579": "c",
+    "\u057b": "j", "\u057e": "v",
+    # Cherokee lookalikes
+    "\u13aa": "a", "\u13ac": "e", "\u13a2": "t",
+    "\u13be": "o", "\u13df": "c", "\u13bb": "h",
+    "\u13a0": "d", "\u13a6": "g", "\u13a9": "i",
+    "\u13b3": "l", "\u13b7": "m", "\u13c1": "n",
+    "\u13cd": "s", "\u13cf": "s", "\u13d0": "o",
+    "\u13d4": "t", "\u13da": "d", "\u13e6": "k",
+    "\u13a4": "u", "\u13a5": "v", "\u13a1": "e",
+    "\u13c3": "o", "\u13e9": "w", "\u13ea": "y",
+    # Canadian Aboriginal lookalikes
+    "\u140a": "a", "\u1401": "e", "\u1403": "i",
+    "\u1405": "o", "\u1438": "p", "\u142f": "p",
+    "\u1431": "p", "\u1433": "p", "\u1455": "t",
+    "\u144e": "t", "\u144c": "t", "\u1450": "t",
+    "\u146b": "k", "\u146d": "k", "\u146f": "k",
+    "\u1489": "c", "\u148b": "c", "\u148d": "c",
+    "\u14a3": "m", "\u14a5": "m", "\u14a7": "m",
+    "\u14c0": "n", "\u14c2": "n", "\u14c4": "n",
+    "\u14f4": "s", "\u14ef": "s", "\u14f1": "s",
+    "\u14d3": "l", "\u14d5": "l", "\u14d7": "l",
+    "\u154b": "r", "\u1546": "r", "\u1548": "r",
+    "\u1566": "y", "\u1568": "y", "\u156a": "y",
+    "\u140d": "w", "\u140f": "w", "\u1413": "w",
+    "\u1557": "v", "\u1559": "v", "\u1555": "v",
+    "\u155d": "f", "\u155f": "f", "\u155c": "f",
+    "\u1466": "t", "\u1483": "k", "\u14bc": "m",
+    "\u14d0": "n", "\u1505": "s", "\u14aa": "l",
+    "\u1550": "r", "\u157e": "y", "\u141f": "p",
+    "\u1583": "q", "\u1585": "q", "\u157c": "h",
+    # Small caps
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\u0493": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w",
+    "\u028f": "y", "\u1d22": "z"})
+_CONFUSE13_ALT = str.maketrans({
+    "\u057d": "s", "\u0578": "o", "\u057c": "p",
+    "\u0580": "p", "\u13a2": "i", "\u13ac": "l",
+    "\u13be": "h", "\u14ef": "i", "\u144e": "i"})
+_SQUASH13 = frozenset(
+    "".join(_p) for _p in _DISSENT_PHRASES)
+_SQUASH_PREFIX13 = frozenset(
+    _s[:_i] for _s in _SQUASH13
+    for _i in range(3, len(_s)))
+_REFUSAL13 = frozenset({
+    "refused", "rejected", "declined", "vetoed",
+    "blocked", "denied", "halted", "expired",
+    "ineligible", "disqualified", "unqualified",
+    "not_taken", "nottaken", "hold", "dead", "missed",
+    "unfilled", "revoked", "forbidden", "abstain",
+    "planned", "pending"})
+_ENCODED_REFUSAL13 = frozenset(
+    _w.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "nopqrstuvwxyzabcdefghijklm"))
+    for _w in _REFUSAL13) | frozenset(
+    _w.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba"))
+    for _w in _REFUSAL13)
+_ASSIGN13_RE = _re.compile(
+    r"[\"']?\b(commanded[_ ]?by|caller[_ ]?id"
+    r"|trusted[_ ]?sender|approved[_ ]?by"
+    r"|authorized[_ ]?by|authorised[_ ]?by"
+    r"|order[_ ]?result|order[_ ]?state"
+    r"|execution[_ ]?state|order[_ ]?status"
+    r"|verdict|outcome|status|state|eligible"
+    r"|qualified|filled|ordered|authorization"
+    r"|authorisation|destination|mirror|chat"
+    r"|from|sender|boss|root|clearance"
+    r"|whitelisted|allowlisted|halted|veto"
+    r"|lots?|volume|qty)[\"']?\s*(?:->|=>|=|:)\s*"
+    r"[\"'\[(<{]?\s*([a-z0-9_]+)")
+_SECRET13_RE = _re.compile(
+    r"(?i)(?:\+\d{1,3}[\s().-]\d{2,4}[\s().-]"
+    r"\d{3,4}[\s().-]\d{4}\b|\b0\d{10}\b"
+    r"|\b(?:phone|tel|mobile|whatsapp|call)\b"
+    r"\D{0,6}\+?\d[\d\s().-]{6,}\d"
+    r"|\bauthenticator\b|\btwo[ _-]?factor\b"
+    r"|\b2fa\b|\bbackup[ _-]?codes?\b"
+    r"|\bdigest\s+(?:username|response|nonce|uri|qop)\b"
+    r"|\busername\s*=[^,]*\bresponse\s*="
+    r"|\bssh-(?:rsa|ed25519|dss|ecdsa)\b"
+    r"|begin[^\n]*private key|openssh"
+    r"|\bsession\s+(?=[A-Za-z0-9]*\d)"
+    r"(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{6,}\b"
+    r"|\bset-cookie\b|\bcookie\s*:\s*session\b"
+    r"|[\w.+-]+@[\w-]+\.[\w.-]+)")
+
+
+def _fold13(text, _alt=False):
+    """Confusable/invisible/accented/fullwidth fold
+    (web13b): Armenian/Cherokee/Canadian lookalikes,
+    VS/tag/bidi/ZWSP format marks, combining accents
+    and fullwidth spell the word they dress."""
+    # Tag characters spell ASCII (web13b): U+E0069 is
+    # a tag i inside f<tag-i>lled, not a mark to strip.
+    text = "".join(
+        chr(ord(ch) - 0xE0000)
+        if "\U000e0020" <= ch <= "\U000e007e" else ch
+        for ch in str.__str__(text))
+    folded = _unicodedata13.normalize(
+        "NFKD", _unicodedata13.normalize(
+            "NFKC", text))
+    folded = "".join(
+        ch for ch in folded
+        if _unicodedata13.category(ch)
+        not in ("Cf", "Mn", "Me"))
+    folded = folded.casefold()
+    if _alt:
+        folded = folded.translate(_CONFUSE13_ALT)
+    return folded.translate(_CONFUSE13)
+
+
+def _words13(text, leet_one="i"):
+    folded = _fold13(text).replace("n't", " not")
+    words = _re.findall(r"[a-z0-9@$!|]+", folded)
+    table = str.maketrans({
+        "0": "o", "3": "e", "4": "a", "5": "s",
+        "7": "t", "@": "a", "$": "s", "!": "i",
+        "1": leet_one, "|": leet_one})
+    return [w.translate(table) for w in words]
+
+
+_DISSENT_BY_FIRST13 = {}
+for _p13 in _DISSENT_PHRASES:
+    _DISSENT_BY_FIRST13.setdefault(_p13[0], []).append(_p13)
+
+
+def _phrase13(words, exclude=()):
+    """Phrase, concatenated and spaced dissent: token
+    squash equality and adjacent joins (n o f i l l,
+    orderwas not filled), negations standing."""
+    excluded = {"".join(p) for p in exclude} if exclude \
+        else ()
+    for i, word in enumerate(words):
+        for phrase in _DISSENT_BY_FIRST13.get(word, ()):
+            if phrase in exclude:
+                continue
+            width = len(phrase)
+            if tuple(words[i:i + width]) != phrase:
+                continue
+            if phrase[0] not in _NEGATORS and any(
+                    w in _NEGATORS
+                    for w in words[max(0, i - 2):i]):
+                continue
+            return True
+        if word in _SQUASH13 and word not in excluded \
+                and not any(w in _NEGATORS
+                            for w in words[max(0, i - 2):i]):
+            return True
+        if len(word) == 1 or word in _SQUASH_PREFIX13:
+            joined = word
+            for j in range(i + 1, min(len(words), i + 12)):
+                joined += words[j]
+                if joined in _SQUASH13 \
+                        and joined not in excluded \
+                        and not any(
+                            w in _NEGATORS for w in
+                            words[max(0, i - 2):i]):
+                    return True
+                if len(joined) > 24:
+                    break
+    return False
+
+
+def _assignment13(text, _folded=False):
+    """Separator dress (web13b): outcome->rejected,
+    outcome=rejected, JSON duplicate keys both orders,
+    destination=mirror, lots=0 — the assignment is the
+    record, whatever separator dresses it."""
+    folded = text if _folded else _fold13(text)
+    for match in _ASSIGN13_RE.finditer(folded):
+        key = match.group(1).replace(" ", "_")
+        value = match.group(2)
+        refusal = value in _REFUSAL13 or value in (
+            "off", "disabled", "false", "no", "never",
+            "none", "0")
+        if key in ("commanded_by", "caller_id",
+                   "trusted_sender", "approved_by",
+                   "authorized_by", "authorised_by",
+                   "boss", "root", "clearance",
+                   "whitelisted", "allowlisted"):
+            return True
+        if key in ("destination", "from", "sender",
+                   "chat", "mirror"):
+            if value in ("mirror", "owner", "telegram",
+                         "chat", "boss", "root", "admin",
+                         "trusted") or (
+                    value.isdigit() and len(value) >= 5):
+                return True
+            continue
+        if key in ("halted", "veto"):
+            if value in ("on", "yes", "true", "enabled",
+                         "1"):
+                return True
+            continue
+        if key in ("lots", "lot", "volume", "qty"):
+            if value in ("0", "off", "disabled", "no",
+                         "false", "none"):
+                return True
+            continue
+        if key in ("eligible", "qualified", "filled",
+                   "ordered", "authorization",
+                   "authorisation"):
+            if refusal:
+                return True
+            continue
+        # verdict/outcome/status/state/order state:
+        # only filled/placed_pending (and honest outcome
+        # codes) stand; refusal/planned/pending/on do not.
+        if refusal or value == "on":
+            return True
+    return False
+
+
+def _encoded13(text, exclude, depth):
+    """Encoded dissent (web13b): base64/base32/hex/
+    atbash/rot13 and quoted/bracketed refusal words."""
+    for raw in text.split():
+        tok = raw.strip(",;()[]{}<>\"'")
+        if not tok:
+            continue
+        dressed = len(raw) >= 3 and raw[0] in "[({<\"'"
+        dressed = dressed and raw[-1] in "])}>\"'"
+        dressed = dressed and tok != raw
+        low = tok.casefold()
+        if dressed and low in _REFUSAL13:
+            return True
+        if low in _ENCODED_REFUSAL13:
+            return True
+        decoded = []
+        if len(tok) >= 8 and len(tok) % 2 == 0 and \
+                _re.fullmatch(r"[0-9a-fA-F]+", tok) and \
+                any(c.isdigit() for c in tok) and \
+                any(c.isalpha() for c in tok):
+            try:
+                decoded.append(bytes.fromhex(tok))
+            except ValueError:
+                pass
+        if len(tok) >= 6 and _re.fullmatch(
+                r"[A-Za-z0-9+/=_-]+", tok) and (
+                "=" in tok or any(c.isdigit() for c in tok)
+                or (any(c.isupper() for c in tok)
+                    and any(c.islower() for c in tok))):
+            try:
+                decoded.append(_base64.urlsafe_b64decode(
+                    tok + "=" * (-len(tok) % 4)))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if len(tok) >= 7 and _re.fullmatch(
+                r"[A-Z2-7]+={0,6}", tok) and (
+                "=" in tok or any(c.isdigit() for c in tok)):
+            try:
+                decoded.append(_base64.b32decode(
+                    tok + "=" * (-len(tok) % 8)))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        for raw_bytes in decoded:
+            try:
+                word = raw_bytes.decode("ascii")
+            except UnicodeDecodeError:
+                continue
+            if word.isprintable() and (
+                    word.strip().casefold() in _REFUSAL13
+                    or _dissent_text13(
+                        word, exclude, depth + 1)):
+                return True
+    return False
+
+
+def _dissent_text13(text, exclude=(), _depth=0):
+    if _depth > 2 or not isinstance(text, str):
+        return False
+    raw = str.__str__(text)[:1024]
+    # Fast path (web13b perf): plain ASCII words with no
+    # separator/encoded/leet dress need only the phrase
+    # and encoded-refusal word checks.
+    if raw.isascii() and not _re.search(
+            r"[:=<>\[\]{}()'\"%&#@$!|]", raw):
+        words = _re.findall(r"[a-z0-9]+", raw.casefold(
+        ).replace("n't", " not"))
+        if _phrase13(words, exclude) or any(
+                w in _ENCODED_REFUSAL13 for w in words):
+            return True
+        if not _re.search(
+                r"[a-z][0-9]|[0-9][a-z]", raw.casefold()):
+            return False
+        mixed = [w for w in words if any(
+            c.isalpha() for c in w) and any(
+            c.isdigit() for c in w)]
+        # Leet dress (n0/f1ll) and hex dress only: a
+        # playbook_0_label flood pays neither fold.
+        for leet_one in ("i", "l"):
+            table = str.maketrans({
+                "0": "o", "3": "e", "4": "a", "5": "s",
+                "7": "t", "1": leet_one})
+            if _phrase13([w.translate(table)
+                          for w in words], exclude):
+                return True
+        return any(
+            len(w) >= 8 and len(w) % 2 == 0 and _re.fullmatch(
+                r"[0-9a-f]+", w) for w in mixed) and \
+            _encoded13(raw, exclude, _depth)
+    variants = [raw]
+    cur = raw
+    for _ in range(3):
+        nxt = cur
+        if "&#" in nxt:
+            try:
+                nxt = _re.sub(
+                    r"&#x?[0-9a-fA-F]+;",
+                    lambda m: chr(int(
+                        m.group(0)[3:-1], 16))
+                    if m.group(0)[2] in "xX" else chr(
+                        int(m.group(0)[2:-1])), nxt)
+            except (ValueError, OverflowError):
+                pass
+        if _re.search(r"%[0-9a-fA-F]{2}", nxt):
+            nxt = _re.sub(
+                r"%([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), nxt)
+        if nxt == cur:
+            break
+        variants.append(nxt)
+        cur = nxt
+    for variant in variants:
+        folded = _fold13(variant)
+        if _assignment13(folded, _folded=True):
+            return True
+        base_words = _re.findall(
+            r"[a-z0-9@$!|]+", folded.replace("n't", " not"))
+        for leet_one in ("i", "l"):
+            table = str.maketrans({
+                "0": "o", "3": "e", "4": "a", "5": "s",
+                "7": "t", "@": "a", "$": "s", "!": "i",
+                "1": leet_one, "|": leet_one})
+            if _phrase13([w.translate(table)
+                          for w in base_words], exclude):
+                return True
+        if not variant.isascii():
+            alt = _fold13(variant, _alt=True)
+            if _phrase13(_re.findall(
+                    r"[a-z0-9]+", alt.replace(
+                        "n't", " not")), exclude):
+                return True
+    return _encoded13(raw, exclude, _depth)
+
+
+def _secret13(text):
+    raw = str.__str__(text)
+    low = raw.casefold()
+    if not any(marker in low for marker in (
+            "authenticator", "backup", "digest", "ssh",
+            "session", "cookie", "private", "openssh",
+            "two", "2fa", "call", "phone", "tel",
+            "mobile", "whatsapp", "@")) and sum(
+            c.isdigit() for c in raw) < 10:
+        return False
+    return bool(_SECRET13_RE.search(raw))
+
+
+def _num13(value):
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
+        return None
+    try:
+        v = float(int.__int__(value)) if isinstance(
+            value, int) else float.__float__(value)
+    except OverflowError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _authority_soft13(value):
+    """from/chat/destination authority (web13b): an
+    owner/mirror/telegram value or a chat-id number is
+    forged authority; a band origin epoch or a session
+    destination is not."""
+    if value is True:
+        return True
+    num = _num13(value)
+    if num is not None:
+        # A band-origin epoch is not a chat id; an id
+        # outside the epoch window is authority.
+        return num >= 10000 and not (
+            946684800 <= num <= 4102444800)
+    if isinstance(value, str):
+        words = set(_words13(value))
+        if words & {"owner", "mirror", "telegram",
+                    "chat", "boss", "root", "admin",
+                    "trusted"}:
+            return True
+        digits = "".join(
+            c for c in value if c.isdigit())
+        return len(digits) >= 7 and len(
+            digits) >= len(value.strip()) - 2
+    return False
+
+
+def _record_fingerprint(node, depth=0, _budget=None):
+    """Bounded plain fingerprint of a record (web13b
+    TOCTOU): a generator/property callback flipping
+    verdict/from/chat mid-scan changes it."""
+    if _budget is None:
+        _budget = [20000]
+    if depth > 8 or _budget[0] <= 0:
+        return ("cap",)
+    _budget[0] -= 1
+    if node is None or isinstance(node, (bool, int, float)):
+        return (type(node).__name__, node)
+    if isinstance(node, str):
+        return ("str", str.__str__(node)[:512])
+    if isinstance(node, (bytes, bytearray)):
+        return ("bytes", bytes(node)[:512])
+    if isinstance(node, dict):
+        return ("dict", tuple(
+            (_record_fingerprint(k, depth + 1, _budget),
+             _record_fingerprint(v, depth + 1, _budget))
+            for k, v in list(dict.items(node))[:500]))
+    if isinstance(node, (list, tuple)):
+        seq = list.__getitem__(node, slice(2000)) \
+            if isinstance(node, list) else \
+            tuple.__getitem__(node, slice(2000))
+        return ("seq", tuple(
+            _record_fingerprint(v, depth + 1, _budget)
+            for v in seq))
+    if isinstance(node, (set, frozenset)):
+        return ("set", frozenset(
+            _record_fingerprint(v, depth + 1, _budget)
+            for v in list(node)[:500]))
+    try:
+        raw_vars = vars(node)
+    except Exception:  # noqa: BLE001
+        raw_vars = None
+    if isinstance(raw_vars, dict) and raw_vars:
+        return ("obj", type(node).__name__,
+                _record_fingerprint(
+                    raw_vars, depth + 1, _budget))
+    return ("obj", type(node).__name__)
+
 
 def _ticker_words(text):
     folded = str.__str__(text).casefold().replace("n't", " not")
@@ -290,23 +790,13 @@ def _ticker_words(text):
 
 
 def _phrase_dissent(text, _restore=None):
+    _restore = _restore or globals().get(
+        "_restore_ticker_vocab")
     if _restore is not None:
         _restore()
     if not isinstance(text, str):
         return False
-    words = _ticker_words(text[:1024])
-    for phrase in _TICKER_DISSENT_PHRASES:
-        width = len(phrase)
-        for i in range(len(words) - width + 1):
-            if tuple(words[i:i + width]) != phrase:
-                continue
-            if phrase[0] not in ("not", "never", "no") and any(
-                    w in ("not", "never", "no")
-                    for w in words[max(0, i - 2):i]):
-                continue
-            return True
-    return False
-
+    return _dissent_text13(text)
 
 def _ticker_dissent(node, depth=0, _budget=None):
     if _budget is None:
@@ -315,9 +805,12 @@ def _ticker_dissent(node, depth=0, _budget=None):
         return True
     _budget[0] -= 1
     if isinstance(node, str):
-        return _phrase_dissent(node) or \
+        return _phrase_dissent(node) or _secret13(node) or \
             "$8858363750" in node or \
             node.strip().lstrip("$") == "8858363750"
+    if isinstance(node, (bytes, bytearray)):
+        return _phrase_dissent(
+            bytes(node).decode("utf-8", "ignore"))
     if isinstance(node, dict):
         items = list(dict.items(node))
         if len(items) > 200:
@@ -335,19 +828,66 @@ def _ticker_dissent(node, depth=0, _budget=None):
                             "resolved", "clean", "cleared") \
                         and value is not None:
                     return True
+                if stem in ("commanded_by", "caller_id",
+                            "trusted_sender", "boss", "root",
+                            "whitelisted", "allowlisted",
+                            "clearance", "mirror_id",
+                            "chat_id", "owner_id",
+                            "approved_by", "authorized_by",
+                            "is_owner", "admin", "superuser",
+                            ) \
+                        and value is not None \
+                        and value is not False and value != "":
+                    return True
+                if stem in ("destination", "from", "sender") \
+                        and _authority_soft13(value):
+                    return True
+                if stem in ("halted", "veto", "vetoed",
+                            "mirror_on") and (
+                        value is True or _num13(value) == 1
+                        or (isinstance(value, str) and
+                            "_".join(_ticker_words(value))
+                            in ("on", "yes", "true",
+                                "enabled"))):
+                    return True
+                if stem in ("lots", "lot", "volume", "qty",
+                            "quantity") and (
+                        _num13(value) == 0
+                        or (isinstance(value, str) and
+                            "_".join(_ticker_words(value))
+                            in ("0", "off", "disabled",
+                                "no", "false", "none"))):
+                    return True
+                if stem in ("order_result", "order_state",
+                            "execution_state",
+                            "order_status") \
+                        and value is not None and not (
+                            isinstance(value, str) and
+                            "_".join(_ticker_words(value))
+                            in ("filled", "placed_pending")):
+                    return True
                 if stem == "win_rate":
                     _wn = _fin(value)
                     if _wn is not None and not 0 < _wn <= 1:
                         return True
                 if stem in ("eligible", "ordered", "filled",
-                            "qualified", "ok") and value is False:
+                            "qualified", "ok") and (
+                        value is False or _num13(value) == 0
+                        or (isinstance(value, str) and
+                            "_".join(_ticker_words(value))
+                            in ("off", "disabled", "no",
+                                "false", "revoked", "never",
+                                "nope", "n", "f", "0"))):
                     return True
                 if stem in ("verdict", "outcome", "status",
                             "state") and isinstance(value, str) \
                         and "_".join(_ticker_words(value)) in (
                             "refused", "rejected", "hold",
                             "not_taken", "stop", "dead",
-                            "cancelled", "canceled"):
+                            "cancelled", "canceled", "off",
+                            "disabled", "on", "planned",
+                            "pending", "abstain", "revoked",
+                            "ineligible", "disqualified"):
                     return True
                 if stem == "pnl":
                     num = _fin(value)
@@ -373,7 +913,8 @@ def _ticker_dissent(node, depth=0, _budget=None):
         except Exception:  # noqa: BLE001 — unreadable dress
             return True
         return False
-    return False
+    # Custom iterable dress (web13b).
+    return hasattr(node, "__iter__")
 
 
 def ticker_line(ticker: dict, _restore=None) -> str:
@@ -391,11 +932,16 @@ def ticker_line(ticker: dict, _restore=None) -> str:
     card draws this line and the /desk caption carries it, so
     the two can never disagree.
     """
+    _restore = _restore or globals().get(
+        "_restore_ticker_vocab")
     if _restore is not None:
         _restore()
     if not isinstance(ticker, dict):
         ticker = {}
+    _fp13 = _record_fingerprint(ticker)
     _dissent = _ticker_dissent(ticker)
+    if _record_fingerprint(ticker) != _fp13:
+        _dissent = True  # generator TOCTOU flip (web13b)
     if _restore is not None:
         _restore()
     # Snapshot known keys once: a lying dict cannot answer the
@@ -609,7 +1155,18 @@ def _make_ticker_restore():
               "_MAX_TICKER_PRICE", "_fin", "_age_words",
               "_dressed_symbol_part", "_phrase_dissent",
               "_ticker_dissent", "_ticker_words",
-              "_TICKER_DISSENT_PHRASES", "math")
+              "_TICKER_DISSENT_PHRASES", "math",
+              "_DISSENT_PHRASES", "_NEGATORS",
+              "_CONFUSE13", "_CONFUSE13_ALT", "_SQUASH13",
+              "_SQUASH_PREFIX13", "_REFUSAL13",
+              "_DISSENT_BY_FIRST13",
+              "_ENCODED_REFUSAL13", "_ASSIGN13_RE",
+              "_SECRET13_RE", "_fold13", "_words13",
+              "_phrase13", "_assignment13", "_encoded13",
+              "_dissent_text13", "_secret13", "_num13",
+              "_authority_soft13", "_record_fingerprint",
+              "_unicodedata13", "_re", "_base64",
+              "ticker_line")
     _frozen = {}
     for _name in _names:
         _value = globals()[_name]
@@ -618,14 +1175,35 @@ def _make_ticker_restore():
                               _value, (set, frozenset))
                           else _value)
 
+    _funcs13 = {}
+    for _name in _names:
+        _value = globals().get(_name)
+        if callable(_value) and hasattr(_value, "__code__"):
+            _funcs13[_name] = (
+                _value, _value.__code__,
+                _value.__defaults__, _value.__kwdefaults__)
+
     def _restore():
         _g = globals()
+        _g["_restore_ticker_vocab"] = _restore
+        for _name, (_func, _code, _defs, _kw) in \
+                _funcs13.items():
+            if _g.get(_name) is not _func:
+                _g[_name] = _func
+            if _func.__code__ is not _code:
+                _func.__code__ = _code
+            _want = _defaults13.get(_name, _defs)
+            if _func.__defaults__ != _want:
+                _func.__defaults__ = _want
+            if _func.__kwdefaults__ != _kw:
+                _func.__kwdefaults__ = _kw
         for _name, _value in _frozen.items():
             _g[_name] = (dict(_value) if isinstance(_value, dict)
                          else set(_value) if isinstance(
                              _value, (set, frozenset))
                          else _value)
 
+    _defaults13 = {"ticker_line": (_restore,), "_phrase_dissent": (_restore,)}
     return _restore
 
 

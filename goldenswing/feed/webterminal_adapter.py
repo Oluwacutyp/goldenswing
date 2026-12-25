@@ -67,6 +67,9 @@ from ._dissent import (
 from ._dissent import (
     redact_encoded_dress as _redact_encoded13,
 )
+from ._dissent import (
+    snapshot_tz as _snapshot_tz13,
+)
 from .mt5 import MT5Unavailable
 from .tick_log import (
     DIVERGENT_DUPLICATE_FLOOR,
@@ -110,6 +113,341 @@ VALID_TIMEFRAMES = frozenset({
     "M20", "M30", "H1", "H2", "H3", "H4", "H6", "H8", "H12",
     "D1", "W1", "MN1"})
 _MAX_CANDLES = 200000
+
+
+# Round13 dressed dissent / secret shapes (web13c):
+# confusable/invisible/VS/tag/bidi/ZWSP/encoded (b64/b32/
+# hex/atbash/url-entity/leet/concatenated/spaced) dissent
+# beside an exact claim was dropped and the claim served;
+# phone/email/session/ssh/authenticator/backup/2fa/Digest
+# secrets rode errors/pages verbatim.  One spelling for
+# judging, negations stand, honest vocab survives.
+import re as _re13
+
+_CONF13 = {
+    "\u0561": "a", "\u0562": "b", "\u0564": "d",
+    "\u0565": "e", "\u0567": "e", "\u056b": "i",
+    "\u056d": "x", "\u056f": "k", "\u0570": "h",
+    "\u0571": "d", "\u0574": "m", "\u0575": "y",
+    "\u0576": "n", "\u0578": "n", "\u057a": "p",
+    "\u057c": "r", "\u057d": "u", "\u057f": "t",
+    "\u0580": "r", "\u0581": "c", "\u0582": "u",
+    "\u0583": "p", "\u0585": "o", "\u0586": "f",
+    "\u13a0": "d", "\u13a2": "i", "\u13aa": "a",
+    "\u13ac": "e", "\u13b3": "w", "\u13bb": "h",
+    "\u13be": "o", "\u13c1": "k", "\u13cd": "s",
+    "\u13d2": "r", "\u13d3": "t", "\u13d4": "o",
+    "\u13da": "s", "\u13de": "l", "\u13df": "c",
+    "\u13e2": "v", "\u13f4": "b",
+    "\u1401": "a", "\u1407": "e", "\u141f": "i",
+    "\u142f": "k", "\u146f": "t", "\u1470": "o",
+    "\u0251": "a", "\u0254": "o", "\u0259": "e",
+    "\u025b": "e", "\u0261": "g", "\u026a": "i",
+    "\u026b": "l", "\u0274": "n", "\u0275": "o",
+    "\u0280": "r", "\u0282": "s", "\u0288": "t",
+    "\u028a": "u", "\u028b": "v", "\u028c": "v",
+    "\u028d": "w", "\u028e": "y", "\u0290": "z",
+    "\u2c81": "a", "\u2c83": "b", "\u2c89": "e",
+    "\u2c8d": "i", "\u2c8f": "k", "\u2c91": "m",
+    "\u2c93": "n", "\u2c95": "o", "\u2c97": "p",
+    "\u2c99": "r", "\u2ca4": "s", "\u2ca6": "t",
+    "\u2cbb": "w", "\u00e6": "ae", "\u0153": "oe",
+    "\u00f0": "d", "\u00fe": "p", "\u00f8": "o",
+    "\u0111": "d", "\u0142": "l", "\u0127": "h",
+    "\u0167": "t", "\u014b": "n", "\u0192": "f",
+    "\u00df": "s", "\u0430": "a", "\u0435": "e",
+    "\u043e": "o", "\u0440": "p", "\u0441": "c",
+    "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h",
+    "\u043a": "k", "\u043c": "m", "\u043d": "h",
+    "\u0442": "t", "\u0432": "b", "\u0433": "r",
+    "\u0437": "s", "\u043b": "l", "\u043f": "n",
+    "\u044d": "e", "\u03b1": "a", "\u03b5": "e",
+    "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u03b2": "b", "\u03b3": "y",
+    "\u03b4": "d", "\u03b7": "n", "\u03bb": "l",
+    "\u03bc": "u", "\u03c0": "n", "\u03c3": "o",
+    "\u03c2": "c", "\u03c6": "o", "\u03c9": "w",
+    "\u1d00": "a", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\u1d0a": "j", "\u1d0b": "k",
+    "\u1d0c": "l", "\u1d0d": "m", "\u1d0f": "o",
+    "\u1d18": "p", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u1d22": "z",
+    "\ua730": "f", "\ua731": "s", "\u1d3a": "n",
+    "\u1d3c": "o", "\u1d3e": "p", "\u1d3f": "r",
+    "\u1d50": "m", "\u1d58": "u", "\u1d65": "v",
+    "\u02b0": "h", "\u02b2": "j", "\u02b3": "r",
+    "\u02b7": "w", "\u02e1": "l", "\u02e2": "s",
+    "\u02e3": "x",
+}
+_CONF13.update({
+    k.upper(): v for k, v in list(_CONF13.items())
+    if len(k.upper()) == 1 and k.upper() != k})
+_DISSENT13_RE = _re13.compile(
+    r"(?i)(?:\bnot\s+(?:gold|xauusd|xau)\b"
+    r"|\bis\s+(?:bitcoin|btc|ethereum|eth|silver|oil|"
+    r"nasdaq|eurusd|gbpusd|usdjpy)\b"
+    r"|\b(?:bar|candle)\s+(?:still\s+)?forming\b"
+    r"|\bstill\s+forming\b"
+    r"|\bfeed\s+(?:is\s+)?disconnected\b"
+    r"|\bconnection\s+lost\b|\bfeed\s+(?:is\s+)?down\b"
+    r"|\bdo\s+not\s+use\b|\bdon'?t\s+use\b"
+    r"|\bwrong\s+(?:symbol|instrument|series)\b"
+    r"|\bforeign\s+series\b"
+    r"|\bdata\s+is\s+stale\b|\bstale\s+data\b"
+    r"|\bcomplete\s*=\s*false\b"
+    r"|\btradeable\s*=\s*false\b"
+    r"|\border\s+(?:was\s+)?not\s+filled\b"
+    r"|\bnot\s+filled\b|\bno\s+fill\b"
+    r"|\bbroker\s+rejected\b"
+    r"|\border\s+(?:rejected|cancelled|canceled)\b"
+    r"|\b(?:setup|trade|idea)\s+(?:is\s+)?dead\b"
+    r"|\bdo\s+not\s+(?:take|enter)\b"
+    r"|\btarget\s+already\s+reached\b"
+    r"|\bentry\s+(?:was\s+)?missed\b"
+    r"|\bnot\s+taken\b|\bnever\s+(?:opened|placed)\b)")
+_DISSENT13_WHOLE = frozenset({
+    "disconnected", "offline", "stale", "forming",
+    "do not use", "not gold", "connection lost",
+    "halted", "foreign"})
+_DISSENT13_SQUASH = (
+    "feeddisconnected", "connectionlost", "feeddown",
+    "barstillforming", "candlestillforming",
+    "stillforming", "dataisstale", "staledata",
+    "wrongsymbol", "wronginstrument", "wrongseries",
+    "foreignseries", "donotuse", "notgold",
+    "isbitcoin", "isethereum", "issilver",
+    "ordernotfilled", "brokerrejected", "donottake",
+    "donotenter", "entrymissed", "missedentry",
+    "nottaken", "setupdead", "tradedead")
+_NEG13_RE = _re13.compile(
+    r"(?i)\b(?:not|never|no\s+longer)\s+"
+    r"(?:stale|disconnected|forming|offline|halted|"
+    r"bitcoin|btc|ethereum|eth|silver|oil|foreign)\b"
+    r"|\bgold\s*,?\s+not\s+(?:bitcoin|btc)\b")
+_NEG13_SQUASH = (
+    "feednotdisconnected", "notdisconnected",
+    "barnotforming", "notforming", "notstale",
+    "goldnotbitcoin", "notbitcoin", "notforeign",
+    "notoffline", "nothalted")
+_DUPKEY13_RE = _re13.compile(
+    r'"(symbol|instrument|verdict|code|authority|close|'
+    r'bid|ask|state|measured|complete|tradeable)"\s*:')
+
+
+def _fold13(text):
+    import html as _html13
+    import unicodedata as _ud13
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if "\U000e0020" <= c <= "\U000e007e" else c
+        for c in text)
+    text = "".join(
+        c for c in text
+        if _ud13.category(c) not in ("Cf", "Mn", "Me")
+        and not 0xFE00 <= ord(c) <= 0xFE0F
+        and not 0xE0100 <= ord(c) <= 0xE01EF)
+    for _ in range(3):
+        decoded = _html13.unescape(text)
+        decoded = _re13.sub(
+            r"\\(?:u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2}))",
+            lambda m: chr(int(m.group(1) or m.group(2), 16)),
+            decoded)
+        decoded = _re13.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16))
+            if 32 <= int(m.group(1), 16) < 127 else m.group(0),
+            decoded)
+        if decoded == text:
+            break
+        text = decoded
+    text = _ud13.normalize("NFKD", text)
+    text = "".join(c for c in text if not _ud13.combining(c))
+    return "".join(_CONF13.get(c, c) for c in text)
+
+
+def _decoded13(token):
+    import base64 as _b64
+    import quopri as _qp
+    out = []
+    body = token.strip().rstrip("=")
+    if len(body) >= 8 and _re13.fullmatch(
+            r"[0-9a-fA-F]+", body) and len(body) % 2 == 0:
+        try:
+            out.append(bytes.fromhex(body).decode("ascii"))
+        except Exception:  # noqa: BLE001,S110 - not hex
+            pass
+    if "=" in token and _re13.fullmatch(
+            r"(?:[A-Za-z0-9_ -]|=[0-9A-Fa-f]{2})+", token):
+        try:
+            out.append(_qp.decodestring(
+                token.encode()).decode("ascii"))
+        except Exception:  # noqa: BLE001,S110 - not qp
+            pass
+    if len(body) >= 8 and _re13.fullmatch(
+            r"[A-Za-z0-9+/]+", body):
+        try:
+            raw = _b64.b64decode(
+                body + "=" * (-len(body) % 4), validate=True)
+            if _b64.b64encode(raw).decode().rstrip("=") == body:
+                out.append(raw.decode("ascii"))
+        except Exception:  # noqa: BLE001,S110 - not base64
+            pass
+    if len(body) >= 8 and _re13.fullmatch(r"[A-Z2-7]+", body):
+        try:
+            raw = _b64.b32decode(
+                body + "=" * (-len(body) % 8))
+            if _b64.b32encode(raw).decode().rstrip("=") == body:
+                out.append(raw.decode("ascii"))
+        except Exception:  # noqa: BLE001,S110 - not base32
+            pass
+    return [v for v in out
+            if v.isprintable() and any(c.isalpha() for c in v)]
+
+
+def _variants13(text):
+    import codecs as _codecs13
+    folded = _fold13(text)
+    variants = {folded}
+    variants.add(_codecs13.encode(folded, "rot_13"))
+    variants.add("".join(
+        chr(122 - (ord(c) - 97)) if "a" <= c <= "z"
+        else chr(90 - (ord(c) - 65)) if "A" <= c <= "Z"
+        else c for c in folded))
+    variants.add(folded[::-1])
+    for one in ("i", "l"):
+        variants.add(folded.translate(str.maketrans(
+            {"0": "o", "1": one, "3": "e", "4": "a",
+             "5": "s", "7": "t", "@": "a", "$": "s"})))
+    # Encoded dress: whole-string and per-token decodings
+    # (a b64 phrase, a hex note, a b32 status).
+    tokens = [folded, _re13.sub(r"\s+", "", folded)]
+    tokens += _re13.findall(r"[A-Za-z0-9+/=_%-]{8,}", folded)
+    for token in tokens[:40]:
+        for decoded in _decoded13(token):
+            variants.add(_fold13(decoded))
+    return variants
+
+
+def _dressed_dissent13(value) -> bool:
+    """Dissent in any dress (web13c) beside an exact
+    claim.  Negations stand in every dress too."""
+    if not isinstance(value, str):
+        return False
+    plain = str.__str__(value)[:8192]
+    keys = _DUPKEY13_RE.findall(plain.casefold())
+    if len(keys) != len(set(keys)):
+        return True
+    for variant in _variants13(plain):
+        norm = " ".join(_re13.sub(
+            r"[^a-z0-9]+", " ",
+            _NEG13_RE.sub("current", variant).casefold()
+        ).split())
+        if norm in _DISSENT13_WHOLE:
+            return True
+        if _DISSENT13_RE.search(norm):
+            return True
+        squash = norm.replace(" ", "")
+        for neg in _NEG13_SQUASH:
+            squash = squash.replace(neg, "")
+        if any(phrase in squash
+               for phrase in _DISSENT13_SQUASH):
+            return True
+    return False
+
+
+_SECRET13_RE = _re13.compile(
+    r"(?i)\b((?:ssh[ _-]?(?:key|rsa|ed25519|dss|ecdsa)?|"
+    r"private[ _-]?ssh(?:[ _-]?key)?|authenticator|"
+    r"backup|2fa|two[ _-]?factor|mfa|phone|mobile|"
+    r"whatsapp|telephone|cellphone|session|"
+    r"recovery[ _-]?code|digest|response|nonce|"
+    r"token[ _-]?bearer|bearer[ _-]?token)"
+    r"(?:[ _-]?(?:code|key|number|id|token))?)"
+    r"(\s*(?::=|=>|[:=~#@/])\s*"
+    r"|\s+(?:is|was|are|were)\s*:?\s*|\s+)"
+    r'(?!(?:rally|level|into|range|count|total|of|the|'
+    r'a|an|required|enabled|disabled|app|setup|missing|'
+    r'invalid|expired|changed|reset|policy|strict|'
+    r'open|close|high|low|volume|vwap|levels?|stats|'
+    r'bars|ticks|spread|mid|bid|ask|price|change|pnl|'
+    r'profit|trades|opening|breakout|drive|asia|'
+    r'failure|reversal|codes?|keys?|tokens?|cookie|phrase|words)\b)'
+    r'("[^"]*"|' + "'[^']*'" + r'|\S+)')
+_EMAIL13_RE = _re13.compile(
+    r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
+_PHONE13_RE = _re13.compile(
+    r"\+\d[\d\s().-]{7,}\d|\(\d{3}\)\s*\d{3}[- ]\d{4}")
+_DIGEST13_RE = _re13.compile(
+    r"(?i)\b(?:authorization\s*[:=]\s*)?digest\b.*")
+_HEADERS13_RE = _re13.compile(
+    r"(?i)\bheaders?\s*[:=].*"
+    r"|\bheaders?\s*[:=]?\s*authorization\b.*")
+
+
+def _scrub13(clean: str) -> str:
+    """Phone/email/session/ssh/authenticator/backup/2fa/
+    Digest secret shapes (web13c) never ride a page or
+    error verbatim.  Honest session_*/margin_*/currency_*
+    telemetry is protected by the caller / lookahead."""
+    clean = _DIGEST13_RE.sub("Digest [redacted]", clean)
+    clean = _HEADERS13_RE.sub("headers [redacted]", clean)
+    clean = _EMAIL13_RE.sub("[redacted]", clean)
+
+    def _phone(m):
+        digits = _re13.sub(r"\D", "", m.group(0))
+        return "[redacted]" if len(digits) >= 9 else m.group(0)
+
+    clean = _PHONE13_RE.sub(_phone, clean)
+    clean = _SECRET13_RE.sub(r"\1\2[redacted]", clean)
+    return clean
+
+
+def _exact13(value):
+    """Exact Decimal/Fraction price or None (web13c): a
+    hair past a scale/price bound (30000.0000000001,
+    4300+1e-12) rounded onto the bound in float and drew;
+    honest Decimal/Fraction prices serve.  More than
+    eight decimal places is not a wire print."""
+    from decimal import Decimal as _Dec13
+    from fractions import Fraction as _Frac13
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, _Dec13):
+        try:
+            if not value.is_finite():
+                return None
+            _sign, digits, exp = _Dec13.as_tuple(value)
+            if exp < -8 and any(digits[exp + 8:]):
+                return None
+            v = _Dec13.__float__(value)
+        except Exception:  # noqa: BLE001 - junk decimal
+            return None
+        if v == 0.0 and value != 0:
+            return None
+        import math as _math13
+        return v if _math13.isfinite(v) \
+            and abs(v) < 1e15 else None
+    if isinstance(value, _Frac13):
+        try:
+            num = _Frac13.numerator.__get__(value)
+            den = _Frac13.denominator.__get__(value)
+            # Hair denominator: only an exact short
+            # decimal (denominator dividing 1e8 after
+            # reduction) is a wire print.
+            if den > 10 ** 8 and num % den \
+                    and (10 ** 8 * num) % den:
+                return None
+            v = float(num) / float(den)
+        except Exception:  # noqa: BLE001 - junk fraction
+            return None
+        if v == 0.0 and num:
+            return None
+        import math as _math13
+        return v if _math13.isfinite(v) \
+            and abs(v) < 1e15 else None
+    return None
 
 
 class CandleLike(Protocol):
@@ -200,14 +538,11 @@ def _fin(value):
             v = float.__float__(value)
         elif isinstance(value, int):
             v = float(int.__int__(value))
-        elif isinstance(value, Decimal):
-            v = Decimal.__float__(value)
-            if v == 0.0 and value != 0:
-                return None  # underflow dress (feed11a)
-        elif isinstance(value, Fraction):
-            v = (float(Fraction.numerator.__get__(value))
-                 / float(Fraction.denominator.__get__(value)))
-            if v == 0.0 and Fraction.numerator.__get__(value):
+        elif isinstance(value, (Decimal, Fraction)):
+            # Hair past a bound (web13c): 30000.0000000001
+            # rounded onto the gold scale in float.
+            v = _exact13(value)
+            if v is None:
                 return None
         else:
             # Numpy by stored value; any other Real is
@@ -433,7 +768,7 @@ def _safe_detail(exc) -> str:
     """Client exception detail for an error message: bounded,
     one line, secret-redacted (web5c: a login failure carrying
     ``password=...`` rode MT5Unavailable into logs/alerts)."""
-    _restore_vocab()
+    _guard13()
     try:
         detail = str(exc)
     except BaseException:  # noqa: BLE001 — hostile __str__
@@ -460,6 +795,7 @@ def _safe_detail(exc) -> str:
     # secret tail (feed13a audit): judged BEFORE the
     # plain patterns eat "(rot13)" as the value.
     detail = _redact_encoded13(detail)
+    detail = _scrub13(detail)
     detail = " ".join(detail.split())[:200]
     detail = _AUTH_SCHEME_RE.sub("Authorization <redacted>",
                                   detail)
@@ -609,7 +945,19 @@ _WT_KNOWN_NORM = frozenset(
         # tradeable/close beside the tick served whole.
         "tradeable", "tradable", "granularity",
         "timeframe", "disconnected", "stale", "halted",
-        "offline"))
+        "offline",
+        # Forged authority / bearer dress (web13c):
+        # authority/role/verified/headers-list/session/
+        # digest beside the wire record served whole.
+        # session_* telemetry survives (exact norm only).
+        "authority", "authoritative", "is_authoritative",
+        "role", "admin", "verified", "is_verified",
+        "headers", "header", "digest", "x_api_key",
+        "session", "permissions", "scope", "principal",
+        "identity", "auth", "oauth", "access_token",
+        "x_authority", "x_role", "x_verified",
+        "x_session", "x_digest", "authority_level",
+        "auth_level", "privilege", "is_admin"))
 
 
 
@@ -753,6 +1101,7 @@ def _respelled_attr(obj) -> bool:
                         return True
     return any(_phrase_dissent(v)
                or _phrase_dissent13(v)
+               or _dressed_dissent13(v)
                or _nested_dissent13(v, _norm_name)
                for v in values[:500])
 
@@ -927,6 +1276,19 @@ def _snapshot_record(rec):
                     rec, _name, _MISSING)
             if _val is not _MISSING:
                 setattr(snap, _name, _val)
+        if not isinstance(rec, dict):
+            # Scan-consuming flip (web13c): symbol/close
+            # answering gold to the scan and foreign on
+            # the next read is absent whole, never the
+            # flipped print under the gold name.
+            for _name in ("symbol", "close", "bid", "ask"):
+                if hasattr(snap, _name):
+                    _again = getattr(rec, _name, _MISSING)
+                    if _again is _MISSING or (
+                            type(_again) is not type(
+                                getattr(snap, _name))
+                            or _again != getattr(snap, _name)):
+                        return _Snap()
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:  # noqa: BLE001 — corrupt absent
@@ -950,10 +1312,28 @@ def _candle_list(value) -> list | None:
     _poison = []
 
     def _take(item, depth=0):
+        if isinstance(item, (bytes, bytearray)):
+            item = bytes(item).decode("utf-8", "ignore")
+        if isinstance(item, str) and (
+                _phrase_dissent(item)
+                or _dressed_dissent13(item)):
+            # Dissent-only string in the stream (web13c)
+            # refuses the reply whole, like the dict shape.
+            _poison.append(True)
+            return
+        if depth < 3 and hasattr(item, "__next__") and \
+                hasattr(item, "__iter__"):
+            # Nested generator/iterator (web13c): judged
+            # at arrival, dissent included, never dropped
+            # beside the honest remainder.
+            for _sub in islice(item, _MAX_CANDLES + 1):
+                _take(_sub, depth + 1)
+            return
         if isinstance(item, dict) and not (
                 {"time", "timestamp", "open", "close"}
                 & set(dict.keys(item))) and any(
                 _phrase_dissent(v)
+                or _dressed_dissent13(v)
                 for v in list(dict.values(item))[:50]):
             # A dissent-only dict in the stream (web12c) is
             # not a corrupt candle to drop beside the honest
@@ -1000,13 +1380,74 @@ def _candle_list(value) -> list | None:
 _FROZEN_VOCAB = {}
 
 
-def _restore_vocab() -> None:
-    if not _FROZEN_VOCAB:
-        return
-    _g = globals()
-    for _k, _v in _FROZEN_VOCAB.items():
-        if _g.get(_k) is not _v:
+def _make_restore_vocab13():
+    # Closure-held snapshot (web13c): clearing
+    # _FROZEN_VOCAB, rebinding defaults, patching a
+    # helper's __code__, candles_to_frame/tick_to_dict,
+    # or WebTerminalFeed class methods in a callback
+    # cannot forge a clean record; _guard13 repairs
+    # the restore itself too.
+    _state = {"frozen": {}, "code": {}, "classes": {}}
+
+    def _snap(name, value):
+        _state["frozen"][name] = value
+        if callable(value) and hasattr(value, "__code__"):
+            _state["code"][name] = (
+                value.__code__, value.__defaults__,
+                value.__kwdefaults__)
+
+    def _restore() -> None:
+        _g = globals()
+        for _k, _v in _state["frozen"].items():
             _g[_k] = _v
+            _code = _state["code"].get(_k)
+            if _code is not None and callable(_v) \
+                    and hasattr(_v, "__code__"):
+                try:
+                    _v.__code__ = _code[0]
+                    _v.__defaults__ = _code[1]
+                    _v.__kwdefaults__ = _code[2]
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        for _cls, _methods in _state["classes"].items():
+            for _k, _v in _methods.items():
+                try:
+                    setattr(_cls, _k, _v)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        _FROZEN_VOCAB.clear()
+        _FROZEN_VOCAB.update(_state["frozen"])
+
+    def _freeze(names) -> None:
+        for _n in names:
+            if _n in globals():
+                _snap(_n, globals()[_n])
+        _snap("_restore_vocab", _restore)
+        _snap("_freeze_vocab13", _freeze)
+        _snap("_guard13", _guard)
+        _FROZEN_VOCAB.clear()
+        _FROZEN_VOCAB.update(_state["frozen"])
+
+    def _guard() -> None:
+        _g = globals()
+        if _g.get("_restore_vocab") is not _restore:
+            _g["_restore_vocab"] = _restore
+        if _g.get("_freeze_vocab13") is not _freeze:
+            _g["_freeze_vocab13"] = _freeze
+        if _g.get("_guard13") is not _guard:
+            _g["_guard13"] = _guard
+        _restore()
+
+    def _freeze_class(cls, names) -> None:
+        _state["classes"][cls] = {
+            _n: getattr(cls, _n) for _n in names
+            if hasattr(cls, _n)}
+
+    return _restore, _freeze, _guard, _freeze_class
+
+
+_restore_vocab, _freeze_vocab13, _guard13, \
+    _freeze_class13 = _make_restore_vocab13()
 
 
 for _frozen_name in (
@@ -1029,10 +1470,18 @@ for _frozen_name in (
         "_valid_symbol", "_alias_claim", "_wire_count",
         "_fold_secret_text", "_safe_detail",
         "_snapshot_record", "_candle_list", "_norm_name",
+        "_dressed_dissent13", "_scrub13", "_exact13",
+        "_fold13", "_variants13", "_CONF13",
+        "_DISSENT13_RE", "_SECRET13_RE", "_EMAIL13_RE",
+        "_PHONE13_RE", "_DIGEST13_RE", "_HEADERS13_RE",
+        "_NEG13_RE", "_DUPKEY13_RE", "_DISSENT13_WHOLE",
+        "_DISSENT13_SQUASH", "_NEG13_SQUASH",
+        "_check_gap", "_check_spacing", "_check_freshness",
         "DIVERGENT_DUPLICATE_FLOOR",
         "DIVERGENT_DUPLICATE_FRACTION"):
     _FROZEN_VOCAB[_frozen_name] = globals()[_frozen_name]
 del _frozen_name
+_freeze_vocab13(tuple(_FROZEN_VOCAB))
 
 
 def candles_to_frame(candles: Sequence[CandleLike],
@@ -1055,7 +1504,7 @@ def candles_to_frame(candles: Sequence[CandleLike],
     a corrupt record, absent —
     never a fabricated zero (magnitude overflow alone reads 0).
     """
-    _restore_vocab()
+    _guard13()
     empty = pd.DataFrame(columns=list(BAR_COLUMNS))
     empty.index = pd.DatetimeIndex([], tz="UTC")
     offset = _offset(utc_offset_seconds)
@@ -1273,7 +1722,7 @@ def tick_to_dict(tick: TickLike,
     Volumes are 0 when the wire record decodes none, and
     their real values when it carries them.
     """
-    _restore_vocab()
+    _guard13()
     offset = _offset(utc_offset_seconds)
     if _respelled_attr(tick):
         raise ValueError(
@@ -1476,6 +1925,7 @@ class WebTerminalFeed:
         # Total: a junk pushed record raised into the client's
         # callback; an out-of-order print overwrote the newer
         # tick and management read stale prices.
+        _guard13()
         try:
             # One symbol read, inside tick_to_dict (web5c: a
             # symbol property answering XAUUSD then EURUSD
@@ -1649,6 +2099,7 @@ class WebTerminalFeed:
         still-forming bar; callers trade on closed bars only. A
         short or empty reply is never silently used as history.
         """
+        _guard13()
         if not isinstance(tf, str) \
                 or str.__str__(tf) not in VALID_TIMEFRAMES:
             raise MT5Unavailable("invalid timeframe")
@@ -1679,9 +2130,9 @@ class WebTerminalFeed:
             raise MT5Unavailable(
                 "web-terminal feed identity mutated during "
                 "get_candles")
-        _restore_vocab()
+        _guard13()
         candles = _candle_list(reply)
-        _restore_vocab()
+        _guard13()
         if self._symbol != pin or self._offset_pin != offset \
                 or self._get_candles is not self._get_candles_pin:
             # Generator flipped identity while materializing
@@ -1732,34 +2183,16 @@ class WebTerminalFeed:
         # Comparing aware to naive raised TypeError, and NaT /
         # ancient windows minted garbage wire timestamps.
         def _utc(value):
-            if not isinstance(value, datetime):
+            # Evil tzinfo (web13c): a custom/flipping
+            # utcoffset, +14:59 or sub-minute offset is
+            # absent evidence; only stdlib fixed-offset /
+            # zoneinfo clocks rebuild exactly.
+            exact = _snapshot_tz13(value)
+            if exact is None:
                 return None
-            try:
-                # Exact rebuild from stored fields (web6c): a
-                # datetime subclass whose astimezone returns
-                # junk crashed the window comparison; NaT
-                # fields raise here and read absent.
-                exact = datetime(
-                    datetime.year.__get__(value),
-                    datetime.month.__get__(value),
-                    datetime.day.__get__(value),
-                    datetime.hour.__get__(value),
-                    datetime.minute.__get__(value),
-                    datetime.second.__get__(value),
-                    datetime.microsecond.__get__(value),
-                    tzinfo=datetime.tzinfo.__get__(value))
-                if exact.tzinfo is not None:
-                    _off = exact.utcoffset()
-                    if _off is None or not (
-                            -12 * 3600 <= _off.total_seconds()
-                            <= 14 * 3600) or (
-                            _off.total_seconds() % 60):
-                        return None
-                return (exact if exact.tzinfo is not None else
-                        exact.replace(tzinfo=timezone.utc)
-                        ).astimezone(timezone.utc)
-            except Exception:  # noqa: BLE001 — degenerate window
-                return None
+            return (exact if exact.tzinfo is not None else
+                    exact.replace(tzinfo=timezone.utc)
+                    ).astimezone(timezone.utc)
         start_utc, end_utc = _utc(start), _utc(end)
         if start_utc is None or end_utc is None \
                 or end_utc <= start_utc \
@@ -1836,6 +2269,7 @@ class WebTerminalFeed:
         """Latest pushed tick as a GS tick dict, or None when
         none arrived or the cached print has expired (stream
         died — a hours-old quote is not a live price)."""
+        _guard13()
         with self._tick_lock:
             if not isinstance(self._last_tick, dict) \
                     or self._last_tick_ts is None:
@@ -1916,3 +2350,9 @@ class WebTerminalFeed:
                     tzinfo=timezone.utc),
                 "tick_volume": float(_vols[0]),
                 "real_volume": float(_vols[1])}
+
+
+_freeze_vocab13((
+    "candles_to_frame", "tick_to_dict", "WebTerminalFeed"))
+_freeze_class13(WebTerminalFeed, (
+    "__init__", "_on_tick", "bars", "bars_range", "tick"))
