@@ -15,7 +15,12 @@ default, and nothing here routes real money. The forecast is
 **not live** (`live_allowed: False` — its gate fails on the current
 ruler; see Forecast below). Live proof of the current main on the
 owner's box is owed after pull + restart; code on main is not proof
-it runs there.
+it runs there. The MT5 order path (`mt5.py` / `mt5_isolated.py` /
+`mt5_worker.py`) re-judges demo (exact `trade_mode` 0), halt and
+friction immediately before `order_send`, rehearses opens with
+`order_check`, and refuses encoded/authority dissent or pass/pwd
+secret dress beside a send; an unknown send outcome is never
+blind-retried.
 
 ## How it trades
 
@@ -227,6 +232,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (20,870 test
-functions in 1352 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (20,916 test
+functions in 1355 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

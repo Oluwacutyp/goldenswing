@@ -502,7 +502,7 @@ _SECRET_RE = re.compile(
     r"(?i)(?<![a-z0-9])(bot[-_ ]?token|api[-_ ]?key|apikey"
     r"|passphrase|passcode|authcode|session[-_ ]?id"
     r"|seed[-_ ]?words|wallet[-_ ]?seed"
-    r"|passwords?|passwd|secrets?|tokens?|auth|cookie"
+    r"|passwords?|passwd|pass|pwd|secrets?|tokens?|auth|cookie"
     r"|credentials?|private[-_ ]?key|client[-_ ]?secret"
     r"|refresh[-_ ]?token|access[-_ ]?token|bearer"
     r"|seed[-_ ]?phrase|mnemonic|t0ken|ｔｏｋｅｎ"
@@ -543,7 +543,9 @@ _PHRASE_SECRET_RE = re.compile(
     r"\s*(?:is\s+|[:=]\s*)?[^\n.;]+")
 _HONEST_TOKEN_RE = re.compile(
     r"(?i)\b(token_count|fencing_token)\s*=\s*"
-    r"[A-Za-z0-9]{1,10}\b")
+    r"[A-Za-z0-9]{1,10}\b"
+    r"|\b(?:pass_rate|pwd_changed_at)\s*[:=]\s*"
+    r"[A-Za-z0-9:.\-+TZ%]+")
 
 
 # perf22b: every substitution in _redact_secrets needs one
@@ -556,7 +558,7 @@ _REDACT_TRIGGER_RE = re.compile(
     r"|private|client|refresh|access|bearer|mnemonic|t0ken"
     r"|\uff54\uff4f\uff4b\uff45\uff4e|nekot|terces|drowssap"
     r"|recovery|backup|one|verification|pin|card|account"
-    r"|iban|cvv|otp|phrase|sk[-_]|ghp_|gho_|github|glpat"
+    r"|iban|cvv|otp|phrase|pass|pwd|sk[-_]|ghp_|gho_|github|glpat"
     r"|xox|akia|begin|/bot|\d{5,}:|(?-i:[A-Z]{2}\d{2})")
 
 
@@ -704,7 +706,17 @@ def _redact_secrets_plain(text):
         r"private[\s_-]+key|ssh[\s_-]+key|"
         r"access[\s_-]+key|secret[\s_-]+key|"
         r"bot[\s_-]+token|pwd|totp)"
-        r"\b\s*[:=]?\s*\S+", "secret=<redacted>", text)
+        r"\b(?:\s+(?:is|are))?\s*[:=]?\s*\S+",
+        "secret=<redacted>", text)
+    # Exec15c pass/pwd dress + chunked tail: pass=<chunk>
+    # <chunk> leaked both halves; honest pass_rate /
+    # pwd_changed_at are held below and stand.
+    text = re.sub(
+        r"(?i)\b(pass|pwd|passwd|password)"
+        r"(\s*(?:is|are)\s+|\s*[:=]\s*)"
+        r"[A-Za-z0-9+/=]{2,}"
+        r"(?:[ \t\-_./|:][A-Za-z0-9+/=]{2,})+",
+        r"\1=<redacted>", text)
     text = re.sub(r"\b(?:\d{4}[ -]){3}\d{4}\b",
                   "<redacted>", text)
     text = re.sub(
@@ -1470,6 +1482,9 @@ _PHRASE_DISSENT = (
     ("mandate", "revoked"), ("not", "authorized"),
     ("not", "authorised"), ("do", "not", "place"),
     ("owner", "said", "no"),
+    ("live", "account"), ("real", "account"),
+    ("real", "money"), ("not", "demo"),
+    ("trading", "halted"), ("account", "halted"),
     # Order14b fresh dissent phrases beside a fill.
     ("zone", "failed"), ("failed", "zone"),
     ("chase", "cap"), ("too", "far"),
@@ -1583,6 +1598,115 @@ def _phrase_merged_table():
 _PHRASE_MERGED_TABLE = None
 
 
+
+def _exec15c_variants(text):
+    """Chunked-encoding / NATO / braille readings (exec15c):
+    base64/hex/base32/base32hex split by space/dash/colon/
+    dot, embedded NATO-phonetic runs and braille dress of a
+    dissent phrase rode past every judge that only decoded
+    whole tokens.  Bounded; gibberish abstains downstream
+    (only dissent vocabulary binds)."""
+    import base64 as _b64
+    import re as _re
+    if not isinstance(text, str) or not text \
+            or len(text) > 4096:
+        return []
+    text = str.__str__(text)
+    out = []
+    _nato = {
+        "alfa": "a", "alpha": "a", "bravo": "b",
+        "charlie": "c", "delta": "d", "echo": "e",
+        "foxtrot": "f", "golf": "g", "hotel": "h",
+        "india": "i", "juliett": "j", "juliet": "j",
+        "kilo": "k", "lima": "l", "mike": "m",
+        "november": "n", "oscar": "o", "papa": "p",
+        "quebec": "q", "romeo": "r", "sierra": "s",
+        "tango": "t", "uniform": "u", "victor": "v",
+        "whiskey": "w", "xray": "x", "yankee": "y",
+        "zulu": "z"}
+    _run = []
+    for _w in _re.findall(r"[a-z]+", text.lower()) + [""]:
+        if _w in _nato:
+            _run.append(_nato[_w])
+        else:
+            if len(_run) >= 3:
+                out.append("".join(_run))
+            _run = []
+    if any("\u2800" <= c <= "\u28ff" for c in text):
+        _bm = {
+            "\u2801": "a", "\u2803": "b", "\u2809": "c",
+            "\u2819": "d", "\u2811": "e", "\u280b": "f",
+            "\u281b": "g", "\u2813": "h", "\u280a": "i",
+            "\u281a": "j", "\u2805": "k", "\u2807": "l",
+            "\u280d": "m", "\u281d": "n", "\u2815": "o",
+            "\u280f": "p", "\u281f": "q", "\u2817": "r",
+            "\u280e": "s", "\u281e": "t", "\u2825": "u",
+            "\u2827": "v", "\u283a": "w", "\u282d": "x",
+            "\u283d": "y", "\u2835": "z"}
+        out.append("".join(
+            _bm.get(c, " ") for c in text))
+        out.append("".join(
+            _bm.get(c, "") for c in text))
+    _toks = _re.findall(r"[A-Za-z0-9+/=]+", text)
+
+    def _encodedish(tok):
+        return any(c.isdigit() or c in "+/=" for c in tok) \
+            or (any(c.isupper() for c in tok)
+                and any(c.islower() for c in tok)) \
+            or (tok.isupper() and len(tok) >= 3)
+
+    _seen = set()
+    for _i in range(min(len(_toks), 64)):
+        if not _encodedish(_toks[_i]):
+            continue
+        _joined = ""
+        for _j in range(_i, min(len(_toks), _i + 16)):
+            if _j > _i and len(_toks[_j]) > 12:
+                break
+            _joined += _toks[_j]
+            if len(_joined) < 8 or len(_joined) > 1024 \
+                    or _joined in _seen:
+                continue
+            _seen.add(_joined)
+            _raws = []
+            if len(_joined) % 2 == 0 and _re.fullmatch(
+                    r"[0-9a-fA-F]+", _joined):
+                try:
+                    _raws.append(bytes.fromhex(_joined))
+                except ValueError:
+                    pass
+            if _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}",
+                             _joined):
+                try:
+                    _raws.append(_b64.b64decode(
+                        _joined + "=" * (-len(_joined) % 4),
+                        validate=True))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if _re.fullmatch(r"[A-Z2-7]+={0,6}", _joined):
+                try:
+                    _raws.append(_b64.b32decode(
+                        _joined + "=" * (-len(_joined) % 8)))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if _re.fullmatch(r"[0-9A-V]+={0,6}", _joined):
+                try:
+                    _raws.append(_b64.b32hexdecode(
+                        _joined + "=" * (-len(_joined) % 8)))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            for _raw in _raws:
+                try:
+                    _word = _raw.decode("utf-8", "strict")
+                except UnicodeDecodeError:
+                    continue
+                if len(_word) >= 3 and all(
+                        c.isprintable() or c.isspace()
+                        for c in _word):
+                    out.append(_word)
+    return out
+
+
 def _decoded_text_candidates(p: str) -> list:
     """Bounded decodings of encoded dissent dress
     (census13b): rot13/atbash/reversed whole text, and
@@ -1687,6 +1811,7 @@ def _decoded_text_candidates(p: str) -> list:
             if 0x1F1E6 <= ord(c) <= 0x1F1FF else c
             for c in p))
     out.extend(_encoded14_variants(p))
+    out.extend(_exec15c_variants(p))
     if "=" in p:
         try:
             out.append(_quopri.decodestring(
@@ -1828,6 +1953,12 @@ def _phrase_dissent_plain(p: str) -> bool:
     # Dotted dress splits into one-letter segments
     # (census13b): squash the whole text first.
     _all = re.findall(r"[a-z]+", text)
+    # Exec15c NATO/braille joined dress: ownervetoed /
+    # liveaccount is the phrase it concatenates.
+    _joined15 = "".join(_all)
+    if any(_jp in _joined15 for _jp in _PHRASE_JOINED
+           if len(_jp) >= 8):
+        return True
     if _all and all(len(t) == 1 for t in _all) and any(
             joined in "".join(_all)
             for joined in _PHRASE_JOINED):
@@ -2054,7 +2185,8 @@ def _decoded_note_fields(value):
     candidates.append(re.sub(r"\s*(?:->|=>)\s*", "=", text))
     candidates.append(_html.unescape(
         _unquote(_html.unescape(_unquote(text)))))
-    compact = re.sub(r"\s+", "", text)
+    candidates.extend(_exec15c_variants(text))
+    compact = re.sub(r"[\s\-_:./|]+", "", text)
     if len(compact) >= 8 and len(compact) % 2 == 0 \
             and re.fullmatch(r"[0-9a-fA-F]+", compact):
         try:
@@ -2582,6 +2714,22 @@ def _refusal_beside_fill(dec: dict) -> bool:
                     if _decoded is not None and \
                             "__duplicate_json__" in _decoded:
                         return True
+                if _key_fold in (
+                        "frictionratio", "spreadstopratio",
+                        "spreadstopratio") and type(value) in (
+                        int, float) and value > 0.10:
+                    # Exec15c friction exact: spread/stop
+                    # past the 0.10 bar beside a fill is the
+                    # friction refusal; exactly 0.10 stands.
+                    return True
+                if isinstance(value, str) and re.search(
+                        r"(?i)spread\s*/\s*stop\s*[:=]?\s*"
+                        r"(0\.\d+|1(?:\.\d+)?)",
+                        value) and float(re.search(
+                            r"(?i)spread\s*/\s*stop\s*[:=]?"
+                            r"\s*(0\.\d+|1(?:\.\d+)?)",
+                            value).group(1)) > 0.10:
+                    return True
                 if isinstance(value, str) \
                         and _bare_refusal_label(value):
                     # Bare/encoded refusal label in prose
@@ -3956,6 +4104,15 @@ def classify_reason(reason: str) -> str:
     classify as the thing it denies."""
     # Folded past respelling (census8b): fullwidth/combining/
     # format-char dress classified as gate.location before.
+    if isinstance(reason, str):
+        _ratio = re.search(
+            r"(?i)spread\s*/\s*stop\s*[:=]?\s*"
+            r"(0\.\d+|1(?:\.\d+)?)", reason)
+        if _ratio and float(_ratio.group(1)) > 0.10:
+            return "gate.friction"
+        if any(_fold_label(_cand) == "friction"
+               for _cand in _exec15c_variants(reason)):
+            return "gate.friction"
     low = _fold_label(reason) or ""
     # Reversed dress (census10b): "noitcirf" is friction.
     low_rev = low[::-1]

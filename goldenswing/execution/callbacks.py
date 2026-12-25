@@ -201,6 +201,8 @@ _ACCT_FIELDS = ("balance", "equity", "free_margin",
                 "commission_blocked",
                 # Risk12b phrase/nested/halt/currency
                 # claim fields: present claims bind.
+                "authority", "permission", "consent",
+                "mandate", "owner_approved",
                 "note", "message", "warning", "status",
                 "state", "detail", "details", "meta",
                 "wrapper", "flags", "tags", "halted",
@@ -367,7 +369,11 @@ _PHRASE_DISSENT = (
     "trading disabled", "account blocked",
     "account disconnected", "account offline",
     "margin call", "stop out", "stand down",
-    "emergency stop", "trading halted")
+    "emergency stop", "trading halted",
+    "owner vetoed", "authorization revoked",
+    "authorisation revoked", "not taken",
+    "do not place", "permission denied",
+    "consent revoked", "rejected", "vetoed")
 _HALT_CLAIM_FIELDS = (
     "halted", "is_halted", "trading_halted",
     "do_not_trade", "no_trade", "kill_switch",
@@ -387,6 +393,115 @@ _CANON13 = {_fold_name(_f): _f for _f in (*_HALT_CLAIM_FIELDS, *_CCY_CLAIM_FIELD
     "meta", "detail", "details", "account", "wrapper",
     "data", "result", "payload", "state", "info",
     "context", "environment", "env")}
+
+
+
+def _exec15c_variants(text):
+    """Chunked-encoding / NATO / braille readings (exec15c):
+    base64/hex/base32/base32hex split by space/dash/colon/
+    dot, embedded NATO-phonetic runs and braille dress of a
+    dissent phrase rode past every judge that only decoded
+    whole tokens.  Bounded; gibberish abstains downstream
+    (only dissent vocabulary binds)."""
+    import base64 as _b64
+    import re as _re
+    if not isinstance(text, str) or not text \
+            or len(text) > 4096:
+        return []
+    text = str.__str__(text)
+    out = []
+    _nato = {
+        "alfa": "a", "alpha": "a", "bravo": "b",
+        "charlie": "c", "delta": "d", "echo": "e",
+        "foxtrot": "f", "golf": "g", "hotel": "h",
+        "india": "i", "juliett": "j", "juliet": "j",
+        "kilo": "k", "lima": "l", "mike": "m",
+        "november": "n", "oscar": "o", "papa": "p",
+        "quebec": "q", "romeo": "r", "sierra": "s",
+        "tango": "t", "uniform": "u", "victor": "v",
+        "whiskey": "w", "xray": "x", "yankee": "y",
+        "zulu": "z"}
+    _run = []
+    for _w in _re.findall(r"[a-z]+", text.lower()) + [""]:
+        if _w in _nato:
+            _run.append(_nato[_w])
+        else:
+            if len(_run) >= 3:
+                out.append("".join(_run))
+            _run = []
+    if any("\u2800" <= c <= "\u28ff" for c in text):
+        _bm = {
+            "\u2801": "a", "\u2803": "b", "\u2809": "c",
+            "\u2819": "d", "\u2811": "e", "\u280b": "f",
+            "\u281b": "g", "\u2813": "h", "\u280a": "i",
+            "\u281a": "j", "\u2805": "k", "\u2807": "l",
+            "\u280d": "m", "\u281d": "n", "\u2815": "o",
+            "\u280f": "p", "\u281f": "q", "\u2817": "r",
+            "\u280e": "s", "\u281e": "t", "\u2825": "u",
+            "\u2827": "v", "\u283a": "w", "\u282d": "x",
+            "\u283d": "y", "\u2835": "z"}
+        out.append("".join(
+            _bm.get(c, " ") for c in text))
+        out.append("".join(
+            _bm.get(c, "") for c in text))
+    _toks = _re.findall(r"[A-Za-z0-9+/=]+", text)
+
+    def _encodedish(tok):
+        return any(c.isdigit() or c in "+/=" for c in tok) \
+            or (any(c.isupper() for c in tok)
+                and any(c.islower() for c in tok)) \
+            or (tok.isupper() and len(tok) >= 3)
+
+    _seen = set()
+    for _i in range(min(len(_toks), 64)):
+        if not _encodedish(_toks[_i]):
+            continue
+        _joined = ""
+        for _j in range(_i, min(len(_toks), _i + 16)):
+            if _j > _i and len(_toks[_j]) > 12:
+                break
+            _joined += _toks[_j]
+            if len(_joined) < 8 or len(_joined) > 1024 \
+                    or _joined in _seen:
+                continue
+            _seen.add(_joined)
+            _raws = []
+            if len(_joined) % 2 == 0 and _re.fullmatch(
+                    r"[0-9a-fA-F]+", _joined):
+                try:
+                    _raws.append(bytes.fromhex(_joined))
+                except ValueError:
+                    pass
+            if _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}",
+                             _joined):
+                try:
+                    _raws.append(_b64.b64decode(
+                        _joined + "=" * (-len(_joined) % 4),
+                        validate=True))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if _re.fullmatch(r"[A-Z2-7]+={0,6}", _joined):
+                try:
+                    _raws.append(_b64.b32decode(
+                        _joined + "=" * (-len(_joined) % 8)))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if _re.fullmatch(r"[0-9A-V]+={0,6}", _joined):
+                try:
+                    _raws.append(_b64.b32hexdecode(
+                        _joined + "=" * (-len(_joined) % 8)))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            for _raw in _raws:
+                try:
+                    _word = _raw.decode("utf-8", "strict")
+                except UnicodeDecodeError:
+                    continue
+                if len(_word) >= 3 and all(
+                        c.isprintable() or c.isspace()
+                        for c in _word):
+                    out.append(_word)
+    return out
 
 
 def _phrase_variants13(value):
@@ -412,7 +527,8 @@ def _phrase_variants13(value):
         variants.append(re.sub(
             r"[=%]([0-9a-fA-F]{2})",
             lambda m: chr(int(m.group(1), 16)), stored))
-    compact = re.sub(r"\s+", "", stored)
+    variants.extend(_exec15c_variants(stored))
+    compact = re.sub(r"[\s\-_:./|]+", "", stored)
     if len(compact) >= 8 and len(compact) % 2 == 0 \
             and re.fullmatch(r"[0-9a-fA-F]+", compact):
         try:
@@ -432,10 +548,16 @@ def _phrase_variants13(value):
     return variants
 
 
-def _phrase_dissent_text(value) -> bool:
+_PHRASE15_ORIG = [None]
+
+
+def _phrase_dissent_text(value, _variants_fn=None,
+                         _vocab=None) -> bool:
     if not isinstance(value, str):
         return False
-    for _cand in _phrase_variants13(value):
+    _safe, _dissent = _vocab or _PHRASE15_VOCAB
+    for _cand in (_variants_fn
+                  or _PHRASE15_ORIG[0])(value):
         # Confusable/tag/VS/bidi dress folds before the
         # phrase scan (risk13b: h<coptic-a>lted placed).
         _src13 = _cand
@@ -460,12 +582,22 @@ def _phrase_dissent_text(value) -> bool:
                       _folded.casefold()
                       .replace("'", "")).strip()
         padded = f" {text} "
-        for safe in _PHRASE_SAFE:
+        for safe in _safe:
             padded = padded.replace(f" {safe} ", " ")
         if any(f" {phrase} " in padded
-               for phrase in _PHRASE_DISSENT):
+               for phrase in _dissent):
+            return True
+        # Exec15c NATO/braille joined dress.
+        _joined15 = text.replace(" ", "")
+        if any(phrase.replace(" ", "") in _joined15
+               for phrase in _dissent
+               if len(phrase) >= 8):
             return True
     return False
+
+
+_PHRASE15_ORIG[0] = _phrase_variants13
+_PHRASE15_VOCAB = (_PHRASE_SAFE, _PHRASE_DISSENT)
 
 
 def _true_claim12(value) -> bool:
@@ -529,7 +661,12 @@ def _decoded_note_dissent13(value) -> bool:
     return False
 
 
-def _acct_phrase_dissent(fields, depth=0) -> bool:
+_ACCT15_ORIG = [None]
+
+
+def _acct_phrase_dissent(fields, depth=0, _orig=None,
+                         _phrase_fn=None,
+                         _decoded_fn=None) -> bool:
     """Phrase/nested/generator dissent in stored account
     fields (risk12b).  Bounded; a flood is unreadable."""
     if depth > 4 or not isinstance(fields, dict):
@@ -545,7 +682,31 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
             key = _CANON13.get(_fold_name(key), key)
         if key in ("note", "message", "warning") \
                 and depth < 2 \
-                and _decoded_note_dissent13(value):
+                and (_decoded_fn or _ACCT15_HELPERS[1])(value):
+            return True
+        # Exec15c forged authority beside proven demo.
+        _folded15 = _fold_name(key) if isinstance(
+            key, (str, bytes)) else ""
+        if _folded15 in (
+                "authority", "permission", "consent",
+                "mandate", "ownerapproved",
+                "ownerapproval", "goahead", "greenlight",
+                "signoff", "ratified", "endorsed") and (
+                value is False or value == 0
+                and type(value) is int or isinstance(
+                    value, str) and str.__str__(
+                        value).strip().casefold() in (
+                            "false", "no", "denied",
+                            "vetoed", "revoked",
+                            "withdrawn", "rescinded")):
+            return True
+        if _folded15 in ("environment", "env",
+                         "accounttype") and isinstance(
+                value, str) and str.__str__(
+                    value).strip().casefold() in (
+                        "live", "real", "production",
+                        "funded", "live account",
+                        "real account", "real money"):
             return True
         if key in _HALT_CLAIM_FIELDS \
                 and _true_claim12(value):
@@ -572,10 +733,10 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                    "mainnet") and value is True:
             return True
         if isinstance(value, str):
-            if _phrase_dissent_text(value):
+            if (_phrase_fn or _ACCT15_HELPERS[0])(value):
                 return True
         elif isinstance(value, dict):
-            if _acct_phrase_dissent(
+            if (_orig or _ACCT15_ORIG[0])(
                     dict(dict.items(value)), depth + 1):
                 return True
         elif isinstance(value, (list, tuple, set,
@@ -584,15 +745,28 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                 and hasattr(value, "__iter__")):
             seen = 0
             try:
-                for item in value:
+                # Exec15c stored rows, never a lying
+                # container iterator.
+                if isinstance(value, list):
+                    _rows15 = list(list.__iter__(value))
+                elif isinstance(value, tuple):
+                    _rows15 = list(tuple.__iter__(value))
+                elif isinstance(value, set):
+                    _rows15 = list(set.__iter__(value))
+                elif isinstance(value, frozenset):
+                    _rows15 = list(
+                        frozenset.__iter__(value))
+                else:
+                    _rows15 = value
+                for item in _rows15:
                     seen += 1
                     if seen > 64:
                         return True
                     if isinstance(item, str) and \
-                            _phrase_dissent_text(item):
+                            (_phrase_fn or _ACCT15_HELPERS[0])(item):
                         return True
                     if isinstance(item, dict) and \
-                            _acct_phrase_dissent(
+                            (_orig or _ACCT15_ORIG[0])(
                                 dict(dict.items(item)),
                                 depth + 1):
                         return True
@@ -608,12 +782,16 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
             except Exception:  # noqa: BLE001
                 stored = None
             if type(stored) is dict and \
-                    _acct_phrase_dissent(
+                    (_orig or _ACCT15_ORIG[0])(
                         dict(dict.items(stored)),
                         depth + 1):
                 return True
     return False
 
+
+_ACCT15_ORIG[0] = _acct_phrase_dissent
+_ACCT15_HELPERS = (_phrase_dissent_text,
+                   _decoded_note_dissent13)
 
 _KILL_STEMS = ("kill", "stop", "halt", "pause", "kills",
                "llik", "kill_switch", "killswitch",
@@ -772,7 +950,7 @@ def _read_account(acct):
     return values, None
 
 
-def _execute_account_proof(values):
+def _execute_account_proof(values, _acct_fn=None):
     """Demo + money coherence for a live EXECUTE (risk10b).
 
     Present fields bind: trade_mode must prove demo,
@@ -791,7 +969,7 @@ def _execute_account_proof(values):
         k: v for k, v in values.items()
         if v is not absent and v is not None
         and not k.endswith("_junk") and k != "_absent"}
-    if _acct_phrase_dissent(_phrase_fields):
+    if (_acct_fn or _ACCT15_ORIG[0])(_phrase_fields):
         return ("account plain-English/nested dissent "
                 "names a live/halted account — refused")
     for field in ("environment", "env"):
@@ -920,7 +1098,7 @@ def _execute_account_proof(values):
 _SNAPSHOT_TOKEN = object()
 
 _SECRET_PHRASE_RE = re.compile(
-    r"(?i)\b(password|pass[ _-]?code|pass[ _-]?phrase|"
+    r"(?i)\b(password|passwd|pass|pwd|pass[ _-]?code|pass[ _-]?phrase|"
     r"secret(?:[ _-](?:phrase|key))?|seed[ _-]phrase|"
     r"recovery[ _-]phrase|private[ _-](?:key|phrase)|"
     r"mnemonic(?:[ _-]phrase)?|access[ _-]code|"
@@ -928,7 +1106,7 @@ _SECRET_PHRASE_RE = re.compile(
     r"\s*(?:is|are|was|were|[:=])\s*[^.;\n]+")
 _SECRET_LABEL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
-    r"((?:[A-Za-z0-9]+[_\-])*(?:passwords?|passwd|"
+    r"((?:[A-Za-z0-9]+[_\-])*(?:passwords?|passwd|pass|pwd|"
     r"passphrase|pass[_ \-]phrase|seed[_ \-]phrase|"
     r"private[_ \-]key|credentials?|tokens?|secrets?|"
     r"api[_\-]?key|auth|cookie|session|drowssap|nekot|"
@@ -997,9 +1175,13 @@ def _redact_secret_dress(text: str) -> str:
     def _label_sub(m):
         label, sep, value = m.group(1), m.group(2), m.group(3)
         core = re.sub(r"[^a-z]", "", label.lower())
-        strong = any(word in core for word in (
-            "password", "passwd", "passphrase", "seedphrase",
-            "privatekey", "credential", "drowssap"))
+        if core in ("passrate", "pwdchangedat"):
+            return m.group(0)
+        strong = core in ("pass", "pwd") or any(
+            word in core for word in (
+                "password", "passwd", "passphrase",
+                "seedphrase", "privatekey", "credential",
+                "drowssap"))
         shaped = len(value) >= 8 and (
             any(c.isdigit() for c in value)
             and any(c.isalpha() for c in value)
@@ -1015,6 +1197,17 @@ def _redact_secret_dress(text: str) -> str:
     _phrase_hit = _phrase_folded != folded
     folded = _phrase_folded
     redacted = _SECRET_LABEL_RE.sub(_label_sub, folded)
+    # Exec15c chunked secret tail after a redaction.
+    for _ in range(4):
+        _tailed = re.sub(
+            r"(<redacted>)([\s\-_./|:]+)"
+            r"(?:(?=[A-Za-z0-9+/=]*\d)"
+            r"(?=[A-Za-z0-9+/=]*[A-Za-z])"
+            r"[A-Za-z0-9+/=]{3,}|\d{4,})\b",
+            r"\1\2<redacted>", redacted)
+        if _tailed == redacted:
+            break
+        redacted = _tailed
     # Bare secret-shaped runs / chunked groups.
     redacted = re.sub(
         r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
@@ -1046,7 +1239,62 @@ def _safe_cfg_label(value) -> str:
     return _redact_text(_label(text, 32))
 
 
-def _snapshot_alert(alert):
+_ALERT15_ORIG = [None]
+_ALERT_CANON15 = frozenset({
+    "alert_id", "instrument", "mode", "kind", "direction",
+    "direction_label", "score", "entry_ref", "invalidation",
+    "targets", "atr", "bar_index", "factors",
+    "_gs_snapshot", "dissent"})
+
+
+def _alert_dissent15(alert, factors) -> bool:
+    """Exec15c alert extras/factors dissent: a veto/halt/
+    live claim riding the alert (or its factors) was
+    dropped by the snapshot and dispatch placed anyway.
+    Stored/class extras judge like account fields; honest
+    pass_rate/pwd_changed_at/authority=True stand."""
+    extras = {}
+    try:
+        stored = object.__getattribute__(alert, "__dict__")
+    except Exception:  # noqa: BLE001
+        stored = None
+    if type(stored) is dict:
+        for key, value in list(dict.items(stored))[:256]:
+            if type(key) is str \
+                    and key not in _ALERT_CANON15 \
+                    and not (key.startswith("__")
+                             and key.endswith("__")):
+                extras[key] = value
+    for klass in type(alert).__mro__:
+        if klass is object:
+            continue
+        for key in list(vars(klass))[:256]:
+            if type(key) is not str \
+                    or key in _ALERT_CANON15 \
+                    or key in extras \
+                    or (key.startswith("__")
+                        and key.endswith("__")):
+                continue
+            try:
+                value = getattr(alert, key)
+            except Exception:  # noqa: BLE001
+                return True
+            if callable(value):
+                continue
+            extras[key] = value
+    if isinstance(factors, dict):
+        for key, value in list(
+                dict.items(factors))[:64]:
+            if type(key) is str:
+                extras.setdefault(key, value)
+    elif factors is not None and factors != {}:
+        return True
+    if not extras:
+        return False
+    return _ACCT15_ORIG[0](extras)
+
+
+def _snapshot_alert(alert, _dissent_fn=None):
     """Every alert field read ONCE and exactified (tg6b).
 
     Flipping properties once changed the instrument between
@@ -1081,7 +1329,8 @@ def _snapshot_alert(alert):
         targets = None
     if targets is not None and len(targets) > 128:
         targets = None
-    factors = read("factors")
+    factors_raw = read("factors")
+    factors = factors_raw
     if type(factors) is dict:
         factors = {k: v for k, v in list(factors.items())[:64]
                    if type(k) is str}
@@ -1103,7 +1352,12 @@ def _snapshot_alert(alert):
         atr=_exact_float(read("atr")),
         bar_index=bar_index if bar_index is not None
         and abs(bar_index) < 2 ** 63 else 0,
-        factors=factors)
+        factors=factors,
+        dissent=(_dissent_fn or _ALERT15_ORIG[0])(
+            alert, factors_raw))
+
+
+_ALERT15_ORIG[0] = _alert_dissent15
 
 
 class ExecutionCallbackHandler:
@@ -1476,6 +1730,11 @@ class ExecutionCallbackHandler:
         if alert is None:
             return False, (f"⛔ {label} refused — unknown alert; "
                            "nothing acted"), False
+        if getattr(alert, "dissent", False) is True:
+            return self._refuse(
+                alert, label,
+                "alert carries a veto/halt/live dissent "
+                "claim — nothing acted")
         journal, guards, spec = self.journal, self.guards, self.spec
         fixed_lots_cfg = self.fixed_lots
         risk_pct_cfg = self.risk_pct

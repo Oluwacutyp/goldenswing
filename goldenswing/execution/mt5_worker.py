@@ -68,7 +68,15 @@ import pandas as pd
 from ..feed.mt5 import MT5Feed, MT5FeedConfig
 from .executor import OrderRequest
 from .manager import _BAR_ENCLOSED14, _marker_decode14
-from .mt5 import MT5Executor, sanitize_deviation, sanitize_magic
+from .mt5 import (
+    MT5Executor,
+    _extra_dissent15,
+    _scrub15_text,
+    _secret_key15,
+    _stems15,
+    sanitize_deviation,
+    sanitize_magic,
+)
 
 _FEED_TUPLE_FIELDS = ("granularities", "auxiliary_tfs", "macro_tfs")
 
@@ -146,6 +154,8 @@ def _is_secret_key(key) -> bool:
     session_open/pin_bar stand."""
     if not isinstance(key, str):
         return False
+    if _secret_key15(key):
+        return True
     norm = _key_norm(key)
     if norm.endswith("s") and len(norm) > 3:
         norm = norm[:-1]
@@ -292,9 +302,10 @@ def _scrub_error(text: str, known_pw) -> str:
     text = _re.sub(
         r"(?i)(\w[\w+.-]*://[^\s/:@]+:)[^\s/@]+(@)",
         r"\1<redacted>\2", text)
-    return _re.sub(
+    text = _re.sub(
         r"(?i)\bauthorization\s*[:=]\s*(?:basic|bearer)(?:\s+token)?\s+\S+|[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|passphrase|pass[\s_-]?code|pwd|secret(?:[\s_-]?(?:key|phrase))?|token|api[\s_-]?key|private[\s_-]?(?:key|phrase)|credentials?|cookie(?:\s+value)?|session(?:[\s_-]?(?:id|cookie|token|key))?|authorization|pin(?:[\s_-]?code)?|otp|cvv|cvc|iban|seed(?:[\s_-]?phrase)?|recovery[\s_-]?(?:phrase|code)|one[\s_-]?time[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|access[\s_-]?code|auth[\s_-]?code|login[\s_-]?(?:code|details)|card[\s_-]?number|(?:bank[\s_-]?)?account[\s_-]?number|routing[\s_-]?number|sort[\s_-]?code|two[\s_-]?factor(?:[\s_-]?code)?|2fa(?:[\s_-]?code)?|wallet[\s_-]?seed)(?:\s+for\s+(?:the\s+)?[\w-]+)?[\"']?\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|\bwere\b|\bvalue\b\s*(?:[:=]|\bis\b)?|-)\s*[\"']?[^\s\"']+|\b(?:password|passwd|pwd|passcode|card[\s_-]?number|iban|sort[\s_-]?code|wallet[\s_-]?seed|two[\s_-]?factor[\s_-]?code)\s+[^\s\"']+|\b(?:pin|otp|cvv|cvc)\s+(?=[^\s\"']*\d)[^\s\"']+|\b(?:bearer|basic)(?:\s+token)?\s+\S+",
         "<redacted>", text)
+    return _scrub15_text(text)
 
 
 # ------------------------------------------------------------- progress
@@ -1054,10 +1065,25 @@ class _Worker:
                 raise TypeError("range end precedes start")
             args = dict(args, start=start, end=end)
         elif method == "executor.place_order":
+            if set(args) != {"request"}:
+                raise TypeError("place_order args corrupt")
             request = args.get("request")
             if not isinstance(request, dict):
                 raise TypeError("place_order request is not "
                                 "an object")
+            # Exec15b: encoded/authority/pass extra or
+            # dissent comment in the wire request refused
+            # pre-send, never dispatched to the executor.
+            if _extra_dissent15(request, (
+                    "symbol", "direction", "volume",
+                    "stop_loss", "entry_ref", "take_profit",
+                    "targets", "atr", "risk_money",
+                    "alert_id", "bar_index", "magic",
+                    "comment", "order_kind", "order_price",
+                    "is_scalp", "is_layer",
+                    "structural_stop")):
+                raise TypeError(
+                    "place_order request carries dissent")
             args = dict(args, request=OrderRequest(**request))
         return args
 
@@ -1357,10 +1383,12 @@ def main(first_line: str | None = None) -> int:
                     # beside the exact envelope field.
                     canon = _key_norm(key) \
                         if isinstance(key, str) else key
-                    if key in out or canon in seen:
+                    canons = {canon, *_stems15(key)} \
+                        if isinstance(key, str) else {canon}
+                    if key in out or canons & seen:
                         raise ValueError(
                             f"duplicate key {key!r}")
-                    seen.add(canon)
+                    seen.update(canons)
                     out[key] = value
                 return out
 
@@ -1492,7 +1520,9 @@ def _restore_pin14() -> None:
 
 for _pin14_name in ("_key_norm", "_is_secret_key",
                     "_fold_secret_text", "_scrub_error",
-                    "_json_safe", "_feed_cfg"):
+                    "_json_safe", "_feed_cfg",
+                    "_extra_dissent15", "_scrub15_text",
+                    "_secret_key15", "_stems15"):
     _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
 del _pin14_name
 

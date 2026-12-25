@@ -141,7 +141,11 @@ class FrictionAssessment:
         _dissent_before = None
         if dict.get(stored, "refused") is False:
             _dissent_before = _dissent_text(_detail_before)
-            if _dissent_before or not _pass_consistent(stored):
+            # Exec15a: a secret beside a pass is not a
+            # scrub-and-pass; the credential claim refuses.
+            if _dissent_before or _has_secret(
+                    _detail_before) \
+                    or not _pass_consistent(stored):
                 dict.__setitem__(stored, "refused", True)
         for name in ("spread_price", "stop_distance", "ratio"):
             dict.__setitem__(stored, name,
@@ -325,6 +329,7 @@ _SECRET_LABEL_RE = re.compile(
     r"iban|backup|verification|security|social|ssn|"
     r"passport|bank|account|routing|sort|card|tax|"
     r"driver|national|swift|credential|token|totp|"
+    r"pass|pwd|"
     r"2fa|mfa|one[ _-]?time")
 
 # Geo13 confusable fold: Armenian / Cherokee / Canadian
@@ -333,6 +338,43 @@ _SECRET_LABEL_RE = re.compile(
 # invisible dress (tag / bidi / variation-selector / ZWSP /
 # soft-hyphen / combining grapheme joiner) is stripped --
 # a respelled dissent/secret/key is the same word.
+from types import MappingProxyType as _MappingProxyType15
+
+#: pass/pwd/passwd secret dress (exec15a, play15a shape):
+#: "pass is <v>" / "pwd: <v>" / "pass=<v>" / "pass_<v>"
+#: leaked past _SECRET_RE, whose label list stops at
+#: password/passwd.  The honest-suffix guard keeps
+#: pass_rate / pwd_changed_at / "pass rate rose" intact.
+_PASS_DRESS_RE = re.compile(
+    r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
+    r"(?:\s*(?:is|:|=)\s*"
+    r"(?=[^\s\"\',}()\[\]<>]{4,})"
+    r"[^\s\"\',}()\[\]<>]{4,}"
+    r"|\s+(?=[^\s\"\',}()\[\]<>]*[\d._~+/=-])"
+    r"[^\s\"\',}()\[\]<>]{4,}"
+    r"|[-_](?!(?:rate|changed|count|length|policy)"
+    r"(?![a-z]))"
+    r"(?=[^\s\"\',}()\[\]<>]{4,})"
+    r"[^\s\"\',}()\[\]<>]{4,})")
+
+#: NATO / braille spellings (exec15a): a dissent/secret
+#: spelled phonetically or in braille cells, embedded in
+#: prose, is the phrase it spells.
+_NATO_TOKENS = _MappingProxyType15({
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y",
+    "zulu": "z"})
+_BRAILLE_LETTERS = _MappingProxyType15(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+
 _CONFUSE_PAIRS = (
     "ÐDØOÞPßsæaçcðdøoþpĐDđdĦHħhıiĸkŁLłlŋnŦTŧtſsƈcƑFƒfƖiƗIƘKƙk"
     "ƚlƜMƝNƞnƟoƠOƤpƥpƦrƧsƨsƩsƫtƬtƭtƮtƯuưuƱuƲvƳyƴyƵzƶzƷzƼTƽtƾt"
@@ -388,7 +430,9 @@ _COMPACT_DISSENT = (
     "donottrade", "skipthistrade", "standaside",
     "notworthit", "noroomtotarget", "verdictrefused",
     "decisionrefused", "targetinsidenoise",
-    "stopinsidethenoise")
+    "stopinsidethenoise", "shadowonly", "halttrading",
+    "killswitchexempt", "ownerapproved", "demoexempt",
+    "liveaccountapproved", "officialxauusd")
 
 
 def _fold_text(text, _unicodedata=unicodedata,
@@ -429,6 +473,158 @@ def _json_dup(text, _json=json) -> bool:
     except Exception:  # noqa: BLE001 - not JSON
         return False
     return bool(dup)
+
+
+def _canonical_decodings15(candidate, _base64=base64,
+                           _re=re):
+    """Canonical hex/base64/base32/base32hex decodings of
+    one candidate (exec15a): only a decoding whose
+    re-encoding is the candidate claims anything, so
+    honest prose never decodes into a twin it is not."""
+    out, raws = [], []
+    if not 4 <= len(candidate) <= 1024:
+        return out
+    if len(candidate) % 2 == 0 and _re.fullmatch(
+            r"[0-9a-fA-F]+", candidate):
+        raw = bytes.fromhex(candidate)
+        if raw.hex() == candidate.lower():
+            raws.append(raw)
+    body = candidate.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 \
+            and _re.fullmatch(r"[A-Za-z0-9+/=_-]+",
+                              candidate):
+        try:
+            raw = _base64.b64decode(
+                body.translate(
+                    str.maketrans("-_", "+/"))
+                + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - not encoded
+            raw = None
+        if raw is not None:
+            forms = {
+                _base64.b64encode(raw).decode(),
+                _base64.b64encode(raw).decode().rstrip("="),
+                _base64.urlsafe_b64encode(raw).decode(),
+                _base64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")}
+            if candidate in forms or candidate.lower() in {
+                    form.lower() for form in forms}:
+                raws.append(raw)
+    upper = candidate.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_base64.b32decode, _base64.b32encode,
+                 r"[A-Z2-7]+"),
+                (_base64.b32hexdecode,
+                 _base64.b32hexencode, r"[0-9A-V]+")):
+            if not _re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            forms = {encode(raw).decode(),
+                     encode(raw).decode().rstrip("=")}
+            if candidate.upper() in forms:
+                raws.append(raw)
+    for raw in raws:
+        try:
+            cand = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            continue
+        if cand.isprintable() and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _spelled_readings15(text, _re=re,
+                        _nato=_NATO_TOKENS,
+                        _braille=_BRAILLE_LETTERS):
+    """Chunked-encoding / NATO / braille readings of a
+    text (exec15a): base64/hex/base32/base32hex in
+    chunks seamed by space/newline/tab/hyphen/underscore
+    embedded in prose, phonetic runs, and braille cells
+    are the payload they spell."""
+    out = []
+    if any(ch in _braille or ch == "⠼" for ch in text):
+        chars, numeric = [], False
+        for ch in text:
+            if ch == "⠼":
+                numeric = True
+                continue
+            if ch in _braille:
+                letter = _braille[ch]
+                if numeric and letter in "abcdefghij":
+                    chars.append(str(
+                        ("abcdefghij".index(letter) + 1)
+                        % 10))
+                else:
+                    numeric = False
+                    chars.append(letter)
+            else:
+                numeric = False
+                chars.append(ch)
+        cand = "".join(chars)
+        if cand != text:
+            out.append(cand)
+    words = _re.findall(r"[a-z]+", text.lower())
+    if len(words) >= 3 and any(w in _nato for w in words):
+        run, spelled = [], []
+        for word in words + [None]:
+            if word in _nato:
+                run.append(_nato[word])
+            else:
+                if len(run) >= 3:
+                    spelled.append("".join(run))
+                run = []
+        # Embedded run beside prose: the spelled word
+        # plus the surrounding text both judge.
+        for cand in spelled:
+            if cand not in out:
+                out.append(cand)
+        if spelled:
+            joined = _re.sub(
+                r"(?i)\b(?:" + "|".join(_nato) + r")"
+                r"(?:[ \t\r\n_-]+(?:"
+                + "|".join(_nato) + r")){2,}\b",
+                lambda m: "".join(
+                    _nato[w] for w in _re.findall(
+                        r"[a-z]+", m.group().lower())),
+                text)
+            if joined != text and joined not in out:
+                out.append(joined)
+    tokens = [tok for tok in _re.split(
+        r"[ \t\r\n\-_]+", text.strip()) if tok]
+    if len(tokens) >= 2:
+        for i, start in enumerate(tokens[:64]):
+            if not 2 <= len(start) <= 64 \
+                    or not _re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", start):
+                continue
+            joined = start
+            for j in range(i + 1,
+                           min(len(tokens), i + 24)):
+                tok = tokens[j]
+                if not _re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", tok) \
+                        or len(tok) > 64 \
+                        or (j > i + 1 and len(tok) > 16):
+                    break
+                joined += tok
+                if len(joined) > 512:
+                    break
+                if joined.isalpha() and joined.islower():
+                    continue
+                for cand in _canonical_decodings15(joined):
+                    if cand not in out:
+                        out.append(cand)
+    for token in _re.findall(r"[A-Za-z0-9+/=_-]{4,}",
+                             text)[:64]:
+        for cand in _canonical_decodings15(token):
+            if cand not in out:
+                out.append(cand)
+    return out
 
 
 def _text_variants(text, _re=re, _html=html,
@@ -561,6 +757,21 @@ def _text_variants(text, _re=re, _html=html,
         if decoded_m:
             variants.append(
                 decoded_m + (" " + _rest if _rest else ""))
+    # Exec15a: chunked/NATO/braille/base32hex readings,
+    # two layers (an encoding of a spelling judges too).
+    _spelled = _spelled_readings15(plain)
+    for cand in _spelled:
+        folded = _fold_text(cand)
+        if folded not in variants:
+            variants.append(folded)
+    for cand in _spelled:
+        if any(ch in _BRAILLE_LETTERS for ch in cand) \
+                or any(w in _NATO_TOKENS for w in
+                       re.findall(r"[a-z]+", cand.lower())):
+            for sub in _spelled_readings15(cand):
+                folded = _fold_text(sub)
+                if folded not in variants:
+                    variants.append(folded)
     return variants
 
 
@@ -591,7 +802,9 @@ _SECRET_TRIGGERS = (
     # alternative or the guard below could wave one past).
     "pass word", "pass_word", "pass-word",
     "ssn", "passport", "bank", "account", "routing",
-    "sort", "card", "tax", "driver", "national", "swift")
+    "sort", "card", "tax", "driver", "national", "swift",
+    # Exec15a pass/pwd dress triggers.
+    "pass", "pwd")
 
 
 def _secret_free(text: str) -> bool:
@@ -653,9 +866,12 @@ def _scrub_text(text: str, _re=_SECRET_RE,
     encoded/confusable secret redacts whole -- its tail
     is the credential too (geo13)."""
     variants = _text_variants(text)
+    # Clause-tail secret redaction first: pass-dress
+    # subbing only the first token would strand the tail.
     scrubbed = _re.sub("[redacted]", variants[0]) \
         if _trigger.search(variants[0].lower()) \
         else variants[0]
+    scrubbed = _PASS_DRESS_RE.sub("[redacted]", scrubbed)
     # Geo14fix: decoded readings bind on a credential
     # label in the match, never on a bare shape spelled
     # by gibberish (morse label beside a plain tail is
@@ -663,6 +879,8 @@ def _scrub_text(text: str, _re=_SECRET_RE,
     # the tail is the credential).
     for variant in variants[1:] + _caesar_variants(
             variants[0]):
+        if _PASS_DRESS_RE.search(variant):
+            return "[redacted]"
         if _trigger.search(variant.lower()) and any(
                 _label_re.search(m.group(0))
                 for m in _re.finditer(variant)):
@@ -676,13 +894,16 @@ def _has_secret(text: str, _re=_SECRET_RE,
                 _trigger=_SECRET_TRIGGER_RE,
                 _label_re=_SECRET_LABEL_RE) -> bool:
     variants = _text_variants(text)
+    if _PASS_DRESS_RE.search(variants[0]):
+        return True
     if _trigger.search(variants[0].lower()) \
             and _re.search(variants[0]):
         return True
     return any(
-        _trigger.search(variant.lower()) and any(
+        _PASS_DRESS_RE.search(variant)
+        or (_trigger.search(variant.lower()) and any(
             _label_re.search(m.group(0))
-            for m in _re.finditer(variant))
+            for m in _re.finditer(variant)))
         for variant in variants[1:]
         + _caesar_variants(variants[0]))
 
@@ -723,7 +944,23 @@ _DISSENT_RE = re.compile(
     r"(?:is\s+)?(?:too\s+(?:high|wide|large)|excessive|"
     r"blown out)|spread blowout|"
     r"cost exceeds(?: the)? (?:limit|bound)|"
-    r"exceeds the (?:friction )?(?:limit|bound))\b)")
+    r"exceeds the (?:friction )?(?:limit|bound))\b|"
+    # Exec15a shadow/halt/demo/authority dissent
+    # beside a pass: a second verdict on whether
+    # this placement may exist at all.
+    r"\b(?:shadow\s*only|shadowonly|disabled|"
+    r"donottrade|halttrading|killswitchexempt|"
+    r"ownerapproved|demoexempt|liveaccountapproved|"
+    r"officialxauusd|verifiedxauusd|verdictrefused|"
+    r"setupisdead|notauthorized|ownervetoed|"
+    r"halt(?:ed)?\s+(?:all\s+)?trading|"
+    r"trading\s+halted|kill\s+switch\s+exempt|"
+    r"owner\s+approved|demo\s+exempt|"
+    r"live\s+account\s+(?:approved|authorized|"
+    r"authorised)|real\s+money\s+(?:approved|"
+    r"authorized|authorised)|"
+    r"(?:official|verified|certified|owner)\s+"
+    r"xauusd\w*|xauusd\w*\s+(?:official|verified))\b)")
 
 
 #: perf21c sufficient dissent-free condition for
@@ -758,7 +995,16 @@ _DISSENT_TRIGGERS = (
     # Risk14b synonym dissent triggers.
     "do not enter", "dont enter", "no entry", "avoid this",
     "friction", "blowout", "excessive", "exceeds",
-    "cost too", "blown out")
+    "cost too", "blown out",
+    # Exec15a dissent triggers.
+    "shadow", "disabled", "halt", "kill switch",
+    "owner approved", "demo exempt", "live account",
+    "real money", "official", "verified", "donottrade",
+    "shadowonly", "halttrading", "killswitchexempt",
+    "ownerapproved", "demoexempt",
+    "liveaccountapproved", "officialxauusd",
+    "verifiedxauusd", "verdictrefused", "setupisdead",
+    "notauthorized", "ownervetoed")
 
 
 # Phrase triggers allow any whitespace run: the dissent
@@ -1025,8 +1271,6 @@ def _safe_repr(value) -> str:
     return f"<{type(value).__name__}>"
 
 
-
-
 def _pin_machinery(names, module_globals):
     """Identity pins for judging machinery (geo13): the
     objects themselves, function __defaults__/__kwdefaults__/
@@ -1158,6 +1402,10 @@ def _machinery_snapshot():
         "_CONFUSABLES", "_CONFUSE_PAIRS", "_ROT13",
         "_ATBASH", "_COMPACT_DISSENT",
         "_assess_entry_friction_inner", "_caesar_variants",
+        "_PASS_DRESS_RE", "_NATO_TOKENS",
+        "_BRAILLE_LETTERS", "_canonical_decodings15",
+        "_spelled_readings15", "_SECRET_TRIGGER_RE",
+        "_DISSENT_TRIGGER_RE",
         "base64",
         "html", "json", "unicodedata")
     module_globals = globals()

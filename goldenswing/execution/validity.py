@@ -580,6 +580,189 @@ def _fold13(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
 
 
+
+#: pass/pwd/passwd secret dress (exec15a): "pass is <v>"
+#: / "pwd: <v>" / "pass_<v>" journaled whole past
+#: _SECRET_RE; honest pass_rate / pwd_changed_at stand.
+_PASS_DRESS_RE15 = re.compile(
+    r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
+    r"(?:\s*(?:is|:|=)\s*"
+    r"(?=[^\s\"\',}()\[\]<>]{4,})"
+    r"[^\s\"\',}()\[\]<>]{4,}"
+    r"|\s+(?=[^\s\"\',}()\[\]<>]*[\d._~+/=-])"
+    r"[^\s\"\',}()\[\]<>]{4,}"
+    r"|[-_](?!(?:rate|changed|count|length|policy)"
+    r"(?![a-z]))"
+    r"(?=[^\s\"\',}()\[\]<>]{4,})"
+    r"[^\s\"\',}()\[\]<>]{4,})")
+_NATO_TOKENS15 = MappingProxyType({
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y",
+    "zulu": "z"})
+_BRAILLE_LETTERS15 = MappingProxyType(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+
+
+def _canonical_decodings15(candidate, _base64=base64,
+                           _re=re):
+    """Canonical hex/base64/base32/base32hex decodings of
+    one candidate (exec15a): only a decoding whose
+    re-encoding is the candidate claims anything, so
+    honest prose never decodes into a twin it is not."""
+    out, raws = [], []
+    if not 4 <= len(candidate) <= 1024:
+        return out
+    if len(candidate) % 2 == 0 and _re.fullmatch(
+            r"[0-9a-fA-F]+", candidate):
+        raw = bytes.fromhex(candidate)
+        if raw.hex() == candidate.lower():
+            raws.append(raw)
+    body = candidate.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 \
+            and _re.fullmatch(r"[A-Za-z0-9+/=_-]+",
+                              candidate):
+        try:
+            raw = _base64.b64decode(
+                body.translate(
+                    str.maketrans("-_", "+/"))
+                + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - not encoded
+            raw = None
+        if raw is not None:
+            forms = {
+                _base64.b64encode(raw).decode(),
+                _base64.b64encode(raw).decode().rstrip("="),
+                _base64.urlsafe_b64encode(raw).decode(),
+                _base64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")}
+            if candidate in forms or candidate.lower() in {
+                    form.lower() for form in forms}:
+                raws.append(raw)
+    upper = candidate.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_base64.b32decode, _base64.b32encode,
+                 r"[A-Z2-7]+"),
+                (_base64.b32hexdecode,
+                 _base64.b32hexencode, r"[0-9A-V]+")):
+            if not _re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            forms = {encode(raw).decode(),
+                     encode(raw).decode().rstrip("=")}
+            if candidate.upper() in forms:
+                raws.append(raw)
+    for raw in raws:
+        try:
+            cand = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            continue
+        if cand.isprintable() and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _spelled_readings15(text, _re=re,
+                        _nato=_NATO_TOKENS15,
+                        _braille=_BRAILLE_LETTERS15):
+    """Chunked-encoding / NATO / braille readings of a
+    text (exec15a): base64/hex/base32/base32hex in
+    chunks seamed by space/newline/tab/hyphen/underscore
+    embedded in prose, phonetic runs, and braille cells
+    are the payload they spell."""
+    out = []
+    if any(ch in _braille or ch == "⠼" for ch in text):
+        chars, numeric = [], False
+        for ch in text:
+            if ch == "⠼":
+                numeric = True
+                continue
+            if ch in _braille:
+                letter = _braille[ch]
+                if numeric and letter in "abcdefghij":
+                    chars.append(str(
+                        ("abcdefghij".index(letter) + 1)
+                        % 10))
+                else:
+                    numeric = False
+                    chars.append(letter)
+            else:
+                numeric = False
+                chars.append(ch)
+        cand = "".join(chars)
+        if cand != text:
+            out.append(cand)
+    words = _re.findall(r"[a-z]+", text.lower())
+    if len(words) >= 3 and any(w in _nato for w in words):
+        run, spelled = [], []
+        for word in words + [None]:
+            if word in _nato:
+                run.append(_nato[word])
+            else:
+                if len(run) >= 3:
+                    spelled.append("".join(run))
+                run = []
+        # Embedded run beside prose: the spelled word
+        # plus the surrounding text both judge.
+        for cand in spelled:
+            if cand not in out:
+                out.append(cand)
+        if spelled:
+            joined = _re.sub(
+                r"(?i)\b(?:" + "|".join(_nato) + r")"
+                r"(?:[ \t\r\n_-]+(?:"
+                + "|".join(_nato) + r")){2,}\b",
+                lambda m: "".join(
+                    _nato[w] for w in _re.findall(
+                        r"[a-z]+", m.group().lower())),
+                text)
+            if joined != text and joined not in out:
+                out.append(joined)
+    tokens = [tok for tok in _re.split(
+        r"[ \t\r\n\-_]+", text.strip()) if tok]
+    if len(tokens) >= 2:
+        for i, start in enumerate(tokens[:64]):
+            if not 2 <= len(start) <= 64 \
+                    or not _re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", start):
+                continue
+            joined = start
+            for j in range(i + 1,
+                           min(len(tokens), i + 24)):
+                tok = tokens[j]
+                if not _re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", tok) \
+                        or len(tok) > 64 \
+                        or (j > i + 1 and len(tok) > 16):
+                    break
+                joined += tok
+                if len(joined) > 512:
+                    break
+                if joined.isalpha() and joined.islower():
+                    continue
+                for cand in _canonical_decodings15(joined):
+                    if cand not in out:
+                        out.append(cand)
+    for token in _re.findall(r"[A-Za-z0-9+/=_-]{4,}",
+                             text)[:64]:
+        for cand in _canonical_decodings15(token):
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
 def _decoded_texts13(text: str):
     """Encoded-dress readings of a whole text (geo13c):
     rot13/atbash/base64/base32/hex/quoted-printable/
@@ -622,8 +805,20 @@ def _decoded_texts13(text: str):
                     "utf-8", "strict"))
             except Exception:  # noqa: BLE001,S110
                 pass
+    # Exec15a: chunked/NATO/braille/base32hex readings,
+    # two layers (an encoding of a spelling judges too).
+    _spelled = _spelled_readings15(text)
+    for cand in _spelled:
+        if cand not in out:
+            out.append(cand)
+    for cand in _spelled:
+        if any(ch in _BRAILLE_LETTERS15 for ch in cand) \
+                or any(w in _NATO_TOKENS15 for w in
+                       re.findall(r"[a-z]+", cand.lower())):
+            for sub in _spelled_readings15(cand):
+                if sub not in out:
+                    out.append(sub)
     return out
-
 
 def _spaced_collapse13(name: str, min_run: int = 2) -> str:
     """Single-letter token runs join (geo13c): spaced
@@ -986,7 +1181,9 @@ _SECRET_TRIGGERS = (
     # perf23 merge: plain login/security/verification/
     # backup/one-time alternatives were missing, so those
     # details journaled whole; screen is now complete.
-    "login", "security", "verification", "backup", "time")
+    "login", "security", "verification", "backup", "time",
+    # Exec15a pass/pwd dress triggers.
+    "pass", "pwd")
 
 
 #: perf21a: QM re-judges the same constant details every
@@ -1031,6 +1228,8 @@ def _secret_dressed13(text: str) -> bool:
     plain regex never saw the keyword it spelled."""
     if type(text) is not str or not text:
         return False
+    if _PASS_DRESS_RE15.search(text):
+        return True
     candidates = []
     folded = _fold13(text)
     # Folded reading only when dress is present: honest
@@ -1060,6 +1259,8 @@ def _secret_dressed13(text: str) -> bool:
                 candidates.append(
                     _fold13(cand).replace("_", " "))
     for cand in candidates:
+        if _PASS_DRESS_RE15.search(cand):
+            return True
         if not _secret_regex_possible(cand):
             continue  # perf23b: regex cannot match (above)
         match = _SECRET_RE.search(cand)
@@ -1069,7 +1270,9 @@ def _secret_dressed13(text: str) -> bool:
 
 
 def _secret_clean13(text: str) -> str:
-    cleaned = _SECRET_RE.sub("[redacted]", text[:_MAX_DETAIL])
+    cleaned = _SECRET_RE.sub(
+        "[redacted]", text[:_MAX_DETAIL])
+    cleaned = _PASS_DRESS_RE15.sub("[redacted]", cleaned)
     if cleaned == text[:_MAX_DETAIL] \
             and _secret_dressed13(text):
         return "[redacted]"
@@ -1125,6 +1328,11 @@ def _clean_identity(v: str) -> bool:
 def _detail(v) -> str:
     if type(v) is not str:
         return ""
+    # Phrase dissent in detail is the dead fact, never
+    # journaled as support prose (exec15a: the secret-free
+    # fast path below waved plain "shadow only" through).
+    if _phrase_dead(v):
+        return "setup is dead"
     # perf20b: already-clean, secret-free detail is its own
     # redaction (identical string out).
     if len(v) <= _MAX_DETAIL and _secret_free(v) \
@@ -1132,10 +1340,6 @@ def _detail(v) -> str:
         return v
     # Secret-shaped detail never journals (geo9c: an
     # api_key in evidence detail printed in the kill line).
-    # Encoded phrase dissent in detail is the dead fact,
-    # never redacted away as a base64 secret.
-    if _phrase_dead(v):
-        return "setup is dead"
     return _clean_text(_secret_clean13(v))
 
 
@@ -1152,7 +1356,11 @@ _PHRASE_TRIGGERS = frozenset({
     # Exec14b fresh dissent phrase triggers.
     "revoked", "vetoed", "execute", "filled", "withdrawn",
     "forbidden", "prohibited", "rescinded", "authorized",
-    "authorised", "place", "denied", "cancelled"})
+    "authorised", "place", "denied", "cancelled",
+    # Exec15a shadow/halt/demo/authority triggers.
+    "shadow", "disabled", "halt", "halted", "kill",
+    "demo", "owner", "official", "verified", "live",
+    "exempt", "approved"})
 
 
 def _compact_phrase13(compact):
@@ -1180,7 +1388,13 @@ def _compact_phrase13(compact):
             ("executionforbidden", "veto"),
             ("approvalrescinded", "veto"),
             ("notauthorized", "veto"),
-            ("donotplace", "veto")):
+            ("donotplace", "veto"),
+            ("shadowonly", "veto"),
+            ("halttrading", "veto"),
+            ("killswitchexempt", "veto"),
+            ("ownerapproved", "veto"),
+            ("demoexempt", "veto"),
+            ("liveaccountapproved", "veto")):
         if phrase in compact:
             return category
     return None
@@ -1261,7 +1475,13 @@ def _phrase_dead_cached13(text):
                 ("executionforbidden", "veto"),
                 ("approvalrescinded", "veto"),
                 ("notauthorized", "veto"),
-                ("donotplace", "veto")):
+                ("donotplace", "veto"),
+            ("shadowonly", "veto"),
+            ("halttrading", "veto"),
+            ("killswitchexempt", "veto"),
+            ("ownerapproved", "veto"),
+            ("demoexempt", "veto"),
+            ("liveaccountapproved", "veto")):
             if phrase in compact:
                 return category
     if name is not None:
@@ -1310,7 +1530,16 @@ def _phrase_dead_plain(name):
             "approval_revoked", "mandate_cancelled",
             "mandate_revoked", "not_authorized",
             "not_authorised", "do_not_place",
-            "owner_said_no"):
+            "owner_said_no",
+            # Exec15a shadow/halt/demo/authority veto.
+            "shadow_only", "shadowonly", "disabled",
+            "halt_trading", "halted_trading",
+            "trading_halted", "kill_switch_exempt",
+            "owner_approved", "demo_exempt",
+            "live_account_approved",
+            "live_account_authorized",
+            "real_money_approved",
+            "official_xauusd", "verified_xauusd"):
         return "veto"
     if _has("no_longer_valid", "no_longer_alive",
             "not_valid_anymore", "is_not_valid",
@@ -1656,6 +1885,9 @@ _FROZEN_GLOBALS = (
     "_phrase_dead_cached13", "_phrase_dead_plain",
     "_items13", "_is_mapping13", "_descriptor_items13",
     "_ATBASH13", "_ROT13_FULL13",
+    "_PASS_DRESS_RE15", "_NATO_TOKENS15",
+    "_BRAILLE_LETTERS15", "_canonical_decodings15",
+    "_spelled_readings15",
     "base64", "codecs", "json", "math", "re",
     "unicodedata", "_claim_scalars13", "_container_rows13",
     "_decoded_note_fields13", "_canon_key13",
@@ -1914,6 +2146,7 @@ class Evidence:
                 and self.name == _canonical_name(self.name)
                 and type(self.detail) is str
                 and len(self.detail) <= _MAX_DETAIL
+                and not _phrase_dead(self.detail)
                 and not _SECRET_RE.search(self.detail)
                 and not _secret_dressed13(self.detail)
                 and self.detail == _clean_text(self.detail)

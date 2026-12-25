@@ -63,7 +63,14 @@ from .executor import (
     snapshot_order_request,
 )
 from .manager import _BAR_ENCLOSED14, _marker_decode14
-from .mt5 import sanitize_deviation, sanitize_magic
+from .mt5 import (
+    _extra_dissent15,
+    _scrub15_text,
+    _secret_key15,
+    _stems15,
+    sanitize_deviation,
+    sanitize_magic,
+)
 from .risk import SymbolSpec
 
 # (mt5.py imports MetaTrader5 lazily, so the parent may import
@@ -267,7 +274,7 @@ def _scrub_text(value, limit: int = 200) -> str:
         "<redacted>", text)
     text = re.sub(r"(?i)\b(password|passwd|login)\b",
                   "<redacted>", text)
-    return text[:limit]
+    return _scrub15_text(text)[:limit]
 
 
 def _redact_args(value, _depth=0):
@@ -483,10 +490,12 @@ def _key_norm(key) -> str:
 
 
 def _variant_norms14(key) -> tuple[str, ...]:
-    """Key norms of encoded respellings (exec14c)."""
+    """Key norms of encoded respellings (exec14c/15b:
+    chunked/NATO/braille stems join the duplicate set)."""
     from .mt5_config import _variant_strings14
     return tuple(_key_norm(variant)
-                 for variant in _variant_strings14(key))
+                 for variant in _variant_strings14(key)) \
+        + tuple(_stems15(key))
 
 
 def _is_secret_key(key) -> bool:
@@ -495,6 +504,8 @@ def _is_secret_key(key) -> bool:
     session_open/pin_bar stand."""
     if not isinstance(key, str):
         return False
+    if _secret_key15(key):
+        return True
     norm = _key_norm(key)
     if norm.endswith("s") and len(norm) > 3:
         norm = norm[:-1]
@@ -581,6 +592,20 @@ def _live_dissent(raw, _depth=0) -> bool:
     _restore_pin14()
     if _depth > 3 or not isinstance(raw, dict):
         return False
+    # Exec15b: chunked/NATO/braille/authority/pass dress
+    # beside trade_mode 0 served as proven demo.
+    if _depth == 0 and _extra_dissent15(raw, (
+            "balance", "equity", "free_margin", "margin",
+            "margin_free", "currency", "connected", "login",
+            "leverage", "trade_mode", "trade_allowed",
+            "trade_expert", "server", "company", "name",
+            "margin_mode", "credit", "profit",
+            "margin_level", "margin_so_call",
+            "margin_so_mode", "margin_initial",
+            "margin_maintenance", "assets", "liabilities",
+            "commission_blocked", "fifo_close",
+            "currency_digits")):
+        return True
     # Phrase/container dissent (config12a): note="account
     # is real" / flags={"live account"} beside trade_mode
     # 0 served as proven demo.
@@ -2307,6 +2332,17 @@ def _wire_order_request(request):
     values judged and sent — a lying float volume claimed
     5.0 over stored 0.01 (and vice versa) converted by
     float() hook into the wire request nobody sized."""
+    if _extra_dissent15(request, (
+            "symbol", "direction", "volume", "stop_loss",
+            "entry_ref", "take_profit", "targets", "atr",
+            "risk_money", "alert_id", "bar_index", "magic",
+            "comment", "order_kind", "order_price",
+            "is_scalp", "is_layer", "structural_stop")):
+        return OrderResult(
+            False,
+            message="order request carries encoded/"
+                    "authority dissent — refused pre-send",
+            reason_code="order.invalid_request")
     snap = snapshot_order_request(request)
     if isinstance(snap, OrderResult):
         return snap
@@ -2404,15 +2440,33 @@ class IsolatedMT5Executor:
         # failure retcode / another ticket's identity booked
         # as done.  Success must carry its facts.
         plain = _plain_dict(result)
+        # Exec15b: dissent/authority/pass extra beside a
+        # worker success is unknown, never filled; a
+        # positive claim beside a refusal is unknown.
+        if plain is not None and _extra_dissent15(
+                plain, ("ok", "ticket", "price", "volume",
+                        "message", "retcode", "reason_code",
+                        "bid", "ask"),
+                "done" if plain.get("ok") is True
+                else "reject"):
+            return cls._unknown(
+                what, "reply carries encoded/authority "
+                      "dissent beside its verdict", ticket)
         try:
             if plain is None or _respelled_keys(plain, (
                     "ok", "ticket", "price", "volume", "message",
                     "retcode", "reason_code", "bid", "ask")):
                 raise TypeError("not a plain result dict")
-            res = OrderResult(**plain)
+            res = OrderResult(**{
+                k: plain[k] for k in (
+                    "ok", "ticket", "price", "volume",
+                    "message", "retcode", "reason_code",
+                    "bid", "ask") if k in plain})
         except Exception:  # noqa: BLE001
             return cls._unknown(
-                what, f"reply unreadable ({result!r})", ticket)
+                what, "reply unreadable ("
+                + _scrub15_text(repr(result)) + ")", ticket)
+        res.message = _scrub15_text(res.message or "")
         if not res.ok:
             if not res.reason_code:
                 res.reason_code = "order.unknown_broker"
@@ -2426,7 +2480,8 @@ class IsolatedMT5Executor:
                     and res.volume > max_volume * (1 + 1e-9)):
             return cls._unknown(
                 what,
-                f"success reply without sane facts ({result!r})",
+                "success reply without sane facts ("
+                + _scrub15_text(repr(result)) + ")",
                 ticket if ticket is not None else res.ticket)
         # Crossed/one-sided bid-ask evidence (exec9b) is
         # stripped, never journalled as the judged tick.
@@ -2764,6 +2819,12 @@ class IsolatedMT5Executor:
         # inside the worker before order_send; placing is
         # journaled here, before the RPC that can send.
         _halt = getattr(self, "halt_check", None)
+        if _halt is not None and not callable(_halt):
+            return OrderResult(
+                False,
+                message="risk halt check unreadable at "
+                        "isolated dispatch — refused pre-send",
+                reason_code="order.halt")
         if callable(_halt):
             try:
                 _halted = _halt()
@@ -2776,6 +2837,13 @@ class IsolatedMT5Executor:
                             "dispatch — refused pre-send",
                     reason_code="order.halt")
         _hook = getattr(self, "placement_hook", None)
+        if _hook is not None and not callable(_hook):
+            return OrderResult(
+                False,
+                message="placement journal hook unreadable "
+                        "at placing — refused pre-send, "
+                        "setup stays alive",
+                reason_code="path.journal")
         if callable(_hook):
             try:
                 _verdict = _hook("placing")
@@ -2787,7 +2855,7 @@ class IsolatedMT5Executor:
                             "— refused pre-send, setup stays "
                             "alive",
                     reason_code="path.journal")
-            if _verdict is False:
+            if _verdict is not True and _verdict is not None:
                 return OrderResult(
                     False,
                     message="placement journal refused at "
@@ -3073,6 +3141,8 @@ for _pin14_name in ("_key_norm", "_variant_norms14",
                     "_summarize_args", "_strict_json_loads",
                     "_live_dissent", "_live_norm_dissent14",
                     "_label_names_live",
-                    "_respelled_keys", "_tick_from_wire"):
+                    "_respelled_keys", "_tick_from_wire",
+                    "_extra_dissent15", "_scrub15_text",
+                    "_secret_key15", "_stems15"):
     _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
 del _pin14_name

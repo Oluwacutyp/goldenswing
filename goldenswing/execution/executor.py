@@ -806,7 +806,121 @@ _SYNONYM_VOCAB = (
     frozenset(_SYNONYM_POS_WORDS))
 
 
-def _phrase_claims(text, _stored=_stored_str, _depth=0):
+
+def _exec15c_variants(text):
+    """Chunked-encoding / NATO / braille readings (exec15c):
+    base64/hex/base32/base32hex split by space/dash/colon/
+    dot, embedded NATO-phonetic runs and braille dress of a
+    dissent phrase rode past every judge that only decoded
+    whole tokens.  Bounded; gibberish abstains downstream
+    (only dissent vocabulary binds)."""
+    import base64 as _b64
+    import re as _re
+    if not isinstance(text, str) or not text \
+            or len(text) > 4096:
+        return []
+    text = str.__str__(text)
+    out = []
+    _nato = {
+        "alfa": "a", "alpha": "a", "bravo": "b",
+        "charlie": "c", "delta": "d", "echo": "e",
+        "foxtrot": "f", "golf": "g", "hotel": "h",
+        "india": "i", "juliett": "j", "juliet": "j",
+        "kilo": "k", "lima": "l", "mike": "m",
+        "november": "n", "oscar": "o", "papa": "p",
+        "quebec": "q", "romeo": "r", "sierra": "s",
+        "tango": "t", "uniform": "u", "victor": "v",
+        "whiskey": "w", "xray": "x", "yankee": "y",
+        "zulu": "z"}
+    _run = []
+    for _w in _re.findall(r"[a-z]+", text.lower()) + [""]:
+        if _w in _nato:
+            _run.append(_nato[_w])
+        else:
+            if len(_run) >= 3:
+                out.append("".join(_run))
+            _run = []
+    if any("\u2800" <= c <= "\u28ff" for c in text):
+        _bm = {
+            "\u2801": "a", "\u2803": "b", "\u2809": "c",
+            "\u2819": "d", "\u2811": "e", "\u280b": "f",
+            "\u281b": "g", "\u2813": "h", "\u280a": "i",
+            "\u281a": "j", "\u2805": "k", "\u2807": "l",
+            "\u280d": "m", "\u281d": "n", "\u2815": "o",
+            "\u280f": "p", "\u281f": "q", "\u2817": "r",
+            "\u280e": "s", "\u281e": "t", "\u2825": "u",
+            "\u2827": "v", "\u283a": "w", "\u282d": "x",
+            "\u283d": "y", "\u2835": "z"}
+        out.append("".join(
+            _bm.get(c, " ") for c in text))
+        out.append("".join(
+            _bm.get(c, "") for c in text))
+    _toks = _re.findall(r"[A-Za-z0-9+/=]+", text)
+
+    def _encodedish(tok):
+        return any(c.isdigit() or c in "+/=" for c in tok) \
+            or (any(c.isupper() for c in tok)
+                and any(c.islower() for c in tok)) \
+            or (tok.isupper() and len(tok) >= 3)
+
+    _seen = set()
+    for _i in range(min(len(_toks), 64)):
+        if not _encodedish(_toks[_i]):
+            continue
+        _joined = ""
+        for _j in range(_i, min(len(_toks), _i + 16)):
+            if _j > _i and len(_toks[_j]) > 12:
+                break
+            _joined += _toks[_j]
+            if len(_joined) < 8 or len(_joined) > 1024 \
+                    or _joined in _seen:
+                continue
+            _seen.add(_joined)
+            _raws = []
+            if len(_joined) % 2 == 0 and _re.fullmatch(
+                    r"[0-9a-fA-F]+", _joined):
+                try:
+                    _raws.append(bytes.fromhex(_joined))
+                except ValueError:
+                    pass
+            if _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}",
+                             _joined):
+                try:
+                    _raws.append(_b64.b64decode(
+                        _joined + "=" * (-len(_joined) % 4),
+                        validate=True))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if _re.fullmatch(r"[A-Z2-7]+={0,6}", _joined):
+                try:
+                    _raws.append(_b64.b32decode(
+                        _joined + "=" * (-len(_joined) % 8)))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if _re.fullmatch(r"[0-9A-V]+={0,6}", _joined):
+                try:
+                    _raws.append(_b64.b32hexdecode(
+                        _joined + "=" * (-len(_joined) % 8)))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            for _raw in _raws:
+                try:
+                    _word = _raw.decode("utf-8", "strict")
+                except UnicodeDecodeError:
+                    continue
+                if len(_word) >= 3 and all(
+                        c.isprintable() or c.isspace()
+                        for c in _word):
+                    out.append(_word)
+    return out
+
+
+_PHRASE_CLAIMS_ORIG = [None]
+
+
+def _phrase_claims(text, _stored=_stored_str, _depth=0,
+                   _orig15=_PHRASE_CLAIMS_ORIG,
+                   _variants_fn=_exec15c_variants):
     """(negative, positive) plain-English execution claims in
     broker wording (exec12a, order12a): compound/camel/
     underscore/reversed dress ("rejected_by_broker",
@@ -955,6 +1069,9 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
         r"no connection|long only|short only|close only|"
         r"hedge prohibited|limit (?:orders|volume|positions)|"
         r"declined|not accepted|unaccepted|bounced|aborted|"
+        r"vetoed|halted|not taken|live account|"
+        r"real account|authorization revoked|"
+        r"do not place|owner vetoed|"
         r"missed|stale|lapsed|whiffed|fumbled|breached|"
         r"zone failed|failed zone|level broken|"
         r"chase cap|too far|below floor|ladder spacing|"
@@ -1249,7 +1366,10 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                   "missed", "stale", "lapsed", "aborted",
                   "filled", "execut", "done", "placed",
                   "success", "opened", "accepted", "confirm",
-                  "resting", "working", "retcode", "1000")
+                  "resting", "working", "retcode", "1000",
+                  "veto", "halt", "taken", "revok",
+                  "liveaccount", "realaccount")
+        _whole.extend(_variants_fn(_orig))
         for _tok in _candidates[:400]:
             _decoded = [_atbash(_tok), _tok[::-1]]
             try:
@@ -1347,7 +1467,7 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                     positive = True
                 elif any(_stem in _text.lower()
                          for _stem in _stems):
-                    _n2, _p2 = _phrase_claims(
+                    _n2, _p2 = _orig15[0](
                         _text, _depth=1)
                     negative = negative or _n2
                     positive = positive or _p2
@@ -1356,7 +1476,11 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                 if _text else ""
             if _bare in ("rejected", "cancelled", "canceled",
                          "failed", "expired", "denied",
-                         "refused", "unfilled"):
+                         "refused", "unfilled", "vetoed",
+                         "halted", "ownervetoed", "nottaken",
+                         "liveaccount", "realaccount",
+                         "authorizationrevoked",
+                         "donotplace"):
                 negative = True
             elif _bare in ("filled", "executed", "done",
                            "placed", "success", "opened"):
@@ -1364,10 +1488,13 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
             if _text and all(c.isprintable() for c in _text) \
                     and any(_stem in _text.lower()
                             for _stem in _stems):
-                _n2, _p2 = _phrase_claims(_text, _depth=1)
+                _n2, _p2 = _orig15[0](_text, _depth=1)
                 negative = negative or _n2
                 positive = positive or _p2
     return negative, positive
+
+
+_PHRASE_CLAIMS_ORIG[0] = _phrase_claims
 
 
 # Exec12a extra claim fields beyond the synonym table: plain
@@ -2371,7 +2498,7 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
     if _state[0] is None:
         import re as _re
         _SECRET_RE = _re.compile(
-            r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|"
+            r"(?i)\b(password|passwd|pass|pwd|token|secret|api[_-]?key|"
             r"auth|passcode|cvv|iban|recovery phrase|seed phrase|"
             r"mnemonic(?: words)?|auth code)\b(\s*[:=]\s*)([^\s,;]+)"
             # Order11a: the bare-space leg ate ordinary wording
@@ -2379,7 +2506,7 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
             # failed"); a bare value redacts only when secret-
             # shaped (digit-bearing or long), assignments stay
             # aggressive.
-            r"|\b(password|passwd|pwd|token|secret|api[_-]?key|"
+            r"|\b(password|passwd|pass|pwd|token|secret|api[_-]?key|"
             r"auth|passcode|cvv|iban|recovery phrase|seed phrase|"
             r"mnemonic(?: words)?|auth code)\b(\s+)"
             r"([^\s,;]*\d[^\s,;]*|[A-Za-z]{10,})"
@@ -2450,7 +2577,7 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
         # (digit-bearing or long), ordinary wording stands.
         _SECRET_RE3 = _re.compile(
             r"(?i)(?P<prefix>"
-            r"\b(?:password|passwd|pwd|token|secret|auth|"
+            r"\b(?:password|passwd|pass|pwd|token|secret|auth|"
             r"api[_ -]?key)\s+(?:is|was|were)\s*[:=]?\s+"
             # Order11a: arrow / pipe / parenthesised key dress
             # ("password -> X", "password|X", "(password) X").
@@ -2696,6 +2823,11 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
     text = _re.sub(
         r"(?i)\b(?:fencing[ _-]?token|token[ _-]?count)"
         r"\s*[:=]?\s*\d+\b", _hold_counter_early, text)
+    # Exec15c honest pass/pwd fields stand whole.
+    text = _re.sub(
+        r"(?i)\b(?:pass_rate|pwd_changed_at)"
+        r"\s*[:=]\s*[A-Za-z0-9:.\-+TZ%]+",
+        _hold_counter_early, text)
 
     def _sub4(m):
         if m.group("prefix"):
@@ -3036,13 +3168,15 @@ _PRICE_MAX = 1e7
 _PRICE_MIN = 1e-4
 
 
-def validate_order_request(request: OrderRequest) -> OrderResult | None:
+def validate_order_request(request: OrderRequest,
+                           _validate_fn=None) -> OrderResult | None:
     """Total wrapper: a forged request (None, missing fields,
     raising properties / __eq__ / __float__) is a named refusal,
     never an AttributeError/RuntimeError in the order path
     (size4c probe: validate(None) raised)."""
     try:
-        return _validate_order_request(request)
+        return (_validate_fn
+                or _VALIDATE_ORIG[0])(request)
     except Exception:  # noqa: BLE001 - unreadable request shape
         # Order9a: an interrupt in a request property propagates;
         # it is not a named refusal the caller may retry past.
@@ -3079,25 +3213,87 @@ for _kind14, _names14 in (
             _fold_field_name(_name14)] = _kind14
 del _kind14, _names14, _name14
 
+_SIZING_HELPERS = (_phrase_claims, _redact_message,
+                   _fold_field_name, _exact)
 
-def _sizing_extra_dissent(request, volume, risk_money):
+
+def _sizing_extra_dissent(request, volume, risk_money,
+                          _helpers=None):
     """True when a non-canonical sizing/account/secret
     extra contradicts the exact volume (sizing14c).
     Coherent restatements stand; descriptor flips,
     container/generator rows and JSON/assignment notes
     judge like the fields they spell."""
     import re as _re
+    # Exec15c captured judges: a callback rebinding the
+    # module phrase/redact/fold helpers cannot disarm the
+    # next request judgement.
+    _phrase_fn, _redact_fn, _fold_fn, _exact_fn = \
+        _helpers or _SIZING_HELPERS
     from collections import Counter as _Counter
     from collections import deque as _deque
     from fractions import Fraction as _Frac
-    vol_x = _exact(volume)
-    risk_x = _exact(risk_money)
+    vol_x = _exact_fn(volume)
+    risk_x = _exact_fn(risk_money)
     budget = [4096]
+
+    def _claim15(value, words, depth=0):
+        if depth > 4:
+            return True
+        if isinstance(value, (list, tuple, set, frozenset)):
+            rows = list(list.__iter__(value)) \
+                if isinstance(value, list) else \
+                list(tuple.__iter__(value)) \
+                if isinstance(value, tuple) else \
+                list(set.__iter__(value)) \
+                if isinstance(value, set) else \
+                list(frozenset.__iter__(value))
+            return any(_claim15(row, words, depth + 1)
+                       for row in rows[:64])
+        if isinstance(value, dict):
+            return any(_claim15(row, words, depth + 1)
+                       for row in list(
+                           dict.values(value))[:64])
+        if isinstance(value, str):
+            return str.__str__(value).strip(
+            ).casefold() in words
+        return value in words
+
+    def _extra15(folded, value):
+        if folded in (
+                "authority", "permission", "consent",
+                "mandate", "ownerapproved",
+                "ownerapproval", "goahead", "greenlight",
+                "signoff", "ratified", "endorsed",
+                "approved", "authorized", "authorised",
+                "demo", "isdemo"):
+            return _claim15(value, (
+                False, 0, "false", "no", "denied",
+                "vetoed", "revoked", "withdrawn",
+                "rescinded", "forbidden", "prohibited"))
+        if folded in (
+                "halted", "ishalted", "tradinghalted",
+                "paused", "blocked", "vetoed", "veto",
+                "donottrade", "notrade", "killswitch",
+                "islive", "isreal", "live", "real",
+                "funded", "production"):
+            return _claim15(value, (
+                True, 1, "true", "yes", "halted",
+                "live", "real"))
+        if folded in (
+                "environment", "env", "accounttype",
+                "accountmode", "tradingmode", "mode",
+                "provenance"):
+            return _claim15(value, (
+                "live", "real", "production", "prod",
+                "mainnet", "funded", "real money",
+                "live account", "real account"))
+        return False
 
     def _judge(kind, value):
         if value is None:
             return False
-        num = _exact(value)
+        num = _exact_fn(value)
         if kind == "account":
             return True
         if num is None:
@@ -3112,12 +3308,12 @@ def _sizing_extra_dissent(request, volume, risk_money):
         return risk_x is None or num != risk_x
 
     def _judge_text(text):
-        if _redact_message(text) != text:
+        if _redact_fn(text) != text:
             return True
         # Geo14b verdict dress in an extra note: encoded
         # or plain geometry dissent beside the exact
         # request refuses like a sizing contradiction.
-        if _phrase_claims(text)[0]:
+        if _phrase_fn(text)[0]:
             return True
         for match in _re.finditer(
                 r"(?i)[\"']?(lot_size|position_size|"
@@ -3126,7 +3322,7 @@ def _sizing_extra_dissent(request, volume, risk_money):
                 r"equity|balance)[\"']?\s*[:=]\s*"
                 r"([0-9]+(?:\.[0-9]+)?)", text):
             kind = _SIZING_EXTRA_KINDS.get(
-                _fold_field_name(match.group(1)), "lot")
+                _fold_fn(match.group(1)), "lot")
             if _judge(kind, float(match.group(2))):
                 return True
         return False
@@ -3142,9 +3338,11 @@ def _sizing_extra_dissent(request, volume, risk_money):
                         if isinstance(key, bytes) \
                         else str.__str__(key)
                     kind = _SIZING_EXTRA_KINDS.get(
-                        _fold_field_name(text))
+                        _fold_fn(text))
                     if kind is not None and _judge(
                             kind, item):
+                        return True
+                    if _extra15(_fold_fn(text), item):
                         return True
                 if _walk(item, depth + 1):
                     return True
@@ -3222,7 +3420,7 @@ def _sizing_extra_dissent(request, volume, risk_money):
         in_instance = isinstance(attrs, dict) \
             and key in dict.keys(attrs)
         kind = _SIZING_EXTRA_KINDS.get(
-            _fold_field_name(name))
+            _fold_fn(name))
         if not in_instance and kind is None:
             continue
         try:
@@ -3239,11 +3437,11 @@ def _sizing_extra_dissent(request, volume, risk_money):
         # contradicting the request direction, a dead
         # verdict key, or a verdict/decision label naming
         # dissent -- plain or encoded -- refuses.
-        _fold14 = _fold_field_name(name)
+        _fold14 = _fold_fn(name)
         if _fold14 in ("side", "direction", "bias"):
-            _dir14 = _exact(getattr(request, "direction",
+            _dir14 = _exact_fn(getattr(request, "direction",
                                     None))
-            _val14 = _exact(first)
+            _val14 = _exact_fn(first)
             if _val14 is None or _dir14 is None \
                     or _val14 != _dir14:
                 return True
@@ -3255,20 +3453,30 @@ def _sizing_extra_dissent(request, volume, risk_money):
             return True
         if _fold14 in ("verdict", "decision", "outcome",
                        "status") and isinstance(first, str) \
-                and _phrase_claims(first)[0]:
+                and _phrase_fn(first)[0]:
+            return True
+        # Exec15c forged authority/halt/demo extras beside
+        # the exact request: authority=False, halted=True,
+        # environment="live" validated clean and placed.
+        if _extra15(_fold14, first):
             return True
         if _walk(first):
             return True
     # A generator/container callback flipping the exact
     # volume mid-scan (TOCTOU): the judged lot stands.
     try:
-        return _exact(getattr(request, "volume", None)) \
+        return _exact_fn(getattr(request, "volume", None)) \
             != vol_x
     except Exception:  # noqa: BLE001 - unreadable
         return True
 
 
-def _validate_order_request(request) -> OrderResult | None:
+_VALIDATE_ORIG = [None]
+
+
+def _validate_order_request(request, _sizing_fn=None,
+                            _phrase_fn=None,
+                            _twin_fn=None) -> OrderResult | None:
     """Degenerate-request refusal shared by every executor.
 
     Non-finite values fail OPEN through ordinary comparisons
@@ -3284,7 +3492,8 @@ def _validate_order_request(request) -> OrderResult | None:
     # encoded or class-level twin beside the canonical field is
     # ambiguous evidence — the canonical long validated while
     # its twin carried the short.  Refused, never ignored.
-    if _twin_field(request, _REQUEST_FIELDS) is not None:
+    if (_twin_fn or _VALIDATE_HELPERS[2])(
+            request, _REQUEST_FIELDS) is not None:
         return OrderResult(
             False, message="order request carries a respelled "
                            "twin field — refused",
@@ -3307,8 +3516,24 @@ def _validate_order_request(request) -> OrderResult | None:
     # Synonym sizing extras (sizing14c): lot_size/qty/
     # equity/meta/note claims contradicting the exact
     # volume refuse, never ride beside a 0.01-lot send.
-    if _sizing_extra_dissent(
+    if (_sizing_fn or _VALIDATE_HELPERS[0])(
             request, _raw["volume"], _raw["risk_money"]):
+        return OrderResult(
+            False, message="order request carries a "
+                           "contradictory sizing extra "
+                           "— refused",
+            reason_code="order.invalid_request")
+    # Exec15c comment dissent: a veto/halt/live claim in
+    # the broker comment beside the exact request never
+    # places (honest GS_<playbook> comments stand).
+    if isinstance(_raw["comment"], str) and (
+            _phrase_fn or _VALIDATE_HELPERS[1])(
+                _raw["comment"])[0]:
+        return OrderResult(
+            False, message="order request comment carries "
+                           "a dissent claim — refused",
+            reason_code="order.invalid_request")
+    if False:
         return OrderResult(
             False, message="order request carries a "
                            "contradictory sizing extra "
@@ -4093,7 +4318,14 @@ class OrderResult:
             self.reason_code = "order.unknown_broker"
 
 
-def snapshot_order_request(request):
+_VALIDATE_HELPERS = (_sizing_extra_dissent, _phrase_claims,
+                     _twin_field)
+_VALIDATE_ORIG[0] = _validate_order_request
+
+
+def snapshot_order_request(request, _sizing_fn=None,
+                           _twin_fn=None,
+                           _validate_fn=None):
     """Exact-type copy of a request, read ONCE, validated
     (order6a TOCTOU/aliasing): a flipping-property request
     validated as a long and sent as a short, and a targets list
@@ -4103,7 +4335,8 @@ def snapshot_order_request(request):
     # Twin fields on the ORIGINAL (exec10a): the snapshot copy
     # would drop the twin and validate clean.
     try:
-        _twin = _twin_field(request, _REQUEST_FIELDS)
+        _twin = (_twin_fn or _VALIDATE_HELPERS[2])(
+            request, _REQUEST_FIELDS)
     except Exception:  # noqa: BLE001 - unreadable request shape
         _twin = "unreadable"
     if _twin is not None:
@@ -4112,7 +4345,7 @@ def snapshot_order_request(request):
                            "twin field — refused",
             reason_code="order.invalid_request")
     try:
-        _extra14 = _sizing_extra_dissent(
+        _extra14 = (_sizing_fn or _VALIDATE_HELPERS[0])(
             request, getattr(request, "volume", None),
             getattr(request, "risk_money", 0.0))
     except Exception:  # noqa: BLE001 - unreadable shape
@@ -4196,10 +4429,11 @@ def snapshot_order_request(request):
         order_price=raw["order_price"],
         is_scalp=raw["is_scalp"], is_layer=raw["is_layer"],
         structural_stop=raw["structural_stop"])
-    refusal = validate_order_request(raw_request)
+    refusal = (_validate_fn or _VALIDATE_ORIG[0])(
+        raw_request)
     if refusal is not None:
         return refusal
-    refusal = validate_order_request(snap)
+    refusal = (_validate_fn or _VALIDATE_ORIG[0])(snap)
     return refusal if refusal is not None else snap
 
 
