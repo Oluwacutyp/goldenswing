@@ -208,6 +208,21 @@ def _norm_name(name) -> str:
         decoded = re.sub(
             r"\\x([0-9a-fA-F]{2})",
             lambda m: chr(int(m.group(1), 16)), decoded)
+        # JS brace / octal / CSS escapes (feed14c audit):
+        # b\u{69}d, \142id and \62 id beside bid served.
+        decoded = re.sub(
+            r"\\u\{([0-9a-fA-F]{1,6})\}",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) < 0x110000 else m.group(0),
+            decoded)
+        decoded = re.sub(
+            r"\\([0-7]{3})",
+            lambda m: chr(int(m.group(1), 8)), decoded)
+        decoded = re.sub(
+            r"\\([0-9a-fA-F]{1,6})[ \t]",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) < 0x110000 else m.group(0),
+            decoded)
         if decoded == s:
             break
         s = decoded
@@ -276,6 +291,224 @@ _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS) | frozense
         "stale", "halted", "offline"))
 #: Row bound (data8b) for normalize_tick_frame.
 _MAX_NORMALIZE_ROWS = 20_000_000
+
+# Fresh encoded dress (feed14c audit): atbash / rot-N /
+# braille / NATO-phonetic / base32hex / punycode key twins
+# beside the exact claim served whole in tick_log and the
+# web-terminal adapter.  One variant expansion for both.
+_BRAILLE14 = {
+    "\u2801": "a", "\u2803": "b", "\u2809": "c",
+    "\u2819": "d", "\u2811": "e", "\u280b": "f",
+    "\u281b": "g", "\u2813": "h", "\u280a": "i",
+    "\u281a": "j", "\u2805": "k", "\u2807": "l",
+    "\u280d": "m", "\u281d": "n", "\u2815": "o",
+    "\u280f": "p", "\u281f": "q", "\u2817": "r",
+    "\u280e": "s", "\u281e": "t", "\u2825": "u",
+    "\u2827": "v", "\u283a": "w", "\u282d": "x",
+    "\u283d": "y", "\u2835": "z", "\u2800": " ",
+}
+_NATO14 = {
+    "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f",
+    "golf": "g", "hotel": "h", "india": "i",
+    "juliet": "j", "juliett": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q",
+    "romeo": "r", "sierra": "s", "tango": "t",
+    "uniform": "u", "victor": "v", "whiskey": "w",
+    "xray": "x", "yankee": "y", "zulu": "z",
+}
+
+
+def _key_variants14(name) -> set:
+    """Every norm one key can wear, round14 dress included."""
+    variants = _key_norm_variants13(name, _norm_name)
+    if isinstance(name, (bytes, bytearray)):
+        try:
+            name = bytes(name).decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            return variants
+    if not isinstance(name, str):
+        return variants
+    plain = str.__str__(name)
+    forms = {plain}
+    if any(c in _BRAILLE14 for c in plain):
+        forms.add("".join(_BRAILLE14.get(c, c) for c in plain))
+    tokens = [t for t in re.split(r"[^A-Za-z]+", plain) if t]
+    if len(tokens) >= 2 and all(
+            t.casefold() in _NATO14 for t in tokens):
+        forms.add("".join(_NATO14[t.casefold()]
+                          for t in tokens))
+    if plain.casefold().startswith("xn--"):
+        try:
+            forms.add(plain.encode("ascii").decode("idna"))
+        except (UnicodeError, ValueError):
+            pass
+    body = plain.strip().rstrip("=")
+    if len(body) >= 4 and re.fullmatch(r"[0-9A-V]+", body):
+        try:
+            import base64 as _b64_14
+            raw = _b64_14.b32hexdecode(
+                body + "=" * (-len(body) % 8))
+            if _b64_14.b32hexencode(raw).decode().rstrip(
+                    "=") == body:
+                forms.add(raw.decode("ascii"))
+        except Exception:  # noqa: BLE001,S110 - not base32hex
+            pass
+    for form in tuple(forms):
+        # Rot/atbash only for 3+ letters: a 2-letter honest
+        # name (lt) rotates onto px by accident.
+        if sum(c.isalpha() for c in form) < 3:
+            continue
+        forms.add("".join(
+            chr(122 - (ord(c) - 97)) if "a" <= c <= "z"
+            else chr(90 - (ord(c) - 65)) if "A" <= c <= "Z"
+            else c for c in form))
+        if re.fullmatch(r"[A-Za-z_]+", form):
+            for shift in range(1, 26):
+                forms.add("".join(
+                    chr(97 + (ord(c) - 97 + shift) % 26)
+                    if "a" <= c <= "z"
+                    else chr(65 + (ord(c) - 65 + shift) % 26)
+                    if "A" <= c <= "Z" else c
+                    for c in form))
+    variants.update(_norm_name(form) for form in forms)
+    return {v for v in variants if v}
+
+
+def _capitalized_canonical14(name, known):
+    """Canonical field for an honest Capitalized/UPPER
+    spelling (feed14c), else None.  Beside the exact field
+    it stays a second claim; alone it is the field."""
+    if not isinstance(name, str):
+        return None
+    plain = str.__str__(name)
+    lower = plain.casefold()
+    if lower not in known or plain == lower:
+        return None
+    titled = "_".join(part.capitalize()
+                      for part in lower.split("_"))
+    if plain in (titled, lower.upper(), lower.capitalize()):
+        return lower
+    return None
+
+
+_DUPKEY14_VOCAB = frozenset(_norm_name(k) for k in (
+    "symbol", "instrument", "verdict", "code", "authority",
+    "open", "high", "low", "close", "bid", "ask", "time",
+    "timestamp", "volume", "spread", "state", "measured",
+    "complete", "tradeable", "forming", "stale",
+    "disconnected", "token", "password", "secret"))
+_DUPKEY14_RE = re.compile(
+    r"""["']?([A-Za-z_][A-Za-z0-9_\\-]*)["']?\s*:""")
+_FRESH_PHRASE14_RE = re.compile(
+    r"(?i)(?:\b(?:feed|quotes?|prices?|data)\s+"
+    r"(?:is|are)\s+stale\b"
+    r"|\bstale\s+(?:feed|quotes?|prices?)\b"
+    r"|\bforming\s+(?:candle|bar)\b"
+    r"|\b(?:candle|bar)\s+forming\b"
+    r"|\bdo\s+not\s+trade\b|\bdon'?t\s+trade\b"
+    r"|\b(?:market|exchange)\s+closed\b"
+    r"|\bconnection\s+dropped\b"
+    r"|\b(?:incomplete|partial)\s+(?:bar|candle)\b"
+    r"|\b(?:bar|candle)\s+incomplete\b"
+    r"|\bwrong\s+(?:pair|timeframe)\b"
+    r"|\bdelayed\s+(?:feed|quotes?)\b"
+    r"|\bfeed\s+delayed\b"
+    r"|\bsetup\s+invalidated\b|\bsignal\s+invalid\b"
+    r"|\balready\s+filled\b|\bduplicate\s+signal\b"
+    r"|\bnot\s+a\s+setup\b)")
+_NEG14_RE = re.compile(
+    r"(?i)\b(?:is|are|was|were)\s+not\s+"
+    r"(?:stale|closed|forming|delayed|disconnected)\b"
+    r"|\b(?:not|never|no\s+longer)\s+"
+    r"(?:stale|closed|forming|delayed|disconnected|"
+    r"incomplete)\b")
+
+
+def _text_dissent14(text: str) -> bool:
+    plain = str.__str__(text)[:8192]
+    if _phrase_dissent13(plain):
+        return True
+    cleaned = _NEG14_RE.sub("current", plain)
+    if _FRESH_PHRASE14_RE.search(cleaned):
+        return True
+    # Duplicate-key JSON two truths (feed14c): respelled,
+    # single-quoted, unquoted and fresh-vocab keys count.
+    seen = set()
+    for key in _DUPKEY14_RE.findall(plain):
+        norms = _key_variants14(key) & _DUPKEY14_VOCAB
+        if norms & seen:
+            return True
+        seen.update(norms)
+    return False
+
+
+def _dissent14(value, _depth=0, _seen=None) -> bool:
+    """Dissent in any container dress (feed14c): bytes,
+    deque, namespace/dataclass/slots objects and
+    iterable-only containers beside a healthy claim were
+    dropped unjudged.  Bounded; cycles and iterators are
+    absent evidence, never ignorable extras."""
+    if _depth > 4:
+        return True
+    if value is None or isinstance(
+            value, (bool, int, float, datetime, date)):
+        return False
+    if isinstance(value, str):
+        return _text_dissent14(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _text_dissent14(
+            bytes(value).decode("utf-8", "ignore"))
+    if _seen is None:
+        _seen = set()
+    if id(value) in _seen:
+        return True
+    _seen = _seen | {id(value)}
+    if isinstance(value, dict):
+        if _nested_dissent13(value, _norm_name):
+            return True
+        return any(
+            _dissent14(k, _depth + 1, _seen)
+            or _dissent14(v, _depth + 1, _seen)
+            for k, v in list(dict.items(value))[:200])
+    if hasattr(value, "__next__") and hasattr(
+            value, "__iter__"):
+        return True
+    items = None
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+    elif hasattr(value, "__iter__"):
+        try:
+            items = []
+            for item in value:
+                items.append(item)
+                if len(items) > 200:
+                    return True
+        except Exception:  # noqa: BLE001 - dying container
+            return True
+    if items is not None:
+        if len(items) > 200:
+            return True
+        return any(_dissent14(item, _depth + 1, _seen)
+                   for item in items)
+    stored = []
+    try:
+        namespace = vars(value)
+        if isinstance(namespace, dict):
+            stored.extend(namespace.values())
+    except Exception:  # noqa: BLE001,S110 - no stored attrs
+        pass
+    for klass in type(value).__mro__:
+        slots = vars(klass).get("__slots__")
+        if isinstance(slots, str):
+            slots = (slots,)
+        if slots:
+            for slot in slots:
+                if hasattr(value, slot):
+                    stored.append(getattr(value, slot))
+    return any(_dissent14(item, _depth + 1, _seen)
+               for item in stored[:200])
 
 #: Stored-row canonical shapes: the logger writes prices and
 #: spread at exactly 5dp, volumes as whole counts, stamps as
@@ -399,7 +632,7 @@ def tick_csv_name(day: str) -> str:
 
 
 _OFFSET_TAIL_RE = re.compile(
-    r"([+-])([0-9]{2})(?::?([0-9]{2}))?(?::[0-9]{2})?$")
+    r"([+-])([0-9]{2})(?::?([0-9]{2}))?(?::([0-9]{2}))?$")
 
 
 def _fabricated_offset(text) -> bool:
@@ -415,7 +648,10 @@ def _fabricated_offset(text) -> bool:
     sign = 1 if match.group(1) == "+" else -1
     hours = int(match.group(2))
     minutes = int(match.group(3) or 0)
-    if minutes >= 60:
+    # Sub-minute offset seconds (feed14c): +00:00:30 /
+    # +14:00:01 minted an invented instant; the seconds
+    # group was matched and ignored.
+    if minutes >= 60 or int(match.group(4) or 0):
         return True
     total = sign * (hours * 60 + minutes)
     return total > 14 * 60 or total < -12 * 60
@@ -834,8 +1070,12 @@ class TickLogger:
             info = path.lstat()
         except OSError:
             return None
+        # ctime included (feed14c): a same-size tail rewrite
+        # with mtime restored appended an inversion past the
+        # sig; ctime cannot be restored by utime.
         return (info.st_dev, info.st_ino, info.st_size,
-                info.st_mtime_ns, info.st_nlink, info.st_mode)
+                info.st_mtime_ns, info.st_nlink, info.st_mode,
+                info.st_ctime_ns)
 
     def _tail_consistent(self, day: str, tail) -> bool:
         """Cached tail vs itself + its file sig (feed9c):
@@ -866,7 +1106,7 @@ class TickLogger:
                     return False
             sig = tail.get("sig")
             size = sig[2] if isinstance(sig, tuple) \
-                and len(sig) == 6 else None
+                and len(sig) in (6, 7) else None
             key = tail.get("key")
             if key is None:
                 # Header-only / absent file only: a data file
@@ -1087,7 +1327,7 @@ class TickLogger:
             # inversion against the file's real tail.
             fh_sig = (opened.st_dev, opened.st_ino,
                       opened.st_size, opened.st_mtime_ns,
-                      opened.st_nlink) \
+                      opened.st_nlink, opened.st_ctime_ns) \
                 if size is not None else None
             if size is not None and size == self._expected_size \
                     and same_inode \
@@ -1170,7 +1410,8 @@ class TickLogger:
             self._expected_size = _info.st_size
             self._expected_sig = (
                 _info.st_dev, _info.st_ino, _info.st_size,
-                _info.st_mtime_ns, _info.st_nlink)
+                _info.st_mtime_ns, _info.st_nlink,
+                _info.st_ctime_ns)
         except (OSError, ValueError):
             self._expected_size = None
             self._expected_sig = None
@@ -1266,7 +1507,7 @@ class TickLogger:
                         _decoded = _k.decode("utf-8", "strict")
                     except UnicodeDecodeError:
                         _decoded = ""
-                    if _norm_name(_decoded) in _KNOWN_TICK_NORM:
+                    if _key_variants14(_decoded) & _KNOWN_TICK_NORM:
                         self.dropped_corrupt += 1
                         return False
             try:
@@ -1298,6 +1539,18 @@ class TickLogger:
                 self.dropped_corrupt += 1
                 return False
             tick = _claimed
+            # Honest capitalized fields (feed14c): Symbol/
+            # Bid/Time alone are the fields, judged as such;
+            # beside the exact field they stay a second claim.
+            for key_name in list(dict.keys(tick)):
+                canonical = _capitalized_canonical14(
+                    key_name, _KNOWN_TICK_KEYS)
+                if canonical is None:
+                    continue
+                if canonical in tick:
+                    self.dropped_corrupt += 1
+                    return False
+                tick[canonical] = tick.pop(key_name)
             # Respelled known keys (feed7c): Symbol=EURUSD is a
             # foreign claim, never an ignorable extra field.
             # Underlying keys only — a lying dict subclass's
@@ -1306,15 +1559,23 @@ class TickLogger:
                 if isinstance(key_name, str):
                     plain = _plain_str(key_name)
                     if plain not in _KNOWN_TICK_KEYS and (
-                            _key_norm_variants13(
-                                plain, _norm_name)
+                            not (plain.startswith("__")
+                                 and plain.endswith("__"))
+                            and _key_variants14(plain)
                             & _KNOWN_TICK_NORM
-                            or _nested_dissent13(
-                                tick[key_name], _norm_name)
-                            or _phrase_dissent13(
-                                tick[key_name])):
+                            or _dissent14(tick[key_name])):
                         self.dropped_corrupt += 1
                         return False
+            # flags is a known key, not a dissent laundry
+            # (feed14c); a container callback mutating the
+            # tick or logger during the scan is absent too.
+            if _dissent14(tick.get("flags")):
+                self.dropped_corrupt += 1
+                return False
+            if self._state_snapshot() != _snap:
+                self._state_restore(_snap)
+                self.dropped_corrupt += 1
+                return False
             ts = tick.get("time")
             if ts is None:
                 return False
@@ -1625,7 +1886,8 @@ class TickLogger:
                 self._expected_size = _info.st_size
                 self._expected_sig = (
                     _info.st_dev, _info.st_ino, _info.st_size,
-                    _info.st_mtime_ns, _info.st_nlink)
+                    _info.st_mtime_ns, _info.st_nlink,
+                    _info.st_ctime_ns)
             except (OSError, ValueError):
                 self._expected_size = None
                 self._expected_sig = None
@@ -1993,6 +2255,13 @@ def normalize_tick_frame(df, symbol: str = ""):
     if not isinstance(df, pd.DataFrame) or len(df) == 0 \
             or len(df) > _MAX_NORMALIZE_ROWS:
         return empty
+    # Frame attrs dissent (feed14c): the snapshot drops
+    # attrs, so a dissent note there served unjudged.
+    try:
+        if _dissent14(df.attrs):
+            return empty
+    except Exception:  # noqa: BLE001 — dying container
+        return empty
     # Stored-frame snapshot (data8b/9b).
     _snap = _snapshot_frame(df)
     if _snap is None:
@@ -2004,6 +2273,14 @@ def normalize_tick_frame(df, symbol: str = ""):
                           "_data", df.columns))]
     except Exception:  # noqa: BLE001 — dying container absent
         return empty
+    # Honest capitalized columns (feed14c): Time/Bid/Ask
+    # alone are the fields; beside exact they refuse below.
+    _cols = list(df.columns)
+    df.columns = [
+        _capitalized_canonical14(c, _KNOWN_TICK_KEYS)
+        if _capitalized_canonical14(c, _KNOWN_TICK_KEYS)
+        and _capitalized_canonical14(c, _KNOWN_TICK_KEYS)
+        not in _cols else c for c in _cols]
     if df.columns.has_duplicates \
             or not {"time", "bid", "ask"} <= set(df.columns):
         return empty
@@ -2019,31 +2296,44 @@ def normalize_tick_frame(df, symbol: str = ""):
     # is a foreign claim that was relabeled under the caller's
     # symbol; a Bid column is a second price claim.  Ambiguous
     # frame, empty export — never a silent pick.
-    for col_name in df.columns:
+    for _pos, col_name in enumerate(df.columns):
         if isinstance(col_name, bytes):
             try:
                 _decoded = col_name.decode("utf-8", "strict")
             except UnicodeDecodeError:
                 _decoded = ""
-            if _norm_name(_decoded) in _KNOWN_TICK_NORM:
+            if _key_variants14(_decoded) & _KNOWN_TICK_NORM:
                 _log.warning(
                     "normalize_tick_frame: bytes column "
                     "— empty export")
                 return empty
+        # Tuple column / flags dissent (feed14c), and every
+        # cell of an unknown column — dissent past row 200
+        # served beside the honest head.
+        if isinstance(col_name, tuple) and (
+                _dissent14(col_name)
+                or any(_dissent14(_cell) for _cell in
+                       df.iloc[:, _pos])):
+            _log.warning(
+                "normalize_tick_frame: tuple column dissent "
+                "— empty export")
+            return empty
         if isinstance(col_name, str):
             plain = _plain_str(col_name)
+            if plain == "flags" and any(
+                    _dissent14(_cell)
+                    for _cell in df.iloc[:, _pos]):
+                _log.warning(
+                    "normalize_tick_frame: flags dissent "
+                    "— empty export")
+                return empty
             if plain not in _KNOWN_TICK_KEYS and (
-                    _key_norm_variants13(plain, _norm_name)
+                    not (plain.startswith("__")
+                         and plain.endswith("__"))
+                    and _key_variants14(plain)
                     & _KNOWN_TICK_NORM
-                    or any(_phrase_dissent13(_cell)
-                           or (not isinstance(
-                               _cell, (int, float))
-                               and _nested_dissent13(
-                                   _cell, _norm_name))
-                           for _cell in list(
-                               df.iloc[:, list(
-                                   df.columns).index(
-                                       col_name)])[:200])):
+                    or any(_dissent14(_cell)
+                           for _cell in df.iloc[:, _pos])):
                 _log.warning(
                     "normalize_tick_frame: respelled column "
                     "— empty export")
@@ -2269,12 +2559,27 @@ def _secret_export_path(path: Path) -> bool:
     a tick CSV named for, or living in, a secret store is
     never the export destination."""
     def _named(name: str) -> bool:
-        if _SECRET_EXPORT_RE.search(_norm_name(name)):
+        # Encoded stem dress (feed14c): base64/atbash
+        # "password" as the filename wrote the export.
+        norms = {_norm_name(name)}
+        for token in re.split(r"[^A-Za-z0-9+/=_-]+", name):
+            if token:
+                norms.update(_key_variants14(token))
+        if any(_SECRET_EXPORT_RE.search(norm)
+               for norm in norms):
             return True
         tokens = {_norm_name(t) for t in
                   re.split(r"[^A-Za-z0-9]+", name) if t}
         return bool(tokens & _SECRET_EXPORT_TOKENS)
 
+    # The actual secret files (feed14c): .env / .env.local
+    # / id_rsa were overwritten by the export.
+    lowered = path.name.casefold()
+    if lowered == ".env" or lowered.startswith(".env.") \
+            or lowered in ("id_rsa", "id_ed25519",
+                           "id_ecdsa", "id_dsa",
+                           "id_ecdsa_sk", "id_ed25519_sk"):
+        return True
     if _named(path.name):
         return True
     parent = path.parent.name

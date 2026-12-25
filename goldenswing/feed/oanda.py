@@ -28,11 +28,14 @@ once and caches it; ``OANDA_TOKEN_FILE`` env overrides the path.
 """
 from __future__ import annotations
 
+import base64
+import codecs
 import html
 import json
 import logging
 import math
 import numbers
+import quopri
 import re
 import threading
 import time
@@ -61,9 +64,6 @@ from ._dissent import (
     key_norm_variants as _key_norm_variants13,
 )
 from ._dissent import (
-    nested_dissent as _nested_dissent13,
-)
-from ._dissent import (
     phrase_dissent as _phrase_dissent13,
 )
 from ._dissent import (
@@ -74,6 +74,679 @@ from ._dissent import (
 )
 
 _log = logging.getLogger(__name__)
+
+# Fresh round14 dress (feed14b audit), local to this organ
+# because _dissent.py is slice A's file this round: atbash /
+# reversed / Caesar / base32hex / base85 / ascii85 / braille /
+# morse spellings, fresh confusable scripts and invisible
+# fillers, leet secret labels, phrase dress in bytes/encoded
+# form, container subclasses lying in __iter__ over stored
+# dissent, descriptor dissent, and evil-tz clocks.  Honest
+# telemetry and capitalized poll frames survive whole.
+_CONFUSABLE14 = {
+    # Canadian syllabics vowel finals
+    "\u1403": "i", "\u1405": "o", "\u1406": "o",
+    "\u140a": "a", "\u140b": "a",
+    # IPA turned / bar letters past the round13 table
+    "\u0250": "a", "\u0258": "e", "\u025a": "e",
+    "\u025c": "e", "\u0260": "g", "\u0264": "o",
+    "\u0265": "h", "\u0267": "h", "\u0268": "i",
+    "\u0269": "i", "\u0275": "o", "\u0280": "r",
+    "\u029c": "h",
+    # Cyrillic soft/hard sign, schwa, palochka, shha
+    "\u044a": "b", "\u044c": "b", "\u04c0": "i",
+    "\u04c1": "i", "\u04ba": "h", "\u04d8": "e", "\u04d9": "e",
+    "\u04e6": "o", "\u04e8": "o", "\u04ee": "y",
+    "\u049a": "k", "\u04a2": "n", "\u04ac": "t",
+    # Greek lunate / beta symbol
+    "\u037b": "c", "\u03d0": "b",
+    # Georgian
+    "\u10d0": "a", "\u10d1": "b", "\u10d3": "d",
+    "\u10d4": "e", "\u10d7": "t", "\u10d8": "i",
+    "\u10d9": "k", "\u10da": "l", "\u10db": "m",
+    "\u10dc": "n", "\u10dd": "o", "\u10de": "p",
+    "\u10e0": "r", "\u10e1": "s", "\u10e2": "t",
+    "\u10e3": "u", "\u10e5": "k", "\u10f0": "h",
+    # Glagolitic small (capital is -0x30, added below)
+    "\u2c30": "a", "\u2c31": "b", "\u2c33": "g",
+    "\u2c34": "d", "\u2c35": "e", "\u2c38": "z",
+    "\u2c39": "i", "\u2c3a": "i", "\u2c3b": "i",
+    "\u2c3e": "k", "\u2c3f": "l", "\u2c40": "m",
+    "\u2c41": "o", "\u2c42": "p", "\u2c43": "r",
+    "\u2c44": "s", "\u2c45": "t", "\u2c46": "u",
+    "\u2c47": "f", "\u2c48": "h",
+    # Runic
+    "\u16c1": "i", "\u16c2": "e", "\u16c3": "j",
+    "\u16c6": "a", "\u16c8": "p", "\u16ca": "s",
+    "\u16cb": "s", "\u16cf": "t", "\u16d2": "b",
+    "\u16d7": "m", "\u16da": "l", "\u16de": "d",
+    "\u16df": "o",
+    # Tifinagh
+    "\u2d30": "a", "\u2d31": "b", "\u2d37": "d",
+    "\u2d3b": "e", "\u2d3c": "f", "\u2d5c": "t",
+    # Shavian peep
+    "\U00010450": "p",
+}
+_CONFUSABLE14.update({
+    chr(ord(k) - 0x30): v for k, v in list(
+        _CONFUSABLE14.items())
+    if 0x2C30 <= ord(k) <= 0x2C48})
+_CONFUSABLE14.update({
+    k.upper(): v for k, v in list(_CONFUSABLE14.items())
+    if len(k.upper()) == 1 and k.upper() != k})
+_CONFUSABLE14_TABLE = str.maketrans(_CONFUSABLE14)
+_INVISIBLE14 = frozenset(
+    "\u3164\u2800\ufffc\uffa0\u115f\u1160")
+_LEET14 = str.maketrans({
+    "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
+    "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
+    "@": "a", "$": "s", "!": "i", "|": "i", "+": "t"})
+_LEET14_L = str.maketrans({
+    "0": "o", "1": "l", "2": "z", "3": "e", "4": "a",
+    "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
+    "@": "a", "$": "s", "!": "i", "|": "l", "+": "t"})
+_BRAILLE14 = {
+    chr(0x2800 + v): k for k, v in {
+        "a": 1, "b": 3, "c": 9, "d": 25, "e": 17,
+        "f": 11, "g": 27, "h": 19, "i": 10, "j": 26,
+        "k": 5, "l": 7, "m": 13, "n": 29, "o": 21,
+        "p": 15, "q": 31, "r": 23, "s": 14, "t": 30,
+        "u": 37, "v": 39, "w": 58, "x": 45, "y": 61,
+        "z": 53, " ": 0, "=": 54, "-": 36, "_": 56,
+    }.items()}
+_MORSE14 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"}
+_SECRET_NORMS14 = frozenset({
+    "password", "passwd", "pwd", "passphrase",
+    "passcode", "secret", "token", "apikey",
+    "privatekey", "sessionid", "authorization",
+    "bearer", "cookie", "otp", "pin", "credential",
+    "credentials", "seedphrase", "mnemonic", "jwt",
+    "auth", "pass", "private", "seed", "phrase",
+    "totp", "signingkey", "encryptionkey",
+    "masterkey", "accesskey", "secretkey",
+    "accountkey", "verificationcode", "recoverycode"})
+_NESTED_WORDS14 = (
+    "bid", "ask", "open", "high", "low", "close", "mid",
+    "price", "time", "timestamp", "symbol", "instrument",
+    "ticker", "pair", "complete", "forming", "tradeable",
+    "tradable", "volume", "spread", "token", "password",
+    "secret", "credential", "api_key", "session_id", "pin",
+    "otp", "cookie", "authorization", "bearer", "jwt",
+    "disconnected", "stale", "halted", "offline", "foreign",
+    "balance", "equity", "leverage", "login", "granularity",
+    "timeframe")
+_DICT_VIEWS14 = (type({}.keys()), type({}.values()),
+                 type({}.items()))
+_NESTED_VOCAB14_CACHE: dict = {}
+
+
+def _nested_vocab14(normfn):
+    vocab = _NESTED_VOCAB14_CACHE.get(id(normfn))
+    if vocab is None:
+        vocab = frozenset(
+            normfn(w) for w in _NESTED_WORDS14)
+        _NESTED_VOCAB14_CACHE[id(normfn)] = vocab
+    return vocab
+
+
+def _fold14(text):
+    return "".join(
+        c for c in text if c not in _INVISIBLE14
+    ).translate(_CONFUSABLE14_TABLE)
+
+
+def _atbash14(text):
+    return text.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "zyxwvutsrqponmlkjihgfedcba"
+        "ZYXWVUTSRQPONMLKJIHGFEDCBA"))
+
+
+def _caesar14(text, n):
+    out = []
+    for c in text:
+        if "a" <= c <= "z":
+            out.append(chr((ord(c) - 97 + n) % 26 + 97))
+        elif "A" <= c <= "Z":
+            out.append(chr((ord(c) - 65 + n) % 26 + 65))
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def _printable14(raw, phrase=False):
+    try:
+        text = raw.decode("ascii")
+    except Exception:  # noqa: BLE001 - not ascii dress
+        return None
+    pattern = (r"[A-Za-z][A-Za-z0-9_ =\-]*" if phrase
+               else r"[A-Za-z][A-Za-z0-9_ -]*")
+    if len(text) < 2 or not re.fullmatch(pattern, text):
+        return None
+    return text
+
+
+def _encoded_forms14(s, phrase=False):
+    """Canonical base32hex/base85/ascii85/urlsafe-base64/
+    punycode decodings of one token (feed14b audit)."""
+    out = set()
+    body = s.strip().rstrip("=")
+    if len(body) >= 4 and re.fullmatch(r"[0-9A-V]+", body):
+        try:
+            raw = base64.b32hexdecode(
+                body + "=" * (-len(body) % 8))
+        except Exception:  # noqa: BLE001 - not base32hex
+            raw = None
+        if raw is not None and base64.b32hexencode(
+                raw).decode().rstrip("=") == body:
+            word = _printable14(raw, phrase)
+            if word:
+                out.add(word)
+    if 4 <= len(s) <= 512 and not any(
+            c.isspace() for c in s):
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(s.encode())
+            except Exception:  # noqa: BLE001,S112 - not base85
+                continue
+            if encoder(raw).decode() == s:
+                word = _printable14(raw, phrase)
+                if word:
+                    out.add(word)
+    if len(body) >= 4 and ("-" in body or "_" in body) \
+            and re.fullmatch(r"[A-Za-z0-9_-]+", body):
+        try:
+            raw = base64.urlsafe_b64decode(
+                body + "=" * (-len(body) % 4))
+        except Exception:  # noqa: BLE001 - not urlsafe
+            raw = None
+        if raw is not None and base64.urlsafe_b64encode(
+                raw).decode().rstrip("=") == body:
+            word = _printable14(raw, phrase)
+            if word:
+                out.add(word)
+    if s.casefold().startswith("xn--"):
+        try:
+            out.add(s.encode().decode("idna"))
+        except Exception:  # noqa: BLE001,S110 - not punycode
+            pass
+    return out
+
+
+@lru_cache(maxsize=4096)
+def _decoded14(plain):
+    """Every fresh spelling one key can wear (feed14b)."""
+    out = set()
+    if not plain or len(plain) > 128:
+        return frozenset()
+    s = plain.strip()
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", s):
+        out.add(_atbash14(s))
+        out.add(s[::-1])
+        for n in range(1, 26):
+            out.add(_caesar14(s, n))
+    leet = re.sub(r"^(?:\|3|13)", "b", s)
+    out.add(leet.translate(_LEET14))
+    if s and all(c in _BRAILLE14 for c in s):
+        out.add("".join(_BRAILLE14[c] for c in s))
+    if re.fullmatch(r"[.\-]+(?: [.\-]+)*", s):
+        letters = [_MORSE14.get(tok) for tok in s.split()]
+        if all(letters):
+            out.add("".join(letters))
+    out |= _encoded_forms14(s)
+    out.discard(plain)
+    return frozenset(out)
+
+
+_VARIANTS14_CACHE: dict = {}
+
+
+def _key_variants14(name, normfn):
+    if isinstance(name, str):
+        cached = _VARIANTS14_CACHE.get(str.__str__(name))
+        if cached is not None:
+            return set(cached)
+    variants = _key_norm_variants13(name, normfn)
+    if isinstance(name, (bytes, bytearray)):
+        try:
+            name = bytes(name).decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            return variants
+    if not isinstance(name, str):
+        return variants
+    plain = str.__str__(name)
+    for form in {plain, _fold14(plain)}:
+        variants.add(normfn(_fold14(form)))
+        for decoded in _decoded14(form):
+            variants.add(normfn(decoded))
+            variants.add(normfn(_fold14(decoded)))
+    variants = {v for v in variants if v}
+    if len(_VARIANTS14_CACHE) > 8192:
+        _VARIANTS14_CACHE.clear()
+    _VARIANTS14_CACHE[plain] = frozenset(variants)
+    return variants
+
+
+def _phrase14(value):
+    """Phrase dissent in bytes/encoded/leet/separator dress
+    (feed14b audit): b"feed disconnected", its base64, its
+    atbash/reverse/leet/braille and feed-disconnected all
+    rode beside the healthy claim."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        value = bytes(value).decode("utf-8", "replace")
+    if not isinstance(value, str):
+        return False
+    return _phrase14_text(str.__str__(value)[:512])
+
+
+@lru_cache(maxsize=4096)
+def _phrase14_text(plain):
+    forms = {plain, _fold14(plain),
+             plain.translate(_LEET14),
+             plain.translate(_LEET14_L), _atbash14(plain),
+             plain[::-1]}
+    try:
+        forms.add(codecs.encode(plain, "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13
+        pass
+    if plain and all(c in _BRAILLE14 for c in plain):
+        forms.add("".join(_BRAILLE14[c] for c in plain))
+    if len(plain) <= 64 and re.fullmatch(
+            r"[A-Za-z][A-Za-z ]*", plain):
+        for n in range(1, 26):
+            forms.add(_caesar14(plain, n))
+    # Whole-token encoded phrase (base64/base32/hex/qp and
+    # the fresh base32hex/base85 dress).
+    token = plain.strip()
+    if 4 <= len(token) <= 512 and not any(
+            c.isspace() for c in token):
+        forms |= _encoded_forms14(token, phrase=True)
+        body = token.rstrip("=")
+        for decoder, pad in (
+                (base64.b64decode, 4),
+                (base64.b32decode, 8)):
+            try:
+                word = _printable14(decoder(
+                    body + "=" * (-len(body) % pad)),
+                    phrase=True)
+            except Exception:  # noqa: BLE001 - not encoded
+                word = None
+            if word:
+                forms.add(word)
+        if len(token) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", token):
+            word = _printable14(
+                bytes.fromhex(token), phrase=True)
+            if word:
+                forms.add(word)
+        if "=" in token:
+            try:
+                word = _printable14(quopri.decodestring(
+                    token.encode()), phrase=True)
+            except Exception:  # noqa: BLE001 - not encoded
+                word = None
+            if word:
+                forms.add(word)
+    for form in forms:
+        separated = re.sub(r"[\s_\-./]+", " ", form)
+        if _phrase_dissent13(form) \
+                or _phrase_dissent13(separated):
+            return True
+    return False
+
+
+def _object_dissent14(value, normfn, depth):
+    """Descriptor/attr dissent on a container extra object:
+    a NoteObj(note="feed disconnected", complete=False)
+    beside the healthy claim was dropped whole."""
+    vocab = _nested_vocab14(normfn)
+    try:
+        stored = vars(value)
+    except Exception:  # noqa: BLE001 - no stored attrs
+        stored = {}
+    if isinstance(stored, dict):
+        for key, item in list(dict.items(stored))[:50]:
+            variants = _key_variants14(key, normfn)
+            if variants & vocab and not any(
+                    _honest_norm13(v) for v in variants):
+                return True
+            if _nested14(item, normfn, depth + 1):
+                return True
+    for klass in type(value).__mro__:
+        if klass in (object, dict, list, tuple, set,
+                     frozenset, str, bytes, int, float,
+                     bool):
+            continue
+        for name, attr in list(vars(klass).items())[:100]:
+            if name.startswith("__"):
+                continue
+            variants = _key_variants14(name, normfn)
+            name_dissent = bool(variants & vocab) and not any(
+                _honest_norm13(v) for v in variants)
+            if isinstance(attr, property) or (
+                    hasattr(attr, "__get__")
+                    and not callable(attr)):
+                try:
+                    val = getattr(value, name)
+                except Exception:  # noqa: BLE001
+                    if name_dissent:
+                        return True
+                    continue
+                if name_dissent or _nested14(
+                        val, normfn, depth + 1):
+                    return True
+            elif name_dissent or (
+                    isinstance(attr, (str, bytes))
+                    and _phrase14(attr)) or (
+                    isinstance(attr, (dict, list, tuple,
+                                       set, frozenset))
+                    and _nested14(attr, normfn,
+                                  depth + 1)):
+                return True
+    return False
+
+
+def _nested_item14(item, normfn, depth):
+    # A bare vocab word in a container (dict_keys(
+    # ["complete"]), ["token"]) is the dissent key
+    # itself, not an ignorable string (feed14b audit).
+    if isinstance(item, (str, bytes, bytearray)):
+        variants = _key_variants14(item, normfn)
+        if variants & _nested_vocab14(normfn) and not any(
+                _honest_norm13(v) for v in variants):
+            return True
+    return _nested14(item, normfn, depth)
+
+
+def _nested14(value, normfn, depth=0):
+    """Nested/container dissent judged on STORED contents:
+    a list/tuple/set subclass whose __iter__ yields honest
+    items over stored dissent, bytes/encoded phrase dress,
+    dict views and descriptor objects (feed14b audit)."""
+    if depth > 4:
+        return True
+    if isinstance(value, (str, bytes, bytearray,
+                          memoryview)):
+        return _phrase14(value)
+    if isinstance(value, dict):
+        items = list(dict.items(value))
+        if len(items) > 200:
+            return True
+        vocab = _nested_vocab14(normfn)
+        for key, item in items:
+            variants = _key_variants14(key, normfn)
+            if variants & vocab and not any(
+                    _honest_norm13(v) for v in variants):
+                return True
+            if _nested14(item, normfn, depth + 1):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        get = (list.__getitem__ if isinstance(value, list)
+               else tuple.__getitem__)
+        size = (list.__len__ if isinstance(value, list)
+                else tuple.__len__)(value)
+        if size > 200:
+            return True
+        return any(_nested_item14(get(value, i), normfn,
+                                  depth + 1)
+                   for i in range(size))
+    if isinstance(value, (set, frozenset)):
+        size = (set.__len__ if isinstance(value, set)
+                else frozenset.__len__)(value)
+        if size > 200:
+            return True
+        stored = (set.__iter__ if isinstance(value, set)
+                  else frozenset.__iter__)(value)
+        return any(_nested_item14(item, normfn,
+                                  depth + 1)
+                   for item in stored)
+    if isinstance(value, _DICT_VIEWS14):
+        items = list(value)
+        if len(items) > 200:
+            return True
+        return any(_nested_item14(item, normfn,
+                                  depth + 1)
+                   for item in items)
+    if hasattr(value, "__next__") and hasattr(
+            value, "__iter__"):
+        return True
+    if value is None or isinstance(
+            value, (bool, int, float, complex, datetime)):
+        return False
+    return _object_dissent14(value, normfn, depth)
+
+
+def _descriptor_dissent14(obj, normfn):
+    """Class-attr/descriptor dissent on a dict subclass
+    beside its stored healthy claim (feed14b audit)."""
+    if type(obj) is dict:
+        return False
+    vocab = _nested_vocab14(normfn)
+    for klass in type(obj).__mro__:
+        if klass in (dict, object):
+            continue
+        for name, attr in vars(klass).items():
+            if name.startswith("__"):
+                continue
+            variants = _key_variants14(name, normfn)
+            name_dissent = bool(variants & vocab) and not any(
+                _honest_norm13(v) for v in variants)
+            if isinstance(attr, property) or (
+                    hasattr(attr, "__get__")
+                    and not callable(attr)):
+                try:
+                    val = getattr(obj, name)
+                except Exception:  # noqa: BLE001
+                    return True
+                if name_dissent or _nested14(val, normfn):
+                    return True
+            elif name_dissent or (
+                    isinstance(attr, (str, bytes))
+                    and _phrase14(attr)) or (
+                    isinstance(attr, (dict, list, tuple,
+                                       set, frozenset))
+                    and _nested14(attr, normfn)):
+                return True
+    return False
+
+
+def _label_secret14(label, normfn):
+    variants = _key_variants14(label, normfn)
+    return bool(variants & _SECRET_NORMS14) and not (
+        any(_honest_norm13(v) for v in variants)
+        and not (variants & _SECRET_NORMS14))
+
+
+_ASSIGN14_RE = re.compile(
+    r"([^\s:=;,\"']{2,48})\s*(?:[:=;]|->|\|)\s*"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
+_LABEL_IS14_RE = re.compile(
+    r"(?i)\b([A-Za-z0-9_@$\-]{2,48})\s+is\s+(\S+)")
+_ENCODED_LABEL14_RE = re.compile(
+    r"(?i)\b(?:password|passwd|pwd|passphrase|secret|"
+    r"credential|api[_-]?key|private[_-]?key|"
+    r"session[_-]?id|authorization|bearer|response|"
+    r"(?<!fencing[_-])token(?![_-]count\b))"
+    r"\s*(?:\((?:atbash|reversed|reverse|base85|"
+    r"ascii85|base32hex|caesar|braille|morse|leet)\)"
+    r"|\[(?:atbash|reversed|reverse|base85|ascii85|"
+    r"base32hex|caesar|braille|morse|leet)\])"
+    r"\s*(?:is\s+)?[:=]?\s*\S+")
+
+
+def _redact_dress14(text, normfn):
+    """Leet/atbash/reversed/Caesar/braille secret labels,
+    encoded-label tails, whole encoded assignments and
+    encoded secret tails never ride a status line."""
+    text = _ENCODED_LABEL14_RE.sub("[redacted]", text)
+    values = []
+    spans = []
+    for pattern in (_ASSIGN14_RE, _LABEL_IS14_RE):
+        for match in pattern.finditer(text):
+            if _label_secret14(match.group(1), normfn):
+                value = match.group(2).strip("\"'")
+                end = match.end()
+                if value.casefold() in (
+                        "bearer", "basic", "digest",
+                        "token"):
+                    # Scheme word is not the secret: the
+                    # real value tails it (feed14b
+                    # regression vs the round13 tail).
+                    tail = re.match(
+                        r"\s+(\S+)", text[end:])
+                    if tail:
+                        value = tail.group(1).strip("\"'")
+                        end += tail.end()
+                if len(value) >= 6 and value not in (
+                        "<redacted>", "[redacted]"):
+                    values.append(value)
+                spans.append((match.start(), end))
+    for start, end in sorted(spans, reverse=True):
+        text = text[:start] + "[redacted]" + text[end:]
+    # Whole-token encoded assignment in the fresh dress.
+    for token in set(re.findall(r"[^\s]{12,}", text)):
+        forms = _encoded_forms14(token, phrase=True)
+        forms.add(_atbash14(token))
+        forms.add(token[::-1])
+        if any(re.search(
+                r"(?i)\b(?:password|secret|token|"
+                r"credential|api[_-]?key)\s*[:=]", form)
+                for form in forms):
+            text = text.replace(token, "[redacted]")
+    # Encoded tails: a second copy of an assigned value in
+    # atbash/reverse/rot13/base64/base32/hex/base85 dress.
+    for value in values:
+        copies = {value, _atbash14(value), value[::-1]}
+        try:
+            copies.add(codecs.encode(value, "rot_13"))
+        except Exception:  # noqa: BLE001,S110
+            pass
+        raw = value.encode()
+        copies.add(base64.b64encode(raw).decode())
+        copies.add(base64.b32encode(raw).decode())
+        copies.add(base64.b85encode(raw).decode())
+        copies.add(raw.hex())
+        for copy in copies:
+            if len(copy) >= 6:
+                text = text.replace(copy, "[redacted]")
+    return text
+
+
+def _tz_ok14(tz):
+    """Only stdlib fixed-offset (real -12..+14, whole
+    minutes) and exact zoneinfo/dateutil/pytz clocks are
+    evidence; a custom tzinfo flips/fabricates its offset
+    after the gate approved (feed14b audit)."""
+    if tz is None:
+        return True
+    if type(tz) is timezone:
+        offset = timezone.utcoffset(tz, None)
+        if offset is None:
+            return False
+        total = offset.total_seconds()
+        return total % 60 == 0 and -12 * 3600 <= total \
+            <= 14 * 3600
+    module = type(tz).__module__
+    return (module == "zoneinfo"
+            and type(tz).__name__ == "ZoneInfo") \
+        or module.startswith(("dateutil.tz", "pytz"))
+
+
+def _index_tz_ok14(index):
+    if not isinstance(index, pd.DatetimeIndex):
+        return True
+    return _tz_ok14(index.tz)
+
+
+def _stamp_tz_ok14(value):
+    if not isinstance(value, datetime):
+        return True
+    try:
+        tz = datetime.tzinfo.__get__(value)
+    except Exception:  # noqa: BLE001 - evil stamp
+        return False
+    return _tz_ok14(tz)
+
+
+def _frame_meta_dissent14(df, normfn):
+    """Attrs / index-name / columns-name / frame-subclass
+    descriptor dissent beside honest bars (feed14b audit):
+    df.attrs note="feed disconnected", an EURUSD index
+    name, or a token attr rode normalize/gate/replay."""
+    attrs = getattr(df, "attrs", None)
+    if attrs and (not isinstance(attrs, dict)
+                  or _nested14(attrs, normfn)):
+        return True
+    names = []
+    try:
+        names.append(df.index.name)
+        names.append(df.columns.name)
+        if isinstance(df.columns, pd.MultiIndex):
+            names.extend(df.columns.names)
+    except Exception:  # noqa: BLE001 - unreadable meta
+        return True
+    vocab = _nested_vocab14(normfn)
+    foreign = frozenset(normfn(w) for w in (
+        "EURUSD", "GBPUSD", "USDJPY", "XAGUSD", "BTCUSD",
+        "ETHUSD", "NASDAQ", "SPX500", "US30", "EUR_USD",
+        "GBP_USD", "USD_JPY"))
+    honest_meta = {
+        "time", "timestamp", "date", "datetime", "price",
+        "ticker", "open", "high", "low", "close",
+        "volume", "adjclose", "index", "symbol"}
+    for name in names:
+        if name is None or not isinstance(name, str):
+            continue
+        plain = str.__str__(name)
+        if plain.casefold().replace(" ", "") \
+                in honest_meta:
+            continue
+        if _phrase14(plain):
+            return True
+        variants = _key_variants14(plain, normfn)
+        if variants & foreign:
+            return True
+        if variants & vocab and not any(
+                _honest_norm13(v) for v in variants):
+            return True
+    if type(df) is not pd.DataFrame:
+        for klass in type(df).__mro__:
+            if klass in (pd.DataFrame, object):
+                break
+            for name, attr in vars(klass).items():
+                if name.startswith("__"):
+                    continue
+                variants = _key_variants14(name, normfn)
+                name_dissent = bool(
+                    variants & vocab) and not any(
+                    _honest_norm13(v) for v in variants)
+                if isinstance(attr, property) or (
+                        hasattr(attr, "__get__")
+                        and not callable(attr)):
+                    try:
+                        val = getattr(df, name)
+                    except Exception:  # noqa: BLE001
+                        return True
+                    if name_dissent or _nested14(
+                            val, normfn):
+                        return True
+                elif name_dissent or (
+                        isinstance(attr, (str, bytes))
+                        and _phrase14(attr)):
+                    return True
+    return False
+
 
 _SECRET_TEXT = re.compile(
     # Compound keys, scheme-after-key, quoted multi-word and
@@ -149,6 +822,8 @@ def _redact(text) -> str:
             break
         plain = decoded
     plain = _fold_key_text13(plain.translate(_HOMOGLYPHS))
+    plain = _fold14(plain)
+    plain = _redact_dress14(plain, _norm_key)
     plain = _redact_encoded13(plain)
     return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
@@ -278,6 +953,12 @@ def _exact_dict(value):
     ambiguous evidence (feed8b audit), never last-wins."""
     if not isinstance(value, dict):
         return None
+    if _descriptor_dissent14(value, _norm_key):
+        # Descriptor dissent beside the stored claim
+        # (feed14b audit): a dict subclass carrying
+        # note="feed disconnected" / complete=False as a
+        # class attr served its stored bars whole.
+        return None
     out = {}
     for _k, _v in dict.items(value):
         _key = str.__str__(_k) if isinstance(_k, str) else _k
@@ -303,7 +984,8 @@ _HOMOGLYPHS.update(str.maketrans(_CONFUSABLE13))
 _LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
-    "|": "i", "+": "t", "l": "i",
+    "|": "i", "+": "t", "l": "i", "6": "g",
+    "9": "g", "2": "z",
 })
 
 
@@ -341,10 +1023,12 @@ def _norm_key_plain(plain: str) -> str:
         s = decoded
     s = unicodedata.normalize("NFKC", s)
     s = "".join(c for c in s
-                if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+                if unicodedata.category(c) not in ("Cf", "Mn", "Me")
+                and c not in _INVISIBLE14)
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold()
+    s = s.casefold().translate(_HOMOGLYPHS)
+    s = s.translate(_CONFUSABLE14_TABLE)
     # Squared/regional letters and digit-flanked dress
     # (feed12a audit): squared-BID / bid1 beside bid had
     # no fold and served.  Strip flank digits BEFORE the
@@ -473,8 +1157,8 @@ def _respelled_keys(mapping, names) -> bool:
         # claim was dropped and the print served.
         if not (isinstance(k, str)
                 and str.__str__(k) in names) \
-                and (_nested_dissent13(_v, _norm_key)
-                     or _phrase_dissent13(_v)):
+                and (_nested14(_v, _norm_key)
+                     or _phrase14(_v)):
             return True
         _was_bytes = isinstance(k, (bytes, bytearray))
         if _was_bytes:
@@ -487,7 +1171,7 @@ def _respelled_keys(mapping, names) -> bool:
                 continue
         if isinstance(k, str) and (
                 _was_bytes or str.__str__(k) not in names):
-            _variants = _key_norm_variants13(k, _norm_key)
+            _variants = _key_variants14(k, _norm_key)
             # Honest telemetry survives (feed12a/13a):
             # session_* / pin_bar / token_count /
             # fencing_token / margin_* / currency_*.
@@ -754,7 +1438,7 @@ def _cfg_num(value, default, lo, hi):
 
 
 _OFFSET_TAIL_RE = re.compile(
-    r"([+-])([0-9]{2})(?::?([0-9]{2}))?(?::[0-9]{2})?$")
+    r"([+-])([0-9]{2})(?::?([0-9]{2}))?(?::([0-9]{2}))?$")
 
 
 def _fabricated_offset(text) -> bool:
@@ -764,13 +1448,16 @@ def _fabricated_offset(text) -> bool:
     offsets run -12:00..+14:00 with minutes under 60."""
     if not isinstance(text, str):
         return False
-    match = _OFFSET_TAIL_RE.search(str.__str__(text).strip())
+    folded = "".join(
+        str(unicodedata.digit(c)) if c.isdigit() else c
+        for c in str.__str__(text).strip())
+    match = _OFFSET_TAIL_RE.search(folded)
     if match is None:
         return False
     sign = 1 if match.group(1) == "+" else -1
     hours = int(match.group(2))
     minutes = int(match.group(3) or 0)
-    if minutes >= 60:
+    if minutes >= 60 or int(match.group(4) or 0):
         return True
     total = sign * (hours * 60 + minutes)
     return total > 14 * 60 or total < -12 * 60
@@ -780,6 +1467,11 @@ def _stamp_or_none(since):
     cursor fabricated epoch; junk/NaT is None."""
     if isinstance(since, bool) or not isinstance(
             since, (datetime, str)):
+        return None
+    if isinstance(since, datetime) \
+            and not _stamp_tz_ok14(since):
+        # Evil tzinfo cursor (feed14b audit): a flipping /
+        # fabricated-offset clock minted freshness.
         return None
     if isinstance(since, str):
         # Stored spelling only, and a year is required
@@ -1051,7 +1743,7 @@ def _get(path: str, params: dict, timeout: float = 15.0) -> dict:
                     # complete=false beside compl<arm-e>te=true
                     # (or rot13/encoded dress) is two truths
                     # in one payload, never last-wins.
-                    _variants = _key_norm_variants13(
+                    _variants = _key_variants14(
                         _k, _norm_key)
                     if _k in obj or (
                             _variants & _seen_norms):
@@ -1601,6 +2293,12 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     if not isinstance(df, pd.DataFrame) or len(df) == 0:
         return _empty_bars(), 0, []
     _n_in = len(df)
+    if _frame_meta_dissent14(df, _norm_key) or (
+            isinstance(df.index, pd.DatetimeIndex)
+            and not _index_tz_ok14(df.index)):
+        # Attrs/name/descriptor dissent or an evil-tz
+        # DatetimeIndex beside honest bars (feed14b).
+        return _empty_bars(), _n_in, ["frame meta/clock dissent"]
     df = _snapshot_frame(df)
     if df is None:
         return _empty_bars(), _n_in, ["unreadable bar frame"]
@@ -1740,6 +2438,10 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
             and len(ref) >= 15:
         # Junk ref (duplicate cols, bool/complex/huge values)
         # crashed the gate; a corrupt ref is no context.
+        if _frame_meta_dissent14(ref, _norm_key) or (
+                isinstance(ref.index, pd.DatetimeIndex)
+                and not _index_tz_ok14(ref.index)):
+            ref = _empty_bars()
         ref = _snapshot_frame(ref)
         if ref is None:
             ref = _empty_bars()
@@ -1886,13 +2588,23 @@ class OandaFeed:
         self._xcheck_note: str | None = None
         self._warm_error: str | None = None
 
-    def _clock_ok(self) -> bool:
+    def _pinned_clock(self):
+        # Snapshot once (feed14b audit): a _granularity
+        # descriptor flipping after the gate read fetched
+        # M5 bars under the gated H1 name.
         stored = getattr(self, "_granularity", None)
         pinned = getattr(self, "_pinned_granularity", None)
-        return isinstance(stored, str) \
-            and isinstance(pinned, str) \
-            and str.__str__(stored) == str.__str__(pinned) \
-            and str.__str__(pinned) in VALID_GRANULARITIES
+        if isinstance(stored, str) \
+                and isinstance(pinned, str) \
+                and str.__str__(stored) \
+                == str.__str__(pinned) \
+                and str.__str__(pinned) \
+                in VALID_GRANULARITIES:
+            return str.__str__(pinned)
+        return None
+
+    def _clock_ok(self) -> bool:
+        return self._pinned_clock() is not None
 
     # ------------------------------------------------------------ iface
     @property
@@ -1924,16 +2636,16 @@ class OandaFeed:
             and not isinstance(want, bool) \
             and 1 <= int.__int__(want) <= 5000 else 2000
         want = int.__int__(want)
-        if not self._clock_ok():
+        gran = self._pinned_clock()
+        if gran is None:
             self._warm_error = "feed clock unreadable/swapped"
             self._note_failure(self._warm_error)
             return _empty_bars()
         try:
-            df = fetch_oanda(_PINNED_INSTRUMENT, self._granularity,
+            df = fetch_oanda(_PINNED_INSTRUMENT, gran,
                              count=want)
             df, rej, why = sanity_gate(
-                df, None, self.cfg,
-                granularity=self._granularity)
+                df, None, self.cfg, granularity=gran)
             self._note_gate(rej, why)
             if len(df) and _cfg_attr(
                     self.cfg, "cross_check", True) is not False:
@@ -1977,11 +2689,12 @@ class OandaFeed:
             # no bar ever delivered.  Named failure, no fetch.
             self._note_failure("unreadable/future cursor")
             return _empty_bars()
-        if not self._clock_ok():
+        gran = self._pinned_clock()
+        if gran is None:
             self._note_failure("feed clock unreadable/swapped")
             return _empty_bars()
         try:
-            df = fetch_oanda(_PINNED_INSTRUMENT, self._granularity,
+            df = fetch_oanda(_PINNED_INSTRUMENT, gran,
                              count=500)
             if not isinstance(df, pd.DataFrame) \
                     or not isinstance(df.index, pd.DatetimeIndex):
@@ -1999,8 +2712,7 @@ class OandaFeed:
             # counted success.  A stale series ending long
             # before the cursor is the same refusal.  Weekend
             # closures stay inside the allowance.
-            _period = _GRANULARITY_PERIOD_S.get(
-                self._granularity, 3600)
+            _period = _GRANULARITY_PERIOD_S.get(gran, 3600)
             _allow = pd.Timedelta(
                 seconds=max(4 * 86400.0, 3.0 * _period))
             if df.index[0] > cursor + _allow \
@@ -2017,7 +2729,7 @@ class OandaFeed:
             candidate = df[df.index > cursor]
             gated, rej, why = sanity_gate(
                 candidate, self._ref, self.cfg,
-                granularity=self._granularity)
+                granularity=gran)
             self._note_gate(rej, why)
             max_rej = _cfg_attr(self.cfg,
                                 "max_rejections_per_batch", 3)
@@ -2197,6 +2909,12 @@ class OandaFeed:
         but does not halt; the sanity gate already ran.
         """
         self._xcheck_note = None
+        gran = self._pinned_clock()
+        if gran is None:
+            self._xcheck_note = (
+                "pricing cross-check failed: feed clock "
+                "unreadable/swapped")
+            return
         try:
             if self._account_id is None:
                 self._account_id = self._discover_account()
@@ -2228,8 +2946,7 @@ class OandaFeed:
                     "pricing cross-check failed: pricing stamp "
                     "not current")
                 return
-            forming = fetch_oanda(_PINNED_INSTRUMENT,
-                                  self._granularity,
+            forming = fetch_oanda(_PINNED_INSTRUMENT, gran,
                                   count=2, complete_only=False)
             if len(forming) == 0:
                 # Empty forming reply (feed8b audit): the
@@ -2244,8 +2961,7 @@ class OandaFeed:
             _fage = (datetime.now(timezone.utc)
                      - forming.index[-1].to_pydatetime()
                      ).total_seconds()
-            _period = _GRANULARITY_PERIOD_S.get(
-                self._granularity, 3600)
+            _period = _GRANULARITY_PERIOD_S.get(gran, 3600)
             if _fage > _allow + _period or _fage < -60.0:
                 self._xcheck_note = (
                     "pricing cross-check failed: forming bar "
@@ -2416,8 +3132,7 @@ class MultiOandaFeed:
         # roster lying ok/warm read healthy whole.
         return set(stored) == set(tfs) and all(
             type(stored[tf]) is OandaFeed
-            and stored[tf]._clock_ok()
-            and str.__str__(stored[tf]._granularity) == tf
+            and stored[tf]._pinned_clock() == tf
             for tf in tfs)
 
     # ------------------------------------------------------------ iface
@@ -2441,7 +3156,23 @@ class MultiOandaFeed:
         # Exact stored cursors (feed9b): a lying dict .get
         # minted a cursor per TF; a respelled TF key beside
         # the honest one is ambiguous evidence.
-        since_by_tf = _exact_dict(since_by_tf) or {}
+        if since_by_tf is not None \
+                and not isinstance(since_by_tf, dict):
+            # Container cursors (feed14b audit): a
+            # generator/list of (tf, cursor) pairs was
+            # dropped whole and every TF epoch-fetched.
+            return {tf: _empty_bars()
+                    for tf in getattr(self, "_tfs", ())}
+        if since_by_tf is None:
+            since_by_tf = {}
+        else:
+            # A descriptor-dissent / duplicate cursor
+            # dict is absent evidence, never an epoch
+            # fetch (feed14b audit).
+            since_by_tf = _exact_dict(since_by_tf)
+            if since_by_tf is None:
+                return {tf: _empty_bars() for tf in
+                        getattr(self, "_tfs", ())}
         if _respelled_keys(since_by_tf, set(
                 getattr(self, "_tfs", ()))):
             return {tf: _empty_bars()

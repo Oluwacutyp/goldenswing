@@ -56,12 +56,6 @@ from ._dissent import (
     fold_key_text as _fold_key_text13,
 )
 from ._dissent import (
-    key_norm_variants as _key_norm_variants13,
-)
-from ._dissent import (
-    nested_dissent as _nested_dissent13,
-)
-from ._dissent import (
     phrase_dissent as _phrase_dissent13,
 )
 from ._dissent import (
@@ -74,6 +68,9 @@ from .mt5 import MT5Unavailable
 from .tick_log import (
     DIVERGENT_DUPLICATE_FLOOR,
     DIVERGENT_DUPLICATE_FRACTION,
+    _capitalized_canonical14,
+    _dissent14,
+    _key_variants14,
     _norm_name,
 )
 
@@ -233,7 +230,9 @@ _NEG13_SQUASH = (
     "notoffline", "nothalted")
 _DUPKEY13_RE = _re13.compile(
     r'"(symbol|instrument|verdict|code|authority|close|'
-    r'bid|ask|state|measured|complete|tradeable)"\s*:')
+    r'bid|ask|state|measured|complete|tradeable|open|'
+    r'high|low|time|timestamp|volume|spread|forming|'
+    r'stale|token|password)"\s*:')
 
 
 def _fold13(text):
@@ -616,7 +615,15 @@ _TOKEN_SHAPE_RE = re.compile(
     r"|\bsk-(?:ant|proj)-[A-Za-z0-9_-]{10,}\b"
     r"|\bxapp-[A-Za-z0-9-]{10,}\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*"
-    r"|\bBearer[A-Za-z0-9_\-]{8,}")
+    r"|\bBearer[A-Za-z0-9_\-]{8,}"
+    # Fresh token shapes (feed14c): Stripe/webhook/Google/
+    # DigitalOcean/Shopify secrets rode verbatim.
+    r"|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}"
+    r"|\bwhsec_[A-Za-z0-9]{10,}"
+    r"|\bGOCSPX-[A-Za-z0-9_\-]{10,}"
+    r"|\bdop_v1_[A-Za-z0-9]{10,}"
+    r"|\bshpat_[A-Za-z0-9]{10,}"
+    r"|\bsq0atp-[A-Za-z0-9_\-]{10,}")
 _SESSION_KV_RE = re.compile(
     # session_* telemetry survives (feed12a audit);
     # session_id / session= still redact.
@@ -649,6 +656,8 @@ _COOKIE_RE = re.compile(
 # ap1_key / t0ken rode verbatim past the plain keywords.
 _LEET_KV_RE = re.compile(
     r"(?i)\b(p[a@4]ssw[o0]rd|p[a@4]sswd|"
+    r"p[a@4][s5$]{2}w[o0]rd|[s5$][e3]cr[e3][t7]|"
+    r"kzhhdliw|gvpvm|hvxivg|client[_-]?assertion|"
     r"[a@4]p[i1][-_]?key|t[o0]k[e3]n|s[e3]cr[e3]t|"
     r"p[a@4]ssw[o0]rd[_-]?hash)"
     # A verb separator is not the value (battery77):
@@ -1045,12 +1054,15 @@ def _respelled_attr(obj) -> bool:
     symbol=XAUUSD, feed9c) is a second claim about the
     record, never an ignorable extra.  Instance and class
     attribute names are judged; a hostile __dir__/__getattr__
-    never decides."""
+    never decides.  Honest Capitalized fields alone are
+    the fields (feed14c)."""
     _restore_vocab()
     names = set()
     values = []
     if isinstance(obj, dict):
-        for _k in list(dict.keys(obj))[:500]:
+        if len(dict.keys(obj)) > 5000:
+            return True
+        for _k in list(dict.keys(obj)):
             names.add(_k)
             values.append(dict.get(obj, _k))
     else:
@@ -1069,41 +1081,72 @@ def _respelled_attr(obj) -> bool:
                     v for k, v in _kv.items()
                     if isinstance(v, str)
                     and not k.startswith("__"))
+                # __slots__ dissent (feed14c) was never read.
+                _slots = _kv.get("__slots__")
+                if isinstance(_slots, str):
+                    _slots = (_slots,)
+                if _slots:
+                    for _slot in _slots:
+                        names.add(_slot)
+                        if hasattr(obj, _slot):
+                            values.append(getattr(obj, _slot))
             except Exception:  # noqa: BLE001,S112
                 continue
+    if len(names) > 5000 or len(values) > 5000:
+        return True
     for name in names:
-        if isinstance(name, str) \
-                and name not in _WT_KNOWN_ATTRS and (
-                    _key_norm_variants13(name, _norm_name)
-                    & _WT_KNOWN_NORM
-                    or _affix_twin(name)):
+        if not isinstance(name, str) \
+                or name in _WT_KNOWN_ATTRS \
+                or (name.startswith("__")
+                    and name.endswith("__")):
+            continue
+        canonical = _capitalized_canonical14(
+            name, _WT_KNOWN_ATTRS)
+        if canonical is not None and canonical not in names:
+            continue
+        if _key_variants14(name) & _WT_KNOWN_NORM \
+                or _affix_twin(name):
             return True
     # Descriptor dissent (feed13a audit): a note property
     # returning "feed disconnected" beside the healthy
-    # print was never read — stored/class-str values only
-    # were judged.  Read bounded non-dunder descriptors;
-    # a raising descriptor is absent evidence.
+    # print was never read.  Custom descriptors and
+    # flipping descriptors (feed14c) are read twice; a
+    # raising/flipping descriptor is absent evidence.
     if not isinstance(obj, dict):
+        import types as _types14
         for klass in type(obj).__mro__:
             try:
                 _kv = vars(klass)
             except Exception:  # noqa: BLE001,S112
                 continue
-            for _k, _v in list(_kv.items())[:200]:
+            for _k, _v in list(_kv.items())[:500]:
                 if _k.startswith("__") \
                         or _k in _WT_KNOWN_ATTRS:
                     continue
-                if isinstance(_v, property):
+                canonical = _capitalized_canonical14(
+                    _k, _WT_KNOWN_ATTRS)
+                if canonical is not None \
+                        and canonical not in names:
+                    continue
+                if isinstance(_v, property) or (
+                        hasattr(_v, "__get__")
+                        and not isinstance(_v, (
+                            _types14.FunctionType,
+                            classmethod, staticmethod))):
                     try:
-                        values.append(
-                            _v.__get__(obj, klass))
+                        first = _v.__get__(obj, klass)
+                        second = _v.__get__(obj, klass)
                     except Exception:  # noqa: BLE001
                         return True
+                    if type(first) is not type(second) \
+                            or first != second:
+                        return True
+                    values.append(first)
     return any(_phrase_dissent(v)
                or _phrase_dissent13(v)
                or _dressed_dissent13(v)
-               or _nested_dissent13(v, _norm_name)
-               for v in values[:500])
+               or _dissent14(v)
+               for v in values)
 
 
 def _alias_claim(obj, canonical, alias):
@@ -1274,6 +1317,19 @@ def _snapshot_record(rec):
             _val = dict.get(rec, _name, _MISSING) \
                 if isinstance(rec, dict) else getattr(
                     rec, _name, _MISSING)
+            if _val is _MISSING:
+                # Honest Capitalized field (feed14c).
+                for _cap in (_name.capitalize(),
+                             _name.upper(),
+                             "_".join(
+                                 part.capitalize()
+                                 for part in
+                                 _name.split("_"))):
+                    _val = dict.get(rec, _cap, _MISSING) \
+                        if isinstance(rec, dict) else getattr(
+                            rec, _cap, _MISSING)
+                    if _val is not _MISSING:
+                        break
             if _val is not _MISSING:
                 setattr(snap, _name, _val)
         if not isinstance(rec, dict):
@@ -1284,6 +1340,9 @@ def _snapshot_record(rec):
             for _name in ("symbol", "close", "bid", "ask"):
                 if hasattr(snap, _name):
                     _again = getattr(rec, _name, _MISSING)
+                    if _again is _MISSING:
+                        _again = getattr(
+                            rec, _name.capitalize(), _MISSING)
                     if _again is _MISSING or (
                             type(_again) is not type(
                                 getattr(snap, _name))
@@ -1316,7 +1375,8 @@ def _candle_list(value) -> list | None:
             item = bytes(item).decode("utf-8", "ignore")
         if isinstance(item, str) and (
                 _phrase_dissent(item)
-                or _dressed_dissent13(item)):
+                or _dressed_dissent13(item)
+                or _dissent14(item)):
             # Dissent-only string in the stream (web13c)
             # refuses the reply whole, like the dict shape.
             _poison.append(True)
@@ -1331,10 +1391,11 @@ def _candle_list(value) -> list | None:
             return
         if isinstance(item, dict) and not (
                 {"time", "timestamp", "open", "close"}
-                & set(dict.keys(item))) and any(
-                _phrase_dissent(v)
-                or _dressed_dissent13(v)
-                for v in list(dict.values(item))[:50]):
+                & set(dict.keys(item))) and (
+                _dissent14(item) or any(
+                    _phrase_dissent(v)
+                    or _dressed_dissent13(v)
+                    for v in list(dict.values(item))[:50])):
             # A dissent-only dict in the stream (web12c) is
             # not a corrupt candle to drop beside the honest
             # remainder; it refuses the reply whole.
@@ -1477,6 +1538,8 @@ for _frozen_name in (
         "_NEG13_RE", "_DUPKEY13_RE", "_DISSENT13_WHOLE",
         "_DISSENT13_SQUASH", "_NEG13_SQUASH",
         "_check_gap", "_check_spacing", "_check_freshness",
+        "_dissent14", "_key_variants14",
+        "_capitalized_canonical14",
         "DIVERGENT_DUPLICATE_FLOOR",
         "DIVERGENT_DUPLICATE_FRACTION"):
     _FROZEN_VOCAB[_frozen_name] = globals()[_frozen_name]
@@ -1743,9 +1806,17 @@ def tick_to_dict(tick: TickLike,
                 _tick_names.update(vars(_klass).keys())
             except Exception:  # noqa: BLE001,S112 - exotic
                 continue
-    if _tick_names & {"open", "high", "low", "close"}:
+    if _tick_names & {"open", "high", "low", "close",
+                      "Open", "High", "Low", "Close"}:
         raise ValueError(
             f"corrupt web-terminal tick: {type(tick).__name__}")
+    if any(_capitalized_canonical14(_n, _WT_KNOWN_ATTRS)
+           and _capitalized_canonical14(
+               _n, _WT_KNOWN_ATTRS) not in _tick_names
+           for _n in _tick_names if isinstance(_n, str)):
+        # Honest Capitalized tick fields (feed14c) read
+        # through the snapshot, flips included.
+        tick = _snapshot_record(tick)
     try:
         bid = _fin(getattr(tick, "bid", None))
         ask = _fin(getattr(tick, "ask", None))

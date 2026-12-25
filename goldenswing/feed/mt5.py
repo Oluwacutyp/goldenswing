@@ -291,11 +291,13 @@ _SECRET_PATTERNS = (
         r"mnemonic|seed[_-]?phrase|verification[_-]?code|"
         r"recovery[_-]?code|authorization|auth)"
         r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=;]|->|\|)\s*"
+        r"(?!(?:<redacted>|\[redacted\]))"
         r"(?:\"[^\"]*\"|'[^']*'|\S+)"),
     re.compile(
         r"(?i)\b(password|passwd|pwd|passphrase|"
         r"(?<!fencing[_-])token(?![_-]count\b)|secret)"
-        r"\s+(?:is\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)"),
+        r"\s+(?:is\s+)?(?!(?:<redacted>|\[redacted\]))"
+        r"(?:\"[^\"]*\"|'[^']*'|\S+)"),
     re.compile(r"(?i)\bresponse\s*=\s*\S+"),
     re.compile(r"(?i)\b(?:bearer|basic)[\s:]+\S+"),
     # Glued scheme (feed12a audit): Bearer<secret> with no
@@ -603,10 +605,17 @@ def _key_variants(key, _depth13=0) -> set:
         else:
             _squared.append(ch)
     norm = "".join(_squared)
+    # Punctuation dress (feed14a audit): bid: / (bid) /
+    # b:i:d / bid=1.08 beside bid folded onto nothing.
+    # Only alphanumerics carry the key's identity.
     norm = "".join(
         _HOMOGLYPHS.get(ch, ch) for ch in norm
-        if unicodedata.category(ch) not in ("Mn", "Me", "Cf")
-        and ch not in "_- ./\\\t\r\n")
+        if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
+    # Leet symbols @/$ carry identity (p@ssw0rd is
+    # password); stripping them before the leet fold
+    # below read pssword and served (feed14a audit).
+    norm = "".join(ch for ch in norm
+                   if ch.isalnum() or ch in "@$")
     variants = {norm}
     for ch, folded in _LEET.items():
         variants = {v.replace(ch, folded) for v in variants}
@@ -619,6 +628,12 @@ def _key_variants(key, _depth13=0) -> set:
     variants |= {v.strip("0123456789") for v in list(variants)}
     variants.add(norm.strip("0123456789"))
     out = {v for v in variants if v} | _pending13
+    if _depth13 == 0:
+        # Assignment-dressed key (feed14a audit):
+        # complete=false beside complete is the same claim.
+        _head = re.split(r"[=:]", plain, maxsplit=1)
+        if len(_head) == 2 and _head[0]:
+            out |= _key_variants(_head[0], 1)
     if _cache_key is not None:
         if len(_KEY_VARIANTS_CACHE) >= 4096:
             _KEY_VARIANTS_CACHE.clear()
@@ -846,7 +861,23 @@ def _respelled_key(keys, canonical) -> object:
         "complete", "tradeable", "tradable", "forming",
         "close", "open", "high", "low", "instrument",
         "granularity", "timeframe", "disconnected",
-        "stale", "halted", "offline"}
+        "stale", "halted", "offline",
+        # Concatenated dissent + forged demo/authority/
+        # mute claims (feed14a audit) beside the canonical
+        # print/account/position are a second truth.
+        "feeddisconnected", "disconnectedfeed", "notgold",
+        "staledata", "datastale", "feedstale", "quotestale",
+        "completefalse", "tradeablefalse", "tradablefalse",
+        "donotuse", "connectionlost", "barstillforming",
+        "stillforming", "wrongsymbol", "wronginstrument",
+        "wrongpair", "foreignseries", "feeddown",
+        "notconnected", "nottradeable", "nottradable",
+        "untradeable", "marketclosed", "symbolmismatch",
+        "instrumentmismatch", "demo", "isdemo",
+        "accounttype", "allowlive", "liveallowed",
+        "authorized", "authorised", "authority",
+        "orderauthority", "canorder", "muted", "mute",
+        "silenced", "suppresswarnings"}
     folded |= {
         "token", "sessionid", "sessiontoken", "password",
         "passwd", "pwd", "passphrase", "passcode",
@@ -882,6 +913,12 @@ def _respelled_scan(keys, canonical, folded):
         canonical_folded |= _key_variants(_name)
     for key in keys:
         if type(key) is str and key in canonical:
+            continue
+        if type(key) is str and key.startswith("__") \
+                and key.endswith("__"):
+            # Python internals, never broker fields
+            # (feed14a audit: caesar dress decodes __le__
+            # onto canonical sl).
             continue
         variants = _key_variants(key)
         if variants & canonical_folded:
@@ -1035,6 +1072,31 @@ def _column_twin(df, canonical):
     return None
 
 
+_CAPITALIZED_COLUMNS = {
+    "Time": "time", "Open": "open", "High": "high",
+    "Low": "low", "Close": "close", "Volume": "volume",
+    "Tick_Volume": "tick_volume",
+    "Real_Volume": "real_volume", "Spread": "spread",
+    "Symbol": "symbol", "Bid": "bid", "Ask": "ask",
+    "Mid": "mid", "Last": "last"}
+
+
+def _capitalized_frame(df):
+    """Honest capitalized OHLC frame (feed14a audit): a
+    pandas/CSV-convention Open/High/Low/Close frame was
+    refused whole as a respelled twin.  Rename the exact
+    Titlecase spelling only when the lowercase canonical
+    is absent; both spellings at once stays two truths
+    for the twin gate."""
+    columns = list(df.columns)
+    rename = {
+        col: _CAPITALIZED_COLUMNS[col]
+        for col in columns
+        if type(col) is str and col in _CAPITALIZED_COLUMNS
+        and _CAPITALIZED_COLUMNS[col] not in columns}
+    return df.rename(columns=rename) if rename else df
+
+
 def _column_cell(value):
     plain = _plain_str(value)
     if plain is not None:
@@ -1156,6 +1218,22 @@ def _strict_json_load(f):
     def _pairs(pairs):
         out = {}
         seen_norms = set()
+        _all_variants = set()
+        for key, val in pairs:
+            _all_variants |= _key_variants(key)
+        # Forged authority/health beside the canonical
+        # classification (feed14a audit): {"trade_mode": 2,
+        # "demo": true} / {"connected": false,
+        # "healthy": true} is two truths in one object.
+        if _all_variants & {
+                "demo", "isdemo", "accounttype", "allowlive",
+                "liveallowed", "authorized", "muted",
+                "mute", "silenced"}:
+            raise ValueError("authority claim in JSON object")
+        if _all_variants & {"healthy", "ok", "statusok"} \
+                and _all_variants & {"connected",
+                                     "trademode"}:
+            raise ValueError("health claim in JSON object")
         for key, val in pairs:
             # Respelled duplicate (feed13a audit): two
             # spellings of one key describing two truths.
@@ -3706,6 +3784,7 @@ class MT5Feed:
         except Exception as exc:
             raise MT5Unavailable(
                 f"MT5 rates unreadable: {_safe_text(exc)}") from exc
+        df = _capitalized_frame(df)
         # Divergent duplicate / respelled columns (feed9a
         # audit): first-wins served the ambiguous print.
         # Identical duplicates dedupe (feed3 shape);
@@ -3793,6 +3872,7 @@ class MT5Feed:
         # plain frames; anything else is absent evidence.
         if type(df) is not pd.DataFrame or len(df) == 0:
             return empty
+        df = _capitalized_frame(df)
         if _column_twin(df, {
                 "time", "open", "high", "low", "close",
                 "volume", "tick_volume", "real_volume",
@@ -5674,10 +5754,26 @@ class MT5Feed:
         if self._is_dead() or self._feed_symbol() != symbol \
                 or self._offset_seconds() != _offset0:
             return None
+        # Descriptor TOCTOU (feed14a audit): a note property
+        # mutating bid during the gate read served the
+        # mutated print as the gated one.  Snapshot the
+        # canonical print first; any flip refuses.
+        _snap_tick = (
+            _fin(_attr(t, "bid")), _fin(_attr(t, "ask")),
+            _fin(_attr(t, "time")),
+            _plain_str(_attr(t, "symbol")))
         _twin = _respelled_attr(t, {
             "bid", "ask", "time", "time_msc", "volume",
             "volume_real", "symbol", "last", "flags",
             "mid", "spread", "type"})
+        if _snap_tick != (
+                _fin(_attr(t, "bid")), _fin(_attr(t, "ask")),
+                _fin(_attr(t, "time")),
+                _plain_str(_attr(t, "symbol"))):
+            self._tick_warn(
+                "invalid",
+                "MT5 tick identity flipped during gate read")
+            return None
         if _twin is not None:
             self._tick_warn(
                 "invalid",
@@ -6543,6 +6639,16 @@ class MT5Feed:
                 != _cfg_server0:
             raise MT5Unavailable(
                 "feed identity changed during account read")
+        # Identity TOCTOU (feed14a audit): a money property
+        # flipping login/trade_mode during the reads mixed
+        # two accounts in one state; the snapshot alone
+        # cannot see the switch it served money from.
+        if _exact_int(_attr(info, "login", 0)) != _snap_login \
+                or _plain_str(_attr(info, "server")) \
+                != _snap_server \
+                or _trade_mode_of(info) != _snap_mode:
+            raise MT5Unavailable(
+                "account identity flipped during account read")
         return {
             **money,
             "currency": currency,
@@ -6717,6 +6823,15 @@ class MT5Feed:
                 open_time = _ot if _ot is not None \
                     and _EPOCH_FLOOR_S < _ot \
                     <= time.time() + _FUTURE_SKEW_S else None
+            # Identity TOCTOU (feed14a audit): a comment
+            # property flipping ticket/symbol during the row
+            # reads mixed two positions in one row.
+            if _exact_int(_attr(p, "ticket")) != ticket \
+                    or _plain_str(_attr(p, "symbol")) != sym \
+                    or _exact_int(_attr(p, "type")) != ptype:
+                raise MT5Unavailable(
+                    "positions_get identity flipped during "
+                    f"row read on ticket {ticket}")
             out.append({
                 "ticket": ticket,
                 "symbol": sym,

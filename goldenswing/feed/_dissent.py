@@ -88,6 +88,21 @@ CONFUSABLE13 = {
     "\u1d3f": "r", "\u1d50": "m", "\u1d58": "u", "\u1d65": "v",
     "\u02b0": "h", "\u02b2": "j", "\u02b3": "r", "\u02b7": "w",
     "\u02b8": "y", "\u02e1": "l", "\u02e2": "s", "\u02e3": "x",
+    # Letterlike symbols (feed14a audit): script/double-
+    # struck capitals respell keys past NFKD.
+    "\u2102": "c", "\u210a": "g", "\u210d": "h",
+    "\u2110": "i", "\u2112": "l", "\u2115": "n",
+    "\u2119": "p", "\u211a": "q", "\u211b": "r",
+    "\u211d": "r", "\u2124": "z", "\u212c": "b",
+    "\u212e": "e", "\u212f": "e", "\u2130": "e",
+    "\u2131": "f", "\u2132": "f", "\u2133": "m",
+    "\u2134": "o", "\u2107": "e", "\u1d35": "i",
+    # Blank glyphs (feed14a audit): Hangul filler, Braille
+    # blank and object replacement read as nothing inside
+    # a key (b<blank>id is bid).
+    "\u3164": "", "\u2800": "", "\ufffc": "",
+    "\u115f": "", "\u1160": "", "\u17b4": "",
+    "\u17b5": "",
 }
 
 CONFUSABLE13.update({
@@ -140,6 +155,7 @@ def strip_invisible(text: str) -> str:
     return "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+        and ch not in "\u3164\u2800\ufffc\u115f\u1160"
         and not 0xFE00 <= ord(ch) <= 0xFE0F
         and not 0xE0100 <= ord(ch) <= 0xE01EF)
 
@@ -165,23 +181,81 @@ def _printable_word(raw: bytes):
     return text
 
 
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_MORSE = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"}
+
+
+def _caesar(text: str, shift: int) -> str:
+    out = []
+    for ch in text:
+        if "a" <= ch <= "z":
+            out.append(chr((ord(ch) - 97 + shift) % 26 + 97))
+        elif "A" <= ch <= "Z":
+            out.append(chr((ord(ch) - 65 + shift) % 26 + 65))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def decoded_spellings(plain: str) -> set:
     """Encoded dress of one key: rot13 / base64 / base32 /
     hex / quoted-printable spellings decode to the plain
     key they twin (ovq / Ymlk / MJUWI=== / 626964 / b=69d
-    beside bid).  Only canonical encodings of a printable
-    word count, so honest names never decode into twins."""
+    beside bid).  Atbash / reverse / caesar / base85 /
+    ascii-code / morse / binary dress (feed14a audit:
+    yrw / dib / cje beside bid served whole).  Only
+    canonical encodings of a printable word count, so
+    honest names never decode into twins."""
     out = set()
     if not plain or len(plain) > 128:
         return out
     if re.fullmatch(r"[A-Za-z_]+", plain):
         out.add(codecs.encode(plain, "rot_13"))
+        if len(plain) <= 32:
+            out.add(plain.translate(_ATBASH))
+            out.add(plain[::-1])
+        if re.fullmatch(r"[A-Za-z]{2,12}", plain):
+            for shift in range(1, 26):
+                out.add(_caesar(plain, shift))
     compact = plain.strip()
     if re.fullmatch(r"[0-9a-fA-F]+", compact) \
             and len(compact) % 2 == 0 and len(compact) >= 4:
         word = _printable_word(bytes.fromhex(compact))
         if word:
             out.add(word)
+    # Separated hex / decimal ascii codes (feed14a audit):
+    # "62 69 64" / "62:69:64" / "98 105 100" is bid.
+    if re.fullmatch(r"(?:[0-9a-fA-F]{2}[ :]){1,31}"
+                    r"[0-9a-fA-F]{2}", compact):
+        word = _printable_word(bytes.fromhex(
+            re.sub(r"[ :]", "", compact)))
+        if word:
+            out.add(word)
+    if re.fullmatch(r"(?:\d{2,3} ){1,31}\d{2,3}", compact):
+        codes = [int(c) for c in compact.split()]
+        if all(32 <= c < 127 for c in codes):
+            word = _printable_word(bytes(codes))
+            if word:
+                out.add(word)
+    if re.fullmatch(r"(?:[01]{8} ){1,31}[01]{8}", compact):
+        word = _printable_word(bytes(
+            int(c, 2) for c in compact.split()))
+        if word:
+            out.add(word)
+    if re.fullmatch(r"(?:[.-]{1,4} ){1,31}[.-]{1,4}",
+                    compact):
+        letters = [_MORSE.get(c) for c in compact.split()]
+        if all(letters):
+            out.add("".join(letters))
     if "=" in plain and re.fullmatch(
             r"(?:[A-Za-z0-9_ -]|=[0-9A-Fa-f]{2})+", plain):
         word = _printable_word(
@@ -213,9 +287,22 @@ def decoded_spellings(plain: str) -> set:
             word = _printable_word(raw)
             if word:
                 out.add(word)
+    # Base85 / ascii85 (feed14a audit): canonical re-encode
+    # of a printable word only.
+    if 4 <= len(compact) <= 64 and " " not in compact:
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(compact.encode())
+            except Exception:  # noqa: BLE001,S112 - not b85
+                continue
+            if encoder(raw).decode() == compact:
+                word = _printable_word(raw)
+                if word:
+                    out.add(word)
     out.discard(plain)
     return out
-
 
 def key_norm_variants(name, normfn) -> set:
     """Every norm one key can wear: plain, untagged,
@@ -228,6 +315,10 @@ def key_norm_variants(name, normfn) -> set:
     if not isinstance(name, str):
         return set()
     plain = str.__str__(name)
+    if plain.startswith("__") and plain.endswith("__"):
+        # Python internals are never broker fields; caesar
+        # dress would decode __le__ onto canonical sl.
+        return set()
     forms = {plain, untag(plain), strip_invisible(plain),
              fold_key_text(plain)}
     variants = set()
@@ -248,26 +339,94 @@ _PHRASE_DISSENT_RE = re.compile(
     r"|(?<!not )\bfeed\s+(?:is\s+)?disconnected\b"
     r"|\bconnection\s+lost\b|\bfeed\s+(?:is\s+)?down\b"
     r"|\bdo\s+not\s+use\b|\bdon'?t\s+use\b"
-    r"|\bwrong\s+(?:symbol|instrument)\b"
+    r"|\bwrong\s+(?:symbol|instrument|pair)\b"
     r"|\bforeign\s+series\b"
-    r"|(?<!not )\bdata\s+is\s+stale\b"
+    r"|(?<!not )\bdata\s+(?:is\s+)?stale\b"
     r"|(?<!not )\bstale\s+data\b"
+    # Fresh phrase dress (feed14a audit): stale quote,
+    # not tradeable, market closed, symbol mismatch,
+    # disconnected feed beside a healthy/ok/demo claim.
+    r"|(?<!not )\b(?:feed|prices?|quotes?|ticks?|bars?)"
+    r"\s+(?:is\s+)?stale\b"
+    r"|(?<!not )\bstale\s+(?:quote|feed|tick|bar|price)\b"
+    r"|\bnot\s+(?:tradeable|tradable|connected)\b"
+    r"|\buntradeable\b|\bmarket\s+closed\b"
+    r"|\b(?:symbol|instrument)\s+mismatch\b"
+    r"|(?<!not )\bdisconnected\s+feed\b"
+    r"|(?<!not )\bdisconnected\b"
+    r"(?!\s*[:=]?\s*(?:false|no|0)\b)"
     r"|\bcomplete\s*=\s*false\b"
     r"|\btradeable\s*=\s*false\b"
     r"|\bhalted\b|\boffline\b)")
 _PHRASE_WHOLE = frozenset({
     "disconnected", "offline", "stale", "forming",
     "do not use", "not gold", "connection lost", "halted"})
+# Concatenated / camelCase compounds (feed14a audit):
+# feeddisconnected / feedDisconnected / notgold beside a
+# healthy claim read as an ignorable note whole.
+_PHRASE_COMPOUNDS = (
+    "feeddisconnected", "disconnectedfeed", "notgold",
+    "staledata", "datastale", "feedstale", "quotestale",
+    "butstale", "completefalse", "tradeablefalse",
+    "tradablefalse", "donotuse", "connectionlost",
+    "barstillforming", "stillforming", "wrongsymbol",
+    "wronginstrument", "wrongpair", "foreignseries",
+    "feeddown", "notconnected", "nottradeable",
+    "nottradable", "untradeable", "marketclosed",
+    "symbolmismatch", "instrumentmismatch")
+_LEET_PHRASE = {"0": "o", "1": "i", "3": "e", "4": "a",
+                "5": "s", "7": "t", "8": "b", "@": "a",
+                "$": "s"}
+
+
+def _phrase_plain(value: str) -> str:
+    text = fold_key_text(value)
+    # CamelCase compounds split before casefold.
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    text = re.sub(r"[_\-./\\:;|]+", " ", text)
+    words = []
+    for word in text.split():
+        if any(c.isalpha() for c in word):
+            word = "".join(
+                _LEET_PHRASE.get(c, c) for c in word)
+        words.append(word)
+    return " ".join(words)[:512]
+
+
+def _phrase_hit(plain: str) -> bool:
+    if plain.casefold() in _PHRASE_WHOLE:
+        return True
+    if _PHRASE_DISSENT_RE.search(plain):
+        return True
+    squashed = plain.replace(" ", "").casefold()
+    return any(c in squashed for c in _PHRASE_COMPOUNDS)
 
 
 def phrase_dissent(value) -> bool:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return True
     if not isinstance(value, str):
         return False
-    plain = " ".join(
-        fold_key_text(str.__str__(value)).split())[:512]
-    return plain.casefold() in _PHRASE_WHOLE or bool(
-        _PHRASE_DISSENT_RE.search(plain))
-
+    plain = _phrase_plain(str.__str__(value))
+    if _phrase_hit(plain):
+        return True
+    # Encoded phrase dress (feed14a audit): base64 / rot13
+    # / atbash / reverse of "feed disconnected" beside a
+    # healthy claim is the same dissent in another alphabet.
+    raw = str.__str__(value).strip()
+    if 4 <= len(raw) <= 256:
+        candidates = set(decoded_spellings(raw))
+        candidates.add(codecs.encode(raw, "rot_13"))
+        candidates.add(raw.translate(_ATBASH))
+        candidates.add(raw[::-1])
+        for cand in candidates:
+            if cand != raw and _phrase_hit(
+                    _phrase_plain(cand)):
+                return True
+    return False
 
 _NESTED_WORDS = (
     "bid", "ask", "open", "high", "low", "close", "mid",
@@ -279,6 +438,12 @@ _NESTED_WORDS = (
     "disconnected", "stale", "halted", "offline", "foreign",
     "balance", "equity", "leverage", "login", "granularity",
     "timeframe",
+    # Forged demo/authority/mute + concatenated dissent
+    # (feed14a audit) nested beside the healthy claim.
+    "demo", "is_demo", "account_type", "allow_live",
+    "live_allowed", "authorized", "order_authority",
+    "muted", "mute", "silenced", "feeddisconnected",
+    "notgold", "completefalse", "tradeablefalse",
 )
 _NESTED_CACHE: dict = {}
 
@@ -301,7 +466,8 @@ def nested_dissent(value, normfn, _depth=0) -> bool:
     nested telemetry (session_*/pin_bar/...) stands."""
     if _depth > 4:
         return True
-    if isinstance(value, str):
+    if isinstance(value, (str, bytes, bytearray,
+                          memoryview)):
         return phrase_dissent(value)
     if isinstance(value, dict):
         vocab = _nested_vocab(normfn)
@@ -318,39 +484,67 @@ def nested_dissent(value, normfn, _depth=0) -> bool:
                 return True
         return False
     if isinstance(value, (list, tuple, set, frozenset)):
-        if len(value) > 200:
+        # Underlying iteration (feed14a audit): a container
+        # subclass whose __iter__ claims healthy over stored
+        # dissent was believed whole.
+        if isinstance(value, list):
+            items = list(list.__iter__(value))
+        elif isinstance(value, tuple):
+            items = list(tuple.__iter__(value))
+        elif isinstance(value, frozenset):
+            items = list(frozenset.__iter__(value))
+        else:
+            items = list(set.__iter__(value))
+        if len(items) > 200:
             return True
         return any(nested_dissent(item, normfn, _depth + 1)
-                   for item in value)
+                   for item in items)
     return hasattr(value, "__next__") and hasattr(
         value, "__iter__")
 
 
+_SECRET_KEY = (
+    r"(?:password|passwd|pwd|passphrase|passcode|"
+    # Leet / atbash / reverse key dress (feed14a audit):
+    # p@ssw0rd / p455w0rd / kzhhdliw / drowssap = secret.
+    r"p[@a]ssw[0o]rd|p455w0rd|kzhhdliw|drowssap|"
+    r"secret|hvxivg|terces|s3cret|credential|"
+    r"api[_-]?key|private[_-]?key|"
+    r"session[_-]?id|authorization|bearer|response|"
+    r"glpvm|nekot|t0ken|"
+    r"(?<!fencing[_-])token(?![_-]count\b))")
 _SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b(?:password|passwd|pwd|passphrase|passcode|"
-    r"secret|credential|api[_-]?key|private[_-]?key|"
-    r"session[_-]?id|authorization|bearer|response|"
-    r"(?<!fencing[_-])token(?![_-]count\b))"
-    r"(?:\s+is\s+|\s*(?:[:=;]|->|\|)\s*)"
+    r"(?i)\b" + _SECRET_KEY +
+    r"(?:\s+is\s*:?\s*|\s*(?:[:=;]|->|=>|:=|\||/|#|~)"
+    r"\s*|-is-)"
     r"(?:\"([^\"]*)\"|'([^']*)'|([^\s,;\"']+))")
+# Concatenated secret dress (feed14a audit): password<secret>
+# with no separator rode verbatim; honest passwords=3 /
+# token_count carry no glued mixed-case/digit tail.
+_SECRET_GLUED_RE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|token|secret|"
+    r"api[_-]?key|session[_-]?id)"
+    r"(?=[A-Z0-9][A-Za-z0-9_\-]{7,})[A-Za-z0-9_\-]+")
 _ENCODED_LABEL_RE = re.compile(
-    r"(?i)\b(?:password|passwd|pwd|passphrase|secret|"
-    r"credential|api[_-]?key|private[_-]?key|"
-    r"session[_-]?id|authorization|bearer|response|"
-    r"(?<!fencing[_-])token(?![_-]count\b))"
+    r"(?i)\b" + _SECRET_KEY +
     r"\s*(?:\((?:rot13|base32|base64|hex|"
-    r"quoted-printable|qp|encoded)\)"
+    r"quoted-printable|qp|encoded|atbash|base85|a85|"
+    r"reverse|caesar|rot47|morse|binary)\)"
     r"|\[(?:rot13|base32|base64|hex|"
-    r"quoted-printable|qp|encoded)\])"
+    r"quoted-printable|qp|encoded|atbash|base85|a85|"
+    r"reverse|caesar|rot47|morse|binary)\])"
     r"\s*(?:is\s+)?[:=]?\s*\S+")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_%-]{12,}")
+_HEX_SPACED_RE = re.compile(
+    r"(?:[0-9a-fA-F]{2}[ :]){7,}[0-9a-fA-F]{2}")
 
 
 def _decoded_assignments(token: str) -> bool:
     """A whole token that is an encoded secret assignment:
     base64/base32/hex/quoted-printable/rot13 of
-    "password=<v>" is the credential in another alphabet."""
-    candidates = []
+    "password=<v>" is the credential in another alphabet.
+    Atbash / reverse / base85 dress too (feed14a audit)."""
+    candidates = [token.translate(_ATBASH), token[::-1]]
     try:
         candidates.append(codecs.encode(token, "rot_13"))
     except Exception:  # noqa: BLE001,S110 - not rot13
@@ -370,6 +564,12 @@ def _decoded_assignments(token: str) -> bool:
                     "ascii", "ignore"))
         except Exception:  # noqa: BLE001,S110 - not encoded
             pass
+    for decoder in (base64.b85decode, base64.a85decode):
+        try:
+            candidates.append(decoder(
+                token.encode()).decode("ascii", "ignore"))
+        except Exception:  # noqa: BLE001,S110 - not base85
+            pass
     if len(token) % 2 == 0 and re.fullmatch(
             r"[0-9a-fA-F]+", token):
         try:
@@ -378,6 +578,7 @@ def _decoded_assignments(token: str) -> bool:
         except ValueError:
             pass
     return any(_SECRET_ASSIGN_RE.search(c)
+               or _SECRET_GLUED_RE.search(c)
                for c in candidates)
 
 
@@ -386,7 +587,22 @@ def redact_encoded_dress(text: str) -> str:
     secret tails (the second copy after the first was
     redacted) never ride a status line verbatim."""
     text = _ENCODED_LABEL_RE.sub("[redacted]", text)
-    for token in set(_TOKEN_RE.findall(text)):
+    text = _SECRET_GLUED_RE.sub("[redacted]", text)
+    for match in list(_HEX_SPACED_RE.finditer(text)):
+        token = match.group(0)
+        try:
+            decoded = bytes.fromhex(
+                re.sub(r"[ :]", "", token)).decode(
+                    "ascii", "ignore")
+        except ValueError:
+            continue
+        if _SECRET_ASSIGN_RE.search(decoded):
+            text = text.replace(token, "[redacted]")
+    tokens = set(_TOKEN_RE.findall(text))
+    tokens |= {t for t in text.split() if len(t) >= 12}
+    for token in tokens:
+        if "<redacted>" in token or "[redacted]" in token:
+            continue
         if _decoded_assignments(token):
             text = text.replace(token, "[redacted]")
     # Secret tail: capture each assigned value and redact
@@ -407,7 +623,6 @@ def redact_encoded_dress(text: str) -> str:
     for value in values:
         text = text.replace(value, "[redacted]")
     return text
-
 
 def snapshot_tz(value):
     """Plain datetime with a snapshotted, real fixed offset,
@@ -435,7 +650,13 @@ def snapshot_tz(value):
             offset = timezone.utcoffset(tz, None)
             offsets = (offset, offset)
         elif type(tz).__module__ == "zoneinfo":
-            offsets = (tz.utcoffset(naive), tz.utcoffset(naive))
+            # Fold is part of the instant (feed14a audit):
+            # ambiguous fall-back 01:30 fold=1 is EST, and
+            # utcoffset(naive) minted the EDT hour instead.
+            probe = naive.replace(
+                tzinfo=tz, fold=datetime.fold.__get__(value))
+            offsets = (tz.utcoffset(probe),
+                       tz.utcoffset(probe))
         else:
             # A custom tzinfo can flip after any number of
             # gate reads (feed13a audit): only the stdlib
