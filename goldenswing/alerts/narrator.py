@@ -801,6 +801,18 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
                 and not _is(i + 1, {"only"}):
             for j in range(i + 1, min(len(words), i + 5)):
                 if _is(j, _verbs):
+                    # ``reached`` denies execution only with
+                    # an execution subject (``order never
+                    # reached`` / ``never reached broker``);
+                    # ``planned_targets not reached yet`` is
+                    # descriptive progress (battery90).
+                    if variants[j] & _verbs == {"reached"} \
+                            and not (
+                                any(_is(k, _subjects)
+                                    for k in range(
+                                        max(0, i - 2), i))
+                                or _is(j + 1, {"broker"})):
+                        break
                     return True
                 if not _is(j, _PHRASE_FILLER):
                     break

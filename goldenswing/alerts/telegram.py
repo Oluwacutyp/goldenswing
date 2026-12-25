@@ -1278,6 +1278,69 @@ def _honest_value_ok(compound: str, value) -> bool:
     return bool(re.fullmatch(r"[A-Za-z]{2,12}", value))
 
 
+#: Registry-name overreach (battery90): honest playbook
+#: names carry refusal/secret vocabulary as name segments
+#: (``vol_failed_expansion`` read as fill+failed dissent,
+#: ``session_drive_reversal`` as a session credential), so
+#: a FILL naming the playbook never mirrored.  Exact
+#: registry names are neutralised before judging — the
+#: runner's order12b shape — while dissent/secret wording
+#: beside the name still blocks.  The registry is heavy,
+#: so it loads lazily and only when a snake_case token
+#: carries a segment that could block; in the live engine
+#: it is already imported and the load is a dict hit.
+_REGISTRY_TRIGGER_SEGMENTS = frozenset(
+    _MIRROR_BLOCKED_WORDS | _STRONG_SENSITIVE | {
+        "failed", "rejected", "refused", "cancelled",
+        "canceled", "skipped", "blocked", "session",
+        "dead", "expired", "invalid", "mirror", "send"})
+_SNAKE_TOKEN_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+")
+_REGISTRY_NAMES_CACHE: frozenset | None = None
+
+
+def _registry_names() -> frozenset:
+    global _REGISTRY_NAMES_CACHE
+    if _REGISTRY_NAMES_CACHE is None:
+        try:
+            from ..execution.playbook_registry import PLAYBOOK_NAMES
+            _REGISTRY_NAMES_CACHE = frozenset(
+                name.lower() for name in PLAYBOOK_NAMES
+                if "_" in name)
+        except Exception:  # noqa: BLE001 — fail closed
+            _REGISTRY_NAMES_CACHE = frozenset()
+    return _REGISTRY_NAMES_CACHE
+
+
+def _registry_name_spans(text: str):
+    """Spans of exact registry names in text, trigger-gated
+    so ordinary captions never pay the registry load."""
+    if "_" not in text:
+        return ()
+    tokens = list(_SNAKE_TOKEN_RE.finditer(text))
+    if not any(segment in _REGISTRY_TRIGGER_SEGMENTS
+               for match in tokens
+               for segment in match.group().lower().split("_")):
+        return ()
+    names = _registry_names()
+    return tuple(match.span() for match in tokens
+                 if match.group().lower() in names)
+
+
+def _strip_registry_names(text: str) -> str:
+    spans = _registry_name_spans(text)
+    if not spans:
+        return text
+    out = []
+    cursor = 0
+    for start, end in spans:
+        out.append(text[cursor:start])
+        out.append("playbook")
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 def _strip_honest_vocab(text):
     """Text with honest compounds neutralised for judging."""
     exact = _exact_str(text)
@@ -1289,7 +1352,8 @@ def _strip_honest_vocab(text):
             return "honestfield"
         return match.group(0)
 
-    return _HONEST_COMPOUND_RE.sub(_sub, exact)
+    return _strip_registry_names(
+        _HONEST_COMPOUND_RE.sub(_sub, exact))
 
 
 def _protect_honest_vocab(text: str):
@@ -1303,7 +1367,23 @@ def _protect_honest_vocab(text: str):
         restore.append((placeholder, match.group(0)))
         return placeholder
 
-    return _HONEST_COMPOUND_RE.sub(_sub, text), restore
+    protected = _HONEST_COMPOUND_RE.sub(_sub, text)
+    # Registry names survive detail redaction whole, like
+    # the honest compounds above.
+    spans = _registry_name_spans(protected)
+    if spans:
+        out = []
+        cursor = 0
+        for start, end in spans:
+            out.append(protected[cursor:start])
+            placeholder = f"\ue000{len(restore)}\ue001"
+            restore.append(
+                (placeholder, protected[start:end]))
+            out.append(placeholder)
+            cursor = end
+        out.append(protected[cursor:])
+        protected = "".join(out)
+    return protected, restore
 
 
 #: Plain-English dissent (tg12a): beside an exact TAKE/FILL/
@@ -1541,6 +1621,11 @@ _DISSENT_FILLER = frozenset({
     "got", "was", "been", "is", "are", "in", "this",
     "that", "the", "a", "an", "longer", "ever",
     "position", "actually", "really", "yet", "still"})
+#: Subjects whose ``not reached`` denies execution, as
+#: opposed to a target/level not reached yet (battery90).
+_REACHED_SUBJECTS = frozenset({
+    "order", "fill", "entry", "trade", "execution",
+    "position", "broker", "signal", "setup"})
 
 
 def _field_pairs(folded: str):
@@ -1573,8 +1658,12 @@ def _dissent_blocked(text) -> bool:
     if "8858363750" in exact:
         return True
     # config13b encoded/confusable phrase dissent and
-    # duplicate-key JSON beside the exact claim.
-    if phrase_dissent(exact) or duplicate_key_dissent(exact):
+    # duplicate-key JSON beside the exact claim.  Registry
+    # names are neutralised for the phrase judge only
+    # (battery90): their segments are a playbook name, not
+    # a refusal, while duplicate keys judge the raw text.
+    if phrase_dissent(_strip_registry_names(exact)) \
+            or duplicate_key_dissent(exact):
         return True
     tokens = _dissent_tokens(exact)
     if any("8858363750" in token for token in tokens):
@@ -1596,11 +1685,31 @@ def _dissent_blocked(text) -> bool:
                 and not (i + 1 < len(tokens)
                          and "only" in variants[i + 1]):
             for j in range(i + 1, min(len(tokens), i + 5)):
-                if variants[j] & _DISSENT_VERBS:
+                verbs = variants[j] & _DISSENT_VERBS
+                if verbs:
+                    # ``reached`` denies execution only with
+                    # an execution subject (``order never
+                    # reached`` / ``never reached broker``);
+                    # ``planned_targets not reached yet`` is
+                    # descriptive progress (battery90).
+                    if verbs == {"reached"} and not (
+                            any(variants[k] & _REACHED_SUBJECTS
+                                for k in range(
+                                    max(0, i - 2), i))
+                            or (j + 1 < len(tokens)
+                                and "broker" in variants[j + 1])):
+                        break
                     return True
                 if not variants[j] & _DISSENT_FILLER:
                     break
     folded = _fold_dissent(_strip_honest_vocab(exact))
+    # Descriptive clause (battery90): ``status filled, no
+    # error`` is two clauses — the comma field dress read
+    # it as ``filled=no``.  A comma-led ``no error(s)``
+    # clause negates the error, not the field before it;
+    # strong-separator ``filled=no`` still blocks.
+    folded = re.sub(r",\s*no\s+errors?\b", ", descriptive",
+                    folded)
     if _ZERO_QTY_RE.search(folded):
         return True     # volume 0.00 / lots=0 beside a claim
     for cores, values, _strong in _field_pairs(folded):
@@ -1723,6 +1832,10 @@ def _plain_secret_blocked(text) -> bool:
     exact = _exact_str(text)
     if exact is None or not exact.strip():
         return False
+    # Registry names are vocabulary, not credentials
+    # (battery90: ``session_drive_reversal`` read as a
+    # session value); a secret beside the name still blocks.
+    exact = _strip_registry_names(exact)
     # Bare identity shapes (tg13b): an email address or an
     # international phone number is owner identity however
     # it is labelled, or unlabelled.

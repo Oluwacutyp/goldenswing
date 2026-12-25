@@ -106,7 +106,9 @@ def _restore_canonical() -> None:
     for _fn in (_fold_label_cached, _token_ok, _code_ok,
                 _is_refusal_cached, _fold_key_cached,
                 _strip_affixes_cached, _dissent_key_cached,
-                _phrase_dissent_cached, _ts_parse_cached):
+                _phrase_dissent_cached, _ts_parse_cached,
+                _phrase_normalized, _roster_claim_cached,
+                _redact_secrets_cached):
         _fn.cache_clear()
 _CODE_RE = re.compile(
     r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*\Z")
@@ -499,20 +501,48 @@ def _strip_invisible(text):
     """Invisible tag/bidi/VS/format dress removed
     (census13b): pass<ZWSP>word, fil<tag>led and
     bidi-wrapped labels are the words they spell."""
-    return "".join(
-        ch for ch in text
-        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
-        and ch not in "\u034f\u115f\u1160\uffa0\u00ad"
-                      "\u061c\u180e"
-        and not 0xFE00 <= ord(ch) <= 0xFE0F
-        and not 0xE0000 <= ord(ch) <= 0xE007F)
+    # ASCII identity (battery90): no ASCII char is Cf/Mn/Me,
+    # VS, tag, or in the named set — per-char category/ord
+    # over every journal string was minutes on the real
+    # journal.
+    if text.isascii():
+        return text
+    return text.translate(_invisible_table())
+
+
+def _invisible_table():
+    # Same removal set as a translate table (battery90):
+    # journal prose carries an em-dash, so the ASCII path
+    # rarely fires there and the per-char category scan ran
+    # over every string of every record.  Built lazily once.
+    global _INVISIBLE_TABLE
+    if _INVISIBLE_TABLE is None:
+        table = {
+            i: None for i in range(0x110000)
+            if unicodedata.category(chr(i))
+            in ("Cf", "Mn", "Me")}
+        for ch in "\u034f\u115f\u1160\uffa0\u00ad\u061c\u180e":
+            table[ord(ch)] = None
+        for i in range(0xFE00, 0xFE10):
+            table[i] = None
+        for i in range(0xE0000, 0xE0080):
+            table[i] = None
+        _INVISIBLE_TABLE = table
+    return _INVISIBLE_TABLE
+
+
+_INVISIBLE_TABLE = None
+
+
+_ATBASH_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
 
 
 def _atbash(text):
-    return "".join(
-        chr(219 - ord(c)) if "a" <= c <= "z"
-        else chr(155 - ord(c)) if "A" <= c <= "Z" else c
-        for c in text)
+    # Translate table (battery90): identical mapping, C speed
+    # instead of a per-char python join on every candidate.
+    return text.translate(_ATBASH_TABLE)
 
 
 _SECRET_LABEL_WORDS = (
@@ -552,6 +582,14 @@ def _dress_skeleton(text):
 def _redact_secrets(text):
     if not isinstance(text, str):
         return text
+    # Pure memo (battery90): the same journal prose is
+    # redacted by every ledger pass; skeleton folding it
+    # per pass was minutes on the real journal.
+    return _redact_secrets_cached(str.__str__(text))
+
+
+@functools.lru_cache(maxsize=4096)
+def _redact_secrets_cached(text: str) -> str:
     plain = _redact_secrets_plain(text)
     skeleton = _dress_skeleton(text)
     if skeleton != text:
@@ -1186,30 +1224,71 @@ def _phrase_dissent(value) -> bool:
     p = _plain(value)
     if p is None or len(p) > 8192:
         return False
-    # perf22b: labels/keys repeat per record; pure memo.
-    if len(p) <= 256:
-        return _phrase_dissent_cached(p)
-    return _phrase_dissent_uncached(p)
+    # perf22b/battery90: labels/keys repeat per record and
+    # the same journal prose is rescanned by every ledger/
+    # trade-book pass; pure memo at every admitted length.
+    return _phrase_dissent_cached(p)
 
 
-@functools.lru_cache(maxsize=8192)
+@functools.lru_cache(maxsize=4096)
 def _phrase_dissent_cached(p: str) -> bool:
     return _phrase_dissent_uncached(p)
 
 
+_PHRASE_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a",
+    "5": "s", "7": "t"})
+_PHRASE_FOLD_TABLE = {**_SMALLCAPS, **_HOMOGLYPHS}
+# ASCII one-pass fold (battery90): casefold + leet +
+# apostrophe removal as a single translate — identical on
+# ASCII (casefold there is A-Z lowering).
+_PHRASE_ASCII_TABLE = {
+    **{ord(c): c.lower()
+       for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+    **_PHRASE_LEET, ord("'"): None}
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+@functools.lru_cache(maxsize=4096)
 def _phrase_normalized(p: str) -> str:
+    # Pure memo (battery90): phrase, roster and bare-label
+    # checks normalize the same journal prose repeatedly.
     # Camel dress (jrnl13b): orderWasNotFilled is the
     # sentence it concatenates.
-    p = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", p)
+    if _CAMEL_RE.search(p):
+        p = _CAMEL_RE.sub(" ", p)
     text = _decode_dress(p)
-    text = unicodedata.normalize("NFKD", text)
-    text = _strip_invisible(text).translate(_HOMOGLYPHS) \
-        .translate(_SMALLCAPS).casefold()
-    # Leet dress (jrnl13b): 0rd3r w45 n0t f1ll3d.
-    text = text.translate(str.maketrans({
-        "0": "o", "1": "i", "3": "e", "4": "a",
-        "5": "s", "7": "t"}))
-    return text.replace("'", "").replace("\u2019", "")
+    # ASCII fast path (battery90): NFKD, invisible-strip,
+    # homoglyph and smallcap folds are all the identity on
+    # ASCII (no ASCII keys in either table).
+    if text.isascii():
+        return text.translate(_PHRASE_ASCII_TABLE)
+    # One merged translate after NFKD (battery90): invisible
+    # strip, homoglyph/smallcap fold, casefold, leet and
+    # apostrophe removal in a single pass, precedence
+    # strip > fold > casefold > leet exactly as the
+    # sequential passes composed (verified over every
+    # codepoint; fold/casefold/leet outputs are never keys
+    # of a later pass).
+    return unicodedata.normalize("NFKD", text).translate(
+        _phrase_merged_table())
+
+
+def _phrase_merged_table():
+    global _PHRASE_MERGED_TABLE
+    if _PHRASE_MERGED_TABLE is None:
+        _PHRASE_MERGED_TABLE = {
+            **{i: chr(i).casefold()
+               for i in range(0x110000)
+               if chr(i).casefold() != chr(i)},
+            **_PHRASE_LEET,
+            ord("'"): None, ord("\u2019"): None,
+            **_PHRASE_FOLD_TABLE,
+            **_invisible_table()}
+    return _PHRASE_MERGED_TABLE
+
+
+_PHRASE_MERGED_TABLE = None
 
 
 def _decoded_text_candidates(p: str) -> list:
@@ -1287,6 +1366,13 @@ def _roster_claim(value) -> bool:
     p = _plain(value)
     if p is None or len(p) > 8192:
         return False
+    # Pure memo (battery90): same journal prose rescanned
+    # by every ledger/trade-book pass.
+    return _roster_claim_cached(p)
+
+
+@functools.lru_cache(maxsize=4096)
+def _roster_claim_cached(p: str) -> bool:
     tokens = re.findall(
         r"[a-z]+|\d+", _phrase_normalized(p))
     subjects = ("playbook", "playbooks", "strategy",
@@ -1322,6 +1408,28 @@ def _phrase_dissent_uncached(p: str) -> bool:
                for cand in _decoded_text_candidates(p))
 
 
+_PHRASE_BY_HEAD = {}
+for _phrase in _PHRASE_DISSENT:
+    _PHRASE_BY_HEAD.setdefault(_phrase[0], []).append(_phrase)
+_PHRASE_HEADS = frozenset(_PHRASE_BY_HEAD)
+_PHRASE_JOINED = tuple("".join(p) for p in _PHRASE_DISSENT)
+# Phrase scan as one C regex (battery90): words joined by
+# non-letter separators that never cross a segment
+# delimiter — exactly the token-tuple-in-segment match,
+# without tokenizing every journal prose string in python.
+# Longest phrases first so a position matches its longest
+# dissent; excepted matches restart one char later so an
+# overlapping dissent is never skipped.
+_PHRASE_RE = re.compile(
+    r"(?<![a-z])(?:"
+    + "|".join(
+        r"[^a-z.\n;:!?()\[\]]+".join(phrase)
+        for phrase in sorted(
+            _PHRASE_DISSENT, key=len, reverse=True))
+    + r")(?![a-z])")
+_SEGMENT_END_RE = re.compile(r"[.\n;:!?()\[\]]")
+
+
 def _phrase_dissent_plain(p: str) -> bool:
     text = _phrase_normalized(p)
     # Key=value dress (reader14b): segment splitting on
@@ -1337,67 +1445,74 @@ def _phrase_dissent_plain(p: str) -> bool:
     # (census13b): squash the whole text first.
     _all = re.findall(r"[a-z]+", text)
     if _all and all(len(t) == 1 for t in _all) and any(
-            "".join(phrase) in "".join(_all)
-            for phrase in _PHRASE_DISSENT):
+            joined in "".join(_all)
+            for joined in _PHRASE_JOINED):
         return True
+    # Trigger prefilter (battery90): a phrase match needs
+    # its head token present, and a single-letter squash
+    # needs >=6 one-letter tokens (shortest joined phrase).
+    # Neither present => the segment scan cannot match;
+    # journal prose paid it per string per record.
+    _singles = sum(1 for t in _all if len(t) == 1)
+    if not _PHRASE_HEADS.intersection(_all) and _singles < 6:
+        return False
+    if _singles >= 6:
+        # Spaced/dotted dress (census13b): a segment of
+        # single-letter tokens squashes to the phrase it
+        # spells.
+        for segment in re.split(r"[.\n;:!?()\[\]]+", text):
+            tokens = re.findall(r"[a-z]+", segment)
+            if tokens and all(len(t) == 1 for t in tokens):
+                joined = "".join(tokens)
+                if any(joined_phrase in joined
+                       for joined_phrase in _PHRASE_JOINED):
+                    return True
     # Phrases live inside one sentence/line: tokenizing
     # across boundaries read "_place_live_order)\nRejected
     # alternative:" as "order rejected" on an honest card.
-    for segment in re.split(r"[.\n;:!?()\[\]]+", text):
-        tokens = re.findall(r"[a-z]+", segment)
-        token_set = set(tokens)
-        # Spaced/dotted dress (census13b): single-letter
-        # tokens squash to the phrase they spell.
-        if tokens and all(len(t) == 1 for t in tokens):
-            joined = "".join(tokens)
-            if any("".join(phrase) in joined
-                   for phrase in _PHRASE_DISSENT):
-                return True
-        for phrase in _PHRASE_DISSENT:
-            if phrase[0] not in token_set:
+    pos = 0
+    while True:
+        match = _PHRASE_RE.search(text, pos)
+        if match is None:
+            return False
+        phrase = tuple(re.findall(r"[a-z]+", match.group()))
+        # Tail tokens of this segment, for the two
+        # narration exceptions below.
+        _end = _SEGMENT_END_RE.search(text, match.end())
+        _tail = re.findall(
+            r"[a-z]+",
+            text[match.end():_end.start() if _end else None])
+        # "no order path" / "no trade path" discuss
+        # routing, not this outcome.
+        if phrase in (("no", "order"), ("no", "trade")) \
+                and _tail[:1] in (["path"], ["block"]):
+            pos = match.start() + 1
+            continue
+        # Resolved narration (battery79): "order rejected
+        # earlier, then filled" beside exact fill facts is
+        # history, not live dissent — a past marker right
+        # after the phrase, then a sequence marker, then an
+        # affirmative outcome.  Bare "order rejected" /
+        # "broker rejected it" (no resolved sequence) still
+        # dissents, and any further dissent phrase in the
+        # segment is scanned on its own.
+        if _tail[:1] and _tail[0] in (
+                "earlier", "previously", "initially",
+                "originally", "first"):
+            _rest = _tail[1:]
+            _seq = next(
+                (j for j, t in enumerate(_rest)
+                 if t in ("then", "later", "afterwards",
+                          "subsequently", "eventually",
+                          "now")),
+                None)
+            if _seq is not None and any(
+                    t in ("filled", "placed", "executed",
+                          "taken", "accepted", "ordered")
+                    for t in _rest[_seq + 1:]):
+                pos = match.start() + 1
                 continue
-            n = len(phrase)
-            for i in range(len(tokens) - n + 1):
-                if tuple(tokens[i:i + n]) == phrase:
-                    # "no order path" / "no trade path"
-                    # discuss routing, not this outcome.
-                    if phrase in (("no", "order"),
-                                  ("no", "trade")) \
-                            and tokens[i + n:i + n + 1] in (
-                                ["path"], ["block"]):
-                        continue
-                    # Resolved narration (battery79):
-                    # "order rejected earlier, then filled"
-                    # beside exact fill facts is history,
-                    # not live dissent — a past marker right
-                    # after the phrase, then a sequence
-                    # marker, then an affirmative outcome.
-                    # Bare "order rejected" / "broker
-                    # rejected it" (no resolved sequence)
-                    # still dissents, and any further
-                    # dissent phrase in the segment is
-                    # scanned on its own.
-                    _tail = tokens[i + n:]
-                    if _tail[:1] and _tail[0] in (
-                            "earlier", "previously",
-                            "initially", "originally",
-                            "first"):
-                        _rest = _tail[1:]
-                        _seq = next(
-                            (j for j, t in enumerate(_rest)
-                             if t in ("then", "later",
-                                      "afterwards",
-                                      "subsequently",
-                                      "eventually", "now")),
-                            None)
-                        if _seq is not None and any(
-                                t in ("filled", "placed",
-                                      "executed", "taken",
-                                      "accepted", "ordered")
-                                for t in _rest[_seq + 1:]):
-                            continue
-                    return True
-    return False
+        return True
 
 
 def terminal_decision(decision: dict | None) -> dict | None:

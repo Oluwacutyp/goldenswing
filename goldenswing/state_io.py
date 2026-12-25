@@ -75,6 +75,10 @@ _BIDI_CHARS = frozenset(
 _ASCII_FORMAT_RE = re.compile(r"[\x00-\x1f\x7f]")
 _ASCII_BAD_COMPONENT_RE = re.compile(r'[<>:"|?*\x00-\x1f\x7f]')
 _SURROGATE_ESCAPE_RE = re.compile(r"\\u[dD][89aAbB]")
+# Lone-surrogate probe as one C scan (battery90): the
+# per-char ord() genexpr over every string value made the
+# real-journal read minutes long.
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 # Secret-shaped substrings never ride an error message (win9b):
 # a state path / JSON key carrying a token-shaped component was
 # echoed whole into logs and HTTP responses by refusal paths.
@@ -390,6 +394,20 @@ def _key_identity(key: str) -> str:
     case, separator, trailing-space/dot and confusable
     twins of one count field are one key, never two
     consumers reading two values."""
+    # Cached (battery90): journal records repeat one schema
+    # for 86k records; recomputing identity+dress per key
+    # made records() on the real journal run minutes.
+    if len(key) <= 256:
+        return _key_identity_cached(key)
+    return _key_identity_uncached(key)
+
+
+@functools.lru_cache(maxsize=16384)
+def _key_identity_cached(key: str) -> str:
+    return _key_identity_uncached(key)
+
+
+def _key_identity_uncached(key: str) -> str:
     folded = unicodedata.normalize("NFKD", key)
     folded = "".join(
         ch for ch in folded
@@ -401,9 +419,28 @@ def _key_identity(key: str) -> str:
     return folded.strip("_. ")
 
 
-def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
+@functools.lru_cache(maxsize=16384)
+def _key_parse_verdict(key: str):
+    """(format_bad, identity, dress) for one JSON key.
+
+    Pure in the key; cached as one verdict (battery90) —
+    journal schemas repeat the same keys per record, and
+    three probes per key made the real-journal read minutes.
+    """
+    format_bad = _has_format_char(key) or (
+        not key.isascii() and any(
+            "\ufe00" <= ch <= "\ufe0f"
+            or "\U000e0100" <= ch <= "\U000e01ef"
+            for ch in key))
+    return format_bad, _key_identity(key), \
+        _key_dress_criticals(key)
+
+
+def _no_duplicate_keys(pairs, *, format_keys_as_absent=False,
+                       folded_duplicates_kept=False):
     obj = {}
     seen = set()
+    seen_exact = set()
     seen_critical = set()
     for key, value in pairs:
         # Respelled duplicates (win7c): NFC/NFD spellings of one
@@ -412,10 +449,17 @@ def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
         # respelling trick risk guards already treat as
         # critical-field corruption.  Keys are identifiers —
         # invisible characters in one are corruption.
-        if _has_format_char(key) or any(
-                "\ufe00" <= ch <= "\ufe0f"
-                or "\U000e0100" <= ch <= "\U000e01ef"
-                for ch in key):
+        if len(key) <= 256:
+            format_bad, folded, dress = _key_parse_verdict(key)
+        else:
+            format_bad = _has_format_char(key) or (
+                not key.isascii() and any(
+                    "\ufe00" <= ch <= "\ufe0f"
+                    or "\U000e0100" <= ch <= "\U000e01ef"
+                    for ch in key))
+            folded = _key_identity(key)
+            dress = _key_dress_criticals(key)
+        if format_bad:
             if format_keys_as_absent:
                 # Opt-in degrade (b46b): the forecast
                 # calibration loader validates field by field
@@ -429,17 +473,40 @@ def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
                 # keep the raise — this is never the default.
                 continue
             raise ValueError(f"JSON key has format characters {_echo(key)}")
-        folded = _key_identity(key)
-        if folded in seen:
+        # Exact duplicates are corruption in every mode: a
+        # duplicated "live_allowed" cleared a latched claim
+        # last-wins (forecast13a quarantine pin).
+        if key in seen_exact:
             raise ValueError(f"duplicate JSON key {_echo(key)}")
+        seen_exact.add(key)
+        folded = _key_identity(key)
+        folded_dup = folded in seen
+        if folded_dup and not folded_duplicates_kept:
+            raise ValueError(f"duplicate JSON key {_echo(key)}")
+        # Opt-in degrade (battery90): the forecast
+        # calibration loader validates field by field — a
+        # respelled sibling ("UP" beside "up", "Y_UP"
+        # beside "y_up") is dissent that drops its sample /
+        # pending entry whole, and quarantining the whole
+        # evidence file over it destroyed the honest
+        # entries beside it (forecast8a/9a).  Both spellings
+        # are KEPT so the loader can judge the dissent;
+        # dropping the respelling here would launder the
+        # poisoned entry back to honest.  Strict callers
+        # keep the raise — never the default.
         # Encoded-dress duplicates (journal13c): "w1ns" /
         # "%77ins" / "sniw" / "jvaf" beside "wins" are a
         # second truth for a critical field every downstream
         # decoder collapses onto it.  Only critical-field
         # dress collides — honest noncritical twins (bar/one,
-        # rot13 of each other) stand.
-        dress = _key_dress_criticals(key)
-        if dress & seen_critical:
+        # rot13 of each other) stand.  In kept mode the
+        # loader judges dress twins field by field too:
+        # respelled claim keys ("live_allowed " /
+        # "live.allowed" / "liveAllowed", forecast7a) are
+        # self-certifying claims its filter drops, never a
+        # whole-file quarantine.  Exact duplicates above
+        # still raise in every mode.
+        if dress & seen_critical and not folded_duplicates_kept:
             raise ValueError(f"duplicate JSON key {_echo(key)}")
         seen.add(folded)
         seen_critical |= dress
@@ -448,7 +515,8 @@ def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
 
 
 def loads_state_json(text, *, nonfinite_as_none: bool = False,
-                     format_keys_as_absent: bool = False):
+                     format_keys_as_absent: bool = False,
+                     folded_duplicates_kept: bool = False):
     """Strict state JSON parse (win5c): bare NaN/Infinity and
     duplicate keys are corruption, never a value.  Lenient
     ``json.loads`` read ``{"halted": true, ..., "halted":
@@ -458,12 +526,15 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False,
     nesting (RecursionError escaping typed handlers) are the
     same corruption in respelt form (win6c).
 
-    Two opt-in degrades exist for loaders that validate field
+    Opt-in degrades exist for loaders that validate field
     by field and treat a poisoned field as absent evidence
-    (forecast calibration): ``nonfinite_as_none`` and
+    (forecast calibration): ``nonfinite_as_none``,
     ``format_keys_as_absent`` (a format-char key is dropped,
-    never read).  Neither is ever the default: strict stores
-    keep refusing the whole file, fail-closed."""
+    never read) and ``folded_duplicates_kept`` (a respelled
+    duplicate key is kept beside its twin for the loader to
+    judge as dissent; exact duplicates still raise).  None
+    is ever the default: strict stores keep refusing the
+    whole file, fail-closed."""
     if isinstance(text, (bytes, bytearray, memoryview)):
         try:
             text = bytes(text).decode("utf-8-sig")
@@ -569,7 +640,9 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False,
                           _no_duplicate_keys(
                               pairs,
                               format_keys_as_absent=
-                              format_keys_as_absent))
+                              format_keys_as_absent,
+                              folded_duplicates_kept=
+                              folded_duplicates_kept))
     except RecursionError as exc:
         raise ValueError("state JSON nested absurdly deep") from exc
     # Lone surrogates in string values (win7c): json.loads
@@ -588,8 +661,7 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False,
     while stack:
         node = stack.pop()
         if isinstance(node, str):
-            if not str.isascii(node) and any(
-                    0xD800 <= ord(c) <= 0xDFFF for c in node):
+            if _SURROGATE_RE.search(node):
                 raise ValueError("state JSON string has lone surrogate")
         elif isinstance(node, dict):
             stack.extend(node.values())
@@ -998,10 +1070,20 @@ def _decode_key_dress(text: str) -> str:
     return out
 
 
-def _key_dress_criticals(key) -> set:
-    """Critical fields this key dresses as, in any spelling."""
+def _key_dress_criticals(key) -> frozenset:
+    """Critical fields this key dresses as, in any spelling.
+
+    Cached (battery90): pure in the key (dress forms are
+    module constants), and journal schemas repeat the same
+    keys for every record — uncached, records() on the real
+    86k-record journal spent minutes in this probe."""
     if type(key) is not str or len(key) > 128:
-        return set()
+        return frozenset()
+    return _key_dress_criticals_cached(key)
+
+
+@functools.lru_cache(maxsize=16384)
+def _key_dress_criticals_cached(key: str) -> frozenset:
     found = set()
     candidates = [key]
     if any(c in key for c in "%&\\") or any(
@@ -1020,7 +1102,7 @@ def _key_dress_criticals(key) -> set:
             if compact:
                 found |= _CRITICAL_DRESS_FORMS.get(
                     compact, set())
-    return found
+    return frozenset(found)
 # A redaction placeholder is not secret material
 # (battery77): producers clean "passphrase=<v>" to
 # "passphrase=<redacted>", and this seam then refused the
@@ -1098,6 +1180,13 @@ _SECRET_LABEL_DRESS = frozenset(_dress_forms({
 
 
 def _fold_secret_text(text: str) -> str:
+    # ASCII fast path (battery90): folding is the identity on
+    # ASCII (no ASCII homoglyph keys, NFKD/NFKC fix ASCII, no
+    # ASCII combining/format/VS chars) — the per-char python
+    # fold of a 5k pad, repeated per variant per write, was
+    # a wedge ingredient for concurrent writers.
+    if text.isascii():
+        return text
     # Tag-char dress (journal13c): U+E0070.. spells ASCII
     # invisibly; decode it, never strip it to nothing.
     text = "".join(
@@ -1146,12 +1235,19 @@ def _secret_text_hit_inner(text: str) -> bool:
     if re.search(r"[A-Za-z][0-9@$!][A-Za-z]|[0-9@$!][A-Za-z]",
                  folded):
         variants.append(folded.translate(_SECRET_LEET))
-    if re.search(r"(?:[A-Za-z][ _\-./]){3,}[A-Za-z]", folded):
+    # Run-start anchors (battery90): unanchored, both probes
+    # backtracked from EVERY position of a long run — a 5k
+    # alpha pad made one atomic_write_json take ~4s in the
+    # secret scan and concurrent writers wedged.  A match's
+    # first letter is never preceded by the same run shape,
+    # so anchoring keeps the match set and makes it linear.
+    if re.search(r"(?<![A-Za-z][ _\-./])"
+                 r"(?:[A-Za-z][ _\-./]){3,}[A-Za-z]", folded):
         variants.append(re.sub(
             r"(?<=[A-Za-z])[ _\-./](?=[A-Za-z])", "",
             folded))
         variants.append(folded.replace(".", ""))
-    if re.search(r"[A-Za-z]{4,}\s*[:=]", folded):
+    if re.search(r"(?<![A-Za-z])[A-Za-z]{4,}\s*[:=]", folded):
         variants.append(re.sub(
             r"[A-Za-z]{4,}",
             lambda m: m.group(0)[::-1], folded))
@@ -1200,7 +1296,9 @@ def _secret_text_hit_inner(text: str) -> bool:
     if squashed != folded:
         tokens += re.findall(r"[A-Za-z0-9+/=_-]{12,}", squashed)
     for token in tokens:
-        if not any(c.isdigit() for c in token):
+        # Token charset is ASCII: a C regex digit probe, not a
+        # per-char python scan of a multi-KB token (battery90).
+        if not re.search(r"[0-9]", token):
             continue
         cands = []
         if re.fullmatch(r"[0-9A-Fa-f]+", token) \
@@ -1301,10 +1399,14 @@ def _decode_key_alias(text: str) -> str | None:
 
 
 @functools.lru_cache(maxsize=4096)
-def _secret_key_name(key: str) -> bool:
-    alias = _decode_key_alias(key)
-    if alias is not None and _secret_key_name(alias):
-        return True
+def _secret_key_name(key: str, _seen: frozenset = frozenset()) -> bool:
+    # Direct verdict first (battery90): ``token`` aliases to
+    # its reversed dress ``nekot`` and back, so alias-first
+    # recursion never landed on the plain secret word both
+    # spellings already name directly.  The alias is judged
+    # only when the direct reading is not already secret,
+    # and a seen-set bounds any alias cycle the direct
+    # reading does not settle.
     folded = unicodedata.normalize("NFKD", key)
     folded = "".join(
         ch for ch in folded
@@ -1331,14 +1433,16 @@ def _secret_key_name(key: str) -> bool:
     if compact in _SECRET_TOKENS:
         return True
     strong = [t for t in tokens if t in _SECRET_TOKENS]
-    if not strong:
-        return False
     # Metric dress over a secret word is a count, not the
     # credential itself (token_count / secret_usage).
-    metric_dress = tokens[-1] in (
+    metric_dress = bool(strong) and tokens[-1] in (
         "count", "usage", "limit", "budget", "total",
         "rate") and len(strong) == 1
-    return not metric_dress
+    if strong and not metric_dress:
+        return True
+    alias = _decode_key_alias(key)
+    return alias is not None and alias not in _seen \
+        and _secret_key_name(alias, _seen | {key})
 
 
 def secret_bearing(value) -> bool:
@@ -1430,9 +1534,13 @@ def secret_bearing(value) -> bool:
             # Generator dress (census12c): cannot scan
             # without consuming it — fail closed.
             return True
-        elif isinstance(node, str) and _secret_text_hit(
-                str.__str__(node)):
-            return True
+        elif isinstance(node, str):
+            # Terminal (battery90): `isinstance and hit` let a
+            # CLEAN string fall through to the __iter__ branch
+            # below, scanning every character as its own node
+            # (15k secret probes per 5k pad, writers wedged).
+            if _secret_text_hit(str.__str__(node)):
+                return True
         elif isinstance(node, (bytes, bytearray,
                                memoryview)):
             # Bytes dress (census13c): a secret in bytes

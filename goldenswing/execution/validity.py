@@ -623,11 +623,11 @@ def _decoded_texts13(text: str):
     return out
 
 
-def _spaced_collapse13(name: str) -> str:
+def _spaced_collapse13(name: str, min_run: int = 2) -> str:
     """Single-letter token runs join (geo13c): spaced
     dissent/secret dress is the word it spells."""
     tokens = name.split("_") if name else []
-    if len(tokens) >= 3 and all(
+    if len(tokens) >= max(3, min_run) and all(
             len(t) == 1 for t in tokens):
         return "".join(tokens)
     out, run = [], []
@@ -635,7 +635,7 @@ def _spaced_collapse13(name: str) -> str:
         if len(token) == 1:
             run.append(token)
         else:
-            if len(run) >= 2:
+            if len(run) >= min_run:
                 out.append("".join(run))
             else:
                 out.extend(run)
@@ -790,6 +790,16 @@ def _canonical_name_plain(v: str) -> str:
         return "unknown"
     if name in _KNOWN_NAMES:
         return name
+    # Underscore-spaced known word is that word: the snake
+    # fast path skipped the slow fold's spaced collapse, so
+    # "d_e_a_d" argued as a fresh voice while
+    # "d-e-a-d" folded to "dead".  Only a collapse
+    # landing on known vocabulary binds; an honest
+    # single-letter snake name ("a_b_c") stays itself.
+    _collapsed13 = _spaced_collapse13(name, 3)
+    if _collapsed13 != name and _collapsed13 in _KNOWN_NAMES:
+        return "age" if _collapsed13 in _AGE_NAMES \
+            or _collapsed13 in _AGE_TOKENS else _collapsed13
     # Plural / reversed respelling of a known word is that
     # word (geo10c: "structures", "erutcurts", "ega",
     # "ega_sdnoces", "mottob" were fresh voices / hid the
@@ -864,7 +874,17 @@ def _canonical_name_slow(v: str):
         if folded in _KNOWN_NAMES:
             return folded
     name = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
-    name = _spaced_collapse13(name)
+    # A two-single-letter run joins only when whitespace
+    # actually spaced it ("n o" is "no"); underscore dress
+    # of two singles is an honest snake name ("a__b" is
+    # "a_b", perf18 parity — collapsing it minted "ab",
+    # and its rot13 reading "n__o" folded onto the known
+    # voice "no").  Longer single runs are spaced dress
+    # under any separator ("d-e-a-d" is "dead").
+    _spaced13 = re.search(
+        r"(?<![a-z0-9])[a-z0-9]\s+[a-z0-9](?![a-z0-9])",
+        text) is not None
+    name = _spaced_collapse13(name, 2 if _spaced13 else 3)
     if not name or len(name) > _MAX_NAME:
         return None
     # Age synonyms are the same clock voice (geo7c):

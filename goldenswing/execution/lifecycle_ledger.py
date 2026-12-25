@@ -325,17 +325,17 @@ def _phrase_polarities(text) -> set:
     if not isinstance(text, str):
         return set()
     stored = str.__str__(text)[:8192]
-    # perf22b: keys/labels repeat per record (538k calls in
-    # the 20k fold profile); pure memo, copy on return so a
-    # caller mutating its set cannot poison the cache.  The
-    # phrase tuples ride the key: a rebind misses, exactly.
-    if len(stored) <= 256:
-        return set(_phrase_polarities_cached(
-            stored, _PHRASE_LOSS, _PHRASE_WIN))
-    return _phrase_polarities_uncached(stored)
+    # perf22b/battery90: keys/labels repeat per record and
+    # the same journal prose is rescanned by every ledger
+    # pass; pure memo at every admitted length, copy on
+    # return so a caller mutating its set cannot poison
+    # the cache.  The phrase tuples ride the key: a rebind
+    # misses, exactly.
+    return set(_phrase_polarities_cached(
+        stored, _PHRASE_LOSS, _PHRASE_WIN))
 
 
-@functools.lru_cache(maxsize=8192)
+@functools.lru_cache(maxsize=4096)
 def _phrase_polarities_cached(stored, loss, win):
     return frozenset(_phrase_polarities_uncached(stored))
 
@@ -348,18 +348,20 @@ def _phrase_polarities_uncached(stored) -> set:
     folded = folded.casefold().replace("n't", " not") \
         .replace("’", "'").replace("'", "")
     found = set()
+    # Head-indexed scan (battery90): only phrases whose
+    # head stands at this position can match here.
+    by_head = {}
+    for phrases, polarity in ((_PHRASE_LOSS, -1),
+                              (_PHRASE_WIN, 1)):
+        for phrase in phrases:
+            by_head.setdefault(phrase[0], []).append(
+                (phrase, polarity))
     for segment in re.split(r"[.\n;:!?()\[\]]+", folded):
         words = re.findall(r"[a-z]+", segment)
-        word_set = set(words)
-        for phrases, polarity in ((_PHRASE_LOSS, -1),
-                                  (_PHRASE_WIN, 1)):
-            for phrase in phrases:
-                if phrase[0] not in word_set:
-                    continue
+        for i, word in enumerate(words):
+            for phrase, polarity in by_head.get(word, ()):
                 width = len(phrase)
-                for i in range(len(words) - width + 1):
-                    if tuple(words[i:i + width]) != phrase:
-                        continue
+                if tuple(words[i:i + width]) == phrase:
                     if phrase[0] not in ("not", "never", "no") \
                             and any(w in ("not", "never", "no")
                                     for w in

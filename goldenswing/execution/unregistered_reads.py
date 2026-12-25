@@ -329,8 +329,14 @@ def _globals_restore(snap) -> None:
     # /status read; judged and left with the snapshot.
     globals()["_TAILS"] = dict(snap["tails"])
     globals()["UNREGISTERED_CATALOG"] = snap["catalog"]
-    _CACHE.clear()
-    _CACHE.update(snap["cache"])
+    # Restore through dict primitives, not the cache object's
+    # own methods (conc4c/battery90): a dict subclass whose
+    # update() only accepts the publication shape
+    # (key=/lines=) raised TypeError here, killing the writer
+    # before it ever reached publication.  Invariant repair
+    # must not invoke possibly-overridden container methods.
+    dict.clear(_CACHE)
+    dict.update(_CACHE, snap["cache"])
     for name, value in snap["helpers"].items():
         globals()[name] = value
 

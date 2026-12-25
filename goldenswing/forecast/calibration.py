@@ -50,6 +50,8 @@ import numpy as np
 import pandas as pd
 
 from ..state_io import (
+    _key_dress_criticals,
+    _key_identity,
     atomic_write_json,
     loads_state_json,
     quarantine,
@@ -1082,10 +1084,15 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # degrades to absent (b46b): it is a forged claim the
         # self-certifying filter below drops, not a reason to
         # quarantine the honest evidence beside it.  Strict
-        # stores keep refusing such keys whole-file.
+        # stores keep refusing such keys whole-file.  A
+        # respelled duplicate key ("UP" beside "up") is
+        # likewise judged below (battery90): the sibling is
+        # dissent dropping its entry, never a whole-file
+        # quarantine — exact duplicates still quarantine.
         loaded = loads_state_json(
             read_state_text(path), nonfinite_as_none=True,
-            format_keys_as_absent=True)
+            format_keys_as_absent=True,
+            folded_duplicates_kept=True)
         if not isinstance(loaded, dict):
             raise TypeError("state is not an object")
     except Exception:
@@ -1147,6 +1154,27 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                 r"production ready)\b", variant) is not None
             for variant in text_variants(value))
 
+    def _twin_keys(keys) -> set:
+        """Keys stating one identity/critical field twice
+        (battery90): folded twins ("x"/"X") and encoded-
+        dress twins ("wins"/"w1ns", "live_allowed "/
+        "liveAllowed") kept by the parser for judgement.
+        Both statements drop / poison — never one wins."""
+        identities: dict = {}
+        dresses: dict = {}
+        for k in keys:
+            if type(k) is not str:
+                continue
+            identities.setdefault(_key_identity(k), []).append(k)
+            for critical in _key_dress_criticals(k):
+                dresses.setdefault(critical, []).append(k)
+        twins = set()
+        for group in list(identities.values()) + \
+                list(dresses.values()):
+            if len(group) > 1:
+                twins.update(group)
+        return twins
+
     def _strip_value(value, depth=0):
         # Nested claims ride too (round8): a live_allowed
         # buried in an unknown/sample/pending sub-dict rode
@@ -1160,7 +1188,19 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             return None
         if isinstance(value, dict):
             out = {}
+            # Respelled-duplicate keys kept for judgement
+            # (battery90) never ride into the next save: both
+            # statements of one identity drop here (the
+            # writer refuses folded twins whole), so a kept
+            # "x"/"X" pair in a book/unknown block cannot
+            # crash the save or persist as two truths.
+            # Entry-level dissent (sample/pending known
+            # fields) is judged before this strip and drops
+            # the entry whole, never just the sibling.
+            _twins = _twin_keys(value)
             for k, v in value.items():
+                if k in _twins:
+                    continue
                 if _self_certifying(k) or _secret_shaped(k) \
                         or _credential_key(k):
                     # Credential field names drop whole
@@ -1403,6 +1443,13 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             if depth > 12:
                 return True
             if isinstance(value, dict):
+                # A respelled twin inside the gate block
+                # ("LIVE_ALLOWED" / "liveAllowed" beside
+                # "live_allowed") is two truths for one
+                # claim (battery90): the dressed gate drops
+                # whole, never persists.
+                if _twin_keys(value):
+                    return True
                 return any(
                     _credential_key(k) or _secret_shaped(k)
                     or _gate_poisoned(v, depth + 1)
@@ -1440,10 +1487,24 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     # top-level live_allowed/status/verdict (or a respelled
     # variant) is not state, it is a claim, and it does not
     # ride into the next save as if the system stated it.
+    # A respelled twin of a state key ("SAMPLES" beside
+    # "samples", or alone) never rides beside the judged
+    # field (battery90): it is a second statement of state
+    # the writer would refuse whole at save.  A top-level
+    # respelled pair ("foo"/"FOO") drops both statements.
+    _state_identities = {_key_identity(k) for k in state}
+    _state_dress = set()
+    for k in state:
+        _state_dress |= _key_dress_criticals(k)
+    _loaded_twins = _twin_keys(loaded)
     for key, value in loaded.items():
         # fresh_gate was judged above; a poisoned one must
         # not re-enter through the unknown-key ride-along.
         if key != "fresh_gate" and key not in state \
+                and key not in _loaded_twins \
+                and _key_identity(key) not in _state_identities \
+                and not (_key_dress_criticals(key)
+                         & _state_dress) \
                 and not _self_certifying(key) \
                 and not _secret_shaped(key) \
                 and not _credential_key(key):

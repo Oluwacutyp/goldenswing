@@ -113,6 +113,16 @@ def _twin_canon(key: str) -> str:
         ch for ch in key
         if not unicodedata.category(ch).startswith("M")
         and unicodedata.category(ch) != "Cf")
+    # Index-digit affixes drop BEFORE the mention fold
+    # (battery90): the fold reads "1" as "l", so from1
+    # canonicalized to "froml" and dispatched beside the
+    # exact from field.  A digit run at a token edge is an
+    # index, never leet; internal digits (s3nder) stay.
+    # "v2" keeps its digit — the affix-token drop below
+    # owns version suffixes.
+    key = re.sub(r"(?<![A-Za-z0-9])[0-9]+(?=[A-Za-z])", "", key)
+    key = re.sub(
+        r"(?<=[A-Za-z])(?<![vV])[0-9]+(?![A-Za-z0-9])", "", key)
     key = key.casefold().translate(_MENTION_FOLD)
     tokens = []
     for token in re.split(r"[^a-z0-9]+", key.lower()):

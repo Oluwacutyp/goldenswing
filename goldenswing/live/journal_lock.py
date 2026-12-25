@@ -296,12 +296,17 @@ def _secret_value_hit(text: str) -> bool:
         "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
         "7": "t", "@": "a", "$": "s", "!": "i"})
     variants.add(folded.translate(_leet_table))
-    if re.search(r"(?:[A-Za-z][ _\-./]){3,}[A-Za-z]", folded):
+    # Run-start anchors (battery90): unanchored, both probes
+    # backtracked from EVERY position of a long run (5k alpha
+    # pad: ~4s per secret scan, writers wedged).  Anchoring
+    # keeps the match set and makes the probes linear.
+    if re.search(r"(?<![A-Za-z][ _\-./])"
+                 r"(?:[A-Za-z][ _\-./]){3,}[A-Za-z]", folded):
         variants.add(re.sub(
             r"(?<=[A-Za-z])[ _\-./](?=[A-Za-z])", "",
             folded))
         variants.add(folded.replace(".", ""))
-    if re.search(r"[A-Za-z]{4,}\s*[:=]", folded):
+    if re.search(r"(?<![A-Za-z])[A-Za-z]{4,}\s*[:=]", folded):
         variants.add(re.sub(
             r"[A-Za-z]{4,}",
             lambda m: m.group(0)[::-1], folded))

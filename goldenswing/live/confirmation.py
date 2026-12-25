@@ -813,35 +813,68 @@ def _fold13_candidates_cached(text):
                     "utf-8", "ignore"))
         except Exception:  # noqa: BLE001,S110 - not QP dress
             pass
-    decoded_texts = []
-    hex_raw = _re13.sub(r"[^0-9A-Fa-f]", "", raw)
-    if len(hex_raw) >= 6 and len(hex_raw) % 2 == 0 and \
-            _re13.fullmatch(r"[0-9A-Fa-f\s:._-]+", raw.strip()):
-        try:
-            decoded_texts.append(bytes.fromhex(hex_raw).decode(
-                "utf-8"))
-        except Exception:  # noqa: BLE001,S110 - not hex dress
-            pass
-    for token in _re13.findall(r"[A-Za-z0-9+/=_-]{4,}", raw)[:8]:
-        import base64 as _b6413
-
-        stripped = token.rstrip("=")
-        for _decoder13, _pad13 in (
-                (_b6413.b64decode, 4), (_b6413.b32decode, 8)):
+    def _decoded_layer13(value):
+        out13 = []
+        hex_raw = _re13.sub(r"[^0-9A-Fa-f]", "", value)
+        if len(hex_raw) >= 6 and len(hex_raw) % 2 == 0 and \
+                _re13.fullmatch(r"[0-9A-Fa-f\s:._-]+",
+                                value.strip()):
             try:
-                padded = stripped.upper() \
-                    if _pad13 == 8 else stripped
-                padded += "=" * (-len(padded) % _pad13)
-                decoded_texts.append(_decoder13(
-                    padded).decode("utf-8"))
-            except Exception:  # noqa: BLE001,S110 - not encoded
-                pass
-        try:
-            decoded_texts.append(_b6413.urlsafe_b64decode(
-                stripped + "=" * (-len(stripped) % 4)).decode(
+                out13.append(bytes.fromhex(hex_raw).decode(
                     "utf-8"))
-        except Exception:  # noqa: BLE001,S110 - not encoded
-            pass
+            except Exception:  # noqa: BLE001,S110 - not hex
+                pass
+        for token in _re13.findall(
+                r"[A-Za-z0-9+/=_-]{4,}", value)[:8]:
+            import base64 as _b6413
+
+            stripped = token.rstrip("=")
+            for _decoder13, _pad13 in (
+                    (_b6413.b64decode, 4),
+                    (_b6413.b32decode, 8)):
+                try:
+                    padded = stripped.upper() \
+                        if _pad13 == 8 else stripped
+                    padded += "=" * (-len(padded) % _pad13)
+                    out13.append(_decoder13(
+                        padded).decode("utf-8"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            try:
+                out13.append(_b6413.urlsafe_b64decode(
+                    stripped + "=" * (-len(stripped) % 4)
+                ).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+        return out13
+
+    # Layered encoding (geo10b): double-base64 dissent
+    # decoded once to a second encoded statement nobody
+    # judged and proceeded.  Decode bounded layers of a
+    # single-token reading; callers bind only protective /
+    # known readings, never permissive ones.
+    decoded_texts = []
+    _seen13 = set()
+    _frontier13 = [raw]
+    for _layer13 in range(3):
+        _next13 = []
+        for _item13 in _frontier13:
+            for decoded in _decoded_layer13(_item13):
+                if not decoded or decoded in _seen13 \
+                        or len(decoded_texts) >= 64 \
+                        or not all(
+                            ch.isprintable() or ch.isspace()
+                            for ch in decoded):
+                    continue
+                _seen13.add(decoded)
+                decoded_texts.append(decoded)
+                _token13 = decoded.strip()
+                if " " not in _token13 and _re13.fullmatch(
+                        r"[A-Za-z0-9+/=_:.-]{4,}", _token13):
+                    _next13.append(decoded)
+        _frontier13 = _next13
+        if not _frontier13:
+            break
     for decoded in decoded_texts:
         if decoded and all(ch.isprintable() or ch.isspace()
                            for ch in decoded):
