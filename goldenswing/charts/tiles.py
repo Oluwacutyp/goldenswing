@@ -21,6 +21,7 @@ import unicodedata
 
 from ._mpl import fancy_box as _fancy_box
 from ._mpl import rect as _rect
+from ._mpl import scrub14 as _scrub14
 from ._mpl import scrub_claim_secret_text as _scrub12
 from .safe_json import redact_secret_text
 
@@ -85,8 +86,9 @@ def _text(x, cap=256):
     # A tile label is not a verdict channel (chart10c):
     # "TAKE NOW" / "GOLDEN guaranteed" / "score 9999" drew
     # on the card whole while every page seam scrubbed them.
-    return _scrub12(redact_secret_text(_scrub_claims(
-        _redact_compound(clean[:cap]))))[:cap].replace(
+    return _scrub14(_scrub12(redact_secret_text(
+        _scrub_claims(_redact_compound(
+            _scrub14(clean[:cap]))))))[:cap].replace(
         "$", r"\$")
 
 

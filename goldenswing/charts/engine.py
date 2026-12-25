@@ -60,7 +60,7 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
-from ._mpl import dissent12 as _dissent12
+from ._mpl import dissent14 as _dissent12
 from ._mpl import plt as _mpl
 from ._mpl import rect as _rect
 from ._mpl import scrub_claim_secret_text as _scrub10
@@ -173,7 +173,8 @@ def _text(x, cap=256):
     # a credential-shaped label (token=... / Bearer ...) is
     # redacted at the same seam the page JSON uses: drawn
     # chart text is still published text (chart7a)
-    return _scrub10(redact_secret_text(clean[:cap]))[:cap]
+    return _scrub10(redact_secret_text(
+        _scrub10(clean[:cap])))[:cap]
 
 
 def _mpl_safe(x, cap=512):
@@ -771,13 +772,20 @@ def _pin_restore(fn):
         for _mod, _names in (
                 (_mpl_mod, ("_CLAIM10", "_SECRET10",
                             "scrub_claim_secret_text",
-                            "dissent12", "rect", "fancy_box")),
+                            "dissent12", "dissent14", "scrub14",
+                            "twin_column12", "re", "base64",
+                            "html", "unicodedata",
+                            "rect", "fancy_box")),
                 (_art_mod, ("_text", "_scrub10")),
                 (_shot_mod, ("_scrub10", "stamp_png_text",
                              "read_png_text")),
-                (_struct_mod, ("_text",)),
-                (_studies_mod, ("study_series", "study_levels")),
-                (_tiles_mod, ("_text",))):
+                (_struct_mod, ("_text", "_dissent12",
+                               "_scrub10", "_twin_column12")),
+                (_studies_mod, ("study_series", "study_levels",
+                                "_dissent12",
+                                "_twin_column12")),
+                (_tiles_mod, ("_text", "_scrub12", "_scrub14",
+                              "_fancy_box", "_rect"))):
             for _name in _names:
                 foreign.append((_mod, _name,
                                 getattr(_mod, _name, None)))

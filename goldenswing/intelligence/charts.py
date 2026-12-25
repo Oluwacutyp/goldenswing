@@ -35,7 +35,14 @@ from types import SimpleNamespace
 
 import pandas as pd
 
-from ..charts.safe_json import dumps_for_html, redact_secret_text
+from ..charts.safe_json import (
+    container14_dissent,
+    container14_items,
+    dumps_for_html,
+    redact_secret_text,
+    scrub14_text,
+    tz14_bad_value,
+)
 from .data import (
     MAX_PRICE,
     MAX_VOLUME,
@@ -310,6 +317,17 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
                   _spairs=_SECRET_PAIRS11) -> str:
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
+    clean = scrub14_text(clean)
+    _held14 = []
+    def _hold14(m):
+        _held14.append(m.group(0))
+        return f"\ue000{len(_held14) - 1}\ue001"
+    clean = re.sub(
+        r"(?i)\b(?:pin bars?|token counts?|fencing token|"
+        r"session (?:range|levels?)|sweep index|"
+        r"planned targets?|margin level|currency pair|"
+        r"stop loss|fresh levels?|win rates?)\b",
+        _hold14, clean)
     clean = _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS)
     clean = "".join(c for c in clean
                     if _ud.category(c) != "Cf")
@@ -730,7 +748,10 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
             continue
         out.append(tok)
         i += 1
-    return " ".join(out)
+    clean = " ".join(out)
+    for _i14, _p14 in enumerate(_held14):
+        clean = clean.replace(f"\ue000{_i14}\ue001", _p14)
+    return clean
 
 
 def _claim_symbol(clean: str, _claim=_CLAIM_WORDS,
@@ -861,8 +882,11 @@ def copy_library(out_dir: Path) -> Path:
 
 
 def _aware_ts(v):
-    """Aware timestamp or None (naive/numeric/junk is absent)."""
+    """Aware timestamp or None (naive/numeric/junk is absent).
+    Evil/flipping tzinfo fails closed (charts14c)."""
     if not isinstance(v, _dt.datetime) or v.tzinfo is None:
+        return None
+    if tz14_bad_value(v):
         return None
     try:
         return to_utc(v)
@@ -874,21 +898,35 @@ def _clean_overlay(o, as_of=None):
     """A validated Overlay built from ``o``'s fields, or None.
     Forged kind/price-True/future-ts/inverted-zone overlays are
     absent, never drawn."""
-    kind = plain_str(getattr(o, "kind", None))
+    if container14_dissent(o, _budget=[20000]):
+        _guard = globals().get("_GUARD13")
+        if _guard is not None:
+            _guard[0]()
+        return None
+    _guard = globals().get("_GUARD13")
+    if _guard is not None:
+        _guard[0]()  # descriptor callback tampering (14c)
+    # Snapshot fields, then restore: a descriptor getter
+    # callback must not poison validation (charts14c).
+    _raw = {name: getattr(o, name, None) for name in (
+        "kind", "timestamp", "price", "label", "source",
+        "price_end")}
+    if _guard is not None:
+        _guard[0]()
+    kind = plain_str(_raw["kind"])
     if kind not in OVERLAY_KINDS:
         return None
-    ts = _aware_ts(getattr(o, "timestamp", None))
-    price = _price_ok(getattr(o, "price", None))
-    label = clean_text(getattr(o, "label", None), MAX_LABEL_CHARS)
-    source = clean_text(getattr(o, "source", None),
-                        MAX_LABEL_CHARS)
+    ts = _aware_ts(_raw["timestamp"])
+    price = _price_ok(_raw["price"])
+    label = clean_text(_raw["label"], MAX_LABEL_CHARS)
+    source = clean_text(_raw["source"], MAX_LABEL_CHARS)
     if ts is None or price is None \
             or not _text_ok(label, MAX_LABEL_CHARS) \
             or not _text_ok(source, MAX_LABEL_CHARS):
         return None
     if as_of is not None and ts > as_of:
         return None
-    price_end = getattr(o, "price_end", None)
+    price_end = _raw["price_end"]
     if kind == "zone":
         price_end = _price_ok(price_end)
         if price_end is None or price_end - price < price * 1e-6:
@@ -996,6 +1034,24 @@ def _candle_error(c, timeframe, as_of):
     return None
 
 
+def _container_list14(value):
+    """Container dress list snapshot (charts14c):
+    deque/set/generator/custom iterable reads once;
+    mapping/string dress is absent."""
+    out = plain_list(value)
+    if out is not None:
+        return out
+    if isinstance(value, (str, bytes, bytearray, dict)):
+        return None
+    # Deque dress snapshots; generator/set/custom
+    # iterable candles/overlays fail closed (chart13a:
+    # a flipping generator is not a bar series).
+    if type(value).__name__ == "deque" and \
+            type(value).__module__ == "collections":
+        return container14_items(value, 100000)
+    return None
+
+
 @dataclass
 class Overlay:
     """One annotation in data coordinates (exact bar time + price).
@@ -1090,8 +1146,8 @@ class ChartSpec:
                 self.as_of - pd.Timestamp.now(tz="UTC")
                 ).total_seconds() > 120:
             raise ValueError("spec as_of is in the future")
-        self.candles = plain_list(self.candles)
-        self.overlays = plain_list(self.overlays)
+        self.candles = _container_list14(self.candles)
+        self.overlays = _container_list14(self.overlays)
         if self.candles is None or self.overlays is None:
             raise ValueError("spec candles/overlays must be lists")
         if len(self.candles) > MAX_CANDLES \
@@ -2763,47 +2819,88 @@ for _cls13 in (Overlay, ChartSpec, VisualQAReport):
 
 
 def _make_guard13():
+    # Charts14c: callback __code__/defaults/kwdefaults/
+    # closure, builtins and sys.modules rebinding repaired
+    # too; an integrity seam repairs the restore itself.
+    import builtins as _builtins14
+    import sys as _sys14
     snap = {k: v for k, v in globals().items()
             if k != "library_path"
             and not (k.startswith("__") and k.endswith("__"))}
-    defaults = {}
-    for k, v in snap.items():
-        if callable(v) and hasattr(v, "__defaults__"):
-            defaults[k] = v.__defaults__
-    # Originals behind the wrappers carry the vocab defaults.
-    for k in ("_scrub_claims", "_fold_variants",
-              "_encoded_claim", "_claim_symbol"):
-        fn = snap[k]
-        # unwrap via closure cell holding the original
-        for cell in (fn.__closure__ or ()):
-            if callable(cell.cell_contents) and hasattr(
-                    cell.cell_contents, "__defaults__"):
-                defaults[k + ":orig"] = (
-                    cell.cell_contents,
-                    cell.cell_contents.__defaults__)
+    code14 = {}
+
+    def _snap_code(fn):
+        if callable(fn) and hasattr(fn, "__code__"):
+            code14[id(fn)] = (
+                fn, fn.__code__, fn.__defaults__,
+                fn.__kwdefaults__,
+                tuple(cell.cell_contents
+                      for cell in (fn.__closure__ or ())))
+            for cell in (fn.__closure__ or ()):
+                _snap_code(cell.cell_contents)
+
+    for v in snap.values():
+        _snap_code(v)
     methods = {}
     for cls in (Overlay, ChartSpec, VisualQAReport):
         for meth in ("__post_init__", "as_dict",
                      "_revalidated"):
             if meth in vars(cls):
                 methods[(cls, meth)] = vars(cls)[meth]
+                _snap_code(vars(cls)[meth])
     theme = dict(THEME)
+    _builtins_dict14 = vars(_builtins14)
+    builtins_snap = dict(_builtins_dict14)
+    modules_snap = dict(_sys14.modules)
+
+    def _repair_code():
+        for fn, code, defaults, kw, cells in \
+                code14.values():
+            try:
+                if fn.__code__ is not code:
+                    fn.__code__ = code
+                if fn.__defaults__ != defaults:
+                    fn.__defaults__ = defaults
+                if fn.__kwdefaults__ != kw:
+                    fn.__kwdefaults__ = kw
+                for cell, contents in zip(
+                        fn.__closure__ or (), cells):
+                    if cell.cell_contents is not contents:
+                        cell.cell_contents = contents
+            except Exception:  # noqa: BLE001,S110
+                pass
 
     def restore():
+        _repair_code()
         globals().update(snap)
-        for k, d in defaults.items():
-            if k.endswith(":orig"):
-                fn, orig_defaults = d
-                fn.__defaults__ = orig_defaults
-            elif callable(snap.get(k)) and hasattr(
-                    snap[k], "__defaults__"):
-                snap[k].__defaults__ = d
         for (cls, meth), fn in methods.items():
             setattr(cls, meth, fn)
         THEME.clear()
         THEME.update(theme)
+        for name, value in builtins_snap.items():
+            if _builtins_dict14.get(name) is not value:
+                _builtins_dict14[name] = value
+        for name, value in modules_snap.items():
+            if _sys14.modules.get(name) is not value:
+                _sys14.modules[name] = value
+        _repair_code()
 
-    return (restore, snap)
+    def integrity():
+        for fn, snap_code in ((restore, restore_snap),
+                              (integrity, integrity_snap)):
+            try:
+                if fn.__code__ is not snap_code[0]:
+                    fn.__code__ = snap_code[0]
+                if fn.__defaults__ != snap_code[1]:
+                    fn.__defaults__ = snap_code[1]
+            except Exception:  # noqa: BLE001,S110
+                pass
+        restore()
+
+    restore_snap = (restore.__code__, restore.__defaults__)
+    integrity_snap = (integrity.__code__,
+                      integrity.__defaults__)
+    return (integrity, snap)
 
 
 _GUARD13 = _make_guard13()

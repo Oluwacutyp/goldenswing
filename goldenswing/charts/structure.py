@@ -34,7 +34,7 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
-from ._mpl import dissent12 as _dissent12
+from ._mpl import dissent14 as _dissent12
 from ._mpl import scrub_claim_secret_text as _scrub10
 from ._mpl import twin_column12 as _twin_column12
 from .safe_json import redact_secret_text
@@ -127,7 +127,8 @@ def _text(x, cap=64):
         ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
         for c in clean)
     clean = clean.encode("utf-8", "replace").decode("utf-8")
-    return _scrub10(redact_secret_text(clean[:cap]))[:cap]
+    return _scrub10(redact_secret_text(
+        _scrub10(clean[:cap])))[:cap]
 
 
 def _exact_int(x):

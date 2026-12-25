@@ -19,7 +19,7 @@ import unicodedata
 import numpy as np
 import pandas as pd
 
-from ._mpl import dissent12 as _dissent12
+from ._mpl import dissent14 as _dissent12
 from ._mpl import twin_column12 as _twin_column12
 from .safe_json import exact_number
 

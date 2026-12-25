@@ -27,6 +27,15 @@ import time as _time
 import unicodedata as _unicodedata
 from dataclasses import dataclass, field
 
+from .safe_json import (
+    _secret14_hit,
+    authority14_entry,
+    container14_dissent,
+    container14_items,
+    dissent14_text,
+    scrub14_text,
+)
+
 _NATIVE_PLAYBOOKS = ("qm_m5", "qm_d1")
 
 
@@ -517,7 +526,8 @@ _HONEST12 = _re.compile(
     r"(?i)\b(?:session_(?!id\b|key\b|token\b|secret\b|"
     r"cookie\b)\w+|margin_\w+|currency_\w+|pin_bar|"
     r"token_count|fencing_token|sweep_index|"
-    r"planned_targets|stop_loss)\b")
+    r"planned_targets|stop_loss|pin bar|token count|"
+    r"session range|fresh level|win rate)\b")
 
 
 def _safe_text(x, cap=256, _restore=None):
@@ -530,6 +540,10 @@ def _safe_text(x, cap=256, _restore=None):
     # Pinned honest names (chart12c) are not secret claims:
     # token_count / fencing_token rendered blank.
     _check = _HONEST12.sub("honest", text)
+    if text and (dissent14_text(text)
+                 or _secret14_hit(text)
+                 or "[redacted]" in scrub14_text(text)):
+        return ""
     if not text or _PHRASE12.search(text) \
             or _SECRET_TEXT.search(_check) \
             or _dressed_forged(_check) \
@@ -1104,7 +1118,7 @@ def _is_secret_param_key(key) -> bool:
     frozen spec whole; a study param is geometry, never a
     credential carrier."""
     from .safe_json import is_secret_key
-    if is_secret_key(key):
+    if is_secret_key(key) or authority14_entry(key, "admin"):
         return True
     squash = _re.sub(r"[^a-z0-9]", "", _text(key).casefold())
     return squash in (
@@ -1134,6 +1148,7 @@ def _deep_copy(obj, depth=0, budget=None, seen=frozenset()):
         for k, v in list(dict.items(obj))[:256]:
             if isinstance(k, str) \
                     and not _is_secret_param_key(k) \
+                    and not authority14_entry(k, v) \
                     and _text(k) not in out:
                 out[_text(k)] = _deep_copy(
                     v, depth + 1, budget, seen)
@@ -1148,7 +1163,7 @@ def _deep_copy(obj, depth=0, budget=None, seen=frozenset()):
     if isinstance(obj, bool) or obj is None:
         return obj
     if isinstance(obj, str):
-        return _text(obj)[:512]
+        return _safe_text(obj, 512)
     if isinstance(obj, int):
         v = int.__int__(obj)
         return v if abs(v) <= 10 ** 15 else None
@@ -1192,6 +1207,7 @@ class StudySpec:
         for k, v in list(dict.items(params))[:64]:
             if isinstance(k, str) \
                     and not _is_secret_param_key(k) \
+                    and not authority14_entry(k, v) \
                     and _text(k) not in clean_params:
                 clean_params[_text(k)] = _deep_copy(v)
         object.__setattr__(self, "params", clean_params)
@@ -1890,6 +1906,23 @@ class EntryStudy:
         return tuple(fams)
 
 
+def _records14(node, cap=2000):
+    """Record container dress (charts14c): a mapping
+    dress yields its values, deque/generator/custom
+    iterable snapshots once, junk is absent."""
+    if isinstance(node, dict):
+        return list(dict.values(node))[:cap]
+    items = container14_items(node, cap)
+    if items is None:
+        return []
+    if items and all(isinstance(it, tuple)
+                     and len(it) == 2 for it in items) and \
+            type(node).__name__ in (
+                "UserDict", "ChainMap", "mappingproxy"):
+        return [v for _k, v in items]
+    return items
+
+
 def lifecycle_from_events(*, direction: int, entry_ref: float,
                           structural_stop: float, targets=(),
                           entry_zone=None, state: str = "planned",
@@ -1911,9 +1944,12 @@ def lifecycle_from_events(*, direction: int, entry_ref: float,
     """
     stops = []
     fill_t = _epoch(fill_ts)
-    for ev in _plain_seq(events, 2000):
+    for ev in _records14(events):
         if not isinstance(ev, dict):
             continue
+        if container14_dissent(ev, _budget=[20000]):
+            continue  # dissent/authority beside the claim
+                      # never mints a stop or a fill (14c)
         kind = _text(dict.get(ev, "kind"))
         if kind == "sl":
             level = _price(dict.get(ev, "level"))
@@ -1925,10 +1961,14 @@ def lifecycle_from_events(*, direction: int, entry_ref: float,
         elif kind == "open" and fill_t is None:
             fill_t = _epoch(dict.get(ev, "ts"))
     legs = []
-    for p in _plain_seq(partials, 2000):
+    for p in _records14(partials):
         if isinstance(p, PartialExit):
-            legs.append(p)
+            if not container14_dissent(
+                    p, _budget=[20000]):
+                legs.append(p)
         elif isinstance(p, dict):
+            if container14_dissent(p, _budget=[20000]):
+                continue
             price = _price(dict.get(p, "price"))
             vol = _lot_volume(dict.get(p, "volume"))
             ts = _epoch(dict.get(p, "ts"))
@@ -1967,6 +2007,8 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
     their confirmation lag in the reader, never in the chart.
     """
     swings: list[tuple[int, float, str]] = []
+    _state_dissent14 = container14_dissent(
+        state, _budget=[50000])
 
     def _labs(points, kind):
         out = []
@@ -2084,6 +2126,12 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
         if len(parts) == 3 and _price(parts[0]):
             levels.append((_price(parts[0]), _text(parts[1])[:32],
                            _text(parts[2])[:32]))
+    if _state_dissent14:
+        # Dissent/authority dress on the state beside the
+        # structure claim (charts14c): the event/trigger
+        # claim falls, measured swings/zones stand.
+        event = None
+        trigger = ""
     return ContextStudy(
         swings=tuple(swings), structure_event=event,
         zones=tuple(zones), pools=tuple(pools),
@@ -2362,14 +2410,52 @@ def _make_vocab_restore():
         "lifecycle_from_events", "context_study_from_state",
         "label_spec", "trade_label_specs",
         "decollide_label_ys", "_re", "_base64", "math",
-        "_time", "_unicodedata")
+        "_time", "_unicodedata", "_records14",
+        "_secret14_hit", "authority14_entry",
+        "container14_dissent", "container14_items",
+        "dissent14_text", "scrub14_text")
+    import builtins as _builtins14
+    import sys as _sys14
     _frozen = {}
+    _code14 = {}
     for _name in _names:
         _value = globals()[_name]
         _frozen[_name] = dict(_value) if isinstance(
             _value, dict) else _value
+    _builtins_dict14 = vars(_builtins14)
+    _builtins_snap = dict(_builtins_dict14)
+    _modules_snap = dict(_sys14.modules)
+
+    def _freeze_code14():
+        for _name in _names:
+            _value = globals().get(_name)
+            if callable(_value) and hasattr(
+                    _value, "__code__"):
+                _code14[_name] = (
+                    _value, _value.__code__,
+                    _value.__defaults__, _value.__kwdefaults__,
+                    tuple(cell.cell_contents for cell in
+                          (_value.__closure__ or ())))
+
+    def _repair_code14():
+        for _fn, _code, _defaults, _kw, _cells in \
+                _code14.values():
+            try:
+                if _fn.__code__ is not _code:
+                    _fn.__code__ = _code
+                if _fn.__defaults__ != _defaults:
+                    _fn.__defaults__ = _defaults
+                if _fn.__kwdefaults__ != _kw:
+                    _fn.__kwdefaults__ = _kw
+                for _cell, _contents in zip(
+                        _fn.__closure__ or (), _cells):
+                    if _cell.cell_contents is not _contents:
+                        _cell.cell_contents = _contents
+            except Exception:  # noqa: BLE001,S110
+                pass
 
     def _restore():
+        _repair_code14()
         _g = globals()
         for _name, _value in _frozen.items():
             _cur = _g.get(_name)
@@ -2379,12 +2465,35 @@ def _make_vocab_restore():
                 continue
             _g[_name] = dict(_value) if isinstance(
                 _value, dict) else _value
+        for _name, _value in _builtins_snap.items():
+            if _builtins_dict14.get(_name) is not _value:
+                _builtins_dict14[_name] = _value
+        for _name, _value in _modules_snap.items():
+            if _sys14.modules.get(_name) is not _value:
+                _sys14.modules[_name] = _value
+        _repair_code14()
 
-    return _restore
+    def _integrity():
+        for _fn, _snap in ((_restore, _restore_snap),
+                           (_integrity, _integrity_snap)):
+            try:
+                if _fn.__code__ is not _snap[0]:
+                    _fn.__code__ = _snap[0]
+                if _fn.__defaults__ != _snap[1]:
+                    _fn.__defaults__ = _snap[1]
+            except Exception:  # noqa: BLE001,S110
+                pass
+        _restore()
+
+    _restore_snap = (_restore.__code__, _restore.__defaults__)
+    _integrity_snap = (_integrity.__code__,
+                       _integrity.__defaults__)
+    return _integrity, _freeze_code14
 
 
-_restore_vocab = _make_vocab_restore()
+_restore_vocab, _freeze_code14 = _make_vocab_restore()
 _safe_text.__defaults__ = (256, _restore_vocab)
 trade_label_specs.__kwdefaults__ = {
     **(trade_label_specs.__kwdefaults__ or {}),
     "_restore": _restore_vocab}
+_freeze_code14()

@@ -42,10 +42,16 @@ import numpy as np
 import pandas as pd
 
 from .safe_json import (
+    authority14_entry,
+    claim14_text,
     clean_bar_dicts,
+    container14_dissent,
+    dissent14_text,
     dumps_for_html,
     exact_number,
     redact_secret_text,
+    scrub14_text,
+    tz14_bad_text,
 )
 from .signal_model import (
     ROLE_CONTEXT,
@@ -290,10 +296,13 @@ def _restore_tv_canonical() -> None:
             globals()[_name] = _value
 
 
-def _scrub_claims(clean: str) -> str:
+def _scrub_claims(clean: str, _restore14=None) -> str:
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
+    if _restore14 is not None:
+        _restore14()
     _restore_tv_canonical()
+    clean = scrub14_text(clean)
     # Honest phrases pinned (chart12b): pin bar / token
     # count / <redacted> were eaten by the pin/token dress.
     _protected = []
@@ -496,6 +505,10 @@ def _scrub_claims(clean: str) -> str:
 
 def _claim_symbol(clean: str) -> bool:
     """A claim/secret word dressed as the instrument."""
+    if claim14_text(clean) or dissent14_text(clean):
+        return True
+    if authority14_entry(clean, "admin"):
+        return True
     return bool(_fold_variants(clean) & (
         _CLAIM_WORDS | _SECRET_WORDS | {"hold", "owner"}))
 
@@ -1449,6 +1462,8 @@ def _parse_fresh_stamp(stamp, ref_ts=None):
     if not isinstance(stamp, str):
         return None
     stamp = stamp.strip()
+    if tz14_bad_text(stamp):
+        return None
     try:
         parsed = _dt.fromisoformat(stamp.replace("Z", "+00:00"))
     except ValueError:
@@ -1492,6 +1507,9 @@ def _fresh_line(tf: str, freshness) -> str:
     ("LIVE NOW", "perfect", "2026-99-99") forged freshness."""
     row = _get(freshness, tf)
     if not isinstance(row, dict):
+        return ""
+    if container14_dissent(row, _budget=[20000]):
+        _restore_tv_canonical()
         return ""
     bits = []
     last = _plain(_get(row, "last_bar"))
@@ -2146,10 +2164,46 @@ def _cfg_dissent(cfg) -> bool:
             return False
         return False
 
-    return scan(cfg)
+    return scan(cfg) or container14_dissent(
+        cfg, _budget=[200000])
 
 
-def _clean_cfg(cfg: dict) -> dict:
+def _snapshot_cfg14(cfg):
+    """Snapshot the drawn cfg shapes before the dissent
+    scan (charts14c TOCTOU): a generator/descriptor
+    callback mutating the caller's lines/header/ledger
+    mid-scan cannot rewrite the plan that was judged."""
+    if not isinstance(cfg, dict):
+        return {}
+    snap = dict(dict.items(cfg))
+    for key in ("bars", "lines", "bands", "timeBands",
+                "markers", "edgeTags", "lineSeries",
+                "subSeries", "volume", "ledger"):
+        value = snap.get(key)
+        if isinstance(value, (list, tuple)):
+            copied = []
+            for item in _seq(value, 100000):
+                if isinstance(item, dict):
+                    item = dict(dict.items(item))
+                    if isinstance(item.get("points"),
+                                  (list, tuple)):
+                        item["points"] = [
+                            dict(dict.items(pt))
+                            if isinstance(pt, dict) else pt
+                            for pt in _seq(item["points"],
+                                           100000)]
+                copied.append(item)
+            snap[key] = copied
+    for key in ("header", "candleColors"):
+        if isinstance(snap.get(key), dict):
+            snap[key] = dict(dict.items(snap[key]))
+    if isinstance(snap.get("priceRange"), (list, tuple)):
+        snap["priceRange"] = list(
+            _seq(snap["priceRange"], 16))
+    return snap
+
+
+def _clean_cfg(cfg: dict, _restore14=None) -> dict:
     """Whitelist a role cfg for embedding.
 
     role_page passed the caller's dict whole into the page:
@@ -2157,7 +2211,12 @@ def _clean_cfg(cfg: dict) -> dict:
     or throwing), unsorted/null series points blanking LWC,
     and any extra key (a path, a token) disclosed in the HTML.
     Only the drawn shapes ride, each field validated."""
+    if _restore14 is not None:
+        _restore14()
+    cfg = _snapshot_cfg14(cfg)
     _dissent = _cfg_dissent(cfg)
+    if _restore14 is not None:
+        _restore14()
     _restore_tv_canonical()
     out = {"bars": clean_bar_dicts(_get(cfg, "bars"))}
     # Future bars are not the live edge (chart9c): the shared
@@ -2733,18 +2792,123 @@ def build_role_pages(*, frames: dict, lifecycle, context=None,
     return out
 
 
-# Canonical vocab/regex/helper snapshot (chart12b).
-_TV_CANONICAL.update({
-    _name: globals()[_name] for _name in (
+# Canonical vocab/regex/helper snapshot (chart12b),
+# upgraded charts14c: callback __code__/defaults/closure,
+# builtins and sys.modules rebinding repaired from a
+# closure snapshot; entry seams carry the integrity
+# function in a captured default.
+def _make_tv_restore():
+    import builtins as _builtins14
+    import sys as _sys14
+    _names = (
         "_CLAIM_WORDS", "_SECRET_WORDS", "_HOMOGLYPHS",
         "_LEET", "_SMALL_CAPS", "_MORSE_C",
         "_COMPOUND_SECRET_RE", "_CFG_DISSENT_RE",
         "_COLOR_RE", "_TF_MINUTES_C", "_MAJOR_FX",
+        "_LIB_SHA256", "LWC_VERSION", "PAGE_W", "PAGE_H",
         "_scrub_claims", "_scrub_claim_phrases",
         "_redact_compound", "_fold_variants",
         "_encoded_claim", "_claim_symbol", "_scale_ok",
-        "_spacing_ok", "_symbol", "_exact", "_fmt",
-        "_text_cap", "_clean_ledger", "_clean_points",
-        "_cfg_dissent", "redact_secret_text",
-        "clean_bar_dicts", "dumps_for_html",
-        "exact_number") if _name in globals()})
+        "_spacing_ok", "_actual_tf", "_symbol", "_exact",
+        "_fmt", "_hhmm", "_epoch", "_dir", "_seq", "_get",
+        "_plain", "_text_cap", "_clean_ledger",
+        "_ledger_height", "_color", "_epoch_ok",
+        "_clean_points", "_cfg_dissent", "_snapshot_cfg14",
+        "_clean_cfg", "role_page", "unavailable_page",
+        "build_role_pages", "_html_escape", "lwc_js",
+        "_parse_fresh_stamp", "_fresh_line", "_json_for_html",
+        "_bars_json", "_volume_json", "_view_times",
+        "_price_range", "_split_lines", "_line",
+        "_trade_cfg", "_studies_cfg", "_context_cfg",
+        "_entry_cfg", "_ema", "_ts_to_pos",
+        "redact_secret_text", "clean_bar_dicts",
+        "dumps_for_html", "exact_number",
+        "authority14_entry", "claim14_text",
+        "container14_dissent", "dissent14_text",
+        "scrub14_text", "tz14_bad_text",
+        "re", "time", "hashlib", "numbers")
+    _frozen = {}
+    _code14 = {}
+    for _name in _names:
+        if _name not in globals():
+            continue
+        _value = globals()[_name]
+        _frozen[_name] = dict(_value) if isinstance(
+            _value, dict) else _value
+    _builtins_dict14 = vars(_builtins14)
+    _builtins_snap = dict(_builtins_dict14)
+    _modules_snap = dict(_sys14.modules)
+
+    def _freeze_code14():
+        for _name in _names:
+            _value = globals().get(_name)
+            if callable(_value) and hasattr(
+                    _value, "__code__"):
+                _code14[_name] = (
+                    _value, _value.__code__,
+                    _value.__defaults__, _value.__kwdefaults__,
+                    tuple(cell.cell_contents for cell in
+                          (_value.__closure__ or ())))
+
+    def _repair_code14():
+        for _fn, _code, _defaults, _kw, _cells in \
+                _code14.values():
+            try:
+                if _fn.__code__ is not _code:
+                    _fn.__code__ = _code
+                if _fn.__defaults__ != _defaults:
+                    _fn.__defaults__ = _defaults
+                if _fn.__kwdefaults__ != _kw:
+                    _fn.__kwdefaults__ = _kw
+                for _cell, _contents in zip(
+                        _fn.__closure__ or (), _cells):
+                    if _cell.cell_contents is not _contents:
+                        _cell.cell_contents = _contents
+            except Exception:  # noqa: BLE001,S110
+                pass
+
+    def _restore():
+        _repair_code14()
+        _g = globals()
+        for _name, _value in _frozen.items():
+            _cur = _g.get(_name)
+            if _cur is _value or (
+                    isinstance(_value, dict)
+                    and _cur == _value):
+                continue
+            _g[_name] = dict(_value) if isinstance(
+                _value, dict) else _value
+        _g["_restore_tv_canonical"] = _integrity
+        for _name, _value in _builtins_snap.items():
+            if _builtins_dict14.get(_name) is not _value:
+                _builtins_dict14[_name] = _value
+        for _name, _value in _modules_snap.items():
+            if _sys14.modules.get(_name) is not _value:
+                _sys14.modules[_name] = _value
+        _repair_code14()
+
+    def _integrity():
+        for _fn, _snap in ((_restore, _restore_snap),
+                           (_integrity, _integrity_snap)):
+            try:
+                if _fn.__code__ is not _snap[0]:
+                    _fn.__code__ = _snap[0]
+                if _fn.__defaults__ != _snap[1]:
+                    _fn.__defaults__ = _snap[1]
+            except Exception:  # noqa: BLE001,S110
+                pass
+        _restore()
+
+    _restore_snap = (_restore.__code__, _restore.__defaults__)
+    _integrity_snap = (_integrity.__code__,
+                       _integrity.__defaults__)
+    _TV_CANONICAL.clear()
+    _TV_CANONICAL.update(_frozen)
+    return _integrity, _freeze_code14
+
+
+_restore_tv_canonical, _freeze_tv_code14 = \
+    _make_tv_restore()
+_scrub_claims.__defaults__ = (_restore_tv_canonical,)
+_clean_cfg.__defaults__ = (_restore_tv_canonical,)
+_freeze_tv_code14()

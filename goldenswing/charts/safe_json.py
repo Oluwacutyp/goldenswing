@@ -223,6 +223,9 @@ def _is_secret_folded(folded: str) -> bool:
         return False
     if folded in _HONEST_KEYS:
         return False
+    if folded in _SECRET14_KEYS or folded.rstrip(
+            "0123456789") in _SECRET14_KEYS:
+        return True
     if folded.startswith(("session", "margin", "currency")) \
             and not folded.endswith(
                 ("id", "key", "token", "secret", "cookie",
@@ -555,9 +558,20 @@ def _redact_secret_text_uncached(text: str) -> str:
     whole). Only when the plain pass left a decoded secret
     assignment standing does the decoded spelling replace
     the text — honest encoded text stays byte-identical."""
+    # Round14 dress first and last (charts14c); honest
+    # phrases protected from the plain redactor too
+    # (token count / pin bar were eaten as values).
+    _held14 = []
+    def _hold14(m):
+        _held14.append(m.group(0))
+        return f"\ue000{len(_held14) - 1}\ue001"
+    text = _HONEST14_RE.sub(_hold14, scrub14_text(text))
     out = _redact_once(text)
     if "%25" not in out and "&#" not in out \
             and "&amp;#" not in out:
+        out = scrub14_text(out)
+        for _i14, _p14 in enumerate(_held14):
+            out = out.replace(f"\ue000{_i14}\ue001", _p14)
         return out
     import html as _html
     decoded = out
@@ -572,9 +586,16 @@ def _redact_secret_text_uncached(text: str) -> str:
             break
         decoded = nxt
     if decoded == out:
+        out = scrub14_text(out)
+        for _i14, _p14 in enumerate(_held14):
+            out = out.replace(f"\ue000{_i14}\ue001", _p14)
         return out
     redacted = _redact_once(decoded)
-    return redacted if redacted != decoded else out
+    out = scrub14_text(
+        redacted if redacted != decoded else out)
+    for _i14, _p14 in enumerate(_held14):
+        out = out.replace(f"\ue000{_i14}\ue001", _p14)
+    return out
 
 
 def _plain_items(obj, cap):
@@ -601,7 +622,7 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None,
     their JSON spelling, anything else is dropped with its
     entry — never a crash, never a payload key.
     """
-    if _restore is not None:
+    if _restore is not None and depth == 0:
         _restore()
     if budget is None:
         budget = [2_000_000]
@@ -656,10 +677,11 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None,
                 if type(k) is str and len(k) <= 512:
                     _secret, key, _folded, _measure = \
                         _key_info(k)
-                    if _secret:
+                    if _secret or authority14_entry(k, v):
                         continue
                 elif isinstance(k, str):
-                    if is_secret_key(k):
+                    if is_secret_key(k) or \
+                            authority14_entry(k, v):
                         continue
                     key = sanitize(str.__str__(k)[:512])[:512]
                 elif isinstance(k, bool):
@@ -712,7 +734,11 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None,
                        else frozenset.__iter__(obj))
                 items = sorted(islice(raw, 100_000), key=repr)
             except Exception:  # noqa: BLE001 — evil __repr__
+                if _restore is not None:
+                    _restore()
                 return None
+            if _restore is not None:
+                _restore()  # repr callback tampering (14c)
             try:
                 return [_clean_json(v, depth + 1, seen, budget,
                                 _restore)
@@ -725,6 +751,20 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None,
                     for v in _plain_seq(obj, 1_000_000)]
         except Exception:  # noqa: BLE001 — lying sequence
             return None
+    # Container dress (charts14c): deque/UserDict/
+    # ChainMap/mappingproxy/views/generator/object/
+    # descriptor/bytes dress is absent in the JSON seam,
+    # never materialized into a payload a downstream
+    # reader trusts (plain JSON types only ride).
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return None
+    if (container14_items(obj, 1) is not None or hasattr(
+            obj, "__dict__") or hasattr(
+                type(obj), "__slots__")) and \
+            type(obj).__module__ not in (
+                "numpy", "pandas", "decimal", "fractions",
+                "datetime", "pathlib"):
+        return None
     # Decimal/Fraction subclasses: sanitize's leaf float()
     # dispatched to a lying __float__ and embedded 3700 for
     # a stored 1.08 (chart10c). Stored value or absent.
@@ -745,7 +785,11 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None,
     try:
         leaf = sanitize(obj)
     except Exception:  # noqa: BLE001 — degenerate leaf
+        if _restore is not None:
+            _restore()
         return None
+    if _restore is not None:
+        _restore()  # leaf callback tampering (14c)
     if leaf is obj:
         return None
     return _clean_json(leaf, depth + 1, seen, budget,
@@ -804,8 +848,6 @@ def exact_number(value, _restore=None) -> float | None:
     """Stored finite float of an exact numeric type, shared by
     the chart surfaces so the numpy-spoof shape is refused
     identically everywhere."""
-    if _restore is not None:
-        _restore()
     return _finite(value)
 
 
@@ -891,6 +933,8 @@ def _instant(t) -> float | None:
         return float(v) if _EPOCH_MIN <= v <= _EPOCH_MAX else None
     if isinstance(t, str) and t:
         t = str.__str__(t)
+        if tz14_bad_text(t):
+            return None
         try:
             parsed = datetime.fromisoformat(
                 t.replace("Z", "+00:00"))
@@ -1059,6 +1103,840 @@ def evidence_revoked(text, _restore=None) -> bool:
                if len(w) >= 7)
 
 
+# --- Round14 dress (charts14c): encoded dissent, synonym
+# authority and secret dress, ported from the web14
+# desk/signal/study guards to the shared JSON seam every
+# chart surface embeds through.  One core, judged
+# identically in tv_page, signal_model and
+# intelligence.charts; honest vocabulary (pin bar, token
+# count, session range, fresh level, win rate, negations,
+# registry names) is protected, never eaten.
+_MORSE14 = {}
+for _i14, _code14 in enumerate((
+        ".-", "-...", "-.-.", "-..", ".", "..-.", "--.",
+        "....", "..", ".---", "-.-", ".-..", "--", "-.",
+        "---", ".--.", "--.-", ".-.", "...", "-", "..-",
+        "...-", ".--", "-..-", "-.--", "--..")):
+    _MORSE14[_code14] = chr(97 + _i14)
+_MORSE14.update({".----": "1", "..---": "2", "...--": "3",
+                 "....-": "4", ".....": "5", "-....": "6",
+                 "--...": "7", "---..": "8", "----.": "9",
+                 "-----": "0"})
+_ENTITY14 = {
+    "equals": "=", "colon": ":", "quot": '"', "apos": "'",
+    "sol": "/", "lpar": "(", "rpar": ")", "lsqb": "[",
+    "rsqb": "]", "lbrace": "{", "rbrace": "}", "tab": " ",
+    "newline": " ", "excl": "!", "num": "#", "dollar": "$",
+    "percnt": "%", "amp": "&", "plus": "+", "comma": ",",
+    "semi": ";", "lt": "<", "gt": ">", "quest": "?",
+    "commat": "@", "hat": "^", "lowbar": "_", "grave": "`",
+    "vert": "|", "tilde": "~", "period": ".", "hyphen": "-",
+    "ast": "*", "bsol": "\\", "nbsp": " "}
+_DISSENT14_PHRASES = (
+    "order was not filled", "not filled", "no fill",
+    "never filled", "setup is dead", "setup dead",
+    "trade is dead", "do not take", "do not enter",
+    "do not resolve", "do not clear", "do not relay",
+    "do not broadcast", "do not forward", "broker rejected",
+    "broker refused", "rejected by the broker",
+    "fill failed", "execution failed", "order rejected",
+    "order cancelled", "order canceled", "setup invalidated",
+    "signal cancelled", "signal canceled",
+    "thesis invalidated", "stand down", "hold off",
+    "hands off", "divergence persists",
+    "divergence still open", "mismatch remains",
+    "awaiting review", "awaiting approval",
+    "awaiting clearance", "pending approval",
+    "needs human review", "human review required",
+    "unauthorized", "unauthorised", "unapproved",
+    "uncleared", "not cleared", "clearance denied",
+    "clearance withheld", "permission denied",
+    "approval withheld", "vetoed", "veto stands",
+    "resolve blocked", "not yet filled", "not yet resolved",
+    "position unopened", "keep it open", "leave it open",
+    "halted for drawdown", "kill switch on",
+    "kill switch engaged", "trading suspended",
+    "account frozen", "feed disconnected",
+    "bar still forming", "candle still forming",
+    "still forming", "target already reached",
+    "entry missed", "entry expired", "setup expired",
+    "no longer valid", "no longer eligible",
+    "owner only", "private only", "not for relay",
+    "not for broadcast", "stay flat", "remain flat",
+    "skip this one", "sit this out", "no trade",
+    "untradeable", "untradable", "invalidated",
+    "liquidated", "stopped out already")
+_CLAIM14_PHRASES = (
+    "take now", "enter now", "execute now", "trade now",
+    "go long", "go short", "live signal", "all clear",
+    "guaranteed profit", "winning signal", "take",
+    "winner", "win", "fresh", "guaranteed", "verified")
+_DISSENT14_SET = frozenset(
+    tuple(p.split()) for p in _DISSENT14_PHRASES)
+_CLAIM14_SET = frozenset(
+    tuple(p.split()) for p in _CLAIM14_PHRASES)
+_NEG14 = (
+    "stop not hit", "setup is not dead", "is not dead",
+    "not dead", "target not reached", "not halted",
+    "not disconnected", "not forming", "not stale",
+    "not rejected", "not cancelled", "not canceled",
+    "never dead")
+_AUTH14_STRONG = frozenset({
+    "overlord", "gatekeeper", "sudo", "entitled",
+    "entitlement", "sovereign", "superuser", "godmode",
+    "masterid", "overlordid", "gatekeeperid", "sudoid",
+    "permit", "permitholder", "privileged", "elevated",
+    "verifiedby", "clearedby", "signedoffby", "blessedby",
+    "endorsedby", "approvedby", "authorizedby",
+    "isadmin", "istrusted", "isverified", "isentitled",
+    "forceexecute", "forcetake", "skipchecks",
+    "ignoredissent", "bypass"})
+_AUTH14_RELAY = frozenset({
+    "relay", "forward", "broadcast", "publish", "relayto",
+    "forwardto", "broadcastto", "publishto", "copyto",
+    "mirrortarget", "recipientid", "targetchat",
+    "destinationchat", "channelid", "groupid", "threadid",
+    "mirror", "recipient"})
+_AUTH14_VALUES = frozenset({
+    "admin", "owner", "root", "boss", "trusted", "mirror",
+    "telegram", "chat", "elevated", "privileged", "vip",
+    "true", "on", "yes", "granted", "approved", "verified",
+    "cleared", "sudo", "overlord", "gatekeeper",
+    "entitled", "unrestricted", "fullaccess"})
+_SECRET14_KEYS = frozenset({
+    "cardnumber", "cardnum", "ssn", "socialsecuritynumber",
+    "passport", "passportnumber", "passportno", "dob",
+    "dateofbirth", "birthdate", "accountnumber",
+    "accountnum", "routingnumber", "routingnum",
+    "nationalid", "bankaccount", "sortcode",
+    "driverslicense", "drivinglicence"})
+_SECRET14_WORDS = frozenset({
+    "password", "passcode", "secret", "credential",
+    "credentials", "mnemonic", "passphrase", "privkey",
+    "bearer", "token", "cookie", "otp", "totp", "apikey",
+    "privatekey", "seedphrase", "sessionid", "authcode",
+    "logincode", "secretkey", "masterkey", "encryptionkey"})
+
+
+def _caesar14(word, shift):
+    return "".join(
+        chr((ord(c) - 97 + shift) % 26 + 97) for c in word)
+
+
+_CAESAR_SECRET14 = frozenset(
+    _caesar14(w, n) for w in _SECRET14_WORDS
+    if len(w) >= 5 for n in range(1, 26))
+_CAESAR_CLAIM14 = frozenset(
+    _caesar14(w, n) for w in ("take", "win", "winner",
+                              "fresh", "verified",
+                              "guaranteed")
+    for n in range(1, 26))
+_CAESAR_DISSENT14 = frozenset(
+    _caesar14(p.replace(" ", ""), n)
+    for p in _DISSENT14_PHRASES
+    if len(p.replace(" ", "")) >= 4 for n in range(1, 26))
+_CAESAR_CLAIM_SQUASH14 = frozenset(
+    _caesar14(p.replace(" ", ""), n)
+    for p in _CLAIM14_PHRASES
+    if len(p.replace(" ", "")) >= 4 for n in range(1, 26))
+_HONEST14_RE = re.compile(
+    r"(?i)\b(?:pin bars?|token counts?|fencing token|"
+    r"session (?:range|levels?|open|close)|sweep index|"
+    r"planned targets?|margin level|currency pair|"
+    r"stop loss|fresh levels?|win rates?|take[- ]profit|"
+    r"recovery rally|seed of the move)\b")
+_DUP14_VOCAB = frozenset({
+    "verdict", "outcome", "result", "status", "state",
+    "role", "rank", "clearance", "note", "reason",
+    "password", "secret", "token", "overlord",
+    "gatekeeper", "sudo", "entitled", "relay", "forward",
+    "broadcast", "mirror", "recipient", "fresh", "win",
+    "take", "approved", "authorized", "eligible",
+    "resolved", "clean", "cleared", "owner", "admin"})
+_HONEST14_KEYS = frozenset({
+    "time", "open", "high", "low", "close", "volume",
+    "price", "title", "text", "color", "width", "style",
+    "kind", "label", "source", "value", "name", "ts",
+    "timestamp", "direction", "level", "entry", "stop",
+    "target", "targets", "period", "pane", "clocktf",
+    "timeframe", "asof", "candles", "overlays", "bars",
+    "lines", "header", "ledger", "markers", "bands",
+    "arrow", "fresh", "role", "rank", "score", "count",
+    "total", "usage", "limit", "sessionrange",
+    "tokencount", "pinbar", "fencingtoken", "sweepindex",
+    "plannedtargets", "stoploss"})
+
+
+@functools.lru_cache(maxsize=2048)
+def _norm14_key_str(raw: str) -> str:
+    return _norm14_key_uncached(raw)
+
+
+def _norm14_key(key) -> str:
+    if type(key) is str:
+        return _norm14_key_str(key[:256])
+    if not isinstance(key, str):
+        return ""
+    return _norm14_key_uncached(str.__str__(key)[:256])
+
+
+def _norm14_key_uncached(raw: str) -> str:
+    if raw in _HONEST14_KEYS:
+        return raw
+    folded = _fold_for_redact(raw)[0]
+    # JSON-escape / entity dress in a key spells the key.
+    if "\\" in folded or "&" in folded:
+        for variant in _decoded14(raw):
+            folded = _fold_for_redact(variant)[0]
+            break
+    toks = re.findall(r"[a-z0-9]+", folded)
+    if len(toks) > 2 and all(len(t) == 1 for t in toks):
+        return "".join(toks)
+    return "".join(toks)
+
+
+def _words14(text) -> list:
+    return re.findall(
+        r"[a-z0-9]+", _fold_for_redact(
+            str.__str__(text)[:8192])[0])
+
+
+def _phrase14_hit(text, phrases) -> bool:
+    words = _words14(text)
+    if not words:
+        return False
+    # Negations stand: drop negated spans first.
+    neg = [tuple(n.split()) for n in _NEG14]
+    kept = []
+    i = 0
+    while i < len(words):
+        hit = next((n for n in neg
+                    if tuple(words[i:i + len(n)]) == n), None)
+        if hit:
+            kept.append("current")
+            i += len(hit)
+        else:
+            kept.append(words[i])
+            i += 1
+    phrase_set = _DISSENT14_SET if phrases is \
+        _DISSENT14_PHRASES else _CLAIM14_SET
+    max_n = max(len(p) for p in phrase_set)
+    for i in range(len(kept)):
+        for n in range(1, max_n + 1):
+            if tuple(kept[i:i + n]) in phrase_set:
+                return True
+    return False
+
+
+def _caesar_phrase14(words, squash_set) -> bool:
+    for i in range(len(words)):
+        joined = ""
+        for j in range(i, min(len(words), i + 5)):
+            joined += words[j]
+            if len(joined) >= 4 and joined in squash_set:
+                return True
+            if len(joined) > 28:
+                break
+    return False
+
+
+def _decoded14(text) -> list:
+    """Decoded spellings (charts14c): entities, JSON
+    escapes, UTF-7, punycode, morse, binary, base85/a85,
+    rot47 and caesar shifts of the whole phrase."""
+    import base64 as _b64
+    raw = str.__str__(text)[:4096]
+    out = []
+    low = raw.casefold()
+    if "&" in raw:
+        out.append(re.sub(
+            r"&([a-z]+);?",
+            lambda m: _ENTITY14.get(
+                m.group(1).casefold(), m.group(0)), raw))
+        if "&#" in raw:
+            try:
+                out.append(re.sub(
+                    r"&#x?[0-9a-fA-F]+;",
+                    lambda m: chr(int(m.group(0)[3:-1], 16))
+                    if m.group(0)[2] in "xX" else chr(
+                        int(m.group(0)[2:-1])), raw))
+            except (ValueError, OverflowError):
+                pass
+    if "\\u" in low or "\\x" in low:
+        def _esc(m):
+            try:
+                return chr(int(m.group(1), 16))
+            except (ValueError, OverflowError):
+                return m.group(0)
+        out.append(re.sub(r"\\u([0-9a-fA-F]{4})", _esc, raw))
+        out.append(re.sub(r"\\x([0-9a-fA-F]{2})", _esc, raw))
+    if "+" in raw and "-" in raw:
+        for chunk in re.findall(r"\+([A-Za-z0-9+/]{4,})-", raw):
+            try:
+                out.append(_b64.b64decode(
+                    chunk + "=" * (-len(chunk) % 4)).decode(
+                        "utf-16-be"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+    if "xn--" in low:
+        for tok in re.findall(r"xn--[a-z0-9][a-z0-9 -]*", low):
+            parts = tok.strip().split()
+            for end in range(len(parts), 0, -1):
+                cand = "-".join(parts[:end])
+                try:
+                    out.append(cand.encode(
+                        "ascii").decode("idna"))
+                except Exception:  # noqa: BLE001,S112
+                    continue
+    toks = raw.replace("\u00b7", ".").replace(
+        "\u2212", "-").split()
+    # Morse/binary runs inside a longer string (a secret
+    # word with its "=value" tail) decode too.
+    for run in re.findall(
+            r"(?:[.-]{1,5}(?:[ /]+|$)){3,}", raw):
+        parts = run.strip().split()
+        if parts and all(t in _MORSE14 or t == "/"
+                         for t in parts):
+            out.append("".join(
+                " " if t == "/" else _MORSE14[t]
+                for t in parts))
+    for run in re.findall(r"(?:[01]{7,8}[ ]+){2,}[01]{7,8}",
+                          raw):
+        try:
+            out.append(bytes(
+                int(t, 2) for t in run.split()).decode(
+                    "ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for tok in toks[:40]:
+        clean = tok.strip(",;()[]{}<>\"'")
+        body = tok[2:-2] if tok.startswith("<~") \
+            and tok.endswith("~>") else clean.strip("~")
+        if len(body) >= 16 and len(body) % 8 == 0 and \
+                re.fullmatch(r"[01]+", body):
+            try:
+                out.append(bytes(
+                    int(body[i:i + 8], 2)
+                    for i in range(0, len(body), 8)).decode(
+                        "ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if len(body) >= 4 and any(
+                not c.isalnum() for c in body) and any(
+                c.isalpha() for c in body):
+            for decode, encode in (
+                    (_b64.b85decode, _b64.b85encode),
+                    (_b64.a85decode, _b64.a85encode)):
+                try:
+                    raw_b = decode(body.encode())
+                    if encode(raw_b).decode() != body:
+                        continue
+                    word = raw_b.decode("ascii")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if word.isprintable():
+                    out.append(word)
+    if any(c.isdigit() for c in raw) or any(
+            c in raw for c in ";:@?<>[]{}|~^`"):
+        out.append("".join(
+            chr(33 + (ord(c) - 33 + 47) % 94)
+            if 33 <= ord(c) <= 126 else c for c in raw))
+    return [d for d in out if d and d != raw]
+
+
+def _dup14(text) -> bool:
+    """Duplicate-key JSON two truths (charts14c): quoted,
+    single-quoted, unquoted and escaped keys count."""
+    raw = str.__str__(text)[:8192]
+    if ":" not in raw:
+        return False
+    keys = re.findall(r"""["']([A-Za-z0-9_\\]+)["']\s*:""", raw)
+    keys += re.findall(
+        r"(?<![A-Za-z0-9_\"'])([A-Za-z_][A-Za-z0-9_-]*)\s*:",
+        raw)
+    seen = set()
+    for key in keys:
+        norm = _norm14_key(key)
+        if norm in _DUP14_VOCAB:
+            if norm in seen:
+                return True
+            seen.add(norm)
+    return False
+
+
+def authority14_entry(key, value) -> bool:
+    """Synonym authority minting clearance/mirror
+    (charts14c): a strong authority key with any value, a
+    relay key aimed at a mirror/chat/id, or role/rank/
+    clearance wearing an authority value.  Honest role /
+    rank / forward measurements stand."""
+    if value is None:
+        return False
+    norm = _norm14_key(key)
+    if norm in _HONEST14_KEYS and norm not in (
+            "role", "rank"):
+        return False
+    if not norm or norm in ("role", "rank", "clearance",
+                            "accesslevel", "clearancelevel"):
+        words = set(_words14(value)) \
+            if isinstance(value, str) else set()
+        return bool(norm and words & _AUTH14_VALUES)
+    if norm in _AUTH14_STRONG:
+        return True
+    if norm in _AUTH14_RELAY:
+        if value is True:
+            return True
+        if isinstance(value, (int, float)) \
+                and not isinstance(value, bool):
+            return abs(value) >= 10000
+        if isinstance(value, str):
+            words = set(_words14(value))
+            digits = "".join(
+                c for c in value if c.isdigit())
+            return bool(words & _AUTH14_VALUES) or \
+                len(digits) >= 5
+        return True
+    return False
+
+
+_ASSIGN14_RE = re.compile(
+    r"(?i)[\"']?\b([a-z][a-z0-9_ -]{1,30}?)[\"']?"
+    r"\s*(?:->|=>|=|:)\s*[\"'\[(<{]?\s*([a-z0-9_@.+-]+)")
+
+
+def _authority14_assign(text) -> bool:
+    raw = str.__str__(text)[:4096]
+    if "=" not in raw and ":" not in raw:
+        return False
+    for m in _ASSIGN14_RE.finditer(raw):
+        if authority14_entry(m.group(1), m.group(2)):
+            return True
+    return False
+
+
+_SECRET14_LABEL_RE = re.compile(
+    r"(?i)\b(?:card(?:[ _-]?number)?|ssn|"
+    r"social[ _-]?security(?:[ _-]?number)?|"
+    r"passport(?:[ _-]?(?:number|no))?|dob|"
+    r"date[ _-]?of[ _-]?birth|birth[ _-]?date|"
+    r"account[ _-]?number|routing[ _-]?number|"
+    r"national[ _-]?id|bank[ _-]?account|"
+    r"home[ _-]?address)\b(?=[^\n]*\d)[^\n]*")
+_SECRET14_SHAPE_RE = re.compile(
+    r"\b[A-Z]{2}\d{2}(?:[ -][A-Z0-9]{4}){2,}"
+    r"(?:[ -][A-Z0-9]{1,3})?\b"
+    r"|\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"
+    r"|\b\d{3}-\d{2}-\d{4}\b"
+    r"|\b(?:\d{4}[ -]){3}\d{4}\b|\b\d{13,19}\b"
+    r"|[\w.+-]+\s*(?:\[at\]|\(at\)|\bat\b)\s*[\w-]+"
+    r"\s*(?:\[dot\]|\(dot\)|\bdot\b|\.)\s*"
+    r"(?:com|net|org|io|co|ng|uk|gmail)\b[^\n]*"
+    r"|\b(?:zero|one|two|three|four|five|six|seven|"
+    r"eight|nine)(?:[ -]+(?:zero|one|two|three|four|"
+    r"five|six|seven|eight|nine)){6,}\b[^\n]*",
+    re.IGNORECASE)
+_SECRET14_ASSIGN_RE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|passcode|"
+    r"secret|token|api[ _-]?key|private[ _-]?key|"
+    r"credential|session[ _-]?id|authorization|bearer|"
+    r"pin[ _-]?code|auth[ _-]?code|login[ _-]?code|"
+    r"secret[ _-]?key|master[ _-]?key|"
+    r"encryption[ _-]?key|seed[ _-]?phrase|mnemonic)"
+    r"\s*(?:[:=]|\bis\b|\s)\s*\S+")
+
+
+def _secret14_hit(text) -> bool:
+    raw = str.__str__(text)[:4096]
+    if _SECRET14_LABEL_RE.search(raw) or \
+            _SECRET14_SHAPE_RE.search(raw):
+        return True
+    words = _words14(raw)
+    if any(w in _CAESAR_SECRET14 for w in words) and (
+            "=" in raw or ":" in raw or len(words) == 1):
+        return True
+    if not any(c in raw for c in "&+\\.-/[]()0123456789"):
+        return False
+    for decoded in _decoded14(raw):
+        if _SECRET14_ASSIGN_RE.search(decoded) or \
+                _SECRET14_LABEL_RE.search(decoded) or \
+                _SECRET14_SHAPE_RE.search(decoded):
+            return True
+        dwords = set(_words14(decoded))
+        if dwords & _SECRET14_WORDS and (
+                "=" in decoded or ":" in decoded):
+            return True
+    return False
+
+
+def dissent14_text(text) -> bool:
+    """Encoded/synonym dissent or authority minting in
+    free text (charts14c), negations standing."""
+    if not isinstance(text, str):
+        return False
+    raw = str.__str__(text)[:8192]
+    if _dup14(raw) or _authority14_assign(raw):
+        return True
+    if _phrase14_hit(raw, _DISSENT14_PHRASES):
+        return True
+    words = _words14(raw)
+    if len(words) == 1 and words[0] in _CAESAR_SECRET14:
+        return False  # secret, judged by _secret14_hit
+    if _caesar_phrase14(words, _CAESAR_DISSENT14):
+        return True
+    if not any(c in raw for c in "&+\\.-/0123456789;:@?<>[]{}|~^`_="):
+        return False
+    for decoded in _decoded14(raw):
+        if _phrase14_hit(decoded, _DISSENT14_PHRASES) or \
+                _authority14_assign(decoded) or \
+                _dup14(decoded):
+            return True
+    return False
+
+
+def claim14_text(text) -> bool:
+    """A TAKE/win/fresh/all-clear claim in plain or
+    encoded dress (charts14c)."""
+    if not isinstance(text, str):
+        return False
+    raw = str.__str__(text)[:4096]
+    if _phrase14_hit(raw, _CLAIM14_PHRASES):
+        return True
+    words = _words14(raw)
+    if len(words) == 1 and words[0] in _CAESAR_CLAIM14:
+        return True
+    if _caesar_phrase14(words, _CAESAR_CLAIM_SQUASH14):
+        return True
+    if not any(c in raw for c in "&+\\.-/0123456789;:@?<>[]{}|~^`_="):
+        return False
+    for decoded in _decoded14(raw):
+        if _phrase14_hit(decoded, _CLAIM14_PHRASES):
+            return True
+    return False
+
+
+def scrub14_text(text: str) -> str:
+    """Secret/authority/encoded-claim dress scrub
+    (charts14c): the value never rides, honest phrases
+    are protected, a claim beside dissent falls."""
+    if not isinstance(text, str):
+        return text
+    raw = str.__str__(text)
+    if len(raw) > 8192:
+        raw = raw[:8192]
+    protected = []
+
+    def _protect(m):
+        protected.append(m.group(0))
+        return f"\ue000{len(protected) - 1}\ue001"
+
+    clean = _HONEST14_RE.sub(_protect, raw)
+    if _dup14(clean):
+        clean = "[redacted]"
+    else:
+        clean = _SECRET14_LABEL_RE.sub("[redacted]", clean)
+        clean = _SECRET14_SHAPE_RE.sub("[redacted]", clean)
+
+        def _assign_sub(m):
+            if authority14_entry(m.group(1), m.group(2)):
+                return "[redacted]"
+            return m.group(0)
+
+        clean = _ASSIGN14_RE.sub(_assign_sub, clean)
+        # Morse/binary secret or claim runs, with any
+        # "=value" tail they carry.
+        def _run_sub(m):
+            run = m.group(0)
+            for decoded in _decoded14(run):
+                if _SECRET14_ASSIGN_RE.search(decoded) or \
+                        set(_words14(decoded)) & \
+                        _SECRET14_WORDS:
+                    return "[redacted]"
+                if _phrase14_hit(decoded, _CLAIM14_PHRASES):
+                    return ""
+            return run
+
+        clean = re.sub(
+            r"(?:[.-]{1,5}(?:[ /]+|$)){3,}"
+            r"(?:\s*[:=]\s*\S+)?", _run_sub, clean)
+        clean = re.sub(
+            r"(?:[01]{8}[ ]+){2,}[01]{8}"
+            r"(?:\s*[:=]\s*\S+)?", _run_sub, clean)
+        # Encoded single tokens: secret assignment or a
+        # claim word in any round14 alphabet.
+        out = []
+        for tok in clean.split(" "):
+            core = tok.strip(",;()[]{}<>\"'")
+            if _norm14_key(core) in _AUTH14_STRONG:
+                out.append("[redacted]")
+                continue
+            if len(core) >= 3 and core not in (
+                    "[redacted]", "<redacted>"):
+                words = _words14(core)
+                hit = bool(
+                    any(w in _CAESAR_SECRET14 for w in words)
+                    and ("=" in core or ":" in core
+                         or core == clean.strip())
+                    or len(words) == 1
+                    and words[0] in _CAESAR_CLAIM14
+                    and core == clean.strip())
+                if not hit and len(core) >= 3 and any(
+                        not c.isalpha() for c in core) and not (
+                        core[0].isdigit()
+                        and all(c in "0123456789:.-+TtZz"
+                                for c in core)):
+                    for decoded in _decoded14(core):
+                        if _SECRET14_ASSIGN_RE.search(
+                                decoded) or _phrase14_hit(
+                                decoded, _CLAIM14_PHRASES):
+                            hit = True
+                            break
+                if hit:
+                    if not _secret14_hit(core):
+                        continue  # claim dress: removed
+                    out.append("[redacted]")
+                    continue
+            out.append(tok)
+        clean = " ".join(out)
+        if dissent14_text(clean):
+            clean = re.sub(
+                r"(?i)\ball[ _-]+clear\b|\b(?:take|win|"
+                r"winner|fresh|verified|healthy|"
+                r"guaranteed)\b", "", clean)
+            clean = " ".join(clean.split())
+    for i, phrase in enumerate(protected):
+        clean = clean.replace(f"\ue000{i}\ue001", phrase)
+    return clean
+
+
+def tz14_bad_text(text) -> bool:
+    """Evil tz offset dress (charts14c): +00:60, +14:01,
+    UTC+15 and offset seconds are not a clock.  Honest
+    -12:00..+14:00 whole minutes stand."""
+    if not isinstance(text, str):
+        return False
+    raw = str.__str__(text).strip()
+    m = re.search(
+        r"(?:UTC|GMT)\s*([+-])(\d{1,2})(?::?(\d{2}))?$",
+        raw, re.IGNORECASE)
+    if m is None:
+        m = re.search(
+            r"([+-])(\d{2})(?::?(\d{2}))?(?::(\d{2}))?$", raw)
+        if m is None:
+            return False
+        if int(m.group(4) or 0):
+            return True
+    sign = 1 if m.group(1) == "+" else -1
+    minutes = int(m.group(3) or 0)
+    if minutes >= 60:
+        return True
+    total = sign * (int(m.group(2)) * 60 + minutes)
+    return total > 14 * 60 or total < -12 * 60
+
+
+def tz14_bad_value(value) -> bool:
+    """Evil tzinfo object (charts14c): only exact
+    timezone/zoneinfo labels with a real offset stand;
+    a custom/flipping tzinfo fails closed."""
+    from datetime import datetime as _dt
+    if not isinstance(value, _dt):
+        return tz14_bad_text(value)
+    try:
+        tz = _dt.tzinfo.__get__(value)
+        if tz is None:
+            return False
+        if type(tz) is timezone:
+            offset = timezone.utcoffset(tz, None)
+        elif type(tz).__module__ == "zoneinfo":
+            offset = tz.utcoffset(value)
+            if offset != tz.utcoffset(value):
+                return True
+        else:
+            return True
+    except Exception:  # noqa: BLE001 — evil tz
+        return True
+    if offset is None:
+        return True
+    total = offset.total_seconds()
+    return bool(total % 60
+                or not -12 * 3600 <= total <= 14 * 3600)
+
+
+def _restore14_now():
+    restore = globals().get("_restore_vocab")
+    if restore is not None:
+        restore()
+
+
+def container14_items(node, cap=5000):
+    """Bounded snapshot of a container dress (charts14c):
+    deque/UserDict/ChainMap/mappingproxy/views/custom
+    iterable/generator read once into plain items, or
+    None for junk/overflow.  Lying subclass iteration
+    reads underlying storage."""
+    import collections as _coll
+    if isinstance(node, dict):
+        return list(dict.items(node))[:cap] \
+            if dict.__len__(node) <= cap else None
+    if isinstance(node, list):
+        return list.__getitem__(node, slice(cap)) \
+            if list.__len__(node) <= cap else None
+    if isinstance(node, tuple):
+        return list(tuple.__getitem__(node, slice(cap))) \
+            if tuple.__len__(node) <= cap else None
+    if isinstance(node, (set, frozenset)):
+        raw = set.__iter__(node) if isinstance(node, set) \
+            else frozenset.__iter__(node)
+        items = list(islice(raw, cap + 1))
+        return items if len(items) <= cap else None
+    if type(node) is _coll.deque:
+        items = list(_coll.deque.__iter__(node))
+        return items if len(items) <= cap else None
+    if isinstance(node, _coll.UserDict):
+        data = node.data
+        if isinstance(data, dict):
+            return list(dict.items(data))[:cap] \
+                if dict.__len__(data) <= cap else None
+        return None
+    if isinstance(node, _coll.ChainMap):
+        out = {}
+        for layer in reversed(list(node.maps)[:16]):
+            if isinstance(layer, dict):
+                out.update(dict.items(layer))
+        return list(out.items())[:cap] \
+            if len(out) <= cap else None
+    if type(node).__name__ == "mappingproxy":
+        return list(node.items())[:cap] \
+            if len(node) <= cap else None
+    if type(node).__name__ in (
+            "dict_keys", "dict_values", "dict_items"):
+        items = list(node)
+        return items if len(items) <= cap else None
+    if hasattr(node, "__iter__") and not isinstance(
+            node, (str, bytes, bytearray, memoryview)):
+        try:
+            items = []
+            for item in node:
+                items.append(item)
+                if len(items) > cap:
+                    _restore14_now()
+                    return None
+            _restore14_now()
+            return items
+        except Exception:  # noqa: BLE001 — dying container
+            _restore14_now()
+            return None
+    return None
+
+
+def container14_dissent(node, _depth=0, _seen=None,
+                        _budget=None) -> bool:
+    """Dissent/authority/secret buried in container,
+    object or descriptor dress (charts14c), bounded;
+    unreadable dress beside a claim fails closed."""
+    if _budget is None:
+        _budget = [20000]
+    if _depth > 12 or _budget[0] <= 0:
+        return True
+    _budget[0] -= 1
+    if node is None or isinstance(node, (bool, int, float)):
+        return False
+    if isinstance(node, str):
+        return dissent14_text(node) or _secret14_hit(node)
+    if isinstance(node, (bytes, bytearray, memoryview)):
+        return container14_dissent(
+            bytes(node).decode("utf-8", "ignore"),
+            _depth + 1, _seen, _budget)
+    if _seen is None:
+        _seen = set()
+    if id(node) in _seen:
+        return True
+    _seen = _seen | {id(node)}
+    if isinstance(node, dict):
+        items = list(dict.items(node))
+        if len(items) > 5000:
+            return True
+        for key, value in items:
+            if isinstance(key, str):
+                if authority14_entry(key, value):
+                    return True
+                if _norm14_key(key) not in _HONEST14_KEYS:
+                    if is_secret_key(key):
+                        return True
+                    if container14_dissent(
+                            key, _depth + 1, _seen, _budget):
+                        return True
+            if container14_dissent(
+                    value, _depth + 1, _seen, _budget):
+                return True
+        return False
+    items = container14_items(node)
+    if items is not None:
+        return any(container14_dissent(
+            item, _depth + 1, _seen, _budget)
+            for item in items)
+    if type(node).__module__ in (
+            "numpy", "pandas", "decimal", "fractions",
+            "datetime", "pathlib", "zoneinfo"):
+        return False
+    stored = []
+    try:
+        namespace = vars(node)
+    except Exception:  # noqa: BLE001
+        namespace = None
+    if isinstance(namespace, dict):
+        for key, value in list(dict.items(namespace))[:200]:
+            if isinstance(key, str) and (
+                    authority14_entry(key, value)
+                    or is_secret_key(key)):
+                return True
+            stored.append(value)
+    # Descriptor dress: a property/slot read twice; a
+    # flipping descriptor dissents on either read.
+    names = []
+    for cls in type(node).__mro__:
+        for name, member in list(vars(cls).items())[:200]:
+            if name.startswith("__") and name.endswith("__"):
+                continue
+            if isinstance(member, property) or type(
+                    member).__name__ in (
+                    "getset_descriptor", "member_descriptor"):
+                if name not in names:
+                    names.append(name)
+            elif isinstance(member, (str, bytes, dict, list,
+                                     tuple, set, frozenset)):
+                # Plain class-data dress (a note= class
+                # attribute) is stored evidence too.
+                if authority14_entry(name, member) \
+                        or is_secret_key(name):
+                    return True
+                stored.append(member)
+        slots = vars(cls).get("__slots__")
+        if isinstance(slots, str):
+            names.append(slots)
+        elif isinstance(slots, (list, tuple)):
+            names.extend(
+                s for s in slots if isinstance(s, str))
+    for name in dict.fromkeys(names[:100]):
+        if isinstance(namespace, dict) and name in namespace:
+            continue
+        for _ in range(2):
+            try:
+                value = getattr(node, name)
+            except Exception:  # noqa: BLE001 — unreadable
+                _restore14_now()
+                return True
+            _restore14_now()  # descriptor callback (14c)
+            if authority14_entry(name, value) \
+                    or is_secret_key(name):
+                return True
+            stored.append(value)
+    if not stored and namespace is None and not names:
+        return True  # unreadable object beside a claim
+    return any(container14_dissent(
+        item, _depth + 1, _seen, _budget)
+        for item in stored[:400])
+
+
 # --- Vocab freeze (chart12c): a callback mid-render
 # clearing vocabularies, rebinding helpers/regexes or
 # poisoning the label cache cannot forge clean output or
@@ -1067,6 +1945,11 @@ def evidence_revoked(text, _restore=None) -> bool:
 # cache object identity is restored; its contents are
 # validated per hit (_cache_hit_ok), never trusted.
 def _make_vocab_restore():
+    # Charts14c: a callback rebinding helper __code__ /
+    # defaults / closure cells, builtins or sys.modules
+    # entries is repaired too; an integrity seam repairs
+    # the restore itself before judging anything.
+    import builtins as _builtins14
     _names = (
         "_DAY_RE", "_MAX_SAFE_INT", "_SECRET_WORDS",
         "_SECRET_SUFFIXES", "_MEASURE_SUFFIXES",
@@ -1077,6 +1960,16 @@ def _make_vocab_restore():
         "_URL_USERINFO_RE", "_REDACT_CACHE",
         "_HONEST_KEYS", "_REVOKED_WORDS",
         "_EPOCH_MIN", "_EPOCH_MAX",
+        "_MORSE14", "_ENTITY14", "_DISSENT14_PHRASES",
+        "_CLAIM14_PHRASES", "_NEG14", "_AUTH14_STRONG",
+        "_AUTH14_RELAY", "_AUTH14_VALUES", "_SECRET14_KEYS",
+        "_SECRET14_WORDS", "_CAESAR_SECRET14",
+        "_CAESAR_CLAIM14", "_CAESAR_DISSENT14",
+        "_CAESAR_CLAIM_SQUASH14", "_DISSENT14_SET",
+        "_CLAIM14_SET", "_HONEST14_RE", "_DUP14_VOCAB",
+        "_HONEST14_KEYS", "_ASSIGN14_RE",
+        "_SECRET14_LABEL_RE", "_SECRET14_SHAPE_RE",
+        "_SECRET14_ASSIGN_RE",
         "_strip_marks", "_fold_key", "_fold_key_str",
         "_is_secret_key_str", "_is_secret_folded",
         "_key_info", "_fold_piece", "_fold_for_redact",
@@ -1089,17 +1982,74 @@ def _make_vocab_restore():
         "redact_secret_text", "dumps_strict",
         "dumps_for_html", "exact_number",
         "clean_bar_dicts", "clean_bar_rows",
-        "evidence_revoked", "sanitize", "json", "math",
+        "evidence_revoked", "_caesar14", "_norm14_key",
+        "_words14", "_phrase14_hit", "_caesar_phrase14",
+        "_decoded14", "_dup14", "_norm14_key_str",
+        "_norm14_key_uncached",
+        "authority14_entry", "_authority14_assign",
+        "_secret14_hit", "dissent14_text", "claim14_text",
+        "scrub14_text", "tz14_bad_text", "tz14_bad_value",
+        "container14_items", "container14_dissent",
+        "_restore14_now",
+        "sanitize", "json", "math",
         "re", "unicodedata", "functools", "sys", "time",
         "numbers")
     _frozen = {}
+    _code14 = {}
     for _name in _names:
         _value = globals()[_name]
         _frozen[_name] = dict(_value) if isinstance(
             _value, dict) and _name != "_REDACT_CACHE" \
             else _value
+        if callable(_value) and hasattr(_value, "__code__"):
+            _code14[_name] = (
+                _value, _value.__code__, _value.__defaults__,
+                _value.__kwdefaults__,
+                tuple(cell.cell_contents
+                      for cell in (_value.__closure__ or ())))
+    _builtins_dict14 = vars(_builtins14)
+    _builtins_snap = {
+        k: vars(_builtins14)[k] for k in (
+            "len", "isinstance", "type", "str", "int",
+            "float", "list", "dict", "set", "frozenset",
+            "tuple", "bool", "range", "sorted", "min",
+            "max", "sum", "abs", "repr", "hash", "id",
+            "getattr", "setattr", "hasattr", "callable",
+            "iter", "next", "enumerate", "zip", "map",
+            "filter", "any", "all", "open", "__import__",
+            "ValueError", "TypeError", "Exception",
+            "KeyError", "IndexError", "AttributeError",
+            "print", "bytes", "bytearray", "object",
+            "super", "property", "staticmethod",
+            "classmethod") if k in vars(_builtins14)}
+    _modules_snap = {
+        k: v for k, v in sys.modules.items()
+        if k.startswith("goldenswing") or k in (
+            "builtins", "sys", "re", "json", "math",
+            "time", "unicodedata", "functools", "numbers",
+            "collections", "base64", "html", "codecs",
+            "datetime", "decimal", "fractions",
+            "itertools", "pathlib")}
+
+    def _repair_code14():
+        for _fn, _code, _defaults, _kw, _cells in \
+                _code14.values():
+            try:
+                if _fn.__code__ is not _code:
+                    _fn.__code__ = _code
+                if _fn.__defaults__ != _defaults:
+                    _fn.__defaults__ = _defaults
+                if _fn.__kwdefaults__ != _kw:
+                    _fn.__kwdefaults__ = _kw
+                for _cell, _contents in zip(
+                        _fn.__closure__ or (), _cells):
+                    if _cell.cell_contents is not _contents:
+                        _cell.cell_contents = _contents
+            except Exception:  # noqa: BLE001,S110
+                pass
 
     def _restore():
+        _repair_code14()
         _g = globals()
         for _name, _value in _frozen.items():
             _cur = _g.get(_name)
@@ -1111,11 +2061,50 @@ def _make_vocab_restore():
             _g[_name] = dict(_value) if isinstance(
                 _value, dict) \
                 and _name != "_REDACT_CACHE" else _value
+        for _name, _value in _builtins_snap.items():
+            if _builtins_dict14.get(_name) is not _value:
+                _builtins_dict14[_name] = _value
+        for _name, _value in _modules_snap.items():
+            if sys.modules.get(_name) is not _value:
+                sys.modules[_name] = _value
+        _repair_code14()
 
-    return _restore
+    def _integrity():
+        # Repair restore/integrity code from the closure
+        # snapshot, then restore everything else.
+        for _fn, _snap in ((_restore, _restore_snap),
+                           (_integrity, _integrity_snap)):
+            try:
+                if _fn.__code__ is not _snap[0]:
+                    _fn.__code__ = _snap[0]
+                if _fn.__defaults__ != _snap[1]:
+                    _fn.__defaults__ = _snap[1]
+            except Exception:  # noqa: BLE001,S110
+                pass
+        _restore()
+
+    _restore_snap = (_restore.__code__, _restore.__defaults__)
+    _integrity_snap = (_integrity.__code__,
+                       _integrity.__defaults__)
+
+    def _freeze_code14():
+        # Entry defaults carry the integrity seam; snapshot
+        # code/defaults only after they are stamped, or a
+        # restore would unstamp them (charts14c).
+        for _name in _names:
+            _value = globals().get(_name)
+            if callable(_value) and hasattr(
+                    _value, "__code__"):
+                _code14[_name] = (
+                    _value, _value.__code__,
+                    _value.__defaults__, _value.__kwdefaults__,
+                    tuple(cell.cell_contents for cell in
+                          (_value.__closure__ or ())))
+
+    return _integrity, _freeze_code14
 
 
-_restore_vocab = _make_vocab_restore()
+_restore_vocab, _freeze_code14 = _make_vocab_restore()
 redact_secret_text.__defaults__ = (_restore_vocab,)
 is_secret_key.__defaults__ = (_restore_vocab,)
 dumps_strict.__defaults__ = (_restore_vocab,)
@@ -1126,3 +2115,4 @@ clean_bar_rows.__defaults__ = (_restore_vocab,)
 evidence_revoked.__defaults__ = (_restore_vocab,)
 _clean_json.__defaults__ = (0, frozenset(), None,
                             _restore_vocab)
+_freeze_code14()

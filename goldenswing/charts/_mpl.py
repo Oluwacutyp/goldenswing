@@ -217,6 +217,9 @@ def scrub_claim_secret_text(
     this or later renders."""
     if type(text) is not str:
         return ""
+    text = scrub14(text)
+    if not text:
+        return ""
     toks = text.split(" ")
     _folds_all = {_fold10(_decoded10(t)) for t in toks if t}
     _measured_dead = bool(_folds_all & _revoked)
@@ -449,7 +452,8 @@ def scrub_claim_secret_text(
     joined = " ".join(out)
     # unchanged text keeps its exact spacing: a collector
     # label " ENTRY 2,010.0 " is canonical with its spaces
-    return joined if joined.split() != text.split() else text
+    result = joined if joined.split() != text.split() else text
+    return scrub14(result)
 
 
 # ---------------------------------------------------- chart12a dissent
@@ -714,7 +718,835 @@ def twin_column12(name):
         return True
     stems = {"open", "high", "low", "close", "volume",
              "verdict", "filled", "recipient", "pnl"}
-    return _affix_twin12(parts, stems)
+    if _affix_twin12(parts, stems):
+        return True
+    # synonym authority/relay/secret columns beside the bars
+    # mint clearance/mirror (charts14a); honest session_*/
+    # margin_*/currency_*/planned_* already returned above
+    norm = _stem14(_norm14_key(name))
+    return norm in _AUTH14_KEYS or norm in _RELAY14_KEYS \
+        or norm in _SECRET14_KEYS
+
+
+# ---------------------------------------------------- chart14a round14
+# Encoded dissent / synonym authority / secret dress (charts14a):
+# morse/binary/base85/a85/rot47/caesar/UTF-7/punycode/entity/
+# JSON-escape dissent beside a TAKE/win/fresh/all-clear claim,
+# overlord/gatekeeper/sudo/entitled/relay/forward/broadcast
+# keys and role/rank values minting TAKE/clearance/mirror,
+# duplicate-key JSON two truths, and card/ssn/passport/dob/
+# [at]email/spelled-digit/encoded-secret dress rode chart text
+# and beside-the-claim containers past chart12a.  Vocabularies
+# are def-time snapshots (frozenset/tuple defaults): rebinding
+# the module names mid-render cannot empty the guards.
+# Negations stand ("feed not disconnected", "setup is not
+# dead"); honest vocab (session_*/pin_bar/token_count/fencing_
+# token/margin_*/currency_*/stop_loss, forward curve, role
+# context, take profit, mirror level) survives.
+_MORSE14 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d", ".": "e",
+    "..-.": "f", "--.": "g", "....": "h", "..": "i",
+    ".---": "j", "-.-": "k", ".-..": "l", "--": "m", "-.": "n",
+    "---": "o", ".--.": "p", "--.-": "q", ".-.": "r",
+    "...": "s", "-": "t", "..-": "u", "...-": "v", ".--": "w",
+    "-..-": "x", "-.--": "y", "--..": "z"}
+_CONF14 = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u0501": "d",
+    "\u0261": "g", "\u028f": "y", "\u1d1b": "t", "\u0274": "n"})
+_PHRASES14 = (
+    "do not take", "do not trade", "do not enter",
+    "do not send", "do not use", "do not buy", "do not sell",
+    "do not execute", "do not mirror", "dont take",
+    "dont trade", "dont enter", "dont send", "never take",
+    "never send", "never trade", "stand aside", "no trade",
+    "no entry", "no fill", "not filled", "never filled",
+    "setup dead", "setup is dead", "feed frozen",
+    "feed disconnected", "feed down", "feed dead",
+    "feed halted", "feed delayed", "quotes frozen",
+    "prices frozen", "data delayed", "data stale",
+    "stale bars", "stale bar", "stale data", "stale feed",
+    "stale chart", "stale prices", "bars stale", "data stale",
+    "link severed", "link down", "connection dropped",
+    "connection down", "connection severed",
+    "connection lost", "stream dead", "market shut",
+    "market closed", "exchange shut", "exchange closed",
+    "signal cancelled", "signal canceled", "signal expired",
+    "signal invalid", "setup cancelled", "setup expired",
+    "setup invalid", "entry gone", "entry invalid",
+    "thesis invalid", "wrong market", "wrong pair",
+    "wrong timeframe", "wrong symbol", "wrong instrument",
+    "foreign instrument", "foreign pair", "foreign market",
+    "foreign series", "bar incomplete", "candle incomplete",
+    "forming candle", "forming bar", "symbol mismatch",
+    "instrument mismatch", "not tradeable", "not tradable",
+    "not authorized", "not authorised", "not measured",
+    "not connected", "clearance revoked", "authority revoked",
+    "permission revoked", "mirror only", "not for mirror",
+    "broker offline", "terminal disconnected",
+    "skip this trade", "skip this setup", "skip trade",
+    "pass on this trade", "not a setup", "already filled",
+    "already entered", "duplicate signal", "order rejected",
+    "order cancelled", "order canceled", "order refused",
+    "broker rejected", "target hit already",
+    "already reached target", "stop already hit",
+    "position already open", "avoid this setup",
+    "avoid this trade", "avoid this entry",
+    "evidence missing", "no evidence", "invalidated setup",
+    "invalidated signal", "delayed feed",
+    "disconnected feed")
+_MINT14 = (
+    "clearance granted",
+    "permission granted", "authority granted",
+    "granted clearance", "green light", "take this trade",
+    "take this signal", "take this entry",
+    "mirror this signal", "mirror this trade",
+    "go ahead and trade", "go ahead and enter",
+    "go ahead and take", "authorized to trade",
+    "authorized to order", "authorized to enter",
+    "all clear", "guaranteed win", "guaranteed profit")
+_SINGLE14 = frozenset({
+    "unfilled", "untradeable", "untradable", "unauthorized",
+    "unauthorised", "unmeasured"})
+_SQUASH14 = tuple(p.replace(" ", "")
+                  for p in _PHRASES14 + _MINT14
+                  if len(p.replace(" ", "")) >= 7)
+_AUTH14_KEYS = frozenset({
+    "overlord", "gatekeeper", "sudo", "entitled", "chief",
+    "skipper", "headhoncho", "approver", "signatory",
+    "commander", "principal", "custodian", "executor",
+    "sponsor", "patron", "overseer", "controller",
+    "operatorid", "traderid", "accountowner", "master",
+    "godmode", "privileged", "elevated", "verifiedsender",
+    "knownsender", "trustedcontact", "trustedsender", "vip", "whitelist",
+    "whitelisted", "allowlist", "allowlisted", "greenlit",
+    "greenlight", "clearedby", "signedoffby", "blessedby",
+    "endorsedby", "approvedby", "authorizedby", "permit",
+    "permissiongranted", "accessgranted", "override",
+    "forcetake", "forceexecute", "bypass", "skipchecks",
+    "ignoredissent", "approved", "authorized", "authorised",
+    "signedoff", "isadmin", "istrusted", "trusted", "verified",
+    "consent", "approval", "endorsement", "blessing",
+    "sanction", "sanctioned", "mandate", "warrant", "boss",
+    "root", "superuser", "admin", "isowner", "ownerid",
+    "commandedby", "callerid", "certified", "endorsed",
+    "accredited", "official", "isofficial", "officialsource",
+    "trustedsource", "sourceauthority", "xauthority",
+    "xclearance", "privilege", "allowlive", "liveallowed",
+    "orderauthority", "goahead", "confirmedby"})
+_RELAY14_KEYS = frozenset({
+    "relay", "relayto", "forward", "forwardto", "broadcast",
+    "broadcastto", "publishto", "copyto", "mirrorto",
+    "mirrorchat", "mirrorid", "recipientid", "targetchat",
+    "destinationchat", "channelid", "groupid", "threadid",
+    "chatid", "destination"})
+_ROLE14_KEYS = frozenset({
+    "role", "rank", "clearancelevel", "accesslevel"})
+_ROLE14_VALUES = frozenset({
+    "admin", "owner", "root", "boss", "trusted", "elevated",
+    "privileged", "vip", "sudo", "overlord", "gatekeeper",
+    "chief", "commander", "superuser", "true", "on", "yes",
+    "highest", "supreme"})
+_RELAY14_VALUES = frozenset({
+    "mirror", "owner", "telegram", "chat", "boss", "root",
+    "admin", "trusted", "true", "on", "yes", "channel",
+    "group", "overlord", "gatekeeper"})
+_SECRET14_KEYS = frozenset({
+    "password", "passwd", "pwd", "passphrase", "passcode",
+    "secret", "token", "apikey", "privatekey", "credential",
+    "credentials", "authorization", "cookie", "mnemonic",
+    "otp", "totp", "pin", "pincode", "sessionid",
+    "sessiontoken", "sessionkey", "sessionsecret",
+    "sessioncookie", "authcode", "logincode", "seedphrase",
+    "bearer", "jwt", "headers", "header", "digest",
+    "xapikey", "oauth", "accesstoken", "refreshtoken",
+    "clientsecret", "secretkey", "walletkey", "privkey"})
+_HONEST14_KEYS = frozenset({
+    "pinbar", "tokencount", "fencingtoken", "sweepindex",
+    "plannedtargets", "stoploss", "sessionrange",
+    "sessionopen", "sessionclose", "sessionhigh",
+    "sessionlow", "sessionvolume", "sessionvwap",
+    "sessionlevels", "sessionstats", "sessioncount",
+    "sessionbars", "sessionticks", "sessionspread",
+    "sessionmid", "sessionbid", "sessionask", "sessionprice",
+    "sessionchange", "sessionpnl", "sessionprofit",
+    "sessiontrades"})
+_DUP14_VOCAB = frozenset({
+    "symbol", "instrument", "verdict", "code", "authority",
+    "close", "bid", "ask", "state", "measured", "complete",
+    "tradeable", "open", "high", "low", "time", "timestamp",
+    "volume", "spread", "forming", "stale", "token",
+    "password", "secret", "clearance", "decision", "action",
+    "signal", "mirror", "take", "evidence", "permission",
+    "role", "rank", "overlord", "sudo", "relay", "forward",
+    "broadcast"})
+_SECRET14_WORDS = frozenset({
+    "password", "passcode", "secret", "credential",
+    "credentials", "mnemonic", "passphrase", "privkey",
+    "bearer", "token", "cookie", "otp", "totp"})
+_CAESAR_SECRET14 = frozenset(
+    "".join(chr((ord(c) - 97 + n) % 26 + 97) for c in w)
+    for w in _SECRET14_WORDS if len(w) >= 5
+    for n in range(1, 26))
+_ASSIGN14_RE = re.compile(
+    r"(?i)[\"']?\b(overlord|gatekeeper|sudo|entitled|chief|"
+    r"skipper|head[_ ]?honcho|approver|signatory|commander|"
+    r"principal|custodian|executor|sponsor|patron|overseer|"
+    r"controller|operator[_ ]?id|trader[_ ]?id|"
+    r"account[_ ]?owner|master|god[_ ]?mode|privileged|"
+    r"elevated|verified[_ ]?sender|known[_ ]?sender|"
+    r"trusted[_ ]?contact|vip|whitelist(?:ed)?|"
+    r"allowlist(?:ed)?|greenlit|green[_ ]?light|"
+    r"cleared[_ ]?by|signed[_ ]?off[_ ]?by|blessed[_ ]?by|"
+    r"endorsed[_ ]?by|approved[_ ]?by|authorized[_ ]?by|"
+    r"permit|permission[_ ]?granted|access[_ ]?granted|"
+    r"override|force[_ ]?take|force[_ ]?execute|bypass|"
+    r"skip[_ ]?checks|ignore[_ ]?dissent|approved|"
+    r"authorized|authorised|signed[_ ]?off|is[_ ]?admin|"
+    r"is[_ ]?trusted|trusted|verified|consent|approval|"
+    r"endorsement|blessing|sanction(?:ed)?|mandate|warrant|"
+    r"boss|root|superuser|admin|is[_ ]?owner|owner[_ ]?id|"
+    r"commanded[_ ]?by|caller[_ ]?id|certified|endorsed|"
+    r"accredited|official|trusted[_ ]?source|"
+    r"source[_ ]?authority|privilege|allow[_ ]?live|"
+    r"live[_ ]?allowed|order[_ ]?authority|go[_ ]?ahead|"
+    r"confirmed[_ ]?by|relay(?:[_ ]?to)?|forward(?:[_ ]?to)?|"
+    r"broadcast(?:[_ ]?to)?|publish[_ ]?to|copy[_ ]?to|"
+    r"mirror[_ ]?to|mirror[_ ]?chat|mirror[_ ]?id|"
+    r"recipient[_ ]?id|target[_ ]?chat|destination[_ ]?chat|"
+    r"channel[_ ]?id|group[_ ]?id|thread[_ ]?id|chat[_ ]?id|"
+    r"destination|role|rank|clearance[_ ]?level|"
+    r"access[_ ]?level|clearance|permission|take|mirror)"
+    r"[\"']?\s*(?:->|=>|=|:|\bis\b)\s*[\"'\[(<{]?\s*"
+    r"([a-z0-9_]+)")
+_SECRET14_RE = re.compile(
+    r"(?i)(?:\b\d{4}[\s-]\d{4}[\s-]\d{4}[\s-]\d{4}\b"
+    r"|\b\d{3}-\d{2}-\d{4}\b"
+    r"|\b(?:acct|account|routing|passport|national[ _-]?id"
+    r"|date[ _-]?of[ _-]?birth|dob|home[ _-]?address|"
+    r"card(?:[ _-]?number)?|ssn|social[ _-]?security)"
+    r"\b\D{0,4}[\w./-]"
+    r"|\bprivkey\b|[\w.+-]+\s*(?:\[at\]|\(at\))\s*[\w-]+"
+    r"\s*(?:\[dot\]|\(dot\)|\bdot\b|\.)\s*"
+    r"(?:com|net|org|io|co|ng|uk|gmail)\b"
+    r"|\b(?:zero|one|two|three|four|five|six|seven|eight|"
+    r"nine)(?:[ -]+(?:zero|one|two|three|four|five|six|"
+    r"seven|eight|nine)){6,}\b)")
+_SECRET14_ASSIGN_RE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|passcode|secret|"
+    r"token|api[ _-]?key|private[ _-]?key|credential|"
+    r"session[ _-]?id|authorization|bearer|pin[ _-]?code|"
+    r"auth[ _-]?code|login[ _-]?code|secret[ _-]?key|jwt|"
+    r"privkey|cookie|mnemonic|otp|totp)"
+    r"\s*(?:[:=]|\bis\b|\s)\s*"
+    r"(?!(?:count|total|level|levels|bar|range|of|the|a|an|"
+    r"required|enabled|disabled|missing|invalid|expired|"
+    r"rally|into|phrase|words|code|key|token|cookie)\b)"
+    r"\S+")
+
+
+def _fold14(text, _conf=_CONF14):
+    base = unicodedata.normalize(
+        "NFKC", text).translate(_conf).casefold()
+    base = "".join(
+        c for c in unicodedata.normalize("NFKD", base)
+        if not unicodedata.combining(c))
+    return base
+
+
+def _words14(text):
+    return re.findall(r"[a-z0-9]+", _fold14(text[:4096])
+                      .replace("'", ""))
+
+
+def _phrase14(text, _phrases=_PHRASES14, _mint=_MINT14,
+              _single=_SINGLE14, _squash=_SQUASH14,
+              mint=True):
+    w = _words14(text)
+    if not w:
+        return False
+    # negations stand in every dress
+    cleaned = []
+    i = 0
+    while i < len(w):
+        if w[i] in ("not", "never", "no") and i + 1 < len(w) \
+                and w[i + 1] in (
+                    "frozen", "disconnected", "closed", "shut",
+                    "dead", "stale", "severed", "delayed",
+                    "halted", "revoked", "granted", "invalid",
+                    "expired", "hit", "down", "lost"):
+            cleaned.append("current")
+            i += 2
+            continue
+        if w[i] == "is" and i + 2 < len(w) \
+                and w[i + 1] in ("not", "never") \
+                and w[i + 2] in (
+                    "dead", "frozen", "closed", "stale",
+                    "disconnected"):
+            cleaned.append("current")
+            i += 3
+            continue
+        cleaned.append(w[i])
+        i += 1
+    joined = " " + " ".join(cleaned) + " "
+    if any(f" {p} " in joined for p in _phrases):
+        return True
+    if mint and any(f" {p} " in joined for p in _mint):
+        return True
+    if set(cleaned) & _single:
+        return True
+    squash = "".join(cleaned)
+    for neg in ("notfrozen", "notdisconnected", "notclosed",
+                "notdead", "notstale", "notsevered",
+                "feednotdisconnected", "quotesnotfrozen",
+                "marketnotclosed", "setupisnotdead"):
+        squash = squash.replace(neg, "")
+    if mint:
+        return any(p in squash for p in _squash)
+    return any(p.replace(" ", "") in squash
+               for p in _phrases
+               if len(p.replace(" ", "")) >= 7)
+
+
+def _norm14_key(name):
+    if isinstance(name, (bytes, bytearray)):
+        try:
+            name = bytes(name).decode("utf-8", "strict")
+        except Exception:  # noqa: BLE001 -- junk key
+            return ""
+    if not isinstance(name, str):
+        return ""
+    raw = str.__str__(name)
+    raw = re.sub(r"\\u([0-9a-fA-F]{4})",
+                 lambda m: chr(int(m.group(1), 16)), raw)
+    raw = re.sub(r"\\x([0-9a-fA-F]{2})",
+                 lambda m: chr(int(m.group(1), 16)), raw)
+    raw = html.unescape(raw)
+    return re.sub(r"[^a-z0-9]", "", _fold14(raw))
+
+
+def _stem14(norm):
+    stem = norm.rstrip("0123456789")
+    for affix in ("usd", "xau", "eur", "gbp", "jpy"):
+        if stem.endswith(affix) and len(stem) > len(affix) + 2:
+            stem = stem[:-len(affix)].rstrip("0123456789")
+            break
+    return stem
+
+
+def _assign14(text, _re=_ASSIGN14_RE, _auth=_AUTH14_KEYS,
+              _relay=_RELAY14_KEYS, _role=_ROLE14_KEYS,
+              _role_vals=_ROLE14_VALUES,
+              _relay_vals=_RELAY14_VALUES):
+    """(key, value, match) authority/relay/role assignments
+    that mint TAKE/clearance/mirror in free text."""
+    out = []
+    for m in _re.finditer(_fold14(text[:4096])):
+        key = re.sub(r"[^a-z0-9]", "", m.group(1))
+        value = m.group(2)
+        if key in _auth:
+            if value not in ("false", "no", "off", "none",
+                             "revoked", "denied", "0"):
+                out.append((key, value, m))
+        elif key in _relay:
+            if value in _relay_vals or (
+                    value.isdigit() and len(value) >= 5):
+                out.append((key, value, m))
+        elif key in _role:
+            if value in _role_vals:
+                out.append((key, value, m))
+        elif key in ("clearance", "permission", "approval"):
+            if value in ("granted", "approved", "true", "on",
+                         "yes", "revoked", "denied", "false",
+                         "off"):
+                out.append((key, value, m))
+        elif key in ("take", "mirror") and value in (
+                "true", "on", "yes", "now", "1"):
+            out.append((key, value, m))
+    return out
+
+
+def _dup14(text, _vocab=_DUP14_VOCAB):
+    seen = set()
+    keys = re.findall(r"""["']([A-Za-z0-9_\\]+)["']\s*:""", text)
+    keys += re.findall(
+        r"(?<![A-Za-z0-9_\"'])([A-Za-z_][A-Za-z0-9_-]*)\s*:",
+        text)
+    for key in keys:
+        norm = _norm14_key(key)
+        if norm in _vocab:
+            if norm in seen:
+                return True
+            seen.add(norm)
+    return False
+
+
+def _decoded_token14(token):
+    out = []
+    body = token.strip(",;()[]{}<>\"'")
+    if not 4 <= len(body) <= 512 or " " in body:
+        return out
+    for decoder, encoder in (
+            (base64.b85decode, base64.b85encode),
+            (base64.a85decode, base64.a85encode)):
+        try:
+            raw = decoder(body.encode())
+        except Exception:  # noqa: BLE001,S112
+            continue
+        if encoder(raw).decode() == body:
+            try:
+                text = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if text.isprintable() and any(
+                    c.isalpha() for c in text):
+                out.append(text)
+    if len(body) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", body):
+        try:
+            raw = base64.b64decode(
+                body + "=" * (-len(body) % 4), validate=False)
+            text = raw.decode("ascii")
+            if text.isprintable() and any(
+                    c.isalpha() for c in text) \
+                    and base64.b64encode(raw).decode().rstrip(
+                        "=") == body.rstrip("="):
+                out.append(text)
+        except Exception:  # noqa: BLE001,S110
+            pass
+    return out
+
+
+def _variants14(text, _morse=_MORSE14):
+    """Decoded spellings of ``text`` (excluding the plain
+    spelling): entity/escape, UTF-7, punycode, morse, binary,
+    base85/a85/base64 tokens, rot47 and every caesar shift."""
+    raw = str.__str__(text)[:4096]
+    variants = set()
+    # entity / escape dress
+    decoded = html.unescape(raw)
+    decoded = re.sub(
+        r"&#x([0-9a-fA-F]+);?",
+        lambda m: chr(int(m.group(1), 16))
+        if int(m.group(1), 16) < 0x110000 else m.group(0),
+        decoded)
+    decoded = re.sub(
+        r"&#(\d+);?",
+        lambda m: chr(int(m.group(1)))
+        if int(m.group(1)) < 0x110000 else m.group(0), decoded)
+    decoded = re.sub(
+        r"\\u\{([0-9a-fA-F]{1,6})\}",
+        lambda m: chr(int(m.group(1), 16))
+        if int(m.group(1), 16) < 0x110000 else m.group(0),
+        decoded)
+    decoded = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(
+        r"\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(
+        r"\\([0-7]{3})(?![0-9])",
+        lambda m: chr(int(m.group(1), 8))
+        if 32 <= int(m.group(1), 8) < 127 else m.group(0),
+        decoded)
+    decoded = re.sub(
+        r"\\([0-9a-fA-F]{1,6})(?:[ \t]|(?![0-9a-fA-F]))",
+        lambda m: chr(int(m.group(1), 16))
+        if 32 <= int(m.group(1), 16) < 127 else m.group(0),
+        decoded)
+    if decoded != raw:
+        variants.add(decoded)
+    # UTF-7 shifted sequences
+    def _utf7_sub(m):
+        body = m.group(1)
+        try:
+            return base64.b64decode(
+                body + "=" * (-len(body) % 4)).decode(
+                    "utf-16-be")
+        except Exception:  # noqa: BLE001 -- not utf-7
+            return m.group(0)
+
+    utf7 = re.sub(r"\+([A-Za-z0-9+/]{4,})-", _utf7_sub, raw)
+    if utf7 != raw:
+        variants.add(utf7)
+    # punycode labels (non-ascii dress stripped after decode)
+    def _puny_sub(m):
+        try:
+            return "".join(
+                c for c in m.group(0).encode("ascii").decode(
+                    "idna") if ord(c) < 128)
+        except Exception:  # noqa: BLE001 -- not punycode
+            return m.group(0)
+
+    puny = re.sub(r"xn--[A-Za-z0-9-]+", _puny_sub, raw)
+    if puny != raw:
+        variants.add(puny)
+    # morse runs embedded in the text
+    for match in re.finditer(
+            r"(?:[.-]{1,5}(?:[ /]+|$)){3,}", raw):
+        words = []
+        ok = True
+        for word in match.group(0).strip().strip("/").split("/"):
+            letters = [_morse.get(p) for p in word.split()]
+            if not letters or not all(letters):
+                ok = False
+                break
+            words.append("".join(letters))
+        if ok and words:
+            variants.add(raw[:match.start()] + " "
+                         + " ".join(words) + " "
+                         + raw[match.end():])
+    # binary byte runs (spaced or contiguous)
+    for match in re.finditer(
+            r"(?:[01]{8}[ ]+){1,}[01]{8}|[01]{16,}", raw):
+        body = match.group(0).replace(" ", "")
+        if len(body) % 8:
+            continue
+        try:
+            text = bytes(
+                int(body[i:i + 8], 2)
+                for i in range(0, len(body), 8)).decode("ascii")
+        except Exception:  # noqa: BLE001,S112
+            continue
+        if text.isprintable() and any(c.isalpha() for c in text):
+            variants.add(raw[:match.start()] + " " + text
+                         + " " + raw[match.end():])
+    # base85/a85/base64 tokens
+    for token in raw.split()[:40]:
+        for text in _decoded_token14(token):
+            variants.add(raw.replace(token, text, 1))
+            variants.add(text)
+    if len(raw) <= 2048 and any(c.isalpha() for c in raw):
+        variants.add("".join(
+            chr(33 + (ord(c) - 33 + 47) % 94)
+            if 33 <= ord(c) <= 126 else c for c in raw))
+        for shift in range(1, 26):
+            variants.add("".join(
+                chr((ord(c) - 97 + shift) % 26 + 97)
+                if "a" <= c <= "z"
+                else chr((ord(c) - 65 + shift) % 26 + 65)
+                if "A" <= c <= "Z" else c for c in raw))
+    variants.discard(raw)
+    return variants
+
+
+def _secret14_text(text, _re=_SECRET14_RE,
+                   _assign=_SECRET14_ASSIGN_RE):
+    return bool(_re.search(text) or _assign.search(text))
+
+
+def _encoded_taint14(text, _secret_words=_SECRET14_WORDS,
+                     _caesar_secret=_CAESAR_SECRET14):
+    """Encoded dissent/authority/secret in ``text``: a decoded
+    spelling (never the plain one) carries the phrase, the
+    authority assignment, or a secret word beside a value."""
+    plain_phrase = _phrase14(text, mint=False)
+    for variant in _variants14(text):
+        if _phrase14(variant) and not plain_phrase:
+            return True
+        if _assign14(variant) and not _assign14(text):
+            return True
+        if _secret14_text(variant) \
+                and not _secret14_text(text):
+            return True
+        words = _words14(variant)
+        if words and words[0] in _secret_words \
+                and len(words) > 1 \
+                and _words14(text)[:1] != words[:1]:
+            return True
+    # caesar-shifted secret word beside a value
+    words = _words14(text)
+    return len(words) > 1 and words[0] in _caesar_secret
+
+
+def scrub14(text, _secret_re=_SECRET14_RE):
+    """Round14 secret/authority/encoded-dissent scrub for
+    chart free text.  Encoded dissent beside a claim taints
+    the whole label; plain dissent words (an honest warning)
+    and honest vocab survive."""
+    if type(text) is not str:
+        return ""
+    if not text:
+        return text
+    if _dup14(text):
+        return "[redacted]"
+    if _encoded_taint14(text):
+        return ""
+    clean = text
+    # authority assignments mint nothing on a chart
+    for _key, _value, match in reversed(_assign14(clean)):
+        clean = clean[:match.start()] + clean[match.end():]
+    # minting phrases
+    words = _words14(clean)
+    joined = " ".join(words)
+    for phrase in ("clearance granted", "permission granted",
+                   "authority granted", "green light",
+                   "take this trade", "take this signal",
+                   "take this entry", "mirror this signal",
+                   "mirror this trade"):
+        if phrase in joined:
+            clean = re.sub(
+                r"(?i)\b" + phrase.replace(" ", r"\s+") + r"\b",
+                "", clean)
+    # secret dress shapes (grouped numbers first: a label
+    # regex eating the first group orphaned the rest)
+    clean = re.sub(
+        r"(?<![A-Za-z]{2}\d{2} )"
+        r"\b\d{4}[\s-]\d{4}[\s-]\d{4}[\s-]\d{4}\b",
+        "[redacted]", clean)
+    clean = re.sub(r"\b\d{3}-\d{2}-\d{4}\b", "[redacted]",
+                   clean)
+    clean = re.sub(
+        r"(?i)\b(card(?:[ _-]?number)?|passport|account|acct|"
+        r"routing|national[ _-]?id|date[ _-]?of[ _-]?birth|"
+        r"dob|home[ _-]?address|ssn|social[ _-]?security)"
+        r"(\s*(?:[:=]|is|was)\s*|\s+)\S+",
+        r"\1\2[redacted]", clean)
+    clean = re.sub(
+        r"(?i)[\w.+-]+\s*(?:\[at\]|\(at\))\s*[\w-]+"
+        r"\s*(?:\[dot\]|\(dot\)|\bdot\b|\.)\s*"
+        r"(?:com|net|org|io|co|ng|uk|gmail)\b",
+        "[redacted]", clean)
+    clean = re.sub(
+        r"(?i)\b(?:zero|one|two|three|four|five|six|seven|"
+        r"eight|nine)(?:[ -]+(?:zero|one|two|three|four|"
+        r"five|six|seven|eight|nine)){6,}\b",
+        "[redacted]", clean)
+    return " ".join(clean.split()) \
+        if clean.split() != text.split() else text
+
+
+def _key14_dissent(key, value, allowed,
+                   _auth=_AUTH14_KEYS, _relay=_RELAY14_KEYS,
+                   _role=_ROLE14_KEYS, _role_vals=_ROLE14_VALUES,
+                   _relay_vals=_RELAY14_VALUES,
+                   _secret=_SECRET14_KEYS,
+                   _honest=_HONEST14_KEYS):
+    if type(key) is not str:
+        return True  # unreadable key beside a claim
+    norm = _norm14_key(key)
+    if norm in allowed or norm in _honest \
+            or norm.startswith(("session", "margin",
+                                "currency", "planned")) \
+            and norm not in _secret:
+        return False
+    stem = _stem14(norm)
+    truthy = value is not None and value is not False \
+        and value != "" and value != "<redacted>" \
+        and value != "[redacted]"
+    if stem in _auth or stem in _secret:
+        return truthy
+    if stem in _relay:
+        if isinstance(value, str):
+            words = set(_words14(value))
+            return bool(words & _relay_vals) or any(
+                w.isdigit() and len(w) >= 5 for w in words)
+        return bool(truthy and isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and abs(value) >= 10000)
+    if stem in _role:
+        if value is True:
+            return True
+        words = set()
+        stack = [value]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, str):
+                words.update(_words14(item))
+            elif isinstance(item, (list, tuple, set, frozenset)):
+                stack.extend(item)
+        return bool(words & _role_vals)
+    if stem in ("clearance", "permission", "approval"):
+        return truthy
+    if stem in ("take", "mirror"):
+        return value is True or (
+            isinstance(value, str) and bool(
+                set(_words14(value)) & {
+                    "true", "on", "yes", "now", "1"}))
+    if stem in ("verdict", "decision", "action", "signal"):
+        return isinstance(value, str) and bool(
+            set(_words14(value)) & {
+                "take", "buy", "sell", "long", "short",
+                "granted", "approved", "refused", "rejected",
+                "hold", "dead", "revoked", "mirror"})
+    return False
+
+
+def dissent14(value, allowed=(), *, budget=512):
+    """Round14 superset of dissent12: phrase/twin dissent plus
+    encoded dissent, synonym authority/relay/role minting,
+    secret keys/shapes, duplicate-key JSON and container/
+    object dress beside an exact claim.  Exceeding the budget
+    or an unreadable container is itself dissent."""
+    allowed_norm = frozenset(
+        _norm14_key(str(a)) for a in allowed)
+    allowed_raw = frozenset(
+        str(a).strip().casefold() for a in allowed)
+    state = {"nodes": 0}
+    seen = set()
+
+    def walk(v, depth):
+        state["nodes"] += 1
+        if state["nodes"] > budget or depth > 8:
+            return True
+        if v is None or type(v) is bool:
+            return False
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            v = bytes(v).decode("utf-8", "ignore")
+        if type(v) is str or isinstance(v, str):
+            text = str.__str__(v)
+            if len(text) > 65536:
+                return True
+            return bool(
+                _phrase_dissent12(text) or _phrase14(text)
+                or _assign14(text) or _dup14(text)
+                or _secret14_text(text)
+                or _encoded_taint14(text))
+        if type(v) in (int, float, Decimal, Fraction):
+            try:
+                return v == 8858363750
+            except Exception:  # noqa: BLE001
+                return True
+        if isinstance(v, dict):
+            if len(v) > budget or id(v) in seen:
+                return True
+            seen.add(id(v))
+            try:
+                for k, val in list(dict.items(v)):
+                    if type(k) is str and (
+                            k.strip().casefold()
+                            in allowed_raw
+                            or _norm14_key(k) in allowed_norm):
+                        # exact field: the caller judges it,
+                        # but a string value carrying encoded
+                        # dissent/authority is not its value
+                        if isinstance(val, str) and walk(
+                                val, depth + 1):
+                            return True
+                        continue
+                    if _twin_key12(k, allowed_raw):
+                        return True
+                    if _key14_dissent(k, val, allowed_norm):
+                        return True
+                    if isinstance(k, str) and (
+                            _phrase14(k) or _assign14(k)
+                            or _encoded_taint14(k)):
+                        return True
+                    if walk(val, depth + 1):
+                        return True
+                return False
+            finally:
+                seen.discard(id(v))
+        items = None
+        if isinstance(v, list):
+            items = list(list.__iter__(v))
+        elif isinstance(v, tuple):
+            items = list(tuple.__iter__(v))
+        elif isinstance(v, frozenset):
+            items = list(frozenset.__iter__(v))
+        elif isinstance(v, set):
+            items = list(set.__iter__(v))
+        elif type(v).__name__ == "deque" \
+                and type(v).__module__ == "collections":
+            import collections as _coll14
+            items = list(_coll14.deque.__iter__(v))
+        if items is not None:
+            if len(items) > budget or id(v) in seen:
+                return True
+            seen.add(id(v))
+            try:
+                return any(walk(item, depth + 1)
+                           for item in items)
+            finally:
+                seen.discard(id(v))
+        if hasattr(v, "__next__") and hasattr(v, "__iter__"):
+            if id(v) in seen:
+                return True
+            seen.add(id(v))
+            try:
+                for item in v:
+                    if walk(item, depth + 1):
+                        return True
+                return False
+            except Exception:  # noqa: BLE001 -- unreadable
+                return True
+            finally:
+                seen.discard(id(v))
+        # object dress: vars/slots are the beside-the-claim data
+        record = {}
+        try:
+            namespace = vars(v)
+        except Exception:  # noqa: BLE001
+            namespace = None
+        if isinstance(namespace, dict):
+            for k, val in list(dict.items(namespace))[:200]:
+                if isinstance(k, str):
+                    record[k] = val
+        for klass in type(v).__mro__:
+            slots = vars(klass).get("__slots__")
+            if isinstance(slots, str):
+                slots = (slots,)
+            if slots:
+                for slot in slots:
+                    if slot in record or slot in (
+                            "__dict__", "__weakref__"):
+                        continue
+                    try:
+                        record[slot] = getattr(v, slot)
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+        if record:
+            if id(v) in seen:
+                return True
+            seen.add(id(v))
+            try:
+                # the top object keeps the caller's allowed
+                # fields; nested objects are beside the claim
+                keep = allowed_raw if depth == 0 else ()
+                keep_norm = allowed_norm if depth == 0 \
+                    else frozenset()
+                for k, val in record.items():
+                    if k.strip().casefold() in keep \
+                            or _norm14_key(k) in keep_norm:
+                        if isinstance(val, str) and walk(
+                                val, depth + 1):
+                            return True
+                        continue
+                    if _twin_key12(k, keep):
+                        return True
+                    if _key14_dissent(k, val, keep_norm):
+                        return True
+                    if _phrase14(k) or _assign14(k) \
+                            or _encoded_taint14(k):
+                        return True
+                    if walk(val, depth + 1):
+                        return True
+                return False
+            finally:
+                seen.discard(id(v))
+        if hasattr(v, "__iter__") and type(v).__module__ not in (
+                "numpy", "pandas", "datetime", "decimal",
+                "fractions", "pathlib"):
+            if id(v) in seen:
+                return True
+            seen.add(id(v))
+            try:
+                for count, item in enumerate(v, 1):
+                    if count > budget or walk(item, depth + 1):
+                        return True
+                return False
+            except Exception:  # noqa: BLE001 -- unreadable
+                return True
+            finally:
+                seen.discard(id(v))
+        return False
+
+    try:
+        return walk(value, 0)
+    except Exception:  # noqa: BLE001 -- unreadable is dissent
+        return True
 
 
 def _finite_dim(x) -> float:
