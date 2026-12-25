@@ -50,7 +50,9 @@ def zigzag_frame(n=60, base=4200.0, trend=1.5, amp=8.0, period=11,
     """A rising (trend>0) or falling (trend<0) zigzag: confirmed
     swings every ~period/2 bars, higher highs + higher lows
     when the trend runs up."""
-    idx = pd.date_range(start, periods=n, freq=freq)
+    # Live stack frames are UTC-aware (feed tz_localize);
+    # reader14c refuses naive-vs-aware clock guessing.
+    idx = pd.date_range(start, periods=n, freq=freq, tz="UTC")
     t = np.arange(n, dtype=float)
     mid = base + trend * t + amp * np.sin(2 * np.pi * t / period)
     close = mid.copy()

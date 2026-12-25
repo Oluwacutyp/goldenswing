@@ -46,6 +46,7 @@ import math
 import sys
 
 from .chart_read import READER_TFS
+from .chart_read import _clean_text as _scrub_text
 
 _BIAS_WORD = {1: "long", -1: "short", 0: "flat"}
 _STATE_WORD = {
@@ -72,13 +73,33 @@ def _stored_str(value):
 
 
 def _clean_text(value, cap=200) -> str:
-    """Single-line printable text: no forged surface lines."""
+    """Surface free text, secret/claim-scrubbed (reader14c):
+    confusable/invisible/encoded credential dress in a reason
+    or as-of stamp never renders; honest fields survive."""
     stored = _stored_str(value)
     if stored is None:
         return ""
-    # Bounded slice first: never join a 100MB "detail" whole.
-    return "".join(c if 32 <= ord(c) < 127 else " "
-                   for c in stored[:cap * 8])[:cap].strip()
+    return _scrub_text(stored, cap).strip()
+
+
+# Callback TOCTOU (reader14c): a read getter rebinding the
+# surface vocabulary mid-model cannot mint a TAKE row or a
+# secret entry line; import-time words are restored after
+# every freeze and before rendering.
+_GUARDED = (
+    ("_BIAS_WORD", tuple(_BIAS_WORD.items())),
+    ("_STATE_WORD", tuple(_STATE_WORD.items())),
+    ("_DECISION_WORD", tuple(_DECISION_WORD.items())),
+    ("READER_TFS", tuple(READER_TFS)),
+)
+
+
+def _restore_guarded(_guarded=_GUARDED) -> None:
+    for _name, _value in _guarded:
+        _want = dict(_value) if _name != "READER_TFS" \
+            else tuple(_value)
+        if globals().get(_name) != _want:
+            globals()[_name] = _want
 
 
 def _numpy_scalar(value):
@@ -163,6 +184,13 @@ def _freeze_reads(reads, fields) -> dict:
                 continue
             out[tf] = {name: _read_field(read, name)
                        for name in fields}
+        if "phase" in fields and "bias" in fields:
+            _phase = _stored_str(out[tf].get("phase"))
+            _bias = _direction(out[tf].get("bias"))
+            if (_phase == "range" and _bias) or (
+                    _phase == "trend" and not _bias):
+                out[tf] = None
+    _restore_guarded()
     return out
 
 
@@ -260,7 +288,8 @@ def reader_surface_model(reader_data, *, direction: int = 0,
                 "as_of": _clean_text(as_of, 64)}
     reads = _freeze_reads(reader_data.get("chart_reads"), (
         "bias", "phase", "poc", "ote_band", "bars_count",
-        "displacement", "acceptance"))
+        "displacement", "displacement_direction",
+        "acceptance", "acceptance_direction"))
     has_reads = any(read is not None for read in reads.values())
     agreement = _dict_or_empty(reader_data.get("tf_agreement"))
     confluence = _dict_or_empty(reader_data.get("confluence"))
@@ -375,6 +404,14 @@ def reader_surface_model(reader_data, *, direction: int = 0,
         acc = _stored_str(read.get("acceptance")) or "absent"
         if acc not in ("absent", "accepted", "forming", "rejected"):
             acc = "absent"
+        # Reaction dissent (reader14c): acceptance in the
+        # opposite direction to displacement is no reaction.
+        if disp in ("weak", "strong") and acc != "absent" \
+                and _direction(read.get(
+                    "acceptance_direction")) not in (
+                        0, _direction(read.get(
+                            "displacement_direction"))):
+            acc = "absent"
         reaction = ""
         if disp != "absent" or acc != "absent":
             reaction = f"displacement {disp}, acceptance {acc}"
@@ -382,7 +419,8 @@ def reader_surface_model(reader_data, *, direction: int = 0,
         ote_band = None
         if len(ote) == 2:
             lo, hi = _price(ote[0]), _price(ote[1])
-            if lo is not None and hi is not None and lo <= hi:
+            if lo is not None and hi is not None \
+                    and lo <= hi <= lo * 1.25:
                 ote_band = [lo, hi]
         bars = _exact_int(read.get("bars_count"))
         rows.append({
@@ -425,12 +463,26 @@ def reader_surface_model(reader_data, *, direction: int = 0,
                  f"({zone_tf if zone_tf in READER_TFS else '?'})")
     else:
         where = "no zone measured"
+    if z_top is not None and z_bottom is not None \
+            and z_bottom <= z_top <= z_bottom * 1.25:
+        _mid = (z_top + z_bottom) / 2
+        for _row in rows:
+            if _row["poc"] is not None and not (
+                    _mid / 2 <= _row["poc"] <= _mid * 2):
+                _row["poc"] = None
+            if _row["ote_band"] is not None and not all(
+                    _mid / 2 <= v <= _mid * 2
+                    for v in _row["ote_band"]):
+                _row["ote_band"] = None
     votes = _direction(confluence.get("direction"))
     confluence_line = (
         f"Confluence ({where}): "
         + ("; ".join(pieces) if pieces else "no pieces met")
         + f" ({len(pieces)} piece(s)"
+        # Forged vote (reader14c): a stored direction beside
+        # fewer than two real pieces is not enough to vote.
         + (", enough to vote" if votes and votes == ref
+           and len(pieces) >= 2
            else ", not enough to vote") + ").")
     decision = _stored_str(entry_source.get("decision")) or ""
     entry_line = ""
@@ -453,6 +505,11 @@ def reader_surface_model(reader_data, *, direction: int = 0,
             holds = zone_ok and thesis_ok
         if holds and (zone_ok is False or thesis_ok is False):
             holds = False
+        if holds and not (zone_ok is True
+                          and thesis_ok is True):
+            # Forged authority (reader14c): holds without both
+            # legs measured is unmeasured, never "still holds".
+            holds = None
         bits = []
         if holds is not None:
             bits.append("idea still holds" if holds
@@ -463,9 +520,24 @@ def reader_surface_model(reader_data, *, direction: int = 0,
             bits.append("thesis intact" if thesis_ok
                         else "thesis broken")
         stop_at = _price(validity.get("stop_belongs_at"))
+        moved = _price(validity.get("entry_moved_to"))
+        # Foreign-scale stop/entry (reader14c): bound to the
+        # zone scale, and to each other when no zone anchors.
+        _anchor = (z_top + z_bottom) / 2 if (
+            z_top is not None and z_bottom is not None
+            and z_bottom <= z_top <= z_bottom * 1.25) else None
+        if _anchor is not None:
+            if stop_at is not None and not (
+                    _anchor / 2 <= stop_at <= _anchor * 2):
+                stop_at = None
+            if moved is not None and not (
+                    _anchor / 2 <= moved <= _anchor * 2):
+                moved = None
+        elif stop_at is not None and moved is not None \
+                and not (moved / 2 <= stop_at <= moved * 2):
+            stop_at = moved = None
         if stop_at is not None:
             bits.append(f"stop belongs at {stop_at:,.1f}")
-        moved = _price(validity.get("entry_moved_to"))
         if moved is not None:
             bits.append(f"entry moved to {moved:,.1f}")
         left = _exact_int(validity.get("reentry_left"))
@@ -489,6 +561,7 @@ def render_reader_text(model: dict, *, compact: bool = False) -> str:
     Full adds the per-TF table (the MTF bias-table shape).
     """
     model = _snapshot(model)
+    _restore_guarded()
     if model.get("available") is not True:
         # A forged "false" string is absent, and its verdict
         # line is not echoed as if the reader had spoken.
@@ -544,13 +617,14 @@ def measure_reader_on_frames(frames, *, direction: int = 0,
     direction = _direction(direction)
     level, stop = _price(level), _price(stop)
     birth_tf = _stored_str(birth_tf)
-    if birth_tf not in READER_TFS:
-        birth_tf = "H1"
+    # A respelled/confusable birth TF is unknown, never
+    # guessed as H1 (reader14c); TFReader names it and waits.
+    birth_known = birth_tf in READER_TFS
     playbook = _clean_text(playbook, 128) or "reader_surface"
     reader = TFReader(frames)
     reads = reader.read_all(direction=direction, level=level,
                             stop=stop)
-    if zone is None and direction:
+    if zone is None and direction and birth_known:
         try:
             from .zones import fib_flip_zone_dict
             zone = fib_flip_zone_dict(
@@ -585,16 +659,28 @@ def _load_export_frames(export_dir) -> dict:
     frames = {}
     for tf in READER_TFS:
         try:
-            path = next(
-                Path(export_dir).glob(f"mt5-{tf}-*.csv"), None)
-            if path is None:
+            paths = sorted(
+                Path(export_dir).glob(f"mt5-{tf}-*.csv"))
+            if len(paths) != 1:
+                # Duplicate exports for one TF are ambiguous
+                # (reader14c): that TF is missing, never an
+                # arbitrary glob winner at a foreign scale.
                 continue
             # Bounded read; one corrupt export is that TF
             # missing (named), never a CLI crash.  The reader
             # itself rejects >1M bars as absent.
-            frames[tf] = pd.read_csv(
-                path, parse_dates=["time"], index_col="time",
-                nrows=1_000_001)
+            frame = pd.read_csv(
+                paths[0], parse_dates=["time"],
+                index_col="time", nrows=1_000_001)
+            cols = [str(c) for c in frame.columns]
+            if len(cols) != len(set(cols)) or any(
+                    c.rsplit(".", 1)[0] in (
+                        "open", "high", "low", "close",
+                        "volume", "tick_volume", "time")
+                    and c.rsplit(".", 1)[-1].isdigit()
+                    for c in cols if "." in c):
+                continue  # duplicate/mangled OHLC column
+            frames[tf] = frame
         except Exception:  # noqa: BLE001, S112 — corrupt export
             continue
     return frames
@@ -628,7 +714,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     frames = _load_export_frames(args.export)
     if not frames:
-        print(f"no mt5-<TF>-*.csv frames in {args.export}")
+        print("no mt5-<TF>-*.csv frames in "
+              + _clean_text(args.export, 200))
         return 1
     data = measure_reader_on_frames(
         frames, direction=args.direction, level=args.level,

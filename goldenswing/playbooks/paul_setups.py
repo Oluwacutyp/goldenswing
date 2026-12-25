@@ -35,7 +35,7 @@ import numpy as np
 import pandas as pd
 
 from ..live.atr import atr_series
-from .hierarchy import _frame_sound, _HierarchyBase
+from .hierarchy import _F, _frame_sound, _HierarchyBase
 from .owner_method import swings
 from .signal_sanity import (
     bar_index,
@@ -53,7 +53,10 @@ def _sound(f, want_tf=None) -> bool:
     actually the labelled TF (a mislabelled HTF level frame
     is lookahead; forged arrays disagreeing with the df
     minted levels from bars never contained, round8)."""
-    if not _frame_sound(f, want_tf):
+    # Exact frame type (reader14c): a subclass property could
+    # answer honest arrays to the sound check and forged
+    # arrays to the collector (callback TOCTOU).
+    if type(f) is not _F or not _frame_sound(f, want_tf):
         return False
     return len(f.c) > 60
 
@@ -87,10 +90,11 @@ def _setup_ok(end, d, stop, price) -> bool:
         if not math.isfinite(fv) or not 0 < fv <= 10 ** 7:
             return False
         vals.append(fv)
-    # Gold-scale, bounded stop distance (round10): a
-    # foreign-scale price or a stop at 1.0 under a 4000
-    # entry fabricated the setup geometry.
-    return bool(vals[0] and vals[1] >= 100.0
+    # Gold-scale, bounded stop distance (round10/reader14c):
+    # a foreign-scale price (150 JPY/silver scale, 610000
+    # XAUJPY scale) or a stop at 1.0 under a 4000 entry
+    # fabricated the setup geometry on a gold desk.
+    return bool(vals[0] and 250.0 <= vals[1] <= 25000.0
                 and (vals[1] - vals[0]) * d >= vals[1] * 1e-5
                 and abs(vals[1] - vals[0]) <= vals[1] * 0.2)
 
@@ -142,6 +146,12 @@ def rbs_setups(m15):
 def _poc_series(m15):
     c = m15.c
     vol = None
+    if any(list(m15.df.columns).count(col) > 1
+           for col in ("tick_volume", "volume")):
+        # Duplicate volume columns (reader14c): ambiguous
+        # volume is absent POC, never the other column and
+        # never fabricated unit volume.
+        return np.full(len(c), np.nan)
     for col in ("tick_volume", "volume"):
         if list(m15.df.columns).count(col) != 1:
             continue

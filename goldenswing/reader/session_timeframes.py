@@ -957,6 +957,21 @@ def _secret_shaped(text: str) -> bool:
     text = _HONEST_FIELD_RE.sub(" ", text)
     if _SECRET_RE.search(text):
         return True
+    # Reader14b contact/credential shapes: email, grouped
+    # phone/card/IBAN, bot-token colon value, AWS secret
+    # access key and PEM header rode tags/context verbatim.
+    if _re.search(
+            r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+            r"|\+\d{1,3}(?:[\s().-]+\d{2,4}){2,}"
+            r"[\s().-]*\d{3,4}\b"
+            r"|\b(?:\d{4}[ -]){3}\d{4}\b"
+            r"|\b[A-Z]{2}\d{2}(?: \d{4}){3,7}"
+            r"(?: \d{1,3})?\b"
+            r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
+            r"|(?i:-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,})"
+            r"|(?i:\b(?:aws\s+)?secret\s+access\s+key\b)",
+            text):
+        return True
     # Separators do not launder a credential: a long token
     # stays secret-shaped with _/-/. joins (urlsafe/JWT dress).
     if any(sum(c.isalnum() for c in tok) >= 32
@@ -1039,6 +1054,81 @@ def _direction_phrase(text: str) -> bool:
     return False
 
 
+
+_CLAIM_WORDS = frozenset((
+    "take", "filled", "fill", "executed", "execution",
+    "valid", "invalid", "unfilled", "win", "won", "loss",
+    "lost", "verdict", "accepted", "placed", "submitted",
+    "ordered", "eligible", "qualified", "approved",
+    "counted", "profitable"))
+
+
+def _execution_claim(text: str) -> bool:
+    """Execution/verdict claim dress (reader14b): TAKE /
+    filled / win / valid=false / encoded or leet/
+    confusable twins riding a session tag, amd/playbook
+    label or live_context note minted a decision the
+    session mapping itself never makes.  Registry
+    identifiers (3+ underscore segments, no claim segment)
+    and honest session/structure tags stand."""
+    import re
+
+    readings = [text]
+    # Camel dress: filledFalse / orderWasNotFilled.
+    readings.append(re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])", " ", text))
+    # Encoded dress: base64/hex whole text or token.
+    import base64 as _b64
+    import binascii as _binascii
+
+    for tok in text.split():
+        compact = tok.strip(".,;:()[]{}\"'")
+        raw = None
+        if len(compact) >= 8 and len(compact) % 2 == 0 \
+                and re.fullmatch(r"[0-9a-fA-F]+", compact):
+            try:
+                raw = bytes.fromhex(compact)
+            except ValueError:
+                raw = None
+        if raw is None and len(compact) >= 8 \
+                and re.fullmatch(
+                    r"[A-Za-z0-9+/]+={0,2}", compact):
+            try:
+                raw = _b64.b64decode(
+                    compact + "=" * (-len(compact) % 4),
+                    validate=True)
+            except (_binascii.Error, ValueError):
+                raw = None
+        if raw is not None:
+            try:
+                decoded = raw.decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                continue
+            if decoded.isprintable():
+                readings.append(decoded)
+    for reading in readings:
+        # Honest compounds stand (reader14b): stop_loss
+        # carries "loss" as geometry, not a verdict.
+        reading = re.sub(
+            r"(?i)\b(?:stop_loss|pin_bar|token_count|"
+            r"fencing_token|sweep_index|planned_targets|"
+            r"session_\w+|margin_\w+|currency_\w+)\b",
+            " ", reading)
+        folded = _normalize_secret_text(reading).lower()
+        for table in (str.maketrans("013457", "oieast"),
+                      str.maketrans("013457", "oleast")):
+            words = [w for w in re.split(
+                r"[^a-z]+", folded.translate(table)) if w]
+            if set(words) & _CLAIM_WORDS:
+                return True
+            # Spaced-letter dress: t a k e / f i l l e d.
+            if len(words) > 1 and all(
+                    len(w) == 1 for w in words) and \
+                    "".join(words) in _CLAIM_WORDS:
+                return True
+    return False
+
+
 def _clean_label(value, known=()):
     """Canonical amd/playbook label or None.  Known labels
     canonicalize across case/whitespace; an unknown label must
@@ -1083,6 +1173,10 @@ def _clean_label(value, known=()):
     # "bullish bias") is the same claim.
     if _direction_phrase(text):
         return None
+    # Execution/verdict claim is not a phase/playbook
+    # label either (reader14b: playbook="TAKE"/"filled").
+    if _execution_claim(text):
+        return None
     return text if _LABEL_RE.match(text) else None
 
 
@@ -1109,7 +1203,8 @@ def _clean_tags(tags):
             continue
         if 0 < len(text) <= 128 and all(
                 32 <= ord(c) < 127 for c in text) \
-                and not _secret_shaped(text):
+                and not _secret_shaped(text) \
+                and not _execution_claim(text):
             out.append(text)
     return tuple(out)
 
@@ -1170,6 +1265,9 @@ def _reserved_tag(text: str) -> bool:
             return True
     # Plain-phrase direction dissent at any length.
     if _direction_phrase(text):
+        return True
+    # Execution/verdict claim tags (reader14b).
+    if _execution_claim(text):
         return True
     words = [w for w in _re.split(r"[^a-z]+", leet) if w]
     return bool(words and words[0] == "take"
@@ -1388,6 +1486,14 @@ def _shadow_context_key(name: str) -> bool:
             "currencycode", "currencysymbol", "currencyrate"):
         return False
     if squashed in (
+            # Reader14b execution/verdict shadow claims.
+            "filled", "isfilled", "wasfilled", "executed",
+            "isexecuted", "valid", "isvalid", "validity",
+            "verdict", "accepted", "isaccepted", "placed",
+            "submitted", "ordered", "eligible", "qualified",
+            "approved", "take", "win", "iswin", "counted",
+            "orderstatus", "fillstatus", "execution",
+            "executionstatus",
             "session", "killzone", "direction", "side",
             "bias", "entryclock", "inkillzone", "bearer",
             "apikey", "token", "secret", "password",
@@ -1443,7 +1549,8 @@ def _scrub_context_value(value, depth, path_ids, budget):
     if isinstance(value, str):
         text = _stored_str(value)
         if text is None or len(text) > 4096 \
-                or _secret_shaped(text):
+                or _secret_shaped(text) \
+                or _execution_claim(text):
             return False, None
         return True, text
     if isinstance(value, bool):
@@ -1562,6 +1669,14 @@ def _scrub_context_value(value, depth, path_ids, budget):
         for val in items:
             if len(out) >= 64:
                 break
+            # Pair dress (reader14b): ("valid", False)
+            # in a context list is the shadow claim.
+            if isinstance(val, (list, tuple)) \
+                    and len(val) == 2 \
+                    and isinstance(val[0], str) \
+                    and _shadow_context_key(
+                        str.__str__(val[0])):
+                continue
             kept, cleaned = _scrub_context_value(
                 val, depth + 1, path_ids | {id(value)}, budget)
             if kept:

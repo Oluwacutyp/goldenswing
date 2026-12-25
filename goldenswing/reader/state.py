@@ -24,6 +24,7 @@ import math as _math
 import sys as _sys
 from dataclasses import dataclass, field
 from functools import lru_cache as _lru_cache
+from types import MappingProxyType as _MappingProxyType
 
 
 def _stored(obj, cls, name):
@@ -1211,10 +1212,15 @@ def _session_clock(value):
                 return "off", False
             now = ts.astimezone(timezone.utc)
         if (now.hour, now.minute, now.second,
-                now.microsecond) == (0, 0, 0, 0):
-            # Midnight UTC is the date-stamp placeholder
+                now.microsecond) == (0, 0, 0, 0) and \
+                (g("hour"), g("minute"), g("second"),
+                 g("microsecond")) == (0, 0, 0, 0):
+            # Midnight UTC wall is the date-stamp placeholder
             # shape snapshot helpers pin (session claim is
             # the only evidence); a real clock outranks it.
+            # Reader-14a: 19:00 EST / 09:00 Tokyo converting
+            # to midnight UTC is a real asia instant, never
+            # the placeholder.
             return None
 
         def latest(zone, wall):
@@ -1292,11 +1298,12 @@ _SESSION_HOURS = {
 _KZ_HOURS = (7, 8, 12, 13)
 # Frozen copy: a callback clearing the public vocab must
 # not crash or widen the coherence gate (reader13 merge).
-_SESSION_HOURS_FROZEN = {k: tuple(v) for k, v in
-                         _SESSION_HOURS.items()}
+_SESSION_HOURS_FROZEN = _MappingProxyType(
+    {k: tuple(v) for k, v in _SESSION_HOURS.items()})
 
 
-def _coherent_claims(state) -> bool:
+def _coherent_claims(state, _hours=_SESSION_HOURS_FROZEN,
+                     _kz=_KZ_HOURS) -> bool:
     """Derived-fact coherence for the exact-plain fast path:
     zone follows eq, vol follows percentile, eq follows a
     valid range/close, session/killzone are possible at the
@@ -1368,16 +1375,18 @@ def _coherent_claims(state) -> bool:
             return False
     else:
         return False
-    if hour == 0 and g("minute") == 0 and g("second") == 0 \
-            and g("microsecond") == 0 and tz is not None:
-        return True  # exact-midnight date-stamp placeholder
-    if hour in _SESSION_HOURS_FROZEN.get(state.session, ()) \
-            and (not state.killzone or hour in _KZ_HOURS):
+    if hour == 0 and g("hour") == 0 and g("minute") == 0 \
+            and g("second") == 0 and g("microsecond") == 0 \
+            and tz is not None:
+        # Exact-midnight UTC-wall date-stamp placeholder
+        # (reader-14a: a non-UTC wall converting to midnight
+        # UTC is a real clock and falls through).
+        return True
+    if hour in _hours.get(state.session, ()) \
+            and (not state.killzone or hour in _kz):
         return True
     # perf23a boundary hours: a claim EXACTLY equal to the
-    # timestamp's own DST clock is coherent — the slow
-    # path would re-derive the identical pair.  Forged
-    # boundary claims still fall through (values unchanged).
+    # timestamp's own DST clock is coherent.
     return type(state.session) is str \
         and type(state.killzone) is bool \
         and utc_fields is not None \

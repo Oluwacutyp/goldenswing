@@ -303,6 +303,7 @@ def _clean_fib(value) -> list:
     if not isinstance(value, (list, tuple)):
         return []
     by_frac = {}
+    poisoned = set()
     for item in _seq(value, 256):
         item = _seq(item, 2)
         if len(item) != 2:
@@ -310,7 +311,13 @@ def _clean_fib(value) -> list:
         frac = exact_number(item[0])
         price = _price(item[1])
         if frac is None or not 0.0 <= frac <= 1.2 \
-                or price is None or frac in by_frac:
+                or price is None or frac in poisoned:
+            continue
+        if frac in by_frac and by_frac[frac] != price:
+            # Conflicting duplicate frac rows (reader14c):
+            # neither twin is the level.
+            poisoned.add(frac)
+            del by_frac[frac]
             continue
         by_frac[frac] = price
     return [(f, by_frac[f]) for f in sorted(by_frac)][:32]
@@ -542,7 +549,14 @@ def _encoded_claim(tok: str,
                      "".join(chr(219 - ord(c))
                              if "a" <= c <= "z" else c
                              for c in _plain_tok.casefold())):
-        if _fold_variants(_variant) & _vocab:
+        # Split assignments (reader14c): rot13 "gbxra=<value>"
+        # decodes to "token=<value>" — the label is a part,
+        # never the whole compacted token.
+        _parts = [p for p in re.split(
+            r"[^A-Za-z0-9]+", _variant) if p]
+        if _fold_variants(_variant) & _vocab or any(
+                _fold_variants(part) & _vocab
+                for part in _parts):
             return True
     frontier = [_plain_tok]
     seen = set()
@@ -1023,6 +1037,25 @@ def _clean_text(value, cap: int, default: str = "") -> str:
         and ord(c) not in (0x202A, 0x202B, 0x202C, 0x202D,
                            0x202E, 0x2066, 0x2067, 0x2068,
                            0x2069, 0xFEFF))
+    # Honest field assignments survive verbatim (reader14c):
+    # token_count=42 is a count, not a credential; a secret
+    # value under the same name is not numeric and is scrubbed.
+    _honest = re.split(
+        r"((?:token_count|fencing_token|session_open|"
+        r"session_high|session_low|session_close|pin_bar|"
+        r"sweep_index|planned_targets|margin_level|"
+        r"margin_free|margin_used|currency_pair|currency|"
+        r"stop_loss|take_profit|password_length|"
+        r"cookie_count|auth_method)\s*[:=]\s*"
+        r"(?:\[[0-9., ]*\]|[0-9][0-9.,]*|true|false|"
+        r"[a-z][a-z0-9_]{0,31}))",
+        cleaned, flags=re.IGNORECASE)
+    if len(_honest) > 1:
+        scrubbed = "".join(
+            part if i % 2 else redact_secret_text(
+                _scrub_claims(part))
+            for i, part in enumerate(_honest))
+        return scrubbed[:cap] or default
     scrubbed = _scrub_claims(cleaned)
     if "token count" in scrubbed.casefold():
         parts = re.split(
@@ -1398,6 +1431,91 @@ class ChartRead:
             self.displacement = "absent"
             self.displacement_direction = 0
             self.displacement_atr = None
+        # Reaction coherence (reader14c): acceptance and
+        # follow-through are measured in the displacement
+        # direction (live/displacement) — opposite-direction
+        # acceptance, accepted on zero closes, or a held leg
+        # retraced past half is dissent, not confirmation.
+        if self.displacement == "absent":
+            self.acceptance = "absent"
+            self.acceptance_direction = 0
+            self.acceptance_closes = 0
+            self.follow_through = "absent"
+            self.follow_through_direction = 0
+        elif self.displacement == "none" or (
+                self.acceptance != "absent" and (
+                self.acceptance_direction
+                != self.displacement_direction
+                or (self.acceptance == "accepted"
+                    and self.acceptance_closes not in (0, 2))
+                or (self.acceptance == "forming"
+                    and self.acceptance_closes not in (0, 1))
+                or (self.acceptance == "rejected"
+                    and self.acceptance_closes != 0))):
+            self.acceptance = "absent"
+            self.acceptance_direction = 0
+            self.acceptance_closes = 0
+        elif self.acceptance == "accepted" \
+                and not self.acceptance_closes:
+            # Hand/journal read without the closes count: the
+            # acceptance word implies it (accepted = two).
+            self.acceptance_closes = 2
+        elif self.acceptance == "forming" \
+                and not self.acceptance_closes:
+            self.acceptance_closes = 1
+        if self.follow_through != "absent" \
+                and self.displacement != "absent":
+            _frac = self.retracement_frac
+            _follow_ok = (
+                (self.follow_through == "returned"
+                 and self.follow_through_direction == 0
+                 and (_frac is None or _frac == 1.0))
+                or (self.follow_through in ("held", "failed")
+                    and self.follow_through_direction != 0
+                    and (self.displacement == "none"
+                         or self.follow_through_direction
+                         == self.displacement_direction)
+                    and (_frac is None
+                         or (self.follow_through == "held"
+                             and _frac <= 0.5)
+                         or (self.follow_through == "failed"
+                             and 0.5 < _frac != 1.0))))
+            if not _follow_ok:
+                self.follow_through = "absent"
+                self.follow_through_direction = 0
+        # Bias vs its own structure (reader14c): HH+HL is the
+        # long read, LH+LL the short; mixed/opposite swings,
+        # a trendline running against the bias, or a detail
+        # naming the opposite structure carries no bias.
+        if self.bias:
+            _detail = re.sub(
+                r"[^A-Z]", "", self.bias_detail.upper())
+            _dissent = (
+                (self.bias > 0 and _detail in (
+                    "LHLL", "MIXEDSWINGSRANGE"))
+                or (self.bias < 0 and _detail in (
+                    "HHHL", "MIXEDSWINGSRANGE")))
+            if len(self.swings_high) >= 2 \
+                    and len(self.swings_low) >= 2:
+                _hh = self.swings_high[-1][1] \
+                    > self.swings_high[-2][1]
+                _hl = self.swings_low[-1][1] \
+                    > self.swings_low[-2][1]
+                _lh = self.swings_high[-1][1] \
+                    < self.swings_high[-2][1]
+                _ll = self.swings_low[-1][1] \
+                    < self.swings_low[-2][1]
+                if not ((self.bias > 0 and _hh and _hl)
+                        or (self.bias < 0 and _lh and _ll)):
+                    _dissent = True
+            for _tl in (self.trendline_low,
+                        self.trendline_high):
+                if _tl is not None and (
+                        _tl[1][1] - _tl[0][1]) * self.bias <= 0:
+                    _dissent = True
+            if _dissent:
+                self.bias = 0
+                self.phase = "unknown"
         # Phrase dissent beside the bias (chart13b): a read
         # whose own detail says the setup is dead / the
         # order was not filled carries no bias claim.
@@ -1575,6 +1693,15 @@ def _read_chart_impl(frame, *, tf: str, direction: int = 0,
                 or (direction == -1 and stop <= level)
                 or not 0.1 <= level / stop <= 10):
         level = stop = None
+    if level is not None and stop is not None:
+        # Foreign-scale level/stop (reader14c): a 150 or
+        # 999999 level on a 4200 chart minted a displacement
+        # answer from bars that never traded there.
+        _anchor = float(np.median(
+            frame["close"].to_numpy(dtype=float)))
+        if not (_anchor / 2 <= level <= _anchor * 2
+                and _anchor / 2 <= stop <= _anchor * 2):
+            level = stop = None
     try:
         highs, lows = find_swings(frame["high"], frame["low"], 3)
     except Exception:  # noqa: BLE001 — no confirmed swings

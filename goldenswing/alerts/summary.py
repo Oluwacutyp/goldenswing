@@ -238,6 +238,34 @@ def _redact_secrets(text: str, _preflight=_redact,
     # dress, ssh public-key line, 2fa code, Digest
     # response, session cookie and seed-words tails rode
     # recaps/exports verbatim beside the label redactors.
+    # Reader14b shapes: bot-token colon value, AWS
+    # secret-access-key, PEM header, grouped card,
+    # passphrase/mnemonic/wallet-seed tails, login/
+    # verification/pin codes, auth-token/x-api-key/
+    # private-key/ssh-key values.
+    text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
+                  "<redacted>", text)
+    text = re.sub(
+        r"(?i)-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}"
+        r"(?:\s+\S+)?", "<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:aws\s+)?secret\s+access\s+key\b"
+        r"\s*[:=]?\s*\S+", "secret=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(passphrase|mnemonic|wallet\s+seed|"
+        r"seed\s+phrase|recovery\s+phrase|"
+        r"private\s+phrase)\b[^\n]*",
+        r"\1=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:login|verification|auth|security|"
+        r"backup|access|authenticator|pin|one[-_ ]time)"
+        r"\s+code\b\s*[:=]?\s*\S+", "code=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:auth\s+token|x-api-key|private\s+key|"
+        r"ssh\s+key|access\s+key|secret\s+key|bot\s+token)"
+        r"\b\s*[:=]?\s*\S+", "secret=<redacted>", text)
+    text = re.sub(r"\b(?:\d{4}[ -]){3}\d{4}\b",
+                  "<redacted>", text)
     text = re.sub(
         r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
         r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
@@ -591,12 +619,20 @@ def _claim_bad(mapping: dict, sign,
 
 _PHRASE_DISSENT_RE = re.compile(
     r"\b(?:not|never)\s+(?:filled|placed|taken|executed|"
-    r"submitted|counted)\b"
+    r"submitted|counted|valid)\b"
     r"|\b(?:did\s+not|do\s+not|dont|never)\s+"
     r"(?:take|place|fill|execute|count|trade|include)\b"
     r"|\b(?:broker|order)\s+rejected\b"
     r"|\brejected\s+by\s+(?:the\s+)?broker\b"
-    r"|\b(?:setup|trade)\s+(?:is\s+)?(?:dead|invalid)\b"
+    r"|\b(?:setup|trade|order)\s+(?:is\s+)?(?:dead|invalid)\b"
+    r"|\binvalid\s+(?:setup|trade|order)\b"
+    r"|\b(?:execution|fill|order)\s+failed\b"
+    r"|\bno\s+fill\b|\bunfilled\b"
+    # Key=value / key false dress (reader14b).
+    r"|\b(?:is\s+)?(?:filled|executed|valid|accepted|"
+    r"placed|submitted|taken|ordered|eligible|qualified|"
+    r"approved|win|counted)[\"']?\s*(?:[:=]\s*[\"']?|\s+)"
+    r"(?:false|no|none|0)\b"
     r"|\blost\s+money\b|\bwe\s+lost\b"
     r"|\bactually\s+a\s+loss\b|\baccount\s+blown\b"
     r"|\bwiped\s+out\b|\bloss\s+limit\s+hit\b"
@@ -621,7 +657,14 @@ def _local_phrase_dissent(value) -> bool:
     readings.extend(_encoded_variants(stored.strip()))
     for tok in stored.split():
         readings.extend(_encoded_variants(tok))
+    # Camel dress inside encoded dress (reader14b):
+    # base64("filledFalse") is the claim it encodes.
+    readings.extend(re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])", " ", r)
+        for r in list(readings))
     for reading in readings:
+        if _dup_key_dissent(reading):
+            return True
         text = _canon(reading.replace("_", " ")
                       .replace("-", " ")).replace("'", "")
         for folded in (text, text.translate(_LEET),
@@ -631,6 +674,132 @@ def _local_phrase_dissent(value) -> bool:
             if _PHRASE_DISSENT_RE.search(folded):
                 return True
     return False
+
+
+def _dup_key_dissent(text: str) -> bool:
+    """Duplicate-key JSON/kv dress (reader14b):
+    {"filled":true,"filled":false} / {"r_net":2,"r_net":-5}
+    beside a booked win is two voices, never the last one
+    alone.  Identical repeats are the same fact."""
+    seen = {}
+    for key, value in re.findall(
+            r"[\"']?([A-Za-z_][\w-]*)[\"']?\s*[:=]\s*"
+            r"(\"[^\"]*\"|'[^']*'|[^,}\]\s]+)", text):
+        canon_key = re.sub(
+            r"[^a-z0-9]", "", _canon(key))
+        canon_val = re.sub(
+            r"[^a-z0-9.\-]", "", _canon(value))
+        if canon_key in seen and seen[canon_key] != canon_val:
+            return True
+        seen[canon_key] = canon_val
+    return False
+
+
+# Execution/validity claim keys (reader14b): filled/
+# executed/valid=False beside a booked win minted 100% —
+# the jrnl13b dressed-loss family never named the fill
+# itself.  Agreeing mirrors (True/"true"/1) stand;
+# partial_fill=False and invalid/unfilled/rejected=False
+# are honest negations, never in this set.
+_CLAIM_FALSE_SQ = frozenset({
+    "win", "iswin", "profitable", "green", "healthy",
+    "passed", "success", "counted",
+    "filled", "isfilled", "wasfilled", "orderfilled",
+    "brokerfilled", "fill", "executed", "isexecuted",
+    "wasexecuted", "valid", "isvalid", "validity",
+    "setupvalid", "tradevalid", "accepted", "isaccepted",
+    "placed", "isplaced", "submitted", "taken", "ordered",
+    "eligible", "iseligible", "qualified", "approved",
+    "allowed", "enabled", "tradeable", "tradable", "ok",
+    "executionok", "take", "confirmedfill",
+    "fillconfirmed"})
+_CLAIM_VOLUME_SQ = frozenset({
+    "filledvolume", "executedvolume", "fillvolume",
+    "volumefilled", "volumeexecuted"})
+_CLAIM_LABEL_KEYS = frozenset({
+    "verdict", "outcome", "result", "status", "grade",
+    "call", "state", "orderstatus", "fillstatus",
+    "execution", "executionstatus", "validity"})
+_CLAIM_LABEL_VALUES = frozenset({
+    "invalid", "unfilled", "notfilled", "nofill",
+    "notexecuted", "notvalid", "executionfailed",
+    "fillfailed", "orderfailed", "none", "failed",
+    "expired", "void"})
+
+
+def _claim_squash(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    base = _canon(str.__str__(key))
+    # Leet twins: f1lled is filled (1=i), v4lid is valid.
+    for table in (_LEET, str.maketrans({
+            "0": "o", "1": "i", "3": "e", "4": "a",
+            "5": "s", "7": "t"})):
+        squash = re.sub(r"[^a-z0-9]", "",
+                        base.translate(table))
+        stripped = squash.rstrip("0123456789")
+        if stripped in (_CLAIM_FALSE_SQ | _CLAIM_VOLUME_SQ
+                        | _CLAIM_LABEL_KEYS):
+            return stripped
+    return re.sub(r"[^a-z0-9]", "", base.translate(_LEET))
+
+
+def _claim_false_value(value) -> bool:
+    if value is False:
+        return True
+    if type(value) in (int, float):
+        return value == 0
+    if type(value).__name__ in ("Decimal", "Fraction",
+                                "bool_"):
+        try:
+            return not value
+        except (Exception, SystemExit):  # noqa: BLE001
+            return True
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
+    if isinstance(value, str):
+        stored = str.__str__(value).strip()
+        words = {re.sub(r"[^a-z0-9]", "", _canon(stored))}
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon(variant))
+            for variant in _encoded_variants(stored))
+        return bool(words & {"false", "no", "none", "0",
+                             "off", "n"})
+    return False
+
+
+def _claim_dissent(key, value) -> bool:
+    """One key/value execution-claim dissent (reader14b)."""
+    squash = _claim_squash(key)
+    if squash in _CLAIM_FALSE_SQ \
+            and _claim_false_value(value):
+        return True
+    if squash in _CLAIM_VOLUME_SQ:
+        if type(value) in (int, float):
+            return value < 0.01
+        if type(value).__name__ in ("Decimal", "Fraction"):
+            try:
+                return value * 100 < 1
+            except (Exception, SystemExit):  # noqa: BLE001
+                return True
+        if isinstance(value, str):
+            try:
+                return float(str.__str__(value).strip()) < 0.01
+            except ValueError:
+                pass
+        return _claim_false_value(value)
+    if squash in _CLAIM_LABEL_KEYS and isinstance(
+            value, (str, bytes, bytearray)):
+        text = (bytes(value).decode("utf-8", "replace")
+                if isinstance(value, (bytes, bytearray))
+                else str.__str__(value))
+        words = {re.sub(r"[^a-z0-9]", "", _canon(text))}
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon(variant))
+            for variant in _encoded_variants(text.strip()))
+        return bool(words & _CLAIM_LABEL_VALUES)
+    return False
+
 
 
 def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
@@ -655,6 +824,11 @@ def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
         if seen > 10000:
             return True
         current = stack.pop()
+        if isinstance(current, (list, tuple)) \
+                and len(current) == 2 \
+                and isinstance(current[0], str) \
+                and _claim_dissent(current[0], current[1]):
+            return True
         if isinstance(current, dict):
             for key, value in dict.items(current):
                 key_text = exact_str(key) \
@@ -681,13 +855,9 @@ def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
                     # passed/success/counted=False,
                     # verdict="L"/emoji, outcome=-1 beside
                     # a booked win wore green.
-                    if squashed in (
-                            "win", "iswin", "profitable",
-                            "green", "healthy", "passed",
-                            "success", "counted") and (
-                            value is False or (
-                                type(value) in (int, float)
-                                and value == 0)):
+                    # Reader14b: filled/executed/
+                    # valid=False family.
+                    if _claim_dissent(key, value):
                         return True
                     if squashed in (
                             "verdict", "outcome", "result",

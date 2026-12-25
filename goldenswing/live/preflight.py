@@ -252,7 +252,8 @@ _OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 _B64_STRIP_RE = re.compile(r"[^A-Za-z0-9+/=]")
 _B64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 _HEX_RE = re.compile(r"[0-9a-fA-F]+")
-_PLAIN_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _-]*")
+_PLAIN_WORD_RE = re.compile(
+    r"\w[\w _\-:;=,.{}]*")
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 _ROT13 = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
@@ -336,9 +337,13 @@ def _encoded_variants(text: str, _depth: int = 0,
             raw = base64.b64decode(
                 squashed + "=" * (-len(squashed) % 4),
                 validate=False)
-            decoded = raw.decode("ascii")
-            if len(decoded) >= 3 and re.fullmatch(
-                    r"[A-Za-z0-9+/= _-]+", decoded):
+            # Reader14b: "valid: false" / confusable
+            # "f\u0456lled=false" encoded is the claim
+            # it encodes (colon/UTF-8 dress).
+            decoded = raw.decode("utf-8")
+            if len(decoded) >= 3 and decoded.isprintable() \
+                    and re.fullmatch(
+                        r"[\w+/= _\-:;,.{}'\"]+", decoded):
                 out.append(decoded)
         except (ValueError, UnicodeDecodeError,
                 binascii.Error):
@@ -346,7 +351,7 @@ def _encoded_variants(text: str, _depth: int = 0,
     if len(token) >= 6 and len(token) % 2 == 0 \
             and _HEX_RE.fullmatch(token):
         try:
-            decoded = bytes.fromhex(token).decode("ascii")
+            decoded = bytes.fromhex(token).decode("utf-8")
             if _PLAIN_WORD_RE.fullmatch(decoded):
                 out.append(decoded)
         except (ValueError, UnicodeDecodeError):
@@ -357,7 +362,7 @@ def _encoded_variants(text: str, _depth: int = 0,
             raw = base64.b32decode(
                 token.upper()
                 + "=" * (-len(token) % 8))
-            decoded = raw.decode("ascii")
+            decoded = raw.decode("utf-8")
             if len(decoded) >= 3 and _PLAIN_WORD_RE.fullmatch(
                     decoded):
                 out.append(decoded)
@@ -368,7 +373,7 @@ def _encoded_variants(text: str, _depth: int = 0,
         # Hex-spaced (risk13c): "68 61 6c 74 65 64".
         try:
             decoded = bytes.fromhex(
-                re.sub(r"[ _:-]", "", token)).decode("ascii")
+                re.sub(r"[ _:-]", "", token)).decode("utf-8")
             if _PLAIN_WORD_RE.fullmatch(decoded):
                 out.append(decoded)
         except (ValueError, UnicodeDecodeError):

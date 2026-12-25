@@ -41,7 +41,11 @@ _CONFUSABLES = _MappingProxy(str.maketrans({
     "\u03f1": "p", "\u0269": "i", "\u0196": "i",
     # Cherokee lookalikes (reader-12a).
     "\u13df": "c", "\u13de": "l", "\u13be": "o",
-    "\u13da": "s", "\u13ac": "e"}))
+    "\u13da": "s", "\u13ac": "e",
+    # Armenian / IPA / lunate-sigma dress (reader-14a):
+    # cl\u0578\u057de, cl\u0254se, \u03f2lose read as "close".
+    "\u0578": "o", "\u057d": "s", "\u0254": "o",
+    "\u03f2": "c", "\u03f9": "c", "\u03c2": "c", "\u03c3": "c"}))
 # Vocab is immutable and captured by reference in the fold
 # functions below (reader-13a): a value callback that clears
 # or rebinds the module vocab during one read must not
@@ -67,7 +71,12 @@ _SYNONYMS = _MappingProxy(
      "o": "open", "h": "high", "l": "low", "c": "close",
      "closingprice": "close", "openingprice": "open",
      "highestprice": "high", "lowestprice": "low",
-     "lastprice": "close"})
+     "lastprice": "close",
+     # Reversed / rot13 dress (reader-14a): esolc / pybfr is
+     # the same second voice spelled backwards/shifted.
+     "esolc": "close", "nepo": "open", "hgih": "high",
+     "wol": "low", "pybfr": "close", "bcra": "open",
+     "uvtu": "high", "ybj": "low"})
 _CCY = ("usd", "eur", "gbp", "jpy", "xau", "xag", "xpt", "xpd",
         "aud", "cad", "chf", "nzd", "cny", "hkd", "sgd", "krw",
         "inr", "zar", "ngn", "aed", "sek", "nok", "dkk", "pln",
@@ -95,6 +104,13 @@ _AFFIXES = tuple(sorted(
      "gld", "iau", "slv", "spy", "qqq", "btc", "eth", "sol",
      "xrp", "doge", "ada", "ltc", "wti", "brent", "dxy", "spx",
      "ndx", "us30", "nas100", "ger40", "uk100", "jp225",
+     # Broker-account affixes, m-prefixed symbols and
+     # other-timeframe voices (reader-14a): close_pro,
+     # mxauusd_close, close.m, close_m1 / h4_close beside
+     # the honest bar are a second voice for its price.
+     "pro", "raw", "ecn", "mini", "micro", "cent", "std",
+     "vip", "tf", "m", "m1", "m5", "m15", "m30", "h1",
+     "h4", "d1", "w1", "mn1",
      *_CCY},
     key=lambda a: (-len(a), a)))
 
@@ -114,10 +130,11 @@ def _stem_variants(s, _sym=_SYMBOL_LEET, _leet=_LEET):
     return variants
 
 
-def _canon_folded(folded, _syn=_SYNONYMS, _affixes=_AFFIXES):
+def _canon_folded(folded, _syn=_SYNONYMS, _affixes=_AFFIXES,
+                  _ohlc=_OHLC):
     if len(folded) > 64:
         return None  # no real twin phrase is longer; no recursion
-    if folded in _OHLC:
+    if folded in _ohlc:
         return folded
     if folded in _syn:
         return _syn[folded]
@@ -130,7 +147,7 @@ def _canon_folded(folded, _syn=_SYNONYMS, _affixes=_AFFIXES):
         # Leet/i-l/symbol dress on a stem/compound ("cl0se",
         # "closing pr1ce").
         for v in _stem_variants(folded):
-            if v in _OHLC:
+            if v in _ohlc:
                 return v
             if v in _syn:
                 return _syn[v]
@@ -139,11 +156,13 @@ def _canon_folded(folded, _syn=_SYNONYMS, _affixes=_AFFIXES):
             continue
         # Affix segment itself may wear leet dress ("pr1ce").
         if affix in _stem_variants(folded[:len(affix)]):
-            got = _canon_folded(folded[len(affix):])
+            got = _canon_folded(folded[len(affix):], _syn,
+                                _affixes, _ohlc)
             if got is not None:
                 return got
         if affix in _stem_variants(folded[-len(affix):]):
-            got = _canon_folded(folded[:-len(affix)])
+            got = _canon_folded(folded[:-len(affix)], _syn,
+                                _affixes, _ohlc)
             if got is not None:
                 return got
     return None
@@ -155,13 +174,28 @@ _BS_ENC = _re.compile(
     r"|x([0-9a-fA-F]{2})|([0-7]{3}))")
 
 
-def _decode_label(s: str) -> str:
+_QP_ENC = _re.compile(r"=([0-9a-fA-F]{2})")
+_HEX_ENC = _re.compile(r"[0-9a-fA-F]{6,}")
+_B64_ENC = _re.compile(r"[A-Za-z0-9+/=_-]{4,}")
+
+
+def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
+                  _bs_re=_BS_ENC, _qp_re=_QP_ENC,
+                  _hex_re=_HEX_ENC, _b64_re=_B64_ENC) -> str:
     """Percent/entity/backslash encoded spellings decode
     (repeatedly, for double encoding) before folding.
     Entities go through html.unescape (named, uppercase-X
     and missing-semicolon forms); percent runs decode as
     UTF-8 bytes (clos%C3%A9 is clos\u00e9); backslash forms
-    cover \\U00000063, \\u{63}, \\x{63} and octal \\143."""
+    cover \\U00000063, \\u{63}, \\x{63} and octal \\143.
+    Quoted-printable (=63lose), whole-label hex
+    (636c6f7365) and whole-label base64 (Y2xvc2U=) decode
+    too (reader-14a) — hex/base64 only when the result is
+    plain ASCII letters and re-encodes canonically, so an
+    honest label is never mangled into a twin it is not.
+    Judge regexes are captured: a value callback rebinding
+    the module vocab must not widen the next judgment."""
+    import base64 as _b64
     import html as _html
 
     for _ in range(8):  # quadruple+ encoding (reader-12a)
@@ -182,12 +216,43 @@ def _decode_label(s: str) -> str:
             except (ValueError, OverflowError):
                 return m.group(0)
 
-        out = _PCT_U_ENC.sub(
+        out = _pct_u_re.sub(
             lambda m: chr(int(m.group(1), 16)), s)
-        out = _PCT_ENC.sub(_pct, out)
+        out = _pct_re.sub(_pct, out)
         if "&" in out:
             out = _html.unescape(out)
-        out = _BS_ENC.sub(_bs, out)
+        out = _bs_re.sub(_bs, out)
+        if "=" in out:
+            out = _qp_re.sub(
+                lambda m: chr(int(m.group(1), 16)), out)
+        stripped = out.strip()
+        if _hex_re.fullmatch(stripped) \
+                and len(stripped) % 2 == 0:
+            try:
+                raw = bytes.fromhex(stripped)
+            except ValueError:
+                raw = b""
+            if raw and all(65 <= b <= 90 or 97 <= b <= 122
+                           for b in raw):
+                out = raw.decode("ascii")
+        elif _b64_re.fullmatch(stripped):
+            body = stripped.rstrip("=")
+            if len(body) % 4 != 1:
+                try:
+                    raw = _b64.b64decode(
+                        body + "=" * (-len(body) % 4),
+                        altchars=b"-_", validate=False)
+                except Exception:  # noqa: BLE001
+                    raw = b""
+                if raw and all(65 <= b <= 90 or 97 <= b <= 122
+                               for b in raw) and stripped in (
+                        _b64.b64encode(raw).decode(),
+                        _b64.b64encode(raw).decode()
+                        .rstrip("="),
+                        _b64.urlsafe_b64encode(raw).decode(),
+                        _b64.urlsafe_b64encode(raw).decode()
+                        .rstrip("=")):
+                    out = raw.decode("ascii")
         if out == s:
             break
         s = out
@@ -275,55 +340,77 @@ def _plain_index(cols):
         return cols
 
 
+def _header_candidates(labels, _ohlc=_OHLC):
+    """({stem: position}, duplicate, candidate positions).
+
+    A candidate is an exact OHLC label or its plain ASCII
+    case dress (Open/OPEN/cLoSe — the broker export shape,
+    reader-14a): case alone is not a second voice when the
+    set is complete and unique.  Any other respelling
+    (padded, confusable, encoded, bytes, tuple) is a twin,
+    never a candidate."""
+    positions = {}
+    cand_pos = set()
+    duplicate = False
+    for pos, label in enumerate(labels):
+        texts = _label_texts(label)
+        if len(texts) == 1 and isinstance(label, str) \
+                and texts[0].isascii() \
+                and texts[0].lower() in _ohlc:
+            stem = texts[0].lower()
+            if stem in positions:
+                duplicate = True  # duplicate stem, eq aside
+            else:
+                positions[stem] = pos
+                cand_pos.add(pos)
+    return positions, duplicate, cand_pos
+
+
 def _header_positions(cols, _ohlc=_OHLC):
     """{ohlc: position} from STORED label texts, else None.
 
-    A label folding to an OHLC name without being it is a
-    respelled duplicate — ambiguous, absent.  Non-OHLC extras
-    are fine."""
+    A complete unique exact-or-case-dress OHLC set is the
+    honest frame (reader-14a: Open/High/Low/Close reads).
+    A label folding to an OHLC name without being a
+    candidate is a respelled duplicate — ambiguous, absent.
+    Non-OHLC extras are fine."""
     try:
         labels = list(_plain_index(cols))
     except Exception:  # noqa: BLE001
         return None
-    positions = {}
+    positions, duplicate, cand_pos = _header_candidates(
+        labels, _ohlc)
+    if duplicate or len(positions) != len(_ohlc):
+        return None
     for pos, label in enumerate(labels):
-        texts = _label_texts(label)
-        if len(texts) == 1 and isinstance(label, str) \
-                and texts[0] in _ohlc:
-            if texts[0] in positions:
-                return None  # duplicate OHLC, hash/eq aside
-            positions[texts[0]] = pos
-        elif any(v in _ohlc for text in texts
-                 for v in _fold_variants(text)):
+        if pos in cand_pos:
+            continue
+        if any(v in _ohlc for text in _label_texts(label)
+               for v in _fold_variants(text)):
             return None  # respelled duplicate beside honest
-    return positions if len(positions) == len(_ohlc) else None
+    return positions
 
 
 def _header_ambiguous(cols, _ohlc=_OHLC) -> bool:
-    """A duplicate voice for a present OHLC column (exact
-    duplicate, or a respelled/encoded/bytes/tuple twin beside
-    the honest label) makes the frame's identity ambiguous —
-    every column is absent, as in reader.read().  A respelled
-    label with no honest twin is just an extra column."""
+    """A duplicate voice for a present OHLC column (exact or
+    case-dress duplicate, or a respelled/encoded/bytes/tuple
+    twin beside the honest label) makes the frame's identity
+    ambiguous — every column is absent, as in reader.read().
+    A respelled label with no honest twin is just an extra
+    column."""
     try:
         labels = list(_plain_index(cols))
     except Exception:  # noqa: BLE001
         return True
-    exact = []
-    for label in labels:
-        texts = _label_texts(label)
-        if len(texts) == 1 and isinstance(label, str) \
-                and texts[0] in _ohlc:
-            exact.append(texts[0])
-    if len(exact) != len(set(exact)):
+    positions, duplicate, cand_pos = _header_candidates(
+        labels, _ohlc)
+    if duplicate:
         return True
-    present = set(exact)
-    for label in labels:
-        texts = _label_texts(label)
-        if len(texts) == 1 and isinstance(label, str) \
-                and texts[0] in _ohlc:
+    present = set(positions)
+    for pos, label in enumerate(labels):
+        if pos in cand_pos:
             continue
-        if any(v in present for text in texts
+        if any(v in present for text in _label_texts(label)
                for v in _fold_variants(text)):
             return True
     return False
@@ -552,12 +639,13 @@ def _snapshot_frame(df, _ohlc=_OHLC):
     if not isinstance(df, pd.DataFrame):
         return df
     try:
+        # Candidate positions (exact or case dress, reader-14a):
+        # a capitalized object-dtype frame takes the same
+        # callback snapshot as the lowercase one.
         labels = list(_plain_index(df.columns))
-        for pos, label in enumerate(labels):
-            texts = _label_texts(label)
-            if len(texts) == 1 and isinstance(label, str) \
-                    and texts[0] in _ohlc \
-                    and df.iloc[:, pos].dtype.kind not in "fiu":
+        _pos, _dup, cand_pos = _header_candidates(labels, _ohlc)
+        for pos in cand_pos:
+            if df.iloc[:, pos].dtype.kind not in "fiu":
                 return pd.DataFrame(
                     vars(df)["_mgr"].copy(deep=True))
     except Exception:  # noqa: BLE001
@@ -583,9 +671,17 @@ def _column(df, name: str) -> pd.Series:
                      in enumerate(list(_plain_index(df.columns)))
                      if isinstance(label, str)
                      and str.__str__(label) == name]
-        if len(positions) != 1:
-            return pd.Series(np.nan, index=df.index, dtype=float)
-        col = df.iloc[:, positions[0]]
+        if len(positions) == 1:
+            col = df.iloc[:, positions[0]]
+        else:
+            # Case dress reads only as a complete unique set
+            # (reader-14a); a lone "Close" stays absent
+            # (reader-9b partial-frame pin).
+            complete = _header_positions(df.columns)
+            if complete is None or name not in complete:
+                return pd.Series(np.nan, index=df.index,
+                                 dtype=float)
+            col = df.iloc[:, complete[name]]
         if isinstance(col, pd.Series):
             col = _plain_series(col)
     except Exception:  # noqa: BLE001
@@ -613,9 +709,12 @@ def _present(df, name: str) -> bool:
     if not isinstance(df, pd.DataFrame):
         return False
     try:
-        return sum(1 for label in list(_plain_index(df.columns))
-                   if isinstance(label, str)
-                   and str.__str__(label) == name) == 1
+        if sum(1 for label in list(_plain_index(df.columns))
+               if isinstance(label, str)
+               and str.__str__(label) == name) == 1:
+            return True
+        complete = _header_positions(df.columns)
+        return complete is not None and name in complete
     except Exception:  # noqa: BLE001
         return False
 
@@ -672,9 +771,12 @@ def _scale_sound(high, low, close, sound):
     a 3700 frame) minted a giant true range / poisoned ATR /
     displacement body from a print the frame never made.  A
     bar whose whole span leaves a 5x band around the rolling
-    median of the last 100 accepted closes is absent; the
-    first bars bootstrap on the absolute guard alone, and a
-    frame on its own foreign scale reads whole."""
+    median of the last 100 accepted closes is absent.  The
+    bootstrap bars (before 5 accepted closes exist) judge
+    against the head median of the first 20 sound closes
+    (reader-14a): foreign head bars poisoned the reference
+    and locked the honest frame out, while a frame on its
+    own foreign scale still reads whole."""
     import bisect
     from collections import deque
 
@@ -691,6 +793,10 @@ def _scale_sound(high, low, close, sound):
         if c_lo > 0 and high.max() <= 5.0 * c_lo \
                 and low.min() >= close.max() / 5.0:
             return ok
+    _head = close[:20][ok[:20]]
+    _head = _head[np.isfinite(_head) & (_head > 0)]
+    _seed = float(np.median(_head)) if len(_head) >= 5 \
+        else None
     window: deque = deque()
     ordered: list = []
     for t in range(len(close)):
@@ -700,9 +806,12 @@ def _scale_sound(high, low, close, sound):
             m = len(ordered) // 2
             ref = ordered[m] if len(ordered) % 2 else \
                 0.5 * ordered[m - 1] + 0.5 * ordered[m]
-            if high[t] > 5.0 * ref or low[t] < ref / 5.0:
-                ok[t] = False
-                continue
+        else:
+            ref = _seed
+        if ref is not None and (high[t] > 5.0 * ref
+                                or low[t] < ref / 5.0):
+            ok[t] = False
+            continue
         c = float(close[t])
         window.append(c)
         bisect.insort(ordered, c)
@@ -828,6 +937,14 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
     _finite = values[np.isfinite(values)
                      & (values >= 1e-12) & (values <= 1e12)]
     _seam = len(_finite) and _finite.max() > 5.0 * _finite.min()
+    # Bootstrap seed (reader-14a, as _scale_sound): foreign
+    # head prints seeded the EMA at a price never printed
+    # and locked the honest series out of its own window.
+    _head = values[:20]
+    _head = _head[np.isfinite(_head) & (_head >= 1e-12)
+                  & (_head <= 1e12)]
+    _seed = float(np.median(_head)) \
+        if _seam and len(_head) >= 5 else None
     _window: list = []
     acc = None
     for i in range(n):
@@ -838,8 +955,9 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
         if not np.isfinite(v) or not 1e-12 <= v <= 1e12:
             out[i] = acc if acc is not None else np.nan
             continue
-        if _seam and len(_window) >= 5:
-            _ref = float(np.median(_window[-100:]))
+        if _seam and (len(_window) >= 5 or _seed is not None):
+            _ref = float(np.median(_window[-100:])) \
+                if len(_window) >= 5 else _seed
             if v > 5.0 * _ref or v < _ref / 5.0:
                 out[i] = acc if acc is not None else np.nan
                 continue

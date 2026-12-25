@@ -207,6 +207,41 @@ def _redact_secrets(text: str) -> str:
     # dress, ssh public-key line, 2fa code, Digest
     # response, session cookie and seed-words tails rode
     # exports verbatim beside the label redactors.
+    # Reader14b shapes: bot-token colon value, AWS
+    # secret-access-key, PEM header, grouped card,
+    # passphrase/mnemonic/wallet-seed tails, login/
+    # verification/pin codes, auth-token/x-api-key/
+    # private-key/ssh-key values.
+    text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
+                  "<redacted>", text)
+    text = re.sub(
+        r"(?i)-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}"
+        r"(?:\s+\S+)?", "<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:aws\s+)?secret\s+access\s+key\b"
+        r"\s*[:=]?\s*\S+", "secret=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(passphrase|mnemonic|wallet\s+seed|"
+        r"seed\s+phrase|recovery\s+phrase|"
+        r"private\s+phrase)\b[^\n]*",
+        r"\1=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:login|verification|auth|security|"
+        r"backup|access|authenticator|pin|one[-_ ]time)"
+        r"\s+code\b\s*[:=]?\s*\S+", "code=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:auth\s+token|x-api-key|private\s+key|"
+        r"ssh\s+key|access\s+key|secret\s+key|bot\s+token)"
+        r"\b\s*[:=]?\s*\S+", "secret=<redacted>", text)
+    text = re.sub(r"\b(?:\d{4}[ -]){3}\d{4}\b",
+                  "<redacted>", text)
+    text = re.sub(
+        r"(?i)\biban\b\s*[:=]?\s*[A-Z]{2}\d{2}"
+        r"(?:[ ]?\d{4}){2,7}(?:[ ]?\d{1,3})?",
+        "iban=<redacted>", text)
+    text = re.sub(
+        r"\b[A-Z]{2}\d{2}(?: \d{4}){3,7}"
+        r"(?: \d{1,3})?\b", "<redacted>", text)
     text = re.sub(
         r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
         r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
@@ -297,7 +332,8 @@ def _decoded_alias(text: str) -> str | None:
     for decoded in candidates:
         if decoded and decoded != token \
                 and decoded.isprintable() \
-                and re.fullmatch(r"[A-Za-z0-9_ .\-]+", decoded):
+                and re.fullmatch(
+                r"[\w .\-:=,;{}'\"]+", decoded):
             return decoded
     return None
 
@@ -546,6 +582,143 @@ _KNOWN_KEYS = _SYMBOL_KEYS | _DATE_KEYS | {
     "token", "secret", "password", "api_key"}
 
 
+
+def _canon14(text):
+    return _fold_secret_text(str.__str__(text)).casefold()
+
+
+
+
+def _canon14(text):
+    return _fold_secret_text(str.__str__(text)).casefold()
+
+
+def _dup_key_dissent(text: str) -> bool:
+    """Duplicate-key JSON/kv dress (reader14b):
+    {"filled":true,"filled":false} / {"r_net":2,"r_net":-5}
+    beside a booked win is two voices, never the last one
+    alone.  Identical repeats are the same fact."""
+    seen = {}
+    for key, value in re.findall(
+            r"[\"']?([A-Za-z_][\w-]*)[\"']?\s*[:=]\s*"
+            r"(\"[^\"]*\"|'[^']*'|[^,}\]\s]+)", text):
+        canon_key = re.sub(
+            r"[^a-z0-9]", "", _canon14(key))
+        canon_val = re.sub(
+            r"[^a-z0-9.\-]", "", _canon14(value))
+        if canon_key in seen and seen[canon_key] != canon_val:
+            return True
+        seen[canon_key] = canon_val
+    return False
+
+
+# Execution/validity claim keys (reader14b): filled/
+# executed/valid=False beside a booked win minted 100% —
+# the jrnl13b dressed-loss family never named the fill
+# itself.  Agreeing mirrors (True/"true"/1) stand;
+# partial_fill=False and invalid/unfilled/rejected=False
+# are honest negations, never in this set.
+_CLAIM_FALSE_SQ = frozenset({
+    "win", "iswin", "profitable", "green", "healthy",
+    "passed", "success", "counted",
+    "filled", "isfilled", "wasfilled", "orderfilled",
+    "brokerfilled", "fill", "executed", "isexecuted",
+    "wasexecuted", "valid", "isvalid", "validity",
+    "setupvalid", "tradevalid", "accepted", "isaccepted",
+    "placed", "isplaced", "submitted", "taken", "ordered",
+    "eligible", "iseligible", "qualified", "approved",
+    "allowed", "enabled", "tradeable", "tradable", "ok",
+    "executionok", "take", "confirmedfill",
+    "fillconfirmed"})
+_CLAIM_VOLUME_SQ = frozenset({
+    "filledvolume", "executedvolume", "fillvolume",
+    "volumefilled", "volumeexecuted"})
+_CLAIM_LABEL_KEYS = frozenset({
+    "verdict", "outcome", "result", "status", "grade",
+    "call", "state", "orderstatus", "fillstatus",
+    "execution", "executionstatus", "validity"})
+_CLAIM_LABEL_VALUES = frozenset({
+    "invalid", "unfilled", "notfilled", "nofill",
+    "notexecuted", "notvalid", "executionfailed",
+    "fillfailed", "orderfailed", "none", "failed",
+    "expired", "void"})
+
+
+def _claim_squash(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    base = _canon14(str.__str__(key))
+    # Leet twins: f1lled is filled (1=i), v4lid is valid.
+    for table in (_LEET, str.maketrans({
+            "0": "o", "1": "i", "3": "e", "4": "a",
+            "5": "s", "7": "t"})):
+        squash = re.sub(r"[^a-z0-9]", "",
+                        base.translate(table))
+        stripped = squash.rstrip("0123456789")
+        if stripped in (_CLAIM_FALSE_SQ | _CLAIM_VOLUME_SQ
+                        | _CLAIM_LABEL_KEYS):
+            return stripped
+    return re.sub(r"[^a-z0-9]", "", base.translate(_LEET))
+
+
+def _claim_false_value(value) -> bool:
+    if value is False:
+        return True
+    if type(value) in (int, float):
+        return value == 0
+    if type(value).__name__ in ("Decimal", "Fraction",
+                                "bool_"):
+        try:
+            return not value
+        except (Exception, SystemExit):  # noqa: BLE001
+            return True
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
+    if isinstance(value, str):
+        stored = str.__str__(value).strip()
+        words = {re.sub(r"[^a-z0-9]", "", _canon14(stored))}
+        _alias = _decoded_alias(stored)
+        if _alias:
+            words.add(re.sub(
+                r"[^a-z0-9]", "", _canon14(_alias)))
+        return bool(words & {"false", "no", "none", "0",
+                             "off", "n"})
+    return False
+
+
+def _claim_dissent(key, value) -> bool:
+    """One key/value execution-claim dissent (reader14b)."""
+    squash = _claim_squash(key)
+    if squash in _CLAIM_FALSE_SQ \
+            and _claim_false_value(value):
+        return True
+    if squash in _CLAIM_VOLUME_SQ:
+        if type(value) in (int, float):
+            return value < 0.01
+        if type(value).__name__ in ("Decimal", "Fraction"):
+            try:
+                return value * 100 < 1
+            except (Exception, SystemExit):  # noqa: BLE001
+                return True
+        if isinstance(value, str):
+            try:
+                return float(str.__str__(value).strip()) < 0.01
+            except ValueError:
+                pass
+        return _claim_false_value(value)
+    if squash in _CLAIM_LABEL_KEYS and isinstance(
+            value, (str, bytes, bytearray)):
+        text = (bytes(value).decode("utf-8", "replace")
+                if isinstance(value, (bytes, bytearray))
+                else str.__str__(value))
+        words = {re.sub(r"[^a-z0-9]", "", _canon14(text))}
+        _alias = _decoded_alias(text.strip())
+        if _alias:
+            words.add(re.sub(
+                r"[^a-z0-9]", "", _canon14(_alias)))
+        return bool(words & _CLAIM_LABEL_VALUES)
+    return False
+
 def _check_row_truth(row: dict) -> None:
     """A future-dated or foreign-symbol row is not gold
     history — under any key spelling, nested included
@@ -567,11 +740,18 @@ def _check_row_truth(row: dict) -> None:
             break
     _phrase13 = re.compile(
         r"\b(?:not|never)\s+(?:filled|placed|taken|"
-        r"executed|submitted|counted)\b"
+        r"executed|submitted|counted|valid)\b"
         r"|\b(?:did\s+not|do\s+not|dont|never)\s+"
         r"(?:take|place|fill|execute|count|trade|include)\b"
         r"|\b(?:broker|order)\s+rejected\b"
-        r"|\b(?:setup|trade)\s+(?:is\s+)?(?:dead|invalid)\b"
+        r"|\b(?:setup|trade|order)\s+(?:is\s+)?(?:dead|invalid)\b"
+        r"|\binvalid\s+(?:setup|trade|order)\b"
+        r"|\b(?:execution|fill|order)\s+failed\b"
+        r"|\bno\s+fill\b|\bunfilled\b"
+        r"|\b(?:is\s+)?(?:filled|executed|valid|accepted|"
+        r"placed|submitted|taken|ordered|eligible|qualified|"
+        r"approved|win|counted)[\"']?\s*(?:[:=]\s*[\"']?|\s+)"
+        r"(?:false|no|none|0)\b"
         r"|\blost\s+money\b|\bwe\s+lost\b"
         r"|\bexclude\s+this\b|\bnever\s+happened\b")
     _stack13 = [row]
@@ -581,6 +761,13 @@ def _check_row_truth(row: dict) -> None:
         if _seen13 > 10000:
             raise ValueError("trade row dissent flood")
         _node13 = _stack13.pop()
+        if isinstance(_node13, (list, tuple)) \
+                and len(_node13) == 2 \
+                and isinstance(_node13[0], str) \
+                and _claim_dissent(_node13[0], _node13[1]):
+            raise ValueError(
+                "trade row pair dissent contradicts "
+                "the exported win")
         if isinstance(_node13, list):
             _stack13.extend(list.__getitem__(
                 _node13, slice(None)))
@@ -605,18 +792,15 @@ def _check_row_truth(row: dict) -> None:
         if not isinstance(_node13, dict):
             continue
         for _k13, _v13 in dict.items(_node13):
-            if isinstance(_v13, (dict, list)):
+            if isinstance(_v13, (dict, list, tuple, set,
+                                 frozenset)):
                 _stack13.append(_v13)
             if not isinstance(_k13, str):
                 continue
             _sq13 = re.sub(r"[^a-z0-9]", "",
                            _canon_key(_k13))
-            if _sq13 in ("win", "iswin", "profitable",
-                         "green", "healthy", "passed",
-                         "success", "counted") and (
-                    _v13 is False or (
-                        type(_v13) in (int, float)
-                        and _v13 == 0)):
+            # Reader14b: filled/executed/valid=False.
+            if _claim_dissent(_k13, _v13):
                 raise ValueError(
                     "trade row dressed-loss synonym "
                     "contradicts the exported win")
@@ -665,7 +849,14 @@ def _check_row_truth(row: dict) -> None:
                     _a13 = _decoded_alias(_tok13)
                     if _a13:
                         _readings13.append(_a13)
+                _readings13.extend(re.sub(
+                    r"(?<=[a-z0-9])(?=[A-Z])", " ", _r13)
+                    for _r13 in list(_readings13))
                 for _reading13 in _readings13:
+                    if _dup_key_dissent(_reading13):
+                        raise ValueError(
+                            "trade row duplicate-key dissent "
+                            "contradicts the exported win")
                     _text13 = _fold_secret_text(
                         _reading13.replace("_", " ")
                         .replace("-", " ")).casefold()

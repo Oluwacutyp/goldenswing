@@ -574,6 +574,34 @@ def _redact_secrets_plain(text):
     # Contact/credential shapes (jrnl13b): email, phone
     # dress, ssh public-key line, 2fa code, Digest
     # response, session cookie and seed-words tails.
+    # Reader14b shapes: bot-token colon value, AWS
+    # secret-access-key, PEM header, grouped card,
+    # passphrase/mnemonic/wallet-seed tails, login/
+    # verification/pin codes, auth-token/x-api-key/
+    # private-key/ssh-key values.
+    text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
+                  "<redacted>", text)
+    text = re.sub(
+        r"(?i)-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}"
+        r"(?:\s+\S+)?", "<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:aws\s+)?secret\s+access\s+key\b"
+        r"\s*[:=]?\s*\S+", "secret=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(passphrase|mnemonic|wallet\s+seed|"
+        r"seed\s+phrase|recovery\s+phrase|"
+        r"private\s+phrase)\b[^\n]*",
+        r"\1=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:login|verification|auth|security|"
+        r"backup|access|authenticator|pin|one[-_ ]time)"
+        r"\s+code\b\s*[:=]?\s*\S+", "code=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:auth\s+token|x-api-key|private\s+key|"
+        r"ssh\s+key|access\s+key|secret\s+key|bot\s+token)"
+        r"\b\s*[:=]?\s*\S+", "secret=<redacted>", text)
+    text = re.sub(r"\b(?:\d{4}[ -]){3}\d{4}\b",
+                  "<redacted>", text)
     text = re.sub(
         r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
         r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
@@ -1116,6 +1144,16 @@ _PHRASE_DISSENT = (
     ("nothing", "placed"), ("broker", "said", "no"),
     ("passed", "on", "this"), ("stand", "aside"),
     ("no", "orders", "placed"), ("none", "placed"),
+    # Reader14b: validity/fill-failure phrases beside a
+    # fill minted ordered.
+    ("not", "valid"), ("never", "valid"),
+    ("invalid", "setup"), ("invalid", "trade"),
+    ("invalid", "order"), ("setup", "invalid"),
+    ("trade", "invalid"), ("order", "invalid"),
+    ("filled", "false"), ("valid", "false"),
+    ("executed", "false"), ("executed", "no"),
+    ("accepted", "false"), ("win", "false"),
+    ("is", "valid", "false"), ("unfilled",),
 )
 
 
@@ -1286,6 +1324,15 @@ def _phrase_dissent_uncached(p: str) -> bool:
 
 def _phrase_dissent_plain(p: str) -> bool:
     text = _phrase_normalized(p)
+    # Key=value dress (reader14b): segment splitting on
+    # ":" hid "valid: false" beside a fill.
+    if re.search(
+            r"\b(?:is\s+)?(?:filled|executed|valid|"
+            r"accepted|placed|submitted|taken|ordered|"
+            r"eligible|qualified|approved|win|counted)"
+            r"[\"']?\s*[:=]\s*[\"']?"
+            r"(?:false|no|none|0)\b", text):
+        return True
     # Dotted dress splits into one-letter segments
     # (census13b): squash the whole text first.
     _all = re.findall(r"[a-z]+", text)
@@ -1565,7 +1612,13 @@ _DISSENT_FALSE_KEYS = _dissent_keys(
     "practice", "sandbox",
     # jrnl13b dressed-loss synonyms beside a fill.
     "win", "is_win", "profitable", "green", "healthy",
-    "passed", "counted")
+    "passed", "counted",
+    # Reader14b execution-claim synonyms beside a fill.
+    "is_executed", "accepted", "is_accepted", "validity",
+    "was_filled", "was_executed", "order_filled",
+    "broker_filled", "setup_valid", "trade_valid",
+    "execution_ok", "fill", "confirmed_fill",
+    "fill_confirmed")
 _DISSENT_TRUE_KEYS = _dissent_keys(
     "veto", "vetoes", "blocked", "blocked_by", "denied",
     "declined", "rejected", "ineligible", "not_eligible",
@@ -1593,7 +1646,10 @@ _DISSENT_LABEL_KEYS = _dissent_keys(
     "gate", "gates", "state", "states",
     # Order12b error/environment label dissent.
     "error", "environment", "account_type",
-    "feed_status")
+    "feed_status",
+    # Reader14b status-label slots beside a fill.
+    "order_status", "fill_status", "execution_status",
+    "execution")
 _DISSENT_CODE_KEYS = _dissent_keys(
     "reason_code", "refusal_code", "reason_codes",
     "refusal_codes",
@@ -1783,6 +1839,13 @@ def _dissent_scalar(value, depth=0):
             return True, True
     if num is not None:
         return num == 0, num != 0
+    if isinstance(value, str) and str.__str__(
+            value).strip() in ("0", "0.0", "false", "no",
+                               "none"):
+        return True, False
+    if isinstance(value, str) and str.__str__(
+            value).strip() in ("1", "1.0", "true", "yes"):
+        return False, True
     folded = _fold_label(value)
     if folded is not None:
         word = folded.replace(".", "")
@@ -1791,6 +1854,17 @@ def _dissent_scalar(value, depth=0):
             return True, False
         if word in ("true", "yes", "1"):
             return False, True
+        # Encoded boolean dress (reader14b): filled=
+        # base64("false") beside a fill minted ordered.
+        if isinstance(value, str):
+            for _cand in _decoded_text_candidates(
+                    str.__str__(value)):
+                _folded = _fold_label(_cand)
+                _word = (_folded or "").replace(".", "")
+                if _word in ("false", "no", "none", "0"):
+                    return True, False
+                if _word in ("true", "yes", "1"):
+                    return False, True
         return False, False
     if value is None:
         return False, False
@@ -1973,7 +2047,8 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 if isinstance(key, str) and str.__str__(
                         key).strip().casefold() in (
                         "filled_volume",
-                        "executed_volume") and (
+                        "executed_volume", "fill_volume",
+                        "volume_filled") and (
                         # Census13b hair volume: below the
                         # 0.01 min lot is forged scale, the
                         # epsilon twin of zero filled volume.
@@ -2013,8 +2088,9 @@ def _refusal_beside_fill(dec: dict) -> bool:
                         or _affix in ("wins", "win")
                         and value == 0):
                     return True
-                if kind == "false" \
-                        and _dissent_scalar(value)[0]:
+                if kind == "false" and (
+                        _dissent_scalar(value)[0]
+                        or _is_dissent_label(value)):
                     return True
                 if kind == "true" and not (
                         _key_fold in _CONTRADICTORY_FOLDS
@@ -2135,9 +2211,19 @@ def _refusal_beside_fill(dec: dict) -> bool:
                     return True
             return False
         if isinstance(node, (list, tuple)):
+            # Pair dress (reader14b): [("filled", False)]
+            # beside a fill is the claim it names.
+            _items = _rows(node)
+            if len(_items) == 2 \
+                    and isinstance(_items[0], str) \
+                    and _dissent_key(_items[0]) in (
+                        "false", "label") and (
+                        _dissent_scalar(_items[1])[0]
+                        or _is_dissent_label(_items[1])):
+                return True
             return any(scan(item, depth + 1,
                             discuss=discuss)
-                       for item in _rows(node))
+                       for item in _items)
         if isinstance(node, str) and not discuss:
             # Bare-string container dissent (jrnl12b): a
             # phrase/loss string flattened from a set or
@@ -2167,7 +2253,12 @@ _DISSENT_LABEL_CANON = frozenset(
                   "notfilled", "neverfilled",
                   "notexecuted", "notplaced",
                   "loss", "lost", "lose", "loser",
-                  "losing", "defeat", "defeated"))
+                  "losing", "defeat", "defeated",
+                  # Reader14b validity/fill labels.
+                  "invalid", "unfilled", "nofill",
+                  "notvalid", "executionfailed",
+                  "fillfailed", "orderfailed", "expired",
+                  "void", "none", "failed"))
 
 def decision_bucket(decision: dict | None) -> str:
     """The ONE terminal bucket a candidate's decision falls in.

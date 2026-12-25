@@ -139,12 +139,14 @@ def _canon_int(v):
         return None
 
 
-def _canon_t(v):
-    """Bar index inside a real frame, else None."""
+def _canon_t(v, _max_t=_MAX_T):
+    """Bar index inside a real frame, else None.  The cap is
+    captured: a value callback rebinding the module constant
+    must not widen the judge (reader-14a)."""
     if type(v) is int:
-        return v if 0 <= v <= _MAX_T else None
+        return v if 0 <= v <= _max_t else None
     iv = _canon_int(v)
-    return iv if iv is not None and 0 <= iv <= _MAX_T else None
+    return iv if iv is not None and 0 <= iv <= _max_t else None
 
 
 def _canon_str(v):
@@ -353,11 +355,13 @@ def _swing_flags(arr, n, kind):
 # far past any real gold move — a sustained +30% repricing gap
 # and a gradual multi-x drift both pass, the median adapting as
 # accepted closes arrive — while unit errors (x1000, /1e6) die.
-# Bootstrap: scale is unknowable before 5 accepted bars, so the
-# first bars are judged only by the absolute overflow guard
-# (no real instrument prints beyond 1e12 or below 1e-12; those
-# magnitudes overflow ATR arithmetic) and the intra-bar span
-# (high > 5x low in one bar is a corrupt wick, not a market).
+# Bootstrap (reader-14a): before 5 accepted bars the head
+# median of the first 20 sound closes is the reference —
+# foreign head bars judged only by the absolute guard
+# poisoned the reference and locked the honest frame out.
+# The absolute overflow guard (no real instrument prints
+# beyond 1e12 or below 1e-12) and intra-bar span (high > 5x
+# low in one bar is a corrupt wick) judge every bar.
 _SCALE_RATIO = 5.0
 _SCALE_WINDOW = 100
 _SCALE_MIN_PRIOR = 5
@@ -365,18 +369,20 @@ _ABS_PRICE_MAX = 1e12
 _ABS_PRICE_MIN = 1e-12
 
 
-def _price_fin(v):
+def _price_fin(v, _lo=_ABS_PRICE_MIN, _hi=_ABS_PRICE_MAX):
     """Finite price inside the absolute guard, else None — a
-    1e308 pool/range/level is unit corruption, not a level."""
+    1e308 pool/range/level is unit corruption, not a level.
+    Bounds captured against callback rebinding (reader-14a)."""
     if type(v) is float:  # perf16 inline of _fin's fast path
-        return v if _ABS_PRICE_MIN <= v <= _ABS_PRICE_MAX else None
+        return v if _lo <= v <= _hi else None
     fv = _fin(v)
-    if fv is None or not _ABS_PRICE_MIN <= fv <= _ABS_PRICE_MAX:
+    if fv is None or not _lo <= fv <= _hi:
         return None
     return fv
 
 
-def _near_ref(price, ref) -> bool:
+def _near_ref(price, ref, _ratio=_SCALE_RATIO,
+              _lo=_ABS_PRICE_MIN, _hi=_ABS_PRICE_MAX) -> bool:
     """Structure price inside the frame's 5x scale band around
     the snapshot close (reader-10a): a 37000 pool/swing/zone
     beside a 3700 close is foreign-scale dress, not a level.
@@ -384,17 +390,20 @@ def _near_ref(price, ref) -> bool:
     judge against); a non-finite ref judges nothing sound."""
     if ref is None:
         return True
-    return math.isfinite(ref) and _ABS_PRICE_MIN <= ref \
-        <= _ABS_PRICE_MAX and ref / _SCALE_RATIO <= price \
-        <= ref * _SCALE_RATIO
+    return math.isfinite(ref) and _lo <= ref <= _hi \
+        and ref / _ratio <= price <= ref * _ratio
 
 
-def _scale_ok(high, low, close, geom_ok):
-    """Accepted-bar mask: geometry + magnitude seam (above)."""
-    ok = geom_ok & (high <= _ABS_PRICE_MAX) \
-        & (low >= _ABS_PRICE_MIN)
+def _scale_ok(high, low, close, geom_ok, _ratio=_SCALE_RATIO,
+              _window=_SCALE_WINDOW,
+              _min_prior=_SCALE_MIN_PRIOR,
+              _abs_max=_ABS_PRICE_MAX, _abs_min=_ABS_PRICE_MIN):
+    """Accepted-bar mask: geometry + magnitude seam (above).
+    Judge constants captured: a value callback rebinding
+    them mid-extraction minted the foreign bar (reader-14a)."""
+    ok = geom_ok & (high <= _abs_max) & (low >= _abs_min)
     with np.errstate(over="ignore", invalid="ignore"):
-        ok &= high <= _SCALE_RATIO * low
+        ok &= high <= _ratio * low
     ok = ok.copy()
     # perf19 sufficient condition: every bar geometrically
     # sound and the whole frame inside one 5x band — the
@@ -410,26 +419,39 @@ def _scale_ok(high, low, close, geom_ok):
             and low.dtype == np.float64 \
             and close.dtype == np.float64:
         c_lo = close.min()
-        if c_lo > 0 and high.max() <= _SCALE_RATIO * c_lo \
-                and low.min() >= close.max() / _SCALE_RATIO:
+        if c_lo > 0 and high.max() <= _ratio * c_lo \
+                and low.min() >= close.max() / _ratio:
             return ok
+    # Bootstrap seed (reader-14a): before _min_prior accepted
+    # closes exist, judge against the head median of the
+    # first 100 sound closes — foreign head bars otherwise
+    # poison the reference and lock the honest frame out
+    # (majority-absent []), while an own-scale frame reads
+    # whole.  Rolling median takes over once seeded by
+    # accepted closes, so a later jump still refuses.
+    _head = close[:20][ok[:20]]
+    _head = _head[np.isfinite(_head) & (_head > 0)]
+    _seed = float(np.median(_head)) \
+        if len(_head) >= _min_prior else None
     window: deque = deque()
     ordered: list = []  # sorted window closes, median is O(1)
     for t in range(len(close)):
         if not ok[t]:
             continue
-        if len(ordered) >= _SCALE_MIN_PRIOR:
+        if len(ordered) >= _min_prior:
             m = len(ordered) // 2
             ref = ordered[m] if len(ordered) % 2 else \
                 0.5 * ordered[m - 1] + 0.5 * ordered[m]
-            if high[t] > _SCALE_RATIO * ref \
-                    or low[t] < ref / _SCALE_RATIO:
-                ok[t] = False
-                continue
+        else:
+            ref = _seed
+        if ref is not None and (high[t] > _ratio * ref
+                                or low[t] < ref / _ratio):
+            ok[t] = False
+            continue
         c = float(close[t])
         window.append(c)
         bisect.insort(ordered, c)
-        if len(window) > _SCALE_WINDOW:
+        if len(window) > _window:
             del ordered[bisect.bisect_left(ordered, window.popleft())]
     return ok
 
@@ -978,7 +1000,9 @@ def _pair_ok(hi, lo, close, blo, bhi) -> bool:
              or (blo <= hi <= bhi and blo <= lo <= bhi)))
 
 
-def _session_clock_coherent(ts, session, killzone) -> bool:
+def _session_clock_coherent(ts, session, killzone,
+                            _hours=_SESSION_HOURS,
+                            _kz=_KZ_HOURS) -> bool:
     """state._coherent_claims' session leg, exact (perf22a):
     the claim must be possible at the timestamp's UTC hour.
     Only no-clock / naive / fixed-offset / ZoneInfo clocks
@@ -1000,17 +1024,27 @@ def _session_clock_coherent(ts, session, killzone) -> bool:
                 ts.year, ts.month, ts.day, ts.hour, ts.minute,
                 ts.second, tzinfo=tz, fold=ts.fold)
             _utc = plain.astimezone(_datetime.timezone.utc)
+            # A DST-gap wall stamp never occurred: the
+            # constructor re-derives it (off, no killzone),
+            # the trusted mint must not bypass that verdict.
+            if _utc.astimezone(tz).replace(
+                    tzinfo=None) != plain.replace(tzinfo=None):
+                return False
             hour = _utc.hour
             utc_fields = (_utc.year, _utc.month, _utc.day, hour)
         except Exception:  # noqa: BLE001 - constructor decides
             return False
     else:
         return False
-    if hour == 0 and ts.minute == 0 and ts.second == 0 \
-            and ts.microsecond == 0 and tz is not None:
-        return True  # midnight date-stamp placeholder
-    if hour in _SESSION_HOURS[session] and (
-            not killzone or hour in _KZ_HOURS):
+    if hour == 0 and ts.hour == 0 and ts.minute == 0 \
+            and ts.second == 0 and ts.microsecond == 0 \
+            and tz is not None:
+        # Midnight date-stamp placeholder: the WALL clock is
+        # midnight UTC (reader-14a).  19:00 EST converting to
+        # midnight UTC is a real asia instant, not a stamp.
+        return True
+    if hour in _hours.get(session, ()) and (
+            not killzone or hour in _kz):
         return True
     # perf23a boundary hours: exact-clock claims mint
     # trusted (the constructor would re-derive the same
@@ -1056,7 +1090,11 @@ class MarketReader:
             and all(v <= arr[k] + eps
                     for k in range(i + 1, i + n + 1))
 
-    def read(self, df: pd.DataFrame) -> list[MarketState]:
+    def read(self, df: pd.DataFrame, *, _hp=_header_positions,
+             _trusted=_trusted_tz, _tag=_dst_tag_sessions,
+             _day_keys=_trading_day_keys, _scale=_scale_ok,
+             _clock_re=_STRING_CLOCK, _off_re=_OFFSET_CLOCK,
+             _ohlc=_OHLC) -> list[MarketState]:
         # Absent frame / absent OHLC columns / absent clock is
         # absent data — [], never a crash and never fabricated
         # states (a RangeIndex read as epoch-ns invented "asia"
@@ -1088,7 +1126,7 @@ class MarketReader:
         # missing/duplicate/respelled-duplicate OHLC is absent,
         # never a guessed series; eq/hash-lying labels cannot
         # shadow the honest column.
-        _positions = _header_positions(_cols)
+        _positions = _hp(_cols)
         if _positions is None:
             return []
         try:
@@ -1097,7 +1135,7 @@ class MarketReader:
             # rewriting a not-yet-read column): snapshot the
             # stored blocks first.  Numeric frames take no copy.
             if any(df.iloc[:, _positions[c]].dtype.kind
-                   not in "fiu" for c in _OHLC):
+                   not in "fiu" for c in _ohlc):
                 df = pd.DataFrame(vars(df)["_mgr"].copy(deep=True))
             # Plain OHLC-only frame by POSITION: label lookup on
             # the caller's labels (eq/hash lies, stale "_ts")
@@ -1127,7 +1165,7 @@ class MarketReader:
         def _valid_mask(frame):
             o, h, lo, c = (_col(frame, "open"), _col(frame, "high"),
                            _col(frame, "low"), _col(frame, "close"))
-            return _scale_ok(h, lo, c, valid_ohlc(o, h, lo, c))
+            return _scale(h, lo, c, valid_ohlc(o, h, lo, c))
 
         index = df.index
         if isinstance(index, pd.DatetimeIndex):
@@ -1141,7 +1179,7 @@ class MarketReader:
                 except Exception:  # noqa: BLE001
                     return []
                 df.index = index
-            if index.tz is not None and not _trusted_tz(index.tz):
+            if index.tz is not None and not _trusted(index.tz):
                 # Spoofed tzinfo shifted the clock 12h into a
                 # fabricated session — untrusted clock absent.
                 return []
@@ -1190,7 +1228,7 @@ class MarketReader:
                             and _tz.utcoffset(_plain) is not None
                     except Exception:  # noqa: BLE001
                         return []
-                    if _aware and not _trusted_tz(_tz):
+                    if _aware and not _trusted(_tz):
                         return []
                     _aware_seen = _aware_seen or _aware
                     _naive_seen = _naive_seen or not _aware
@@ -1201,9 +1239,9 @@ class MarketReader:
                     # (whitelist above); anything dateutil would
                     # complete by guessing a component is absent.
                     if not _s.isascii() \
-                            or not _STRING_CLOCK.match(_s):
+                            or not _clock_re.match(_s):
                         return []
-                    _off = _OFFSET_CLOCK.search(_s)
+                    _off = _off_re.search(_s)
                     if _off and _off.group(1)[0] in "+-":
                         _dig = _off.group(1)[1:].replace(":", "")
                         _oh, _om = int(_dig[:2]), int(_dig[2:])
@@ -1283,8 +1321,18 @@ class MarketReader:
         # 1e6 print minted BOS.  Clean frames identical.  A
         # frame with no valid bar at all is absent data — [],
         # never a page of fabricated range states.
-        ok = _scale_ok(high, low, close,
-                       valid_ohlc(open_, high, low, close))
+        _geom = valid_ohlc(open_, high, low, close)
+        ok = _scale(high, low, close, _geom)
+        # Head-splice identity (reader-9a pin, kept under the
+        # reader-14a bootstrap seed): >=5 geometrically valid
+        # foreign-scale bars before the first accepted bar is
+        # a spliced frame identity — absent, never a tail
+        # read under a poisoned head.  Fewer is minority
+        # corruption: absent bars, honest tail reads.
+        if ok.any():
+            _first = int(np.argmax(ok))
+            if _first >= 5 and int(_geom[:_first].sum()) >= 5:
+                return []
         if int(ok.sum()) * 2 <= n_bars:
             # Majority-absent frame (reader-9a): 5 foreign-scale
             # head bars poisoned the scale reference and erased
@@ -1354,7 +1402,7 @@ class MarketReader:
         # authority; the legacy fixed-UTC reader.sessions was an
         # hour wrong all summer and is backtest-only).  State
         # killzone stays a bool for its live consumers.
-        _sess_names, _sess_kz = _dst_tag_sessions(index_utc)
+        _sess_names, _sess_kz = _tag(index_utc)
         sess_names = _sess_names
         sess_kz = [k is not None for k in _sess_kz]
 
@@ -1362,7 +1410,7 @@ class MarketReader:
         # Trading day (18:00 ET reopen), not UTC calendar date:
         # UTC grouping split every session into two fragment
         # "days" (322 fragments vs 267 trading days on the export).
-        bar_day = _trading_day_keys(index_utc)
+        bar_day = _day_keys(index_utc)
         snap_by_day = self._daily_snapshots(df, bar_day, cfg)
         # Perf6: day keys as ns ints — list(DatetimeIndex) builds
         # a Timestamp per bar; grouping/lookup are identical.
@@ -1718,7 +1766,10 @@ class MarketReader:
 
     # -- daily context -------------------------------------------------------
     def _daily_snapshots(self, df: pd.DataFrame, bar_day: pd.DatetimeIndex,
-                         cfg: ReaderConfig) -> dict:
+                         cfg: ReaderConfig, *,
+                         _hp=_header_positions,
+                         _trusted=_trusted_tz,
+                         _scale=_scale_ok) -> dict:
         """Per-trading-day bias snapshots built from COMPLETED days.
 
         Returns {day: (daily_bias, daily_trend, last_d1_swing_high,
@@ -1754,7 +1805,7 @@ class MarketReader:
             return {}
         if bar_day.hasnans or not bar_day.is_monotonic_increasing \
                 or (bar_day.tz is not None
-                    and not _trusted_tz(bar_day.tz)):
+                    and not _trusted(bar_day.tz)):
             return {}
         try:
             if not (bar_day == bar_day.normalize()).all():
@@ -1778,7 +1829,7 @@ class MarketReader:
                 return {}
         # Header identity + position extraction, as read()
         # (reader-9a): respelled duplicates are ambiguous.
-        _positions = _header_positions(df.columns) \
+        _positions = _hp(df.columns) \
             if not isinstance(df.columns, pd.MultiIndex) else None
         if _positions is None:
             return {}
@@ -1863,7 +1914,7 @@ class MarketReader:
         _geom = np.isfinite(d_high) & np.isfinite(d_low) \
             & np.isfinite(d_close) & (d_high >= d_low) \
             & (d_close <= d_high) & (d_close >= d_low)
-        _ok = _scale_ok(d_high, d_low, d_close, _geom)
+        _ok = _scale(d_high, d_low, d_close, _geom)
         if int(_ok.sum()) * 2 <= len(days):
             # Majority-absent days: a foreign-scale head minted
             # the daily bias for every honest day after it.
@@ -2179,7 +2230,7 @@ class MarketReader:
                   bear_disp_fvg_age=None, daily_trend="range", daily_bias=0,
                   daily_swing_high=None, daily_swing_low=None,
                   ema_stack=0, flips=None, cfg=None,
-                  _range="unset") -> MarketState:
+                  _range="unset", _trusted=_trusted_tz) -> MarketState:
         # Degenerate snapshot inputs are absent/neutral, never
         # fabricated state and never a crash.  Every value is
         # canonicalized once (plain float/int/str) and every
@@ -2223,7 +2274,7 @@ class MarketReader:
                 # A spoofed tzinfo is an untrusted clock: absent,
                 # never a fabricated offset for consumers.
                 if ts.tzinfo is not None \
-                        and not _trusted_tz(ts.tzinfo):
+                        and not _trusted(ts.tzinfo):
                     ts = None
             elif isinstance(ts, _datetime.datetime):
                 try:
@@ -2236,7 +2287,7 @@ class MarketReader:
                         g("minute"), g("second"), g("microsecond"),
                         tzinfo=g("tzinfo"))
                     if ts.tzinfo is not None \
-                            and not _trusted_tz(ts.tzinfo):
+                            and not _trusted(ts.tzinfo):
                         ts = None
                 except Exception:  # noqa: BLE001
                     ts = None
@@ -2662,7 +2713,8 @@ class MarketReader:
                           daily_trend="range", daily_bias=0,
                           daily_swing_high=None,
                           daily_swing_low=None, ema_stack=0,
-                          flips=None, cfg=None, _range="unset"):
+                          flips=None, cfg=None, _range="unset",
+                          _trusted=_trusted_tz):
         """perf19 trusted snapshot: read()'s private fast path.
 
         Byte-identical to _snapshot for the exact shapes
@@ -2756,7 +2808,7 @@ class MarketReader:
                     and type(ts) is not _datetime.datetime:
                 return _orig()
             if ts.tzinfo is not None \
-                    and not _trusted_tz(ts.tzinfo):
+                    and not _trusted(ts.tzinfo):
                 return _orig()
         for _age_v in (trend_since, bull_disp_age, bear_disp_age,
                        bull_disp_fvg_age, bear_disp_fvg_age):
