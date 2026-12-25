@@ -23,6 +23,7 @@ import fractions as _fractions
 import math as _math
 import sys as _sys
 from dataclasses import dataclass, field
+from functools import lru_cache as _lru_cache
 
 
 def _stored(obj, cls, name):
@@ -1245,6 +1246,22 @@ def _session_clock(value):
         return "off", False
 
 
+# perf23a: exact session clock by UTC (date, hour).  Every
+# session/killzone boundary in _session_clock sits on a UTC
+# hour (Tokyo 9 JST = 00 UTC; London 7/16 local and New
+# York 2/5/7/10/16 local are whole-hour offsets), so the
+# exact verdict is constant within a UTC hour and one
+# derivation serves every bar in it.  The representative
+# minute is 30: exact midnight is the date-stamp
+# placeholder shape, judged by the callers before here.
+@_lru_cache(maxsize=4096)
+def _exact_session_clock(year, month, day, hour):
+    from datetime import datetime, timezone
+
+    return _session_clock(datetime(
+        year, month, day, hour, 30, tzinfo=timezone.utc))
+
+
 def _clean_features(value):
     """FeatureSet or None: a junk/secret object filed as
     features must not ride into judgment surfaces.  The
@@ -1314,8 +1331,10 @@ def _coherent_claims(state) -> bool:
         return True  # junk clock cleans to None in slow path
     g = lambda name: getattr(datetime, name).__get__(ts)
     tz = g("tzinfo")
+    utc_fields = None
     if tz is None:
         hour = g("hour")
+        utc_fields = (g("year"), g("month"), g("day"), hour)
     elif _trusted_tz_state(tz):
         try:
             plain = datetime(g("year"), g("month"), g("day"),
@@ -1342,7 +1361,9 @@ def _coherent_claims(state) -> bool:
                             tzinfo=ZoneInfo(zone), fold=1)
                         .utcoffset()):
                 return False
-            hour = plain.astimezone(timezone.utc).hour
+            _utc = plain.astimezone(timezone.utc)
+            hour = _utc.hour
+            utc_fields = (_utc.year, _utc.month, _utc.day, hour)
         except Exception:  # noqa: BLE001
             return False
     else:
@@ -1350,9 +1371,18 @@ def _coherent_claims(state) -> bool:
     if hour == 0 and g("minute") == 0 and g("second") == 0 \
             and g("microsecond") == 0 and tz is not None:
         return True  # exact-midnight date-stamp placeholder
-    if hour not in _SESSION_HOURS_FROZEN.get(state.session, ()):
-        return False
-    return not state.killzone or hour in _KZ_HOURS
+    if hour in _SESSION_HOURS_FROZEN.get(state.session, ()) \
+            and (not state.killzone or hour in _KZ_HOURS):
+        return True
+    # perf23a boundary hours: a claim EXACTLY equal to the
+    # timestamp's own DST clock is coherent — the slow
+    # path would re-derive the identical pair.  Forged
+    # boundary claims still fall through (values unchanged).
+    return type(state.session) is str \
+        and type(state.killzone) is bool \
+        and utc_fields is not None \
+        and _exact_session_clock(*utc_fields) == (
+            state.session, state.killzone)
 
 
 @dataclass(slots=True)

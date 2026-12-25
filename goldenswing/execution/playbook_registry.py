@@ -44,6 +44,7 @@ import unicodedata
 import urllib.parse
 import weakref
 from dataclasses import dataclass
+from functools import lru_cache
 from types import MappingProxyType
 
 from .. import contextmap as _contextmap
@@ -831,15 +832,41 @@ _CONFUSABLE_FOLD = str.maketrans({
     "ы": "b", "ь": "b", "э": "e", "ю": "io", "я": "r",
 })
 _LEET_DIGIT_RE = re.compile(r"(?<=[a-z])[0-9](?=[a-z])")
+_HEX_TOKEN_RE = re.compile(r"[0-9a-fA-F]+")
+_B32_TOKEN_RE = re.compile(r"[A-Z2-7]+")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{6,}")
+_ASCII_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _fold_text(text: str) -> str:
+    # perf23a: pure fold, judged twice per gate text
+    # (secret dress + phrase dissent) and per variant.
+    if len(text) <= 1000:
+        return _fold_text_cached(text)
+    return _fold_text_uncached(text)
+
+
+@lru_cache(maxsize=4096)
+def _fold_text_cached(text: str) -> str:
+    return _fold_text_uncached(text)
+
+
+def _fold_text_uncached(text: str) -> str:
     """Prose folded to its plain reading (census13a):
     NFKC (fullwidth), casefold, confusable scripts,
     diacritics and invisible VS/tag/bidi marks stripped,
     leet digits between letters read as letters."""
     # Translate before casefold too: Cherokee capitals
     # casefold to a different block than the table.
+    if text.isascii():
+        # perf23a exact ASCII path: NFKC/NFKD are the
+        # identity on ASCII, both translate tables key
+        # only non-ASCII, casefold is lower, and no ASCII
+        # char carries category Mn/Me/Cf — the full fold
+        # below reduces to lower + the leet-digit read.
+        return _LEET_DIGIT_RE.sub(
+            lambda m: m.group().translate(_LEET),
+            text.lower())
     folded = unicodedata.normalize(
         "NFKC", text).translate(_CONFUSABLE_FOLD)
     folded = folded.casefold().translate(_SMALL_CAPS)
@@ -853,14 +880,30 @@ def _fold_text(text: str) -> str:
 
 
 def _decoded_texts(text: str) -> tuple:
+    # perf23a: pure decodings, judged by both the secret
+    # and dissent gates on the same exact text.
+    if len(text) <= 1000:
+        return _decoded_texts_cached(text)
+    return _decoded_texts_uncached(text)
+
+
+@lru_cache(maxsize=4096)
+def _decoded_texts_cached(text: str) -> tuple:
+    return _decoded_texts_uncached(text)
+
+
+def _decoded_texts_uncached(text: str) -> tuple:
     """Bounded decodings of dressed prose (census13a):
     entity / url / quoted-printable whole-text, plus
     base64 / base32 / hex tokens.  Protective only —
     a decoding is judged for dissent/secrets, never
     trusted as the declaration."""
     out = []
-    for cand in (html.unescape(text),
-                 urllib.parse.unquote(text)):
+    # perf23a exact gates: unescape is the identity
+    # without "&", unquote without "%".
+    for cand in ((html.unescape(text),) if "&" in text
+                 else ()) + ((urllib.parse.unquote(text),)
+                             if "%" in text else ()):
         if cand != text:
             out.append(cand)
     if "=" in text:
@@ -872,18 +915,24 @@ def _decoded_texts(text: str) -> tuple:
                 out.append(cand)
         except (ValueError, UnicodeDecodeError):
             pass
-    for token in re.findall(r"[A-Za-z0-9+/=_-]{6,}", text)[:64]:
+    for token in _TOKEN_RE.findall(text)[:64]:
         decoders = []
-        if len(token) % 2 == 0 and all(
-                c in "0123456789abcdefABCDEF"
-                for c in token):
+        if len(token) % 2 == 0 \
+                and _HEX_TOKEN_RE.fullmatch(token):
             decoders.append(
                 lambda t=token: bytes.fromhex(t))
         decoders.append(lambda t=token: base64.b64decode(
             t + "=" * (-len(t) % 4), validate=False))
-        decoders.append(lambda t=token: base64.b32decode(
-            t.rstrip("=").upper()
-            + "=" * (-len(t.rstrip("=")) % 8)))
+        # perf23a exact prefilter: base32 only decodes
+        # A-Z2-7 payloads whose length mod 8 is a valid
+        # quantum (0/2/4/5/7); every other token raised
+        # and was skipped, identically.
+        _b32 = token.rstrip("=").upper()
+        if len(_b32) % 8 in (0, 2, 4, 5, 7) \
+                and _B32_TOKEN_RE.fullmatch(_b32):
+            decoders.append(lambda t=token: base64.b32decode(
+                t.rstrip("=").upper()
+                + "=" * (-len(t.rstrip("=")) % 8)))
         for decode in decoders:
             try:
                 cand = decode().decode("utf-8", "strict")
@@ -897,12 +946,40 @@ def _decoded_texts(text: str) -> tuple:
 
 
 def _phrase_dissent(text, _depth: int = 0) -> bool:
+    return _phrase_dissent_inner(text, _depth, {})
+
+
+def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
+    # perf23a: transform variants (rot13/atbash/reversed
+    # commute, each its own inverse) revisit texts already
+    # cleared in this top-level call — 13 transform nodes
+    # for 8 distinct texts.  A text cleared at depth d is
+    # cleared at every deeper depth (shallower explores a
+    # superset of variants); _seen records the shallowest
+    # clearing depth per exact text.  Verdicts identical.
     if type(text) is not str:
+        return False
+    if _seen.get(text, 99) <= _depth:
         return False
     folded = _fold_text(text).replace(
         "can't", "cannot").replace(
             "won't", "will not").replace("n't", " not")
     words = re.findall(r"[a-z0-9]+", folded)
+    result = _phrase_dissent_words(words)
+    if not result and _depth < 2:
+        # Encoded dissent: rot13 / atbash / reversed /
+        # entity / url / qp / base64 / base32 / hex.
+        variants = [codecs.encode(folded, "rot_13"),
+                    _atbash(folded), folded[::-1]]
+        variants.extend(_decoded_texts(text))
+        result = any(_phrase_dissent_inner(v, _depth + 1, _seen)
+                     for v in variants if v != text)
+    if not result and _seen.get(text, 99) > _depth:
+        _seen[text] = _depth
+    return result
+
+
+def _phrase_dissent_words(words) -> bool:
     if " ".join(words) in ("disabled", "shadow", "off",
                            "killed", "halted"):
         return True
@@ -919,10 +996,17 @@ def _phrase_dissent(text, _depth: int = 0) -> bool:
         for phrase in _DISSENT_PHRASES:
             if "".join(phrase) in joined:
                 return True
+    # perf23a: candidate positions by first word instead
+    # of slicing every window for every phrase; the same
+    # occurrences are judged, negator rule included.
+    positions: dict = {}
+    for i, w in enumerate(words):
+        positions.setdefault(w, []).append(i)
     for phrase in _DISSENT_PHRASES:
         width = len(phrase)
-        for i in range(len(words) - width + 1):
-            if tuple(words[i:i + width]) != phrase:
+        for i in positions.get(phrase[0], ()):
+            if i + width > len(words) \
+                    or tuple(words[i:i + width]) != phrase:
                 continue
             # A negated phrase is the opposite assertion
             # ("not shadow only"); phrases carrying their
@@ -931,15 +1015,6 @@ def _phrase_dissent(text, _depth: int = 0) -> bool:
                     w in _NEGATORS
                     for w in words[max(0, i - 3):i]):
                 continue
-            return True
-    if _depth < 2:
-        # Encoded dissent: rot13 / atbash / reversed /
-        # entity / url / qp / base64 / base32 / hex.
-        variants = [codecs.encode(folded, "rot_13"),
-                    _atbash(folded), folded[::-1]]
-        variants.extend(_decoded_texts(text))
-        if any(_phrase_dissent(v, _depth + 1)
-               for v in variants if v != text):
             return True
     return False
 
@@ -964,13 +1039,32 @@ def _clean_text(value, *, limit: int) -> bool:
     plural / compound / encoded dress leaks whole,
     census10a).  Phrase dissent beside the live flag is
     refused the same way (census12a)."""
+    # perf23a: the verdict is a pure function of the
+    # exact text + limit, and the registry judges the
+    # same gate prose on class, instance and class again
+    # per spec at import (834 calls, 213 distinct texts).
+    # Bounded memo, same precedent as secret_shaped's.
+    if type(value) is str and type(limit) is int \
+            and len(value) <= 4000:
+        return _clean_text_cached(value, limit)
+    return _clean_text_uncached(value, limit)
+
+
+@lru_cache(maxsize=4096)
+def _clean_text_cached(value: str, limit: int) -> bool:
+    return _clean_text_uncached(value, limit)
+
+
+def _clean_text_uncached(value, limit: int) -> bool:
     return type(value) is str and bool(value.strip()) \
         and len(value) <= limit \
         and not _secret_dressed(value) \
         and not _phrase_dissent(value) \
-        and all(32 <= ord(ch) != 127
+        and (not _ASCII_CONTROL_RE.search(value)
+             if value.isascii() else all(
+                32 <= ord(ch) != 127
                 and unicodedata.category(ch) not in
-                ("Cc", "Cf", "Zl", "Zp") for ch in value)
+                ("Cc", "Cf", "Zl", "Zp") for ch in value))
 
 
 def _flatten_bounded(value, cap: int):
@@ -1149,6 +1243,10 @@ def _declaration_vocab_snapshot():
         "_INDEX_TOKEN_RE", "_DIGIT_STEM_RE", "_SPEC_FIELDS",
         "_atbash", "_decoded_identities", "_fold_text",
         "_decoded_texts", "_secret_dressed",
+        "_phrase_dissent_inner", "_phrase_dissent_words",
+        "_clean_text_cached", "_clean_text_uncached",
+        "_fold_text_cached", "_fold_text_uncached",
+        "_decoded_texts_cached", "_decoded_texts_uncached",
         "_flatten_bounded", "_hunting_cell_ok", "_junk",
         "_register_spec_pin",
         "_declaration_vocab_snapshot",
@@ -1174,6 +1272,10 @@ _PINNED_FUNC_NAMES = (
     "_flatten_bounded", "_hunting_cell_ok", "_junk",
     "_atbash", "_decoded_identities", "_fold_text",
     "_decoded_texts", "_secret_dressed",
+    "_phrase_dissent_inner", "_phrase_dissent_words",
+    "_clean_text_cached", "_clean_text_uncached",
+    "_fold_text_cached", "_fold_text_uncached",
+    "_decoded_texts_cached", "_decoded_texts_uncached",
     "_register_spec_pin", "_declaration_vocab_snapshot",
     "_integrity_snapshot", "_integrity_restore",
     "secret_shaped", "spec_for", "order_route_for",

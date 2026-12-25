@@ -453,12 +453,19 @@ def _sound_frame_inner(frame):
             return None
         if clock.hasnans or not clock.equals(index_utc):
             return None
-    out = frame[~frame.index.duplicated(keep="last")].copy()
+    # perf23c: a unique index needs no duplicated-mask
+    # frame construction; exact numeric dtypes are their
+    # own to_numeric coercion (the __setitem__ round-trip
+    # per column per section was pure pandas overhead).
+    out = frame.copy() if frame.index.is_unique else \
+        frame[~frame.index.duplicated(keep="last")].copy()
     for c in ("open", "high", "low", "close"):
         dtype = out[c].dtype
         # String prices coerced and complex prices silently
         # discarded their imaginary part into recorded reads;
         # only real numeric dtypes are bars.
+        if dtype.kind in "fiu":
+            continue
         if not pd.api.types.is_numeric_dtype(dtype) \
                 or pd.api.types.is_bool_dtype(dtype) \
                 or pd.api.types.is_complex_dtype(dtype):

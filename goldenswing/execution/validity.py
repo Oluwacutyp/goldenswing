@@ -539,10 +539,30 @@ _ROT13_FULL13 = str.maketrans(
     "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
 
 
+#: perf23b ASCII fold tables: on pure-ASCII text every
+#: stage of _fold13 below is the identity except the
+#: Cc-non-whitespace strip (NFD/NFKC have no ASCII
+#: decompositions, _CONFUSABLES has no ASCII keys, no
+#: tag/Cf/Mn/Me characters exist in ASCII) — verified
+#: over all 128 codepoints in test_perf23b.
+_FOLD13_ASCII_DROP = {c: None for c in range(32)
+                      if chr(c) not in "\t\n\v\f\r"}
+_FOLD13_ASCII_DROP[127] = None
+_FOLD13_SEP_RE = re.compile(r"[^a-z0-9]+")
+
+
 def _fold13(text: str) -> str:
     """Confusable/invisible fold to snake tokens (geo13c):
     tag/bidi/VS/ZWSP dress and homoglyph scripts are the
     Latin words they imitate, never fresh vocabulary."""
+    if text.isascii():
+        # perf23b: QM evidence details are ASCII templates
+        # re-folded per alive setup per bar; the Unicode
+        # pipeline below is the identity on them apart
+        # from the Cc strip + lower + separator collapse.
+        return _FOLD13_SEP_RE.sub(
+            "_", text.translate(
+                _FOLD13_ASCII_DROP).lower()).strip("_")
     text = "".join(
         chr(ord(c) - 0xE0000)
         if 0xE0020 <= ord(c) <= 0xE007E else c
@@ -570,7 +590,7 @@ def _decoded_texts13(text: str):
     out.append(text[::-1])
     out.append(" ".join(
         token[::-1] for token in text.split()))
-    if "=2" in text or re.search(r"=[0-9a-fA-F]{2}", text):
+    if "=" in text and re.search(r"=[0-9a-fA-F]{2}", text):
         out.append(re.sub(
             r"=([0-9a-fA-F]{2})",
             lambda m: chr(int(m.group(1), 16)), text))
@@ -940,7 +960,11 @@ _SECRET_TRIGGERS = (
     # Geo12c plain-phrase secret triggers.
     "recovery", "wallet", "passcode", "iban", "cvv", "cvc",
     "totp", "2fa", "code", "card", "sort", "bank",
-    "routing", "phrase")
+    "routing", "phrase",
+    # perf23 merge: plain login/security/verification/
+    # backup/one-time alternatives were missing, so those
+    # details journaled whole; screen is now complete.
+    "login", "security", "verification", "backup", "time")
 
 
 #: perf21a: QM re-judges the same constant details every
@@ -950,6 +974,32 @@ _SECRET_TRIGGERS = (
 #: detail never rides the cache (its __eq__/__hash__ lie).
 _SECRET_FREE_CACHE: dict = {}
 _SECRET_FREE_CACHE_MAX = 4096
+
+#: perf23b: complete trigger screen for _SECRET_RE on a
+#: decoded candidate.  Every regex alternative contains
+#: one of these substrings case-insensitively (keyword
+#: alternatives verbatim — including login/security/
+#: verification/backup/one-time, which the plain-detail
+#: list above does not name), "=" (base64 padding), or a
+#: >=32-char whitespace token (32+ hex).  A candidate
+#: with none of those cannot match, so the ~0.23ms regex
+#: search per decoded candidate (4-8 per unique QM detail,
+#: per alive setup per bar) never runs.  Anything not
+#: proven free here still runs the full regex whole.
+_SECRET_CANDIDATE_TRIGGER_RE = re.compile("|".join(
+    re.escape(t) for t in _SECRET_TRIGGERS + (
+        "login", "security", "verification", "backup",
+        "time")))
+_SECRET_TRIGGER_RE = re.compile("|".join(
+    re.escape(t) for t in _SECRET_TRIGGERS))
+
+
+def _secret_regex_possible(cand: str) -> bool:
+    if "=" in cand or _SECRET_CANDIDATE_TRIGGER_RE.search(
+            cand.lower()):
+        return True
+    return len(cand) >= 32 and any(
+        len(token) >= 32 for token in cand.split())
 
 
 @lru_cache(maxsize=8192)
@@ -978,8 +1028,18 @@ def _secret_dressed13(text: str) -> bool:
     for cand in _decoded_texts13(text.strip()):
         if cand and cand.isascii():
             candidates.append(cand)
-            candidates.append(_fold13(cand).replace("_", " "))
+            # perf23b: the folded reading's tokens are the
+            # candidate's alnum runs; with no Cc strip
+            # joining letters, a trigger absent from the
+            # candidate is absent from its fold too, so
+            # constructing/screening the fold cannot hit.
+            if _secret_regex_possible(cand) \
+                    or _CC_STRIP_RE.search(cand):
+                candidates.append(
+                    _fold13(cand).replace("_", " "))
     for cand in candidates:
+        if not _secret_regex_possible(cand):
+            continue  # perf23b: regex cannot match (above)
         match = _SECRET_RE.search(cand)
         if match and "redacted" not in match.group(0):
             return True
@@ -1016,10 +1076,10 @@ def _secret_free_uncached(detail: str) -> bool:
     # Geo13c dressed secrets carry no plain trigger.
     if _secret_dressed13(detail):
         return False
-    lower = detail.lower()
-    for trigger in _SECRET_TRIGGERS:
-        if trigger in lower:
-            return False
+    # perf23b: one C alternation search, identical
+    # substring-any verdict to the per-trigger loop.
+    if _SECRET_TRIGGER_RE.search(detail.lower()):
+        return False
     if len(detail) >= 32:
         for token in detail.split():
             if len(token) >= 32:
@@ -1095,15 +1155,51 @@ def _phrase_dead(text):
     return _phrase_dead_cached13(text)
 
 
+_PHRASE_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_CC_STRIP_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
+
+
+def _phrase_candidate_skip(cand: str) -> bool:
+    """perf23b sufficient screen: True only when the
+    decoded candidate's fold+collapse+plain+compact
+    verdict is provably None.  ASCII with no Cc strip
+    joining letters, at least two tokens (the compact
+    branch needs a single token), no run of single-letter
+    tokens (collapse would join them into a word), and no
+    _PHRASE_TRIGGERS token (_phrase_dead_plain's own
+    necessary condition) — the folded name is then exactly
+    these tokens and every branch reads None.  Anything
+    else runs the original path whole."""
+    if not cand.isascii() or _CC_STRIP_RE.search(cand):
+        return False
+    tokens = _PHRASE_TOKEN_RE.findall(
+        cand.lower().replace("n't", " not"))
+    if len(tokens) < 2 or _PHRASE_TRIGGERS.intersection(
+            tokens):
+        return False
+    run = 0
+    for token in tokens:
+        run = run + 1 if len(token) == 1 else 0
+        if run >= 2:
+            return False
+    return True
+
+
 @lru_cache(maxsize=8192)
 def _phrase_dead_cached13(text):
     """Phrase-dissent category or None (geo12c/13c):
     plain, confusable/invisible and encoded phrase dress
     are the phrase they spell; encoded negations stand."""
-    raw = text.lower().replace("n't", " not")
-    name = _spaced_collapse13(_fold13(raw))
+    if _phrase_candidate_skip(text):
+        # perf23b: raw fold/collapse/plain/compact verdict
+        # is provably None (screen docstring); only the
+        # decoded readings below can still hit.
+        name = None
+    else:
+        raw = text.lower().replace("n't", " not")
+        name = _spaced_collapse13(_fold13(raw))
     # Compact spaced phrase ("s e t u p i s d e a d").
-    compact = name.replace("_", "")
+    compact = name.replace("_", "") if name else ""
     if compact and "_" not in name:
         for neg in ("invalidationnothit", "setupisstillvalid",
                     "setupisnotdead", "targetnotreached",
@@ -1121,11 +1217,13 @@ def _phrase_dead_cached13(text):
                 ("nolongervalid", "dead")):
             if phrase in compact:
                 return category
-    hit = _phrase_dead_plain(name)
-    if hit is not None:
-        return hit
+    if name is not None:
+        hit = _phrase_dead_plain(name)
+        if hit is not None:
+            return hit
     for cand in _decoded_texts13(text.strip()):
-        if not cand or not cand.isascii():
+        if not cand or not cand.isascii() \
+                or _phrase_candidate_skip(cand):
             continue
         cand_name = _spaced_collapse13(_fold13(
             cand.lower().replace("n't", " not")))
@@ -1489,6 +1587,10 @@ _FROZEN_GLOBALS = (
     "_rescore", "_regime", "_absorption",
     "_candle_patterns", "_age",
     "_fold13", "_decoded_texts13", "_spaced_collapse13",
+    "_FOLD13_ASCII_DROP", "_FOLD13_SEP_RE",
+    "_SECRET_CANDIDATE_TRIGGER_RE", "_SECRET_TRIGGER_RE",
+    "_secret_regex_possible", "_PHRASE_TOKEN_RE",
+    "_phrase_candidate_skip", "_CC_STRIP_RE",
     "_secret_dressed13", "_secret_clean13",
     "_phrase_dead_cached13", "_phrase_dead_plain",
     "_items13", "_is_mapping13", "_descriptor_items13",

@@ -205,6 +205,7 @@ from .state import (
     StructureEvent,
     SweepEvent,
     SwingPoint,
+    _exact_session_clock,
 )
 
 _SESSION_HOURS = _MappingProxy(
@@ -918,6 +919,53 @@ _FLIP_FIELDS = ("price", "broken_at", "direction",
                 "swing_index", "active")
 
 
+# perf23a: direct slot mints for the snapshot copies
+# (~25 per bar on a warm frame); identical objects to
+# _mint(cls, fields, values) without the zip/setattr
+# name lookups.  The classes are slots dataclasses,
+# not frozen, so plain assignment is the slot write.
+def _mint_pool(p):
+    obj = object.__new__(LiquidityPool)
+    obj.price = p.price
+    obj.side = p.side
+    obj.strength = p.strength
+    obj.created_at = p.created_at
+    obj.swept_at = None
+    obj.cleared_at = None
+    return obj
+
+
+def _mint_fvg(g):
+    obj = object.__new__(FairValueGap)
+    obj.top = g.top
+    obj.bottom = g.bottom
+    obj.direction = g.direction
+    obj.created_at = g.created_at
+    obj.mitigated_at = None
+    return obj
+
+
+def _mint_ob(o):
+    obj = object.__new__(OrderBlock)
+    obj.top = o.top
+    obj.bottom = o.bottom
+    obj.direction = o.direction
+    obj.created_at = o.created_at
+    obj.candle_index = o.candle_index
+    obj.mitigated_at = None
+    return obj
+
+
+def _mint_flip(f):
+    obj = object.__new__(FlipLevel)
+    obj.price = f.price
+    obj.broken_at = f.broken_at
+    obj.direction = f.direction
+    obj.swing_index = f.swing_index
+    obj.active = True
+    return obj
+
+
 def _pair_ok(hi, lo, close, blo, bhi) -> bool:
     """Range/session pair as __post_init__'s fast path
     accepts it: both NaN, or exact hi >= lo near the close
@@ -939,18 +987,21 @@ def _session_clock_coherent(ts, session, killzone) -> bool:
     if ts is None:
         return True
     tz = ts.tzinfo
+    utc_fields = None
     if tz is None or tz is _datetime.timezone.utc or (
             type(tz) is _ZoneInfo
             and tz.key in ("UTC", "Etc/UTC")):
         hour = ts.hour
+        utc_fields = (ts.year, ts.month, ts.day, hour)
     elif type(tz) is _datetime.timezone \
             or type(tz) is _ZoneInfo:
         try:
             plain = _datetime.datetime(
                 ts.year, ts.month, ts.day, ts.hour, ts.minute,
                 ts.second, tzinfo=tz, fold=ts.fold)
-            hour = plain.astimezone(
-                _datetime.timezone.utc).hour
+            _utc = plain.astimezone(_datetime.timezone.utc)
+            hour = _utc.hour
+            utc_fields = (_utc.year, _utc.month, _utc.day, hour)
         except Exception:  # noqa: BLE001 - constructor decides
             return False
     else:
@@ -958,8 +1009,16 @@ def _session_clock_coherent(ts, session, killzone) -> bool:
     if hour == 0 and ts.minute == 0 and ts.second == 0 \
             and ts.microsecond == 0 and tz is not None:
         return True  # midnight date-stamp placeholder
-    return hour in _SESSION_HOURS[session] and (
-        not killzone or hour in _KZ_HOURS)
+    if hour in _SESSION_HOURS[session] and (
+            not killzone or hour in _KZ_HOURS):
+        return True
+    # perf23a boundary hours: exact-clock claims mint
+    # trusted (the constructor would re-derive the same
+    # pair); forged claims still construct normally.
+    return type(session) is str and type(killzone) is bool \
+        and utc_fields is not None \
+        and _exact_session_clock(*utc_fields) == (
+            session, killzone)
 
 
 class MarketReader:
@@ -2982,14 +3041,8 @@ class MarketReader:
         _top_below = sorted(_below_c)[:6] \
             if len(_below_c) <= 12 \
             else heapq.nsmallest(6, _below_c)
-        above = [_mint(LiquidityPool, _POOL_FIELDS,
-                       (_x[2].price, _x[2].side, _x[2].strength,
-                        _x[2].created_at, None, None))
-                 for _x in _top_above]
-        below = [_mint(LiquidityPool, _POOL_FIELDS,
-                       (_x[2].price, _x[2].side, _x[2].strength,
-                        _x[2].created_at, None, None))
-                 for _x in _top_below]
+        above = [_mint_pool(_x[2]) for _x in _top_above]
+        below = [_mint_pool(_x[2]) for _x in _top_below]
         r_hi = r_lo = None
         if _range is not None:
             _a, _b = _range
@@ -3026,18 +3079,11 @@ class MarketReader:
             "discount" if eq < 0.38 else "equilibrium"
         vol = "compressed" if atr_pct < 30 else \
             "expanded" if atr_pct > 72 else "normal"
-        fvg_out = [_mint(FairValueGap, _FVG_FIELDS,
-                         (_g.top, _g.bottom, _g.direction,
-                          _g.created_at, None))
+        fvg_out = [_mint_fvg(_g)
                    for _g in reversed(fvgs[-8:])]
-        ob_out = [_mint(OrderBlock, _OB_FIELDS,
-                        (_o.top, _o.bottom, _o.direction,
-                         _o.created_at, _o.candle_index, None))
+        ob_out = [_mint_ob(_o)
                   for _o in reversed(obs[-8:])]
-        flip_out = [_mint(FlipLevel, _FLIP_FIELDS,
-                          (_f.price, _f.broken_at, _f.direction,
-                           _f.swing_index, True))
-                    for _f in flips]
+        flip_out = [_mint_flip(_f) for _f in flips]
         bias = 1 if trend == "up" else \
             -1 if trend == "down" else 0
         # perf22a trusted mint: everything above already

@@ -100,8 +100,7 @@ def _phrase_dissent(value) -> bool:
         return False
     from ..live.preflight import _canon, _encoded_variants
     stored = str.__str__(value)
-    readings = [stored, re.sub(
-        r"(?<=[a-z0-9])(?=[A-Z])", " ", stored)]
+    readings = [stored, _CAMEL_RE.sub(" ", stored)]
     readings.extend(_encoded_variants(stored.strip()))
     for tok in stored.split():
         readings.extend(_encoded_variants(tok))
@@ -109,12 +108,56 @@ def _phrase_dissent(value) -> bool:
         text = _canon(reading.replace("_", " ")
                       .replace("-", " ")).replace("'", "")
         for folded in (text, text.translate(_LEET),
-                       text.translate(str.maketrans({
-                           "0": "o", "1": "i", "3": "e",
-                           "4": "a", "5": "s", "7": "t"}))):
+                       text.translate(_LEET_I)):
             if _PHRASE_DISSENT_RE.search(folded):
                 return True
     return False
+
+
+# perf23c: precompiled plain-phrase secret subs, each
+# guarded by a trigger substring every match must carry
+# (lowercase scan once) — honest halt reasons paid 14
+# regex scans per sanitize before.
+_PLAIN_SECRET_SUBS = (
+    (re.compile(r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
+                r"\s+\S+(?:\s+\S+)?"),
+     "ssh-key=<redacted>", ("ssh-",)),
+    (re.compile(r"(?i)\bdigest\b(?=[^\n]*(?:response|username)"
+                r"\s*=)[^\n]*"),
+     "digest=<redacted>", ("digest",)),
+    (re.compile(r"(?i)\b(?:2fa|two[- ]factor|authenticator)"
+                r"(?:\s+code)?\s*[:=]?\s*\d{4,8}\b"),
+     "2fa=<redacted>", ("2fa", "two", "authenticator")),
+    (re.compile(r"(?i)\bsession\s+cookie\b\s*[:=]?\s*\S+"),
+     "session=<redacted>", ("session",)),
+    (re.compile(r"(?i)\bseed\s+words?\b[^\n]*"),
+     "seed words=<redacted>", ("seed",)),
+    (re.compile(r"(?i)\b(?:phone|whatsapp|mobile|telephone|tel)"
+                r"\b\s*[:=]?\s*\+?[\d][\d\s().-]{6,}\d"),
+     "phone=<redacted>",
+     ("phone", "whatsapp", "mobile", "telephone", "tel")),
+    (re.compile(r"\+\d{10,15}\b"), "<redacted>", ("+",)),
+    (re.compile(r"\+\d{1,3}(?:[\s().-]+\(?\d{2,4}\)?){2,}"
+                r"[\s().-]*\d{3,4}\b"),
+     "<redacted>", ("+",)),
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"),
+     "<redacted>", ("@",)),
+    (re.compile(r"(?i)\b(recovery|seed|backup|private|re\s+covery)"
+                r"[-_ ]phrase\b[^\n]*"),
+     r"\1 phrase=<redacted>", ("phrase",)),
+    (re.compile(r"(?i)\b(pass\s+code|one\s+time\s+code)\b"
+                r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+"),
+     r"\1=<redacted>", ("pass", "one")),
+    (re.compile(r"(?i)\biban\b\s*[:=]?\s*[A-Z]{2}\d{2}"
+                r"(?:[ ]?\d{4}){2,7}(?:[ ]?\d{1,3})?"),
+     "iban=<redacted>", ("iban",)),
+    (re.compile(r"\b[A-Z]{2}\d{2}(?: \d{4}){3,7}"
+                r"(?: \d{1,3})?\b"),
+     "<redacted>", tuple("0123456789")),
+    (re.compile(r"(?i)\b(passcode|cvv2?|otp|pin(?!\s+bars?\b))\b"
+                r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+"),
+     r"\1=<redacted>", ("passcode", "cvv", "otp", "pin")),
+)
 
 
 def _plain_phrase_secrets(text: str) -> str:
@@ -123,53 +166,13 @@ def _plain_phrase_secrets(text: str) -> str:
     # Contact/credential shapes (jrnl13b): email, phone
     # dress, ssh public-key line, 2fa code, Digest
     # response, session cookie and seed-words tails.
-    text = re.sub(
-        r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
-        r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
-    text = re.sub(
-        r"(?i)\bdigest\b(?=[^\n]*(?:response|username)"
-        r"\s*=)[^\n]*", "digest=<redacted>", text)
-    text = re.sub(
-        r"(?i)\b(?:2fa|two[- ]factor|authenticator)"
-        r"(?:\s+code)?\s*[:=]?\s*\d{4,8}\b",
-        "2fa=<redacted>", text)
-    text = re.sub(
-        r"(?i)\bsession\s+cookie\b\s*[:=]?\s*\S+",
-        "session=<redacted>", text)
-    text = re.sub(
-        r"(?i)\bseed\s+words?\b[^\n]*",
-        "seed words=<redacted>", text)
-    text = re.sub(
-        r"(?i)\b(?:phone|whatsapp|mobile|telephone|tel)"
-        r"\b\s*[:=]?\s*\+?[\d][\d\s().-]{6,}\d",
-        "phone=<redacted>", text)
-    text = re.sub(r"\+\d{10,15}\b", "<redacted>", text)
-    text = re.sub(
-        r"\+\d{1,3}(?:[\s().-]+\(?\d{2,4}\)?){2,}"
-        r"[\s().-]*\d{3,4}\b", "<redacted>", text)
-    text = re.sub(
-        r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
-        "<redacted>", text)
-
-    text = re.sub(
-        r"(?i)\b(recovery|seed|backup|private|re\s+covery)"
-        r"[-_ ]phrase\b[^\n]*", r"\1 phrase=<redacted>", text)
-    text = re.sub(
-        r"(?i)\b(pass\s+code|one\s+time\s+code)\b"
-        r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+",
-        r"\1=<redacted>", text)
-    text = re.sub(
-        r"(?i)\biban\b\s*[:=]?\s*[A-Z]{2}\d{2}"
-        r"(?:[ ]?\d{4}){2,7}(?:[ ]?\d{1,3})?",
-        "iban=<redacted>", text)
-    text = re.sub(
-        r"\b[A-Z]{2}\d{2}(?: \d{4}){3,7}"
-        r"(?: \d{1,3})?\b", "<redacted>", text)
-    text = re.sub(
-        r"(?i)\b(passcode|cvv2?|otp|pin(?!\s+bars?\b))\b"
-        r"(\s+(?:is\s+)?|\s*[:=]\s*)\S+",
-        r"\1=<redacted>", text)
+    lowered = text.lower()
+    for pattern, repl, triggers in _PLAIN_SECRET_SUBS:
+        if any(trigger in lowered for trigger in triggers):
+            text = pattern.sub(repl, text)
+            lowered = text.lower()
     return text
+
 
 _FIGSIZE = (12, 7)           # at 100 dpi -> 1200x700 px
 _DPI = 100
@@ -198,6 +201,12 @@ _SMALL_CAPS = str.maketrans({
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e",
                        "4": "a", "5": "s", "7": "t",
                        "@": "a", "$": "s"})
+_LEET_I = str.maketrans({"0": "o", "1": "i", "3": "e",
+                         "4": "a", "5": "s", "7": "t"})
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_NONALNUM_RE = re.compile(r"[^a-z0-9]")
+_NONALNUM_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_NONALPHA_RE = re.compile(r"[^a-z]")
 
 
 def _squash(text: str) -> str:
@@ -207,8 +216,8 @@ def _squash(text: str) -> str:
 @functools.lru_cache(maxsize=8192)
 def _squash_cached(text: str) -> str:
     from ..live.preflight import _canon
-    return re.sub(r"[^a-z0-9]", "",
-                  _canon(text).translate(_LEET)
+    return _NONALNUM_RE.sub(
+        "", _canon(text).translate(_LEET)
                   .replace("l", "1").replace("i", "1"))
 
 
@@ -268,9 +277,9 @@ def _vocab_uncached(stored: str) -> set:
     for variant in dict.fromkeys(
             (text, text.replace("l", "i"),
              text.replace("i", "l"))):
-        out |= {t for t in re.split(r"[^a-z0-9]+", variant)
+        out |= {t for t in _NONALNUM_SPLIT_RE.split(variant)
                 if t}
-        squash = re.sub(r"[^a-z0-9]", "", variant)
+        squash = _NONALNUM_RE.sub("", variant)
         out |= {squash, squash[::-1]}
     for token in list(out):
         # Number affix twins (jrnl12b): verdict2 / pnl2 /
@@ -289,6 +298,56 @@ def _vocab_uncached(stored: str) -> set:
         if stripped.endswith("s") and len(stripped) > 2:
             out.add(stripped[:-1])
     return out
+
+
+# perf23c: sanitize vocabulary sets / synonym table are
+# constants — they were rebuilt per key per sanitize.
+_COUNT_SYNONYMS = (
+    (frozenset({"loss", "losses"}), "losses"),
+    (frozenset({"win", "wins"}), "wins"),
+    (frozenset({"closed", "trade", "trades"}), "trades"),
+    (frozenset({"open", "position", "positions"}),
+     "open_positions"))
+_HONEST_PREFIX_RE = re.compile(
+    r"(?i)(?:session_|pin_bar|token_count|"
+    r"fencing_token|sweep_index|"
+    r"planned_targets|margin_|currency_|"
+    r"stop_loss)")
+_VOC_RECIPIENT = frozenset(
+    {"recipient", "mirror", "resolved", "clean", "cleared"})
+_VOC_HALT = frozenset({"halt", "halted", "stopped", "paused"})
+_VOC_REVIEW = frozenset({"review", "needed"})
+_VOC_VERDICT = frozenset({
+    "verdict", "grade", "classification", "judgement",
+    "judgment", "call", "rating", "assessment", "outcome",
+    "result", "status", "state"})
+_VOC_LOSS = frozenset({
+    "loss", "lost", "lose", "loser", "losing", "red",
+    "defeat", "fail", "failed", "failure", "unknown",
+    "unbooked", "open", "pending", "refused", "rejected",
+    "hold", "dead", "halted", "cancelled", "canceled"})
+_VOC_SOURCE = frozenset({
+    "source", "mode", "environment", "population",
+    "origin", "venue", "book"})
+_VOC_BACKTEST = frozenset({
+    "backtest", "simulated", "simulation", "replay",
+    "hypothetical", "warmup", "offline", "historical"})
+_VOC_CURRENCY = frozenset({"currency", "ccy", "denomination"})
+_VOC_PNL = frozenset({"pnl", "profit"})
+_VOC_WIN_RATE = frozenset({"win", "rate"})
+_VOC_R = frozenset({"r"})
+_VOC_R_NET = frozenset({"net", "total", "multiple"})
+_COUNT_SECOND = frozenset({
+    "count", "total", "closed", "open", "position",
+    "positions", "trade", "trades"})
+_CONTAINER_DISSENT = frozenset({
+    "loss", "lost", "lose", "loser", "unknown",
+    "unbooked", "open", "pending"})
+_VOC_LOSSES = frozenset({"loss", "losses"})
+_VOC_NESTED_VERDICT = frozenset(
+    {"verdict", "grade", "outcome", "result"})
+_VOC_NESTED_LOSS = frozenset(
+    {"loss", "loser", "failed", "unknown", "open"})
 
 
 def _sanitize_recap_stats(stats):
@@ -346,12 +405,7 @@ def _sanitize_recap_stats(stats):
     # Synonym count/halt keys (jrnl10b): losses_count=5 /
     # closed_trades=9 / detlah=True beside honest fields
     # wore green; agreeing counts are the same fact.
-    _count_synonyms = (
-        ({"loss", "losses"}, "losses"),
-        ({"win", "wins"}, "wins"),
-        ({"closed", "trade", "trades"}, "trades"),
-        ({"open", "position", "positions"},
-         "open_positions"))
+    _count_synonyms = _COUNT_SYNONYMS
     for _k, _v in [*plain.items(), *_overflow_evidence]:
         if not isinstance(_k, str) \
                 or str.__str__(_k) in _RECAP_KEYS \
@@ -364,18 +418,14 @@ def _sanitize_recap_stats(stats):
         # currency_* / stop_loss are clocks, counters and
         # geometry, never dissent (session_open wore a
         # halt badge as an open-positions synonym).
-        if re.match(
-                r"(?i)(?:session_|pin_bar|token_count|"
-                r"fencing_token|sweep_index|"
-                r"planned_targets|margin_|currency_|"
-                r"stop_loss)", str.__str__(_k)):
+        if _HONEST_PREFIX_RE.match(str.__str__(_k)):
             continue
         # Dressed-loss synonyms (jrnl13b): win/is_win/
         # profitable/green/healthy/passed/success/
         # counted=False, verdict="L"/emoji, outcome=-1
         # beside a healthy card; agreeing mirrors stand.
-        _sq13 = re.sub(r"[^a-z0-9]", "",
-                       str.__str__(_k).casefold())
+        _sq13 = _NONALNUM_RE.sub(
+            "", str.__str__(_k).casefold())
         if _sq13 in ("win", "iswin", "profitable", "green",
                      "healthy", "passed", "success",
                      "counted") and (
@@ -422,48 +472,32 @@ def _sanitize_recap_stats(stats):
             continue
         # Affix/authority twins (chart12b): resolved2 /
         # recipient_usd / $mirror beside a healthy card.
-        _voc0 = _vocab(_k)
-        if _voc0 & {"recipient", "mirror", "resolved",
-                    "clean", "cleared"} or (
+        _voc = _vocab(_k)
+        if _voc & _VOC_RECIPIENT or (
                 isinstance(_v, str)
                 and "$8858363750" in _v):
             contra.append(_k)
             continue
-        _voc = _vocab(_k)
         _flagged = _v is not False and not (
             type(_v) in (int, float) and _v == 0) and not (
             isinstance(_v, str)
             and not str.__str__(_v).strip())
-        if _flagged and (_voc & {"halt", "halted",
-                                 "stopped", "paused"}
-                         or {"review", "needed"} <= _voc):
+        if _flagged and (_voc & _VOC_HALT
+                         or _VOC_REVIEW <= _voc):
             contra.append(_k)
             continue
         # Verdict/population/foreign claims (jrnl11b):
         # verdict="loss" / source="backtest" /
         # denomination="cents" beside a healthy card.
-        if _voc & {"verdict", "grade", "classification",
-                   "judgement", "judgment", "call",
-                   "rating", "assessment", "outcome",
-                   "result", "status", "state"} \
-                and _vocab(_v) & {
-                    "loss", "lost", "lose", "loser",
-                    "losing", "red", "defeat", "fail",
-                    "failed", "failure", "unknown",
-                    "unbooked", "open", "pending",
-                    "refused", "rejected", "hold", "dead",
-                    "halted", "cancelled", "canceled"}:
+        if _voc & _VOC_VERDICT \
+                and _vocab(_v) & _VOC_LOSS:
             contra.append(_k)
             continue
-        if _voc & {"source", "mode", "environment",
-                   "population", "origin", "venue",
-                   "book"} and _vocab(_v) & {
-                    "backtest", "simulated", "simulation",
-                    "replay", "hypothetical", "warmup",
-                    "offline", "historical"}:
+        if _voc & _VOC_SOURCE \
+                and _vocab(_v) & _VOC_BACKTEST:
             contra.append(_k)
             continue
-        if _voc & {"currency", "ccy", "denomination"} \
+        if _voc & _VOC_CURRENCY \
                 and not (isinstance(_v, str) and str.__str__(
                     _v).strip().upper() == "USD"):
             contra.append(_k)
@@ -474,24 +508,23 @@ def _sanitize_recap_stats(stats):
         # twins are the same fact.
         if type(_v) in (int, float):
             _twin_bad = False
-            if _voc & {"pnl", "profit"} and type(
+            if _voc & _VOC_PNL and type(
                     plain.get("pnl")) in (int, float) \
                     and abs(_v) >= 0.005 \
                     and abs(plain["pnl"]) >= 0.005 \
                     and (_v > 0) != (plain["pnl"] > 0):
                 _twin_bad = True
-            if {"win", "rate"} <= _voc and type(
+            if _VOC_WIN_RATE <= _voc and type(
                     plain.get("win_rate")) in (int, float) \
                     and abs(_v - plain["win_rate"]) > 0.51:
                 _twin_bad = True
-            if _voc & {"r"} and _voc & {
-                    "net", "total", "multiple"} \
+            if _voc & _VOC_R and _voc & _VOC_R_NET \
                     and type(plain.get("r_net")) in (
                         int, float) and abs(
                         _v - plain["r_net"]) > 0.011:
                 _twin_bad = True
-            _norm_key = re.sub(r"[^a-z]", "",
-                               str.__str__(_k).lower())
+            _norm_key = _NONALPHA_RE.sub(
+                "", str.__str__(_k).lower())
             for _names2, _field2 in (
                     (("loss", "losses", "lossusd",
                       "lossescount", "losscount"), "losses"),
@@ -528,13 +561,12 @@ def _sanitize_recap_stats(stats):
                     # Bare-string container dissent (jrnl12b):
                     # detail={"loss"} / a phrase in a set or
                     # generator beside a healthy card.
-                    if _phrase_dissent(_cur) or re.sub(
-                            r"[^a-z0-9]", "",
-                            str.__str__(_cur).casefold()
-                            ).rstrip("0123456789") in {
-                            "loss", "lost", "lose", "loser",
-                            "unknown", "unbooked", "open",
-                            "pending"}:
+                    if _phrase_dissent(_cur) or \
+                            _NONALNUM_RE.sub(
+                                "",
+                                str.__str__(_cur).casefold()
+                            ).rstrip("0123456789") \
+                            in _CONTAINER_DISSENT:
                         _bad = True
                     continue
                 if isinstance(_cur, dict):
@@ -544,18 +576,14 @@ def _sanitize_recap_stats(stats):
                             _bad = True
                             break
                         if isinstance(_nk, str) and (
-                                _vocab(_nk) & {
-                                    "loss", "losses"}
+                                _vocab(_nk) & _VOC_LOSSES
                                 and type(_nv) in (int, float)
                                 and _nv != plain.get(
                                     "losses")
-                                or _vocab(_nk) & {
-                                    "verdict", "grade",
-                                    "outcome", "result"}
-                                and _vocab(_nv) & {
-                                    "loss", "loser",
-                                    "failed", "unknown",
-                                    "open"}):
+                                or _vocab(_nk)
+                                & _VOC_NESTED_VERDICT
+                                and _vocab(_nv)
+                                & _VOC_NESTED_LOSS):
                             _bad = True
                             break
                         if isinstance(_nv, (
@@ -585,9 +613,7 @@ def _sanitize_recap_stats(stats):
                 contra.append(_k)
                 continue
         for _words, _field in _count_synonyms:
-            _second = _voc & {
-                "count", "total", "closed", "open",
-                "position", "positions", "trade", "trades"}
+            _second = _voc & _COUNT_SECOND
             # Registry name killzone_open (chart12b): one
             # shared word is a playbook, not a count synonym.
             if _voc & _words and _second and not (

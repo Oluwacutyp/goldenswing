@@ -389,6 +389,13 @@ def _dress_normalize(text: str, _confuse=MappingProxyType(
     word it split), NFKC folds fullwidth/math/circled dress,
     combining marks drop, and confusable letters map to the
     ASCII they twin.  Honest ASCII text is unchanged."""
+    # perf23c: ASCII is exactly its own normal form (no
+    # Cf/Mn/Me in ASCII, NFKC/NFD identity, confusable map
+    # reads non-ASCII only) — the per-char category scans
+    # and both normalizations were pure overhead on every
+    # honest field name / broker message.
+    if type(text) is str and text.isascii():
+        return text
     import unicodedata as _ud
     out = []
     for c in text:
@@ -409,8 +416,20 @@ def _dress_normalize(text: str, _confuse=MappingProxyType(
         if _ud.category(c) not in ("Cf", "Mn", "Me"))
 
 
+# perf23c: one C translate for the whole ASCII fold —
+# casefold, leet-digit substitution, alphanumerics only.
+_FOLD_ASCII_TABLE = {
+    _i: ({"0": "o", "1": "i", "3": "e", "4": "a",
+          "5": "s", "7": "t"}.get(chr(_i))
+         or (chr(_i).lower()
+             if chr(_i).isalnum() else None))
+    for _i in range(128)}
+
+
 def _fold_field_name(text, _confuse=MappingProxyType(
-        dict(_CONFUSE))) -> str:
+        dict(_CONFUSE)),
+        _ascii_table=MappingProxyType(
+            dict(_FOLD_ASCII_TABLE))) -> str:
     """Canonical fold of a field name (exec10a): percent-
     decoding (repeated), NFKC (fullwidth), casefold, homoglyph
     and leet substitution, then alphanumerics only — so
@@ -424,6 +443,13 @@ def _fold_field_name(text, _confuse=MappingProxyType(
     if not isinstance(text, str):
         return ""
     text = str.__str__(text)
+    # perf23c: trigger-free ASCII decodes to itself at
+    # every stage below (percent/entity/escape need %/&/\,
+    # dress-normalize is identity), so the fold is the one
+    # translate table above.
+    if text.isascii() and "%" not in text \
+            and "&" not in text and "\\" not in text:
+        return text.translate(_ascii_table)
     # Order10a: HTML-entity (tick&#101;t) and literal escape
     # (tick\u0065t / tick\x65t) respellings fold too.
     import html as _html
@@ -2380,11 +2406,23 @@ def _validate_order_request(request) -> OrderResult | None:
     for _name in ("volume", "stop_loss", "take_profit",
                   "entry_ref", "order_price", "atr",
                   "risk_money"):
-        if _raw[_name] is not None:
-            _exact_fields[_name] = _exact(_raw[_name])
+        _value = _raw[_name]
+        if _value is not None:
+            # perf23c: a finite exact float/int IS its exact
+            # reading — no float64 rounding stands between
+            # it and the bounds below (0.001/0.0001 float
+            # bounds decide the same side as 1/1000 / 1/10000
+            # for every float, neighbours included; caps are
+            # exact ints).  Dress types keep _exact whole.
+            _exact_fields[_name] = _value if (
+                type(_value) is int
+                or type(_value) is float
+                and math.isfinite(_value)) \
+                else _exact(_value)
     _vol_x = _exact_fields.get("volume")
     if _vol_x is not None and not (
-            _Frac(1, 1000) <= _vol_x <= 100):
+            (0.001 if type(_vol_x) in (int, float)
+             else _Frac(1, 1000)) <= _vol_x <= 100):
         return OrderResult(
             False, message="volume outside sane lot envelope "
                            "[0.001, 100] (exact reading)",
@@ -2405,7 +2443,9 @@ def _validate_order_request(request) -> OrderResult | None:
                 else "order.invalid_request")
     for _name in ("stop_loss", "take_profit"):
         _vx = _exact_fields.get(_name)
-        if _vx is not None and _vx < _Frac(1, 10000):
+        if _vx is not None and _vx < (
+                0.0001 if type(_vx) in (int, float)
+                else _Frac(1, 10000)):
             return OrderResult(
                 False, message=f"{_name} is not a finite "
                                f"positive price (exact reading)",

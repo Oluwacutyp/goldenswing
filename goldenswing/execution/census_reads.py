@@ -64,7 +64,6 @@ ports this function byte-for-byte
 from __future__ import annotations
 
 import base64
-import codecs
 import functools
 import html
 import json
@@ -383,11 +382,42 @@ _PHRASE_CLAIM_RE = re.compile(
 
 
 
+# perf23c: atbash/rot13 as C translate tables (the per-char
+# genexprs ran on every census detail/reason variant), and
+# the encoded-label table built once, not per normalize.
+_ATBASH_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_ROT13_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+
+
 def _atbash(text):
-    return "".join(
-        chr(219 - ord(c)) if "a" <= c <= "z"
-        else chr(155 - ord(c)) if "A" <= c <= "Z" else c
-        for c in text)
+    return text.translate(_ATBASH_TABLE)
+
+
+_DRESS_LABELS = {}
+for _word in ("password", "passwd", "secret", "token",
+              "apikey", "passphrase", "passcode",
+              "credential", "mnemonic", "bearer",
+              "cookie", "authcode"):
+    _DRESS_LABELS[_word.translate(_ROT13_TABLE)] = _word
+    _DRESS_LABELS[_word.translate(_ATBASH_TABLE)] = _word
+del _word
+_DRESS_LABEL_RE = re.compile(
+    r"(?<![A-Za-z])(?:"
+    + "|".join(sorted(_DRESS_LABELS))
+    + r")(?![A-Za-z])", re.IGNORECASE)
+_SPACED_LETTERS_RE = re.compile(r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b")
+_DOTTED_LETTERS_RE = re.compile(r"\b(?:[A-Za-z]\.){2,}[A-Za-z]\b")
+_PASS_WORD_RE = re.compile(r"(?i)\bpass[-_. ]word\b")
+_WORD_RE = re.compile(r"[A-Za-z]+")
+_TOKEN8_RE = re.compile(r"\S{8,}")
+_HEX_TOKEN_RE = re.compile(r"[0-9a-fA-F]+")
+_B32_TOKEN_RE = re.compile(r"[A-Z2-7]+={0,6}")
+_B64_TOKEN_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_LOWER_TOKEN_RE = re.compile(r"[a-z]+")
 
 
 def _normalized_text(v: str) -> str:
@@ -395,44 +425,43 @@ def _normalized_text(v: str) -> str:
     spaced/dotted/encoded-label dress (census13b):
     p\u0561ssword, cnffjbeq and ord\u0565r was not
     filled recorded as a premium read."""
-    from urllib.parse import unquote
-    out = unquote(html.unescape(v))
-    out = unicodedata.normalize("NFKD", out)
-    out = "".join(
-        ch for ch in out
-        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
-        and ch not in "\u034f\u115f\u1160\uffa0\u00ad"
-                      "\u061c\u180e"
-        and not 0xFE00 <= ord(ch) <= 0xFE0F
-        and not 0xE0000 <= ord(ch) <= 0xE007F)
-    out = out.translate(_CONFUSABLES)
-    out = re.sub(r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
-                 lambda m: m.group(0).replace(" ", ""), out)
-    out = re.sub(r"\b(?:[A-Za-z]\.){2,}[A-Za-z]\b",
-                 lambda m: m.group(0).replace(".", ""), out)
-    out = re.sub(r"(?i)\bpass[-_. ]word\b", "password", out)
-    labels = {}
-    for word in ("password", "passwd", "secret", "token",
-                 "apikey", "passphrase", "passcode",
-                 "credential", "mnemonic", "bearer",
-                 "cookie", "authcode"):
-        labels[codecs.encode(word, "rot_13")] = word
-        labels[_atbash(word)] = word
-    return re.sub(
-        r"[A-Za-z]+",
-        lambda m: labels.get(m.group(0).casefold(),
-                             m.group(0)), out)
+    # perf23c: trigger-free ASCII is its own decode/NFKD/
+    # category-filter/confusable fold (all identity there);
+    # only the spaced/dotted/pass-word/label subs can bite,
+    # each guarded by its exact trigger.
+    if v.isascii() and "%" not in v and "&" not in v:
+        out = v
+    else:
+        from urllib.parse import unquote
+        out = unquote(html.unescape(v))
+        out = unicodedata.normalize("NFKD", out)
+        out = "".join(
+            ch for ch in out
+            if unicodedata.category(ch)
+            not in ("Cf", "Mn", "Me")
+            and ch not in "\u034f\u115f\u1160\uffa0\u00ad"
+                          "\u061c\u180e"
+            and not 0xFE00 <= ord(ch) <= 0xFE0F
+            and not 0xE0000 <= ord(ch) <= 0xE007F)
+        out = out.translate(_CONFUSABLES)
+    if " " in out:
+        out = _SPACED_LETTERS_RE.sub(
+            lambda m: m.group(0).replace(" ", ""), out)
+    if "." in out:
+        out = _DOTTED_LETTERS_RE.sub(
+            lambda m: m.group(0).replace(".", ""), out)
+    out = _PASS_WORD_RE.sub("password", out)
+    if _DRESS_LABEL_RE.search(out) is None:
+        return out
+    return _WORD_RE.sub(
+        lambda m: _DRESS_LABELS.get(m.group(0).casefold(),
+                                    m.group(0)), out)
 
 
 def _decoded_candidates(v: str) -> list:
     if len(v) > 4096:
         return []
-    out = []
-    try:
-        out.append(codecs.decode(v, "rot_13"))
-    except Exception:  # noqa: BLE001,S110 - not rot13
-        pass
-    out.append(_atbash(v))
+    out = [v.translate(_ROT13_TABLE), _atbash(v)]
     out.append(v[::-1])
     if "=" in v:
         try:
@@ -441,26 +470,24 @@ def _decoded_candidates(v: str) -> list:
                     "utf-8", "strict"))
         except Exception:  # noqa: BLE001,S110 - not qp
             pass
-    for tok in re.findall(r"\S{8,}", v):
+    for tok in _TOKEN8_RE.findall(v):
         compact = tok.strip(".,;:()[]{}\"'")
         if len(compact) < 8 or len(compact) > 1024:
             continue
         raw = None
-        if len(compact) % 2 == 0 and re.fullmatch(
-                r"[0-9a-fA-F]+", compact):
+        if len(compact) % 2 == 0 and _HEX_TOKEN_RE.fullmatch(
+                compact):
             try:
                 raw = bytes.fromhex(compact)
             except ValueError:
                 raw = None
-        if raw is None and re.fullmatch(
-                r"[A-Z2-7]+={0,6}", compact):
+        if raw is None and _B32_TOKEN_RE.fullmatch(compact):
             try:
                 raw = base64.b32decode(
                     compact + "=" * (-len(compact) % 8))
             except Exception:  # noqa: BLE001
                 raw = None
-        if raw is None and re.fullmatch(
-                r"[A-Za-z0-9+/]+={0,2}", compact):
+        if raw is None and _B64_TOKEN_RE.fullmatch(compact):
             try:
                 raw = base64.b64decode(
                     compact + "=" * (-len(compact) % 4),
@@ -480,15 +507,22 @@ def _decoded_candidates(v: str) -> list:
 def _dress_claim(v: str) -> bool:
     """Encoded/confusable/duplicate-JSON dissent, secret
     or roster claim riding a census detail/reason."""
-    texts = [v, _normalized_text(v)]
-    texts += [_normalized_text(c)
-              for c in _decoded_candidates(v)]
+    # perf23c: duplicate readings (rot13 of an honest label
+    # normalizes back to a reading already judged) judge
+    # once.
+    texts = [v]
+    seen = {v}
+    for cand in [v] + _decoded_candidates(v):
+        text = _normalized_text(cand)
+        if text not in seen:
+            seen.add(text)
+            texts.append(text)
     for text in texts:
         if _SECRET_DRESS_RE.search(text) \
                 or _PHRASE_DISSENT_RE.search(text) \
                 or _PHRASE_CLAIM_RE.search(text):
             return True
-        tokens = re.findall(r"[a-z]+", text.casefold())
+        tokens = _LOWER_TOKEN_RE.findall(text.casefold())
         if tokens and all(len(t) == 1 for t in tokens) \
                 and "orderwasnotfilled" in "".join(tokens):
             return True

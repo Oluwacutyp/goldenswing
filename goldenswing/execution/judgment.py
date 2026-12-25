@@ -762,45 +762,54 @@ class _vocab_guard:
                 k: v for k, v in vars(cls).items()
                 if k not in ("__dict__", "__weakref__")})
         for mod in mods:
-            snap = {}
-            for key, value in list(mod.__dict__.items()):
-                if key == "__builtins__":
-                    continue
-                copied = None
-                if type(value) is dict:
-                    copied = dict(value)
-                elif type(value) is set:
-                    copied = set(value)
-                elif type(value) is list:
-                    copied = list(value)
-                snap[key] = (value, copied)
-                if type(value).__name__ == "function":
-                    # A callback rewriting a helper's
-                    # __code__/__defaults__ in place
-                    # survives a globals restore.
-                    self._funcs.append((
-                        value, value.__code__,
-                        value.__defaults__,
-                        value.__kwdefaults__))
-            self._saved.append((mod, snap))
+            # perf23c: C-level dict copy + comprehensions
+            # for the mutable-contents and function pins;
+            # same snapshot, built without the per-global
+            # Python dispatch loop (~8 guards/judgment).
+            snap = dict(mod.__dict__)
+            snap.pop("__builtins__", None)
+            copied = {
+                key: (dict(value) if type(value) is dict
+                      else set(value)
+                      if type(value) is set
+                      else list(value))
+                for key, value in snap.items()
+                if type(value) in (dict, set, list)}
+            # A callback rewriting a helper's
+            # __code__/__defaults__ in place survives a
+            # globals restore.
+            self._funcs.extend(
+                (value, value.__code__, value.__defaults__,
+                 value.__kwdefaults__)
+                for value in snap.values()
+                if type(value).__name__ == "function")
+            self._saved.append((mod, snap, copied))
         return self
 
     def __exit__(self, *_exc):
-        _vocab_guard._MODULES = self._modules_saved
+        if _vocab_guard._MODULES is not self._modules_saved:
+            _vocab_guard._MODULES = self._modules_saved
         if self._class_saved is not None:
             cls, saved = self._class_saved
-            for key in list(vars(cls)):
-                if key not in saved and key not in (
-                        "__dict__", "__weakref__"):
+            # perf23c: identity check first — the honest
+            # callback left the class untouched, and the
+            # delattr/setattr sweep was pure overhead.
+            current = vars(cls)
+            if len(current) != len(saved) + 2 or any(
+                    current.get(key) is not value
+                    for key, value in saved.items()):
+                for key in list(vars(cls)):
+                    if key not in saved and key not in (
+                            "__dict__", "__weakref__"):
+                        try:
+                            delattr(cls, key)
+                        except Exception:  # noqa: BLE001, S110
+                            pass
+                for key, value in saved.items():
                     try:
-                        delattr(cls, key)
+                        setattr(cls, key, value)
                     except Exception:  # noqa: BLE001, S110
                         pass
-            for key, value in saved.items():
-                try:
-                    setattr(cls, key, value)
-                except Exception:  # noqa: BLE001, S110
-                    pass
         for func, code, defaults, kwdefaults in self._funcs:
             try:
                 func.__code__ = code
@@ -808,21 +817,31 @@ class _vocab_guard:
                 func.__kwdefaults__ = kwdefaults
             except Exception:  # noqa: BLE001, S110
                 pass
-        for mod, snap in reversed(self._saved):
-            for key in list(mod.__dict__):
-                if key not in snap and key != "__builtins__":
-                    del mod.__dict__[key]
-            for key, (value, copied) in snap.items():
-                if copied is not None:
-                    try:
-                        value.clear()
-                        if type(value) in (dict, set):
-                            value.update(copied)
-                        else:
-                            value.extend(copied)
-                    except Exception:  # noqa: BLE001, S110
-                        pass
-                mod.__dict__[key] = value
+        for mod, snap, copied_map in reversed(self._saved):
+            # Mutable contents restore whole (a callback
+            # clearing a vocabulary in place is the attack
+            # this guard exists for); the globals reassign
+            # sweep runs only when identity actually moved.
+            for key, copied in copied_map.items():
+                value = snap[key]
+                try:
+                    value.clear()
+                    if type(value) in (dict, set):
+                        value.update(copied)
+                    else:
+                        value.extend(copied)
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            current = mod.__dict__
+            if len(current) != len(snap) + 1 \
+                    or "__builtins__" not in current or any(
+                    current.get(key) is not value
+                    for key, value in snap.items()):
+                for key in list(current):
+                    if key not in snap \
+                            and key != "__builtins__":
+                        del current[key]
+                current.update(snap)
         return False
 
 

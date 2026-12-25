@@ -530,7 +530,28 @@ _PLAIN_SECRET_RE = re.compile(
     r"(?:[ _-]?code)?\b\s*(?:[:=]|is)?\s*\d{4,8}\b")
 
 
+_SECRET_MARKER_RE = re.compile(
+    r"bearer|basic|sk[-_]|akia|ghp_|xox|eyj|begin|://"
+    r"|recovery|seed|backup|restore|mnemonic|passphrase"
+    r"|passcode|cvv|cvc|iban|otp|one")
+_REVERSED_BEARER_RE = re.compile(r"(?:Bearer|Basic)\s+\S+")
+
+
 def _secret_value_hit(text: str) -> bool:
+    # perf23c: payload string values repeat per record
+    # (labels, reasons, playbook names); exact short text
+    # memoizes like _skeleton/_is_secret_key already do.
+    if type(text) is str and len(text) <= 1024:
+        return _secret_value_hit_cached(text)
+    return _secret_value_hit_uncached(text)
+
+
+@functools.lru_cache(maxsize=8192)
+def _secret_value_hit_cached(text: str) -> bool:
+    return _secret_value_hit_uncached(text)
+
+
+def _secret_value_hit_uncached(text: str) -> bool:
     """Secret VALUE dress (journal11a/13a): percent/entity
     encoded, small-caps/homoglyph, reversed bearer/basic,
     whole/embedded base64/base32/hex, rot13/atbash, leet and
@@ -544,12 +565,10 @@ def _secret_value_hit(text: str) -> bool:
                 _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
                 for c in unicodedata.normalize(
                     "NFKC", variant)))
-    markers = ("bearer", "basic", "sk-", "sk_", "akia",
-               "ghp_", "xox", "eyj", "begin", "://",
-               "recovery", "seed", "backup", "restore",
-               "mnemonic", "passphrase", "passcode", "cvv",
-               "cvc", "iban", "otp", "one")
-    if any(any(marker in v.casefold() for marker in markers)
+    # perf23c: fold each variant ONCE and test the marker
+    # set in one regex scan — the old any() recomputed
+    # v.casefold() per marker (24 folds per variant).
+    if any(_SECRET_MARKER_RE.search(v.casefold())
            and (_SECRET_VALUE_RE.search(v)
                 or _SECRET_VALUE_CI_RE.search(v)
                 or _PLAIN_SECRET_RE.search(v))
@@ -558,7 +577,7 @@ def _secret_value_hit(text: str) -> bool:
     # Reversed dress: only the bearer/basic shape reversed is
     # unambiguous enough to refuse on.
     return any(
-        re.search(r"(?:Bearer|Basic)\s+\S+", v)
+        _REVERSED_BEARER_RE.search(v)
         or _SECRET_VALUE_CI_RE.search(v)
         for v in variants
         for v in (v[::-1],))
@@ -1234,6 +1253,17 @@ def _freeze_data(value, _depth: int = 0,
         raise TypeError("payload too large")
     if value is None or type(value) is bool:
         return value
+    # perf23c: exact plain types dispatch by identity;
+    # subclasses keep the isinstance stored-value reads
+    # below in the original order.
+    if type(value) is int:
+        if value.bit_length() > 14284:
+            raise TypeError("payload int too large")
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise TypeError("payload numbers must be finite")
+        return value + 0.0 if value == 0 else value
     if isinstance(value, int):
         exact = int.__int__(value)
         if exact.bit_length() > 14284:  # past the int<->str digit cap

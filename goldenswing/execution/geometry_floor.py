@@ -495,7 +495,18 @@ def _json_dup(text, _json=json) -> bool:
 
 
 def _text_variants(text, _re=re, _html=html,
-                   _base64=base64) -> list:
+                   _base64=base64,
+                   _dotted_re=re.compile(r"[./|\\]+"),
+                   _single_re=re.compile(r"\b[A-Za-z]\b"),
+                   _spaced_re=re.compile(
+                       r"\b(?:[A-Za-z] )+[A-Za-z]\b"),
+                   _token_re=re.compile(
+                       r"[A-Za-z0-9+/=_-]{4,}"),
+                   _ws_re=re.compile(r"\s+"),
+                   _hex_re=re.compile(r"[0-9A-Fa-f]{6,}"),
+                   _b32_re=re.compile(r"[A-Z2-7]+={0,6}"),
+                   _b64_re=re.compile(
+                       r"[A-Za-z0-9+/]+={0,2}")) -> list:
     """Every plain reading of a dressed/encoded text
     (geo13): confusable fold, dotted dress, spaced-letter
     collapse, rot13, atbash, reversed, entity/url/quoted-
@@ -504,12 +515,16 @@ def _text_variants(text, _re=re, _html=html,
     the same verdict/credential in another alphabet."""
     plain = _fold_text(text)
     variants = [plain]
-    dotted = _re.sub(r"[./|\\]+", " ", plain)
-    if dotted != plain:
-        variants.append(dotted)
-    if len(_re.findall(r"\b[A-Za-z]\b", plain)) >= 4:
-        variants.append(_re.sub(
-            r"\b(?:[A-Za-z] )+[A-Za-z]\b",
+    # perf23c: each dress leg guarded by its exact trigger
+    # and precompiled patterns captured as defaults (the
+    # machinery pin covers default identities).
+    if any(c in plain for c in "./|\\"):
+        dotted = _dotted_re.sub(" ", plain)
+        if dotted != plain:
+            variants.append(dotted)
+    if " " in plain \
+            and len(_single_re.findall(plain)) >= 4:
+        variants.append(_spaced_re.sub(
             lambda m: m.group(0).replace(" ", ""), plain))
     for table in (_ROT13, _ATBASH):
         variants.append(plain.translate(table))
@@ -534,8 +549,9 @@ def _text_variants(text, _re=re, _html=html,
         decoded = nxt
     if decoded != plain:
         variants.append(_fold_text(decoded))
-    tokens = _re.findall(r"[A-Za-z0-9+/=_-]{4,}", plain)
-    joined = _re.sub(r"\s+", "", plain)
+    tokens = _token_re.findall(plain)
+    joined = _ws_re.sub("", plain) \
+        if any(c.isspace() for c in plain) else plain
     if joined and joined not in tokens:
         tokens.append(joined)
     for tok in tokens[:32]:
@@ -545,14 +561,14 @@ def _text_variants(text, _re=re, _html=html,
             continue
         raw = None
         try:
-            if _re.fullmatch(r"[0-9A-Fa-f]{6,}", tok) \
-                    and len(tok) % 2 == 0:
+            if len(tok) % 2 == 0 \
+                    and _hex_re.fullmatch(tok):
                 raw = bytes.fromhex(tok)
-            elif len(tok) % 8 == 0 and _re.fullmatch(
-                    r"[A-Z2-7]+={0,6}", tok):
+            elif len(tok) % 8 == 0 \
+                    and _b32_re.fullmatch(tok):
                 raw = _base64.b32decode(tok)
-            elif len(tok) % 4 == 0 and _re.fullmatch(
-                    r"[A-Za-z0-9+/]+={0,2}", tok):
+            elif len(tok) % 4 == 0 \
+                    and _b64_re.fullmatch(tok):
                 raw = _base64.b64decode(tok, validate=True)
         except Exception:  # noqa: BLE001 - not encoded
             raw = None
@@ -589,7 +605,13 @@ _SECRET_TRIGGERS = (
     # Geo12 plain-phrase labels.
     "passcode", "pass code", "pass_code", "pass-code",
     "cvv", "cvc", "iban", "backup",
-    "verification", "security")
+    "verification", "security",
+    # Geo13 identity/financial labels (perf23c: the
+    # trigger list must cover every _SECRET_RE keyword
+    # alternative or the guard below could wave one past).
+    "pass word", "pass_word", "pass-word",
+    "ssn", "passport", "bank", "account", "routing",
+    "sort", "card", "tax", "driver", "national", "swift")
 
 
 def _secret_free(text: str) -> bool:
@@ -601,9 +623,29 @@ def _secret_free(text: str) -> bool:
         and not _has_secret(text)
 
 
+# perf23c: one trigger scan per variant replaces the
+# full secret regex on honest text.  Every keyword
+# alternative of _SECRET_RE contains a _SECRET_TRIGGERS
+# substring (case-insensitively); the bare-blob legs
+# (SSN/card/hex/base64/long-token shapes) ride as their
+# own trigger alternatives, so a trigger-free variant
+# provably cannot match _SECRET_RE.  Anything with a
+# trigger runs the full regex unchanged.
+_SECRET_TRIGGER_RE = re.compile(
+    "|".join(re.escape(t).replace(r"\ ", r"[\s_-]+")
+             for t in _SECRET_TRIGGERS)
+    + r"|\d{3}-\d{2}-\d{4}"
+    + r"|(?:\d[ -]?){14,18}\d"
+    + r"|[a-f0-9]{32,}"
+    + r"|[a-z0-9+/]{20,}={0,2}"
+    + r"|[a-z0-9+/]{12,}={1,2}"
+    + r"|[a-z0-9_+/=-]{40,}")
+
+
 def _scrub_text(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
-                _free=None) -> str:
+                _free=None,
+                _trigger=_SECRET_TRIGGER_RE) -> str:
     """Secret-shaped substrings never ride a journaled
     reason/detail/label: a forged detail or extension
     source carrying a credential shape is redacted to the
@@ -611,17 +653,22 @@ def _scrub_text(text: str, _re=_SECRET_RE,
     encoded/confusable secret redacts whole -- its tail
     is the credential too (geo13)."""
     variants = _text_variants(text)
-    scrubbed = _re.sub("[redacted]", variants[0])
+    scrubbed = _re.sub("[redacted]", variants[0]) \
+        if _trigger.search(variants[0].lower()) \
+        else variants[0]
     for variant in variants[1:]:
-        if _re.search(variant):
+        if _trigger.search(variant.lower()) \
+                and _re.search(variant):
             return "[redacted]"
     return scrubbed
 
 
 def _has_secret(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
-                _free=None) -> bool:
-    return any(_re.search(variant)
+                _free=None,
+                _trigger=_SECRET_TRIGGER_RE) -> bool:
+    return any(_trigger.search(variant.lower())
+               and _re.search(variant)
                for variant in _text_variants(text))
 
 
@@ -686,8 +733,22 @@ _DISSENT_TRIGGERS = (
     "geometry w", "geometry d", "reward t", "reward d")
 
 
+# Phrase triggers allow any whitespace run: the dissent
+# regex's \s+ legs ("geometry  invalid", tab-separated
+# reward phrases) contain no single-space substring.
+_DISSENT_TRIGGER_RE = re.compile(
+    "|".join(re.escape(t).replace(r"\ ", r"\s+")
+             for t in _DISSENT_TRIGGERS))
+
+
 def _dissent_text(text, _re=_DISSENT_RE,
-                  _triggers=_DISSENT_TRIGGERS) -> bool:
+                  _triggers=_DISSENT_TRIGGERS,
+                  _sep_table=_MappingProxyType(
+                      {45: " ", 95: " ", 39: None,
+                       8217: None}),
+                  _single_re=re.compile(r"\b[A-Za-z]\b"),
+                  _compact_re=re.compile(r"[^a-z0-9]"),
+                  _trigger=_DISSENT_TRIGGER_RE) -> bool:
     """A verdict/decision dissent riding a label/detail
     (geo10): "verdict: refused" beside a pass, or a
     "census refuse" extension source, is a second verdict
@@ -700,14 +761,19 @@ def _dissent_text(text, _re=_DISSENT_RE,
     stored = str.__str__(text)
     if _json_dup(stored):
         return True
+    # perf23c: separator table + single-letter count are
+    # variant-invariant; they were rebuilt per variant.
+    _spaced = len(_single_re.findall(stored)) >= 4
     for variant in _text_variants(stored):
-        plain = variant.translate(
-            {45: " ", 95: " ", 39: None, 8217: None})
-        if _re.search(plain):
+        plain = variant.translate(_sep_table)
+        # perf23c: every _DISSENT_RE alternative contains
+        # a _DISSENT_TRIGGERS substring; trigger-free
+        # variants skip the full dissent regex.
+        if _trigger.search(plain.lower()) \
+                and _re.search(plain):
             return True
-        if len(re.findall(r"\b[A-Za-z]\b", stored)) >= 4:
-            compact = re.sub(
-                r"[^a-z0-9]", "", plain.lower())
+        if _spaced:
+            compact = _compact_re.sub("", plain.lower())
             if any(p in compact for p in _COMPACT_DISSENT):
                 return True
     return False
@@ -1016,28 +1082,43 @@ def _pin_machinery(names, module_globals):
     rebinding any of them mid-judgement -- not only
     replacing a module global -- changes the pin and fails
     closed; ``restore`` puts the gate's own machinery back
-    so the refusal itself reads honestly."""
+    so the refusal itself reads honestly.
+
+    perf23c: same pin tuple, built without per-item
+    getattr/isinstance/callable dispatch — exact functions
+    read their dunders directly, map(id, ...) extends in C.
+    Dress shapes (metaclass, builtin, partial, dict
+    subclass) keep the original generic reads."""
     pins = []
     append = pins.append
     extend = pins.extend
+    get = module_globals.get
     for name in names:
-        value = module_globals.get(name)
+        value = get(name)
         append(id(value))
-        if isinstance(value, type):
-            items = vars(value).items() \
-                if value.__module__ == __name__ else (
-                    (k, vars(value)[k]) for k in (
-                        "__new__", "__init__", "__float__",
-                        "as_integer_ratio", "is_finite",
-                        "__getattribute__")
-                    if k in vars(value))
+        if type(value) is type or isinstance(value, type):
+            class_vars = vars(value)
+            if value.__module__ == __name__:
+                items = class_vars.items()
+            else:
+                items = [(k, class_vars[k]) for k in (
+                    "__new__", "__init__", "__float__",
+                    "as_integer_ratio", "is_finite",
+                    "__getattribute__") if k in class_vars]
             for key, item in items:
                 append((key, id(item)))
-                if callable(item):
+                if type(item).__name__ == "function":
+                    if item.__defaults__:
+                        extend(map(id, item.__defaults__))
+                    if item.__kwdefaults__:
+                        extend((k, id(v)) for k, v in
+                               item.__kwdefaults__.items())
+                    append(id(item.__code__))
+                elif callable(item):
                     item_defaults = getattr(
                         item, "__defaults__", None)
                     if item_defaults:
-                        extend(id(v) for v in item_defaults)
+                        extend(map(id, item_defaults))
                     item_kw = getattr(
                         item, "__kwdefaults__", None)
                     if item_kw:
@@ -1046,10 +1127,17 @@ def _pin_machinery(names, module_globals):
                     item_code = getattr(item, "__code__", None)
                     if item_code is not None:
                         append(id(item_code))
+        elif type(value).__name__ == "function":
+            if value.__defaults__:
+                extend(map(id, value.__defaults__))
+            if value.__kwdefaults__:
+                extend((k, id(v)) for k, v in
+                       value.__kwdefaults__.items())
+            append(id(value.__code__))
         elif callable(value):
             defaults = getattr(value, "__defaults__", None)
             if defaults:
-                extend(id(v) for v in defaults)
+                extend(map(id, defaults))
             kw = getattr(value, "__kwdefaults__", None)
             if kw:
                 extend((k, id(v)) for k, v in kw.items())
@@ -1134,16 +1222,24 @@ def _machinery_snapshot():
     saved = []
     for _name in names:
         _value = module_globals.get(_name)
+        if type(_value).__name__ == "function":
+            _defaults = _value.__defaults__
+            _kw = _value.__kwdefaults__
+            _code = _value.__code__
+        else:
+            _defaults = getattr(_value, "__defaults__", None)
+            _kw = getattr(_value, "__kwdefaults__", None)
+            _code = getattr(_value, "__code__", None)
+        if isinstance(_value, type):
+            _class_vars = dict(vars(_value))
+            for _k, _v in _class_vars.items():
+                if isinstance(_v, dict):
+                    _class_vars[_k] = dict(_v)
+        else:
+            _class_vars = None
         saved.append((
-            _name, _value,
-            getattr(_value, "__defaults__", None),
-            dict(_value.__kwdefaults__)
-            if getattr(_value, "__kwdefaults__", None)
-            else None,
-            getattr(_value, "__code__", None),
-            {k: dict(v) if isinstance(v, dict) else v
-             for k, v in vars(_value).items()}
-            if isinstance(_value, type) else None,
+            _name, _value, _defaults,
+            dict(_kw) if _kw else None, _code, _class_vars,
             dict(_value) if _name in _content_names
             and isinstance(_value, dict) else None))
 

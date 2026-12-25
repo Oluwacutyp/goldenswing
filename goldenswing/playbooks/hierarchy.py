@@ -209,13 +209,16 @@ def _norm(df):
                     df["time"]) else pd.DatetimeIndex(df["time"])
             out = df.copy()
             out["time"] = times
-            out = out.reset_index(drop=True)
+            # perf23a: reset_index(drop=True) copied the
+            # whole frame again per earner per close; the
+            # RangeIndex it mints is this assignment.
+            out.index = pd.RangeIndex(len(out))
         else:
             if not isinstance(df.index, pd.DatetimeIndex):
                 return None
             out = df.copy()
             out["time"] = pd.DatetimeIndex(df.index)
-            out = out.reset_index(drop=True)
+            out.index = pd.RangeIndex(len(out))
     except (TypeError, ValueError, OverflowError):
         return None
     times = pd.DatetimeIndex(out["time"])
@@ -381,6 +384,9 @@ _PREP_CACHE_BUDGETS = {
     # perf22a: _frame_sound verdicts (EMA200 + HA + sound
     # re-derivation per collector call, cache hits included).
     "frame_sound": 64,
+    # perf23b: plain M15 collector setup lists (fib/bpr/
+    # eqraid/ifvg/divergence/stochrsi) — small tuple lists.
+    "plain": 64,
 }
 
 
@@ -743,7 +749,7 @@ def _sound_setups(rows):
     return out
 
 
-def fib_setups(m15: _F):
+def _fib_setups_uncached(m15: _F):
     if not _frame_sound(m15, "M15"):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
@@ -773,7 +779,7 @@ def fib_setups(m15: _F):
     return _sound_setups(out)
 
 
-def bpr_setups(m15: _F):
+def _bpr_setups_uncached(m15: _F):
     """M15 balanced price range (SMC-depth lane, predeclared):
     bullish FVG overlapped within 40 FVGs by a bearish FVG (or
     reverse); setup in the second FVG direction, stop beyond
@@ -802,7 +808,7 @@ def bpr_setups(m15: _F):
     return _sound_setups(out)
 
 
-def eqraid_setups(m15: _F):
+def _eqraid_setups_uncached(m15: _F):
     """M15 equal highs/lows liquidity raid (SMC-depth lane):
     two fractal swings within 0.1 ATR, level swept with close
     back inside; setup against the raid."""
@@ -847,7 +853,7 @@ def eqraid_setups(m15: _F):
     return _sound_setups(out)
 
 
-def ifvg_setups(m15: _F):
+def _ifvg_setups_uncached(m15: _F):
     """M15 inversion FVG (deadcensus predeclared definition)."""
     if not _frame_sound(m15, "M15"):
         return []
@@ -885,7 +891,7 @@ def _rsi14(c):
             ).to_numpy()
 
 
-def divergence_setups(m15: _F):
+def _divergence_setups_uncached(m15: _F):
     """M15 RSI divergence at fractal swings (deadcensus)."""
     if not _frame_sound(m15, "M15"):
         return []
@@ -913,7 +919,7 @@ def divergence_setups(m15: _F):
     return _sound_setups(out)
 
 
-def stochrsi_setups(m15: _F):
+def _stochrsi_setups_uncached(m15: _F):
     """M15 StochRSI cross down 80 / up 20 (deadcensus)."""
     if not _frame_sound(m15, "M15"):
         return []
@@ -935,6 +941,55 @@ def stochrsi_setups(m15: _F):
             out.append((m15.end[i], 1, float(c[i] - atr[i]),
                         float(c[i])))
     return _sound_setups(out)
+
+
+def _plain_setups(m15: _F, name: str, build):
+    """perf23b content cache for the plain M15 collectors
+    (same seam as indicator_setups/candle_setups): these
+    six were the only setup collectors recomputed on every
+    scan although the M15 frame changes every 15 minutes
+    and the earners scan on M5/M1 clocks.  _frame_sound
+    gates first (a mutated df/array beside a warm entry
+    refuses, never serves), the key is the exact frame
+    content, callers get a copy, and an unhashable frame
+    computes fresh."""
+    if not _frame_sound(m15, "M15"):
+        return []
+    fk = _frame_key(m15.tf, m15.df)
+    # Setup tuples carry m15.end[i] verbatim, tz spelling
+    # included, so the end clock rides the key too.
+    end_key = _end_content_key(m15.end)
+    if fk is None or end_key is None:
+        return build(m15)
+    return list(_cached(("plain", fk, end_key, name),
+                        lambda: build(m15)))
+
+
+def fib_setups(m15: _F):
+    return _plain_setups(m15, "fib", _fib_setups_uncached)
+
+
+def bpr_setups(m15: _F):
+    return _plain_setups(m15, "bpr", _bpr_setups_uncached)
+
+
+def eqraid_setups(m15: _F):
+    return _plain_setups(m15, "eqraid",
+                         _eqraid_setups_uncached)
+
+
+def ifvg_setups(m15: _F):
+    return _plain_setups(m15, "ifvg", _ifvg_setups_uncached)
+
+
+def divergence_setups(m15: _F):
+    return _plain_setups(m15, "divergence",
+                         _divergence_setups_uncached)
+
+
+def stochrsi_setups(m15: _F):
+    return _plain_setups(m15, "stochrsi",
+                         _stochrsi_setups_uncached)
 
 
 def sweep_reversal_setups(h1: _F):
@@ -1483,13 +1538,23 @@ def _registry_cache_key(pb, fr):
     """Exact content key for _registry_setups (perf19b), or
     None to compute fresh.  Recomputed on every call, so an
     in-place mutation of any input misses: full df hash of
-    every threaded frame (aux columns included — the reader
-    and sweep read volume, owner_shape reads threaded frames),
+    every frame the uncached scan actually reads (aux
+    columns included — the reader and sweep read volume),
     plus the base frame's c/end arrays the output tuples read
     directly (no _frame_sound gate guards this path, so a
     forged array must miss).  The QM hierarchy trio shares
     base_cls/base_tf/base_route/spread, so one scan serves
-    all three trigger approaches."""
+    all three trigger approaches.
+
+    perf23b: the key used to name EVERY threaded frame, so
+    an M5 close re-ran the H1 sweep/inversion base scans
+    whole although those base playbooks have no set_frames
+    and read only their base frame.  The read set is now
+    exactly the uncached path's: the base frame, plus —
+    only when the base instance actually has set_frames —
+    the frames its signature threads and the M5/H1/H4
+    positional fallback frames.  Presence is keyed too:
+    a read frame appearing/disappearing changes the call."""
     try:
         base_cls = pb.base_cls
         if not isinstance(base_cls, type) \
@@ -1506,9 +1571,27 @@ def _registry_cache_key(pb, fr):
                 or not math.isfinite(spread) \
                 or not math.isfinite(threshold):
             return None
+        # perf23b read set (see docstring): instantiate the
+        # base exactly as the uncached path does to learn
+        # whether/how it threads frames; a base that cannot
+        # instantiate computes fresh (the uncached path
+        # raises there as before).
+        import inspect
+
+        base_pb = base_cls()
+        read_tfs = {pb.base_tf}
+        setter = getattr(base_pb, "set_frames", None)
+        if setter is not None:
+            params = inspect.signature(setter).parameters
+            read_tfs |= {tf for tf in TF_MIN
+                         if tf.lower() + "_df" in params}
+            read_tfs |= {"M5", "H1", "H4"}  # TypeError fallback
         parts = []
         for tf in TF_MIN:
+            if tf not in read_tfs:
+                continue
             if tf not in fr:
+                parts.append((tf, None))
                 continue
             fk = frame_content_key(fr[tf].df)
             if fk is None:

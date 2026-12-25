@@ -129,7 +129,11 @@ _REGISTRY_VOCAB_EXACT = (
     "_vocabulary_keys", "_canonical_tokens", "_stem_token",
     "_known_stems",
     "_leet_variants", "_leet_squash", "_clean_text",
-    "_phrase_dissent", "_validate_gate_attrs",
+    "_phrase_dissent", "_phrase_dissent_inner",
+    "_phrase_dissent_words", "_clean_text_cached",
+    "_clean_text_uncached", "_fold_text_cached",
+    "_fold_text_uncached", "_decoded_texts_cached",
+    "_decoded_texts_uncached", "_validate_gate_attrs",
     "_exact_name", "secret_shaped", "_pin_ok_class",
     "_seam_is_wrapped", "_BY_NAME", "PLAYBOOK_REGISTRY",
     "PLAYBOOK_NAMES", "MANAGEABLE_NAMES", "ROSTER_SPECS",
@@ -192,6 +196,19 @@ def _module_vocab_restore(snap, own_keys=(),
             if contents is None:
                 continue
             if mode == "additive" and type(want) is dict:
+                # perf23a identity fast path: same keys in
+                # the same order holding the identical
+                # values is exactly the unchanged verdict
+                # the loops below reach (tuple/map are
+                # C-speed over the declared-vocab indexes,
+                # re-judged per seam call).  Any growth,
+                # removal, rewrite or reorder falls through
+                # to the loops verbatim.
+                if len(want) == len(contents) \
+                        and tuple(want) == tuple(contents) \
+                        and tuple(map(id, want.values())) \
+                        == tuple(map(id, contents.values())):
+                    continue
                 for key, value in contents.items():
                     if key not in want \
                             or want[key] is not value:

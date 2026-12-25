@@ -511,6 +511,17 @@ _QM_DETAIL_HEADS = (
     "displacement toward QM level",
     "bar body vs retracement direction",
     "bar body vs trade direction", "unrealized ")
+#: perf23b: same head whitelist dispatched by first
+#: character — startswith over all 13 heads per evidence
+#: mint (120k mints / 3000-bar scan) mostly proved the
+#: other 12 heads absent.
+_QM_DETAIL_HEADS_BY_FIRST: dict = {}
+for _head in _QM_DETAIL_HEADS:
+    _QM_DETAIL_HEADS_BY_FIRST.setdefault(
+        _head[0], []).append(_head)
+_QM_DETAIL_HEADS_BY_FIRST = {
+    k: tuple(v) for k, v in _QM_DETAIL_HEADS_BY_FIRST.items()}
+del _head
 
 
 def _evidence(cls, name, value, detail, force=0.0):
@@ -525,7 +536,9 @@ def _evidence(cls, name, value, detail, force=0.0):
             and type(detail) is str and len(detail) <= 80 \
             and "=" not in detail \
             and (detail[0].isdigit()
-                 or detail.startswith(_QM_DETAIL_HEADS)):
+                 or detail.startswith(
+                     _QM_DETAIL_HEADS_BY_FIRST.get(
+                         detail[0], ()))):
         ev = object.__new__(cls)
         object.__setattr__(ev, "name", name)
         object.__setattr__(ev, "value", value)
@@ -690,7 +703,11 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
             a.dtype.kind not in "fiu" or a.ndim != 1
             for a in raw):
         return None
-    o, h, l, c = [a.astype(float) for a in raw]
+    # perf23b: astype(float) copies the whole frame per
+    # touch; float64 arrays are already the exact values
+    # and the walk never mutates them.
+    o, h, l, c = [a if a.dtype == np.float64
+                  else a.astype(float) for a in raw]
     n = len(c)
     # Forged touch / corrupt walk fabricates R (play7b).
     if touch.direction not in (1, -1) \
