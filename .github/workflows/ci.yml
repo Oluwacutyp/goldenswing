@@ -35,6 +35,7 @@ jobs:
           tests/test_forecast_gate_honesty.py
           tests/test_rehearse_lane_audit.py
           tests/test_rehearse2_lane_audit.py
+          tests/test_rehearse_variants_lane_audit.py
           --junitxml=ci-evidence-junit.xml
       - name: Upload junit evidence
         if: always()
