@@ -33,6 +33,9 @@ blind-retried.
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
 - **Registry: 139 playbooks, all live on demo, no shadow tier.**
+  Scope: 139 registered playbooks + 2 connected order routes
+  outside the registry (`hot_scalp`, `arrival_zone`) = 141 live
+  order paths; "139" alone undercounts the executing surface.
   sweep_reversal, fvg_midline, trendline_retest, fvg_limit, inversion,
   killzone_open, judas_swing, turtle_soup, v_reversal,
   retracement_trap, order_block, range_sweep_reclaim, range_qm,
@@ -152,7 +155,9 @@ fails (hit rate 0.388 on the Wilder mtf-v2 ruler, stability fail),
 so `live_allowed` is `False` and no forecast output reaches a
 decision. Reverting the ruler to pass the gate would be holdout
 tuning and is not done. `/forecast_train` exists for training;
-training is not promotion.
+training is not promotion. The committed verdict artifact is
+`docs/forecast-gate-verdict.json` (blocked, `live_allowed: false`);
+gate values not stated in-repo stay null there, never invented.
 
 ## Risk guards (hard)
 

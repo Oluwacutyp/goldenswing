@@ -1,6 +1,7 @@
 """Pin the registry and standing rules.
 
-- Executing (125): ALL registered playbooks — there is NO shadow
+- Executing (139 registered + 2 connected routes = 141 live
+  order paths): ALL registered playbooks — there is NO shadow
   tier (owner order 2026-12-10: no shadow means no shadow, under
   any name — not a grading tier, not a holding pen, not "flagged
   off").  A playbook is live and trading, or it is being fixed

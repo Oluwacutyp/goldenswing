@@ -1,0 +1,45 @@
+name: ci-evidence
+# Bounded execution-evidence lane: census identity/scope, forecast
+# gate honesty, and fake-terminal placement rehearsal. This is NOT
+# the full test suite and NOT live-terminal proof; the lane name and
+# the uploaded junit artifact say exactly what ran.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-evidence-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install declared dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Census, forecast-gate and rehearsal evidence tests
+        run: >-
+          python -m pytest -q
+          tests/test_ci_evidence_scope.py
+          tests/test_playbook_registry.py
+          tests/test_forecast_gate_honesty.py
+          tests/test_rehearse_lane_audit.py
+          tests/test_rehearse2_lane_audit.py
+          --junitxml=ci-evidence-junit.xml
+      - name: Upload junit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-evidence-junit
+          path: ci-evidence-junit.xml
+          if-no-files-found: warn
