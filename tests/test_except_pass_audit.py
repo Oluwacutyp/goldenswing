@@ -324,7 +324,14 @@ def test_except_pass_census_is_the_benign_set_only():
     # repair; a frozen function refusing the write-back
     # drops only that repair, never a judged fact.
     # Reason-carrying, asserted below.
-    assert len(sites) == 68
+    # 70 on exec14 ship (census red on merged tree): +2
+    # since 9138848, handler-by-handler diff (+2/-0 gross):
+    # exec14 census14 pin-restore guards (closure cell +
+    # mutable dict/set write-back) — best-effort pin repair
+    # after a callback; a frozen cell/container refusing
+    # drops only that repair, never a judged fact.
+    # Reason-carrying, asserted below.
+    assert len(sites) == 70
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

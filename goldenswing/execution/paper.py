@@ -25,6 +25,7 @@ from dataclasses import fields as _dc_fields
 from datetime import datetime
 
 from ..backtest.harness import COST_PER_OZ, ExitConfig
+from . import manager as _manager14
 from .executor import (
     AccountState,
     Executor,
@@ -47,6 +48,7 @@ from .manager import (
     _fin,
     _integral,
     _pos_fin,
+    _variant_canons14,
 )
 from .risk import SymbolSpec, gold_spec
 
@@ -197,8 +199,24 @@ def _is_secret_key(value) -> bool:
     norm = _affix_base(norm)
     if norm in _SECRET_HONEST:
         return False
-    return norm in _SECRET_KEY_NORMS or norm.endswith(
-        _SECRET_SUFFIX) or norm.startswith(_SECRET_PREFIX)
+    if norm in _SECRET_KEY_NORMS or norm.endswith(
+            _SECRET_SUFFIX) or norm.startswith(_SECRET_PREFIX):
+        return True
+    # Encoded twin (exec14c): a base85/ascii85 "password"
+    # key rode imported legs into export.  Honest
+    # identifiers (token_count, fencing_token, registry
+    # names) have no variants and stand.
+    from .mt5_config import _variant_strings14
+    for variant in _variant_strings14(value):
+        vnorm = _affix_base(_bar_key(variant))
+        if vnorm.endswith("s") and len(vnorm) > 3:
+            vnorm = vnorm[:-1]
+        if vnorm not in _SECRET_HONEST and (
+                vnorm in _SECRET_KEY_NORMS
+                or vnorm.endswith(_SECRET_SUFFIX)
+                or vnorm.startswith(_SECRET_PREFIX)):
+            return True
+    return False
 
 
 # Plain-English secret dress (exec12c): "the password for the
@@ -220,12 +238,16 @@ def _fold_secret_text(text: str) -> str:
     for i, c in enumerate(text):
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
             continue
-        if c in _CONFUSABLES:
-            prev = text[i - 1] if i else ""
-            nxt = text[i + 1] if i + 1 < len(text) else ""
-            if (prev.isascii() and prev.isalpha()) or \
-                    (nxt.isascii() and nxt.isalpha()):
-                c = _CONFUSABLES[c]
+        prev = text[i - 1] if i else ""
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        flanked = (prev.isascii() and prev.isalpha()) or \
+            (nxt.isascii() and nxt.isalpha())
+        if c in _CONFUSABLES and flanked:
+            c = _CONFUSABLES[c]
+        # Unknown non-ASCII letter inside an ASCII label
+        # is dress (exec14c), never prose.
+        if flanked and not c.isascii() and c.isalpha():
+            continue
         kept.append(c)
     return "".join(kept)
 
@@ -244,9 +266,15 @@ _SECRET_PHRASE_RE = re.compile(
 
 
 def _scrub_secret_text(value):
+    _restore_pin14()
     if not isinstance(value, str):
         return value
     text = _fold_secret_text(str.__str__(value))
+    # Twin/encoded/bare/fresh dress (exec14c): enclosed,
+    # entity/percent/QP/base85 labels, bare JWT/AWS/IBAN
+    # shapes and fresh phrases leaked past the label regex.
+    from .mt5_config import _redact_encoded_label13
+    text = _redact_encoded_label13(text)
     # Phrase tail (exec13c): a multi-word / split / quoted /
     # parenthetically-dressed secret leaked its tail past the
     # single-token label regex.
@@ -450,8 +478,14 @@ def _field_canon(value) -> str:
 
 def _has_respelled_twin(raw: dict, known) -> bool:
     canon = {_field_canon(k) for k in known}
+    # Encoded twin (exec14c): a base85 "open"/"entry_price"
+    # beside the exact field filled/restored on ambiguous
+    # truth.  Honest extra keys have no variants.
     return any(isinstance(k, str) and k not in known
-               and _field_canon(k) in canon
+               and (_field_canon(k) in canon
+                    or any(variant in canon
+                           for variant in
+                           _variant_canons14(k)))
                for k in list(dict.keys(raw)))
 
 
@@ -463,6 +497,7 @@ def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] 
     bar filled at fabricated prices, a missing key / string open /
     NaN index raised mid-pump after earlier fills had booked.
     """
+    _restore_pin14()
     if not isinstance(bar, dict):
         return None
     # Respelled duplicate fields / foreign symbol (exec10c):
@@ -496,6 +531,12 @@ def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] 
         if _canon in _price_keys and _k not in (
                 "open", "high", "low", "close"):
             _twins.append((_canon, _v))
+        elif _k not in ("open", "high", "low", "close"):
+            # Encoded price twin (exec14c).
+            for _variant in _variant_canons14(_k):
+                if _variant in _price_keys:
+                    _twins.append((_variant, _v))
+                    break
     if dict.get(bar, "time") is not None:
         # Future/junk bar stamp (exec11c): a bar dated a day
         # ahead filled now and poisoned the replay cursor so
@@ -702,6 +743,12 @@ class PaperExecutor(Executor):
             # pending fills/closes.  Defer it like any other
             # callback error: state completes, then it raises.
             self._callback_errors.append(exc)
+        finally:
+            # Callback rebinding (exec14c): an on_fill that
+            # rebinds the dissent/scrub judges disarmed every
+            # later decision.  Restore the pinned judges.
+            _restore_pin14()
+            _manager14._restore_pin14()
 
     def _meta_for(self, ticket: int) -> _Meta:
         meta = self._meta.get(ticket)
@@ -1083,6 +1130,8 @@ class PaperExecutor(Executor):
         through the bar.  Returns event dicts (fills/partials/closes).
         A corrupt bar is absent: no fills, closes, or last_close.
         """
+        _restore_pin14()
+        _manager14._restore_pin14()
         # Callback TOCTOU (exec12c): an on_fill callback
         # rewriting the caller's bar dict mid-advance forced
         # a same-bar stop close on a bar that never printed
@@ -1977,3 +2026,33 @@ def _sanitize_pending_order(item) -> tuple[int, OrderRequest] | None:
     request.alert_id = _clean_label(request.alert_id)
     request.comment = _clean_label(request.comment, 128)
     return tkt, request
+
+
+# Callback pin (exec14c): a fill/close callback rebinding
+# the dissent/scrub judges must not disarm the next
+# decision.  Entry points restore the import-time objects.
+_PIN14_FUNCS = {}
+_PIN14_TABLES = {}
+
+
+def _restore_pin14() -> None:
+    for _name, _pinned in _PIN14_FUNCS.items():
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
+    for _name, _pinned in _PIN14_TABLES.items():
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
+
+
+for _pin14_name in ("_bar_key", "_affix_base",
+                    "_container_dissent", "_variant_canons14",
+                    "_is_secret_key", "_scrub_secret_text",
+                    "_fold_secret_text", "_clean_label",
+                    "_has_respelled_twin", "_valid_bar",
+                    "_field_canon"):
+    _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
+for _pin14_name in ("_SECRET_KEY_NORMS", "_SECRET_HONEST",
+                    "_SECRET_HONEST_PREFIX", "_SECRET_SUFFIX",
+                    "_SECRET_PREFIX", "_CONFUSABLES"):
+    _PIN14_TABLES[_pin14_name] = globals()[_pin14_name]
+del _pin14_name

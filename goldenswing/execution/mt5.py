@@ -207,6 +207,20 @@ def _secret_shaped(text: str,
                  r"|iban[_=: \-]?[a-z]{2}[0-9]{2}",
                  text.casefold()):
         return True
+    # Exec14a fresh bare shapes (AWS key id, IBAN plain/
+    # spaced, session-cookie names, sk-/xoxb-/ghp_ tokens,
+    # aws_secret_access_key) rode readable into the comment.
+    if re.search(
+            r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"
+            r"|\bgh[pousr]_[A-Za-z0-9]{20,}\b"
+            r"|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"
+            r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
+            r"|\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}"
+            r"(?:[ ]?[A-Z0-9]{1,3})?\b"
+            r"|(?i:\b(?:aws[_-]?secret[_-]?access[_-]?key"
+            r"|phpsessid|jsessionid|connect\.sid)\s*[:=])",
+            text):
+        return True
     # Plain-phrase dress (order12a): pin_1234 / seed_<value> /
     # passphrase_<value> / recovery_<value> rode readable in
     # the broker comment; pin_bar and session_* stand (a
@@ -2377,7 +2391,15 @@ def _snapshot_module_globals(executor=None):
     entries or flipping instance allow_live survived the
     globals-only snapshot and armed the NEXT send.  Class
     vars, function defaults/code, pin entries and the
-    executor instance dict snapshot/restore with it."""
+    executor instance dict snapshot/restore with it.
+
+    Exec14a: swapping the executor instance __class__ to a
+    subclass whose _demo_refusal returns None (or rewriting
+    MT5Executor.__bases__, a helper's closure cells or its
+    __dict__) survived that snapshot — the first send read
+    unknown, the NEXT send went out on the real account.
+    Instance class, class bases, closure cells and function
+    dicts snapshot/restore with it."""
     import sys as _sys
     snap = []
     classes = []
@@ -2406,18 +2428,25 @@ def _snapshot_module_globals(executor=None):
             _fn = getattr(_v, "__func__", _v)
             if callable(_fn) and hasattr(_fn, "__defaults__"):
                 functions.append(_fn)
-        class_snap.append((_klass, _items))
+        class_snap.append((_klass, _items, _klass.__bases__))
     function_snap = []
     _seen_fn = set()
     for _fn in functions:
         if id(_fn) in _seen_fn:
             continue
         _seen_fn.add(id(_fn))
+        _cells = []
+        for _cell in getattr(_fn, "__closure__", None) or ():
+            try:
+                _cells.append((_cell, _cell.cell_contents))
+            except ValueError:  # empty cell
+                _cells.append((_cell, None))
         function_snap.append((
             _fn, _fn.__defaults__,
             dict(_fn.__kwdefaults__)
             if _fn.__kwdefaults__ else None,
-            _fn.__code__))
+            _fn.__code__, _cells,
+            dict(getattr(_fn, "__dict__", {}) or {})))
     try:
         pin_snap = [
             (_key, _entry, dict(_entry))
@@ -2430,7 +2459,8 @@ def _snapshot_module_globals(executor=None):
             instance_snap = (
                 executor,
                 {k: _container_copy(v)
-                 for k, v in list(vars(executor).items())})
+                 for k, v in list(vars(executor).items())},
+                type(executor))
         except Exception:  # noqa: BLE001 - no instance dict
             instance_snap = None
     return snap, class_snap, function_snap, pin_snap, \
@@ -2449,7 +2479,12 @@ def _restore_module_globals(snap) -> None:
             _container_restore(_entry)
             if _globals.get(_k) is not _entry[0]:
                 _globals[_k] = _entry[0]
-    for _klass, _items in class_snap:
+    for _klass, _items, _bases in class_snap:
+        if _klass.__bases__ != _bases:
+            try:
+                _klass.__bases__ = _bases
+            except Exception:  # noqa: BLE001,S110
+                pass
         for _k in list(vars(_klass)):
             if _k not in _items:
                 try:
@@ -2463,12 +2498,25 @@ def _restore_module_globals(snap) -> None:
                     setattr(_klass, _k, _entry[0])
                 except Exception:  # noqa: BLE001,S110
                     pass
-    for _fn, _defaults, _kwdefaults, _code in function_snap:
+    for _fn, _defaults, _kwdefaults, _code, _cells, \
+            _fn_dict in function_snap:
         try:
             _fn.__defaults__ = _defaults
             _fn.__kwdefaults__ = _kwdefaults
             _fn.__code__ = _code
         except Exception:  # noqa: BLE001,S110 - builtin shape
+            pass
+        for _cell, _value in _cells:
+            try:
+                if _cell.cell_contents is not _value:
+                    _cell.cell_contents = _value
+            except Exception:  # noqa: BLE001,S110
+                pass
+        try:
+            if getattr(_fn, "__dict__", None) != _fn_dict:
+                _fn.__dict__.clear()
+                _fn.__dict__.update(_fn_dict)
+        except Exception:  # noqa: BLE001,S110
             pass
     try:
         _EXECUTOR_PINS.clear()
@@ -2479,8 +2527,10 @@ def _restore_module_globals(snap) -> None:
     except Exception:  # noqa: BLE001,S110 - pins unreadable
         pass
     if instance_snap is not None:
-        _executor, _items = instance_snap
+        _executor, _items, _klass = instance_snap
         try:
+            if type(_executor) is not _klass:
+                _executor.__class__ = _klass
             _dict = vars(_executor)
             for _k in list(_dict):
                 if _k not in _items:

@@ -395,6 +395,32 @@ _ASCII_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # calls ran per key on the 15k-key load path.
 _SEP_RE = re.compile(r"[._\- \t]+")
 _KEY_SHAPE_RE = re.compile(r"[A-Za-z0-9_.-]+")
+# Enclosed-letter dress (exec14c): parenthesised / negative-
+# circled / squared / regional-indicator letters have no NFKD
+# decomposition (or decompose to "(p)"), so a twin/secret/
+# halt label spelled in them read as a different word on
+# every surface.  Fold by Unicode name: any enclosed form
+# naming a Latin letter IS that letter.
+_ENCLOSED14 = {}
+for _cp14 in range(0x2460, 0x2500):
+    _m14 = re.search(
+        r"LETTER ([A-Z])$",
+        unicodedata.name(chr(_cp14), ""))
+    if _m14:
+        _ENCLOSED14[_cp14] = _m14.group(1).lower()
+for _cp14 in range(0x1F100, 0x1F200):
+    _m14 = re.search(
+        r"LETTER ([A-Z])$",
+        unicodedata.name(chr(_cp14), ""))
+    if _m14:
+        _ENCLOSED14[_cp14] = _m14.group(1).lower()
+del _cp14, _m14
+# Honest identifier shape (exec14c): encoded-dress variant
+# sweeps are gated on NOT matching this — every b85/a85/
+# entity/percent/QP spelling of a judged word carries a
+# symbol, digit or capital, while honest keys and all 139
+# registry names match and never pay (or trip) the sweep.
+_HONEST_ID14_RE = re.compile(r"[a-z][a-z0-9_]*")
 
 
 def _plain_str(value):
@@ -556,6 +582,9 @@ def canonical_token(value) -> str:
                 if lowered[:1].isspace() \
                 or lowered[-1:].isspace() else lowered
         return _ASCII_CONTROL_RE.sub("", text.lower()).strip()
+    # Enclosed letters first (exec14c): parenthesised /
+    # negative-circled dress has no usable decomposition.
+    text = text.translate(_ENCLOSED14)
     # NFKD, not NFKC: composition fused ``l`` + combining
     # acute into a single letter (ĺ) no mark-drop could undo.
     text = unicodedata.normalize("NFKD", text).lower()
@@ -626,6 +655,42 @@ _SECRET_KEYWORD_RE = re.compile(
 
 _SECRET_KEYWORD_RE_FROZEN = _SECRET_KEYWORD_RE
 
+# Bare credential shapes + fresh secret phrases (exec14c):
+# a JWT / AWS key id / GitHub / Slack / sk- token / IBAN or
+# "secret answer:" / "private key material:" / "the key to
+# the account is" rode verbatim on every scrub surface —
+# no label regex ever saw a label to bind.
+_BARE_SECRET14_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
+    r"\.[A-Za-z0-9_-]{4,}\b"
+    r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
+    r"|\bsk-(?:proj-)?[A-Za-z0-9]{20,}\b"
+    r"|\b[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{4}){3,7}"
+    r"(?: [A-Z0-9]{1,3})?\b"
+    r"|\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b")
+_FRESH_SECRET14_RE = re.compile(
+    r"(?i)\b(?:secret[ _-]answer|private[ _-]key[ _-]"
+    r"material|login[ _-]secret|account[ _-]secret|"
+    r"vault[ _-]passphrase)\s*(?:is|are|was|were|[:=])"
+    r"\s*[^.;\n]+"
+    r"|\bkey to the (?:account|vault|wallet) is\s+"
+    r"[^.;\n]+"
+    r"|\bcredentials?\s+(?:is|are|was|were)\s+[^.;\n]+"
+    r"|\b(?:password|passwd|passphrase|secret|token|"
+    r"api[ _-]?key|private[ _-]?key|credentials?|"
+    r"seed[ _-]?phrase|recovery[ _-]?phrase)\s*"
+    r"(?:\((?:base85|ascii85|base64|base32|"
+    r"html[-_ ]?entity|html|entity|percent|"
+    r"quoted[-_ ]printable|qp|hex|rot13|atbash|"
+    r"reversed|encoded)\)|\[(?:base85|ascii85|base64|"
+    r"base32|html[-_ ]?entity|html|entity|percent|"
+    r"quoted[-_ ]printable|qp|hex|rot13|atbash|"
+    r"reversed|encoded)\])\s*(?:is|are|was|were|[:=])"
+    r"\s*[^.;\n]+")
+
 
 def _decode_once(text: str, _tagged=False):
     out: list = []
@@ -684,6 +749,23 @@ def _decode_once(text: str, _tagged=False):
                         == core or base64.urlsafe_b64encode(
                             raw).decode().rstrip("=") == core:
                     add(decoded)
+    # Base85/ascii85 dress (exec14c): a b85/a85 twin key,
+    # secret label or halt phrase read inert beside the
+    # exact field.  Canonical re-encode only, and never for
+    # an honest identifier spelling (registry names and
+    # honest keys decode to themselves-or-nothing here).
+    if len(text) >= 4 and len(text) % 5 != 1 \
+            and _HONEST_ID14_RE.fullmatch(text) is None:
+        for _dec14, _enc14 in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                _raw14 = _dec14(text)
+                _txt14 = _raw14.decode("ascii", "strict")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if _enc14(_raw14).decode() == text:
+                add(_txt14)
     add(codecs.encode(text, "rot_13"), True)
     add(text[::-1], True)
     # config13a: atbash / base32 / quoted-printable dress
@@ -765,6 +847,90 @@ def _encoded_variants(text) -> tuple[str, ...]:
         if not frontier:
             break
     return tuple(out)
+
+
+def _variant_strings14(key) -> tuple[str, ...]:
+    """Encoded respellings of a key/label (exec14c), gated:
+    an honest identifier spelling (token_count,
+    fencing_token, every registry name) has no variants —
+    it is itself, never a twin in costume."""
+    if not isinstance(key, str):
+        return ()
+    text = str.__str__(key).strip()
+    if not text or len(text) > 64 \
+            or _HONEST_ID14_RE.fullmatch(text):
+        return ()
+    return _encoded_variants(text)
+
+
+_DICT_VIEW14 = (type({}.keys()), type({}.values()),
+                type({}.items()))
+
+
+def _container_items14(value, cap: int = 64):
+    """Stored items of a container dress (exec14c).
+
+    Returns (kind, items): ``map`` for dict / mappingproxy /
+    object-attr rows, ``seq`` for list/tuple/set/dict-view/
+    custom-iterable rows, ``iterator`` for a bare iterator
+    (never consumed — consuming is the TOCTOU), and
+    ``unreadable`` for a lying/overflowing container whose
+    contents cannot be proven.  (None, None) is a scalar.
+    Stored iteration only: a list subclass whose __iter__
+    lies empty still carries its stored dissent."""
+    from types import MappingProxyType
+    if isinstance(value, dict):
+        if dict.__len__(value) > cap:
+            return ("unreadable", None)
+        return ("map", list(dict.items(value)))
+    if type(value) is MappingProxyType:
+        if len(value) > cap:
+            return ("unreadable", None)
+        return ("map", list(MappingProxyType.items(value)))
+    if isinstance(value, list):
+        if list.__len__(value) > cap:
+            return ("unreadable", None)
+        return ("seq", list(list.__iter__(value)))
+    if isinstance(value, tuple):
+        if tuple.__len__(value) > cap:
+            return ("unreadable", None)
+        return ("seq", list(tuple.__iter__(value)))
+    if isinstance(value, (set, frozenset)):
+        if set.__len__(value) > cap:
+            return ("unreadable", None)
+        return ("seq", list(set.__iter__(value)))
+    if type(value) in _DICT_VIEW14:
+        if len(value) > cap:
+            return ("unreadable", None)
+        return ("seq", list(value))
+    if isinstance(value, (str, bytes, bytearray)) \
+            or value is None or isinstance(
+                value, (bool, int, float, complex)):
+        return (None, None)
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        return ("iterator", None)
+    if hasattr(value, "__iter__"):
+        items = []
+        try:
+            for item in value:
+                items.append(item)
+                if len(items) > cap:
+                    return ("unreadable", None)
+        except Exception:  # noqa: BLE001 - lying iterable
+            return ("unreadable", None)
+        return ("seq", items)
+    try:
+        stored = object.__getattribute__(value, "__dict__")
+    except Exception:  # noqa: BLE001 - no stored attrs
+        return (None, None)
+    if type(stored) is dict and stored \
+            and not isinstance(value, type) \
+            and not callable(value):
+        if dict.__len__(stored) > cap:
+            return ("unreadable", None)
+        return ("map", list(dict.items(stored)))
+    return (None, None)
 
 
 def _wrapped_scalar_word(text: str) -> str | None:
@@ -1058,6 +1224,9 @@ def _secret_shaped(text: str) -> bool:
     # skips the keyword scan entirely.
     if _SECRET_SEP_RE.search(text[:2048]) \
             and _SECRET_KEYWORD_RE_FROZEN.search(text[:2048]):
+        return True
+    if _BARE_SECRET14_RE.search(text[:2048]) \
+            or _FRESH_SECRET14_RE.search(text[:2048]):
         return True
     # config13a: confusable/encoded secret label dress
     # (Coptic/Canadian password, base64/base32/atbash
@@ -1427,7 +1596,9 @@ def _phrase_plain13(words: str, *, demo_only=False) -> bool:
             "pause", "stand", "kill", "manual", "order",
             "real", "hand", "emergency", "paper", "revok",
             "veto", "execut", "authoriz", "authoris",
-            "consent", "approval", "permission", "block")):
+            "consent", "approval", "permission", "block",
+            "entries", "freeze", "frozen", "funded",
+            "positions")):
         return False
     safe = ("not demo only", "not only demo",
             "live trading is not off", "trading is not off",
@@ -1439,7 +1610,9 @@ def _phrase_plain13(words: str, *, demo_only=False) -> bool:
             "authorization not revoked",
             "authorisation not revoked", "not revoked",
             "owner not vetoed", "not vetoed",
-            "execution is not off", "not demo")
+            "execution is not off", "not demo",
+            "entries are on", "trading is not frozen",
+            "not frozen", "no freeze")
     halt = ("live trading is off", "live trading off",
             "do not trade", "dont trade", "never trade",
             "no trading", "trading is paused",
@@ -1468,7 +1641,13 @@ def _phrase_plain13(words: str, *, demo_only=False) -> bool:
             "execution is off", "execute is off",
             "no execution", "execution halted",
             "authorization withdrawn", "permission revoked",
-            "consent revoked", "approval revoked")
+            "consent revoked", "approval revoked",
+            # Fresh halt/live phrases (exec14c).
+            "halt all trading", "entries are off",
+            "no entries", "freeze trading",
+            "do not open positions", "trading is frozen",
+            "trades real money", "trade real money",
+            "funded account")
     demo = ("demo only", "paper only", "no real money",
             "demo account only")
     # "not demo" alone is a live claim (halt list), but
@@ -1553,6 +1732,18 @@ def _phrase_countermand(text, *, demo_only=False) -> bool:
             plain.translate(_ATBASH)):
         if _judge(candidate):
             return True
+    # Entity/percent/QP dress of the whole phrase (exec14c):
+    # "&#100;o not trade" / "%64o not trade" — the encoded
+    # token is too short for the embedded-token sweep.
+    if any(c in plain for c in "&#%="):
+        for candidate in (
+                html.unescape(plain),
+                urllib.parse.unquote(plain),
+                re.sub(r"=([0-9a-fA-F]{2})",
+                       lambda m: chr(int(m.group(1), 16)),
+                       plain)):
+            if candidate != plain and _judge(candidate):
+                return True
     stripped = plain.strip()
     seeds = []
     if " " not in stripped and len(stripped) >= 8:
@@ -1602,25 +1793,36 @@ def _phrase_in_value(value, *, demo_only=False,
     if isinstance(value, str):
         return _phrase_countermand(
             value, demo_only=demo_only)
-    if isinstance(value, dict):
-        items = list(dict.items(value))
-        if len(items) > 256:
-            return True
+    # Lying/view/custom/object containers (exec14c): a
+    # list subclass iterating empty, dict views, a custom
+    # iterable, an items-view/set of (key, value) pairs or
+    # object attrs hid the dissent from the plain walk.
+    kind, items = _container_items14(value, cap=256)
+    if kind == "unreadable":
+        return True
+    if kind == "map":
         return any(
             (isinstance(k, str) and _phrase_countermand(
                 k, demo_only=demo_only))
             or _phrase_in_value(v, demo_only=demo_only,
                                 _depth=_depth + 1)
             for k, v in items)
-    if isinstance(value, (list, tuple, set, frozenset)):
-        seq = _plain_seq(value)
-        if seq is None or len(seq) > 256:
-            return True
-        return any(_phrase_in_value(
-            item, demo_only=demo_only, _depth=_depth + 1)
-            for item in seq)
-    if hasattr(value, "__next__") and hasattr(
-            value, "__iter__"):
+    if kind == "seq":
+        for item in items:
+            if isinstance(item, tuple) and len(item) == 2 \
+                    and isinstance(item[0], str):
+                if _phrase_countermand(
+                        item[0], demo_only=demo_only) \
+                        or _phrase_in_value(
+                            item[1], demo_only=demo_only,
+                            _depth=_depth + 1):
+                    return True
+            elif _phrase_in_value(
+                    item, demo_only=demo_only,
+                    _depth=_depth + 1):
+                return True
+        return False
+    if kind == "iterator":
         seen = 0
         try:
             for item in value:
@@ -2922,7 +3124,7 @@ def _restore_pin13() -> None:
                 _PIN13_TABLES.get(name + ":code"):
             pinned.__code__ = _PIN13_TABLES[name + ":code"]
     for name in ("_CONFUSABLES", "_LEET", "_INVISIBLE",
-                 "_SMALL_CAPS"):
+                 "_SMALL_CAPS", "_ENCLOSED14"):
         table = globals_.get(name)
         pinned = _PIN13_TABLES[name]
         if table is not pinned and table != pinned:
@@ -2938,7 +3140,9 @@ for _pin13_name in ("canonical_token", "_decode_once",
                     "_phrase_in_value", "_secret_shaped",
                     "_bad_keys", "_clean", "config_problems",
                     "_safety_bad", "_kill_names",
-                    "_twin_dissent13", "_bool_word13"):
+                    "_twin_dissent13", "_bool_word13",
+                    "_variant_strings14",
+                    "_container_items14"):
     _pin13_fn = globals()[_pin13_name]
     _PIN13_FUNCS[_pin13_name] = _pin13_fn
     _PIN13_TABLES[_pin13_name + ":defaults"] = \
@@ -2946,7 +3150,7 @@ for _pin13_name in ("canonical_token", "_decode_once",
     _PIN13_TABLES[_pin13_name + ":code"] = \
         getattr(_pin13_fn, "__code__", None)
 for _pin13_name in ("_CONFUSABLES", "_LEET", "_INVISIBLE",
-                    "_SMALL_CAPS"):
+                    "_SMALL_CAPS", "_ENCLOSED14"):
     _PIN13_TABLES[_pin13_name] = dict(globals()[_pin13_name])
 del _pin13_name, _pin13_fn
 
@@ -2956,26 +3160,91 @@ def _redact_encoded_label13(text: str) -> str:
     (config13a): base64/base32/atbash/rot13 "password"
     label before a separator leaked its value on every
     redact surface.  Honest labels decode to themselves
-    and stand."""
-    if not isinstance(text, str) or len(text) > 4096:
+    and stand.
+
+    Exec14c: fullwidth/math/circled/parenthesised/negative-
+    circled labels, HTML-entity / percent / quoted-printable
+    / base85 / ascii85 labels, bare JWT/AWS/GitHub/Slack/
+    sk-/IBAN shapes and fresh secret phrases leaked the
+    same way.  The label judge scans every separator split
+    (a QP label carries its own "="), folds the label
+    canonically and through its encoded variants, and
+    redacts only the value span.  Honest labels
+    (token_count, fencing_token, session_open, pin_bar,
+    registry names) never bind."""
+    _restore_pin13()
+    if not isinstance(text, str):
         return text
+    text = _BARE_SECRET14_RE.sub("<redacted>", text)
+    text = _FRESH_SECRET14_RE.sub(
+        lambda m: m.group(0).split(":")[0].split("=")[0]
+        + " is <redacted>"
+        if ":" in m.group(0) or "=" in m.group(0)
+        else "<redacted>", text)
+    strong = {"password", "passwd", "passphrase",
+              "secret", "token", "apikey", "privatekey",
+              "credential", "credentials", "otp",
+              "totp", "pin", "passcode", "iban", "cvv",
+              "cvc", "seedphrase", "mnemonic",
+              "recoveryphrase", "walletseed", "pwd",
+              "cookie", "authorization", "sessionid",
+              "accesskey", "secretkey"}
+    suffix = ("password", "passwd", "passphrase",
+              "passcode", "apikey", "privatekey",
+              "credential", "credentials", "authorization",
+              "seedphrase", "recoveryphrase",
+              "recoverycode", "walletseed", "accesskey",
+              "secretkey", "cardnumber", "accountnumber",
+              "sortcode", "logincode", "verificationcode",
+              "securitycode", "authcode", "accesscode",
+              "pincode", "iban", "cookie")
 
-    def _sub(m):
-        label, sep, value = m.group(1), m.group(2), m.group(3)
-        if value == "<redacted>":
-            return m.group(0)
-        strong = {"password", "passwd", "passphrase",
-                  "secret", "token", "apikey", "privatekey",
-                  "credential", "credentials", "otp",
-                  "totp", "pin", "passcode", "iban", "cvv",
-                  "cvc", "seedphrase", "mnemonic",
-                  "recoveryphrase", "walletseed"}
-        for cand in (label, *_encoded_variants(label),
-                     *_encoded_variants(label.upper())):
-            if _squash(cand) in strong:
-                return f"{label}{sep}<redacted>"
-        return m.group(0)
+    def _strong(label: str) -> bool:
+        for cand in (label, *_variant_strings14(label),
+                     *_variant_strings14(label.upper())):
+            squashed = _squash(cand)
+            if squashed in strong \
+                    or squashed.endswith(suffix):
+                return True
+        return False
 
-    return re.sub(
-        r"(?<![A-Za-z0-9_])([A-Za-z0-9+/=_\-]{4,64})"
-        r"(\s*[:=]\s*)(\S+)", _sub, text)
+    head = text[:16384]
+    out = []
+    pos = 0
+    for m in re.finditer(r"\s*[:=]\s*", head):
+        if m.start() < pos:
+            continue
+        lend = m.start()
+        while lend > pos and head[lend - 1] in "\"'":
+            lend -= 1
+        start = lend
+        while start > pos and not head[start - 1].isspace() \
+                and head[start - 1] not in "\"'([{<":
+            start -= 1
+        label = head[start:lend].strip("\"'")
+        vstart = m.end()
+        if vstart < len(head) and head[vstart] in "\"'":
+            vstart += 1
+        vend = vstart
+        while vend < len(head) \
+                and not head[vend].isspace() \
+                and head[vend] not in "\"',;)]}":
+            vend += 1
+        value = head[vstart:vend]
+        if not value or value == "<redacted>" \
+                or not 2 <= len(label) <= 64 \
+                or not _strong(label):
+            continue
+        out.append(head[pos:vstart])
+        out.append("<redacted>")
+        pos = vend
+    out.append(head[pos:])
+    return "".join(out) + text[16384:]
+
+
+_PIN13_FUNCS["_redact_encoded_label13"] = \
+    _redact_encoded_label13
+_PIN13_TABLES["_redact_encoded_label13:defaults"] = \
+    _redact_encoded_label13.__defaults__
+_PIN13_TABLES["_redact_encoded_label13:code"] = \
+    _redact_encoded_label13.__code__

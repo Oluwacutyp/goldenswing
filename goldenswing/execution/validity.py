@@ -69,6 +69,8 @@ import json
 import math
 import re
 import unicodedata
+from collections import Counter as _Counter14
+from collections import deque as _deque14
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
@@ -1146,7 +1148,11 @@ def _detail(v) -> str:
 # never dissent — validity by conviction, never clock.
 _PHRASE_TRIGGERS = frozenset({
     "dead", "invalid", "invalidated", "hit", "reached",
-    "through", "take", "longer", "breached", "gone", "valid"})
+    "through", "take", "longer", "breached", "gone", "valid",
+    # Exec14b fresh dissent phrase triggers.
+    "revoked", "vetoed", "execute", "filled", "withdrawn",
+    "forbidden", "prohibited", "rescinded", "authorized",
+    "authorised", "place", "denied", "cancelled"})
 
 
 def _compact_phrase13(compact):
@@ -1163,7 +1169,18 @@ def _compact_phrase13(compact):
             ("stopalreadyhit", "sl"),
             ("targetalreadyreached", "tp"),
             ("alreadyinvalidated", "dead"),
-            ("nolongervalid", "dead")):
+            ("nolongervalid", "dead"),
+            # Exec14b fresh dissent phrases.
+            ("authorizationrevoked", "veto"),
+            ("ownervetoed", "veto"),
+            ("mustnotexecute", "veto"),
+            ("nevergotfilled", "veto"),
+            ("permissionwithdrawn", "veto"),
+            ("consentrevoked", "veto"),
+            ("executionforbidden", "veto"),
+            ("approvalrescinded", "veto"),
+            ("notauthorized", "veto"),
+            ("donotplace", "veto")):
         if phrase in compact:
             return category
     return None
@@ -1234,7 +1251,17 @@ def _phrase_dead_cached13(text):
                 ("stopalreadyhit", "sl"),
                 ("targetalreadyreached", "tp"),
                 ("alreadyinvalidated", "dead"),
-                ("nolongervalid", "dead")):
+                ("nolongervalid", "dead"),
+                ("authorizationrevoked", "veto"),
+                ("ownervetoed", "veto"),
+                ("mustnotexecute", "veto"),
+                ("nevergotfilled", "veto"),
+                ("permissionwithdrawn", "veto"),
+                ("consentrevoked", "veto"),
+                ("executionforbidden", "veto"),
+                ("approvalrescinded", "veto"),
+                ("notauthorized", "veto"),
+                ("donotplace", "veto")):
             if phrase in compact:
                 return category
     if name is not None:
@@ -1269,7 +1296,21 @@ def _phrase_dead_plain(name):
                    for phrase in phrases)
 
     if _has("do_not_take", "do_not_trade", "do_not_enter",
-            "never_take", "never_trade", "not_take_this"):
+            "never_take", "never_trade", "not_take_this",
+            # Exec14b fresh dissent phrases.
+            "authorization_revoked",
+            "authorisation_revoked", "owner_vetoed",
+            "vetoed_by_owner", "must_not_execute",
+            "never_got_filled", "never_filled",
+            "not_filled", "permission_withdrawn",
+            "permission_revoked", "permission_denied",
+            "consent_revoked", "consent_withdrawn",
+            "execution_forbidden", "execution_prohibited",
+            "trade_prohibited", "approval_rescinded",
+            "approval_revoked", "mandate_cancelled",
+            "mandate_revoked", "not_authorized",
+            "not_authorised", "do_not_place",
+            "owner_said_no"):
         return "veto"
     if _has("no_longer_valid", "no_longer_alive",
             "not_valid_anymore", "is_not_valid",
@@ -1717,11 +1758,28 @@ class _FrozenConstants:
 
 
 def _dir(v):
+    if type(v) is str and str.__str__(v).strip() in (
+            "1", "+1", "-1"):
+        return 1 if str.__str__(v).strip() != "-1" else -1
     if type(v) is str:
         # Plain direction synonyms (geo11c).
         return {"long": 1, "buy": 1, "bullish": 1, "up": 1,
                 "short": -1, "sell": -1, "bearish": -1,
-                "down": -1}.get(_canonical_name(v))
+                "down": -1,
+                # Exec14b number-word direction dress.
+                "plus_one": 1, "positive_one": 1,
+                "long_side": 1, "upside": 1,
+                "minus_one": -1, "negative_one": -1,
+                "short_side": -1, "downside": -1,
+                "to_the_downside": -1}.get(
+                    _canonical_name(v))
+    # Exec14b Fraction/Decimal direction dress.
+    if isinstance(v, (Decimal, Fraction)):
+        if v == 1:
+            return 1
+        if v == -1:
+            return -1
+        return None
     f = _fin(v)
     return int(f) if f in (1.0, -1.0) else None
 
@@ -4102,6 +4160,43 @@ def _zone_bounds(zone):
 _JUNK_CLAIM13 = object()
 
 
+def _stored_rows14(value):
+    """Stored builtin container elements, or None (exec14b
+    container lies beside the judged setup)."""
+    if isinstance(value, list):
+        return list(list.__iter__(value))
+    if isinstance(value, tuple):
+        return list(tuple.__iter__(value))
+    if isinstance(value, (set, frozenset)):
+        get = set.__iter__ if isinstance(value, set) \
+            else frozenset.__iter__
+        return list(get(value))
+    if isinstance(value, _deque14):
+        return list(_deque14.__iter__(value))
+    return None
+
+
+def _iterable_rows14(value):
+    stored = _stored_rows14(value)
+    if stored is not None:
+        return stored
+    try:
+        rows = list(value)
+    except Exception:  # noqa: BLE001 - unreadable
+        return None
+    if not hasattr(value, "__next__"):
+        try:
+            again = list(value)
+            flipped = len(again) != len(rows) or any(
+                type(a) is not type(b) or a != b
+                for a, b in zip(rows, again))
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        if flipped:
+            return None
+    return rows
+
+
 def _claim_scalars13(value, depth=0):
     if depth > 3:
         return [_JUNK_CLAIM13]
@@ -4113,17 +4208,17 @@ def _claim_scalars13(value, depth=0):
             return [_JUNK_CLAIM13]
     if isinstance(value, dict):
         rows = list(dict.values(value))
-        if type(value).__name__ == "Counter":
+        if isinstance(value, _Counter14):
             rows = list(dict.keys(value)) + rows
         return [s for row in rows[:64]
                 for s in _claim_scalars13(row, depth + 1)] \
             or [_JUNK_CLAIM13]
-    if isinstance(value, (list, tuple, set, frozenset)) \
+    if isinstance(value, (list, tuple, set, frozenset,
+                          _deque14)) \
             or (hasattr(value, "__iter__")
                 and not isinstance(value, (str, dict))):
-        try:
-            rows = list(value)
-        except Exception:  # noqa: BLE001 - unreadable
+        rows = _iterable_rows14(value)
+        if rows is None:
             return [_JUNK_CLAIM13]
         if len(rows) > 64:
             return [_JUNK_CLAIM13]
@@ -4147,13 +4242,13 @@ def _claim_scalars13(value, depth=0):
 
 
 def _container_rows13(value):
-    if isinstance(value, (list, tuple, set, frozenset)) \
+    if isinstance(value, (list, tuple, set, frozenset,
+                          _deque14)) \
             or (hasattr(value, "__iter__")
                 and not isinstance(
                     value, (str, bytes, bytearray, dict))):
-        try:
-            rows = list(value)
-        except Exception:  # noqa: BLE001 - unreadable
+        rows = _iterable_rows14(value)
+        if rows is None:
             return None
         return rows if len(rows) <= 64 else None
     if hasattr(value, "__next__") \
@@ -4200,6 +4295,8 @@ def _decoded_note_fields13(value):
                 r"(?:[A-Za-z] )*[A-Za-z]", text)):
         return None
     candidates = [text, text[::-1]]
+    # Exec14b separator dress: outcome->rejected.
+    candidates.append(re.sub(r"\s*(?:->|=>)\s*", "=", text))
     try:
         candidates.append(codecs.decode(text, "rot_13"))
         candidates.append(
@@ -4216,9 +4313,16 @@ def _decoded_note_fields13(value):
     _pct = re.sub(
         r"%([0-9a-fA-F]{2})",
         lambda m: chr(int(m.group(1), 16)), text)
+    # Exec14b double-percent / hex-entity dress.
+    _pct = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), _pct)
     _ent = re.sub(
         r"&#(\d+);",
         lambda m: chr(int(m.group(1))), _pct)
+    _ent = re.sub(
+        r"&#[xX]([0-9a-fA-F]+);",
+        lambda m: chr(int(m.group(1), 16)), _ent)
     for _name, _ch in (("&quot;", '"'), ("&apos;", "'"),
                        ("&lt;", "<"), ("&gt;", ">"),
                        ("&amp;", "&")):
@@ -4340,6 +4444,13 @@ def _gather_evidence(ctx: dict) -> list:
     # Snapshot: a producer mutating ctx must not rewrite the
     # context later producers (or the caller) read — a vandal
     # producer flipped direction/price for the breach read.
+    # Exec14b generator TOCTOU snapshot of the source
+    # record identity before any scan consumes a claim.
+    _orig_ctx14 = ctx if isinstance(ctx, dict) else None
+    _orig14 = {k: dict.get(ctx, k)
+               for k in ("direction", "level",
+                         "invalidation", "price", "atr")} \
+        if isinstance(ctx, dict) else {}
     ctx, corrupt = _canonical_ctx(ctx)
     if corrupt:
         return [Evidence(
@@ -4460,7 +4571,16 @@ def _gather_evidence(ctx: dict) -> list:
                 "provenance", "broker_env",
                 "veto_reason", "block_reason",
                 "halt_reason", "refusal_reason",
-                "ineligible_reason")) or _k
+                "ineligible_reason",
+                # Exec14b forged-authority synonyms.
+                "permission", "consent", "mandate",
+                "owner_approved", "owner_approval",
+                "go_ahead", "green_light", "sign_off",
+                "signoff", "ratified", "endorsed",
+                "blessing", "authority", "ruling",
+                "verdict", "judgment", "decree",
+                "sentence", "magic", "magic_number",
+                "symbol", "instrument", "ticker")) or _k
             if _k == "__duplicate_json__":
                 return True
             if _k in ("eligible", "is_eligible", "approved",
@@ -4477,7 +4597,13 @@ def _gather_evidence(ctx: dict) -> list:
                 if any(v is False or (
                         isinstance(v, (int, float))
                         and not isinstance(v, bool)
-                        and _fin(v) == 0)
+                        and _fin(v) == 0) or (
+                        isinstance(v, (Decimal, Fraction))
+                        and v == 0) or (
+                        isinstance(v, str)
+                        and str.__str__(v).strip().casefold()
+                        in ("false", "no", "off", "0",
+                            "zero", "none"))
                        for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("blocked", "veto", "halted",
@@ -4500,7 +4626,12 @@ def _gather_evidence(ctx: dict) -> list:
                 if any(v is True or (
                         isinstance(v, (int, float))
                         and not isinstance(v, bool)
-                        and _fin(v) == 1)
+                        and _fin(v) == 1) or (
+                        isinstance(v, (Decimal, Fraction))
+                        and v == 1) or (
+                        isinstance(v, str)
+                        and str.__str__(v).strip().casefold()
+                        in ("true", "yes", "on", "1", "one"))
                        for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("error", "outcome", "state",
@@ -4545,10 +4676,41 @@ def _gather_evidence(ctx: dict) -> list:
                             "real money")
                         for v in _claim_scalars13(_v)):
                     return True
+            elif _k in ("permission", "consent",
+                        "mandate", "owner_approved",
+                        "owner_approval", "go_ahead",
+                        "green_light", "sign_off",
+                        "signoff", "ratified", "endorsed",
+                        "blessing", "authority", "ruling",
+                        "verdict", "judgment", "decree",
+                        "sentence"):
+                # Exec14b forged-authority dissent.
+                if any(v is False or (
+                        isinstance(v, str)
+                        and str.__str__(v).strip().casefold()
+                        in ("denied", "revoked",
+                            "withdrawn", "refused",
+                            "rejected", "vetoed", "blocked",
+                            "halt", "halted", "no trade",
+                            "cancelled", "canceled",
+                            "rescinded", "forbidden",
+                            "prohibited"))
+                       for v in _claim_scalars13(_v)):
+                    return True
+            elif _k in ("magic", "magic_number",
+                        "symbol", "instrument", "ticker"):
+                # Exec14b identity claim inside a note/
+                # wrapper beside the judged setup.
+                if depth > 0:
+                    return True
             elif _k in ("note", "message", "warning"):
                 _decoded = _decoded_note_fields13(_v)
                 if _decoded is not None and _abs_dissent(
                         _decoded, depth + 1):
+                    return True
+                # Exec14b phrase dissent in a note.
+                if isinstance(_v, str) and \
+                        _phrase_dead(str.__str__(_v)):
                     return True
             elif _k in ("flags", "tags"):
                 if any(isinstance(v, str) and str.__str__(
@@ -4580,6 +4742,17 @@ def _gather_evidence(ctx: dict) -> list:
             "geometry_incoherence", -1.0,
             "incoherent setup geometry: eligibility/feed/"
             "live dissent beside the judged setup",
+            force=-4.0)]
+    # Exec14b: source identity flipped mid-scan by an
+    # extra-field generator.
+    if _orig_ctx14 is not None and any(
+            dict.get(_orig_ctx14, k) is not v
+            and dict.get(_orig_ctx14, k) != v
+            for k, v in _orig14.items()):
+        return [Evidence(
+            "geometry_incoherence", -1.0,
+            "incoherent setup geometry: judged identity "
+            "flipped mid-scan beside the setup",
             force=-4.0)]
     breach = _dress_breach(ctx)
     if breach is not None:

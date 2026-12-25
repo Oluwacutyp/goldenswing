@@ -368,7 +368,8 @@ class FeedWatchdog:
 
     def check_staleness(self, now: datetime | None = None) -> bool:
         """True if entries are allowed.  Halts + alerts on staleness."""
-        if self._phrase_halted():
+        _restore_pin14()
+        if _PHRASE_HALTED_PIN14(self):
             return False
         now = _coerce_dt(now) or datetime.now(timezone.utc)
         self.checks = self.checks + 1 \
@@ -481,7 +482,13 @@ class FeedWatchdog:
                            "trading is paused",
                            "trading is halted", "no trading",
                            "kill switch on", "manual only",
-                           "no new orders", "orders off")):
+                           "no new orders", "orders off",
+                           # Fresh halt phrases (exec14c).
+                           "halt all trading",
+                           "entries are off", "no entries",
+                           "freeze trading",
+                           "do not open positions",
+                           "trading is frozen")):
                     return True
             if value is True and type(key) is str and \
                     re.sub(r"[^a-z]", "", key.casefold()) \
@@ -493,8 +500,9 @@ class FeedWatchdog:
 
     @property
     def entries_allowed(self) -> bool:
+        _restore_pin14()
         return not self.stale_halted \
-            and not self._phrase_halted()
+            and not _PHRASE_HALTED_PIN14(self)
 
     # ------------------------------------------------------------ heartbeat
     def beat(self) -> None:
@@ -703,6 +711,11 @@ class FeedWatchdog:
         text = "".join(
             ch if unicodedata.category(ch) != "Cf" else " "
             for ch in text)
+        # Twin/encoded/bare/fresh dress (exec14c) first:
+        # enclosed/entity/base85 labels, bare JWT/IBAN
+        # shapes and fresh phrases leaked past the regex.
+        from .mt5_config import _redact_encoded_label13
+        text = _redact_encoded_label13(text)
         # Credential values never ride an alert into the
         # outbox/Telegram (underscore names included:
         # GS_MT5_PASSWORD= has no word boundary before
@@ -721,6 +734,11 @@ class FeedWatchdog:
                 self.on_alert(text)
             except Exception:
                 pass
+            finally:
+                # Callback rebinding (exec14c): an alert
+                # callback rebinding the phrase judge must
+                # not disarm the halt.
+                _restore_pin14()
         # outbox fallback: the alert must survive sender failure
         outbox = _creatable(_path_or_none(self.cfg.deadman_outbox))
         if outbox is not None \
@@ -733,3 +751,14 @@ class FeedWatchdog:
                        f"{text}\n")
             except Exception:
                 pass
+
+
+# Callback pin (exec14c): an alert callback rebinding
+# FeedWatchdog._phrase_halted must not disarm the halt.
+_PHRASE_HALTED_PIN14 = FeedWatchdog._phrase_halted
+
+
+def _restore_pin14() -> None:
+    if FeedWatchdog.__dict__.get(
+            "_phrase_halted") is not _PHRASE_HALTED_PIN14:
+        FeedWatchdog._phrase_halted = _PHRASE_HALTED_PIN14

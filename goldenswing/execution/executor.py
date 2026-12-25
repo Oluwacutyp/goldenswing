@@ -380,6 +380,16 @@ _CONFUSE = {
     "\u03fc": "p", "\u03fd": "c", "\u03fe": "c",
     "\u03ff": "c"}
 
+# Exec14a: enclosed-alphanumeric dress NFKC does NOT fold —
+# squared / negative-circled / negative-squared / regional-
+# indicator letters (squared STATE beside DONE, a squared
+# REJECTED phrase) folded onto nothing and booked clean,
+# while circled/parenthesized/fullwidth/math dress folded.
+for _base in (0x1F130, 0x1F150, 0x1F170, 0x1F1E6):
+    for _i in range(26):
+        _CONFUSE[chr(_base + _i)] = chr(ord("a") + _i)
+del _base, _i
+
 
 def _dress_normalize(text: str, _confuse=MappingProxyType(
         dict(_CONFUSE))) -> str:
@@ -899,6 +909,11 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
 
         _tokens = _re.findall(r"[A-Za-z0-9+/=_-]{4,}", _orig)
         _candidates = list(_tokens)
+        # Exec14a: base85/ascii85 dress carries punctuation
+        # the token regex splits, and UTF-7/punycode dress
+        # rides a whole whitespace token — judge those whole.
+        _candidates.extend(
+            _t for _t in _orig.split() if len(_t) >= 4)
         for _i in range(len(_tokens)):
             for _j in range(_i + 2,
                             min(len(_tokens), _i + 5) + 1):
@@ -937,6 +952,33 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
             # Base32/64/hex dress carries digits, padding,
             # symbols or mixed case; plain prose tokens skip
             # the decode attempts entirely.
+            # Exec14a base85/ascii85/UTF-7/punycode dress:
+            # the same dissent in those encodings booked
+            # clean beside DONE.
+            try:
+                import base64 as _b85
+                _decoded.append(
+                    _b85.b85decode(_tok).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+            try:
+                import base64 as _a85
+                _decoded.append(
+                    _a85.a85decode(_tok).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+            if _tok.startswith("+") and len(_tok) > 4:
+                try:
+                    _decoded.append(
+                        _tok.encode("ascii").decode("utf-7"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if _tok.lower().startswith("xn--"):
+                try:
+                    _decoded.append(
+                        _tok.encode("ascii").decode("idna"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
             if any(c.isdigit() or c in "+/=" for c in _tok) \
                     or (any(c.isupper() for c in _tok)
                         and any(c.islower() for c in _tok)):
@@ -967,6 +1009,9 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                 if not _text or not all(
                         c.isprintable() for c in _text):
                     continue
+                # Punycode dress decodes to an accented twin
+                # (rejéctéd) — judge its dress-normal form.
+                _text = _dress_normalize(_text)
                 _word = _re.sub(
                     r"[^a-z]", "", _text.lower())
                 if _word in ("rejected", "cancelled",
@@ -1881,7 +1926,15 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
                 and not _re_fast.search(
                     r"[A-Za-z0-9+/=_-]{20,}"
                     r"|(?:[0-9a-fA-F]{2}[\s:\-]){7,}"
-                    r"[0-9a-fA-F]{2}", text):
+                    r"[0-9a-fA-F]{2}"
+                    # Exec14a: space-grouped IBAN and
+                    # punctuation-carrying base85/ascii85
+                    # tokens carry no trigger keyword and no
+                    # 20-char run — the fast path returned
+                    # them verbatim.
+                    r"|[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){2,}"
+                    r"|\S*[!#$*;<=>?@^`{|}~]\S*"
+                    r"[!#$*;<=>?@^`{|}~]\S*", text):
             return text
     global _SECRET_RE, _SECRET_RE2, _SECRET_RE3, _SECRET_RE4
     if _state[0] is None:
@@ -2091,6 +2144,61 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*"
         r"(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
         "<redacted>", text, flags=_re.DOTALL)
+    # Exec14a fresh bare credential shapes: AWS access-key
+    # ids (AKIA/ASIA/...), GitHub/OpenAI/Slack tokens, and
+    # IBANs (plain or space-grouped, mod-97 checked so an
+    # honest lookalike label stands) rode verbatim into
+    # journals and the broker comment.
+    text = _re.sub(
+        r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"
+        r"|\bgh[pousr]_[A-Za-z0-9]{20,}\b"
+        r"|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"
+        r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b",
+        "<redacted>", text)
+
+    def _iban_sub(m):
+        _raw = _re.sub(r"\s", "", m.group(0)).upper()
+        _rearranged = _raw[4:] + _raw[:4]
+        _numeric = "".join(
+            str(int(c, 36)) for c in _rearranged)
+        return "<redacted>" if int(_numeric) % 97 == 1 \
+            else m.group(0)
+
+    text = _re.sub(
+        r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}"
+        r"(?:[ ]?[A-Z0-9]{1,3})?\b",
+        _iban_sub, text)
+    # Exec14a compound/cookie assignment keys the word-
+    # boundary legs missed: aws_secret_access_key (the
+    # underscores kill \bsecret\b), PHPSESSID / JSESSIONID /
+    # connect.sid session cookies.
+    text = _re.sub(
+        r"(?i)(?P<prefix>\b(?:aws[_-]?secret[_-]?access[_-]?key"
+        r"|secret[_-]?access[_-]?key|phpsessid|jsessionid"
+        r"|asp\.net[_-]?sessionid|connect\.sid)"
+        r"\s*[:=]\s*)(?P<value>[^\s,;]+)",
+        lambda m: m.group("prefix") + "<redacted>", text)
+    # Punycode-dressed secret key (xn--passwrd-...=<value>):
+    # the decoded label dress-normalizes to a secret word.
+    def _puny_sub(m):
+        try:
+            _label = m.group("key").encode("ascii").decode(
+                "idna")
+        except Exception:  # noqa: BLE001 - not punycode
+            return m.group(0)
+        _folded = _re.sub(
+            r"[^a-z]", "", _dress_fn(_label).lower())
+        if _folded in ("password", "passwd", "pwd", "token",
+                       "secret", "apikey", "auth", "session",
+                       "cookie", "credential"):
+            return m.group("key") + m.group("sep") \
+                + "<redacted>"
+        return m.group(0)
+
+    text = _re.sub(
+        r"(?P<key>xn--[A-Za-z0-9-]+)(?P<sep>\s*[:=]\s*)"
+        r"(?P<value>[^\s,;]+)",
+        _puny_sub, text)
     # Placeholder-protect RE4 replacements: its prefixes
     # ("secret key is", "token ->") re-trigger the older
     # legs, which ate the next prefix word and mangled the
@@ -2221,6 +2329,26 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
             _candidates.append(raw.decode("utf-8"))
         except Exception:  # noqa: BLE001,S110 - not encoded
             pass
+        # Exec14a base85/ascii85/UTF-7 dress of a secret
+        # assignment leaked readable the same way.
+        try:
+            import base64 as _b85
+            _candidates.append(
+                _b85.b85decode(token).decode("utf-8"))
+        except Exception:  # noqa: BLE001,S110 - not base85
+            pass
+        try:
+            import base64 as _a85
+            _candidates.append(
+                _a85.a85decode(token).decode("utf-8"))
+        except Exception:  # noqa: BLE001,S110 - not ascii85
+            pass
+        if token.startswith("+") and len(token) > 4:
+            try:
+                _candidates.append(
+                    token.encode("ascii").decode("utf-7"))
+            except Exception:  # noqa: BLE001,S110
+                pass
         return any(
             _cand and _cand != token
             and all(c.isprintable() for c in _cand)
@@ -2257,7 +2385,19 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
                 _spans.append((_token_matches[_i].start(),
                                _token_matches[_j - 1].end()))
                 break
-    for _start, _end in sorted(_spans, reverse=True):
+    # Exec14a: base85/ascii85/UTF-7 tokens carry punctuation
+    # the token regex splits — judge whole whitespace tokens.
+    for _m in _re.finditer(r"\S{12,}", text):
+        if _decodes_to_secret(_m.group(0)):
+            _spans.append((_m.start(), _m.end()))
+    _merged: list = []
+    for _start, _end in sorted(set(_spans)):
+        if _merged and _start <= _merged[-1][1]:
+            _merged[-1] = (_merged[-1][0],
+                           max(_merged[-1][1], _end))
+        else:
+            _merged.append((_start, _end))
+    for _start, _end in reversed(_merged):
         text = text[:_start] + "<redacted>" + text[_end:]
     if _held:
         text = _re.sub(
@@ -2408,16 +2548,20 @@ def _validate_order_request(request) -> OrderResult | None:
                   "risk_money"):
         _value = _raw[_name]
         if _value is not None:
-            # perf23c: a finite exact float/int IS its exact
-            # reading — no float64 rounding stands between
-            # it and the bounds below (0.001/0.0001 float
-            # bounds decide the same side as 1/1000 / 1/10000
-            # for every float, neighbours included; caps are
-            # exact ints).  Dress types keep _exact whole.
-            _exact_fields[_name] = _value if (
-                type(_value) is int
-                or type(_value) is float
-                and math.isfinite(_value)) \
+            # Exec14a: a float leg kept raw laundered a
+            # mixed-type hair — float(entry) - Fraction(stop)
+            # is float64 arithmetic, so a Fraction/Decimal
+            # stop a hair inside the ATR floor rounded onto
+            # it and sent (the Decimal-only shape was caught
+            # downstream, the Fraction shape was not).  A
+            # finite float's exact rational reading keeps
+            # every mixed leg exact; bounds below compare
+            # Fraction-to-Fraction on the same side.
+            _exact_fields[_name] = _value \
+                if type(_value) is int \
+                else _Frac(_value) if (
+                    type(_value) is float
+                    and math.isfinite(_value)) \
                 else _exact(_value)
     _vol_x = _exact_fields.get("volume")
     if _vol_x is not None and not (

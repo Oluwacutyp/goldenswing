@@ -22,10 +22,12 @@ defence between steps.
 """
 from __future__ import annotations
 
+import html
 import math
 import numbers
 import re
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
@@ -186,6 +188,33 @@ _BAR_CONFUSABLES = {
 }
 _BAR_LEET = {"0": "o", "1": "i", "3": "e", "4": "a",
              "5": "s", "7": "t", "8": "b", "@": "a", "$": "s"}
+# Enclosed-letter dress (exec14c): parenthesised / negative-
+# circled / squared letters naming a bar field evaded the
+# twin scan (no NFKD decomposition, or "(o)(p)(e)(n)").
+_BAR_ENCLOSED14 = {}
+for _cp14 in (*range(0x2460, 0x2500),
+              *range(0x1F100, 0x1F200)):
+    _m14 = re.search(
+        r"LETTER ([A-Z])$",
+        unicodedata.name(chr(_cp14), ""))
+    if _m14:
+        _BAR_ENCLOSED14[_cp14] = _m14.group(1).lower()
+del _cp14, _m14
+
+
+def _marker_decode14(text: str) -> str:
+    """Entity/percent/QP marker dress (exec14c):
+    ``&#111;pen`` / ``%6fpen`` / ``op=65n`` is the field it
+    spells.  Marker-free text is untouched."""
+    if "&#" in text or "&" in text and ";" in text:
+        text = html.unescape(text)
+    if re.search(r"%[0-9a-fA-F]{2}", text):
+        text = urllib.parse.unquote(text)
+    if re.search(r"=[0-9a-fA-F]{2}", text):
+        text = re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+    return text
 
 
 def _bar_key(value) -> str:
@@ -196,7 +225,8 @@ def _bar_key(value) -> str:
     if not isinstance(value, str):
         return ""
     decomposed = unicodedata.normalize(
-        "NFKD", str.__str__(value))
+        "NFKD", _marker_decode14(
+            str.__str__(value)).translate(_BAR_ENCLOSED14))
     kept = []
     for i, c in enumerate(decomposed):
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
@@ -239,28 +269,66 @@ def _affix_base(canon: str) -> str:
     return out
 
 
+def _variant_canons14(key) -> tuple[str, ...]:
+    """Bar canons of a key's encoded respellings (exec14c):
+    a base85/ascii85 twin (``Z*XO9`` = open) beside the
+    exact bar is the field it spells.  Honest identifiers
+    have no variants."""
+    from .mt5_config import _variant_strings14
+    return tuple(_affix_base(_bar_key(variant))
+                 for variant in _variant_strings14(key))
+
+
 def _container_dissent(value, price_keys, _depth=0) -> bool:
     """Container-wrapped dissent (exec13c): a list/tuple/set
     wrapper, a deeper nest, or a generator naming a price
     field beside the exact bar/row is ambiguous truth.  An
     iterator cannot be inspected without consuming it, so it
-    is dissent outright; honest scalar lists (tags) stand."""
+    is dissent outright; honest scalar lists (tags) stand.
+
+    Exec14c: a lying list (``__iter__`` empty over stored
+    dissent), dict views, a custom iterable, a mappingproxy
+    or object attrs naming the field hid the same dissent;
+    encoded twin keys inside the container did too."""
     if _depth > 6:
         return True
-    if isinstance(value, dict):
-        for key, item in list(dict.items(value))[:64]:
+    if value is None or isinstance(
+            value, (bool, int, float, str)):
+        return False
+    from .mt5_config import _container_items14
+    kind, items = _container_items14(value, cap=64)
+    if kind == "unreadable" or kind == "iterator":
+        return True
+    if kind == "map":
+        for key, item in items:
             canon = _affix_base(_bar_key(key))
-            if canon in price_keys:
+            if canon in price_keys or any(
+                    variant in price_keys
+                    for variant in _variant_canons14(key)):
                 return True
             if _container_dissent(item, price_keys, _depth + 1):
                 return True
         return False
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return any(_container_dissent(
-            item, price_keys, _depth + 1)
-            for item in list(value)[:64])
-    return hasattr(value, "__next__") and hasattr(
-        value, "__iter__")
+    if kind == "seq":
+        for item in items:
+            if isinstance(item, str) and (
+                    _affix_base(_bar_key(item)) in price_keys
+                    or any(variant in price_keys
+                           for variant in
+                           _variant_canons14(item))):
+                return True
+            if isinstance(item, tuple) and len(item) == 2 \
+                    and isinstance(item[0], str) and (
+                        _affix_base(_bar_key(item[0]))
+                        in price_keys
+                        or any(variant in price_keys
+                               for variant in
+                               _variant_canons14(item[0]))):
+                return True
+            if _container_dissent(item, price_keys, _depth + 1):
+                return True
+        return False
+    return False
 
 
 
@@ -449,6 +517,7 @@ class ExitStepper:
 
     def open(self, *, ticket: int, request: OrderRequest,
              fill_price: float, entry_bar: int) -> TrackedPosition:
+        _restore_pin14()
         ex = self.exits
         tkt = _integral(ticket)
         d = _direction(getattr(request, "direction", None))
@@ -595,6 +664,7 @@ class ExitStepper:
         open/high/low/close.  Mutates ``pos`` (trail, partial flag,
         remaining volume on emitted events is the caller's to apply
         via :meth:`apply`)."""
+        _restore_pin14()
         # Validate/clean EVERY field before any mutation: corrupt
         # state (trail_level/partial_price/orig_volume as strings,
         # best_r=inf, bars_held/signal_bar junk) used to crash
@@ -639,6 +709,15 @@ class ExitStepper:
         _respelled = False
         for _k, _v in list(dict.items(bar))[:64]:
             _canon = _bar_key(_k)
+            if _canon not in ("open", "hlgh", "low", "close"):
+                # Encoded twin (exec14c): a base85 "high"
+                # beside the exact bar banked a partial on
+                # ambiguous truth.
+                for _variant in _variant_canons14(_k):
+                    if _variant in ("open", "hlgh", "low",
+                                    "close"):
+                        _canon = _variant
+                        break
             if _canon in ("open", "hlgh", "low", "close"):
                 if _k != {"hlgh": "high"}.get(_canon, _canon):
                     _respelled = True
@@ -669,6 +748,11 @@ class ExitStepper:
                 # market banked a partial on ambiguous truth;
                 # an agreeing twin (bid inside the bar) stands.
                 _twins.append((_canon, _v))
+            elif _k not in ("open", "high", "low", "close"):
+                for _variant in _variant_canons14(_k):
+                    if _variant in _price_keys:
+                        _twins.append((_variant, _v))
+                        break
 
         def _field(name, pick=None):
             vals = [v for v in _fields.get(name, [])
@@ -929,3 +1013,22 @@ class ExitStepper:
                 return
             pos.volume = 0.0
             pos.closed = True
+
+
+# Callback pin (exec14c): a fill/alert callback rebinding
+# the bar/dissent judges must not disarm the next decision.
+# Entry points restore the import-time objects.
+_PIN14_FUNCS = {}
+
+
+def _restore_pin14() -> None:
+    for _name, _pinned in _PIN14_FUNCS.items():
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
+
+
+for _pin14_name in ("_bar_key", "_affix_base",
+                    "_container_dissent", "_variant_canons14",
+                    "_marker_decode14", "_close_reason"):
+    _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
+del _pin14_name

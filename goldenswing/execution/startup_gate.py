@@ -44,6 +44,7 @@ journal is only read, never written, by the gate.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import math
@@ -51,6 +52,7 @@ import os
 import re
 import stat as _stat
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -118,6 +120,7 @@ def _redact(text: str) -> str:
     Risk11b synonym/plural/compound/reversed/small-caps/
     encoded labels (passwords:, seed phrase:, drowssap=)
     leaked; honest identifiers (secret_sauce_v2) stand."""
+    _restore_pin14()
     # Invisible/confusable label dress (exec13c):
     # pass\u202eword / password<tag>= / passw\u0585rd
     # leaked past the ASCII label regexes.
@@ -223,6 +226,7 @@ class GateVerdict:
         # Exact types (risk6b): a str/list subclass whose
         # format/iter lie rendered a PASS headline over a
         # blocked gate.
+        _restore_pin14()
         stored = object.__getattribute__(self, "__dict__")
         if type(stored.get("headline")) is not str:
             stored["headline"] = ""
@@ -267,6 +271,7 @@ class GateVerdict:
         # stored + consistent, like FrictionAssessment.
         if name in ("ready", "headline", "lines",
                     "block_reason"):
+            _restore_pin14()
             stored = object.__getattribute__(self, "__dict__")
             if name == "ready":
                 if stored.get("ready") is not True \
@@ -381,6 +386,36 @@ _CONFUSABLES = {
 
 _LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
          "7": "t", "8": "b", "@": "a", "$": "s"}
+# Enclosed-letter dress (exec14c).
+_ENCLOSED14 = {}
+for _cp14 in (*range(0x2460, 0x2500),
+              *range(0x1F100, 0x1F200)):
+    _m14 = re.search(
+        r"LETTER ([A-Z])$",
+        unicodedata.name(chr(_cp14), ""))
+    if _m14:
+        _ENCLOSED14[_cp14] = _m14.group(1).lower()
+del _cp14, _m14
+
+
+def _marker_decode14(text: str) -> str:
+    """Entity/percent/QP marker dress (exec14c)."""
+    if "&" in text and ";" in text:
+        text = html.unescape(text)
+    if re.search(r"%[0-9a-fA-F]{2}", text):
+        text = urllib.parse.unquote(text)
+    if re.search(r"=[0-9a-fA-F]{2}", text):
+        text = re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+    return text
+
+
+def _variant_norms14(key) -> tuple[str, ...]:
+    """Token norms of encoded respellings (exec14c)."""
+    from .mt5_config import _variant_strings14
+    return tuple(_norm_token(variant)
+                 for variant in _variant_strings14(key))
 
 
 def _norm_token(value) -> str:
@@ -406,7 +441,8 @@ def _norm_token(value) -> str:
         else c
         for i, c in enumerate(_src13))
     raw = unicodedata.normalize(
-        "NFKD", _stored13.translate(_SMALLCAPS))
+        "NFKD", _marker_decode14(_stored13)
+        .translate(_ENCLOSED14).translate(_SMALLCAPS))
     # Fixpoint: a fold can put a neighbour in word position
     # ("S1@T1"); the canon must be idempotent or stored
     # identities drift on re-canonicalization.
@@ -446,20 +482,26 @@ def _twin_match(key, fields) -> bool:
             return False
     if not isinstance(key, str):
         return False
-    folded = _norm_token(key).replace("l", "i")
     canon = {_norm_token(f).replace("l", "i") for f in fields}
-    if not folded:
-        return False
-    if folded in canon or folded[::-1] in canon:
-        return True
-    for suffix in ("es", "s"):
-        if folded.endswith(suffix) \
-                and folded[:-len(suffix)] in canon:
+    # Encoded twin (exec14c): base85 "status"/"account_kind".
+    foldeds = {_norm_token(key).replace("l", "i")}
+    foldeds.update(variant.replace("l", "i")
+                   for variant in _variant_norms14(key))
+    for folded in foldeds:
+        if not folded:
+            continue
+        if folded in canon or folded[::-1] in canon:
             return True
-    return any(len(c) >= 4 and folded != c
+        for suffix in ("es", "s"):
+            if folded.endswith(suffix) \
+                    and folded[:-len(suffix)] in canon:
+                return True
+        if any(len(c) >= 4 and folded != c
                and (folded.startswith(c)
                     or folded.endswith(c))
-               for c in canon)
+               for c in canon):
+            return True
+    return False
 
 
 def _dress_word_set(words) -> frozenset:
@@ -486,6 +528,7 @@ _SYN_DRESS_WORDS = _dress_word_set((
 
 def _scan_journal_tail(path: Path,
                        max_bytes: int = JOURNAL_TAIL_BYTES) -> _JournalScan:
+    _restore_pin14()
     if isinstance(max_bytes, bool) \
             or not isinstance(max_bytes, int) \
             or int.__int__(max_bytes) <= 0:
@@ -614,16 +657,21 @@ def _scan_journal_tail(path: Path,
                 return True
             if isinstance(value, dict):
                 for nk, nv in list(dict.items(value))[:64]:
-                    if _norm_token(nk) in (
+                    _knorms = {_norm_token(nk),
+                               *_variant_norms14(nk)}
+                    _vnorms = {_norm_token(nv),
+                               *_variant_norms14(nv)} \
+                        if isinstance(nv, str) else set()
+                    if _knorms & {
                             "type", "event", "kind", "action",
-                            "eventtype", "closeticket") and \
-                            _norm_token(nv) in (
+                            "eventtype", "closeticket"} and \
+                            _vnorms & {
                                 "open", "close", "closed",
                                 "exit", "liquidation",
                                 "forcedliquidation",
-                                "positionclosed"):
+                                "positionclosed"}:
                         return True
-                    if _norm_token(nk) == "closeticket":
+                    if "closeticket" in _knorms:
                         return True
                     if _nested_close(nv, _depth + 1):
                         return True
@@ -664,7 +712,10 @@ def _scan_journal_tail(path: Path,
                     and any(_norm_token(_v) in
                             ("type", "ticket")
                             for _v in
-                            _phrase_variants13(_k)[1:])):
+                            _phrase_variants13(_k)[1:])) or (
+                    # Base85/ascii85 key dress (exec14c).
+                    set(_variant_norms14(_k))
+                    & {"type", "ticket"}):
                 _near.append(_k)
         _type_raw = rec.get("type")
         _type = _norm_token(_type_raw) \
@@ -699,6 +750,10 @@ def _scan_journal_tail(path: Path,
             # Encoded type dress (journal13c): base64/rot13/
             # reversed/hex "open" beside a close vanished
             # and the broker-open divergence PASSed.
+            if isinstance(_type_raw, str) and (
+                    set(_variant_norms14(_type_raw))
+                    & _syn_values):
+                _syn = True
             if isinstance(_type_raw, str) and (
                     _type_raw.strip().casefold()
                     in _SYN_DRESS_WORDS or (
@@ -1091,7 +1146,12 @@ _PHRASE_DISSENT = (
     "trading disabled", "account blocked",
     "account disconnected", "account offline",
     "margin call", "stop out", "stand down",
-    "emergency stop", "trading halted")
+    "emergency stop", "trading halted",
+    # Fresh halt/live phrases (exec14c).
+    "halt all trading", "entries are off", "no entries",
+    "freeze trading", "do not open positions",
+    "trading is frozen", "trades real money",
+    "trade real money", "funded account")
 _HALT_CLAIM_FIELDS = (
     "halted", "is_halted", "trading_halted",
     "do_not_trade", "no_trade", "kill_switch",
@@ -1153,6 +1213,12 @@ def _phrase_variants13(value):
                 ).decode("utf-8", "strict"))
             except Exception:  # noqa: BLE001,S112
                 continue
+    # Entity/percent/QP/base85/ascii85 dress (exec14c).
+    from .mt5_config import _variant_strings14
+    variants.extend(_variant_strings14(stored))
+    if any(c in stored for c in "&#%="):
+        variants.append(html.unescape(stored))
+        variants.append(urllib.parse.unquote(stored))
     return variants
 
 
@@ -1266,7 +1332,13 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
         if type(key) is str:
             # Risk13b confusable/tag twin keys bind as the
             # field they spell, never a harmless extra row.
+            # Encoded twin (exec14c) binds alike.
             key = _CANON13.get(_norm_token(key), key)
+            if key not in _CANON13.values():
+                for _variant in _variant_norms14(key):
+                    if _variant in _CANON13:
+                        key = _CANON13[_variant]
+                        break
         if key in ("note", "message", "warning") \
                 and depth < 2 \
                 and _decoded_note_dissent13(value):
@@ -1298,14 +1370,13 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
         if isinstance(value, str):
             if _phrase_dissent_text(value):
                 return True
-        elif isinstance(value, dict):
-            if _acct_phrase_dissent(
-                    dict(dict.items(value)), depth + 1):
-                return True
-        elif isinstance(value, (list, tuple, set,
-                                frozenset)) or (
-                hasattr(value, "__next__")
-                and hasattr(value, "__iter__")):
+            continue
+        # Lying/view/custom/object containers (exec14c).
+        from .mt5_config import _container_items14
+        _kind, _items = _container_items14(value, cap=10000)
+        if _kind == "unreadable":
+            return True
+        if _kind == "iterator":
             seen = 0
             try:
                 for item in value:
@@ -1322,20 +1393,30 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                         return True
             except Exception:  # noqa: BLE001 - unreadable
                 return True
-        elif key in ("meta", "detail", "details",
-                     "account", "wrapper", "data",
-                     "result", "payload", "state",
-                     "info", "context"):
-            try:
-                stored = object.__getattribute__(
-                    value, "__dict__")
-            except Exception:  # noqa: BLE001
-                stored = None
-            if type(stored) is dict and \
-                    _acct_phrase_dissent(
-                        dict(dict.items(stored)),
-                        depth + 1):
+        elif _kind == "map":
+            if _acct_phrase_dissent(dict(_items), depth + 1):
                 return True
+        elif _kind == "seq":
+            for item in _items:
+                if isinstance(item, str) and \
+                        _phrase_dissent_text(item):
+                    return True
+                if isinstance(item, tuple) \
+                        and len(item) == 2 \
+                        and isinstance(item[0], str) \
+                        and _acct_phrase_dissent(
+                            {item[0]: item[1]}, depth + 1):
+                    return True
+                _ikind, _iitems = _container_items14(
+                    item, cap=10000)
+                if _ikind == "map" and _acct_phrase_dissent(
+                        dict(_iitems), depth + 1):
+                    return True
+                if isinstance(item, dict) and \
+                        _acct_phrase_dissent(
+                            dict(dict.items(item)),
+                            depth + 1):
+                    return True
     return False
 
 
@@ -1345,54 +1426,76 @@ def _live_dissent(raw, _depth=0) -> bool:
     account_kind=live, environment=production, practice=
     False, nested account/details naming live beside
     trade_mode 0 PASSed as proven demo."""
+    _restore_pin14()
     if _depth > 3 or not isinstance(raw, dict):
         return False
     # Risk12b phrase/nested/generator dissent; the
     # 64-row cap hid dissent buried past it.
     if _acct_phrase_dissent(dict(dict.items(raw))):
         return True
+    from .mt5_config import _container_items14
     for key, value in list(dict.items(raw)):
-        if isinstance(value, dict) and _live_dissent(
-                value, _depth + 1):
+        # Container dissent (exec13c/14c): wrapped, lying,
+        # view, custom or object identity beside
+        # trade_mode 0 PASSed.
+        _kind, _items = _container_items14(value, cap=10000)
+        if _kind in ("unreadable", "iterator"):
             return True
-        # Container dissent (exec13c): list/tuple/set-wrapped
-        # identity beside trade_mode 0 PASSed.
-        if isinstance(value, (list, tuple, set, frozenset)) \
-                and any(isinstance(item, dict)
-                        and _live_dissent(item, _depth + 1)
-                        for item in list(value)[:64]):
+        if _kind == "map" and _live_dissent(
+                dict(_items), _depth + 1):
             return True
+        if _kind == "seq":
+            for _item in _items:
+                if isinstance(_item, dict) and _live_dissent(
+                        _item, _depth + 1):
+                    return True
+                if isinstance(_item, tuple) \
+                        and len(_item) == 2 \
+                        and isinstance(_item[0], str) \
+                        and _live_dissent(
+                            {_item[0]: _item[1]}, _depth + 1):
+                    return True
+                _ikind, _iitems = _container_items14(
+                    _item, cap=10000)
+                if _ikind == "map" and _live_dissent(
+                        dict(_iitems), _depth + 1):
+                    return True
         if not isinstance(key, str):
             continue
-        norm = _norm_token(key)
-        # Affix twin (exec13c): account_kind_usd /
-        # environment_copy / is_demo_2 in currency dress.
-        for _ in range(3):
-            _stripped = re.sub(
-                r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
-                r"value|[0-9]+)$", "", norm)
-            if _stripped == norm or not _stripped:
-                break
-            norm = _stripped
-        if norm in ("isdemo", "demo", "practice", "paper",
-                    "sandbox") and value is False:
-            return True
-        if norm in ("live", "islive", "real", "isreal") \
-                and value is True:
-            return True
-        if norm in ("accountkind", "kind", "accounttype",
-                    "environment", "env", "mode",
-                    "accountmode", "tradingmode") \
-                and isinstance(value, str) \
-                and value.strip().casefold() not in (
-                    "demo", "test", "trial", "paper",
-                    "sandbox", "practice"):
-            return True
-        if norm == "server" and _label_names_live(value):
-            return True
-        if norm == "trademode" and _depth > 0 \
-                and not (type(value) is int and value == 0):
-            return True
+        # Encoded twin (exec14c): base85 "account_kind".
+        for norm in {_norm_token(key),
+                     *_variant_norms14(key)}:
+            # Affix twin (exec13c): account_kind_usd /
+            # environment_copy / is_demo_2 in currency dress.
+            for _ in range(3):
+                _stripped = re.sub(
+                    r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
+                    r"value|[0-9]+)$", "", norm)
+                if _stripped == norm or not _stripped:
+                    break
+                norm = _stripped
+            if norm in ("isdemo", "demo", "practice",
+                        "paper", "sandbox") \
+                    and value is False:
+                return True
+            if norm in ("live", "islive", "real", "isreal") \
+                    and value is True:
+                return True
+            if norm in ("accountkind", "kind",
+                        "accounttype", "environment", "env",
+                        "mode", "accountmode",
+                        "tradingmode") \
+                    and isinstance(value, str) \
+                    and value.strip().casefold() not in (
+                        "demo", "test", "trial", "paper",
+                        "sandbox", "practice"):
+                return True
+            if norm == "server" and _label_names_live(value):
+                return True
+            if norm == "trademode" and _depth > 0 \
+                    and not (type(value) is int
+                             and value == 0):
+                return True
     return False
 
 
@@ -1413,12 +1516,18 @@ def _demo_proof(executor):
     (junk/negative equity, free above equity placed a PASS
     headline over a blown book).  Login returns for the
     post-fetch continuity re-proof; values never print."""
+    _restore_pin14()
     fn = getattr(executor, "account_state", None)
     if fn is None:
         return None, None
     if not callable(fn):
         return "demo proof unreadable: account_state not callable", None
-    acct = fn()
+    try:
+        acct = fn()
+    finally:
+        # Seam rebinding (exec14c): an account_state that
+        # rebinds the live/redact judges disarmed the proof.
+        _restore_pin14()
     _raw_acct = dict(dict.items(acct)) if isinstance(acct, dict) \
         else getattr(acct, "__dict__", None)
     if isinstance(_raw_acct, dict) and _live_dissent(_raw_acct):
@@ -1758,6 +1867,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
     """Run initialize_engine against runner reality. Never raises:
     a gate that cannot run blocks entries with the reason named —
     never silent, never a fake pass."""
+    _restore_pin14()
     if not isinstance(now, datetime):
         now = datetime.now(timezone.utc)
     else:
@@ -1918,16 +2028,21 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                 _merged_p = dict(_desc_p)
                 if isinstance(_stored_p, dict):
                     _merged_p.update(dict(dict.items(_stored_p)))
-                if any(isinstance(v, (dict, list, tuple, set,
-                                      frozenset))
+                from .mt5_config import _container_items14
+                if any(_container_items14(v, cap=10000)[0]
+                       is not None
                        for v in _merged_p.values()) \
                         or any(
                             isinstance(k, str)
-                            and re.sub(
-                                r"(?:usd|eur|gbp|jpy|ngn|copy|"
-                                r"backup|alt|value|[0-9]+)$", "",
-                                _norm_token(k)) in (
-                                    "status", "state")
+                            and any(
+                                re.sub(
+                                    r"(?:usd|eur|gbp|jpy|ngn|"
+                                    r"copy|backup|alt|value|"
+                                    r"[0-9]+)$", "", _norm)
+                                in ("status", "state")
+                                for _norm in (
+                                    _norm_token(k),
+                                    *_variant_norms14(k)))
                             and isinstance(v, str)
                             and v.strip().casefold() not in (
                                 "open", "active", "")
@@ -2513,3 +2628,35 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     "managed.")
     return GateVerdict(ready=False, headline=headline, lines=lines,
                        block_reason=report.ready_reason, report=report)
+
+
+# Callback pin (exec14c): a seam/callback rebinding the
+# live/redact/norm judges must not disarm the next gate.
+_PIN14_FUNCS = {}
+_PIN14_TABLES = {}
+
+
+def _restore_pin14() -> None:
+    for _name, _pinned in _PIN14_FUNCS.items():
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
+    for _name, _pinned in _PIN14_TABLES.items():
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
+
+
+for _pin14_name in ("_redact", "_norm_token",
+                    "_marker_decode14", "_variant_norms14",
+                    "_twin_match", "_phrase_variants13",
+                    "_phrase_dissent_text",
+                    "_decoded_note_dissent13",
+                    "_acct_phrase_dissent", "_live_dissent",
+                    "_label_names_live", "_demo_proof",
+                    "_scan_journal_tail", "_true_claim12"):
+    _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
+for _pin14_name in ("_PHRASE_SAFE", "_PHRASE_DISSENT",
+                    "_HALT_CLAIM_FIELDS", "_CCY_CLAIM_FIELDS",
+                    "_PHRASE_EXEMPT", "_CANON13",
+                    "_CONFUSABLES", "_ENCLOSED14"):
+    _PIN14_TABLES[_pin14_name] = globals()[_pin14_name]
+del _pin14_name

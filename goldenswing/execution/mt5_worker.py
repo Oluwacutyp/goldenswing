@@ -67,6 +67,7 @@ import pandas as pd
 
 from ..feed.mt5 import MT5Feed, MT5FeedConfig
 from .executor import OrderRequest
+from .manager import _BAR_ENCLOSED14, _marker_decode14
 from .mt5 import MT5Executor, sanitize_deviation, sanitize_magic
 
 _FEED_TUPLE_FIELDS = ("granularities", "auxiliary_tfs", "macro_tfs")
@@ -98,6 +99,8 @@ def _key_norm(key) -> str:
         else "" if 0xE0020 <= ord(c) <= 0xE007E
         else c
         for i, c in enumerate(_src13))
+    # Enclosed/entity/percent/QP dress (exec14c).
+    key = _marker_decode14(key).translate(_BAR_ENCLOSED14)
     text = unicodedata.normalize("NFKC", key).casefold()
     # Homoglyph + leet folds (exec10c): pass\u0430word /
     # p4ssword leaked past the secret-key set.
@@ -152,21 +155,40 @@ def _is_secret_key(key) -> bool:
     if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer", "fencingtoken") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
         return False
     import re as _re_affix
-    norm = _re_affix.sub(
-        r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|value|[0-9]+)$",
-        "", norm)
-    return norm in _SECRET_KEY_NORMS or norm.endswith(
-        ("token", "secret", "password", "passwd", "passphrase",
-        "apikey", "privatekey", "cookie", "credential",
-        "credentials", "authorization", "secretkey",
-        "pincode", "passcode", "accesscode", "authcode",
-        "verificationcode", "securitycode", "logincode",
-        "recoverycode", "recoveryphrase", "otp", "cvv",
-        "iban", "walletseed", "seedphrase")) \
-        or norm.startswith(("secretkey", "secretphrase", "sessionid", "sessioncookie",
-            "sessiontoken", "sessionkey", "authorization",
-            "privatekey", "privatephrase", "seedphrase",
-            "recoverycode", "recoveryphrase"))
+    _suffix = ("token", "secret", "password", "passwd",
+               "passphrase", "apikey", "privatekey", "cookie",
+               "credential", "credentials", "authorization",
+               "secretkey", "pincode", "passcode",
+               "accesscode", "authcode", "verificationcode",
+               "securitycode", "logincode", "recoverycode",
+               "recoveryphrase", "otp", "cvv", "iban",
+               "walletseed", "seedphrase")
+    _prefix = ("secretkey", "secretphrase", "sessionid",
+               "sessioncookie", "sessiontoken", "sessionkey",
+               "authorization", "privatekey", "privatephrase",
+               "seedphrase", "recoverycode", "recoveryphrase")
+    _honest = ("sweepindex", "pinbar", "tokencount",
+               "secretary", "author", "authority",
+               "privateer", "fencingtoken")
+
+    def _judge(candidate):
+        if candidate.endswith("s") and len(candidate) > 3:
+            candidate = candidate[:-1]
+        if candidate in _honest:
+            return False
+        candidate = _re_affix.sub(
+            r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
+            r"value|[0-9]+)$", "", candidate)
+        return candidate in _SECRET_KEY_NORMS \
+            or candidate.endswith(_suffix) \
+            or candidate.startswith(_prefix)
+
+    if _judge(norm):
+        return True
+    # Encoded twin (exec14c): base85/ascii85 "password".
+    from .mt5_config import _variant_strings14
+    return any(_judge(_key_norm(variant))
+               for variant in _variant_strings14(key))
 
 
 _CONFUSABLE_TEXT = {
@@ -220,7 +242,11 @@ def _fold_secret_text(text: str) -> str:
         nxt = text[i + 1] if i + 1 < len(text) else ""
         flanked = (prev.isascii() and prev.isalpha()) \
             or (nxt.isascii() and nxt.isalpha())
-        if flanked:
+        if flanked and c not in (
+                "\u13bb", "\uab8b", "\u1401", "\u140b"):
+            # Positional dress inside a label (exec14c):
+            # mapping it to "h" spelled "phassword" and
+            # the phrase tail leaked whole.
             c = _CONFUSABLE_TEXT.get(c, c)
         # Unknown non-ASCII letter inside an ASCII label
         # is dress (p\u13bbassword), never prose.
@@ -344,6 +370,7 @@ class _ProgressTracker:
                     self._secrets.append(value)
 
     def _clean(self, text, limit: int) -> str:
+        _restore_pin14()
         if text is None:
             return ""
         try:
@@ -518,6 +545,7 @@ def _json_safe(value, _depth=0, _point=None):
     the pipe."""
     # Cycle/deep nesting (exec8b) RecursionError'd the reply
     # after an order executed; bounded depth reads None.
+    _restore_pin14()
     if _depth > 64:
         return None
     if value is None or isinstance(value, bool):
@@ -1450,6 +1478,23 @@ def main(first_line: str | None = None) -> int:
             break
     return 0
 
+
+# Callback pin (exec14c): a progress seam rebinding the
+# scrub/secret judges must not disarm the next reply.
+_PIN14_FUNCS = {}
+
+
+def _restore_pin14() -> None:
+    for _name, _pinned in _PIN14_FUNCS.items():
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
+
+
+for _pin14_name in ("_key_norm", "_is_secret_key",
+                    "_fold_secret_text", "_scrub_error",
+                    "_json_safe", "_feed_cfg"):
+    _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
+del _pin14_name
 
 if __name__ == "__main__":
     raise SystemExit(main())

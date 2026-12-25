@@ -62,6 +62,7 @@ from .executor import (
     _stored_str,
     snapshot_order_request,
 )
+from .manager import _BAR_ENCLOSED14, _marker_decode14
 from .mt5 import sanitize_deviation, sanitize_magic
 from .risk import SymbolSpec
 
@@ -207,7 +208,11 @@ def _fold_secret_text(text: str) -> str:
         nxt = text[i + 1] if i + 1 < len(text) else ""
         flanked = (prev.isascii() and prev.isalpha()) \
             or (nxt.isascii() and nxt.isalpha())
-        if flanked:
+        if flanked and c not in (
+                "\u13bb", "\uab8b", "\u1401", "\u140b"):
+            # Positional dress inside a label (exec14c):
+            # mapping it to "h" spelled "phassword" and
+            # the phrase tail leaked whole.
             c = _CONFUSABLE_TEXT.get(c, c)
         # Unknown non-ASCII letter inside an ASCII label
         # is dress (p\u13bbassword), never prose.
@@ -223,6 +228,7 @@ def _scrub_text(value, limit: int = 200) -> str:
     The bare credential field names go too: a kill report must
     carry neither the secret value nor the field it rode in.
     """
+    _restore_pin14()
     text = _fold_secret_text(
         str.__str__(value) if isinstance(value, str)
         else str(value))
@@ -268,6 +274,7 @@ def _redact_args(value, _depth=0):
     """Args with secret values removed (exec9b): a
     connect/hello death printed the MT5 password to console,
     marker file and journal callback verbatim."""
+    _restore_pin14()
     if _depth > 6:
         return "<...>"
     if isinstance(value, dict):
@@ -369,6 +376,7 @@ class NativeCallKilled(RuntimeError):
 
     def __init__(self, method: str, args, pid: int | None,
                  reason: str, feed_cfg=None) -> None:
+        _restore_pin14()
         self.method = method if isinstance(method, str) and \
             re.fullmatch(r"[A-Za-z0-9_.]{1,64}", method) \
             else _scrub_text(method, 64)
@@ -396,11 +404,17 @@ def _strict_json_loads(line):
             # trade_mode<ZW>/tradeMode last-won on the wire.
             canon = _key_norm(key) if isinstance(key, str) \
                 else key
-            if key in out or canon in seen:
+            # Encoded duplicate (exec14c): a base85
+            # "trade_mode" beside the exact key last-won.
+            canons = {canon, *_variant_norms14(key)} \
+                if isinstance(key, str) else {canon}
+            if key in out or canons & seen:
                 raise _DuplicateKeyError(key)
-            seen.add(canon)
+            seen.update(canons)
             out[key] = value
         return out
+
+    _restore_pin14()
 
     def _constant(name):
         raise ValueError(f"non-JSON constant {name}")
@@ -428,6 +442,8 @@ def _key_norm(key) -> str:
         else "" if 0xE0020 <= ord(c) <= 0xE007E
         else c
         for i, c in enumerate(_src13))
+    # Enclosed/entity/percent/QP dress (exec14c).
+    key = _marker_decode14(key).translate(_BAR_ENCLOSED14)
     text = unicodedata.normalize("NFKC", key).casefold()
     homoglyphs = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
                   "\u0440": "p", "\u0441": "c", "\u0445": "x",
@@ -466,6 +482,13 @@ def _key_norm(key) -> str:
     return "".join(out)
 
 
+def _variant_norms14(key) -> tuple[str, ...]:
+    """Key norms of encoded respellings (exec14c)."""
+    from .mt5_config import _variant_strings14
+    return tuple(_key_norm(variant)
+                 for variant in _variant_strings14(key))
+
+
 def _is_secret_key(key) -> bool:
     """Compound/plain secret keys (exec10c/12c): pin / otp /
     recovery_code leaked through kill reports; honest
@@ -480,22 +503,40 @@ def _is_secret_key(key) -> bool:
     # the old session/private/auth prefixes redacted them.
     if norm in ("sweepindex", "pinbar", "tokencount", "secretary", "author", "authority", "privateer", "fencingtoken") or norm.startswith(("sessionopen", "sessionhigh", "sessionlow", "sessionclose", "sessionname", "sessionopening", "sessionrange", "pinbar")):
         return False
-    # Affix secret twin (config12a): iban_2 / cvv_usd.
-    norm = re.sub(
-        r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|value|[0-9]+)$",
-        "", norm)
-    return norm in _SECRET_KEY_NORMS or norm.endswith(
-        ("token", "secret", "password", "passwd", "passphrase",
-        "apikey", "privatekey", "cookie", "credential",
-        "credentials", "authorization", "secretkey",
-        "pincode", "passcode", "accesscode", "authcode",
-        "verificationcode", "securitycode", "logincode",
-        "recoverycode", "recoveryphrase", "otp", "cvv",
-        "iban", "walletseed", "seedphrase")) \
-        or norm.startswith(("secretkey", "secretphrase", "sessionid", "sessioncookie",
-            "sessiontoken", "sessionkey", "authorization",
-            "privatekey", "privatephrase", "seedphrase",
-            "recoverycode", "recoveryphrase"))
+    _suffix = ("token", "secret", "password", "passwd",
+               "passphrase", "apikey", "privatekey", "cookie",
+               "credential", "credentials", "authorization",
+               "secretkey", "pincode", "passcode",
+               "accesscode", "authcode", "verificationcode",
+               "securitycode", "logincode", "recoverycode",
+               "recoveryphrase", "otp", "cvv", "iban",
+               "walletseed", "seedphrase")
+    _prefix = ("secretkey", "secretphrase", "sessionid",
+               "sessioncookie", "sessiontoken", "sessionkey",
+               "authorization", "privatekey", "privatephrase",
+               "seedphrase", "recoverycode", "recoveryphrase")
+    _honest = ("sweepindex", "pinbar", "tokencount",
+               "secretary", "author", "authority",
+               "privateer", "fencingtoken")
+
+    def _judge(candidate):
+        if candidate.endswith("s") and len(candidate) > 3:
+            candidate = candidate[:-1]
+        if candidate in _honest:
+            return False
+        # Affix secret twin (config12a): iban_2 / cvv_usd.
+        candidate = re.sub(
+            r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
+            r"value|[0-9]+)$", "", candidate)
+        return candidate in _SECRET_KEY_NORMS \
+            or candidate.endswith(_suffix) \
+            or candidate.startswith(_prefix)
+
+    if _judge(norm):
+        return True
+    # Encoded twin (exec14c): base85/ascii85 "password".
+    return any(_judge(variant)
+               for variant in _variant_norms14(key))
 
 
 def _plain_dict(value) -> dict | None:
@@ -537,6 +578,7 @@ def _live_dissent(raw, _depth=0) -> bool:
     account_kind=live, environment=production, practice=
     False, or a nested account/details dict naming live
     beside trade_mode 0 served as proven demo."""
+    _restore_pin14()
     if _depth > 3 or not isinstance(raw, dict):
         return False
     # Phrase/container dissent (config12a): note="account
@@ -547,48 +589,67 @@ def _live_dissent(raw, _depth=0) -> bool:
         # demo-only agrees with a demo read; halt/real
         # phrases (incl. "account is real") dissent.
         return True
+    from .mt5_config import _container_items14
     for key, value in list(dict.items(raw))[:64]:
         # Container dissent (exec13c): list/tuple/set-wrapped
         # or generator identity beside trade_mode 0 served
-        # as proven demo.
-        if isinstance(value, dict) and _live_dissent(
-                value, _depth + 1):
+        # as proven demo.  Lying/view/custom/object
+        # containers (exec14c) hid it the same way.
+        _kind, _items = _container_items14(value, cap=10000)
+        if _kind == "unreadable" or _kind == "iterator":
             return True
-        if isinstance(value, (list, tuple, set, frozenset)) \
-                and any(isinstance(item, dict)
-                        and _live_dissent(item, _depth + 1)
-                        for item in list(value)[:64]):
+        if _kind == "map" and _live_dissent(
+                dict(_items), _depth + 1):
             return True
-        if hasattr(value, "__next__") and hasattr(
-                value, "__iter__"):
-            return True
+        if _kind == "seq":
+            for _item in _items:
+                if isinstance(_item, dict) and _live_dissent(
+                        _item, _depth + 1):
+                    return True
+                if isinstance(_item, tuple) \
+                        and len(_item) == 2 \
+                        and isinstance(_item[0], str) \
+                        and _live_dissent(
+                            {_item[0]: _item[1]}, _depth + 1):
+                    return True
+                _ikind, _iitems = _container_items14(
+                    _item, cap=10000)
+                if _ikind == "map" and _live_dissent(
+                        dict(_iitems), _depth + 1):
+                    return True
         if not isinstance(key, str):
             continue
-        norm = _key_norm(key)
-        # Affix twin (config12a): live_usd / is_demo_2.
-        norm = re.sub(
-            r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
-            r"[0-9]+)$", "", norm)
-        if norm in ("isdemo", "demo", "practice", "paper",
-                    "sandbox") and value is False:
-            return True
-        if norm in ("live", "islive", "real", "isreal") \
-                and value is True:
-            return True
-        if norm in ("accountkind", "kind", "accounttype",
-                    "environment", "env", "mode",
-                    "accountmode", "tradingmode") \
-                and isinstance(value, str) \
-                and value.strip().casefold() not in (
-                    "demo", "test", "trial", "paper",
-                    "sandbox", "practice"):
-            return True
-        if norm == "server" and _label_names_live(value):
-            return True
-        if norm == "trademode" and _depth > 0 \
-                and not (type(value) is int and value == 0):
-            return True
+        # Encoded twin (exec14c): base85 "account_kind".
+        _norms = {_key_norm(key), *_variant_norms14(key)}
+        for norm in _norms:
+            # Affix twin (config12a): live_usd / is_demo_2.
+            norm = re.sub(
+                r"(?:usd|eur|gbp|jpy|ngn|copy|backup|alt|"
+                r"[0-9]+)$", "", norm)
+            if _live_norm_dissent14(norm, value, _depth):
+                return True
     return False
+
+
+def _live_norm_dissent14(norm, value, _depth) -> bool:
+    if norm in ("isdemo", "demo", "practice", "paper",
+                "sandbox") and value is False:
+        return True
+    if norm in ("live", "islive", "real", "isreal") \
+            and value is True:
+        return True
+    if norm in ("accountkind", "kind", "accounttype",
+                "environment", "env", "mode",
+                "accountmode", "tradingmode") \
+            and isinstance(value, str) \
+            and value.strip().casefold() not in (
+                "demo", "test", "trial", "paper",
+                "sandbox", "practice"):
+        return True
+    if norm == "server" and _label_names_live(value):
+        return True
+    return norm == "trademode" and _depth > 0 \
+        and not (type(value) is int and value == 0)
 
 
 def _gold_foreign(symbol, price) -> bool:
@@ -1156,6 +1217,9 @@ class _WorkerClient:
                 # the named NativeCallKilled, inviting a blind
                 # retry of the killed call.
                 pass
+            finally:
+                # Callback rebinding (exec14c).
+                _restore_pin14()
 
     def stop(self) -> None:
         """Terminate the worker (best-effort; tests + shutdown).
@@ -1690,11 +1754,18 @@ def _respelled_keys(result: dict, known) -> bool:
     # Affix twin (exec13c): bid_usd / entry_price_usd /
     # balance_usd / status_usd beside the exact field is a
     # second truth in currency dress.
+    _restore_pin14()
     return any(isinstance(k, str) and k not in known
                and (_key_norm(k) in normalised
                     or _affix(_key_norm(k)) in normalised
                     or _affix(_key_norm(k)) in (
-                        "status", "state"))
+                        "status", "state")
+                    # Encoded twin (exec14c).
+                    or any(variant in normalised
+                           or _affix(variant) in normalised
+                           or _affix(variant) in (
+                               "status", "state")
+                           for variant in _variant_norms14(k)))
                for k in result)
 
 
@@ -2946,3 +3017,25 @@ def isolated_pair(feed_cfg: MT5FeedConfig | None = None, *,
         deviation=deviation, magic=magic,
         allow_live=allow_live is True, client=client)
     return feed, executor
+
+
+# Callback pin (exec14c): a kill callback rebinding the
+# scrub/dissent judges must not disarm the next decision.
+_PIN14_FUNCS = {}
+
+
+def _restore_pin14() -> None:
+    for _name, _pinned in _PIN14_FUNCS.items():
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
+
+
+for _pin14_name in ("_key_norm", "_variant_norms14",
+                    "_is_secret_key", "_fold_secret_text",
+                    "_scrub_text", "_redact_args",
+                    "_summarize_args", "_strict_json_loads",
+                    "_live_dissent", "_live_norm_dissent14",
+                    "_label_names_live",
+                    "_respelled_keys", "_tick_from_wire"):
+    _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
+del _pin14_name

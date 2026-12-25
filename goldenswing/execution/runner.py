@@ -35,6 +35,7 @@ import re
 import threading
 import time
 import unicodedata
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
@@ -186,6 +187,44 @@ def _fold_field(raw) -> str:
 # JSON notes and infix key twins placed/emitted beside
 # the exact signal/result identity.
 _JUNK_CLAIM = object()
+
+
+def _stored_rows14(value):
+    """Stored builtin container elements, or None (exec14b
+    container lies: a subclass __iter__ answering the
+    agreeing claim while stored elements dissent)."""
+    if isinstance(value, list):
+        return list(list.__iter__(value))
+    if isinstance(value, tuple):
+        return list(tuple.__iter__(value))
+    if isinstance(value, (set, frozenset)):
+        get = set.__iter__ if isinstance(value, set) \
+            else frozenset.__iter__
+        return list(get(value))
+    if isinstance(value, deque):
+        return list(deque.__iter__(value))
+    return None
+
+
+def _iterable_rows14(value):
+    stored = _stored_rows14(value)
+    if stored is not None:
+        return stored
+    try:
+        rows = list(value)
+    except Exception:  # noqa: BLE001 - unreadable
+        return None
+    if not hasattr(value, "__next__"):
+        try:
+            again = list(value)
+            flipped = len(again) != len(rows) or any(
+                type(a) is not type(b) or a != b
+                for a, b in zip(rows, again))
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        if flipped:
+            return None
+    return rows
 _AFFIX_SEGMENTS = frozenset((
     "x", "pre", "post", "my", "the", "a", "usd", "eur",
     "gbp", "jpy", "xau", "xauusd", "gold", "copy",
@@ -203,17 +242,17 @@ def _claim_scalars(value, depth=0):
             return [_JUNK_CLAIM]
     if isinstance(value, dict):
         rows = list(dict.values(value))
-        if type(value).__name__ == "Counter":
+        if isinstance(value, Counter):
             rows = list(dict.keys(value)) + rows
         return [s for row in rows[:64]
                 for s in _claim_scalars(row, depth + 1)] \
             or [_JUNK_CLAIM]
-    if isinstance(value, (list, tuple, set, frozenset)) \
+    if isinstance(value, (list, tuple, set, frozenset,
+                          deque)) \
             or (hasattr(value, "__iter__")
                 and not isinstance(value, (str, dict))):
-        try:
-            rows = list(value)
-        except Exception:  # noqa: BLE001 - unreadable
+        rows = _iterable_rows14(value)
+        if rows is None:
             return [_JUNK_CLAIM]
         if len(rows) > 64:
             return [_JUNK_CLAIM]
@@ -237,13 +276,13 @@ def _claim_scalars(value, depth=0):
 
 
 def _container_rows(value):
-    if isinstance(value, (list, tuple, set, frozenset)) \
+    if isinstance(value, (list, tuple, set, frozenset,
+                          deque)) \
             or (hasattr(value, "__iter__")
                 and not isinstance(
                     value, (str, bytes, bytearray, dict))):
-        try:
-            rows = list(value)
-        except Exception:  # noqa: BLE001 - unreadable
+        rows = _iterable_rows14(value)
+        if rows is None:
             return None
         return rows if len(rows) <= 64 else None
     if hasattr(value, "__next__") \
@@ -290,6 +329,8 @@ def _decoded_note_fields(value):
                 r"(?:[A-Za-z] )*[A-Za-z]", text)):
         return None
     candidates = [text, text[::-1]]
+    # Exec14b separator dress: outcome->rejected.
+    candidates.append(re.sub(r"\s*(?:->|=>)\s*", "=", text))
     try:
         candidates.append(codecs.decode(text, "rot_13"))
         candidates.append(
@@ -306,9 +347,16 @@ def _decoded_note_fields(value):
     _pct = re.sub(
         r"%([0-9a-fA-F]{2})",
         lambda m: chr(int(m.group(1), 16)), text)
+    # Exec14b double-percent / hex-entity dress.
+    _pct = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), _pct)
     _ent = re.sub(
         r"&#(\d+);",
         lambda m: chr(int(m.group(1))), _pct)
+    _ent = re.sub(
+        r"&#[xX]([0-9a-fA-F]+);",
+        lambda m: chr(int(m.group(1), 16)), _ent)
     for _name, _ch in (("&quot;", '"'), ("&apos;", "'"),
                        ("&lt;", "<"), ("&gt;", ">"),
                        ("&amp;", "&")):
@@ -1140,7 +1188,20 @@ _PHRASE_DISSENT = (
     "disqualified", "not eligible", "not tradable",
     "unauthorized", "unauthorised", "not permitted",
     "provenance live", "live provenance",
-    "practice account", "sandbox account")
+    "practice account", "sandbox account",
+    # Exec14b fresh dissent phrases.
+    "authorization revoked", "authorisation revoked",
+    "owner vetoed", "vetoed by owner",
+    "must not execute", "never got filled",
+    "never filled", "not filled",
+    "permission withdrawn", "permission revoked",
+    "permission denied", "consent revoked",
+    "consent withdrawn", "execution forbidden",
+    "execution prohibited", "trade prohibited",
+    "approval rescinded", "approval revoked",
+    "mandate cancelled", "mandate revoked",
+    "not authorized", "not authorised", "do not place",
+    "owner said no")
 _HALT_CLAIM_FIELDS = (
     "halted", "is_halted", "trading_halted",
     "do_not_trade", "no_trade", "kill_switch",
@@ -1219,12 +1280,15 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                     dict(dict.items(value)), depth + 1):
                 return True
         elif isinstance(value, (list, tuple, set,
-                                frozenset)) or (
+                                frozenset, deque)) or (
                 hasattr(value, "__next__")
                 and hasattr(value, "__iter__")):
             seen = 0
             try:
-                for item in value:
+                _rows14 = _iterable_rows14(value)
+                if _rows14 is None:
+                    return True
+                for item in _rows14:
                     seen += 1
                     if seen > 64:
                         return True
@@ -1307,10 +1371,14 @@ def _plain_dissent(obj, direction) -> bool:
                 and first != second):
             return True
         fields[key] = first
-    return _plain_dissent_fields(fields, direction, 0)
+    return _plain_dissent_fields(
+        fields, direction, 0,
+        magic=fields.get("magic"),
+        symbol=fields.get("symbol"))
 
 
-def _plain_dissent_fields(fields, direction, depth) -> bool:
+def _plain_dissent_fields(fields, direction, depth,
+                          magic=None, symbol=None) -> bool:
     if depth > 3 or not isinstance(fields, dict):
         return False
     _known = (
@@ -1352,7 +1420,15 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
         "position_direction", "stance", "lean",
         "orientation", "exposure", "conviction_side",
         "veto_reason", "block_reason", "halt_reason",
-        "refusal_reason", "ineligible_reason")
+        "refusal_reason", "ineligible_reason",
+        # Exec14b forged-authority synonyms.
+        "permission", "consent", "mandate",
+        "owner_approved", "owner_approval", "go_ahead",
+        "green_light", "sign_off", "signoff", "ratified",
+        "endorsed", "blessing", "authority", "ruling",
+        "verdict", "judgment", "decree", "sentence",
+        "magic", "magic_number", "symbol", "instrument",
+        "ticker")
     for key, value in fields.items():
         if type(key) is not str or value is None:
             continue
@@ -1372,16 +1448,36 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                     return True
                 if type(scalar) is int:
                     claims.append(scalar)
+                elif isinstance(scalar, (Decimal, Fraction)):
+                    # Exec14b Fraction direction dress.
+                    if scalar == 1:
+                        claims.append(1)
+                    elif scalar == -1:
+                        claims.append(-1)
+                    else:
+                        claims.append(0)
                 elif isinstance(scalar, str):
+                    _num14 = str.__str__(scalar).strip()
+                    if _num14 in ("1", "+1"):
+                        claims.append(1)
+                        continue
+                    if _num14 == "-1":
+                        claims.append(-1)
+                        continue
                     word = "".join(
                         c for c in str.__str__(
                             scalar).casefold()
                         if c.isalnum())
                     if word in ("buy", "long", "bullish",
-                                "up"):
+                                "up", "plusone",
+                                "positiveone", "longside",
+                                "upside"):
                         claims.append(1)
                     elif word in ("sell", "short",
-                                  "bearish", "down"):
+                                  "bearish", "down",
+                                  "minusone", "negativeone",
+                                  "shortside", "downside",
+                                  "tothedownside"):
                         claims.append(-1)
             if any(c != direction for c in claims):
                 return True
@@ -1399,7 +1495,14 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                      "authorized", "authorised", "cleared",
                      "sanctioned", "demo_account",
                      "practice", "sandbox"):
-            if any(v is False
+            # Exec14b number-word/Fraction false dress.
+            if any(v is False or (
+                    isinstance(v, (Decimal, Fraction))
+                    and v == 0) or (
+                    isinstance(v, str)
+                    and str.__str__(v).strip().casefold()
+                    in ("false", "no", "off", "0", "zero",
+                        "none"))
                    for v in _claim_scalars(value)):
                 return True
         elif key in ("is_filled", "filled"):
@@ -1428,9 +1531,63 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                      "ineligible", "not_eligible",
                      "stand_down", "frozen",
                      "rate_limited"):
-            if any(v is True
+            # Exec14b number-word/Fraction true dress.
+            if any(v is True or (
+                    isinstance(v, (Decimal, Fraction))
+                    and v == 1) or (
+                    isinstance(v, str)
+                    and str.__str__(v).strip().casefold()
+                    in ("true", "yes", "on", "1", "one"))
                    for v in _claim_scalars(value)):
                 return True
+        elif key in ("permission", "consent", "mandate",
+                     "owner_approved", "owner_approval",
+                     "go_ahead", "green_light", "sign_off",
+                     "signoff", "ratified", "endorsed",
+                     "blessing", "authority", "ruling",
+                     "verdict", "judgment", "decree",
+                     "sentence"):
+            # Exec14b forged-authority dissent.
+            if any(v is False or (
+                    isinstance(v, str)
+                    and str.__str__(v).strip().casefold()
+                    in ("denied", "revoked", "withdrawn",
+                        "refused", "rejected", "vetoed",
+                        "blocked", "halt", "halted",
+                        "no trade", "cancelled", "canceled",
+                        "rescinded", "forbidden",
+                        "prohibited"))
+                   for v in _claim_scalars(value)):
+                return True
+        elif key in ("magic", "magic_number"):
+            # Exec14b magic claim in a note/wrapper beside
+            # the signal identity (depth>0), or beside a
+            # stored magic it disagrees with.
+            if depth > 0 or magic is not None:
+                if any(type(v) is not int
+                       and not (isinstance(v, str)
+                                and str.__str__(v).strip()
+                                .isdigit())
+                       or (magic is not None
+                           and str(v) != str(magic))
+                       for v in _claim_scalars(value)):
+                    return True
+                if magic is None and depth > 0:
+                    return True
+        elif key in ("symbol", "instrument", "ticker"):
+            if depth > 0 or symbol is not None:
+                if any(not isinstance(v, str)
+                       or (symbol is not None
+                           and str.__str__(v).upper()
+                           != str(symbol).upper())
+                       for v in _claim_scalars(value)):
+                    return True
+                if symbol is None and depth > 0 and any(
+                        isinstance(v, str)
+                        and str.__str__(v).strip().upper()
+                        != "XAUUSD"
+                        for v in _claim_scalars(value)):
+                    return True
         elif key in ("note", "message", "warning"):
             # Risk12b phrase dissent beside the identity.
             if _phrase_dissent_text(value):
@@ -1438,7 +1595,8 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
             decoded = _decoded_note_fields(value)
             if decoded is not None and \
                     _plain_dissent_fields(
-                        decoded, direction, depth + 1):
+                        decoded, direction, depth + 1,
+                        magic, symbol):
                 return True
         elif key in ("status", "state", "outcome",
                      "error", "reason", "feed_status"):
@@ -1475,7 +1633,8 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                     if type(raw) is dict:
                         sub = dict(dict.items(raw))
                 if sub is not None and _plain_dissent_fields(
-                        sub, direction, depth + 1):
+                        sub, direction, depth + 1,
+                        magic, symbol):
                     return True
             elif str.__str__(
                     value).strip().casefold() in (
@@ -1549,7 +1708,8 @@ def _plain_dissent_fields(fields, direction, depth) -> bool:
                 if sub.get("handled") is False:
                     return True
                 if _plain_dissent_fields(
-                        sub, direction, depth + 1):
+                        sub, direction, depth + 1,
+                        magic, symbol):
                     return True
             rows = _container_rows(value)
             if rows is None and hasattr(value, "__next__"):
@@ -1608,6 +1768,18 @@ def _signal_ok(signal, *, bar_t: int | None = None,
     if direction not in (1, -1) or score is None or index is None:
         return False
     if _plain_dissent(signal, direction):
+        return False
+    # Exec14b generator TOCTOU: an extra-field generator
+    # flipping the judged identity mid-scan.
+    try:
+        if direction != _exact_int(
+                getattr(signal, "direction", None)) \
+                or score != _valid_score(
+                    getattr(signal, "score", None)) \
+                or index != _exact_int(
+                    getattr(signal, "index", None)):
+            return False
+    except Exception:  # noqa: BLE001 - unreadable signal
         return False
     if index < 0:
         return False

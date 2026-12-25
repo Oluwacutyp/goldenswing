@@ -63,6 +63,8 @@ import math
 import quopri as _quopri
 import re
 import unicodedata
+from collections import Counter as _Counter14
+from collections import deque as _deque14
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from urllib.parse import unquote as _unquote
@@ -393,6 +395,48 @@ def _rows(v) -> list:
             pass
         return out
     return []
+
+
+def _stored_rows14(value):
+    """Stored builtin container elements, or None (exec14b
+    container lies: a set/deque/Counter subclass whose
+    __iter__ answered agreement while stored elements
+    dissented beside a fill)."""
+    if isinstance(value, list):
+        return list(list.__iter__(value))
+    if isinstance(value, tuple):
+        return list(tuple.__iter__(value))
+    if isinstance(value, (set, frozenset)):
+        get = set.__iter__ if isinstance(value, set) \
+            else frozenset.__iter__
+        return list(get(value))
+    if isinstance(value, _deque14):
+        return list(_deque14.__iter__(value))
+    if isinstance(value, _Counter14):
+        return list(dict.keys(value)) + list(
+            dict.values(value))
+    return None
+
+
+def _iterable_rows14(value):
+    stored = _stored_rows14(value)
+    if stored is not None:
+        return stored
+    try:
+        rows = list(value)
+    except Exception:  # noqa: BLE001 - unreadable
+        return None
+    if not hasattr(value, "__next__"):
+        try:
+            again = list(value)
+            flipped = len(again) != len(rows) or any(
+                type(a) is not type(b) or a != b
+                for a, b in zip(rows, again))
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        if flipped:
+            return None
+    return rows
 
 
 @functools.lru_cache(maxsize=8192)
@@ -1078,7 +1122,11 @@ _REFUSAL_TOKENS = frozenset(
         # (census11b): a governing abstain or an
         # unqualified verdict beside a fill minted ordered.
         "abstain", "abstained", "unqualified",
-        "disqualified"))
+        "disqualified",
+        # Exec14b authority-revocation labels.
+        "revoked", "withdrawn", "rescinded",
+        "forbidden", "prohibited", "cancelled",
+        "canceled"))
 
 
 def _is_refusal_label(v) -> bool:
@@ -1192,6 +1240,24 @@ _PHRASE_DISSENT = (
     ("executed", "false"), ("executed", "no"),
     ("accepted", "false"), ("win", "false"),
     ("is", "valid", "false"), ("unfilled",),
+    # Exec14b fresh dissent phrases beside a fill.
+    ("authorization", "revoked"),
+    ("authorisation", "revoked"),
+    ("owner", "vetoed"), ("vetoed", "by", "owner"),
+    ("must", "not", "execute"),
+    ("never", "got", "filled"),
+    ("permission", "withdrawn"),
+    ("permission", "revoked"),
+    ("permission", "denied"), ("consent", "revoked"),
+    ("consent", "withdrawn"),
+    ("execution", "forbidden"),
+    ("execution", "prohibited"),
+    ("trade", "prohibited"),
+    ("approval", "rescinded"),
+    ("approval", "revoked"), ("mandate", "cancelled"),
+    ("mandate", "revoked"), ("not", "authorized"),
+    ("not", "authorised"), ("do", "not", "place"),
+    ("owner", "said", "no"),
 )
 
 
@@ -1545,6 +1611,8 @@ def terminal_decision(decision: dict | None) -> dict | None:
     """
     if not isinstance(decision, dict):
         return None
+    _orig14 = {k: dict.get(decision, k)
+               for k in ("result", "order_result")}
     dec = _snap(decision)
     out = {k: _sanitize_sizing(v) for k, v in dec.items()}
     for key in list(out):
@@ -1593,6 +1661,14 @@ def terminal_decision(decision: dict | None) -> dict | None:
         # over a nested/synonym refusal — neither label
         # survives, the bucket is unresolved (the twin
         # shape above), never a minted order.
+        out["result"] = None
+        out["order_result"] = None
+    elif _plain(dec.get("order_result")) \
+            in ORDERED_RESULTS and any(
+            dict.get(decision, k) is not v
+            and dict.get(decision, k) != v
+            for k, v in _orig14.items()):
+        # Exec14b generator flip of the source record.
         out["result"] = None
         out["order_result"] = None
     return out
@@ -1650,6 +1726,12 @@ def _decoded_note_fields(value):
         r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
         lambda m: m.group(0).replace(" ", ""), text))
     candidates.append(_html.unescape(_unquote(text)))
+    # Exec14b separator / double-encoded dress:
+    # outcome->rejected, outcome%253Drejected,
+    # outcome&#x3d;rejected beside a fill.
+    candidates.append(re.sub(r"\s*(?:->|=>)\s*", "=", text))
+    candidates.append(_html.unescape(
+        _unquote(_html.unescape(_unquote(text)))))
     compact = re.sub(r"\s+", "", text)
     if len(compact) >= 8 and len(compact) % 2 == 0 \
             and re.fullmatch(r"[0-9a-fA-F]+", compact):
@@ -1733,7 +1815,11 @@ _DISSENT_FALSE_KEYS = _dissent_keys(
     "was_filled", "was_executed", "order_filled",
     "broker_filled", "setup_valid", "trade_valid",
     "execution_ok", "fill", "confirmed_fill",
-    "fill_confirmed")
+    "fill_confirmed",
+    # Exec14b forged-authority synonyms beside a fill.
+    "permission", "consent", "owner_approved",
+    "go_ahead", "green_light", "sign_off", "signoff",
+    "ratified", "endorsed", "blessing")
 _DISSENT_TRUE_KEYS = _dissent_keys(
     "veto", "vetoes", "blocked", "blocked_by", "denied",
     "declined", "rejected", "ineligible", "not_eligible",
@@ -1764,7 +1850,10 @@ _DISSENT_LABEL_KEYS = _dissent_keys(
     "feed_status",
     # Reader14b status-label slots beside a fill.
     "order_status", "fill_status", "execution_status",
-    "execution")
+    "execution",
+    # Exec14b authority label slots beside a fill.
+    "mandate", "owner_approval", "authority", "ruling",
+    "judgment", "decree", "sentence")
 _DISSENT_CODE_KEYS = _dissent_keys(
     "reason_code", "refusal_code", "reason_codes",
     "refusal_codes",
@@ -1890,19 +1979,22 @@ def _dissent_scalar(value, depth=0):
         except (UnicodeDecodeError, ValueError):
             return True, True
     if depth <= 3 and (isinstance(
-            value, (set, frozenset, list, tuple))
+            value, (set, frozenset, list, tuple,
+                    _deque14, _Counter14))
             or (hasattr(value, "__iter__")
                 and not isinstance(value, (str, dict)))):
-        try:
-            rows = list(value)[:2001] \
-                if not isinstance(value, (list, tuple)) \
-                else _rows(value)[:2001]
-        except Exception:  # noqa: BLE001 - unreadable
-            return True, True
+        # Exec14b stored rows, never a lying iterator.
+        _stored14 = _stored_rows14(value)
+        if _stored14 is not None:
+            rows = _stored14[:2001]
+        else:
+            try:
+                rows = list(value)[:2001]
+            except Exception:  # noqa: BLE001 - unreadable
+                return True, True
         if len(rows) > 2000:
             return True, True
-        if not isinstance(value, (list, tuple, set,
-                                  frozenset)) \
+        if _stored_rows14(value) is None \
                 and not hasattr(value, "__next__"):
             # Flipping container (census13b): a custom
             # iterable answering [True] then [False] is
@@ -1956,10 +2048,11 @@ def _dissent_scalar(value, depth=0):
         return num == 0, num != 0
     if isinstance(value, str) and str.__str__(
             value).strip() in ("0", "0.0", "false", "no",
-                               "none"):
+                               "none", "zero"):
         return True, False
     if isinstance(value, str) and str.__str__(
-            value).strip() in ("1", "1.0", "true", "yes"):
+            value).strip() in ("1", "1.0", "true", "yes",
+                               "one"):
         return False, True
     folded = _fold_label(value)
     if folded is not None:
@@ -1999,17 +2092,14 @@ def _is_dissent_label(value) -> bool:
             value = bytes(value).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
             return True
-    if isinstance(value, (set, frozenset)) or (
+    if isinstance(value, (set, frozenset, _deque14,
+                          _Counter14)) or (
             hasattr(value, "__iter__")
             and not isinstance(
                 value, (str, dict, list, tuple))):
-        try:
-            _rows13 = list(value)
-            if not isinstance(value, (set, frozenset)) \
-                    and not hasattr(value, "__next__") \
-                    and list(value) != _rows13:
-                return True  # flipping container (13b)
-        except Exception:  # noqa: BLE001 - unreadable
+        # Exec14b stored rows, never a lying iterator.
+        _rows13 = _iterable_rows14(value)
+        if _rows13 is None:
             return True
         # Exhausted generator label (battery86): consumed
         # by the first reader, unreadable dissent beside a
@@ -2239,6 +2329,22 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                 or hasattr(value,
                                            "__next__"))):
                         return True
+                if _key_fold in (
+                        _fold_key("environment"),
+                        _fold_key("account_type")) and any(
+                        isinstance(_v, str) and str.__str__(
+                            _v).strip().casefold() in (
+                            "live", "real", "production",
+                            "prod", "mainnet", "funded",
+                            "real money", "live account",
+                            "real account")
+                        for _v in (_stored_rows14(value)
+                                   if _stored_rows14(value)
+                                   is not None
+                                   else [value])):
+                    # Exec14b live-provenance claim beside
+                    # a demo fill.
+                    return True
                 if kind == "label" and (
                         _is_dissent_label(value)
                         # Dressed loss (jrnl13b):
@@ -2287,15 +2393,18 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                     _code(code))
                                 != CATEGORY_ACCEPTED):
                             return True
-                if isinstance(value, (set, frozenset)) or (
+                if isinstance(value, (set, frozenset,
+                                      _deque14,
+                                      _Counter14)) or (
                         hasattr(value, "__iter__")
                         and not isinstance(
                             value, (str, bytes, bytearray,
                                     dict, list, tuple))):
-                    try:
-                        value = list(value)[:2001]
-                    except Exception:  # noqa: BLE001
+                    # Exec14b stored rows beside a fill.
+                    _rows14 = _iterable_rows14(value)
+                    if _rows14 is None:
                         return True
+                    value = _rows14[:2001]
                 elif hasattr(value, "__next__"):
                     _gen_rows = []
                     try:
@@ -2395,6 +2504,14 @@ def decision_bucket(decision: dict | None) -> str:
     take); refusal recognition is respell-tolerant.
     """
     _restore_canonical()
+    # Exec14b generator TOCTOU: an extra-field generator
+    # flipping the source record mid-scan minted ordered
+    # over the snapshot it had already disowned.
+    _orig14 = {k: dict.get(decision, k)
+               for k in ("result", "order_result",
+                         "reason_code",
+                         "execution_eligible")} \
+        if isinstance(decision, dict) else {}
     dec = _snap(decision)
     if _twin_keys(dec):
         if _is_refusal_label(dec.get("result")) \
@@ -2440,6 +2557,10 @@ def decision_bucket(decision: dict | None) -> str:
                     and _CODE_TO_CATEGORY.get(code)
                     != CATEGORY_ACCEPTED) \
                 or _refusal_beside_fill(dec):
+            return "unresolved"
+        if any(dict.get(decision, k) is not v
+               and dict.get(decision, k) != v
+               for k, v in _orig14.items()):
             return "unresolved"
         return "ordered"
     if result in ("registered", "watch") \

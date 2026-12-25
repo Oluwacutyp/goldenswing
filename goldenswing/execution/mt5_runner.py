@@ -72,6 +72,7 @@ import threading
 import unicodedata
 import time
 import uuid
+from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
@@ -1175,6 +1176,59 @@ def _canon_dissent_key(key, known):
 _JUNK_CLAIM = object()
 
 
+def _stored_rows14(value):
+    """Stored elements of a builtin container, or None.
+
+    Exec14b container lies: a list/deque/set/tuple subclass
+    whose __iter__ answered the agreeing claim ("buy")
+    while its stored elements dissented ("sell") placed
+    beside the judged identity at every seam that read
+    list(value).  Stored elements are the claim; the
+    subclass iterator never runs."""
+    if isinstance(value, list):
+        return list(list.__iter__(value))
+    if isinstance(value, tuple):
+        return list(tuple.__iter__(value))
+    if isinstance(value, (set, frozenset)):
+        get = set.__iter__ if isinstance(value, set) \
+            else frozenset.__iter__
+        return list(get(value))
+    if isinstance(value, deque):
+        return list(deque.__iter__(value))
+    return None
+
+
+def _iterable_rows14(value):
+    """Rows of a claim container, or None when unreadable.
+
+    Stored builtin rows stand; a custom iterable is read
+    twice and a flip between reads is unreadable; a
+    generator/iterator is consumed once (its mid-scan
+    mutation of the judged identity is caught by the
+    callers' before/after identity snapshot)."""
+    stored = _stored_rows14(value)
+    if stored is not None:
+        return stored
+    try:
+        rows = list(value)
+    except Exception:  # noqa: BLE001 - unreadable
+        return None
+    if not hasattr(value, "__next__"):
+        try:
+            again = list(value)
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        try:
+            flipped = len(again) != len(rows) or any(
+                type(a) is not type(b) or a != b
+                for a, b in zip(rows, again))
+        except Exception:  # noqa: BLE001 - unreadable
+            return None
+        if flipped:
+            return None
+    return rows
+
+
 def _claim_scalars(value, depth=0):
     """Scalar claims inside a container value, bounded.
 
@@ -1195,19 +1249,19 @@ def _claim_scalars(value, depth=0):
             return [_JUNK_CLAIM]
     if isinstance(value, dict):
         rows = list(dict.values(value))
-        if type(value).__name__ == "Counter":
+        if isinstance(value, Counter):
+            # Exec14b: a Counter subclass (name != "Counter")
+            # hid its keys; counts alone read as agreement.
             rows = list(dict.keys(value)) + rows
         return [scalar for row in rows[:64]
                 for scalar in _claim_scalars(row, depth + 1)] \
             or [_JUNK_CLAIM]
-    if isinstance(value, (list, tuple, set, frozenset)) \
+    if isinstance(value, (list, tuple, set, frozenset,
+                          deque)) \
             or (hasattr(value, "__iter__")
                 and not isinstance(value, (str, dict))):
-        try:
-            rows = list(value)
-        except Exception:  # noqa: BLE001 - unreadable
-            return [_JUNK_CLAIM]
-        if len(rows) > 64:
+        rows = _iterable_rows14(value)
+        if rows is None or len(rows) > 64:
             return [_JUNK_CLAIM]
         return [scalar for row in rows
                 for scalar in _claim_scalars(row, depth + 1)]
@@ -1231,13 +1285,13 @@ def _claim_scalars(value, depth=0):
 def _container_rows(value):
     """Wrapper rows inside a container, bounded, or None."""
     # Order13b deque wrapper rows were never scanned.
-    if isinstance(value, (list, tuple, set, frozenset)) \
+    if isinstance(value, (list, tuple, set, frozenset,
+                          deque)) \
             or (hasattr(value, "__iter__")
                 and not isinstance(
                     value, (str, bytes, bytearray, dict))):
-        try:
-            rows = list(value)
-        except Exception:  # noqa: BLE001 - unreadable
+        rows = _iterable_rows14(value)
+        if rows is None:
             return None
         return rows if len(rows) <= 64 else None
     if hasattr(value, "__next__") \
@@ -1294,6 +1348,10 @@ def _decoded_note_fields(value):
                 r"(?:[A-Za-z] )*[A-Za-z]", text)):
         return None
     candidates = [text, text[::-1]]
+    # Exec14b separator dress: outcome->rejected /
+    # outcome=>rejected spelled the same record with an
+    # arrow separator and placed unread.
+    candidates.append(re.sub(r"\s*(?:->|=>)\s*", "=", text))
     # Risk13b atbash / quoted-printable dress of the same
     # dissent record placed unread.
     def _atbash13(s):
@@ -1326,9 +1384,18 @@ def _decoded_note_fields(value):
     _pct = re.sub(
         r"%([0-9a-fA-F]{2})",
         lambda m: chr(int(m.group(1), 16)), text)
+    # Exec14b double-percent dress: outcome%253Drejected
+    # decodes once to outcome%3Drejected, still a record.
+    _pct = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), _pct)
     _ent = re.sub(
         r"&#(\d+);",
         lambda m: chr(int(m.group(1))), _pct)
+    # Exec14b hex-entity dress: outcome&#x3d;rejected.
+    _ent = re.sub(
+        r"&#[xX]([0-9a-fA-F]+);",
+        lambda m: chr(int(m.group(1), 16)), _ent)
     for _name, _ch in (("&quot;", '"'), ("&apos;", "'"),
                        ("&lt;", "<"), ("&gt;", ">"),
                        ("&amp;", "&")):
@@ -1413,6 +1480,37 @@ _CENSUS12_FUNNEL_NAMES = (
 _CENSUS12_RUNNER_NAMES = (
     "_decision_bucket", "_render_assessment",
     "_is_judgment_record")
+# Exec14b: judging helpers a callback rebound by code /
+# defaults / kwdefaults / closure, or cleared in place,
+# past the census12/13 pin (mt5 identity/account/feed/
+# tick scanners, runner _signal_ok, validity gather).
+_CENSUS14_MT5_NAMES = (
+    "_identity_dissent", "_candidate_dissent",
+    "_claim_scalars", "_container_rows",
+    "_stored_rows14", "_iterable_rows14",
+    "_direction_claim", "_false_claim", "_true_claim",
+    "_decoded_note_fields", "_phrase_dissent_text",
+    "_phrase_variants13", "_acct_phrase_dissent",
+    "_acct_plain_dissent", "_feed_dissent",
+    "_feed_dissent_fields", "_tick_dissent",
+    "_respelled_twin_fields", "_respelled_acct_keys",
+    "_canon_dissent_key", "_fold_field_name",
+    "_safe_refusal_text", "_redact_secret_dress",
+    "_with_descriptor_fields", "_stored_fields")
+_CENSUS14_RUNNER_MOD_NAMES = (
+    "_signal_ok", "_plain_dissent",
+    "_plain_dissent_fields", "_dispatch_ok",
+    "_twin_fields")
+_CENSUS14_VALIDITY_NAMES = (
+    "gather_evidence", "rejudge", "_claim_scalars13",
+    "_container_rows13", "_decoded_note_fields13")
+_CENSUS14_MUTABLE = (
+    # (module-or-None-for-globals, name) vocab tables a
+    # callback cleared in place: the snapshot held the
+    # same cleared object and restore reinstalled it.
+    ("funnel", "_HOMOGLYPHS"), ("funnel", "_SMALLCAPS"),
+    ("funnel", "_LEET"), (None, "_KEY_CONFUSABLES"),
+    (None, "_SMALLCAPS"))
 
 
 def _census12_vocab_snapshot():
@@ -1438,6 +1536,45 @@ def _census12_vocab_snapshot():
         if callable(_fn) and hasattr(_fn, "__code__"):
             _fns.append((_fn, _fn.__defaults__,
                          _fn.__kwdefaults__, _fn.__code__))
+    # Exec14b pin extension (see _CENSUS14_* above).
+    from . import runner as _runner_mod
+    from . import validity as _validity_mod
+    _mods14 = {"funnel": _funnel, "runner": _runner_mod,
+               "validity": _validity_mod}
+    _names14 = {}
+    for _mod_key, _names in (
+            (None, _CENSUS14_MT5_NAMES),
+            ("runner", _CENSUS14_RUNNER_MOD_NAMES),
+            ("validity", _CENSUS14_VALIDITY_NAMES)):
+        _mod = _mods14.get(_mod_key) if _mod_key else None
+        _names14[_mod_key] = {
+            n: (getattr(_mod, n, None) if _mod
+                else globals().get(n)) for n in _names}
+        for _fn in _names14[_mod_key].values():
+            if callable(_fn) and hasattr(_fn, "__code__"):
+                _fns.append((_fn, _fn.__defaults__,
+                             _fn.__kwdefaults__,
+                             _fn.__code__))
+    _closures14 = []
+    for _fn, *_rest in _fns:
+        for _cell in (getattr(_fn, "__closure__", None)
+                      or ()):
+            try:
+                _closures14.append(
+                    (_cell, _cell.cell_contents))
+            except Exception:  # noqa: BLE001,S112
+                continue
+    _mutable14 = {}
+    for _mod_key, _name in _CENSUS14_MUTABLE:
+        _mod = _mods14.get(_mod_key) if _mod_key else None
+        _obj = getattr(_mod, _name, None) if _mod \
+            else globals().get(_name)
+        if isinstance(_obj, dict):
+            _mutable14[(_mod_key, _name)] = (
+                _obj, dict(dict.items(_obj)))
+        elif isinstance(_obj, (set, frozenset)):
+            _mutable14[(_mod_key, _name)] = (
+                _obj, set(_obj))
     _cls = globals().get("MT5Runner")
     return {
         "funnel": {n: getattr(_funnel, n, None)
@@ -1458,8 +1595,19 @@ def _census12_vocab_snapshot():
             n: _cls.__dict__.get(n) for n in (
                 "_judgment_authority",
                 "_announce_assessment", "_send_alert",
-                "_order_outcome", "_order_snapshot")}
+                "_order_outcome", "_order_snapshot",
+                # Exec14b dispatch methods a callback
+                # rebound past the pin.
+                "_place_order_gated",
+                "_place_order_gated_locked",
+                "_place_live_order",
+                "_place_live_order_guarded",
+                "_place_live_order_inner",
+                "_dispatch_order_or_layer")}
         if _cls is not None else {},
+        "names14": _names14,
+        "closures14": _closures14,
+        "mutable14": _mutable14,
     }
 
 
@@ -1495,6 +1643,42 @@ def _census12_vocab_restore(snap):
                 "class_methods", {}).items():
             if _value is not None:
                 setattr(_cls, _name, _value)
+    # Exec14b restore: helper name bindings, closure
+    # cells, and in-place-cleared vocabulary contents.
+    from . import runner as _runner_mod
+    from . import validity as _validity_mod
+    _mods14 = {"funnel": _funnel, "runner": _runner_mod,
+               "validity": _validity_mod}
+    for _mod_key, _names in snap.get("names14", {}).items():
+        _mod = _mods14.get(_mod_key) if _mod_key else None
+        for _name, _value in _names.items():
+            if _value is None:
+                continue
+            if _mod is not None:
+                setattr(_mod, _name, _value)
+            else:
+                globals()[_name] = _value
+    for _cell, _contents in snap.get("closures14", []):
+        try:
+            _cell.cell_contents = _contents
+        except Exception:  # noqa: BLE001,S110 - pin best
+            pass
+    for (_mod_key, _name), (_obj, _copy) in snap.get(
+            "mutable14", {}).items():
+        try:
+            if isinstance(_obj, dict):
+                dict.clear(_obj)
+                dict.update(_obj, _copy)
+            elif isinstance(_obj, set):
+                set.clear(_obj)
+                set.update(_obj, _copy)
+        except Exception:  # noqa: BLE001,S110 - pin best
+            pass
+        _mod = _mods14.get(_mod_key) if _mod_key else None
+        if _mod is not None:
+            setattr(_mod, _name, _obj)
+        else:
+            globals()[_name] = _obj
     # Poisoned label/phrase caches judge with the
     # callback's vocab until cleared.
     for _name in ("_fold_label_cached", "_token_ok",
@@ -1787,18 +1971,40 @@ def _direction_claim(value):
         if type(scalar) is int:
             claims.append(
                 scalar if scalar in (1, -1) else 0)
+        elif isinstance(scalar, (Decimal, Fraction)):
+            # Exec14b Fraction dress: side=Fraction(-1, 1)
+            # claimed the opposite trade unread.
+            if scalar == 1:
+                claims.append(1)
+            elif scalar == -1:
+                claims.append(-1)
+            else:
+                claims.append(0)
         elif isinstance(scalar, str):
+            # Exec14b numeric-string direction dress:
+            # direction="-1" in a decoded note.
+            _num14 = str.__str__(scalar).strip()
+            if _num14 in ("1", "+1"):
+                claims.append(1)
+                continue
+            if _num14 == "-1":
+                claims.append(-1)
+                continue
             word = "".join(
                 c for c in str.__str__(
                     scalar).strip().casefold()
                 if c.isalnum())
             if word in ("buy", "long", "bullish", "bull",
                         "up", "buylimit", "buystop",
-                        "longonly"):
+                        "longonly", "plusone", "positiveone",
+                        "longside", "upside"):
                 claims.append(1)
             elif word in ("sell", "short", "bearish",
                           "bear", "down", "selllimit",
-                          "sellstop", "shortonly"):
+                          "sellstop", "shortonly",
+                          "minusone", "negativeone",
+                          "shortside", "downside",
+                          "tothedownside"):
                 claims.append(-1)
             elif isinstance(value, (list, tuple, set,
                                     frozenset, bytes,
@@ -1812,12 +2018,16 @@ def _direction_claim(value):
 
 
 def _false_claim(value) -> bool:
+    # Exec14b number-word / Fraction dress: eligible="zero"
+    # and eligible=Fraction(0, 1) denied execution unread.
     return any(
         scalar is False or (type(scalar) is int
                             and scalar == 0) or (
+            isinstance(scalar, (Decimal, Fraction))
+            and scalar == 0) or (
             isinstance(scalar, str)
             and str.__str__(scalar).strip().casefold()
-            in ("false", "no", "off", "0"))
+            in ("false", "no", "off", "0", "zero", "none"))
         for scalar in _claim_scalars(value))
 
 
@@ -1825,9 +2035,11 @@ def _true_claim(value) -> bool:
     return any(
         scalar is True or (type(scalar) is int
                            and scalar == 1) or (
+            isinstance(scalar, (Decimal, Fraction))
+            and scalar == 1) or (
             isinstance(scalar, str)
             and str.__str__(scalar).strip().casefold()
-            in ("true", "yes", "on", "1"))
+            in ("true", "yes", "on", "1", "one"))
         for scalar in _claim_scalars(value))
 
 
@@ -1900,7 +2112,14 @@ _IDENTITY_KEYS = (
     "stance", "lean", "orientation", "exposure",
     "conviction_side", "ticker_symbol", "market_symbol",
     "veto_reason", "block_reason", "halt_reason",
-    "refusal_reason", "ineligible_reason")
+    "refusal_reason", "ineligible_reason",
+    # Exec14b forged-authority synonyms beside the exact
+    # judged identity.
+    "permission", "consent", "mandate", "owner_approved",
+    "owner_approval", "go_ahead", "green_light",
+    "sign_off", "signoff", "ratified", "endorsed",
+    "blessing", "authority", "ruling", "verdict",
+    "judgment", "decree", "sentence")
 _FEED_KEYS = (
     "connected", "is_connected", "open", "is_open",
     "trading_allowed", "can_trade", "demo", "is_demo",
@@ -2081,6 +2300,26 @@ def _identity_dissent(fields, direction, symbol, magic,
                         sub, direction, symbol, magic,
                         entry, invalidation, depth + 1)):
                 return key
+        elif key in ("permission", "consent", "mandate",
+                     "owner_approved", "owner_approval",
+                     "go_ahead", "green_light", "sign_off",
+                     "signoff", "ratified", "endorsed",
+                     "blessing", "authority", "ruling",
+                     "verdict", "judgment", "decree",
+                     "sentence"):
+            # Exec14b: permission=False / consent="revoked"
+            # / verdict="refused" beside the judged identity
+            # placed; agreeing authority stands.
+            if _false_claim(value) or any(
+                    isinstance(v, str) and str.__str__(
+                        v).strip().casefold() in (
+                        "denied", "revoked", "withdrawn",
+                        "refused", "rejected", "vetoed",
+                        "blocked", "halt", "halted",
+                        "no trade", "cancelled", "canceled",
+                        "rescinded", "forbidden", "prohibited")
+                    for v in _claim_scalars(value)):
+                return key
         elif key in ("note", "message", "warning"):
             decoded = _decoded_note_fields(value)
             if decoded is not None and _identity_dissent(
@@ -2230,11 +2469,41 @@ def _candidate_dissent(sig, direction, symbol, magic,
                 type(_a) in (str, int, float, bool, tuple)
                 and not (_a == _b == _c)):
             return _jk
+    # Exec14b generator TOCTOU: an extra-field generator
+    # yielding agreement then flipping the judged identity
+    # mid-scan (direction/entry/score) returned clean; the
+    # judged fields are snapshotted before the scan and
+    # re-proved after it.
+    _judged14 = {}
+    for _jk in ("direction", "score", "entry_ref",
+                "invalidation", "atr", "index", "symbol",
+                "magic"):
+        if _jk in fields:
+            _judged14[_jk] = fields[_jk]
+    _targets14 = fields.get("targets")
+    if isinstance(_targets14, (list, tuple)):
+        _judged14["targets"] = list(
+            _stored_rows14(_targets14) or [])
     # The judged identity itself is not dissent.
     fields.pop("direction", None)
-    return _identity_dissent(
+    _found = _identity_dissent(
         fields, direction, symbol, magic, entry,
         invalidation)
+    if _found is not None:
+        return _found
+    _now = _stored_fields(sig) or {}
+    for _jk, _before in _judged14.items():
+        if _jk == "targets":
+            _cur = _now.get("targets")
+            _rows = _stored_rows14(_cur) \
+                if isinstance(_cur, (list, tuple)) else None
+            if _rows != _before:
+                return _jk
+            continue
+        if _jk not in _now or type(_now[_jk]) is not type(
+                _before) or _now[_jk] != _before:
+            return _jk
+    return None
 
 
 def _feed_dissent(feed, symbol, tick_arrived=True):
@@ -2246,6 +2515,9 @@ def _feed_dissent(feed, symbol, tick_arrived=True):
     if fields is None:
         fields = {}
     fields = _with_descriptor_fields(feed, fields, _FEED_KEYS)
+    _snap14 = {k: v for k, v in fields.items()
+               if type(v) in (str, int, float, bool,
+                              type(None))}
     if isinstance(feed, MT5Feed) and not tick_arrived:
         # Our own feed's connected=False before any tick is
         # the pre-connect startup state, judged by
@@ -2256,7 +2528,17 @@ def _feed_dissent(feed, symbol, tick_arrived=True):
         # tick arrived is dissent beside a healthy tick and
         # still refuses; a foreign feed's claim always does.
         fields.pop("connected", None)
-    return _feed_dissent_fields(fields, symbol)
+        _snap14.pop("connected", None)
+    _found = _feed_dissent_fields(fields, symbol)
+    if _found is not None:
+        return _found
+    # Exec14b generator flip of the feed identity mid-scan.
+    _now = _stored_fields(feed) or {}
+    for _k, _before in _snap14.items():
+        if _k not in _now or type(_now[_k]) is not type(
+                _before) or _now[_k] != _before:
+            return _k
+    return None
 
 
 def _feed_dissent_fields(fields, symbol, depth=0):
@@ -2305,6 +2587,10 @@ def _feed_dissent_fields(fields, symbol, depth=0):
                     _feed_dissent_fields(
                         decoded, symbol, depth + 1):
                 return key
+            # Exec14b phrase dissent in a feed note.
+            if isinstance(value, str) and \
+                    _phrase_dissent_text(value):
+                return key
         elif key in ("is_live", "live", "stale",
                      # Order12b feed synonyms.
                      "is_stale", "halted", "paused",
@@ -2343,6 +2629,9 @@ def _feed_dissent_fields(fields, symbol, depth=0):
 def _tick_dissent(tick, symbol):
     if not isinstance(tick, dict):
         return None
+    _snap14 = {k: v for k, v in dict.items(tick)
+               if type(v) in (str, int, float, bool,
+                              type(None))}
     fields = {}
     for key, value in dict.items(tick):
         canon = _canon_dissent_key(key, _FEED_KEYS) \
@@ -2374,6 +2663,10 @@ def _tick_dissent(tick, symbol):
         if decoded is not None and _tick_dissent(
                 decoded, symbol):
             return key
+        # Exec14b phrase dissent in a tick note.
+        if isinstance(fields.get(key), str) and \
+                _phrase_dissent_text(fields.get(key)):
+            return key
     for key in ("nested", "detail", "details", "wrapper",
                 "payload", "data", "meta"):
         value = fields.get(key)
@@ -2395,6 +2688,12 @@ def _tick_dissent(tick, symbol):
                     if c.isalnum())
             for v in _claim_scalars(value)):
         return "symbol"
+    # Exec14b generator flip of tick identity mid-scan.
+    for _k, _before in _snap14.items():
+        _cur = dict.get(tick, _k, None)
+        if type(_cur) is not type(_before) \
+                or _cur != _before:
+            return str(_k)
     return None
 
 
@@ -2420,7 +2719,23 @@ _PHRASE_DISSENT = (
     "trading disabled", "account blocked",
     "account disconnected", "account offline",
     "margin call", "stop out", "stand down",
-    "emergency stop", "trading halted")
+    "emergency stop", "trading halted",
+    # Exec14b fresh dissent phrases beside the identity.
+    "authorization revoked", "authorisation revoked",
+    "owner vetoed", "vetoed by owner",
+    "must not execute", "never got filled",
+    "never filled", "not filled",
+    "permission withdrawn", "permission revoked",
+    "permission denied", "consent revoked",
+    "consent withdrawn", "execution forbidden",
+    "execution prohibited", "trade prohibited",
+    "trade forbidden", "approval rescinded",
+    "approval revoked", "approval withdrawn",
+    "mandate cancelled", "mandate canceled",
+    "mandate revoked", "not authorized",
+    "not authorised", "do not place",
+    "owner said no", "forbidden to trade",
+    "forbidden to execute")
 _HALT_CLAIM_FIELDS = (
     "halted", "is_halted", "trading_halted",
     "do_not_trade", "no_trade", "kill_switch",
@@ -2532,6 +2847,11 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
         return False
     if len(fields) > 10000:
         return True
+    # Exec14b generator TOCTOU: an extra-field generator
+    # flipping trade_mode mid-scan returned clean.
+    _snap14 = {k: v for k, v in fields.items()
+               if type(v) in (str, int, float, bool,
+                              type(None))} if depth == 0 else {}
     for key, value in fields.items():
         if value is None or key in _PHRASE_EXEMPT:
             continue
@@ -2550,6 +2870,12 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                 "provenance", "broker_env", "can_trade",
                 "permitted", "authorized", "authorised",
                 "cleared", "sanctioned", "demo_account",
+                # Exec14b forged-authority synonyms.
+                "permission", "consent", "mandate",
+                "owner_approved", "owner_approval",
+                "go_ahead", "green_light", "sign_off",
+                "ratified", "endorsed", "verdict",
+                "ruling", "authority",
                 "__duplicate_json__")) or key
         if key == "__duplicate_json__":
             return True
@@ -2579,8 +2905,26 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                    # Order13b eligibility synonyms.
                    "can_trade", "permitted", "authorized",
                    "authorised", "cleared", "sanctioned",
-                   "demo_account") \
-                and value is False:
+                   "demo_account",
+                   # Exec14b authority synonyms.
+                   "permission", "consent", "owner_approved",
+                   "go_ahead", "green_light", "sign_off",
+                   "ratified", "endorsed") \
+                and (value is False or (
+                    isinstance(value, str)
+                    and str.__str__(value).strip().casefold()
+                    in ("denied", "revoked", "withdrawn",
+                        "refused", "vetoed", "rescinded"))):
+            return True
+        if key in ("mandate", "verdict", "ruling",
+                   "authority", "owner_approval") and (
+                value is False or (
+                    isinstance(value, str)
+                    and str.__str__(value).strip().casefold()
+                    in ("denied", "revoked", "withdrawn",
+                        "refused", "rejected", "vetoed",
+                        "blocked", "halt", "cancelled",
+                        "canceled", "rescinded"))):
             return True
         if key in ("provenance", "broker_env") \
                 and not isinstance(value, dict) \
@@ -2598,12 +2942,17 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                     dict(dict.items(value)), depth + 1):
                 return True
         elif isinstance(value, (list, tuple, set,
-                                frozenset)) or (
+                                frozenset, deque)) or (
                 hasattr(value, "__next__")
                 and hasattr(value, "__iter__")):
             seen = 0
             try:
-                for item in value:
+                # Exec14b stored rows, never a lying
+                # subclass iterator.
+                _rows14 = _iterable_rows14(value)
+                if _rows14 is None:
+                    return True
+                for item in _rows14:
                     seen += 1
                     if seen > 64:
                         return True
@@ -2631,6 +2980,11 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                         dict(dict.items(stored)),
                         depth + 1):
                 return True
+    for _k, _before in _snap14.items():
+        _cur = dict.get(fields, _k, None)
+        if type(_cur) is not type(_before) \
+                or _cur != _before:
+            return True
     return False
 
 
@@ -2898,6 +3252,25 @@ def _redact_secret_dress(text: str) -> str:
         r"(?i)\b(token|secret)\s+"
         r"(?:[a-z]{3,}\s+){2,}[a-z]{3,}\b",
         r"\1 <redacted>", text)
+    # Exec14b secret tails: a JWT leaked its payload and
+    # signature segments, an sk- key its tail, a seed
+    # phrase every word past the first, and a spaced card
+    # number whole.
+    text = re.sub(
+        r"\beyJ[A-Za-z0-9_\-]{4,}"
+        r"(?:\.[A-Za-z0-9_\-]{4,}){1,2}\b",
+        "<redacted>", text)
+    text = re.sub(
+        r"\bsk(?:-[A-Za-z0-9]+){1,}-[A-Za-z0-9]{8,}\b",
+        "<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(seed(?:[_ \-]phrase)?|mnemonic"
+        r"(?:[_ \-]phrase)?)\s*[:=]\s*"
+        r"(?:[a-z]{3,}\s+){2,}[a-z]{3,}",
+        r"\1=<redacted>", text)
+    text = re.sub(
+        r"\b(?:\d{4}[ \-]){3}\d{4}\b",
+        "<redacted>", text)
     # Risk11b synonym/plural/compound/reversed/small-caps/
     # encoded labels: passwords:, seed phrase:, private
     # key:, credentials are, secret_key_value=, drowssap=

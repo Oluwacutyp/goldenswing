@@ -538,7 +538,13 @@ def test_except_return_census():
     # still judged, drops only a failed optional
     # decoding).  Reason/surface assertions below
     # verify every handler.
-    assert len(ending) == 281
+    # 283 on exec14 ship: +2 net ending handlers since
+    # 9d03653, handler-by-handler: exec14 _iterable_rows14
+    # unreadable/flipping iterable -> None singles (wrapper
+    # reads None as dissent, fail-closed) net of the two
+    # inline guards they replaced, plus closure-cell
+    # continue; reasoned in place, asserted below.
+    assert len(ending) == 283
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -649,7 +655,10 @@ def test_except_return_census():
     # _phrase_variants13 decode continue enumerated in
     # the census note above, absent-as-no-dress and
     # reasoned in place (asserted below).
-    assert len(single) == 133
+    # 135 on exec14 ship: +2 exec14 singles enumerated
+    # in the census note above, fail-closed and reasoned
+    # in place (asserted below).
+    assert len(single) == 135
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
