@@ -3315,8 +3315,20 @@ def _epoch(x):
 
 
 def _clean_volume(x):
+    """Lot label volume (sizing14c): the funnel record
+    cap is 1000 lots — 500k lots drawn on a chart label
+    is inflated sizing, and a Decimal/Fraction hair past
+    the cap must not round onto it in float64."""
     v = _fin(x)
-    return v if v is not None and 0 < v < 1e6 else None
+    if v is None or not 0 < v <= 1000:
+        return None
+    if type(x) in (Decimal, Fraction) \
+            and not 0 < x <= 1000:
+        return None
+    if type(x).__name__ == "longdouble" \
+            and not 0 < x <= 1000:
+        return None
+    return v
 
 
 def _clean_lc(lc):
@@ -3337,8 +3349,7 @@ def _clean_lc(lc):
             level = _price(getattr(ev, price_key, None))
             if ts is None or level is None:
                 continue
-            vol = _fin(getattr(ev, "volume", None))
-            vol = vol if vol is not None and 0 < vol < 1e6 else None
+            vol = _clean_volume(getattr(ev, "volume", None))
             reason = _text(getattr(ev, "reason", ""), 128)
             key = (ts, level, vol, reason)
             if key in seen:
@@ -3562,7 +3573,7 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
         state_line = (f"ticket {_ticket} · "
                       f"{_text(lc.state, 32).upper() or 'UNKNOWN'}")
         _vol = _fin(getattr(lc, "volume", None))
-        if _vol is not None and 0 < _vol < 1e6:
+        if _vol is not None and 0 < _vol <= 1000:
             state_line += f" · {_vol:g} lots"
         lines.append(state_line)
     if lc.fill_price is not None and lc.fill_ts \
@@ -3585,7 +3596,7 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
         lines.append(
             f"{_hhmm(p.ts) if getattr(p, 'ts', None) else '--:--'} "
             f"partial {_pv:g} @ {_fmt(getattr(p, 'price', None))}"
-            if _pv is not None and 0 < _pv < 1e6 else
+            if _pv is not None and 0 < _pv <= 1000 else
             f"{_hhmm(p.ts) if getattr(p, 'ts', None) else '--:--'} "
             f"partial @ {_fmt(getattr(p, 'price', None))}")
     if lc.exit_price is not None and exit_pos is not None:

@@ -2494,6 +2494,189 @@ _REQUEST_FIELDS = (
     "bar_index", "magic", "comment", "order_kind", "order_price",
     "is_scalp", "is_layer")
 
+#: Synonym sizing extras (sizing14c): lot_size / qty /
+#: risk_percent / equity riding an OrderRequest beside the
+#: exact volume validated clean — a second sizing read the
+#: send path never judged, displayed/placed downstream.
+_SIZING_EXTRA_KINDS = {}
+for _kind14, _names14 in (
+        ("lot", ("lots", "lot", "lot_size", "position_size",
+                 "qty", "quantity", "vol", "fixed_lots",
+                 "fixed_lot", "volume")),
+        ("riskpct", ("risk_pct",)),
+        ("riskpercent", ("risk_percent",
+                         "risk_percentage")),
+        ("account", ("equity", "account_equity", "balance",
+                     "balance_usd", "equity_usd",
+                     "free_margin", "margin_used",
+                     "used_margin")),
+        ("riskmoney", ("risk_money_usd",))):
+    for _name14 in _names14:
+        _SIZING_EXTRA_KINDS[
+            _fold_field_name(_name14)] = _kind14
+del _kind14, _names14, _name14
+
+
+def _sizing_extra_dissent(request, volume, risk_money):
+    """True when a non-canonical sizing/account/secret
+    extra contradicts the exact volume (sizing14c).
+    Coherent restatements stand; descriptor flips,
+    container/generator rows and JSON/assignment notes
+    judge like the fields they spell."""
+    import re as _re
+    from collections import Counter as _Counter
+    from collections import deque as _deque
+    from fractions import Fraction as _Frac
+    vol_x = _exact(volume)
+    risk_x = _exact(risk_money)
+    budget = [4096]
+
+    def _judge(kind, value):
+        if value is None:
+            return False
+        num = _exact(value)
+        if kind == "account":
+            return True
+        if num is None:
+            return True
+        if kind == "lot":
+            return num <= 0 or num > 100 \
+                or vol_x is None or num != vol_x
+        if kind == "riskpct":
+            return num < 0 or num > _Frac(1, 10)
+        if kind == "riskpercent":
+            return num < 0 or num > 10
+        return risk_x is None or num != risk_x
+
+    def _judge_text(text):
+        if _redact_message(text) != text:
+            return True
+        for match in _re.finditer(
+                r"(?i)[\"']?(lot_size|position_size|"
+                r"fixed_lots?|lots?|volume|qty|quantity|"
+                r"vol|risk_pct|risk_percent(?:age)?|"
+                r"equity|balance)[\"']?\s*[:=]\s*"
+                r"([0-9]+(?:\.[0-9]+)?)", text):
+            kind = _SIZING_EXTRA_KINDS.get(
+                _fold_field_name(match.group(1)), "lot")
+            if _judge(kind, float(match.group(2))):
+                return True
+        return False
+
+    def _walk(value, depth=0):
+        if budget[0] <= 0 or depth > 8:
+            return budget[0] <= 0
+        budget[0] -= 1
+        if isinstance(value, dict):
+            for key, item in list(dict.items(value))[:1000]:
+                if isinstance(key, (str, bytes)):
+                    text = key.decode("utf-8", "ignore") \
+                        if isinstance(key, bytes) \
+                        else str.__str__(key)
+                    kind = _SIZING_EXTRA_KINDS.get(
+                        _fold_field_name(text))
+                    if kind is not None and _judge(
+                            kind, item):
+                        return True
+                if _walk(item, depth + 1):
+                    return True
+            return False
+        if isinstance(value, str):
+            return _judge_text(str.__str__(value)[:4096])
+        rows = None
+        if isinstance(value, list):
+            rows = list(list.__iter__(value))
+        elif isinstance(value, tuple):
+            rows = list(tuple.__iter__(value))
+        elif isinstance(value, (set, frozenset)):
+            rows = list(set.__iter__(value)) \
+                if isinstance(value, set) else \
+                list(frozenset.__iter__(value))
+        elif isinstance(value, _deque):
+            rows = list(_deque.__iter__(value))
+        elif isinstance(value, _Counter):
+            rows = list(dict.keys(value)) + list(
+                dict.values(value))
+        elif hasattr(value, "__next__"):
+            rows = []
+            try:
+                for item in value:
+                    rows.append(item)
+                    if len(rows) > 1000:
+                        break
+            except Exception:  # noqa: BLE001 - unreadable
+                return True
+            if not rows:
+                return True
+        if rows is not None:
+            return any(_walk(row, depth + 1)
+                       for row in rows[:1000])
+        if hasattr(value, "__dict__") and not isinstance(
+                value, (int, float, bool, bytes)):
+            stored = getattr(value, "__dict__", None)
+            if isinstance(stored, dict) and stored:
+                return _walk(stored, depth + 1)
+        return False
+
+    keys = []
+    try:
+        attrs = vars(request)
+    except Exception:  # noqa: BLE001 - no __dict__
+        attrs = None
+    if isinstance(attrs, dict):
+        keys.extend(dict.keys(attrs))
+    for klass in type(request).__mro__:
+        if klass is object:
+            continue
+        try:
+            keys.extend(tuple(vars(klass)))
+        except Exception:  # noqa: BLE001,S110
+            pass
+        slots = klass.__dict__.get("__slots__")
+        if isinstance(slots, str):
+            keys.append(slots)
+        elif isinstance(slots, (list, tuple)):
+            keys.extend(slots)
+    seen = set()
+    for key in keys:
+        if not isinstance(key, (str, bytes)):
+            continue
+        name = key.decode("utf-8", "ignore") \
+            if isinstance(key, bytes) else str.__str__(key)
+        if name in _REQUEST_FIELDS or name in seen \
+                or (name.startswith("__")
+                    and name.endswith("__")):
+            continue
+        seen.add(name)
+        # Class machinery (methods/descriptors of the
+        # dataclass itself) is not an extra claim; only
+        # instance extras and sizing-named class attrs are.
+        in_instance = isinstance(attrs, dict) \
+            and key in dict.keys(attrs)
+        kind = _SIZING_EXTRA_KINDS.get(
+            _fold_field_name(name))
+        if not in_instance and kind is None:
+            continue
+        try:
+            first = getattr(request, name)
+            second = getattr(request, name)
+        except Exception:  # noqa: BLE001 - unreadable
+            return True
+        if type(first) is not type(second) \
+                or first != second:
+            return True
+        if kind is not None and _judge(kind, first):
+            return True
+        if _walk(first):
+            return True
+    # A generator/container callback flipping the exact
+    # volume mid-scan (TOCTOU): the judged lot stands.
+    try:
+        return _exact(getattr(request, "volume", None)) \
+            != vol_x
+    except Exception:  # noqa: BLE001 - unreadable
+        return True
+
 
 def _validate_order_request(request) -> OrderResult | None:
     """Degenerate-request refusal shared by every executor.
@@ -2530,6 +2713,16 @@ def _validate_order_request(request) -> OrderResult | None:
                 ("bar_index", 0), ("magic", 0), ("comment", ""),
                 ("order_kind", "market"), ("order_price", 0.0),
                 ("is_scalp", False), ("is_layer", False))}
+    # Synonym sizing extras (sizing14c): lot_size/qty/
+    # equity/meta/note claims contradicting the exact
+    # volume refuse, never ride beside a 0.01-lot send.
+    if _sizing_extra_dissent(
+            request, _raw["volume"], _raw["risk_money"]):
+        return OrderResult(
+            False, message="order request carries a "
+                           "contradictory sizing extra "
+                           "— refused",
+            reason_code="order.invalid_request")
     direction = _integral(_raw["direction"])
     # Exact int only: direction=1.0 read as BUY via == and rode
     # into arithmetic as a float (size4c).
@@ -3191,6 +3384,18 @@ def snapshot_order_request(request):
                            "twin field — refused",
             reason_code="order.invalid_request")
     try:
+        _extra14 = _sizing_extra_dissent(
+            request, getattr(request, "volume", None),
+            getattr(request, "risk_money", 0.0))
+    except Exception:  # noqa: BLE001 - unreadable shape
+        _extra14 = True
+    if _extra14:
+        return OrderResult(
+            False, message="order request carries a "
+                           "contradictory sizing extra "
+                           "— refused",
+            reason_code="order.invalid_request")
+    try:
         raw = {name: getattr(request, name, default)
                for name, default in (
                    ("symbol", None), ("direction", None),
@@ -3529,6 +3734,7 @@ class AccountState:
         # margin above equity is impossible money
         # (free = equity - margin, margin >= 0) and reads
         # corrupt-zero, never a licence to oversize.
+        _raw_equity, _raw_free = self.equity, self.free_margin
         for name in ("balance", "equity", "free_margin"):
             v = _num(getattr(self, name))
             # Magnitude envelope (exec9a): 1e308 money from a
@@ -3539,6 +3745,29 @@ class AccountState:
         if self.free_margin > self.equity + max(
                 0.01, abs(self.equity) * 1e-9):
             self.free_margin = 0.0
+        # Exact dress hair (sizing14b): a Fraction/Decimal
+        # free margin a hair past equity + tolerance
+        # float-rounded onto the tolerance and kept the
+        # minted cent.  Judged exact when either side is
+        # exact dress; plain floats keep the float rule.
+        from decimal import Decimal as _Dec
+        from fractions import Fraction as _Frac
+        if type(_raw_equity) in (_Dec, _Frac) \
+                or type(_raw_free) in (_Dec, _Frac):
+            def _exact_money(v):
+                if type(v) is _Frac:
+                    return v
+                if type(v) is _Dec:
+                    return _Frac(v) if v.is_finite() else None
+                f = _num(v)
+                return _Frac(_Dec(str(f))) \
+                    if f is not None else None
+            _eq, _free = _exact_money(_raw_equity), \
+                _exact_money(_raw_free)
+            if _eq is not None and _free is not None \
+                    and _free > _eq + max(
+                        _Frac(1, 100), abs(_eq) / 10 ** 9):
+                self.free_margin = 0.0
         currency = _stored_str(self.currency)
         if currency is not None and len(currency) == 3 \
                 and currency.isascii() and currency.isalpha():

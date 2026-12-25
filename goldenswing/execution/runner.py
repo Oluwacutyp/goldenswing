@@ -1945,9 +1945,43 @@ def _dispatch_ok(result) -> bool:
         ticket_i = int(ticket.group(1))
     except ValueError:
         return False
-    return 0.001 <= lots <= 100.0 \
-        and 1e-4 <= price <= 1e7 \
-        and 0 < ticket_i < 2 ** 63
+    if not (0.001 <= lots <= 100.0
+            and 1e-4 <= price <= 1e7
+            and 0 < ticket_i < 2 ** 63):
+        return False
+    # Second/dressed lot fact (sizing14c): a second lots
+    # claim, an exponent/comma lot number the plain regex
+    # misread (``1e2 lots`` counted as 2 lots), or a
+    # sizing assignment contradicting the placed lots is
+    # taken-unknown dressing, never a clean count.
+    if re.search(
+            r"(?i)[0-9](?:[eE][+-]?[0-9]+|,[0-9])"
+            r"\s*lots?\b", text):
+        return False
+    for match in re.finditer(
+            r"(?<![\d.\-])(\d+(?:\.\d+)?)\s*lots?\b", text):
+        try:
+            if float(match.group(1)) != lots:
+                return False
+        except ValueError:
+            return False
+    for match in re.finditer(
+            r"(?i)[\"']?(lot_size|position_size|"
+            r"fixed_lots?|lots?|volume|qty|quantity)"
+            r"[\"']?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", text):
+        if float(match.group(2)) != lots:
+            return False
+    for match in re.finditer(
+            r"(?i)risk_pct\s*[:=]\s*"
+            r"([0-9]+(?:\.[0-9]+)?)", text):
+        if float(match.group(1)) > 0.10:
+            return False
+    for match in re.finditer(
+            r"(?i)risk_percent(?:age)?\s*[:=]\s*"
+            r"([0-9]+(?:\.[0-9]+)?)", text):
+        if float(match.group(1)) > 10:
+            return False
+    return True
 
 
 _log = logging.getLogger(__name__)
@@ -2037,6 +2071,117 @@ def _load_scorer(bundle_path, states):
     if scorer is not None:
         return scorer, why
     return ForecasterScorer.try_load(bundle_path, states)
+
+
+def _sizing_extra14(key, value, fixed_lots, risk_pct):
+    """(is_sizing_extra, contradictory) for a config extra
+    (sizing14c): lot_size/qty/equity/meta/note sizing twins
+    retained armed beside fixed_lots/risk_pct.  Container/
+    generator/JSON/assignment dress judges alike; a
+    coherent restatement is stripped without disarming."""
+    kinds = {}
+    for kind, names in (
+            ("lot", ("lots", "lot", "lot_size",
+                     "position_size", "qty", "quantity",
+                     "vol", "fixed_lot", "volume")),
+            ("riskpct", ("risk_percent",
+                         "risk_percentage")),
+            ("account", ("equity", "account_equity",
+                         "balance", "balance_usd",
+                         "equity_usd", "free_margin"))):
+        for name in names:
+            kinds[_fold_field(name)] = kind
+    fixed = _finite_float(fixed_lots)
+    risk = _finite_float(risk_pct)
+    budget = [2048]
+
+    def _judge(kind, item):
+        if item is None:
+            return False
+        num = _finite_float(item)
+        if kind == "account":
+            return True
+        if num is None:
+            return True
+        if kind == "lot":
+            return num <= 0 or num > 100 or (
+                fixed is not None and num != fixed) or (
+                fixed is None and num != 0.01)
+        return num < 0 or num > 10 or (
+            risk is not None and num != risk * 100)
+
+    def _walk(item, depth=0):
+        if budget[0] <= 0 or depth > 8:
+            return budget[0] <= 0
+        budget[0] -= 1
+        if isinstance(item, dict):
+            for k, v in list(dict.items(item))[:1000]:
+                kind = kinds.get(_fold_field(k)) \
+                    if isinstance(k, (str, bytes)) else None
+                if kind is not None and _judge(kind, v):
+                    return True
+                if _walk(v, depth + 1):
+                    return True
+            return False
+        if isinstance(item, str):
+            text = str.__str__(item)[:4096]
+            for match in re.finditer(
+                    r"(?i)[\"']?(lot_size|position_size|"
+                    r"fixed_lots?|lots?|volume|qty|"
+                    r"quantity|risk_percent(?:age)?|"
+                    r"equity|balance)[\"']?\s*[:=]\s*"
+                    r"([0-9]+(?:\.[0-9]+)?)", text):
+                kind = kinds.get(
+                    _fold_field(match.group(1)), "lot")
+                # fixed_lots assignment is the exact field
+                # in note dress: judge against fixed lots.
+                if match.group(1).casefold() in (
+                        "fixed_lots", "fixed_lot"):
+                    kind = "lot"
+                if _judge(kind, float(match.group(2))):
+                    return True
+            return False
+        rows = _stored_rows14(item)
+        if rows is None and hasattr(item, "__next__"):
+            rows = []
+            try:
+                for row in item:
+                    rows.append(row)
+                    if len(rows) > 1000:
+                        break
+            except Exception:  # noqa: BLE001 - unreadable
+                return True
+            if not rows:
+                return True
+        if rows is not None:
+            return any(_walk(row, depth + 1)
+                       for row in rows[:1000])
+        return False
+
+    kind = kinds.get(_fold_field(key)) \
+        if isinstance(key, (str, bytes)) else None
+    if kind is not None:
+        return True, _judge(kind, value) or _walk(value)
+    # Generic extra (meta/note/...): only a sizing claim
+    # inside it makes it a sizing extra.
+    if isinstance(value, (dict, list, tuple, set,
+                          frozenset, deque, Counter, str)) \
+            or hasattr(value, "__next__"):
+        # Detect presence separately from contradiction:
+        # a coherent nested claim strips, never disarms.
+        try:
+            text = repr(value)[:4096] \
+                if not hasattr(value, "__next__") else ""
+        except Exception:  # noqa: BLE001 - unreadable extra
+            text = "lots"
+        present = bool(re.search(
+            r"(?i)lot_size|position_size|fixed_lots?|"
+            r"\blots?\b|\bqty\b|quantity|risk_percent|"
+            r"\bequity\b|\bbalance\b", text)) \
+            or hasattr(value, "__next__")
+        if present:
+            return True, _walk(value)
+    return False, False
 
 
 # ----------------------------------------------------------------- config
@@ -2136,6 +2281,20 @@ class RunnerConfig:
             if _key.startswith("_pin13_"):
                 continue
             if _key not in self.__dataclass_fields__:
+                # Sizing twin extra (sizing14c): strip it;
+                # a contradictory lot/risk/account claim
+                # disarms like a halt twin, never stays
+                # armed beside fixed_lots/risk_pct.
+                _is_size, _size_bad = _sizing_extra14(
+                    _key, self.__dict__[_key],
+                    _entry.get("fixed_lots"),
+                    _entry.get("risk_pct"))
+                if _is_size:
+                    if _size_bad:
+                        _twin_halt = True
+                    del self.__dict__[_key]
+                    _entry.pop(_key, None)
+                    continue
                 _dis, _pause, _rcap, _pcap = _twin_dissent13(
                     _key, self.__dict__[_key])
                 if _dis or _rcap is not None:

@@ -564,6 +564,20 @@ def _fin(x):
     return v if math.isfinite(v) and abs(v) < 1e15 else None
 
 
+def _lot_volume(x):
+    """Lot label volume (sizing14c): cap 1000 lots (the
+    funnel record range); a Fraction/longdouble hair past
+    the cap rounding onto it in float64 is absent, never
+    a drawn 1000-lot label."""
+    v = _fin(x)
+    if v is None or not 0 < v <= 1000:
+        return None
+    if type(x).__module__ in ("fractions", "numpy") \
+            and not 0 < x <= 1000:
+        return None
+    return v
+
+
 _EPOCH_CAP = 4102444800.0  # 2100-01-01 UTC; beyond is corrupt
 
 
@@ -1425,10 +1439,8 @@ class LifecycleStudy:
         object.__setattr__(
             self, "ticket",
             _exact_int(self.ticket, 1, 10 ** 15 - 1))
-        v = _fin(self.volume)
         object.__setattr__(
-            self, "volume",
-            v if v is not None and 0 < v < 1e9 else None)
+            self, "volume", _lot_volume(self.volume))
         for name in ("fill_price", "initial_broker_stop",
                      "exit_price"):
             object.__setattr__(self, name,
@@ -1511,11 +1523,11 @@ class LifecycleStudy:
             if not isinstance(leg, PartialExit):
                 continue
             ts, price = _epoch(leg.ts), _price(leg.price)
-            vol, reason = _fin(leg.volume), \
+            vol, reason = _lot_volume(leg.volume), \
                 _safe_text(leg.reason, 128)
             if price is not None and ts is not None \
                     and _in_life(ts, partial=True) \
-                    and vol is not None and 0 < vol < 1e9:
+                    and vol is not None:
                 legs.append(PartialExit(
                     ts=ts, price=price, volume=vol,
                     reason=reason))
@@ -1915,10 +1927,10 @@ def lifecycle_from_events(*, direction: int, entry_ref: float,
             legs.append(p)
         elif isinstance(p, dict):
             price = _price(dict.get(p, "price"))
-            vol = _fin(dict.get(p, "volume"))
+            vol = _lot_volume(dict.get(p, "volume"))
             ts = _epoch(dict.get(p, "ts"))
             if price is not None and vol is not None \
-                    and 0 < vol < 1e9 and ts is not None:
+                    and ts is not None:
                 legs.append(PartialExit(
                     ts=ts, price=price, volume=vol,
                     reason=_text(dict.get(p, "reason"))[:128]))
@@ -2152,9 +2164,8 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt,
     partial_legs = []
     for leg in _plain_seq(getattr(lc, "partials", ()), 1000):
         price, vol = _price(getattr(leg, "price", None)), \
-            _fin(getattr(leg, "volume", None))
-        if price is not None and vol is not None \
-                and 0 < vol < 1e9:
+            _lot_volume(getattr(leg, "volume", None))
+        if price is not None and vol is not None:
             partial_legs.append((price, vol))
 
     def fmt(v, _fmt=fmt):

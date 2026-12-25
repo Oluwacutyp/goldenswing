@@ -322,6 +322,14 @@ def _fold_label_uncached(p: str):
         _kept.append(ch)
     p = "".join(_kept)
     p = p.strip().casefold()
+    # Dotted/spaced single-letter dress (sizing14c):
+    # ``l.o.t.s`` / ``l o t s`` / ``r.i.s.k._.p.c.t`` are
+    # the sizing keys they spell — token stemming alone
+    # folded them onto a skeleton no twin check matched,
+    # so the inflated twin rode beside the exact lots.
+    p = re.sub(
+        r"\b(?:[a-z0-9][\s._\-]+){2,}[a-z0-9]\b",
+        lambda m: re.sub(r"[\s._\-]+", "", m.group(0)), p)
     p = re.sub(r"[\s_\-/+]+", ".", p)
     p = re.sub(r"\.+", ".", p).strip(".!?;:,")
     # Stem before leet: "avoidables" -> "avoidable" (leet
@@ -679,8 +687,10 @@ def _redact_secrets_plain(text):
         r"backup|access|authenticator|pin|one[-_ ]time)"
         r"\s+code\b\s*[:=]?\s*\S+", "code=<redacted>", text)
     text = re.sub(
-        r"(?i)\b(?:auth\s+token|x-api-key|private\s+key|"
-        r"ssh\s+key|access\s+key|secret\s+key|bot\s+token)"
+        r"(?i)\b(?:auth[\s_-]+token|x-api-key|"
+        r"private[\s_-]+key|ssh[\s_-]+key|"
+        r"access[\s_-]+key|secret[\s_-]+key|"
+        r"bot[\s_-]+token|pwd|totp)"
         r"\b\s*[:=]?\s*\S+", "secret=<redacted>", text)
     text = re.sub(r"\b(?:\d{4}[ -]){3}\d{4}\b",
                   "<redacted>", text)
@@ -811,6 +821,183 @@ def _twin_keys(snap):
 _TWIN_FOLDS = frozenset(
     _fold_key(k) for k in _VERDICT_KEYS | set(_SIZING_RANGES))
 
+#: Synonym sizing claims (sizing14c): lot_size / qty /
+#: risk_percent / account_equity beside the exact lots /
+#: risk_pct / equity fields are a second sizing read no
+#: range check judged — the inflated synonym displayed
+#: downstream while the exact 0.01 lot ordered.  Synonyms
+#: are never recorded as fact; a synonym contradicting
+#: the exact claim (or absurd on its own) dissents.
+_SIZING_CLAIM_KINDS = {}
+for _kind14, _names14 in (
+        ("lot", ("lots", "volume", "lot", "lot_size",
+                 "position_size", "qty", "quantity", "vol",
+                 "fixed_lots", "fixed_lot")),
+        ("riskpct", ("risk_pct",)),
+        ("riskpercent", ("risk_percent",
+                         "risk_percentage")),
+        ("account", ("account_equity", "equity_usd",
+                     "balance_usd", "margin_used",
+                     "used_margin", "risk_money_usd"))):
+    for _name14 in _names14:
+        _SIZING_CLAIM_KINDS[_fold_key(_name14)] = _kind14
+del _kind14, _names14, _name14
+_SIZING_SYNONYM_FOLDS = frozenset(
+    _fold_key(k) for k in (
+        "lot_size", "position_size", "qty", "quantity",
+        "vol", "fixed_lots", "fixed_lot", "risk_percent",
+        "risk_percentage", "account_equity", "equity_usd",
+        "balance_usd", "margin_used", "used_margin",
+        "risk_money_usd"))
+_SIZING_ASSIGN_RE = re.compile(
+    r"(?i)[\"']?(lot_size|position_size|fixed_lots?|"
+    r"lots?|volume|qty|quantity|vol|risk_pct|"
+    r"risk_percent(?:age)?)[\"']?\s*[:=]\s*"
+    r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+_SIZING_PHRASE_RE = re.compile(
+    r"(?i)(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*lots?\b"
+    r"|\brisk\s*(?:[:=]\s*)?([0-9]+(?:\.[0-9]+)?)\s*%")
+
+
+def _claim_num(value):
+    """Exact claim number as Fraction, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return Fraction(int.__int__(value))
+    if isinstance(value, float):
+        f = float.__float__(value)
+        return Fraction(f) if math.isfinite(f) else None
+    if isinstance(value, Fraction):
+        return Fraction(
+            Fraction.as_integer_ratio(value)[0],
+            Fraction.as_integer_ratio(value)[1])
+    if type(value).__name__ == "Decimal":
+        try:
+            if not value.is_finite():
+                return None
+            return Fraction(value)
+        except Exception:  # noqa: BLE001 - junk claim
+            return None
+    return None
+
+
+def _sizing_claim_dissent(dec) -> bool:
+    """A sizing claim contradicting the exact lots/risk
+    (sizing14c): synonym keys, nested/container/generator
+    rows and single-JSON/assignment notes beside a fill.
+    Coherent claims (the honest 0.01 lot restated) stand."""
+    if not isinstance(dec, dict):
+        return False
+    snap = _snap(dec)
+    exact_lots = _claim_num(snap.get("lots"))
+    if exact_lots is None:
+        exact_lots = _claim_num(snap.get("volume"))
+    exact_risk = _claim_num(snap.get("risk_pct"))
+    budget = [4096]
+
+    def _judge(kind, value, top_exact=False):
+        num = _claim_num(value)
+        if num is None:
+            # A sizing claim in junk dress (string/bool)
+            # beside a fill is not a coherent restatement.
+            return not top_exact and value is not None
+        if kind == "lot":
+            if num <= 0 or num > 1000:
+                return True
+            return exact_lots is not None and abs(
+                num - exact_lots) > exact_lots / 10 ** 9
+        if kind == "riskpct":
+            if num < 0 or num > 1:
+                return True
+            return exact_risk is not None and abs(
+                num - exact_risk) > Fraction(1, 10 ** 12)
+        if kind == "riskpercent":
+            if num < 0 or num > 100:
+                return True
+            return exact_risk is not None and abs(
+                num - exact_risk * 100) \
+                > Fraction(1, 10 ** 10)
+        return abs(num) > 10 ** 12
+
+    def _judge_text(text):
+        # Trigger gate (sizing14c perf): most record prose
+        # carries no sizing vocabulary at all.
+        low = text.casefold()
+        if not any(word in low for word in (
+                "lot", "qty", "quantity", "volume",
+                "risk", "vol")):
+            return False
+        for match in _SIZING_ASSIGN_RE.finditer(text):
+            name = match.group(1).casefold()
+            kind = _SIZING_CLAIM_KINDS.get(
+                _fold_key(name), "lot")
+            if _judge(kind, float(match.group(2))):
+                return True
+        for match in _SIZING_PHRASE_RE.finditer(text):
+            if match.group(1) is not None:
+                if _judge("lot", float(match.group(1))):
+                    return True
+            elif _judge("riskpercent",
+                        float(match.group(2))):
+                return True
+        return False
+
+    def _walk(value, depth, top=False):
+        if budget[0] <= 0 or depth > 8:
+            return budget[0] <= 0
+        budget[0] -= 1
+        if isinstance(value, dict):
+            for key, item in _snap(value).items():
+                kind = _SIZING_CLAIM_KINDS.get(
+                    _fold_key(key))
+                if kind is not None and _judge(
+                        kind, item,
+                        top_exact=top and key in (
+                            "lots", "volume", "risk_pct")):
+                    return True
+                if _walk(item, depth + 1):
+                    return True
+            return False
+        if isinstance(value, str):
+            return _judge_text(str.__str__(value)[:4096])
+        rows = _stored_rows14(value)
+        if rows is None and hasattr(value, "__next__"):
+            rows = _rows(value)
+            if not rows:
+                # Exhausted/empty generator beside a fill
+                # (sizing14c): its sizing claim was consumed
+                # by an earlier scan or never existed —
+                # unreadable, never coherent by default.
+                return True
+        if rows is not None:
+            return any(_walk(row, depth + 1)
+                       for row in rows[:1000])
+        if hasattr(value, "__dict__") and not isinstance(
+                value, (int, float, bool, bytes)):
+            stored = getattr(value, "__dict__", None)
+            if isinstance(stored, dict) and stored:
+                return _walk(stored, depth + 1)
+            # Descriptor-only sizing twin: read twice, a
+            # flip between reads is dissent (TOCTOU).
+            for klass in type(value).__mro__:
+                for name in vars(klass):
+                    kind = _SIZING_CLAIM_KINDS.get(
+                        _fold_key(name))
+                    if kind is None:
+                        continue
+                    try:
+                        first = getattr(value, name)
+                        second = getattr(value, name)
+                    except Exception:  # noqa: BLE001
+                        return True
+                    if first != second or _judge(
+                            kind, first):
+                        return True
+        return False
+
+    return _walk(snap, 0, top=True)
+
 
 def _sanitize_sizing(value, depth=0):
     """Deep-copy with sizing fields validated and secrets
@@ -823,6 +1010,10 @@ def _sanitize_sizing(value, depth=0):
                 lo, hi = _SIZING_RANGES[key]
                 out[key] = num if num is not None \
                     and lo <= num <= hi else None
+            elif _fold_key(key) in _SIZING_SYNONYM_FOLDS:
+                # Synonym sizing read (sizing14c): never
+                # recorded as fact beside the exact field.
+                out[key] = None
             elif isinstance(out[key], (dict, list)):
                 out[key] = _sanitize_sizing(
                     _snap(value).get(key), depth + 1)
@@ -1612,7 +1803,8 @@ def terminal_decision(decision: dict | None) -> dict | None:
     if not isinstance(decision, dict):
         return None
     _orig14 = {k: dict.get(decision, k)
-               for k in ("result", "order_result")}
+               for k in ("result", "order_result", "lots",
+                         "volume", "risk_pct")}
     dec = _snap(decision)
     out = {k: _sanitize_sizing(v) for k, v in dec.items()}
     for key in list(out):
@@ -1621,6 +1813,8 @@ def terminal_decision(decision: dict | None) -> dict | None:
             lo, hi = _SIZING_RANGES[key]
             out[key] = num if num is not None \
                 and lo <= num <= hi else None
+        elif _fold_key(key) in _SIZING_SYNONYM_FOLDS:
+            out[key] = None
     twins = _twin_keys(dec)
     if twins:
         # Ambiguous verdict/sizing identity (size9c): neither
@@ -1654,8 +1848,9 @@ def terminal_decision(decision: dict | None) -> dict | None:
     elif _is_refusal_label(dec.get("result")):
         out["result"] = "refused"
     elif _plain(dec.get("order_result")) \
-            in ORDERED_RESULTS \
-            and _refusal_beside_fill(dec):
+            in ORDERED_RESULTS and (
+                _refusal_beside_fill(dec)
+                or _sizing_claim_dissent(dec)):
         # Dissent beside a fill (census11b): the terminal
         # record must not keep a clean accepted/filled pair
         # over a nested/synonym refusal — neither label
@@ -2510,7 +2705,8 @@ def decision_bucket(decision: dict | None) -> str:
     _orig14 = {k: dict.get(decision, k)
                for k in ("result", "order_result",
                          "reason_code",
-                         "execution_eligible")} \
+                         "execution_eligible", "lots",
+                         "volume", "risk_pct")} \
         if isinstance(decision, dict) else {}
     dec = _snap(decision)
     if _twin_keys(dec):
@@ -2556,7 +2752,8 @@ def decision_bucket(decision: dict | None) -> str:
                 or (raw_code not in (None, "")
                     and _CODE_TO_CATEGORY.get(code)
                     != CATEGORY_ACCEPTED) \
-                or _refusal_beside_fill(dec):
+                or _refusal_beside_fill(dec) \
+                or _sizing_claim_dissent(dec):
             return "unresolved"
         if any(dict.get(decision, k) is not v
                and dict.get(decision, k) != v

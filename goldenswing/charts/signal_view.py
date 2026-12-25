@@ -1858,9 +1858,15 @@ def _snapshot_partials(lifecycle):
     for leg in _lc_events(lifecycle, "partials"):
         ts = _epoch_or_none(getattr(leg, "ts", None))
         price = _price(getattr(leg, "price", None))
-        vol = _num(getattr(leg, "volume", None))
+        _raw_vol = getattr(leg, "volume", None)
+        vol = _num(_raw_vol)
+        # Lot cap (sizing14c): 1000, exact hair included.
+        if type(_raw_vol).__module__ in (
+                "fractions", "numpy") and not (
+                0 < _raw_vol <= 1000):
+            vol = None
         if ts is not None and price is not None \
-                and vol is not None and 0 < vol < 1e9:
+                and vol is not None and 0 < vol <= 1000:
             legs.append({"ts": ts, "price": price,
                          "volume": vol})
     # Duplicate partials (web11b): an identical leg counted

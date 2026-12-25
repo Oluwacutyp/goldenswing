@@ -135,12 +135,48 @@ _FOLD_CONFUSABLES = {
     "\u0456": "i", "\u03bf": "o", "\u03b1": "a"}
 
 
+def _fold_enclosed(text: str) -> str:
+    """Enclosed-alphanumeric fold (size14a): negative-
+    circled and dingbat letters/digits carry no NFKD
+    decomposition, so a respelled password/mode/twin key
+    read as the plain word to a human and as nothing to
+    every fold here.  Mirrors sizing._fold_letter_dress."""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 0x1F130 <= code <= 0x1F149:
+            out.append(chr(ord("a") + code - 0x1F130))
+        elif 0x1F170 <= code <= 0x1F189:
+            out.append(chr(ord("a") + code - 0x1F170))
+        elif 0x1F150 <= code <= 0x1F169:
+            out.append(chr(ord("a") + code - 0x1F150))
+        elif 0x1F1E6 <= code <= 0x1F1FF:
+            out.append(chr(ord("a") + code - 0x1F1E6))
+        elif 0x2776 <= code <= 0x277F:
+            out.append(str(code - 0x2776 + 1))
+        elif 0x2780 <= code <= 0x2789:
+            out.append(str(code - 0x2780 + 1))
+        elif 0x278A <= code <= 0x2793:
+            out.append(str(code - 0x278A + 1))
+        elif 0x24EB <= code <= 0x24F4:
+            out.append(str(code - 0x24EB + 11))
+        elif 0x24F5 <= code <= 0x24FE:
+            out.append(str(code - 0x24F5 + 1))
+        elif code == 0x24FF:
+            out.append("0")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _fold_text(text: str) -> str:
     """Zero-width/homoglyph fold (size13a): pass\u200bword=
-    and p\u0430ssword= leaked whole past the secret regex."""
+    and p\u0430ssword= leaked whole past the secret regex.
+    Enclosed dress folds too (size14a)."""
     return "".join(
         _FOLD_CONFUSABLES.get(ch, ch)
-        for ch in unicodedata.normalize("NFKD", text)
+        for ch in _fold_enclosed(
+            unicodedata.normalize("NFKD", text))
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
 
 
@@ -154,6 +190,55 @@ def _decoded_texts(text: str) -> list:
         for cand in frontier:
             decs = [unquote(cand), html.unescape(cand),
                     codecs.decode(cand, "rot_13")]
+            # UTF-7 shifted segments (size14a).
+            if "+" in cand and cand.isascii() and re.search(
+                    r"\+[A-Za-z0-9+/]{2,}-", cand):
+                try:
+                    dec = cand.encode("ascii").decode("utf-7")
+                except (UnicodeDecodeError, ValueError):
+                    dec = ""
+                if dec and dec != cand and dec.isprintable():
+                    decs.append(dec)
+            # Punycode labels / raw bodies (size14a), and
+            # base85/ascii85 whole or embedded tokens: an
+            # encoded secret/claim inside a sentence is the
+            # same claim, judged substituted back in.
+            for blob in [t.strip("\"'`([{<)]}>,;:")
+                         for t in cand.split()][:24]:
+                if len(blob) < 4:
+                    continue
+                puny = None
+                if blob.lower().startswith("xn--"):
+                    try:
+                        puny = blob.encode(
+                            "ascii").decode("idna")
+                    except (UnicodeDecodeError, ValueError):
+                        puny = None
+                elif "-" in blob and not blob.endswith("-"):
+                    try:
+                        raw = blob.encode(
+                            "ascii").decode("punycode")
+                    except (UnicodeDecodeError, ValueError):
+                        raw = ""
+                    if raw and not raw.isascii():
+                        puny = raw
+                if puny and puny != blob:
+                    decs.append(puny)
+                    decs.append(cand.replace(blob, puny))
+                if len(blob) % 5 != 1:
+                    for decoder in (base64.b85decode,
+                                    base64.a85decode):
+                        try:
+                            dec = decoder(
+                                blob.encode()).decode()
+                        except (ValueError,
+                                UnicodeDecodeError):
+                            continue
+                        if dec.isprintable() and re.fullmatch(
+                                r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*",
+                                dec):
+                            decs.append(dec)
+                            decs.append(cand.replace(blob, dec))
             token = cand.strip()
             if re.fullmatch(r"[0-9a-fA-F]{8,}", token) \
                     and len(token) % 2 == 0:
@@ -211,8 +296,14 @@ def _money_text(v: float) -> str:
     $15.004 as $15.00 beside the halt flag."""
     if v == 0:
         return "$0.00"
-    if abs(v) < 10000 and abs(v * 100 - round(v * 100)) > 1e-9:
-        return "$" + f"{v:.6f}".rstrip("0").rstrip(".")
+    if abs(v) < 10000 and abs(v * 100 - round(v * 100)) > 1e-12:
+        # Hair past a cent (size14a): $15.000000000001
+        # rendered $15.00 beside its own exceeds flag, and
+        # describe then judged the warning's rounded claim
+        # against the exact min risk and rendered n/a.
+        if abs(v) >= 0.0001:
+            return "$" + repr(v)
+        return "$" + f"{v:.15f}".rstrip("0").rstrip(".")
     return f"${v:.2f}"
 
 
@@ -226,7 +317,7 @@ def _pct_text(frac: float) -> str:
     for bound in (10.0, 15.0, 50.0, 100.0):
         if pct != bound and (pct - bound) * (round(pct) - bound) <= 0 \
                 and abs(pct - bound) < 0.5:
-            return f"{pct:.3f}".rstrip("0").rstrip(".") + "%"
+            return f"{pct:.13f}".rstrip("0").rstrip(".") + "%"
     if pct != 0 and abs(pct) < 0.5:
         return f"{pct:.3f}".rstrip("0").rstrip(".") + "%"
     return f"{pct:.0f}%"
@@ -367,13 +458,14 @@ def _canon_mode(mode) -> str | None:
     # read unknown-mode skip instead of reaching the guard;
     # a decoding that lands on a known mode is the mode.
     for cand in _decoded_texts(text):
-        probe = unicodedata.normalize(
-            "NFKC", _decode_mode(cand))
+        probe = _fold_text(unicodedata.normalize(
+            "NFKC", _decode_mode(cand)))
         squashed = re.sub(r"[^A-Za-z]", "", probe).upper()
         if squashed in _SQUASHED_MODES or squashed == "PERCENT":
             text = cand
             break
-    text = unicodedata.normalize("NFKC", _decode_mode(text))
+    text = _fold_text(unicodedata.normalize(
+        "NFKC", _decode_mode(text)))
     kept = []
     for ch in text:
         if unicodedata.category(ch) in ("Cf", "Mn", "Me"):
@@ -515,7 +607,10 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
                 # (size7a): a lying float subclass journaled its
                 # claimed target risk from the skip record.
                 "target_risk": _target if _target is not None else 0.0,
-                "mode": mode or "",
+                # Unknown mode never echoes caller text
+                # (size14a): mode="password=..." journaled
+                # the secret shape in the skip record.
+                "mode": mode if mode in _KNOWN_MODES else "",
                 "guards": {"max_trades": 1, "no_layering": True,
                            "no_scaling_in": True,
                            "margin_shield": True},
@@ -530,6 +625,21 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     open_trades = int.__int__(open_trades)
     free_margin, margin_required = _free, _req
     min_risk = min_lot_risk(sl_distance)
+    # Hair-boundary float dress (size14a): a min risk a
+    # Fraction hair past the 15% allowance floated to
+    # exactly 15.00, so the honest flagged decision then
+    # rendered n/a in describe (flag vs float incoherent).
+    # Nudge the emitted float one ulp toward the exact
+    # side only when a boundary comparison would flip.
+    for _thr in (_target_x,
+                 Fraction(15, 100) * _equity_x,
+                 Fraction(10, 100) * _equity_x):
+        _float_x = Fraction(Decimal(repr(min_risk)))
+        if (_min_risk_x > _thr) != (_float_x > _thr):
+            min_risk = math.nextafter(
+                min_risk,
+                math.inf if _min_risk_x > _thr else -math.inf)
+            break
     pct = (min_risk / equity) if equity > 0 else float("inf")
     target_pct = (target_risk / equity) if equity > 0 else 0.0
     warnings = []
@@ -638,7 +748,7 @@ _DESCRIBE_NEGATIVE = re.compile(
     r"reject\w+|real account|live account|"
     r"not (?:a )?demo|"
     r"(?:decision|verdict|status|outcome|state)\s*"
-    r"(?:is|=|:)\s*(?:skip|declin\w+|reject\w+|disabled|"
+    r"(?:is|=|:)?\s*(?:skip|declin\w+|reject\w+|disabled|"
     r"closed))\b|^\s*(?:skip|declined|rejected|disabled)"
     r"\s*$")
 _DESCRIBE_POSITIVE = re.compile(
@@ -646,7 +756,7 @@ _DESCRIBE_POSITIVE = re.compile(
     r"trade placed|position opened|fill confirmed|"
     r"order accepted|order filled|"
     r"(?:decision|verdict|status|outcome|state)\s*"
-    r"(?:is|=|:)\s*(?:accept\w*|ok|filled|executed))\b")
+    r"(?:is|=|:)?\s*(?:accept\w*|ok|filled|executed))\b")
 _DESCRIBE_NUMERIC = (
     ("lots", r"lots?"),
     ("min_risk", r"(?:min(?:imum)? risk|min lot risk)"),
@@ -730,7 +840,8 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
         folded = "".join(
             _MODE_CONFUSABLES.get(
                 ch, _FOLD_CONFUSABLES.get(ch, ch))
-            for ch in unicodedata.normalize("NFKD", text))
+            for ch in _fold_text(
+                unicodedata.normalize("NFKD", text)))
         out = []
         for i, ch in enumerate(folded.casefold()):
             if ch in _leet and (
@@ -890,13 +1001,16 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
         "five": 5, "ten": 10, "fifteen": 15, "twenty": 20,
         "fifty": 50, "hundred": 100}
 
-    def _phrase_dissent(text):
+    def _phrase_dissent(text, secret=True):
         # JSON/quoted/encoded/word-number dress (size13a),
         # every duplicate-key claim judged.
         num = (r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
                r"(?:e[+-]?[0-9]+)?|"
                + "|".join(_word_numbers) + r")\b")
         for cand in _decoded_texts(text[:2000]):
+            if secret and _SECRET_RE.search(
+                    _fold_text(cand)):
+                return True
             flat = re.sub(
                 r"[\"\'`]", " ",
                 re.sub(r"[_\-]+", " ",
@@ -932,6 +1046,28 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     _stack: set = set()
     _done: set = set()
 
+    def _container_lies(raw, base):
+        # Iteration/access protocol disagreeing with stored
+        # content (size14a), mirroring sizing: stored
+        # agreement with __iter__/items() yielding dissent
+        # rendered accept beside the second claim.
+        if type(raw) is base:
+            return False
+        import collections
+        if type(raw) in (collections.OrderedDict,
+                         collections.defaultdict,
+                         collections.Counter):
+            return False
+        for cls in type(raw).__mro__:
+            if cls is base or cls is object:
+                break
+            if any(name in vars(cls) for name in (
+                    "__iter__", "__len__",
+                    "__contains__", "__reversed__", "keys",
+                    "items", "values")):
+                return True
+        return False
+
     def _walk_items(pairs, depth, top):
         for _k, _raw in pairs:
             _budget[0] -= 1
@@ -950,6 +1086,16 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             if top and _k in _known and _k not in (
                     "log", "warnings"):
                 continue
+            if _k.casefold() not in _DESCRIBE_HONEST \
+                    and re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9_]{7,127}",
+                        _k) and any(
+                    marker in _k.casefold() for marker in (
+                        "sk_live_", "sk_test_", "ghp_",
+                        "github_pat_", "xoxb_", "akia",
+                        "api_token", "apikey", "password",
+                        "secret", "credential")):
+                return False
             _canons = _key_variants(_k)
             if _canons & _secret_canons or (
                     any(c.endswith(s) for c in _canons
@@ -974,18 +1120,42 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
                 continue
             if callable(_raw):
                 continue
-            if not _walk_value(_raw, depth + 1):
+            if not _walk_value(
+                    _raw, depth + 1,
+                    secret=_k not in ("log", "warnings")):
                 return False
         return True
 
-    def _walk_value(raw, depth):
+    def _walk_value(raw, depth, secret=True):
         if depth > 5:
             return False
+        # Subclass instance attrs (size14a): an AttrList
+        # carrying decision="skip" in __dict__ hid the
+        # second claim from the stored-content walk.
+        if type(raw) not in (str, bytes, bytearray, bool,
+                             int, float, Decimal, Fraction,
+                             list, tuple, set, frozenset,
+                             dict, date, time, timedelta) \
+                and raw is not None:
+            _attrs = _describe_stored(raw) \
+                if not isinstance(raw, dict) else {}
+            _stored = getattr(raw, "__dict__", None)
+            if isinstance(_stored, dict) and dict.__len__(
+                    _stored):
+                _attrs = {
+                    str.__str__(k): dict.__getitem__(_stored, k)
+                    for k in dict.keys(_stored)
+                    if isinstance(k, str)
+                    and len(str.__str__(k)) <= 128}
+            if _attrs and not _walk_items(
+                    list(_attrs.items()), depth + 1, False):
+                return False
         if isinstance(raw, str):
-            return not _phrase_dissent(str.__str__(raw))
+            return not _phrase_dissent(
+                str.__str__(raw), secret=secret)
         if isinstance(raw, bytes):
             return not _phrase_dissent(
-                raw.decode("utf-8", "ignore"))
+                raw.decode("utf-8", "ignore"), secret=secret)
         if raw is None or isinstance(
                 raw, (bool, int, float, Decimal, Fraction)):
             return True
@@ -995,18 +1165,24 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             return True
         if isinstance(raw, tuple) and isinstance(
                 getattr(type(raw), "_fields", None), tuple):
-            if len(raw) > 512:
+            if tuple.__len__(raw) > 512 or _container_lies(
+                    raw, tuple):
                 return False
             return _walk_container(raw, depth, lambda: list(
                 zip(type(raw)._fields, tuple.__iter__(raw))))
         if isinstance(raw, dict):
-            if dict.__len__(raw) > 512:
+            if dict.__len__(raw) > 512 or _container_lies(
+                    raw, dict):
                 return False
             return _walk_container(raw, depth, lambda: [
                 (k, dict.__getitem__(raw, k))
                 for k in dict.keys(raw)])
         if isinstance(raw, (list, tuple, set, frozenset)):
-            if len(raw) > 512:
+            _base = (list if isinstance(raw, list) else
+                     tuple if isinstance(raw, tuple) else
+                     set if isinstance(raw, set) else frozenset)
+            if _base.__len__(raw) > 512 or _container_lies(
+                    raw, _base):
                 return False
             _els = (list.__iter__(raw)
                     if isinstance(raw, list) else
@@ -1043,9 +1219,19 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             _done.add(_ident)
         return _ok
 
-    if not _walk_items(
-            [(k, dict.__getitem__(decision, k))
-             for k in dict.keys(decision)], 0, True):
+    if _container_lies(decision, dict):
+        return "Risk: min lot n/a"
+    _top_pairs = [(k, dict.__getitem__(decision, k))
+                  for k in dict.keys(decision)]
+    _decision_attrs = getattr(decision, "__dict__", None)
+    if isinstance(_decision_attrs, dict):
+        _top_pairs += [
+            (str.__str__(k),
+             dict.__getitem__(_decision_attrs, k))
+            for k in dict.keys(_decision_attrs)
+            if isinstance(k, str)
+            and len(str.__str__(k)) <= 128]
+    if not _walk_items(_top_pairs, 0, True):
         return "Risk: min lot n/a"
     verdict = _get("decision")
     verdict = str.__str__(verdict) if isinstance(verdict, str) \

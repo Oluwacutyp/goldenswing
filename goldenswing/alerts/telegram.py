@@ -1167,7 +1167,7 @@ _STRONG_SENSITIVE = frozenset({
 #: ``footprint`` carrying ``otp``).
 _STRONG_EXACT = frozenset({
     "bank", "banks", "banking", "otp", "seed", "auth",
-    "owner", "2fa",
+    "owner", "2fa", "pwd",
     # tg10b exact-only: ``roi``/``maxdd`` are account
     # performance, but their substrings eat honest words.
     "roi", "maxdd",
@@ -1191,6 +1191,7 @@ _MIRROR_BLOCKED_PHRASES = frozenset({
     ("verification", "code"), ("session", "cookie"),
     ("api", "key"), ("recovery", "phrase"),
     ("seed", "phrase"), ("private", "key"),
+    ("access", "key"), ("ssh", "key"),
     # tg9b: phrases whose words alone stay descriptive.
     ("floating", "profit"), ("floating", "loss"),
     ("net", "worth"), ("status", "report"),
@@ -1712,6 +1713,39 @@ def _dissent_blocked(text) -> bool:
                     folded)
     if _ZERO_QTY_RE.search(folded):
         return True     # volume 0.00 / lots=0 beside a claim
+    # Inflated second sizing read (sizing14c): a lots=5 /
+    # qty=5 assignment beside the headline 0.01 lots, two
+    # distinct headline lot values, an absurd lot claim, or
+    # risk_pct past the runner cap mirrors an inflated /
+    # secret sizing the exact claim never made.  Coherent
+    # restatements and producer risk-money text stand.
+    _headline_lots = {
+        float(m.group(1)) for m in re.finditer(
+            r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*lots?\b",
+            folded)}
+    if len(_headline_lots) > 1 or any(
+            v <= 0 or v > 100 for v in _headline_lots):
+        return True
+    for _m in re.finditer(
+            r"(?<![a-z0-9_])[\"']?(?:lot_size|"
+            r"position_size|fixed_lots?|lots?|volume|qty|"
+            r"quantity)[\"']?\s*[:=]\s*"
+            r"([0-9]+(?:\.[0-9]+)?)", folded):
+        _v = float(_m.group(1))
+        if _v <= 0 or _v > 100 or (
+                _headline_lots
+                and _v not in _headline_lots):
+            return True
+    for _m in re.finditer(
+            r"risk_pct\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)",
+            folded):
+        if float(_m.group(1)) > 0.10:
+            return True
+    for _m in re.finditer(
+            r"risk_percent(?:age)?\s*[:=]\s*"
+            r"([0-9]+(?:\.[0-9]+)?)", folded):
+        if float(_m.group(1)) > 10:
+            return True
     for cores, values, _strong in _field_pairs(folded):
         if cores & _OUTCOME_FIELDS \
                 and values & _OUTCOME_DISSENT:

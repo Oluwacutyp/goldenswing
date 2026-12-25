@@ -589,6 +589,57 @@ def _count_dressed(v):
     return int(dressed)
 
 
+def _operator_container(v) -> bool:
+    """Container/generator dress whose consumption runs
+    operator code (sizing14b)."""
+    return type(v) in (list, tuple, set, frozenset, dict) \
+        or getattr(type(v), "__next__", None) is not None
+
+
+def _preconsume_money(v):
+    """Consume container/generator money dress BEFORE any
+    guard verdict or save (sizing14b TOCTOU): a generator
+    count/equity creating the kill switch or rewriting the
+    state file halted mid-check rode the pre-flip snapshot
+    to allowed, and the check's save overwrote the external
+    halt.  The replacement is the exact Decimal dress (or
+    None) — dress still never allows, anchors or clears."""
+    if _operator_container(v):
+        unwrapped = _unwrap_container(v)
+        if type(unwrapped) in (str, bytes):
+            return unwrapped
+        return _dressed_decimal(unwrapped)
+    return v
+
+
+def _any_operator_container(values) -> bool:
+    return any(_operator_container(v) for v in values
+               if v is not None)
+
+
+def _preconsume_count(v):
+    """Count twin of _preconsume_money: the consumed count
+    (or None) replaces the container/generator."""
+    if _operator_container(v):
+        return _count_dressed(v)
+    return v
+
+
+def _dressed_dd_breach(value: Decimal, anchor: float,
+                       limit: float) -> bool:
+    """Exact dressed drawdown verdict (sizing14b): a
+    Fraction/Decimal equity a hair ABOVE the 15% line
+    float-rounded onto it and latched a breach that never
+    happened; a hair below must still latch, exactly-on
+    latches.  Judged in Decimal, never through float."""
+    if not limit:
+        return False
+    with localcontext() as ctx:
+        ctx.prec = 80
+        start = Decimal(str(anchor))
+        return (start - value) / start >= Decimal(str(limit))
+
+
 def _config_num(v, default: float) -> float | None:
     """Config number, exact dress honoured only tighter
     (risk8a): Decimal / Fraction / numpy config silently
@@ -872,6 +923,12 @@ _ROT13 = str.maketrans(
 _ATBASH = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
     "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+# Full base85 alphabet (sizing14b): it runs past 'u' (117)
+# through { | } ~, so the ascii85 range check skipped every
+# base85 blob containing those chars.
+_B85_ALPHABET = frozenset(
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "abcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
 
 
 _SECRET_PATTERNS = (
@@ -1045,8 +1102,12 @@ def _clean_display(text, cap: int = 2000,
                 "iban", "cvv", "cvc", "verification",
                 "security", "card", "account", "sort",
                 "one-time", "one time", "code")) \
-                and all(len(_tok) < 30
+                and all(len(_tok) < 12
                         for _tok in text.split()):
+            # 12, not 30 (sizing14b): a 24-char base64 /
+            # 22-char base85 "api_key=..." token carries no
+            # trigger substring and rode the fast path
+            # verbatim into refusals.
             return text
     # Bounded scan (risk10a): a forged 10MB spec name /
     # exception / halt reason was cleaned whole to render a
@@ -1102,7 +1163,7 @@ def _clean_display(text, cap: int = 2000,
     # carries a secret shape redacts whole; honest long
     # tokens decode to gibberish and survive.
     def _token_clean(token):
-        if len(token) < 12 or len(token) > 256:
+        if len(token) < 8 or len(token) > 256:
             return token
         variants = [token.translate(_rot13),
                     token.translate(_atbash), token[::-1]]
@@ -1125,9 +1186,61 @@ def _clean_display(text, cap: int = 2000,
                     bytes.fromhex(compact).decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 pass
+        # Base32 / base85 / ascii85 / UTF-7 / punycode secret
+        # dress (sizing14b): the same opaque-blob leak in
+        # every other standard encoding.
+        upper = compact.upper()
+        if len(upper) >= 8 and all(
+                c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567="
+                for c in upper):
+            try:
+                variants.append(base64.b32decode(
+                    upper + "=" * (-len(upper) % 8)
+                ).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if 8 <= len(compact) <= 256 and all(
+                c in _B85_ALPHABET for c in compact):
+            try:
+                variants.append(
+                    base64.b85decode(compact).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if 8 <= len(compact) <= 256 and all(
+                33 <= ord(c) <= 117 for c in compact):
+            try:
+                variants.append(
+                    base64.a85decode(compact).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if "+" in compact and compact.isascii():
+            try:
+                variants.append(
+                    compact.encode("ascii").decode("utf-7"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if compact.lower().startswith("xn--"):
+            for _raw in (compact, compact[4:]):
+                try:
+                    variants.append(
+                        _raw.encode("ascii").decode(
+                            "idna" if _raw is compact
+                            else "punycode"))
+                except (ValueError, UnicodeDecodeError):
+                    pass
         for variant in variants:
-            if variant != token \
-                    and _scrub(variant) != variant:
+            if variant == token:
+                continue
+            # Folded too (sizing14b): UTF-7/punycode decodes
+            # land on accented keys ("api_kéy=...") no ASCII
+            # pattern matches until the fold.
+            folded = unicodedata.normalize("NFKD", variant)
+            folded = "".join(
+                c for c in folded
+                if unicodedata.category(c)
+                not in ("Mn", "Me")).translate(_homo)
+            if _scrub(variant) != variant \
+                    or _scrub(folded) != folded:
                 return "<redacted>"
         return token
 
@@ -1162,9 +1275,12 @@ def _norm_vocab(v, _homo=dict(_HOMOGLYPHS)) -> str:  # noqa: B006 - captured cop
         return ""
     # Squared / regional-indicator letters (risk11a) have
     # no NFKC fold; map their codepoint ranges to a-z.
+    # Negative-circled and parenthesized letters likewise
+    # (sizing14b: "🅗🅐🅛🅣🅔🅓" folded to "" and loaded open).
     folded = []
     for c in v:
-        for base in (0x1F130, 0x1F170, 0x1F1E6):
+        for base in (0x249C, 0x1F110, 0x1F130, 0x1F150,
+                     0x1F170, 0x1F1E6):
             if base <= ord(c) < base + 26:
                 c = chr(ord("a") + ord(c) - base)
                 break
@@ -1185,7 +1301,10 @@ def _norm_vocab(v, _homo=dict(_HOMOGLYPHS)) -> str:  # noqa: B006 - captured cop
     return "".join(c for c in out if c.isalnum())
 
 
-_DECODED_KEY_RE = re.compile(r"[A-Za-z0-9 _.\-/%#&;\\]+")
+# \w, not ASCII-only (sizing14b): punycode/UTF-7 decodes
+# land on accented spellings ("hàlted") the ASCII class
+# rejected before the confusable fold could judge them.
+_DECODED_KEY_RE = re.compile(r"[\w _.\-/%#&;\\]+")
 
 
 def _decoded_key_text(raw: bytes,
@@ -1250,6 +1369,32 @@ def _key_text_variants(
                 lambda m: chr(int(m.group(1), 16)), text)
             if qp != text:
                 candidates.append(qp)
+            # UTF-7 / punycode dress (sizing14b):
+            # "+AGgAYQBsAHQAZQBk-" / "xn--hlted-rqa" beside
+            # halted=false loaded open, and honest UTF-7
+            # false/true claims read unknown and halted.
+            if "+" in text and text.isascii():
+                try:
+                    decoded = text.encode("ascii").decode(
+                        "utf-7")
+                except (ValueError, UnicodeDecodeError):
+                    decoded = None
+                if decoded and decoded != text \
+                        and _decoded_key_text(
+                            decoded.encode("utf-8")):
+                    candidates.append(decoded)
+            if text.isascii() and "-" in text:
+                _puny = text[4:] if text.lower().startswith(
+                    "xn--") else text
+                try:
+                    decoded = _puny.encode("ascii").decode(
+                        "punycode")
+                except (ValueError, UnicodeDecodeError):
+                    decoded = None
+                if decoded and decoded != text \
+                        and _decoded_key_text(
+                            decoded.encode("utf-8")):
+                    candidates.append(decoded)
             compact = "".join(text.split()).replace(".", "")
             if compact[:2] in ("0x", "0X"):
                 compact = compact[2:]
@@ -1293,8 +1438,12 @@ def _key_text_variants(
                     decoded = None
                 if decoded:
                     candidates.append(decoded)
+            # Base85 alphabet runs past 'u' (sizing14b): the
+            # shared 33..117 range skipped every base85 key
+            # containing { | } ~ (consecutive_losses among
+            # them).  Ascii85 keeps its own 33..117 range.
             if 4 <= len(compact) <= 64 and all(
-                    33 <= ord(c) <= 117 for c in compact):
+                    c in _B85_ALPHABET for c in compact):
                 try:
                     decoded = _decoded_key_text(
                         base64.b85decode(compact))
@@ -1302,6 +1451,8 @@ def _key_text_variants(
                     decoded = None
                 if decoded:
                     candidates.append(decoded)
+            if 4 <= len(compact) <= 64 and all(
+                    33 <= ord(c) <= 117 for c in compact):
                 # Ascii85 dress (risk13a), composed by the
                 # same bounded BFS.
                 try:
@@ -2881,11 +3032,11 @@ class RiskGuards:
                         state["halt_reason"] = (
                             "halt causes unreadable at load — "
                             "fail closed")
-        _last_raw = _dressed_money(raw.get("last_equity"))
+        _last_raw = _dressed_decimal(raw.get("last_equity"))
         if not state["halted"] and anchor_plain is not None \
                 and anchor_plain > 0 and _last_raw is not None \
-                and _last_raw > 0 and _dd_decimal(
-                    anchor_plain, _last_raw) >= Decimal("0.15"):
+                and _last_raw > 0 and _dressed_dd_breach(
+                    _last_raw, anchor_plain, 0.15):
             # Exact-field contradiction (risk12a): a
             # last_equity at/past the 15% daily drawdown
             # beside halted=false (plain or dressed) is a
@@ -3350,6 +3501,10 @@ class RiskGuards:
         the all-time peak balance — the peak is DISPLAY information
         only since the owner's 2026-11-09 correction; no guard
         decision reads it.  Called on every check and outcome."""
+        _flip = _operator_container(balance)
+        balance = _preconsume_money(balance)
+        if _flip:
+            self._reload_external()
         self._roll_periods()
         if not _finite_num(balance):
             return  # degenerate read is absent, never a crash
@@ -3391,6 +3546,23 @@ class RiskGuards:
         and exposure-cap legs still do.  (Rebuild 2026-11-28: the
         structural one-position rule is gone; max_positions=3 here
         is the cap that replaces it.)"""
+        # Consume container/generator inputs first, then
+        # adopt whatever their operator code flipped
+        # externally (kill switch, state file) before any
+        # verdict or save (sizing14b TOCTOU).
+        _flip = _any_operator_container(
+            (balance, open_risk_money, new_risk_money, equity,
+             open_count, unstopped_positions))
+        balance = _preconsume_money(balance)
+        open_risk_money = _preconsume_money(open_risk_money)
+        new_risk_money = _preconsume_money(new_risk_money)
+        equity = _preconsume_money(equity) \
+            if equity is not None else None
+        open_count = _preconsume_count(open_count)
+        unstopped_positions = _preconsume_count(
+            unstopped_positions)
+        if _flip:
+            self._reload_external()
         if self.kill_switch_active():
             return GuardDecision(
                 False, "kill switch active "
@@ -3419,17 +3591,26 @@ class RiskGuards:
             # breach fact it plainly states still latches.
             anchor = _plain_num(
                 self._state.get("day_start_balance"))
-            for candidate in (_dressed_money(balance),
-                              _dressed_money(equity)):
+            for candidate in (_dressed_decimal(balance),
+                              _dressed_decimal(equity)):
+                # Exact verdict (sizing14b): float() rounded
+                # a hair-above-the-line dressed equity onto
+                # the line and latched a phantom breach.
                 if candidate is not None and candidate > 0 \
                         and anchor is not None and anchor > 0 \
-                        and not _over_multiple(
-                            candidate, anchor, 20):
-                    reason = self._drawdown_reason(candidate)
-                    if reason:
-                        self._latch([reason], ["drawdown"])
-                        self._save()
-                        break
+                        and candidate <= 20 * Decimal(
+                            str(anchor)) \
+                        and _dressed_dd_breach(
+                            candidate, anchor,
+                            self._cfg().max_drawdown_pct):
+                    reason = self._drawdown_reason(
+                        _dressed_money(candidate)) or (
+                        "daily drawdown hit (dressed read "
+                        f"past {self._cfg().max_drawdown_pct:.0%} "
+                        f"from day start {anchor:.2f})")
+                    self._latch([reason], ["drawdown"])
+                    self._save()
+                    break
             return GuardDecision(
                 False, "non-finite account/risk read — new risk refused")
         balance, open_risk_money, new_risk_money = (
@@ -3760,6 +3941,14 @@ class RiskGuards:
         no balance read exists.  Returns True iff THIS call
         cleared the latch, so callers journal the clear once —
         never re-journal a stale halt_cleared_note per restart."""
+        # Generator/container dress consumed before any
+        # roll/save; external flips adopted (sizing14b).
+        _flip = _any_operator_container((equity, balance))
+        equity = _preconsume_money(equity)
+        balance = _preconsume_money(balance) \
+            if balance is not None else None
+        if _flip:
+            self._reload_external()
         self._roll_periods()
         equity_plain = _plain_num(equity)
         equity_val = _dressed_money(equity)
@@ -3793,8 +3982,19 @@ class RiskGuards:
                     and _over_multiple(
                         equity_val, corroboration, 20)):
                 self._observe(equity_val, record_equity=False)
-                reason = self._drawdown_reason(equity_val)
-                if reason:
+                # Exact dressed verdict (sizing14b): a hair
+                # above the line is no breach, however float
+                # rounds it onto the line.
+                _exact = _dressed_decimal(equity)
+                if _exact is not None and _dressed_dd_breach(
+                        _exact, anchor,
+                        self._cfg().max_drawdown_pct):
+                    reason = self._drawdown_reason(
+                        equity_val) or (
+                        "daily drawdown hit (dressed read "
+                        "past "
+                        f"{self._cfg().max_drawdown_pct:.0%} "
+                        f"from day start {anchor:.2f})")
                     self._latch([reason], ["drawdown"])
                 self._save()
             return False
@@ -3882,6 +4082,15 @@ class RiskGuards:
         banked amount.  ``pnl_money=None`` is UNKNOWN money (the
         spec was unreadable): day/week are NOT moved by a fake
         zero — the unknown counters record the leg instead."""
+        _flip = _any_operator_container(
+            (pnl_money, balance, equity))
+        pnl_money = _preconsume_money(pnl_money) \
+            if pnl_money is not None else None
+        balance = _preconsume_money(balance)
+        equity = _preconsume_money(equity) \
+            if equity is not None else None
+        if _flip:
+            self._reload_external()
         self.note_balance(balance)
         if pnl_money is not None and not _finite_num(pnl_money):
             pnl_money = None  # degenerate money is UNKNOWN money
@@ -3895,10 +4104,15 @@ class RiskGuards:
         # simulated balance) may latch a realised breach but must
         # never clear a live latch — the fabricated recovery
         # intel3 closed in check_new_trade was still open here.
-        current, equity_known = self._outcome_current(balance,
-                                                      equity)
+        current, equity_known, exact_breach = \
+            self._outcome_current(balance, equity)
         self._observe(current, record_equity=equity_known)
         reason = self._drawdown_reason(current)
+        if exact_breach is False:
+            reason = ""
+        elif exact_breach and not reason:
+            reason = "daily drawdown hit (dressed read past " \
+                f"{self._cfg().max_drawdown_pct:.0%})"
         if reason:
             self._latch([reason], ["drawdown"])
         elif equity_known:
@@ -3918,20 +4132,34 @@ class RiskGuards:
         equity_val = _dressed_money(equity)
         equity_plain = _plain_num(equity)
         balance_val = _dressed_money(balance)
+        anchor = _plain_num(
+            self._state.get("day_start_balance"))
+
+        def _exact(source):
+            # Exact dressed verdict (sizing14b), None for a
+            # plain source whose float-decimal reason rules.
+            if _plain_num(source) is not None \
+                    or anchor is None or anchor <= 0:
+                return None
+            dec = _dressed_decimal(source)
+            if dec is None or dec <= 0:
+                return None
+            return _dressed_dd_breach(
+                dec, anchor, self._cfg().max_drawdown_pct)
+
         if equity_val is not None and equity_val > 0:
             corroboration = balance_val \
                 if balance_val is not None \
-                and balance_val > 0 else _plain_num(
-                    self._state.get("day_start_balance"))
+                and balance_val > 0 else anchor
             if not (corroboration is not None
                     and corroboration > 0
                     and _over_multiple(
                         equity_val, corroboration, 20)):
                 return equity_val, (
                     equity_plain is not None
-                    and not _is_dressed(balance))
+                    and not _is_dressed(balance)), _exact(equity)
         return (balance_val if balance_val is not None
-                else balance), False
+                else balance), False, _exact(balance)
 
     @_reentry_guard(lambda: None)
     @_locked
@@ -3951,6 +4179,15 @@ class RiskGuards:
         was ALREADY counted when it banked (record_partial at
         partial time): the trade counts and the streak stays
         put, but the same unknown leg is never counted twice."""
+        _flip = _any_operator_container(
+            (pnl_money, balance, equity))
+        pnl_money = _preconsume_money(pnl_money) \
+            if pnl_money is not None else None
+        balance = _preconsume_money(balance)
+        equity = _preconsume_money(equity) \
+            if equity is not None else None
+        if _flip:
+            self._reload_external()
         self.note_balance(balance)
         st = self._state
         # Dressed loss (risk10a): Decimal/Fraction/string P&L
@@ -4048,9 +4285,14 @@ class RiskGuards:
         # allowance) is unchanged — and unlike the drawdown halt it
         # is NOT cleared by the day roll, which is why the latched
         # causes are recorded alongside the reason.
-        current, equity_known = self._outcome_current(balance,
-                                                      equity)
+        current, equity_known, exact_breach = \
+            self._outcome_current(balance, equity)
         reason = self._drawdown_reason(current)
+        if exact_breach is False:
+            reason = ""
+        elif exact_breach and not reason:
+            reason = "daily drawdown hit (dressed read past " \
+                f"{self._cfg().max_drawdown_pct:.0%})"
         if reason:
             reasons.append(reason)
             causes.append("drawdown")

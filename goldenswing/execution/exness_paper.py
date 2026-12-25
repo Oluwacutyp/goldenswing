@@ -264,8 +264,38 @@ class ExnessPaperExecutor(PaperExecutor):
     def leverage(self) -> float:
         return self._leverage
 
-    def margin_for(self, entry: float, volume_lots: float) -> float:
+    def _book_snapshot(self):
+        """Stored book facts a margin verdict rests on
+        (sizing14b TOCTOU): a tracked/pending descriptor
+        flipping leverage, balance, half-spread or the
+        book itself mid-check combined the favourable leg
+        of each snapshot.  Compared after the reads."""
+        def _stored(v):
+            if isinstance(v, float):
+                f = float.__float__(v)
+                return ("float", "nan" if math.isnan(f) else f)
+            if isinstance(v, int) and not isinstance(v, bool):
+                return ("int", int.__int__(v))
+            return ("other", type(v).__name__)
+        pending = self._pending_orders             if isinstance(getattr(self, "_pending_orders", None),
+                          list) else None
+        tracked = self._tracked             if isinstance(getattr(self, "_tracked", None),
+                          dict) else None
+        return (
+            _stored(getattr(self, "_balance", None)),
+            _stored(getattr(self, "_half_spread", None)),
+            _stored(getattr(self, "_leverage", None)),
+            tuple(id(e) for e in list.__iter__(pending))
+            if pending is not None else None,
+            tuple(sorted(
+                (repr(k), id(v))
+                for k, v in dict.items(tracked)))
+            if tracked is not None else None)
+
+    def margin_for(self, entry: float, volume_lots: float,
+                   _leverage=None) -> float:
         """Margin for ``volume_lots`` at ``entry`` under this leverage."""
+        lev = self._leverage if _leverage is None else _leverage
         # Exact volume envelope (size13c): a Decimal hair
         # past 100 lots rounded into the cap in float.
         if type(volume_lots) is Decimal:
@@ -275,20 +305,20 @@ class ExnessPaperExecutor(PaperExecutor):
                 return 1e18
             return margin_required(
                 entry, lot_oz=volume_lots * 100,
-                leverage=self._leverage)
+                leverage=lev)
         if type(volume_lots) is Fraction:
             if volume_lots < Fraction(1, 100000000) \
                     or volume_lots > 100:
                 return 1e18
             return margin_required(
                 entry, lot_oz=volume_lots * 100,
-                leverage=self._leverage)
+                leverage=lev)
         vol = _pos_fin(volume_lots)
         if vol is None or vol < 1e-8 or vol > 100.0:
             return 1e18  # junk/oversize lots are unmeasurable
         return margin_required(
             entry, lot_oz=vol * OZ_PER_LOT,
-            leverage=self._leverage)
+            leverage=lev)
 
     def account_state(self) -> AccountState:
         """Balance + equity + free margin (equity - used margin).
@@ -301,6 +331,8 @@ class ExnessPaperExecutor(PaperExecutor):
         # out of account_state and place_order instead of
         # refusing by name.  Unreadable book = poisoned free
         # margin (huge negative), never fabricated equity.
+        _snap = self._book_snapshot()
+        lev = self._leverage
         try:
             state = super().account_state()
             balance, equity, currency = (state.balance,
@@ -315,7 +347,7 @@ class ExnessPaperExecutor(PaperExecutor):
             return AccountState(balance=balance, equity=equity,
                                 free_margin=-1e15,
                                 currency=currency,
-                                leverage=self._leverage)
+                                leverage=lev)
         used = 0.0
         try:
             tracked = list(dict.values(self._tracked)) \
@@ -335,15 +367,21 @@ class ExnessPaperExecutor(PaperExecutor):
                 try:
                     used += self.margin_for(
                         getattr(pos, "entry_price", None),
-                        getattr(pos, "volume", None))
+                        getattr(pos, "volume", None),
+                        _leverage=lev)
                 except Exception:  # noqa: BLE001 — poisoned
                     used += 1e18
+        if self._book_snapshot() != _snap:
+            # Book flipped mid-read (sizing14b): the free
+            # margin just computed mixes snapshots — poison
+            # it, never report the favourable mixture.
+            used = 1e18
         return AccountState(
             balance=balance, equity=equity,
             free_margin=-1e15 if used >= 1e15
             else equity - used,
                             currency=currency,
-                            leverage=self._leverage)
+                            leverage=lev)
 
     # -------------------------------------------------------- Executor API
     def place_order(self, request: OrderRequest) -> OrderResult:
@@ -393,6 +431,8 @@ class ExnessPaperExecutor(PaperExecutor):
                     vals.append(_pv)
             return max(vals) if vals else None
         entry_ref = _scale(request)
+        _snap = self._book_snapshot()
+        _snap_lev = self._leverage
         if entry_ref is None:
             return OrderResult(
                 False, message="insufficient margin: entry "
@@ -435,7 +475,8 @@ class ExnessPaperExecutor(PaperExecutor):
                                    f"<= spread "
                                    f"{spread_total:.2f}",
                             reason_code="order.no_money")
-            margin = self.margin_for(entry_ref, _vol)
+            margin = self.margin_for(
+                entry_ref, _vol, _leverage=_snap_lev)
             try:
                 free = self.account_state().free_margin
                 pending = list(
@@ -451,7 +492,8 @@ class ExnessPaperExecutor(PaperExecutor):
                     _pref = _scale(_req)
                     _need = self.margin_for(
                         _pref if _pref is not None else entry_ref,
-                        getattr(_req, "volume", None))
+                        getattr(_req, "volume", None),
+                        _leverage=_snap_lev)
                     reserve_by_ticket[_t] = max(
                         _need, reserve_by_ticket.get(_t, 0.0))
                 reserves = list(reserve_by_ticket.values())
@@ -496,6 +538,14 @@ class ExnessPaperExecutor(PaperExecutor):
         refusal = _judge() or _judge()
         if refusal is not None:
             return refusal
+        if self._book_snapshot() != _snap:
+            # Book flipped under the verdict (sizing14b):
+            # leverage/balance/queue changed mid-check, so
+            # no single snapshot supports this order.
+            return OrderResult(
+                False, message="insufficient margin: book "
+                               "flipped mid-check — refused",
+                        reason_code="order.no_money")
         return super().place_order(request)
 
     # ------------------------------------------------------------ bar pump
@@ -612,7 +662,10 @@ class ExnessPaperExecutor(PaperExecutor):
                                          "ticket"})
                 continue
             _filled_tickets.add(ticket)
-            _need = self.margin_for(o, getattr(req, "volume", None))
+            _fill_snap = self._book_snapshot()
+            _need = self.margin_for(
+                o, getattr(req, "volume", None),
+                _leverage=self._leverage)
             _free = self.account_state().free_margin
             # Fill pays the half spread too (size6b): margin
             # $0 at unlimited leverage filled into negative
@@ -625,6 +678,7 @@ class ExnessPaperExecutor(PaperExecutor):
                 and _vol is not None else None
             if not math.isfinite(_need) or not math.isfinite(_free) \
                     or _spread is None or _free <= 0 \
+                    or self._book_snapshot() != _fill_snap \
                     or _headroom([_free, -_need, -_spread]) < 0:
                 events.append({"kind": "fill_refused",
                                "ticket": ticket, "price": o,

@@ -105,6 +105,8 @@ from datetime import time as _time_type
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from fractions import Fraction
 
+from ..finite import clamp_finite as _clamp_finite
+
 #: Friction reserve fraction kept from every stop-tightening refund.
 FRICTION_FRAC = Decimal("0.05")
 
@@ -340,7 +342,7 @@ _PHRASE_NEGATIVE = re.compile(
     r"declin\w+|reject\w+|real account|live account|"
     r"not (?:a )?demo|volume limit exceeded|"
     r"(?:decision|verdict|status|outcome|state)\s*"
-    r"(?:is|=|:)\s*(?:skip|declin\w+|reject\w+|disabled|"
+    r"(?:is|=|:)?\s*(?:skip|declin\w+|reject\w+|disabled|"
     r"closed))\b|^\s*(?:skip|declined|rejected|disabled)"
     r"\s*$")
 # Plain numeric claims: phrase -> candidate value fields.
@@ -375,7 +377,13 @@ _WORD_NUMBERS = {
 # riding the record, same as a secret-named key.  Honest
 # token_count / fencing_token / <redacted> dress survives.
 _SECRET_PHRASE = re.compile(
-    r"\b(password|passwd|pwd|passcode|api[ _-]?key|secret|"
+    r"\b(bearer\s+\S{8,}|sk[-_](?:live|test)[-_]"
+    r"[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
+    r"\.[A-Za-z0-9_-]{4,})\b"
+    r"|\b(password|passwd|pwd|passcode|api[ _-]?key|secret|"
     r"cookie|credentials?|private[ _-]?key|seed phrase|"
     r"recovery phrase|mnemonic|"
     r"(?<!fencing[ _])token(?![ _]count))\b\s*"
@@ -391,14 +399,71 @@ def _phrase_flat(text: str) -> str:
     folded = "".join(
         _ROW_CONFUSABLES.get(
             ch, _KEY_CONFUSABLES.get(ch, ch))
-        for ch in unicodedata.normalize("NFKD", text)
+        for ch in _fold_letter_dress(
+            unicodedata.normalize("NFKD", text))
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
     flat = re.sub(r"[_\-]+", " ", folded.lower())
     return re.sub(r"[\"\'`]", " ", flat)
 
 
+# __getitem__/get value fabrication is NOT here: stored-
+# value doctrine (size6a) counts the stored r_net under a
+# lying __getitem__; iteration/key protocols yielding
+# claims that are not stored at all are the lie (size14a).
+_LIE_PROTOCOLS = ("__iter__", "__len__",
+                  "__contains__", "__reversed__", "keys",
+                  "items", "values")
+
+
+def _container_lies(val, base) -> bool:
+    """Container subclass whose iteration/access protocol
+    disagrees with its stored content (size14a): stored
+    agreement with __iter__/items() yielding dissent sized
+    clean here while every iterating reader saw the second
+    claim.  Stdlib container types keep their protocols."""
+    if type(val) is base:
+        return False
+    import collections
+    if type(val) in (collections.OrderedDict,
+                     collections.defaultdict,
+                     collections.Counter):
+        return False
+    for cls in type(val).__mro__:
+        if cls is base or cls is object:
+            break
+        if any(name in vars(cls) for name in _LIE_PROTOCOLS):
+            return True
+    return False
+
+
+def _subclass_attrs(val):
+    """Stored instance attrs of a scalar/container subclass
+    (size14a): an AttrList/AttrFloat carrying result="loss"
+    in __dict__ hid the second claim from every stored-
+    content walk.  Plain types and empty attrs claim none."""
+    if type(val) in (str, bytes, bytearray, bool, int, float,
+                     Decimal, Fraction, list, tuple, set,
+                     frozenset, dict, date, _time_type,
+                     timedelta) or val is None:
+        return {}
+    stored = getattr(val, "__dict__", None)
+    if not isinstance(stored, dict) or not dict.__len__(stored):
+        return {}
+    items = {}
+    for k in dict.keys(stored):
+        if isinstance(k, str) and len(str.__str__(k)) <= 128:
+            items[str.__str__(k)] = dict.__getitem__(stored, k)
+    return items
+
+
 def _twin_scan(obj, values: dict, exact_names,
-               _pairwise_names=_PAIRWISE_TWINS) -> dict | None:
+               _pairwise_names=_PAIRWISE_TWINS,
+               _honest_names=_HONEST_EXTRA_NAMES,
+               _secret_names=_SECRET_EXTRA_NAMES,
+               _phrase_globals=(_PHRASE_NEGATIVE,
+                                _SECRET_PHRASE,
+                                _PHRASE_NUMERIC,
+                                _WORD_NUMBERS)) -> dict | None:
     """Dissenting stored twins beside ``values`` (size11a).
 
     Returns the pairwise-group values found, or None on any
@@ -425,10 +490,16 @@ def _twin_scan(obj, values: dict, exact_names,
         return None
     canon_map = _twin_canon_map(values.keys())
     pairwise: dict = {}
+    # Frozen at import (size14a): a spec getter flipping
+    # the honest/secret/phrase globals mid-snapshot
+    # re-judged its own dissent clean, same shape size12a
+    # froze the twin synonyms against.
     honest_canons = {_canon_row_key(n)
-                     for n in _HONEST_EXTRA_NAMES}
+                     for n in _honest_names}
     secret_canons = {_canon_row_key(n)
-                     for n in _SECRET_EXTRA_NAMES}
+                     for n in _secret_names}
+    (_phrase_negative, _secret_phrase, _phrase_numeric,
+     _word_numbers) = _phrase_globals
     session_canon = _canon_row_key("session")
 
     def judge(field_name, raw, is_exact):
@@ -480,7 +551,7 @@ def _twin_scan(obj, values: dict, exact_names,
             text = text[:2000]
         num = (r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
                r"(?:e[+-]?[0-9]+)?|"
-               + "|".join(_WORD_NUMBERS) + r")\b")
+               + "|".join(_word_numbers) + r")\b")
         flats = []
         for cand in _decoded_variants(text):
             flats.append(_phrase_flat(cand))
@@ -493,17 +564,17 @@ def _twin_scan(obj, values: dict, exact_names,
             if spaced != cand:
                 flats.append(_phrase_flat(spaced))
         for flat in flats:
-            if _PHRASE_NEGATIVE.search(flat) \
-                    or _SECRET_PHRASE.search(flat):
+            if _phrase_negative.search(flat) \
+                    or _secret_phrase.search(flat):
                 return True
-            for fields, pattern in _PHRASE_NUMERIC:
+            for fields, pattern in _phrase_numeric:
                 for match in re.finditer(
                         pattern + r"\s*(?:is|are|equals?|=|:|of|at)?"
                         r"\s*\$?\s*" + num, flat):
                     word = match.group(1)
                     try:
-                        claim = D(_WORD_NUMBERS[word]) \
-                            if word in _WORD_NUMBERS else D(word)
+                        claim = D(_word_numbers[word]) \
+                            if word in _word_numbers else D(word)
                     except ValueError:
                         return True
                     for field_name in fields:
@@ -523,8 +594,8 @@ def _twin_scan(obj, values: dict, exact_names,
                 for match in re.finditer(
                         num + r"\s*lots?\b", flat):
                     word = match.group(1)
-                    claim = D(_WORD_NUMBERS[word]) \
-                        if word in _WORD_NUMBERS else D(word)
+                    claim = D(_word_numbers[word]) \
+                        if word in _word_numbers else D(word)
                     if claim != values["lots"]:
                         return True
         return False
@@ -550,6 +621,8 @@ def _twin_scan(obj, values: dict, exact_names,
             key = str.__str__(key)
             if key.startswith("__") and key.endswith("__"):
                 continue
+            if _secret_identifier(key):
+                return False
             variants = _canon_variants(key)
             if variants & secret_canons or any(
                     v.endswith(suffix) for v in variants
@@ -583,6 +656,10 @@ def _twin_scan(obj, values: dict, exact_names,
     def walk_value(raw, depth):
         if depth > 5:
             return False
+        attrs = _subclass_attrs(raw)
+        if attrs and not walk_items(
+                list(attrs.items()), depth + 1, False):
+            return False
         if isinstance(raw, str):
             return not phrase_dissent(str.__str__(raw))
         if isinstance(raw, bytes):
@@ -601,7 +678,8 @@ def _twin_scan(obj, values: dict, exact_names,
             # object below and its stored dissent declines.
             return True
         if isinstance(raw, dict):
-            if dict.__len__(raw) > 512:
+            if dict.__len__(raw) > 512 or _container_lies(
+                    raw, dict):
                 return False
             return walk_container(
                 raw, depth,
@@ -611,14 +689,19 @@ def _twin_scan(obj, values: dict, exact_names,
                 getattr(type(raw), "_fields", None), tuple):
             # Namedtuple field names are twin names (size13a):
             # NT(volume_max=0.01) walked as a bare 0.01 value.
-            if len(raw) > 512:
+            if tuple.__len__(raw) > 512 or _container_lies(
+                    raw, tuple):
                 return False
             fields = type(raw)._fields
             return walk_container(
                 raw, depth,
                 lambda: list(zip(fields, tuple.__iter__(raw))))
         if isinstance(raw, (list, tuple, set, frozenset)):
-            if len(raw) > 512:
+            base = (list if isinstance(raw, list) else
+                    tuple if isinstance(raw, tuple) else
+                    set if isinstance(raw, set) else frozenset)
+            if base.__len__(raw) > 512 or _container_lies(
+                    raw, base):
                 return False
             elements = (list.__iter__(raw)
                         if isinstance(raw, list) else
@@ -1548,6 +1631,7 @@ _ROW_CONFUSABLES = {
     # capitals (tg11b table) and Lisu lookalikes read as
     # LOSS/WIN/RESULT to a human while canon'ing to
     # non-ASCII that matched nothing.
+    "\u03d7": "o", "\u03cf": "o",
     "\u13f4": "b", "\u13aa": "a", "\u13de": "l",
     "\u13c1": "n", "\u13df": "c", "\u13ac": "e",
     "\u13a0": "d", "\u13bb": "h", "\u13a5": "i",
@@ -1572,8 +1656,25 @@ def _fold_letter_dress(text: str) -> str:
             out.append(chr(ord("a") + code - 0x1F130))
         elif 0x1F170 <= code <= 0x1F189:    # negative squared
             out.append(chr(ord("a") + code - 0x1F170))
+        elif 0x1F150 <= code <= 0x1F169:    # negative circled
+            # (size14a): no NFKD decomposition at all, so a
+            # negative-circled respelling read as the plain
+            # letter to a human and as nothing to the canon.
+            out.append(chr(ord("a") + code - 0x1F150))
         elif 0x1F1E6 <= code <= 0x1F1FF:    # regional indicators
             out.append(chr(ord("a") + code - 0x1F1E6))
+        elif 0x2776 <= code <= 0x277F:      # dingbat circled
+            out.append(str(code - 0x2776 + 1))
+        elif 0x2780 <= code <= 0x2789:      # circled sans
+            out.append(str(code - 0x2780 + 1))
+        elif 0x278A <= code <= 0x2793:      # neg circled sans
+            out.append(str(code - 0x278A + 1))
+        elif 0x24EB <= code <= 0x24F4:      # neg circled 11-20
+            out.append(str(code - 0x24EB + 11))
+        elif 0x24F5 <= code <= 0x24FE:      # double circled
+            out.append(str(code - 0x24F5 + 1))
+        elif code == 0x24FF:                # neg circled zero
+            out.append("0")
         else:
             out.append(_ROW_CONFUSABLES.get(ch, ch))
     return "".join(out)
@@ -1664,6 +1765,24 @@ def _cacheable_key(text: str) -> bool:
         len(seg) > 12 for seg in text.split("_")))
 
 
+def _secret_identifier(text: str) -> bool:
+    """Credential-shaped identifier dress (size14a):
+    sk_live_.../ghp_.../AKIA.../api_token_... as a field
+    name or value is a credential riding the record, and
+    judging the row must not retain even its honest field
+    names in the canon cache (size11b invariant)."""
+    if text.casefold() in _HONEST_EXTRA_NAMES:
+        return False
+    if len(text) > 128 or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_]{7,127}", text):
+        return False
+    low = text.casefold()
+    return bool(
+        any(prefix in low for prefix in _SECRET_KEY_PREFIXES)
+        or re.fullmatch(r"(?:AKIA|ASIA)[A-Z0-9]{16}", text)
+        or any(word in low for word in _SECRET_KEY_WORDS))
+
+
 def _canon_variants(key) -> set:
     """Canon of a key/result plus its encoded respellings
     (size9a): percent-, HTML-entity-, unicode-escape-, base64-,
@@ -1712,6 +1831,41 @@ def _decode_once(text: str, *, rot13: bool) -> list:
         decoded.append(re.sub(
             r"=([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), text))
+    # UTF-7 shifted segments (size14a): +AGwAbwBzAHM- is
+    # "loss" transported, invisible to every other decode.
+    if "+" in text and text.isascii() and re.search(
+            r"\+[A-Za-z0-9+/]{2,}-", text):
+        try:
+            dec = text.encode("ascii").decode("utf-7")
+        except (UnicodeDecodeError, ValueError):
+            dec = ""
+        if dec and dec != text and dec.isprintable():
+            decoded.append(dec)
+    # Punycode labels (size14a): xn--lss-9yc is a homoglyph
+    # "loss"; the raw body lss-9yc is the same transport
+    # without the IDNA prefix.
+    for token in [t.strip("\"'`([{<)]}>,;:") for t in
+                  text.split()][:24]:
+        if len(token) < 4:
+            continue
+        cand = None
+        if token.lower().startswith("xn--"):
+            try:
+                cand = token.encode("ascii").decode("idna")
+            except (UnicodeDecodeError, ValueError):
+                cand = None
+        elif "-" in token and token[-1] != "-":
+            try:
+                raw = token.encode("ascii").decode("punycode")
+            except (UnicodeDecodeError, ValueError):
+                raw = ""
+            if raw and not raw.isascii() and _canon_row_key(
+                    raw).isalpha():
+                cand = raw
+        if cand and cand != token:
+            decoded.append(cand)
+            if cand != text:
+                decoded.append(text.replace(token, cand))
     stripped = re.sub(r"\s+", "", text.strip())
     hexed = re.sub(r"[:\- ]", "", stripped)
     if hexed[:2].lower() == "0x":
@@ -1766,6 +1920,51 @@ def _decode_once(text: str, *, rot13: bool) -> list:
                 dec = ""
             if dec and _plausible(dec):
                 decoded.append(dec)
+    # Base85/ascii85 (size14a): a$jy`bN is "r_net", Ci=B9 is
+    # "loss" — alphabets the base64/32 gates never tried.
+    # Token-wise too: an encoded claim embedded in a phrase
+    # ("desk note <b85>") is the same second claim, judged
+    # both alone and substituted back into the phrase.
+    def _85(token):
+        out = []
+        # Partial final group: b85("win") is 4 chars,
+        # b85 of 22 bytes is 28 — only len % 5 == 1 is
+        # impossible dress.
+        if len(token) < 4 or len(token) % 5 == 1:
+            return out
+        for decoder in (base64.b85decode,
+                        base64.a85decode):
+            try:
+                dec = decoder(token.encode()).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if dec.isprintable() and re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", dec):
+                out.append(dec)
+        return out
+
+    tokens = text.split()
+    blobs = [stripped] if len(tokens) <= 1 else tokens[:24]
+    for blob in blobs:
+        for dec in _85(blob):
+            decoded.append(dec)
+            if blob != text:
+                decoded.append(text.replace(blob, dec))
+        if blob == stripped:
+            continue
+        # Embedded base64/base32/hex token (size14a): the
+        # whole-text gates above never saw a claim riding
+        # inside a sentence.
+        if re.fullmatch(r"[A-Za-z0-9+/=_-]{8,}", blob):
+            try:
+                dec = base64.b64decode(
+                    blob + "=" * (-len(blob) % 4),
+                    altchars=b"-_").decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                dec = ""
+            if dec and dec.isprintable():
+                decoded.append(dec)
+                decoded.append(text.replace(blob, dec))
     return decoded
 
 
@@ -1970,6 +2169,8 @@ def _compound_parts(text: str) -> set:
     field name or verdict word (size11b): closed_win,
     in profit, hit_tp, tradeResult all carry their verdict
     as a part the whole-string canon never matched."""
+    text = _fold_letter_dress(
+        unicodedata.normalize("NFKD", text))
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
     parts = set()
     for raw in re.split(r"[^A-Za-z0-9]+", spaced):
@@ -2034,6 +2235,8 @@ _NEUTRAL_STOP_HEADS = frozenset(
 
 
 def _word_tokens(text: str) -> list:
+    text = _fold_letter_dress(
+        unicodedata.normalize("NFKD", text))
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
     return [_canon_row_key(raw.rstrip("0123456789"))
             for raw in re.split(r"[^A-Za-z0-9]+", spaced)
@@ -2748,6 +2951,8 @@ def _dict_claims(val):
     __getattribute__ override that can flip any claim, is
     unreadable evidence and raises — descriptors are
     never invoked."""
+    if _container_lies(val, dict):
+        raise TypeError("container protocol lie")
     items = list(dict.items(val))
     if type(val) is dict:
         return items
@@ -2773,6 +2978,54 @@ def _dict_claims(val):
     return items
 
 
+_SECRET_TEXT_CACHE: dict = {}
+
+
+def _secret_text(text: str) -> bool:
+    """Secret-shaped text in any dress (size14a): a Kelly
+    reason/note carrying password=..., its base85/UTF-7/
+    enclosed respelling, or a bearer/key shape is credential
+    evidence riding the row, never a clean trade.  Honest
+    token_count / fencing_token / <redacted> survives."""
+    hit = _SECRET_TEXT_CACHE.get(text)
+    if hit is not None:
+        return hit
+    probe = text[:4096]
+    out = any(_SECRET_PHRASE.search(_phrase_flat(cand))
+              for cand in _decoded_variants(probe))
+    if _cacheable_word(text):
+        if len(_SECRET_TEXT_CACHE) >= 8192:
+            _SECRET_TEXT_CACHE.clear()
+        _SECRET_TEXT_CACHE[text] = out
+    return out
+
+
+_SECRET_KEY_CACHE: dict = {}
+
+
+def _secret_key(text: str, secret_canons,
+                honest_canons) -> bool:
+    # Uncached canon variants (size14a): judging a secret-
+    # named row field must not retain the row's honest
+    # field names in the canon cache either; the verdict
+    # cache admits only non-secret-shaped keys.
+    hit = _SECRET_KEY_CACHE.get(text)
+    if hit is not None:
+        return hit
+    variants = _canon_variants_uncached(text)
+    out = not (variants & honest_canons) and bool(
+        variants & secret_canons or any(
+            v.endswith(suffix) for v in variants
+            for suffix in ("token", "password", "secret",
+                           "apikey", "cookie",
+                           "credential")))
+    if _cacheable_key(text):
+        if len(_SECRET_KEY_CACHE) >= 8192:
+            _SECRET_KEY_CACHE.clear()
+        _SECRET_KEY_CACHE[text] = out
+    return out
+
+
 def _judge_field(kind, field_name, val, state, depth, nested):
     """Judge one field_name value against r_net (size12b).
 
@@ -2788,8 +3041,19 @@ def _judge_field(kind, field_name, val, state, depth, nested):
         raise TypeError("nested evidence past bounds")
     if val is None:
         return
+    if isinstance(val, str) and _secret_text(str.__str__(val)):
+        raise TypeError("secret-shaped field text")
+    attrs = _subclass_attrs(val)
+    if attrs:
+        _judge_field("generic", field_name, attrs, state,
+                     depth + 1, True)
     value = state["value"]
     if isinstance(val, (list, tuple, set, frozenset)):
+        base = (list if isinstance(val, list) else
+                tuple if isinstance(val, tuple) else
+                set if isinstance(val, set) else frozenset)
+        if _container_lies(val, base):
+            raise TypeError("container protocol lie")
         if kind == "identity" and not nested:
             raise TypeError("identity wrapped")
         size = (list.__len__(val) if isinstance(val, list)
@@ -2833,6 +3097,10 @@ def _judge_field(kind, field_name, val, state, depth, nested):
                 if len(text) > 128 or text in seen:
                     raise TypeError("nested key unreadable")
                 seen.add(text)
+                if _secret_key(
+                        text, state.get("secret_canons", ()),
+                        state.get("honest_canons", ())):
+                    raise TypeError("secret-named field")
                 if _canon_row_key(text) in ("value", "val") \
                         and kind not in ("generic", "bare",
                                          "name"):
@@ -3118,6 +3386,54 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     usable = []
     skipped = 0
     broken = False
+    # Generator TOCTOU (size14a): the rows iterator runs
+    # caller code between rows — flipping the judging
+    # globals (_RESULT_LOSS, the caps, the decode/canon
+    # seams) mid-scan re-judged dissenting rows clean and
+    # minted the cap.  Caps snapshot into locals; the
+    # judging globals' identity is re-checked after every
+    # row is judged and at stream end (a flip-then-restore
+    # can only restore when the generator resumes, which
+    # is after the post-row check).  In-place cache
+    # poisoning remains a residual: caches are pure-function
+    # memo tables, and a caller writing them directly is
+    # monkeypatching, not transporting evidence.
+    _row_cap = _KELLY_ROW_CAP
+    _key_budget = _KELLY_KEY_BUDGET
+    _globals_snap = (
+        _RESULT_WIN, _RESULT_LOSS, _RESULT_FLAT,
+        _RESULT_INVALID, _AMBIGUOUS_WORDS, _NEGATORS,
+        _VERDICT_PARTS, _IDENTITY_KEYS, _LABEL_KEYS,
+        _TS_KEYS, _SECRET_PHRASE, _canon_variants,
+        _decoded_variants, _word_classes, _field_kind,
+        id(_WORD_CLASS_CACHE), id(_FIELD_KIND_CACHE),
+        id(_KEY_CLASS_CACHE))
+
+    def _globals_flipped() -> bool:
+        return _globals_snap != (
+            _RESULT_WIN, _RESULT_LOSS, _RESULT_FLAT,
+            _RESULT_INVALID, _AMBIGUOUS_WORDS, _NEGATORS,
+            _VERDICT_PARTS, _IDENTITY_KEYS, _LABEL_KEYS,
+            _TS_KEYS, _SECRET_PHRASE, _canon_variants,
+            _decoded_variants, _word_classes, _field_kind,
+            id(_WORD_CLASS_CACHE), id(_FIELD_KIND_CACHE),
+            id(_KEY_CLASS_CACHE))
+
+    # session_id excluded: shared session identity is an
+    # honest Kelly row field (size13b), unlike a spec extra.
+    def _clear_judging_caches():
+        _canon_variants_exact.cache_clear()
+        _FIELD_KIND_CACHE.clear()
+        _KEY_CLASS_CACHE.clear()
+        _WORD_CLASS_CACHE.clear()
+        _SECRET_KEY_CACHE.clear()
+        _SECRET_TEXT_CACHE.clear()
+
+    _secret_canons = frozenset(
+        _canon_row_key(n) for n in _SECRET_EXTRA_NAMES
+        if n != "session_id")
+    _honest_canons = frozenset(
+        _canon_row_key(n) for n in _HONEST_EXTRA_NAMES)
     # Snapshot a list/tuple population before reading any row
     # (size7a aliasing): a row value whose read appended forged
     # wins to the caller's list had them counted as journal
@@ -3126,7 +3442,7 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     if isinstance(rows, (list, tuple)):
         _len = list.__len__(rows) if isinstance(rows, list) \
             else tuple.__len__(rows)
-        if _len > _KELLY_ROW_CAP:
+        if _len > _row_cap:
             return {"fraction": float(cold_start), "n": 0,
                     "win_rate": None, "payoff": None,
                     "full_kelly": None, "source": "cold_start",
@@ -3163,8 +3479,9 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             skipped += 1
             broken = True
             break
+        _row_secret_dress = [False]
         _seen += 1
-        if _seen > _KELLY_ROW_CAP:
+        if _seen > _row_cap:
             # Unbounded/huge stream (size7a): an infinite
             # generator hung the order path forever.  A truncated
             # population cannot prove edge — cold start.  Counted
@@ -3198,7 +3515,7 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             if dict.__len__(r) > 512:
                 raise TypeError("row too many keys")
             _keys_scanned += dict.__len__(r)
-            if _keys_scanned > _KELLY_KEY_BUDGET:
+            if _keys_scanned > _key_budget:
                 # Wide-row scan budget (size11b): truncated
                 # evidence cannot prove edge — cold start,
                 # never mint from the scanned prefix.
@@ -3226,6 +3543,18 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
                     raise TypeError("row key too long")
                 if _text in _snap:
                     raise TypeError("duplicate stored-text key")
+                if _secret_identifier(_text) or (
+                        isinstance(_v, str)
+                        and _secret_identifier(str.__str__(_v))):
+                    # Earn-but-don't-retain (size11b/13b):
+                    # a credential-shaped tail field/value
+                    # still counts; caches clear after the
+                    # row so nothing from it is retained.
+                    _row_secret_dress[0] = True
+                if _text != "r_net" and _secret_key(
+                        _text, _secret_canons,
+                        _honest_canons):
+                    raise TypeError("secret-named row field")
                 _snap[_text] = _v
             raw_r = _snap["r_net"]
             value = _plain_float(raw_r)
@@ -3252,10 +3581,18 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
                         _identity_keys(_v))
             _state = {"value": value, "labels": [],
                       "identities": [], "top_id": _top_id,
-                      "nodes": 0, "path": set()}
+                      "nodes": 0, "path": set(),
+                      "secret_canons": _secret_canons,
+                      "honest_canons": _honest_canons}
             for _text, _v in _snap.items():
                 if _text == "r_net":
                     continue
+                if _secret_key(_text, _secret_canons,
+                               _honest_canons):
+                    raise TypeError("secret-named row field")
+                if isinstance(_v, str) and _secret_text(
+                        str.__str__(_v)):
+                    raise TypeError("secret-shaped row text")
                 if _text == "win":
                     # Exact win (size7a): strict bool agreeing
                     # with r_net's sign.
@@ -3354,6 +3691,8 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             _seen_identities |= _id_keys
             _population.update(_labels)
         except _StopScan:
+            if _row_secret_dress[0]:
+                _clear_judging_caches()
             break
         except Exception:  # noqa: BLE001 - unreadable row skipped
             # r_net=10**400: float() overflows — skipped like any
@@ -3361,8 +3700,20 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             # whose __getitem__ raises anything else is the same
             # unreadable shape, not an order-path crash (size4d).
             skipped += 1
+            if _row_secret_dress[0]:
+                _clear_judging_caches()
             continue
+        if _row_secret_dress[0]:
+            _clear_judging_caches()
+        if _globals_flipped():
+            # Judged under flipped rules: the population
+            # cannot prove edge — cold start (size14a).
+            broken = True
+            skipped += 1
+            break
         usable.append(value)
+    if _globals_flipped():
+        broken = True
     rows = usable
     n = len(rows)
     if broken:
@@ -3438,8 +3789,8 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
         full = None
     if b is not None and not math.isfinite(b):
         b = None
-    from ..finite import clamp_finite
-    fraction = clamp_finite(kelly_mult * full, floor, cap, floor) \
+    fraction = _clamp_finite(
+        kelly_mult * full, floor, cap, floor) \
         if full is not None else float(floor)
     return {"fraction": fraction, "n": n, "win_rate": p, "payoff": b,
             "full_kelly": full, "source": "journal",

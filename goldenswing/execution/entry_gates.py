@@ -17,6 +17,7 @@ Also in this module (same order path, same pure-function shape):
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import math
 import time
@@ -143,7 +144,21 @@ def _canon_text(text: str) -> str:
         _cached = _CANON_TEXT_CACHE.get(_cache_key)
         if _cached is not None:
             return _cached
-    current = unicodedata.normalize("NFKD", _plain)
+    # Enclosed-alphanumeric letters with no NFKD fold
+    # (sizing14b): negative-circled / negative-squared /
+    # regional / parenthesized spellings were fresh
+    # identities that re-fired dedup, hid a config cap twin
+    # and oversized a session past its tighter twin.
+    _enclosed = []
+    for _c in _plain:
+        for _base in (0x249C, 0x1F110, 0x1F130, 0x1F150,
+                      0x1F170, 0x1F1E6):
+            if _base <= ord(_c) < _base + 26:
+                _c = chr(ord("a") + ord(_c) - _base)
+                break
+        _enclosed.append(_c)
+    current = unicodedata.normalize(
+        "NFKD", "".join(_enclosed))
     for _pass in range(8):
         decomposed = _leet_fold(current)
         kept = []
@@ -169,6 +184,80 @@ def _canon_text(text: str) -> str:
             _CANON_TEXT_CACHE.clear()
         _CANON_TEXT_CACHE[_cache_key] = current
     return current
+
+
+_B85_ALPHABET = frozenset(
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "abcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
+
+
+def _decoded_text_variants(text: str) -> set:
+    """Texts an encoded twin key could be hiding
+    (sizing14b): base85/ascii85/base64/base32/UTF-7/
+    punycode spellings of a session or config field name
+    were unknown keys — a tighter session twin was ignored
+    and a cap twin read as missing (unlimited).  Only ever
+    matched against known field/session names, so a decode
+    landing on one can only fail closed."""
+    plain = str.__str__(text)
+    out = {plain}
+    if len(plain) > 128 or not plain.isascii():
+        return out
+    compact = "".join(plain.split())
+    candidates = []
+    if "+" in plain:
+        try:
+            candidates.append(
+                plain.encode("ascii").decode("utf-7"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if "-" in plain:
+        _puny = plain[4:] if plain.lower().startswith(
+            "xn--") else plain
+        try:
+            candidates.append(
+                _puny.encode("ascii").decode("punycode"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if 4 <= len(compact) <= 128 and all(
+            c in _B85_ALPHABET for c in compact):
+        try:
+            candidates.append(
+                base64.b85decode(compact).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if 4 <= len(compact) <= 128 and all(
+            33 <= ord(c) <= 117 for c in compact):
+        try:
+            candidates.append(
+                base64.a85decode(compact).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    stripped = compact.rstrip("=")
+    if len(stripped) >= 4 and len(stripped) % 4 != 1 \
+            and all(c.isalnum() or c in "+/_-"
+                    for c in stripped):
+        try:
+            candidates.append(base64.urlsafe_b64decode(
+                stripped + "=" * (-len(stripped) % 4)
+            ).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    upper = compact.upper()
+    if len(upper) >= 8 and all(
+            c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567="
+            for c in upper):
+        try:
+            candidates.append(base64.b32decode(
+                upper + "=" * (-len(upper) % 8)
+            ).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for cand in candidates:
+        if cand and len(cand) <= 128 and all(
+                c.isalnum() or c in "_- " for c in cand):
+            out.add(cand)
+    return out
 
 
 def _stored_float(value) -> float | None:
@@ -211,7 +300,10 @@ def _cfg_field(cfg, name):
         canon = _canon_text(name)
         for key in list(dict.keys(stored)):
             if isinstance(key, str) and key != name \
-                    and _canon_text(key) == canon:
+                    and canon in {
+                        _canon_text(variant)
+                        for variant in
+                        _decoded_text_variants(key)}:
                 return None
     try:
         return getattr(cfg, name, _MISSING)
@@ -707,8 +799,11 @@ def session_multiplier(
         canon_table: dict[str, list] = {}
         for k, v in list(dict.items(table)):
             if isinstance(k, str):
-                canon_table.setdefault(
-                    _canon_text(k), []).append(v)
+                # Encoded twin keys (sizing14b) join the
+                # same session bucket; minimum governs.
+                for variant in _decoded_text_variants(k):
+                    canon_table.setdefault(
+                        _canon_text(variant), []).append(v)
         present = _canon_text(session) in canon_table
         _raws = canon_table.get(_canon_text(session)) or []
         _vals = [_stored_float(v) for v in _raws]
