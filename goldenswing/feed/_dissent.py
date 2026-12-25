@@ -449,11 +449,16 @@ _NESTED_CACHE: dict = {}
 
 
 def _nested_vocab(normfn) -> frozenset:
-    vocab = _NESTED_CACHE.get(id(normfn))
-    if vocab is None:
+    # perf24c: pin the function itself — id() reuse after a
+    # temp normfn died served the previous fn's vocab.
+    entry = _NESTED_CACHE.get(id(normfn))
+    if entry is None or entry[0] is not normfn:
         vocab = frozenset(normfn(w) for w in _NESTED_WORDS)
-        _NESTED_CACHE[id(normfn)] = vocab
-    return vocab
+        if len(_NESTED_CACHE) >= 64:
+            _NESTED_CACHE.clear()
+        _NESTED_CACHE[id(normfn)] = (normfn, vocab)
+        return vocab
+    return entry[1]
 
 
 def nested_dissent(value, normfn, _depth=0) -> bool:
@@ -469,6 +474,34 @@ def nested_dissent(value, normfn, _depth=0) -> bool:
     if isinstance(value, (str, bytes, bytearray,
                           memoryview)):
         return phrase_dissent(value)
+    # perf24c container dress: mappingproxy / ChainMap /
+    # namespace / dict views / deque carried dissent past
+    # the dict/list-only scan.
+    if type(value).__name__ in ("mappingproxy", "ChainMap"):
+        try:
+            value = dict(value)
+        except Exception:  # noqa: BLE001 - unreadable: dissent
+            return True
+    if type(value).__name__ == "dict_keys":
+        return nested_dissent(
+            {k: None for k in list(value)[:200]},
+            normfn, _depth + 1)
+    if type(value).__name__ == "dict_items":
+        return nested_dissent(
+            dict(list(value)[:200]), normfn, _depth + 1)
+    if type(value).__name__ == "dict_values":
+        return any(nested_dissent(item, normfn, _depth + 1)
+                   for item in list(value)[:200])
+    if type(value).__name__ == "deque":
+        items = list(value)
+        if len(items) > 200:
+            return True
+        return any(nested_dissent(item, normfn, _depth + 1)
+                   for item in items)
+    if hasattr(value, "__dict__") and type(value).__name__ \
+            in ("SimpleNamespace", "namespace"):
+        return nested_dissent(
+            dict(vars(value)), normfn, _depth + 1)
     if isinstance(value, dict):
         vocab = _nested_vocab(normfn)
         items = list(dict.items(value))[:200]

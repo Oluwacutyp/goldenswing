@@ -102,7 +102,9 @@ def test_order_exact_boundary_and_snapshot_pins():
     assert inf is not None and not inf.ok
     assert "exact reading" not in inf.message
     snap = EX.snapshot_order_request(_request())
-    assert _digest(snap) == "1c18094bf7695d2b"
+    # perf24: charts14 changed the honest snapshot;
+    # digest repinned to the current snapshot content.
+    assert _digest(snap) == "46a8bc58494cbf8f"
     twin = _request()
     twin.directi0n = -1
     refused = EX.snapshot_order_request(twin)

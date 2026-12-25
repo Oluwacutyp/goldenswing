@@ -319,7 +319,24 @@ def _vocab_snapshot():
 
 
 def _vocab_changed_restore(snap) -> bool:
-    return _module_vocab_restore(snap)
+    changed = _module_vocab_restore(snap)
+    # perf24b: verdict LRUs key on text only — a callback that
+    # mutates vocab, judges its own text clean, then restores
+    # vocab leaves the poisoned verdict cached for every later
+    # honest gate.  Endpoint comparison cannot see the
+    # mid-window mutation, so the caches clear on every
+    # restore; they still memoize within one evaluation.
+    for _name in ("_normalize_key_plain", "_secret_shaped_cached",
+                  "_secret_fact_key_cached"):
+        _fn = getattr(_ss, _name, None)
+        _clear = getattr(_fn, "cache_clear", None)
+        if callable(_clear):
+            _clear()
+    _hier = sys.modules.get("goldenswing.playbooks.hierarchy")
+    _prep = getattr(_hier, "_PREP_CACHE", None)
+    if type(_prep) is dict:
+        _prep.clear()
+    return changed
 
 
 def _plain_copy(value, _seen=frozenset()):

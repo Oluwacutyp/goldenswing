@@ -2456,13 +2456,56 @@ class _FrozenZone(StructuralZone):
         super().__delattr__(name)
 
 
+_SECRET_DRESS_RE = None
+
+
+def _secret_dress(text) -> bool:
+    """Secret assignment dress in a free-text zone field
+    (perf24b: swing_ts/tick_id/reason/detail carried it
+    verbatim into the snapshot, stats and cache keys)."""
+    global _SECRET_DRESS_RE
+    if type(text) is not str:
+        return False
+    if _SECRET_DRESS_RE is None:
+        import re as _re
+        _SECRET_DRESS_RE = _re.compile(
+            r"(?i)\b(?:password|passwd|pwd|passphrase|secret|"
+            r"credential|api[_-]?key|private[_-]?key|"
+            r"session[_-]?id|authorization|bearer|token)"
+            r"\s*(?:is\s*)?[:=]\s*\S+")
+    return bool(_SECRET_DRESS_RE.search(text))
+
+
+def _scrub_text(value, fallback=""):
+    if type(value) is str and _secret_dress(value):
+        return fallback
+    return value
+
+
 def _freeze_zone(zone) -> _FrozenZone:
-    if isinstance(zone, _FrozenZone):
+    # perf24b: a forged _FrozenZone that was never frozen
+    # (_frozen unset) was trusted as-is and stayed mutable
+    # inside the published snapshot.  Only an exact-type,
+    # actually-frozen zone rides; everything else refreezes
+    # from a deep copy (nested mutables were shared).
+    if type(zone) is _FrozenZone \
+            and zone.__dict__.get("_frozen") is True:
         return zone
     frozen = object.__new__(_FrozenZone)
     frozen.__dict__.update(
-        {k: copy.copy(v) if isinstance(v, (list, dict, set))
-         else v for k, v in zone.__dict__.items()})
+        {k: copy.deepcopy(v) if isinstance(v, (list, dict, set))
+         else v for k, v in zone.__dict__.items()
+         if k != "_frozen"})
+    # Junk MAJOR score (nan/inf/negative) demotes: major_zones
+    # judged finite, the cache did not.
+    if not (_finite(frozen.__dict__.get("score"))
+            and frozen.__dict__.get("score", 0) >= 0):
+        frozen.__dict__["tier"] = "noise"
+        frozen.__dict__["score"] = 0.0
+    for _field in ("swing_ts", "last_tested", "last_pattern"):
+        if _field in frozen.__dict__:
+            frozen.__dict__[_field] = _scrub_text(
+                frozen.__dict__[_field], None)
     object.__setattr__(frozen, "_frozen", True)
     return frozen
 
@@ -2531,7 +2574,7 @@ class ZoneCache:
         actives = sorted(
             (fz for fz in (_freeze_zone(z)
                            for z in _safe_items(zones)
-                           if isinstance(z, StructuralZone))
+                           if _real_zone(z))
              if getattr(fz, "status", None) == "active"
              and _zone_band_ok(fz)),
             key=lambda z: float(z.level))
@@ -2542,8 +2585,16 @@ class ZoneCache:
             tick_id = str(tick_id)
         except Exception:  # noqa: BLE001 - junk id, absent
             tick_id = ""
+        tick_id = _scrub_text(tick_id, "")
         if not isinstance(reason, str):
             reason = "bar close"
+        reason = _scrub_text(reason, "bar close")
+        outcome_items = [copy.copy(o) for o in outcome_items]
+        for _o in outcome_items:
+            for _field in ("detail", "tick_id", "reason"):
+                if _field in _o.__dict__:
+                    _o.__dict__[_field] = _scrub_text(
+                        _o.__dict__[_field], "")
         version = self._current.version + 1
         self._current = _Snapshot(
             version=version,
@@ -2551,8 +2602,7 @@ class ZoneCache:
             prices=tuple(float(z.level) for z in actives),
             majors=majors,
             major_prices=tuple(float(z.level) for z in majors),
-            outcomes=tuple(copy.copy(o)
-                           for o in outcome_items),
+            outcomes=tuple(outcome_items),
             tick_id=tick_id,
             reason=reason,
             refreshed_at=pd.Timestamp.now(tz="UTC").isoformat())

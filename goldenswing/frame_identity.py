@@ -28,8 +28,11 @@ from __future__ import annotations
 import base64
 import codecs
 import hashlib
+import html
+import quopri
 import re
 import unicodedata
+import urllib.parse
 
 import numpy as np
 import pandas as pd
@@ -75,6 +78,10 @@ SECRET_IDENTITY = frozenset({
     "auth", "authorization", "cookie", "sessiontoken",
     "accesstoken", "refreshtoken", "seedphrase", "mnemonic",
     "bearertoken", "clientsecret",
+    # perf24a synonyms: these minted cache keys beside honest
+    # bars (secret column cached under a content key).
+    "secretkey", "apitoken", "authtoken", "sessionid", "pwd",
+    "passphrase", "seed", "passwordhash", "setcookie",
 })
 
 #: Identity-claim column names judged wherever they appear.
@@ -99,32 +106,129 @@ def fold_identity_name(name) -> str:
     return re.sub(r"[^a-z0-9]", "", text.casefold())
 
 
+_MORSE = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z",
+    ".----": "1", "..---": "2", "...--": "3", "....-": "4",
+    ".....": "5", "-....": "6", "--...": "7", "---..": "8",
+    "----.": "9", "-----": "0"}
+
+
 def _decoded_folded(name: str) -> list:
+    """Every bounded decoding of an identity name (perf24a:
+    morse/binary/base85/a85/rot47/caesar/UTF-7/punycode/
+    entity/base32/spaced/url/qp twins minted cache keys)."""
     out = []
     raw = name.strip()
+    if not raw or len(raw) > 512:
+        return out
     cands = [raw[::-1]]
+
+    def add(value):
+        if isinstance(value, bytes):
+            try:
+                value = value.decode("ascii")
+            except UnicodeDecodeError:
+                return
+        if isinstance(value, str) and value:
+            cands.append(value)
+            # Punycode dress decodes to word+accent (closeü);
+            # the ASCII skeleton is the claimed identity.
+            ascii_only = "".join(
+                c for c in value if ord(c) < 128)
+            if ascii_only and ascii_only != value:
+                cands.append(ascii_only)
+
     if raw.isalpha():
-        cands.append(codecs.decode(raw, "rot_13"))
-    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) \
-            and len(raw) % 2 == 0:
+        add(codecs.decode(raw, "rot_13"))
+    if raw.isalnum() and any(c.isalpha() for c in raw):
+        # Caesar: any shift spelling of a vocab word counts.
+        for shift in range(1, 26):
+            add("".join(
+                chr((ord(c) - 97 + shift) % 26 + 97)
+                if c.islower() else
+                chr((ord(c) - 65 + shift) % 26 + 65)
+                if c.isupper() else c for c in raw))
+    # Rot47 (printable ASCII rotation).
+    add("".join(chr(33 + (ord(c) - 33 + 47) % 94)
+                if 33 <= ord(c) <= 126 else c for c in raw))
+    compact = re.sub(r"\s+", "", raw)
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", compact) \
+            and len(compact) % 2 == 0:
         try:
-            cands.append(bytes.fromhex(raw).decode("ascii"))
+            add(bytes.fromhex(compact))
+        except ValueError:
+            pass
+    if re.fullmatch(r"(?:[01]{8} )+[01]{8}", raw):
+        try:
+            add(bytes(int(c, 2) for c in raw.split()))
+        except ValueError:
+            pass
+    if re.fullmatch(r"(?:[.-]{1,5} )+[.-]{1,5}", raw):
+        letters = [_MORSE.get(c) for c in raw.split()]
+        if all(letters):
+            add("".join(letters))
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", compact) \
+            and len(compact) >= 4:
+        try:
+            add(base64.b64decode(
+                compact + "=" * (-len(compact) % 4),
+                validate=False))
         except (ValueError, UnicodeDecodeError):
             pass
-    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw) \
-            and len(raw) >= 4:
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", compact) \
+            and len(compact) >= 8:
         try:
-            cands.append(base64.b64decode(
-                raw + "=" * (-len(raw) % 4),
-                validate=False).decode("ascii"))
+            add(base64.b32decode(
+                compact + "=" * (-len(compact) % 8)))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if 3 <= len(compact) <= 128:
+        for decoder, pad in ((base64.b85decode, "s"),
+                             (base64.a85decode, "u")):
+            try:
+                add(decoder(compact.encode()))
+            except (ValueError, UnicodeDecodeError):
+                # Short encodings (h1 -> 3 chars) need the
+                # canonical pad char to decode at all.
+                try:
+                    add(decoder((compact + pad * (
+                        -len(compact) % 5)).encode()))
+                except (ValueError, UnicodeDecodeError):
+                    pass
+    if "&#" in raw:
+        add(html.unescape(raw))
+    if "%" in raw:
+        add(urllib.parse.unquote(raw))
+    if "=" in raw:
+        try:
+            add(quopri.decodestring(raw.encode()))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if raw.startswith("+") and raw.endswith("-") \
+            and len(raw) > 2:
+        try:
+            body = raw[1:-1]
+            add(base64.b64decode(
+                body + "=" * (-len(body) % 4)).decode(
+                    "utf-16-be"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if "xn--" in raw.casefold():
+        try:
+            add(raw.encode("ascii").decode("idna"))
         except (ValueError, UnicodeDecodeError):
             pass
     for cand in cands:
         folded = fold_identity_name(cand)
-        if folded:
+        if folded and folded not in out:
             out.append(folded)
     return out
-
 
 def canonical_identity_name(name, vocab):
     """The vocab identity ``name`` claims — plain, confusable,
@@ -232,14 +336,27 @@ def _index_bytes(index):
     if type(index) is pd.RangeIndex \
             and len(index) <= _RANGE_HASH_MAX_LEN:
         key = (index.start, index.stop, index.step)
-        hit = _RANGE_HASH_CACHE.get(key)
+        entry = _RANGE_HASH_CACHE.get(key)
+        # perf24a: entries carry a key-bound checksum — a
+        # callback copying another range's entry (or planting
+        # raw bytes) fails validation and recomputes.
+        hit = None
+        if type(entry) is tuple and len(entry) == 2 \
+                and type(entry[0]) is bytes \
+                and len(entry[0]) == len(index) * 8 \
+                and entry[1] == hashlib.blake2b(
+                    entry[0] + repr(key).encode(),
+                    digest_size=16).digest():
+            hit = entry[0]
         if hit is None:
             hit = pd.util.hash_pandas_object(
                 index).to_numpy().tobytes()
             if len(_RANGE_HASH_CACHE) >= _RANGE_HASH_CACHE_MAX:
                 _RANGE_HASH_CACHE.pop(
                     next(iter(_RANGE_HASH_CACHE)))
-            _RANGE_HASH_CACHE[key] = hit
+            _RANGE_HASH_CACHE[key] = (hit, hashlib.blake2b(
+                hit + repr(key).encode(),
+                digest_size=16).digest())
         return hit
     return _buf(pd.util.hash_pandas_object(index).to_numpy())
 
@@ -272,6 +389,7 @@ def frame_content_key(frame, columns=None) -> str | None:
         # capitalized-only frames mint normally.
         labels = list(frame.columns)
         bar_seen = {}
+        claim_seen = {}
         for col in labels:
             if canonical_identity_name(col, SECRET_IDENTITY):
                 return None
@@ -283,6 +401,23 @@ def frame_content_key(frame, columns=None) -> str | None:
                 if bar in bar_seen and bar_seen[bar] != col:
                     return None
                 bar_seen[bar] = col
+            # perf24a claim twins: symbol beside ticker (or an
+            # encoded claim spelling) is one identity spoken
+            # twice with possibly two values — no key.
+            claim = canonical_identity_name(
+                col, CLAIM_IDENTITY)
+            if claim is not None:
+                if claim_seen and col not in claim_seen.values():
+                    return None
+                claim_seen[claim] = col
+        # perf24a attrs are content: secret/dissent attrs void
+        # the key, honest attrs hash into it (below).
+        attrs = frame.attrs
+        if type(attrs) is not dict:
+            return None
+        for akey in attrs:
+            if canonical_identity_name(akey, SECRET_IDENTITY):
+                return None
         # Evil object elements mutate mid-hash (data14c).
         index = frame.index
         if isinstance(index, pd.MultiIndex):
@@ -311,12 +446,37 @@ def frame_content_key(frame, columns=None) -> str | None:
             if any(type(c) not in (str, int) for c in cols):
                 return None
             wanted = set(cols)
+        # perf24a evil tz: str(tz) is a callback that renamed
+        # columns mid-hash after the secret check.  Only known
+        # tz implementations may mint; anything else computes
+        # fresh.  Column/shape snapshot rechecked post-hash.
+        _tz = getattr(frame.index, "tz", None)
+        if _tz is not None and type(_tz).__module__ not in (
+                "datetime", "zoneinfo", "pytz", "dateutil.tz",
+                "dateutil.tz.tz", "pandas._libs.tslibs.timezones"):
+            return None
+        _snap_labels = list(frame.columns)
+        _snap_shape = frame.shape
+        _snap_dtypes = [str(d) for d in frame.dtypes]
         h = hashlib.blake2b(digest_size=16)
         _update(h, "shape", repr(frame.shape).encode("utf-8"))
         index = frame.index
         _update(h, "index-type", type(index).__name__.encode("utf-8"))
         _update(h, "index-tz",
                 str(getattr(index, "tz", None)).encode("utf-8"))
+        _update(h, "index-names",
+                repr(list(getattr(index, "names", []))).encode(
+                    "utf-8"))
+        if attrs:
+            plain_attrs = []
+            for akey in sorted(attrs, key=repr):
+                aval = attrs[akey]
+                if type(akey) not in (str, int) or type(aval) \
+                        not in (str, int, float, bool, type(None)):
+                    return None
+                plain_attrs.append((akey, aval))
+            _update(h, "attrs",
+                    repr(plain_attrs).encode("utf-8"))
         # Resolution: asi8 is in resolution units — a 2023
         # second-resolution frame collided with a 1970 ns one.
         _update(h, "index-dtype", str(index.dtype).encode("utf-8"))
@@ -344,6 +504,10 @@ def frame_content_key(frame, columns=None) -> str | None:
             _update(h, f"val:{col!r}", _series_bytes(series))
         if wanted is not None and not wanted <= seen:
             return None  # a named input column is absent
+        if list(frame.columns) != _snap_labels \
+                or frame.shape != _snap_shape \
+                or [str(d) for d in frame.dtypes] != _snap_dtypes:
+            return None  # mutated mid-hash (perf24a)
         return h.hexdigest()
     except Exception:  # noqa: BLE001 — unhashable: no cache
         return None
@@ -368,12 +532,31 @@ def frames_content_key(frames: dict) -> str | None:
                     "4h": "h4", "1440m": "d1", "1d": "d1",
                     "daily": "d1", "1m": "m1", "5m": "m5",
                     "30m": "m30", "1w": "w1", "weekly": "w1"}
-        folded_tfs = []
+        tf_vocab = {**{v: v for v in tf_alias.values()},
+                    **tf_alias}
+        # perf24a: encoded timeframe spellings twin the honest
+        # tf.  Caesar is ambiguous on short keys (i1 decodes
+        # to m1 and h1), so judge candidate SETS: any overlap
+        # between two keys' claimed timeframes voids the key.
+        claimed = []
         for tf in frames:
+            cands = set()
             folded = fold_identity_name(tf)
-            folded_tfs.append(tf_alias.get(folded, folded))
-        if len(set(folded_tfs)) != len(folded_tfs):
-            return None
+            cands.add(tf_alias.get(folded, folded))
+            if folded in tf_vocab:
+                # A plain honest timeframe speaks for itself;
+                # caesar ambiguity must not void M1 beside H1.
+                claimed.append(cands)
+                continue
+            for decoded in _decoded_folded(tf):
+                if decoded in tf_vocab:
+                    canon = tf_vocab[decoded]
+                    cands.add(tf_alias.get(canon, canon))
+            claimed.append(cands)
+        for i in range(len(claimed)):
+            for j in range(i + 1, len(claimed)):
+                if claimed[i] & claimed[j]:
+                    return None
         h = hashlib.blake2b(digest_size=16)
         for tf in sorted(frames):
             frame = frames[tf]

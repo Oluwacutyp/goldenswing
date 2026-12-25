@@ -9,8 +9,23 @@ default, never an extreme.
 from __future__ import annotations
 
 import math
+import re
+import sys
+from datetime import date, datetime, time
 from decimal import Decimal
 from fractions import Fraction
+
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)\b(?:password|passwd|pwd|passphrase|secret|"
+    r"credential|api[_-]?key|private[_-]?key|session[_-]?id|"
+    r"authorization|bearer|token)\s*(?:is\s*)?[:=]\s*\S+")
+
+
+def _is_numpy_scalar(x) -> bool:
+    """Exact numpy scalar, never a forged __module__ claim
+    (perf24c: class Claim: __module__='numpy' clamped to cap)."""
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(x, np.generic)
 
 
 def _safe_float(x) -> float | None:
@@ -40,7 +55,7 @@ def _safe_float(x) -> float | None:
             v = float(Decimal.__str__(x))
         elif type(x) is Fraction:
             v = x.numerator / x.denominator
-        elif type(x).__module__ == "numpy":
+        elif _is_numpy_scalar(x):
             item = x.item()
             if type(item) not in (int, float):
                 return None
@@ -122,47 +137,60 @@ def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):
     # isinstance chain with identical verdicts.
     kind = type(obj)
     if kind is str:
+        # Secret assignment dress never persists (perf24c).
+        if _SECRET_ASSIGN_RE.search(obj):
+            return "[redacted]"
         return _clean_str(obj)
     if kind is float:
         return obj if math.isfinite(obj) else None
     if kind is int or obj is None or kind is bool:
         return obj
     if isinstance(obj, bool):
-        return obj
+        return bool(obj)
     if isinstance(obj, str):
-        return _clean_str(obj)
+        plain = str.__str__(obj)
+        if _SECRET_ASSIGN_RE.search(plain):
+            return "[redacted]"
+        return _clean_str(plain)
     if isinstance(obj, int):
-        return obj
+        return int.__int__(obj)
     if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
+        v = float.__float__(obj)
+        return v if math.isfinite(v) else None
     if _depth > 32:
         return None
     if isinstance(obj, dict):
         if id(obj) in _seen:
             return None
         seen = _seen | {id(obj)}
-        return {_clean_str(str(k)):
+        # Underlying items (perf24c): a dict subclass whose
+        # items() hides stored secret/dissent was believed.
+        return {_clean_str(
+                    k if type(k) is str else str.__str__(k)
+                    if isinstance(k, str) else repr(type(k))):
                 sanitize_finite(v, _depth + 1, seen)
-                for k, v in obj.items()}
+                for k, v in dict.items(obj)}
     if isinstance(obj, (list, tuple, set, frozenset)):
         if id(obj) in _seen:
             return None
         seen = _seen | {id(obj)}
-        items = obj
-        if isinstance(obj, (set, frozenset)):
-            items = sorted(obj, key=repr)
+        # Underlying iteration (perf24c lying __iter__).
+        if isinstance(obj, list):
+            items = list(list.__iter__(obj))
+        elif isinstance(obj, tuple):
+            items = list(tuple.__iter__(obj))
+        elif isinstance(obj, frozenset):
+            items = sorted(frozenset.__iter__(obj), key=repr)
+        else:
+            items = sorted(set.__iter__(obj), key=repr)
         return [sanitize_finite(v, _depth + 1, seen) for v in items]
-    isoformat = getattr(obj, "isoformat", None)
-    if callable(isoformat):  # datetime / date / time
+    if type(obj) in (datetime, date, time):
+        text = obj.isoformat()
+        return text if type(text) is str and not \
+            _SECRET_ASSIGN_RE.search(text) else None
+    if _is_numpy_scalar(obj):
         try:
-            text = isoformat()
-        except Exception:  # noqa: BLE001 — degenerate date-like
-            return None
-        return text if isinstance(text, str) else None
-    item = getattr(obj, "item", None)
-    if callable(item):  # numpy scalar
-        try:
-            return sanitize_finite(item(), _depth + 1, _seen)
+            return sanitize_finite(obj.item(), _depth + 1, _seen)
         except Exception:  # noqa: BLE001 — degenerate scalar
             return None
     # Decimal and friends: a finite float form or absent.

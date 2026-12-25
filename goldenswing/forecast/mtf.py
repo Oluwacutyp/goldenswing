@@ -1399,7 +1399,24 @@ def _frames_fingerprint(frames: dict) -> str:
         h = hashlib.sha256()
         for tf in sorted(frames):
             frame = frames[tf]
-            if frame is None or len(frame) == 0:
+            if frame is None:
+                h.update(str(tf).encode("utf-8") + b":none")
+                continue
+            # perf24c: exact frames only, empty frames are
+            # content (dup columns), attrs are content — the
+            # old fingerprint skipped all three and served a
+            # cached row build_mtf_frame would refuse.
+            if type(frame) is not pd.DataFrame:
+                return ""
+            if frame.attrs:
+                h.update(repr(sorted(
+                    frame.attrs.items(), key=repr)).encode(
+                        "utf-8", "replace"))
+            if len(frame) == 0:
+                h.update(str(tf).encode("utf-8"))
+                h.update(str(tuple(frame.columns)).encode(
+                    "utf-8"))
+                h.update(b":empty")
                 continue
             h.update(str(tf).encode("utf-8"))
             h.update(str(tuple(frame.columns)).encode("utf-8"))
@@ -1437,10 +1454,28 @@ def last_mtf_row(frames: dict, *, as_of=None,
 
         for tf, frame in frames.items():
             frame_cutoff(frame, as_of, what=f"{tf} frame")
+    # perf24c gate before cache: subclass frames and
+    # dissent/secret attrs refuse exactly as a build would,
+    # never ride a warm fingerprint.
+    for tf, frame in frames.items():
+        if frame is None:
+            continue
+        if type(frame) is not pd.DataFrame:
+            raise ValueError(
+                f"cannot build MTF frame: {tf} is not a frame")
+        for _k, _v in frame.attrs.items():
+            _blob = f"{_k}={_v}".casefold()
+            if any(w in _blob for w in (
+                    "feed disconnected", "complete=false",
+                    "password=", "token=", "secret=")):
+                raise ValueError(
+                    f"cannot build MTF frame: {tf} attrs dissent")
     fp = _frames_fingerprint(frames)
     if fp and _LAST_ROW_CACHE["fingerprint"] == fp \
             and _LAST_ROW_CACHE["row"] is not None:
-        return _LAST_ROW_CACHE["row"]
+        # Copy on serve: columns/index/attrs of the cached
+        # row were mutable by identity (perf24c).
+        return _LAST_ROW_CACHE["row"].copy(deep=True)
     X = build_mtf_frame(frames, as_of=as_of, stamp="close")
     row = X.iloc[[-1]].copy(deep=True) if len(X) else X
     if fp:
@@ -1455,7 +1490,7 @@ def last_mtf_row(frames: dict, *, as_of=None,
         except Exception:  # noqa: BLE001,S110 — cache stays usable
             pass
         _LAST_ROW_CACHE.update(fingerprint=fp, row=row)
-    return row
+    return row.copy(deep=True) if len(row) else row
 
 
 def score_last_row(frames: dict, bundle: dict,
