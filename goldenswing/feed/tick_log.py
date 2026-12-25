@@ -56,6 +56,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
+from types import MappingProxyType as _MappingProxy
 from typing import Iterable
 
 from ._dissent import (
@@ -282,6 +283,9 @@ _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS) | frozense
         "secret", "pin", "otp", "cookie", "authorization",
         "credential", "private_key", "seed_phrase",
         "passphrase", "mnemonic", "bearer", "jwt",
+        "pass", "pwd", "passwd", "passcode", "pass_code",
+        "pwd_value", "opening", "closing", "highest",
+        "lowest",
         "bid_usd", "usd_bid", "ask_usd", "usd_ask",
         "xauusd_bid", "gold_bid", "price_usd",
         "usd_price", "close_usd", "usd_close",
@@ -296,7 +300,7 @@ _MAX_NORMALIZE_ROWS = 20_000_000
 # braille / NATO-phonetic / base32hex / punycode key twins
 # beside the exact claim served whole in tick_log and the
 # web-terminal adapter.  One variant expansion for both.
-_BRAILLE14 = {
+_BRAILLE14 = _MappingProxy({
     "\u2801": "a", "\u2803": "b", "\u2809": "c",
     "\u2819": "d", "\u2811": "e", "\u280b": "f",
     "\u281b": "g", "\u2813": "h", "\u280a": "i",
@@ -306,8 +310,8 @@ _BRAILLE14 = {
     "\u280e": "s", "\u281e": "t", "\u2825": "u",
     "\u2827": "v", "\u283a": "w", "\u282d": "x",
     "\u283d": "y", "\u2835": "z", "\u2800": " ",
-}
-_NATO14 = {
+})
+_NATO14 = _MappingProxy({
     "alpha": "a", "bravo": "b", "charlie": "c",
     "delta": "d", "echo": "e", "foxtrot": "f",
     "golf": "g", "hotel": "h", "india": "i",
@@ -317,12 +321,14 @@ _NATO14 = {
     "romeo": "r", "sierra": "s", "tango": "t",
     "uniform": "u", "victor": "v", "whiskey": "w",
     "xray": "x", "yankee": "y", "zulu": "z",
-}
+})
 
 
-def _key_variants14(name) -> set:
+def _key_variants14(name, _variants13=_key_norm_variants13,
+                    _norm=_norm_name, _braille=_BRAILLE14,
+                    _nato=_NATO14) -> set:
     """Every norm one key can wear, round14 dress included."""
-    variants = _key_norm_variants13(name, _norm_name)
+    variants = _variants13(name, _norm)
     if isinstance(name, (bytes, bytearray)):
         try:
             name = bytes(name).decode("utf-8", "strict")
@@ -332,12 +338,12 @@ def _key_variants14(name) -> set:
         return variants
     plain = str.__str__(name)
     forms = {plain}
-    if any(c in _BRAILLE14 for c in plain):
-        forms.add("".join(_BRAILLE14.get(c, c) for c in plain))
+    if any(c in _braille for c in plain):
+        forms.add("".join(_braille.get(c, c) for c in plain))
     tokens = [t for t in re.split(r"[^A-Za-z]+", plain) if t]
-    if len(tokens) >= 2 and all(
-            t.casefold() in _NATO14 for t in tokens):
-        forms.add("".join(_NATO14[t.casefold()]
+    if len(tokens) >= 3 and all(
+            t.casefold() in _nato for t in tokens):
+        forms.add("".join(_nato[t.casefold()]
                           for t in tokens))
     if plain.casefold().startswith("xn--"):
         try:
@@ -372,7 +378,7 @@ def _key_variants14(name) -> set:
                     else chr(65 + (ord(c) - 65 + shift) % 26)
                     if "A" <= c <= "Z" else c
                     for c in form))
-    variants.update(_norm_name(form) for form in forms)
+    variants.update(_norm(form) for form in forms)
     return {v for v in variants if v}
 
 
@@ -426,9 +432,11 @@ _NEG14_RE = re.compile(
     r"incomplete)\b")
 
 
-def _text_dissent14(text: str) -> bool:
+def _text_dissent14(text: str, _phrase=_phrase_dissent13,
+                    _variants=None,
+                    _vocab=_DUPKEY14_VOCAB) -> bool:
     plain = str.__str__(text)[:8192]
-    if _phrase_dissent13(plain):
+    if _phrase(plain):
         return True
     cleaned = _NEG14_RE.sub("current", plain)
     if _FRESH_PHRASE14_RE.search(cleaned):
@@ -437,40 +445,55 @@ def _text_dissent14(text: str) -> bool:
     # single-quoted, unquoted and fresh-vocab keys count.
     seen = set()
     for key in _DUPKEY14_RE.findall(plain):
-        norms = _key_variants14(key) & _DUPKEY14_VOCAB
+        norms = (_variants or _key_variants14)(key) & _vocab
         if norms & seen:
             return True
         seen.update(norms)
     return False
 
 
-def _dissent14(value, _depth=0, _seen=None) -> bool:
+def _dissent14(value, _depth=0, _seen=None,
+               _judges=None) -> bool:
     """Dissent in any container dress (feed14c): bytes,
     deque, namespace/dataclass/slots objects and
     iterable-only containers beside a healthy claim were
     dropped unjudged.  Bounded; cycles and iterators are
     absent evidence, never ignorable extras."""
+    _variants, _known, _nested13 = \
+        _judges or _TICK_JUDGES15
     if _depth > 4:
         return True
     if value is None or isinstance(
             value, (bool, int, float, datetime, date)):
         return False
     if isinstance(value, str):
-        return _text_dissent14(value)
+        if _text_dissent14(value, _variants=_variants):
+            return True
+        # Bare dissent word value (data15c):
+        # note="official_close" beside the exact tick.
+        plain = str.__str__(value)
+        return bool(_variants(plain) & _known) and \
+            plain.casefold().replace("_", "") not in (
+                "sessionopen", "sessionclose", "pinbar",
+                "tokencount", "passrate", "pwdindex",
+                "ok", "gold", "xauusd")
     if isinstance(value, (bytes, bytearray, memoryview)):
         return _text_dissent14(
-            bytes(value).decode("utf-8", "ignore"))
+            bytes(value).decode("utf-8", "ignore"),
+            _variants=_variants)
     if _seen is None:
         _seen = set()
     if id(value) in _seen:
         return True
     _seen = _seen | {id(value)}
     if isinstance(value, dict):
-        if _nested_dissent13(value, _norm_name):
+        if _nested13(value, _norm_name):
             return True
         return any(
-            _dissent14(k, _depth + 1, _seen)
-            or _dissent14(v, _depth + 1, _seen)
+            _dissent14(k, _depth + 1, _seen,
+                       _judges or _TICK_JUDGES15)
+            or _dissent14(v, _depth + 1, _seen,
+                          _judges or _TICK_JUDGES15)
             for k, v in list(dict.items(value))[:200])
     if hasattr(value, "__next__") and hasattr(
             value, "__iter__"):
@@ -490,8 +513,23 @@ def _dissent14(value, _depth=0, _seen=None) -> bool:
     if items is not None:
         if len(items) > 200:
             return True
-        return any(_dissent14(item, _depth + 1, _seen)
-                   for item in items)
+        for item in items:
+            # Bare vocab word in a container (data15c):
+            # [("Y2xv c2U=",)] / ["official_close"] is the
+            # dissent key itself, not an ignorable string.
+            if isinstance(item, (str, bytes, bytearray)):
+                text = item if isinstance(item, str) else \
+                    bytes(item).decode("utf-8", "ignore")
+                if _variants(text) & _known and not (
+                        text.casefold().replace("_", "")
+                        in ("sessionopen", "sessionclose",
+                            "pinbar", "tokencount",
+                            "passrate", "pwdindex")):
+                    return True
+            if _dissent14(item, _depth + 1, _seen,
+                          _judges or _TICK_JUDGES15):
+                return True
+        return False
     stored = []
     try:
         namespace = vars(value)
@@ -507,8 +545,55 @@ def _dissent14(value, _depth=0, _seen=None) -> bool:
             for slot in slots:
                 if hasattr(value, slot):
                     stored.append(getattr(value, slot))
-    return any(_dissent14(item, _depth + 1, _seen)
+    return any(_dissent14(item, _depth + 1, _seen,
+                          _judges or _TICK_JUDGES15)
                for item in stored[:200])
+
+_TICK_JUDGES15 = (_key_variants14, _KNOWN_TICK_NORM,
+                  _nested_dissent13)
+
+
+def _label_texts15(label, _depth=0):
+    """Stored texts inside a container label (data15c)."""
+    if isinstance(label, str):
+        return [str.__str__(label)]
+    if isinstance(label, (bytes, bytearray)):
+        try:
+            return [bytes(label).decode("utf-8", "strict")]
+        except UnicodeDecodeError:
+            return None
+    if _depth > 4:
+        return None
+    if isinstance(label, tuple):
+        stored = list(tuple.__iter__(label))
+    elif isinstance(label, list):
+        stored = list(list.__iter__(label))
+    elif isinstance(label, frozenset):
+        stored = list(frozenset.__iter__(label))
+    elif isinstance(label, set):
+        stored = list(set.__iter__(label))
+    elif isinstance(label, dict):
+        stored = list(dict.__iter__(label))
+    elif hasattr(type(label), "__iter__"):
+        try:
+            stored = []
+            for item in label:
+                stored.append(item)
+                if len(stored) > 50:
+                    return None
+        except Exception:  # noqa: BLE001 - dying label
+            return None
+    else:
+        return []
+    if len(stored) > 50:
+        return None
+    texts = []
+    for item in stored:
+        sub = _label_texts15(item, _depth + 1)
+        if sub is None:
+            return None
+        texts.extend(sub)
+    return texts
 
 #: Stored-row canonical shapes: the logger writes prices and
 #: spread at exactly 5dp, volumes as whole counts, stamps as
@@ -1473,7 +1558,14 @@ class TickLogger:
             # re-seed/reopen on the next tick.
             self._close_locked()
 
-    def _log_locked(self, tick: dict) -> bool:
+    def _log_locked(self, tick: dict,
+                    _judges=_TICK_JUDGES15,
+                    _known_keys=_KNOWN_TICK_KEYS,
+                    _dissent=None, _capitalized=None) -> bool:
+        _variants, _known, _nested13 = _judges
+        _dissent = _dissent or _dissent14
+        _capitalized = _capitalized or \
+            _capitalized_canonical14
         try:
             if self._disabled or not isinstance(tick, dict):
                 return False
@@ -1507,7 +1599,7 @@ class TickLogger:
                         _decoded = _k.decode("utf-8", "strict")
                     except UnicodeDecodeError:
                         _decoded = ""
-                    if _key_variants14(_decoded) & _KNOWN_TICK_NORM:
+                    if _variants(_decoded) & _known:
                         self.dropped_corrupt += 1
                         return False
             try:
@@ -1543,8 +1635,8 @@ class TickLogger:
             # Bid/Time alone are the fields, judged as such;
             # beside the exact field they stay a second claim.
             for key_name in list(dict.keys(tick)):
-                canonical = _capitalized_canonical14(
-                    key_name, _KNOWN_TICK_KEYS)
+                canonical = _capitalized(
+                    key_name, _known_keys)
                 if canonical is None:
                     continue
                 if canonical in tick:
@@ -1558,18 +1650,29 @@ class TickLogger:
             for key_name in dict.keys(tick):
                 if isinstance(key_name, str):
                     plain = _plain_str(key_name)
-                    if plain not in _KNOWN_TICK_KEYS and (
+                    if plain not in _known_keys and (
                             not (plain.startswith("__")
                                  and plain.endswith("__"))
-                            and _key_variants14(plain)
-                            & _KNOWN_TICK_NORM
-                            or _dissent14(tick[key_name])):
+                            and _variants(plain) & _known
+                            or _dissent(tick[key_name],
+                                        _judges=_judges)):
+                        self.dropped_corrupt += 1
+                        return False
+                elif not isinstance(key_name, (int, float)):
+                    # Container label dress (data15c): stored
+                    # elements are the key voice.
+                    texts = _label_texts15(key_name)
+                    if texts is None or any(
+                            _variants(t) & _known
+                            for t in texts) or _dissent(
+                                tick[key_name],
+                                _judges=_judges):
                         self.dropped_corrupt += 1
                         return False
             # flags is a known key, not a dissent laundry
             # (feed14c); a container callback mutating the
             # tick or logger during the scan is absent too.
-            if _dissent14(tick.get("flags")):
+            if _dissent(tick.get("flags"), _judges=_judges):
                 self.dropped_corrupt += 1
                 return False
             if self._state_snapshot() != _snap:
@@ -2232,7 +2335,10 @@ def _snapshot_frame(df):
     return out
 
 
-def normalize_tick_frame(df, symbol: str = ""):
+def normalize_tick_frame(df, symbol: str = "",
+                         _judges=_TICK_JUDGES15,
+                         _known_keys=_KNOWN_TICK_KEYS,
+                         _dissent=None, _capitalized=None):
     """Terminal tick frame -> the canonical CSV columns.
 
     ``copy_ticks_range`` rows carry ``time, bid, ask, volume, flags``
@@ -2251,6 +2357,9 @@ def normalize_tick_frame(df, symbol: str = ""):
     it is distinguishable from a genuinely empty frame."""
     import pandas as pd
 
+    _variants, _known, _nested13 = _judges
+    _dissent = _dissent or _dissent14
+    _capitalized = _capitalized or _capitalized_canonical14
     empty = pd.DataFrame(columns=list(TICK_CSV_COLUMNS))
     if not isinstance(df, pd.DataFrame) or len(df) == 0 \
             or len(df) > _MAX_NORMALIZE_ROWS:
@@ -2258,7 +2367,7 @@ def normalize_tick_frame(df, symbol: str = ""):
     # Frame attrs dissent (feed14c): the snapshot drops
     # attrs, so a dissent note there served unjudged.
     try:
-        if _dissent14(df.attrs):
+        if _dissent(df.attrs, _judges=_judges):
             return empty
     except Exception:  # noqa: BLE001 — dying container
         return empty
@@ -2277,9 +2386,9 @@ def normalize_tick_frame(df, symbol: str = ""):
     # alone are the fields; beside exact they refuse below.
     _cols = list(df.columns)
     df.columns = [
-        _capitalized_canonical14(c, _KNOWN_TICK_KEYS)
-        if _capitalized_canonical14(c, _KNOWN_TICK_KEYS)
-        and _capitalized_canonical14(c, _KNOWN_TICK_KEYS)
+        _capitalized(c, _known_keys)
+        if _capitalized(c, _known_keys)
+        and _capitalized(c, _known_keys)
         not in _cols else c for c in _cols]
     if df.columns.has_duplicates \
             or not {"time", "bid", "ask"} <= set(df.columns):
@@ -2302,7 +2411,7 @@ def normalize_tick_frame(df, symbol: str = ""):
                 _decoded = col_name.decode("utf-8", "strict")
             except UnicodeDecodeError:
                 _decoded = ""
-            if _key_variants14(_decoded) & _KNOWN_TICK_NORM:
+            if _variants(_decoded) & _known:
                 _log.warning(
                     "normalize_tick_frame: bytes column "
                     "— empty export")
@@ -2310,10 +2419,14 @@ def normalize_tick_frame(df, symbol: str = ""):
         # Tuple column / flags dissent (feed14c), and every
         # cell of an unknown column — dissent past row 200
         # served beside the honest head.
-        if isinstance(col_name, tuple) and (
-                _dissent14(col_name)
-                or any(_dissent14(_cell) for _cell in
-                       df.iloc[:, _pos])):
+        if not isinstance(col_name, (str, bytes, bytearray,
+                                     int, float)) and (
+                _label_texts15(col_name) is None
+                or any(_variants(t) & _known
+                       for t in _label_texts15(col_name))
+                or _dissent(col_name, _judges=_judges)
+                or any(_dissent(_cell, _judges=_judges)
+                       for _cell in df.iloc[:, _pos])):
             _log.warning(
                 "normalize_tick_frame: tuple column dissent "
                 "— empty export")
@@ -2321,18 +2434,17 @@ def normalize_tick_frame(df, symbol: str = ""):
         if isinstance(col_name, str):
             plain = _plain_str(col_name)
             if plain == "flags" and any(
-                    _dissent14(_cell)
+                    _dissent(_cell, _judges=_judges)
                     for _cell in df.iloc[:, _pos]):
                 _log.warning(
                     "normalize_tick_frame: flags dissent "
                     "— empty export")
                 return empty
-            if plain not in _KNOWN_TICK_KEYS and (
+            if plain not in _known_keys and (
                     not (plain.startswith("__")
                          and plain.endswith("__"))
-                    and _key_variants14(plain)
-                    & _KNOWN_TICK_NORM
-                    or any(_dissent14(_cell)
+                    and _variants(plain) & _known
+                    or any(_dissent(_cell, _judges=_judges)
                            for _cell in df.iloc[:, _pos])):
                 _log.warning(
                     "normalize_tick_frame: respelled column "
@@ -2549,7 +2661,8 @@ _SECRET_EXPORT_RE = re.compile(
     r"(?:va[li]ue|data|info|code)")
 _SECRET_EXPORT_TOKENS = {
     "hmac", "otp", "totp", "mfa", "seed", "pin", "auth",
-    "pwd", "jwt", "ssh", "keys", "key", "vault", "cvv",
+    "pwd", "pass", "jwt", "ssh", "keys", "key", "vault",
+    "cvv",
     "iban", "ssn", "csrf", "login", "passport",
 }
 
@@ -2570,6 +2683,9 @@ def _secret_export_path(path: Path) -> bool:
             return True
         tokens = {_norm_name(t) for t in
                   re.split(r"[^A-Za-z0-9]+", name) if t}
+        if tokens & {"rate", "index", "count"}:
+            # pass_rate / pwd_index telemetry (data15c).
+            tokens -= {"pass", "pwd"}
         return bool(tokens & _SECRET_EXPORT_TOKENS)
 
     # The actual secret files (feed14c): .env / .env.local

@@ -35,6 +35,7 @@ import re
 import unicodedata
 import urllib.parse
 from pathlib import Path
+from types import MappingProxyType as _MappingProxy
 
 import numpy as np
 import pandas as pd
@@ -111,7 +112,7 @@ def _label(path) -> str:
     """Path for an error line, credential-shaped segments
     redacted: a bundle named "token=....zip" must not ride
     its own refusal into the record (data14a)."""
-    return redact_secrets(str(path))
+    return _redact(str(path))
 
 #: Bars stamped before this are epoch fabrications (an integer
 #: index / epoch-seconds value coerced to a timestamp), never FX
@@ -214,7 +215,307 @@ _KNOWN_WORDS = (
 )
 _KNOWN_FOLDED = frozenset(_fold_name(w) for w in _KNOWN_WORDS)
 
+_DISSENT_STEMS = _MappingProxy({
+    **{w.replace("_", ""): w for w in _KNOWN_WORDS},
+    "opening": "open", "opens": "open",
+    "highest": "high", "highs": "high",
+    "lowest": "low", "lows": "low",
+    "closing": "close", "closes": "close",
+    "pass": "pass", "pwd": "pwd",
+    "passphrase": "passphrase"})
+_AUTHORITY_STEMS = _MappingProxy({
+    k: v for k, v in _DISSENT_STEMS.items()
+    if v in ("open", "high", "low", "close", "symbol",
+             "instrument", "ticker", "pair", "asset",
+             "underlying", "contract", "currency",
+             "base_currency", "quote_currency", "units",
+             "unit", "timezone", "tz", "utc_offset",
+             "symbols", "broker_symbol", "point", "digits",
+             "time")})
 
+# Encoded/forged dissent (data15a): chunked (space/newline/
+# tab/hyphen) base64/hex, NATO phonetic, braille and
+# base32hex spellings of a bar/identity stem, and forged-
+# authority twins (official/verified/canonical/true/
+# certified/trusted/genuine + stem, composed with the
+# encodings), beside the honest column are the same second
+# voice.  Only a decoding landing exactly on a stem
+# dissents, so honest fields, near-miss encodings and the
+# 139 registry names never decode into a twin they are
+# not; official_volume / true_range / canonical_form stay
+# honest extras.  Vocab is immutable and captured by
+# reference: a container/value callback rebinding it
+# mid-load must not widen the judge.
+_NATO_WORDS = _MappingProxy({
+    "alpha": "a", "bravo": "b", "charlie": "c", "delta": "d",
+    "echo": "e", "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n", "oscar": "o",
+    "papa": "p", "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z"})
+_BRAILLE_LETTERS = _MappingProxy(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+_AUTHORITY_WORDS = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "genuine", "trusted",
+    "definitive", "authentic"))
+_CHUNK_SEPS = " \t\r\n-"
+_SECRET_DRESS_RE = re.compile(
+    r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
+    r"(?:\s*(?:is|:|=)\s*|\s+"
+    r"|[-_](?!(?:rate|changed|count|length|policy)"
+    r"(?![a-z])))"
+    r"(?=[^\s\"\',}]{8,}|[^\s\"\',}]*\d)"
+    r"[^\s\"\',}]{4,}")
+_HONEST_DRESS_RE = re.compile(
+    r"(?i)\b(?:pass_rate|pwd_changed_at|password_length"
+    r"|pass_count|pwd_count)\s*[:=]\s*[^\s\"\',}]+")
+
+
+def _redact(text, _base=redact_secrets,
+            _dress=_SECRET_DRESS_RE,
+            _honest=_HONEST_DRESS_RE) -> str:
+    """redact_secrets plus pass/pwd/passwd dress (data15a):
+    "pass is <v>" / "pwd: <v>" / "pass=<v>.zip" leaked
+    through the shared redactor, whose key list stops at
+    password/passwd with [:=].  The value floor (length or
+    a digit) keeps "pass rate rose" honest prose intact,
+    and honest pass_rate / pwd_changed_at assignments are
+    sheltered from both redactors."""
+    def _sub(m):
+        return m.group(0)[:len(m.group(1))] + "=[redacted]"
+    text = str(text)
+    sentinel = next(
+        (chr(c) for c in range(0xE000, 0xE100)
+         if chr(c) not in text), None)
+    sheltered = []
+    if sentinel is not None:
+        def _shelter(m):
+            sheltered.append(m.group(0))
+            return f"{sentinel}{len(sheltered) - 1}{sentinel}"
+        text = _honest.sub(_shelter, text)
+    out = _dress.sub(_sub, _base(_dress.sub(_sub, text)))
+    if sentinel is not None:
+        for i, kept in enumerate(sheltered):
+            out = out.replace(f"{sentinel}{i}{sentinel}", kept)
+    return out
+
+
+def _decoded_stem(s, _stems=_DISSENT_STEMS):
+    """Chunk-joined candidate decoding exactly (canonical
+    re-encode) to a stem, else None."""
+    if len(s) >= 4 and len(s) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in s):
+        try:
+            raw = bytes.fromhex(s)
+        except ValueError:
+            raw = b""
+        hit = _stems.get(raw.decode("ascii", "ignore").lower())
+        if hit is not None and raw.hex() == s.lower():
+            return hit
+    body = s.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 and all(
+            c.isalnum() or c in "+/_" for c in body):
+        try:
+            raw = _b64.b64decode(
+                body + "=" * (-len(body) % 4),
+                altchars=b"-_", validate=False)
+        except Exception:  # noqa: BLE001 - not an encoding
+            raw = b""
+        hit = _stems.get(raw.decode("ascii", "ignore").lower())
+        if hit is not None and s in (
+                _b64.b64encode(raw).decode(),
+                _b64.b64encode(raw).decode().rstrip("="),
+                _b64.urlsafe_b64encode(raw).decode(),
+                _b64.urlsafe_b64encode(raw).decode().rstrip("=")):
+            return hit
+    upper = s.upper()
+    if len(upper) >= 5 and all(
+            c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
+            for c in upper):
+        padded = upper.rstrip("=")
+        padded += "=" * (-len(padded) % 8)
+        try:
+            raw = _b64.b32hexdecode(padded)
+        except Exception:  # noqa: BLE001 - not an encoding
+            raw = b""
+        hit = _stems.get(raw.decode("ascii", "ignore").lower())
+        if hit is not None and upper in (
+                _b64.b32hexencode(raw).decode(),
+                _b64.b32hexencode(raw).decode().rstrip("=")):
+            return hit
+    return None
+
+
+def _round15_identity(text, _stems=_DISSENT_STEMS,
+                      _authority_stems=_AUTHORITY_STEMS,
+                      _nato=_NATO_WORDS,
+                      _braille=_BRAILLE_LETTERS,
+                      _authority=_AUTHORITY_WORDS,
+                      _decode=_decoded_stem):
+    """One stored label text is an encoded/authority twin:
+    the plain stem it dissents from, else None."""
+    if not text or len(text) > 256:
+        return None
+    if not text.isascii():
+        letters = []
+        seen_braille = False
+        for c in text:
+            if c in _braille:
+                letters.append(_braille[c])
+                seen_braille = True
+            elif c == "⠠" or c in _CHUNK_SEPS or c == "_":
+                continue
+            elif c.isascii() and c.isalpha():
+                letters.append(c.lower())
+            else:
+                return None
+        if not seen_braille:
+            return None
+        joined = "".join(letters)
+        hit = _stems.get(joined)
+        if hit is not None:
+            return hit
+        for word in _authority:
+            if joined.startswith(word):
+                hit = _authority_stems.get(joined[len(word):])
+                if hit is not None:
+                    return hit
+            if joined.endswith(word):
+                hit = _authority_stems.get(joined[:-len(word)])
+                if hit is not None:
+                    return hit
+        return None
+    low = text.lower()
+    tokens = re.findall(r"[a-z]+", low)
+    token_set = set(tokens)
+    if token_set & _authority:
+        for tok in tokens:
+            hit = _authority_stems.get(tok)
+            if hit is not None:
+                return hit
+        rest = [tok for tok in tokens
+                if tok not in _authority
+                and tok not in ("price", "value", "the")]
+        if len(rest) >= 2 and all(tok in _nato for tok in rest):
+            hit = _authority_stems.get(
+                "".join(_nato[tok] for tok in rest))
+            if hit is not None:
+                return hit
+        stripped = re.sub(
+            r"(?i)(?<![a-z])(?:"
+            + "|".join(sorted(_authority)) + r")(?![a-z])",
+            "", text)
+        joined = "".join(
+            c for c in stripped
+            if c not in _CHUNK_SEPS and c != "_")
+        if joined:
+            hit = _decode(joined, _authority_stems)
+            if hit is not None:
+                return hit
+    if len(tokens) >= 2 and all(tok in _nato for tok in tokens):
+        hit = _stems.get("".join(_nato[tok] for tok in tokens))
+        if hit is not None:
+            return hit
+    if len(tokens) == 1 and low.isalpha() and len(low) >= 9:
+        stem = low
+        for suffix in ("price", "value"):
+            if stem.endswith(suffix):
+                stem = stem[:-len(suffix)]
+                break
+        for word in _authority:
+            if stem.startswith(word):
+                hit = _authority_stems.get(stem[len(word):])
+                if hit is not None:
+                    return hit
+            if stem.endswith(word):
+                hit = _authority_stems.get(stem[:-len(word)])
+                if hit is not None:
+                    return hit
+        if any(low.startswith(word) for word in _nato):
+            states = {0: ""}
+            for pos in range(len(low)):
+                letters = states.get(pos)
+                if letters is None:
+                    continue
+                for word, letter in _nato.items():
+                    if low.startswith(word, pos):
+                        states[pos + len(word)] = letters + letter
+            hit = _stems.get(states.get(len(low)) or "")
+            if hit is not None:
+                return hit
+    if low.startswith(tuple(_authority)) \
+            or low.endswith(tuple(_authority)):
+        for word in _authority:
+            rest = None
+            if low.startswith(word):
+                rest = text[len(word):]
+            elif low.endswith(word):
+                rest = text[:-len(word)]
+            if rest:
+                joined = "".join(
+                    c for c in rest
+                    if c not in _CHUNK_SEPS and c != "_")
+                if joined:
+                    hit = _decode(joined, _authority_stems)
+                    if hit is not None:
+                        return hit
+    if any(c in text for c in _CHUNK_SEPS + "_"):
+        joined = "".join(
+            c for c in text.strip()
+            if c not in _CHUNK_SEPS and c != "_")
+        if joined:
+            return _decode(joined, _stems)
+    if len(text) >= 5 and (any(c.isdigit() for c in text)
+                           or "=" in text) and all(
+            c.isalnum() or c == "=" for c in text):
+        return _decode(text, _stems)
+    return None
+
+
+def _label_texts(label, _depth=0):
+    """Stored texts inside a label (container dress reads
+    STORED elements; a boom/deep container is ambiguous,
+    never an honest extra — data15a).  Recursion is a
+    closure: a callback rebinding this name mid-extraction
+    must not judge the remaining stored texts."""
+    def _rec(part, depth):
+        if isinstance(part, str):
+            return [str.__str__(part)]
+        if isinstance(part, (bytes, bytearray)):
+            return [bytes(part).decode("utf-8", "ignore")]
+        if depth > 8:
+            return None
+        if isinstance(part, tuple):
+            stored = tuple.__iter__(part)
+        elif isinstance(part, list):
+            stored = list.__iter__(part)
+        elif isinstance(part, frozenset):
+            stored = frozenset.__iter__(part)
+        elif isinstance(part, set):
+            stored = set.__iter__(part)
+        elif hasattr(type(part), "__iter__"):
+            try:
+                stored = iter(part)
+            except Exception:  # noqa: BLE001 - dying container
+                return None
+        else:
+            return []
+        texts = []
+        try:
+            for item in stored:
+                got = _rec(item, depth + 1)
+                if got is None:
+                    return None
+                texts.extend(got)
+                if len(texts) > 64:
+                    return None
+        except Exception:  # noqa: BLE001 - dying container
+            return None
+        return texts
+    return _rec(label, _depth)
 def _norm_name(name) -> str:
     """Respelled-name key (data9b/14a): fullwidth/homoglyph/
     zero-width/combining/separator/case variants, leet
@@ -224,11 +525,27 @@ def _norm_name(name) -> str:
     reversed ``point``/``token``/``symbol``) of one name
     collide — a second claim about one field, never an
     ignorable extra beside the honest name."""
+    if not isinstance(name, str) \
+            and hasattr(type(name), "__iter__"):
+        # Container dress (data15a): stored texts are the
+        # label voice, never a subclass __iter__ claim.
+        texts = _label_texts(name)
+        if texts is None:
+            return "\x00ambiguous"
+        for text in texts:
+            key = _norm_name(text)
+            if key in _KNOWN_FOLDED:
+                return key
+        return "".join(_norm_name(t) for t in texts)
+    plain = str.__str__(name) if isinstance(name, str) \
+        else str(name)
+    # Round15 encoded/forged twin (data15a).
+    ident = _round15_identity(plain)
+    if ident is not None:
+        return _fold_name(ident)
     folded = _fold_name(name)
     if folded in _KNOWN_FOLDED:
         return folded
-    plain = str.__str__(name) if isinstance(name, str) \
-        else str(name)
     raw = plain.strip()
     cands = [raw[::-1]]
     if raw.isalpha():
@@ -254,9 +571,13 @@ def _norm_name(name) -> str:
     return folded
 
 
-def _respelled_dup(columns) -> bool:
+def _respelled_dup(columns, _norm=_norm_name,
+                   _texts=_label_texts) -> bool:
     """True iff two DISTINCT plain names collide after respelling
-    normalization (``open`` beside ``open\u200b``/``OPEN``).
+    normalization (``open`` beside ``open\u200b``/``OPEN``), or a
+    container/lying-iterable label's stored texts collide with
+    a plain name (data15a).  A callback rebinding vocab/judge
+    during extraction is restored before the next label.
 
     An exact duplicate name is not respelled: in-memory ingest
     dedupes it first-wins (_dedupe_columns, the feed3 contract),
@@ -264,17 +585,31 @@ def _respelled_dup(columns) -> bool:
     duplicates with their own explicit check. Conflating the two
     made every exact duplicate refuse/empty despite the dedupe
     sitting right after this check (battery45)."""
-    seen: dict[str, str] = {}
-    for c in columns:
-        if not isinstance(c, str):
-            continue
-        plain = str.__str__(c)
-        key = _norm_name(c)
-        if key in seen and seen[key] != plain:
-            return True
-        seen[key] = plain
+    pin = _pin_machinery()
+    seen: dict[str, object] = {}
+    try:
+        for c in columns:
+            if isinstance(c, str):
+                plain = str.__str__(c)
+                keys = [_norm(c)]
+                marker: object = plain
+            elif hasattr(type(c), "__iter__"):
+                texts = _texts(c)
+                _restore_machinery(pin)
+                if texts is None:
+                    return True
+                keys = [_norm(t) for t in texts]
+                marker = object()
+            else:
+                continue
+            _restore_machinery(pin)
+            for key in keys:
+                if key in seen and seen[key] != marker:
+                    return True
+                seen[key] = marker
+    finally:
+        _restore_machinery(pin)
     return False
-
 
 def _stored_labels(columns) -> list:
     """Column labels from stored storage, never a subclass
@@ -506,6 +841,16 @@ def _claim_dissent(df: pd.DataFrame) -> bool:
     seen: dict[str, set] = {}
     for col in df.columns:
         if not isinstance(col, str):
+            # Container-dressed claim (data15a); extraction
+            # callback restored before judging.
+            pin = _pin_machinery()
+            texts = _label_texts(col)
+            _restore_machinery(pin)
+            if texts is None or any(
+                    t.lower() in _CLAIM_KINDS
+                    or _round15_identity(t) in _CLAIM_KINDS
+                    for t in texts):
+                return True
             continue
         hit = _CLAIM_FOLDED.get(_norm_name(col))
         if hit is None:
@@ -548,6 +893,17 @@ def _canonical(df: pd.DataFrame) -> pd.DataFrame:
     Extra columns (source_bars) ride along."""
     if not isinstance(df, pd.DataFrame) or not len(df) \
             or len(df) > _MAX_FRAME_ROWS:
+        out = pd.DataFrame(columns=CANONICAL_COLUMNS)
+        out.index = pd.DatetimeIndex([], tz="UTC")
+        return out
+    pin = _pin_machinery()
+    try:
+        dressed = _respelled_dup(_stored_labels(df.columns))
+    except Exception:  # noqa: BLE001 - snapshot judges below
+        dressed = False
+    finally:
+        _restore_machinery(pin)
+    if dressed:
         out = pd.DataFrame(columns=CANONICAL_COLUMNS)
         out.index = pd.DatetimeIndex([], tz="UTC")
         return out
@@ -802,7 +1158,7 @@ def load_histdata_m1(path: str | Path) -> pd.DataFrame:
     except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         raise ValueError(
             f"HistData M1 shape error in {_label(path)}: "
-            f"{redact_secrets(str(exc))}") from exc
+            f"{_redact(str(exc))}") from exc
     ts = pd.to_datetime(raw["ts"], format="%Y%m%d %H%M%S",
                         errors="coerce")
     idx = (ts + pd.Timedelta(hours=5)).dt.tz_localize("UTC")
@@ -925,7 +1281,7 @@ def load_histdata_ticks(path: str | Path, tf: str = "M5") -> pd.DataFrame:
     except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         raise ValueError(
             f"HistData tick shape error in {_label(path)}: "
-            f"{redact_secrets(str(exc))}") from exc
+            f"{_redact(str(exc))}") from exc
     ts = pd.to_datetime(raw["ts"], format="%Y%m%d %H%M%S%f",
                         errors="coerce")
     idx = (ts + pd.Timedelta(hours=5)).dt.tz_localize("UTC")
@@ -1411,7 +1767,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
     except Exception as exc:  # missing/bad manifest, bad zip
         raise ValueError(
             f"export_fx {_label(path)}: cannot read manifest: "
-            f"{redact_secrets(str(exc))}") from exc
+            f"{_redact(str(exc))}") from exc
 
     def _bad(msg):
         return ValueError(f"export_fx {_label(path)}: {msg}")
@@ -1439,6 +1795,26 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                             "login", "auth", "bearer", "session",
                             "cookie", "private", "accesskey")):
                     return True
+                # pass/pwd/passphrase dress (data15a), incl.
+                # encoded spellings; honest pass_rate /
+                # pwd_changed_at / password_length survive.
+                if isinstance(k, str):
+                    tokens = [t for t in re.split(
+                        r"[^a-z]+", str.__str__(k).lower()) if t]
+                    if tokens and tokens[0] in (
+                            "pass", "pwd", "passwd",
+                            "passphrase", "password") and not (
+                            len(tokens) > 1 and all(
+                                t in ("rate", "changed", "at",
+                                      "count", "length",
+                                      "policy")
+                                for t in tokens[1:])):
+                        return True
+                    if _round15_identity(str.__str__(k)) in (
+                            "pass", "pwd", "passwd",
+                            "passphrase", "password", "token",
+                            "secret"):
+                        return True
                 if _secret_keys(v):
                     return True
         elif isinstance(obj, list):
@@ -1467,6 +1843,16 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
         return bool(re.search(
             r"(password|passwd|token|secret|api[_-]?key|bearer)"
             r"\s*[:=]", obj, re.IGNORECASE)
+            # pass/pwd dress (data15a): "pass is <v>" /
+            # "pwd: <v>" / bare credential-shaped value;
+            # "pass rate rose" prose stays honest.
+            or re.search(
+                r"\b(passphrase|passwd|password|pass|pwd)\b"
+                r"\s*(?:is|:|=)\s*(?=\S{8,}|\S*\d)\S{4,}",
+                obj, re.IGNORECASE)
+            or re.search(
+                r"\b(pass|pwd)\s+(?=\S{8,})(?=\S*\d)\S+",
+                obj, re.IGNORECASE)
             # Shaped secrets under innocent keys (data9b):
             # a bearer credential, a JWT, an AWS-style key
             # id, a private-key block, URL credentials.
@@ -1602,7 +1988,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
             except Exception as exc:
                 raise _bad(
                     f"symbol {tf} member: "
-                    f"{redact_secrets(str(exc))}") from exc
+                    f"{_redact(str(exc))}") from exc
             # Manifest depth is evidence: count is the rows the
             # export wrote. A member whose raw row count disagrees
             # (truncated, swapped, inflated depth claim) or that

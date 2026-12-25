@@ -23,6 +23,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType as _MappingProxy
 
 import numpy as np
 import pandas as pd
@@ -169,19 +170,23 @@ PEER_NAMES = ("silver", "dollar")
 #: Plausible close scale per peer identity, mirroring the
 #: loader bands (SI=F / DX-Y.NYB): gold-scale tape under a peer
 #: label is a foreign instrument however clean its clock is.
-PEER_BAND = {"silver": (5.0, 1000.0), "dollar": (20.0, 1000.0)}
+PEER_BAND = _MappingProxy(
+    {"silver": (5.0, 1000.0), "dollar": (20.0, 1000.0)})
 
-_PEER_CLAIMS = {
-    "silver": {"SIF", "SI", "XAGUSD", "XAG", "SILVER"},
-    "dollar": {"DXYNYB", "DXY", "USDX", "DOLLAR"},
-}
-_CLAIM_VALUES = {
-    "currency": {"USD"},
-    "units": {"", "USD", "OZ", "OUNCE", "OUNCES", "USDOZ"},
-    "unit": {"", "USD", "OZ", "OUNCE", "OUNCES", "USDOZ"},
-    "timezone": {"UTC", "GMT", "Z", "0000"},
-    "tz": {"UTC", "GMT", "Z", "0000"},
-}
+_PEER_CLAIMS = _MappingProxy({
+    "silver": frozenset({"SIF", "SI", "XAGUSD", "XAG",
+                         "SILVER"}),
+    "dollar": frozenset({"DXYNYB", "DXY", "USDX", "DOLLAR"}),
+})
+_CLAIM_VALUES = _MappingProxy({
+    "currency": frozenset({"USD"}),
+    "units": frozenset({"", "USD", "OZ", "OUNCE", "OUNCES",
+                        "USDOZ"}),
+    "unit": frozenset({"", "USD", "OZ", "OUNCE", "OUNCES",
+                       "USDOZ"}),
+    "timezone": frozenset({"UTC", "GMT", "Z", "0000"}),
+    "tz": frozenset({"UTC", "GMT", "Z", "0000"}),
+})
 
 
 def _close_tape(frame):
@@ -253,7 +258,13 @@ def _same_tape(a, b, *, flat_b_exempt=False) -> bool:
     return False
 
 
-def _canonical_peer(frame, name):
+def _canonical_peer(frame, name,
+                    _bar=BAR_IDENTITY, _secret=SECRET_IDENTITY,
+                    _claim=CLAIM_IDENTITY,
+                    _canon=canonical_identity_name,
+                    _plain=plain_object_elements,
+                    _peer_claims=_PEER_CLAIMS,
+                    _claim_values=_CLAIM_VALUES):
     """Plain snapshot of a peer frame with honest capitalized
     OHLC normalized to lowercase, or None when unsound:
     respelled-duplicate bar columns, secret columns, or
@@ -267,8 +278,7 @@ def _canonical_peer(frame, name):
         return None
     try:
         # Evil object elements callback-mutate during a copy.
-        if any(dtype.kind == "O" and not plain_object_elements(
-                frame.iloc[:, pos].tolist())
+        if any(dtype.kind == "O" and not _plain(frame.iloc[:, pos].tolist())
                for pos, dtype in enumerate(frame.dtypes)):
             return None
         from .data import _plain_columns
@@ -280,20 +290,20 @@ def _canonical_peer(frame, name):
     bar_seen = set()
     rename = {}
     for col in out.columns:
-        if canonical_identity_name(col, SECRET_IDENTITY):
+        if _canon(col, _secret):
             return None
-        bar = canonical_identity_name(col, BAR_IDENTITY)
+        bar = _canon(col, _bar)
         if bar is not None:
             if bar in bar_seen:
                 return None
             bar_seen.add(bar)
             if col.lower() == bar and col != bar:
                 rename[col] = bar
-        claim = canonical_identity_name(col, CLAIM_IDENTITY)
+        claim = _canon(col, _claim)
         if claim is not None:
-            allowed = _PEER_CLAIMS.get(name, set()) \
+            allowed = _peer_claims.get(name, frozenset()) \
                 if claim in ("symbol", "instrument", "ticker") \
-                else _CLAIM_VALUES.get(claim, set())
+                else _claim_values.get(claim, frozenset())
             for value in out[col].tolist():
                 if value is None or value is pd.NA \
                         or value is pd.NaT:
@@ -309,7 +319,7 @@ def _canonical_peer(frame, name):
     return out
 
 
-def _peer_sound(frame, name=None) -> bool:
+def _peer_sound(frame, name=None, _band=PEER_BAND) -> bool:
     """A canonical peer frame the RS leg can honestly read:
     sorted, deduped, NaT-free clock, sound close (OHLC
     geometry when present) inside the peer's scale band."""
@@ -330,7 +340,7 @@ def _peer_sound(frame, name=None) -> bool:
         else _now.tz_localize(None)
     if frame.index.max() > _ceil:
         return False    # future peer bars are lookahead
-    band = PEER_BAND.get(name)
+    band = _band.get(name)
     if band is not None:
         tape = _close_tape(frame)
         if tape is None or float(tape[1].min()) < band[0] \
@@ -377,7 +387,9 @@ def _peer_usable(frame, df, name=None) -> bool:
     return len(overlap) > 100
 
 
-def _peer_snapshot(peers):
+def _peer_snapshot(peers, _names=PEER_NAMES,
+                   _canonical=_canonical_peer,
+                   _sound=_peer_sound):
     """(canonical {name: frame|None}, dissent, unsound names)
     read once from stored dict entries: duplicate plain keys,
     lying/extra/confusable keys beside the honest peers are
@@ -392,15 +404,15 @@ def _peer_snapshot(peers):
     for key in dict.__iter__(peers):
         value = dict.__getitem__(peers, key)
         if type(key) is not str or key in seen \
-                or key not in PEER_NAMES:
+                or key not in _names:
             dissent = True
             continue
         seen.add(key)
         if value is None:
             canonical[key] = None
             continue
-        frame = _canonical_peer(value, key)
-        if frame is None or not _peer_sound(frame, key):
+        frame = _canonical(value, key)
+        if frame is None or not _sound(frame, key):
             unsound.add(key)
             canonical[key] = None
         else:
@@ -408,25 +420,33 @@ def _peer_snapshot(peers):
     return canonical, dissent, unsound
 
 
-def peers_available(peers, df=None) -> dict:
+
+
+def peers_available(peers, df=None, _names=PEER_NAMES,
+                    _snapshot=_peer_snapshot,
+                    _same=_same_tape,
+                    _usable=_peer_usable) -> dict:
     """{silver, dollar} -> usable peer frame present (>100 sound
     bars overlapping ``df`` when given).  Always both keys: an
     absent peer reads UNAVAILABLE in reports, never silently
     omitted.  Same-tape twins, gold served as a peer, and
     dissenting extra keys read unavailable, never measured."""
-    canonical, dissent, _unsound = _peer_snapshot(peers)
-    if dissent or _same_tape(canonical.get("silver"),
+    canonical, dissent, _unsound = _snapshot(peers)
+    if dissent or _same(canonical.get("silver"),
                              canonical.get("dollar")):
         # One tape wearing both peer labels fakes two independent
         # RS legs agreeing — neither leg is measured.
-        return {name: False for name in PEER_NAMES}
-    return {name: bool(_peer_usable(canonical.get(name), df, name)
-                       and not _same_tape(canonical.get(name), df,
-                                  flat_b_exempt=True))
-            for name in PEER_NAMES}
+        return {name: False for name in _names}
+    return {name: bool(_usable(canonical.get(name), df, name)
+                       and not _same(canonical.get(name), df,
+                                     flat_b_exempt=True))
+            for name in _names}
 
 
-def check_peers_available(peers_avail) -> dict:
+
+
+def check_peers_available(peers_avail,
+                          _names=PEER_NAMES) -> dict:
     """Validate a peers_available mapping for a report; missing
     peers read unavailable, junk values are a named refusal."""
     if not isinstance(peers_avail, dict):
@@ -441,11 +461,12 @@ def check_peers_available(peers_avail) -> dict:
             raise ValueError("peers_available must map "
                              "silver/dollar to bools")
         plain[k] = dict.__getitem__(peers_avail, k)
-    if any(k not in PEER_NAMES or type(v) is not bool
+    if any(k not in _names or type(v) is not bool
            for k, v in plain.items()):
         raise ValueError("peers_available must map silver/dollar "
                          "to bools")
-    return {name: plain.get(name, False) for name in PEER_NAMES}
+    return {name: plain.get(name, False)
+            for name in _names}
 
 
 def peers_line(peers_avail) -> str:
@@ -456,7 +477,8 @@ def peers_line(peers_avail) -> str:
         + ". RS rows are meaningful only for available peers.")
 
 
-def check_families(families, *, allow_none: bool = True):
+def check_families(families, *, allow_none: bool = True,
+                   _vocab=FAMILIES):
     """Validate a feature-family set: None (features off) or a
     non-empty set/tuple of known family names.  A bare string used
     to iterate into one-letter 'families' and an unknown name
@@ -472,7 +494,7 @@ def check_families(families, *, allow_none: bool = True):
                          f"got {type(families).__name__}")
     fams = list(families)
     if not fams or len(set(fams)) != len(fams) or any(
-            type(f) is not str or f not in FAMILIES for f in fams):
+            type(f) is not str or f not in _vocab for f in fams):
         # Never echo the names: a secret-shaped family name
         # rode its own refusal into the record (data14c).
         raise ValueError("unknown/duplicate feature families "
@@ -480,7 +502,9 @@ def check_families(families, *, allow_none: bool = True):
     return frozenset(fams)
 
 
-def check_peers(peers) -> dict:
+def check_peers(peers, _names=PEER_NAMES,
+                _snapshot=_peer_snapshot,
+                _same=_same_tape) -> dict:
     """Peers are {silver, dollar} -> sound frame | None.  A junk
     value (a 200-char string used to read "available" by len()),
     an unknown/confusable/duplicate peer name, a same-tape
@@ -493,13 +517,13 @@ def check_peers(peers) -> dict:
         return {}
     if not isinstance(peers, dict):
         raise ValueError("peers must map silver/dollar to frames")  # noqa: TRY004
-    canonical, dissent, unsound = _peer_snapshot(peers)
+    canonical, dissent, unsound = _snapshot(peers)
     if dissent:
         raise ValueError("peers must map silver/dollar to frames")
-    if _same_tape(canonical.get("silver"),
+    if _same(canonical.get("silver"),
                   canonical.get("dollar")):
         raise ValueError("silver and dollar peers are the same tape")
-    for name in PEER_NAMES:
+    for name in _names:
         if name in unsound:
             raise ValueError(f"peer {name!r} is not a sound frame")
     return canonical
@@ -785,8 +809,14 @@ class AblationResult:
     all_features: ConfigResult | None = None
 
 
+
 def run_ablation(df: pd.DataFrame, peers: dict | None = None,
-                 families: tuple = FAMILIES) -> AblationResult:
+                 families: tuple = FAMILIES,
+                 _vocab=FAMILIES, _names=PEER_NAMES,
+                 _check_peers=check_peers,
+                 _check_families=check_families,
+                 _same=_same_tape,
+                 _available=peers_available) -> AblationResult:
     # _check_run_frame returns (years, primary, thresholds);
     # years is the span float alone — the whole tuple in
     # SuiteResult/AblationResult.years failed the suite's own
@@ -798,14 +828,14 @@ def run_ablation(df: pd.DataFrame, peers: dict | None = None,
     # caller's peers/families after the check let a flipping
     # iterable or a mutated frame rebind the run to unchecked
     # data.  Gold served as a peer refuses before measuring.
-    peers = check_peers(peers) if peers is not None else None
+    peers = _check_peers(peers) if peers is not None else None
     if peers:
-        for name in PEER_NAMES:
-            if _same_tape(peers.get(name), df, flat_b_exempt=True):
+        for name in _names:
+            if _same(peers.get(name), df, flat_b_exempt=True):
                 raise ValueError(
                     f"peer {name!r} is the gold tape itself")
-    checked = check_families(families, allow_none=False)
-    families = tuple(f for f in FAMILIES if f in checked)
+    checked = _check_families(families, allow_none=False)
+    families = tuple(f for f in _vocab if f in checked)
 
     plain_states = MarketReader().read(df)
     base = _run_config(df, plain_states, years, None, "Phase 2 baseline")
@@ -819,7 +849,7 @@ def run_ablation(df: pd.DataFrame, peers: dict | None = None,
     all_res = _run_config(df, featured_states, years,
                           frozenset(families), "ALL families")
 
-    peers_avail = peers_available(peers, df)
+    peers_avail = _available(peers, df)
     return AblationResult(
         bars=len(df), start=str(df.index[0]), end=str(df.index[-1]),
         years=years, peers_available=peers_avail, base=base,

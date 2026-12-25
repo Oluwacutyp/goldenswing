@@ -30,7 +30,7 @@ from .data import (
     _write_cache,
     clean_bars,
 )
-from .mt5_native_data import _norm_name
+from .mt5_native_data import _encoded_dissent, _norm_name
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
@@ -238,7 +238,8 @@ def _strict_granularity(granularity) -> str:
 def fetch_oanda_range(instrument: str = INSTRUMENT,
                       granularity: str = "H1",
                       start: str | None = None,
-                      end: str | None = None) -> pd.DataFrame:
+                      end: str | None = None,
+                      _judge=_encoded_dissent) -> pd.DataFrame:
     """All complete candles in [start, end) via paginated requests.
 
     ``start``/``end`` are ISO-8601 UTC strings. Walks forward in
@@ -307,6 +308,13 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
         # close) are an unproven page, never dropped
         # unread (data14b).  An empty exact frame ends
         # the walk.
+        if type(df) is pd.DataFrame \
+                and _judge(df.columns):
+            # Encoded/forged twin page column (data15b):
+            # the normalize callback rebinding the vocab/
+            # judge cannot mint it — captured judge.
+            raise ValueError(
+                "OANDA page encoded/forged dissent column")
         if type(df) is not pd.DataFrame \
                 or type(df.columns) is not pd.Index \
                 or len(set(df.columns)) != len(df.columns) \
@@ -417,7 +425,8 @@ def _cache_path(granularity: str, start: str, end: str) -> Path:
 
 
 def load_oanda(granularity: str, start: str, end: str,
-               refresh: bool = False) -> pd.DataFrame:
+               refresh: bool = False,
+               _judge=_encoded_dissent) -> pd.DataFrame:
     """Cached HTF history for a backtest window."""
     if type(refresh) is not bool:
         raise ValueError(
@@ -430,6 +439,15 @@ def load_oanda(granularity: str, start: str, end: str,
     if cp.is_file() and not cp.is_symlink() and not refresh:
         try:
             raw = _read_cache_csv(cp)
+            if _judge(raw.columns):
+                # Encoded/forged twin or encoded symbol
+                # claim in cache (data15b): clean_bars
+                # dropping it unread would serve the
+                # honest columns over their dissent.
+                # Secret dress (pass/pwd/pass_rate) is an
+                # honest extra, dropped by clean_bars.
+                raise ValueError(
+                    "encoded/forged dissent column")
             # Respelled claim names (data14b): the exact-
             # name claim check never saw an invisible-dressed symbol=
             # EURUSD, and clean_bars dropped it unread —

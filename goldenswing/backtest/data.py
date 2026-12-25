@@ -26,6 +26,7 @@ import stat
 import tempfile
 import unicodedata
 from pathlib import Path
+from types import MappingProxyType as _MappingProxy
 from urllib.parse import unquote as _unquote
 
 import numpy as np
@@ -177,6 +178,313 @@ _LEET = str.maketrans({
     "@": "a", "$": "s", "!": "i"})
 
 
+_DISSENT_STEMS = _MappingProxy({
+    "open": "open", "opening": "open", "opens": "open",
+    "high": "high", "highest": "high", "highs": "high",
+    "low": "low", "lowest": "low", "lows": "low",
+    "close": "close", "closing": "close", "closes": "close",
+    "volume": "volume", "spread": "spread", "bid": "bid",
+    "ask": "ask", "symbol": "symbol",
+    "instrument": "instrument", "ticker": "ticker",
+    "currency": "currency", "units": "units",
+    "unit": "unit", "timezone": "timezone", "tz": "tz",
+    "pair": "pair", "asset": "asset",
+    "underlying": "underlying", "contract": "contract",
+    "basecurrency": "base_currency",
+    "quotecurrency": "quote_currency",
+    "utcoffset": "utc_offset", "pass": "pass", "pwd": "pwd",
+    "passwd": "passwd", "passphrase": "passphrase",
+    "password": "password", "token": "token",
+    "secret": "secret"})
+_AUTHORITY_STEMS = _MappingProxy({
+    k: v for k, v in _DISSENT_STEMS.items()
+    if v not in ("volume", "spread", "bid", "ask", "pass",
+                 "pwd", "passwd", "passphrase", "password",
+                 "token", "secret")})
+
+# Encoded/forged dissent (data15a): chunked (space/newline/
+# tab/hyphen) base64/hex, NATO phonetic, braille and
+# base32hex spellings of a bar/identity stem, and forged-
+# authority twins (official/verified/canonical/true/
+# certified/trusted/genuine + stem, composed with the
+# encodings), beside the honest column are the same second
+# voice.  Only a decoding landing exactly on a stem
+# dissents, so honest fields, near-miss encodings and the
+# 139 registry names never decode into a twin they are
+# not; official_volume / true_range / canonical_form stay
+# honest extras.  Vocab is immutable and captured by
+# reference: a container/value callback rebinding it
+# mid-load must not widen the judge.
+_NATO_WORDS = _MappingProxy({
+    "alpha": "a", "bravo": "b", "charlie": "c", "delta": "d",
+    "echo": "e", "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n", "oscar": "o",
+    "papa": "p", "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z"})
+_BRAILLE_LETTERS = _MappingProxy(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+_AUTHORITY_WORDS = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "genuine", "trusted",
+    "definitive", "authentic"))
+_CHUNK_SEPS = " \t\r\n-"
+_SECRET_DRESS_RE = re.compile(
+    r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
+    r"(?:\s*(?:is|:|=)\s*|\s+"
+    r"|[-_](?!(?:rate|changed|count|length|policy)"
+    r"(?![a-z])))"
+    r"(?=[^\s\"\',}]{8,}|[^\s\"\',}]*\d)"
+    r"[^\s\"\',}]{4,}")
+_HONEST_DRESS_RE = re.compile(
+    r"(?i)\b(?:pass_rate|pwd_changed_at|password_length"
+    r"|pass_count|pwd_count)\s*[:=]\s*[^\s\"\',}]+")
+
+
+def _redact(text, _base=redact_secrets,
+            _dress=_SECRET_DRESS_RE,
+            _honest=_HONEST_DRESS_RE) -> str:
+    """redact_secrets plus pass/pwd/passwd dress (data15a):
+    "pass is <v>" / "pwd: <v>" / "pass=<v>.zip" leaked
+    through the shared redactor, whose key list stops at
+    password/passwd with [:=].  The value floor (length or
+    a digit) keeps "pass rate rose" honest prose intact,
+    and honest pass_rate / pwd_changed_at assignments are
+    sheltered from both redactors."""
+    def _sub(m):
+        return m.group(0)[:len(m.group(1))] + "=[redacted]"
+    text = str(text)
+    sentinel = next(
+        (chr(c) for c in range(0xE000, 0xE100)
+         if chr(c) not in text), None)
+    sheltered = []
+    if sentinel is not None:
+        def _shelter(m):
+            sheltered.append(m.group(0))
+            return f"{sentinel}{len(sheltered) - 1}{sentinel}"
+        text = _honest.sub(_shelter, text)
+    out = _dress.sub(_sub, _base(_dress.sub(_sub, text)))
+    if sentinel is not None:
+        for i, kept in enumerate(sheltered):
+            out = out.replace(f"{sentinel}{i}{sentinel}", kept)
+    return out
+
+
+def _decoded_stem(s, _stems=_DISSENT_STEMS):
+    """Chunk-joined candidate decoding exactly (canonical
+    re-encode) to a stem, else None."""
+    if len(s) >= 4 and len(s) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in s):
+        try:
+            raw = bytes.fromhex(s)
+        except ValueError:
+            raw = b""
+        hit = _stems.get(raw.decode("ascii", "ignore").lower())
+        if hit is not None and raw.hex() == s.lower():
+            return hit
+    body = s.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 and all(
+            c.isalnum() or c in "+/_" for c in body):
+        try:
+            raw = _b64.b64decode(
+                body + "=" * (-len(body) % 4),
+                altchars=b"-_", validate=False)
+        except Exception:  # noqa: BLE001 - not an encoding
+            raw = b""
+        hit = _stems.get(raw.decode("ascii", "ignore").lower())
+        if hit is not None and s in (
+                _b64.b64encode(raw).decode(),
+                _b64.b64encode(raw).decode().rstrip("="),
+                _b64.urlsafe_b64encode(raw).decode(),
+                _b64.urlsafe_b64encode(raw).decode().rstrip("=")):
+            return hit
+    upper = s.upper()
+    if len(upper) >= 5 and all(
+            c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
+            for c in upper):
+        padded = upper.rstrip("=")
+        padded += "=" * (-len(padded) % 8)
+        try:
+            raw = _b64.b32hexdecode(padded)
+        except Exception:  # noqa: BLE001 - not an encoding
+            raw = b""
+        hit = _stems.get(raw.decode("ascii", "ignore").lower())
+        if hit is not None and upper in (
+                _b64.b32hexencode(raw).decode(),
+                _b64.b32hexencode(raw).decode().rstrip("=")):
+            return hit
+    return None
+
+
+def _round15_identity(text, _stems=_DISSENT_STEMS,
+                      _authority_stems=_AUTHORITY_STEMS,
+                      _nato=_NATO_WORDS,
+                      _braille=_BRAILLE_LETTERS,
+                      _authority=_AUTHORITY_WORDS,
+                      _decode=_decoded_stem):
+    """One stored label text is an encoded/authority twin:
+    the plain stem it dissents from, else None."""
+    if not text or len(text) > 256:
+        return None
+    if not text.isascii():
+        letters = []
+        seen_braille = False
+        for c in text:
+            if c in _braille:
+                letters.append(_braille[c])
+                seen_braille = True
+            elif c == "⠠" or c in _CHUNK_SEPS or c == "_":
+                continue
+            elif c.isascii() and c.isalpha():
+                letters.append(c.lower())
+            else:
+                return None
+        if not seen_braille:
+            return None
+        joined = "".join(letters)
+        hit = _stems.get(joined)
+        if hit is not None:
+            return hit
+        for word in _authority:
+            if joined.startswith(word):
+                hit = _authority_stems.get(joined[len(word):])
+                if hit is not None:
+                    return hit
+            if joined.endswith(word):
+                hit = _authority_stems.get(joined[:-len(word)])
+                if hit is not None:
+                    return hit
+        return None
+    low = text.lower()
+    tokens = re.findall(r"[a-z]+", low)
+    token_set = set(tokens)
+    if token_set & _authority:
+        for tok in tokens:
+            hit = _authority_stems.get(tok)
+            if hit is not None:
+                return hit
+        rest = [tok for tok in tokens
+                if tok not in _authority
+                and tok not in ("price", "value", "the")]
+        if len(rest) >= 2 and all(tok in _nato for tok in rest):
+            hit = _authority_stems.get(
+                "".join(_nato[tok] for tok in rest))
+            if hit is not None:
+                return hit
+        stripped = re.sub(
+            r"(?i)(?<![a-z])(?:"
+            + "|".join(sorted(_authority)) + r")(?![a-z])",
+            "", text)
+        joined = "".join(
+            c for c in stripped
+            if c not in _CHUNK_SEPS and c != "_")
+        if joined:
+            hit = _decode(joined, _authority_stems)
+            if hit is not None:
+                return hit
+    if len(tokens) >= 2 and all(tok in _nato for tok in tokens):
+        hit = _stems.get("".join(_nato[tok] for tok in tokens))
+        if hit is not None:
+            return hit
+    if len(tokens) == 1 and low.isalpha() and len(low) >= 9:
+        stem = low
+        for suffix in ("price", "value"):
+            if stem.endswith(suffix):
+                stem = stem[:-len(suffix)]
+                break
+        for word in _authority:
+            if stem.startswith(word):
+                hit = _authority_stems.get(stem[len(word):])
+                if hit is not None:
+                    return hit
+            if stem.endswith(word):
+                hit = _authority_stems.get(stem[:-len(word)])
+                if hit is not None:
+                    return hit
+        if any(low.startswith(word) for word in _nato):
+            states = {0: ""}
+            for pos in range(len(low)):
+                letters = states.get(pos)
+                if letters is None:
+                    continue
+                for word, letter in _nato.items():
+                    if low.startswith(word, pos):
+                        states[pos + len(word)] = letters + letter
+            hit = _stems.get(states.get(len(low)) or "")
+            if hit is not None:
+                return hit
+    if low.startswith(tuple(_authority)) \
+            or low.endswith(tuple(_authority)):
+        for word in _authority:
+            rest = None
+            if low.startswith(word):
+                rest = text[len(word):]
+            elif low.endswith(word):
+                rest = text[:-len(word)]
+            if rest:
+                joined = "".join(
+                    c for c in rest
+                    if c not in _CHUNK_SEPS and c != "_")
+                if joined:
+                    hit = _decode(joined, _authority_stems)
+                    if hit is not None:
+                        return hit
+    if any(c in text for c in _CHUNK_SEPS + "_"):
+        joined = "".join(
+            c for c in text.strip()
+            if c not in _CHUNK_SEPS and c != "_")
+        if joined:
+            return _decode(joined, _stems)
+    if len(text) >= 5 and (any(c.isdigit() for c in text)
+                           or "=" in text) and all(
+            c.isalnum() or c == "=" for c in text):
+        return _decode(text, _stems)
+    return None
+
+
+def _label_texts(label, _depth=0):
+    """Stored texts inside a label (container dress reads
+    STORED elements; a boom/deep container is ambiguous,
+    never an honest extra — data15a).  Recursion is a
+    closure: a callback rebinding this name mid-extraction
+    must not judge the remaining stored texts."""
+    def _rec(part, depth):
+        if isinstance(part, str):
+            return [str.__str__(part)]
+        if isinstance(part, (bytes, bytearray)):
+            return [bytes(part).decode("utf-8", "ignore")]
+        if depth > 8:
+            return None
+        if isinstance(part, tuple):
+            stored = tuple.__iter__(part)
+        elif isinstance(part, list):
+            stored = list.__iter__(part)
+        elif isinstance(part, frozenset):
+            stored = frozenset.__iter__(part)
+        elif isinstance(part, set):
+            stored = set.__iter__(part)
+        elif hasattr(type(part), "__iter__"):
+            try:
+                stored = iter(part)
+            except Exception:  # noqa: BLE001 - dying container
+                return None
+        else:
+            return []
+        texts = []
+        try:
+            for item in stored:
+                got = _rec(item, depth + 1)
+                if got is None:
+                    return None
+                texts.extend(got)
+                if len(texts) > 64:
+                    return None
+        except Exception:  # noqa: BLE001 - dying container
+            return None
+        return texts
+    return _rec(label, _depth)
 def _norm_name(name) -> str:
     """Respelled-name key: fullwidth/homoglyph/zero-width/
     combining/separator/case/leet/percent/entity variants of
@@ -190,15 +498,38 @@ def _norm_name(name) -> str:
         # Tuple-nested label (data12a): ("open", "x") /
         # ("data", "open") beside the plain column is the
         # same ambiguous tape, never a dropped extra.
-        parts = [_norm_name(p) for p in name]
+        parts = [_norm_name(p) for p in tuple.__iter__(name)]
         for part in parts:
-            if part in _BAR_SYNONYMS or part in _CANONICAL_FOLDED:
+            if part in _BAR_SYNONYMS or part in _CANONICAL_FOLDED \
+                    or part in ("symbol", "lnstrument", "tlcker",
+                                "currency", "unlts", "unlt",
+                                "tlmezone", "tz", "palr", "asset",
+                                "underlylng", "contract",
+                                "basecurrency", "quotecurrency",
+                                "utcoffset"):
                 return part
         return "".join(parts)
     elif isinstance(name, str):
         plain = str.__str__(name)
+    elif hasattr(type(name), "__iter__"):
+        # Container dress (data15a): frozenset / lying
+        # iterable labels read as their stored texts.
+        texts = _label_texts(name)
+        if texts is None:
+            return "\x00ambiguous"
+        for text in texts:
+            key = _norm_name(text)
+            if key in _BAR_SYNONYMS or key in _CANONICAL_FOLDED:
+                return key
+        return "".join(_norm_name(t) for t in texts)
     else:
         plain = str(name)
+    # Round15 encoded/forged twin (data15a): chunked
+    # base64/hex, NATO, braille, base32hex and
+    # official/verified/... + stem are the stem itself.
+    ident = _round15_identity(plain)
+    if ident is not None:
+        return ident.replace("_", "").replace("i", "l")
     for _ in range(8):
         nxt = _unquote(_html.unescape(plain))
         # Escape-encoded letters ("\\u006fpen", "\\x6fpen",
@@ -337,10 +668,32 @@ _CANONICAL_FOLDED = frozenset({
     "bld", "ask"})
 
 
-def _respelled_dup(columns) -> bool:
-    keys = [_BAR_SYNONYMS.get(_norm_name(c), _norm_name(c))
-            for c in columns
-            if isinstance(c, (str, bytes, tuple))]
+def _respelled_dup(columns, _norm=_norm_name,
+                   _texts=_label_texts,
+                   _synonyms=_BAR_SYNONYMS) -> bool:
+    """Respelled/encoded/container duplicate labels: a
+    container or lying-iterable label reads as its stored
+    texts, and a callback rebinding vocab/judge during
+    extraction is restored before the next label is judged
+    (data15a)."""
+    pin = _pin_machinery()
+    keys = []
+    try:
+        for c in columns:
+            if isinstance(c, (str, bytes)):
+                key = _norm(c)
+                _restore_machinery(pin)
+                keys.append(_synonyms.get(key, key))
+            elif hasattr(type(c), "__iter__"):
+                texts = _texts(c)
+                _restore_machinery(pin)
+                if texts is None:
+                    return True
+                for text in texts:
+                    key = _norm(text)
+                    keys.append(_synonyms.get(key, key))
+    finally:
+        _restore_machinery(pin)
     return len(set(keys)) != len(keys)
 
 
@@ -416,6 +769,21 @@ def _claim_columns_ok(df, symbol) -> bool:
                     str(symbol).upper(), (symbol,))}
     for col in df.columns:
         if not isinstance(col, (str, bytes, tuple)):
+            # Container-dressed claim beside the exact claim
+            # (data15a); extraction callback restored first.
+            pin = _pin_machinery()
+            texts = _label_texts(col)
+            _restore_machinery(pin)
+            claim_names = {
+                "symbol", "instrument", "ticker", "currency",
+                "units", "unit", "timezone", "tz", "pair",
+                "asset", "underlying", "contract",
+                "base_currency", "quote_currency", "utc_offset"}
+            if texts is None or any(
+                    t.lower() in claim_names
+                    or _round15_identity(t) in claim_names
+                    for t in texts):
+                return False
             continue
         plain = str.__str__(col) if isinstance(col, str) \
             else None
@@ -451,7 +819,7 @@ def _label(path) -> str:
     """Path for an error/log line, credential-shaped segments
     redacted: a cache named "token=....csv" must not ride its
     own refusal into the record (data10a)."""
-    return redact_secrets(str(path))
+    return _redact(str(path))
 
 
 #: Plausible per-bar price scale per known symbol (the modes
@@ -740,9 +1108,7 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
             or type(df.columns) is not pd.Index \
             or type(df.index) is not pd.DatetimeIndex \
             or not plain_tz(df.index.tz) \
-            or len(df.columns) > MAX_FRAME_COLUMNS \
-            or not all(plain_numeric_dtype(df.iloc[:, i].dtype)
-                       for i in range(len(df.columns))):
+            or len(df.columns) > MAX_FRAME_COLUMNS:
         _warn("refusing to cache unproven frame %s",
               _label(cache_path))
         return
@@ -750,7 +1116,9 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
     # carrying a secret-shaped extra column, duplicate labels,
     # huge/future/unsorted bars was written verbatim — leaking
     # the extra column and poisoning the cache with tape the
-    # reader then refuses (data9a).  Uncleanable = no write.
+    # reader then refuses (data9a).  A string secret/note
+    # extra is dropped by the clean, not a refusal to cache
+    # the sound bars (data15a).  Uncleanable = no write.
     df = clean_bars(df)
     if not len(df):
         _warn("refusing to cache unproven frame %s",
@@ -776,7 +1144,7 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
                                    suffix=".tmp")
     except OSError as exc:
         _warn("cache write degraded (%s)",
-                    redact_secrets(str(exc)))
+                    _redact(str(exc)))
         return
     try:
         # Write through the mkstemp fd itself, never by reopening
@@ -803,7 +1171,7 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
         os.replace(tmp, cache_path)
     except OSError as exc:
         _warn("cache write degraded (%s)",
-                    redact_secrets(str(exc)))
+                    _redact(str(exc)))
         try:
             os.unlink(tmp)
         except OSError:
@@ -903,6 +1271,8 @@ def clean_bars(df) -> pd.DataFrame:
     # of reading as its stored value (bt8a).
     plain_cols = [str.__str__(c) if isinstance(c, str) else c
                   for c in df.columns]
+    if _respelled_dup(df.columns):
+        return empty  # encoded/container twin (data15a)
     try:
         dup_cols = len(set(plain_cols)) != len(plain_cols)
     except TypeError:
@@ -959,6 +1329,8 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("frame lacks usable OHLC columns")
     plain_cols = [str.__str__(c) if isinstance(c, str) else c
                   for c in df.columns]
+    if _respelled_dup(df.columns):
+        raise ValueError("frame lacks usable OHLC columns")
     try:
         dup_cols = len(set(plain_cols)) != len(plain_cols)
     except TypeError:
@@ -1124,7 +1496,7 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
             df = _h1_bars(clean_bars(raw))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             _warn("GC=F cache unusable (%s); refetching",
-                  redact_secrets(str(exc)))
+                  _redact(str(exc)))
             df = pd.DataFrame(columns=OHLCV)
         if len(df) > 1000 and _h1_spacing(df) \
                 and _scale_ok(df, "GC=F") and _hole_ok(df):
@@ -1137,7 +1509,7 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
         # ride the warning log into the record (data10a).
         _warn(
             "GC=F fetch failed (%s); falling back to the vendored "
-            "OANDA H1 feed", redact_secrets(str(exc)))
+            "OANDA H1 feed", _redact(str(exc)))
         if not VENDORED_OANDA_H1.exists():
             raise RuntimeError(
                 "no GC=F cache, yfinance fetch failed, and the "

@@ -18,6 +18,7 @@ import quopri
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType as _MappingProxy
 
 # Confusables past the round12 tables: Armenian, Cherokee,
 # Canadian syllabics, IPA, Coptic, Latin-extended and
@@ -109,6 +110,8 @@ CONFUSABLE13.update({
     k.upper(): v for k, v in list(CONFUSABLE13.items())
     if len(k.upper()) == 1 and k.upper() != k})
 
+_CONFUSABLE13_CAPTURED = _MappingProxy(dict(CONFUSABLE13))
+
 # Honest telemetry / ledger names that must survive twin
 # judging and redaction whole (overreach is a bug too).
 HONEST_NORM_EXACT = frozenset({
@@ -122,6 +125,9 @@ HONEST_NORM_EXACT = frozenset({
     "marginused", "marginfree", "marginlevel",
     "margininitial", "marginmaintenance",
     "currencypair", "currencycode", "currencystrength",
+    # data15c: pass/pwd telemetry survives; the bare
+    # pass/pwd secret label beside it still dissents.
+    "passrate", "pwdindex", "pwdchangedat",
 })
 _SESSION_SECRET_NORMS = frozenset({
     "sessionid", "sessiontoken", "sessionkey",
@@ -160,14 +166,20 @@ def strip_invisible(text: str) -> str:
         and not 0xE0100 <= ord(ch) <= 0xE01EF)
 
 
-def fold_key_text(text: str) -> str:
+def fold_key_text(text: str,
+                  _confusables=_CONFUSABLE13_CAPTURED,
+                  _untag=untag,
+                  _strip=strip_invisible) -> str:
     """One spelling for secret-key text: untag, strip
-    invisible dress, accent-fold, confusable-fold."""
-    text = strip_invisible(untag(text))
+    invisible dress, accent-fold, confusable-fold.
+    Tables/judges captured by reference (data15c): a
+    value callback rebinding the module vocab mid-judgment
+    must not widen the judge."""
+    text = _strip(_untag(text))
     text = unicodedata.normalize("NFKD", text)
     text = "".join(c for c in text
                    if not unicodedata.combining(c))
-    return "".join(CONFUSABLE13.get(c, c) for c in text)
+    return "".join(_confusables.get(c, c) for c in text)
 
 
 def _printable_word(raw: bytes):
@@ -206,6 +218,204 @@ def _caesar(text: str, shift: int) -> str:
     return "".join(out)
 
 
+
+# Round15 dress (data15c audit): chunked base64/hex,
+# NATO phonetic, braille cells and base32hex spell the
+# same stem, and a forged-authority claim (official /
+# verified close) composed with any of them is the same
+# second voice.  Authority only dissents over a dissent
+# stem: official_volume / verified_session / true_range
+# stay honest extras.  Vocab immutable + captured.
+_NATO15 = _MappingProxy({
+    "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f",
+    "golf": "g", "hotel": "h", "india": "i",
+    "juliett": "j", "juliet": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q",
+    "romeo": "r", "sierra": "s", "tango": "t",
+    "uniform": "u", "victor": "v", "whiskey": "w",
+    "xray": "x", "yankee": "y", "zulu": "z"})
+_BRAILLE15 = _MappingProxy(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_FORGED_STEMS15 = frozenset((
+    "open", "high", "low", "close", "opening", "closing",
+    "highest", "lowest", "opens", "closes", "highs",
+    "lows", "bid", "ask", "mid", "price", "symbol",
+    "instrument", "ticker", "pair", "complete", "forming",
+    "tradeable", "tradable", "token", "password",
+    "passwd", "pwd", "pass", "passphrase", "passcode",
+    "secret", "credential", "credentials", "apikey",
+    "sessionid", "authorization", "bearer", "cookie",
+    "otp", "pin", "jwt", "time", "timestamp", "spread",
+    "balance", "equity", "leverage", "login", "demo",
+    "granularity", "timeframe", "disconnected", "stale",
+    "halted", "offline", "foreign"))
+_CHUNK_SEPS15 = " \t\r\n-"
+
+
+def _braille_reading15(text, _braille=_BRAILLE15):
+    if not any(c in _braille for c in text):
+        return None
+    letters = []
+    for c in text:
+        if c in _braille:
+            letters.append(_braille[c])
+        elif c == "⠠" or c in _CHUNK_SEPS15 or c == "_":
+            continue
+        elif c.isascii() and c.isalpha():
+            letters.append(c.lower())
+        else:
+            return None
+    return "".join(letters) or None
+
+
+def _nato_reading15(text, _nato=_NATO15):
+    tokens = [t for t in re.split(r"[^A-Za-z]+", text) if t]
+    if len(tokens) >= 3 and all(
+            t.casefold() in _nato for t in tokens):
+        return "".join(_nato[t.casefold()] for t in tokens)
+    low = text.strip().casefold()
+    if len(low) >= 9 and low.isalpha() and any(
+            low.startswith(w) for w in _nato):
+        states = {0: ""}
+        for pos in range(len(low)):
+            letters = states.get(pos)
+            if letters is None:
+                continue
+            for word, letter in _nato.items():
+                if low.startswith(word, pos):
+                    states[pos + len(word)] = letters + letter
+        joined = states.get(len(low))
+        if joined and len(joined) >= 3:
+            return joined
+    return None
+
+
+def _chunk_decodings15(text):
+    """Canonical chunk-joined hex/base64/base32/base32hex
+    decodings of one token (data15c): "Y2xv c2U=",
+    "63-6c-6f-73-65" and "CDM6-USR5" are close."""
+    out = set()
+    joined = "".join(c for c in text.strip()
+                     if c not in _CHUNK_SEPS15)
+    if not joined or len(joined) > 128:
+        return out
+    if len(joined) >= 6 and len(joined) % 2 == 0 and \
+            re.fullmatch(r"[0-9a-fA-F]+", joined):
+        word = _printable_word(bytes.fromhex(joined))
+        if word:
+            out.add(word)
+    body = joined.rstrip("=")
+    if len(body) >= 4 and re.fullmatch(
+            r"[A-Za-z0-9+/]+", body):
+        try:
+            raw = base64.b64decode(
+                body + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - not base64
+            raw = None
+        if raw is not None and base64.b64encode(
+                raw).decode().rstrip("=") == body:
+            word = _printable_word(raw)
+            if word:
+                out.add(word)
+    upper = body.upper()
+    if len(upper) >= 4 and re.fullmatch(r"[A-Z2-7]+", upper):
+        try:
+            raw = base64.b32decode(
+                upper + "=" * (-len(upper) % 8))
+        except Exception:  # noqa: BLE001 - not base32
+            raw = None
+        if raw is not None and base64.b32encode(
+                raw).decode().rstrip("=") == upper:
+            word = _printable_word(raw)
+            if word:
+                out.add(word)
+    if len(upper) >= 4 and re.fullmatch(r"[0-9A-V]+", upper):
+        try:
+            raw = base64.b32hexdecode(
+                upper + "=" * (-len(upper) % 8))
+        except Exception:  # noqa: BLE001 - not base32hex
+            raw = None
+        if raw is not None and base64.b32hexencode(
+                raw).decode().rstrip("=") == upper:
+            word = _printable_word(raw)
+            if word:
+                out.add(word)
+    return out
+
+
+def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
+    out = {text}
+    for reading in (_braille_reading15(text, _braille),
+                    _nato_reading15(text, _nato)):
+        if reading:
+            out.add(reading)
+    out |= _chunk_decodings15(text)
+    return out
+
+
+def _authority_readings15(text, _authority=_AUTHORITY15,
+                          _stems=_FORGED_STEMS15,
+                          _nato=_NATO15, _braille=_BRAILLE15):
+    """Forged-authority remainder readings (data15c):
+    official_close / officialclose / official Y2xv c2U= /
+    verified braille-close all claim the stem they dress.
+    Only a remainder landing on a dissent stem counts."""
+    out = set()
+    remainders = []
+    tokens = [t for t in re.split(r"[^A-Za-z0-9=+/]+", text)
+              if t]
+    low_tokens = [t.casefold() for t in tokens]
+    if any(t in _authority for t in low_tokens):
+        rest = [t for t in tokens
+                if t.casefold() not in _authority
+                and t.casefold() not in ("price", "value",
+                                         "the")]
+        if rest:
+            remainders.append(" ".join(rest))
+            remainders.append("".join(rest))
+        stripped = re.sub(
+            r"(?i)(?<![a-z])(?:"
+            + "|".join(sorted(_authority)) + r")(?![a-z])",
+            "", text)
+        remainders.append(stripped)
+    low = text.strip().casefold()
+    for word in _authority:
+        if low.startswith(word) and len(low) > len(word):
+            remainders.append(text.strip()[len(word):])
+        if low.endswith(word) and len(low) > len(word):
+            remainders.append(text.strip()[:-len(word)])
+    # Braille/NATO whole reading may carry the authority
+    # glued to the stem (verified + braille close).
+    for reading in (_braille_reading15(text, _braille),
+                    _nato_reading15(text, _nato)):
+        if reading:
+            remainders.append(reading)
+    for remainder in remainders:
+        if not remainder or not remainder.strip(
+                _CHUNK_SEPS15 + "_"):
+            continue
+        for reading in _readings15(remainder, _nato, _braille):
+            plain = re.sub(r"[^a-z]", "", reading.casefold())
+            if plain in _stems:
+                out.add(plain)
+            # Authority glued inside the reading itself.
+            for word in _authority:
+                if plain.startswith(word) and \
+                        plain[len(word):] in _stems:
+                    out.add(plain[len(word):])
+                if plain.endswith(word) and \
+                        plain[:-len(word)] in _stems:
+                    out.add(plain[:-len(word)])
+    return out
+
+
 def decoded_spellings(plain: str) -> set:
     """Encoded dress of one key: rot13 / base64 / base32 /
     hex / quoted-printable spellings decode to the plain
@@ -218,6 +428,18 @@ def decoded_spellings(plain: str) -> set:
     out = set()
     if not plain or len(plain) > 128:
         return out
+    # Chunked/NATO/braille/base32hex + forged-authority
+    # dress (data15c audit).
+    out |= _readings15(plain)
+    out |= _authority_readings15(plain)
+    _assign = re.match(
+        r"(?i)(password|passwd|passphrase|passcode|"
+        r"pass[_-]?code|pwd|pass|token|secret|api[_-]?key)"
+        r"\b\s*(?:is\b|[:=])", plain.strip())
+    if _assign:
+        out.add(re.sub(r"[^a-z]", "",
+                       _assign.group(1).casefold()))
+    out.discard(plain)
     if re.fullmatch(r"[A-Za-z_]+", plain):
         out.add(codecs.encode(plain, "rot_13"))
         if len(plain) <= 32:
@@ -304,7 +526,11 @@ def decoded_spellings(plain: str) -> set:
     out.discard(plain)
     return out
 
-def key_norm_variants(name, normfn) -> set:
+def key_norm_variants(name, normfn,
+                      _decoded=decoded_spellings,
+                      _fold=fold_key_text,
+                      _untag=untag,
+                      _strip=strip_invisible) -> set:
     """Every norm one key can wear: plain, untagged,
     invisible-stripped, and encoded decodings."""
     if isinstance(name, (bytes, bytearray)):
@@ -319,15 +545,16 @@ def key_norm_variants(name, normfn) -> set:
         # Python internals are never broker fields; caesar
         # dress would decode __le__ onto canonical sl.
         return set()
-    forms = {plain, untag(plain), strip_invisible(plain),
-             fold_key_text(plain)}
+    forms = {plain, _untag(plain), _strip(plain),
+             _fold(plain)}
     variants = set()
     for form in forms:
         variants.add(normfn(form))
-        for decoded in decoded_spellings(form):
+        for decoded in _decoded(form):
             variants.add(normfn(decoded))
-            variants.add(normfn(fold_key_text(decoded)))
+            variants.add(normfn(_fold(decoded)))
     return {v for v in variants if v}
+
 
 
 _PHRASE_DISSENT_RE = re.compile(
@@ -402,7 +629,8 @@ def _phrase_hit(plain: str) -> bool:
     return any(c in squashed for c in _PHRASE_COMPOUNDS)
 
 
-def phrase_dissent(value) -> bool:
+def phrase_dissent(value, _decoded=decoded_spellings,
+                   _plain=None, _hit=None) -> bool:
     if isinstance(value, (bytes, bytearray, memoryview)):
         try:
             value = bytes(value).decode("utf-8", "strict")
@@ -410,21 +638,22 @@ def phrase_dissent(value) -> bool:
             return True
     if not isinstance(value, str):
         return False
-    plain = _phrase_plain(str.__str__(value))
-    if _phrase_hit(plain):
+    _plain = _plain or _phrase_plain
+    _hit = _hit or _phrase_hit
+    plain = _plain(str.__str__(value))
+    if _hit(plain):
         return True
     # Encoded phrase dress (feed14a audit): base64 / rot13
     # / atbash / reverse of "feed disconnected" beside a
     # healthy claim is the same dissent in another alphabet.
     raw = str.__str__(value).strip()
     if 4 <= len(raw) <= 256:
-        candidates = set(decoded_spellings(raw))
+        candidates = set(_decoded(raw))
         candidates.add(codecs.encode(raw, "rot_13"))
         candidates.add(raw.translate(_ATBASH))
         candidates.add(raw[::-1])
         for cand in candidates:
-            if cand != raw and _phrase_hit(
-                    _phrase_plain(cand)):
+            if cand != raw and _hit(_plain(cand)):
                 return True
     return False
 
@@ -440,6 +669,7 @@ _NESTED_WORDS = (
     "timeframe",
     # Forged demo/authority/mute + concatenated dissent
     # (feed14a audit) nested beside the healthy claim.
+    "pass", "pwd", "passcode", "passwd", "passphrase",
     "demo", "is_demo", "account_type", "allow_live",
     "live_allowed", "authorized", "order_authority",
     "muted", "mute", "silenced", "feeddisconnected",
@@ -448,32 +678,42 @@ _NESTED_WORDS = (
 _NESTED_CACHE: dict = {}
 
 
-def _nested_vocab(normfn) -> frozenset:
+def _nested_vocab(normfn, _words=_NESTED_WORDS,
+                  _cache=_NESTED_CACHE) -> frozenset:
     # perf24c: pin the function itself — id() reuse after a
     # temp normfn died served the previous fn's vocab.
-    entry = _NESTED_CACHE.get(id(normfn))
+    entry = _cache.get(id(normfn))
     if entry is None or entry[0] is not normfn:
-        vocab = frozenset(normfn(w) for w in _NESTED_WORDS)
-        if len(_NESTED_CACHE) >= 64:
-            _NESTED_CACHE.clear()
-        _NESTED_CACHE[id(normfn)] = (normfn, vocab)
+        vocab = frozenset(normfn(w) for w in _words)
+        if len(_cache) >= 64:
+            _cache.clear()
+        _cache[id(normfn)] = (normfn, vocab)
         return vocab
     return entry[1]
 
 
-def nested_dissent(value, normfn, _depth=0) -> bool:
+_NESTED_JUDGES15 = ((phrase_dissent, key_norm_variants,
+                     honest_norm, _nested_vocab),)
+
+
+def nested_dissent(value, normfn, _depth=0,
+                   _judges=_NESTED_JUDGES15) -> bool:
     """Dissent buried in a container extra: {"meta":
     {"complete": false}}, {"notes": {"feed disconnected"}},
     a generator/set/list carrying the second truth beside
     the healthy claim.  Bounded depth/size; an iterator
     extra cannot be inspected without consuming it, so it
     is absent evidence, never an ignorable extra.  Honest
-    nested telemetry (session_*/pin_bar/...) stands."""
+    nested telemetry (session_*/pin_bar/...) stands.
+    Judges captured on entry (data15c): rebinding the
+    module vocab/judge names mid-scan must not widen it;
+    recursion carries the captured judges."""
+    _phrase, _variants, _honest, _vocab = _judges[0]
     if _depth > 4:
         return True
     if isinstance(value, (str, bytes, bytearray,
                           memoryview)):
-        return phrase_dissent(value)
+        return _phrase(value)
     # perf24c container dress: mappingproxy / ChainMap /
     # namespace / dict views / deque carried dissent past
     # the dict/list-only scan.
@@ -485,35 +725,35 @@ def nested_dissent(value, normfn, _depth=0) -> bool:
     if type(value).__name__ == "dict_keys":
         return nested_dissent(
             {k: None for k in list(value)[:200]},
-            normfn, _depth + 1)
+            normfn, _depth + 1, _judges)
     if type(value).__name__ == "dict_items":
         return nested_dissent(
-            dict(list(value)[:200]), normfn, _depth + 1)
+            dict(list(value)[:200]), normfn, _depth + 1, _judges)
     if type(value).__name__ == "dict_values":
-        return any(nested_dissent(item, normfn, _depth + 1)
+        return any(nested_dissent(item, normfn, _depth + 1, _judges)
                    for item in list(value)[:200])
     if type(value).__name__ == "deque":
         items = list(value)
         if len(items) > 200:
             return True
-        return any(nested_dissent(item, normfn, _depth + 1)
+        return any(nested_dissent(item, normfn, _depth + 1, _judges)
                    for item in items)
     if hasattr(value, "__dict__") and type(value).__name__ \
             in ("SimpleNamespace", "namespace"):
         return nested_dissent(
-            dict(vars(value)), normfn, _depth + 1)
+            dict(vars(value)), normfn, _depth + 1, _judges)
     if isinstance(value, dict):
-        vocab = _nested_vocab(normfn)
+        vocab = _vocab(normfn)
         items = list(dict.items(value))[:200]
         if len(dict.items(value)) > 200:
             return True
         for key, item in items:
-            variants = key_norm_variants(key, normfn)
+            variants = _variants(key, normfn)
             if variants and not any(
-                    honest_norm(v) for v in variants) \
+                    _honest(v) for v in variants) \
                     and variants & vocab:
                 return True
-            if nested_dissent(item, normfn, _depth + 1):
+            if nested_dissent(item, normfn, _depth + 1, _judges):
                 return True
         return False
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -530,14 +770,26 @@ def nested_dissent(value, normfn, _depth=0) -> bool:
             items = list(set.__iter__(value))
         if len(items) > 200:
             return True
-        return any(nested_dissent(item, normfn, _depth + 1)
-                   for item in items)
+        for item in items:
+            if isinstance(item, (str, bytes, bytearray)):
+                variants = _variants(item, normfn)
+                if variants & _vocab(normfn) and not any(
+                        _honest(v) for v in variants):
+                    return True
+            if nested_dissent(item, normfn, _depth + 1,
+                              _judges):
+                return True
+        return False
     return hasattr(value, "__next__") and hasattr(
         value, "__iter__")
 
 
+
 _SECRET_KEY = (
-    r"(?:password|passwd|pwd|passphrase|passcode|"
+    r"(?:password|passwd|passphrase|passcode|"
+    r"pass[_-]?code|"
+    r"pwd(?![_-](?:index|count|changed)\b)|"
+    r"pass(?![_-](?:rate|index|count|pct|percent|ratio)\b)|"
     # Leet / atbash / reverse key dress (feed14a audit):
     # p@ssw0rd / p455w0rd / kzhhdliw / drowssap = secret.
     r"p[@a]ssw[0o]rd|p455w0rd|kzhhdliw|drowssap|"
@@ -555,16 +807,16 @@ _SECRET_ASSIGN_RE = re.compile(
 # with no separator rode verbatim; honest passwords=3 /
 # token_count carry no glued mixed-case/digit tail.
 _SECRET_GLUED_RE = re.compile(
-    r"(?i)\b(?:password|passwd|passphrase|token|secret|"
+    r"(?i)\b(?:password|passwd|passphrase|pwd|token|secret|"
     r"api[_-]?key|session[_-]?id)"
     r"(?=[A-Z0-9][A-Za-z0-9_\-]{7,})[A-Za-z0-9_\-]+")
 _ENCODED_LABEL_RE = re.compile(
     r"(?i)\b" + _SECRET_KEY +
     r"\s*(?:\((?:rot13|base32|base64|hex|"
-    r"quoted-printable|qp|encoded|atbash|base85|a85|"
+    r"quoted-printable|qp|encoded|atbash|base85|a85|nato|braille|base32hex|chunked|"
     r"reverse|caesar|rot47|morse|binary)\)"
     r"|\[(?:rot13|base32|base64|hex|"
-    r"quoted-printable|qp|encoded|atbash|base85|a85|"
+    r"quoted-printable|qp|encoded|atbash|base85|a85|nato|braille|base32hex|chunked|"
     r"reverse|caesar|rot47|morse|binary)\])"
     r"\s*(?:is\s+)?[:=]?\s*\S+")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_%-]{12,}")
@@ -621,6 +873,14 @@ def redact_encoded_dress(text: str) -> str:
     redacted) never ride a status line verbatim."""
     text = _ENCODED_LABEL_RE.sub("[redacted]", text)
     text = _SECRET_GLUED_RE.sub("[redacted]", text)
+    # Bare pass/pwd dress (data15c): "pass <secret>" with a
+    # secret-shaped value; pass_rate / pass rate telemetry
+    # is not a credential claim.
+    text = re.sub(
+        r"(?i)\b(?:pass|pwd)\s+"
+        r"(?!(?:rate|index|count)\b)"
+        r"(?=[A-Za-z0-9_\-]{8,}\b)(?=\S*\d)\S+",
+        "[redacted]", text)
     for match in list(_HEX_SPACED_RE.finditer(text)):
         token = match.group(0)
         try:

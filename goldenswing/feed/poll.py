@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from fractions import Fraction
 from functools import lru_cache
+from types import MappingProxyType as _MappingProxy
 
 import pandas as pd
 
@@ -127,7 +128,7 @@ _LEET14_L = str.maketrans({
     "0": "o", "1": "l", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
     "@": "a", "$": "s", "!": "i", "|": "l", "+": "t"})
-_BRAILLE14 = {
+_BRAILLE14 = _MappingProxy({
     chr(0x2800 + v): k for k, v in {
         "a": 1, "b": 3, "c": 9, "d": 25, "e": 17,
         "f": 11, "g": 27, "h": 19, "i": 10, "j": 26,
@@ -135,15 +136,15 @@ _BRAILLE14 = {
         "p": 15, "q": 31, "r": 23, "s": 14, "t": 30,
         "u": 37, "v": 39, "w": 58, "x": 45, "y": 61,
         "z": 53, " ": 0, "=": 54, "-": 36, "_": 56,
-    }.items()}
-_MORSE14 = {
+    }.items()})
+_MORSE14 = _MappingProxy({
     ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
     ".": "e", "..-.": "f", "--.": "g", "....": "h",
     "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
     "--": "m", "-.": "n", "---": "o", ".--.": "p",
     "--.-": "q", ".-.": "r", "...": "s", "-": "t",
     "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
-    "-.--": "y", "--..": "z"}
+    "-.--": "y", "--..": "z"})
 _SECRET_NORMS14 = frozenset({
     "password", "passwd", "pwd", "passphrase",
     "passcode", "secret", "token", "apikey",
@@ -159,6 +160,7 @@ _NESTED_WORDS14 = (
     "price", "time", "timestamp", "symbol", "instrument",
     "ticker", "pair", "complete", "forming", "tradeable",
     "tradable", "volume", "spread", "token", "password",
+    "pass", "pwd", "passcode", "passwd", "passphrase",
     "secret", "credential", "api_key", "session_id", "pin",
     "otp", "cookie", "authorization", "bearer", "jwt",
     "disconnected", "stale", "halted", "offline", "foreign",
@@ -169,13 +171,16 @@ _DICT_VIEWS14 = (type({}.keys()), type({}.values()),
 _NESTED_VOCAB14_CACHE: dict = {}
 
 
-def _nested_vocab14(normfn):
-    vocab = _NESTED_VOCAB14_CACHE.get(id(normfn))
-    if vocab is None:
-        vocab = frozenset(
-            normfn(w) for w in _NESTED_WORDS14)
-        _NESTED_VOCAB14_CACHE[id(normfn)] = vocab
-    return vocab
+def _nested_vocab14(normfn, _words=_NESTED_WORDS14,
+                    _cache=_NESTED_VOCAB14_CACHE):
+    entry = _cache.get(id(normfn))
+    if entry is None or entry[0] is not normfn:
+        vocab = frozenset(normfn(w) for w in _words)
+        if len(_cache) >= 64:
+            _cache.clear()
+        _cache[id(normfn)] = (normfn, vocab)
+        return vocab
+    return entry[1]
 
 
 def _fold14(text):
@@ -265,40 +270,61 @@ def _encoded_forms14(s, phrase=False):
     return out
 
 
-@lru_cache(maxsize=4096)
-def _decoded14(plain):
+_DECODED14_CACHE: dict = {}
+
+
+def _decoded14(plain, _braille=_BRAILLE14, _morse=_MORSE14,
+               _leet=_LEET14, _cache=_DECODED14_CACHE,
+               _atbash=None, _caesar=None, _encoded=None):
     """Every fresh spelling one key can wear (feed14b)."""
+    cached = _cache.get(plain)
+    if cached is not None:
+        return cached
+    _atbash = _atbash or _atbash14
+    _caesar = _caesar or _caesar14
+    _encoded = _encoded or _encoded_forms14
     out = set()
     if not plain or len(plain) > 128:
         return frozenset()
     s = plain.strip()
     if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", s):
-        out.add(_atbash14(s))
+        out.add(_atbash(s))
         out.add(s[::-1])
         for n in range(1, 26):
-            out.add(_caesar14(s, n))
+            out.add(_caesar(s, n))
     leet = re.sub(r"^(?:\|3|13)", "b", s)
-    out.add(leet.translate(_LEET14))
-    if s and all(c in _BRAILLE14 for c in s):
-        out.add("".join(_BRAILLE14[c] for c in s))
+    out.add(leet.translate(_leet))
+    if s and all(c in _braille for c in s):
+        out.add("".join(_braille[c] for c in s))
     if re.fullmatch(r"[.\-]+(?: [.\-]+)*", s):
-        letters = [_MORSE14.get(tok) for tok in s.split()]
+        letters = [_morse.get(tok) for tok in s.split()]
         if all(letters):
             out.add("".join(letters))
-    out |= _encoded_forms14(s)
+    out |= _encoded(s)
     out.discard(plain)
-    return frozenset(out)
+    result = frozenset(out)
+    if len(_cache) > 4096:
+        _cache.clear()
+    _cache[plain] = result
+    return result
 
 
 _VARIANTS14_CACHE: dict = {}
 
 
-def _key_variants14(name, normfn):
+def _key_variants14(name, normfn,
+                    _variants13=_key_norm_variants13,
+                    _decoded=None, _fold=None,
+                    _cache=None):
+    _decoded = _decoded or _decoded14
+    _fold = _fold or _fold14
+    _cache = _cache if _cache is not None \
+        else _VARIANTS14_CACHE
     if isinstance(name, str):
-        cached = _VARIANTS14_CACHE.get(str.__str__(name))
+        cached = _cache.get(str.__str__(name))
         if cached is not None:
             return set(cached)
-    variants = _key_norm_variants13(name, normfn)
+    variants = _variants13(name, normfn)
     if isinstance(name, (bytes, bytearray)):
         try:
             name = bytes(name).decode("utf-8", "strict")
@@ -307,19 +333,19 @@ def _key_variants14(name, normfn):
     if not isinstance(name, str):
         return variants
     plain = str.__str__(name)
-    for form in {plain, _fold14(plain)}:
-        variants.add(normfn(_fold14(form)))
-        for decoded in _decoded14(form):
+    for form in {plain, _fold(plain)}:
+        variants.add(normfn(_fold(form)))
+        for decoded in _decoded(form):
             variants.add(normfn(decoded))
-            variants.add(normfn(_fold14(decoded)))
+            variants.add(normfn(_fold(decoded)))
     variants = {v for v in variants if v}
-    if len(_VARIANTS14_CACHE) > 8192:
-        _VARIANTS14_CACHE.clear()
-    _VARIANTS14_CACHE[plain] = frozenset(variants)
+    if len(_cache) > 8192:
+        _cache.clear()
+    _cache[plain] = frozenset(variants)
     return variants
 
 
-def _phrase14(value):
+def _phrase14(value, _text=None):
     """Phrase dissent in bytes/encoded/leet/separator dress
     (feed14b audit): b"feed disconnected", its base64, its
     atbash/reverse/leet/braille and feed-disconnected all
@@ -328,31 +354,46 @@ def _phrase14(value):
         value = bytes(value).decode("utf-8", "replace")
     if not isinstance(value, str):
         return False
-    return _phrase14_text(str.__str__(value)[:512])
+    return (_text or _phrase14_text)(
+        str.__str__(value)[:512])
 
 
-@lru_cache(maxsize=4096)
-def _phrase14_text(plain):
-    forms = {plain, _fold14(plain),
-             plain.translate(_LEET14),
-             plain.translate(_LEET14_L), _atbash14(plain),
+_PHRASE14_CACHE: dict = {}
+
+
+def _phrase14_text(plain, _braille=_BRAILLE14,
+                   _leet=_LEET14, _leet_l=_LEET14_L,
+                   _cache=_PHRASE14_CACHE, _fold=None,
+                   _atbash=None, _caesar=None,
+                   _encoded=None, _dissent=None):
+    cached = _cache.get(plain)
+    if cached is not None:
+        return cached
+    _fold = _fold or _fold14
+    _atbash = _atbash or _atbash14
+    _caesar = _caesar or _caesar14
+    _encoded = _encoded or _encoded_forms14
+    _dissent = _dissent or _phrase_dissent13
+    forms = {plain, _fold(plain),
+             plain.translate(_leet),
+             plain.translate(_leet_l), _atbash(plain),
              plain[::-1]}
     try:
         forms.add(codecs.encode(plain, "rot_13"))
     except Exception:  # noqa: BLE001,S110 - not rot13
         pass
-    if plain and all(c in _BRAILLE14 for c in plain):
-        forms.add("".join(_BRAILLE14[c] for c in plain))
+    if plain and all(c in _braille for c in plain):
+        forms.add("".join(_braille[c] for c in plain))
     if len(plain) <= 64 and re.fullmatch(
             r"[A-Za-z][A-Za-z ]*", plain):
         for n in range(1, 26):
-            forms.add(_caesar14(plain, n))
+            forms.add(_caesar(plain, n))
     # Whole-token encoded phrase (base64/base32/hex/qp and
     # the fresh base32hex/base85 dress).
     token = plain.strip()
     if 4 <= len(token) <= 512 and not any(
             c.isspace() for c in token):
-        forms |= _encoded_forms14(token, phrase=True)
+        forms |= _encoded(token, phrase=True)
         body = token.rstrip("=")
         for decoder, pad in (
                 (base64.b64decode, 4),
@@ -379,30 +420,37 @@ def _phrase14_text(plain):
                 word = None
             if word:
                 forms.add(word)
+    result = False
     for form in forms:
         separated = re.sub(r"[\s_\-./]+", " ", form)
-        if _phrase_dissent13(form) \
-                or _phrase_dissent13(separated):
-            return True
-    return False
+        if _dissent(form) or _dissent(separated):
+            result = True
+            break
+    if len(_cache) > 4096:
+        _cache.clear()
+    _cache[plain] = result
+    return result
 
 
-def _object_dissent14(value, normfn, depth):
+def _object_dissent14(value, normfn, depth, _judges=None):
+    _variants, _phrase, _vocab, _honest, _nested = \
+        _judges or _POLL_JUDGES15
     """Descriptor/attr dissent on a container extra object:
     a NoteObj(note="feed disconnected", complete=False)
     beside the healthy claim was dropped whole."""
-    vocab = _nested_vocab14(normfn)
+    vocab = _vocab(normfn)
     try:
         stored = vars(value)
     except Exception:  # noqa: BLE001 - no stored attrs
         stored = {}
     if isinstance(stored, dict):
         for key, item in list(dict.items(stored))[:50]:
-            variants = _key_variants14(key, normfn)
+            variants = _variants(key, normfn)
             if variants & vocab and not any(
-                    _honest_norm13(v) for v in variants):
+                    _honest(v) for v in variants):
                 return True
-            if _nested14(item, normfn, depth + 1):
+            if _nested(item, normfn, depth + 1,
+                        _judges or _POLL_JUDGES15):
                 return True
     for klass in type(value).__mro__:
         if klass in (object, dict, list, tuple, set,
@@ -412,9 +460,9 @@ def _object_dissent14(value, normfn, depth):
         for name, attr in list(vars(klass).items())[:100]:
             if name.startswith("__"):
                 continue
-            variants = _key_variants14(name, normfn)
+            variants = _variants(name, normfn)
             name_dissent = bool(variants & vocab) and not any(
-                _honest_norm13(v) for v in variants)
+                _honest(v) for v in variants)
             if isinstance(attr, property) or (
                     hasattr(attr, "__get__")
                     and not callable(attr)):
@@ -424,33 +472,39 @@ def _object_dissent14(value, normfn, depth):
                     if name_dissent:
                         return True
                     continue
-                if name_dissent or _nested14(
-                        val, normfn, depth + 1):
+                if name_dissent or _nested(
+                        val, normfn, depth + 1,
+                        _judges or _POLL_JUDGES15):
                     return True
             elif name_dissent or (
                     isinstance(attr, (str, bytes))
-                    and _phrase14(attr)) or (
+                    and _phrase(attr)) or (
                     isinstance(attr, (dict, list, tuple,
                                        set, frozenset))
-                    and _nested14(attr, normfn,
-                                  depth + 1)):
+                    and _nested(attr, normfn, depth + 1,
+                                _judges or _POLL_JUDGES15)):
                 return True
     return False
 
 
-def _nested_item14(item, normfn, depth):
+def _nested_item14(item, normfn, depth, _judges=None):
+    _variants, _phrase, _vocab, _honest, _nested = \
+        _judges or _POLL_JUDGES15
     # A bare vocab word in a container (dict_keys(
     # ["complete"]), ["token"]) is the dissent key
     # itself, not an ignorable string (feed14b audit).
     if isinstance(item, (str, bytes, bytearray)):
-        variants = _key_variants14(item, normfn)
-        if variants & _nested_vocab14(normfn) and not any(
-                _honest_norm13(v) for v in variants):
+        variants = _variants(item, normfn)
+        if variants & _vocab(normfn) and not any(
+                _honest(v) for v in variants):
             return True
-    return _nested14(item, normfn, depth)
+    return _nested(item, normfn, depth,
+                   _judges or _POLL_JUDGES15)
 
 
-def _nested14(value, normfn, depth=0):
+def _nested14(value, normfn, depth=0, _judges=None):
+    _variants, _phrase, _vocab, _honest, _nested = \
+        _judges or _POLL_JUDGES15
     """Nested/container dissent judged on STORED contents:
     a list/tuple/set subclass whose __iter__ yields honest
     items over stored dissent, bytes/encoded phrase dress,
@@ -459,18 +513,19 @@ def _nested14(value, normfn, depth=0):
         return True
     if isinstance(value, (str, bytes, bytearray,
                           memoryview)):
-        return _phrase14(value)
+        return _phrase(value)
     if isinstance(value, dict):
         items = list(dict.items(value))
         if len(items) > 200:
             return True
-        vocab = _nested_vocab14(normfn)
+        vocab = _vocab(normfn)
         for key, item in items:
-            variants = _key_variants14(key, normfn)
+            variants = _variants(key, normfn)
             if variants & vocab and not any(
-                    _honest_norm13(v) for v in variants):
+                    _honest(v) for v in variants):
                 return True
-            if _nested14(item, normfn, depth + 1):
+            if _nested(item, normfn, depth + 1,
+                        _judges or _POLL_JUDGES15):
                 return True
         return False
     if isinstance(value, (list, tuple)):
@@ -480,9 +535,9 @@ def _nested14(value, normfn, depth=0):
                 else tuple.__len__)(value)
         if size > 200:
             return True
-        return any(_nested_item14(get(value, i), normfn,
-                                  depth + 1)
-                   for i in range(size))
+        return any(_nested_item14(
+            get(value, i), normfn, depth + 1,
+            _judges or _POLL_JUDGES15) for i in range(size))
     if isinstance(value, (set, frozenset)):
         size = (set.__len__ if isinstance(value, set)
                 else frozenset.__len__)(value)
@@ -490,40 +545,43 @@ def _nested14(value, normfn, depth=0):
             return True
         stored = (set.__iter__ if isinstance(value, set)
                   else frozenset.__iter__)(value)
-        return any(_nested_item14(item, normfn,
-                                  depth + 1)
-                   for item in stored)
+        return any(_nested_item14(
+            item, normfn, depth + 1,
+            _judges or _POLL_JUDGES15) for item in stored)
     if isinstance(value, _DICT_VIEWS14):
         items = list(value)
         if len(items) > 200:
             return True
-        return any(_nested_item14(item, normfn,
-                                  depth + 1)
-                   for item in items)
+        return any(_nested_item14(
+            item, normfn, depth + 1,
+            _judges or _POLL_JUDGES15) for item in items)
     if hasattr(value, "__next__") and hasattr(
             value, "__iter__"):
         return True
     if value is None or isinstance(
             value, (bool, int, float, complex, datetime)):
         return False
-    return _object_dissent14(value, normfn, depth)
+    return _object_dissent14(value, normfn, depth,
+                             _judges or _POLL_JUDGES15)
 
 
-def _descriptor_dissent14(obj, normfn):
+def _descriptor_dissent14(obj, normfn, _judges=None):
+    _variants, _phrase, _vocab, _honest, _nested = \
+        _judges or _POLL_JUDGES15
     """Class-attr/descriptor dissent on a dict subclass
     beside its stored healthy claim (feed14b audit)."""
     if type(obj) is dict:
         return False
-    vocab = _nested_vocab14(normfn)
+    vocab = _vocab(normfn)
     for klass in type(obj).__mro__:
         if klass in (dict, object):
             continue
         for name, attr in vars(klass).items():
             if name.startswith("__"):
                 continue
-            variants = _key_variants14(name, normfn)
+            variants = _variants(name, normfn)
             name_dissent = bool(variants & vocab) and not any(
-                _honest_norm13(v) for v in variants)
+                _honest(v) for v in variants)
             if isinstance(attr, property) or (
                     hasattr(attr, "__get__")
                     and not callable(attr)):
@@ -531,23 +589,27 @@ def _descriptor_dissent14(obj, normfn):
                     val = getattr(obj, name)
                 except Exception:  # noqa: BLE001
                     return True
-                if name_dissent or _nested14(val, normfn):
+                if name_dissent or _nested(
+                        val, normfn, 0,
+                        _judges or _POLL_JUDGES15):
                     return True
             elif name_dissent or (
                     isinstance(attr, (str, bytes))
-                    and _phrase14(attr)) or (
+                    and _phrase(attr)) or (
                     isinstance(attr, (dict, list, tuple,
                                        set, frozenset))
-                    and _nested14(attr, normfn)):
+                    and _nested(attr, normfn, 0,
+                                _judges or _POLL_JUDGES15)):
                 return True
     return False
 
 
-def _label_secret14(label, normfn):
-    variants = _key_variants14(label, normfn)
-    return bool(variants & _SECRET_NORMS14) and not (
-        any(_honest_norm13(v) for v in variants)
-        and not (variants & _SECRET_NORMS14))
+def _label_secret14(label, normfn, _variants=None,
+                    _secret=_SECRET_NORMS14, _honest=None):
+    variants = (_variants or _key_variants14)(label, normfn)
+    return bool(variants & _secret) and not (
+        any((_honest or _honest_norm13)(v) for v in variants)
+        and not (variants & _secret))
 
 
 _ASSIGN14_RE = re.compile(
@@ -556,27 +618,32 @@ _ASSIGN14_RE = re.compile(
 _LABEL_IS14_RE = re.compile(
     r"(?i)\b([A-Za-z0-9_@$\-]{2,48})\s+is\s+(\S+)")
 _ENCODED_LABEL14_RE = re.compile(
-    r"(?i)\b(?:password|passwd|pwd|passphrase|secret|"
+    r"(?i)\b(?:password|passwd|passphrase|passcode|"
+    r"pass[_-]?code|pwd|pass|secret|"
     r"credential|api[_-]?key|private[_-]?key|"
     r"session[_-]?id|authorization|bearer|response|"
     r"(?<!fencing[_-])token(?![_-]count\b))"
     r"\s*(?:\((?:atbash|reversed|reverse|base85|"
-    r"ascii85|base32hex|caesar|braille|morse|leet)\)"
+    r"ascii85|base32hex|caesar|braille|morse|leet|nato|chunked)\)"
     r"|\[(?:atbash|reversed|reverse|base85|ascii85|"
     r"base32hex|caesar|braille|morse|leet)\])"
     r"\s*(?:is\s+)?[:=]?\s*\S+")
 
 
-def _redact_dress14(text, normfn):
+def _redact_dress14(text, normfn, _label=None,
+                    _atbash=None, _encoded=None):
     """Leet/atbash/reversed/Caesar/braille secret labels,
     encoded-label tails, whole encoded assignments and
     encoded secret tails never ride a status line."""
+    _label = _label or _label_secret14
+    _atbash = _atbash or _atbash14
+    _encoded = _encoded or _encoded_forms14
     text = _ENCODED_LABEL14_RE.sub("[redacted]", text)
     values = []
     spans = []
     for pattern in (_ASSIGN14_RE, _LABEL_IS14_RE):
         for match in pattern.finditer(text):
-            if _label_secret14(match.group(1), normfn):
+            if _label(match.group(1), normfn):
                 value = match.group(2).strip("\"'")
                 end = match.end()
                 if value.casefold() in (
@@ -598,8 +665,8 @@ def _redact_dress14(text, normfn):
         text = text[:start] + "[redacted]" + text[end:]
     # Whole-token encoded assignment in the fresh dress.
     for token in set(re.findall(r"[^\s]{12,}", text)):
-        forms = _encoded_forms14(token, phrase=True)
-        forms.add(_atbash14(token))
+        forms = _encoded(token, phrase=True)
+        forms.add(_atbash(token))
         forms.add(token[::-1])
         if any(re.search(
                 r"(?i)\b(?:password|secret|token|"
@@ -609,7 +676,7 @@ def _redact_dress14(text, normfn):
     # Encoded tails: a second copy of an assigned value in
     # atbash/reverse/rot13/base64/base32/hex/base85 dress.
     for value in values:
-        copies = {value, _atbash14(value), value[::-1]}
+        copies = {value, _atbash(value), value[::-1]}
         try:
             copies.add(codecs.encode(value, "rot_13"))
         except Exception:  # noqa: BLE001,S110
@@ -661,14 +728,17 @@ def _stamp_tz_ok14(value):
     return _tz_ok14(tz)
 
 
-def _frame_meta_dissent14(df, normfn):
+def _frame_meta_dissent14(df, normfn, _judges=None):
+    _variants, _phrase, _vocab, _honest, _nested = \
+        _judges or _POLL_JUDGES15
     """Attrs / index-name / columns-name / frame-subclass
     descriptor dissent beside honest bars (feed14b audit):
     df.attrs note="feed disconnected", an EURUSD index
     name, or a token attr rode normalize/gate/replay."""
     attrs = getattr(df, "attrs", None)
     if attrs and (not isinstance(attrs, dict)
-                  or _nested14(attrs, normfn)):
+                  or _nested(attrs, normfn, 0,
+                   _judges or _POLL_JUDGES15)):
         return True
     names = []
     try:
@@ -678,7 +748,7 @@ def _frame_meta_dissent14(df, normfn):
             names.extend(df.columns.names)
     except Exception:  # noqa: BLE001 - unreadable meta
         return True
-    vocab = _nested_vocab14(normfn)
+    vocab = _vocab(normfn)
     foreign = frozenset(normfn(w) for w in (
         "EURUSD", "GBPUSD", "USDJPY", "XAGUSD", "BTCUSD",
         "ETHUSD", "NASDAQ", "SPX500", "US30", "EUR_USD",
@@ -694,13 +764,13 @@ def _frame_meta_dissent14(df, normfn):
         if plain.casefold().replace(" ", "") \
                 in honest_meta:
             continue
-        if _phrase14(plain):
+        if _phrase(plain):
             return True
-        variants = _key_variants14(plain, normfn)
+        variants = _variants(plain, normfn)
         if variants & foreign:
             return True
         if variants & vocab and not any(
-                _honest_norm13(v) for v in variants):
+                _honest(v) for v in variants):
             return True
     if type(df) is not pd.DataFrame:
         for klass in type(df).__mro__:
@@ -709,10 +779,10 @@ def _frame_meta_dissent14(df, normfn):
             for name, attr in vars(klass).items():
                 if name.startswith("__"):
                     continue
-                variants = _key_variants14(name, normfn)
+                variants = _variants(name, normfn)
                 name_dissent = bool(
                     variants & vocab) and not any(
-                    _honest_norm13(v) for v in variants)
+                    _honest(v) for v in variants)
                 if isinstance(attr, property) or (
                         hasattr(attr, "__get__")
                         and not callable(attr)):
@@ -720,15 +790,22 @@ def _frame_meta_dissent14(df, normfn):
                         val = getattr(df, name)
                     except Exception:  # noqa: BLE001
                         return True
-                    if name_dissent or _nested14(
-                            val, normfn):
+                    if name_dissent or _nested(
+                            val, normfn, 0,
+                            _judges or _POLL_JUDGES15):
                         return True
                 elif name_dissent or (
                         isinstance(attr, (str, bytes))
-                        and _phrase14(attr)):
+                        and _phrase(attr)):
                     return True
     return False
 
+
+# Captured judge set (data15c): normalize/meta/nested read
+# these function objects, never the rebindable globals.
+_POLL_JUDGES15 = (_key_variants14, _phrase14,
+                  _nested_vocab14, _honest_norm13,
+                  _nested14)
 
 _SECRET_TEXT = re.compile(
     # Compound keys, scheme-after-key, quoted multi-word and
@@ -742,8 +819,11 @@ _SECRET_TEXT = re.compile(
     # Bare pass/private/seed/phrase/2fa/totp/jwt, semicolon
     # separator, glued Bearer (feed12a audit); session_*
     # telemetry, pin_bar and token_count survive whole.
-    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|pass|"
-    r"passphrase|passcode|private|seed|phrase|2fa|totp|"
+    r"|\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|"
+    r"passphrase|passcode|pass[_-]?code|"
+    r"pwd(?![_-](?:index|count|changed)\b)|"
+    r"pass(?![_-](?:rate|index|count|pct|percent|ratio)\b)|"
+    r"private|seed|phrase|2fa|totp|"
     r"jwt|(?<!fencing[_-])token(?![_-]count\b)|secret|credentials?|"
     r"api[_-]?key|apikey|private[_-]?key|signing[_-]?key|"
     r"encryption[_-]?key|master[_-]?key|access[_-]?key|"
@@ -758,7 +838,8 @@ _SECRET_TEXT = re.compile(
     r"s[e3]cr[e3]t)"
     r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?:[:=;]|->|\|)\s*"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
-    r"|\b(password|passwd|pwd|passphrase|token|secret)"
+    r"|\b(password|passwd|pwd|passphrase|passcode|token|"
+    r"secret|pass(?!\s+(?:rate|index|count)\b))"
     r"\s+(?:is\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)"
     r"|\b(?:bearer|basic)[\s:]+\S+"
     r"|\bBearer[A-Za-z0-9_\-]{8,}"
@@ -776,7 +857,9 @@ _SECRET_TEXT = re.compile(
     r"|(^|[\s\"'])(/home/|/Users/)[^\s\"']*")
 
 
-def _redact(text) -> str:
+def _redact(text, _dress=None, _encoded=None,
+            _secret_text=_SECRET_TEXT, _fold=None,
+            _fold13=None, _norm=None) -> str:
     """Error text safe for poll_status/logs (data9b): a fetch
     exception carrying a token/URL-credential/home path
     flowed verbatim into status output."""
@@ -803,11 +886,13 @@ def _redact(text) -> str:
         if decoded == plain:
             break
         plain = decoded
-    plain = _fold_key_text13(plain.translate(_HOMOGLYPHS))
-    plain = _fold14(plain)
-    plain = _redact_dress14(plain, _norm_name)
-    plain = _redact_encoded13(plain)
-    return _SECRET_TEXT.sub("[redacted]", plain)[:300]
+    plain = (_fold13 or _fold_key_text13)(
+        plain.translate(_HOMOGLYPHS))
+    plain = (_fold or _fold14)(plain)
+    plain = (_dress or _redact_dress14)(
+        plain, _norm or _norm_name)
+    plain = (_encoded or _redact_encoded13)(plain)
+    return _secret_text.sub("[redacted]", plain)[:300]
 
 
 # Magnitude floors: a finite 1e308 "price"/volume is corrupt
@@ -1290,9 +1375,59 @@ def _level_plain_values(columns, level) -> set:
             for v in vals}
 
 
+
+def _label_texts15(label, _depth=0):
+    """Stored texts inside a container label (data15c):
+    ("Y2xv c2U=",), frozenset({"CDM6USR5"}) and a lying
+    tuple subclass are the label voice, judged on stored
+    elements.  None = unreadable/ambiguous label."""
+    if isinstance(label, str):
+        return [str.__str__(label)]
+    if isinstance(label, (bytes, bytearray)):
+        try:
+            return [bytes(label).decode("utf-8", "strict")]
+        except UnicodeDecodeError:
+            return None
+    if _depth > 4:
+        return None
+    if isinstance(label, tuple):
+        stored = list(tuple.__iter__(label))
+    elif isinstance(label, list):
+        stored = list(list.__iter__(label))
+    elif isinstance(label, frozenset):
+        stored = list(frozenset.__iter__(label))
+    elif isinstance(label, set):
+        stored = list(set.__iter__(label))
+    elif isinstance(label, dict):
+        stored = list(dict.__iter__(label))
+    elif hasattr(type(label), "__iter__"):
+        try:
+            stored = []
+            for item in label:
+                stored.append(item)
+                if len(stored) > 50:
+                    return None
+        except Exception:  # noqa: BLE001 - dying label
+            return None
+    else:
+        return []
+    if len(stored) > 50:
+        return None
+    texts = []
+    for item in stored:
+        sub = _label_texts15(item, _depth + 1)
+        if sub is None:
+            return None
+        texts.extend(sub)
+    return texts
+
+
 def normalize_bars(raw: pd.DataFrame,
                    _continuity: bool = True,
-                   _drop_secret_extras: bool = False
+                   _drop_secret_extras: bool = False,
+                   _judges=_POLL_JUDGES15,
+                   _norm=None, _meta=None,
+                   _snapshot=None, _honest=None
                    ) -> pd.DataFrame:
     """yfinance -> load_gold_h1 conventions (shared by warm start and
     every poll so the two can never disagree on format).
@@ -1302,17 +1437,23 @@ def normalize_bars(raw: pd.DataFrame,
     2026-10-11 shape this feed family exists to refuse.
     Junk frames/columns/indexes are an empty frame, never a
     crash into the loop."""
+    _variants_j, _phrase_j, _vocab_j, _honest_j, _nested_j \
+        = _judges
+    _norm = _norm or _norm_name
+    _meta = _meta or _frame_meta_dissent14
+    _snapshot = _snapshot or _snapshot_frame
+    _honest = _honest or _honest_j
     empty = _empty_bars()
     if not isinstance(raw, pd.DataFrame) or len(raw) == 0 \
             or len(raw) > _MAX_NORMALIZE_ROWS:
         return empty
-    if _frame_meta_dissent14(raw, _norm_name) or (
+    if _meta(raw, _norm, _judges) or (
             isinstance(raw.index, pd.DatetimeIndex)
             and not _index_tz_ok14(raw.index)):
         # Attrs/name/descriptor dissent or an evil-tz
         # DatetimeIndex beside honest bars (feed14b).
         return empty
-    df = _snapshot_frame(raw)
+    df = _snapshot(raw)
     if df is None:
         return empty
     if isinstance(df.columns, pd.MultiIndex):
@@ -1345,7 +1486,7 @@ def normalize_bars(raw: pd.DataFrame,
     # OHLC was dropped and the canonical print served whole.
     # Adj Close / Dividends / Stock Splits are honest
     # yfinance companions and never read as twins.
-    _synonym_norms = {_norm_name(_c) for _c in (
+    _synonym_norms = {_norm(_c) for _c in (
         "closes", "close_price", "last_price", "mid_price",
         "price", "bid", "ask", "best_bid", "best_ask",
         "offer", "offer_price", "symbol", "instrument",
@@ -1365,10 +1506,13 @@ def normalize_bars(raw: pd.DataFrame,
         "sym", "ccy", "ts", "dt", "time_ms",
         "timestamp_ms", "epoch_ms", "created_at",
         "opening_price", "closing_price", "highest_price",
+        "opening", "closing", "highest", "lowest",
         "lowest_price", "token", "session_id", "password",
         "api_key", "secret", "pin", "otp", "cookie",
         "authorization", "credential", "private_key",
         "seed_phrase", "passphrase", "mnemonic",
+        "pass", "pwd", "passwd", "passcode", "pass_code",
+        "pwd_value",
         "bearer", "jwt", "complete", "tradeable",
         "tradable", "forming", "instrument", "granularity",
         "timeframe", "time", "disconnected", "stale",
@@ -1379,24 +1523,44 @@ def normalize_bars(raw: pd.DataFrame,
     _synonym_norms |= {_n + affix
                        for _n in list(_synonym_norms)
                        for affix in ("usd", "xauusd")}
-    _synonym_norms |= {_norm_name(_c) for _c in (
+    _synonym_norms |= {_norm(_c) for _c in (
         "close_usd", "usd_close", "open_usd", "usd_open",
         "high_usd", "low_usd", "volume_usd")}
-    _secret_norms = {_norm_name(_c) for _c in (
+    _secret_norms = {_norm(_c) for _c in (
         "token", "session_id", "password", "api_key",
         "secret", "pin", "otp", "cookie", "authorization",
         "credential", "private_key", "seed_phrase",
-        "passphrase", "mnemonic", "bearer", "jwt")}
+        "passphrase", "mnemonic", "bearer", "jwt",
+        "pass", "pwd", "passwd", "passcode", "pass_code",
+        "pwd_value")}
     _secret_norms |= {affix + _n
                       for _n in list(_secret_norms)
                       for affix in ("usd", "xauusd", "gold")}
     _secret_norms |= {_n + affix
                       for _n in list(_secret_norms)
                       for affix in ("usd", "xauusd")}
-    _canonical_norms = {_norm_name(_c) for _c in (
+    _canonical_norms = {_norm(_c) for _c in (
         "open", "high", "low", "close", "volume")}
     _drop_pos = []
     for _pos, _c in enumerate(labels):
+        if not isinstance(_c, (str, bytes, bytearray,
+                               int, float)):
+            # Container/lying-label dress (data15c): stored
+            # elements are the label voice beside honest bars.
+            _texts = _label_texts15(_c)
+            if _texts is None:
+                return empty
+            for _text in _texts:
+                _tv = _variants_j(_text, _norm)
+                if _tv & _synonym_norms or (
+                        _tv & _canonical_norms and not any(
+                            _honest(_v) for _v in _tv)):
+                    return empty
+            for _cell in list(df.iloc[:, _pos])[:200]:
+                if _phrase_j(_cell) or _nested_j(
+                        _cell, _norm, 0, _judges):
+                    return empty
+            continue
         _plain_c = _c
         if isinstance(_c, (bytes, bytearray)):
             try:
@@ -1415,11 +1579,22 @@ def normalize_bars(raw: pd.DataFrame,
                         "volume") and _plain_c not in (
                 "Adj Close", "Dividends", "Stock Splits"):
             for _cell in list(df.iloc[:, _pos])[:200]:
-                if _phrase14(_cell) or _nested14(
-                        _cell, _norm_name):
+                if _phrase_j(_cell) or _nested_j(
+                        _cell, _norm, 0, _judges):
                     return empty
-        _variants14 = _key_variants14(
-            _plain_c, _norm_name) \
+                if isinstance(_cell, (str, bytes, bytearray)):
+                    # Bare dissent word as a cell value
+                    # (data15c): meta="official_close" is
+                    # the second voice, not a note.
+                    _ctext = _cell if isinstance(_cell, str) \
+                        else bytes(_cell).decode(
+                            "utf-8", "ignore")
+                    _cv = _variants_j(_ctext, _norm)
+                    if _cv & (_synonym_norms
+                              | _canonical_norms) and not any(
+                                  _honest(_v) for _v in _cv):
+                        return empty
+        _variants14 = _variants_j(_plain_c, _norm) \
             if isinstance(_plain_c, str) else set()
         if isinstance(_plain_c, str) and (
                 _variants14 & _synonym_norms
@@ -1427,14 +1602,13 @@ def normalize_bars(raw: pd.DataFrame,
                     "open", "high", "low", "close", "volume")
                     and _variants14 & _canonical_norms
                     and not any(
-                        _honest_norm13(_v)
-                        for _v in _variants14))):
+                        _honest(_v) for _v in _variants14))):
             # drop_forming seam only (battery78): a secret
             # extra column is stripped and the honest bars
             # serve (data9b contract); the poll gate still
             # refuses the whole frame (feed12a).  Price
             # twins refuse at both seams.
-            if _drop_secret_extras and _norm_name(
+            if _drop_secret_extras and _norm(
                     _plain_c) in _secret_norms:
                 _drop_pos.append(_pos)
                 continue
@@ -1456,14 +1630,14 @@ def normalize_bars(raw: pd.DataFrame,
                 c = bytes(c).decode("utf-8", "strict")
             except UnicodeDecodeError:
                 continue
-            key = _norm_name(c)
+            key = _norm(c)
             if key in seen:
                 return empty
             seen[key] = "\x00bytes:" + c
             continue
         if not isinstance(c, str):
             continue
-        key = _norm_name(c)
+        key = _norm(c)
         if key in seen and seen[key] != c:
             return empty
         seen[key] = c
@@ -1473,7 +1647,7 @@ def normalize_bars(raw: pd.DataFrame,
     _by_norm: dict[str, list[int]] = {}
     for _i, _c in enumerate(labels):
         if isinstance(_c, str):
-            _by_norm.setdefault(_norm_name(_c), []).append(_i)
+            _by_norm.setdefault(_norm(_c), []).append(_i)
     for _key, _pos in _by_norm.items():
         if len(_pos) < 2 or _key not in (
                 "open", "high", "iow", "ciose", "voiume"):
@@ -1895,14 +2069,14 @@ class PollingFeed:
         self._note_success(recent)
         return recent[recent.index > cursor]
 
-    def poll_status(self) -> dict:
+    def poll_status(self, _redact_fn=_redact) -> dict:
         if not isinstance(getattr(self, "cfg", None), FeedConfig):
             return {"ok": False, "reason": "feed config unreadable"}
         now = time.time()
         if self._last_poll_ok is None:
             reason = "no successful poll yet"
             if self._last_error:
-                reason += f" (last error: {_redact(self._last_error)})"
+                reason += f" (last error: {_redact_fn(self._last_error)})"
             return {"ok": False, "reason": reason}
         last_ok = _fin(self._last_poll_ok, None)
         if last_ok is None or last_ok > now + 300.0:
@@ -1924,13 +2098,13 @@ class PollingFeed:
             return {"ok": False,
                     "reason": f"no successful poll for {idle:.0f} min "
                               f"(last error: "
-                              f"{_redact(self._last_error)})"}
+                              f"{_redact_fn(self._last_error)})"}
         if getattr(self, "_warm_error", None):
             return {"ok": False,
-                    "reason": _redact(self._warm_error)}
+                    "reason": _redact_fn(self._warm_error)}
         if getattr(self, "_poison_error", None):
             return {"ok": False,
-                    "reason": _redact(self._poison_error)}
+                    "reason": _redact_fn(self._poison_error)}
         if self._last_bar_time is None:
             return {"ok": False, "reason": "no bars yet",
                     "consecutive_failures": self._failures}
@@ -2009,13 +2183,14 @@ class PollingFeed:
                 self._last_bar_time = ts
                 self._note_anchor(df)
 
-    def _note_failure(self, error: str) -> None:
+    def _note_failure(self, error: str,
+                      _redact_fn=_redact) -> None:
         failures = getattr(self, "_failures", 0)
         self._failures = (failures + 1
                           if isinstance(failures, int)
                           and not isinstance(failures, bool)
                           and 0 <= failures < 10 ** 6 else 1)
-        self._last_error = _redact(error)
+        self._last_error = _redact_fn(error)
 
 
 # ---------------------------------------------------------- replay feed
@@ -2069,7 +2244,8 @@ class ReplayFeed:
                       for c in _stored_labels(df.columns)]
             if labels != _EMPTY_BARS:
                 return False
-            if _frame_meta_dissent14(df, _norm_name) or (
+            if _frame_meta_dissent14(df, _norm_name,
+                                 _POLL_JUDGES15) or (
                     isinstance(df.index, pd.DatetimeIndex)
                     and not _index_tz_ok14(df.index)):
                 return False

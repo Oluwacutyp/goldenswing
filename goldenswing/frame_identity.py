@@ -33,6 +33,7 @@ import quopri
 import re
 import unicodedata
 import urllib.parse
+from types import MappingProxyType as _MappingProxy
 
 import numpy as np
 import pandas as pd
@@ -42,7 +43,7 @@ import pandas as pd
 # encoded (hex/base64/rot13/reversed) spelling of a bar, claim
 # or secret name is that name wearing dress — beside the honest
 # spelling it is a second dissenting voice, never metadata.
-_CONFUSABLES = {
+_CONFUSABLES = _MappingProxy({
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
     "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
     "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043a": "k",
@@ -52,13 +53,15 @@ _CONFUSABLES = {
     "\u03c7": "x", "\u03c9": "w", "\u00e0": "a", "\u00e1": "a",
     "\u00e8": "e", "\u00e9": "e", "\u00ec": "i", "\u00ed": "i",
     "\u00f2": "o", "\u00f3": "o", "\u00f9": "u", "\u00fa": "u",
-}
+})
 
 #: Bar-column identity vocabulary: synonyms fold to the bar
 #: they claim, so "adjclose"/"last" beside "close" is one
 #: identity spoken twice.
-BAR_IDENTITY = {
+BAR_IDENTITY = _MappingProxy({
     "open": "open", "o": "open", "opens": "open",
+    "opening": "open", "closing": "close",
+    "highest": "high", "lowest": "low",
     "openprice": "open", "firstprice": "open",
     "high": "high", "h": "high", "highprice": "high",
     "low": "low", "l": "low", "lowprice": "low",
@@ -67,7 +70,7 @@ BAR_IDENTITY = {
     "adjustedclose": "close", "last": "close",
     "lastprice": "close", "price": "close",
     "volume": "volume", "v": "volume", "vol": "volume",
-}
+})
 
 #: Secret-bearing column names (exact folded identity only:
 #: honest token_count / fencing_token / session_name are not
@@ -82,6 +85,10 @@ SECRET_IDENTITY = frozenset({
     # bars (secret column cached under a content key).
     "secretkey", "apitoken", "authtoken", "sessionid", "pwd",
     "passphrase", "seed", "passwordhash", "setcookie",
+    # data15c pass/pwd dress: bare pass/passcode/pwd_value
+    # minted keys beside honest bars; pass_rate/pwd_index
+    # telemetry is a different folded name and survives.
+    "pass", "passcode", "pwdvalue",
 })
 
 #: Identity-claim column names judged wherever they appear.
@@ -91,7 +98,7 @@ CLAIM_IDENTITY = frozenset({
 })
 
 
-def fold_identity_name(name) -> str:
+def fold_identity_name(name, _confusables=_CONFUSABLES) -> str:
     """Confusable/invisible/separator-folded plain name."""
     if type(name) is not str:
         return ""
@@ -99,7 +106,7 @@ def fold_identity_name(name) -> str:
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) != "Cf")
-    text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
+    text = "".join(_confusables.get(ch, ch) for ch in text)
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text
                    if not unicodedata.combining(ch))
@@ -119,6 +126,148 @@ _MORSE = {
     "----.": "9", "-----": "0"}
 
 
+
+# Round15 dress (data15c audit): chunked base64/hex, NATO,
+# braille and base32hex spellings, and forged-authority
+# twins composed with them, mint no identity.  Authority
+# only over a dissent stem (official_volume stays honest).
+_NATO15 = _MappingProxy({
+    "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f",
+    "golf": "g", "hotel": "h", "india": "i",
+    "juliett": "j", "juliet": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q",
+    "romeo": "r", "sierra": "s", "tango": "t",
+    "uniform": "u", "victor": "v", "whiskey": "w",
+    "xray": "x", "yankee": "y", "zulu": "z"})
+_BRAILLE15 = _MappingProxy(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_FORGED_STEMS15 = frozenset((
+    "open", "high", "low", "close", "opening", "closing",
+    "highest", "lowest", "opens", "closes", "highs",
+    "lows", "bid", "ask", "mid", "price", "symbol",
+    "instrument", "ticker", "pair", "currency", "units",
+    "unit", "timezone", "tz", "complete", "forming",
+    "tradeable", "tradable", "token", "password",
+    "passwd", "pwd", "pass", "passphrase", "passcode",
+    "secret", "credential", "credentials", "apikey",
+    "sessionid", "authorization", "bearer", "cookie",
+    "otp", "pin", "jwt", "time", "timestamp", "spread"))
+_CHUNK_SEPS15 = " \t\r\n-"
+
+
+def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
+    out = set()
+    if any(c in _braille for c in text):
+        letters = []
+        ok = True
+        for c in text:
+            if c in _braille:
+                letters.append(_braille[c])
+            elif c == "⠠" or c in _CHUNK_SEPS15 or c == "_":
+                continue
+            elif c.isascii() and c.isalpha():
+                letters.append(c.lower())
+            else:
+                ok = False
+                break
+        if ok and letters:
+            out.add("".join(letters))
+    tokens = [t for t in re.split(r"[^A-Za-z]+", text) if t]
+    if len(tokens) >= 3 and all(
+            t.casefold() in _nato for t in tokens):
+        out.add("".join(_nato[t.casefold()] for t in tokens))
+    low = text.strip().casefold()
+    if len(low) >= 9 and low.isalpha() and any(
+            low.startswith(w) for w in _nato):
+        states = {0: ""}
+        for pos in range(len(low)):
+            letters = states.get(pos)
+            if letters is None:
+                continue
+            for word, letter in _nato.items():
+                if low.startswith(word, pos):
+                    states[pos + len(word)] = letters + letter
+        if states.get(len(low)):
+            out.add(states[len(low)])
+    joined = "".join(c for c in text.strip()
+                     if c not in _CHUNK_SEPS15)
+    if joined and len(joined) <= 128:
+        if len(joined) >= 6 and len(joined) % 2 == 0 and \
+                re.fullmatch(r"[0-9a-fA-F]+", joined):
+            try:
+                out.add(bytes.fromhex(joined).decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        body = joined.rstrip("=")
+        for decoder, encoder, cand in (
+                (base64.b64decode, base64.b64encode, body),
+                (base64.b32decode, base64.b32encode,
+                 body.upper()),
+                (base64.b32hexdecode, base64.b32hexencode,
+                 body.upper())):
+            if len(cand) < 4:
+                continue
+            pad = 4 if decoder is base64.b64decode else 8
+            try:
+                raw = decoder(cand + "=" * (-len(cand) % pad))
+            except Exception:  # noqa: BLE001,S112 - not encoded
+                continue
+            if encoder(raw).decode().rstrip("=") == cand:
+                try:
+                    out.add(raw.decode("ascii"))
+                except UnicodeDecodeError:
+                    pass
+    return out
+
+
+def _authority_readings15(text, _authority=_AUTHORITY15,
+                          _stems=_FORGED_STEMS15):
+    out = set()
+    remainders = []
+    tokens = [t for t in re.split(r"[^A-Za-z0-9=+/]+", text)
+              if t]
+    if any(t.casefold() in _authority for t in tokens):
+        rest = [t for t in tokens
+                if t.casefold() not in _authority
+                and t.casefold() not in ("price", "value",
+                                         "the")]
+        if rest:
+            remainders += [" ".join(rest), "".join(rest)]
+        remainders.append(re.sub(
+            r"(?i)(?<![a-z])(?:"
+            + "|".join(sorted(_authority)) + r")(?![a-z])",
+            "", text))
+    low = text.strip().casefold()
+    for word in _authority:
+        if low.startswith(word) and len(low) > len(word):
+            remainders.append(text.strip()[len(word):])
+        if low.endswith(word) and len(low) > len(word):
+            remainders.append(text.strip()[:-len(word)])
+    remainders += list(_readings15(text))
+    for remainder in remainders:
+        if not remainder:
+            continue
+        for reading in _readings15(remainder) | {remainder}:
+            plain = re.sub(r"[^a-z]", "", reading.casefold())
+            if plain in _stems:
+                out.add(plain)
+            for word in _authority:
+                if plain.startswith(word) and \
+                        plain[len(word):] in _stems:
+                    out.add(plain[len(word):])
+                if plain.endswith(word) and \
+                        plain[:-len(word)] in _stems:
+                    out.add(plain[:-len(word)])
+    return out
+
+
 def _decoded_folded(name: str) -> list:
     """Every bounded decoding of an identity name (perf24a:
     morse/binary/base85/a85/rot47/caesar/UTF-7/punycode/
@@ -128,6 +277,19 @@ def _decoded_folded(name: str) -> list:
     if not raw or len(raw) > 512:
         return out
     cands = [raw[::-1]]
+    # Chunked/NATO/braille/base32hex + forged authority
+    # (data15c audit).
+    cands += sorted(_readings15(raw))
+    cands += sorted(_authority_readings15(raw))
+    # Secret-assignment label dress (data15c): "pass is X"
+    # / "pwd: X" is the secret claim wearing its value.
+    _assign = re.match(
+        r"(?i)(password|passwd|passphrase|passcode|"
+        r"pass[_-]?code|pwd|pass|token|secret|api[_-]?key)"
+        r"\b\s*(?:is\b|[:=])", raw.strip())
+    if _assign:
+        cands.append(re.sub(r"[^a-z]", "",
+                            _assign.group(1).casefold()))
 
     def add(value):
         if isinstance(value, bytes):
@@ -157,7 +319,7 @@ def _decoded_folded(name: str) -> list:
     # Rot47 (printable ASCII rotation).
     add("".join(chr(33 + (ord(c) - 33 + 47) % 94)
                 if 33 <= ord(c) <= 126 else c for c in raw))
-    compact = re.sub(r"\s+", "", raw)
+    compact = re.sub(r"[\s\-]+", "", raw)
     if re.fullmatch(r"[0-9a-fA-F]{4,}", compact) \
             and len(compact) % 2 == 0:
         try:
@@ -230,18 +392,21 @@ def _decoded_folded(name: str) -> list:
             out.append(folded)
     return out
 
-def canonical_identity_name(name, vocab):
+def canonical_identity_name(name, vocab,
+                            _fold=fold_identity_name,
+                            _decoded=_decoded_folded):
     """The vocab identity ``name`` claims — plain, confusable,
     invisible or encoded spelling — or None.  ``vocab`` maps
     folded spellings to canonical names (or is a set)."""
     if type(name) is not str:
         return None
-    mapping = vocab if isinstance(vocab, dict) else {
+    mapping = vocab if isinstance(vocab, dict) or \
+        type(vocab).__name__ == "mappingproxy" else {
         v: v for v in vocab}
-    folded = fold_identity_name(name)
+    folded = _fold(name)
     if folded in mapping:
         return mapping[folded]
-    for cand in _decoded_folded(name):
+    for cand in _decoded(name):
         if cand in mapping:
             return mapping[cand]
     return None
@@ -361,7 +526,14 @@ def _index_bytes(index):
     return _buf(pd.util.hash_pandas_object(index).to_numpy())
 
 
-def frame_content_key(frame, columns=None) -> str | None:
+
+def frame_content_key(frame, columns=None,
+                      _bar=BAR_IDENTITY,
+                      _secret=SECRET_IDENTITY,
+                      _claim=CLAIM_IDENTITY,
+                      _canon=canonical_identity_name,
+                      _plain=plain_object_elements
+                      ) -> str | None:
     """Exact content hash of a frame (index + selected columns),
     or None when the frame cannot be hashed — the caller then
     computes fresh and caches nothing."""
@@ -391,9 +563,9 @@ def frame_content_key(frame, columns=None) -> str | None:
         bar_seen = {}
         claim_seen = {}
         for col in labels:
-            if canonical_identity_name(col, SECRET_IDENTITY):
+            if _canon(col, _secret):
                 return None
-            bar = canonical_identity_name(col, BAR_IDENTITY)
+            bar = _canon(col, _bar)
             if bar is not None:
                 # Exact duplicate labels hash positionally
                 # (perf17b digest pin); a respelled twin is a
@@ -404,8 +576,7 @@ def frame_content_key(frame, columns=None) -> str | None:
             # perf24a claim twins: symbol beside ticker (or an
             # encoded claim spelling) is one identity spoken
             # twice with possibly two values — no key.
-            claim = canonical_identity_name(
-                col, CLAIM_IDENTITY)
+            claim = _canon(col, _claim)
             if claim is not None:
                 if claim_seen and col not in claim_seen.values():
                     return None
@@ -416,7 +587,7 @@ def frame_content_key(frame, columns=None) -> str | None:
         if type(attrs) is not dict:
             return None
         for akey in attrs:
-            if canonical_identity_name(akey, SECRET_IDENTITY):
+            if _canon(akey, _secret):
                 return None
         # Evil object elements mutate mid-hash (data14c).
         index = frame.index
@@ -427,10 +598,10 @@ def frame_content_key(frame, columns=None) -> str | None:
             levels = [index]
         for level in levels:
             if level.dtype.kind == "O" and not \
-                    plain_object_elements(level.tolist()):
+                    _plain(level.tolist()):
                 return None
         for pos, dtype in enumerate(frame.dtypes):
-            if dtype.kind == "O" and not plain_object_elements(
+            if dtype.kind == "O" and not _plain(
                     frame.iloc[:, pos].tolist()):
                 return None
         if frame.index.name is not None \
@@ -513,7 +684,12 @@ def frame_content_key(frame, columns=None) -> str | None:
         return None
 
 
-def frames_content_key(frames: dict) -> str | None:
+
+def frames_content_key(frames: dict,
+                       _frame_key=frame_content_key,
+                       _fold=fold_identity_name,
+                       _decoded=_decoded_folded
+                       ) -> str | None:
     """Exact content hash of a {tf: frame} dict.  Missing, None
     and empty frames are distinct markers; any present frame
     that cannot be hashed voids the key (None = do not cache)."""
@@ -541,14 +717,14 @@ def frames_content_key(frames: dict) -> str | None:
         claimed = []
         for tf in frames:
             cands = set()
-            folded = fold_identity_name(tf)
+            folded = _fold(tf)
             cands.add(tf_alias.get(folded, folded))
             if folded in tf_vocab:
                 # A plain honest timeframe speaks for itself;
                 # caesar ambiguity must not void M1 beside H1.
                 claimed.append(cands)
                 continue
-            for decoded in _decoded_folded(tf):
+            for decoded in _decoded(tf):
                 if decoded in tf_vocab:
                     canon = tf_vocab[decoded]
                     cands.add(tf_alias.get(canon, canon))
@@ -563,7 +739,7 @@ def frames_content_key(frames: dict) -> str | None:
             if frame is None:
                 _update(h, f"tf:{tf!r}", b"none")
                 continue
-            key = frame_content_key(frame)
+            key = _frame_key(frame)
             if key is None:
                 return None
             _update(h, f"tf:{tf!r}", key.encode("utf-8"))

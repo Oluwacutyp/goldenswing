@@ -42,6 +42,7 @@ way — the provenance never hides which TFs were tick-built.
 """
 from __future__ import annotations
 
+import base64 as _base64
 import datetime as _dt
 import html
 import math
@@ -52,6 +53,7 @@ import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType as _MappingProxy
 
 import numpy as np
 import pandas as pd
@@ -216,18 +218,36 @@ _CLAIM_NORMS = {_norm_name(c): c for c in (
 _SECRET_LABEL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"(api[_-]?key|access[_-]?token|auth[_-]?token|token|"
-    r"secret|password|passwd|credentials?|private[_-]?key)"
-    r"(?![A-Za-z0-9])\s*[:=]\s*[^\s,;]+")
+    r"secret|password|passphrase|passwd|pass|pwd|"
+    r"credentials?|private[_-]?key)"
+    r"(?![A-Za-z0-9])\s*(?:[:=]|\bis\b)\s*[^\s,;]+")
 
 
 def _redact_label(text: str) -> str:
     """redact_secrets plus filename-shaped secrets
-    (data14b): ``..._native_api_key=<value>.csv`` rode
-    into coverage provenance unredacted — the shared
+    (data14b/15b pass/pwd/passwd dress; honest
+    pass_rate/pwd_changed_at never match): a filename
+    secret segment rode into coverage provenance
+    unredacted — the shared
     redactor's key boundary misses underscore-joined
     filename segments."""
-    return _SECRET_LABEL_RE.sub(
+    # Honest metric dress (pass_rate/pwd_changed_at) is
+    # preserved verbatim: the shared redactor mangles
+    # pwd_changed_at=... into pwd_[redacted] (data15b).
+    kept = []
+    if "\x00" not in text:
+        def _keep(m):
+            kept.append(m.group(0))
+            return f"\x00{len(kept) - 1}\x00"
+        text = re.sub(
+            r"(?i)(?<![A-Za-z0-9])"
+            r"(?:pass_rate|pwd_changed_at)\s*[:=]\s*[^\s,;]+",
+            _keep, text)
+    out = _SECRET_LABEL_RE.sub(
         r"\1=[redacted]", redact_secrets(text))
+    for i, kept_text in enumerate(kept):
+        out = out.replace(f"\x00{i}\x00", kept_text)
+    return out
 
 
 def _canonical_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -327,6 +347,301 @@ def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
     out.columns = [str.__str__(c) if isinstance(c, str) else c
                    for c in _stored_labels(out.columns)]
     return out
+
+# Encoded/forged dissent (data15b, reader15a shapes on
+# the data fields): a twin spelled in chunked
+# (space/newline/tab/hyphen) base64/hex, NATO phonetic,
+# braille cells or base32hex, or claiming forged
+# authority (official/verified/canonical/true/certified/
+# trusted/genuine + stem, composed with an encoded
+# twin), beside the honest OHLC/volume/tick/symbol
+# claim is the same second voice — never an ignorable
+# extra dropped unread.  Only a decoding/claim landing
+# exactly on a data stem dissents, so honest fields,
+# near misses and the 139 registry names never decode
+# into a twin they are not.  Secret dress (pass/pwd/
+# passwd labels) is NOT dissent: an honest extra whose
+# value is dropped with the other extras.  Vocab is
+# immutable and captured by reference in every judge
+# default below: a container/value callback rebinding
+# it mid-load must not widen the judge (reader14a).
+_DISSENT_STEMS = frozenset((
+    "open", "high", "low", "close", "opening", "closing",
+    "highest", "lowest", "opens", "closes", "highs",
+    "lows", "bid", "ask", "last", "mid", "spread",
+    "volume", "tick_volume", "real_volume", "volume_real",
+    "time", "timestamp", "datetime", "symbol",
+    "instrument", "ticker", "currency", "units", "unit",
+    "timezone", "tz", "gold", "xauusd", "xauusdm"))
+_NATO_WORDS = _MappingProxy({
+    "alpha": "a", "bravo": "b", "charlie": "c", "delta": "d",
+    "echo": "e", "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n", "oscar": "o",
+    "papa": "p", "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z"})
+_BRAILLE_CELLS = _MappingProxy(dict(zip(
+    "abcdefghijklmnopqrstuvwxyz",
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵")))
+_BRAILLE_LETTERS = _MappingProxy(
+    {cell: letter for letter, cell in _BRAILLE_CELLS.items()})
+_AUTHORITY_WORDS = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "genuine", "trusted"))
+_CHUNK_SEPS = " \t\r\n-"
+_ALPHA_RE = re.compile(r"[a-z]+")
+#: Plain canonical/claim label norms are judged by their
+#: own seams (canonical rename, respelled dup, symbol
+#: claim), never as encoded dissent: ``Close``/``Symbol``
+#: honest, ``real_volume`` honest (no ``real`` authority).
+_KNOWN_NORMS = frozenset(_CANONICAL_COLS) | frozenset(
+    _CLAIM_NORMS)
+
+
+def _decoded_stem(s, _stems=_DISSENT_STEMS, _b64=_base64):
+    """Chunk-joined candidate decoding exactly to a stem."""
+    if len(s) >= 6 and len(s) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in s):
+        try:
+            raw = bytes.fromhex(s)
+        except ValueError:
+            raw = b""
+        if raw.decode("ascii", "ignore").lower() in _stems \
+                and len(raw) == len(s) // 2:
+            return True
+    body = s.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 and all(
+            c.isalnum() or c in "+/_" for c in body):
+        try:
+            raw = _b64.b64decode(
+                body + "=" * (-len(body) % 4),
+                altchars=b"-_", validate=False)
+        except Exception:  # noqa: BLE001
+            raw = b""
+        if raw and raw.decode("ascii", "ignore").lower() \
+                in _stems and s in (
+                    _b64.b64encode(raw).decode(),
+                    _b64.b64encode(raw).decode().rstrip("="),
+                    _b64.urlsafe_b64encode(raw).decode(),
+                    _b64.urlsafe_b64encode(raw).decode()
+                    .rstrip("=")):
+            return True
+    upper = s.upper()
+    if len(upper) >= 5 and all(
+            c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
+            for c in upper):
+        padded = upper.rstrip("=")
+        padded += "=" * (-len(padded) % 8)
+        try:
+            raw = _b64.b32hexdecode(padded)
+        except Exception:  # noqa: BLE001
+            raw = b""
+        if raw and raw.decode("ascii", "ignore").lower() \
+                in _stems and upper in (
+                    _b64.b32hexencode(raw).decode(),
+                    _b64.b32hexencode(raw).decode()
+                    .rstrip("=")):
+            return True
+    return False
+
+
+def _text_dissent(text, _stems=_DISSENT_STEMS,
+                  _nato=_NATO_WORDS,
+                  _braille=_BRAILLE_LETTERS,
+                  _authority=_AUTHORITY_WORDS,
+                  _alpha_re=_ALPHA_RE,
+                  _decode=_decoded_stem):
+    """One stored label text is an encoded/authority twin."""
+    if not text or len(text) > 256:
+        return False
+    if not text.isascii():
+        # Braille cells (mixed with plain letters/separators
+        # or a capital sign) spelling a stem.
+        letters = []
+        seen_braille = False
+        for c in text:
+            if c in _braille:
+                letters.append(_braille[c])
+                seen_braille = True
+            elif c == "⠠" or c in _CHUNK_SEPS or c == "_":
+                continue
+            elif c.isascii() and c.isalpha():
+                letters.append(c.lower())
+            else:
+                return False
+        if not seen_braille:
+            return False
+        joined = "".join(letters)
+        if joined in _stems:
+            return True
+        # Authority word composed with braille stem.
+        return any(
+            (joined.startswith(word)
+             and joined[len(word):] in _stems)
+            or (joined.endswith(word)
+                and joined[:-len(word)] in _stems)
+            for word in _authority)
+    low = text.lower()
+    tokens = _alpha_re.findall(low)
+    if tokens:
+        token_set = set(tokens)
+        if token_set & _authority and token_set & _stems:
+            return True  # forged-authority twin
+        if token_set & _authority:
+            # Authority composed with an encoded/NATO twin:
+            # strip the claim, judge the remainder.
+            rest = [tok for tok in tokens
+                    if tok not in _authority
+                    and tok not in ("price", "value", "the")]
+            if len(rest) >= 3 and all(
+                    tok in _nato for tok in rest) and "".join(
+                    _nato[tok] for tok in rest) in _stems:
+                return True
+            stripped = re.sub(
+                r"(?i)(?<![a-z])(?:"
+                + "|".join(sorted(_authority))
+                + r")(?![a-z])", "", text)
+            joined = "".join(
+                c for c in stripped
+                if c not in _CHUNK_SEPS and c != "_")
+            if joined and _decode(joined):
+                return True
+        if len(tokens) >= 3 and tokens[0] in _nato and all(
+                tok in _nato for tok in tokens) and "".join(
+                _nato[tok] for tok in tokens) in _stems:
+            return True  # NATO phonetic twin
+        if len(tokens) == 1 and len(low) >= 9 and low.isalpha():
+            stem = low
+            for suffix in ("price", "value"):
+                if stem.endswith(suffix):
+                    stem = stem[:-len(suffix)]
+                    break
+            for word in _authority:
+                if stem.startswith(word) \
+                        and stem[len(word):] in _stems:
+                    return True
+                if stem.endswith(word) \
+                        and stem[:-len(word)] in _stems:
+                    return True
+            # Concatenated NATO words spelling a stem.
+            if any(low.startswith(word) for word in _nato):
+                states = {0: ""}
+                for pos in range(len(low)):
+                    letters = states.get(pos)
+                    if letters is None:
+                        continue
+                    for word, letter in _nato.items():
+                        if low.startswith(word, pos):
+                            states[pos + len(word)] = \
+                                letters + letter
+                if states.get(len(low)) in _stems:
+                    return True
+    if low.startswith(tuple(_authority)) \
+            or low.endswith(tuple(_authority)):
+        # Concatenated authority + encoded twin.
+        for word in _authority:
+            rest = None
+            if low.startswith(word):
+                rest = text[len(word):]
+            elif low.endswith(word):
+                rest = text[:-len(word)]
+            if rest:
+                joined = "".join(
+                    c for c in rest
+                    if c not in _CHUNK_SEPS and c != "_")
+                if joined and _decode(joined):
+                    return True
+    if any(c in text for c in _CHUNK_SEPS):
+        joined = "".join(
+            c for c in text.strip() if c not in _CHUNK_SEPS)
+        if joined and _decode(joined):
+            return True  # chunked b64/hex/base32hex twin
+    elif len(text) >= 4 and all(
+            c.isalnum() or c == "=" for c in text) \
+            and _decode(text):
+        # Whole-label encoded twin (bid/ask/mid b64 carry
+        # no digit/= dress; exact re-encode in the decoder
+        # keeps honest names from decoding into a stem).
+        return True
+    return False
+
+
+def _dissent_texts(label, _depth=0):
+    """Stored texts inside a label (container dress reads
+    STORED elements; a boom/deep container is ambiguous,
+    never an honest extra — reader13a shape)."""
+    if isinstance(label, str):
+        return [str.__str__(label)]
+    if isinstance(label, (bytes, bytearray)):
+        return [bytes(label).decode("utf-8", "ignore")]
+    if _depth > 8:
+        return None
+    if isinstance(label, tuple):
+        stored = tuple.__iter__(label)
+    elif isinstance(label, list):
+        stored = list.__iter__(label)
+    elif isinstance(label, frozenset):
+        stored = frozenset.__iter__(label)
+    elif isinstance(label, set):
+        stored = set.__iter__(label)
+    elif hasattr(type(label), "__iter__"):
+        try:
+            stored = iter(label)
+        except Exception:  # noqa: BLE001
+            return None
+    else:
+        return []
+    texts = []
+    try:
+        for part in stored:
+            got = _dissent_texts(part, _depth + 1)
+            if got is None:
+                return None
+            texts.extend(got)
+            if len(texts) > 64:
+                return None
+    except Exception:  # noqa: BLE001
+        return None
+    return texts
+
+
+def _label_dissent(label, _texts=_dissent_texts,
+                   _dissent=_text_dissent,
+                   _stems=_DISSENT_STEMS):
+    """One column label is encoded/forged dissent.
+    Container/bytes dress: a stored plain stem inside is
+    the twin voice (``(b"close",)`` beside ``close``);
+    a plain str stem is the honest column itself, judged
+    by the canonical/claim seams."""
+    texts = _texts(label)
+    if texts is None:
+        return True
+    if not isinstance(label, str) and any(
+            t.strip().lower() in _stems for t in texts):
+        return True
+    return any(_dissent(t) for t in texts)
+
+
+def _encoded_dissent(columns, _stored=_stored_labels,
+                     _label=_label_dissent,
+                     _norm=_norm_name,
+                     _known=_KNOWN_NORMS):
+    """True iff any label is an encoded/forged twin.
+    Plain canonical/claim labels (any capitalization or
+    respelling) are exempt — their own seams judge them;
+    every other label is judged on its stored text."""
+    try:
+        labels = _stored(columns)
+    except Exception:  # noqa: BLE001 — unproven header
+        return True
+    for label in labels:
+        if isinstance(label, str) \
+                and _norm(label) in _known:
+            continue
+        if _label(label):
+            return True
+    return False
 
 
 def _read_csv_bytes(path: Path, what: str, cap: int) -> bytes:
@@ -631,7 +946,8 @@ def _bucket_times(times: pd.Series, tf: str,
     return bucket - pd.Timedelta(hours=float(offset_hours))
 
 
-def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
+def dedupe_ticks(ticks_df: pd.DataFrame,
+                 _judge=_encoded_dissent) -> pd.DataFrame:
     """Drop only EXACT duplicate tick rows, never same-second ticks.
 
     MT5 ``copy_ticks_range`` stamps ``time`` in whole seconds, and
@@ -653,6 +969,10 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("ticks: frame exceeds row bound")
     # Judge the STORED frame (data9b), snapshot never alias.
     df = _dedupe_columns(_plain_columns(ticks_df))
+    if _judge(df.columns):
+        # Encoded/forged twin beside honest bid/ask/time
+        # (data15b), judged before any value callback runs.
+        raise ValueError("ticks: encoded/forged dissent column")
     if _respelled_dup(df.columns):
         raise ValueError("ticks: duplicate/respelled columns")
     df = _canonical_columns(df)
@@ -708,7 +1028,8 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
-                          server_utc_offset_hours: float = 0.0
+                          server_utc_offset_hours: float = 0.0,
+                          _judge=_encoded_dissent
                           ) -> pd.DataFrame:
     """Aggregate an MT5 tick stream into OHLC bars for one TF.
 
@@ -753,6 +1074,8 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     if len(ticks_df) > _MAX_FRAME_ROWS:
         raise ValueError("ticks: frame exceeds row bound")
     df = _dedupe_columns(_plain_columns(ticks_df))
+    if _judge(df.columns):
+        raise ValueError("ticks: encoded/forged dissent column")
     if _respelled_dup(df.columns):
         raise ValueError("ticks: duplicate/respelled columns")
     df = _canonical_columns(df)
@@ -1026,7 +1349,8 @@ def _scale_ok_frame(frame: pd.DataFrame,
     return True
 
 
-def _symbol_claim_ok(df: pd.DataFrame, symbol: str) -> bool:
+def _symbol_claim_ok(df: pd.DataFrame, symbol: str,
+                     _judge=_encoded_dissent) -> bool:
     """Identity claim columns judged by respelled name
     (data14b): EURUSD rows in the XAUUSDm file are
     foreign tape however gold their prices are, and an
@@ -1038,6 +1362,12 @@ def _symbol_claim_ok(df: pd.DataFrame, symbol: str) -> bool:
     tape on a UTC clock.  Broker-suffix spellings
     (XAUUSD beside XAUUSDm) are the one symbol; a
     doubled suffix (XAUUSDmm) is a different symbol."""
+    if _judge(df.columns):
+        # Encoded/forged claim name (chunked b64 symbol,
+        # official_symbol) beside the honest claim is a
+        # second identity voice (data15b), whatever value
+        # it carries.
+        return False
     want = _compact_symbol(symbol)
     aliases = {want}
     if want.endswith("M"):
@@ -1092,7 +1422,8 @@ def _symbol_claim_ok(df: pd.DataFrame, symbol: str) -> bool:
     return True
 
 
-def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
+def _normalize_bars(df: pd.DataFrame, source: str,
+                    _judge=_encoded_dissent) -> pd.DataFrame:
     """Normalize one vendor file to timestamp-indexed OHLCV.
 
     Accepts OANDA (``ts``) and MT5 (``time``) column names. Drops
@@ -1101,6 +1432,12 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     if not isinstance(df, pd.DataFrame):
         raise TypeError("native bars: not a frame")
     df = _plain_columns(df)
+    if _judge(df.columns):
+        # Encoded/forged twin beside honest OHLC/symbol
+        # (data15b), judged on stored labels before any
+        # value callback can rebind the vocab/judge.
+        raise ValueError(
+            "native bars: encoded/forged dissent column")
     if _respelled_dup(df.columns):
         raise ValueError("native bars: duplicate/respelled columns")
     df = _dedupe_columns(df)
@@ -1353,7 +1690,8 @@ def _spacing_proves_tf(index: pd.DatetimeIndex, tf: str) -> bool:
 
 
 def coverage_report(data_dir: Path | None = None,
-                    symbol: str = DEFAULT_SYMBOL) -> dict[str, TFCoverage]:
+                    symbol: str = DEFAULT_SYMBOL,
+                    _judge=_encoded_dissent) -> dict[str, TFCoverage]:
     """Per-TF coverage from native files only. Never loads a fallback."""
     base = _plain_path(data_dir) if data_dir is not None else DATA_DIR
     if _symlink_ancestor(base) or base.is_symlink():
@@ -1395,7 +1733,8 @@ def coverage_report(data_dir: Path | None = None,
                             "native bars: corrupt header"
                         ) from exc
                     if len(set(header)) != len(header) \
-                            or _respelled_dup(header):
+                            or _respelled_dup(header) \
+                            or _judge(header):
                         raise ValueError(
                             "native bars: duplicate columns")
                     raw_frame = pd.read_csv(_io.BytesIO(raw))
@@ -1773,7 +2112,8 @@ def load_native_frames(data_dir: Path | None = None,
 
 
 def load_native_ticks(data_dir: Path | None = None,
-                      symbol: str = DEFAULT_SYMBOL) -> list[dict]:
+                      symbol: str = DEFAULT_SYMBOL,
+                      _judge=_encoded_dissent) -> list[dict]:
     """Load real MT5 ticks (copy_ticks_range CSV). Raises if absent.
 
     A present-but-corrupt tick file (missing/duplicate time, bid
@@ -1810,7 +2150,7 @@ def load_native_ticks(data_dir: Path | None = None,
                 raise ValueError(
                     "native ticks: corrupt header") from exc
             dup = sorted({c for c in header if header.count(c) > 1})
-            if dup or _respelled_dup(header):
+            if dup or _respelled_dup(header) or _judge(header):
                 raise ValueError("native ticks: duplicate columns")
             # Capitalized/respelled headers are the same
             # tape (data14b): Time/Bid/Ask survives.
@@ -1879,7 +2219,8 @@ def load_native_ticks(data_dir: Path | None = None,
     raise MissingNativeData([f"ticks (MT5_{symbol}_ticks_*.csv)"])
 
 
-def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
+def ticks_from_m1(m1: pd.DataFrame,
+                  _judge=_encoded_dissent) -> list[dict]:
     """M1-OHLC -> 4-tick APPROXIMATION. Smoke runs only, never ticks.
 
     One tick per M1 bar at +0s (open), +15s (high), +30s (low),
@@ -1895,7 +2236,7 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
         # Naive or lying-tz clock is absent, never guessed
         # UTC / converted by claim (data13a).
         return ticks
-    if _respelled_dup(m1.columns):
+    if _judge(m1.columns) or _respelled_dup(m1.columns):
         return ticks
     if any(c not in m1.columns
            for c in ("open", "high", "low", "close")):
