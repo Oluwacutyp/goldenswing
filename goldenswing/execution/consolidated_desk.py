@@ -59,6 +59,7 @@ import time
 import unicodedata
 import uuid
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from pathlib import Path
 
 from ..state_io import append_jsonl, validate_state_path
@@ -119,6 +120,12 @@ def _fin(v) -> float | None:
             return float(v)
         except OverflowError:
             return None
+    from decimal import Decimal as _Dec14
+    if type(v) is _Dec14:
+        if not v.is_finite() or abs(v.adjusted()) > 400:
+            return None
+        f = float(v)
+        return f if math.isfinite(f) else None
     if isinstance(v, bool) or not isinstance(v, numbers.Real):
         return None
     try:
@@ -174,6 +181,49 @@ def _geo_pos(v) -> float | None:
     f = _fin(v)
     return f if f is not None \
         and _GEO_PRICE_MIN <= f <= _GEO_PRICE_MAX else None
+
+
+def _exact14(v):
+    """Exact Fraction of a Fraction/Decimal/int/float
+    stored value, else None (geo14b hairs)."""
+    from decimal import Decimal as _Dec14
+    from fractions import Fraction as _Frac14
+
+    if type(v) is _Frac14:
+        if v.numerator.bit_length() > 8192 \
+                or v.denominator.bit_length() > 8192:
+            return None
+        return v
+    if type(v) is _Dec14:
+        if not v.is_finite() or abs(v.adjusted()) > 400:
+            return None
+        return _Frac14(v)
+    if type(v) is int:
+        return _Frac14(v) if abs(v).bit_length() <= 8192 \
+            else None
+    if type(v) is float and math.isfinite(v):
+        return _Frac14(v)
+    return None
+
+
+def _exact_typed14(v) -> bool:
+    from decimal import Decimal as _Dec14
+    from fractions import Fraction as _Frac14
+
+    return type(v) in (_Frac14, _Dec14)
+
+
+def _float_exact14(fr) -> float:
+    """Float reading that never rounds across the exact
+    value: a hair under 1.50R reads under it (geo14b)."""
+    from fractions import Fraction as _Frac14
+
+    f = float(fr)
+    if _Frac14(f) > fr:
+        return math.nextafter(f, -math.inf)
+    if _Frac14(f) < fr:
+        return math.nextafter(f, math.inf)
+    return f
 
 
 def _count(v) -> int | None:
@@ -601,6 +651,44 @@ class DeskProposal:
         if _fin(self.direction) not in (1.0, -1.0):
             return None
         d = int(self.direction)
+        # Exact hairs (geo14b): a Fraction/Decimal rung a
+        # hair under the 1.50R net floor rounded onto it
+        # in float64 and classified LOW.  Sidecar exact
+        # fields survive the snapshot float conversion.
+        _side14 = getattr(self, "_geo14_exact", None) or {}
+        _raw14 = {"entry": self.entry, "stop": self.stop,
+                  "spread": getattr(self, "spread", 0.0)}
+        for _name14 in ("tp1", "tp2", "tp3"):
+            if target is getattr(self, _name14, None) or \
+                    _side14.get(_name14) is not None and \
+                    _geo_pos(getattr(self, _name14, None)) \
+                    == tgt:
+                _raw14["target"] = getattr(self, _name14)
+                _side14 = {**_side14,
+                           "target": _side14.get(_name14)}
+                break
+        else:
+            _raw14["target"] = target
+        if _side14 or any(_exact_typed14(v)
+                          for v in _raw14.values()):
+            _ex14 = {}
+            for _k14, _v14 in _raw14.items():
+                _ex14[_k14] = _side14.get(_k14) \
+                    if _side14.get(_k14) is not None \
+                    else _exact14(_v14)
+            if any(v is None for v in _ex14.values()):
+                return None
+            _att14 = _ex14["entry"] + d * _ex14["spread"] / 2
+            _risk14 = (_att14 - _ex14["stop"]) * d
+            _gain14 = (_ex14["target"] - _att14) * d \
+                - _ex14["spread"] / 2
+            if _risk14 <= 0 or _risk14 < _ex14["entry"] \
+                    / 1000000:
+                return None
+            _r14 = _gain14 / _risk14
+            if _r14 > _R_MAX:
+                return None
+            return _float_exact14(_r14)
         attainable = entry + d * spread / 2.0
         risk = (attainable - stop) * d
         gain = (tgt - attainable) * d - spread / 2.0
@@ -961,7 +1049,7 @@ def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
                 else max(_canon, _claim)
         elif _twin_junk:
             _f[_name] = float("nan")
-    return DeskProposal(
+    _snap14 = DeskProposal(
         playbook=_text(_f["playbook"]),
         direction=_int(_f["direction"]),
         entry=_num(_f["entry"]), stop=_num(_f["stop"]),
@@ -988,6 +1076,20 @@ def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
         lower_tf_measured=_flag(_f["lower_tf_measured"]),
         first_touch_declared=_flag(_f["first_touch_declared"]),
         spread=_num(_f["spread"]))
+    # Geo14b exact sidecar: Fraction/Decimal geometry
+    # hairs survive the float snapshot for floor/spacing
+    # judging (tp1 a hair under 1.50R classified LOW).
+    _exact_side14 = {}
+    for _name14 in ("entry", "stop", "tp1", "tp2", "tp3",
+                    "spread", "attainable_r",
+                    "invalidation_level"):
+        if _exact_typed14(_f.get(_name14)):
+            _ev14 = _exact14(_f[_name14])
+            if _ev14 is not None:
+                _exact_side14[_name14] = _ev14
+    if _exact_side14:
+        _snap14._geo14_exact = _exact_side14
+    return _snap14
 
 
 @dataclass
@@ -1041,8 +1143,13 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
     if _zone == "RED":
         high.append("opposing_red")
     _att = _fin(proposal.attainable_r)
+    _att_exact14 = (getattr(proposal, "_geo14_exact", None)
+                    or {}).get("attainable_r")
     if proposal.attainable_r is not None and (
-            _att is None or _att < R_FLOOR or _att > _R_MAX):
+            _att is None or _att < R_FLOOR or _att > _R_MAX
+            or _att_exact14 is not None
+            and (_att_exact14 < Fraction(3, 2)
+                 or _att_exact14 > _R_MAX)):
         high.append("fill_below_floor")
     if proposal.degenerate_reason():
         high.append("degenerate_geometry")
@@ -1060,8 +1167,37 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
     _risk = proposal.risk_distance
     if _risk > 0 and _fin(proposal.direction) in (1.0, -1.0):
         _present = [v for v in _rungs if v is not None]
-        if any((b - a) * int(proposal.direction) < _risk
-               for a, b in itertools.pairwise(_present)):
+        _side14 = getattr(proposal, "_geo14_exact", None) \
+            or {}
+        _exact_rungs14 = []
+        for _name14, _v14 in zip(
+                ("tp1", "tp2", "tp3"),
+                (proposal.tp1, proposal.tp2, proposal.tp3)):
+            if _v14 is None:
+                continue
+            _exact_rungs14.append(
+                _side14.get(_name14) if _side14.get(
+                    _name14) is not None
+                else _exact14(_v14))
+        _entry14 = _side14.get("entry") \
+            if _side14.get("entry") is not None \
+            else _exact14(proposal.entry)
+        _stop14 = _side14.get("stop") \
+            if _side14.get("stop") is not None \
+            else _exact14(proposal.stop)
+        _spacing14 = any(
+            (b - a) * int(proposal.direction) < _risk
+            for a, b in itertools.pairwise(_present))
+        if not _spacing14 and _side14 and _entry14 \
+                is not None and _stop14 is not None and all(
+                    v is not None for v in _exact_rungs14):
+            _risk_exact14 = abs(_entry14 - _stop14)
+            _spacing14 = any(
+                (b - a) * int(proposal.direction)
+                < _risk_exact14
+                for a, b in itertools.pairwise(
+                    _exact_rungs14))
+        if _spacing14:
             high.append("ladder_spacing_below_1r")
     # MEDIUM factors (each grounded — see module docstring).
     if proposal.in_killzone is not True:

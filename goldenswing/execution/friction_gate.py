@@ -312,6 +312,21 @@ _SECRET_RE = re.compile(
     r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
     r"\b[A-Za-z0-9_+/=-]{40,}\b)")
 
+# Geo14fix: a decoded reading binds only when its match
+# carries a credential label; a bare shape spelled by
+# caesar/rot47/base85 gibberish of an honest name
+# (trend_momentum_acceleration -> sk_...) is not a
+# secret.  The plain reading still binds on shape.
+_SECRET_LABEL_RE = re.compile(
+    r"(?i)mnemonic|seed|recovery|wallet|phrase|private|"
+    r"authorization|bearer|basic|api|access|refresh|"
+    r"auth|client|secret|session|cookie|otp|pin|"
+    r"passcode|password|passwd|passphrase|cvv|cvc|"
+    r"iban|backup|verification|security|social|ssn|"
+    r"passport|bank|account|routing|sort|card|tax|"
+    r"driver|national|swift|credential|token|totp|"
+    r"2fa|mfa|one[ _-]?time")
+
 # Geo13 confusable fold: Armenian / Cherokee / Canadian
 # Aboriginal / IPA / Coptic / Greek / Cyrillic / accented
 # homoglyphs read as the Latin they impersonate, and
@@ -629,7 +644,8 @@ def _caesar_variants(text: str) -> list:
 def _scrub_text(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
                 _free=None,
-                _trigger=_SECRET_TRIGGER_RE) -> str:
+                _trigger=_SECRET_TRIGGER_RE,
+                _label_re=_SECRET_LABEL_RE) -> str:
     """Secret-shaped substrings never ride a journaled
     reason/detail/label: a forged detail or extension
     source carrying a credential shape is redacted to the
@@ -640,34 +656,35 @@ def _scrub_text(text: str, _re=_SECRET_RE,
     scrubbed = _re.sub("[redacted]", variants[0]) \
         if _trigger.search(variants[0].lower()) \
         else variants[0]
-    for variant in variants[1:]:
-        if _trigger.search(variant.lower()) \
-                and _re.search(variant):
+    # Geo14fix: decoded readings bind on a credential
+    # label in the match, never on a bare shape spelled
+    # by gibberish (morse label beside a plain tail is
+    # the same claim: the label is the credential claim,
+    # the tail is the credential).
+    for variant in variants[1:] + _caesar_variants(
+            variants[0]):
+        if _trigger.search(variant.lower()) and any(
+                _label_re.search(m.group(0))
+                for m in _re.finditer(variant)):
             return "[redacted]"
-    # Risk14b: a Caesar-shifted secret label redacts whole.
-    for variant in _caesar_variants(variants[0]):
-        if _trigger.search(variant.lower()) \
-                and _re.search(variant):
-            return "[redacted]"
-    # Morse label beside a plain tail: the label is the
-    # credential claim, the tail is the credential.
-    if any(v != variants[0] and _re.search(v)
-           for v in variants[1:]):
-        return "[redacted]"
     return scrubbed
 
 
 def _has_secret(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
                 _free=None,
-                _trigger=_SECRET_TRIGGER_RE) -> bool:
+                _trigger=_SECRET_TRIGGER_RE,
+                _label_re=_SECRET_LABEL_RE) -> bool:
     variants = _text_variants(text)
-    return any(_trigger.search(variant.lower())
-               and _re.search(variant)
-               for variant in variants) or any(
-        _trigger.search(variant.lower())
-        and _re.search(variant)
-        for variant in _caesar_variants(variants[0]))
+    if _trigger.search(variants[0].lower()) \
+            and _re.search(variants[0]):
+        return True
+    return any(
+        _trigger.search(variant.lower()) and any(
+            _label_re.search(m.group(0))
+            for m in _re.finditer(variant))
+        for variant in variants[1:]
+        + _caesar_variants(variants[0]))
 
 
 _DISSENT_RE = re.compile(
@@ -1129,7 +1146,8 @@ def _machinery_snapshot():
         "_secret_free", "FrictionAssessment",
         "assess_entry_friction",
         # Exported constants stay out (geo8 literals rule).
-        "_SECRET_RE", "_SECRET_FOLD", "_DISSENT_RE",
+        "_SECRET_RE", "_SECRET_LABEL_RE",
+        "_SECRET_FOLD", "_DISSENT_RE",
         "_SECRET_TRIGGERS", "_DISSENT_TRIGGERS",
         "Fraction", "Decimal", "math", "numbers", "re",
         "localcontext",

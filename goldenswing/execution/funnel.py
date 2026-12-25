@@ -1320,7 +1320,12 @@ _REFUSAL_TOKENS = frozenset(
         "canceled",
         # Order14b fresh refusal labels.
         "embargoed", "duplicate", "annulled", "barred",
-        "lockdown", "halted", "suspended"))
+        "lockdown", "halted", "suspended",
+        # Geo14b geometry/chase dissent labels beside a
+        # fill minted ordered.
+        "missed", "stale", "lapsed", "aborted", "whiffed",
+        "fumbled", "breached", "dead", "invalid", "void",
+        "expired"))
 
 
 def _is_refusal_label(v) -> bool:
@@ -1453,6 +1458,10 @@ _PHRASE_DISSENT = (
     ("not", "authorised"), ("do", "not", "place"),
     ("owner", "said", "no"),
     # Order14b fresh dissent phrases beside a fill.
+    ("zone", "failed"), ("failed", "zone"),
+    ("chase", "cap"), ("too", "far"),
+    ("below", "floor"), ("ladder", "spacing"),
+    ("entry", "missed"), ("missed", "entry"),
     ("already", "sent"), ("already", "dispatched"),
     ("already", "placed"), ("breaker", "tripped"),
     ("order", "ban"), ("trade", "ban"),
@@ -1478,6 +1487,11 @@ def _bare_refusal_label(value) -> bool:
                 folded in _REFUSAL_TOKENS
                 or folded[::-1] in _REFUSAL_TOKENS
                 or folded == "nottaken"):
+            return True
+        if folded and folded.replace(".", "") in (
+                "zonefailed", "failedzone", "chasecap",
+                "toofar", "belowfloor", "ladderspacing",
+                "entrymissed", "missedentry"):
             return True
     return False
 
@@ -1570,6 +1584,95 @@ def _decoded_text_candidates(p: str) -> list:
         pass
     out.append(_atbash(p))
     out.append(p[::-1])
+    # Geo14b alphabets: morse, binary, base85/ascii85,
+    # rot47, caesar, punycode, forced UTF-7, entities,
+    # upside and regional dress.
+    out.append(_html.unescape(p))
+    _leet14 = p.translate(str.maketrans(
+        {"0": "o", "2": "z", "3": "e", "4": "a",
+         "5": "s", "6": "g", "7": "t", "8": "b",
+         "9": "g", "@": "a", "$": "s"}))
+    _ones14 = [i for i, c in enumerate(_leet14)
+               if c == "1"]
+    if len(_ones14) <= 4:
+        for _mask14 in range(1 << len(_ones14)):
+            _chars14 = list(_leet14)
+            for _j14, _pos14 in enumerate(_ones14):
+                _chars14[_pos14] = (
+                    "l" if _mask14 >> _j14 & 1 else "i")
+            out.append("".join(_chars14))
+    else:
+        out.append(_leet14.replace("1", "i"))
+        out.append(_leet14.replace("1", "l"))
+    if "+" in p:
+        try:
+            out.append(p.encode("ascii", "strict").decode(
+                "utf-7", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not qp
+            pass
+    for _tok14 in re.findall(r"xn--[A-Za-z0-9_-]+", p):
+        try:
+            out.append(_tok14.encode("ascii").decode("idna"))
+        except Exception:  # noqa: BLE001 - not hex
+            try:
+                out.append(_tok14[4:].encode(
+                    "ascii").decode("punycode"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+    _morse14 = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z", "/": " ",
+    }
+    _mtoks14 = p.strip().split()
+    if len(_mtoks14) >= 3 and all(
+            t in _morse14 for t in _mtoks14):
+        out.append("".join(_morse14[t] for t in _mtoks14))
+    if len(_mtoks14) >= 3 and all(
+            re.fullmatch(r"[01]{8}", t) for t in _mtoks14):
+        try:
+            out.append(bytes(
+                int(t, 2) for t in _mtoks14).decode(
+                    "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not encoded
+            pass
+    out.append("".join(
+        chr(33 + (ord(c) - 33 + 47) % 94)
+        if 33 <= ord(c) <= 126 else c for c in p))
+    for _shift14 in range(1, 26):
+        out.append("".join(
+            chr((ord(c) - base - _shift14) % 26 + base)
+            if c.isalpha() and c.isascii() else c
+            for c in p
+            for base in (97 if c.islower() else 65,)))
+    for _tok14 in [p.strip()] + re.findall(
+            r"\S{4,}", p)[:8]:
+        for _dec14 in (_base64.b85decode,
+                       _base64.a85decode):
+            try:
+                _out14 = _dec14(_tok14.encode(
+                    "ascii", "strict")).decode(
+                        "utf-8", "strict")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if _out14 and all(
+                    c.isprintable() or c.isspace()
+                    for c in _out14):
+                out.append(_out14)
+    _up14 = str.maketrans(
+        "ɐqɔpǝɟƃɥıɾʞlɯuodbɹsʇnʌʍxʎz",
+        "abcdefghijklmnopqrstuvwxyz")
+    if any(c in p for c in "ɐɔǝɟƃɥıɾʞɯodbɹʇʌʍʎ"):
+        out.append(p.translate(_up14)[::-1])
+    if any(0x1F1E6 <= ord(c) <= 0x1F1FF for c in p):
+        out.append("".join(
+            chr(97 + ord(c) - 0x1F1E6)
+            if 0x1F1E6 <= ord(c) <= 0x1F1FF else c
+            for c in p))
     if "=" in p:
         try:
             out.append(_quopri.decodestring(
@@ -2172,6 +2275,25 @@ def _dissent_key_uncached(key):
             return "code"
         if cand in _DISSENT_PROSE_KEYS:
             return "prose"
+    # Geo14b encoded dissent key (morse/binary/base85/
+    # rot47/caesar/punycode/UTF-7/entity/upside/regional
+    # "verdict" beside a fill minted ordered).
+    if isinstance(key, str):
+        for _cand14 in _decoded_text_candidates(
+                str.__str__(key)):
+            _fold14 = _fold_key(_cand14)
+            if not _fold14:
+                continue
+            if _fold14 in _DISSENT_FALSE_KEYS:
+                return "false"
+            if _fold14 in _DISSENT_TRUE_KEYS:
+                return "true"
+            if _fold14 in _DISSENT_LABEL_KEYS:
+                return "label"
+            if _fold14 in _DISSENT_CODE_KEYS:
+                return "code"
+            if _fold14 in _DISSENT_PROSE_KEYS:
+                return "prose"
     return None
 
 
@@ -2438,10 +2560,7 @@ def _refusal_beside_fill(dec: dict) -> bool:
                     if _decoded is not None and \
                             "__duplicate_json__" in _decoded:
                         return True
-                if isinstance(value, str) and (
-                        " " not in value.strip()
-                        or all(len(t) == 1 for t in
-                               value.split())) \
+                if isinstance(value, str) \
                         and _bare_refusal_label(value):
                     # Bare/encoded refusal label in prose
                     # dress (census13b): note="ershfrq"
@@ -2725,7 +2844,11 @@ _DISSENT_LABEL_CANON = frozenset(
                   "annulled", "barred", "prohibited",
                   "forbidden", "lockdown",
                   "alreadydispatched", "alreadysent",
-                  "alreadyplaced", "halted", "suspended"))
+                  "alreadyplaced", "halted", "suspended",
+                  "missed", "stale", "lapsed", "aborted",
+                  "whiffed", "fumbled", "breached", "dead",
+                  "zonefailed", "chasecap", "toofar",
+                  "belowfloor", "ladderspacing"))
 
 def decision_bucket(decision: dict | None) -> str:
     """The ONE terminal bucket a candidate's decision falls in.

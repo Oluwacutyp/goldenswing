@@ -317,6 +317,25 @@ _VOCAB_SYNONYMS = {
     "wait": "wait_structure", "hold": "wait_structure",
     "pending": "wait_structure",
     "retest": "wait_structure",
+    # Geo14b synonym twins: lapsed/void/aborted/whiffed/
+    # zone-failed spell the dead verdict; retest-only /
+    # limit-only rest the limit, never chase market.
+    "lapsed": "stale", "void": "invalid",
+    "aborted": "invalid", "abort": "invalid",
+    "whiffed": "missed", "fumbled": "missed",
+    "price_left": "missed", "moved_away": "missed",
+    "out_of_reach": "missed", "past_entry": "missed",
+    "no_longer_valid": "invalid", "breached": "invalid",
+    "zone_failed": "invalid", "failed_zone": "invalid",
+    "level_broken": "invalid",
+    "through_level": "invalid",
+    "stand_down": "wait_structure",
+    "pass_on_entry": "wait_structure",
+    "retest_only": "wait_structure",
+    "limit_only": "wait_structure",
+    "rest_limit": "wait_structure",
+    "pullback_only": "wait_structure",
+    "wait_for_retest": "wait_structure",
 }
 
 
@@ -369,6 +388,13 @@ def _canon_vocab(folded: str) -> str:
             and not (token_set & {
                 "chase", "chasing", "enter", "confirmation",
                 "confirm", "confirmed", "candle"}):
+        return joined
+    # Geo14b gibberish candidate (a rotation/decode of an
+    # honest compound name spelling a dead token beside
+    # digit/single-letter tokens) never binds token-wise;
+    # a real compound verdict is plain alpha words.
+    if any(t and (not t.isalpha() or len(t) < 2)
+           for t in tokens):
         return joined
     if "missed" in token_set:
         return "missed"
@@ -804,6 +830,113 @@ def _fold13_candidates_cached(text):
 
     for _fn13 in (_rot13, _atbash):
         _add(_fn13(raw))
+    # Geo14b alphabets: morse, binary, base85/ascii85,
+    # rot47, caesar shifts, punycode, forced UTF-7, HTML
+    # entities, upside-down and regional-indicator dress
+    # spell the same verdict/key in another alphabet --
+    # callers bind only protective/known readings, so
+    # generating every reading cannot mint a permissive
+    # one (a caesar rotation of an honest name binds
+    # only if it spells a protective verdict).
+    import html as _html14
+
+    _add(_html14.unescape(raw))
+    # Leet 1 is i or l (57413 = stale, 51d3 = side).
+    _leet14 = raw.translate(str.maketrans(
+        {"0": "o", "2": "z", "3": "e", "4": "a",
+         "5": "s", "6": "g", "7": "t", "8": "b",
+         "9": "g", "@": "a", "$": "s"}))
+    _ones14 = [i for i, c in enumerate(_leet14) if c == "1"]
+    if len(_ones14) <= 4:
+        for _mask14 in range(1 << len(_ones14)):
+            _chars14 = list(_leet14)
+            for _j14, _pos14 in enumerate(_ones14):
+                _chars14[_pos14] = (
+                    "l" if _mask14 >> _j14 & 1 else "i")
+            _add("".join(_chars14))
+    else:
+        _add(_leet14.replace("1", "i"))
+        _add(_leet14.replace("1", "l"))
+    if "+" in raw:
+        try:
+            _add(raw.encode("ascii", "strict").decode(
+                "utf-7", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not QP dress
+            pass
+    for _tok14 in _re13.findall(r"xn--[A-Za-z0-9_-]+", raw):
+        try:
+            _add(_tok14.encode("ascii").decode("idna"))
+        except Exception:  # noqa: BLE001 - uncomparable
+            try:
+                _add(_tok14[4:].encode("ascii").decode(
+                    "punycode"))
+            except Exception:  # noqa: BLE001,S110 - not hex
+                pass
+    _morse14 = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z", "/": "_",
+    }
+    _mtoks14 = raw.strip().split()
+    if len(_mtoks14) >= 3 and all(
+            t in _morse14 for t in _mtoks14):
+        _add("".join(_morse14[t] for t in _mtoks14))
+    _btoks14 = raw.strip().split()
+    if len(_btoks14) >= 3 and all(
+            _re13.fullmatch(r"[01]{8}", t) for t in _btoks14):
+        try:
+            _add(bytes(int(t, 2) for t in _btoks14).decode(
+                "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    _add("".join(
+        chr(33 + (ord(ch) - 33 + 47) % 94)
+        if 33 <= ord(ch) <= 126 else ch for ch in raw))
+    for _shift14 in range(1, 26):
+        _rot14 = "".join(
+            chr((ord(ch) - base - _shift14) % 26 + base)
+            if ch.isalpha() and ch.isascii() else ch
+            for ch in raw
+            for base in (97 if ch.islower() else 65,))
+        # A rotation of an honest compound name can spell
+        # a dead token by chance (qm_m5_hier_m5bos ->
+        # ..._dead); a real caesar verdict/key decodes to
+        # plain alpha words, never digit/single gibberish.
+        _rtoks14 = [t for t in _re13.split(
+            r"[^A-Za-z]+", _rot14) if t]
+        if _rtoks14 and all(
+                t.isalpha() and len(t) >= 2
+                for t in _rtoks14):
+            _add(_rot14)
+    import base64 as _b8514
+
+    for _tok14 in [raw.strip()] + _re13.findall(
+            r"\S{4,}", raw)[:8]:
+        for _dec14 in (_b8514.b85decode, _b8514.a85decode):
+            try:
+                _out14 = _dec14(
+                    _tok14.encode("ascii", "strict")).decode(
+                        "utf-8", "strict")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if _out14 and all(
+                    ch.isprintable() or ch.isspace()
+                    for ch in _out14):
+                _add(_out14)
+    _up14 = str.maketrans(
+        "ɐqɔpǝɟƃɥıɾʞlɯuodbɹsʇnʌʍxʎz",
+        "abcdefghijklmnopqrstuvwxyz")
+    if any(ch in raw for ch in "ɐɔǝɟƃɥıɾʞɯodbɹʇʌʍʎ"):
+        _add(raw.translate(_up14)[::-1])
+    if any(0x1F1E6 <= ord(ch) <= 0x1F1FF for ch in raw):
+        _add("".join(
+            chr(97 + ord(ch) - 0x1F1E6)
+            if 0x1F1E6 <= ord(ch) <= 0x1F1FF else ch
+            for ch in raw))
     if "=" in raw:
         try:
             import quopri as _qp13
@@ -916,6 +1049,24 @@ def _secret13_shaped_cached(text):
             r"stop_loss|<redacted>)\s*([:=]\s*[\w.+-]+)?\s*)",
             raw):
         return False
+    # Geo14b encoded secret key: morse/binary/base85/
+    # rot47/caesar/punycode/UTF-7/entity/upside dress of
+    # the credential keyword beside a value separator
+    # leaked the tail verbatim.
+    if "=" in raw or ":" in raw:
+        _secret14 = {"password", "passwd", "passphrase",
+                     "passcode", "secret", "token",
+                     "credential", "authorization",
+                     "cookie", "mnemonic"}
+        _heads14 = [raw]
+        for _sep14 in ("=", ":"):
+            if _sep14 in raw:
+                _heads14.append(
+                    raw.split(_sep14, 1)[0].strip())
+        for _head14 in _heads14:
+            for _cand14 in _fold13_candidates(_head14):
+                if _secret14 & set(_cand14.split("_")):
+                    return True
     import unicodedata as _ud13
 
     raw = _re13.sub(
@@ -1453,7 +1604,7 @@ def _last_opposing_swing(frame, pos: int, direction: int):
         highs, lows = find_swings(
             sub["high"].to_numpy(dtype=float),
             sub["low"].to_numpy(dtype=float), SWING_N)
-    except Exception:
+    except Exception:  # noqa: BLE001 - hostile frame shape
         return None
     if direction > 0:
         return float(highs[-1][1]) if highs else None
@@ -1466,7 +1617,7 @@ def _prior_trend(frame, pos: int) -> int:
         return 0
     try:
         return int(trend_bias(frame.iloc[:pos])["bias"])
-    except Exception:
+    except Exception:  # noqa: BLE001 - corrupt frame, fail closed
         return 0
 
 

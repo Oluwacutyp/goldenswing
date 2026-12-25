@@ -83,6 +83,9 @@ def _secret_fold(text: str) -> str:
 
 _DRESSED_FORGED = frozenset({
     "take", "live", "signal", "verdict", "executed",
+    # Geo14c: PASS is a verdict claim on a chart label
+    # exactly like TAKE.
+    "pass", "passed", "approved", "cleared",
     "guaranteed", "token", "secret", "password", "passwd",
     "apikey", "bearer", "credential", "credentials",
     "privatekey", "auth"})
@@ -2195,11 +2198,26 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt,
             if _pv is not None and _num is not None:
                 _dec = len(_shown.split(".")[1]) \
                     if "." in _shown else 0
+                # Geo14c hair: a shown figure on a coarser
+                # grid than the level (3704.999 as 3,705.0,
+                # exactly the 1.50R pass price) is a price
+                # the level never had, however near.
                 if abs(_num - _pv) <= 0.5 * 10 ** (-_dec) \
-                        + 1e-9:
+                        + 1e-9 and abs(
+                            _pv * 10 ** _dec
+                            - round(_pv * 10 ** _dec)) <= 1e-9:
                     return _shown
         pv = _price(v)
-        return f"{pv:,.1f}" if pv is not None else "—"
+        if pv is None:
+            return "—"
+        if abs(pv * 10 - round(pv * 10)) <= 1e-9:
+            return f"{pv:,.1f}"
+        for _dec in range(2, 7):
+            _hair = f"{pv:,.{_dec}f}"
+            if abs(float(_hair.replace(",", "")) - pv) \
+                    <= 1e-9 * max(1.0, abs(pv)):
+                return _hair.rstrip("0").rstrip(".")
+        return _hair
 
     # Planned entry AND actual fill, both: they are distinct
     # facts (their gap is the slippage), and the chart review

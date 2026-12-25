@@ -1,6 +1,8 @@
 """The Alert model: one signal, its chart, and its full text thesis."""
 from __future__ import annotations
 
+import base64 as _base64
+import codecs as _codecs
 import hashlib
 import html as _html
 import itertools
@@ -260,7 +262,11 @@ _VERDICT_HEADS = frozenset({
     # tg11c lifecycle dress: bought/sold/longing/untaken
     # open a verdict line exactly like take/filled.
     "bought", "sold", "longing", "shorting", "untaken",
-    "breakeven"})
+    "breakeven",
+    # Geo14c: PASS is a verdict head exactly like TAKE —
+    # a dynamic "PASS — geometry floor passed" factor
+    # opened as the outcome it claimed.
+    "pass", "passed", "approved", "cleared"})
 _VERDICT_PAIRS = frozenset({
     ("not", "taken"), ("no", "trade"), ("order", "filled"),
     ("order", "executed"), ("position", "open"),
@@ -280,7 +286,10 @@ _VERDICT_PAIRS = frozenset({
     ("pending", "filled"), ("mt5", "open"),
     ("desk", "filled"), ("go", "long"), ("go", "short"),
     ("going", "long"), ("going", "short"),
-    ("in", "trade"), ("trade", "on"), ("no", "take")})
+    ("in", "trade"), ("trade", "on"), ("no", "take"),
+    ("floor", "passed"), ("geometry", "passed"),
+    ("green", "light"), ("cleared", "to"),
+    ("approved", "entry"), ("entry", "approved")})
 _VERDICT_COMPLEMENTS = frozenset({
     "filled", "taken", "long", "short", "buy", "sell",
     "now", "live", "signal", "trade", "position", "order",
@@ -299,7 +308,47 @@ _VERDICT_CONFUSABLES = str.maketrans({
     **{chr(0x1F1E6 + i): chr(ord("a") + i) for i in range(26)},
     **dict(zip(
         "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ",
-        "abcdefghijklmnoprstuvwyz"))})
+        "abcdefghijklmnoprstuvwyz")),
+    # Geo14c confusable scripts (Armenian/Cherokee/
+    # Canadian/Coptic/IPA): pաssword is password.
+    "\u0561": "a", "\u0565": "e", "\u056b": "i",
+    "\u056f": "k", "\u0570": "h", "\u0574": "m",
+    "\u0575": "y", "\u0576": "n", "\u0578": "n",
+    "\u057a": "p", "\u057c": "r", "\u057e": "v",
+    "\u057f": "t", "\u0580": "r", "\u0581": "c",
+    "\u0582": "u", "\u0583": "p", "\u0585": "o",
+    "\u0586": "f", "\u057d": "u", "\u0562": "b",
+    "\u0563": "g", "\u0564": "d", "\u0566": "z",
+    "\u056c": "l", "\u056e": "c", "\u0573": "j",
+    "\u057b": "j", "\u0584": "q",
+    "\u13a0": "d", "\u13a2": "i", "\u13aa": "a",
+    "\u13b3": "w", "\u13bb": "h", "\u13cc": "s",
+    "\u13cd": "s", "\u13d2": "r", "\u13d6": "t",
+    "\u13de": "l",
+    "\u1401": "e", "\u1405": "a", "\u140c": "l",
+    "\u1410": "o", "\u141f": "t", "\u1426": "b",
+    "\u1429": "p", "\u1438": "k", "\u144e": "n",
+    "\u1455": "c", "\u146d": "d", "\u1483": "s",
+    "\u1490": "y", "\u14aa": "m", "\u14c7": "n",
+    "\u14d0": "o", "\u1505": "w", "\u1515": "w",
+    "\u1526": "x", "\u1546": "z",
+    "\u0251": "a", "\u0252": "a", "\u0254": "o",
+    "\u0259": "e", "\u025b": "e", "\u0261": "g",
+    "\u0269": "i", "\u0275": "o", "\u0280": "r",
+    "\u0282": "s", "\u0283": "s", "\u0288": "t",
+    "\u028a": "u", "\u028c": "v", "\u0299": "b",
+    "\u029c": "h", "\u029f": "l", "\u01a5": "p",
+    "\u2c80": "a", "\u2c81": "a", "\u2c82": "b",
+    "\u2c83": "b", "\u2c88": "e", "\u2c89": "e",
+    "\u2c8e": "h", "\u2c8f": "h", "\u2c92": "i",
+    "\u2c93": "i", "\u2c94": "k", "\u2c95": "k",
+    "\u2c98": "m", "\u2c99": "m", "\u2c9a": "n",
+    "\u2c9b": "n", "\u2c9e": "o", "\u2c9f": "o",
+    "\u2ca0": "p", "\u2ca1": "p", "\u2ca2": "p",
+    "\u2ca3": "p", "\u2ca4": "c", "\u2ca5": "c",
+    "\u2ca6": "t", "\u2ca7": "t", "\u2ca8": "y",
+    "\u2ca9": "y", "\u2cac": "x", "\u2cad": "x",
+    "\u2cb0": "w", "\u2cb1": "w"})
 _VERDICT_LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "8": "b"})
@@ -472,6 +521,121 @@ def _honest_compound(skeleton: str) -> bool:
         for prefix in _HONEST_PREFIXES)
 
 
+_ENCODED_SECRET_LABEL_RE = re.compile(
+    r"(?i)\b(password|passwd|passcode|passphrase|api[ _-]?key|"
+    r"secret|token|bearer|credential|seed[ _-]?phrase|"
+    r"recovery[ _-]?phrase|private[ _-]?key)\b"
+    r"\s*(?:is|was|:|=)?\s*\S+")
+
+
+def _decoded_secret_readings(text: str) -> list:
+    """Plain readings of encoded dress (geo14c): rot13/
+    atbash/reversed whole text, percent/entity/unicode-
+    escape/quoted-printable decode, and each long token
+    base64/base32/hex-decoded.  Bounded."""
+    readings = []
+    if len(text) <= 8192:
+        readings.append(_codecs.encode(text, "rot_13"))
+        readings.append("".join(
+            chr(219 - ord(c)) if "a" <= c <= "z" else c
+            for c in text.casefold()))
+        readings.append(text[::-1])
+        decoded = text
+        for _ in range(3):
+            nxt = _unquote(_html.unescape(decoded))
+            nxt = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)), nxt)
+            nxt = re.sub(
+                r"=([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), nxt)
+            if nxt == decoded:
+                break
+            decoded = nxt
+        readings.append(decoded)
+    for tok in re.findall(r"\S{8,}", text[:8192])[:32]:
+        core = tok.strip(",;:()[]{}\"'")
+        for decode in (
+                lambda c: _base64.b64decode(
+                    c + "=" * (-len(c) % 4), validate=True),
+                lambda c: _base64.b32decode(
+                    c + "=" * (-len(c) % 8)),
+                lambda c: bytes.fromhex(c)
+                if len(c) % 2 == 0 else b""):
+            try:
+                readings.append(
+                    decode(core).decode("ascii"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+    return [r for r in readings if r and r != text
+            and r.isprintable()]
+
+
+def _redact_encoded_secret(text: str) -> str:
+    """Encoded/spaced secret dress redacts whole (geo14c):
+    a text whose decoded reading is a labelled secret, a
+    spaced-out label beside its value, or a split value
+    tail never rides out in its dress."""
+    if len(text) <= 8192 and any(
+            _ENCODED_SECRET_LABEL_RE.search(reading)
+            for reading in _decoded_secret_readings(text)):
+        # Only when the plain text does not already carry
+        # the label for the word loop to judge in context
+        # (honest prose beside a plain label keeps prose).
+        plain = " ".join(
+            _skeleton_word(w) for w in text.split())
+        if not _ENCODED_SECRET_LABEL_RE.search(plain):
+            return "<redacted>"
+    # Spaced label: p a s s w o r d is <value> — the run
+    # of single letters is the label, its tail the secret.
+    words = list(re.finditer(r"\S+", text))
+    redact: set[int] = set()
+    i = 0
+    while i < len(words):
+        if len(words[i].group(0)) == 1:
+            j = i
+            while j < len(words) \
+                    and len(words[j].group(0)) == 1:
+                j += 1
+            joined = "".join(
+                words[k].group(0) for k in range(i, j))
+            if _skeleton_word(joined) in _SECRET_LABELS \
+                    and j < len(words):
+                redact.update(range(i, j))
+                k = j
+                if _skeleton_word(words[k].group(0)) in (
+                        "is", "was") and k + 1 < len(words):
+                    redact.add(k)
+                    k += 1
+                redact.add(k)
+                i = k + 1
+                continue
+            i = j
+        else:
+            i += 1
+    if not redact:
+        return text
+    out, pos = [], 0
+    for idx, match in enumerate(words):
+        out.append(text[pos:match.start()])
+        out.append("<redacted>" if idx in redact
+                   else match.group(0))
+        pos = match.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _label_skeleton(skel: str, labels) -> str:
+    """Label skeleton past one trailing confusable dress
+    (geo14c: phone\u0585= folded to phoneo, hiding the
+    phone label the bare fold used to expose)."""
+    if skel in labels:
+        return skel
+    if len(skel) > 4 and skel[:-1] in labels:
+        return skel[:-1]
+    return skel
+
+
 def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                          _provider=_SECRET_PROVIDER_RE,
                          _triggers=_PROVIDER_TRIGGERS,
@@ -487,6 +651,7 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
     text = exact_str(text)
     if text is None:
         return ""
+    text = _redact_encoded_secret(text)
     lowered = text.lower()
     if any(trigger in lowered
            for trigger in _triggers) \
@@ -537,7 +702,8 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
         if ":" in word or "=" in word:
             labelled = _LABEL_SEP_RE.split(word, maxsplit=1)
             if len(labelled) > 1 and labelled[1]:
-                _head_skel = _skeleton_word(labelled[0])
+                _head_skel = _label_skeleton(
+                    _skeleton_word(labelled[0]), _labels)
                 if not _honest_compound(_head_skel) and (
                         _head_skel in _labels
                         or any(
@@ -631,7 +797,8 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
         # account/card/routing number, sort code).
         # One skeleton per word (battery80), not one per
         # judge below.
-        _skel = _skeleton_word(word)
+        _skel = _label_skeleton(
+            _skeleton_word(word), _labels)
         if _skel == "digest":
             # config13b Digest auth dress: response=<hash>
             # and sibling k=v fields are the credential.
@@ -725,9 +892,21 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                 redact.update((j, j + 1))
                 # config12b spaced IBAN / phrase tail:
                 # every following group is the secret.
+                # Geo14c split value: "password is hunt
+                # er2secret" — the clause tail is the
+                # secret, never its second half riding out.
                 if _skeleton_word(word) in (
                         "iban", "mnemonic", "passphrase",
-                        "seedphrase", "recoveryphrase"):
+                        "seedphrase", "recoveryphrase",
+                        "password", "passwd", "passcode",
+                        "secret", "token", "bearer",
+                        "apikey", "credential") and \
+                        _skeleton_word(
+                            words[j + 1].group(0)) not in (
+                            "expired", "valid", "required",
+                            "missing", "not", "never",
+                            "empty", "changed", "reset",
+                            "policy", "invalid", "check"):
                     for _k in range(
                             j + 2, min(len(words), j + 10)):
                         redact.add(_k)
@@ -844,6 +1023,44 @@ def _neutralise_verdict_tokens(text, tokens,
     # Synonym/plural/compound/reversed dress (tg10c:
     # TAKES / ENTERED / ORDER FILLED / TAKELONG / EKAT
     # beside a complement all open as a verdict).
+    # Geo14c dressed PASS/TAKE: encoded (rot13/atbash/
+    # reversed/base64/base32/hex), a floor-passed phrase
+    # anywhere in a short line, or a bare PASS token in a
+    # short claim ("1.50R PASS", "✅ PASS").
+    _claim_words = {"pass", "passed", "take", "approved",
+                    "cleared"}
+    dressed_claim = False
+    if len(tokens) <= 6:
+        if _claim_words & set(tokens):
+            dressed_claim = True
+        if any(tuple(tokens[k:k + 2]) in (
+                ("floor", "passed"), ("geometry", "floor"),
+                ("green", "light"))
+                for k in range(len(tokens) - 1)):
+            dressed_claim = True
+        for tok in tokens + [w.strip(",;:()[]{}\"'= ")
+                             for w in text.split()]:
+            readings = {
+                _codecs.encode(tok, "rot_13"),
+                "".join(chr(219 - ord(c))
+                        if "a" <= c <= "z" else c
+                        for c in tok),
+                tok[::-1]}
+            for decode in (
+                    lambda c: _base64.b64decode(
+                        c + "=" * (-len(c) % 4),
+                        validate=True),
+                    lambda c: _base64.b32decode(
+                        c.upper() + "=" * (-len(c) % 8)),
+                    lambda c: bytes.fromhex(c)
+                    if len(c) % 2 == 0 else b""):
+                try:
+                    readings.add(decode(
+                        tok).decode("ascii").casefold())
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            if readings & _claim_words:
+                dressed_claim = True
     pair_verdict = len(tokens) > 1 and (
         tuple(tokens[:2]) in _pairs
         or (tokens[0][::-1] in _heads
@@ -851,7 +1068,8 @@ def _neutralise_verdict_tokens(text, tokens,
         or any(tokens[0] == head + comp
                for head in _heads
                for comp in _comps))
-    if tokens and (fragment_verdict or pair_verdict
+    if tokens and (dressed_claim or fragment_verdict
+                   or pair_verdict
                    or _variants(tokens[0]) & _heads
                    or tokens[:2] == ["not", "taken"] or
                    (tokens[0] == "mt5" and len(tokens) > 1 and
@@ -1150,7 +1368,17 @@ def build_alert_text(a: Alert,
             return f"{f:.4g}"
         if f < 0.05:
             return f"{f:.4f}".rstrip("0").rstrip(".")
-        return f"{f:,.1f}"
+        # Geo14c hair: an off-tenth price never rounds
+        # onto the tenth it is not (3704.999 wore
+        # 3,705.0 — exactly the 1.50R pass price).
+        if abs(f * 10 - round(f * 10)) <= 1e-9:
+            return f"{f:,.1f}"
+        for dec in range(2, 7):
+            text = f"{f:,.{dec}f}"
+            if abs(float(text.replace(",", "")) - f) \
+                    <= 1e-9 * max(1.0, abs(f)):
+                return text.rstrip("0").rstrip(".")
+        return text
 
     def _correct_side(v, *, stop: bool):
         f = price_number(v)
@@ -1221,11 +1449,20 @@ def build_alert_text(a: Alert,
     if atr is not None and atr > 0 and risk is not None and risk > 0:
         ratio = bounded_number(risk / atr, MAX_R)
         if ratio is not None:
-            # Never round across 1.00x (tg10c: 0.996x wore
-            # "1.00x ATR"): precision grows at the boundary.
+            # Never round across a floor (tg10c 1.00x;
+            # geo14c 0.30x invalidation floor: 0.2996x
+            # wore "0.30x ATR"): precision grows until
+            # the shown side of every floor is measured.
             ratio_txt = f"{ratio:.2f}"
-            if (float(ratio_txt) >= 1.0) != (ratio >= 1.0):
-                ratio_txt = f"{ratio:.3f}"
+            for _dec in range(2, 9):
+                ratio_txt = f"{ratio:.{_dec}f}"
+                _shown = float(ratio_txt)
+                if all((_shown >= _floor)
+                       == (ratio >= _floor)
+                       and not (_shown == _floor
+                                and ratio != _floor)
+                       for _floor in (0.30, 1.00, 1.50)):
+                    break
             lines.append(
                 f"Risk distance: {_fmt(risk)} "
                 f"({ratio_txt}x ATR)")
@@ -1239,10 +1476,24 @@ def build_alert_text(a: Alert,
     shim = SimpleNamespace(
         factors=factors, direction=side,
         targets=[t1] if targets else [], score=score)
+    _saved_vocab = (dict(_SKELETON_CACHE), _skeleton_word,
+                    _honest_compound, _VERDICT_HEADS,
+                    _SECRET_LABELS)
     try:
         narration = single_line_text(_narrate(shim), "", 2000)
     except Exception:  # noqa: BLE001 — narration is presentation
         narration = ""
+    finally:
+        # Geo14c callback TOCTOU: a narrator rebinding the
+        # secret/verdict vocabulary or poisoning the
+        # skeleton cache cannot blind the note redaction
+        # that runs after it, and never survives the call.
+        _SKELETON_CACHE.clear()
+        _SKELETON_CACHE.update(_saved_vocab[0])
+        globals()["_skeleton_word"] = _saved_vocab[1]
+        globals()["_honest_compound"] = _saved_vocab[2]
+        globals()["_VERDICT_HEADS"] = _saved_vocab[3]
+        globals()["_SECRET_LABELS"] = _saved_vocab[4]
     if narration and not re.search(r"\b(?:inf|nan)\b", narration,
                                    re.IGNORECASE):
         lines.append(_neutralise(narration))

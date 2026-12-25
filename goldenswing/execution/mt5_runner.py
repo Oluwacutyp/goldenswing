@@ -25201,6 +25201,7 @@ class MT5Runner:
         request = OrderRequest(
             symbol=self.cfg.symbol, direction=direction,
             volume=lots, stop_loss=float(stop0),
+            structural_stop=float(invalidation),
             entry_ref=entry, take_profit=target,
             targets=[target], atr=atr, risk_money=0.0,
             alert_id=alert_id, bar_index=bar,
@@ -38136,6 +38137,7 @@ class MT5Runner:
         request = OrderRequest(
             symbol=self.cfg.symbol, direction=_cand_dir,
             volume=lots, stop_loss=float(stop0),
+            structural_stop=float(sig.invalidation),
             entry_ref=float(sig.entry_ref),
             take_profit=_take_profit,
             targets=list(_targets),

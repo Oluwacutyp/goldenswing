@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import array
 import base64
+import builtins
 import html
 import itertools
 import json
@@ -80,7 +81,7 @@ import math
 import numbers
 import re
 import unicodedata
-from collections import deque
+from collections import UserDict, UserList, deque
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -183,9 +184,17 @@ class GeometryAssessment:
             # the gate cannot read -- never a pass.
             dict.__setitem__(stored, "refused", True)
         _dissent_before = None
+        _variants = _text_variants(str.__str__(_detail_before)) \
+            if isinstance(_detail_before, str) else None
         if dict.get(stored, "refused") is False:
-            _dissent_before = _dissent_text(_detail_before)
-            if _dissent_before or not _pass_consistent(stored):
+            _dissent_before = _dissent_text(
+                _detail_before, _variants=_variants)
+            # Geo14: a credential riding a pass detail is
+            # dressed dissent beside the verdict, exactly
+            # like a refusal phrase -- never a pass.
+            if _dissent_before or _has_secret(
+                    _detail_before, _variants=_variants) \
+                    or not _pass_consistent(stored):
                 dict.__setitem__(stored, "refused", True)
         for name in ("inv_distance", "tgt_distance",
                      "range_distance", "atr", "inv_x", "tgt_x",
@@ -195,7 +204,10 @@ class GeometryAssessment:
         detail = dict.get(stored, "detail")
         dict.__setitem__(
             stored, "detail",
-            _scrub_text(str.__str__(detail))[:500]
+            _scrub_text(str.__str__(detail),
+                        _variants=_variants
+                        if detail == _detail_before
+                        else None)[:500]
             if isinstance(detail, str) else "")
         # Verdict dissent in the detail (geo10): a pass
         # carrying "verdict: refused" is two verdicts —
@@ -231,10 +243,16 @@ class GeometryAssessment:
             stored = object.__getattribute__(self, "__dict__")
             if name == "refused":
                 detail = dict.get(stored, "detail")
-                return dict.get(stored, "refused") is not False \
-                    or not _pass_consistent(stored) \
-                    or not isinstance(detail, str) \
-                    or _dissent_text(detail)
+                if dict.get(stored, "refused") is not False \
+                        or not _pass_consistent(stored) \
+                        or not isinstance(detail, str):
+                    return True
+                _variants = _text_variants(
+                    str.__str__(detail))
+                return _dissent_text(
+                    detail, _variants=_variants) \
+                    or _has_secret(
+                        detail, _variants=_variants)
             if name == "detail":
                 detail = dict.get(stored, "detail")
                 return _scrub_text(str.__str__(detail))[:500] \
@@ -269,7 +287,8 @@ def _pass_consistent(stored: dict) -> bool:
             and any(_exact_typed(v) for v in _raw):
         if dict.get(stored, "refused") is not False:
             return False
-        vals = {n: _exact(v) for n, v in zip(_names, _raw)}
+        vals = {n: _exact(v, allow_decimal=True)
+                for n, v in zip(_names, _raw)}
         atr_x, inv_d_x = vals["atr"], vals["inv_distance"]
         if atr_x is None or inv_d_x is None \
                 or not Fraction(37, 1000) < atr_x <= 10**7 \
@@ -369,6 +388,8 @@ _SECRET_RE = re.compile(
     r"aws[ _-]?secret[ _-]?access[ _-]?key|"
     r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
     r"one[ _-]?time[ _-]?(?:code|password)|otp|pin|"
+    # Geo14: authenticator-app synonyms join the labels.
+    r"(?:totp|2fa|mfa|authenticator)(?:[ _-]?code)?|"
     r"pass[ _-]?code|pass[ _-]?word|cvv|cvc|iban|"
     r"recovery[ _-]?code|backup[ _-]?code|"
     r"verification[ _-]?code|security[ _-]?code|"
@@ -389,6 +410,21 @@ _SECRET_RE = re.compile(
     r"(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])|"
     r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
     r"\b[A-Za-z0-9_+/=-]{40,}\b)")
+
+# Geo14fix: a decoded reading binds only when its match
+# carries a credential label; a bare shape spelled by
+# caesar/rot47/base85 gibberish of an honest name
+# (trend_momentum_acceleration -> sk_...) is not a
+# secret.  The plain reading still binds on shape.
+_SECRET_LABEL_RE = re.compile(
+    r"(?i)mnemonic|seed|recovery|wallet|phrase|private|"
+    r"authorization|bearer|basic|api|access|refresh|"
+    r"auth|client|secret|session|cookie|otp|pin|"
+    r"passcode|password|passwd|passphrase|cvv|cvc|"
+    r"iban|backup|verification|security|social|ssn|"
+    r"passport|bank|account|routing|sort|card|tax|"
+    r"driver|national|swift|credential|token|totp|"
+    r"2fa|mfa|one[ _-]?time")
 
 # Geo13 confusable fold: Armenian / Cherokee / Canadian
 # Aboriginal / IPA / Coptic / Greek / Cyrillic / accented
@@ -425,7 +461,9 @@ _CONFUSE_PAIRS = (
     "ᴋkᴍmᴏoᴘpᴛtᴜuᴠvᴡwᴢzℂcℇeℊgℋhℌhℍhℐiℑiℒl℘pℙpℚqℜrℝrℤzℨzℬbℭc℮e"
     "ℯeℰeℱfℳmℴoⲀAⲁaⲂBⲃbⲄGⲅgⲆDⲇdⲈEⲉeⲊSⲋsⲌZⲍzⲎHⲏhⲐTⲑtⲒIⲓiⲔKⲕkⲖL"
     "ⲗlⲘMⲙmⲚNⲛnⲜXⲝxⲞOⲟoⲠPⲡpⲢPⲣpⲤCⲥcⲦTⲧtⲨYⲩyⲪFⲫfⲬXⲭxⲮPⲯpⲰWⲱwꜰf"
-    "ꜱsﬀfﬁfﬂfﬃfﬄfﬅsﬆs𐒰d𐒱e𐒲f𐒳h𐒴i𐒵k𐒶l𐒷m𐒸n𐒹o𐒺p𐒻s𐒼t𐒽u𐒾w𐒿y")
+    "ꜱsﬀfﬁfﬂfﬃfﬄfﬅsﬆs𐒰d𐒱e𐒲f𐒳h𐒴i𐒵k𐒶l𐒷m𐒸n𐒹o𐒺p𐒻s𐒼t𐒽u𐒾w𐒿y"
+    # Geo14: Lisu/Deseret/Osage t-lookalikes.
+    "꓄t𐐪t𐓘t")
 from types import MappingProxyType as _MappingProxyType
 
 _CONFUSABLES = _MappingProxyType({
@@ -460,41 +498,120 @@ def _fold_text(text, _unicodedata=unicodedata,
     if text.isascii():
         return text
     out = []
-    for ch in _unicodedata.normalize("NFKD", text):
+    # Geo14: enclosed letters decompose to bracket+letter
+    # under NFKD ("(t)arget"); the bracket is dress, the
+    # letter is the word.
+    decomposed = []
+    for ch in text:
+        piece = _unicodedata.normalize("NFKD", ch)
+        if len(piece) >= 3 and piece[0] in "([{" \
+                and piece[-1] in ")]}" \
+                and piece[1:-1].isalpha():
+            piece = piece[1:-1]
+        decomposed.append(piece)
+    for ch in "".join(decomposed):
         if _unicodedata.category(ch) in ("Cf", "Mn", "Me"):
             continue
         dec = _unicodedata.decimal(ch, None)
-        out.append(str(dec) if dec is not None else ch)
+        if dec is not None:
+            out.append(str(dec))
+            continue
+        # Geo14 systematic folds: regional indicators,
+        # parenthesized / negative-circled / squared /
+        # negative-squared letters read as a-z, and
+        # Cherokee lowercase reads as its uppercase twin
+        # (which the confusable table then folds).
+        cp = ord(ch)
+        for lo in (0x1F1E6, 0x249C, 0x1F150, 0x1F130,
+                   0x1F170):
+            if lo <= cp < lo + 26:
+                ch = chr(97 + cp - lo)
+                break
+        else:
+            if 0xAB70 <= cp <= 0xABBF:
+                ch = chr(cp - 0x97D0)
+        out.append(ch)
     return "".join(out).translate(_conf)
 
 
-def _json_dup(text, _json=json) -> bool:
+# Geo14: twin keys whose dressed duplicate (confusable /
+# encoded / rot13 respelling) is a second reading of the
+# same leg, however the plain keys differ.
+_TWIN_KEYS = frozenset((
+    "tp1", "tp2", "tp3", "tp", "target", "targets",
+    "take_profit", "entry", "stop", "stop_loss",
+    "invalidation", "verdict", "decision", "direction",
+    "atr", "runner", "legs", "price"))
+
+
+def _key_forms(key) -> set:
+    """Every plain reading of a record key (geo14)."""
+    if not isinstance(key, str):
+        return set()
+    return {v.strip().lower()
+            for v in _text_variants(str.__str__(key))}
+
+
+def _json_dup(text, _json=json, _re=re) -> bool:
     """Duplicate keys in a JSON object riding the text:
-    two readings of one record, however agreeing."""
-    start = min((i for i in (text.find("{"), text.find("["))
-                 if i >= 0), default=-1)
-    if start < 0:
-        return False
-    end = max(text.rfind("}"), text.rfind("]"))
-    if end <= start:
+    two readings of one record, however agreeing.  Geo14:
+    every object in the text is read (a clean first object
+    does not mask a duplicated second), twin keys dressed
+    confusable/encoded count as the same key, and
+    single-quoted / YAML-line duplicates bind too."""
+    if "{" not in text and "[" not in text \
+            and "\n" not in text:
         return False
     dup = []
 
+    def _check(keys):
+        seen = set()
+        twins = set()
+        for key in keys:
+            if key in seen:
+                dup.append(True)
+            seen.add(key)
+            forms = _key_forms(key) & _TWIN_KEYS
+            if forms & twins:
+                dup.append(True)
+            twins |= forms
+
     def _pairs(items):
-        keys = [k for k, _ in items]
-        if len(keys) != len(set(keys)):
-            dup.append(True)
+        _check([k for k, _ in items])
         return dict(items)
 
     try:
-        _json.loads(text[start:end + 1],
-                    object_pairs_hook=_pairs)
-    except Exception:  # noqa: BLE001 - not JSON
-        return False
+        decoder = _json.JSONDecoder(
+            object_pairs_hook=_pairs)
+    except Exception:  # noqa: BLE001 - tampered machinery
+        return True
+    starts = [i for i, ch in enumerate(text[:4096])
+              if ch in "{["][:64]
+    for start in starts:
+        try:
+            decoder.raw_decode(text[start:start + 4096])
+        except Exception:  # noqa: BLE001, S112 - not JSON
+            continue
+        if dup:
+            return True
+    if "{" in text and "'" in text:
+        _check(_re.findall(
+            r"""['\"]([^'\"]{1,40})['\"]\s*:""", text))
+        if dup:
+            return True
+    if "\n" in text:
+        _check([k for k in _re.findall(
+            r"(?m)^\s*([A-Za-z_][\w-]{0,40})\s*:", text)
+            if k.lower() in _TWIN_KEYS])
     return bool(dup)
 
 
-def _text_variants(text, _re=re, _html=html,
+_LEET = str.maketrans({
+    "4": "a", "0": "o", "1": "i", "3": "e", "5": "s",
+    "7": "t", "@": "a", "$": "s", "!": "i"})
+
+
+def _variants_once(text, _re=re, _html=html,
                    _base64=base64,
                    _dotted_re=re.compile(r"[./|\\]+"),
                    _single_re=re.compile(r"\b[A-Za-z]\b"),
@@ -506,7 +623,17 @@ def _text_variants(text, _re=re, _html=html,
                    _hex_re=re.compile(r"[0-9A-Fa-f]{6,}"),
                    _b32_re=re.compile(r"[A-Z2-7]+={0,6}"),
                    _b64_re=re.compile(
-                       r"[A-Za-z0-9+/]+={0,2}")) -> list:
+                       r"[A-Za-z0-9+/]+={0,2}"),
+                   _entity_re=re.compile(
+                       r"%[0-9A-Fa-f]{2}|&(?:#\d+|"
+                       r"#x[0-9A-Fa-f]+|\w+);|"
+                       r"=[0-9A-Fa-f]{2}|"
+                       r"\\[ux][0-9A-Fa-f]"),
+                   _pct_re=re.compile(r"%([0-9A-Fa-f]{2})"),
+                   _qp_re=re.compile(r"=([0-9A-Fa-f]{2})"),
+                   _esc_re=re.compile(
+                       r"\\u([0-9A-Fa-f]{4})|"
+                       r"\\x([0-9A-Fa-f]{2})")) -> list:
     """Every plain reading of a dressed/encoded text
     (geo13): confusable fold, dotted dress, spaced-letter
     collapse, rot13, atbash, reversed, entity/url/quoted-
@@ -529,19 +656,18 @@ def _text_variants(text, _re=re, _html=html,
     for table in (_ROT13, _ATBASH):
         variants.append(plain.translate(table))
     variants.append(plain[::-1])
+    # Geo14 leet dress: t4rget / p4ssw0rd is the same word.
+    if any(c in plain for c in "401357@$!") \
+            and any(c.isalpha() for c in plain):
+        variants.append(plain.translate(_LEET))
     decoded = plain
-    for _ in range(4 if any(
-            m in plain for m in ("%", "&#", "=", "\\"))
-            else 0):
+    for _ in range(4 if _entity_re.search(plain) else 0):
         nxt = _html.unescape(decoded)
-        nxt = _re.sub(
-            r"%([0-9A-Fa-f]{2})",
+        nxt = _pct_re.sub(
             lambda m: chr(int(m.group(1), 16)), nxt)
-        nxt = _re.sub(
-            r"=([0-9A-Fa-f]{2})",
+        nxt = _qp_re.sub(
             lambda m: chr(int(m.group(1), 16)), nxt)
-        nxt = _re.sub(
-            r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
+        nxt = _esc_re.sub(
             lambda m: chr(int(m.group(1) or m.group(2), 16)),
             nxt)
         if nxt == decoded:
@@ -554,6 +680,13 @@ def _text_variants(text, _re=re, _html=html,
         if any(c.isspace() for c in plain) else plain
     if joined and joined not in tokens:
         tokens.append(joined)
+    # Geo14 separator dress: hex pairs split by : or -
+    # (no whitespace) compact to the plain hex token.
+    if not any(c.isspace() for c in plain) \
+            and any(c in plain for c in ":-"):
+        compact = _re.sub(r"[^A-Za-z0-9+/=]", "", plain)
+        if compact and compact not in tokens:
+            tokens.append(compact)
     for tok in tokens[:32]:
         if len(tok) < 12 and not any(
                 c.isdigit() or c == "=" for c in tok) \
@@ -561,15 +694,26 @@ def _text_variants(text, _re=re, _html=html,
             continue
         raw = None
         try:
+            # Geo14: unpadded base64, lowercase base32 and
+            # urlsafe alphabets decode as their plain kin.
+            std = tok.translate(
+                {45: "+", 95: "/"})
             if len(tok) % 2 == 0 \
                     and _hex_re.fullmatch(tok):
                 raw = bytes.fromhex(tok)
-            elif len(tok) % 8 == 0 \
-                    and _b32_re.fullmatch(tok):
-                raw = _base64.b32decode(tok)
-            elif len(tok) % 4 == 0 \
-                    and _b64_re.fullmatch(tok):
-                raw = _base64.b64decode(tok, validate=True)
+            elif _b32_re.fullmatch(tok.upper()) \
+                    and len(tok) % 8 in (0, 2, 4, 5, 7) \
+                    and not (any(c.islower() for c in tok)
+                             and any(c.isupper()
+                                     for c in tok)):
+                raw = _base64.b32decode(
+                    tok.upper()
+                    + "=" * (-len(tok) % 8))
+            elif _b64_re.fullmatch(std) \
+                    and len(std) % 4 != 1:
+                raw = _base64.b64decode(
+                    std + "=" * (-len(std) % 4),
+                    validate=True)
         except Exception:  # noqa: BLE001 - not encoded
             raw = None
         if raw:
@@ -582,6 +726,39 @@ def _text_variants(text, _re=re, _html=html,
                     for c in text_out):
                 variants.append(_fold_text(text_out))
     return variants
+
+
+def _text_variants(text) -> list:
+    """Plain readings, two layers deep (geo14): a
+    double-encoded dissent/secret (base64 of base64,
+    rot13 of base64, hex of base64) is the same verdict
+    in two alphabets.  The second layer expands only the
+    first layer's dressed readings, deduped and capped."""
+    first = _variants_once(text)
+    out = list(first)
+    seen = set(out)
+    plain = first[0]
+    # Expand decoded readings always; expand the plain
+    # transforms (rot13/atbash/reversed/leet of the text
+    # itself) only when the text looks encoded -- honest
+    # prose transforms are gibberish, not a second layer.
+    transforms = {plain.translate(_ROT13),
+                  plain.translate(_ATBASH), plain[::-1],
+                  plain.translate(_LEET)}
+    encoded_looking = not any(c.isspace() for c in plain) \
+        or any(c in plain for c in "%&=\\")
+    for variant in first[1:]:
+        if len(out) >= 64 or len(variant) < 4:
+            continue
+        if variant in transforms and not encoded_looking:
+            continue
+        for deeper in _variants_once(variant):
+            if deeper not in seen:
+                seen.add(deeper)
+                out.append(deeper)
+                if len(out) >= 64:
+                    break
+    return out
 
 
 #: perf21c sufficient secret-free condition for _SECRET_RE:
@@ -611,7 +788,9 @@ _SECRET_TRIGGERS = (
     # alternative or the guard below could wave one past).
     "pass word", "pass_word", "pass-word",
     "ssn", "passport", "bank", "account", "routing",
-    "sort", "card", "tax", "driver", "national", "swift")
+    "sort", "card", "tax", "driver", "national", "swift",
+    # Geo14 authenticator synonyms.
+    "totp", "2fa", "mfa", "authenticator")
 
 
 def _secret_free(text: str) -> bool:
@@ -645,20 +824,27 @@ _SECRET_TRIGGER_RE = re.compile(
 def _scrub_text(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
                 _free=None,
-                _trigger=_SECRET_TRIGGER_RE) -> str:
+                _trigger=_SECRET_TRIGGER_RE,
+                _variants=None,
+                _label_re=_SECRET_LABEL_RE) -> str:
     """Secret-shaped substrings never ride a journaled
     reason/detail/label: a forged detail or extension
     source carrying a credential shape is redacted to the
     end of its clause, the verdict itself unchanged.  An
     encoded/confusable secret redacts whole -- its tail
     is the credential too (geo13)."""
-    variants = _text_variants(text)
+    variants = _variants if _variants is not None \
+        else _text_variants(text)
     scrubbed = _re.sub("[redacted]", variants[0]) \
         if _trigger.search(variants[0].lower()) \
         else variants[0]
+    # Geo14fix: decoded readings bind on a credential
+    # label in the match, never on a bare shape spelled
+    # by gibberish of an honest name.
     for variant in variants[1:]:
-        if _trigger.search(variant.lower()) \
-                and _re.search(variant):
+        if _trigger.search(variant.lower()) and any(
+                _label_re.search(m.group(0))
+                for m in _re.finditer(variant)):
             return "[redacted]"
     return scrubbed
 
@@ -666,10 +852,19 @@ def _scrub_text(text: str, _re=_SECRET_RE,
 def _has_secret(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
                 _free=None,
-                _trigger=_SECRET_TRIGGER_RE) -> bool:
-    return any(_trigger.search(variant.lower())
-               and _re.search(variant)
-               for variant in _text_variants(text))
+                _trigger=_SECRET_TRIGGER_RE,
+                _variants=None,
+                _label_re=_SECRET_LABEL_RE) -> bool:
+    variants = (_variants if _variants is not None
+                else _text_variants(text))
+    if _trigger.search(variants[0].lower()) \
+            and _re.search(variants[0]):
+        return True
+    return any(
+        _trigger.search(variant.lower()) and any(
+            _label_re.search(m.group(0))
+            for m in _re.finditer(variant))
+        for variant in variants[1:])
 
 
 _DISSENT_RE = re.compile(
@@ -686,18 +881,31 @@ _DISSENT_RE = re.compile(
     r"\b(?:do not trade this|don'?t trade|"
     r"skip this(?: trade| setup)?|stand aside|stay out|"
     r"not worth (?:it|the risk)|no room(?: to target)?|"
-    r"not enough (?:room|reward|upside|space)|"
-    r"insufficient (?:room|reward|upside)|"
-    r"inadequate (?:room|reward|upside)|"
+    r"not enough (?:room|reward|upside|space|r\b)|"
+    r"insufficient (?:room|reward|upside|r\b)|"
+    r"inadequate (?:room|reward|upside|r\b)|"
+    # Geo14 synonym dissent: abort/veto/chase/rung-spacing/
+    # below-the-1.50R-floor verdicts in ordinary words.
+    r"abort|veto|hard no|no go|pass on this|sit out|"
+    r"stand down|kill (?:the|this) trade|"
+    r"scratch (?:the|this)(?: trade| setup)?|"
+    r"chase too far|too far to chase|entry too far|"
+    r"rungs?(?: spacing)?\s+(?:is\s+)?too\s+"
+    r"(?:tight|close|small)|ladder spacing too\s+"
+    r"(?:tight|close|small)|"
+    r"(?:first target|tp1|target|reward)\s+(?:is\s+)?"
+    r"(?:below|under)\s*[\d.]|"
+    r"(?:below|under)\s*1\.50?\s*r\b|"
     r"geometry\s+(?:is\s+)?(?:invalid|broken|bad|poor|weak|"
     r"degenerate)|reward\s+(?:is\s+)?too (?:small|low|thin)|"
     r"reward\s+does\s+not\s+pay|"
     r"risk\s+(?:is\s+)?too (?:high|large|big)|"
-    r"(?:target|tp|take profit|stop|invalidation|spread|"
-    r"entry)(?:s|\s+is)?\s+too\s+"
-    r"(?:close|near|tight|small|wide|low)|"
+    r"(?:target|tp|take profit|stop loss|stop|sl|"
+    r"invalidation|spread|entry)(?:s|\s+is)?\s+too\s+"
+    r"(?:close|near|tight|small|wide|low|far)|"
     r"too\s+close\s+to\s+(?:the\s+)?target|"
-    r"(?:target|stop)\s+(?:is\s+)?(?:inside|within)\s+"
+    r"(?:target|tp|take profit|stop loss|stop|sl)\s+"
+    r"(?:is\s+)?(?:inside|within)\s+"
     r"(?:the )?noise)\b|"
     r"\bthesis\s+(?:dead|broken|invalid)\b)")
 
@@ -730,7 +938,12 @@ _DISSENT_TRIGGERS = (
     "stand aside", "stay out", "not worth",
     "no room", "noise",
     "geometry i", "geometry b", "geometry p",
-    "geometry w", "geometry d", "reward t", "reward d")
+    "geometry w", "geometry d", "reward t", "reward d",
+    # Geo14 synonym dissent triggers.
+    "abort", "veto", "hard no", "no go", "pass on",
+    "sit out", "stand down", "kill", "scratch", "chase",
+    "too far", "rung", "ladder spacing", "below",
+    "under")
 
 
 # Phrase triggers allow any whitespace run: the dissent
@@ -748,7 +961,8 @@ def _dissent_text(text, _re=_DISSENT_RE,
                        8217: None}),
                   _single_re=re.compile(r"\b[A-Za-z]\b"),
                   _compact_re=re.compile(r"[^a-z0-9]"),
-                  _trigger=_DISSENT_TRIGGER_RE) -> bool:
+                  _trigger=_DISSENT_TRIGGER_RE,
+                  _variants=None) -> bool:
     """A verdict/decision dissent riding a label/detail
     (geo10): "verdict: refused" beside a pass, or a
     "census refuse" extension source, is a second verdict
@@ -764,7 +978,8 @@ def _dissent_text(text, _re=_DISSENT_RE,
     # perf23c: separator table + single-letter count are
     # variant-invariant; they were rebuilt per variant.
     _spaced = len(_single_re.findall(stored)) >= 4
-    for variant in _text_variants(stored):
+    for variant in (_variants if _variants is not None
+                    else _text_variants(stored)):
         plain = variant.translate(_sep_table)
         # perf23c: every _DISSENT_RE alternative contains
         # a _DISSENT_TRIGGERS substring; trigger-free
@@ -772,7 +987,9 @@ def _dissent_text(text, _re=_DISSENT_RE,
         if _trigger.search(plain.lower()) \
                 and _re.search(plain):
             return True
-        if _spaced:
+        # Geo14: a concatenated phrase (regional-indicator
+        # dress folds to "targettooclose") binds too.
+        if _spaced or " " not in plain:
             compact = _compact_re.sub("", plain.lower())
             if any(p in compact for p in _COMPACT_DISSENT):
                 return True
@@ -803,11 +1020,23 @@ def _exact(value, allow_decimal: bool = False,
     under a floor stays under it.  Decimal only where the
     caller already accepts it (friction's sizing shape);
     elsewhere it stays refused, as ``_num`` refuses it."""
-    if type(value) is _Decimal:
-        if not allow_decimal or not value.is_finite() \
-                or abs(value.adjusted()) > 400:
+    if isinstance(value, _Decimal):
+        # Geo14: Decimal geometry is measured exact (the
+        # stored tuple, never a subclass __float__ claim):
+        # exact floor passes, a hair under refuses.
+        if not allow_decimal \
+                or not _Decimal.is_finite(value) \
+                or abs(_Decimal.adjusted(value)) > 400:
             return None
-        return _Fraction(value)
+        sign, digits, exp = _Decimal.as_tuple(value)
+        coeff = 0
+        for digit in digits:
+            coeff = coeff * 10 + digit
+        if sign:
+            coeff = -coeff
+        if exp >= 0:
+            return _Fraction(coeff * 10 ** exp)
+        return _Fraction(coeff, 10 ** -exp)
     if isinstance(value, bool) \
             or not isinstance(value, _numbers.Real):
         return None
@@ -912,7 +1141,8 @@ def _num_text(value: float, places: int = 2,
     return text
 
 def _finite(value, _math=math, _numbers=numbers,
-            _Fraction=Fraction) -> float | None:
+            _Fraction=Fraction,
+            _Decimal=Decimal) -> float | None:
     """float(value) when it is a real, finite number, else None.
 
     Bool is not a price (True == 1.0 minted a 1.0 entry) and a
@@ -930,6 +1160,16 @@ def _finite(value, _math=math, _numbers=numbers,
         try:
             out = float(value)
         except OverflowError:
+            return None
+        return out if _math.isfinite(out) else None
+    if isinstance(value, _Decimal):
+        # Stored Decimal value through the base class; the
+        # exact layer re-judges hairs float64 would round.
+        if not _Decimal.is_finite(value):
+            return None
+        try:
+            out = _Decimal.__float__(value)
+        except Exception:  # noqa: BLE001 - hostile
             return None
         return out if _math.isfinite(out) else None
     if isinstance(value, bool) \
@@ -979,7 +1219,16 @@ def _safe_repr(value) -> str:
 
 def _direction(value, _finite=_finite) -> int:
     """Exactly +1/-1 on the stored value; True/1.9/"1"/2 and a
-    lying int subclass are corrupt, never believed."""
+    lying int subclass are corrupt, never believed.  Geo14:
+    an exact-typed direction a hair off +-1 stays off it,
+    however float64 rounds it onto the sign."""
+    if _exact_typed(value):
+        exact = _exact(value, allow_decimal=True)
+        if exact == 1:
+            return 1
+        if exact == -1:
+            return -1
+        return 0
     out = _finite(value)
     if out == 1.0:
         return 1
@@ -1011,6 +1260,131 @@ def _stored_iter(values, _deque=deque,
     return None
 
 
+_TARGET_ATTRS = frozenset((
+    "data", "targets", "target", "legs", "items", "values",
+    "levels", "rungs", "tp", "take_profit", "plan",
+    "ladder"))
+_TARGET_KEYS = frozenset((
+    "tp1", "tp2", "tp3", "tp", "target", "targets",
+    "take_profit", "runner", "price"))
+
+
+def _stored_dissent(obj, entry, direction, nearest,
+                    numeric=True) -> bool:
+    """Dissent stored on a wrapper beside its honest
+    reading (geo14): a container whose iterator claims a
+    far rung while its stored items / twin-key dict /
+    descriptor note declare a nearer one (or a refusal /
+    credential in words) is two geometries -- refuse.
+    Stored items agreeing with (or farther than) the
+    declared nearest rung are honest."""
+    threshold = nearest if nearest is not None \
+        else Fraction(10 ** 18)
+    entry_x = _exact(entry, allow_decimal=True) \
+        if entry is not None else None
+
+    def _nearer(value) -> bool:
+        if not numeric or entry_x is None:
+            return False
+        exact = _exact(value, allow_decimal=True)
+        if exact is None or not entry_x / 2 < exact \
+                < entry_x * 3 / 2:
+            return False
+        return (exact - entry_x) * direction < threshold
+
+    def _scan(value, depth, numeric_ctx) -> bool:
+        if depth > 3:
+            return False
+        if isinstance(value, str):
+            text = str.__str__(value)
+            return _dissent_text(text) or _has_secret(text)
+        if isinstance(value, (bytes, bytearray)):
+            text = bytes(value).decode("utf-8", "ignore")
+            return _dissent_text(text) or _has_secret(text)
+        if isinstance(value, dict):
+            for key, item in list(value.items())[:64]:
+                if isinstance(key, str) and _scan(
+                        key, depth + 1, False):
+                    return True
+                key_name = _fold_text(
+                    str.__str__(key)).lower() \
+                    if isinstance(key, str) else ""
+                if key_name in _TARGET_KEYS \
+                        and _nearer(item):
+                    return True
+                if _scan(item, depth + 1,
+                         key_name in _TARGET_ATTRS):
+                    return True
+            return False
+        if isinstance(value, (list, tuple, set, frozenset,
+                              deque)):
+            for item in list(value)[:64]:
+                if numeric_ctx and _nearer(item):
+                    return True
+                if _scan(item, depth + 1, numeric_ctx):
+                    return True
+            return False
+        return False
+
+    def _descriptor(value, numeric_ctx) -> bool:
+        try:
+            first = value.__get__(obj, type(obj))
+            second = value.__get__(obj, type(obj))
+        except Exception:  # noqa: BLE001 - hostile
+            return True
+        try:
+            flipped = bool(first != second)
+        except Exception:  # noqa: BLE001 - hostile eq
+            flipped = type(first) is not type(second)
+        if flipped:
+            return True
+        if numeric_ctx and _nearer(first):
+            return True
+        return _scan(first, 0, numeric_ctx)
+
+    try:
+        stored = vars(obj)
+    except Exception:  # noqa: BLE001 - no stored dict
+        stored = {}
+    if isinstance(stored, dict):
+        for name, value in list(stored.items())[:64]:
+            numeric_ctx = isinstance(name, str) \
+                and name.lower() in _TARGET_ATTRS
+            if (hasattr(value, "__get__")
+                    and not isinstance(
+                        value, (classmethod, staticmethod))
+                    and _descriptor(value, numeric_ctx)) \
+                    or (numeric_ctx and _nearer(value)) \
+                    or _scan(value, 0, numeric_ctx):
+                return True
+    # Generator frame locals are stored dress too (geo14):
+    # a note local beside the yielded rung binds.
+    frame = getattr(obj, "gi_frame", None)
+    if frame is not None:
+        try:
+            locals_ = frame.f_locals
+        except Exception:  # noqa: BLE001 - hostile frame
+            return True
+        if isinstance(locals_, dict):
+            for name, value in list(locals_.items())[:64]:
+                if _scan(value, 0, isinstance(name, str)
+                         and name.lower() in _TARGET_ATTRS):
+                    return True
+    if not type(obj).__module__.startswith(
+            ("builtins", "numpy", "collections",
+             "fractions", "decimal", "array", "datetime")):
+        for name, value in list(vars(type(obj)).items()):
+            if name.startswith("__") \
+                    or not hasattr(value, "__get__") \
+                    or isinstance(value, (classmethod,
+                                          staticmethod)):
+                continue
+            if _descriptor(
+                    value, name.lower() in _TARGET_ATTRS):
+                return True
+    return False
+
+
 def _nearest_target(targets, entry: float, direction: int,
                     _stored_iter=_stored_iter,
                     _price=_price, _itertools=itertools):
@@ -1029,8 +1403,37 @@ def _nearest_target(targets, entry: float, direction: int,
     # Bytes-like containers iterate byte values, not prices
     # (geo7); a string iterates characters, a dict labels.
     if isinstance(targets, (str, bytes, bytearray, dict,
-                               memoryview)):
+                               memoryview, UserDict)):
         return None, "corrupt", []
+    if isinstance(targets, UserList):
+        # Geo14 wrapper stored-only: the stored data list
+        # is the declared ladder, never a lying __iter__.
+        stored_data = vars(targets).get("data") \
+            if isinstance(vars(targets), dict) else None
+        if not isinstance(stored_data, (list, tuple)):
+            return None, "corrupt", []
+        seq = list(stored_data[:64 + 1])
+        if len(seq) > 64:
+            return None, "corrupt", seq
+        if not seq:
+            return None, "none", seq
+        vals = [_price(t) for t in seq]
+        if any(v is None for v in vals):
+            return None, "corrupt", seq
+        if any((v - entry) * direction <= 0 for v in vals):
+            return None, "wrong_side", seq
+        if any((v - entry) * direction > entry * 0.5
+               for v in vals):
+            return None, "envelope", seq
+        nearest = min(
+            (_exact(t, allow_decimal=True) - entry)
+            * direction for t in seq)
+        if _stored_dissent(targets, entry, direction,
+                           nearest):
+            return None, "corrupt", seq
+        return min(vals,
+                   key=lambda v: (v - entry) * direction), \
+            "ok", seq
     try:
         # Cap consumption: read at most cap+1 — an unbounded
         # iterable must not drain to prove it is over.  A
@@ -1041,14 +1444,34 @@ def _nearest_target(targets, entry: float, direction: int,
         custom = it is None and not hasattr(targets, "__next__")
         if it is None:
             it = iter(targets)
-        seq = list(_itertools.islice(it, 64 + 1))
+        if hasattr(targets, "gi_frame"):
+            # Geo14: scan generator frame locals between
+            # yields -- the frame is cleared on exhaustion,
+            # so a dissent note local must bind while the
+            # generator is still suspended.
+            seq = []
+            while len(seq) <= 64:
+                try:
+                    seq.append(next(it))
+                except StopIteration:
+                    break
+                if _stored_dissent(
+                        targets, entry, direction, None,
+                        numeric=False):
+                    return None, "corrupt", seq
+        else:
+            seq = list(_itertools.islice(it, 64 + 1))
         if custom:
             # Geo13: a descriptor iterable flipping after
             # the gate probe is two target lists -- refuse.
+            # Geo14: compared exact, so flipping onto a
+            # hair-under rung float64 rounds to the honest
+            # price is still two lists.
             again = list(_itertools.islice(
                 iter(targets), 64 + 1))
             if len(again) != len(seq) or any(
-                    _price(a) != _price(b)
+                    _exact(a, allow_decimal=True)
+                    != _exact(b, allow_decimal=True)
                     for a, b in zip(again, seq)):
                 return None, "corrupt", seq
     except TypeError:
@@ -1058,6 +1481,10 @@ def _nearest_target(targets, entry: float, direction: int,
     if len(seq) > 64:
         return None, "corrupt", seq
     if not seq:
+        # A wrapper hiding stored rungs behind an empty
+        # iterator still declared them (geo14).
+        if _stored_dissent(targets, entry, direction, None):
+            return None, "corrupt", seq
         return None, "none", seq
     vals = [_price(t) for t in seq]
     if any(v is None for v in vals):
@@ -1067,6 +1494,14 @@ def _nearest_target(targets, entry: float, direction: int,
     if any((v - entry) * direction > entry * 0.5
            for v in vals):
         return None, "envelope", seq
+    nearest = min(
+        (_exact(t, allow_decimal=True) - entry) * direction
+        for t in seq)
+    if _stored_dissent(targets, entry, direction, nearest):
+        return None, "corrupt", seq
+    if any(_stored_dissent(t, entry, direction, nearest,
+                           numeric=False) for t in seq):
+        return None, "corrupt", seq
     return min(vals, key=lambda v: (v - entry) * direction), \
         "ok", seq
 
@@ -1198,7 +1633,8 @@ def _machinery_snapshot():
         "assess_geometry", "floor_verdict_line",
         "floor_verdict_block",
         # Geo11: the adjuncts themselves, not only helpers.
-        "_SECRET_RE", "_SECRET_FOLD", "_DISSENT_RE",
+        "_SECRET_RE", "_SECRET_LABEL_RE",
+        "_SECRET_FOLD", "_DISSENT_RE",
         # Geo12: constants, triggers, scrub adjuncts and the
         # imported machinery itself — a target generator
         # rebinding _secret_free / _DISSENT_TRIGGERS /
@@ -1215,7 +1651,19 @@ def _machinery_snapshot():
         "_CONFUSABLES", "_CONFUSE_PAIRS", "_ROT13",
         "_ATBASH", "_COMPACT_DISSENT",
         "_assess_geometry_inner", "base64",
-        "html", "json", "unicodedata")
+        "html", "json", "unicodedata",
+        # Geo14: trigger regexes, exported/envelope
+        # constants, wrapper-scan adjuncts and the
+        # builtins module itself -- rebinding any of them
+        # mid-read is tamper, however inert it looks.
+        "_variants_once", "_key_forms", "_stored_dissent",
+        "_TWIN_KEYS", "_TARGET_ATTRS", "_TARGET_KEYS",
+        "_LEET", "_SECRET_TRIGGER_RE", "_DISSENT_TRIGGER_RE",
+        "_MappingProxyType", "MIN_INVALIDATION_ATR",
+        "MIN_TARGET_ATR", "GEOMETRY_REASON_CODE",
+        "_PRICE_MIN", "_PASS_MIN", "_PRICE_MAX",
+        "_MAX_TARGETS", "_DIST_MAX_REL", "_X_MAX",
+        "builtins", "UserDict", "UserList")
     module_globals = globals()
     snapshot = _pin_machinery(names, module_globals)
     _content_names = ()
@@ -1230,7 +1678,8 @@ def _machinery_snapshot():
             _defaults = getattr(_value, "__defaults__", None)
             _kw = getattr(_value, "__kwdefaults__", None)
             _code = getattr(_value, "__code__", None)
-        if isinstance(_value, type):
+        if isinstance(_value, type) \
+                and _value.__module__ == __name__:
             _class_vars = dict(vars(_value))
             for _k, _v in _class_vars.items():
                 if isinstance(_v, dict):
@@ -1256,13 +1705,56 @@ def _machinery_snapshot():
         return tuple(out)
 
     contents_snapshot = _contents()
+    # Geo14: attributes of the imported machinery itself.
+    # A callback patching unicodedata.normalize /
+    # math.isfinite / json.loads / builtins.min mid-read
+    # changes the judge without touching a module global
+    # of this module -- pin and restore those attributes.
+    _attr_targets = (
+        (unicodedata, ("normalize", "category", "decimal")),
+        (html, ("unescape",)),
+        (base64, ("b64decode", "b32decode")),
+        (json, ("loads", "JSONDecoder")),
+        (math, ("isfinite",)),
+        (re, ("compile", "sub", "search", "findall")),
+        (itertools, ("islice",)),
+        (numbers, ("Real",)),
+        (builtins, ("min", "max", "abs", "all", "any",
+                    "len", "isinstance", "type", "id",
+                    "getattr", "setattr", "vars",
+                    "callable", "sorted", "sum", "round")),
+        (Fraction, ("__float__", "as_integer_ratio",
+                    "__str__")),
+        (Decimal, ("__float__", "is_finite", "as_tuple",
+                   "adjusted", "__str__")),
+        (UserList, ("__iter__", "__getitem__")),
+        (UserDict, ("__iter__", "__getitem__", "get")),
+    )
+    _saved_attrs = [
+        (obj, attr, getattr(obj, attr, None))
+        for obj, attrs in _attr_targets for attr in attrs]
+    _attr_snapshot = tuple(
+        id(value) for _obj, _attr, value in _saved_attrs)
 
     def unchanged() -> bool:
-        return _pin_machinery(names, module_globals) \
-            == snapshot and _contents() == contents_snapshot
+        try:
+            return _pin_machinery(names, module_globals) \
+                == snapshot \
+                and _contents() == contents_snapshot \
+                and tuple(
+                    id(getattr(obj, attr, None))
+                    for obj, attr, _value in _saved_attrs) \
+                == _attr_snapshot
+        except Exception:  # noqa: BLE001 - tampered judge
+            return False
 
     def restore() -> None:
         _machinery_restore(names, module_globals, saved)
+        for obj, attr, value in _saved_attrs:
+            try:
+                setattr(obj, attr, value)
+            except Exception:  # noqa: BLE001, S110
+                pass
 
     unchanged.restore = restore
     return unchanged
@@ -1341,6 +1833,16 @@ def _assess_geometry_inner(*, entry, invalidation,
             detail=f"geometry floor: epsilon ATR ({atr_f:g} vs "
                    f"entry {entry_f:g}) — no measurable "
                    "volatility unit, no order")
+    # Geo14: dissent/credential text stored on a dressed
+    # scalar beside its honest stored value binds.
+    if any(_stored_dissent(v, entry_f, d, None,
+                           numeric=False)
+           for v in (entry, invalidation, atr, direction)):
+        return _Geo(
+            refused=True, atr=atr_f,
+            detail="geometry floor: dissent stored beside "
+                   "the declared geometry — fail closed, "
+                   "no order")
     inv_signed = (entry_f - inv_f) * d
     if not math.isfinite(inv_signed):
         return _Geo(
@@ -1397,9 +1899,11 @@ def _assess_geometry_inner(*, entry, invalidation,
             and any(_exact_typed(v)
                     for v in (entry, invalidation, atr))) \
             or any(_exact_typed(v) for v in raw_targets):
-        entry_x, inv_x_raw, atr_x = _exact(entry), \
-            _exact(invalidation), _exact(atr)
-        targets_x = [_exact(v) for v in raw_targets]
+        entry_x = _exact(entry, allow_decimal=True)
+        inv_x_raw = _exact(invalidation, allow_decimal=True)
+        atr_x = _exact(atr, allow_decimal=True)
+        targets_x = [_exact(v, allow_decimal=True)
+                     for v in raw_targets]
         if entry_x is None or inv_x_raw is None \
                 or atr_x is None or atr_x <= 0 \
                 or any(v is None for v in targets_x) \

@@ -133,9 +133,14 @@ _SECRET_RE = re.compile(
     r"|(?i:(?<![a-z0-9_])(?:otp|totp|2fa|one[\s_-]?time|"
     r"verification|security|auth|login|backup)"
     r"(?:[\s_-]?code)?|"
-    r"cvv|cvc|iban|card[\s_-]?number|sort[\s_-]?code|"
-    r"bank[\s_-]?account|routing[\s_-]?number|"
-    r"account[\s_-]?number|pin)(?![a-z0-9_])"
+    # Geo14fix: the cvv/pin branch stood outside the
+    # lookbehind, so a caesar reading of pivot_hier_m1
+    # ("jcpin bcyl g1") matched pin glued inside a word;
+    # a secret keyword stands as its own word.
+    r"(?<![a-z0-9_])(?:cvv|cvc|iban|card[\s_-]?number|"
+    r"sort[\s_-]?code|bank[\s_-]?account|"
+    r"routing[\s_-]?number|account[\s_-]?number|pin))"
+    r"(?![a-z0-9_])"
     r"(?:\s+is\s+|\s*[:=]\s*|\s+)[A-Za-z0-9][A-Za-z0-9-]*"
     r"(?: [A-Za-z0-9][A-Za-z0-9-]*)*"
     r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{8,})"
@@ -145,6 +150,18 @@ _SECRET_RE = re.compile(
     r"|(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={1,2}"
     r"(?![A-Za-z0-9+/=])"
     r"|-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[^-]*")
+
+# Geo14fix: a decoded reading binds only when its match
+# carries a credential label; a bare shape spelled by
+# caesar/rot47 gibberish of an honest name is not a
+# secret (the plain reading still binds on shape).
+_SECRET_LABEL13_RE = re.compile(
+    r"(?i)password|passphrase|passcode|passwd|secret|"
+    r"token|api|private|access|session|cookie|"
+    r"authorization|bearer|basic|otp|totp|pin|cvv|cvc|"
+    r"iban|mnemonic|credential|auth|recovery|seed|"
+    r"wallet|client|refresh|account|card|sort|routing|"
+    r"bank|verification|security|login|backup")
 
 
 # Plain-English phrase dissent (geo12c, see validity):
@@ -212,6 +229,96 @@ def _decoded_texts13(text):
                     ).decode("utf-8", "strict"))
                 except Exception:  # noqa: BLE001,S110
                     pass
+    # Geo14b alphabets (see confirmation fold): morse,
+    # binary, base85/ascii85, rot47, caesar, punycode,
+    # forced UTF-7, entities, upside, regional.
+    import html as _html14
+
+    out.append(_html14.unescape(text))
+    _leet14 = text.translate(str.maketrans(
+        {"0": "o", "2": "z", "3": "e", "4": "a",
+         "5": "s", "6": "g", "7": "t", "8": "b",
+         "9": "g", "@": "a", "$": "s"}))
+    _ones14 = [i for i, c in enumerate(_leet14)
+               if c == "1"]
+    if len(_ones14) <= 4:
+        for _mask14 in range(1 << len(_ones14)):
+            _chars14 = list(_leet14)
+            for _j14, _pos14 in enumerate(_ones14):
+                _chars14[_pos14] = (
+                    "l" if _mask14 >> _j14 & 1 else "i")
+            out.append("".join(_chars14))
+    else:
+        out.append(_leet14.replace("1", "i"))
+        out.append(_leet14.replace("1", "l"))
+    if "+" in text:
+        try:
+            out.append(text.encode("ascii", "strict").decode(
+                "utf-7", "strict"))
+        except Exception:  # noqa: BLE001,S110 — unhashable labels
+            pass
+    for _tok14 in re.findall(r"xn--[A-Za-z0-9_-]+", text):
+        try:
+            out.append(_tok14.encode("ascii").decode("idna"))
+        except Exception:  # noqa: BLE001 - incomparable labels
+            try:
+                out.append(_tok14[4:].encode(
+                    "ascii").decode("punycode"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+    _morse14 = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z", "/": "_",
+    }
+    _mtoks14 = text.strip().split()
+    if len(_mtoks14) >= 3 and all(
+            t in _morse14 for t in _mtoks14):
+        out.append("".join(_morse14[t] for t in _mtoks14))
+    if len(_mtoks14) >= 3 and all(
+            re.fullmatch(r"[01]{8}", t) for t in _mtoks14):
+        try:
+            out.append(bytes(
+                int(t, 2) for t in _mtoks14).decode(
+                    "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    out.append("".join(
+        chr(33 + (ord(c) - 33 + 47) % 94)
+        if 33 <= ord(c) <= 126 else c for c in text))
+    for _shift14 in range(1, 26):
+        out.append("".join(
+            chr((ord(c) - base - _shift14) % 26 + base)
+            if c.isalpha() and c.isascii() else c
+            for c in text
+            for base in (97 if c.islower() else 65,)))
+    for _tok14 in [text.strip()] + re.findall(
+            r"\S{4,}", text)[:8]:
+        for _dec14 in (base64.b85decode, base64.a85decode):
+            try:
+                _out14 = _dec14(_tok14.encode(
+                    "ascii", "strict")).decode(
+                        "utf-8", "strict")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if _out14 and all(
+                    c.isprintable() or c.isspace()
+                    for c in _out14):
+                out.append(_out14)
+    _up14 = str.maketrans(
+        "ɐqɔpǝɟƃɥıɾʞlɯuodbɹsʇnʌʍxʎz",
+        "abcdefghijklmnopqrstuvwxyz")
+    if any(c in text for c in "ɐɔǝɟƃɥıɾʞɯodbɹʇʌʍʎ"):
+        out.append(text.translate(_up14)[::-1])
+    if any(0x1F1E6 <= ord(c) <= 0x1F1FF for c in text):
+        out.append("".join(
+            chr(97 + ord(c) - 0x1F1E6)
+            if 0x1F1E6 <= ord(c) <= 0x1F1FF else c
+            for c in text))
     return out
 
 
@@ -252,13 +359,36 @@ def _secret_dressed13(text):
         candidates.append(folded.replace("_", " "))
         candidates.append(
             _spaced_collapse13(folded).replace("_", " "))
-    for cand in _decoded_texts13(text.strip()):
-        if cand and cand.isascii():
-            candidates.append(cand)
-            candidates.append(_fold13(cand).replace("_", " "))
+    _heads14 = [text.strip()]
+    for _sep14 in ("=", ":"):
+        if _sep14 in text:
+            _heads14.append(
+                text.split(_sep14, 1)[0].strip() + "=x")
+    for _head14 in _heads14:
+        for cand in _decoded_texts13(
+                _head14.removesuffix("=x")):
+            if _fold13(cand) in (
+                    "password", "passwd", "passphrase",
+                    "passcode", "secret", "token",
+                    "credential", "authorization",
+                    "cookie", "mnemonic"):
+                return True
+        for cand in _decoded_texts13(_head14):
+            if cand and cand.isascii():
+                candidates.append(cand)
+                # Geo14fix: re-spacing an identity reading
+                # unfolds honest compounds (session_opening
+                # _breakout -> "session opening") into a
+                # label+value; only a genuinely decoded
+                # reading earns the spaced form.
+                if cand != _head14:
+                    candidates.append(
+                        _fold13(cand).replace("_", " "))
     for cand in candidates:
         match = _SECRET_RE.search(cand)
-        if match and "redacted" not in match.group(0):
+        if match and "redacted" not in match.group(0) \
+                and _SECRET_LABEL13_RE.search(
+                    match.group(0)):
             return True
     return False
 
@@ -426,7 +556,17 @@ _KNOWN_KINDS = frozenset({
     "now_entry", "pullback_entry", "retest_entry",
     "limit_entry", "zone_entry", "patient_entry",
     "opening", "highest", "lowest", "closing",
-    "long", "buy", "short", "sell"})
+    "long", "buy", "short", "sell",
+    # Geo14b synonym/dead kinds + nested kind keys:
+    # encoded spellings fold to these too.
+    "retest", "pullback", "limit_only", "resting_limit",
+    "patient", "zone_retest", "retest_only",
+    "pullback_only", "chase", "immediate", "now",
+    "aggressive", "momentum", "missed", "expired",
+    "dead", "invalid", "void", "lapsed", "cancelled",
+    "canceled", "zone_failed", "kind", "setup_kind",
+    "entry_kind", "type", "side", "entry", "poc",
+    "nodes", "verdict", "decision"})
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
@@ -506,6 +646,12 @@ def _canonical_kind(v) -> str:
                 "NOPQRSTUVWXYZABCDEFGHIJKLM")))
         return out
 
+    # Geo14b alphabets fold to the kind they spell.
+    for _cand14 in _decoded_texts13(raw):
+        if _cand14:
+            _folded14 = _fold13(_cand14)
+            if _folded14 in _KNOWN_KINDS:
+                return _folded14
     seen = {raw}
     frontier = [raw]
     for _depth in range(3):
@@ -777,11 +923,21 @@ def _choose_entry_type(setup_kind, validation) -> EntryType:
         "liquidity_sweep_retest",
         # Geo11c plain patient spellings rested nothing.
         "pullback_entry", "retest_entry", "limit_entry",
-        "zone_entry", "patient_entry"}
+        "zone_entry", "patient_entry",
+        # Geo14b bare patient synonyms rest the limit.
+        "retest", "pullback", "limit_only",
+        "resting_limit", "patient", "zone_retest",
+        "retest_only", "pullback_only"}
     aggressive_synonyms = {
         "market_entry", "aggressive_entry", "stop_entry",
         "momentum_entry", "chase_entry",
-        "immediate_entry", "now_entry"}
+        "immediate_entry", "now_entry",
+        # Geo14b bare aggressive synonyms never rest.
+        "chase", "immediate", "now", "aggressive",
+        "momentum"}
+    dead_kinds = {
+        "missed", "expired", "dead", "invalid", "void",
+        "lapsed", "cancelled", "canceled", "zone_failed"}
     # Nested kind wrapper (geo11c): {"kind": "breakout"}
     # fell through to the strong-validation limit default.
     if isinstance(setup_kind, dict) or type(
@@ -831,7 +987,8 @@ def _choose_entry_type(setup_kind, validation) -> EntryType:
                 or setup_kind in patient_synonyms:
             return EntryType.LIMIT_AT_ZONE
         if setup_kind in aggressive_kinds \
-                or setup_kind in aggressive_synonyms:
+                or setup_kind in aggressive_synonyms \
+                or setup_kind in dead_kinds:
             return EntryType.MARKET_ON_CONFIRM
         # Homoglyph / separator-free respellings of a known
         # kind are that kind attempted (geo7c: "sr_flіp",
@@ -846,8 +1003,10 @@ def _choose_entry_type(setup_kind, validation) -> EntryType:
         _digit = re.sub(r"[0-9]+$", "", canon)
         if _digit in (patient_kinds | aggressive_kinds
                       | patient_synonyms
-                      | aggressive_synonyms) \
-                or canon in aggressive_synonyms:
+                      | aggressive_synonyms | dead_kinds) \
+                or canon in (patient_synonyms
+                             | aggressive_synonyms
+                             | dead_kinds):
             return EntryType.MARKET_ON_CONFIRM
         compact = canon.replace("_", "")
         known_compact = {k.replace("_", "")
@@ -858,7 +1017,9 @@ def _choose_entry_type(setup_kind, validation) -> EntryType:
         # Digit-inserted known kind ("sr2flip", geo9c) is
         # that kind attempted too.
         compact_nodigit = re.sub(r"[0-9]+", "", compact)
-        if canon in (patient_kinds | aggressive_kinds) \
+        if canon in (patient_kinds | aggressive_kinds
+                     | patient_synonyms
+                     | aggressive_synonyms | dead_kinds) \
                 or compact in known_compact \
                 or compact_nodigit in known_compact \
                 or any(k in compact for k in known_compact) \
@@ -1879,7 +2040,7 @@ def _extract_arrays(df):
             except Exception:  # noqa: BLE001 - corrupt volume
                 v = None
         return o, h, l, c, v, list(df.index)
-    except Exception:
+    except Exception:  # noqa: BLE001 - hostile frame
         return None
 
 

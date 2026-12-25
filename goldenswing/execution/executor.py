@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from itertools import pairwise
 from types import MappingProxyType
 
 from .risk import SymbolSpec
@@ -59,6 +60,12 @@ class OrderRequest:
     order_price: float = 0.0        # pending price (limit/stop only)
     is_scalp: bool = False          # scalp holding cap applies
     is_layer: bool = False          # adds to held parent position
+    # Structural invalidation when stop_loss is the BUFFERED
+    # broker SL (planned_stop: invalidation + 0.25 ATR).  The
+    # 1.50R floor is defined on this stop (assess_r_floor
+    # judges sig.invalidation, never the buffered broker
+    # stop); absent, stop_loss itself is the judged stop.
+    structural_stop: float | None = None
 
 
 def _num(value) -> float | None:
@@ -436,6 +443,133 @@ _FOLD_ASCII_TABLE = {
     for _i in range(128)}
 
 
+_GEO14_KNOWN_FOLDS = frozenset({
+    "side", "direction", "bias", "verdict", "decision",
+    "outcome", "status", "missed", "stale", "invalid",
+    "lapsed", "void", "aborted", "expired", "cancelled",
+    "canceled", "dead", "zonefailed", "password",
+    "passwd", "secret", "token", "entry", "poc", "nodes",
+    "kind", "limit", "market", "stop", "tp1", "tp2",
+    "legs", "fractions", "volume", "ticket", "retcode",
+    "filled", "rejected", "note", "comment", "symbol",
+    "orderkind", "orderprice", "entryref", "stoploss",
+    "takeprofit", "targets", "atr", "riskmoney",
+    "alertid", "barindex", "magic", "isscalp", "islayer",
+    "lots", "quantity", "equity", "balance",
+})
+
+
+def _geo14_known_fold(text):
+    """Geo14b alphabets fold onto the known field/verdict
+    they spell (morse/binary/base85/rot47/caesar/
+    punycode/UTF-7/entity/upside/regional); unknown
+    dress stays unknown -- a caesar rotation binds only
+    when it spells a known word."""
+    import base64 as _b64_14
+    import html as _html14
+    import re as _re14
+
+    if not isinstance(text, str) or not text \
+            or len(text) > 1024:
+        return None
+    raw = str.__str__(text).strip()
+    cands = [_html14.unescape(raw)]
+    _leet14 = raw.translate(str.maketrans(
+        {"0": "o", "2": "z", "3": "e", "4": "a",
+         "5": "s", "6": "g", "7": "t", "8": "b",
+         "9": "g", "@": "a", "$": "s"}))
+    _ones14 = [i for i, c in enumerate(_leet14)
+               if c == "1"]
+    if len(_ones14) <= 4:
+        for _mask14 in range(1 << len(_ones14)):
+            _chars14 = list(_leet14)
+            for _j14, _pos14 in enumerate(_ones14):
+                _chars14[_pos14] = (
+                    "l" if _mask14 >> _j14 & 1 else "i")
+            cands.append("".join(_chars14))
+    else:
+        cands.append(_leet14.replace("1", "i"))
+        cands.append(_leet14.replace("1", "l"))
+    if "+" in raw:
+        try:
+            cands.append(raw.encode(
+                "ascii", "strict").decode("utf-7", "strict"))
+        except Exception:  # noqa: BLE001,S110 - unreadable class
+            pass
+    for tok in _re14.findall(r"xn--[A-Za-z0-9_-]+", raw):
+        try:
+            cands.append(tok.encode("ascii").decode("idna"))
+        except Exception:  # noqa: BLE001 - unreadable class
+            try:
+                cands.append(tok[4:].encode(
+                    "ascii").decode("punycode"))
+            except Exception:  # noqa: BLE001,S110 - not hex
+                pass
+    _morse14 = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z", "/": "_",
+    }
+    _toks14 = raw.split()
+    if len(_toks14) >= 3 and all(
+            t in _morse14 for t in _toks14):
+        cands.append("".join(_morse14[t] for t in _toks14))
+    if len(_toks14) >= 3 and all(
+            _re14.fullmatch(r"[01]{8}", t) for t in _toks14):
+        try:
+            cands.append(bytes(
+                int(t, 2) for t in _toks14).decode(
+                    "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - unreadable
+            pass
+    cands.append("".join(
+        chr(33 + (ord(c) - 33 + 47) % 94)
+        if 33 <= ord(c) <= 126 else c for c in raw))
+    for _shift14 in range(1, 26):
+        cands.append("".join(
+            chr((ord(c) - base - _shift14) % 26 + base)
+            if c.isalpha() and c.isascii() else c
+            for c in raw
+            for base in (97 if c.islower() else 65,)))
+    for _tok14 in [raw] + _re14.findall(r"\S{4,}", raw)[:8]:
+        for _dec14 in (_b64_14.b85decode,
+                       _b64_14.a85decode):
+            try:
+                _out14 = _dec14(_tok14.encode(
+                    "ascii", "strict")).decode(
+                        "utf-8", "strict")
+            except Exception:  # noqa: BLE001,S112 - not uu
+                continue
+            if _out14 and all(
+                    c.isprintable() or c.isspace()
+                    for c in _out14):
+                cands.append(_out14)
+    _up14 = str.maketrans(
+        "ɐqɔpǝɟƃɥıɾʞlɯuodbɹsʇnʌʍxʎz",
+        "abcdefghijklmnopqrstuvwxyz")
+    if any(c in raw for c in "ɐɔǝɟƃɥıɾʞɯodbɹʇʌʍʎ"):
+        cands.append(raw.translate(_up14)[::-1])
+    if any(0x1F1E6 <= ord(c) <= 0x1F1FF for c in raw):
+        cands.append("".join(
+            chr(97 + ord(c) - 0x1F1E6)
+            if 0x1F1E6 <= ord(c) <= 0x1F1FF else c
+            for c in raw))
+    for cand in cands:
+        folded = "".join(
+            c for c in _dress_normalize(cand).casefold()
+            if c.isalnum())
+        folded = folded.translate(str.maketrans(
+            {"0": "o", "1": "i", "3": "e", "4": "a",
+             "5": "s", "7": "t"}))
+        if folded in _GEO14_KNOWN_FOLDS:
+            return folded
+    return None
+
+
 def _fold_field_name(text, _confuse=MappingProxyType(
         dict(_CONFUSE)),
         _ascii_table=MappingProxyType(
@@ -453,6 +587,9 @@ def _fold_field_name(text, _confuse=MappingProxyType(
     if not isinstance(text, str):
         return ""
     text = str.__str__(text)
+    _known14 = _geo14_known_fold(text)
+    if _known14 is not None:
+        return _known14
     # perf23c: trigger-free ASCII decodes to itself at
     # every stage below (percent/entity/escape need %/&/\,
     # dress-normalize is identity), so the fold is the one
@@ -818,6 +955,9 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
         r"no connection|long only|short only|close only|"
         r"hedge prohibited|limit (?:orders|volume|positions)|"
         r"declined|not accepted|unaccepted|bounced|aborted|"
+        r"missed|stale|lapsed|whiffed|fumbled|breached|"
+        r"zone failed|failed zone|level broken|"
+        r"chase cap|too far|below floor|ladder spacing|"
         r"killed|dropped|never went through|"
         r"did not go through|broker said no|"
         r"position not found|fill zero|notfilled|"
@@ -1092,8 +1232,21 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                 _whole.append(bytes(_uu_out).decode("utf-8"))
             except Exception:  # noqa: BLE001,S110 - not uu
                 pass
+        _up14 = str.maketrans(
+            "ɐqɔpǝɟƃɥıɾʞlɯuodbɹsʇnʌʍxʎz",
+            "abcdefghijklmnopqrstuvwxyz")
+        if any(c in _orig for c in "ɐɔǝɟƃɥıɾʞɯodbɹʇʌʍʎ"):
+            _whole.append(_orig.translate(_up14)[::-1])
+            for _tok14 in _orig.split():
+                _whole.append(_tok14.translate(_up14)[::-1])
+        if any(0x1F1E6 <= ord(c) <= 0x1F1FF for c in _orig):
+            _whole.append("".join(
+                chr(97 + ord(c) - 0x1F1E6)
+                if 0x1F1E6 <= ord(c) <= 0x1F1FF else c
+                for c in _orig))
         _stems = ("reject", "cancel", "fail", "expir", "deni",
                   "refus", "unfill", "void", "requote",
+                  "missed", "stale", "lapsed", "aborted",
                   "filled", "execut", "done", "placed",
                   "success", "opened", "accepted", "confirm",
                   "resting", "working", "retcode", "1000")
@@ -2902,7 +3055,7 @@ _REQUEST_FIELDS = (
     "symbol", "direction", "volume", "stop_loss", "entry_ref",
     "take_profit", "targets", "atr", "risk_money", "alert_id",
     "bar_index", "magic", "comment", "order_kind", "order_price",
-    "is_scalp", "is_layer")
+    "is_scalp", "is_layer", "structural_stop")
 
 #: Synonym sizing extras (sizing14c): lot_size / qty /
 #: risk_percent / equity riding an OrderRequest beside the
@@ -2960,6 +3113,11 @@ def _sizing_extra_dissent(request, volume, risk_money):
 
     def _judge_text(text):
         if _redact_message(text) != text:
+            return True
+        # Geo14b verdict dress in an extra note: encoded
+        # or plain geometry dissent beside the exact
+        # request refuses like a sizing contradiction.
+        if _phrase_claims(text)[0]:
             return True
         for match in _re.finditer(
                 r"(?i)[\"']?(lot_size|position_size|"
@@ -3077,6 +3235,28 @@ def _sizing_extra_dissent(request, volume, risk_money):
             return True
         if kind is not None and _judge(kind, first):
             return True
+        # Geo14b geometry extras: a side/direction twin
+        # contradicting the request direction, a dead
+        # verdict key, or a verdict/decision label naming
+        # dissent -- plain or encoded -- refuses.
+        _fold14 = _fold_field_name(name)
+        if _fold14 in ("side", "direction", "bias"):
+            _dir14 = _exact(getattr(request, "direction",
+                                    None))
+            _val14 = _exact(first)
+            if _val14 is None or _dir14 is None \
+                    or _val14 != _dir14:
+                return True
+        if _fold14 in ("missed", "stale", "invalid",
+                       "lapsed", "void", "aborted",
+                       "expired", "cancelled", "canceled",
+                       "dead", "zonefailed") \
+                and first is not False and first is not None:
+            return True
+        if _fold14 in ("verdict", "decision", "outcome",
+                       "status") and isinstance(first, str) \
+                and _phrase_claims(first)[0]:
+            return True
         if _walk(first):
             return True
     # A generator/container callback flipping the exact
@@ -3122,7 +3302,8 @@ def _validate_order_request(request) -> OrderResult | None:
                 ("risk_money", 0.0), ("alert_id", ""),
                 ("bar_index", 0), ("magic", 0), ("comment", ""),
                 ("order_kind", "market"), ("order_price", 0.0),
-                ("is_scalp", False), ("is_layer", False))}
+                ("is_scalp", False), ("is_layer", False),
+                ("structural_stop", None))}
     # Synonym sizing extras (sizing14c): lot_size/qty/
     # equity/meta/note claims contradicting the exact
     # volume refuse, never ride beside a 0.01-lot send.
@@ -3148,7 +3329,7 @@ def _validate_order_request(request) -> OrderResult | None:
     _exact_fields = {}
     for _name in ("volume", "stop_loss", "take_profit",
                   "entry_ref", "order_price", "atr",
-                  "risk_money"):
+                  "risk_money", "structural_stop"):
         _value = _raw[_name]
         if _value is not None:
             # Exec14a: a float leg kept raw laundered a
@@ -3175,6 +3356,7 @@ def _validate_order_request(request) -> OrderResult | None:
                            "[0.001, 100] (exact reading)",
             reason_code="order.invalid_volume")
     for _name, _cap in (("stop_loss", 10 ** 7),
+                        ("structural_stop", 10 ** 7),
                         ("take_profit", 10 ** 7),
                         ("entry_ref", 10 ** 7),
                         ("order_price", 10 ** 7),
@@ -3188,7 +3370,8 @@ def _validate_order_request(request) -> OrderResult | None:
                 reason_code="order.invalid_price"
                 if _name != "risk_money"
                 else "order.invalid_request")
-    for _name in ("stop_loss", "take_profit"):
+    for _name in ("stop_loss", "take_profit",
+                  "structural_stop"):
         _vx = _exact_fields.get(_name)
         if _vx is not None and _vx < (
                 0.0001 if type(_vx) in (int, float)
@@ -3210,7 +3393,7 @@ def _validate_order_request(request) -> OrderResult | None:
     # Judged on the converted value: Decimal("2e7") slipped the
     # old isinstance(int/float) leg (size4c).
     for _pf in ("stop_loss", "take_profit", "entry_ref",
-                "order_price"):
+                "order_price", "structural_stop"):
         _pv = _num(_raw[_pf])
         if _pv is not None and _pv > _PRICE_MAX:
             return OrderResult(
@@ -3236,6 +3419,14 @@ def _validate_order_request(request) -> OrderResult | None:
         return OrderResult(
             False, message=f"take_profit {_safe_repr(_raw['take_profit'])} "
                            f"is not a finite positive price",
+            reason_code="order.invalid_stops")
+    _struct = _num(_raw["structural_stop"])
+    if _raw["structural_stop"] is not None and \
+            (_struct is None or _struct < _PRICE_MIN):
+        return OrderResult(
+            False, message="structural_stop "
+                           f"{_safe_repr(_raw['structural_stop'])} "
+                           "is not a finite positive price",
             reason_code="order.invalid_stops")
     _sym = _stored_str(_raw["symbol"])
     if _sym is None or not 1 <= len(_sym) <= 32 \
@@ -3381,6 +3572,18 @@ def _validate_order_request(request) -> OrderResult | None:
                 False, message=f"{text_field} carries a "
                                "secret-shaped value — refused",
                 reason_code="order.invalid_request")
+        # Geo14b encoded secret key head (morse/binary/
+        # base85/rot47/caesar/punycode/UTF-7/entity/
+        # upside/regional password=...) in identity text.
+        for _sep14 in ("=", ":"):
+            if _sep14 in v and _geo14_known_fold(
+                    v.split(_sep14, 1)[0].strip()) in (
+                    "password", "passwd", "secret", "token"):
+                return OrderResult(
+                    False, message=f"{text_field} carries a "
+                                   "secret-shaped value "
+                                   "— refused",
+                    reason_code="order.invalid_request")
     bar_index = _integral(_raw["bar_index"])
     if bar_index is None or isinstance(_raw["bar_index"], float) \
             or bar_index < 0 or bar_index >= 2 ** 63:
@@ -3544,6 +3747,107 @@ def _validate_order_request(request) -> OrderResult | None:
                             f"{_tgt_dist:.4g} = "
                             f"{_tgt_dist / _atr:.2f}x ATR < "
                             "1.00x ATR floor — refused"),
+                        reason_code="order.invalid_stops")
+        # Ladder spacing + R-floor at placement (geo14b):
+        # rungs closer than 1.0R and a planned target
+        # under the 1.50R floor passed validate and only
+        # the runner's ladder declaration refused them --
+        # a direct gated dispatch placed both.  Exact
+        # Fraction hairs judge exact; a plan-further
+        # ladder (sub-floor first rung, clearing later
+        # rung) places like the r-floor gate; targetless
+        # and layer orders (parent already judged) stand.
+        # The floor's R is the STRUCTURAL risk (geo14fix):
+        # assess_r_floor judges sig.invalidation while the
+        # runner sends the buffered broker stop
+        # (invalidation + 0.25 ATR, planned_stop) as
+        # stop_loss -- judging the floor on the buffered
+        # stop was a second, stricter definition that
+        # refused honest candidates the r-floor gate had
+        # passed (QM M5: 1.58R structural, 1.45R buffered).
+        # A declared structural_stop must sit exactly one
+        # standard buffer inside the broker stop; any
+        # other second stop definition is dissent and
+        # refuses.  Absent the declaration, stop_loss is
+        # the judged stop (direct dispatch unchanged).
+        # Spacing stays on the broker risk (the executed
+        # ladder is declared on stop0 -- stricter stands).
+        if not _raw["is_layer"]:
+            _risk14 = (_eff - _sl) * direction
+            _floor_risk14 = _risk14
+            _exact_floor_risk14 = None
+            if _struct is not None:
+                _struct_risk14 = (_eff - _struct) * direction
+                _gap14 = _risk14 - _struct_risk14
+                _buffer14 = 0.25 * _atr if _atr else 0.0
+                _tol14 = 1e-9 * max(1.0, _eff)
+                if _struct_risk14 <= _floor or abs(
+                        _gap14 - _buffer14) > _tol14:
+                    return OrderResult(
+                        False, message=(
+                            "structural_stop inconsistent "
+                            "with the buffered broker stop "
+                            "(one 0.25 ATR buffer) "
+                            "— refused"),
+                        reason_code="order.invalid_stops")
+                _floor_risk14 = _struct_risk14
+                _struct_x14 = _exact_fields.get(
+                    "structural_stop")
+                if _eff_x is not None \
+                        and _struct_x14 is not None:
+                    _exact_floor_risk14 = (
+                        _eff_x - _struct_x14) * direction
+            _ahead14 = ([_tp] if _tp is not None else []) \
+                + _target_vals
+            _exact_risk14 = None
+            _exact_ahead14 = []
+            if _eff_x is not None and _sl_x is not None:
+                _exact_risk14 = (_eff_x - _sl_x) * direction
+                _exact_ahead14 = (
+                    [_tp_x] if _tp_x is not None else []) + [
+                        _exact(x) for x in targets]
+            if _exact_floor_risk14 is None:
+                _exact_floor_risk14 = _exact_risk14
+            if _floor_risk14 > 0 and _ahead14:
+                _planned14 = max(
+                    (v - _eff) * direction for v in _ahead14)
+                _sub_floor14 = _planned14 \
+                    < 1.5 * _floor_risk14 - 1e-9
+                if _exact_floor_risk14 is not None and all(
+                        v is not None
+                        for v in _exact_ahead14):
+                    _planned_x14 = max(
+                        (v - _eff_x) * direction
+                        for v in _exact_ahead14)
+                    _sub_floor14 = _planned_x14 * 2 \
+                        < 3 * _exact_floor_risk14
+                if _sub_floor14:
+                    return OrderResult(
+                        False, message=(
+                            "planned target below the "
+                            "1.50R floor at placement "
+                            "— refused"),
+                        reason_code="order.invalid_stops")
+            if _risk14 > 0 and len(_target_vals) > 1:
+                _spacing14 = any(
+                    (b - a) * direction < _risk14 - 1e-9
+                    for a, b in pairwise(_target_vals))
+                _exact_targets14 = [_exact(x)
+                                    for x in targets]
+                if _exact_risk14 is not None and all(
+                        v is not None
+                        for v in _exact_targets14):
+                    _spacing14 = any(
+                        (b - a) * direction
+                        < _exact_risk14
+                        for a, b in pairwise(
+                            _exact_targets14))
+                if _spacing14:
+                    return OrderResult(
+                        False, message=(
+                            "target ladder rungs closer "
+                            "than 1.0R at placement "
+                            "— refused"),
                         reason_code="order.invalid_stops")
     else:
         # No entry reference (order4a): side checks stayed with
@@ -3825,7 +4129,8 @@ def snapshot_order_request(request):
                    ("bar_index", 0), ("magic", 0),
                    ("comment", ""), ("order_kind", "market"),
                    ("order_price", 0.0), ("is_scalp", False),
-                   ("is_layer", False))}
+                   ("is_layer", False),
+                   ("structural_stop", None))}
     except Exception:  # noqa: BLE001 - unreadable request shape
         return OrderResult(
             False, message="order request unreadable — refused",
@@ -3865,7 +4170,8 @@ def snapshot_order_request(request):
         comment=_str_or_raw(raw["comment"]),
         order_kind=_str_or_raw(raw["order_kind"]),
         order_price=_num_or_raw(raw["order_price"]),
-        is_scalp=raw["is_scalp"], is_layer=raw["is_layer"])
+        is_scalp=raw["is_scalp"], is_layer=raw["is_layer"],
+        structural_stop=_num_or_raw(raw["structural_stop"]))
     # Exact hairs judged on the RAW read (order12a): float
     # conversion above laundered a Decimal/Fraction/
     # longdouble volume a hair under the floor (or over a
@@ -3883,7 +4189,8 @@ def snapshot_order_request(request):
         magic=raw["magic"], comment=raw["comment"],
         order_kind=raw["order_kind"],
         order_price=raw["order_price"],
-        is_scalp=raw["is_scalp"], is_layer=raw["is_layer"])
+        is_scalp=raw["is_scalp"], is_layer=raw["is_layer"],
+        structural_stop=raw["structural_stop"])
     refusal = validate_order_request(raw_request)
     if refusal is not None:
         return refusal

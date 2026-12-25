@@ -169,14 +169,19 @@ def _stored_str(value) -> str | None:
 # passphrase / recovery phrase / otp / pin / credentials)
 # and JWT dress join the geo9/10 shapes; a phrase secret
 # redacts to the end of its clause, not one word of it.
-_SECRET_RE = re.compile(
-    r"(?i)(?:(?:mnemonic|seed[ _-]?phrase|"
+# Geo14fix: label legs and bare-shape legs are separate
+# sources.  The plain reading binds on either; a decoded
+# reading (caesar/rot47/base85/... of any text) binds
+# only on a label leg -- blind transforms manufacture
+# bare shapes from honest names (rot47 of sweep_reversal
+# is a padded base64 blob, a caesar shift of
+# trend_momentum_acceleration spells sk_...), while an
+# encoded credential claim still carries its label.
+_SECRET_LABEL_SRC = (
+    r"(?:mnemonic|seed[ _-]?phrase|"
     r"recovery[ _-]?phrase|wallet[ _-]?seed|"
     r"pass[ _-]?phrase|private[ _-]?key|"
     r"seed[ _-]?words)\b[^.;\n]*|"
-    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
-    r"sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
-    r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
     r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
     r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
     # Geo13: secret tails redact to the end of the clause,
@@ -204,14 +209,23 @@ _SECRET_RE = re.compile(
     r"credentials?|mnemonic|passphrase|seed|"
     r"authorization|auth|password|passwd|secret|token)"
     r"(?:\s*[:=]\s*[^.;\n]*|\s+(?:is|are)\s+[^.;\n]*|"
-    r"\s+(?=\S*\d)[^.;\n]*|\s+\S{6,}[^.;\n]*)|"
+    r"\s+(?=\S*\d)[^.;\n]*|\s+\S{6,}[^.;\n]*)")
+_SECRET_SHAPE_SRC = (
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
+    r"sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
+    r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
     r"\b\d{3}-\d{2}-\d{4}\b|"
     r"\b(?:\d[ -]?){14,18}\d\b|"
     r"\b[A-Fa-f0-9]{32,}\b|"
     r"\b(?=[A-Za-z0-9+/]*\d)(?=[A-Za-z0-9+/]*[A-Z])"
     r"(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])|"
     r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
-    r"\b[A-Za-z0-9_+/=-]{40,}\b)")
+    r"\b[A-Za-z0-9_+/=-]{40,}\b")
+_SECRET_RE = re.compile(
+    r"(?i)(?:" + _SECRET_LABEL_SRC + r"|"
+    + _SECRET_SHAPE_SRC + r")")
+_SECRET_LABEL_RE = re.compile(
+    r"(?i)(?:" + _SECRET_LABEL_SRC + r")")
 
 # Geo13 confusable fold: Armenian / Cherokee / Canadian
 # Aboriginal / IPA / Coptic / Greek / Cyrillic / accented
@@ -327,6 +341,22 @@ def _text_variants(text, _re=re, _html=html,
     the same verdict/credential in another alphabet."""
     plain = _fold_text(text)
     variants = [plain]
+    _leet14 = plain.translate(str.maketrans(
+        {"0": "o", "2": "z", "3": "e", "4": "a",
+         "5": "s", "6": "g", "7": "t", "8": "b",
+         "9": "g", "@": "a", "$": "s"}))
+    _ones14 = [i for i, c in enumerate(_leet14)
+               if c == "1"]
+    if len(_ones14) <= 4:
+        for _mask14 in range(1 << len(_ones14)):
+            _chars14 = list(_leet14)
+            for _j14, _pos14 in enumerate(_ones14):
+                _chars14[_pos14] = (
+                    "l" if _mask14 >> _j14 & 1 else "i")
+            variants.append("".join(_chars14))
+    else:
+        variants.append(_leet14.replace("1", "i"))
+        variants.append(_leet14.replace("1", "l"))
     dotted = _re.sub(r"[./|\\]+", " ", plain)
     if dotted != plain:
         variants.append(dotted)
@@ -357,6 +387,101 @@ def _text_variants(text, _re=re, _html=html,
         decoded = nxt
     if decoded != plain:
         variants.append(_fold_text(decoded))
+    # Geo14b alphabets: morse, binary, base85/ascii85,
+    # rot47, caesar, punycode, forced UTF-7, upside and
+    # regional dress decode to the plain reading.
+    if "+" in plain:
+        try:
+            variants.append(plain.encode(
+                "ascii", "strict").decode("utf-7", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not encoded
+            pass
+    for _tok14 in _re.findall(r"xn--[A-Za-z0-9_-]+", plain):
+        try:
+            variants.append(_fold_text(
+                _tok14.encode("ascii").decode("idna")))
+        except Exception:  # noqa: BLE001
+            try:
+                variants.append(_fold_text(
+                    _tok14[4:].encode("ascii").decode(
+                        "punycode")))
+            except Exception:  # noqa: BLE001,S110
+                pass
+    _morse14 = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z", "/": " ",
+    }
+    _mtoks14 = plain.strip().split()
+    if len(_mtoks14) >= 3 and all(
+            t in _morse14 for t in _mtoks14):
+        variants.append(
+            "".join(_morse14[t] for t in _mtoks14))
+    if len(_mtoks14) >= 3 and all(
+            _re.fullmatch(r"[01]{8}", t) for t in _mtoks14):
+        try:
+            variants.append(bytes(
+                int(t, 2) for t in _mtoks14).decode(
+                    "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - hostile dict subclass
+            pass
+    # Encoded tail token (census <morse missed>): decode
+    # the longest morse/binary run inside the text too.
+    for _run14 in _re.findall(
+            r"(?:[.-]+[ ]+){2,}[.-]+|(?:[01]{8}[ ]+){2,}[01]{8}",
+            plain):
+        _rtoks14 = _run14.split()
+        if all(t in _morse14 for t in _rtoks14):
+            variants.append(
+                "census " + "".join(
+                    _morse14[t] for t in _rtoks14))
+        elif all(_re.fullmatch(r"[01]{8}", t)
+                 for t in _rtoks14):
+            try:
+                variants.append("census " + bytes(
+                    int(t, 2) for t in _rtoks14).decode(
+                        "utf-8", "strict"))
+            except Exception:  # noqa: BLE001,S110 - hostile dict
+                pass
+    variants.append("".join(
+        chr(33 + (ord(c) - 33 + 47) % 94)
+        if 33 <= ord(c) <= 126 else c for c in plain))
+    for _shift14 in range(1, 26):
+        variants.append("".join(
+            chr((ord(c) - base - _shift14) % 26 + base)
+            if c.isalpha() and c.isascii() else c
+            for c in plain
+            for base in (97 if c.islower() else 65,)))
+    for _tok14 in [plain.strip()] + _re.findall(
+            r"\S{4,}", plain)[:16]:
+        for _dec14 in (_base64.b85decode,
+                       _base64.a85decode):
+            try:
+                _out14 = _dec14(_tok14.encode(
+                    "ascii", "strict")).decode(
+                        "utf-8", "strict")
+            except Exception:  # noqa: BLE001,S112 - hostile
+                continue
+            if _out14 and all(
+                    32 <= ord(c) < 127 or c in "\n\t"
+                    for c in _out14):
+                variants.append(_fold_text(_out14))
+    _up14 = str.maketrans(
+        "ɐqɔpǝɟƃɥıɾʞlɯuodbɹsʇnʌʍxʎz",
+        "abcdefghijklmnopqrstuvwxyz")
+    if any(c in text for c in "ɐɔǝɟƃɥıɾʞɯodbɹʇʌʍʎ"):
+        variants.append(text.translate(_up14)[::-1])
+        for _tok14 in text.split():
+            variants.append(_tok14.translate(_up14)[::-1])
+    if any(0x1F1E6 <= ord(c) <= 0x1F1FF for c in text):
+        variants.append("".join(
+            chr(97 + ord(c) - 0x1F1E6)
+            if 0x1F1E6 <= ord(c) <= 0x1F1FF else c
+            for c in text))
     tokens = _re.findall(r"[A-Za-z0-9+/=_-]{4,}", plain)
     joined = _re.sub(r"\s+", "", plain)
     if joined and joined not in tokens:
@@ -393,26 +518,32 @@ def _text_variants(text, _re=re, _html=html,
 
 def _scrub_text(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
-                _free=None) -> str:
+                _free=None,
+                _label_re=_SECRET_LABEL_RE) -> str:
     """Secret-shaped substrings never ride a journaled
     reason/detail/label: a forged detail or extension
     source carrying a credential shape is redacted to the
     end of its clause, the verdict itself unchanged.  An
     encoded/confusable secret redacts whole -- its tail
-    is the credential too (geo13)."""
+    is the credential too (geo13).  A decoded reading
+    binds only on a credential label, never on a bare
+    shape its gibberish happens to spell (geo14fix)."""
     variants = _text_variants(text)
     scrubbed = _re.sub("[redacted]", variants[0])
     for variant in variants[1:]:
-        if _re.search(variant):
+        if _label_re.search(variant):
             return "[redacted]"
     return scrubbed
 
 
 def _has_secret(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
-                _free=None) -> bool:
-    return any(_re.search(variant)
-               for variant in _text_variants(text))
+                _free=None,
+                _label_re=_SECRET_LABEL_RE) -> bool:
+    variants = _text_variants(text)
+    return bool(_re.search(variants[0])) or any(
+        _label_re.search(variant)
+        for variant in variants[1:])
 
 
 _DISSENT_RE = re.compile(
@@ -421,7 +552,9 @@ _DISSENT_RE = re.compile(
     r"denied|deny|blocked|failed|no[ _-]?trade|skip\w*|no)\b|"
     r"\b(?:refused|refuse|rejected|denied|no order|"
     r"no trade|do not trade|expired|cancelled|canceled|"
-    r"invalidated|stale|void|superseded|abandoned)\b|"
+    r"invalidated|stale|void|superseded|abandoned|"
+    r"missed|lapsed|aborted|whiffed|fumbled|breached|"
+    r"zone failed|failed zone|level broken|dead)\b|"
     # Geo12 plain-English phrase dissent: a geometry/cost
     # verdict in ordinary words ("target too close", "not
     # enough reward", "geometry is invalid") is a second
@@ -979,7 +1112,8 @@ def _machinery_snapshot():
         # Geo11: the adjuncts themselves — rebinding the
         # secret/dissent patterns or a floor constant
         # mid-judgment fails closed.
-        "_SECRET_RE", "_SECRET_FOLD", "_DISSENT_RE",
+        "_SECRET_RE", "_SECRET_LABEL_RE",
+        "_SECRET_FOLD", "_DISSENT_RE",
         "_nested_agrees", "_clean_geometry",
         # Geo12: every constant, vocabulary table, remaining
         # helper and the imported machinery itself — a
@@ -1289,7 +1423,9 @@ _TWIN_RAW = {
     "atr": ("atr", "volatility_atr", "average_true_range"),
     "dead": ("expired", "cancelled", "canceled",
              "invalidated", "stale", "void", "superseded",
-             "abandoned", "thesis_holds", "thesis_intact",
+             "abandoned", "missed", "lapsed", "aborted",
+             "zone_failed", "failed_zone", "dead",
+             "invalid", "thesis_holds", "thesis_intact",
              "structure_intact", "valid", "active", "alive",
              "enabled"),
     "symbol": ("symbol", "instrument", "ticker"),
@@ -1564,12 +1700,16 @@ def _twin_agrees(semantic, value, ctx, key=None,
         # and valid/thesis_holds False are a second verdict
         # killing the ladder; the key's polarity reads with
         # the value, as with refused/passed.
-        negative_key = key is not None \
-            and _canonical_key(key) in {
-                _canonical_key(w) for w in (
-                    "expired", "cancelled", "canceled",
-                    "invalidated", "stale", "void",
-                    "superseded", "abandoned")}
+        _neg14 = {_canonical_key(w) for w in (
+            "expired", "cancelled", "canceled",
+            "invalidated", "stale", "void",
+            "superseded", "abandoned", "missed",
+            "lapsed", "aborted", "zone_failed",
+            "failed_zone", "dead", "invalid")}
+        negative_key = key is not None and (
+            _canonical_key(key) in _neg14
+            or any(_canonical_key(_v14) in _neg14
+                   for _v14 in _text_variants(key)))
         if value is True:
             return not negative_key
         if value is False:

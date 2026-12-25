@@ -39,6 +39,9 @@ import math as _math
 import re as _re
 import time as _time
 import unicodedata as _unicodedata
+from collections import deque as _deque
+from fractions import Fraction as _Fraction
+from types import MappingProxyType as _MappingProxyType
 
 _HOMOGLYPHS = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
@@ -190,6 +193,32 @@ def _snapshot(obj, depth=0, budget=None, deferred=None):
         return v if abs(v) <= 10 ** 15 else None
     if isinstance(obj, float):
         return float.__float__(obj)
+    if isinstance(obj, _Fraction):
+        # Geo14c: a Fraction hair is a real measured value
+        # (ok=Fraction(0) dissent, a 3704.999 target) — its
+        # stored numerator/denominator read as the float,
+        # never a lying __float__ claim.
+        try:
+            out = (_Fraction.numerator.fget(obj)
+                   / _Fraction.denominator.fget(obj))
+        except Exception:  # noqa: BLE001
+            return None
+        return out if _math.isfinite(out) \
+            and abs(out) <= 1e15 else None
+    if isinstance(obj, _MappingProxyType):
+        # Geo14c: an honest mappingproxy floor_verdict is
+        # the record it wraps, not absent dissent.
+        try:
+            obj = dict(obj)
+        except Exception:  # noqa: BLE001
+            return None
+    if isinstance(obj, _deque):
+        try:
+            items = list(_deque.__iter__(obj))[:1000]
+        except Exception:  # noqa: BLE001
+            return None
+        return [_snapshot(v, depth + 1, budget, deferred)
+                for v in items]
     if isinstance(obj, dict):
         out = {}
         for key, value in list(dict.items(obj))[:200]:
@@ -232,6 +261,20 @@ def _snapshot(obj, depth=0, budget=None, deferred=None):
                  else tuple.__getitem__(obj, slice(1000)))
         return [_snapshot(v, depth + 1, budget, deferred)
                 for v in items]
+    # Geo14c: a plain namespace's STORED __dict__ is data
+    # (meta=SimpleNamespace(floor_verdict=refused) hid the
+    # dissent); descriptors/getters are never invoked, and
+    # library objects (frames, datetimes) stay absent.
+    stored = getattr(obj, "__dict__", None)
+    module = type(obj).__module__ or ""
+    if isinstance(stored, dict) and stored \
+            and len(stored) <= 50 \
+            and all(isinstance(k, str) for k in stored) \
+            and not module.startswith(
+                ("pandas", "numpy", "datetime", "decimal",
+                 "fractions", "collections")):
+        return _snapshot(dict(stored), depth, budget,
+                         deferred)
     return None
 
 
@@ -247,6 +290,8 @@ def _get(mapping, key):
 # never survives the call.
 _GUARDED_GLOBALS = (
     "_nested_dissent", "_phrase_dissent13", "_clean_text",
+    "_floor_dissent", "_floor_blocks", "_fv_dissent",
+    "_hard_line_failed", "_fmt_floor_num", "_fmt_price",
     "_clean_label", "_clean_instrument", "_is_secret_text",
     "_dressed_forged", "_claim_skeleton", "_canon_word",
     "_canon_variants", "_fold", "_snapshot",
@@ -410,6 +455,8 @@ def _dressed_forged(text: str) -> bool:
             (tokens[0] == "take" and (
                 len(tokens) == 1 or tokens[1] in (
                     "long", "short", "filled", "now")))
+            or tokens[0] in ("pass", "passed", "approved",
+                             "cleared")
             or (tokens[0] in ("filled", "executed") and (
                 len(tokens) == 1 or tokens[1] in (
                     "long", "short", "at", "now")))
@@ -657,9 +704,15 @@ def _is_secret_text(text: str) -> bool:
     compact = _re.sub(r"[^a-z0-9]", "", _fold(text))
     # Honest compounds (chart13b): a footprint is not an
     # otp and a token count is not a token.
-    for _honest13 in ("footprint", "tokencount", "pinbar"):
+    for _honest13 in ("footprint", "tokencount", "pinbar",
+                      "fencingtoken", "sessionname",
+                      "sessionopen", "sessionclose",
+                      "plannedtargets", "stoploss",
+                      "sweepindex", "marginlevel",
+                      "currencypair"):
         compact = compact.replace(_honest13, "")
-    if any(word in compact for word in _SECRET_WORDS):
+    if any(word in compact or word in compact[::-1]
+           for word in _SECRET_WORDS):
         return True
     # Encoded secret label (census13b): rot13/atbash
     # cnffjbeq/kzhhdliw rendered verbatim.
@@ -675,7 +728,12 @@ def _is_secret_text(text: str) -> bool:
             return True
     skeleton = _claim_skeleton(text)
     _skel_compact = _re.sub(r"[^a-z0-9]", "", skeleton)
-    for _honest13 in ("footprint", "tokencount", "pinbar"):
+    for _honest13 in ("footprint", "tokencount", "pinbar",
+                      "fencingtoken", "sessionname",
+                      "sessionopen", "sessionclose",
+                      "plannedtargets", "stoploss",
+                      "sweepindex", "marginlevel",
+                      "currencypair"):
         _skel_compact = _skel_compact.replace(_honest13, "")
     if any(word in _skel_compact for word in _SECRET_WORDS):
         return True
@@ -1126,7 +1184,36 @@ def _fmt_num(v) -> str:
 
 def _fmt_price(v) -> str:
     f = _strict_price(v)
-    return f"{f:,.2f}" if f is not None else "not recorded"
+    if f is None:
+        return "not recorded"
+    # Geo14c hair: an off-cent price never rounds onto the
+    # cent it is not (3704.999 wore 3,705.00 — exactly the
+    # 1.50R pass price).  Precision grows until the shown
+    # figure is the recorded one; cent prices are unchanged.
+    if abs(f * 100 - round(f * 100)) <= 1e-9:
+        return f"{f:,.2f}"
+    for dec in range(3, 9):
+        text = f"{f:,.{dec}f}"
+        if abs(float(text.replace(",", "")) - f) \
+                <= 1e-9 * max(1.0, abs(f)):
+            return text.rstrip("0").rstrip(".") \
+                if "." in text else text
+    return text
+
+
+def _fmt_floor_num(v, floor=None, dec0=2) -> str:
+    """A leg against its floor (geo14c): precision grows
+    until the shown side of the floor is the measured
+    side — 0.2996x never wears the 0.30x floor, 1.4999
+    never the 1.50 pass, 49.6 never 50 vs floor 50."""
+    for dec in range(dec0, 9):
+        text = f"{v:.{dec}f}"
+        shown = float(text)
+        if floor is None or (
+                (shown >= floor) == (v >= floor)
+                and not (shown == floor and v != floor)):
+            return text
+    return text
 
 
 _SECRET_LABEL = _re.compile(
@@ -1181,16 +1268,30 @@ def _shown_targets(cand, direction, entry):
         raw, label = cand.get("targets"), "target"
     if not isinstance(raw, (list, tuple)):
         return []
-    rows, seen = [], []
-    for t in list(raw)[:100]:
-        v = _strict_price(t)
-        # Epsilon distance is no rung, and jitter within a
-        # tick of a kept rung is the same level respelled
-        # (chart7b): 3750 / 3750.001 / 3749.999 is one target.
-        if v is None or (v - entry) * direction <= 0.10 \
-                or any(abs(v - kept) <= 0.05 for kept in seen):
-            continue
-        seen.append(v)
+    # Geo14c ladder honesty: rungs display nearest-first
+    # (an unordered planned list labelled its farthest leg
+    # T1 and the nearest T3); jitter within a tick of a
+    # kept rung is the same level respelled (chart7b).
+    legs = sorted(
+        (v for v in (_strict_price(t)
+                     for t in list(raw)[:100])
+         if v is not None
+         and (v - entry) * direction > 0.10),
+        key=lambda v: direction * v)
+    # Jitter cluster representative: the cent-exact leg
+    # of a cluster is the rung (3749.999/3750/3750.001 is
+    # 3,750.00 once, chart7b); a lone hair leg stays hair.
+    clusters: list[list[float]] = []
+    for v in legs:
+        if clusters and abs(v - clusters[-1][0]) <= 0.05:
+            clusters[-1].append(v)
+        else:
+            clusters.append([v])
+    rows = []
+    for cluster in clusters:
+        v = next((c for c in cluster
+                  if abs(c * 100 - round(c * 100)) <= 1e-9),
+                 cluster[0])
         rows.append((label if not rows
                      else f"{label} {len(rows) + 1}", v))
     return rows
@@ -1848,6 +1949,254 @@ def _nested_dissent(node, depth=0) -> bool:
     return False
 
 
+# Geo14c floor dissent: dressed geometry verdicts in any
+# encoding/synonym/container are the refusal they spell.
+_FLOOR_TRUE_KEYS = frozenset({
+    "floorfailed", "belowfloor", "t1belowfloor",
+    "hardlinefailed", "geometryfailed", "below15r",
+    "rbelowfloor", "floorrefused", "geometryrefused",
+    "belowthefloor", "floornotpassed"})
+_FLOOR_FALSE_KEYS = frozenset({
+    "geometrypass", "geometrypassed", "floorok",
+    "floorpass", "passedfloor", "floorpassed",
+    "t1pass", "t1passed", "hardlineok"})
+_FLOOR_VERDICT_DISSENT = frozenset({
+    "refused", "rejected", "failed", "below_floor",
+    "not_passed", "below", "not_qualified", "ineligible",
+    "blocked", "denied", "vetoed", "halted", "expired",
+    "no_setup", "declined", "unqualified"})
+_SKIP_SUBTREES = frozenset({
+    "competing_scenarios", "rejected_alternatives",
+    "evidence", "evidence_items", "supporting",
+    "contradictory", "supporting_evidence",
+    "contradictory_evidence", "capability_markers",
+    "census", "assessment_text",
+    "independent_evidence_groups"})
+
+
+def _decoded_words(value) -> set:
+    """Canon readings of one word/key past rot13/atbash/
+    reversed/spaced dress (geo14c)."""
+    if not isinstance(value, str):
+        return set()
+    canon = _canon_word(value)
+    compact = canon.replace("_", "")
+    out = {canon, compact}
+    for variant in (_codecs.encode(compact, "rot_13"),
+                    "".join(chr(219 - ord(c))
+                            if "a" <= c <= "z" else c
+                            for c in compact),
+                    compact[::-1]):
+        out.add(variant)
+    out |= _canon_variants(value)
+    return out
+
+
+def _scalar_is(value, truthy: bool) -> bool:
+    if type(value) is bool:
+        return value is truthy
+    if type(value) in (int, float):
+        return (value != 0) is truthy \
+            and _math.isfinite(value)
+    if isinstance(value, str):
+        words = _decoded_words(value)
+        if truthy:
+            return bool(words & {
+                "true", "yes", "failed", "refused",
+                "below", "belowfloor"})
+        return bool(words & {
+            "false", "no", "refused", "failed",
+            "below", "belowfloor", "notpassed"})
+    return False
+
+
+def _hard_line_failed(entry) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    for key, value in entry.items():
+        names = _decoded_words(key)
+        if names & {"ok", "passed", "pass"} \
+                and _scalar_is(value, False):
+            return True
+        if names & {"failed", "refused", "belowfloor"} \
+                and _scalar_is(value, True):
+            return True
+        if names & {"status", "verdict", "result",
+                    "outcome"} and isinstance(value, str) \
+                and _decoded_words(value) \
+                & _FLOOR_VERDICT_DISSENT:
+            return True
+    return False
+
+
+def _hard_entries(fv) -> list:
+    hard = fv.get("hard_lines") if isinstance(fv, dict) \
+        else None
+    if isinstance(hard, dict):
+        return [v for v in list(hard.values())[:20]
+                if isinstance(v, dict)]
+    if isinstance(hard, (list, tuple)):
+        return [v for v in list(hard)[:20]
+                if isinstance(v, dict)]
+    return []
+
+
+def _line_leg_dissent(line) -> bool:
+    """Legs spelled in the line below their floors, or a
+    floor-failed phrase (geo14c: a PASS line carrying
+    0.99x against a 1.00x floor is the refusal)."""
+    if not isinstance(line, str):
+        return False
+    for value, floor in _re.findall(
+            r"(\d+(?:\.\d+)?)\s*(?:x\s*ATR|R)\b[^()]{0,24}"
+            r"\(\s*floor\s*(\d+(?:\.\d+)?)",
+            line, _re.IGNORECASE):
+        if float(value) < float(floor):
+            return True
+    return _floor_phrase_dissent(line)
+
+
+def _floor_phrase_dissent(text) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    readings = [text]
+    if len(text) <= 512:
+        readings.append(_codecs.encode(text, "rot_13"))
+        readings.append("".join(
+            chr(219 - ord(c)) if "a" <= c <= "z" else c
+            for c in text.casefold()))
+        readings.append(text[::-1])
+    for reading in readings:
+        toks = _re.findall(
+            r"[a-z0-9]+", _claim_skeleton(reading))
+        compact = "".join(toks)
+        if any(key + "true" in compact
+               for key in _FLOOR_TRUE_KEYS) or any(
+                key + "false" in compact
+                for key in _FLOOR_FALSE_KEYS):
+            return True
+        if any(phrase in compact and
+               "not" + phrase not in compact
+               for phrase in ("below15r", "belowthe15r",
+                              "belowthefloor",
+                              "geometryfloorfailed",
+                              "floorfailed")):
+            return True
+        for i, tok in enumerate(toks):
+            before = toks[max(0, i - 2):i]
+            negated = bool(set(before)
+                           & {"not", "no", "never"})
+            nxt = toks[i + 1] if i + 1 < len(toks) else ""
+            nxt2 = toks[i + 2] if i + 2 < len(toks) else ""
+            if negated:
+                continue
+            if tok in ("floor", "geometry", "t1") and (
+                    nxt in ("failed", "refused")
+                    or (nxt == "not" and nxt2 == "passed")):
+                return True
+            if tok == "hard" and nxt == "line" \
+                    and nxt2 in ("failed", "refused"):
+                return True
+            if tok == "below" and (
+                    nxt in ("15r", "floor")
+                    or (nxt == "the" and nxt2 in
+                        ("15r", "floor", "geometry"))):
+                # "below floor" beside a geometry claim;
+                # a bare structural "below floor level"
+                # of a zone is not the geometry floor.
+                if nxt == "floor" and nxt2 == "level":
+                    continue
+                return True
+    return False
+
+
+def _fv_dissent(fv) -> bool:
+    if not isinstance(fv, dict) or not fv:
+        return False
+    verdict = fv.get("verdict")
+    if isinstance(verdict, str) and _decoded_words(verdict) \
+            & _FLOOR_VERDICT_DISSENT:
+        return True
+    if any(_hard_line_failed(e) for e in _hard_entries(fv)):
+        return True
+    geo = fv.get("geometry") if isinstance(
+        fv.get("geometry"), dict) else fv
+    floors = geo.get("floors") if isinstance(
+        geo.get("floors"), dict) else {}
+    for key in ("invalidation_atr", "target_atr",
+                "range_atr"):
+        value = _strict_num(geo.get(key))
+        floor = _strict_num(floors.get(key))
+        if value is not None and floor is not None \
+                and value < floor:
+            return True
+    asym = fv.get("asymmetry_floor") if isinstance(
+        fv.get("asymmetry_floor"), dict) else {}
+    total = _strict_num(asym.get("total"))
+    afloor = _strict_num(asym.get("floor"))
+    if total is not None and afloor is not None \
+            and total < afloor:
+        return True
+    if isinstance(asym.get("verdict"), str) and \
+            _decoded_words(asym["verdict"]) \
+            & _FLOOR_VERDICT_DISSENT:
+        return True
+    return _line_leg_dissent(fv.get("line")) \
+        or _line_leg_dissent(fv.get("detail"))
+
+
+def _floor_blocks(node, depth=0, out=None) -> list:
+    """Every floor_verdict block on the record, any depth
+    or container (geo14c two-truths: a passing shadow
+    never hides the refused block beside it)."""
+    if out is None:
+        out = []
+    if depth > 6 or len(out) >= 20:
+        return out
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if _canon_word(key) in _SKIP_SUBTREES:
+                continue
+            if "floorverdict" in _decoded_words(key):
+                blocks = value if isinstance(
+                    value, (list, tuple)) else [value]
+                out.extend(b for b in blocks
+                           if isinstance(b, dict) and b)
+            _floor_blocks(value, depth + 1, out)
+    elif isinstance(node, (list, tuple)):
+        for value in list(node)[:100]:
+            _floor_blocks(value, depth + 1, out)
+    return out
+
+
+def _floor_dissent(node, depth=0) -> bool:
+    if depth > 6:
+        return False
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if _canon_word(key) in _SKIP_SUBTREES:
+                continue
+            names = _decoded_words(key)
+            if names & _FLOOR_TRUE_KEYS \
+                    and _scalar_is(value, True):
+                return True
+            if names & _FLOOR_FALSE_KEYS \
+                    and _scalar_is(value, False):
+                return True
+            if isinstance(value, str) \
+                    and _floor_phrase_dissent(value):
+                return True
+            if _floor_dissent(value, depth + 1):
+                return True
+    elif isinstance(node, (list, tuple)):
+        return any(
+            (isinstance(v, str)
+             and _floor_phrase_dissent(v))
+            or _floor_dissent(v, depth + 1)
+            for v in list(node)[:100])
+    return False
+
+
 def _render_assessment_impl(record: dict, *,
                             symbol: str | None = None) -> str:
     """Render one evaluation record's market assessment as
@@ -2032,20 +2381,15 @@ def _render_assessment_impl(record: dict, *,
             _geometry_note = (
                 "analytical verdict contradicts the signal "
                 "— not a takeable plan")
-    if verdict == "signal":
-        _fv0 = next((b.get("floor_verdict") for b in
-                     (rec, dec, cand, assessment)
-                     if isinstance(b.get("floor_verdict"), dict)
-                     and b.get("floor_verdict")), None)
-        _hard0 = _fv0.get("hard_lines") if isinstance(
-            _fv0, dict) else None
-        if isinstance(_hard0, (list, tuple)) and any(
-                isinstance(_hl, dict)
-                and _hl.get("ok") is False
-                for _hl in _hard0[:20]):
-            verdict = "watch"
-            _geometry_note = (
-                "floor hard line failed — not a takeable plan")
+    if verdict == "signal" and (
+            any(_fv_dissent(b) for b in _floor_blocks(rec))
+            or _floor_dissent(rec)):
+        # Geo14c: dressed floor dissent (encoded/synonym/
+        # container/phrase, legs below their floors under
+        # a passing claim) is the refusal it spells.
+        verdict = "watch"
+        _geometry_note = (
+            "floor hard line failed — not a takeable plan")
     if verdict == "signal" and _nested_dissent(rec):
         verdict = "watch"
         _geometry_note = (
@@ -2106,12 +2450,21 @@ def _render_assessment_impl(record: dict, *,
     # candidate or assessment), the card shows the verdict and
     # the legs against their floors — the record explains
     # itself, no prose note needed beside it.
-    _fv = next((b.get("floor_verdict") for b in
-                (rec, dec, cand, assessment)
-                if isinstance(b.get("floor_verdict"), dict)
-                and b.get("floor_verdict")), None)
+    _blocks = _floor_blocks(rec)
+    # Geo14c two-truths: the dissenting block is the one
+    # shown; a passing shadow never displays over it.
+    _fv = next((b for b in _blocks if _fv_dissent(b)),
+               _blocks[0] if _blocks else None)
     if isinstance(_fv, dict) and _fv:
         floor_line = _clean_text(_fv.get("line"), "", 256)
+        if _fv_dissent(_fv) and (
+                not floor_line
+                or ("pass" in floor_line.casefold()
+                    and "refus" not in floor_line.casefold()
+                    and "fail" not in floor_line.casefold())):
+            floor_line = (
+                "Refused — floor verdict contradicted by "
+                "its numbers/hard lines")
         if floor_line:
             lines.append(f"Floor verdict: {floor_line}")
         _geo = _fv.get("geometry") if isinstance(
@@ -2127,7 +2480,7 @@ def _render_assessment_impl(record: dict, *,
                 _floor = _strict_num(_floors.get(_key))
                 _pairs.append((
                     _label,
-                    f"{_val:.2f}x ATR"
+                    f"{_fmt_floor_num(_val, _floor)}x ATR"
                     + (f" (floor {_floor:.2f}x)"
                        if _floor is not None
                        and abs(_floor) <= 1e6 else "")))
@@ -2138,14 +2491,18 @@ def _render_assessment_impl(record: dict, *,
             _floor_v = _strict_num(_asym.get("floor")) or 0.0
             _pairs.append((
                 "asymmetry score",
-                (f"{_total:.0f} vs floor {_floor_v:.0f} "
+                (f"{_fmt_floor_num(_total, _floor_v, 0)} "
+                 f"vs floor {_floor_v:.0f} "
                  f"({_clean_text(_asym.get('path'), '?', 64)}) — "
                  + _clean_text(_asym.get("verdict"), "", 64))))
-        _hard = _fv.get("hard_lines")
-        for _hl in list(_hard)[:20] if isinstance(
-                _hard, (list, tuple)) else []:
-            if isinstance(_hl, dict) \
-                    and _hl.get("ok") is False:
+        _seen_hard = set()
+        for _hl in [e for b in _blocks
+                    for e in _hard_entries(b)]:
+            _hkey = _clean_text(_hl.get("check"), "?", 64)
+            if _hkey in _seen_hard:
+                continue
+            _seen_hard.add(_hkey)
+            if _hard_line_failed(_hl):
                 _pairs.append((
                     "hard line " + _clean_text(
                         _hl.get("check"), "?", 64),
