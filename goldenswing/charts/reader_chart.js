@@ -57,6 +57,42 @@ function _modelTime(v) {
 }
 function _modelText(v, cap) {
   if (typeof v !== "string") return "";
+  // Confusable/encoded dress folds first (13c): percent
+  // and entity decoding, NFKC (fullwidth/mathematical/
+  // enclosed), homoglyphs and combining marks, so the
+  // claim/secret regexes below see the plain words.
+  for (let _i = 0; _i < 3; _i++) {
+    const _d = v
+      .replace(/%([0-9a-fA-F]{2})/g,
+        (_m, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/&#x([0-9a-fA-F]+);/g,
+        (_m, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/&#(\d+);/g,
+        (_m, d) => String.fromCharCode(Number(d)))
+      .replace(/&(amp|lt|gt|quot|apos);/g,
+        (_m, e) => ({ amp: "&", lt: "<", gt: ">",
+                      quot: '"', apos: "'" })[e]);
+    if (_d === v) break;
+    v = _d;
+  }
+  const _hg = {"\u0430":"a","\u0435":"e","\u043e":"o",
+    "\u0440":"p","\u0441":"c","\u0445":"x","\u0443":"y",
+    "\u0456":"i","\u0458":"j","\u0455":"s","\u04bb":"h",
+    "\u043a":"k","\u043c":"m","\u043d":"h","\u0442":"t",
+    "\u0432":"b","\u03b1":"a","\u03b5":"e","\u03bf":"o",
+    "\u03c1":"p","\u03c4":"t","\u03bd":"v","\u03ba":"k",
+    "\u03c7":"x"};
+  v = v.normalize("NFKC").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456\u0458\u0455\u04bb\u043a\u043c\u043d\u0442\u0432\u03b1\u03b5\u03bf\u03c1\u03c4\u03bd\u03ba\u03c7]/g,
+      (c) => _hg[c] || c)
+    .replace(/\bp[ ._-]*a[ ._-]*s[ ._-]*s[ ._-]*w[ ._-]*o[ ._-]*r[ ._-]*d\b\s*[:=]?\s*\S+/gi,
+      "password [redacted]")
+    .replace(/\b(?:p4ssw0rd|s3cr3t|t0k3n)\b\s*[:=]?\s*\S+/gi,
+      "[redacted]")
+    .replace(/\b(?:t[ ._-]*a[ ._-]*k[ ._-]*e|l[ ._-]*i[ ._-]*v[ ._-]*e(?:[ _-]+signals?)?|g[ ._-]*o[ ._-]*l[ ._-]*d[ ._-]*e[ ._-]*n|t4k3)\b/gi,
+      "")
+    .replace(/\b(?:broker rejected(?: it)?|setup is dead|do not take(?: this)?|feed disconnected|bar still forming|stop hit|order (?:was )?not filled|target (?:already )?reached|all clear|data healthy|fresh data|healthy|fresh|winner|winning)\b/gi,
+      "");
   // Labels are free text (chart9c): a secret assignment,
   // provider token or TAKE/LIVE/GOLDEN claim in a level
   // label drew on the chart verbatim.
@@ -96,6 +132,53 @@ function _modelText(v, cap) {
       (m, n) => (Number(n) >= 0 && Number(n) <= 100 ? m : "score"))
     .replace(/\b(take|takes|live|golden|goldens|executed|guaranteed|guarantee|guarantees)\b/gi, "")
     .replace(/\s+/g, " ").trim().slice(0, cap);
+}
+function _modelDissent(v) {
+  if (typeof v !== "string") return false;
+  let raw = v;
+  for (let _i = 0; _i < 3; _i++) {
+    const _d = raw.replace(/%([0-9a-fA-F]{2})/g,
+      (_m, h) => String.fromCharCode(parseInt(h, 16)));
+    if (_d === raw) break;
+    raw = _d;
+  }
+  const _hg = {"\u0430":"a","\u0435":"e","\u043e":"o",
+    "\u0440":"p","\u0441":"c","\u0445":"x","\u0443":"y",
+    "\u0456":"i","\u0455":"s","\u04bb":"h","\u043a":"k",
+    "\u043c":"m","\u043d":"h","\u0442":"t","\u0432":"b"};
+  const judged = " " + raw.normalize("NFKC").toLowerCase()
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456\u0455\u04bb\u043a\u043c\u043d\u0442\u0432]/g,
+      (c) => _hg[c] || c)
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\b(?:stop not hit|setup is not dead|feed not disconnected|bar not forming|not stale)\b/g, " ")
+    + " ";
+  return /\b(?:broker rejected|setup is dead|do not take|feed disconnected|bar still forming|stop hit|order (?:was )?not filled|target (?:already )?reached|data is stale|stale (?:data|bars))\b/
+    .test(judged);
+}
+function _modelStale(bars, tf) {
+  if (!bars.length) return false;
+  const mins = { D1: 1440, H4: 240, H2: 120, H1: 60, M30: 30,
+    M15: 15, M5: 5, M3: 3, M1: 1 }[tf] || 60;
+  const allowance = mins >= 60
+    ? Math.max(3 * mins * 60, 4 * 86400)
+    : Math.max(12 * mins * 60, 2 * 3600);
+  return bars[bars.length - 1].time
+    < Date.now() / 1000 - allowance;
+}
+function _modelArray(v, cap, tail) {
+  // Snapshot once by index (13c): a flipping getter or a
+  // lying slice/length must not check one array and draw
+  // another.
+  if (!Array.isArray(v)) return [];
+  const len = Math.min(
+    Number.isInteger(v.length) && v.length > 0 ? v.length : 0,
+    100000);
+  const start = tail ? Math.max(0, len - cap) : 0;
+  const end = tail ? len : Math.min(len, cap);
+  const out = [];
+  for (let i = start; i < end; i++) out.push(v[i]);
+  return out;
 }
 function _modelScaleOk(symbol, median) {
   const up = String(symbol || "").toUpperCase()
@@ -142,11 +225,14 @@ function sanitizeReaderModel(model) {
   // was checked as gold/H1 and drawn as EURUSD/M1.
   const _symbol = _modelText(model.symbol, 32);
   const _tf = _modelText(model.tf, 16);
-  const _title = _modelText(model.title, 200);
-  const _note = _modelText(model.note, 500);
+  const _rawTitle = model.title, _rawNote = model.note;
+  const _title = _modelText(_rawTitle, 200);
+  const _note = _modelText(_rawNote, 500);
+  let _dissent = _modelDissent(_rawTitle)
+    || _modelDissent(_rawNote);
   const barByTime = new Map();
   const poisoned = new Set();
-  const rawBars = Array.isArray(model.bars) ? model.bars.slice(-20000) : [];
+  const rawBars = _modelArray(model.bars, 20000, true);
   for (const b of rawBars) {
     if (!b || typeof b !== "object") continue;
     // Snapshot once: flipping getters must not check one
@@ -164,7 +250,8 @@ function sanitizeReaderModel(model) {
       rawVol <= 1e15 ? rawVol : 0;
     const prev = barByTime.get(time);
     if (prev && (prev.open !== open || prev.high !== high ||
-        prev.low !== low || prev.close !== close)) {
+        prev.low !== low || prev.close !== close ||
+        prev.volume !== volume)) {
       // Conflicting duplicates: neither read is the bar.
       barByTime.delete(time);
       poisoned.add(time);
@@ -192,7 +279,7 @@ function sanitizeReaderModel(model) {
     (t >= bars[0].time && t <= bars[bars.length - 1].time);
   const fibByFrac = new Map();
   const fibConflict = new Set();
-  const rawFib = Array.isArray(model.fib) ? model.fib.slice(0, 256) : [];
+  const rawFib = _modelArray(model.fib, 256);
   for (const f of rawFib) {
     if (!f || typeof f !== "object") continue;
     const _frac = f.frac, _fprice = f.price;
@@ -224,15 +311,17 @@ function sanitizeReaderModel(model) {
     if (fib.length >= MAX_MODEL_FIB) break;
   }
   const levels = [];
+  const seenRolePrice = new Map();
   const seenLabels = new Map();
+  const roleConflict = new Set();
   const levelConflict = new Set();
-  const rawLevels = Array.isArray(model.levels)
-    ? model.levels.slice(0, 256) : [];
+  const rawLevels = _modelArray(model.levels, 256);
   for (const lv of rawLevels) {
     if (!lv || typeof lv !== "object") continue;
     const _price = lv.price, _label = lv.label,
       _color = lv.color;
     if (!_modelPrice(_price) || !_inScale(_price)) continue;
+    if (_modelDissent(_label)) _dissent = true;
     const label = _modelText(_label, 80);
     const folded = label.normalize("NFKC").toLowerCase();
     if (folded && levelConflict.has(folded)) continue;
@@ -243,6 +332,13 @@ function sanitizeReaderModel(model) {
     }
     if (folded && seenLabels.has(folded)) continue;
     seenLabels.set(folded, _price);
+    if (["entry", "stop", "target"].includes(folded)) {
+      if (seenRolePrice.has(_price)
+          && seenRolePrice.get(_price) !== folded) {
+        roleConflict.add(_price);
+      }
+      seenRolePrice.set(_price, folded);
+    }
     levels.push({
       price: _price, label,
       color: _modelColor(_color, "#787b86"),
@@ -250,29 +346,42 @@ function sanitizeReaderModel(model) {
     if (levels.length >= MAX_MODEL_LEVELS) break;
   }
   const trendlines = [];
-  const rawTrend = Array.isArray(model.trendlines)
-    ? model.trendlines.slice(0, 128) : [];
+  const trendSeen = new Map();
+  const trendConflict = new Set();
+  const rawTrend = _modelArray(model.trendlines, 128);
   for (const tl of rawTrend) {
     if (!tl || typeof tl !== "object") continue;
     const _p1 = tl.p1, _p2 = tl.p2;
-    if (!_p1 || !_p2) continue;
-    const _t1 = _p1.time, _pr1 = _p1.price,
-      _t2 = _p2.time, _pr2 = _p2.price;
-    if (!_modelTime(_t1) || !_modelTime(_t2) ||
-        !_modelPrice(_pr1) || !_modelPrice(_pr2) ||
-        !_inScale(_pr1) || !_inScale(_pr2) || _t2 <= _t1) {
+    if (!_p1 || !_p2 || typeof _p1 !== "object"
+        || typeof _p2 !== "object") continue;
+    const t1 = _p1.time, pr1 = _p1.price;
+    const t2 = _p2.time, pr2 = _p2.price;
+    const _tlColor = tl.color, _tlLabel = tl.label;
+    if (_modelDissent(_tlLabel)) _dissent = true;
+    if (!_modelTime(t1) || !_modelTime(t2) ||
+        !_modelPrice(pr1) || !_modelPrice(pr2) ||
+        !_inScale(pr1) || !_inScale(pr2) || t2 <= t1) {
       continue;
     }
-    trendlines.push({
-      p1: { time: _t1, price: _pr1 },
-      p2: { time: _t2, price: _pr2 },
-      color: _modelColor(tl.color, "#787b86"),
-      label: _modelText(tl.label, 80),
-    });
+    const _key = t1 + "|" + pr1 + "|" + t2 + "|" + pr2;
+    const _label = _modelText(_tlLabel, 80);
+    const _color = _modelColor(_tlColor, "#787b86");
+    if (trendSeen.has(_key)) {
+      const _prev = trendSeen.get(_key);
+      if (_prev.label !== _label || _prev.color !== _color) {
+        trendConflict.add(_key);
+      }
+      continue;
+    }
+    const _line = { p1: { time: t1, price: pr1 },
+      p2: { time: t2, price: pr2 }, color: _color,
+      label: _label, _key };
+    trendSeen.set(_key, _line);
+    trendlines.push(_line);
     if (trendlines.length >= MAX_MODEL_TRENDLINES) break;
   }
   const rsiByTime = new Map();
-  const rawRsi = Array.isArray(model.rsi) ? model.rsi.slice(-20000) : [];
+  const rawRsi = _modelArray(model.rsi, 20000, true);
   for (const p of rawRsi) {
     if (!p || typeof p !== "object") continue;
     const _rt = p.time, _rv = p.value;
@@ -293,30 +402,57 @@ function sanitizeReaderModel(model) {
   const rsi = Array.from(rsiByTime.values())
     .sort((a, b) => a.time - b.time).slice(-MAX_MODEL_RSI);
   const markers = [];
-  const rawMarkers = Array.isArray(model.markers)
-    ? model.markers.slice(0, 1024) : [];
+  const markerSeen = new Map();
+  const markerConflict = new Set();
+  const rawMarkers = _modelArray(model.markers, 1024);
   for (const m of rawMarkers) {
     if (!m || typeof m !== "object") continue;
-    const _mt = m.time, _mpos = m.position, _mshape = m.shape;
+    const _mt = m.time, _mp = m.position, _ms = m.shape;
+    const _mc = m.color, _mx = m.text;
+    if (_modelDissent(_mx)) _dissent = true;
     if (!_modelTime(_mt) || !_inBars(_mt)) continue;
-    if (["aboveBar", "belowBar", "inBar"].indexOf(_mpos) < 0 ||
-        ["arrowUp", "arrowDown", "circle", "square"].indexOf(_mshape) < 0) {
+    if (["aboveBar", "belowBar", "inBar"].indexOf(_mp) < 0 ||
+        ["arrowUp", "arrowDown", "circle", "square"]
+          .indexOf(_ms) < 0) {
       continue;
     }
-    markers.push({
-      time: _mt, position: _mpos,
-      color: _modelColor(m.color, "#787b86"), shape: _mshape,
-      text: _modelText(m.text, 80),
-    });
+    const _key = _mt + "|" + _mp + "|" + _ms;
+    const _text = _modelText(_mx, 80);
+    const _color = _modelColor(_mc, "#787b86");
+    if (markerSeen.has(_key)) {
+      const _prev = markerSeen.get(_key);
+      if (_prev.text !== _text || _prev.color !== _color) {
+        markerConflict.add(_key);
+      }
+      continue;
+    }
+    const _marker = { time: _mt, position: _mp,
+      color: _color, shape: _ms, text: _text, _key };
+    markerSeen.set(_key, _marker);
+    markers.push(_marker);
     if (markers.length >= MAX_MODEL_MARKERS) break;
   }
   markers.sort((a, b) => a.time - b.time);
+  // Dissent or stale bars beside entry levels is a lying
+  // all-clear (13c): bars stay, overlays go.
+  const _withdrawn = _dissent || _modelStale(bars, _tf);
   return {
     symbol: _symbol, tf: _tf, title: _title, note: _note,
-    bars, fib, trendlines,
-    levels: levels.filter((lv) => !levelConflict.has(
-      lv.label.normalize("NFKC").toLowerCase())),
-    rsi, markers,
+    bars,
+    fib: _withdrawn ? [] : fib,
+    trendlines: _withdrawn ? [] : trendlines
+      .filter((tl) => !trendConflict.has(tl._key))
+      .map((tl) => ({ p1: tl.p1, p2: tl.p2,
+                      color: tl.color, label: tl.label })),
+    levels: _withdrawn ? [] : levels.filter((lv) => !levelConflict.has(
+      lv.label.normalize("NFKC").toLowerCase())
+      && !roleConflict.has(lv.price)),
+    rsi: _withdrawn ? [] : rsi,
+    markers: _withdrawn ? [] : markers
+      .filter((m) => !markerConflict.has(m._key))
+      .map((m) => ({ time: m.time, position: m.position,
+                     color: m.color, shape: m.shape,
+                     text: m.text })),
   };
 }
 // Fib colours, Paul's chart: the 0.5 flip + OTE band in gold, the

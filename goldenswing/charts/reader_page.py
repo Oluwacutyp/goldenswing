@@ -1660,8 +1660,8 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 "bcdca2a528db7c9b386918c99c544bde3eda3f0204"
                 "ec2d23a64411d4cb4686c9") or _hashlib.sha256(
                 _reader_bytes).hexdigest() != (
-                "4894ad00722737bc968bd98284f418df785d11c13b2113e4"
-                "bd92cc0441c73b11"):
+                "15e39ff385dd327535abc021c7757b398abb39f7df0b8ced"
+                "da1e75e29a51e534"):
             return None
         lwc_js = _lwc_bytes.decode("utf-8")
         reader_js = _reader_bytes.decode("utf-8")

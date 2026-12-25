@@ -95,6 +95,9 @@ _HOMOGLYPHS = str.maketrans({
     "\u2ca6": "t", "\u2ca7": "t", "\u2ca8": "y",
     "\u2ca9": "y", "\u2cac": "x", "\u2cad": "x",
     "\u2cb0": "w", "\u2cb1": "w",
+    "\u0562": "b", "\u0563": "g", "\u0564": "d",
+    "\u0566": "z", "\u056c": "l", "\u056e": "c",
+    "\u0573": "j", "\u057b": "j", "\u0584": "q",
     "\u00f8": "o", "\u00e6": "ae", "\u0153": "oe",
     "\u00f0": "d", "\u00fe": "p", "\u0142": "l",
     "\u0111": "d", "\u0127": "h", "\u0167": "t",
@@ -144,13 +147,37 @@ def _canon_variants(value) -> set:
     return out
 
 
-def _snapshot(obj, depth=0, budget=None):
+def _snapshot(obj, depth=0, budget=None, deferred=None):
     """Bounded plain copy from stored data only (chart7b):
     a lying dict/list/str subclass answers with its stored
     value once, never a forged get()/items() per section;
     floods and junk types are absent, never rendered."""
     if budget is None:
         budget = [5000]
+    if deferred is None:
+        deferred = []
+        plain = _snapshot(obj, depth, budget, deferred)
+        while deferred:
+            placeholder, source, item_depth = deferred.pop(0)
+            items = []
+            try:
+                for _v in source:
+                    items.append(_v)
+                    if len(items) >= 1000:
+                        break
+            except Exception:  # noqa: BLE001
+                items = []
+            if isinstance(source, (set, frozenset)):
+                def _safe_key(_v):
+                    try:
+                        return repr(_v)
+                    except Exception:  # noqa: BLE001
+                        return type(_v).__name__
+                items.sort(key=_safe_key)
+            placeholder.extend(
+                _snapshot(v, item_depth, budget, deferred)
+                for v in items)
+        return plain
     if depth > 8 or budget[0] <= 0:
         return None
     budget[0] -= 1
@@ -179,7 +206,8 @@ def _snapshot(obj, depth=0, budget=None):
                 # never first-wins clean (tg11c).
                 out[name] = None
             else:
-                out[name] = _snapshot(value, depth + 1, budget)
+                out[name] = _snapshot(
+                    value, depth + 1, budget, deferred)
         return out
     if isinstance(obj, (set, frozenset)) or (
             hasattr(obj, "__next__")
@@ -187,19 +215,13 @@ def _snapshot(obj, depth=0, budget=None):
         # Generator/set dissent (chart11b): contradictory
         # evidence in a generator or set snapshot to None
         # and rendered "none recorded" beside a SIGNAL.
-        # Materialize bounded, like a list.
-        items = []
-        try:
-            for _v in obj:
-                items.append(_v)
-                if len(items) >= 1000:
-                    break
-        except Exception:  # noqa: BLE001
-            return None
-        if isinstance(obj, (set, frozenset)):
-            items.sort(key=repr)
-        return [_snapshot(v, depth + 1, budget)
-                for v in items]
+        # Materialize bounded, like a list — but deferred
+        # (chart13b): the plain structure freezes first, so
+        # a generator mutating a sibling verdict while it
+        # runs cannot forge the snapshot it feeds.
+        placeholder: list = []
+        deferred.append((placeholder, obj, depth + 1))
+        return placeholder
     if isinstance(obj, (list, tuple)):
         # 1000, not 200 (census10b): a dissenting evidence
         # item past position 200 was truncated out of the
@@ -208,13 +230,64 @@ def _snapshot(obj, depth=0, budget=None):
         items = (list.__getitem__(obj, slice(1000))
                  if isinstance(obj, list)
                  else tuple.__getitem__(obj, slice(1000)))
-        return [_snapshot(v, depth + 1, budget) for v in items]
+        return [_snapshot(v, depth + 1, budget, deferred)
+                for v in items]
     return None
 
 
 def _get(mapping, key):
     return dict.get(mapping, key) \
         if isinstance(mapping, dict) else None
+
+
+# Callback TOCTOU (chart13b): a generator/callback that
+# patches the dissent/secret vocabulary (here or in the
+# funnel helpers this module borrows) mid-render cannot
+# clear the dissent beside the signal, and the patch
+# never survives the call.
+_GUARDED_GLOBALS = (
+    "_nested_dissent", "_phrase_dissent13", "_clean_text",
+    "_clean_label", "_clean_instrument", "_is_secret_text",
+    "_dressed_forged", "_claim_skeleton", "_canon_word",
+    "_canon_variants", "_fold", "_snapshot",
+    "_DISSENT_WORDS", "_DISSENT_PHRASES", "_SECRET_WORDS",
+    "_SECRET_SHAPE", "_DRESSED_FORGED", "_HOMOGLYPHS",
+    "_INVISIBLE", "_VERDICT_EMOJI", "_NON_LIVE_SOURCES",
+    "_MARKER_LABELS")
+_FUNNEL_GUARDED = (
+    "_phrase_dissent", "_dissent_key", "_dissent_scalar",
+    "_is_dissent_label", "_fold_key", "_strip_affixes",
+    "_roster_claim", "_decoded_note_fields", "_fold_label")
+
+
+def _saved_globals() -> dict:
+    saved = {name: globals()[name]
+             for name in _GUARDED_GLOBALS
+             if name in globals()}
+    try:
+        from . import funnel as _funnel
+        saved["__funnel__"] = {
+            name: getattr(_funnel, name)
+            for name in _FUNNEL_GUARDED
+            if hasattr(_funnel, name)}
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return saved
+
+
+def _restore_globals(saved: dict) -> None:
+    funnel_saved = saved.pop("__funnel__", {})
+    for name, value in saved.items():
+        if globals().get(name) is not value:
+            globals()[name] = value
+    if funnel_saved:
+        try:
+            from . import funnel as _funnel
+            for name, value in funnel_saved.items():
+                if getattr(_funnel, name, None) is not value:
+                    setattr(_funnel, name, value)
+        except Exception:  # noqa: BLE001, S110
+            pass
 
 
 _SECRET_WORDS = ("password", "passwd", "apikey", "secret",
@@ -225,7 +298,11 @@ _SECRET_WORDS = ("password", "passwd", "apikey", "secret",
                  # Plain-phrase secrets (census12b).
                  "recoveryphrase", "iban", "cvv",
                  "recoverycode", "backupcode",
-                 "onetimecode", "cardnumber")
+                 "onetimecode", "cardnumber",
+                 "sortcode", "routingnumber",
+                 "accountnumber", "securityanswer",
+                 "securityquestion", "maidenname",
+                 "sshkey")
 _SECRET_SHAPE = _re.compile(
     r"(://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|[A-Za-z]:\\\\|\\\\[\w.-]+\\"
@@ -367,7 +444,11 @@ def _dressed_forged(text: str) -> bool:
         ("seed", "phrase"), ("seed", "words"),
         ("verification", "code"), ("auth", "code"),
         ("login", "code"), ("time", "passcode"),
-        ("secret", "phrase")}
+        ("secret", "phrase"),
+        ("fresh", "win"), ("fresh", "data"),
+        ("fresh", "live"), ("all", "clear"),
+        ("guaranteed", "win"), ("guaranteed", "profit"),
+        ("profit", "locked"), ("win", "guaranteed")}
     _toks11 = [t for t in tokens if t.isalpha()]
     if any((_toks11[i], _toks11[i + 1]) in _phrases11
            for i in range(len(_toks11) - 1)):
@@ -385,7 +466,9 @@ def _dressed_forged(text: str) -> bool:
     _compound11 = {"executenow", "opentrade", "openposition",
                    "strongbuy", "strongsell", "tphit",
                    "inposition", "orderworking",
-                   "entryconfirmed", "takeit"}
+                   "entryconfirmed", "takeit", "winner",
+                   "allclear", "freshdata", "guaranteedwin",
+                   "profitlocked"}
     if "".join(_toks11) in _compound11:
         return True
     _rev11 = [t[::-1] for t in _toks11]
@@ -412,6 +495,45 @@ def _dressed_forged(text: str) -> bool:
                     and i + 1 < len(_toks11)
                     and len(_toks11[i + 1]) >= 5):
             return True
+    _morse13 = {".-": "a", "-...": "b", "-.-.": "c",
+                "-..": "d", ".": "e", "..-.": "f",
+                "--.": "g", "....": "h", "..": "i",
+                ".---": "j", "-.-": "k", ".-..": "l",
+                "--": "m", "-.": "n", "---": "o",
+                ".--.": "p", "--.-": "q", ".-.": "r",
+                "...": "s", "-": "t", "..-": "u",
+                "...-": "v", ".--": "w", "-..-": "x",
+                "-.--": "y", "--..": "z"}
+    _raw_toks13 = text.split()
+    if _raw_toks13 and all(
+            t in _morse13 for t in _raw_toks13[:20]):
+        _word13 = "".join(
+            _morse13[t] for t in _raw_toks13
+            if t in _morse13)
+        if _word13 in _DRESSED_FORGED or _word13 in {
+                "refused", "halted", "winner"}:
+            return True
+    if _raw_toks13 and len(_raw_toks13) >= 3 and all(
+            _re.fullmatch(r"[0-9a-fA-F]{2}", t)
+            for t in _raw_toks13[:20]):
+        try:
+            _word13 = bytes.fromhex(
+                "".join(_raw_toks13)).decode(
+                "ascii", "ignore").casefold()
+        except ValueError:
+            _word13 = ""
+        if _word13 in _DRESSED_FORGED or _word13 in {
+                "refused", "halted", "winner"}:
+            return True
+    for _tok13 in _toks11:
+        for _variant13 in (
+                _codecs.encode(_tok13, "rot_13"),
+                "".join(chr(219 - ord(c))
+                        if "a" <= c <= "z" else c
+                        for c in _tok13)):
+            if _variant13 in _DRESSED_FORGED or \
+                    _variant13 in {"winner"}:
+                return True
     for run in _re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
         try:
             decoded = bytes(
@@ -425,7 +547,12 @@ def _dressed_forged(text: str) -> bool:
     singles = []
     for tok in text.split():
         clean = tok.strip(",;()[]{}<>\"'")
-        compact = _re.sub(r"[^a-z0-9]", "", clean.casefold())
+        if _re.fullmatch(
+                r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){2,}",
+                clean):
+            clean = clean.replace(":", "")
+        compact = _re.sub(
+            r"[^a-z0-9@$]", "", clean.casefold())
         if len(compact) == 1 and compact.isalpha():
             singles.append(compact)
             continue
@@ -441,6 +568,13 @@ def _dressed_forged(text: str) -> bool:
                 if folded in _DRESSED_FORGED:
                     return True
         decoded = []
+        if len(clean) >= 8 and _re.fullmatch(
+                r"[A-Z2-7]+={0,6}", clean):
+            try:
+                decoded.append(_base64.b32decode(
+                    clean + "=" * (-len(clean) % 8)))
+            except Exception:  # noqa: BLE001, S110
+                pass
         if len(clean) >= 8 and len(clean) % 2 == 0 \
                 and _re.fullmatch(r"[0-9a-fA-F]+", clean):
             try:
@@ -448,8 +582,7 @@ def _dressed_forged(text: str) -> bool:
             except ValueError:
                 pass
         if len(clean) >= 6 and _re.fullmatch(
-                r"[A-Za-z0-9+/]+={0,2}", clean) and (
-                clean.endswith("=") or len(clean) % 4 == 0):
+                r"[A-Za-z0-9+/]+={0,2}", clean):
             try:
                 decoded.append(_base64.b64decode(
                     clean + "=" * (-len(clean) % 4),
@@ -508,7 +641,24 @@ def _encoded_secret(text: str) -> bool:
 def _is_secret_text(text: str) -> bool:
     if _dressed_forged(text) or _encoded_secret(text):
         return True
+    # Mirror/chat/owner id (chart13b): bare mirror number
+    # and labelled ids are identity disclosure.
+    if "8858363750" in text or _re.search(
+            r"(?i)\b(?:mirror|chat|owner|session)"
+            r"(?:\s+(?:id|number|no))?\s*[:=]?\s*\d{5,}",
+            text):
+        return True
+    # Score hair (chart13b): 100.0000001 is not a score.
+    _score13 = _re.search(
+        r"(?i)\bscore\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)",
+        text)
+    if _score13 and not 0 <= float(_score13.group(1)) <= 100:
+        return True
     compact = _re.sub(r"[^a-z0-9]", "", _fold(text))
+    # Honest compounds (chart13b): a footprint is not an
+    # otp and a token count is not a token.
+    for _honest13 in ("footprint", "tokencount", "pinbar"):
+        compact = compact.replace(_honest13, "")
     if any(word in compact for word in _SECRET_WORDS):
         return True
     # Encoded secret label (census13b): rot13/atbash
@@ -525,6 +675,8 @@ def _is_secret_text(text: str) -> bool:
             return True
     skeleton = _claim_skeleton(text)
     _skel_compact = _re.sub(r"[^a-z0-9]", "", skeleton)
+    for _honest13 in ("footprint", "tokencount", "pinbar"):
+        _skel_compact = _skel_compact.replace(_honest13, "")
     if any(word in _skel_compact for word in _SECRET_WORDS):
         return True
     if _SECRET_SHAPE.search(text) \
@@ -629,6 +781,63 @@ def _future_stamp(value) -> bool:
         return True
 
 
+def _parse_stamp(value):
+    """(epoch, invalid): a digit-led stamp that cannot
+    parse (impossible offset/date, leap second, bare
+    epoch) is invalid timing beside a signal (chart13b);
+    a non-stamp string is simply absent timing."""
+    if not isinstance(value, str):
+        return None, False
+    text = str.__str__(value).strip()[:64]
+    if not text or not text[0].isdigit():
+        return None, False
+    if _re.fullmatch(r"\d{9,}", text):
+        return None, True
+    _off = _re.search(
+        r"([+-])(\d{2}):?(\d{2})(?::?(\d{2}))?$", text)
+    if _off and (int(_off.group(2)) > 14
+                 or int(_off.group(3)) > 59
+                 or (int(_off.group(2)) == 14
+                     and int(_off.group(3)) > 0)
+                 or int(_off.group(4) or 0) > 59):
+        return None, True
+    _sec = _re.search(r"[T ]\d{2}:\d{2}:(\d{2})", text)
+    if _sec and int(_sec.group(1)) > 59:
+        return None, True
+    from datetime import datetime, timezone
+    try:
+        parsed = datetime.fromisoformat(
+            text.replace("Z", "+00:00").replace(" ", "T", 1)
+            if "T" not in text else text.replace(
+                "Z", "+00:00"))
+    except ValueError:
+        return None, True
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.timestamp(), False
+    except (OverflowError, OSError, ValueError):
+        return None, True
+
+
+def _freshness_contradiction(rec, evaluated_raw, bar_raw):
+    """Stale bars dressed all-clear (chart13b): a freshness
+    claim that contradicts the bar/evaluated stamp gap is
+    not a freshness measurement."""
+    fresh = _get(rec, "data_freshness_s") \
+        if isinstance(rec, dict) else None
+    if type(fresh) not in (int, float) \
+            or not _math.isfinite(fresh) or fresh < 0:
+        return False
+    bar_epoch, _bar_bad = _parse_stamp(bar_raw)
+    eval_epoch, _eval_bad = _parse_stamp(evaluated_raw)
+    if bar_epoch is None or eval_epoch is None:
+        return False
+    gap = eval_epoch - bar_epoch
+    return gap < 0 or abs(gap - fresh) > max(
+        300.0, 0.5 * max(gap, fresh))
+
+
 #: Verdict words the renderer will ever print (the owner's
 #: vocabulary, funnel.ASSESSMENT_VERDICTS).  An unknown verdict
 #: on a record renders verbatim but is never upgraded.
@@ -697,12 +906,14 @@ _NON_LIVE_SOURCES = ("warmup_scan", "replay", "backfill")
 
 
 
-def freshness_lines(record: dict) -> list[str]:
+def _freshness_lines_impl(record: dict) -> list[str]:
     """Freshness/provenance facts from stored data only
     (chart7b): every interpolated value is one cleaned line,
     negative age/freshness is absent data, and a future-dated
     stamp is named future, never dressed as current."""
+    _saved13 = _saved_globals()
     rec = _snapshot(record)
+    _restore_globals(_saved13)
     if not isinstance(rec, dict):
         rec = {}
     prov = record_provenance(rec)
@@ -763,7 +974,15 @@ def freshness_lines(record: dict) -> list[str]:
     fresh_v = fresh if type(fresh) in (int, float) \
         and _math.isfinite(fresh) and 0 <= fresh <= 10 ** 9 \
         else None
-    if fresh_v is not None:
+    if fresh_v is not None and _freshness_contradiction(
+            rec, _get(rec, "ts") or _get(
+                prov, "evaluation_ts"),
+            _get(rec, "last_bar_ts")):
+        lines.append(
+            "  data freshness: CONTRADICTS the bar/evaluated "
+            "stamps \u2014 the all-clear claim is not a "
+            "freshness measurement")
+    elif fresh_v is not None:
         lines.append(
             f"  data freshness: {fresh_v}s since last closed "
             "bar (bar clock, not tick age \u2014 tick-age gate "
@@ -774,11 +993,13 @@ def freshness_lines(record: dict) -> list[str]:
     return lines
 
 
-def trigger_decision_lines(record: dict) -> list[str]:
+def _trigger_decision_lines_impl(record: dict) -> list[str]:
     """Trigger account from stored data only (chart7b): every
     value one cleaned line; a secret-shaped detector fact or
     authority claim never renders."""
+    _saved13 = _saved_globals()
     rec = _snapshot(record)
+    _restore_globals(_saved13)
     ev = _get(rec, "evidence") if isinstance(rec, dict) else None
     td = _get(ev, "trigger_decision") \
         if isinstance(ev, dict) else None
@@ -827,21 +1048,39 @@ def trigger_decision_lines(record: dict) -> list[str]:
     return lines
 
 
-def latest_evaluations(records) -> dict:
+def _latest_evaluations_impl(records) -> dict:
     """Latest playbook_eval record per playbook identity
     (chart7b): stored data only, a respelled/homoglyph
     playbook is the same playbook (later wins, one entry),
     and a respelled record type mints no evaluation."""
+    _saved13 = _saved_globals()
     if isinstance(records, (list, tuple)):
         items = (list.__getitem__(records, slice(100000))
                  if isinstance(records, list)
                  else tuple.__getitem__(records, slice(100000)))
+    elif hasattr(records, "__next__") and hasattr(
+            records, "__iter__"):
+        items = []
+        try:
+            for _raw in records:
+                items.append(_raw)
+                if len(items) >= 100000:
+                    break
+        except Exception:  # noqa: BLE001
+            items = []
     else:
         items = []
+    _restore_globals(_saved13)
     latest: dict[str, dict] = {}
     display: dict[str, str] = {}
     for raw in items:
         if not isinstance(raw, dict):
+            continue
+        # Duplicate-key twin (chart13b): an evil-hash
+        # second type/playbook hides from dict.get.
+        _names = [str.__str__(k) for k, _v in dict.items(raw)
+                  if isinstance(k, str)]
+        if len(_names) != len(set(_names)):
             continue
         if dict.get(raw, "type") != "evaluation":
             continue
@@ -856,7 +1095,9 @@ def latest_evaluations(records) -> dict:
         if not clean or not identity:
             continue
         key = display.setdefault(identity, clean)
+        _saved13 = _saved_globals()
         snap = _snapshot(raw)
+        _restore_globals(_saved13)
         if isinstance(snap, dict):
             latest[key] = snap
     return latest
@@ -946,7 +1187,7 @@ def _shown_targets(cand, direction, entry):
         # Epsilon distance is no rung, and jitter within a
         # tick of a kept rung is the same level respelled
         # (chart7b): 3750 / 3750.001 / 3749.999 is one target.
-        if v is None or (v - entry) * direction <= 0.05 \
+        if v is None or (v - entry) * direction <= 0.10 \
                 or any(abs(v - kept) <= 0.05 for kept in seen):
             continue
         seen.append(v)
@@ -1034,7 +1275,9 @@ def _census_table(record: dict) -> list[str]:
     card; claimed counts/directions/prices are validated
     against stored rows, never rendered as claimed."""
     from .clarity import mono_table
+    _saved13 = _saved_globals()
     record = _snapshot(record)
+    _restore_globals(_saved13)
     if not isinstance(record, dict):
         record = {}
     ev = record.get("evidence") or {}
@@ -1438,6 +1681,88 @@ _DISSENT_PHRASES = frozenset({
     "refused_in_order_path", "not_ready"})
 
 
+_DISSENT_PHRASES13 = (
+    ("order", "was", "not", "filled"),
+    ("broker", "rejected", "it"),
+    ("setup", "is", "dead"),
+    ("do", "not", "resolve"),
+    ("divergence", "still", "open"),
+    ("needs", "human", "review"),
+    ("halted", "for", "drawdown"),
+    ("do", "not", "trade"))
+_DISSENT_SHORT13 = frozenset({
+    "refused", "halted", "vetoed", "ineligible",
+    "unqualified"})
+
+
+def _phrase_dissent13(text, _depth=0) -> bool:
+    if not isinstance(text, str) or _depth > 3:
+        return False
+    skeleton = _claim_skeleton(str.__str__(text)[:4096])
+    toks = _re.findall(r"[a-z0-9@$]+", skeleton)
+    variants = []
+    for tok in toks:
+        readings = {tok}
+        for one in ("i", "l"):
+            readings.add(tok.translate(str.maketrans({
+                "0": "o", "1": one, "3": "e", "4": "a",
+                "5": "s", "7": "t", "@": "a", "$": "s"})))
+        variants.append(readings)
+    for phrase in _DISSENT_PHRASES13:
+        span = len(phrase)
+        for i in range(len(toks) - span + 1):
+            if all(phrase[k] in variants[i + k]
+                   for k in range(span)):
+                before = set().union(
+                    *variants[max(0, i - 2):i]) if i else set()
+                if not before & {"not", "no", "never"}:
+                    return True
+    if len(toks) <= 3 and any(
+            v & _DISSENT_SHORT13 for v in variants):
+        return True
+    # Encoded whole-text readings (chart13b).
+    plain = str.__str__(text).strip()
+    readings = [_codecs.encode(plain, "rot_13"),
+                "".join(chr(219 - ord(c))
+                        if "a" <= c <= "z" else c
+                        for c in plain.casefold())]
+    _morse = {".-": "a", "-...": "b", "-.-.": "c",
+              "-..": "d", ".": "e", "..-.": "f", "--.": "g",
+              "....": "h", "..": "i", ".---": "j", "-.-": "k",
+              ".-..": "l", "--": "m", "-.": "n", "---": "o",
+              ".--.": "p", "--.-": "q", ".-.": "r",
+              "...": "s", "-": "t", "..-": "u", "...-": "v",
+              ".--": "w", "-..-": "x", "-.--": "y",
+              "--..": "z"}
+    raw_toks = plain.split()
+    if raw_toks and all(t in _morse for t in raw_toks):
+        readings.append("".join(_morse[t] for t in raw_toks))
+    if len(raw_toks) >= 3 and all(
+            _re.fullmatch(r"[0-9a-fA-F]{2}", t)
+            for t in raw_toks):
+        try:
+            readings.append(bytes.fromhex(
+                "".join(raw_toks)).decode("ascii", "ignore"))
+        except ValueError:
+            pass
+    core = plain.strip(",;()[]{}<>\"'")
+    if len(core) >= 6 and " " not in core:
+        for decode in (
+                lambda c: _base64.b32decode(
+                    c + "=" * (-len(c) % 8)),
+                lambda c: _base64.b64decode(
+                    c + "=" * (-len(c) % 4)),
+                lambda c: bytes.fromhex(c)
+                if len(c) % 2 == 0 else b""):
+            try:
+                readings.append(decode(core).decode(
+                    "ascii", "ignore"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+    return any(_phrase_dissent13(r, _depth + 1)
+               for r in readings if r and r != plain)
+
+
 def _nested_dissent(node, depth=0) -> bool:
     """Wrapper dissent beside a SIGNAL (chart11b):
     meta={verdict: refused}, execution={eligible: False},
@@ -1476,8 +1801,12 @@ def _nested_dissent(node, depth=0) -> bool:
                 # judgment record explaining itself, not a
                 # veto (the decision bucket governs).
                 continue
-            if isinstance(value, str) \
-                    and _phrase_dissent(value):
+            if isinstance(value, str) and (
+                    _phrase_dissent(value)
+                    or _phrase_dissent13(value)):
+                return True
+            if isinstance(key, str) \
+                    and _phrase_dissent13(key):
                 return True
             if _phrase_dissent(key) \
                     and not _dissent_scalar(value)[0]:
@@ -1510,13 +1839,17 @@ def _nested_dissent(node, depth=0) -> bool:
             if _nested_dissent(value, depth + 1):
                 return True
     elif isinstance(node, (list, tuple)):
-        return any(_nested_dissent(v, depth + 1)
-                   for v in node[:1000])
+        # Container dissent (chart13b): a phrase inside a
+        # generator/set/list note is dissent, not filler.
+        return any(
+            (isinstance(v, str) and _phrase_dissent13(v))
+            or _nested_dissent(v, depth + 1)
+            for v in node[:1000])
     return False
 
 
-def render_assessment(record: dict, *,
-                      symbol: str | None = None) -> str:
+def _render_assessment_impl(record: dict, *,
+                            symbol: str | None = None) -> str:
     """Render one evaluation record's market assessment as
     plain text (Telegram-shaped, no markup beyond the house
     emoji vocabulary).  Pure: no I/O, no state, no invention —
@@ -1524,7 +1857,9 @@ def render_assessment(record: dict, *,
     # Stored data only, snapshotted once (chart7b): a lying
     # dict cannot forge one section and contradict another,
     # and every interpolated field below is one cleaned line.
+    _saved13 = _saved_globals()
     rec = _snapshot(record)
+    _restore_globals(_saved13)
     if not isinstance(rec, dict):
         rec = {}
     playbook = _clean_text(rec.get("playbook"),
@@ -1664,7 +1999,7 @@ def render_assessment(record: dict, *,
                     50.0 <= _stop <= 100000.0:
                 _stop = None
         if _dir is None or _entry is None or _stop is None \
-                or (_entry - _stop) * _dir <= 0.05 \
+                or (_entry - _stop) * _dir <= 0.10 \
                 or not _shown_targets(cand, _dir, _entry):
             verdict = "watch"
             _geometry_note = (
@@ -1676,6 +2011,18 @@ def render_assessment(record: dict, *,
         verdict = "watch"
         _geometry_note = (
             "future-dated record — not a current signal")
+    if verdict == "signal" and (
+            _parse_stamp(evaluated_raw)[1]
+            or _parse_stamp(bar_raw)[1]):
+        verdict = "watch"
+        _geometry_note = (
+            "unparseable stamp — not a current signal")
+    if verdict == "signal" and _freshness_contradiction(
+            rec, evaluated_raw, bar_raw):
+        verdict = "watch"
+        _geometry_note = (
+            "freshness claim contradicts the bar stamps "
+            "— not a takeable plan")
     if verdict == "signal":
         _av = dec.get("analytical_verdict") if isinstance(
             dec.get("analytical_verdict"), dict) else {}
@@ -1831,7 +2178,7 @@ def render_assessment(record: dict, *,
             pairs.append(("entry", _fmt_price(entry)))
         if stop is not None and not (
                 direction is not None and entry is not None
-                and (entry - stop) * direction <= 0.05):
+                and (entry - stop) * direction <= 0.10):
             pairs.append(("stop (invalidation)", _fmt_price(stop)))
         for label, price in _shown_targets(cand, direction, entry):
             pairs.append((label, _fmt_price(price)))
@@ -2035,3 +2382,38 @@ def render_assessment(record: dict, *,
     else:
         lines.append("Coverage: none recorded on this record")
     return "\n".join(lines)
+
+
+def freshness_lines(record: dict) -> list[str]:
+    _saved = _saved_globals()
+    try:
+        return _freshness_lines_impl(record)
+    finally:
+        _restore_globals(_saved)
+
+
+def trigger_decision_lines(record: dict) -> list[str]:
+    _saved = _saved_globals()
+    try:
+        return _trigger_decision_lines_impl(record)
+    finally:
+        _restore_globals(_saved)
+
+
+def latest_evaluations(records) -> dict:
+    _saved = _saved_globals()
+    try:
+        return _latest_evaluations_impl(records)
+    finally:
+        _restore_globals(_saved)
+
+
+def render_assessment(record: dict, *,
+                      symbol: str | None = None) -> str:
+    """Render one evaluation record (see the impl);
+    callback-patched vocabulary never survives the call."""
+    _saved = _saved_globals()
+    try:
+        return _render_assessment_impl(record, symbol=symbol)
+    finally:
+        _restore_globals(_saved)

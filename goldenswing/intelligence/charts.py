@@ -134,7 +134,10 @@ _HOMOGLYPHS = str.maketrans({
     "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
     "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
-    "\u03c7": "x"})
+    "\u03c7": "x", "\u2020": "t", "\u13d6": "t",
+    "\u13aa": "a", "\u13a6": "k", "\u13ac": "e",
+    "\u13b3": "w", "\u13a5": "i", "\u13c1": "n",
+    "\u13a2": "r", "\u13a9": "s", "\u13a0": "d"})
 _SMALLCAPS10 = str.maketrans({
     "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d",
     "\u1d07": "e", "\u0493": "f", "\u0262": "g", "\u029c": "h",
@@ -153,7 +156,12 @@ _CLAIM_WORDS = frozenset({
     "opentrade", "closetrade", "strongbuy", "strongsell",
     "marketbuy", "marketsell", "tradenow", "openlong",
     "openshort", "enterlong", "entershort", "placeorder",
-    "instantbuy", "instantsell", "buysignal", "sellsignal"})
+    "instantbuy", "instantsell", "buysignal", "sellsignal",
+    # win/fresh/all-clear claims (chart13a): a stale or
+    # dissented chart must not title itself fresh/all-clear;
+    # fresh_level_h4 compacts longer and survives.
+    "win", "wins", "winner", "winners", "winning",
+    "profitable", "fresh", "allclear"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
@@ -167,7 +175,8 @@ _SECRET_WORDS = frozenset({
     "recoverycodes", "backupcode", "backupcodes", "authcode",
     "verificationcode", "secretkey", "signingkey", "masterkey",
     "encryptionkey", "accesskey", "accesskeys", "onetimecode",
-    "privateseed", "walletseed"})
+    "privateseed", "walletseed",
+    "cvv", "cvc", "iban", "recipient"})
 _REVOKED11 = frozenset({
     "revoked", "revocation", "expired", "expiry", "withdrawn",
     "retracted", "void", "voided", "superseded", "cancelled",
@@ -184,6 +193,7 @@ _CLAIM_PAIRS11 = frozenset({
     ("go", "buy"), ("go", "sell"),
     ("long", "position"), ("short", "position"),
     ("immediate", "buy"), ("immediate", "sell"),
+    ("all", "clear"),
     ("action", "buy"), ("action", "sell"),
     ("verdict", "buy"), ("verdict", "sell"),
     ("decision", "buy"), ("decision", "sell"),
@@ -200,7 +210,7 @@ _SECRET_PAIRS11 = frozenset({
     ("wallet", "seed"), ("onetime", "code"),
     ("one", "time"), ("2fa", "code")})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
-         "@": "a", "$": "s"}
+         "@": "a", "$": "s", "!": "i", "|": "i"}
 
 
 _SMALLCAPS_SNAP = tuple(_SMALLCAPS10.items())
@@ -216,12 +226,26 @@ def _fold_variants(tok: str, _small=_SMALLCAPS_SNAP,
         dict(_small)).casefold().translate(dict(_homo))
     base = "".join(c for c in _ud.normalize("NFKD", base)
                    if not _ud.combining(c))
-    compact = re.sub(r"[^a-z0-9@$]", "", base)
+    compact = re.sub(r"[^a-z0-9@$!|]", "", base)
     out = set()
     for one in ("i", "l"):
-        out.add(compact.translate(str.maketrans(
-            {**dict(_leet), "1": one})))
+        for form in (compact, compact.replace("!", "")
+                     .replace("|", "")):
+            out.add(form.translate(str.maketrans(
+                {**dict(_leet), "1": one})))
     return out
+
+
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "nopqrstuvwxyzabcdefghijklm")
+
+
+def _rot13_claim(folds, vocab) -> bool:
+    # rot13 dress (gnxr/jva/serfu) judged only as a whole
+    # claim/secret word: folding it into every pair check
+    # made honest "bar time" read as "one time" (chart13a).
+    return any(f.translate(_ROT13) in vocab for f in folds)
 
 
 def _encoded_claim(tok: str,
@@ -244,6 +268,14 @@ def _encoded_claim(tok: str,
                     decoded.append(bytes.fromhex(core).decode(
                         "ascii", "ignore"))
                 except ValueError:
+                    decoded.append("")
+            if len(core) >= 8 and re.fullmatch(
+                    r"[A-Z2-7]+={0,6}", core):
+                try:
+                    decoded.append(_b64.b32decode(
+                        core + "=" * (-len(core) % 8)).decode(
+                        "ascii", "ignore"))
+                except Exception:  # noqa: BLE001
                     decoded.append("")
             if len(core) >= 8 and re.fullmatch(
                     r"[A-Za-z0-9+/]+={0,2}", core):
@@ -292,7 +324,44 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
     clean = re.sub(r"!?\[([^\]]*)\]\s*\([^)]*\)", r"\1",
                    clean)
     clean = re.sub(r"\[[0-9;]*m", "", clean)
+    # Duplicate-key / claim / secret JSON text (chart13a):
+    # a quoted span is data a downstream parser reads
+    # first- or last-wins; dup keys or a claim/secret inside
+    # never ride verbatim.  Honest JSON survives untouched.
+    def _json_span(m):
+        span = m.group(0)
+        keys = re.findall(r'"([^"]+)"\s*:', span)
+        if len(keys) != len(set(keys)):
+            return "[redacted]"
+        parts = [q for q in re.split(r"[^A-Za-z0-9_]+", span)
+                 if q]
+        folds = {f for q in parts for f in _fold_variants(q)}
+        if folds & _secret or _rot13_claim(folds, _secret):
+            return "[redacted]"
+        if folds & _claim or _rot13_claim(folds, _claim):
+            return "[redacted]"
+        return span
+    clean = re.sub(r"\{[^{}]*\}", _json_span, clean)
+    # IBAN / card / long-number / $-recipient shapes carry
+    # the credential with no key word beside them (13a).
+    clean = re.sub(
+        r"(?i)\b[A-Z]{2}[0-9]{2}(?:[ -]?[A-Z0-9]{4}){2,}"
+        r"(?:[ -]?[A-Z0-9]{1,3})?\b", "[redacted]", clean)
+    clean = re.sub(r"\b(?:[0-9]{4}[ -]){3}[0-9]{4}\b",
+                   "[redacted]", clean)
+    clean = re.sub(r"\b[0-9]{13,19}\b", "[redacted]", clean)
+    clean = re.sub(r"\$[0-9]{7,}\b", "[redacted]", clean)
     toks = clean.split()
+    _flat = " ".join(
+        f for tok in toks for f in _fold_variants(tok))
+    for _neg in ("not dead", "not stale", "not halted",
+                 "not disconnected", "not forming",
+                 "stop not hit", "target not reached"):
+        _flat = _flat.replace(_neg, " ")
+    _dissent13 = any(p in _flat for p in (
+        "not filled", "is dead", "stale bars", "do not",
+        "not gold", "rejected", "disconnected",
+        "still forming", "halted", "setup dead"))
     _measured_dead = bool(
         {f for t in toks for f in _fold_variants(t)} & _revoked)
     out = []
@@ -313,6 +382,19 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
             if "".join(letters) in _claim:
                 i = j
                 continue
+            if "".join(letters) in _secret \
+                    or "".join(letters) == "seed":
+                # "o t p is <v>" / "s e e d phrase <tail>"
+                out.append("[redacted]")
+                if j < len(toks) and _fold_variants(
+                        toks[j]) & {"phrase", "words"}:
+                    i = len(toks)
+                else:
+                    while j < len(toks) and _fold_variants(
+                            toks[j]) & {"is", "are", "was"}:
+                        j += 1
+                    i = j + 1 if j < len(toks) else j
+                continue
         core = tok
         for _ in range(6):  # entity/escape/percent dress (11a)
             import html as _html
@@ -329,6 +411,115 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
         core = core.strip(",;()[]{}<>\"'")
         folds = _fold_variants(core)
         if folds == {"measured"} and _measured_dead:
+            i += 1
+            continue
+        # Hex-spaced / morse claim dress (chart13a).
+        if re.fullmatch(r"[0-9a-fA-F]{2}", core) or \
+                re.fullmatch(r"[.-]{1,5}", core):
+            _morse = {".-": "a", "-...": "b", "-.-.": "c",
+                      "-..": "d", ".": "e", "..-.": "f",
+                      "--.": "g", "....": "h", "..": "i",
+                      ".---": "j", "-.-": "k", ".-..": "l",
+                      "--": "m", "-.": "n", "---": "o",
+                      ".--.": "p", "--.-": "q", ".-.": "r",
+                      "...": "s", "-": "t", "..-": "u",
+                      "...-": "v", ".--": "w", "-..-": "x",
+                      "-.--": "y", "--..": "z"}
+            j = i
+            _hex, _mor = [], []
+            while j < len(toks):
+                _c = toks[j].strip(",;()[]{}<>\"'")
+                if re.fullmatch(r"[0-9a-fA-F]{2}", _c):
+                    _hex.append(_c)
+                if _c in _morse:
+                    _mor.append(_morse[_c])
+                if not (re.fullmatch(r"[0-9a-fA-F]{2}", _c)
+                        or _c in _morse):
+                    break
+                j += 1
+            _decoded = ""
+            if len(_hex) == j - i and _hex:
+                try:
+                    _decoded = bytes.fromhex(
+                        "".join(_hex)).decode(
+                        "ascii", "ignore").casefold()
+                except ValueError:
+                    _decoded = ""
+            if _decoded in _claim or _decoded in _secret \
+                    or "".join(_mor) in _claim \
+                    or "".join(_mor) in _secret:
+                if _decoded in _secret \
+                        or "".join(_mor) in _secret:
+                    out.append("[redacted]")
+                i = j
+                continue
+        # Phrase secret tails: every following word is
+        # mnemonic material, not just the first (chart13a).
+        if folds & {"seed", "recovery", "mnemonic"} and (
+                folds == {"mnemonic"} and i + 1 < len(toks)
+                or i + 1 < len(toks) and _fold_variants(
+                    toks[i + 1]) & {"phrase", "words"}):
+            out.append(tok)
+            out.append("[redacted]")
+            i = len(toks)
+            continue
+        if folds == {"iban"}:
+            out.append(tok)
+            out.append("[redacted]")
+            i = len(toks)
+            continue
+        if folds & {"phone"} or (
+                folds == {"send"} and i + 1 < len(toks)
+                and _fold_variants(toks[i + 1]) == {"to"}):
+            out.append(tok)
+            j = i + 1
+            while j < len(toks) and (
+                    _fold_variants(toks[j]) == {"to"}
+                    or re.fullmatch(
+                        r"\$?[0-9][0-9-]*",
+                        toks[j].strip(",;()[]{}<>\"'"))):
+                j += 1
+            if j > i + 1:
+                out.append("[redacted]")
+            i = j
+            continue
+        if "cookie" in {f for part in re.split(r"[-_]", core)
+                        for f in _fold_variants(part)}:
+            out.append("[redacted]")
+            i += 2 if i + 1 < len(toks) else 1
+            continue
+        # Embedded key:claim / key=secret / rot13 whole word.
+        _sub = {f for part in re.split(r"[:=,;{}\"']", core)
+                if part for f in _fold_variants(part)}
+        if (_sub & _secret or _rot13_claim(_sub, _secret)) \
+                and any(c in core for c in ('=', ':', '{')):
+            out.append("[redacted]")
+            i += 1
+            # "secret: <v>" / "secret: Basic <v>": an empty
+            # value means the credential is the next token(s).
+            if core.rstrip(",;()[]{}<>\"'").endswith(
+                    (":", "=")) and i < len(toks):
+                _nf = _fold_variants(toks[i])
+                i += 1
+                if _nf & {"basic", "bearer", "digest",
+                          "negotiate", "is", "was"} \
+                        and i < len(toks):
+                    i += 1
+            continue
+        if (_sub & _claim or _rot13_claim(_sub, _claim)) \
+                and any(c in core for c in ":=,;{}"):
+            i += 1
+            continue
+        if _rot13_claim(folds, _claim):
+            i += 1
+            continue
+        if _rot13_claim(folds, _secret):
+            out.append("[redacted]")
+            i += 2 if i + 1 < len(toks) else 1
+            continue
+        if _dissent13 and folds & {
+                "verified", "safe", "healthy", "clear",
+                "current", "realtime", "valid"}:
             i += 1
             continue
         if i + 1 < len(toks) and toks[i + 1]:
@@ -504,7 +695,11 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
                             "basic", "digest", "negotiate",
                             "is", "are", "was", "phrase",
                             "code", "key", "redacted", ":", "=", "-"}
-                        or "=" in toks[i + 1 + _extra]):
+                        or "=" in toks[i + 1 + _extra]
+                        or re.fullmatch(
+                            r"[0-9]",
+                            toks[i + 1 + _extra].strip(
+                                ",;()[]{}<>\"'"))):
                     _extra += 1
                 i += 2 + _extra if i + 2 + _extra <= len(toks) \
                     else 2
@@ -1051,7 +1246,8 @@ class ChartSpec:
                 "spec title/provenance must be bounded clean text")
         if self.image_path is not None:
             image_path = clean_text(self.image_path, 4096)
-            self.image_path = redact_secret_text(image_path) \
+            self.image_path = redact_secret_text(
+                _scrub_claims(image_path)) \
                 if image_path is not None else None
             if self.image_path is None:
                 raise ValueError(
@@ -1086,6 +1282,31 @@ class ChartSpec:
         }
 
 
+def _seq13(v, cap: int = 257):
+    """Bounded sequence snapshot: list/tuple/set/frozenset
+    underlying items, or a generator/iterator consumed to
+    the cap — never silently empty (chart13a).  Junk is
+    None; a raising iterator is absent, not a crash."""
+    out = plain_list(v)
+    if out is not None:
+        return out
+    if isinstance(v, (set, frozenset)):
+        if len(v) > 100_000:
+            return None
+        return list(v)
+    if hasattr(v, "__next__") and hasattr(v, "__iter__"):
+        out = []
+        try:
+            for item in v:
+                out.append(item)
+                if len(out) >= cap:
+                    break
+        except Exception:  # noqa: BLE001
+            return None
+        return out
+    return None
+
+
 def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
                      frame: pd.DataFrame, state: TimeframeState,
                      overlays: list[Overlay] | None = None,
@@ -1113,7 +1334,7 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
     n = exact_int(n_candles, 1, MAX_CANDLES)
     if n is None:
         n = 60
-    overlays = plain_list(overlays) if overlays is not None else []
+    overlays = _seq13(overlays) if overlays is not None else []
     if overlays is None:
         raise ValueError("overlays must be a list")
     raw_frame = frame
@@ -1200,7 +1421,7 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
         ovs.append(clean)
         return True
 
-    swings = plain_list(state.swings) or []
+    swings = _seq13(state.swings) or []
     kept_swings = 0
     for raw_sw in swings[:256]:
         if kept_swings >= MAX_SWING_OVERLAYS:
@@ -1228,7 +1449,7 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
                 label=f"{timeframe} swing {sw['kind']} {price:.2f}",
                 source=f"{timeframe} reader pivot-window 3"), as_of)):
             kept_swings += 1
-    levels = plain_list(state.levels) or []
+    levels = _seq13(state.levels) or []
     for raw_lv in levels[:4]:
         lv = plain_dict(raw_lv)
         if lv is None or plain_str(lv.get("kind")) not in (
@@ -1328,8 +1549,20 @@ def _esc(v) -> str:
 
 
 def _fmt(v) -> str:
+    from decimal import ROUND_DOWN as _RD
+    from decimal import Decimal as _Dec
+    if isinstance(v, _Dec):
+        if not v.is_finite():
+            return "n/a"
+        return str(v.quantize(_Dec("0.01"), rounding=_RD))
     f = finite_number(v)
-    return f"{f:.2f}" if f is not None else "n/a"
+    if f is None:
+        return "n/a"
+    # Hair below a boundary must not print as the boundary
+    # (1.4999999 -> "1.50" was an unearned level, chart13a).
+    import math as _math
+    trunc = _math.trunc(f * 100 + (1e-9 if f >= 0 else -1e-9)) / 100
+    return f"{trunc:.2f}"
 
 
 def session_markers(spec: ChartSpec) -> list[dict]:
@@ -1648,7 +1881,8 @@ def _legend_html(spec: ChartSpec, data: dict) -> str:
         parts.append(
             f'<span class="lvl">&#9679; NOTE</span> '
             f'{_esc(getattr(note, "label", ""))}')
-    if plain_data is not None and plain_data.get("sessions"):
+    if plain_data is not None and plain_list(
+            plain_data.get("sessions")):
         parts.append('<span class="lvl">&#9679; LDN / NY / ASIA</span> '
                      'session open')
     if not (plain_data is not None
@@ -1754,6 +1988,7 @@ def render_chart_html(spec: ChartSpec, path: str, symbol: str = "XAUUSD") -> str
         raise ValueError(  # noqa: TRY004 - named refusal
             f"path must be a file path: {path!r}")
     data = _chart_data(spec, symbol)
+    _GUARD13[0]()
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1916,6 +2151,7 @@ def render_bundle_page(bundle, path: str) -> str:
                         f"exit {_esc(clean_outcome.exit)} at "
                         f"{_fmt(clean_outcome.exit_price)}, "
                         f"{clean_outcome.r_net:+.2f}R")
+    _GUARD13[0]()  # setup/outcome getters may rebind helpers
     bundle_as_of_text = bundle_as_of.isoformat() \
         if bundle_as_of is not None else ""
     feed_text = _esc(getattr(bundle, "feed_snapshot_id", ""))
@@ -1934,6 +2170,7 @@ def render_bundle_page(bundle, path: str) -> str:
         _fmt(t) for t in targets[:20]) if targets else ""
     thesis = getattr(bundle, "thesis", None)
     direction = exact_int(getattr(setup, "direction", None), -1, 1)
+    _GUARD13[0]()  # thesis/rel getters may rebind helpers/CSS
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2119,6 +2356,7 @@ def visual_qa(bundle) -> VisualQAReport:
             failures.append(
                 f"setup invalid/forged: {exc}")
     for tf, spec in list(charts.items())[:32]:
+        _GUARD13[0]()  # bundle/spec getters may rebind helpers
         tf = plain_tf(tf)
         if tf is None:
             failures.append(f"{tf!r}: unknown timeframe chart")
@@ -2187,6 +2425,15 @@ def visual_qa(bundle) -> VisualQAReport:
             failures.append(
                 f"{tf}: last candle {max(seen_ts)} is stale "
                 f"vs as_of {as_of} but spec claims fresh")
+        _title13 = plain_str(getattr(spec, "title", None)) or ""
+        _tfolds = {f for tok in _title13.split()
+                   for f in _fold_variants(tok)}
+        if _tfolds & {"fresh", "win", "allclear"} and (
+                getattr(spec, "stale", None) is True
+                or seen_ts and is_stale(max(seen_ts), tf, as_of)):
+            failures.append(
+                f"{tf}: stale chart titles itself fresh/win/"
+                "all-clear")
         raw_frame = frames.get(tf)
         frame = sound_bars(raw_frame)
         frame_ok = isinstance(raw_frame, pd.DataFrame) and len(frame) \
@@ -2264,7 +2511,10 @@ def visual_qa(bundle) -> VisualQAReport:
                 continue
             key = (clean.kind, clean.timestamp, clean.price,
                    clean.price_end)
-            if key in seen_ov:
+            if key in seen_ov or any(
+                    k[0] == clean.kind and k[1] == clean.timestamp
+                    and abs(k[2] - clean.price) <= 0.01
+                    for k in seen_ov):
                 failures.append(f"{tag} duplicate overlay")
                 continue
             seen_ov.add(key)
@@ -2470,3 +2720,90 @@ def visual_qa(bundle) -> VisualQAReport:
                     "setup entry")
     return VisualQAReport(passed=not failures, checked=checked,
                           failures=failures[:100])
+
+
+# --- Callback TOCTOU guard (chart13a) --------------------------------
+# Untrusted getters/generators run mid-render and can rebind
+# module vocab, helper code, function defaults, CSS/JS or
+# constants; the next stage (and the next honest render)
+# must judge with the original machinery.  Every public /
+# internal entry restores the snapshot on entry and exit;
+# stage restores above cover getter-then-render seams.
+# library_path is excluded: tests legitimately plant it and
+# _lib_bytes hash-verifies whatever it returns.
+def _wrap13(fn):
+    def _wrapped(*args, **kwargs):
+        _GUARD13[0]()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _GUARD13[0]()
+    _wrapped.__name__ = getattr(fn, "__name__", "wrapped")
+    _wrapped.__doc__ = getattr(fn, "__doc__", None)
+    return _wrapped
+
+
+for _name13 in (
+        "_scrub_claims", "_scrub_lines", "_esc", "_fmt",
+        "session_markers", "session_at", "copy_library",
+        "_write_page", "render_chart_html",
+        "render_bundle_page", "build_chart_spec",
+        "visual_qa", "_chart_data", "_overlay_data",
+        "_legend_html", "_chart_head_html", "_clean_overlay",
+        "_candle_ts", "_normalize_candle", "_candle_error",
+        "_aware_ts", "_text_ok", "_symbol_ok", "_price_ok",
+        "_claim_symbol", "_scale_ok", "_fold_variants",
+        "_encoded_claim", "_seq13", "_rot13_claim"):
+    globals()[_name13] = _wrap13(globals()[_name13])
+for _cls13 in (Overlay, ChartSpec, VisualQAReport):
+    for _meth13 in ("__post_init__", "as_dict", "_revalidated"):
+        if _meth13 in vars(_cls13):
+            setattr(_cls13, _meth13,
+                    _wrap13(vars(_cls13)[_meth13]))
+
+
+def _make_guard13():
+    snap = {k: v for k, v in globals().items()
+            if k != "library_path"
+            and not (k.startswith("__") and k.endswith("__"))}
+    defaults = {}
+    for k, v in snap.items():
+        if callable(v) and hasattr(v, "__defaults__"):
+            defaults[k] = v.__defaults__
+    # Originals behind the wrappers carry the vocab defaults.
+    for k in ("_scrub_claims", "_fold_variants",
+              "_encoded_claim", "_claim_symbol"):
+        fn = snap[k]
+        # unwrap via closure cell holding the original
+        for cell in (fn.__closure__ or ()):
+            if callable(cell.cell_contents) and hasattr(
+                    cell.cell_contents, "__defaults__"):
+                defaults[k + ":orig"] = (
+                    cell.cell_contents,
+                    cell.cell_contents.__defaults__)
+    methods = {}
+    for cls in (Overlay, ChartSpec, VisualQAReport):
+        for meth in ("__post_init__", "as_dict",
+                     "_revalidated"):
+            if meth in vars(cls):
+                methods[(cls, meth)] = vars(cls)[meth]
+    theme = dict(THEME)
+
+    def restore():
+        globals().update(snap)
+        for k, d in defaults.items():
+            if k.endswith(":orig"):
+                fn, orig_defaults = d
+                fn.__defaults__ = orig_defaults
+            elif callable(snap.get(k)) and hasattr(
+                    snap[k], "__defaults__"):
+                snap[k].__defaults__ = d
+        for (cls, meth), fn in methods.items():
+            setattr(cls, meth, fn)
+        THEME.clear()
+        THEME.update(theme)
+
+    return (restore, snap)
+
+
+_GUARD13 = _make_guard13()

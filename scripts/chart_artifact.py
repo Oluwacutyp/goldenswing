@@ -15,15 +15,20 @@ a target 1400 points below the market — is built through the
 same _build_chart and must be REJECTED with the defect named.
 """
 import argparse
+import base64
+import binascii
+import html
 import json
 import math
 import os
 import re
 import stat
 import sys
-import tempfile
+import unicodedata
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
 import pandas as pd
 
@@ -38,6 +43,158 @@ sys.path.insert(0, str(TREE / "scripts"))
 sys.path.insert(0, str(TREE / "tests"))
 
 _MARKER = ".gs-chart-artifact-demo"
+
+_HOMOGLYPH13 = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u03b1": "a", "\u03b5": "e",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+    "4": "a", "3": "e", "0": "o", "1": "i", "7": "t",
+    "5": "s", "8": "b", "@": "a", "$": "s",
+})
+_DISSENT13 = (
+    "broker rejected", "order was not filled",
+    "order not filled", "not filled", "setup is dead",
+    "setup dead", "do not take", "dont take",
+    "target already reached", "target not reached",
+    "target reached", "feed disconnected", "disconnected",
+    "bar still forming", "still forming", "stop hit",
+    "stop was hit", "stopped out", "data is stale",
+    "stale data", "stale bars", "bars are stale",
+    "this is bitcoin", "not gold", "rejected it",
+    "order rejected", "trade rejected")
+_NEGATION13 = (
+    "stop not hit", "setup is not dead", "target not reached",
+    "feed not disconnected", "bar not forming", "not dead",
+    "not stale", "not disconnected", "not forming")
+_CLAIM13 = (
+    "take", "winner", "winning", "win", "all clear",
+    "healthy", "fresh", "live", "golden", "guaranteed",
+    "profit locked", "approved", "enter now", "go long",
+    "go short")
+
+
+def _fold13(text: str) -> str:
+    """One spelling for dissent/claim/secret checks (13c):
+    percent/entity decoding, NFKC (fullwidth, mathematical,
+    enclosed), homoglyphs, leet, diacritics and spaced or
+    punctuated letters all fold to the plain words."""
+    folded = text
+    for _ in range(3):
+        decoded = html.unescape(unquote(folded))
+        if decoded == folded:
+            break
+        folded = decoded
+    folded = unicodedata.normalize("NFKC", folded).casefold()
+    folded = folded.translate(_HOMOGLYPH13)
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFKD", folded)
+        if unicodedata.category(ch) != "Mn")
+    folded = re.sub(r"[^a-z0-9]+", " ", folded)
+    words = folded.split()
+    # Spaced single letters ("b r o k e r") are one word.
+    joined, run = [], []
+    for word in words + [""]:
+        if len(word) == 1:
+            run.append(word)
+        else:
+            if len(run) >= 3:
+                joined.append("".join(run))
+            elif run:
+                joined.extend(run)
+            run = []
+            if word:
+                joined.append(word)
+    return " ".join(joined)
+
+
+def _dissent13(text: str) -> bool:
+    folded = " " + _fold13(text) + " "
+    for negation in _NEGATION13:
+        folded = folded.replace(" " + negation + " ", " ")
+    # "target not reached" is dissent beside a win claim even
+    # though it negates the target; only the stop/setup/feed
+    # negations above stand, so re-add that one phrase.
+    if " target not reached " in " " + _fold13(text) + " ":
+        return True
+    return any(" " + phrase + " " in folded
+               or folded.strip().startswith(phrase + " ")
+               or folded.strip().endswith(" " + phrase)
+               for phrase in _DISSENT13)
+
+
+def _claim13(text: str) -> bool:
+    folded = " " + _fold13(text) + " "
+    return any(" " + phrase + " " in folded
+               for phrase in _CLAIM13)
+
+
+def _encoded_secret13(text: str) -> bool:
+    """Base64/hex blobs decoding to a secret keyword: the
+    plain-text redactor cannot see inside the encoding."""
+    words = ("password", "passwd", "secret", "token",
+             "api key", "apikey", "private key", "seed phrase",
+             "recovery phrase", "mnemonic", "passphrase")
+    checks = 0
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{8,}", text):
+        for end in range(8, len(token) + 1):
+            checks += 1
+            if checks > 400:
+                return False
+            chunk = token[:end]
+            try:
+                raw = base64.b64decode(
+                    chunk + "=" * (-len(chunk) % 4),
+                    validate=False)
+            except (binascii.Error, ValueError):
+                continue
+            plain = raw.decode("utf-8", "ignore").lower()
+            if any(word in plain for word in words):
+                return True
+    for token in re.findall(r"[0-9a-fA-F]{16,}", text):
+        try:
+            plain = bytes.fromhex(
+                token[:len(token) // 2 * 2]).decode(
+                    "utf-8", "ignore").lower()
+        except ValueError:
+            continue
+        if any(word in plain for word in words):
+            return True
+    return False
+
+
+def _open_dir13(absolute: Path, *, create: bool) -> int:
+    """Open a directory by walking components with
+    O_NOFOLLOW (13c): a parent swapped for a symlink after
+    the path checks cannot redirect the write/clear."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in absolute.parts[1:]:
+            try:
+                nxt = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o755, dir_fd=fd)
+                nxt = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _write_summary(path, summary: dict) -> None:
@@ -71,6 +228,8 @@ def _write_summary(path, summary: dict) -> None:
         raise ValueError("summary must be a dict")  # noqa: TRY004
     from goldenswing.charts.safe_json import is_secret_key, redact_secret_text
     _budget = [10000]
+    _texts: list = []
+    _claim = [False]
 
     def _clean(value, depth=0):
         if _budget[0] <= 0 or depth > 8:
@@ -90,56 +249,155 @@ def _write_summary(path, summary: dict) -> None:
             return plain
         if isinstance(value, str):
             text = str.__str__(value)
-            if len(text) > 4096 or redact_secret_text(text) != text:
+            decoded = text
+            for _ in range(3):
+                nxt = html.unescape(unquote(decoded))
+                if nxt == decoded:
+                    break
+                decoded = nxt
+            if len(text) > 4096 \
+                    or redact_secret_text(text) != text \
+                    or redact_secret_text(decoded) != decoded \
+                    or _encoded_secret13(text):
                 raise ValueError("summary text is secret-shaped")
+            _texts.append(text)
+            if _claim13(text):
+                _claim[0] = True
             return text
         if isinstance(value, dict):
             out = {}
-            if len(value) > 256:
+            # Actual items, never len(): a lying __len__
+            # hid an oversized record (13c).
+            items = list(dict.items(value))
+            if len(items) > 256:
                 # Silent truncation dropped summary entries
                 # while claiming a complete record (9c).
                 raise ValueError("summary exceeds bounds")
-            for k, v in list(dict.items(value)):
+            folded_keys = set()
+            for k, v in items:
                 if not isinstance(k, str):
                     raise ValueError(  # noqa: TRY004
                         "summary key must be text")
                 key = str.__str__(k)
+                folded = _fold13(key).replace(" ", "")
                 if len(key) > 128 or is_secret_key(key) \
-                        or key in out:
+                        or key in out or folded in folded_keys:
                     raise ValueError("summary key is secret-shaped")
+                folded_keys.add(folded)
+                _texts.append(key)
+                if folded in ("fresh", "healthy", "live",
+                              "win", "winner", "allclear") \
+                        and v is True:
+                    _claim[0] = True
                 out[key] = _clean(v, depth + 1)
             return out
         if isinstance(value, (list, tuple)):
-            if len(value) > 1000:
-                raise ValueError("summary exceeds bounds")
             items = list.__getitem__(value, slice(None)) \
                 if isinstance(value, list) else list(
                     tuple.__getitem__(value, slice(None)))
+            if len(items) > 1000:
+                raise ValueError("summary exceeds bounds")
             return [_clean(v, depth + 1) for v in items]
         raise ValueError("summary value is not strict JSON")
 
     summary = _clean(summary)
+    # Dissent beside an affirmative claim is a lying record
+    # (13c): TAKE/win/all-clear never rides with a rejected,
+    # dead, disconnected or stale note in any spelling.  An
+    # honestly reported rejection (no claim) stands.
+    if _claim[0] and any(_dissent13(t) for t in _texts):
+        raise ValueError(
+            "summary claim contradicts its own dissent")
+    if _claim[0]:
+        for t in _texts:
+            for stamp in re.findall(
+                    r"20\d\d-\d\d-\d\d", t):
+                try:
+                    when = datetime.strptime(
+                        stamp, "%Y-%m-%d").replace(
+                            tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+                if when < datetime.now(timezone.utc) \
+                        - timedelta(days=7) and any(
+                            w in _fold13(t) for w in
+                            ("fresh", "healthy", "all clear",
+                             "last bar", "live")):
+                    raise ValueError(
+                        "summary fresh claim over stale bars")
     text = json.dumps(summary, indent=2, allow_nan=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        raise ValueError(f"refusing to write through symlink: {path}")
-    fd, tmp = tempfile.mkstemp(dir=path.parent,
-                               prefix=path.name + ".", suffix=".tmp")
+    # Dir-fd write (13c): parent/target swapped for a
+    # symlink after the checks above cannot redirect it.
+    parent = absolute.parent
     try:
+        dir_fd = _open_dir13(parent, create=True)
+    except OSError as exc:
+        raise ValueError(
+            f"refusing to write through symlink: {path}") from exc
+    tmp = None
+    try:
+        try:
+            mode = os.stat(path.name, dir_fd=dir_fd,
+                           follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and not stat.S_ISREG(mode):
+            raise ValueError(
+                f"refusing to replace non-regular {path}")
+        for _ in range(16):
+            tmp = f".{path.name}.{os.urandom(6).hex()}.tmp"
+            try:
+                fd = os.open(
+                    tmp,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o644, dir_fd=dir_fd)
+                break
+            except FileExistsError:
+                tmp = None
+        if tmp is None:
+            raise ValueError("summary temp name collision")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        if path.is_symlink():
-            raise ValueError(
-                f"refusing to write through symlink: {path}")
-        os.replace(tmp, path)
+        os.replace(tmp, path.name, src_dir_fd=dir_fd,
+                   dst_dir_fd=dir_fd)
+        tmp = None
+        os.fsync(dir_fd)
     except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
         raise
+    finally:
+        os.close(dir_fd)
+
+
+def _clear_dir13(fd: int, depth: int = 0) -> None:
+    """Clear a dir by fd (13c): child symlinks are unlinked,
+    never followed, and a swapped child cannot redirect the
+    delete into a victim tree."""
+    if depth > 32:
+        raise ValueError("demo work dir nested too deep")
+    for name in os.listdir(fd):
+        mode = os.stat(name, dir_fd=fd,
+                       follow_symlinks=False).st_mode
+        if stat.S_ISDIR(mode):
+            child = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=fd)
+            try:
+                _clear_dir13(child, depth + 1)
+            finally:
+                os.close(child)
+            os.rmdir(name, dir_fd=fd)
+        else:
+            os.unlink(name, dir_fd=fd)
 
 
 def _prepare_work(out: Path) -> Path:
@@ -148,56 +406,96 @@ def _prepare_work(out: Path) -> Path:
     already holds files is refused, never rmtree'd blind, and
     a symlinked out/work (or any ancestor of out) is refused
     outright — the clear must never delete through a link."""
-    import shutil
-
-    out = Path(out)
+    if type(out) is str:
+        out = Path(str.__str__(out))
+    elif type(out).__name__ in ("PosixPath", "WindowsPath"):
+        out = Path(os.fspath(out))
+    else:
+        raise ValueError("demo out must be a plain path")
     absolute = out if out.is_absolute() else Path.cwd() / out
+    absolute = Path(os.path.normpath(absolute))
+    # "." / "/" / home is the blank-path hazard in disguise:
+    # ./work under the cwd would be cleared (13c).
+    if absolute in (Path("/"), Path.cwd(), Path.home(), TREE):
+        raise ValueError(f"demo out dir too broad: {out}")
     for ancestor in absolute.parents:
         if ancestor.is_symlink():
             raise ValueError(
                 f"demo out dir under symlinked ancestor {ancestor}")
-    if out.is_symlink():
-        raise ValueError(f"demo out dir is a symlink: {out}")
-    if out.exists() and not out.is_dir():
-        raise ValueError(f"demo out path is not a directory: {out}")
-    work = out / "work"
-    if work.is_symlink():
-        raise ValueError(f"demo work dir is a symlink: {work}")
-    if work.exists() and not work.is_dir():
-        raise ValueError(f"demo work path is not a directory: {work}")
-    marker = work / _MARKER
-    if marker.is_symlink():
-        raise ValueError(f"demo work marker is a symlink: {marker}")
+    work = absolute / "work"
     try:
-        if work.exists() and any(work.iterdir()):
-            # Presence of the marker NAME is not proof this demo
-            # wrote the dir: an empty/forged marker beside victim
-            # files cleared them.  Exact marker content only.
-            try:
-                marker_text = marker.read_text(
-                    encoding="utf-8") if marker.is_file() else None
-            except OSError:
+        out_fd = _open_dir13(absolute, create=True)
+    except OSError as exc:
+        raise ValueError(f"demo out dir unusable: {exc}") from exc
+    try:
+        try:
+            work_fd = os.open(
+                "work",
+                os.O_RDONLY | os.O_DIRECTORY
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=out_fd)
+        except FileNotFoundError:
+            os.mkdir("work", 0o755, dir_fd=out_fd)
+            work_fd = os.open(
+                "work",
+                os.O_RDONLY | os.O_DIRECTORY
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=out_fd)
+        try:
+            names = os.listdir(work_fd)
+            if _MARKER in names:
+                mode = os.stat(
+                    _MARKER, dir_fd=work_fd,
+                    follow_symlinks=False).st_mode
+                if not stat.S_ISREG(mode):
+                    raise ValueError(
+                        f"demo work marker is not a file: {work}")
+            if names:
+                # Exact marker content only: an empty/forged
+                # marker beside victim files cleared them.
                 marker_text = None
-            if marker_text != "chart_artifact demo scratch\n":
-                raise ValueError(
-                    f"{work} holds files this demo did not write "
-                    f"(no valid {_MARKER} marker) — refusing to "
-                    "delete them")
-        shutil.rmtree(work, ignore_errors=True)
-        if work.exists():
-            raise ValueError(f"could not clear demo work dir {work}")
-        work.mkdir(parents=True, exist_ok=True)
-        marker.write_text("chart_artifact demo scratch\n",
-                          encoding="utf-8")
+                if _MARKER in names:
+                    try:
+                        mfd = os.open(
+                            _MARKER,
+                            os.O_RDONLY
+                            | getattr(os, "O_NOFOLLOW", 0),
+                            dir_fd=work_fd)
+                        with os.fdopen(mfd, "rb") as fh:
+                            marker_text = fh.read(4096).decode(
+                                "utf-8", "replace")
+                    except OSError:
+                        marker_text = None
+                if marker_text != "chart_artifact demo scratch\n":
+                    raise ValueError(
+                        f"{work} holds files this demo did not "
+                        f"write (no valid {_MARKER} marker) — "
+                        "refusing to delete them")
+                _clear_dir13(work_fd)
+            mfd = os.open(
+                _MARKER,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o644, dir_fd=work_fd)
+            with os.fdopen(mfd, "w", encoding="utf-8") as fh:
+                fh.write("chart_artifact demo scratch\n")
+        finally:
+            os.close(work_fd)
+    except ValueError:
+        raise
     except OSError as exc:
         raise ValueError(f"demo work dir unusable: {exc}") from exc
+    finally:
+        os.close(out_fd)
     return work
 
 
 def _path_arg(value: str) -> Path:
     value = str.__str__(value) if isinstance(value, str) else ""
     if not value.strip() or "\x00" in value \
-            or value.strip() in ("-", "--"):
+            or any(ord(c) < 32 or ord(c) == 127 for c in value) \
+            or value.strip().startswith("~") \
+            or value.strip() in ("-", "--", ".", "./"):
         raise argparse.ArgumentTypeError(
             "path must not be blank (blank once meant the cwd, "
             "whose ./work the demo would clear)")
@@ -239,7 +537,6 @@ def _ascii_int(value):
 
 
 def main(argv: list[str] | None = None) -> int:
-    import shutil  # noqa: F401  (kept for the work-dir clear below)
     # allow_abbrev=False: --o/--m dispatched to --out/--m1-dir
     # by prefix, so a truncated/typo'd flag silently chose a
     # different output/data dir than the one written (chart6c).
@@ -266,7 +563,8 @@ def main(argv: list[str] | None = None) -> int:
                    or m1_resolved in out_resolved.parents
                    or out_resolved in m1_resolved.parents)
     except OSError:
-        overlap = False
+        print(f"demo out/m1 dirs unresolvable: {out}")
+        return 1
     if overlap:
         # --out overlapping the data dir clears/writes inside
         # the very bars the demo claims to measure.
@@ -311,12 +609,31 @@ def main(argv: list[str] | None = None) -> int:
     later = load_frames(pd.Timestamp("2026-09-10T04:40:00Z"),
                         data_dir=data_dir, m1_dir=m1_dir)
     feed_tfs = ("D1", "H4", "H1", "M30", "M15", "M5", "M1")
-    for label, frames in (("warm", warm), ("later", later)):
+    for label, frames, when in (
+            ("warm", warm, as_of),
+            ("later", later,
+             pd.Timestamp("2026-09-10T04:40:00Z"))):
         for tf in feed_tfs:
             frame = frames.get(tf) if isinstance(frames, dict) else None
             if frame is None or len(frame) == 0:
                 return _fail(f"{label} frame {tf} is empty — "
                              "the cycle has nothing to chart")
+            # Stale/future/duplicated bars are not an all-clear
+            # (13c): the demo must chart the cycle it claims.
+            idx = frame.index
+            if not idx.is_monotonic_increasing \
+                    or idx.has_duplicates:
+                return _fail(f"{label} frame {tf} bars are "
+                             "duplicated or out of order")
+            step = pd.Timedelta(minutes=TF_MINUTES[tf])
+            allowance = min(max(12 * step,
+                                pd.Timedelta(hours=2)),
+                            pd.Timedelta(days=4))
+            if idx[-1] > when + step \
+                    or idx[-1] < when - allowance:
+                return _fail(
+                    f"{label} frame {tf} last bar {idx[-1]} "
+                    f"is stale or future for {when}")
     combined = {tf: later[tf] for tf in feed_tfs}
     price = float(warm["M5"]["close"].iloc[-1])
     if not math.isfinite(price) or price <= 0:
@@ -395,7 +712,18 @@ def main(argv: list[str] | None = None) -> int:
 
     orders = list(runner.executor.orders)
     if len(orders) != 1:
-        return _fail(f"expected one desk order, got {orders}")
+        return _fail(
+            f"expected one desk order, got {len(orders)}")
+    _order = orders[0]
+    _state = (_order.get("status") or _order.get("state")
+              or _order.get("result")) \
+        if isinstance(_order, dict) else (
+            getattr(_order, "status", None)
+            or getattr(_order, "state", None))
+    if isinstance(_state, str) and _fold13(_state) in (
+            "rejected", "cancelled", "canceled", "failed",
+            "refused", "not filled"):
+        return _fail(f"desk order was not filled: {_state}")
     charts_dir = work / "mt5_charts"
     pngs = sorted(charts_dir.glob("*.png"))
     sidecars = sorted(charts_dir.glob("*-artifact.json"))
@@ -404,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
     if not sidecars:
         return _fail("no artifact sidecars were written")
     summary: dict = {"part_a": [], "part_b": None}
+    _seen_chart_ids: set = set()
     for sc in sidecars:
         def _reject(token):
             raise ValueError(token)
@@ -440,11 +769,59 @@ def main(argv: list[str] | None = None) -> int:
                 or not isinstance(record.get("refused"), list) \
                 or not isinstance(record.get("provenance"), dict):
             return _fail(f"sidecar {sc.name} record is malformed")
-        chart_pngs = sorted(charts_dir.glob(
-            sc.name.replace("-artifact.json", "-*.png")))
-        stamps = {}
-        if chart_pngs:
-            stamps = read_chart_stamps(chart_pngs[0].read_bytes())
+        # Honest fields (13c): ids in minted shapes, provenance
+        # types exact, no secret/dissent riding the printout.
+        from goldenswing.charts.safe_json import redact_secret_text as _redact13
+        prov = record["provenance"]
+        if not re.fullmatch(r"[0-9a-f]{64}",
+                            record["record_sha"]) \
+                or len(record["chart_id"]) > 128 \
+                or len(record["renderer"]) > 128 \
+                or _redact13(record["chart_id"]) \
+                != record["chart_id"] \
+                or _redact13(record["renderer"]) \
+                != record["renderer"] \
+                or _claim13(record["chart_id"]) \
+                or _dissent13(record["renderer"]) \
+                or prov.get("dirty_tree") not in (True, False,
+                                                  None) \
+                or not (prov.get("commit") is None or (
+                    isinstance(prov.get("commit"), str)
+                    and re.fullmatch(r"[0-9a-f]{7,64}",
+                                     prov["commit"]))) \
+                or not (prov.get("run_id") is None or (
+                    isinstance(prov.get("run_id"), str)
+                    and re.fullmatch(
+                        r"[0-9a-f]{8,64}|[0-9a-f]{8}-[0-9a-f]{4}"
+                        r"-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                        prov["run_id"]))):
+            return _fail(f"sidecar {sc.name} fields are not "
+                         "honest provenance")
+        if record["chart_id"] in _seen_chart_ids:
+            return _fail(f"duplicate chart_id "
+                         f"{record['chart_id']}")
+        _seen_chart_ids.add(record["chart_id"])
+        _prefix = sc.name.replace("-artifact.json", "-")
+        chart_pngs = sorted(
+            q for q in charts_dir.iterdir()
+            if q.name.startswith(_prefix)
+            and q.name.endswith(".png") and q.is_file()
+            and not q.is_symlink())
+        if not chart_pngs:
+            return _fail(f"sidecar {sc.name} has no chart PNG")
+        stamps = read_chart_stamps(chart_pngs[0].read_bytes())
+        # PNG metadata must agree with the sidecar it rides
+        # beside; a mismatched/extra stamp is a lying artifact.
+        if set(stamps) - {"Chart-Record", "Chart-Commit",
+                          "Chart-Run"} \
+                or stamps.get("Chart-Record") \
+                != record["record_sha"] \
+                or stamps.get("Chart-Commit", "") \
+                != (prov.get("commit") or "") \
+                or stamps.get("Chart-Run", "") \
+                != (prov.get("run_id") or ""):
+            return _fail(f"sidecar {sc.name} PNG stamps do "
+                         "not match its record")
         entry = {
             "chart_id": record["chart_id"],
             "renderer": record["renderer"],
@@ -462,8 +839,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{len(record['objects'])} objects, "
               f"{len(record['refused'])} refused, "
               f"renderer {record['renderer']}, "
-              f"record {record['record_sha'][:12]}..., "
-              f"stamps {stamps}")
+              f"record {record['record_sha'][:12]}...")
     # A sidecar exists only when the review PASSED — the gate
     # writes nothing for a REJECTED chart — so the sidecars
     # themselves are the Part A verdicts; the main journal must
@@ -472,7 +848,7 @@ def main(argv: list[str] | None = None) -> int:
     if not journal_path.is_file():
         return _fail("the cycle wrote no journal")
     journal = journal_path.read_text(encoding="utf-8-sig")
-    if "chart review REJECTED" in journal:
+    if "chart review rejected" in _fold13(journal):
         return _fail("a real-cycle chart was rejected")
 
     # ---- Part B: the deliberately defective chart.  The same
@@ -515,9 +891,11 @@ def main(argv: list[str] | None = None) -> int:
                      "defective chart")
     if "3000.0" not in note or "sits outside" not in note:
         return _fail(f"the note does not name the defect: {note}")
+    from goldenswing.charts.safe_json import redact_secret_text as _redact_note
     summary["part_b"] = {
         "rejected": True,
-        "note": json.loads(note).get("text", note),
+        "note": _redact_note(
+            str(json.loads(note).get("text", note))),
     }
     print("DEFECT REJECTED:", summary["part_b"]["note"])
     try:

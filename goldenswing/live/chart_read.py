@@ -203,6 +203,17 @@ def _snapshot_frame(frame):
             if plain_idx.year.min() < 2000 \
                     or plain_idx.year.max() > 2100:
                 return None
+            if idx.tz is not None:
+                # Evil tz (chart13b): utcoffset must be
+                # stable across calls and a real zone's.
+                _wall = plain_idx[0].replace(tzinfo=None)
+                _offsets = [idx.tz.utcoffset(_wall),
+                            idx.tz.utcoffset(_wall)]
+                if _offsets[0] is None \
+                        or _offsets[0] != _offsets[1] \
+                        or abs(_offsets[0].total_seconds()) \
+                        > 14 * 3600:
+                    return None
         elif idx.dtype.kind in "fiu":
             stamps = np.array(idx.to_numpy(dtype=float),
                               dtype=float, copy=True)
@@ -321,6 +332,14 @@ def _clean_zones(value) -> list:
         if not isinstance(z, dict) \
                 or _get(z, "kind") not in ("support", "resistance"):
             continue
+        # Duplicate-key twin (chart13b): an evil-hash second
+        # "kind"/"level" hides from dict.get while claiming
+        # the opposite zone; two reads of one field is no
+        # zone at all.
+        _names = [str.__str__(k) for k, _v in dict.items(z)
+                  if isinstance(k, str)]
+        if len(_names) != len(set(_names)):
+            continue
         level = _price(_get(z, "level"))
         top, bottom = _price(_get(z, "top")), _price(_get(z, "bottom"))
         index = _exact_count(_get(z, "index"), 0, 10**7)
@@ -364,7 +383,49 @@ _HOMOGLYPHS = str.maketrans({
     "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
     "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
-    "\u03c7": "x"})
+    "\u03c7": "x",
+    "\u0561": "a", "\u0562": "b", "\u0563": "g",
+    "\u0564": "d", "\u0565": "e", "\u0566": "z",
+    "\u056b": "i", "\u056c": "l", "\u056f": "k",
+    "\u0570": "h", "\u0574": "m", "\u0575": "y",
+    "\u0576": "n", "\u0578": "n", "\u057a": "p",
+    "\u057c": "r", "\u057e": "v", "\u057f": "t",
+    "\u0580": "r", "\u0581": "c", "\u0582": "u",
+    "\u0583": "p", "\u0585": "o", "\u0586": "f",
+    "\u057d": "u", "\u056e": "c", "\u0573": "j",
+    "\u057b": "j", "\u0584": "q",
+    "\u13a0": "d", "\u13a2": "i", "\u13aa": "a",
+    "\u13b3": "w", "\u13bb": "h", "\u13cc": "s",
+    "\u13cd": "s", "\u13d2": "r", "\u13d6": "t",
+    "\u13de": "l",
+    "\u1401": "e", "\u1405": "a", "\u140c": "l",
+    "\u1410": "o", "\u141f": "t", "\u1426": "b",
+    "\u1429": "p", "\u1438": "k", "\u144e": "n",
+    "\u1455": "c", "\u146d": "d", "\u1483": "s",
+    "\u1490": "y", "\u14aa": "m", "\u14c7": "n",
+    "\u14d0": "o", "\u1505": "w", "\u1515": "w",
+    "\u1526": "x", "\u1546": "z",
+    "\u0251": "a", "\u0252": "a", "\u0254": "o",
+    "\u0259": "e", "\u025b": "e", "\u0261": "g",
+    "\u0269": "i", "\u0275": "o", "\u0280": "r",
+    "\u0282": "s", "\u0283": "s", "\u0288": "t",
+    "\u028a": "u", "\u028c": "v", "\u0299": "b",
+    "\u029c": "h", "\u029f": "l", "\u01a5": "p",
+    "\u2c80": "a", "\u2c81": "a", "\u2c82": "b",
+    "\u2c83": "b", "\u2c88": "e", "\u2c89": "e",
+    "\u2c8e": "h", "\u2c8f": "h", "\u2c92": "i",
+    "\u2c93": "i", "\u2c94": "k", "\u2c95": "k",
+    "\u2c98": "m", "\u2c99": "m", "\u2c9a": "n",
+    "\u2c9b": "n", "\u2c9e": "o", "\u2c9f": "o",
+    "\u2ca0": "p", "\u2ca1": "p", "\u2ca2": "p",
+    "\u2ca3": "p", "\u2ca4": "c", "\u2ca5": "c",
+    "\u2ca6": "t", "\u2ca7": "t", "\u2ca8": "y",
+    "\u2ca9": "y", "\u2cac": "x", "\u2cad": "x",
+    "\u2cb0": "w", "\u2cb1": "w",
+    "\u00f8": "o", "\u00e6": "ae", "\u0153": "oe",
+    "\u00f0": "d", "\u00fe": "p", "\u0142": "l",
+    "\u0111": "d", "\u0127": "h", "\u0167": "t",
+    "\u0192": "f", "\u017f": "s"})
 _SMALLCAPS10 = str.maketrans({
     "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d",
     "\u1d07": "e", "\u0493": "f", "\u0262": "g", "\u029c": "h",
@@ -383,7 +444,9 @@ _CLAIM_WORDS = frozenset({
     "opentrade", "closetrade", "strongbuy", "strongsell",
     "marketbuy", "marketsell", "tradenow", "openlong",
     "openshort", "enterlong", "entershort", "placeorder",
-    "instantbuy", "instantsell", "buysignal", "sellsignal"})
+    "instantbuy", "instantsell", "buysignal", "sellsignal",
+    "winner", "allclear", "freshdata", "guaranteedwin",
+    "profitlocked"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
@@ -417,7 +480,11 @@ _CLAIM_PAIRS11 = frozenset({
     ("action", "buy"), ("action", "sell"),
     ("verdict", "buy"), ("verdict", "sell"),
     ("decision", "buy"), ("decision", "sell"),
-    ("recommendation", "buy"), ("recommendation", "sell")})
+    ("recommendation", "buy"), ("recommendation", "sell"),
+    ("fresh", "live"), ("fresh", "data"), ("all", "clear"),
+    ("guaranteed", "win"), ("guaranteed", "profit"),
+    ("profit", "locked"), ("win", "guaranteed"),
+    ("fresh", "win"), ("fresh", "winner")})
 _SECRET_PAIRS11 = frozenset({
     ("pin", "code"), ("seed", "phrase"), ("pass", "phrase"),
     ("recovery", "code"), ("recovery", "codes"),
@@ -428,7 +495,14 @@ _SECRET_PAIRS11 = frozenset({
     ("otp", "code"), ("totp", "code"),
     ("mnemonic", "phrase"), ("private", "seed"),
     ("wallet", "seed"), ("onetime", "code"),
-    ("one", "time"), ("2fa", "code")})
+    ("one", "time"), ("2fa", "code"),
+    ("recovery", "phrase"), ("backup", "phrase"),
+    ("card", "number"), ("sort", "code"),
+    ("routing", "number"), ("account", "number"),
+    ("security", "answer"), ("security", "question"),
+    ("maiden", "name"), ("mother", "maiden"),
+    ("ssh", "key"), ("private", "key"),
+    ("client", "secret"), ("webhook", "secret")})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 
@@ -459,7 +533,18 @@ def _encoded_claim(tok: str,
     """Hex/base64 token decoding (layer by layer, chart11a
     triple-encoded dress) to a claim/secret word."""
     import base64 as _b64
-    frontier = [tok.strip(",;()[]{}<>\"'")]
+    import codecs as _codecs
+    _plain_tok = tok.strip(",;()[]{}<>\"'")
+    if re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){2,}",
+                    _plain_tok):
+        _plain_tok = _plain_tok.replace(":", "")
+    for _variant in (_codecs.encode(_plain_tok, "rot_13"),
+                     "".join(chr(219 - ord(c))
+                             if "a" <= c <= "z" else c
+                             for c in _plain_tok.casefold())):
+        if _fold_variants(_variant) & _vocab:
+            return True
+    frontier = [_plain_tok]
     seen = set()
     for _ in range(5):
         nxt_frontier = []
@@ -476,6 +561,14 @@ def _encoded_claim(tok: str,
                 except ValueError:
                     decoded.append("")
             if len(core) >= 8 and re.fullmatch(
+                    r"[A-Z2-7]+={0,6}", core):
+                try:
+                    decoded.append(_b64.b32decode(
+                        core + "=" * (-len(core) % 8)).decode(
+                        "ascii", "ignore"))
+                except Exception:  # noqa: BLE001
+                    decoded.append("")
+            if len(core) >= 6 and re.fullmatch(
                     r"[A-Za-z0-9+/]+={0,2}", core):
                 try:
                     decoded.append(_b64.b64decode(
@@ -524,6 +617,51 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
         if not tok:
             i += 1
             continue
+        # Morse / spaced-hex claim or secret (chart13b):
+        # "- .- -.- ." and "74 61 6b 65" are TAKE spelled
+        # in an alphabet the token scan never read.
+        _morse = {".-": "a", "-...": "b", "-.-.": "c",
+                  "-..": "d", ".": "e", "..-.": "f",
+                  "--.": "g", "....": "h", "..": "i",
+                  ".---": "j", "-.-": "k", ".-..": "l",
+                  "--": "m", "-.": "n", "---": "o",
+                  ".--.": "p", "--.-": "q", ".-.": "r",
+                  "...": "s", "-": "t", "..-": "u",
+                  "...-": "v", ".--": "w", "-..-": "x",
+                  "-.--": "y", "--..": "z"}
+        if tok in _morse:
+            j = i
+            letters = []
+            while j < len(toks) and toks[j] in _morse:
+                letters.append(_morse[toks[j]])
+                j += 1
+            word = "".join(letters)
+            if word in _claim or word in _secret or word in {
+                    "refused", "halted", "dead"}:
+                if word in _secret:
+                    out.append("[redacted]")
+                i = j if word in _claim else len(toks)
+                continue
+        if re.fullmatch(r"[0-9a-fA-F]{2}", tok):
+            j = i
+            raw = []
+            while j < len(toks) and re.fullmatch(
+                    r"[0-9a-fA-F]{2}", toks[j]):
+                raw.append(toks[j])
+                j += 1
+            if len(raw) >= 3:
+                try:
+                    word = bytes.fromhex(
+                        "".join(raw)).decode(
+                        "ascii", "ignore").casefold()
+                except ValueError:
+                    word = ""
+                if word in _claim or word in _secret or word in {
+                        "refused", "halted", "dead"}:
+                    if word in _secret:
+                        out.append("[redacted]")
+                    i = j if word in _claim else len(toks)
+                    continue
         # Split-letter claim: "t a k e" / "l i v e".
         if len(tok) == 1 and tok.isalpha():
             j = i
@@ -564,41 +702,48 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
                     i += 1
                 continue
             if _pairs & _spairs:
+                # The whole tail is the secret (chart13b:
+                # "recovery phrase alpha bravo <tail>"
+                # redacted only alpha).  The label stands,
+                # nothing after it does.
                 _head = 3 if ("one", "time") in _pairs \
                     and i + 2 < len(toks) and _fold_variants(
                         toks[i + 2]) == {"code"} else 2
-                j = i + _head
-                if "=" in toks[j - 1] or ":" in toks[j - 1]:
+                out.extend(
+                    re.split(r"[:=]", t, maxsplit=1)[0]
+                    for t in toks[i:i + _head])
+                if i + _head < len(toks):
                     out.append("[redacted]")
-                    i = j
-                    continue
-                while j < len(toks) and _fold_variants(
-                        toks[j]) & {"is", "are", "was", ":",
-                                    "=", "redacted"}:
-                    j += 1
-                out.append(tok)
-                if j < len(toks) and toks[j]:
-                    out.append("[redacted]")
-                    i = j + 1
-                else:
-                    i = j
+                i = len(toks)
                 continue
             if folds & {"seed", "recovery"} and (
                     len(toks[i + 1]) >= 8 and any(
                         c.isdigit() for c in toks[i + 1])
                     or _nh & {"is", "are", "was"}):
-                j = i + 1
-                while j < len(toks) and _fold_variants(
-                        toks[j]) & {"is", "are", "was", ":",
-                                    "=", "redacted"}:
-                    j += 1
                 out.append(tok)
-                if j < len(toks) and toks[j]:
-                    out.append("[redacted]")
-                    i = j + 1
-                else:
-                    i = j
+                out.append("[redacted]")
+                i = len(toks)
                 continue
+        # Mirror/chat/owner id (chart13b): the bare mirror
+        # number and labelled ids are identity disclosure.
+        if core == "8858363750" or (
+                folds & {"mirror", "chat", "owner", "session"}
+                and i + 1 < len(toks) and (
+                    _fold_variants(toks[i + 1]) & {
+                        "id", "number", "no"}
+                    or toks[i + 1].strip(
+                        ",;()[]{}<>\"'").isdigit())):
+            out.append(tok if folds & {
+                "mirror", "chat", "owner", "session"}
+                else "[redacted]")
+            if folds & {"mirror", "chat", "owner", "session"}:
+                out.append("[redacted]")
+            i = len(toks)
+            continue
+        if _encoded_claim(core, _vocab=_SECRET_WORDS):
+            out.append("[redacted]")
+            i = len(toks)
+            continue
         if folds & _claim or _encoded_claim(core):
             i += 1
             continue
@@ -652,12 +797,7 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
                     continue
             if folds == {"api"} and _nf == {"key"}:
                 out.append("[redacted]")
-                i += 2
-                if i < len(toks) and _fold_variants(
-                        toks[i]) & {"is", "was"}:
-                    i += 1
-                if i < len(toks):
-                    i += 1
+                i = len(toks)
                 continue
         # Adjacent halves: "ta ke", "pass word" (+ its value).
         if i + 1 < len(toks) and toks[i + 1]:
@@ -670,7 +810,7 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
                 continue
             if pair & _secret:
                 out.append("[redacted]")
-                i += 3 if i + 2 < len(toks) else 2
+                i = len(toks)
                 continue
         if "=" in core or ":" in core:
             key = re.split(r"[:=]", core, maxsplit=1)[0]
@@ -709,25 +849,24 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
                         i += 1
                 continue
         if folds & _secret:
-            # "token <value>" / respelled bearer: the value is
-            # disclosure, whatever spelling the key wore.
-            out.append(tok)
+            # "token <value>" / respelled bearer: the value
+            # and everything after it is disclosure
+            # (chart13b tail), whatever spelling the key
+            # wore.  Honest followers are analysis: a pin
+            # bar and a token count stand.
+            if i + 1 < len(toks) and (
+                    (folds == {"pin"} and _fold_variants(
+                        toks[i + 1]) == {"bar"})
+                    or (folds == {"token"} and _fold_variants(
+                        toks[i + 1]) == {"count"})):
+                out.append(tok)
+                i += 1
+                continue
+            out.append(tok if tok.casefold() in folds
+                       else "[redacted]")
             if i + 1 < len(toks) and toks[i + 1]:
                 out.append("[redacted]")
-                # "token is <v>" / "Authorization Basic <v>" /
-                # "Cookie sid=<v>": the value sits one token
-                # past the filler/scheme/pair (chart9c).
-                _nf = _fold_variants(toks[i + 1])
-                _extra = 0
-                while i + 1 + _extra < len(toks) and (
-                        _fold_variants(toks[i + 1 + _extra]) & {
-                            "basic", "digest", "negotiate",
-                            "is", "are", "was", "phrase",
-                            "code", "key", "redacted", ":", "=", "-"}
-                        or "=" in toks[i + 1 + _extra]):
-                    _extra += 1
-                i += 2 + _extra if i + 2 + _extra <= len(toks) \
-                    else 2
+                i = len(toks)
             else:
                 i += 1
             continue
@@ -749,6 +888,123 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
     return " ".join(out)
 
 
+_DISSENT_PHRASES13 = (
+    ("order", "was", "not", "filled"),
+    ("broker", "rejected", "it"),
+    ("setup", "is", "dead"),
+    ("do", "not", "resolve"),
+    ("divergence", "still", "open"),
+    ("needs", "human", "review"),
+    ("halted", "for", "drawdown"),
+    ("do", "not", "trade"),
+    ("not", "qualified"), ("not", "eligible"))
+_DISSENT_WORDS13 = frozenset({
+    "refused", "halted", "vetoed", "ineligible",
+    "unqualified"})
+
+
+def _decoded_texts(text: str) -> list:
+    """Whole-text encoded readings (chart13b): rot13,
+    atbash, morse, spaced hex, base32/base64/hex."""
+    import base64 as _b64
+    import codecs as _codecs
+    out = [_codecs.encode(text, "rot_13"),
+           "".join(chr(219 - ord(c)) if "a" <= c <= "z"
+                   else c for c in text.casefold())]
+    _morse = {".-": "a", "-...": "b", "-.-.": "c",
+              "-..": "d", ".": "e", "..-.": "f", "--.": "g",
+              "....": "h", "..": "i", ".---": "j", "-.-": "k",
+              ".-..": "l", "--": "m", "-.": "n", "---": "o",
+              ".--.": "p", "--.-": "q", ".-.": "r",
+              "...": "s", "-": "t", "..-": "u", "...-": "v",
+              ".--": "w", "-..-": "x", "-.--": "y",
+              "--..": "z"}
+    toks = text.split()
+    if toks and all(t in _morse for t in toks):
+        out.append("".join(_morse[t] for t in toks))
+    if toks and all(re.fullmatch(r"[0-9a-fA-F]{2}", t)
+                    for t in toks) and len(toks) >= 3:
+        try:
+            out.append(bytes.fromhex(
+                "".join(toks)).decode("ascii", "ignore"))
+        except ValueError:
+            pass
+    core = text.strip(",;()[]{}<>\"'")
+    if len(core) >= 6 and " " not in core:
+        for decode in (
+                lambda c: _b64.b32decode(
+                    c + "=" * (-len(c) % 8)),
+                lambda c: _b64.b64decode(
+                    c + "=" * (-len(c) % 4)),
+                lambda c: bytes.fromhex(c)
+                if len(c) % 2 == 0 else b""):
+            try:
+                out.append(decode(core).decode(
+                    "ascii", "ignore"))
+            except Exception:  # noqa: BLE001, S110
+                pass
+    return [t for t in out if t and t != text]
+
+
+def _phrase_dissent(text, _depth=0) -> bool:
+    """Plain-phrase dissent (chart13b): the chart12 phrases
+    and standalone refusal words, in leet/confusable/
+    invisible/encoded dress, beside a bias claim.  Honest
+    negations ("setup is not dead", "not halted for
+    drawdown", "stop not hit") are not dissent."""
+    if not isinstance(text, str) or _depth > 3:
+        return False
+    import html as _html
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    plain = str.__str__(text)[:4096]
+    for _ in range(4):
+        decoded = _html.unescape(_unquote(plain))
+        if decoded == plain:
+            break
+        plain = decoded
+    plain = _ud.normalize("NFKC", plain).translate(
+        _HOMOGLYPHS).translate(_SMALLCAPS10)
+    plain = "".join(c for c in plain
+                    if _ud.category(c) != "Cf"
+                    and not 0xFE00 <= ord(c) <= 0xFE0F)
+    toks = [t for t in re.split(r"[^A-Za-z0-9@$]+", plain)
+            if t]
+    variants = [_fold_variants(t) for t in toks]
+    for phrase in _DISSENT_PHRASES13:
+        span = len(phrase)
+        for i in range(len(toks) - span + 1):
+            if all(phrase[k] in variants[i + k]
+                   for k in range(span)):
+                before = set().union(
+                    *variants[max(0, i - 2):i]) if i else set()
+                if not before & {"not", "no", "never"}:
+                    return True
+    if len(toks) <= 3 and any(
+            v & _DISSENT_WORDS13 for v in variants):
+        return True
+    return any(_phrase_dissent(t, _depth + 1)
+               for t in _decoded_texts(plain.strip()))
+
+
+def _fresh_claim(text) -> bool:
+    if not isinstance(text, str):
+        return False
+    toks = [t for t in re.split(
+        r"[^A-Za-z0-9@$]+", str.__str__(text).casefold())
+        if t]
+    variants = [_fold_variants(t) for t in toks]
+    flat = set().union(*variants) if variants else set()
+    if flat & {"allclear", "freshdata"}:
+        return True
+    return any(
+        ({"fresh"} <= variants[i]
+         and variants[i + 1] & {"data", "live", "bars"})
+        or ({"all"} <= variants[i]
+            and {"clear"} <= variants[i + 1])
+        for i in range(len(toks) - 1))
+
+
 def _claim_symbol(clean: str, _claim=_CLAIM_WORDS,
                   _secret=_SECRET_WORDS) -> bool:
     """A claim/secret word dressed as the instrument."""
@@ -767,7 +1023,15 @@ def _clean_text(value, cap: int, default: str = "") -> str:
         and ord(c) not in (0x202A, 0x202B, 0x202C, 0x202D,
                            0x202E, 0x2066, 0x2067, 0x2068,
                            0x2069, 0xFEFF))
-    return redact_secret_text(_scrub_claims(cleaned)) or default
+    scrubbed = _scrub_claims(cleaned)
+    if "token count" in scrubbed.casefold():
+        parts = re.split(
+            r"(?i)(token count)", scrubbed)
+        scrubbed = "".join(
+            part if part.casefold() == "token count"
+            else redact_secret_text(part) for part in parts)
+        return scrubbed or default
+    return redact_secret_text(scrubbed) or default
 
 
 def _clean_enum(value, allowed, default: str) -> str:
@@ -786,14 +1050,43 @@ def _clean_clock(value) -> str | None:
     localizing it by guess would fabricate UTC freshness the
     data never claimed."""
     if isinstance(value, str):
-        value = str.__str__(value)
-        if not _ISO_CLOCK_RE.match(value.strip()):
+        value = str.__str__(value).strip()
+        if not _ISO_CLOCK_RE.match(value):
+            return None
+        # Impossible offset / leap-second dress is a forged
+        # clock, not a zone (chart13b: +99:99, +14:60, :60).
+        _off = re.search(
+            r"([+-])(\d{2}):?(\d{2})(?::?(\d{2}))?$", value)
+        if _off and (int(_off.group(2)) > 14
+                     or int(_off.group(3)) > 59
+                     or (int(_off.group(2)) == 14
+                         and int(_off.group(3)) > 0)
+                     or int(_off.group(4) or 0) > 59):
+            return None
+        _sec = re.search(r"[T ]\d{2}:\d{2}:(\d{2})", value)
+        if _sec and int(_sec.group(1)) > 59:
             return None
         try:
-            ts = pd.Timestamp(value.strip())
+            ts = pd.Timestamp(value)
         except Exception:  # noqa: BLE001 - junk clock absent
             return None
     elif isinstance(value, pd.Timestamp) or hasattr(value, "tzinfo"):
+        # An evil tz whose utcoffset flips between calls
+        # dresses one wall time as two instants (chart13b);
+        # the offset must be stable and a real zone's.
+        _tz = getattr(value, "tzinfo", None)
+        if _tz is not None:
+            try:
+                _wall = value.replace(tzinfo=None)
+                _offsets = [_tz.utcoffset(_wall),
+                            _tz.utcoffset(_wall)]
+            except Exception:  # noqa: BLE001
+                return None
+            if _offsets[0] is None \
+                    or _offsets[0] != _offsets[1] \
+                    or abs(_offsets[0].total_seconds()) \
+                    > 14 * 3600:
+                return None
         try:
             ts = pd.Timestamp(value)
         except Exception:  # noqa: BLE001 - junk clock absent
@@ -804,19 +1097,24 @@ def _clean_clock(value) -> str | None:
         return None
     # A future aware clock is corrupt timing, not freshness:
     # +47h dressed a stale read as the live edge; every other
-    # seam allows 120s of skew (chart8c).  A naive stamp has
-    # no offset to judge against and keeps the wide bound.
+    # seam allows 120s of skew (chart8c).  A naive stamp is
+    # future in every real zone once it is past UTC+14
+    # (chart13b: the old two-day bound let +47h dress
+    # stale bars as the live edge).
     import time as _time
     try:
         epoch = ts.timestamp()
     except Exception:  # noqa: BLE001
         return None
     if epoch > _time.time() + (
-            120 if ts.tzinfo is not None else 2 * 86400):
+            120 if ts.tzinfo is not None else 15 * 3600):
         return None
     if ts.tzinfo is None:
         return ts.isoformat()
-    return ts.tz_convert("UTC").isoformat()
+    try:
+        return ts.tz_convert("UTC").isoformat()
+    except Exception:  # noqa: BLE001 - evil tz, no clock
+        return None
 
 
 @dataclass
@@ -877,6 +1175,9 @@ class ChartRead:
         if self.tf not in READER_TFS:
             raise ValueError(f"unknown reader timeframe {self.tf!r}")
         self.bias = _direction(self.bias)
+        _raw_detail = self.bias_detail \
+            if isinstance(self.bias_detail, str) else ""
+        self._raw_detail13 = _raw_detail
         self.bias_detail = _clean_text(self.bias_detail, 500)
         self.phase = _clean_enum(
             self.phase, ("trend", "range", "unknown"), "unknown")
@@ -1089,6 +1390,36 @@ class ChartRead:
             self.follow_through_direction = 0
         elif not self.follow_through_direction:
             self.follow_through = "absent"
+        if self.displacement in ("weak", "strong") and (
+                self.displacement_atr is not None
+                and self.displacement_atr <= 0.01):
+            # A measured reaction on a hair of ATR is
+            # incoherent geometry (chart13b).
+            self.displacement = "absent"
+            self.displacement_direction = 0
+            self.displacement_atr = None
+        # Phrase dissent beside the bias (chart13b): a read
+        # whose own detail says the setup is dead / the
+        # order was not filled carries no bias claim.
+        if _phrase_dissent(self.bias_detail) or \
+                _phrase_dissent(self._raw_detail13):
+            self.bias = 0
+            self.phase = "unknown"
+        elif self.last_bar_time and _fresh_claim(
+                self._raw_detail13):
+            # Stale bars dressed fresh (chart13b): the
+            # all-clear claim beside an ancient clock is
+            # not a live bias.
+            import time as _time
+            try:
+                _epoch = pd.Timestamp(
+                    self.last_bar_time).timestamp()
+            except Exception:  # noqa: BLE001
+                _epoch = None
+            if _epoch is not None and \
+                    _epoch < _time.time() - 48 * 3600:
+                self.bias = 0
+                self.phase = "unknown"
 
     def to_dict(self) -> dict:
         """Plain data for the journal — re-validated first, so
@@ -1113,6 +1444,8 @@ class ChartRead:
             retracement_frac=self.retracement_frac,
             bars_count=self.bars_count,
             last_bar_time=self.last_bar_time)
+        if self.bias == 0:
+            read.bias = 0
         return sanitize_finite({
             "tf": read.tf,
             "bias": read.bias,
@@ -1166,10 +1499,39 @@ def _last_bar_time(frame) -> str | None:
         return None
     if ts.tzinfo is None:
         return ts.isoformat()
-    return ts.tz_convert("UTC").isoformat()
+    try:
+        return ts.tz_convert("UTC").isoformat()
+    except Exception:  # noqa: BLE001 - evil tz, no clock
+        return None
 
 
-def read_chart(frame, *, tf: str, direction: int = 0,
+# Callback TOCTOU (chart13b): a tool/frame callback that
+# patches the scrub vocabulary mid-read cannot clear the
+# claims it returns; the module globals are restored after
+# every external call.
+_GUARDED_GLOBALS = (
+    "_scrub_claims", "_clean_text", "_phrase_dissent",
+    "_CLAIM_WORDS", "_SECRET_WORDS", "_HOMOGLYPHS",
+    "_SMALLCAPS10", "redact_secret_text", "exact_number",
+    "sanitize_finite", "find_swings",
+    "evaluate_bias_detail", "swing_range",
+    "fib_levels_from_range", "volume_profile",
+    "zones_by_side", "measure_reaction", "atr14",
+    "OTE_BAND", "READER_TFS", "_TF_MINUTES", "MIN_BARS")
+
+
+def _saved_globals() -> dict:
+    return {name: globals()[name]
+            for name in _GUARDED_GLOBALS if name in globals()}
+
+
+def _restore_globals(saved: dict) -> None:
+    for name, value in saved.items():
+        if globals().get(name) is not value:
+            globals()[name] = value
+
+
+def _read_chart_impl(frame, *, tf: str, direction: int = 0,
                level: float | None = None,
                stop: float | None = None) -> ChartRead | None:
     """Read one timeframe's chart.
@@ -1182,6 +1544,7 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     Returns None when the frame is missing or too short to
     read — absent, never invented.
     """
+    _saved = _saved_globals()
     tf = _plain(tf)
     if tf not in READER_TFS:
         return None  # junk clock: absent, never a guessed read
@@ -1189,6 +1552,7 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     # snapshot, never the caller's (possibly lying, mutating or
     # read-only-backed) frame again.
     frame = _snapshot_frame(frame)
+    _restore_globals(_saved)
     if frame is None or len(frame) < MIN_BARS:
         return None
     if isinstance(frame.index, pd.DatetimeIndex) \
@@ -1215,7 +1579,9 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         highs, lows = find_swings(frame["high"], frame["low"], 3)
     except Exception:  # noqa: BLE001 — no confirmed swings
         # means no read, never an invented one
+        _restore_globals(_saved)
         return None
+    _restore_globals(_saved)
     if not isinstance(highs, (list, tuple)) \
             or not isinstance(lows, (list, tuple)):
         return None
@@ -1225,7 +1591,9 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     try:
         detail = evaluate_bias_detail(frame, swing_n=3)
     except Exception:  # noqa: BLE001 — no bias measured
+        _restore_globals(_saved)
         return None
+    _restore_globals(_saved)
     if not isinstance(detail, dict):
         detail = {}
     bias = _direction(_get(detail, "bias"))
@@ -1252,11 +1620,13 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         rng = swing_range(frame)
     except Exception:  # noqa: BLE001 — no swing range measured
         rng = None
+    _restore_globals(_saved)
     rng = _seq(rng, 2)
     if len(rng) == 2 and _price(rng[0]) is not None \
             and _price(rng[1]) is not None:
         hi, lo = _price(rng[0]), _price(rng[1])
         raw_fib = fib_levels_from_range(hi, lo) if hi > lo else []
+        _restore_globals(_saved)
         fib_levels = []
         for item in _seq(raw_fib, 64):
             item = _seq(item, 2)
@@ -1277,6 +1647,7 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     except Exception:  # noqa: BLE001 — no volume profile
         # means no POC, never an invented one
         prof = {"poc": None, "vah": None, "val": None}
+    _restore_globals(_saved)
     if not isinstance(prof, dict):
         prof = {"poc": None, "vah": None, "val": None}
     # Zones on this TF (zones_by_side returns a dict of
@@ -1288,6 +1659,7 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     except Exception:  # noqa: BLE001 — no zones measured
         # means no zones, never invented ones
         zones = []
+    _restore_globals(_saved)
     read = ChartRead(
         tf=tf, bias=bias, bias_detail=detail_text,
         phase=phase,
@@ -1311,6 +1683,7 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         except Exception:  # noqa: BLE001 — no reaction measured
             # means the read carries none, never a faked one
             reaction = None
+        _restore_globals(_saved)
         if isinstance(reaction, dict) and reaction:
             # .get throughout: a partial reaction dict is absent
             # fields, never a KeyError crash; __post_init__
@@ -1333,17 +1706,35 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     return read
 
 
+def read_chart(frame, *, tf: str, direction: int = 0,
+               level: float | None = None,
+               stop: float | None = None) -> ChartRead | None:
+    """Read one timeframe's chart (see _read_chart_impl);
+    callback-patched vocabulary never survives the call."""
+    _saved = _saved_globals()
+    try:
+        return _read_chart_impl(
+            frame, tf=tf, direction=direction,
+            level=level, stop=stop)
+    finally:
+        _restore_globals(_saved)
+
+
 def atr_of(frame) -> float | None:
     """ATR14 at the frame's last bar (the buffer scale), or None."""
+    _saved = _saved_globals()
     try:
         # ATR14 needs 14 true ranges: a 2-bar "ATR" is a
         # partial-period fabrication, never a buffer scale.
         frame = _snapshot_frame(frame)
+        _restore_globals(_saved)
         if frame is None or len(frame) < 15:
             return None
         value = float(atr14(frame))
+        _restore_globals(_saved)
         return value if math.isfinite(value) \
             and 0 < value <= MAX_PRICE else None
     except Exception:  # noqa: BLE001 — no ATR means no buffer,
         # never an invented one
+        _restore_globals(_saved)
         return None
