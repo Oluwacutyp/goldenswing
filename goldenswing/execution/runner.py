@@ -1047,7 +1047,9 @@ def _name_set(value) -> set:
             items = list(tuple.__getitem__(value, slice(256)))
         elif isinstance(value, (set, frozenset)):
             items = []
-            for item in set.copy(value):
+            for item in (frozenset.copy(value)
+                         if type(value) is frozenset
+                         else set.copy(value)):
                 items.append(item)
                 if len(items) > 256:
                     return set()
@@ -3192,6 +3194,12 @@ class RunnerConfig:
                                     break
                             if isinstance(_v, dict):
                                 _stack.append(_v)
+                            elif _twin_dissent13(
+                                    _k, _v)[0]:
+                                # Wrapper twin/synonym/
+                                # phrase dissent (config14a)
+                                # only tightens/blocks.
+                                _wdups.append(_k)
                             elif _fold not in _wrows:
                                 _wrows[_fold] = _v
                             elif _wrows[_fold] != _v:

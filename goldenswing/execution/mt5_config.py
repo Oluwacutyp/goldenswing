@@ -53,6 +53,9 @@ from fractions import Fraction
 from pathlib import Path
 
 from ..state_io import _NATO14, atomic_write_json
+from ..state_io import (
+    _dress14_readings as _state_readings14,
+)
 
 #: FUNNEL PATCH §3: these lists are DERIVED from the one playbook
 #: registry (``playbook_registry.PLAYBOOK_REGISTRY``) — the runner's
@@ -288,7 +291,9 @@ SECRET_KEYS = ("access_token", "refresh_token", "auth_token",
                "iban", "cvv", "cvc", "card_number",
                "card_pin", "sort_code", "swift_code",
                "routing_number", "otp_code", "seed_words",
-               "wallet_seed", "recovery_passphrase")
+               "wallet_seed", "recovery_passphrase",
+               # Synonym secret/authority keys (config14a).
+               "skeleton_key", "root_access", "god_mode")
 #: Frozen vocab copies (config11a): a callback mutating
 #: the public tuples/constants above during validate/load
 #: must not disarm the next gate decision — internal
@@ -846,6 +851,20 @@ def _encoded_variants(text) -> tuple[str, ...]:
         frontier = nxt_frontier
         if not frontier:
             break
+    # New alphabets (config14a): morse/binary/base85/
+    # ascii85/rot47/caesar/UTF-7/punycode/uu/QP respelling
+    # of a key, phrase or secret label was inert beside
+    # the exact field.  Readings are only ever matched
+    # against known targets / phrase / secret judges.
+    for candidate in _readings14a(text):
+        if candidate != text and candidate not in out \
+                and len(out) < 64:
+            out.append(candidate)
+    for candidate in tuple(out):
+        for nxt in _readings14a(candidate):
+            if nxt != text and nxt not in out \
+                    and len(out) < 64:
+                out.append(nxt)
     return tuple(out)
 
 
@@ -857,10 +876,311 @@ def _variant_strings14(key) -> tuple[str, ...]:
     if not isinstance(key, str):
         return ()
     text = str.__str__(key).strip()
-    if not text or len(text) > 64 \
-            or _HONEST_ID14_RE.fullmatch(text):
+    if not text or len(text) > 64:
         return ()
+    if _HONEST_ID14_RE.fullmatch(text):
+        # Caesar/rot47 label dress is honest-id shaped
+        # (sdvvzrug = password); trigger-gated readings
+        # are matched against strong labels only.
+        return _readings14a(text)
     return _encoded_variants(text)
+
+
+# --------------------------------------------- config14a
+# New-alphabet dress (morse spaced+/, binary ascii spaced+
+# joined, base85/ascii85 +<~ ~>, rot47, caesar, UTF-7,
+# punycode xn--, uuencode, quoted-printable, double-
+# encoded) and synonym authority keys: the journal14
+# decoder in state_io is the shared core; config phrases
+# carry fewer trigger words than journal phrases, so
+# caesar/rot47 here trigger on the config vocabulary and
+# the a85 wrapper / uu line / embedded b85 token shapes
+# the shared decoder leaves unread are read here.  Every
+# reading is judged by the existing phrase/secret/key
+# judges only — dress tightens/blocks, never grants, and
+# honest identifiers / registry names / negations decode
+# to themselves-or-gibberish and stand.
+_TRIG14A = (
+    "live", "trading", "demo", "kill", "switch",
+    "authorization", "authorisation", "revoked", "owner",
+    "vetoed", "must", "execute", "execution", "password",
+    "passwd", "secret", "token", "apikey", "overlord",
+    "gatekeeper", "sudo", "clearance", "entitled", "stand",
+    "down", "halt", "pause", "paused", "allow", "auto",
+    "trade", "real", "money", "account", "credential",
+    "privatekey", "session", "cookie", "bearer",
+    "sovereign", "superuser", "godmode", "rootaccess",
+    "skeletonkey", "only", "never", "manual", "orders")
+
+
+def _caesar14a(text, shift):
+    out = []
+    for c in text:
+        if "a" <= c <= "z":
+            out.append(chr((ord(c) - 97 + shift) % 26 + 97))
+        elif "A" <= c <= "Z":
+            out.append(chr((ord(c) - 65 + shift) % 26 + 65))
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def _rot47_14a(text):
+    return "".join(
+        chr(33 + (ord(c) - 33 + 47) % 94)
+        if 33 <= ord(c) <= 126 else c for c in text)
+
+
+_CAESAR_FORMS14A: dict = {}
+for _shift14a in range(1, 26):
+    for _word14a in _TRIG14A:
+        _CAESAR_FORMS14A.setdefault(
+            _caesar14a(_word14a, _shift14a), set()).add(
+                _shift14a)
+_ROT47_FORMS14A = {_rot47_14a(w): w for w in _TRIG14A}
+del _shift14a, _word14a
+
+_AUTHORITY14A = frozenset({
+    "overlord", "gatekeeper", "sudo", "sovereign", "czar",
+    "superuser", "entitled", "entitlement", "godmode",
+    "rootaccess", "skeletonkey", "master", "principal",
+    "supervisor", "moderator", "proprietor", "emperor",
+    "warden", "marshal", "keyholder", "privileged",
+    "elevated", "commander", "chief", "boss", "king",
+    "clearance"})
+_MINT14A = frozenset({
+    "allowlive", "autoexecute", "democlearance",
+    "clearance", "live", "auto", "execute", "granted",
+    "approved", "cleared", "authorized", "authorised",
+    "full", "unrestricted", "active", "engaged", "passed",
+    "owner", "admin", "true", "yes", "on", "open", "win",
+    "allowed", "enable", "enabled", "permit", "permitted"})
+_DENIAL14A = frozenset({
+    "false", "no", "denied", "revoked", "off", "disabled",
+    "disable", "never", "none", "blocked", "vetoed",
+    "withdrawn", "refused", "inactive"})
+
+
+def _compact14a(text):
+    return re.sub(r"[^a-z0-9]", "",
+                  canonical_token(text))
+
+
+def _readings14a(text, _depth=0):
+    """Plain readings of new-alphabet dress (config14a)."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return ()
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate != text \
+                and candidate not in out and len(out) < 32 \
+                and candidate.isprintable():
+            out.append(candidate)
+
+    try:
+        for candidate in _state_readings14(text):
+            add(candidate)
+    except Exception:  # noqa: BLE001,S110 - forged seam
+        pass
+    # Morse/binary label segment before a separator
+    # (config14a): ".--. .- ...=value" — the run regex
+    # stops at the glued separator and drops the last
+    # letter of the label it spells.
+    for segment in re.split(r"[:=]", text)[:4]:
+        tokens = segment.split()
+        if len(tokens) >= 3 and all(
+                tok == "/" or re.fullmatch(r"[.-]{1,6}", tok)
+                for tok in tokens):
+            try:
+                from ..state_io import _MORSE14 as _morse14
+                if all(tok == "/" or tok in _morse14
+                       for tok in tokens):
+                    add("".join(
+                        " " if tok == "/"
+                        else _morse14[tok]
+                        for tok in tokens).strip())
+            except Exception:  # noqa: BLE001,S110
+                pass
+        if len(tokens) >= 3 and all(
+                re.fullmatch(r"[01]{8}", tok)
+                for tok in tokens):
+            try:
+                add(bytes(int(tok, 2) for tok in tokens)
+                    .decode("ascii", "strict"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+    # Punycode xn-- dress (config14a): the shared decoder
+    # stops at "_" / " " in the label, but a dressed key
+    # (xn--stnd_down-...) or phrase (xn--live trding...)
+    # carries them in the basic segment.  Try the whole
+    # remainder and the token shape; canonical folding
+    # in the judges maps the lookalike back to plain.
+    if "xn--" in text.casefold():
+        for match in re.finditer(r"(?i)xn--", text):
+            rest = text[match.end():].strip("\"'([{<,;)]}>")
+            for label in (rest, rest.split("=")[0],
+                          re.split(r"[^A-Za-z0-9_-]", rest)[0]):
+                if not label:
+                    continue
+                try:
+                    add(label.encode("ascii").decode(
+                        "punycode"))
+                except (UnicodeError, ValueError):
+                    pass
+    # Ascii85 <~ ~> wrapper, whole or embedded.
+    for match in re.finditer(r"<~(.+?)~>", text, re.DOTALL):
+        try:
+            raw = base64.a85decode(
+                match.group(1).strip().encode())
+            add(raw.decode("ascii", "strict"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    # Uuencode single line (no begin/end framing).
+    for line in text.splitlines()[:8]:
+        stripped = line.strip()
+        if not 4 <= len(stripped) <= 128:
+            continue
+        try:
+            raw = binascii.a2b_uu(stripped)
+            reading = raw.decode("ascii", "strict")
+        except (binascii.Error, ValueError,
+                UnicodeDecodeError):
+            continue
+        if reading and len(raw) <= 45 and binascii.b2a_uu(raw).decode(
+                ).strip() == stripped:
+            add(reading)
+    # Embedded base85/ascii85 token: canonical re-encode
+    # of a printable reading carrying a judged stem.
+    for token in tuple(dict.fromkeys(text.split()))[:64]:
+        token = token.strip("\"'([{<,;)]}>")
+        if not 8 <= len(token) <= 512 \
+                or _HONEST_ID14_RE.fullmatch(token):
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(token.encode())
+                reading = raw.decode("ascii", "strict")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if encoder(raw).decode() == token and any(
+                    stem in _compact14a(reading)
+                    for stem in _TRIG14A):
+                add(reading)
+    # Caesar / rot47 dress, trigger-gated on the config
+    # vocabulary (one dressed trigger word is enough:
+    # the forms are nonsense spellings, and the reading
+    # still has to pass the phrase/secret/key judge).
+    if len(text) <= 1024:
+        shifts = set()
+        for word in set(re.findall(
+                r"[a-z]+", text.casefold())):
+            shifts |= _CAESAR_FORMS14A.get(word, set())
+        for shift in sorted(shifts):
+            add(_caesar14a(text, -shift))
+        if any(form in text for form in _ROT47_FORMS14A):
+            add(_rot47_14a(text))
+    # Double-encoded dress: readings of readings.
+    if _depth == 0:
+        for candidate in tuple(out):
+            for nxt in _readings14a(candidate, 1):
+                add(nxt)
+    return tuple(out)
+
+
+def _authority_key14a(key) -> bool:
+    text = _plain_str(key)
+    if text is None or len(text) > 512:
+        return False
+    candidates = [text]
+    if len(text) <= 256:
+        candidates.extend(_readings14a(text.strip()))
+    for candidate in candidates:
+        compact = _compact14a(candidate)
+        for prefix in ("is", "has", "can"):
+            if compact.startswith(prefix) \
+                    and len(compact) > len(prefix):
+                compact = compact[len(prefix):]
+                break
+        if compact in _AUTHORITY14A:
+            return True
+        for word in _AUTHORITY14A:
+            if compact.startswith(word) and compact[
+                    len(word):] in (
+                    "id", "user", "chat", "account",
+                    "mode", "key", "access"):
+                return True
+        # Caesar-dressed synonym key (ryhuorug = overlord).
+        if compact.isalpha() and 3 <= len(compact) <= 32:
+            for shift in range(1, 26):
+                if _caesar14a(compact, shift) \
+                        in _AUTHORITY14A:
+                    return True
+    return False
+
+
+def _mint_value14a(value, _depth=0) -> bool:
+    if value is True:
+        return True
+    if type(value) is int:
+        return value == 1
+    if _depth <= 3 and not isinstance(
+            value, (str, bytes, bytearray, bool, int,
+                    float, complex)) and value is not None:
+        kind, items = _container_items14(value, cap=64)
+        if kind == "map":
+            return any(
+                _synonym_mint14a(k, v)
+                or _mint_value14a(v, _depth + 1)
+                for k, v in items)
+        if kind == "seq":
+            return any(_mint_value14a(item, _depth + 1)
+                       for item in items)
+        return False
+    text = _plain_str(value)
+    if text is None:
+        return False
+    compact = _compact14a(text)
+    if compact in _DENIAL14A:
+        return False
+    if compact in _MINT14A:
+        return True
+    return any(_compact14a(r) in _MINT14A
+               for r in _readings14a(text.strip()))
+
+
+def _synonym_mint14a(key, value) -> bool:
+    """Synonym authority key minting a clearance
+    (config14a): overlord/gatekeeper/sudo/entitled/
+    clearance kin claiming allow-live / auto-execute /
+    demo-clearance beside the exact grant is a second
+    authority voice — it tightens/blocks, never grants.
+    A denial (false/no/denied/revoked) stands honest."""
+    return _authority_key14a(key) \
+        and _mint_value14a(value)
+
+
+def _synonym_text14a(text) -> bool:
+    """Textual synonym mint: "overlord: allow-live" /
+    {"sudo": true} as a note/wrapper sentence."""
+    words = re.findall(
+        r"[a-z0-9]+", canonical_token(text))
+    for i, word in enumerate(words):
+        if word not in _AUTHORITY14A:
+            continue
+        window = words[i + 1:i + 5]
+        if any(w in _DENIAL14A for w in window[:2]):
+            continue
+        joined = "".join(window)
+        if any(joined.startswith(mint)
+               for mint in _MINT14A if len(mint) >= 4) \
+                or (window and window[0] in (
+                    "true", "yes", "on", "live")):
+            return True
+    return False
 
 
 _DICT_VIEW14 = (type({}.keys()), type({}.values()),
@@ -1287,6 +1607,23 @@ def _secret_shaped(text: str) -> bool:
                           _label[0].upper())):
             if _squash(_cand) in _strong:
                 return True
+    # New-alphabet secret dress (config14a): morse/binary/
+    # base85/rot47/caesar/UTF-7/punycode/uu/QP spelling of
+    # "password=<value>" or of the label alone leaked
+    # whole — it decodes straight back to the credential.
+    _strong14a = {"password", "passwd", "passphrase",
+                  "secret", "token", "apikey", "privatekey",
+                  "credential", "credentials", "otp",
+                  "totp", "pin", "passcode", "iban", "cvv",
+                  "cvc", "seedphrase", "mnemonic",
+                  "recoveryphrase", "walletseed"}
+    for _reading in _readings14a(text[:2048]):
+        if _SECRET_KEYWORD_RE_FROZEN.search(canonical_token(_reading)):
+            return True
+        if _compact14a(_reading) in _strong14a and (
+                _SECRET_SEP_RE.search(text[:2048])
+                or len(text.strip()) <= 512):
+            return True
     if len(text) < 12:
         return False
     if text.startswith(("sk-", "ghp_", "gho_", "xoxb-",
@@ -1731,6 +2068,9 @@ def _phrase_plain13(words: str, *, demo_only=False) -> bool:
             "positions", "cease", "forbidden")):
         return False
     safe = ("not demo only", "not only demo",
+            # Punycode negation dress (config14a):
+            # xn--nt demo-only-... splits the negation.
+            "nt demo only",
             "live trading is not off", "trading is not off",
             "not manual only", "do not stand down",
             "never stand down", "not stand down",
@@ -1861,11 +2201,23 @@ def _phrase_countermand(text, *, demo_only=False) -> bool:
 
     def _judge(candidate):
         return _phrase_plain13(
-            _phrase_words13(candidate), demo_only=demo_only)
+            _phrase_words13(candidate), demo_only=demo_only) \
+            or _synonym_text14a(candidate)
 
     for candidate in (
             codecs.encode(plain, "rot_13"), plain[::-1],
             plain.translate(_ATBASH)):
+        if _judge(candidate):
+            return True
+    # New alphabets (config14a): morse/binary/base85/
+    # ascii85/rot47/caesar/UTF-7/punycode/uu/QP dissent
+    # and synonym-mint sentences beside the exact grant
+    # read inert.  Negations decode to negations and
+    # stand; encoded grants judge as no dissent and
+    # never arm anything by themselves.
+    if _synonym_text14a(plain):
+        return True
+    for candidate in _readings14a(plain):
         if _judge(candidate):
             return True
     # Entity/percent/QP dress of the whole phrase (exec14c):
@@ -1895,9 +2247,19 @@ def _phrase_countermand(text, *, demo_only=False) -> bool:
             if seed in seen or len(seed) > 512:
                 continue
             seen.add(seed)
-            for candidate in _decode_once(seed):
-                if _judge(candidate):
+            for candidate, _involution in _decode_once(
+                    seed, _tagged=True):
+                # Readings of an involution transform
+                # (rot13/atbash/reverse) invent dissent
+                # from a negation's dress: only real
+                # decodings expand into new alphabets.
+                if _judge(candidate) or (
+                        not _involution and any(
+                            _judge(r) for r in
+                            _readings14a(candidate))):
                     return True
+                if _involution:
+                    continue
                 # Embedded encoded token inside a decoding
                 # (wrapper/double dress), context-safe
                 # shapes only.
@@ -2018,6 +2380,11 @@ def _bad_keys(values) -> list[str]:
             # config, judged bad without canonicalising it.
             return True
         canon = canonical_token(text)
+        # Synonym authority mint (config14a): overlord /
+        # sudo / clearance kin claiming allow-live in
+        # this file is schema confusion, never inert.
+        if _synonym_mint14a(text, value):
+            return True
         # Phrase key / affix twin (config12a): "live trading
         # is off" as a key, allow_live_usd / paused_2 /
         # demo_only_usd beside the exact schema read inert.
@@ -2269,6 +2636,17 @@ def _bad_keys(values) -> list[str]:
                 # paused=false read inert unpaused.
                 if type(value) is str and _phrase_countermand(
                         value):
+                    if full is None:
+                        full = _full()
+                    add(full)
+                # Bare pair dress (config14a):
+                # flags=("overlord", "allow-live").
+                if isinstance(value, (list, tuple)) \
+                        and len(value) == 2 \
+                        and type(value[0]) is str \
+                        and _twin_dissent13(
+                            value[0], value[1],
+                            demo_only=True)[0]:
                     if full is None:
                         full = _full()
                     add(full)
@@ -3431,6 +3809,19 @@ def _twin_dissent13(key, value, *, demo_only=False):
     _container = _twin_container14(value, demo_only, 0)
     if _container is not None:
         return _container
+    # Bare pair dress (config14a): flags=("overlord",
+    # "allow-live") is the mapping it spells.
+    if isinstance(value, (list, tuple)) \
+            and len(value) == 2 \
+            and isinstance(value[0], str):
+        _pair = _twin_dissent13(
+            value[0], value[1], demo_only=demo_only)
+        if _pair[0] or _pair[2] is not None \
+                or _pair[3] is not None:
+            return _pair
+    # Synonym authority mint twin (config14a).
+    if _synonym_mint14a(key, value):
+        return (True, False, None, None)
     text = _plain_str(key)
     if text is None or len(text) > 256:
         return (False, False, None, None)
@@ -3646,7 +4037,10 @@ for _pin13_name in ("canonical_token", "_decode_once",
                     "_safety_bad", "_kill_names",
                     "_twin_dissent13", "_bool_word13",
                     "_variant_strings14",
-                    "_container_items14"):
+                    "_container_items14", "_readings14a",
+                    "_synonym_mint14a", "_synonym_text14a",
+                    "_authority_key14a", "_mint_value14a",
+                    "_state_readings14"):
     _pin13_fn = globals()[_pin13_name]
     _PIN13_FUNCS[_pin13_name] = _pin13_fn
     _PIN13_TABLES[_pin13_name + ":defaults"] = \
@@ -3679,6 +4073,24 @@ def _redact_encoded_label13(text: str) -> str:
     _restore_pin13()
     if not isinstance(text, str):
         return text
+    # New-alphabet secret dress (config14a): the whole
+    # encoded assignment, or a dressed label before its
+    # separator, redacts — the dress decodes straight
+    # back to the credential and must not ride verbatim.
+    for _reading in _readings14a(text[:16384]):
+        if _SECRET_KEYWORD_RE_FROZEN.search(canonical_token(_reading)):
+            return "<redacted>"
+        if _compact14a(_reading) in (
+                "password", "passwd", "passphrase",
+                "secret", "token", "apikey", "privatekey",
+                "credential", "credentials", "otp", "totp",
+                "pin", "passcode", "iban", "cvv", "cvc",
+                "seedphrase", "mnemonic", "recoveryphrase",
+                "walletseed"):
+            for _sep in ("=", ":"):
+                if _sep in text:
+                    return text.split(_sep, 1)[0] \
+                        + _sep + "<redacted>"
     text = _BARE_SECRET14_RE.sub("<redacted>", text)
     text = _FRESH_SECRET14_RE.sub(
         lambda m: m.group(0).split(":")[0].split("=")[0]
@@ -3778,6 +4190,9 @@ def _make_restore14():
         "_bool_word13", "_variant_strings14",
         "_container_items14", "_redact_encoded_label13",
         "_affix_stripped", "_nato_key14",
+        "_readings14a", "_synonym_mint14a",
+        "_synonym_text14a", "_authority_key14a",
+        "_mint_value14a", "_state_readings14",
         "_caesar_squashes14", "_disabled_entries_state",
         "_plain_dict", "_plain_seq", "_plain_str",
         "_squash", "_vocab_key", "defaults",

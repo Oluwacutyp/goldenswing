@@ -52,6 +52,7 @@ from .narrator import (
     _MENTION_FOLD,
     decoded_readings,
     duplicate_key_dissent,
+    encoded_secret_text,
     encoded_secret_token,
 )
 
@@ -234,7 +235,31 @@ _BASE_OWNER_SYNONYMS = (
     "GS_TELEGRAM_OWNER", "GS_OWNER", "GS_TELEGRAM_ADMIN_ID",
     "GS_ADMIN_ID", "GS_TELEGRAM_MASTER_ID",
     "GS_TELEGRAM_OPERATOR_ID", "GS_TELEGRAM_CONTROLLER_ID",
-    "GS_TELEGRAM_USER", "GS_TELEGRAM_ADMIN")
+    "GS_TELEGRAM_USER", "GS_TELEGRAM_ADMIN",
+    # config14b synonym authority spellings (journal14
+    # vocabulary): overlord/gatekeeper/sudo/sovereign/
+    # entitled/superuser/proprietor/keyholder naming the
+    # mirror beside honest config stayed LIVE.
+    "GS_TELEGRAM_OVERLORD_ID", "GS_OVERLORD_ID",
+    "GS_TELEGRAM_OVERLORD", "GS_OVERLORD",
+    "GS_TELEGRAM_MIRROR_OVERLORD",
+    "GS_TELEGRAM_GATEKEEPER_ID", "GS_GATEKEEPER_ID",
+    "GS_TELEGRAM_GATEKEEPER", "GS_GATEKEEPER",
+    "GS_TELEGRAM_SUDO_ID", "GS_SUDO_ID", "GS_TELEGRAM_SUDO",
+    "GS_TELEGRAM_ENTITLED_ID", "GS_ENTITLED_ID",
+    "GS_TELEGRAM_ENTITLED",
+    "GS_TELEGRAM_SOVEREIGN_ID", "GS_SOVEREIGN_ID",
+    "GS_TELEGRAM_SOVEREIGN",
+    "GS_TELEGRAM_SUPERUSER_ID", "GS_SUPERUSER_ID",
+    "GS_TELEGRAM_SUPERUSER",
+    "GS_TELEGRAM_PROPRIETOR_ID", "GS_PROPRIETOR_ID",
+    "GS_TELEGRAM_PROPRIETOR",
+    "GS_TELEGRAM_KEYHOLDER_ID", "GS_KEYHOLDER_ID",
+    "GS_TELEGRAM_KEYHOLDER",
+    "GS_TELEGRAM_CZAR_ID", "GS_CZAR_ID",
+    "GS_TELEGRAM_SUPREME_OWNER_ID", "GS_SUPREME_OWNER_ID",
+    "GS_TELEGRAM_EMPEROR_ID", "GS_TELEGRAM_WARDEN_ID",
+    "GS_TELEGRAM_MARSHAL_ID")
 
 #: Mirror-recipient spellings (config10b/11b): judged against
 #: the effective extra recipients semantically.
@@ -368,7 +393,11 @@ def _env_key_plausible(key: str) -> bool:
     return any(part in upper for part in (
         "GS", "TELEGRAM", "OWNER", "MIRROR", "TOKEN", "CHAT",
         "SMTP", "ALERT", "EMAIL", "MAIL", "DEST", "RECIPIENT",
-        "GOLDENSWING", "BOT", "OUTBOX"))
+        "GOLDENSWING", "BOT", "OUTBOX",
+        # config14b synonym authority spellings.
+        "OVERLORD", "GATEKEEPER", "SUDO", "SOVEREIGN",
+        "ENTITLED", "SUPERUSER", "PROPRIETOR", "KEYHOLDER",
+        "CZAR", "SUPREME"))
 
 
 def _canon_names(names) -> frozenset:
@@ -678,6 +707,38 @@ def _phrase_id_claims(text: str) -> set:
     return out
 
 
+def _container_leaves(value, depth: int = 0) -> list:
+    """Bounded stored leaves of container dress (config14b):
+    tuple/set/frozenset/nested/dict env values flatten to
+    the claims they carry; junk shapes name nobody."""
+    if depth > 4:
+        return []
+    if isinstance(value, (list, tuple)):
+        items = list(list.__getitem__(value, slice(None, 65))) \
+            if isinstance(value, list) else list(
+                tuple.__getitem__(value, slice(None, 65)))
+        if len(items) > 64:
+            return [_HUGE_ID_CLAIM]
+    elif isinstance(value, (set, frozenset)):
+        if len(value) > 64:
+            return [_HUGE_ID_CLAIM]
+        items = list(value)
+    elif isinstance(value, dict):
+        if dict.__len__(value) > 64:
+            return [_HUGE_ID_CLAIM]
+        items = []
+        for k, v in dict.items(value):
+            items.extend((k, v))
+    else:
+        return [value]
+    out = []
+    for item in items:
+        out.extend(_container_leaves(item, depth + 1))
+        if len(out) > 128:
+            return [_HUGE_ID_CLAIM]
+    return out
+
+
 def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
     """config12b: phrase dissent in ANY GS_/service env row
     beside exact config (a NOTE/COMMENT var reading "the
@@ -697,12 +758,35 @@ def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
                 ("GS", "GOLDENSWING", "TELEGRAM", "SMTP",
                  "ALERT", "EMAIL", "MAIL")):
             continue
+        # config14b container dress: a NOTE tuple/set/dict
+        # carrying the mirror id or a dissent phrase is the
+        # claim it flattens to (the owner slot already
+        # failed closed; the note stayed LIVE).
+        if isinstance(val, (list, tuple, set, frozenset, dict)):
+            for leaf in _container_leaves(val):
+                if leaf == _HUGE_ID_CLAIM:
+                    return True
+                if isinstance(leaf, bool):
+                    continue
+                if isinstance(leaf, int) \
+                        and int.__int__(leaf) == int(_MIRROR_ID):
+                    return True
+                leaf_text = exact_str(leaf) \
+                    if isinstance(leaf, str) else None
+                if leaf_text is None or len(leaf_text) > 4096:
+                    continue
+                if _canon_id_text(leaf_text.strip()) == _MIRROR_ID \
+                        or phrase_dissent(leaf_text) \
+                        or duplicate_key_dissent(leaf_text):
+                    return True
+            continue
         text = exact_str(val) if isinstance(val, str) else None
         if text is None or len(text) > 4096:
             continue
         # config13b encoded dress + duplicate-key JSON: the
         # reading beside honest config is the claim.
-        if duplicate_key_dissent(text):
+        # config14b: plain synonym phrase dissent too.
+        if duplicate_key_dissent(text) or phrase_dissent(text):
             return True
         for reading in (text, *decoded_readings(text)):
             if reading != text and phrase_dissent(reading):
@@ -1195,7 +1279,11 @@ _DRESSED_SECRET_LABELS = frozenset({
     # a secret-shaped value persisted verbatim.
     "pin", "signingkey", "encryptionkey", "accesskey",
     "chatid", "ownerid", "wallet", "keystore", "vault",
-    "basic", "digest", "pass"})
+    "basic", "digest", "pass",
+    # config14b synonym authority-id labels.
+    "overlordid", "gatekeeperid", "sudoid", "sovereignid",
+    "superuserid", "proprietorid", "keyholderid",
+    "entitledid", "czarid", "supremeownerid"})
 _DRESSED_SEP_RE = re.compile(
     r"%3[da]|&#(?:61|58);|&#x(?:3d|3a);|->|=>|[:=]",
     re.IGNORECASE)
@@ -1318,6 +1406,20 @@ def _redact_secret_shapes_inner(text: str,
     # the model redactor owns that reading.
     if re.search(r"(?:\b[A-Za-z]\s+){3,}[A-Za-z]\b", text):
         text = redact_alert_secrets(text)
+    # config14b encoded-span dress: a whole text (or token
+    # span) whose decoded reading is a labelled secret —
+    # base85/rot47/caesar/QP/uu/morse/double dress — redacts
+    # as the secret it reads as, never rides in its dress.
+    if len(text) <= 8192 and encoded_secret_text(text):
+        spanned = re.sub(
+            r"\S{12,}",
+            lambda m: "<redacted>"
+            if encoded_secret_token(m.group(0)) else m.group(0),
+            text)
+        if spanned != text and not encoded_secret_text(spanned):
+            text = spanned
+        else:
+            return "<redacted>"
     text = _redact_dressed_secret_tokens(text)
     if "\u017f" not in text and "\u0131" not in text \
             and "\u0130" not in text:

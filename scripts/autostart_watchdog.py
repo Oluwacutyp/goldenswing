@@ -423,7 +423,20 @@ def _argv_arms_live(argv) -> bool:
                  "permitlive", "authorizelive", "armlive",
                  "unlocklive", "liveenabled",
                  "allowlivetrading", "livetradingallowed",
-                 "permitlivetrading")
+                 "permitlivetrading",
+                 # Synonym authority grant flags (config14c):
+                 # --overlord/--sudo/--god-mode claim live
+                 # authority in dress and refuse the spawn.
+                 "overlord", "gatekeeper", "sudo",
+                 "sovereign", "czar", "superuser",
+                 "entitled", "entitlement", "godmode",
+                 "rootaccess", "skeletonkey", "master",
+                 "principal", "moderator", "proprietor",
+                 "emperor", "warden", "marshal",
+                 "keyholder", "privileged", "elevated",
+                 "commander", "chief", "boss", "king",
+                 "overlordid", "sudouser",
+                 "gatekeeperchat")
     for a in argv:
         if type(a) is not str:
             # A str-subclass token's stored value is what the
@@ -445,7 +458,8 @@ def _argv_arms_live(argv) -> bool:
         _flag_part, _eq, _flag_val = token.partition("=")
         _false_value = bool(_eq) and _flag_val.strip().strip(
             "\"'").casefold() in (
-            "0", "false", "no", "off", "demo", "disabled")
+            "0", "false", "no", "off", "demo", "disabled",
+            "revoked", "denied", "withdrawn", "refused")
         _stem0 = lib._fold_stem(_flag_part)
         # Phrase/affix dress (config12c): --live-trading-
         # is-off and --please-no-live read as arming,
@@ -467,6 +481,10 @@ def _argv_arms_live(argv) -> bool:
                      "liveauthorizationrevoked",
                      "noallowlive", "notallowlive")
         _flag_stems = lib._decoded_stems(_flag_part) | {_stem0}
+        if token.startswith("-") and _false_value and (
+                _stem0 in _synonyms
+                or _flag_stems & set(_synonyms)):
+            continue  # synonym authority revoked: no claim
         if token.startswith("-") and _stem0 in (
                 "notdemoonly", "notpaperonly",
                 "killswitchoff", "killswitchdisabled",
@@ -1810,6 +1828,17 @@ def _spawn_env() -> dict:
                     r"(?:/[A-Za-z0-9_+-]+)*", val.strip())) \
                 or (not lib._secret_shaped_key(key)
                     and lib._secret_phrase_value(val)) \
+                or (any(marker in stem
+                        for stem in lib._decoded_stems(key)
+                        for marker in (
+                            "password", "passwd", "token",
+                            "secret", "credential", "apikey",
+                            "privatekey", "session",
+                            "skeletonkey", "rootaccess",
+                            "godmode"))
+                    and not any(part in stem
+                                for part in
+                                lib._HONEST_STEM_PARTS)) \
                 or (canon.startswith(("gs_", "mt5_"))
                     and not lib._secret_shaped_key(key)
                     and lib._phrase_countermand(val)) \

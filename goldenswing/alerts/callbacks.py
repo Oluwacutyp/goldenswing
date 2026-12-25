@@ -42,6 +42,8 @@ from enum import Enum
 from itertools import islice
 from typing import Mapping, Protocol, runtime_checkable
 
+from .narrator import encoded_secret_text, encoded_secret_token
+
 CALLBACK_PREFIX = "gs"
 
 #: Characters Telegram/JSON cannot carry (C0 controls except tab,
@@ -464,7 +466,19 @@ def _redact_raw(text: str) -> str:
     text = _SECRET_PLURAL_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_CAMEL_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_DRESS_RE.sub(_dress_sub, text)
-    return _redact_encoded_blobs(text)
+    text = _redact_encoded_blobs(text)
+    # config14b encoded-span dress (base85/rot47/caesar/QP/
+    # uu/morse/double): the reading is the secret.
+    if len(text) <= 8192 and encoded_secret_text(text):
+        spanned = re.sub(
+            r"\S{12,}",
+            lambda m: "<redacted>"
+            if encoded_secret_token(m.group(0)) else m.group(0),
+            text)
+        if spanned != text and not encoded_secret_text(spanned):
+            return spanned
+        return "<redacted>"
+    return text
 
 
 _REDACT_CACHE: dict[str, str] = {}

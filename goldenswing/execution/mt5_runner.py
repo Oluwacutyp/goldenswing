@@ -5895,7 +5895,9 @@ class MT5RunnerConfig:
             elif isinstance(_val, list):
                 _val = list.copy(_val)
             elif isinstance(_val, (set, frozenset)):
-                _val = set.copy(_val)
+                _val = (frozenset.copy(_val)
+                        if type(_val) is frozenset
+                        else set.copy(_val))
             _entry[_k] = _val
         # Twin-attr dissent (config12a): note="demo only
         # please" / stand_down / allow_live_2=False /
@@ -6205,7 +6207,10 @@ class MT5RunnerConfig:
                     seq = list(tuple.__getitem__(
                         node, slice(None)))
                 elif isinstance(node, (set, frozenset)):
-                    seq = list(set.copy(node))
+                    seq = list(
+                        frozenset.copy(node)
+                        if type(node) is frozenset
+                        else set.copy(node))
                 elif hasattr(node, "__iter__"):
                     seq = []
                     try:

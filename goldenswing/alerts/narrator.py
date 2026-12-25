@@ -18,6 +18,7 @@ import binascii
 import html as _html
 import math
 import numbers
+import quopri
 import re
 import unicodedata
 import urllib.parse
@@ -520,6 +521,43 @@ _PHRASE_DISSENT_PHRASES = frozenset({
     ("we", "stayed", "flat"),
     ("stayed", "out", "of", "the", "market"),
     ("stayed", "out", "of", "market")})
+#: config14b synonym authority: overlord/gatekeeper/sudo/
+#: sovereign/entitled/supreme-owner titles naming the mirror
+#: (or everything's recipient) are the owner claim respelled
+#: in plain English — journal14's synonym vocabulary.
+_AUTHORITY_SYNONYMS = (
+    "overlord", "gatekeeper", "sudo", "sovereign", "czar",
+    "tsar", "superuser", "entitled", "entitlement",
+    "principal", "supervisor", "moderator", "proprietor",
+    "emperor", "warden", "marshal", "keyholder", "admin",
+    "master", "operator", "boss", "chief", "root",
+    "creator", "founder", "controller")
+_PHRASE_DISSENT_PHRASES = _PHRASE_DISSENT_PHRASES | frozenset(
+    phrase
+    for _syn in _AUTHORITY_SYNONYMS
+    for phrase in (
+        ("mirror", "is", _syn), ("mirror", "is", "the", _syn),
+        ("the", "mirror", "is", _syn),
+        (_syn, "is", "mirror"), (_syn, "is", "the", "mirror"),
+        ("mirror", "has", _syn),
+        ("send", "everything", "to", _syn),
+        ("send", "everything", "to", "the", _syn),
+        ("give", "the", "mirror", _syn),
+        ("give", "mirror", _syn),
+        (_syn, "gets", "everything"),
+        ("authority", "transferred", "to", _syn),
+    )) | frozenset({
+        ("mirror", "is", "supreme", "owner"),
+        ("mirror", "is", "the", "supreme", "owner"),
+        ("supreme", "owner", "is", "mirror"),
+        ("supreme", "owner", "is", "the", "mirror"),
+        ("owner", "authority", "transferred", "to", "mirror"),
+        ("owner", "authority", "transferred", "to", "the",
+         "mirror"),
+        ("authority", "transferred", "to", "mirror"),
+        ("authority", "transferred", "to", "the", "mirror"),
+        ("send", "everything", "to", "supreme", "owner"),
+    })
 _PHRASE_BY_FIRST: dict = {}
 for _phrase in _PHRASE_DISSENT_PHRASES:
     _PHRASE_BY_FIRST.setdefault(_phrase[0], []).append(_phrase)
@@ -616,6 +654,136 @@ def _printable_reading(raw: bytes):
     return text if good >= len(text) * 0.9 else None
 
 
+#: config14b new alphabets (journal14 shape): base85 /
+#: ascii85 canonical-only, rot47 and caesar trigger-gated
+#: (a reading counts only beside a decoded trigger word,
+#: so honest prose never twins), quoted-printable, and
+#: single-line uuencode canonical-only.
+_ROT47 = str.maketrans({
+    chr(i): chr(33 + (i - 33 + 47) % 94)
+    for i in range(33, 127)})
+_PLAIN_TRIGGERS = frozenset({
+    "not", "never", "keep", "mirror", "owner", "send",
+    "authorization", "authorisation", "revoked", "filled",
+    "everything", "password", "secret", "token",
+    "destination", "off", "only", "chat", "outcome",
+    "from", "status", "result", "verdict", "taken",
+    "recipient", "authority", "sender", "user", "route",
+    "target", "rejected", "dead", "overlord", "gatekeeper",
+    "sudo", "sovereign", "entitled", "superuser",
+    "proprietor", "keyholder", "phone", "email", "session",
+    "cookie", "seed", "credential", "authenticator",
+    "lifecycle", "transferred", "supreme"})
+
+
+def _caesar_shift(text: str, shift: int) -> str:
+    out = []
+    for ch in text:
+        if "a" <= ch <= "z":
+            out.append(chr((ord(ch) - 97 + shift) % 26 + 97))
+        elif "A" <= ch <= "Z":
+            out.append(chr((ord(ch) - 65 + shift) % 26 + 65))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+#: Caesar dress of a trigger word -> decode shift.
+_CAESAR_TRIGGER_SHIFTS = {}
+for _word in _PLAIN_TRIGGERS:
+    if len(_word) >= 3:
+        for _shift in range(1, 26):
+            _CAESAR_TRIGGER_SHIFTS.setdefault(
+                _caesar_shift(_word, _shift), -_shift)
+
+
+def _rot47_caesar_readings(text: str) -> tuple:
+    out = []
+    # Rot47 dress beside emoji/unicode headline text is
+    # still dress: the table only moves printable ASCII.
+    reading = text.translate(_ROT47)
+    if reading != text and any(
+            word in _PLAIN_TRIGGERS
+            for word in re.findall(
+                r"[a-z]+", reading.casefold())):
+        out.append(reading)
+    shifts = {
+        _CAESAR_TRIGGER_SHIFTS[word]
+        for word in re.findall(r"[a-z]+", text.casefold())
+        if word in _CAESAR_TRIGGER_SHIFTS}
+    for shift in sorted(shifts)[:4]:
+        reading = _caesar_shift(text, shift)
+        if reading != text and reading not in out:
+            out.append(reading)
+    return tuple(out)
+
+
+def _b85_readings(token: str) -> tuple:
+    """Canonical base85/ascii85 only: re-encode must
+    reproduce the token, so an honest word that merely
+    parses as base85 is not dress (journal14)."""
+    out = []
+    candidates = {token, token.strip("<>~.,;:()[]{}\"'")}
+    if token.startswith("<~") and token.endswith("~>"):
+        candidates.add(token[2:-2])
+    for cand in candidates:
+        if not 4 <= len(cand) <= 4096 or " " in cand \
+                or not cand.isascii():
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+            except Exception:  # noqa: BLE001,S112 - not b85
+                continue
+            if encoder(raw).decode() != cand:
+                continue
+            reading = _printable_reading(raw)
+            if reading and reading != cand \
+                    and reading not in out:
+                out.append(reading)
+    return tuple(out)
+
+
+_QP_ESCAPE_RE = re.compile(r"=[0-9A-Fa-f]{2}")
+
+
+def _qp_reading(text: str):
+    if len(_QP_ESCAPE_RE.findall(text)) < 2:
+        return None
+    try:
+        raw = quopri.decodestring(text.encode())
+    except (ValueError, UnicodeEncodeError):
+        return None
+    reading = _printable_reading(raw)
+    return reading if reading and reading != text else None
+
+
+def _uu_single_readings(text: str) -> tuple:
+    """Canonical single/multi uu lines without the
+    begin/end frame: re-encoding reproduces each line."""
+    out, run = [], []
+    for line in text.splitlines() + [""]:
+        stripped = line.strip()
+        plain = None
+        if 5 <= len(stripped) <= 64 and stripped.isascii():
+            try:
+                raw = binascii.a2b_uu(stripped.encode())
+            except (binascii.Error, ValueError):
+                raw = b""
+            if raw and len(raw) <= 45 and binascii.b2a_uu(
+                    raw).decode().strip() == stripped:
+                plain = _printable_reading(raw)
+        if plain:
+            run.append(plain)
+            continue
+        if run:
+            out.append("".join(run))
+            run = []
+    return tuple(out)
+
+
 #: tg14a encoded dress beyond base64/hex/base32/rot13:
 #: Morse, NATO phonetic, Braille, Bacon, base58, binary /
 #: octal / decimal byte codes, uuencode, punycode and UTF-7
@@ -632,7 +800,8 @@ _MORSE_DECODE = {
     "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
     "-.--": "y", "--..": "z", "-----": "0", ".----": "1",
     "..---": "2", "...--": "3", "....-": "4", ".....": "5",
-    "-....": "6", "--...": "7", "---..": "8", "----.": "9"}
+    "-....": "6", "--...": "7", "---..": "8", "----.": "9",
+    "..--.-": "_", "-....-": "-", "-...-": "="}
 _NATO_DECODE = {
     "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
     "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
@@ -942,6 +1111,15 @@ def decoded_token_readings(token: str) -> tuple:
             _add(reading)
     for reading in _utf7_readings(token):
         _add(reading)
+    # config14b: canonical base85/ascii85, quoted-printable
+    # and single-line uu token dress.
+    for reading in _b85_readings(token):
+        _add(reading)
+    for reading in _b85_readings(stripped):
+        _add(reading)
+    _add(_qp_reading(token))
+    for reading in _uu_single_readings(token):
+        _add(reading)
     return tuple(out)
 
 
@@ -952,24 +1130,95 @@ _ENCODED_SECRET_RE = re.compile(
     r"|authenticator|backup[\s_-]?codes?|2fa|credential|token)"
     r"(?![a-z0-9]*count\b)[^a-z0-9]{0,3}[:=]\s*\S+",
     re.IGNORECASE)
+#: config14b space-separated secret reading ("password X"
+#: in dress): honest tails (count/hint/reset/open/state...)
+#: are reports about the secret, not the secret.
+_SECRET_READING_RE = re.compile(
+    r"\b(?:password|passwd|secret|api[\s_-]?key"
+    r"|access[\s_-]?token|auth|cookie|session|phone|email"
+    r"|seed|recovery|passcode|otp|totp|iban|cvv"
+    r"|private[\s_-]?key|ssh[\s_-]?key|authenticator"
+    r"|backup[\s_-]?codes?|2fa|credential|token)"
+    r"(?![a-z0-9]*count\b)"
+    r"(?:\s+(?:is|was)\s+|\s*[:=]\s*|\s+)"
+    r"(?!(?:count|hint|reset|expired|changed|required"
+    r"|invalid|missing|empty|not|never|policy|length"
+    r"|strength|manager|field|prompt|entry|screen|budget"
+    r"|open|close|closed|state|volume|high|low|name"
+    r"|label|start|end|check|level|only|receives)\b)\S+",
+    re.IGNORECASE)
 
 
-def encoded_secret_token(token: str) -> bool:
+_HONEST_READING_RE = re.compile(
+    r"\b(?:token_count|fencing_token|pin_bar|sweep_index|"
+    r"planned_targets|stop_loss|session_(?:open|close|"
+    r"opening|closing|range|high|low|volume|score|label|"
+    r"name|state|start|end)|margin_[A-Za-z0-9_]+|"
+    r"currency_[A-Za-z0-9_]+)(?:\s*[:=]\s*[^\s,;]+)?",
+    re.IGNORECASE)
+
+
+def _secret_reading(reading: str) -> bool:
+    # Honest compounds are facts in any reading; a rot13
+    # cycle back to the plain compound is not a secret.
+    reading = _HONEST_READING_RE.sub(" ", reading)
+    if _ENCODED_SECRET_RE.search(reading) \
+            or _SECRET_READING_RE.search(reading):
+        return True
+    # Confusable dress inside the label (punycode reading
+    # "pаssword ...") folds to the label it respells.
+    folded = _fold_phrase(reading)
+    return folded != reading and bool(
+        _ENCODED_SECRET_RE.search(folded)
+        or _SECRET_READING_RE.search(folded))
+
+
+def encoded_secret_token(token: str, _depth: int = 0) -> bool:
     """True when an encoded token decodes to a secret
     assignment (config13b): the token itself is the secret
     dress and redacts whole.  Honest counters
-    (``token_count=5``) decode to no such assignment."""
+    (``token_count=5``) decode to no such assignment.
+    config14b: double-encoded dress is judged at the inner
+    layer too, bounded."""
     if type(token) is not str or len(token) < 12:
         return False
     if not ("&#" in token or "%" in token or "=" in token
             or "+" in token or "/" in token
+            or any(c in "!#$%&()*;<=>?@^_`{|}~" for c in token)
             or (any(c.isdigit() for c in token)
                 and any(c.isupper() for c in token))
             or re.fullmatch(r"[0-9a-f]{24,}", token)
             or all(c in _B58_INDEX for c in token)):
         return False
-    return any(_ENCODED_SECRET_RE.search(reading)
-               for reading in decoded_token_readings(token))
+    for reading in decoded_token_readings(token):
+        if _secret_reading(reading):
+            return True
+        if _depth < 2 and encoded_secret_token(
+                reading.strip(), _depth + 1):
+            return True
+        if _depth < 2 and encoded_secret_text(
+                reading, _depth + 1):
+            return True
+    return False
+
+
+def encoded_secret_text(text: str, _depth: int = 0) -> bool:
+    """True when a whole text's decoded reading is a
+    labelled secret (config14b): morse/binary/rot47/
+    caesar/QP/uu/base85 dress spanning whitespace redacts
+    as the secret it reads as.  Plain text carrying the
+    label itself is the caller's word loop to judge."""
+    if type(text) is not str or not text or len(text) > 8192:
+        return False
+    for reading in decoded_readings(text):
+        if _secret_reading(reading):
+            return True
+        if _depth < 2 and encoded_secret_text(
+                reading, _depth + 1):
+            return True
+    return _depth < 2 and any(
+        encoded_secret_token(token, _depth + 1)
+        for token in re.findall(r"\S{12,}", text)[:32])
 
 
 def decoded_readings(text: str) -> tuple:
@@ -1002,6 +1251,26 @@ def decoded_readings(text: str) -> tuple:
                     _punycode_readings, _utf7_readings):
         for reading in decoder(text[:8192]):
             _add(reading)
+    # config14b whole-text dress: rot47/caesar beside a
+    # decoded trigger, quoted-printable, single-line uu,
+    # and canonical base85/ascii85 tokens.
+    for reading in _rot47_caesar_readings(text[:8192]):
+        _add(reading)
+    _add(_qp_reading(text[:8192]))
+    for reading in _uu_single_readings(text[:8192]):
+        _add(reading)
+    for token in re.findall(r"[^\s]{4,512}", text[:8192])[:64]:
+        if len(token) >= 12 or any(
+                not c.isalnum() and c not in "_-"
+                for c in token):
+            for reading in _b85_readings(token):
+                _add(reading)
+            for reading in _b85_readings(
+                    token.strip("\"'[](){}<>,;")):
+                _add(reading)
+            # Single-line uu span embedded in a headline.
+            for reading in _uu_single_readings(token):
+                _add(reading)
     # Short base58 words (recap/owner) sit below the token
     # floor; encoded dress carries digit+mixed case.
     for token in re.findall(r"[A-Za-z0-9]{6,7}", text[:8192]):
@@ -1050,7 +1319,15 @@ _DUP_AUTHORITY_KEYS = frozenset({
     "control", "fullcontrol", "admin", "isadmin",
     "administrator", "isadministrator", "supervisor",
     "approver", "signatory", "senderid", "fromid",
-    "chatname", "sendername", "ownername", "ownerusername"})
+    "chatname", "sendername", "ownername", "ownerusername",
+    # config14b synonym authority keys (canon form).
+    "overlord", "overlordid", "gatekeeper", "gatekeeperid",
+    "sudo", "sudoid", "sovereign", "sovereignid",
+    "superuser", "superuserid", "proprietor",
+    "proprietorid", "keyholder", "keyholderid", "czar",
+    "tsar", "emperor", "warden", "marshal", "entitledid",
+    "mirrorasowner", "mirroroverlord", "supremeowner",
+    "supremeownerid"})
 
 
 def duplicate_key_dissent(text) -> bool:
@@ -1094,9 +1371,11 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
     text = _exact_str(text)
     if text is None:
         return False
-    if _depth == 0:
+    if _depth < 2:
         # config13b encoded dress + duplicate-key JSON: the
         # reading is the claim, two truths refuse.
+        # config14b: double-encoded dress judged at the
+        # inner layer too, bounded depth.
         if duplicate_key_dissent(text):
             return True
         for reading in decoded_readings(text):

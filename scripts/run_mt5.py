@@ -48,6 +48,8 @@ for _stream in (_sys.stdout, _sys.stderr):
 
 import argparse
 import base64
+import binascii
+import codecs
 import contextlib
 import html
 import json
@@ -131,12 +133,122 @@ def _stored_env(env=None) -> dict:
     env = os.environ if env is None else env
     try:
         if isinstance(env, dict):
-            return dict(dict.items(env))
-        if type(env) is type(os.environ):
-            return dict(env.items())
+            rows = dict(dict.items(env))
+        elif type(env) is type(os.environ):
+            rows = dict(env.items())
+        else:
+            return {}
     except Exception:  # noqa: BLE001 - unreadable env
         return {}
-    return {}
+    # Str-subclass rows (config14c): a dissent value in a
+    # str subclass was skipped by exact-type checks while
+    # the exact grant rode; judge stored bytes as exact str.
+    def _exact(value):
+        if type(value) is str or not isinstance(value, str):
+            return value
+        try:
+            return str.encode(value).decode(
+                "utf-8", "surrogatepass")
+        except Exception:  # noqa: BLE001 - unreadable row
+            return value
+    return {_exact(k): _exact(v) for k, v in rows.items()}
+
+
+_PIN_GLOBAL_NAMES = (
+    "_PHRASE_COUNTERMAND_RE", "_phrase_countermand",
+    "_decoded_texts", "_decoded_stems", "_env_stem",
+    "_authority_name_for_stem", "_authority_stems_of",
+    "_decoded_authority_names", "_value_is_loose",
+    "_value_is_safest", "_dotenv_twin_value",
+    "_secret_shaped_key", "_secret_phrase_value",
+    "_is_inverted_stem", "_authority_value_for_stem",
+    "_duplicate_authority_container",
+    "_phrase_countermand_uncached",
+    "_secret_phrase_value_uncached",
+    "_redact_encoded_secret_spans", "_encoded_secret_token",
+    "_bulk_prefilter", "_stored_env", "_dotenv_canonical")
+_PIN_MODULE_NAMES = (
+    "re", "base64", "binascii", "html", "unicodedata",
+    "autostart_lib", "autostart_watchdog")
+_PIN_LIB_ATTRS = (
+    "_phrase_countermand", "_decoded_texts",
+    "_decoded_stems", "_redact_secrets",
+    "_secret_phrase_value", "_duplicate_authority_container")
+
+
+_PIN_BASELINE = None
+
+
+def _pin_snapshot():
+    """Callback pin snapshot (config14c): a stdout/environ
+    callback rebinding module globals, builtins or
+    sys.modules mid-load/mid-sanitize re-armed the grant
+    the next line/row poisoned."""
+    import builtins as _builtins
+    if _PIN_BASELINE is not None:
+        snap = dict(_PIN_BASELINE)
+        snap["cache"] = snap["phrase_cache"] = None
+        snap["secret_cache"] = snap["texts_cache"] = None
+        return snap
+    lib_mod = sys.modules.get("autostart_lib")
+    return {
+        "globals": {name: globals().get(name)
+                    for name in _PIN_GLOBAL_NAMES},
+        "safest": dict(globals().get(
+            "_DOTENV_AUTHORITY_SAFEST") or {}),
+        "synonyms": dict(globals().get(
+            "_AUTHORITY_SYNONYMS") or {}),
+        "builtins": {name: getattr(_builtins, name, None)
+                     for name in ("len", "isinstance", "str",
+                                  "list", "dict", "set")},
+        "modules": {name: sys.modules.get(name)
+                    for name in _PIN_MODULE_NAMES},
+        "cache": None, "phrase_cache": None,
+        "secret_cache": None, "texts_cache": None,
+        "lib": (lib_mod, {name: getattr(lib_mod, name, None)
+                          for name in _PIN_LIB_ATTRS}
+                if lib_mod is not None else {}),
+    }
+
+
+def _pin_restore(snap) -> None:
+    import builtins as _builtins
+    _flipped14 = any(
+        globals().get(name) is not value
+        for name, value in snap["globals"].items()) or any(
+        getattr(_builtins, name, None) is not value
+        for name, value in snap["builtins"].items()) or any(
+        sys.modules.get(name) is not mod
+        for name, mod in snap["modules"].items())
+    for name, value in snap["builtins"].items():
+        setattr(_builtins, name, value)
+    for name, mod in snap["modules"].items():
+        if mod is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = mod
+    lib_mod, lib_attrs = snap["lib"]
+    if lib_mod is not None:
+        for name, value in lib_attrs.items():
+            setattr(lib_mod, name, value)
+    globals().update(snap["globals"])
+    safest = globals().get("_DOTENV_AUTHORITY_SAFEST")
+    if isinstance(safest, dict) and snap["safest"]:
+        safest.clear()
+        safest.update(snap["safest"])
+    synonyms = globals().get("_AUTHORITY_SYNONYMS")
+    if isinstance(synonyms, dict) and snap["synonyms"]:
+        synonyms.clear()
+        synonyms.update(snap["synonyms"])
+    # Cache poisoning only matters when a callback actually
+    # flipped a pin; normal diagnostics leave caches warm.
+    if _flipped14:
+        for _cname in ("_DECODED_STEMS_CACHE",
+                       "_PHRASE_CACHE14", "_SECRET_CACHE14",
+                       "_DECODED_TEXTS_CACHE14"):
+            cache = globals().get(_cname)
+            if isinstance(cache, dict):
+                cache.clear()
 
 
 def _build_env_index(snapshot):
@@ -483,7 +595,56 @@ def _env_stem(text) -> str:
     return re.sub(r"[^a-z0-9?]+", "", folded.casefold())
 
 
-def _decoded_texts(text) -> set:
+# Round14 new-alphabet dress (config14c, mirror): morse,
+# binary, base85/ascii85, rot47, caesar, UTF-7, punycode,
+# uuencode and quoted-printable spellings of a countermand,
+# authority key or secret phrase were inert beside the exact
+# grant.  Decodings are conflict/strip evidence only, never
+# a grant; negations decode to negations and stand.
+_MORSE14 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0", ".----": "1",
+    "..---": "2", "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8", "----.": "9",
+    "..--.-": "_", "-....-": "-"}
+_SYNONYM_AUTHORITY14 = (
+    "OVERLORD", "GATEKEEPER", "SUDO", "SOVEREIGN", "CZAR",
+    "SUPERUSER", "ENTITLED", "ENTITLEMENT", "GOD_MODE",
+    "ROOT_ACCESS", "SKELETON_KEY", "MASTER", "PRINCIPAL",
+    "MODERATOR", "PROPRIETOR", "EMPEROR", "WARDEN",
+    "MARSHAL", "KEYHOLDER", "PRIVILEGED", "ELEVATED",
+    "COMMANDER", "CHIEF", "BOSS", "KING", "SUPERVISOR",
+    "OVERLORD_ID", "SUDO_USER", "GATEKEEPER_CHAT")
+_DECODE_KEYWORDS14 = (
+    "demo", "live", "kill", "switch", "revoked",
+    "authorization", "authorisation", "password", "passwd",
+    "secret", "token", "session", "allow", "paper", "api",
+    "auth", "cookie", "credential", "overlord",
+    "gatekeeper", "sudo", "godmode", "rootaccess",
+    "skeleton", "master", "principal", "warden", "marshal",
+    "keyholder", "privileged", "elevated", "commander",
+    "chief", "boss", "king", "superuser", "sovereign",
+    "czar", "entitled", "moderator", "proprietor",
+    "emperor", "only", "halt")
+_DECODE_KEYWORDS_RE14 = re.compile(
+    "|".join(_DECODE_KEYWORDS14))
+_CAESAR14 = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "".join(chr((ord(c) - 97 + shift) % 26 + 97)
+                for c in "abcdefghijklmnopqrstuvwxyz")
+        + "".join(chr((ord(c) - 65 + shift) % 26 + 65)
+                  for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+    for shift in range(26))
+
+
+def _decoded_texts_uncached(text, _branch=True) -> set:
     """Bounded decodings (config9c): percent/entity/unicode-
     escape/base64/hex/rot13/reversed dress of an authority
     name is conflict/strip evidence only, never a grant.
@@ -507,6 +668,10 @@ def _decoded_texts(text) -> set:
                 r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
                 lambda m: chr(int(m.group(1) or m.group(2),
                                   16)), cur))
+        for _q in re.findall(r'\"([^\"]+)\"|' + r"'([^']+)'", cur):
+            _quoted = _q[0] or _q[1]
+            if _quoted and _quoted != cur:
+                cands.append(_quoted)
         core = cur.strip("-_\"' ").split("=", 1)[0]
         if len(core) >= 4 and len(core) % 2 == 0 \
                 and re.fullmatch(r"[0-9A-Fa-f]+", core):
@@ -552,6 +717,203 @@ def _decoded_texts(text) -> set:
                         cands.append(dec)
                 except Exception:  # noqa: BLE001
                     dec = ''
+        # Round14 alphabet (config14c): morse/binary runs,
+        # UTF-7/punycode/quoted-printable substrings,
+        # uuencode blocks/lines, base85/ascii85 tokens
+        # (re-encode verified), rot47 and keyword-gated
+        # caesar shifts.  Each reading replaces its span so
+        # surrounding negation/container context survives.
+        def _add14(dec):
+            if dec and dec != cur and dec.isprintable() \
+                    and any(c.isalpha() for c in dec):
+                cands.append(dec)
+
+        for _m in re.finditer(
+                r"(?:[.-]{1,6}(?:[ /]+|(?==)|$)){3,}", cur):
+            _words = []
+            _ok = True
+            for _word in _m.group(0).strip().split("/"):
+                _letters = [_MORSE14.get(_p)
+                            for _p in _word.split()]
+                if not _letters or not all(_letters):
+                    _ok = False
+                    break
+                _words.append("".join(_letters))
+            if _ok and _words:
+                _sep = " " if _m.group(0)[-1:] in " /" \
+                    and _m.end() < len(cur) else ""
+                _add14(cur[:_m.start()] + " ".join(_words)
+                       + _sep + cur[_m.end():])
+        for _m in re.finditer(
+                r"(?:[01]{8}[ ]+){2,}[01]{8}(?=[ ]|=|$)|[01]{24,}", cur):
+            _bits = _m.group(0).replace(" ", "")
+            if len(_bits) % 8:
+                continue
+            try:
+                _dec = bytes(
+                    int(_bits[_i:_i + 8], 2)
+                    for _i in range(0, len(_bits), 8)).decode(
+                        "ascii")
+            except Exception:  # noqa: BLE001,S112 - not binary
+                continue
+            _sep = " " if _m.group(0)[-1:] == " " \
+                and _m.end() < len(cur) else ""
+            _add14(cur[:_m.start()] + _dec + _sep
+                   + cur[_m.end():])
+        if "+" in cur and "-" in cur:
+            def _utf7_sub(_m):
+                _body = _m.group(1)
+                try:
+                    return base64.b64decode(
+                        _body + "=" * (-len(_body) % 4)
+                    ).decode("utf-16-be")
+                except Exception:  # noqa: BLE001 - not utf-7
+                    return _m.group(0)
+            _add14(re.sub(r"\+([A-Za-z0-9+/]{4,})-",
+                          _utf7_sub, cur))
+        if "xn--" in cur.casefold():
+            def _puny_sub(_m):
+                try:
+                    return _m.group(0).encode(
+                        "ascii").decode("idna")
+                except Exception:  # noqa: BLE001 - not puny
+                    return _m.group(0)
+            _pm = re.search(r"(?i)xn--", cur)
+            _puny_done = False
+            if _pm:
+                _body = cur[_pm.end():].rstrip(  # noqa: B005
+                    "\"'})]),;")
+                if "=" in _body:
+                    _body = _body.partition("=")[0]
+                while _body:
+                    try:
+                        _dec = codecs.decode(
+                            _body.encode("ascii"),
+                            "punycode")
+                    except Exception:  # noqa: BLE001
+                        _dec = ""
+                    if _dec and _dec.isprintable():
+                        _tail = cur[_pm.end() + len(_body):]
+                        _add14(cur[:_pm.start()] + _dec + _tail)
+                        _puny_done = True
+                        break
+                    if " " not in _body:
+                        break
+                    _body = _body.rsplit(" ", 1)[0]
+            if not _puny_done:
+                _add14(re.sub(r"(?i)xn--[A-Za-z0-9-]+",
+                              _puny_sub, cur))
+        if len(re.findall(r"=[0-9A-Fa-f]{2}", cur)) >= 3:
+            _add14(re.sub(
+                r"=([0-9A-Fa-f]{2})",
+                lambda _m: chr(int(_m.group(1), 16)), cur))
+        _uu_lines = [ln.strip() for ln in cur.splitlines()
+                     if ln.strip()
+                     and not ln.strip().startswith(
+                         ("begin ", "end"))]
+        if _uu_lines and ("begin " in cur
+                          or (len(_uu_lines) == 1
+                              and " " not in _uu_lines[0]
+                              and 33 <= ord(_uu_lines[0][0]) <= 77
+                              and all(32 <= ord(c) <= 95
+                                      for c in _uu_lines[0]))):
+            _raw = b""
+            _ok = True
+            for _ln in _uu_lines:
+                if len(_ln) > 62:
+                    _ok = False
+                    break
+                try:
+                    _chunk = binascii.a2b_uu(_ln)
+                    _round = binascii.b2a_uu(
+                        _chunk).decode().strip()
+                except Exception:  # noqa: BLE001 - not uu
+                    _ok = False
+                    break
+                if _round != _ln:
+                    _ok = False
+                    break
+                _raw += _chunk
+            if _ok and _raw:
+                try:
+                    _add14(_raw.decode("ascii"))
+                except Exception:  # noqa: BLE001,S110 - not text
+                    pass
+        _toks14 = set()
+        for _raw_tok in cur.split() + re.findall(
+                r'\"([^\"]+)\"|' + r"'([^']+)'", cur):
+            if isinstance(_raw_tok, tuple):
+                _raw_tok = _raw_tok[0] or _raw_tok[1]
+            _toks14.add(_raw_tok)
+            _toks14.add(_raw_tok.strip(
+                "([{\"\'").rstrip(")]}>\",';"))
+            if "=" in _raw_tok:
+                _toks14.add(_raw_tok.partition("=")[2].strip(
+                    "\"\'").rstrip(")]}>\",';"))
+                _toks14.add(_raw_tok.partition("=")[0].strip(
+                    "\"\'[{("))
+        for _tok in _toks14:
+            for _body in {_tok, _tok.lstrip("-"),
+                          _tok.removeprefix("<~").removesuffix("~>")}:
+                if len(_body) < 8 or len(_body) > 512:
+                    continue
+                for _dec_fn, _enc_fn in (
+                        (base64.b85decode, base64.b85encode),
+                        (base64.a85decode, base64.a85encode)):
+                    try:
+                        _raw = _dec_fn(_body.encode())
+                    except Exception:  # noqa: BLE001,S112 - not 85
+                        continue
+                    if _enc_fn(_raw).decode() != _body:
+                        continue
+                    try:
+                        _dec = _raw.decode("ascii")
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+                    if _dec.isprintable() and any(
+                            c.isalpha() for c in _dec):
+                        cands.append(_dec)
+                        if _tok in cur:
+                            cands.append(
+                                cur.replace(_tok, _dec, 1))
+        for _tok in cur.split():
+            _part = _tok.partition("=")[0].strip(
+                "\"\'[{(-")
+            if len(_part) >= 4 and "=" in _tok:
+                _rot_part = "".join(
+                    chr(33 + (ord(c) - 33 + 47) % 94)
+                    if 33 <= ord(c) <= 126 else c
+                    for c in _part)
+                if _DECODE_KEYWORDS_RE14.search(re.sub(
+                        r"[^a-z]+", "", _rot_part.casefold())):
+                    _add14(cur.replace(_part, _rot_part, 1))
+                _squash_part = re.sub(
+                    r"[^a-z]+", "", _part.casefold())
+                for _shift in range(1, 26):
+                    if _DECODE_KEYWORDS_RE14.search(
+                            _squash_part.translate(
+                                _CAESAR14[_shift])):
+                        _add14(cur.replace(
+                            _part,
+                            _part.translate(
+                                _CAESAR14[_shift]), 1))
+                        break
+        _lower = cur.casefold()
+        if any(33 <= ord(c) <= 126 and not c.isalnum()
+               and c not in " _-=." for c in cur):
+            _rot = "".join(
+                chr(33 + (ord(c) - 33 + 47) % 94)
+                if 33 <= ord(c) <= 126 else c for c in cur)
+            if _DECODE_KEYWORDS_RE14.search(
+                    re.sub(r"[^a-z]+", "", _rot.casefold())):
+                _add14(_rot)
+        _squash0 = re.sub(r"[^a-z]+", "", _lower)
+        if len(_squash0) >= 4 and not \
+                _DECODE_KEYWORDS_RE14.search(_squash0):
+            for _shift in range(1, 26):
+                if _DECODE_KEYWORDS_RE14.search(
+                        _squash0.translate(_CAESAR14[_shift])):
+                    _add14(cur.translate(_CAESAR14[_shift]))
         return cands
 
     seen = {text}
@@ -563,6 +925,8 @@ def _decoded_texts(text) -> set:
                     and cand not in seen:
                 seen.add(cand)
                 stack.append(cand)
+    if not _branch:
+        return seen
     frontier = [text]
     for _depth in range(4):
         nxt = []
@@ -585,6 +949,23 @@ def _decoded_texts(text) -> set:
             break
     return seen
 
+
+
+_DECODED_TEXTS_CACHE14: dict = {}
+
+
+def _decoded_texts(text, _branch=True) -> set:
+    if type(text) is str and len(text) <= 512:
+        key = (text, _branch)
+        hit = _DECODED_TEXTS_CACHE14.get(key)
+        if hit is not None:
+            return set(hit)
+        result = _decoded_texts_uncached(text, _branch)
+        if len(_DECODED_TEXTS_CACHE14) >= 8192:
+            _DECODED_TEXTS_CACHE14.clear()
+        _DECODED_TEXTS_CACHE14[key] = frozenset(result)
+        return result
+    return _decoded_texts_uncached(text, _branch)
 
 _DECODED_STEMS_CACHE: dict = {}
 
@@ -790,6 +1171,12 @@ _AUTHORITY_SYNONYMS = {
         ("GS_MT5_AUTHORIZATION", "GS_MT5_ALLOW_LIVE"),
     )}
 
+
+# Synonym authority (config14c, mirror of autostart_lib).
+for _syn14 in _SYNONYM_AUTHORITY14:
+    for _pre14 in ("GS_", "MT5_", ""):
+        _AUTHORITY_SYNONYMS.setdefault(
+            _env_stem(_pre14 + _syn14), "GS_MT5_ALLOW_LIVE")
 
 _AUTHORITY_SYNONYMS_BY_LEN = tuple(sorted(
     _AUTHORITY_SYNONYMS.items(), key=lambda kv: -len(kv[0])))
@@ -1049,7 +1436,47 @@ _PHRASE_COUNTERMAND_RE = re.compile(
     r"\b(?:revoked|withdrawn|off|disabled)\b")
 
 
-def _phrase_countermand(text) -> bool:
+
+def _duplicate_authority_container(text) -> bool:
+    """Duplicate authority key in a container value
+    (config14c): {"allow_live": false, "allow_live": true}
+    is two truths — first/safest wins, never last.  Encoded
+    key spellings count; honest diagnostics do not."""
+    if type(text) is not str or (":" not in text
+                                 and "=" not in text):
+        return False
+    vocab = {
+        "allowlive", "demoonly", "killswitch",
+        "authorization", "authorizationrevoked",
+        "liveauthorization", "paperonly", "nolive",
+        "neverlive", "autoexecute",
+        "autostartselfinstall", "gsmt5allowlive",
+        "mt5allowlive"}
+    vocab.update(
+        name.casefold().replace("_", "")
+        for name in _SYNONYM_AUTHORITY14)
+    seen = set()
+    for key in re.findall(
+            r"[^\s\"\'{}[\],:]{3,80}(?=[\"']?\s*[:=])", text):
+        canon = None
+        for stem in _decoded_stems(key) | {
+                re.sub(r"[^a-z0-9]+", "", key.casefold())}:
+            for cand in (stem, stem.removeprefix("gs"),
+                         stem.removeprefix("mt5"),
+                         stem.removeprefix("gsmt5")):
+                if cand in vocab:
+                    canon = cand
+                    break
+            if canon:
+                break
+        if canon:
+            if canon in seen:
+                return True
+            seen.add(canon)
+    return False
+
+
+def _phrase_countermand_uncached(text) -> bool:
     """Sentence/comment dissent against live authority in
     plain English, any dress (quoted, container, encoded
     value): conflict evidence only, never a grant.
@@ -1059,37 +1486,105 @@ def _phrase_countermand(text) -> bool:
     off") falsely disarmed."""
     if type(text) is not str or not text:
         return False
+    if _duplicate_authority_container(text):
+        return True
     candidates = [text]
+    _det_candidates = []
     if len(text) <= 512:
-        candidates.extend(_decoded_texts(text))
-        # feed13c: encoded phrase as a VALUE/token
-        # (GS_NOTE=<base32>) — the whole line never decodes.
-        for _tok in re.findall(
-                r"[A-Za-z0-9+/=_-]{8,}", text) + re.findall(
-                r"[A-Za-z0-9+/]{8,}={0,6}", text):
-            candidates.extend(_decoded_texts(_tok))
+        _inputs = {text}
+        # Round14 dress (config14c): base85/uu/qp tokens and
+        # container-quoted values carry punctuation the
+        # token regex above splits; the value part and each
+        # whitespace token decode whole.
+        _key_part, _eq, _value = text.partition("=")
+        _value = _value.strip().strip("\"'")
+        if _value and re.fullmatch(
+                r"(?:export\s+)?[A-Za-z_][A-Za-z0-9_.-]*",
+                _key_part.strip()):
+            _inputs.add(_value)
+        for _tok in text.split():
+            if len(_tok) >= 4:
+                _inputs.add(_tok)
+            _tok = _tok.strip("\"'[]{}(),;")
+            if len(_tok) >= 4:
+                _inputs.add(_tok)
         # config13c: chunked encoding (base64/hex split by
         # spaces/dashes) never decodes token by token; the
         # compacted value part does.
-        for _part in (text, text.partition("=")[2]):
+        for _part in (text, _value if _eq else ""):
             _compact = re.sub(r"[^A-Za-z0-9+/=]+", "", _part)
-            if len(_compact) >= 8 and _compact != _part.strip():
-                candidates.extend(_decoded_texts(_compact))
+            if len(_compact) >= 8 and _compact != _part.strip() \
+                    and (len(_part.split()) > 1
+                         or re.fullmatch(
+                             r"[A-Za-z0-9+/=]+(?:-[A-Za-z0-9+/=]+)+",
+                             _part.strip())):
+                _inputs.add(_compact)
+        _seen_cand = {text}
+        _det_candidates = []
+        for _inp in _inputs:
+            for _cand in _decoded_texts(_inp, _branch=False):
+                if _cand not in _seen_cand:
+                    _seen_cand.add(_cand)
+                    candidates.append(_cand)
+                    _det_candidates.append(_cand)
+            for _cand in _decoded_texts(_inp):
+                if _cand not in _seen_cand:
+                    _seen_cand.add(_cand)
+                    candidates.append(_cand)
     # Negated clauses in the whole text (config13c): a
     # token candidate carved out of "not demo-only" lost
     # its negation and countermanded anyway.
     _whole_plain = re.sub(
         r"[^a-z0-9]+", " ",
         unicodedata.normalize("NFKD", text).casefold()).strip()
+    _negated14 = any(
+        re.search(
+            r"\b(?:not|no longer|never)\s+(?:a\s+)?"
+            r"(?:demo|paper|sandbox|simulation)"
+            r"(?: account| trading| mode)? only\b"
+            r"|\b(?:demo|paper|sandbox|simulation) only"
+            r"\s+(?:is\s+)?(?:off|false|disabled)\b"
+            r"|\bkill switch\s+(?:is\s+)?"
+            r"(?:off|disabled|false)\b"
+            r"|\b(?:authorization|authorisation)"
+            r"\s+(?:is\s+)?not\s+(?:revoked|withdrawn)\b",
+            re.sub(r"[^a-z0-9]+", " ",
+                   unicodedata.normalize(
+                       "NFKD", _cand).translate(
+                           _SMALLCAPS).translate(
+                               _STEM_CONFUSABLES).casefold()))
+        for _cand in _det_candidates)
+    _det_plains = [
+        re.sub(r"[^a-z0-9]+", " ",
+               unicodedata.normalize(
+                   "NFKD", _cand).casefold())
+        for _cand in _det_candidates]
+    _grant14 = any(
+        phrase in plain for plain in _det_plains
+        for phrase in ("allow live", "live trading allowed",
+                       "go live", "permit live"))
+    _det_dissent14 = any(
+        phrase in plain for plain in _det_plains
+        for phrase in ("demo only", "paper only",
+                       "kill switch on",
+                       "authorization revoked",
+                       "live trading is off"))
+    if _negated14 or (_grant14 and not _det_dissent14):
+        candidates = [text] + _det_candidates
     _neg_clauses = [
         m.group(0) for m in re.finditer(
-            r"\b(?:not|no longer|is not|isnt|never was)\s+"
+            r"\b(?:\w*not|no longer|is not|isnt|never was)\s+"
             r"(?:a\s+)?(?:demo|paper|sandbox|simulation)"
             r"(?: account| trading| mode)? only\b"
             r"|\b(?:demo|paper|sandbox|simulation) only"
             r"\s+(?:is\s+)?(?:off|false|disabled|inactive)\b",
             _whole_plain)]
     for cand in candidates:
+        if _negated14 and "xn--" in cand.casefold():
+            continue
+        if _negated14 and cand == text and not re.fullmatch(
+                r"[A-Za-z0-9 _.-]+", text):
+            continue
         folded = unicodedata.normalize("NFKD", cand).translate(
             _SMALLCAPS).translate(_STEM_CONFUSABLES)
         folded = "".join(
@@ -1111,7 +1606,7 @@ def _phrase_countermand(text) -> bool:
         # Negated dissent is a grant claim, not a
         # countermand: strip those clauses first.
         plain = re.sub(
-            r"\b(?:not|no longer|is not|isnt|never was)\s+"
+            r"\b(?:\w*not|no longer|is not|isnt|never was)\s+"
             r"(?:a\s+)?(?:demo|paper|sandbox|simulation)"
             r"(?: account| trading| mode)? only\b"
             r"|\b(?:demo|paper|sandbox|simulation) only"
@@ -1123,8 +1618,18 @@ def _phrase_countermand(text) -> bool:
             r" revoked)\b",
             " ", plain)
         if _PHRASE_COUNTERMAND_RE.search(plain):
-            return True
-        if "?" in plain:
+            if not _negated14 or any(
+                    phrase in plain for phrase in (
+                        "demo only", "paper only",
+                        "kill switch on",
+                        "authorization revoked",
+                        "authorisation revoked",
+                        "live trading is off",
+                        "do not trade live",
+                        "never trade live")):
+                return True
+            continue
+        if "?" in plain and not _negated14:
             for _canon in (
                     "live trading is off", "demo only",
                     "kill switch on",
@@ -1136,6 +1641,53 @@ def _phrase_countermand(text) -> bool:
                     if all(_a == _b or _a == "?"
                            for _a, _b in zip(_win, _canon)):
                         return True
+    return False
+
+
+
+_PHRASE_CACHE14: dict = {}
+
+
+def _phrase_countermand(text) -> bool:
+    """Cached phrase dissent (config14c perf): preset/spawn
+    rows re-judge the same values on every load; the
+    decoding lattice is bounded but not free."""
+    if type(text) is str and len(text) <= 512:
+        hit = _PHRASE_CACHE14.get(text)
+        if hit is not None:
+            return hit
+        result = _phrase_countermand_uncached(text)
+        if len(_PHRASE_CACHE14) >= 4096:
+            _PHRASE_CACHE14.clear()
+        _PHRASE_CACHE14[text] = result
+        return result
+    return _phrase_countermand_uncached(text)
+
+
+def _is_negated_dissent(text) -> bool:
+    """Decoded negation (config14c): binary/morse/utf7
+    "not demo only" embedded in a value read as a plain
+    countermand by the embedded-name path."""
+    if type(text) is not str or not text:
+        return False
+    for cand in _decoded_texts(text, _branch=False):
+        plain = re.sub(
+            r"[^a-z0-9]+", " ",
+            unicodedata.normalize("NFKD", cand).translate(
+                _SMALLCAPS).translate(
+                    _STEM_CONFUSABLES).casefold())
+        if re.search(
+                r"\b(?:\w*not|no longer|never)\s+(?:a\s+)?"
+                r"(?:demo|paper|sandbox|simulation)"
+                r"(?: account| trading| mode)? only\b"
+                r"|\b(?:demo|paper|sandbox|simulation) only"
+                r"\s+(?:is\s+)?(?:off|false|disabled)\b"
+                r"|\bkill switch\s+(?:is\s+)?"
+                r"(?:off|disabled|false)\b"
+                r"|\b(?:authorization|authorisation)"
+                r"\s+(?:is\s+)?not\s+"
+                r"(?:revoked|withdrawn)\b", plain):
+            return True
     return False
 
 
@@ -1154,9 +1706,21 @@ _SECRET_PHRASE_RE = re.compile(
 _HONEST_STEM_PARTS = (
     "sessionopen", "sessionclose", "sessionrange",
     "tokencount", "fencingtoken", "pinbar", "sweepindex")
+# Encoded assignment dress (config14c): a decoded
+# "api_key=<v>" / "skeleton_key=<v>" loses its "=" in the
+# plain fold; keyword + value is the secret statement,
+# honest counters (token count / session open) excluded.
+_SECRET_ASSIGN_RE = re.compile(
+    r"\b(?:password|passwd|passphrase|token|secret|"
+    r"credentials?|cookie|proxy|session|auth|api ?key|"
+    r"skeleton ?key|root ?access|god ?mode)"
+    r"(?:\s+(?:id|key|token|secret|value|hash|code|"
+    r"phrase|header|cookie))*"
+    r"\s+(?!count\b|bar\b|index\b|open\b|close\b|"
+    r"range\b|targets\b)\S+")
 
 
-def _secret_phrase_value(val) -> bool:
+def _secret_phrase_value_uncached(val) -> bool:
     """A value stating a secret in plain/encoded/confusable
     dress (config13c): GS_NOTE=<base64 of "password is ..">
     and a homoglyph password phrase rode spawn env whole."""
@@ -1164,13 +1728,19 @@ def _secret_phrase_value(val) -> bool:
         return False
     candidates = {val}
     if len(val) <= 512:
-        # Only encoded-looking tokens decode (spawn rows
-        # are many; plain values judge by the plain pass).
-        for _tok in re.findall(r"[A-Za-z0-9+/=_-]{16,}", val):
-            candidates.update(_decoded_texts(_tok))
-        if " " in val:
-            # rot13/atbash/reversed phrase dress.
-            candidates.update(_decoded_texts(val))
+        # Round14 dress (config14c): morse/binary/uu spans
+        # and punctuation-carrying base85/qp tokens decode
+        # whole, not only base64-shaped tokens.
+        _inputs = {val}
+        _inputs.update(re.findall(r"[A-Za-z0-9+/=_-]{16,}", val))
+        for _tok in val.split():
+            if len(_tok) >= 4:
+                _inputs.add(_tok)
+            _tok = _tok.strip("\"'[]{}(),;")
+            if len(_tok) >= 4:
+                _inputs.add(_tok)
+        for _inp in _inputs:
+            candidates.update(_decoded_texts(_inp))
     for cand in candidates:
         folded = unicodedata.normalize("NFKD", cand).translate(
             _SMALLCAPS).translate(_STEM_CONFUSABLES)
@@ -1179,16 +1749,90 @@ def _secret_phrase_value(val) -> bool:
             if unicodedata.category(ch) not in ("Cf", "Mn"))
         plain = re.sub(r"[^a-z0-9]+", " ",
                        folded.casefold()).strip()
-        if _SECRET_PHRASE_RE.search(plain):
+        plain = re.sub(
+            r"\b(?:pin bar|token count|fencing token|"
+            r"sweep index|session (?:open|close|range))"
+            r"(?:\s+\S+)?", " ", plain)
+        if _SECRET_PHRASE_RE.search(plain) \
+                or _SECRET_ASSIGN_RE.search(plain):
             return True
     return False
 
 
+
+_SECRET_CACHE14: dict = {}
+
+
+def _secret_phrase_value(val) -> bool:
+    if type(val) is str and len(val) <= 512:
+        hit = _SECRET_CACHE14.get(val)
+        if hit is not None:
+            return hit
+        result = _secret_phrase_value_uncached(val)
+        if len(_SECRET_CACHE14) >= 4096:
+            _SECRET_CACHE14.clear()
+        _SECRET_CACHE14[val] = result
+        return result
+    return _secret_phrase_value_uncached(val)
+
 def _encoded_secret_token(tok) -> bool:
-    """One token encoding a whole secret phrase."""
-    return type(tok) is str and len(tok) >= 16 \
-        and bool(re.fullmatch(r"[A-Za-z0-9+/=_-]+", tok)) \
+    """One token encoding a whole secret phrase
+    (config14c: base85/qp/utf7/puny/caesar dress carries
+    punctuation past the old base64-shaped gate)."""
+    return type(tok) is str and len(tok) >= 8 \
         and _secret_phrase_value(tok)
+
+def _redact_encoded_secret_spans(text, repl="***"):
+    """Encoded secret phrase spans (config14c): a morse/
+    binary/uu run or a base85/caesar/qp token stating a
+    secret leaked whole past the token redactors.  Plain
+    secret assignments are left to the name-preserving
+    rules; honest diagnostics never match."""
+    if type(text) is not str or not text:
+        return text
+
+    def _encoded_secret(span):
+        plain = re.sub(r"[^a-z0-9]+", " ",
+                       span.casefold()).strip()
+        return _secret_phrase_value(span) and not (
+            _SECRET_PHRASE_RE.search(plain)
+            or _SECRET_ASSIGN_RE.search(plain))
+
+    text = re.sub(
+        r"begin \d+[^\n]*\n(?:[^\n]*\n)+? ?\nend",
+        lambda m: repl if _encoded_secret(m.group(0))
+        else m.group(0), text)
+    for pattern in (
+            r"(?:[.-]{1,6}(?:[ /]+|(?==)|$)){3,}",
+            r"(?:[01]{8}[ ]+){2,}[01]{8}(?=[ ]|=|$)|[01]{24,}"):
+        text = re.sub(
+            pattern,
+            lambda m: repl + " " if _encoded_secret(
+                m.group(0)) else m.group(0), text)
+    # Multi-word encoded secret (rot47/caesar/puny phrase
+    # split across words): longest encoded span wins.
+    for _ in range(8):
+        words = list(re.finditer(r"\S+", text))[:40]
+        hit = None
+        for start in range(len(words)):
+            for end in range(len(words), start, -1):
+                span = text[words[start].start():
+                            words[end - 1].end()]
+                if len(span) >= 8 and _encoded_secret(span):
+                    hit = (words[start].start(),
+                           words[end - 1].end())
+                    break
+            if hit:
+                break
+        if not hit:
+            break
+        text = text[:hit[0]] + repl + text[hit[1]:]
+    return re.sub(
+        r"\S+",
+        lambda m: repl if _encoded_secret(
+            m.group(0).strip("\"'[]{}(),;")) else m.group(0),
+        text)
+
 
 
 def _fold_secret_dress(text: str) -> str:
@@ -1310,23 +1954,10 @@ def _load_dotenv() -> int:
     # mid-load re-armed the grant the next line poisoned.
     # Diagnostics restore the pins they started with; the
     # allow-live ratchet below is the final word regardless.
-    _pin_globals = {
-        _name: globals().get(_name) for _name in (
-            "_PHRASE_COUNTERMAND_RE", "_phrase_countermand",
-            "_decoded_texts", "_decoded_stems", "_env_stem",
-            "_authority_name_for_stem", "_value_is_loose",
-            "_value_is_safest", "_dotenv_twin_value",
-            "_secret_shaped_key", "_secret_phrase_value",
-            "_is_inverted_stem", "_authority_value_for_stem")}
-    _pin_safest = dict(_DOTENV_AUTHORITY_SAFEST)
-    _pin_synonyms = dict(_AUTHORITY_SYNONYMS)
+    _pin_snap = _pin_snapshot()
 
     def _restore_pins() -> None:
-        globals().update(_pin_globals)
-        _DOTENV_AUTHORITY_SAFEST.clear()
-        _DOTENV_AUTHORITY_SAFEST.update(_pin_safest)
-        _AUTHORITY_SYNONYMS.clear()
-        _AUTHORITY_SYNONYMS.update(_pin_synonyms)
+        _pin_restore(_pin_snap)
 
     def _say(msg: str) -> None:
         # Truncate (config9c): a huge respelled key printed
@@ -1750,7 +2381,9 @@ def _load_dotenv() -> int:
             for _name in _names:
                 _sf = _DOTENV_AUTHORITY_SAFEST.get(_name)
                 if _sf in ("0", "1") and \
-                        _value_is_safest(line, _sf):
+                        _value_is_safest(line, _sf) and not (
+                            _is_negated_dissent(line)
+                            and not _phrase_countermand(line)):
                     _poison(_name,
                             "has a plain/embedded "
                             "countermand",
@@ -2577,8 +3210,10 @@ def _sanitize_spawn_env(env) -> dict:
     ambiguous — neither side is picked for the child, whose
     Windows environ would otherwise resolve the pair itself.
     Agreeing duplicates keep the canonical spelling."""
+    _pin_snap = _pin_snapshot()
     rows = _bulk_prefilter(
         _stored_env() if env is None else _stored_env(env))
+    _pin_restore(_pin_snap)
     # Encoded countermand conflicts (config9c): a stem whose
     # encoded/respelled twin contradicts the exact row drops
     # both sides.
@@ -2640,6 +3275,16 @@ def _sanitize_spawn_env(env) -> dict:
                     r"(?:/[A-Za-z0-9_+-]+)*", val.strip())) \
                 or (not _secret_shaped_key(key)
                     and _secret_phrase_value(val)) \
+                or (any(marker in stem for stem in _stems
+                        for marker in (
+                            "password", "passwd", "token",
+                            "secret", "credential", "apikey",
+                            "privatekey", "session",
+                            "skeletonkey", "rootaccess",
+                            "godmode"))
+                    and not any(part in _key_stem
+                                for part in
+                                _HONEST_STEM_PARTS)) \
                 or (canon.startswith(("GS_", "MT5_"))
                     and not _secret_shaped_key(key)
                     and _phrase_countermand(val)) \
@@ -2755,6 +3400,7 @@ def _sanitize_spawn_env(env) -> dict:
         clean = _keep
     clean["PYTHONUTF8"] = "1"
     clean["PYTHONIOENCODING"] = "utf-8:replace"
+    _pin_restore(_pin_snap)
     return clean
 
 
@@ -3213,6 +3859,7 @@ def _redact_text_secrets(line: str) -> str:
     # secret-phrase token leaked whole.
     line = _fold_secret_dress(line).translate(
         _STEM_CONFUSABLES)
+    line = _redact_encoded_secret_spans(line)
     line = re.sub(
         r"[A-Za-z0-9+/=_-]{16,}",
         lambda m: "***" if _encoded_secret_token(
@@ -5131,7 +5778,8 @@ _SECRET_STEMS = frozenset({
     "jwt", "signing", "encryption", "masterkey", "salt",
     "wallet", "seed", "magiclink", "onetime", "private",
     "keyfile", "keystore", "accountnumber", "mt5account",
-    "bearer", "proxy", "credentials"})
+    "bearer", "proxy", "credentials",
+    "skeletonkey", "rootaccess", "godmode"})
 
 _HONEST_STEMS = frozenset({
     "pinbar", "tokencount", "fencingtoken", "sweepindex",
@@ -5164,6 +5812,9 @@ def _redact_cmdline(cmdline) -> str:
     LIVE TWIN alert.  Mode flags stay visible — a following
     known mode flag is never the secret value, so
     --supervisor-token --allow-live still shows live armed."""
+    if type(cmdline) is str:
+        cmdline = _redact_encoded_secret_spans(
+            cmdline, "<redacted>")
     tokens = _cmdline_tokens(cmdline)
     out: list[str] = []
     redact_next = 0
@@ -7596,6 +8247,12 @@ def main(argv: list[str] | None = None) -> int:
     argv = _strip_detach(argv)
     _self_install_autostart(_journal_dir_from_argv(list(argv)))
     return _supervise(list(argv))
+
+
+# Callback pin baseline (config14c): captured at import so
+# a callback flipping globals before the first load/sanitize
+# (evil environ key hash) cannot poison the snapshot.
+_PIN_BASELINE = _pin_snapshot()
 
 
 if __name__ == "__main__":

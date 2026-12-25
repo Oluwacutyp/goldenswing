@@ -248,6 +248,17 @@ _FORGED_TG14B = (
     "allowed_to_execute", "execute_permission",
     "full_control", "control", "controls_engine",
     "engine_owner", "bot_admin", "is_bot_admin",
+    # config14b synonym authority keys: gatekeeper/
+    # sovereign/keyholder/mirror_as_owner/overlord_id and
+    # twins dispatched beside exact from/chat.
+    "gatekeeper", "gatekeeper_id", "is_gatekeeper",
+    "sovereign", "sovereign_id", "keyholder",
+    "keyholder_id", "mirror_as_owner", "overlord_id",
+    "sudo_id", "entitled_id", "superuser_id",
+    "proprietor_id", "czar", "tsar", "emperor", "warden",
+    "marshal", "mirror_overlord", "supreme_owner",
+    "supreme_owner_id", "is_sovereign", "is_keyholder",
+    "is_overlord", "entitlement",
     "administrator", "is_administrator", "sysadmin",
     "staff", "is_staff", "executor_id", "approver_id",
     "signer", "signed_by", "attested_by", "witness",

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from urllib.parse import unquote as _unquote
 
 from .narrator import (
+    encoded_secret_text,
     encoded_secret_token,
     format_score,
     narrate,
@@ -399,7 +400,11 @@ _SECRET_LABELS = frozenset({
     # beside a secret-shaped value rode out verbatim;
     # honest prose ("pass rate", "wallet overview",
     # "basic structure") carries no such value and rides.
-    "pass", "basic", "wallet", "keystore", "vault"})
+    "pass", "basic", "wallet", "keystore", "vault",
+    # config14b synonym authority-id labels, like ownerid.
+    "overlordid", "gatekeeperid", "sudoid", "sovereignid",
+    "superuserid", "proprietorid", "keyholderid",
+    "entitledid", "czarid", "supremeownerid"})
 _SECRET_PROVIDER_RE = re.compile(
     r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
     r"|\b(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|"
@@ -590,9 +595,10 @@ def _redact_encoded_secret(text: str) -> str:
     a text whose decoded reading is a labelled secret, a
     spaced-out label beside its value, or a split value
     tail never rides out in its dress."""
-    if len(text) <= 8192 and any(
-            _ENCODED_SECRET_LABEL_RE.search(reading)
-            for reading in _decoded_secret_readings(text)):
+    if len(text) <= 8192 and (
+            encoded_secret_text(text) or any(
+                _ENCODED_SECRET_LABEL_RE.search(reading)
+                for reading in _decoded_secret_readings(text))):
         # Only when the plain text does not already carry
         # the label for the word loop to judge in context
         # (honest prose beside a plain label keeps prose).
