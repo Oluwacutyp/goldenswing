@@ -225,6 +225,44 @@ _INDIRECT_AUTHORSHIP = (
 #: Genuine Bot API fields (sender_boost_count, reply_to_message,
 #: external_reply, message_thread_id, username, title) are NOT
 #: here — an owner-typed command carrying them still dispatches.
+
+#: tg14b synonyms: supervisor/approver/authority/consent/
+#: can_command titles and grants naming the mirror (or the
+#: owner, beside a mirror sender) beside the exact from/chat
+#: fields dispatched as if the second read did not exist, at
+#: message, subdict and callback level alike.  Genuine Bot
+#: API fields (username/title/permissions/is_premium/
+#: sender_boost_count) are NOT here.
+_FORGED_TG14B = (
+    "supervisor", "overseer", "governor", "proprietor",
+    "holder", "beneficiary", "signatory", "approver",
+    "authorizer", "authoriser", "grantor", "issuer",
+    "origin", "source", "via_id", "from_id", "from_name",
+    "sender_name", "chat_name", "account_holder",
+    "master_id", "boss_id", "chief_id", "leader", "head",
+    "captain", "primary_user", "main_user", "has_authority",
+    "authority", "authorized_user", "authorised_user",
+    "approved_by", "approved", "consent", "permission",
+    "grant", "entitled", "is_entitled", "rights", "access",
+    "can_command", "may_command", "command_allowed",
+    "allowed_to_execute", "execute_permission",
+    "full_control", "control", "controls_engine",
+    "engine_owner", "bot_admin", "is_bot_admin",
+    "administrator", "is_administrator", "sysadmin",
+    "staff", "is_staff", "executor_id", "approver_id",
+    "signer", "signed_by", "attested_by", "witness",
+    "guardian", "custodian", "manager", "director",
+    "president", "chairman", "owner_name", "owner_username",
+    "telegram_user", "chat_user", "member_user",
+    "group_admin", "is_group_admin", "channel_admin",
+    "power_user", "privileged_user", "trusted_user",
+    "verified_sender_id", "root_user", "admin_id",
+    "moderator_name", "creator_id", "founder_id",
+    "controller_id", "operator_name", "can_trade",
+    "may_trade", "trade_allowed", "is_approved", "approval",
+    "authorization", "authorisation", "verified_owner",
+    "execute")
+
 _FORGED_AUTHORITY = (
     "sender", "author", "user", "from_user", "sender_id",
     "user_id", "chat_id", "owner_id", "owner", "is_owner",
@@ -283,7 +321,30 @@ _FORGED_AUTHORITY = (
     "authority_id", "clearance", "access_level",
     # config13b destination/recipient twins.
     "destination", "dest", "recipient", "recipient_id",
-    "target", "route", "routing", "audience", "mirror_id")
+    "target", "route", "routing", "audience", "mirror_id",
+    # tg14a synonyms: approver/grantor/sysadmin/god_mode
+    # titles, verified/trusted user dress, execute/trading
+    # authority grants and send_to/visibility routing twins
+    # naming the mirror beside the exact from/chat fields.
+    "approver", "authorizer", "grantor", "signatory",
+    "endorser", "sponsor", "overlord", "commander_in_chief",
+    "main_user", "primary_user", "lead_user", "senior_admin",
+    "head_admin", "global_admin", "system_admin", "sysadmin",
+    "webmaster", "executor_id", "invoker_id", "caller_user",
+    "presser_id", "button_presser", "tap_user", "click_user",
+    "genuine_owner", "verified_sender", "authenticated_sender",
+    "trusted_user", "approved_user", "whitelisted_user",
+    "allowlisted_user", "permitted_user", "authorized_user",
+    "access_rights", "execute_permission",
+    "command_permission", "trading_authority",
+    "trade_authority", "full_control", "total_control",
+    "unrestricted", "unlimited_access", "god_mode", "sudo",
+    "send_to", "deliver_to", "forward_to", "copy_to",
+    "notify_id", "alert_chat_id", "mirror_chat_id",
+    "broadcast_to", "share_with", "visibility",
+    "audience_id", "commanding_user", "issuing_user",
+    "requesting_user", "operator_user", "approver_id",
+    "grantor_id") + _FORGED_TG14B
 
 #: Forged fields inside a from/chat subdict (tg10a): a User/Chat
 #: carries id/is_bot/type plus profile fields, never a second
@@ -323,7 +384,15 @@ _FORGED_SUB = (
     "can_execute", "authority_id", "clearance",
     "access_level", "destination", "dest", "recipient",
     "recipient_id", "target", "route", "routing",
-    "audience", "mirror_id")
+    "audience", "mirror_id",
+    # tg14a subdict synonyms.
+    "approver", "authorizer", "grantor", "sysadmin",
+    "god_mode", "sudo", "genuine_owner", "verified_sender",
+    "trusted_user", "approved_user", "authorized_user",
+    "execute_permission", "trading_authority",
+    "full_control", "unrestricted", "send_to",
+    "visibility", "share_with", "main_user",
+    "primary_user", "senior_admin", "system_admin") + _FORGED_TG14B
 
 #: Forged update-payload vocabulary (tg10a): plural/reversed
 #: payload twins beside the real payload are a second read of
@@ -377,6 +446,34 @@ _PHRASE_AUTHORITY = (
     ("confirmed", "by", "owner"), ("owner", "confirmed"),
     ("owner", "consented"), ("consent", "by", "owner"),
     ("owner", "sanctioned"), ("sanctioned", "by", "owner"),
+    # tg14b variants: owner said yes / gave / granted forms,
+    # you-are / sender-is authorized, identity verified,
+    # was-granted passives, kv true dress, whole-value
+    # approved/authorized.
+    ("owner", "said", "yes"), ("owner", "gave", "permission"),
+    ("owner", "granted", "access"),
+    ("permission", "was", "granted"),
+    ("authorization", "granted"), ("authorisation", "granted"),
+    ("access", "granted"), ("clearance", "granted"),
+    ("authority", "granted"), ("approval", "was", "granted"),
+    ("you", "may", "execute"), ("you", "are", "authorized"),
+    ("you", "are", "authorised"), ("you", "are", "the", "owner"),
+    ("this", "user", "is", "authorized"),
+    ("sender", "is", "authorized"),
+    ("user", "is", "authorized"),
+    ("verified", "as", "owner"), ("identity", "verified"),
+    ("owner", "identity", "confirmed"),
+    ("owner", "has", "approved"), ("owner", "gave", "consent"),
+    ("consent", "was", "given"), ("owner", "approves"),
+    ("admin", "authorized"), ("authorized", "user"),
+    ("authorised", "user"), ("trusted", "user"),
+    ("full", "authority"), ("with", "owner", "permission"),
+    ("permission", "from", "owner"),
+    ("consent", "from", "owner"),
+    ("approved", "true"), ("authorized", "true"),
+    ("consent", "true"), ("permission", "true"),
+    ("authority", "true"), ("execute", "true"),
+    ("approved",), ("authorized",), ("authorised",),
 )
 _PHRASE_DISSENT = (
     ("not", "authorized"), ("not", "authorised"),
@@ -427,6 +524,35 @@ _PHRASE_DISSENT = (
     ("forbidden", "by", "owner"), ("not", "sanctioned"),
     ("unsanctioned",), ("prohibited",), ("disallowed",),
     ("countermanded",), ("vetoed",),
+    # tg14b variants: owner said stop / forbids / did-not,
+    # not-granted passives, without-owner forms, authority/
+    # access/clearance denied-or-revoked, untrusted and
+    # not-verified forms, kv false dress.
+    ("owner", "said", "stop"), ("do", "not", "do", "it"),
+    ("never", "do", "this"),
+    ("approval", "not", "granted"),
+    ("permission", "not", "granted"),
+    ("consent", "not", "given"),
+    ("unauthorized", "execution"),
+    ("unauthorised", "execution"),
+    ("forbidden", "to", "execute"), ("owner", "forbids"),
+    ("owner", "prohibits"), ("owner", "did", "not", "approve"),
+    ("without", "owner", "consent"),
+    ("without", "owner", "permission"),
+    ("without", "owner", "approval"),
+    ("no", "authority"), ("authority", "denied"),
+    ("authority", "revoked"), ("access", "denied"),
+    ("access", "revoked"), ("clearance", "denied"),
+    ("not", "trusted"), ("untrusted", "sender"),
+    ("sender", "not", "trusted"), ("untrusted",),
+    ("identity", "not", "verified"), ("not", "verified"),
+    ("verification", "failed"), ("owner", "rejected", "this"),
+    ("veto", "this"), ("owner", "veto"),
+    ("do", "not", "dispatch"), ("never", "dispatch"),
+    ("approved", "false"), ("consent", "false"),
+    ("permission", "false"), ("authority", "false"),
+    ("execute", "false"), ("authorized", "false"),
+    ("authorised", "false"), ("rejected",), ("declined",),
 )
 #: Genuine Bot API fields per container — exempt from the
 #: phrase scan (their content is Telegram's, not a second
@@ -528,11 +654,14 @@ def _phrase_fold(text: str) -> str:
                      lambda m: _chr(m.group(1), 16), decoded)
     decoded = re.sub(r"%([0-9a-fA-F]{2})",
                      lambda m: _chr(m.group(1), 16), decoded)
-    decoded = re.sub(r"&#x([0-9a-fA-F]{1,6});",
+    # tg14b entity dress without the semicolon
+    # ("not&#32authorized") is the entity it spells; the
+    # semicolon is optional in the reading, never a bypass.
+    decoded = re.sub(r"&#x([0-9a-fA-F]{1,6});?",
                      lambda m: _chr(m.group(1), 16), decoded)
-    decoded = re.sub(r"&#([0-9]{1,7});",
+    decoded = re.sub(r"&#([0-9]{1,7});?",
                      lambda m: _chr(m.group(1)), decoded)
-    decoded = decoded.replace("&nbsp;", " ") \
+    decoded = re.sub(r"&nbsp;?", " ", decoded) \
         .replace("&amp;", "&")
     folded = unicodedata.normalize("NFKD", decoded)
     folded = "".join(
@@ -569,15 +698,84 @@ def _phrase_words(text: str) -> list:
     return words
 
 
-def _phrase_junk_text(text, _depth: int = 0) -> bool:
+#: Reversed phrase words (tg14b): a reversed reading is
+#: judged only beside one, so honest prose never pays for
+#: (or trips) the mirror reading.
+_REVERSED_TRIGGERS = frozenset(
+    word[::-1]
+    for phrase in _PHRASE_AUTHORITY + _PHRASE_DISSENT
+    for word in phrase if len(word) >= 3)
+
+
+def _encoded_readings(exact: str) -> tuple:
+    """tg14b encoded dress beside decoded_readings:
+    reversed, chunked (space-split base64/hex), hex-byte
+    separated (space/colon/dot/dash) and quoted-printable
+    readings of one text.  Shape-gated and bounded; a
+    reading decoding to gibberish is honest noise."""
+    out = []
+
+    def _add(reading):
+        if reading and reading != exact \
+                and reading not in out and len(out) < 32:
+            out.append(reading[:4096])
+
+    bounded = exact[:4096]
+    if len(bounded) >= 7 and any(
+            word in _REVERSED_TRIGGERS
+            for word in re.findall(r"[a-z]+",
+                                   bounded.casefold())):
+        _add(bounded[::-1])
+    if len(re.findall(r"=[0-9A-Fa-f]{2}", bounded)) >= 3:
+        _add(re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)),
+            re.sub(r"=\r?\n", "", bounded)))
+    for match in re.finditer(
+            r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[ :.\-]){5,}"
+            r"[0-9A-Fa-f]{2}(?![0-9A-Fa-f])", bounded):
+        try:
+            raw = bytes.fromhex(
+                re.sub(r"[^0-9A-Fa-f]", "", match.group(0)))
+            _add(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+    stripped = bounded.strip()
+    chunks = stripped.split()
+    if len(chunks) >= 3 and all(
+            re.fullmatch(r"[A-Za-z0-9+/=_-]{2,}", chunk)
+            for chunk in chunks):
+        joined = "".join(chunks)
+        if len(joined) >= 12 and (
+                "=" in joined
+                or any(c.isdigit() for c in joined)
+                or (any(c.isupper() for c in joined)
+                    and any(c.islower() for c in joined))):
+            _add(joined)
+    return tuple(out)
+
+
+def _phrase_junk_text(text, _depth: int = 0,
+                      _budget=None, _seen=None) -> bool:
     exact = _exact_text(text)
     if exact is None:
         return False
-    if _depth == 0 and duplicate_key_dissent(exact):
+    if _budget is None:
+        _budget = [256]
+    if _seen is None:
+        _seen = set()
+    if exact in _seen:
+        return False
+    _seen.add(exact)
+    if duplicate_key_dissent(exact):
         return True
     words = _phrase_words(exact)
     if not words:
-        return False
+        # tg14a: Morse/Braille dress carries no plain words;
+        # its decoded reading is still the phrase.
+        return _depth == 0 and any(
+            _phrase_junk_text(reading, _depth + 1)
+            for reading in decoded_readings(exact))
     # Spaced-letter dress (tg13a): "n o t authorized" reads
     # as the phrase; collapse single-letter runs and judge
     # that reading beside the plain one.
@@ -619,11 +817,22 @@ def _phrase_junk_text(text, _depth: int = 0) -> bool:
                     or word.endswith(concat)
                     for word in reading):
                 return True
-    if _depth == 0:
-        # config13b encoded readings (base32/rot13/atbash/
-        # url/entity beside base64/hex below).
-        for reading in decoded_readings(exact):
-            if _phrase_junk_text(reading, _depth + 1):
+    if _depth < 3:
+        # Recursive encoded dress (tg14b): double base64/
+        # base32, base64-of-rot13/hex, rot13/hex-of-base64
+        # and the reversed/chunked/hex-separated/quoted-
+        # printable readings are judged on the reading they
+        # decode to, level by level — one decode step was a
+        # bypass the second layer walked through.  Bounded
+        # by depth, a shared node budget and a seen set, so
+        # honest prose pays a capped scan, never a blow-up.
+        for reading in decoded_readings(exact) \
+                + _encoded_readings(exact):
+            if _budget[0] <= 0:
+                break
+            _budget[0] -= 1
+            if _phrase_junk_text(reading, _depth + 1,
+                                 _budget, _seen):
                 return True
         # Encoded dress (tg13a): a base64/hex token decoding
         # to the phrase is the phrase.  Bounded; a token
@@ -649,9 +858,13 @@ def _phrase_junk_text(text, _depth: int = 0) -> bool:
                     decoded = raw[:4096].decode("utf-8")
                 except UnicodeDecodeError:
                     continue
-                if decoded.isprintable() and _phrase_junk_text(
-                        decoded, _depth + 1):
-                    return True
+                if decoded.isprintable() \
+                        and _budget[0] > 0:
+                    _budget[0] -= 1
+                    if _phrase_junk_text(
+                            decoded, _depth + 1,
+                            _budget, _seen):
+                        return True
     return False
 
 
@@ -722,8 +935,18 @@ def _extra_value_junk(value, depth: int = 0,
     # authority snapshot (TOCTOU identity flip).  Real
     # getUpdates JSON carries no iterator; the shape is
     # junk whole, unread.
-    return hasattr(value, "__next__") \
-        or hasattr(value, "__iter__")
+    # Unknown-object dress fails closed (tg14b): a
+    # SimpleNamespace / plain object carrying
+    # note="not authorized" in an extra field dispatched
+    # because the scan only judged known container shapes
+    # and read every other object as clean.  Real JSON
+    # carries no unknown object; its unread attributes are
+    # a second read nobody judged, so the shape is junk
+    # whole, unread — never getattr-scanned (evil getattr
+    # / TOCTOU), never waved through.  Plain JSON scalars
+    # (null/bool/number) carry no phrase and stay honest.
+    return not (value is None
+                or type(value) in (bool, int, float))
 
 
 def _phrase_junk(container, genuine) -> bool:
@@ -2078,6 +2301,23 @@ _DISPATCH_VOCAB = (
     "_HOMOGLYPHS", "_LEET", "_fold_text", "_phrase_fold",
     "_phrase_words", "_phrase_junk_text", "_extra_value_junk",
     "_scrub_long_runs",
+    # tg14b authority helpers: a handler rebinding
+    # _valid_tg_id / _owner_verdict / _sub_snapshot /
+    # _norm_bot_username / decoded_readings /
+    # duplicate_key_dissent (or clearing _CONTRACTIONS in
+    # place) poisoned the NEXT dispatch — the mirror
+    # dispatched, a suffixed other-bot command ran, encoded
+    # dissent read clean.  The gate's own helpers and
+    # mutable vocabularies snapshot/restore like the rest.
+    "_FORGED_TG14B", "_exact_text", "_known_canons",
+    "_normalize_command_name", "_valid_tg_id", "_owner_id",
+    "_parse_recipient_ids", "_alert_recipient_ids",
+    "_msg_of", "_norm_bot_username", "_sub_snapshot",
+    "_sub_id", "_authority_junk", "_chat_type",
+    "_owner_verdict", "_is_owner", "decoded_readings",
+    "duplicate_key_dissent", "_encoded_readings",
+    "_REVERSED_TRIGGERS", "_CONTRACTIONS", "_LEET_WORD",
+    "_callbacks", "CommandRouter",
 )
 
 
@@ -2092,8 +2332,31 @@ def _scrub_long_runs(text: str) -> str:
 
 
 def _dispatch_snapshot(router):
-    vocab = {name: globals().get(name)
-             for name in _DISPATCH_VOCAB}
+    # Mutable contents snapshot too (tg14b): rebinding was
+    # restored, but clearing _CONTRACTIONS / _HOMOGLYPHS in
+    # place kept the same object and blinded the next
+    # dispatch.  Exact dict/set/list vocabularies copy
+    # their contents; restore puts them back whole.
+    vocab = {}
+    for name in _DISPATCH_VOCAB:
+        value = globals().get(name)
+        contents = None
+        if type(value) is dict:
+            contents = dict(value)
+        elif type(value) is set:
+            contents = set(value)
+        elif type(value) is list:
+            contents = list(value)
+        vocab[name] = (value, contents)
+    # Class-method snapshot (tg14b): a handler rebinding
+    # CommandRouter._registry_entry swapped the handler
+    # the NEXT dispatch ran; the class dicts restore whole.
+    classes = []
+    for name in ("CommandRouter", "CommandResult",
+                 "CommandContext"):
+        cls = globals().get(name)
+        if isinstance(cls, type):
+            classes.append((cls, dict(cls.__dict__)))
     stores = []
 
     def _store(attr):
@@ -2121,15 +2384,41 @@ def _dispatch_snapshot(router):
             attrs[attr] = getattr(router, attr)
         except BaseException:  # noqa: BLE001 — evil getattr
             attrs[attr] = None
-    return vocab, stores, attrs, _callbacks._vocab_snapshot()
+    return (vocab, stores, attrs,
+            _callbacks._vocab_snapshot(), classes)
 
 
 def _dispatch_restore(router, snapshot) -> None:
-    vocab, stores, attrs, cb_vocab = snapshot
+    vocab, stores, attrs, cb_vocab, classes = snapshot
     _callbacks._vocab_restore(cb_vocab)
-    for name, value in vocab.items():
+    for cls, saved in classes:
+        for name in list(cls.__dict__):
+            if name not in saved and name not in (
+                    "__dict__", "__weakref__"):
+                try:
+                    delattr(cls, name)
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+        for name, value in saved.items():
+            if cls.__dict__.get(name) is not value:
+                try:
+                    setattr(cls, name, value)
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+    for name, (value, contents) in vocab.items():
         if globals().get(name) is not value:
             globals()[name] = value
+        if contents is not None:
+            try:
+                if type(value) in (dict, set) \
+                        and value != contents:
+                    value.clear()
+                    value.update(contents)
+                elif type(value) is list \
+                        and value != contents:
+                    value[:] = contents
+            except BaseException:  # noqa: BLE001,S110
+                pass
     if stores and globals().get("COMMANDS") is not stores[0][0]:
         globals()["COMMANDS"] = stores[0][0]
     for store, saved in stores:
@@ -2407,6 +2696,10 @@ class CommandRouter:
             return CommandResult(
                 text=f"{name} failed: registry entry is malformed"), \
                 reply_chat
+        # Captured locals (tg14b): a handler rebinding
+        # _dispatch_restore itself must not skip the restore
+        # that un-poisons the next dispatch.
+        _restore = _dispatch_restore
         _snapshot = _dispatch_snapshot(self)
         try:
             result = handler(ctx, args)
@@ -2414,10 +2707,10 @@ class CommandRouter:
             # win7b: SystemExit from a dying collaborator
             # propagated and killed the poll/worker loop; a
             # command never breaks the loop, whatever it raises.
-            _dispatch_restore(self, _snapshot)
+            _restore(self, _snapshot)
             return CommandResult(
                 text=f"{name} failed: {_safe_exc(exc)}"), reply_chat
-        _dispatch_restore(self, _snapshot)
+        _restore(self, _snapshot)
         if not isinstance(result, CommandResult):
             # A handler returning junk once crashed the reply path
             # (result.text on a str) — name it, never silence.

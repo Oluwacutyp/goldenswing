@@ -591,6 +591,60 @@ def _runner_lock(runner, attr: str) -> threading.RLock:
     return lock
 
 
+#: tg14b write-tap / confirm shadows: the visible claim
+#: stores live on the runner, so a collaborator clearing or
+#: rebinding _tg_write_tap_claims / _confirm_tokens
+#: mid-flight re-armed a duplicate write tap / confirm
+#: staging.  The shadows live outside the runner object,
+#: keyed weakly by it, and are consulted beside the
+#: visible stores; clearing one store never re-arms what
+#: the shadow still holds.
+_TG14B_WRITE_TAP_SHADOW: _weakref14.WeakKeyDictionary = \
+    _weakref14.WeakKeyDictionary()
+_TG14B_CONFIRM_EXECUTING: _weakref14.WeakKeyDictionary = \
+    _weakref14.WeakKeyDictionary()
+_TG14B_SHADOW_LOCK = threading.RLock()
+
+
+def _tg14b_shadow(store, runner):
+    try:
+        with _TG14B_SHADOW_LOCK:
+            shadow = store.get(runner)
+            if shadow is None:
+                shadow = {}
+                store[runner] = shadow
+            return shadow
+    except BaseException:  # noqa: BLE001 — unweakrefable
+        return None
+
+
+def _canonical_write_tap_key(key):
+    """One tap, one key (tg14b): default-arg dress
+    ("mt5:cmd:/harvest all" — /harvest bare IS all),
+    command case/@suffix respelling and whitespace dress
+    claimed as a second tap and ran the job twice; the
+    forecast_train button and its cmd twin are one job."""
+    if not isinstance(key, str):
+        return key
+    exact = str.__getitem__(key, slice(None))
+    normalized = " ".join(exact.strip().split())
+    if normalized in ("mt5:forecast_train",
+                      "mt5:cmd:/forecast_train"):
+        return "mt5:forecast_train"
+    if normalized.startswith("mt5:cmd:"):
+        parts = normalized[len("mt5:cmd:"):].split()
+        if parts:
+            cmd = parts[0].lower().split("@", 1)[0]
+            args = parts[1:]
+            if args in (["all"], ["default"]):
+                args = []
+            if cmd == "/forecast_train" and not args:
+                return "mt5:forecast_train"
+            return "mt5:cmd:" + cmd + (
+                " " + " ".join(args) if args else "")
+    return normalized
+
+
 #: Conc4b backpressure: command workers are bounded.  One
 #: thread per slow command with no cap meant a burst of slow
 #: reads (or writers queued on the RW lock) spawned unbounded
@@ -33876,13 +33930,30 @@ class MT5Runner:
             return left == right
 
         with _runner_lock(self, "_token_lock"):
+            # Executing shadow (tg14b): a collaborator
+            # clearing _confirm_tokens mid-execution and
+            # re-staging the same action minted a second
+            # token and ran it twice.  The executing staging
+            # lives in the shadow beside the visible store;
+            # re-staging it returns its own token, which the
+            # finish consumes — never a fresh one.
+            executing = _tg14b_shadow(
+                _TG14B_CONFIRM_EXECUTING, self)
+            if executing:
+                for existing, staged in executing.items():
+                    if isinstance(staged, dict) \
+                            and staged.get("action") == action \
+                            and _strict_eq(
+                                staged.get("arg"), arg):
+                        return existing
             for existing, staged in self._confirm_tokens.items():
                 if isinstance(staged, dict) \
                         and staged.get("action") == action \
                         and _strict_eq(staged.get("arg"), arg):
                     return existing
             token = secrets.token_hex(8)
-            while token in self._confirm_tokens:
+            while token in self._confirm_tokens or (
+                    executing and token in executing):
                 token = secrets.token_hex(8)
             # Control tokens never expire by clock: the only
             # consumer is the owner's Confirm/Cancel tap.  Bounded
@@ -33898,7 +33969,9 @@ class MT5Runner:
                 evictable = [k for k, v
                              in self._confirm_tokens.items()
                              if not (isinstance(v, dict)
-                                     and v.get("_executing"))]
+                                     and v.get("_executing"))
+                             and not (executing
+                                      and k in executing)]
                 if not evictable:
                     break
                 self._confirm_tokens.pop(evictable[0])
@@ -33921,6 +33994,16 @@ class MT5Runner:
         with _runner_lock(self, "_token_lock"):
             staged = self._confirm_tokens.get(token)
             if staged is None:
+                # tg14b: visible store cleared mid-execution
+                # — the executing shadow still names this
+                # token as running, never expired-and-retry.
+                executing = _tg14b_shadow(
+                    _TG14B_CONFIRM_EXECUTING, self)
+                if executing and token in executing:
+                    return False, (
+                        "already running — duplicate "
+                        "confirm ignored, nothing acted "
+                        "twice.")
                 return False, ("confirmation expired — nothing "
                                "acted. Send the command again.")
             if not isinstance(staged, dict) \
@@ -33940,12 +34023,26 @@ class MT5Runner:
             # first let a duplicate staging tap mid-trim mint a
             # second token and trim a second layer.
             staged["_executing"] = True
+            # tg14b executing shadow beside the visible
+            # store: clearing _confirm_tokens during the
+            # action cannot erase that this staging runs.
+            executing = _tg14b_shadow(
+                _TG14B_CONFIRM_EXECUTING, self)
+            if executing is not None:
+                executing[token] = {
+                    "action": staged["action"],
+                    "arg": _snapshot_staged_arg(
+                        staged.get("arg"))}
         action = staged["action"]
         arg = _snapshot_staged_arg(staged.get("arg"))
         try:
             return self._execute_staged(action, arg)
         finally:
             with _runner_lock(self, "_token_lock"):
+                executing = _tg14b_shadow(
+                    _TG14B_CONFIRM_EXECUTING, self)
+                if executing is not None:
+                    executing.pop(token, None)
                 if self._confirm_tokens.get(token) is staged:
                     self._confirm_tokens.pop(token, None)
 
@@ -33981,11 +34078,15 @@ class MT5Runner:
             return "nothing to cancel (confirmation already expired)"
         with _runner_lock(self, "_token_lock"):
             staged = self._confirm_tokens.get(token)
-            if staged is None:
+            executing = _tg14b_shadow(
+                _TG14B_CONFIRM_EXECUTING, self)
+            if staged is None and not (
+                    executing and token in executing):
                 return ("nothing to cancel (confirmation "
                         "already expired)")
-            if isinstance(staged, dict) \
-                    and staged.get("_executing"):
+            if (isinstance(staged, dict)
+                    and staged.get("_executing")) or (
+                    executing and token in executing):
                 # win6b: cancelling mid-execution popped the
                 # token and reported "nothing changed" while
                 # the trim/cancel ran anyway.
@@ -50923,23 +51024,38 @@ class MT5Runner:
         claimed for 60s; a typed command always bypasses, so a
         retry after a failure is one typed line away."""
         now = time.monotonic()
+        # Canonical key + shadow store (tg14b): respelled
+        # default-arg dress is the same tap, and clearing/
+        # rebinding the visible store re-arms nothing the
+        # shadow still holds inside the 60s window.
+        key = _canonical_write_tap_key(key)
         with _runner_lock(self, "_tap_claim_lock"):
             claims = getattr(self, "_tg_write_tap_claims", None)
             if not isinstance(claims, dict):
                 claims = self._tg_write_tap_claims = {}
-            # win5b: junk/future timestamps crashed the prune
-            # (now - "junk") or pinned claims forever.
-            for old in [k for k, ts in list(claims.items())
-                        if isinstance(ts, bool)
-                        or not isinstance(ts, (int, float))
-                        or not math.isfinite(ts)
-                        or ts > now or now - ts >= 60.0]:
-                del claims[old]
-            if key in claims:
-                return False
-            claims[key] = now
-            while len(claims) > 128:
-                claims.pop(next(iter(claims)))
+            shadow = _tg14b_shadow(
+                _TG14B_WRITE_TAP_SHADOW, self)
+            stores = [claims] + (
+                [shadow] if shadow is not None else [])
+            for store in stores:
+                # win5b: junk/future timestamps crashed the
+                # prune (now - "junk") or pinned claims
+                # forever.
+                for old in [k for k, ts
+                            in list(store.items())
+                            if isinstance(ts, bool)
+                            or not isinstance(ts, (int, float))
+                            or not math.isfinite(ts)
+                            or ts > now or now - ts >= 60.0]:
+                    del store[old]
+            for store in stores:
+                if any(_canonical_write_tap_key(old) == key
+                       for old in store):
+                    return False
+            for store in stores:
+                store[key] = now
+                while len(store) > 128:
+                    store.pop(next(iter(store)))
             return True
 
     def __handle_callback_query_locked(self, upd: dict,

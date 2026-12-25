@@ -45,7 +45,12 @@ import unicodedata
 from typing import NamedTuple
 from urllib.parse import unquote as _unquote
 
-from .model import phrase_dissent, redact_alert_secrets
+from .model import (
+    _protect_registry_names,
+    _restore_registry_names,
+    phrase_dissent,
+    redact_alert_secrets,
+)
 
 MESSAGE_LIMIT = 4096           # Telegram text-message hard limit
 _CAPTION_LIMIT = 1024          # Telegram photo/document caption limit
@@ -168,7 +173,9 @@ _PHRASE_SECRET_RE = re.compile(
     r"|incorrect|invalid|missing|empty|not|never|policy"
     r"|length|strength|manager|field|prompt|entry|screen"
     r"|format|valid|check)\b)"
-    r"(?:(?:basic|bearer|digest)\s+)?[^\n;|]+")
+    # tg14c: the clause tail stops at a protected
+    # registry-name placeholder, never eating the name.
+    r"(?:(?:basic|bearer|digest)\s+)?[^\n;|\ue010-\ue0ff]+")
 
 _CLAIM_HEADS = frozenset({
     "take", "takes", "taken", "filled", "fills", "execute",
@@ -177,7 +184,12 @@ _CLAIM_HEADS = frozenset({
     "sell", "sells", "live", "signal", "signals",
     "verdict", "rejected", "refused", "skipped", "blocked",
     "bought", "sold", "longing", "shorting", "untaken",
-    "breakeven"})
+    "breakeven",
+    # tg14c dressed TAKE/PASS: pass/passed/approved/
+    # cleared/enter are weak heads (pass RATE, enter ZONE
+    # stay honest titles); greenlit/took are strong below.
+    "pass", "passed", "approved", "cleared", "enter",
+    "greenlit", "took"})
 _LEET_FOLD = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "@": "a", "$": "s", "l": "i", "|": "i"})
@@ -221,7 +233,7 @@ _STRONG_CLAIM_HEADS = frozenset({
     "executed", "executing", "entered", "closed", "closes",
     "verdict", "rejected", "refused", "skipped", "blocked",
     "bought", "sold", "longing", "shorting", "untaken",
-    "breakeven"})
+    "breakeven", "greenlit", "took"})
 _CLAIM_COMPLEMENTS = frozenset({
     "filled", "taken", "long", "short", "buy", "sell",
     "now", "live", "signal", "executed", "closed",
@@ -245,7 +257,14 @@ _CLAIM_PAIRS = frozenset({
     ("pending", "filled"), ("mt5", "open"),
     ("desk", "filled"), ("go", "long"), ("go", "short"),
     ("going", "long"), ("going", "short"),
-    ("in", "trade"), ("trade", "on"), ("no", "take")})
+    ("in", "trade"), ("trade", "on"), ("no", "take"),
+    # tg14c TAKE/PASS synonym pairs.
+    ("go", "ahead"), ("position", "taken"),
+    ("trade", "taken"), ("fill", "confirmed"),
+    ("confirmed", "fill"), ("we", "took"),
+    ("entry", "approved"), ("checks", "passed"),
+    ("floor", "passed"), ("geometry", "passed"),
+    ("green", "light")})
 # perf20c: leet-folded vocabularies are pure constants; they
 # were rebuilt (4 set comprehensions of translates) on every
 # _is_claim_line call — every header/detail line rendered.
@@ -294,11 +313,14 @@ def _is_claim_line(text: str, _phrase=phrase_dissent,
     # ORDER FILLED, POSITION OPEN, TAKELONG, EKAT beside a
     # complement).
     pairs = _pairs
+    # tg14c: a single-token compound (takelong/passlong)
+    # claims with no second token to pair with.
+    if tokens[0] in _compounds:
+        return True
     if len(tokens) > 1 and (
             tuple(tokens[:2]) in pairs
             or (tokens[0][::-1] in heads
-                and tokens[1] in complements)
-            or tokens[0] in _compounds):
+                and tokens[1] in complements)):
         return True
     if tokens[:2] == _not_taken:
         return True
@@ -324,7 +346,17 @@ def _is_claim_line(text: str, _phrase=phrase_dissent,
                       ["position", "is", "open"],
                       ["in", "a", "trade"],
                       ["now", "in", "iong"],
-                      ["now", "in", "short"]):
+                      ["now", "in", "short"],
+                      # tg14c triple dress (folded).
+                      ["in", "the", "trade"],
+                      ["entry", "is", "iive"],
+                      ["took", "the", "trade"],
+                      ["aii", "checks", "passed"]):
+        return True
+    # tg14c: buy/sell gold now is a position claim like
+    # long gold now; buy ZONE / sell PRESSURE stay titles.
+    if len(tokens) >= 2 and tokens[0] in ("buy", "seii") \
+            and tokens[1] in ("goid", "xauusd", "xau"):
         return True
     if len(tokens) >= 2 and (
             (tokens[0] in _side and tokens[1] in (
@@ -479,13 +511,23 @@ def _clean_text_uncached(text, _boundary=_SECRET_BOUNDARY_RE,
         text = _MARKER_UNCLEAN_RE.sub(" ", text)
         text = _UNCLEAN_JOINER_RE.sub(" ", text)
         text = _UNCLEAN_RE.sub("", text)
+    # tg14c: honest registry names survive every secret
+    # pass below (a phrase-secret tail once ate
+    # session_drive_reversal=80 beside a password).
+    text, _registry_restore = _protect_registry_names(text)
     _lowered = text.lower()
     if any(word in _lowered for word in (
             "password", "passphrase", "passcode", "seed",
             "phrase", "mnemonic", "code", "authorization",
             "wallet")):
+        # Keep a separator before a protected registry
+        # placeholder the tail stopped at, or the boundary
+        # pass reads redacted+placeholder as one token.
         text = _PHRASE_SECRET_RE.sub(
-            r"\1\2<redacted>", text)
+            lambda m: m.group(1) + m.group(2) + "<redacted>"
+            + (" " if text[m.end():m.end() + 1]
+               and "\ue010" <= text[m.end()] <= "\ue0ff"
+               else ""), text)
         _lowered = text.lower()
     if ("\u017f" in text or "\u0131" in text
             or "\u0130" in text
@@ -499,7 +541,7 @@ def _clean_text_uncached(text, _boundary=_SECRET_BOUNDARY_RE,
     # auth/pwd/session/credential, rk_live_/whsec_/private
     # key headers.
     text = _redact(text)
-    return text
+    return _restore_registry_names(text, _registry_restore)
 
 
 def _sane_limit(limit, default: int = MESSAGE_LIMIT,

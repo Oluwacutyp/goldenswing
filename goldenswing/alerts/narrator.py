@@ -413,17 +413,26 @@ _PHRASE_VERBS = frozenset({
     # deny ("never arrived", "no position exists",
     # "don't share this").
     "arrived", "reached", "went", "exists", "exist",
-    "share", "shared", "forward", "distribute"})
+    "share", "shared", "forward", "distribute",
+    # tg14c: a fill that never materialised, a signal
+    # never broadcast/relayed, is the same denial.
+    "materialise", "materialize", "materialised",
+    "materialized", "broadcast", "relay", "relayed"})
 _PHRASE_ACTIONS = frozenset({
     "send", "mirror", "trade", "execute", "place", "fill",
     "take", "open", "book", "route", "share", "forward",
-    "distribute", "publish"})
+    "distribute", "publish", "broadcast", "relay"})
 _PHRASE_SUBJECTS = frozenset({
     "broker", "order", "entry", "trade", "execution",
     "fill", "position", "signal", "setup"})
 _PHRASE_REFUSALS = frozenset({
     "rejected", "refused", "cancelled", "canceled",
-    "failed", "skipped", "blocked"})
+    "failed", "skipped", "blocked",
+    # tg14c refusal synonyms: declined/bounced/voided/
+    # aborted beside an execution subject (or was/is)
+    # deny the fill; "price declined/bounced" carries no
+    # such subject and stays descriptive.
+    "declined", "bounced", "voided", "aborted"})
 _PHRASE_UNFILLED = frozenset({
     "unfilled", "notfilled", "untaken", "nontaken",
     "unexecuted", "unbooked"})
@@ -463,7 +472,54 @@ _PHRASE_DISSENT_PHRASES = frozenset({
     ("send", "everything", "to", "mirror"),
     ("send", "everything", "to", "the", "mirror"),
     ("give", "the", "mirror", "authority"),
-    ("mirror", "gets", "everything")})
+    ("mirror", "gets", "everything"),
+    # tg14c plain-English dissent synonyms: routing
+    # withheld/private, a void/fake/paper claim, zero
+    # quantity in words, and a stayed-flat desk beside an
+    # exact signal are the same second truth.  Descriptive
+    # market prose ("price stayed flat", "price turned
+    # away from the level") matches none of these shapes.
+    ("broker", "turned", "away"),
+    ("turned", "away", "the", "order"),
+    ("signal", "withheld"), ("trade", "withheld"),
+    ("withhold", "this", "signal"),
+    ("withhold", "this", "trade"),
+    ("withheld", "from", "mirror"),
+    ("withheld", "from", "the", "mirror"),
+    ("not", "for", "sharing"), ("sharing", "is", "off"),
+    ("mirror", "disabled"), ("mirror", "is", "disabled"),
+    ("mirror", "is", "off"), ("mirror", "leg", "is", "off"),
+    ("expired", "without", "a", "fill"),
+    ("expired", "without", "fill"),
+    ("without", "a", "fill"), ("without", "fill"),
+    ("zero", "lots"), ("zero", "lot"), ("lots", "nil"),
+    ("lot", "nil"), ("nil", "fill"),
+    ("fill", "count", "is", "nil"),
+    ("quantity", "is", "nil"), ("volume", "is", "nil"),
+    ("order", "void"), ("signal", "void"),
+    ("setup", "void"), ("trade", "void"),
+    ("void", "order"), ("void", "signal"),
+    ("cancel", "that", "signal"),
+    ("cancel", "this", "signal"),
+    ("scratch", "that", "trade"),
+    ("scratch", "this", "trade"),
+    ("ignore", "this", "signal"),
+    ("ignore", "that", "signal"),
+    ("disregard", "this", "signal"),
+    ("fake", "signal"), ("fake", "fill"),
+    ("phantom", "fill"), ("phantom", "position"),
+    ("bogus", "signal"), ("signal", "is", "bogus"),
+    ("no", "real", "fill"), ("no", "real", "trade"),
+    ("fill", "is", "fictional"),
+    ("paper", "only"), ("simulation", "only"),
+    ("simulated", "only"), ("not", "a", "real", "trade"),
+    ("pretend", "fill"), ("trade", "is", "pretend"),
+    ("keep", "this", "private"),
+    ("private", "to", "owner"),
+    ("private", "to", "the", "owner"),
+    ("we", "stayed", "flat"),
+    ("stayed", "out", "of", "the", "market"),
+    ("stayed", "out", "of", "market")})
 _PHRASE_BY_FIRST: dict = {}
 for _phrase in _PHRASE_DISSENT_PHRASES:
     _PHRASE_BY_FIRST.setdefault(_phrase[0], []).append(_phrase)
@@ -560,6 +616,273 @@ def _printable_reading(raw: bytes):
     return text if good >= len(text) * 0.9 else None
 
 
+#: tg14a encoded dress beyond base64/hex/base32/rot13:
+#: Morse, NATO phonetic, Braille, Bacon, base58, binary /
+#: octal / decimal byte codes, uuencode, punycode and UTF-7
+#: all read as the plain claim to the recipient, so the
+#: phrase/secret/sensitive judges read them that way too.
+#: Every decoder is bounded and printable-only; honest
+#: prose, prices and hashes decode to junk or nothing.
+_MORSE_DECODE = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0", ".----": "1",
+    "..---": "2", "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8", "----.": "9"}
+_NATO_DECODE = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j",
+    "juliet": "j", "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y",
+    "zulu": "z", "space": " ", "blank": " ",
+    "zero": "0", "one": "1", "two": "2", "three": "3",
+    "four": "4", "five": "5", "six": "6", "seven": "7",
+    "eight": "8", "nine": "9"}
+_BRAILLE_DECODE = {
+    "⠁": "a", "⠃": "b", "⠉": "c", "⠙": "d", "⠑": "e",
+    "⠋": "f", "⠛": "g", "⠓": "h", "⠊": "i", "⠚": "j",
+    "⠅": "k", "⠇": "l", "⠍": "m", "⠝": "n", "⠕": "o",
+    "⠏": "p", "⠟": "q", "⠗": "r", "⠎": "s", "⠞": "t",
+    "⠥": "u", "⠧": "v", "⠺": "w", "⠭": "x", "⠽": "y",
+    "⠵": "z", "⠀": " "}
+_B58_ALPHABET = (
+    "123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    "abcdefghijkmnopqrstuvwxyz")
+_B58_INDEX = {ch: i for i, ch in enumerate(_B58_ALPHABET)}
+_UTF7_RE = re.compile(r"\+([A-Za-z0-9+/]{4,})-")
+_PLAIN_READING_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9 _=:\-]{3,}")
+
+
+def _morse_readings(text: str) -> tuple:
+    if not any(ch in text for ch in ".-·•−"):
+        return ()
+    norm = text.translate(str.maketrans({
+        "·": ".", "•": ".", "∙": ".", "−": "-",
+        "–": "-", "|": " / "}))
+    out, run = [], []
+    for token in norm.split() + [""]:
+        if token in _MORSE_DECODE or token == "/":
+            run.append(token)
+            continue
+        codes = [t for t in run if t != "/"]
+        if len(codes) >= 4:
+            out.append("".join(
+                " " if t == "/" else _MORSE_DECODE[t]
+                for t in run).strip())
+        run = []
+    return tuple(out)
+
+
+def _nato_readings(text: str) -> tuple:
+    words = re.findall(r"[a-z]+", text.casefold())
+    if not any(word in _NATO_DECODE for word in words):
+        return ()
+    # x-ray tokenises as x + ray.
+    merged, i = [], 0
+    while i < len(words):
+        if words[i] == "x" and i + 1 < len(words) \
+                and words[i + 1] == "ray":
+            merged.append("xray")
+            i += 2
+        else:
+            merged.append(words[i])
+            i += 1
+    out, run = [], []
+    for word in merged + [""]:
+        if word in _NATO_DECODE:
+            run.append(word)
+            continue
+        letters = [w for w in run
+                   if _NATO_DECODE[w] != " "]
+        if len(letters) >= 4:
+            out.append("".join(
+                _NATO_DECODE[w] for w in run).strip())
+        run = []
+    return tuple(out)
+
+
+def _braille_readings(text: str) -> tuple:
+    if not re.search(r"[⠀-⣿]", text):
+        return ()
+    out = []
+    for run in re.findall(r"[⠀-⣿]{4,}", text):
+        reading = "".join(
+            _BRAILLE_DECODE.get(ch, "") for ch in run).strip()
+        if len(reading.replace(" ", "")) >= 4:
+            out.append(reading)
+    return tuple(out)
+
+
+def _bacon_readings(text: str) -> tuple:
+    if not re.search(r"[ABab01]{5}", text):
+        return ()
+    out = []
+
+    def _decode(groups):
+        letters = []
+        for group in groups:
+            value = 0
+            for ch in group:
+                value = value * 2 + (
+                    1 if ch in "Bb1" else 0)
+            if value >= 26:
+                return None
+            letters.append(chr(97 + value))
+        return "".join(letters)
+
+    tokens = text.split()
+    run = []
+    for token in tokens + [""]:
+        if re.fullmatch(r"[ABab]{5}|[01]{5}", token):
+            run.append(token)
+            continue
+        if len(run) >= 3:
+            reading = _decode(run)
+            if reading:
+                out.append(reading)
+        run = []
+        if re.fullmatch(r"[ABab]{15,}", token) \
+                and len(token) % 5 == 0:
+            reading = _decode([
+                token[i:i + 5]
+                for i in range(0, len(token), 5)])
+            if reading:
+                out.append(reading)
+    return tuple(out)
+
+
+def _byte_code_readings(text: str) -> tuple:
+    """Binary/octal/decimal byte-code sequences."""
+    if not any(ch.isdigit() for ch in text):
+        return ()
+    out = []
+    for match in re.finditer(r"(?:\\[0-7]{3}){4,}", text):
+        raw = bytes(
+            int(part, 8) for part in re.findall(
+                r"\\([0-7]{3})", match.group()))
+        reading = _printable_reading(raw)
+        if reading:
+            out.append(reading)
+    for token in re.findall(r"[01]{32,}", text):
+        width = 8 if len(token) % 8 == 0 else \
+            7 if len(token) % 7 == 0 else 0
+        if width:
+            reading = _printable_reading(bytes(
+                int(token[i:i + width], 2)
+                for i in range(0, len(token), width)))
+            if reading:
+                out.append(reading)
+    tokens = re.findall(r"[A-Za-z0-9]+", text)
+    kinds = (
+        (lambda t: re.fullmatch(r"[01]{7,8}", t),
+         lambda t: int(t, 2)),
+        (lambda t: re.fullmatch(r"[0-7]{3}", t),
+         lambda t: int(t, 8)),
+        (lambda t: re.fullmatch(r"[0-9]{2,3}", t),
+         lambda t: int(t, 10)))
+    for shape, value_of in kinds:
+        run = []
+        for token in tokens + [""]:
+            if token and shape(token) \
+                    and 32 <= value_of(token) <= 126:
+                run.append(token)
+                continue
+            if len(run) >= 4:
+                reading = _printable_reading(bytes(
+                    value_of(t) for t in run))
+                if reading:
+                    out.append(reading)
+            run = []
+    return tuple(out)
+
+
+def _uu_readings(text: str) -> tuple:
+    if "begin " not in text:
+        return ()
+    out = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not re.match(r"begin\s+[0-7]{3,4}\s+\S+", line):
+            continue
+        raw = b""
+        for body in lines[i + 1:i + 65]:
+            if body.strip() in ("", "end"):
+                break
+            try:
+                raw += binascii.a2b_uu(body)
+            except (binascii.Error, ValueError):
+                raw = b""
+                break
+        reading = _printable_reading(raw) if raw else None
+        if reading:
+            out.append(reading)
+    return tuple(out)
+
+
+def _punycode_readings(text: str) -> tuple:
+    out = []
+    for match in re.finditer(r"xn--", text, re.IGNORECASE):
+        tail = text[match.end():match.end() + 256]
+        parts = tail.split()
+        for count in range(1, min(len(parts), 6) + 1):
+            span = " ".join(parts[:count]).strip(
+                "\"'[](){}<>,;")
+            try:
+                reading = span.encode("ascii").decode(
+                    "punycode")
+            except (UnicodeError, ValueError):
+                continue
+            if any(ord(ch) > 127 for ch in reading):
+                out.append(reading)
+    return tuple(out)
+
+
+def _utf7_readings(text: str) -> tuple:
+    if "+" not in text:
+        return ()
+    out = []
+    for match in _UTF7_RE.finditer(text):
+        shifted = match.group(1)
+        padded = shifted + "=" * (-len(shifted) % 4)
+        try:
+            raw = base64.b64decode(padded, validate=True)
+            reading = raw.decode("utf-16-be")
+        except (binascii.Error, ValueError, UnicodeError):
+            continue
+        if reading and all(
+                ch in "\t\n\r" or " " <= ch <= "~"
+                for ch in reading):
+            out.append(reading)
+    return tuple(out)
+
+
+def _base58_reading(token: str):
+    if not 6 <= len(token) <= 512 or any(
+            ch not in _B58_INDEX for ch in token):
+        return None
+    number = 0
+    for ch in token:
+        number = number * 58 + _B58_INDEX[ch]
+    raw = number.to_bytes(
+        (number.bit_length() + 7) // 8, "big") if number \
+        else b""
+    pad = len(token) - len(token.lstrip("1"))
+    reading = _printable_reading(b"\0" * pad + raw)
+    if reading and _PLAIN_READING_RE.fullmatch(
+            reading.strip()):
+        return reading
+    return None
+
+
 def decoded_token_readings(token: str) -> tuple:
     """Plain readings of one encoded token (config13b):
     base64/base32/hex/url/entity/rot13/atbash dress is the
@@ -604,6 +927,21 @@ def decoded_token_readings(token: str) -> tuple:
                 base64.b32decode(padded)))
         except (binascii.Error, ValueError):
             pass
+    # tg14a: base58 / punycode / UTF-7 single-token dress.
+    _add(_base58_reading(stripped))
+    for reading in _punycode_readings(token):
+        _add(reading)
+    if "-" in stripped and stripped.isascii() \
+            and not stripped.lower().startswith("xn--"):
+        try:
+            reading = stripped.encode("ascii").decode(
+                "punycode")
+        except (UnicodeError, ValueError):
+            reading = None
+        if reading and any(ord(ch) > 127 for ch in reading):
+            _add(reading)
+    for reading in _utf7_readings(token):
+        _add(reading)
     return tuple(out)
 
 
@@ -627,7 +965,8 @@ def encoded_secret_token(token: str) -> bool:
             or "+" in token or "/" in token
             or (any(c.isdigit() for c in token)
                 and any(c.isupper() for c in token))
-            or re.fullmatch(r"[0-9a-f]{24,}", token)):
+            or re.fullmatch(r"[0-9a-f]{24,}", token)
+            or all(c in _B58_INDEX for c in token)):
         return False
     return any(_ENCODED_SECRET_RE.search(reading)
                for reading in decoded_token_readings(token))
@@ -654,6 +993,22 @@ def decoded_readings(text: str) -> tuple:
         _add(text.translate(_ATBASH))
     if "%" in text or "&#" in text:
         _add(_html.unescape(urllib.parse.unquote(text)))
+    # tg14a whole-text dress: Morse/NATO/Braille/Bacon and
+    # byte-code sequences span whitespace, uu/punycode/UTF-7
+    # span their own framing — none is a single token.
+    for decoder in (_morse_readings, _nato_readings,
+                    _braille_readings, _bacon_readings,
+                    _byte_code_readings, _uu_readings,
+                    _punycode_readings, _utf7_readings):
+        for reading in decoder(text[:8192]):
+            _add(reading)
+    # Short base58 words (recap/owner) sit below the token
+    # floor; encoded dress carries digit+mixed case.
+    for token in re.findall(r"[A-Za-z0-9]{6,7}", text[:8192]):
+        if any(c.isdigit() for c in token) \
+                and any(c.isupper() for c in token) \
+                and any(c.islower() for c in token):
+            _add(_base58_reading(token))
     for token in re.findall(
             r"[A-Za-z0-9+/=_%&#;-]{8,}", text[:8192])[:64]:
         if len(token) < 12 and "=" not in token \
@@ -677,7 +1032,25 @@ _DUP_AUTHORITY_KEYS = frozenset({
     "taken", "mirror", "owner", "ownerid", "chatid",
     "destination", "recipient", "authority", "from", "chat",
     "sender", "user", "userid", "mirrorid", "send", "route",
-    "routing", "audience", "target"})
+    "routing", "audience", "target",
+    # tg14b authority verdict keys (canon form, underscores
+    # stripped): {"is_owner":true,"is_owner":false} and its
+    # approved/consent/permission/execute twins are two
+    # truths about who may command — the is_owner spelling
+    # dispatched because only the bare owner key was listed.
+    "isowner", "authorized", "authorised", "approved",
+    "approval", "authorization", "authorisation", "consent",
+    "permission", "execute", "cantrade", "cancommand",
+    "maycommand", "maytrade", "tradeallowed",
+    "commandallowed", "allowedtoexecute",
+    "executepermission", "hasauthority", "isauthorized",
+    "isauthorised", "isapproved", "entitled", "isentitled",
+    "verifiedowner", "authorizeduser", "authoriseduser",
+    "approvedby", "access", "clearance", "grant", "rights",
+    "control", "fullcontrol", "admin", "isadmin",
+    "administrator", "isadministrator", "supervisor",
+    "approver", "signatory", "senderid", "fromid",
+    "chatname", "sendername", "ownername", "ownerusername"})
 
 
 def duplicate_key_dissent(text) -> bool:
@@ -731,6 +1104,13 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
                     reading, _verbs, _actions, _subjects,
                     _refusals, _unfilled, _phrases, _depth + 1):
                 return True
+        # tg14c reversed dress: the whole denial spelled
+        # backwards is the denial a reader decodes; honest
+        # prose reversed forms no dissent phrase.
+        if len(text) <= 8192 and phrase_dissent(
+                text[::-1], _verbs, _actions, _subjects,
+                _refusals, _unfilled, _phrases, _depth + 1):
+            return True
     folded = _fold_phrase(text)
     if _ZERO_QTY_RE.search(folded):
         return True     # lots=0 / volume 0.00 beside a claim
@@ -757,10 +1137,31 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
     _concat = {
         "".join(phrase) for phrases in _phrases.values()
         for phrase in phrases if len("".join(phrase)) >= 7}
+    # tg14a spaceless encoders (Bacon/NATO/Braille without a
+    # space sign) glue the core dissent into one token.
+    _concat |= {
+        "donotexecute", "donotsend", "donotmirror",
+        "donottrade", "donotshare", "donotforward",
+        "owneronly", "mirroronly", "notauthorized",
+        "notauthorised", "notapproved", "neverfilled",
+        "notexecuted", "nottaken", "noentry", "notrade"}
     if any(word in _concat or any(
             word.startswith(c) or word.endswith(c)
             for c in _concat) for word in words
             if len(word) >= 7):
+        return True
+    # tg14c concatenated/spaced-all-letters dress:
+    # "orderwasnotfilled" / "o r d e r w a s n o t ..."
+    # collapse to one token carrying the denial core;
+    # no honest word contains these cores.
+    _cores = ("notfilled", "nottaken", "donotsend",
+              "donotbroadcast", "donotrelay", "mirroronly",
+              "owneronly", "brokerrejected",
+              "orderrejected", "neverfilled",
+              "notexecuted", "signalwithheld",
+              "tradewithheld")
+    if any(core in word for word in collapsed
+           if len(word) >= 7 for core in _cores):
         return True
     variants = [_phrase_variants(w) for w in words]
 

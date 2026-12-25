@@ -266,7 +266,10 @@ _VERDICT_HEADS = frozenset({
     # Geo14c: PASS is a verdict head exactly like TAKE —
     # a dynamic "PASS — geometry floor passed" factor
     # opened as the outcome it claimed.
-    "pass", "passed", "approved", "cleared"})
+    "pass", "passed", "approved", "cleared",
+    # tg14c TAKE synonyms: greenlit/took open a verdict
+    # line exactly like take.
+    "greenlit", "greenlight", "took"})
 _VERDICT_PAIRS = frozenset({
     ("not", "taken"), ("no", "trade"), ("order", "filled"),
     ("order", "executed"), ("position", "open"),
@@ -289,7 +292,13 @@ _VERDICT_PAIRS = frozenset({
     ("in", "trade"), ("trade", "on"), ("no", "take"),
     ("floor", "passed"), ("geometry", "passed"),
     ("green", "light"), ("cleared", "to"),
-    ("approved", "entry"), ("entry", "approved")})
+    ("approved", "entry"), ("entry", "approved"),
+    # tg14c TAKE/PASS synonyms in pair dress.
+    ("go", "ahead"), ("enter", "long"),
+    ("enter", "short"), ("position", "taken"),
+    ("trade", "taken"), ("fill", "confirmed"),
+    ("confirmed", "fill"), ("we", "took"),
+    ("checks", "passed")})
 _VERDICT_COMPLEMENTS = frozenset({
     "filled", "taken", "long", "short", "buy", "sell",
     "now", "live", "signal", "trade", "position", "order",
@@ -385,7 +394,12 @@ _SECRET_LABELS = frozenset({
     # beside a secret-shaped value rode out verbatim.
     "phone", "email", "account", "login",
     # config13b identity/credential labels.
-    "authenticator", "backupcodes", "ssh", "digest"})
+    "authenticator", "backupcodes", "ssh", "digest",
+    # tg14c: pass=/basic/digest/wallet/keystore/vault
+    # beside a secret-shaped value rode out verbatim;
+    # honest prose ("pass rate", "wallet overview",
+    # "basic structure") carries no such value and rides.
+    "pass", "basic", "wallet", "keystore", "vault"})
 _SECRET_PROVIDER_RE = re.compile(
     r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
     r"|\b(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|"
@@ -636,7 +650,111 @@ def _label_skeleton(skel: str, labels) -> str:
     return skel
 
 
+#: Registry-name protection (tg14c): honest playbook names
+#: carry secret vocabulary as segments (``session_drive_
+#: reversal=80`` read as a session credential and was eaten
+#: whole at the render/outbox/service boundaries).  Exact
+#: registry names are placeholder-protected through secret
+#: redaction -- trigger-gated and lazily loaded, like the
+#: telegram mirror judge -- while a secret-shaped value
+#: assigned to the name still redacts, keeping the name.
+_REGISTRY_TRIGGER_SEGMENTS = frozenset({
+    "session", "token", "secret", "password", "owner",
+    "mirror", "failed", "rejected", "refused", "blocked",
+    "dead", "expired", "invalid", "send", "account",
+    "private", "key", "auth", "login", "wallet", "backup",
+    "credential", "pass", "basic", "vault", "keystore"})
+_SNAKE_TOKEN_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+")
+_REGISTRY_NAMES_CACHE: frozenset | None = None
+
+
+def _registry_names() -> frozenset:
+    global _REGISTRY_NAMES_CACHE
+    if _REGISTRY_NAMES_CACHE is None:
+        try:
+            from ..execution.playbook_registry import (
+                PLAYBOOK_NAMES,
+            )
+            _REGISTRY_NAMES_CACHE = frozenset(
+                name.lower() for name in PLAYBOOK_NAMES
+                if "_" in name)
+        except Exception:  # noqa: BLE001 — fail closed
+            _REGISTRY_NAMES_CACHE = frozenset()
+    return _REGISTRY_NAMES_CACHE
+
+
+def _protect_registry_names(text: str):
+    """(protected, restore pairs) for exact registry names.
+
+    Only the name span is protected: ``name=<secret>``
+    keeps the name and redacts the secret-shaped value,
+    ``name=80`` (an honest score) survives whole."""
+    if "_" not in text or len(text) > 65536:
+        return text, []
+    tokens = list(_SNAKE_TOKEN_RE.finditer(text))
+    if not any(segment in _REGISTRY_TRIGGER_SEGMENTS
+               for match in tokens
+               for segment in match.group().lower().split("_")):
+        return text, []
+    names = _registry_names()
+    spans = [match for match in tokens
+             if match.group().lower() in names]
+    if not spans:
+        return text, []
+    marker = next(
+        (chr(code) for code in range(0xE010, 0xE100)
+         if chr(code) not in text), None)
+    if marker is None:
+        return text, []
+    restore: list = []
+    out: list = []
+    cursor = 0
+    for match in spans:
+        out.append(text[cursor:match.start()])
+        placeholder = f"{marker}{len(restore)}{marker}"
+        restore.append((placeholder, match.group()))
+        out.append(placeholder)
+        cursor = match.end()
+        assigned = re.match(
+            r"([:=])([^\s,;|]+)", text[cursor:])
+        if assigned:
+            value = assigned.group(2).strip("\"'")
+            honest = bool(re.fullmatch(
+                r"[+-]?\d+(?:\.\d+)?%?|[A-Za-z]{2,12}",
+                value))
+            if not honest and (
+                    len(value) >= 12 or (
+                        len(value) >= 8 and any(
+                            ch.isdigit() for ch in value))):
+                out.append(assigned.group(1) + "<redacted>")
+                cursor += assigned.end()
+    out.append(text[cursor:])
+    return "".join(out), restore
+
+
+def _restore_registry_names(text: str, restore) -> str:
+    for placeholder, original in restore:
+        text = text.replace(placeholder, original)
+    return text
+
+
 def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
+                         _provider=_SECRET_PROVIDER_RE,
+                         _triggers=_PROVIDER_TRIGGERS,
+                         _label_bytes=_LABEL_BYTES,
+                         _strong=_STRONG_PHRASE_LABELS) -> str:
+    exact = exact_str(text)
+    if exact is None:
+        return ""
+    protected, restore = _protect_registry_names(exact)
+    out = _redact_alert_secrets_inner(
+        protected, _labels, _provider, _triggers,
+        _label_bytes, _strong)
+    return _restore_registry_names(out, restore)
+
+
+def _redact_alert_secrets_inner(text: str, _labels=_SECRET_LABELS,
                          _provider=_SECRET_PROVIDER_RE,
                          _triggers=_PROVIDER_TRIGGERS,
                          _label_bytes=_LABEL_BYTES,
@@ -704,7 +822,16 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
             if len(labelled) > 1 and labelled[1]:
                 _head_skel = _label_skeleton(
                     _skeleton_word(labelled[0]), _labels)
-                if not _honest_compound(_head_skel) and (
+                # tg14c weak labels (pass/wallet/basic/...)
+                # assigned an honest numeric/short-alpha
+                # fact are facts, not credentials.
+                _weak_honest = _head_skel in (
+                    "pass", "basic", "wallet", "keystore",
+                    "vault") and bool(re.fullmatch(
+                        r"[+-]?\d+(?:\.\d+)?%?|[A-Za-z]{2,12}",
+                        labelled[1].strip("\"'.,;)")))
+                if not _weak_honest and \
+                        not _honest_compound(_head_skel) and (
                         _head_skel in _labels
                         or any(
                             _skel in _labels
@@ -802,22 +929,36 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
         if _skel == "digest":
             # config13b Digest auth dress: response=<hash>
             # and sibling k=v fields are the credential.
+            # tg14c: a bare secret-shaped value after the
+            # label ("digest <value>") is the credential
+            # too; "digest of levels" carries none.
             for _k in range(i + 1, min(len(words), i + 9)):
                 if "=" in words[_k].group(0) or \
                         ":" in words[_k].group(0):
                     redact.add(_k)
                 else:
+                    _tok = words[_k].group(0).strip(".,;)\"'")
+                    if _k == i + 1 and (
+                            len(_tok) >= 12 or (
+                                len(_tok) >= 8 and any(
+                                    ch.isdigit()
+                                    for ch in _tok))):
+                        redact.add(_k)
                     break
             continue
         if _skel in (
                 "seed", "recovery", "backup", "verification",
                 "security", "login", "wallet", "pass", "pin",
                 "account", "card", "sort", "routing",
-                "authenticator", "ssh", "2fa", "mfa") \
+                "authenticator", "ssh", "2fa", "mfa",
+                # tg14c: "auth code <value>" and
+                # "pass word is <value>" are the labels
+                # they spell.
+                "auth") \
                 and i + 2 < len(words) and _skeleton_word(
                     words[i + 1].group(0)) in (
                         "phrase", "code", "codes", "words",
-                        "seed", "number", "key"):
+                        "seed", "number", "key", "word"):
             # config12b: "recovery phrase is X alpha" —
             # the filler is not the value, and a phrase
             # secret is the whole clause tail.
@@ -835,7 +976,9 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                     "screen", "format", "valid", "check"):
                 if _skeleton_word(
                         words[i + 1].group(0)) in (
-                        "phrase", "words"):
+                        "phrase", "words") or (
+                        _skel == "pass" and _skeleton_word(
+                            words[i + 1].group(0)) == "word"):
                     for _k in range(_j, len(words)):
                         redact.add(_k)
                         if any(c in words[_k].group(0)
@@ -885,9 +1028,13 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
             continue
         explicit = word.rstrip().endswith((":", "="))
         j = i + 1
-        if j < len(words) and _skeleton_word(
+        if j < len(words) and (_skeleton_word(
                 words[j].group(0)) in ("basic", "bearer",
-                                       "digest", "is", "was"):
+                                       "digest", "is", "was")
+                # tg14c spaced separator: "password = X"
+                # is the assignment it spells.
+                or words[j].group(0) in (
+                    ":", "=", "->", "=>")):
             if j + 1 < len(words):
                 redact.update((j, j + 1))
                 # config12b spaced IBAN / phrase tail:
@@ -1061,13 +1208,23 @@ def _neutralise_verdict_tokens(text, tokens,
                     pass
             if readings & _claim_words:
                 dressed_claim = True
-    pair_verdict = len(tokens) > 1 and (
-        tuple(tokens[:2]) in _pairs
-        or (tokens[0][::-1] in _heads
-            and tokens[1] in _comps)
+    # tg14c: a single-token compound (takelong/passlong)
+    # is a verdict with no second token to pair with, and
+    # the triple dress (in the trade / entry is live /
+    # took the trade) opens as the outcome it claims.
+    pair_verdict = bool(tokens) and (
+        (len(tokens) > 1 and (
+            tuple(tokens[:2]) in _pairs
+            or (tokens[0][::-1] in _heads
+                and tokens[1] in _comps)))
         or any(tokens[0] == head + comp
                for head in _heads
-               for comp in _comps))
+               for comp in _comps)
+        or tokens[:3] in (["in", "the", "trade"],
+                          ["entry", "is", "live"],
+                          ["position", "is", "live"],
+                          ["took", "the", "trade"],
+                          ["all", "checks", "passed"]))
     if tokens and (dressed_claim or fragment_verdict
                    or pair_verdict
                    or _variants(tokens[0]) & _heads

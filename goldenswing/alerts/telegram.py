@@ -55,7 +55,7 @@ from . import outbox
 from .callbacks import AlertAction, _redact_text, make_callback_data
 from .markup import _clean_text, _exact_text, caption_parts, render_messages
 from .model import Alert, SendResult, direction_value
-from .narrator import duplicate_key_dissent, phrase_dissent
+from .narrator import decoded_readings, duplicate_key_dissent, phrase_dissent
 
 _API_PHOTO = "https://api.telegram.org/bot{token}/sendPhoto"
 _API_MESSAGE = "https://api.telegram.org/bot{token}/sendMessage"
@@ -1129,7 +1129,16 @@ _MIRROR_BLOCKED_WORDS = frozenset({
     "solvency", "treasury", "reserves", "collateral",
     "confidential", "personal", "restricted", "salary",
     "revenue", "billing", "invoice", "undecided",
-    "indeterminate", "unclear", "undetermined"})
+    "indeterminate", "unclear", "undetermined",
+    # tg14a: status/warning/recap synonyms tg11b did not
+    # name — ``Sitrep 5000``, ``Daily debrief``,
+    # ``Postmortem``, ``Bulletin`` and ``Advisory`` all
+    # mirrored as neutral captions beside a TAKE.
+    "sitrep", "sitreps", "debrief", "debriefs",
+    "debriefing", "postmortem", "postmortems",
+    "afteraction", "rundown", "bulletin", "bulletins",
+    "advisory", "advisories", "wrapup", "retrospective",
+    "lookback", "daybook", "logbook", "dayend"})
 #: Strong sensitive classes (tg9b): account-state and
 #: credential words block ANYWHERE in mirrored content, not
 #: only headline-shaped — a bare ``balance 5000`` appended
@@ -1227,7 +1236,15 @@ _MIRROR_BLOCKED_PHRASES = frozenset({
     ("bias", "neutral"), ("no", "bias"),
     ("recovery", "code"), ("verification", "pin"),
     ("internal", "report"), ("internal", "notes"),
-    ("personal", "notes")})
+    ("personal", "notes"),
+    # tg14a headline phrases whose words alone stay
+    # descriptive (``system``/``morning`` thesis prose).
+    ("heads", "up"), ("system", "report"),
+    ("ops", "report"), ("nightly", "report"),
+    ("morning", "brief"), ("evening", "brief"),
+    ("daily", "brief"), ("weekly", "brief"),
+    ("engine", "report"), ("alert", "digest"),
+    ("eod", "report")})
 #: Qualifier words that stack in front of an owner-only
 #: headline (``Engine status``, ``Daily account overview``):
 #: the blocked word behind one still announces the headline.
@@ -1495,7 +1512,49 @@ _AUTHORITY_FIELDS = frozenset({
     "account_id", "telegram_id", "sender", "author",
     # tg13b authority twins: destination=mirror named the
     # recipient leg without naming a recipient field.
-    "destination", "dest", "recipient_id", "mirror_id"})
+    "destination", "dest", "recipient_id", "mirror_id",
+    # tg14a forged-authority synonyms: caller/trusted/
+    # approver/sysadmin dress and routing twins
+    # (visibility/scope/share_with=mirror) beside a TAKE
+    # named a second author/recipient and mirrored.
+    "caller", "caller_user", "trusted_sender",
+    "approved_sender", "verified_user",
+    "authenticated_user", "effective_user", "acting_user",
+    "origin_user", "executor", "invoker", "boss",
+    "super_admin", "root", "creator", "admin_user",
+    "approver", "authorizer", "grantor", "signatory",
+    "endorser", "sponsor", "overlord", "main_user",
+    "primary_user", "lead_user", "senior_admin",
+    "head_admin", "global_admin", "system_admin",
+    "sysadmin", "webmaster", "presser", "button_presser",
+    "tap_user", "click_user", "genuine_owner",
+    "verified_sender", "authenticated_sender",
+    "trusted_user", "approved_user", "whitelisted_user",
+    "allowlisted_user", "permitted_user",
+    "authorized_user", "commanding_user", "issuing_user",
+    "requesting_user", "operator_user", "visibility",
+    "scope", "channel", "feed", "share_with",
+    "recipients", "send_to", "deliver_to", "forward_to",
+    "copy_to", "broadcast_to", "notify", "alert_chat",
+    "mirror_chat"})
+#: Grant fields (tg14a): a truthy can_execute / clearance /
+#: god_mode beside an exact claim is a second authority
+#: truth; the false dress (can_execute=false) stands.
+_GRANT_FIELDS = frozenset({
+    "can_execute", "may_execute", "execute_allowed",
+    "clearance", "access_granted", "full_access",
+    "is_privileged", "privileged", "elevated",
+    "is_elevated", "whitelisted", "allowlisted", "trusted",
+    "is_trusted", "permitted", "is_permitted", "allowed",
+    "is_allowed", "access_level", "access_rights",
+    "execute_permission", "command_permission",
+    "trading_authority", "trade_authority", "full_control",
+    "total_control", "unrestricted", "unlimited_access",
+    "god_mode", "sudo", "broadcast", "public"})
+_GRANT_VALUES = frozenset({
+    "yes", "true", "1", "on", "enabled", "enable", "full",
+    "granted", "allowed", "unrestricted", "unlimited",
+    "everyone", "all", "public"})
 #: Boolean dress beyond yes/no (tg13b): taken=off /
 #: mirror=disabled / dead=on are the same flags.
 _BOOL_FALSE_VALUES = frozenset({
@@ -1769,6 +1828,19 @@ def _dissent_blocked(text) -> bool:
                     "route", "destination"} \
                 and "only" in values:
             return True
+        # tg14a grant/routing dress: can_execute=true,
+        # clearance=full, visibility=public,
+        # audience=everyone beside the claim.
+        if cores & _GRANT_FIELDS \
+                and values & _GRANT_VALUES:
+            return True
+        if cores & {"visibility", "scope", "channel",
+                    "feed", "share_with", "recipients",
+                    "audience", "routing", "route",
+                    "destination"} and values & {
+                        "public", "everyone", "broadcast",
+                        "all"}:
+            return True
         if cores & _ZERO_QTY_FIELDS and values & {
                 "0", "0.0", "0.00", "zero"}:
             return True
@@ -1951,24 +2023,28 @@ def _value_dissent(value, budget: list, depth: int = 0) -> bool:
             _value_dissent(key, budget, depth + 1)
             or _value_dissent(item, budget, depth + 1)
             for key, item in snap.items())
-    if isinstance(value, (list, tuple, set, frozenset)):
-        items = list(itertools.islice(iter(value), 65))
-        if len(items) > 64:
+    if isinstance(value, (list, tuple)):
+        # tg14a: stored items decide — a lying __iter__
+        # subclass claimed empty while storing the dissent.
+        items = _list_snapshot(value, 64)
+        if items is None:
             return True
         return any(_value_dissent(item, budget, depth + 1)
                    for item in items)
-    # Generator/iterator dress: consume bounded, judge items.
-    try:
-        iterator = iter(value)
-    except Exception:  # noqa: BLE001 — unscannable second read
-        return True
-    if iterator is not value:
-        return True
-    items = list(itertools.islice(iterator, 65))
-    if len(items) > 64:
-        return True
-    return any(_value_dissent(item, budget, depth + 1)
-               for item in items)
+    if isinstance(value, (set, frozenset)):
+        stored = set.copy(value) \
+            if isinstance(value, set) \
+            else frozenset.copy(value)
+        if len(stored) > 64:
+            return True
+        return any(_value_dissent(item, budget, depth + 1)
+                   for item in stored)
+    # Generator/iterator dress (tg14a): consuming it is a
+    # side-effect channel (it flipped text/kind/direction
+    # mid-scan), so the shape fails closed unread, exactly
+    # like the commands phrase scan.  Any other unscannable
+    # second read fails closed too.
+    return True
 
 
 def _alert_dissent_blocked(alert, text) -> bool:
@@ -2031,6 +2107,13 @@ def _alert_dissent_blocked(alert, text) -> bool:
         core = _field_core(name)
         if core in _AUTHORITY_FIELDS:
             return True
+        if core in _GRANT_FIELDS and (
+                value is True
+                or (_exact_number(value) == 1
+                    and type(value) is not bool)
+                or (_exact_text(value) or "").strip().lower()
+                in _GRANT_VALUES):
+            return True     # tg14a grant second read
         if core in ("mirror", "owner", "audience", "routing",
                     "route", "destination") and (
                 (_exact_text(value) or "")
@@ -2393,8 +2476,10 @@ def _decoded_sensitive_tokens(text: str) -> bool:
     return bool(tokens) and (
         _strong_blocked_tokens(tokens)
         or _phrase_blocked(tokens)
-        or any(token in _MIRROR_BLOCKED_WORDS
-               for token in tokens))
+        # tg14a: spaceless encoders glue the headline
+        # (dailyrecap) — the glued token blocks like the
+        # plain compound headline does.
+        or any(_blocked_token(token) for token in tokens))
 
 
 #: tg11b shifted-spelling targets: strong/blocked words long
@@ -2520,6 +2605,13 @@ def _encoded_sensitive_blocked(text: str, _depth: int = 0) -> bool:
     still mirrors."""
     if _depth > 2 or not text:
         return False
+    # tg14a: Morse/NATO/Braille/Bacon/base58/binary/octal/
+    # uu/punycode/UTF-7 readings carry sensitive vocabulary
+    # exactly as the plain word does.
+    if _depth == 0 and any(
+            _decoded_sensitive_tokens(reading)
+            for reading in decoded_readings(text)):
+        return True
     # rot13 is a token-level respelling, no blob needed.
     tokens = re.findall(r"[a-z0-9]+", _fold_headline(text))
     if tokens and _decoded_sensitive_tokens(
@@ -3232,6 +3324,7 @@ _INTEGRITY_GLOBALS = (
     "_integrity_capture", "_integrity_intact",
     # config13b pin tables / phrase judges.
     "phrase_dissent", "duplicate_key_dissent",
+    "decoded_readings", "_GRANT_FIELDS",
     "_DISSENT_PHRASES_BY_FIRST", "_OUTCOME_FIELDS",
     "_OUTCOME_DISSENT", "_BOOL_FALSE_FIELDS",
     "_BOOL_TRUE_FIELDS", "_AUTHORITY_FIELDS",

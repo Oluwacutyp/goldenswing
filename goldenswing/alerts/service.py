@@ -280,7 +280,14 @@ def _signal_dissent(signal, forecast_line,
     do_not_send/mirror_only/not_filled flag, is a second
     truth about this signal.  Dispatching it as a LONG/
     SHORT signal mints mirror delivery over a refusal.
-    Returns the dissent text, named, or None."""
+    Returns the dissent text, named, or None.
+
+    Container dress (tg14c): dissent in a dict KEY, a
+    deque, a __slots__ field, a class attribute, a
+    memoryview, or an object that is both attributed and
+    iterable (flipping between reads) dispatched as a
+    clean signal -- every readable container shape is
+    judged, bounded, and an unreadable shape withholds."""
     try:
         stored = exact_dict(vars(signal)) or {}
     except TypeError:
@@ -298,26 +305,40 @@ def _signal_dissent(signal, forecast_line,
                             "refused") and value not in (
                     None, False, 0, ""):
                 return key_text.replace("_", " ")
+            stack.append(key_text)
         stack.append(value)
     seen = 0
     while stack:
         seen += 1
-        if seen > 10000:
+        if seen > 10000 or len(stack) > 20000:
             return "unreadable dissent shape"
         current = stack.pop()
         if isinstance(current, str):
             text = exact_str(current) or ""
             if _phrase(text):
                 return text
-        elif isinstance(current, (bytes, bytearray)):
+        elif isinstance(current, (bytes, bytearray,
+                                  memoryview)):
             # tg13c: bytes dress dissent named nobody.
-            raw = bytes(current[:4096]) \
-                if len(current) <= 4096 else b""
+            try:
+                raw = bytes(current[:65536])
+            except BaseException:  # noqa: BLE001
+                return "unreadable dissent shape"
             text = raw.decode("utf-8", "ignore")
             if _phrase(text):
                 return text
         elif isinstance(current, dict):
-            stack.extend(dict.values(current))
+            # tg14c: a dissent dict KEY is the claim,
+            # exactly like a dissent value.
+            try:
+                items = list(dict.items(current))[:1025]
+            except BaseException:  # noqa: BLE001
+                return "unreadable dissent shape"
+            if len(items) > 1024:
+                return "unreadable dissent shape"
+            for key, value in items:
+                stack.append(key)
+                stack.append(value)
         elif isinstance(current, (list, tuple, set,
                                   frozenset)):
             if isinstance(current, list):
@@ -328,23 +349,47 @@ def _signal_dissent(signal, forecast_line,
                     current, slice(None, 1024))))
             else:
                 stack.extend(list(current)[:1024])
+        elif current is None or isinstance(
+                current, (bool, int, float)):
+            continue
         else:
-            # tg13c: nested-object / generator dress -- a
-            # note object or a generator yielding the
-            # dissent dispatched as a clean signal.
+            # tg13c nested-object / generator dress, tg14c
+            # slots / class-attribute / property / deque /
+            # vars-plus-iterable dress: judge every
+            # readable shape, not only the first found.
             try:
                 nested = exact_dict(vars(current))
             except TypeError:
                 nested = None
             if nested:
+                stack.extend(nested.keys())
                 stack.extend(nested.values())
-                continue
+            for klass in type(current).__mro__:
+                class_vars = vars(klass)
+                slots = class_vars.get("__slots__") or ()
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for name in slots:
+                    if isinstance(name, str):
+                        stack.append(
+                            _safe_attr(current, name))
+                for name, value in class_vars.items():
+                    if isinstance(value, property):
+                        stack.append(
+                            _safe_attr(current, name))
+                    elif isinstance(value, (
+                            str, bytes, bytearray, dict,
+                            list, tuple, set, frozenset)):
+                        stack.append(value)
             try:
                 iterator = iter(current)
             except BaseException:  # noqa: BLE001,S112
                 continue
-            if iterator is current or hasattr(
-                    current, "__next__"):
+            # Two bounded reads: a flipping iterable whose
+            # first read is honest and second dissents is
+            # two truths; a generator's second read is
+            # empty and costs nothing.
+            for _read in range(2):
                 try:
                     items = list(itertools.islice(
                         iterator, 65))
@@ -353,6 +398,11 @@ def _signal_dissent(signal, forecast_line,
                 if len(items) > 64:
                     return "unreadable dissent shape"
                 stack.extend(items)
+                if _read == 0:
+                    try:
+                        iterator = iter(current)
+                    except BaseException:  # noqa: BLE001
+                        break
     return None
 
 
@@ -369,6 +419,14 @@ _CLAIM_SHADOW_LOCK = threading.RLock()
 #: visible stores AND the shadow mid-dispatch re-sent.
 _CLAIM_LEDGER: weakref.WeakKeyDictionary = \
     weakref.WeakKeyDictionary()
+#: tg14c in-flight claims: clearing visible stores, the
+#: shadow AND the ledger mid-dispatch and re-entering
+#: process() for the same identity duplicated the send.
+#: The in-flight set lives in thread-local storage for
+#: the duration of one process() call -- a re-entrant
+#: same-identity call is a duplicate whatever stores a
+#: sender/renderer cleared on the way in.
+_INFLIGHT = threading.local()
 
 
 def _shadow_for(service):
@@ -701,6 +759,24 @@ class AlertService:
             raise ValueError(
                 "signal identity is not (instrument, exact bar "
                 "index, direction +/-1)")
+        inflight = getattr(_INFLIGHT, "keys", None)
+        if inflight is None:
+            inflight = _INFLIGHT.keys = set()
+        key = (id(self), identity)
+        if key in inflight:
+            return None     # re-entrant duplicate: exactly once
+        inflight.add(key)
+        try:
+            return self._process_claimed(
+                df, state, signal, instrument, mode, features,
+                forecast, chart_style, identity, _build,
+                _make_id, _dissent)
+        finally:
+            inflight.discard(key)
+
+    def _process_claimed(self, df, state, signal, instrument,
+                         mode, features, forecast, chart_style,
+                         identity, _build, _make_id, _dissent):
         if chart_style is not None:
             chart_style = next(
                 (style for style in charts.STYLES
@@ -718,6 +794,40 @@ class AlertService:
         if claim is None:
             return None
         alert_id, prev_last = claim
+
+        def _collect_dissent(forecast_line):
+            found = _dissent(signal, forecast_line)
+            if found is None:
+                # tg13c: dissent beside the signal in mode /
+                # instrument / features / forecast attributes
+                # dispatched to every sender (mirror
+                # included) as a clean signal.
+                for _value in (mode, instrument):
+                    if phrase_dissent(_value):
+                        found = _value
+                        break
+            if found is None and features is not None:
+                found = _dissent(
+                    SimpleNamespace(features=features), None)
+            if found is None and forecast is not None:
+                found = _dissent(
+                    SimpleNamespace(forecast=forecast), None)
+            return found
+
+        # tg14c generator TOCTOU: capture the forecast line
+        # and the dissent verdict BEFORE rendering -- a
+        # renderer exhausting a generator note/features
+        # (or flipping the forecast) once erased the
+        # dissent the post-render scan then judged clean.
+        # The post-render scan still runs, so dissent a
+        # renderer ADDS by mutation withholds too.
+        forecast_line = None
+        if forecast is not None:
+            try:
+                forecast_line = forecast.line()
+            except Exception:  # noqa: BLE001 — note is optional
+                forecast_line = None
+        dissent = _collect_dissent(forecast_line)
         try:
             # The renderer gets its own snapshot (tg8b): it
             # must not mutate the signal the alert builds from.
@@ -729,12 +839,6 @@ class AlertService:
             png = snapshot_bytes(png, MAX_CHART_BYTES)
             if png is None:
                 raise TypeError("chart renderer did not return bytes")
-            forecast_line = None
-            if forecast is not None:
-                try:
-                    forecast_line = forecast.line()
-                except Exception:  # noqa: BLE001 — note is optional
-                    forecast_line = None
             alert = _build(signal, instrument=instrument,
                            mode=mode, chart_png=png,
                            forecast_note=forecast_line)
@@ -742,22 +846,8 @@ class AlertService:
             self._rollback(identity, alert_id, prev_last)
             raise
         alert.alert_id = alert_id
-        dissent = _dissent(signal, forecast_line)
         if dissent is None:
-            # tg13c: dissent beside the signal in mode /
-            # instrument / features / forecast attributes
-            # dispatched to every sender (mirror included)
-            # as a clean signal.
-            for _value in (mode, instrument):
-                if phrase_dissent(_value):
-                    dissent = _value
-                    break
-        if dissent is None and features is not None:
-            dissent = _dissent(
-                SimpleNamespace(features=features), None)
-        if dissent is None and forecast is not None:
-            dissent = _dissent(
-                SimpleNamespace(forecast=forecast), None)
+            dissent = _collect_dissent(forecast_line)
         if dissent is not None:
             # Refused/mirror-only signal (tg12c): renders
             # NOT TAKEN named for the owner, mirrors nothing

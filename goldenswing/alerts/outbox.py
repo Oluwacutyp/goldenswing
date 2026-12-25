@@ -32,6 +32,8 @@ from pathlib import Path, PosixPath, WindowsPath
 from ..state_io import replace_with_retry
 from .model import (
     Alert,
+    _protect_registry_names,
+    _restore_registry_names,
     clean_multiline_text,
     direction_value,
     exact_datetime,
@@ -1157,7 +1159,8 @@ _PHRASE_SECRET_RE = re.compile(
     # 2fa/mfa/auth/one-time code labels persisted whole.
     r"\b((?:recovery|seed|secret|private|backup|wallet|pass)"
     r"[\s_-]phrase|wallet[\s_-]seed|seed[\s_-]words"
-    r"|passphrase|password|passcode|pass[\s_-]code|mnemonic"
+    r"|passphrase|password|passcode|pass[\s_-]code"
+    r"|pass[\s_-]word|mnemonic"
     r"|(?:2fa|mfa|auth|one[\s_-]time|verification|security"
     r"|login|backup|recovery|reset|access|totp)[\s_-]codes?"
     r"|authenticator(?:[\s_-]code)?|ssh[\s_-]key"
@@ -1167,7 +1170,9 @@ _PHRASE_SECRET_RE = re.compile(
     r"(?!(?:count|hint|reset|expired|changed|required|"
     r"invalid|missing|empty|not|never|policy|length|"
     r"strength|manager|field|prompt|entry|screen)\b)"
-    r"[^\n;|]+"
+    # tg14c: clause tail stops at a protected
+    # registry-name placeholder.
+    r"[^\n;|\ue010-\ue0ff]+"
     r"|\b(iban)(?:\s+(?:is|was)\s+|\s*[:=]\s*|\s+)"
     r"(?!(?:format|valid|count|required|missing|check)\b)"
     r"[A-Za-z0-9]{2,}(?:[ ]+[A-Za-z0-9]{2,}){0,7}"
@@ -1184,7 +1189,13 @@ _DRESSED_SECRET_LABELS = frozenset({
     "totp", "iban", "cvv", "cvv2", "2fa", "mfa", "apikey",
     "privatekey", "accesstoken", "authtoken", "credential",
     "credentials", "authorization", "mnemonic", "passphrase",
-    "seedphrase", "recoveryphrase", "account", "login"})
+    "seedphrase", "recoveryphrase", "account", "login",
+    # tg14c space-value labels: pin/signing_key/chat_id
+    # and basic/digest/wallet/keystore/vault/pass beside
+    # a secret-shaped value persisted verbatim.
+    "pin", "signingkey", "encryptionkey", "accesskey",
+    "chatid", "ownerid", "wallet", "keystore", "vault",
+    "basic", "digest", "pass"})
 _DRESSED_SEP_RE = re.compile(
     r"%3[da]|&#(?:61|58);|&#x(?:3d|3a);|->|=>|[:=]",
     re.IGNORECASE)
@@ -1222,6 +1233,8 @@ def _redact_dressed_secret_tokens(text: str) -> str:
     if len(text) > 65536 or not re.search(
             r"(?i)phone|email|session|cookie|authenticator|ssh"
             r"|backup|digest|password|secret|token|seed|2fa"
+            r"|pin|signing|encryption|access_key|chat_id"
+            r"|owner_id|wallet|keystore|vault|basic|pass"
             r"|ph0ne|&#|%3d|[A-Za-z0-9+/=_-]{16,}", text):
         return text
     parts = re.split(r"(\s+)", text)
@@ -1243,8 +1256,16 @@ def _redact_dressed_secret_tokens(text: str) -> str:
         split = _DRESSED_SEP_RE.split(token, maxsplit=1)
         if len(split) == 2 and split[1]:
             label = _fold_secret_label(split[0])
-            if _is_dressed_secret_label(label) or (
-                    label == "response" and digest_seen):
+            # tg14c weak labels assigned an honest fact
+            # (pass=80, wallet=overview) are not secrets.
+            _weak_honest = label in (
+                "pass", "basic", "wallet", "keystore",
+                "vault") and bool(re.fullmatch(
+                    r"[+-]?\d+(?:\.\d+)?%?|[A-Za-z]{2,12}",
+                    split[1].strip("\"'.,;)")))
+            if not _weak_honest and (
+                    _is_dressed_secret_label(label) or (
+                        label == "response" and digest_seen)):
                 out.append("<redacted>")
                 continue
         label = _fold_secret_label(token)
@@ -1276,6 +1297,27 @@ def _redact_secret_shapes(text: str,
                           _honest=_HONEST_SHAPE_RE,
                           _affix=_AFFIX_SECRET_RE,
                           _phrase=_PHRASE_SECRET_RE) -> str:
+    # tg14c: honest registry names survive the shape pass
+    # (session_drive_reversal=80 was eaten whole), while a
+    # secret-shaped assigned value still redacts.
+    protected, restore = _protect_registry_names(text)
+    out = _redact_secret_shapes_inner(
+        protected, _regex, _triggers, _honest, _affix,
+        _phrase)
+    return _restore_registry_names(out, restore)
+
+
+def _redact_secret_shapes_inner(text: str,
+                                _regex=_SECRET_SHAPE_RE,
+                                _triggers=_SECRET_SHAPE_TRIGGERS,
+                                _honest=_HONEST_SHAPE_RE,
+                                _affix=_AFFIX_SECRET_RE,
+                                _phrase=_PHRASE_SECRET_RE) -> str:
+    # tg14c spaced-label dress ("p a s s w o r d is X")
+    # carries no trigger substring for the shape pass;
+    # the model redactor owns that reading.
+    if re.search(r"(?:\b[A-Za-z]\s+){3,}[A-Za-z]\b", text):
+        text = redact_alert_secrets(text)
     text = _redact_dressed_secret_tokens(text)
     if "\u017f" not in text and "\u0131" not in text \
             and "\u0130" not in text:
@@ -1293,8 +1335,11 @@ def _redact_secret_shapes(text: str,
             return f"{marker}{len(protected) - 1}{marker}"
         text = _honest.sub(_stash, text)
     text = _phrase.sub(
-        lambda m: f"{m.group(1) or m.group(2) or ''} "
-                  "<redacted>".strip(), text)
+        lambda m: (f"{m.group(1) or m.group(2) or ''} "
+                   "<redacted>".strip()
+                   + (" " if text[m.end():m.end() + 1]
+                      and "\ue010" <= text[m.end()] <= "\ue0ff"
+                      else "")), text)
     text = _affix.sub("<redacted>", text)
     text = _regex.sub("<redacted>", text)
     for index, original in enumerate(protected):
@@ -1413,14 +1458,26 @@ def _build_payloads(alert, safe_id: str, safe_channel: str,
                     _meta=_meta_text):
     """Validate everything and build all payload bytes up front —
     junk raises here, before the outbox is even created."""
-    text = exact_str(_safe(alert, "text", None))
+    # tg14c field snapshot: every alert field is read
+    # ONCE.  A flipping instrument property once persisted
+    # dissent in meta while the golden judge read the
+    # honest second value beside is_golden=true.
+    _fields = {
+        name: _safe(alert, name, None)
+        for name in (
+            "text", "chart_png", "factors", "bar_index",
+            "timestamp", "score", "instrument", "mode",
+            "direction", "kind", "is_golden", "entry_ref",
+            "entry_zone", "invalidation", "targets",
+            "forecast_note")}
+    text = exact_str(_fields["text"])
     if text is None:
         raise TypeError("alert text is not a string")
     if len(text) > _MAX_TEXT_CHARS:
         raise TypeError("alert text is oversized")
     text = _redact(_shape(
         clean_multiline_text(text)))
-    chart = _safe(alert, "chart_png", b"")
+    chart = _fields["chart_png"]
     if chart is None:
         chart = b""
     # Buffer length before the copy, never a lying __len__
@@ -1429,16 +1486,16 @@ def _build_payloads(alert, safe_id: str, safe_channel: str,
     if chart is None:
         raise TypeError("alert chart_png is not bytes in cap")
     factors = _bounded_sequence(
-        _safe(alert, "factors", None), _MAX_FACTORS)
+        _fields["factors"], _MAX_FACTORS)
     if factors is None:
         raise TypeError("alert factors is not a list/tuple of "
                         "strings in cap")
     if any(exact_str(f) is None for f in factors):
         raise TypeError("alert factors is not a list/tuple of strings")
-    bar_index = exact_int(_safe(alert, "bar_index", None))
+    bar_index = exact_int(_fields["bar_index"])
     if bar_index is not None and abs(bar_index) > 10 ** 18:
         bar_index = None
-    timestamp = _safe(alert, "timestamp", None)
+    timestamp = _fields["timestamp"]
     exact_stamp = exact_datetime(timestamp)
     if exact_str(timestamp) is not None:
         stamp = single_line_text(
@@ -1461,13 +1518,13 @@ def _build_payloads(alert, safe_id: str, safe_channel: str,
     else:
         number = finite_number(timestamp)
         stamp = number
-    _score = score_number(_safe(alert, "score", None))
+    _score = score_number(_fields["score"])
     meta = {
         "alert_id": safe_id,
-        "instrument": _meta(_safe(alert, "instrument", None)),
-        "mode": _meta(_safe(alert, "mode", None)),
-        "direction": direction_value(_safe(alert, "direction", None)),
-        "kind": _meta(_safe(alert, "kind", None)),
+        "instrument": _meta(_fields["instrument"]),
+        "mode": _meta(_fields["mode"]),
+        "direction": direction_value(_fields["direction"]),
+        "kind": _meta(_fields["kind"]),
         # Golden derives from the score, never a flag that
         # contradicts it; foreign-scale prices are null
         # (tg11c: score 10 + is_golden, entry 1e308).
@@ -1477,26 +1534,26 @@ def _build_payloads(alert, safe_id: str, safe_channel: str,
         # tg13c: dissent in ANY persisted meta field
         # (factors/forecast/instrument/mode/kind) beside
         # is_golden=true is the same second truth.
-        "is_golden": _safe(alert, "is_golden", None) is True
+        "is_golden": _fields["is_golden"] is True
         and _score is not None and _score >= 60.0
         and not _phrase(text)
         and not any(_phrase(exact_str(value) or "")
                     for value in (
-                        _safe(alert, "instrument", None),
-                        _safe(alert, "mode", None),
-                        _safe(alert, "kind", None),
-                        _safe(alert, "forecast_note", None)))
+                        _fields["instrument"],
+                        _fields["mode"],
+                        _fields["kind"],
+                        _fields["forecast_note"]))
         and not any(_phrase(exact_str(f) or "")
                     for f in factors),
         "entry_ref": price_number(
-            _safe(alert, "entry_ref", None)),
+            _fields["entry_ref"]),
         "entry_zone": _numeric_list(
-            _safe(alert, "entry_zone", None), "entry_zone",
+            _fields["entry_zone"], "entry_zone",
             exact_len=2),
         "invalidation": price_number(
-            _safe(alert, "invalidation", None)),
+            _fields["invalidation"]),
         "targets": _numeric_list(
-            _safe(alert, "targets", None), "targets"),
+            _fields["targets"], "targets"),
         "factors": [single_line_text(
             _redact(_shape(
                 (exact_str(f) or "")[:2000])), "", 500)
@@ -1504,7 +1561,7 @@ def _build_payloads(alert, safe_id: str, safe_channel: str,
         "bar_index": bar_index,
         "timestamp": stamp,
         "forecast_note": _meta(
-            _safe(alert, "forecast_note", None)),
+            _fields["forecast_note"]),
     }
     meta_bytes = json.dumps(meta, indent=2, allow_nan=False).encode(
         "utf-8")

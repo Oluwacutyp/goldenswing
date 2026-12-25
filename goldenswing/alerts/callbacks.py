@@ -728,6 +728,16 @@ _CLAIM_SHADOW_LOCK = threading.RLock()
 #: the ledger is consulted/merged like the shadow.
 _CLAIM_LEDGER: _weakref.WeakKeyDictionary = \
     _weakref.WeakKeyDictionary()
+#: tg14b claim vault: a handler clearing EVERY named store
+#: (visible, shadow and ledger) mid-tap and re-entering —
+#: or rebinding the shadow/ledger helpers to fresh empty
+#: dicts — re-armed Execute before any restore ran.  The
+#: vault is consulted/merged like the shadow and written
+#: on every claim/finish, so clearing or rebinding the
+#: other stores never re-arms a tap it still holds; a
+#: clean-refusal release deletes from it like the rest.
+_CLAIM_VAULT: _weakref.WeakKeyDictionary = \
+    _weakref.WeakKeyDictionary()
 #: Redaction/ambiguity vocabularies a handler must not clear
 #: or rebind mid-tap (tg12b): clearing _SECRET_KV_RE or
 #: poisoning _REDACT_CACHE inside the handler leaked the
@@ -749,6 +759,12 @@ _VOCAB_NAMES = (
     "CALLBACK_PREFIX", "_VOCAB_NAMES", "_VOCAB_MUTABLE",
     "_CLAIM_SHADOW", "_CLAIM_SHADOW_LOCK", "_CLAIMS_INIT_LOCK",
     "_vocab_snapshot", "_vocab_restore", "_shadow_for",
+    # tg14b: the ledger/vault stores and their helpers
+    # snapshot/restore beside the shadow — a handler
+    # rebinding _ledger_for/_vault_for or swapping the
+    # ledger/vault objects poisoned the next tap.
+    "_CLAIM_LEDGER", "_CLAIM_VAULT", "_ledger_for",
+    "_vault_for", "CallbackRegistry",
 )
 _VOCAB_MUTABLE = ("_HOMOGLYPHS", "_SMALLCAPS", "_ROT13",
                   "_BLOB_CACHE", "_REDACT_CACHE")
@@ -761,11 +777,39 @@ def _vocab_snapshot():
         snap[name] = dict(value) \
             if name in _VOCAB_MUTABLE and type(value) is dict \
             else value
+    # Class-method snapshot (tg14b): a handler rebinding
+    # CallbackRegistry._claim re-armed the NEXT tap even
+    # though dispatch calls it unbound — the class dicts
+    # restore whole beside the module vocabularies.
+    classes = []
+    for name in ("CallbackRegistry", "CallbackResult"):
+        cls = globals().get(name)
+        if isinstance(cls, type):
+            classes.append((cls, dict(cls.__dict__)))
+    snap["__classes__"] = classes
     return snap
 
 
 def _vocab_restore(snap) -> None:
+    classes = snap.get("__classes__", ()) \
+        if type(snap) is dict else ()
+    for cls, saved in classes:
+        for name in list(cls.__dict__):
+            if name not in saved and name not in (
+                    "__dict__", "__weakref__"):
+                try:
+                    delattr(cls, name)
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+        for name, value in saved.items():
+            if cls.__dict__.get(name) is not value:
+                try:
+                    setattr(cls, name, value)
+                except BaseException:  # noqa: BLE001,S110
+                    pass
     for name, value in snap.items():
+        if name == "__classes__":
+            continue
         if name in _VOCAB_MUTABLE and type(value) is dict:
             current = globals().get(name)
             if type(current) is dict:
@@ -785,6 +829,18 @@ def _ledger_for(registry):
                 ledger = {}
                 _CLAIM_LEDGER[registry] = ledger
             return ledger
+    except BaseException:  # noqa: BLE001
+        return None
+
+
+def _vault_for(registry):
+    try:
+        with _CLAIM_SHADOW_LOCK:
+            vault = _CLAIM_VAULT.get(registry)
+            if vault is None:
+                vault = {}
+                _CLAIM_VAULT[registry] = vault
+            return vault
     except BaseException:  # noqa: BLE001
         return None
 
@@ -937,7 +993,15 @@ class CallbackRegistry:
             # store cleared/rebound mid-tap reads empty here
             # while the shadow still holds the inflight claim.
             ledger = _ledger_for(self)
+            vault = _vault_for(self)
             with _CLAIM_SHADOW_LOCK:
+                # Vault consult (tg14b): every other store
+                # cleared/rebound mid-tap still leaves the
+                # inflight claim here.
+                if vault:
+                    for old_key, state in vault.items():
+                        if shadow.get(old_key) != "done":
+                            shadow[old_key] = state
                 if ledger:
                     for old_key, state in ledger.items():
                         if shadow.get(old_key) != "done":
@@ -964,6 +1028,8 @@ class CallbackRegistry:
                 shadow[key] = "inflight"
                 if ledger is not None:
                     ledger[key] = "inflight"
+                if vault is not None:
+                    vault[key] = "inflight"
             if len(claims) >= _MAX_CLAIMS:
                 for old_key, state in list(claims.items()):
                     if state == "done":
@@ -974,6 +1040,8 @@ class CallbackRegistry:
                         shadow.pop(key, None)
                         if ledger is not None:
                             ledger.pop(key, None)
+                        if vault is not None:
+                            vault.pop(key, None)
                     return (f"⛔ {action.value} refused — too many "
                             "actions in flight; nothing acted."), None
             snapshot = (dict(claims), claims, lock)
@@ -1023,26 +1091,24 @@ class CallbackRegistry:
                         == "inflight":
                     del claims[(alert_id, action.value)]
             shadow = _shadow_for(self)
-            if shadow is not None:
-                with _CLAIM_SHADOW_LOCK:
+            with _CLAIM_SHADOW_LOCK:
+                ledger = _ledger_for(self)
+                vault = _vault_for(self)
+                stores = [store for store in
+                          (shadow, ledger, vault)
+                          if store is not None]
+                for store in stores:
                     if type(snap_claims) is dict:
                         for old_key, state in \
                                 snap_claims.items():
                             if state == "done":
-                                shadow[old_key] = "done"
-                    ledger = _ledger_for(self)
+                                store[old_key] = "done"
                     if keep:
-                        shadow[(alert_id, action.value)] = "done"
-                        if ledger is not None:
-                            ledger[(alert_id,
-                                    action.value)] = "done"
-                    elif shadow.get((alert_id, action.value)) \
+                        store[(alert_id,
+                               action.value)] = "done"
+                    elif store.get((alert_id, action.value)) \
                             == "inflight":
-                        del shadow[(alert_id, action.value)]
-                        if ledger is not None and ledger.get(
-                                (alert_id, action.value)) \
-                                == "inflight":
-                            del ledger[(alert_id, action.value)]
+                        del store[(alert_id, action.value)]
         except BaseException:  # noqa: BLE001,S110 — never break reply
             pass
 
@@ -1119,6 +1185,9 @@ class CallbackRegistry:
         # clears or rebinds — redaction vocabularies, caches,
         # its own registration — is restored before the reply
         # is judged, redacted or the claim finished.
+        # Captured local (tg14b): a handler rebinding
+        # _vocab_restore itself must not skip the restore.
+        _restore_vocab = _vocab_restore
         vocab = _vocab_snapshot()
         try:
             handler_obj = self._handler
@@ -1130,7 +1199,7 @@ class CallbackRegistry:
             # breaks the poll loop (SystemExit included, tg7a —
             # commands dispatch already caught BaseException);
             # the failure is the reply, named, redacted, bounded.
-            _vocab_restore(vocab)
+            _restore_vocab(vocab)
             try:
                 object.__setattr__(self, "_handler", handler_obj)
                 object.__setattr__(self, "_handle", handle)
@@ -1141,7 +1210,7 @@ class CallbackRegistry:
             return CallbackResult(
                 False, action, alert_id,
                 f"{action.value} failed: {_safe_exc(exc)}")
-        _vocab_restore(vocab)
+        _restore_vocab(vocab)
         try:
             object.__setattr__(self, "_handler", handler_obj)
             object.__setattr__(self, "_handle", handle)
@@ -1226,7 +1295,27 @@ class CallbackRegistry:
             "lostintransit", "timedoutwaiting",
             "timeoutwaiting", "acknowledgementnever",
             "acknowledgmentnever", "noreplyfrom",
-            "replynever", "silenceafter"))
+            "replynever", "silenceafter",
+            # tg14b ambiguity synonyms: never-confirmed /
+            # outstanding / not-responded / timed-out /
+            # disconnected / cannot-verify / unreachable /
+            # inaccessible / check-failed / not-verified /
+            # missing / silent forms released the claim and
+            # Execute replayed ("broker never confirmed",
+            # "confirmation outstanding", "connection lost",
+            # "fill not verified", "broker silent").
+            "neverconfirmed", "nevercame", "nowordfrom",
+            "outstanding", "notresponded", "hasnotresponded",
+            "timedout", "timeout", "connectionlost",
+            "disconnected", "cannotverify", "cantverify",
+            "couldnotconfirm", "couldnotverify",
+            "unabletoverify", "verificationfailed",
+            "checkfailed", "unreachable", "inaccessible",
+            "notverified", "noacknowledgement",
+            "noacknowledgment", "checktheaccount",
+            "brokersilent", "silencefrom", "missing",
+            "neverresponded", "noresponseyet",
+            "awaitingreply", "awaitingbroker"))
         _subject = any(word in folded for word in (
             "outcome", "result", "fill", "execution",
             "executed", "status", "state", "confirm",
@@ -1234,11 +1323,14 @@ class CallbackRegistry:
             "order", "position", "trade", "broker", "account",
             "landed", "retry", "filled", "acceptance",
             "acknowledgement", "acknowledgment",
-            "connection", "reply", "submit", "sending"))
+            "connection", "reply", "submit", "sending",
+            "response", "request", "terminal", "verification",
+            "verify", "confirmation"))
         _maybe = any(word in folded for word in (
             "mayhave", "mighthave", "couldhave", "maybe",
             "possibly", "perhaps", "mayexist", "mightexist",
-            "couldbe", "mightbe", "maybefilled")) and any(
+            "couldbe", "mightbe", "maybefilled",
+            "mayormaynot", "mightormightnot")) and any(
                 word in folded for word in (
                     "filled", "executed", "placed", "opened",
                     "live", "sent", "submitted", "traded",
@@ -1248,7 +1340,15 @@ class CallbackRegistry:
             "pending", "awaiting")) and any(
                 word in folded for word in (
                     "confirmation", "outcome", "result",
-                    "fill", "status", "execution", "state"))
+                    "fill", "status", "execution", "state",
+                    # tg14b: awaiting/pending broker,
+                    # acknowledgement, acceptance or reply
+                    # is the same outstanding outcome.
+                    # ("pending order already exists" still
+                    # releases — order is not a subject here.)
+                    "broker", "acknowledgement",
+                    "acknowledgment", "acceptance", "reply",
+                    "response"))
         ambiguous = (_marker and _subject) or _maybe \
             or _pending or any(phrase in folded for phrase in (
                 "outcomeunknown", "unknownoutcome",
@@ -1259,7 +1359,13 @@ class CallbackRegistry:
                 "possiblyexecuted", "fillunknown",
                 "unknownfill", "indeterminate", "stateunknown",
                 "statusunknown", "ambiguousfill",
-                "fillambiguous", "indoubt"))
+                "fillambiguous", "indoubt",
+                # tg14b bare forms with no subject word
+                # beside the EXECUTE label itself.
+                "timedout", "notverified", "unabletoverify",
+                "mayormaynothave", "neverconfirmed",
+                "confirmationoutstanding",
+                "acceptanceoutstanding"))
         ambiguous = ambiguous or any(phrase in folded for phrase in (
             "outcomeunknown", "unknownoutcome", "outcomeunclear", "unclearoutcome", "outcomesunknown", "mayhavefilled", "mighthavefilled", "couldhavefilled", "possiblyfilled", "mayhaveexecuted", "possiblyexecuted", "fillunknown", "unknownfill", "indeterminate", "stateunknown", "statusunknown", "ambiguousfill", "fillambiguous", "resultunknown", "unknownresult", "deliveryunconfirmed", "unconfirmeddelivery", "deliveredunconfirmed", "mayhavelanded", "mighthavelanded", "possiblylanded", "outcomeuncertain", "uncertainoutcome", "fillindoubt", "indoubt", "notconfirmed", "unconfirmed", "confirmationpending", "pendingconfirmation", "mayhaveplaced", "possiblyplaced", "orderunknown", "unknownorder"))
         refused = exact_reply is not None \
