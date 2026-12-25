@@ -15,9 +15,6 @@ import numpy as np
 import pandas as pd
 
 
-def _real_tzlib(tz) -> bool:
-    return _exact_tzlib(tz)
-
 def _exact_tzlib(tz) -> bool:
     """Genuine pytz/dateutil zone, not a lying subclass.
 
@@ -53,7 +50,12 @@ def _exact_tzlib(tz) -> bool:
         return False
 
 
-def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
+
+def _real_tzlib(tz, _exact=_exact_tzlib) -> bool:
+    return _exact(tz)
+
+def session_of(ts: pd.Timestamp, _pd=pd, _np=np,
+               _real=_real_tzlib) -> tuple[str, bool]:
     """Return (session_name, in_killzone) for a UTC timestamp.
 
     Degenerate input (None / NaT / non-datetime) is absent —
@@ -62,14 +64,14 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
     are UTC hours); naive is treated as UTC, the reader
     convention."""
     try:
-        if ts is None or ts is pd.NaT:
+        if ts is None or ts is _pd.NaT:
             return "off", False
-        if isinstance(ts, np.datetime64):
-            if np.isnat(ts):
+        if isinstance(ts, _np.datetime64):
+            if _np.isnat(ts):
                 return "off", False
-            ts = pd.Timestamp(ts)
-        if isinstance(ts, pd.Timestamp):
-            if pd.isna(ts):
+            ts = _pd.Timestamp(ts)
+        if isinstance(ts, _pd.Timestamp):
+            if _pd.isna(ts):
                 return "off", False
             ts = ts.to_pydatetime()
         from datetime import datetime, timezone
@@ -90,7 +92,7 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
 
             tz = ts.tzinfo
             if not (type(tz) is timezone or type(tz) is ZoneInfo
-                    or _real_tzlib(tz)):
+                    or _real(tz)):
                 # Forged tzinfo lying about its offset minted a
                 # killzone at 23:00 UTC — absent, never guessed.
                 # A spoofed __module__ = "pytz.evil" is not proof:
@@ -134,20 +136,22 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
     return name, kz
 
 
-def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
+def tag_sessions(index: pd.DatetimeIndex, _pd=pd, _np=np,
+                 _session_of=session_of,
+                 _real=_real_tzlib) -> tuple[list[str], list[bool]]:
     names: list[str] = []
     kzs: list[bool] = []
     if index is None or isinstance(
             index, (str, bytes, bytearray, memoryview, dict, set,
-                    frozenset, pd.DataFrame)):
+                    frozenset, _pd.DataFrame)):
         # A DataFrame iterated as column names / a bytearray
         # as byte ints fabricated absent rows per column/byte.
         return names, kzs
-    if isinstance(index, pd.DatetimeIndex):
-        if type(index) is not pd.DatetimeIndex:
+    if isinstance(index, _pd.DatetimeIndex):
+        if type(index) is not _pd.DatetimeIndex:
             # Stored stamps win over lying hour/tz accessors.
             try:
-                index = pd.DatetimeIndex(index)
+                index = _pd.DatetimeIndex(index)
             except Exception:  # noqa: BLE001
                 return names, kzs
         # Vectorised hour buckets (perf3): session_of's exact
@@ -158,22 +162,22 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
 
         if idx.tz is not None and not (
                 type(idx.tz) is _tz or type(idx.tz) is _ZI
-                or _real_tzlib(idx.tz)):
+                or _real(idx.tz)):
             # Forged zone: vector conversion trusted its lying
             # offset (23:00 read as asia); scalar absent.
-            return [session_of(ts)[0] for ts in index], \
-                [session_of(ts)[1] for ts in index]
+            return [_session_of(ts)[0] for ts in index], \
+                [_session_of(ts)[1] for ts in index]
         if idx.tz is not None:
             from datetime import timezone
 
             try:
                 idx = idx.tz_convert(timezone.utc)
             except Exception:  # noqa: BLE001
-                return [session_of(ts)[0] for ts in index], \
-                    [session_of(ts)[1] for ts in index]
-        hours = np.asarray(idx.hour, dtype=float)
-        nat = np.asarray(idx.isna())
-        names_arr = np.full(len(idx), "off", dtype=object)
+                return [_session_of(ts)[0] for ts in index], \
+                    [_session_of(ts)[1] for ts in index]
+        hours = _np.asarray(idx.hour, dtype=float)
+        nat = _np.asarray(idx.isna())
+        names_arr = _np.full(len(idx), "off", dtype=object)
         names_arr[hours < 7] = "asia"
         names_arr[(hours >= 7) & (hours < 12)] = "london"
         names_arr[(hours >= 12) & (hours < 16)] = "overlap"
@@ -184,26 +188,26 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
         kz = kz & ~nat
         return names_arr.tolist(), kz.tolist()
     stored_items = None
-    if isinstance(index, pd.Series):
+    if isinstance(index, _pd.Series):
         # Stored stamps win over a lying subclass __iter__.
         try:
-            if type(index) is not pd.Series:
+            if type(index) is not _pd.Series:
                 mgr = object.__getattribute__(index, "_mgr")
-                index = pd.Series._from_mgr(mgr, axes=mgr.axes)
-            stored_items = pd.Series.tolist(index) \
+                index = _pd.Series._from_mgr(mgr, axes=mgr.axes)
+            stored_items = _pd.Series.tolist(index) \
                 if len(index) <= 1_000_000 else []
         except Exception:  # noqa: BLE001
             stored_items = []
-    elif isinstance(index, pd.Index):
-        stored_items = pd.Index.tolist(index) \
+    elif isinstance(index, _pd.Index):
+        stored_items = _pd.Index.tolist(index) \
             if len(index) <= 1_000_000 else []
-    elif isinstance(index, np.ndarray):
+    elif isinstance(index, _np.ndarray):
         if index.ndim != 1 or len(index) > 1_000_000:
             stored_items = []
-        elif isinstance(index, np.ma.MaskedArray):
-            stored_items = np.ma.MaskedArray.tolist(index)
+        elif isinstance(index, _np.ma.MaskedArray):
+            stored_items = _np.ma.MaskedArray.tolist(index)
         else:
-            stored_items = np.ndarray.tolist(index)
+            stored_items = _np.ndarray.tolist(index)
     if stored_items is not None:
         iterator = iter(stored_items)
     elif isinstance(index, (list, tuple)):
@@ -223,7 +227,7 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
         for _n, ts in enumerate(iterator):
             if _n >= 1_000_000:
                 break
-            n, k = session_of(ts)
+            n, k = _session_of(ts)
             names.append(n)
             kzs.append(k)
     except Exception:  # noqa: BLE001, S110

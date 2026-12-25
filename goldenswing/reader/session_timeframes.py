@@ -151,16 +151,6 @@ def _stored_str(value):
         return None
 
 
-def _trusted_tz(tz) -> bool:
-    """Real tz database / fixed-offset zones only.  A forged
-    tzinfo subclass shifted 23:00 UTC into a killzone by lying
-    about its offset — an untrusted clock is absent."""
-    if tz is None:
-        return True
-    if type(tz) is timezone or type(tz) is ZoneInfo:
-        return True
-    return _exact_tzlib(tz)
-
 def _exact_tzlib(tz) -> bool:
     """Genuine pytz/dateutil zone, not a lying subclass.
 
@@ -196,7 +186,18 @@ def _exact_tzlib(tz) -> bool:
         return False
 
 
-def _wall_is_real(ts: datetime) -> bool:
+def _trusted_tz(tz, _exact=_exact_tzlib) -> bool:
+    """Real tz database / fixed-offset zones only.  A forged
+    tzinfo subclass shifted 23:00 UTC into a killzone by lying
+    about its offset — an untrusted clock is absent."""
+    if tz is None:
+        return True
+    if type(tz) is timezone or type(tz) is ZoneInfo:
+        return True
+    return _exact(tz)
+
+
+def _wall_is_real(ts: datetime, _utc=UTC) -> bool:
     """True iff the wall time actually occurred in its zone.
 
     A DST-gap wall stamp (2026-03-08 02:30 America/New_York)
@@ -209,7 +210,7 @@ def _wall_is_real(ts: datetime) -> bool:
     Fold (ambiguous) stamps round-trip with identical wall
     fields and stay real."""
     try:
-        back = ts.astimezone(UTC).astimezone(ts.tzinfo)
+        back = ts.astimezone(_utc).astimezone(ts.tzinfo)
         fields = ("year", "month", "day", "hour", "minute",
                   "second", "microsecond")
         if any(getattr(back, f) != getattr(ts, f) for f in fields):
@@ -228,7 +229,8 @@ def _wall_is_real(ts: datetime) -> bool:
         return False
 
 
-def _as_utc(ts) -> datetime | None:
+def _as_utc(ts, _utc=UTC, _trusted=_trusted_tz,
+            _wall=_wall_is_real) -> datetime | None:
     """Coerce a timestamp to an aware UTC datetime (naive == UTC).
 
     Degenerate input (None / NaT / non-datetime) is absent — None,
@@ -254,10 +256,10 @@ def _as_utc(ts) -> datetime | None:
                           g("microsecond"), tzinfo=g("tzinfo"),
                           fold=g("fold"))
         if ts.tzinfo is None:
-            return ts.replace(tzinfo=UTC)
-        if not _trusted_tz(ts.tzinfo) or not _wall_is_real(ts):
+            return ts.replace(tzinfo=_utc)
+        if not _trusted(ts.tzinfo) or not _wall(ts):
             return None
-        return ts.astimezone(UTC)
+        return ts.astimezone(_utc)
     except Exception:  # noqa: BLE001
         return None
 
@@ -274,7 +276,7 @@ def _plain_dti(index):
 
 
 def _latest_daily_boundary(now_utc: datetime, zone: ZoneInfo,
-                           wall: time) -> datetime:
+                           wall: time, _utc=UTC) -> datetime:
     """Most recent occurrence (<= now) of ``wall`` o'clock in ``zone``.
 
     Takes the wall time on the local date of ``now``; if that instant
@@ -287,51 +289,63 @@ def _latest_daily_boundary(now_utc: datetime, zone: ZoneInfo,
     if cand > now_utc:
         cand = datetime.combine(local_date - timedelta(days=1), wall,
                                 tzinfo=zone)
-    return cand.astimezone(UTC)
+    return cand.astimezone(_utc)
 
 
-def session_of(ts) -> tuple[str, str | None]:
+def session_of(ts, _as_utc_fn=_as_utc,
+               _of_utc=None) -> tuple[str, str | None]:
     """DST-aware (session, killzone) for a timestamp.
 
     Returns e.g. ``("london", "london_kz")``, ``("overlap", "ny_kz")``,
     ``("asia", None)``.  Killzone is ``"london_kz"`` | ``"ny_kz"`` |
     ``None``.  Pure function — no state.
     """
-    now = _as_utc(ts)
+    now = _as_utc_fn(ts)
     if now is None:
         # No clock, no session: "off" is the fail-closed bucket
         # (no entry session, no killzone) — absent, never guessed.
         return "off", None
     try:
-        return _session_of_utc(now)
+        return (_of_utc or _session_of_utc)(now)
     except (OverflowError, ValueError, OSError):
         # Extreme clock (year 1 / 9999): the boundary arithmetic
         # steps off the calendar — absent, never a crash.
         return "off", None
 
 
-def _session_of_utc(now: datetime) -> tuple[str, str | None]:
+def _session_of_utc(now: datetime, _tokyo=TOKYO,
+                    _london=LONDON, _ny=NEW_YORK,
+                    _asia_open=ASIA_OPEN,
+                    _london_open=LONDON_OPEN,
+                    _london_close=LONDON_CLOSE,
+                    _ny_open=NY_OPEN, _ny_close=NY_CLOSE,
+                    _london_kz=LONDON_KZ, _ny_kz=NY_KZ,
+                    _boundary=_latest_daily_boundary) -> tuple[str, str | None]:
     # --- session bucket: latest boundary wins.  Boundaries occur in
     # a fixed order through the day (Asia open ~00Z, London open
     # ~06-07Z, NY open ~11-12Z, London close ~15-16Z, NY close
     # ~20-21Z), so "latest boundary <= now" is a clean partition.
     boundaries = [
-        ("asia", _latest_daily_boundary(now, TOKYO, ASIA_OPEN)),
-        ("london", _latest_daily_boundary(now, LONDON, LONDON_OPEN)),
-        ("overlap", _latest_daily_boundary(now, NEW_YORK, NY_OPEN)),
-        ("newyork", _latest_daily_boundary(now, LONDON, LONDON_CLOSE)),
-        ("off", _latest_daily_boundary(now, NEW_YORK, NY_CLOSE)),
+        ("asia", _boundary(now, _tokyo, _asia_open)),
+        ("london", _boundary(now, _london, _london_open)),
+        ("overlap", _boundary(now, _ny, _ny_open)),
+        ("newyork", _boundary(now, _london, _london_close)),
+        ("off", _boundary(now, _ny, _ny_close)),
     ]
     session = max(boundaries, key=lambda kv: kv[1])[0]
     # --- killzone: New York wall-clock windows (independent flag).
-    ny_wall = now.astimezone(NEW_YORK).time()
+    ny_wall = now.astimezone(_ny).time()
     killzone: str | None = None
-    if LONDON_KZ[0] <= ny_wall < LONDON_KZ[1]:
+    if _london_kz[0] <= ny_wall < _london_kz[1]:
         killzone = "london_kz"
-    elif NY_KZ[0] <= ny_wall < NY_KZ[1]:
+    elif _ny_kz[0] <= ny_wall < _ny_kz[1]:
         killzone = "ny_kz"
     return session, killzone
 
+
+# Captured binding: rebinding the module name later (a
+# callback) must not redirect session_of's own path.
+session_of.__defaults__ = (_as_utc, _session_of_utc)
 
 
 # perf19 offset-segment path: for an exact DatetimeIndex,
@@ -386,13 +400,13 @@ def _offset_segments(asi8, zone):
     return out, hi
 
 
-def _segment_gate(index):
+def _segment_gate(index, _trusted=_trusted_tz):
     """asi8 for the offset-segment path, else None."""
     if type(index) is not pd.DatetimeIndex or len(index) == 0 \
             or index.hasnans \
             or not index.is_monotonic_increasing \
             or (index.tz is not None
-                and not _trusted_tz(index.tz)):
+                and not _trusted(index.tz)):
         return None
     asi8 = index.asi8
     if asi8[0] < _MODERN_LO_NS or asi8[-1] > _MODERN_HI_NS \
@@ -401,19 +415,30 @@ def _segment_gate(index):
     return asi8
 
 
-def _tag_sessions_segment(index):
-    asi8 = _segment_gate(index)
+def _tag_sessions_segment(index, _gate=_segment_gate,
+                          _segments=_offset_segments,
+                          _sessions=SESSIONS,
+                          _tokyo=TOKYO, _london=LONDON,
+                          _ny=NEW_YORK,
+                          _asia_open=ASIA_OPEN,
+                          _london_open=LONDON_OPEN,
+                          _london_close=LONDON_CLOSE,
+                          _ny_open=NY_OPEN,
+                          _ny_close=NY_CLOSE,
+                          _session_of_fn=session_of):
+    asi8 = _gate(index)
     if asi8 is None:
         return None
     offsets = {}
     transitions = []
     bounds = []
-    for zone, wall in ((TOKYO, ASIA_OPEN), (LONDON, LONDON_OPEN),
-                       (NEW_YORK, NY_OPEN),
-                       (LONDON, LONDON_CLOSE),
-                       (NEW_YORK, NY_CLOSE)):
+    for zone, wall in ((_tokyo, _asia_open),
+                       (_london, _london_open),
+                       (_ny, _ny_open),
+                       (_london, _london_close),
+                       (_ny, _ny_close)):
         if zone not in offsets:
-            seg = _offset_segments(asi8, zone)
+            seg = _segments(asi8, zone)
             if seg is None:
                 return None
             offsets[zone] = seg[0]
@@ -426,8 +451,8 @@ def _tag_sessions_segment(index):
         bounds.append(np.where(cand > asi8, cand - _DAY_NS, cand))
     stacked = np.column_stack(bounds)
     pick = np.argmax(stacked, axis=1)
-    names = [SESSIONS[i] for i in pick]
-    ny_mins = ((asi8 + offsets[NEW_YORK])
+    names = [_sessions[i] for i in pick]
+    ny_mins = ((asi8 + offsets[_ny])
                // 60_000_000_000) % 1440
     kzs = ["london_kz" if 120 <= m < 300
            else "ny_kz" if 420 <= m < 600 else None
@@ -446,15 +471,17 @@ def _tag_sessions_segment(index):
             suspect[lo_i:hi_i] = True
         for i in np.flatnonzero(
                 suspect & (margin <= 2 * 3_600_000_000_000)):
-            names[i], kzs[i] = session_of(index[i])
+            names[i], kzs[i] = _session_of_fn(index[i])
     return names, kzs
 
 
-def _trading_day_keys_segment(index):
-    asi8 = _segment_gate(index)
+def _trading_day_keys_segment(index, _gate=_segment_gate,
+                              _segments=_offset_segments,
+                              _ny=NEW_YORK):
+    asi8 = _gate(index)
     if asi8 is None:
         return None
-    seg = _offset_segments(asi8, NEW_YORK)
+    seg = _segments(asi8, _ny)
     if seg is None:
         return None
     ny_ns = asi8 + seg[0]
@@ -490,7 +517,17 @@ def _stored_clock_items(index):
     return None
 
 
-def tag_sessions(index) -> tuple[list[str], list[str | None]]:
+def tag_sessions(index, _segment=_tag_sessions_segment,
+                 _session_of_fn=session_of,
+                 _sessions=SESSIONS, _tokyo=TOKYO,
+                 _london=LONDON, _ny=NEW_YORK,
+                 _asia_open=ASIA_OPEN,
+                 _london_open=LONDON_OPEN,
+                 _london_close=LONDON_CLOSE,
+                 _ny_open=NY_OPEN, _ny_close=NY_CLOSE,
+                 _utc=UTC, _trusted=_trusted_tz,
+                 _plain=_plain_dti,
+                 _stored=_stored_clock_items) -> tuple[list[str], list[str | None]]:
     """Vectorised (session, killzone) labelling for a DatetimeIndex.
 
     Identical verdicts to the session_of loop (parity-pinned in
@@ -499,9 +536,9 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
     wall-clock window partition below, each window read on its
     own zone's clock.  Non-DatetimeIndex input keeps the scalar
     path.  NaT bars are ("off", None) — absent, never guessed."""
-    _segment = _tag_sessions_segment(index)
-    if _segment is not None:
-        return _segment
+    _seg = _segment(index)
+    if _seg is not None:
+        return _seg
     names: list[str] = []
     kzs: list[str | None] = []
     if index is None or isinstance(
@@ -511,24 +548,24 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
         # as byte ints fabricated absent rows per column/byte.
         return names, kzs
     if isinstance(index, pd.DatetimeIndex):
-        idx = _plain_dti(index)
+        idx = _plain(index)
         if idx is None:
             return names, kzs
-        if idx.tz is not None and not _trusted_tz(idx.tz):
+        if idx.tz is not None and not _trusted(idx.tz):
             # Forged zone: the vector conversion trusted its
             # lying offset (23:00 read as asia); scalar absent.
-            return ([session_of(ts)[0] for ts in idx],
-                    [session_of(ts)[1] for ts in idx])
+            return ([_session_of_fn(ts)[0] for ts in idx],
+                    [_session_of_fn(ts)[1] for ts in idx])
         try:
             if idx.tz is None:
-                idx = idx.tz_localize(UTC)
+                idx = idx.tz_localize(_utc)
             # Probe the zone conversions: an out-of-bounds clock
             # overflows tz_convert — fall back to the scalar path
             # (absent per bar), never a crash.
-            idx.tz_convert(NEW_YORK)
+            idx.tz_convert(_ny)
         except Exception:  # noqa: BLE001
-            return ([session_of(ts)[0] for ts in idx],
-                    [session_of(ts)[1] for ts in idx])
+            return ([_session_of_fn(ts)[0] for ts in idx],
+                    [_session_of_fn(ts)[1] for ts in idx])
         if len(idx) == 0:
             return names, kzs
 
@@ -547,9 +584,11 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
         # the identical offset/conversion arrays.
         _converted: dict = {}
         _offsets: dict = {}
-        for zone, wall in ((TOKYO, ASIA_OPEN), (LONDON, LONDON_OPEN),
-                           (NEW_YORK, NY_OPEN), (LONDON, LONDON_CLOSE),
-                           (NEW_YORK, NY_CLOSE)):
+        for zone, wall in ((_tokyo, _asia_open),
+                           (_london, _london_open),
+                           (_ny, _ny_open),
+                           (_london, _london_close),
+                           (_ny, _ny_close)):
             if zone not in _offsets:
                 _converted[zone] = idx.tz_convert(zone)
                 _offsets[zone] = _converted[zone] \
@@ -570,8 +609,9 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
                 * 60_000_000_000 - offset
             bounds.append(np.where(cand > asi8, cand - day_ns, cand))
         pick = np.argmax(np.column_stack(bounds), axis=1)
-        names_arr = np.array([SESSIONS[i] for i in pick], dtype=object)
-        ny_wall = _converted[NEW_YORK]
+        names_arr = np.array([_sessions[i] for i in pick],
+                             dtype=object)
+        ny_wall = _converted[_ny]
         ny = np.asarray(ny_wall.hour) * 60 + np.asarray(ny_wall.minute)
         kz_arr = np.full(len(idx), None, dtype=object)
         kz_arr[(ny >= 120) & (ny < 300)] = "london_kz"
@@ -579,12 +619,12 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
         if not idx.is_monotonic_increasing:
             suspect[:] = True
         for i in np.flatnonzero(suspect & ~np.asarray(idx.isna())):
-            names_arr[i], kz_arr[i] = session_of(idx[i])
+            names_arr[i], kz_arr[i] = _session_of_fn(idx[i])
         nat = np.asarray(idx.isna())
         names_arr[nat] = "off"
         kz_arr[nat] = None
         return names_arr.tolist(), kz_arr.tolist()
-    stored_items = _stored_clock_items(index)
+    stored_items = _stored(index)
     if stored_items is not None:
         iterator = iter(stored_items)
     elif isinstance(index, (list, tuple)):
@@ -603,7 +643,7 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
         for _n, ts in enumerate(iterator):
             if _n >= 1_000_000:
                 break
-            n, k = session_of(ts)
+            n, k = _session_of_fn(ts)
             names.append(n)
             kzs.append(k)
     except Exception:  # noqa: BLE001, S110
@@ -611,10 +651,22 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
     return names, kzs
 
 
-_ISO_CLOCK_RE = None
+import re as _re_mod
+
+# Compiled at import and captured by reference below: a
+# callback rebinding the module name (or poisoning a lazy
+# global before first use) must not widen later judgments.
+_ISO_CLOCK_RE = _re_mod.compile(
+    r"^[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}"
+    r"(?:[T ]([0-9]{2}):([0-9]{2})"
+    r"(?::([0-9]{2})(?:\.[0-9]{1,9})?)?"
+    r"\s*(Z|z|[+-][0-9]{2}:?[0-9]{2})?)?$")
 
 
-def _clean_clock_value(value):
+def _clean_clock_value(value, _iso_re=_ISO_CLOCK_RE,
+                       _trusted=_trusted_tz,
+                       _wall=_wall_is_real,
+                       _stored=_stored_str):
     """One clock element, or None (absent) if degenerate.
 
     String clocks must name a full ISO date: pd.to_datetime
@@ -622,23 +674,14 @@ def _clean_clock_value(value):
     ambiguous numeric orders (01/05/2026) pick MDY silently —
     each fabricates a trading day.  Aware datetimes must carry
     a trusted zone and a wall time that actually occurred."""
-    global _ISO_CLOCK_RE
-    if _ISO_CLOCK_RE is None:
-        import re
-
-        _ISO_CLOCK_RE = re.compile(
-            r"^[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}"
-            r"(?:[T ]([0-9]{2}):([0-9]{2})"
-            r"(?::([0-9]{2})(?:\.[0-9]{1,9})?)?"
-            r"\s*(Z|z|[+-][0-9]{2}:?[0-9]{2})?)?$")
     if value is None or value is pd.NaT:
         return None
     if isinstance(value, str):
-        text = _stored_str(value)
+        text = _stored(value)
         if text is None:
             return None
         text = text.strip()
-        match = _ISO_CLOCK_RE.match(text)
+        match = _iso_re.match(text)
         if match is None:
             return None
         hour, minute, second, offset = match.groups()
@@ -666,7 +709,7 @@ def _clean_clock_value(value):
         # the datetime branch already refused it.
         tz = getattr(value, "tzinfo", None)
         if tz is not None:
-            if not _trusted_tz(tz):
+            if not _trusted(tz):
                 return None
             g = lambda name: getattr(
                 datetime, name).__get__(value)
@@ -674,7 +717,7 @@ def _clean_clock_value(value):
                              g("hour"), g("minute"), g("second"),
                              g("microsecond"), tzinfo=tz,
                              fold=g("fold"))
-            if not _wall_is_real(plain):
+            if not _wall(plain):
                 return None
         return value
     if isinstance(value, datetime):
@@ -686,8 +729,8 @@ def _clean_clock_value(value):
                              g("microsecond"), tzinfo=g("tzinfo"),
                              fold=g("fold"))
         if value.tzinfo is not None and (
-                not _trusted_tz(value.tzinfo)
-                or not _wall_is_real(value)):
+                not _trusted(value.tzinfo)
+                or not _wall(value)):
             return None
         return value
     if isinstance(value, date):
@@ -697,7 +740,9 @@ def _clean_clock_value(value):
     return None
 
 
-def _coerce_clock_index(index):
+def _coerce_clock_index(index, _plain=_plain_dti,
+                        _trusted=_trusted_tz,
+                        _clean=_clean_clock_value):
     """DatetimeIndex from a clock-like input or None (absent).
 
     Numeric list/tuple/array/Index entries are NOT epoch-ns
@@ -715,11 +760,11 @@ def _coerce_clock_index(index):
         if index.dtype.kind == "M" or isinstance(
                 index.dtype, pd.DatetimeTZDtype):
             try:
-                idx = _plain_dti(pd.DatetimeIndex(index))
+                idx = _plain(pd.DatetimeIndex(index))
             except Exception:  # noqa: BLE001
                 return None
             if idx is not None and idx.tz is not None \
-                    and not _trusted_tz(idx.tz):
+                    and not _trusted(idx.tz):
                 return pd.DatetimeIndex([pd.NaT] * len(idx))
             return idx
         if len(index) > 1_000_000:
@@ -728,9 +773,9 @@ def _coerce_clock_index(index):
         # time-only string cannot fabricate today's day.
         index = pd.Series.tolist(index)
     elif isinstance(index, pd.DatetimeIndex):
-        idx = _plain_dti(index)
+        idx = _plain(index)
         if idx is not None and idx.tz is not None \
-                and not _trusted_tz(idx.tz):
+                and not _trusted(idx.tz):
             return pd.DatetimeIndex([pd.NaT] * len(idx))
         return idx
     elif index is None or isinstance(
@@ -746,7 +791,7 @@ def _coerce_clock_index(index):
             index = np.ma.MaskedArray.tolist(index)
         elif index.dtype.kind == "M":
             try:
-                return _plain_dti(pd.DatetimeIndex(
+                return _plain(pd.DatetimeIndex(
                     np.ndarray.tolist(index)))
             except Exception:  # noqa: BLE001
                 return None
@@ -768,7 +813,7 @@ def _coerce_clock_index(index):
         return None
     if len(index) > 1_000_000:
         return None
-    index = [_clean_clock_value(v) for v in index]
+    index = [_clean(v) for v in index]
     try:
         idx = pd.to_datetime(index, utc=True, errors="coerce")
     except (TypeError, ValueError, OverflowError):
@@ -776,7 +821,9 @@ def _coerce_clock_index(index):
     return idx if isinstance(idx, pd.DatetimeIndex) else None
 
 
-def trading_day_keys(index) -> pd.DatetimeIndex:
+def trading_day_keys(index, _segment=_trading_day_keys_segment,
+                     _coerce=_coerce_clock_index,
+                     _utc=UTC, _ny=NEW_YORK) -> pd.DatetimeIndex:
     """NY trading-day date per bar (tz-naive normalized).
 
     The trading day opens at the 18:00 ET reopen: bars at/after
@@ -785,16 +832,16 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
     live/day_context.trading_day_key — (NY wall + 6h) normalized —
     kept here so the reader/features layer needs no live import.
     NaT stays NaT."""
-    _segment = _trading_day_keys_segment(index)
-    if _segment is not None:
-        return _segment
-    idx = _coerce_clock_index(index)
+    _seg = _segment(index)
+    if _seg is not None:
+        return _seg
+    idx = _coerce(index)
     if idx is None:
         return pd.DatetimeIndex([])
     try:
         if idx.tz is None:
-            idx = idx.tz_localize(UTC)
-        ny_converted = idx.tz_convert(NEW_YORK)
+            idx = idx.tz_localize(_utc)
+        ny_converted = idx.tz_convert(_ny)
     except Exception:  # noqa: BLE001
         return pd.DatetimeIndex([pd.NaT] * len(idx))
     # perf11: int64-ns arithmetic for (NY wall + 6h) floored to
@@ -813,11 +860,11 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(keys)
 
 
-def trading_day_ids(index) -> np.ndarray:
+def trading_day_ids(index, _keys=trading_day_keys) -> np.ndarray:
     """Integer trading-day id per bar; NaT bars get unique
     negative ids so each resets its own session instead of
     grouping into a phantom day."""
-    keys = trading_day_keys(index)
+    keys = _keys(index)
     days = np.array(keys.view("int64"), copy=True) \
         // 86_400_000_000_000
     nat = np.asarray(keys.isna())
@@ -829,7 +876,9 @@ def trading_day_ids(index) -> np.ndarray:
     return days
 
 
-def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
+def trading_day_close_ns(keys: pd.DatetimeIndex,
+                         _coerce=_coerce_clock_index,
+                         _utc=UTC, _ny=NEW_YORK) -> np.ndarray:
     """Instant (int64 ns UTC) a trading day completes: 17:00 ET
     on its key date (the daily close; reopen is 18:00).
 
@@ -838,7 +887,7 @@ def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
     component rides along.  Base added 17h first and then, for
     tz-aware keys, converted and added 17h AGAIN — an aware
     key's close landed ~17h late (feed4 lane)."""
-    coerced = _coerce_clock_index(keys)
+    coerced = _coerce(keys)
     if coerced is None:
         # Numeric series keeps its length as absent closes.
         if isinstance(keys, pd.Series) \
@@ -855,15 +904,64 @@ def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
             dates = dates.tz_localize(None)
         close_wall = dates + pd.Timedelta(hours=17)
         return np.array(
-            close_wall.tz_localize(NEW_YORK).tz_convert(UTC).asi8,
+            close_wall.tz_localize(_ny).tz_convert(_utc).asi8,
             copy=True)
     except Exception:  # noqa: BLE001
         return np.full(len(keys), np.iinfo(np.int64).min,
                        dtype=np.int64)
 
 
-_LABEL_RE = None
-_SECRET_RE = None
+
+_LABEL_RE = _re_mod.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$")
+_SECRET_RE = _re_mod.compile(
+    r"(?i)(sk\s+(live|test)|(?<![a-z0-9])(sk[-_]|rk[-_]|whsec_"
+    r"|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-"
+    r"|hf_|npm_|pypi-|dop_v1_|xai-|gsk_|aiza"
+    r"|eyj[a-z0-9_-]{8,}"
+    r"|akia[0-9a-z]{16}|xox[baprs]-)|bearer[\s\-_=:]"
+    r"|(api|access|refresh|auth|client|private|secret)"
+    r"[\s_-]*(key|token|secret)\b"
+    r"|(token|credential|credentials|passwd|password"
+    r"|authorization)[\s\-_=:]"
+    r"|api[_-]?key|secret|password|passwd|passcode"
+    r"|authorization|private[_-]?key"
+    r"|seed[\s_-]*(phrase|words|key)\b|mnemonic"
+    r"|passphrase|\botp\b|recovery[\s_-]*(code|phrase"
+    r"|key)\b|(login|verification|auth|security|pin"
+    r"|backup|access|authenticator)[\s_-]*code\b"
+    r"|one[\s_-]*time[\s_-]*(code|password)\b"
+    r"|(key|private)[\s_-]*phrase\b|\bcookie\b"
+    r"|://[^/\s:@]+:[^/\s@]+@"
+    r"|(encryption|signing|master|vault)[\s_-]*key\b"
+    r"|\bpin\s+is\s+\d|\bseed\s+is\b"
+    r"|\bcvv\b|\biban\b|card[\s_-]*(number|no)\b"
+    r"|ssh-(rsa|ed25519|dss)\b|openssh"
+    r"|\b2fa\b|two[\s_-]*factor"
+    r"|ssh[\s_-]*key|wallet[\s_-]*seed"
+    # pass/pwd synonyms (reader15c): "pass = x", "pwd: x",
+    # "pass word/phrase/key", "my pass x" are the same
+    # credential claim as password; honest pass_rate /
+    # pwd_index / pass_through are not (see honest strip).
+    r"|\bpass[\s_-]*(word|phrase|key|code)\b"
+    r"|\bpass\s*(?:is\s+|[:=])"
+    r"|\b(?:my|login|user|account|admin|auth)\s+pass\b"
+    r"|(?<![a-z])pwd(?![a-z])"
+    r"(?![_-](?:index|count|rate|total)\b)"
+    r"|\bpin\s*[:=]\s*\d|\bseed\s*[:=])")
+_HONEST_FIELD_RE = _re_mod.compile(
+    r"(?i)\b(token_count|fencing_token|pin_bar"
+    r"|sweep_index|planned_targets|stop_loss"
+    r"|session_(high|low|open|close|london|asia"
+    r"|overlap|newyork|off)"
+    r"|margin_(used|level|free|call|requirement"
+    r"|equity|balance)"
+    r"|currency_(pair|code|symbol|rate)"
+    r"|pass_(rate|through|band|age)"
+    r"|pwd_(index|count|rate|total))\b")
+_LEET_FOLD = str.maketrans(
+    {"@": "a", "0": "o", "1": "i", "3": "e", "4": "a",
+     "5": "s", "7": "t", "$": "s"})
 
 
 _HOMOGLYPHS = str.maketrans({
@@ -879,88 +977,178 @@ _HOMOGLYPHS = str.maketrans({
 })
 
 
-def _normalize_secret_text(text: str) -> str:
+def _normalize_secret_text(text: str, _table=_HOMOGLYPHS) -> str:
     """Homoglyph/zero-width dress folded to plain Latin:
     a Cyrillic а in "pаssword" or a zero-width joiner inside
     "sec<zwsp>ret" must not launder a credential."""
-    return text.translate(_HOMOGLYPHS)
+    return text.translate(_table)
 
 
-_HONEST_FIELD_RE = None
+# Encoded dress (reader15c): chunked base64/hex (space, dash
+# or dot joins), unpadded/urlsafe base64, base32/base32hex,
+# NATO words and braille cells all spell the same dissent or
+# credential word.  A reading counts only when it decodes
+# canonically (re-encodes to the candidate) to printable
+# ASCII, so honest labels/tags are never mangled into a
+# claim they do not make.  Tables are captured by reference.
+from types import MappingProxyType as _MappingProxy
+
+_NATO_WORDS = _MappingProxy(dict(zip(
+    ("alfa", "alpha", "bravo", "charlie", "delta", "echo",
+     "foxtrot", "golf", "hotel", "india", "juliett", "juliet",
+     "kilo", "lima", "mike", "november", "oscar", "papa",
+     "quebec", "romeo", "sierra", "tango", "uniform",
+     "victor", "whiskey", "xray", "yankee", "zulu"),
+    "aabcdefghijjklmnopqrstuvwxyz")))
+_BRAILLE_CELLS = _MappingProxy(dict(zip(
+    (chr(0x2800 + v) for v in (
+        1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13, 29,
+        21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61, 53)),
+    "abcdefghijklmnopqrstuvwxyz")))
 
 
-def _secret_shaped(text: str) -> bool:
-    """Credential-shaped text must never ride into a journal
-    tag / live_context / repr via an amd/playbook label or a
-    free-form tag.  Known credential prefixes and key=value
-    shapes, secret synonyms (seed phrase / mnemonic /
-    passphrase / otp / recovery, backup, access and
-    authenticator codes, cookie, URL credentials, cvv/iban/
-    card number, seed/pin "is" phrase tails), plus long
-    single-token or space-chunked encoded blobs
-    (triple-encoded dress split into short tokens).
+def _decode_candidate(cand: str):
+    """Printable readings of one encoded candidate, or ()."""
+    import base64 as _b64
+    import binascii as _binascii
 
-    Honest field identifiers (token_count, fencing_token,
-    pin_bar, session_high, sweep_index, planned_targets,
-    margin_*, currency_*, stop_loss) and a trailing
-    "<redacted>" placeholder are not credential material:
-    they are stripped before the scan, so a real secret
-    riding beside them still refuses."""
-    global _SECRET_RE, _HONEST_FIELD_RE
-    if _SECRET_RE is None:
-        import re
+    out = []
+    if not 4 <= len(cand) <= 512:
+        return out
 
-        _SECRET_RE = re.compile(
-            r"(?i)(sk\s+(live|test)|(?<![a-z0-9])(sk[-_]|rk[-_]|whsec_"
-            r"|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-"
-            r"|hf_|npm_|pypi-|dop_v1_|xai-|gsk_|aiza"
-            r"|eyj[a-z0-9_-]{8,}"
-            r"|akia[0-9a-z]{16}|xox[baprs]-)|bearer[\s\-_=:]"
-            r"|(api|access|refresh|auth|client|private|secret)"
-            r"[\s_-]*(key|token|secret)\b"
-            r"|(token|credential|credentials|passwd|password"
-            r"|authorization)[\s\-_=:]"
-            r"|api[_-]?key|secret|password|passwd|passcode"
-            r"|authorization|private[_-]?key"
-            r"|seed[\s_-]*(phrase|words|key)\b|mnemonic"
-            r"|passphrase|\botp\b|recovery[\s_-]*(code|phrase"
-            r"|key)\b|(login|verification|auth|security|pin"
-            r"|backup|access|authenticator)[\s_-]*code\b"
-            r"|one[\s_-]*time[\s_-]*(code|password)\b"
-            r"|(key|private)[\s_-]*phrase\b|\bcookie\b"
-            r"|://[^/\s:@]+:[^/\s@]+@"
-            r"|(encryption|signing|master|vault)[\s_-]*key\b"
-            r"|\bpin\s+is\s+\d|\bseed\s+is\b"
-            r"|\bcvv\b|\biban\b|card[\s_-]*(number|no)\b"
-            r"|ssh-(rsa|ed25519|dss)\b|openssh"
-            r"|\b2fa\b|two[\s_-]*factor"
-            r"|ssh[\s_-]*key|wallet[\s_-]*seed"
-            r"|\bpin\s*[:=]\s*\d|\bseed\s*[:=])")
-        _HONEST_FIELD_RE = re.compile(
-            r"(?i)\b(token_count|fencing_token|pin_bar"
-            r"|sweep_index|planned_targets|stop_loss"
-            r"|session_(high|low|open|close|london|asia"
-            r"|overlap|newyork|off)"
-            r"|margin_(used|level|free|call|requirement"
-            r"|equity|balance)"
-            r"|currency_(pair|code|symbol|rate))\b")
+    def _printable(raw):
+        if raw and all(32 <= b < 127 for b in raw) \
+                and any(65 <= b <= 90 or 97 <= b <= 122
+                        for b in raw):
+            return raw.decode("ascii")
+        return None
+
+    if len(cand) >= 6 and len(cand) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in cand):
+        try:
+            got = _printable(bytes.fromhex(cand))
+        except ValueError:
+            got = None
+        if got is not None:
+            out.append(got)
+    body = cand.rstrip("=")
+    pad = len(cand) - len(body)
+    if pad <= 2 and len(body) % 4 != 1 and all(
+            c.isalnum() or c in "+/-_" for c in body):
+        for alt in (None, b"-_"):
+            try:
+                raw = _b64.b64decode(
+                    body + "=" * (-len(body) % 4),
+                    altchars=alt, validate=True)
+            except (_binascii.Error, ValueError):
+                continue
+            enc = (_b64.b64encode(raw) if alt is None
+                   else _b64.urlsafe_b64encode(raw)).decode()
+            if cand in (enc, enc.rstrip("=")):
+                got = _printable(raw)
+                if got is not None and got not in out:
+                    out.append(got)
+    if pad <= 6 and len(body) % 8 in (0, 2, 4, 5, 7):
+        for decode, encode, alphabet in (
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 "0123456789ABCDEFGHIJKLMNOPQRSTUV"),
+                (_b64.b32decode, _b64.b32encode,
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")):
+            for form in (body, body.upper()):
+                if not all(c in alphabet for c in form):
+                    continue
+                try:
+                    raw = decode(form + "=" * (-len(form) % 8))
+                except (_binascii.Error, ValueError):
+                    continue
+                enc = encode(raw).decode()
+                if cand in (enc, enc.rstrip("="),
+                            enc.lower(),
+                            enc.lower().rstrip("=")):
+                    got = _printable(raw)
+                    if got is not None and got not in out:
+                        out.append(got)
+    return out
+
+
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=256)
+def _encoded_readings(text: str, _depth=0, _nato=_NATO_WORDS,
+                      _braille=_BRAILLE_CELLS,
+                      _decode=_decode_candidate):
+    """Decoded readings of encoded dress in ``text``.
+
+    Braille transliteration, NATO-word runs (any contiguous
+    run spelling a word), whole-text chunked encoding
+    (separators removed) and single encoded tokens, recursed
+    for double encoding.  Bounded and deduplicated."""
+    if not text or len(text) > 4096:
+        return ()
+    out = []
+
+    def _add(reading):
+        if reading and reading != text and reading not in out \
+                and len(out) < 64:
+            out.append(reading)
+
+    if any(c in _braille for c in text):
+        _add("".join(_braille.get(c, c) for c in text))
+    words = _re_mod.findall(
+        r"[a-z]+", text.lower().replace("x-ray", "xray")
+        .replace("x ray", "xray"))
+    run = []
+    for word in words + [None]:
+        if word in _nato:
+            run.append(_nato[word])
+            continue
+        if len(run) >= 3:
+            for size in range(3, min(len(run), 12) + 1):
+                for i in range(len(run) - size + 1):
+                    _add("".join(run[i:i + size]))
+        run = []
+    compact = _re_mod.sub(r"[\s\-._]+", "", text.strip())
+    if compact != text.strip() and _re_mod.fullmatch(
+            r"[A-Za-z0-9+/=]+", compact):
+        for reading in _decode(compact):
+            _add(reading)
+    for tok in text.split():
+        cand = tok.strip(".,;:()[]{}\"'")
+        if len(cand) >= 4:
+            for reading in _decode(cand):
+                _add(reading)
+    if _depth < 2:
+        for reading in out[:]:
+            for nested in _encoded_readings(
+                    reading, _depth + 1):
+                _add(nested)
+    return tuple(out)
+
+
+def _secret_plain(text: str, _secret_re=_SECRET_RE,
+                  _honest_re=_HONEST_FIELD_RE,
+                  _leet=_LEET_FOLD) -> bool:
     text = _normalize_secret_text(text)
     # A trailing placeholder carries no value: "password is
     # <redacted>" is the cleaned form, not a credential.
-    import re as _re
-
-    text = _re.sub(
+    text = _re_mod.sub(
         r"(?i)\b(password|passcode|passphrase|secret|token"
-        r"|otp|pin|cvv|iban)\s*(is\s*)?[:=]?\s*<redacted>\s*$",
+        r"|otp|pin|cvv|iban|pass|pwd)\s*(is\s*)?[:=]?\s*"
+        r"<redacted>\s*$",
         "", text)
     text = text.replace("<redacted>", " ")
-    text = _HONEST_FIELD_RE.sub(" ", text)
-    if _SECRET_RE.search(text):
+    text = _honest_re.sub(" ", text)
+    if _secret_re.search(text):
+        return True
+    # Leet dress ("p@ss=", "p455w0rd") folds to the same
+    # credential word; honest fields were stripped above.
+    if _secret_re.search(text.translate(_leet)):
         return True
     # Reader14b contact/credential shapes: email, grouped
     # phone/card/IBAN, bot-token colon value, AWS secret
     # access key and PEM header rode tags/context verbatim.
-    if _re.search(
+    if _re_mod.search(
             r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
             r"|\+\d{1,3}(?:[\s().-]+\d{2,4}){2,}"
             r"[\s().-]*\d{3,4}\b"
@@ -980,11 +1168,9 @@ def _secret_shaped(text: str) -> bool:
     # Space-chunked encoded blob: short base64/hex tokens
     # whose joined length is credential-sized.  Plain-English
     # tags (lowercase words, no digits) never match.
-    import re
-
     tokens = text.split()
     if len(tokens) >= 3 and all(
-            re.fullmatch(r"[A-Za-z0-9+/=_-]{2,}", tok)
+            _re_mod.fullmatch(r"[A-Za-z0-9+/=_-]{2,}", tok)
             for tok in tokens):
         joined = "".join(tokens)
         alnum = sum(c.isalnum() for c in joined)
@@ -997,8 +1183,53 @@ def _secret_shaped(text: str) -> bool:
             and any(c.isalpha() for c in joined)
         if alnum >= 32 and (mixed or hexish):
             return True
+    # Uniform short chunks (reader15c): a credential value
+    # split into equal 2-8 char chunks by space/dash/dot/
+    # underscore joins at 24+ joined chars.  Honest phrases
+    # have varying word lengths and never match.
+    parts = [p for p in _re_mod.split(r"[\s\-._]+", text) if p]
+    if len(parts) >= 3 and all(
+            2 <= len(p) <= 8 and p.isalnum()
+            for p in parts[:-1]) \
+            and 1 <= len(parts[-1]) <= 8 \
+            and parts[-1].isalnum() \
+            and len({len(p) for p in parts[:-1]}) == 1 \
+            and len(parts[-1]) <= len(parts[0]):
+        joined = "".join(parts)
+        mixed = any(c.isupper() for c in joined) \
+            and any(c.islower() for c in joined) \
+            and any(c.isdigit() for c in joined)
+        hexish = all(c in "0123456789abcdefABCDEF"
+                     for c in joined) \
+            and any(c.isdigit() for c in joined) \
+            and any(c.isalpha() for c in joined)
+        if len(joined) >= 24 and (mixed or hexish):
+            return True
     return False
 
+
+def _secret_shaped(text: str, _plain=_secret_plain,
+                   _readings=_encoded_readings) -> bool:
+    """Credential-shaped text must never ride into a journal
+    tag / live_context / repr via an amd/playbook label or a
+    free-form tag.  Known credential prefixes and key=value
+    shapes, secret synonyms (seed phrase / mnemonic /
+    passphrase / pass / pwd / otp / recovery, backup, access
+    and authenticator codes, cookie, URL credentials,
+    cvv/iban/card number, seed/pin "is" phrase tails), plus
+    long single-token or chunked encoded blobs and encoded
+    dress (chunked base64/hex, NATO, braille, base32hex)
+    spelling a credential claim.
+
+    Honest field identifiers (token_count, fencing_token,
+    pin_bar, session_high, sweep_index, planned_targets,
+    margin_*, currency_*, stop_loss, pass_rate, pwd_index)
+    and a trailing "<redacted>" placeholder are not
+    credential material: they are stripped before the scan,
+    so a real secret riding beside them still refuses."""
+    if _plain(text):
+        return True
+    return any(_plain(reading) for reading in _readings(text))
 
 _DIRECTION_WORDS = frozenset((
     "long", "short", "buy", "sell", "bullish", "bearish",
@@ -1006,7 +1237,7 @@ _DIRECTION_WORDS = frozenset((
     "upside", "downside"))
 
 
-def _direction_phrase(text: str) -> bool:
+def _direction_plain(text: str, _words=_DIRECTION_WORDS) -> bool:
     """Plain-phrase direction dissent: a spaced direction
     word at any position ("USD long", "we are bullish now",
     "expect upside", "price will rise"), leet/spaced-letter/
@@ -1015,8 +1246,6 @@ def _direction_phrase(text: str) -> bool:
     Registry-identifier names (3+ underscore segments, e.g.
     bearish_engulfing_h1_hier_m1, levels_h4_sup_buy) are
     playbook names, not phrases, and survive."""
-    import re
-
     raw_tokens = text.strip().lower().split()
     if not raw_tokens:
         return False
@@ -1026,24 +1255,24 @@ def _direction_phrase(text: str) -> bool:
         tokens.append(tok)
     # Spaced-letter dress: "b u y" / "l o n g".
     if len(tokens) > 1 and all(len(t) == 1 for t in tokens) \
-            and "".join(tokens) in _DIRECTION_WORDS:
+            and "".join(tokens) in _words:
         return True
     for tok in tokens:
         variants = {
             tok,
             tok.translate(str.maketrans("013457", "oieast")),
             tok.translate(str.maketrans("013457", "oleast")),
-            re.sub(r"(.)\1+", r"\1", tok),
+            _re_mod.sub(r"(.)\1+", r"\1", tok),
         }
-        if variants & _DIRECTION_WORDS:
+        if variants & _words:
             return True
         if len(tokens) == 1:
-            segments = [seg for seg in re.split(r"[_-]", tok)
+            segments = [seg for seg in _re_mod.split(r"[_-]", tok)
                         if seg]
             if len(segments) == 2 and any(
-                    seg in _DIRECTION_WORDS for seg in segments):
+                    seg in _words for seg in segments):
                 return True
-    words = [re.split(r"[^a-z]+", tok)[0] if tok else ""
+    words = [_re_mod.split(r"[^a-z]+", tok)[0] if tok else ""
              for tok in tokens]
     for i in range(len(words) - 1):
         if words[i] in ("will", "expect", "expects", "going") \
@@ -1054,6 +1283,18 @@ def _direction_phrase(text: str) -> bool:
     return False
 
 
+def _direction_phrase(text: str, _plain=_direction_plain,
+                      _readings=_encoded_readings) -> bool:
+    # Encoded dress (reader15c): chunked base64/hex, NATO,
+    # braille and base32hex spell the same direction word.
+    return _plain(text) or any(
+        _plain(reading) for reading in _readings(text))
+
+
+def _encoded_direction(text: str, _plain=_direction_plain,
+                       _readings=_encoded_readings) -> bool:
+    return any(_plain(reading) for reading in _readings(text))
+
 
 _CLAIM_WORDS = frozenset((
     "take", "filled", "fill", "executed", "execution",
@@ -1063,7 +1304,9 @@ _CLAIM_WORDS = frozenset((
     "counted", "profitable"))
 
 
-def _execution_claim(text: str) -> bool:
+def _execution_claim(text: str, _claim=_CLAIM_WORDS,
+                     _readings=_encoded_readings,
+                     _normalize=_normalize_secret_text) -> bool:
     """Execution/verdict claim dress (reader14b): TAKE /
     filled / win / valid=false / encoded or leet/
     confusable twins riding a session tag, amd/playbook
@@ -1071,77 +1314,47 @@ def _execution_claim(text: str) -> bool:
     session mapping itself never makes.  Registry
     identifiers (3+ underscore segments, no claim segment)
     and honest session/structure tags stand."""
-    import re
-
     readings = [text]
     # Camel dress: filledFalse / orderWasNotFilled.
-    readings.append(re.sub(
+    readings.append(_re_mod.sub(
         r"(?<=[a-z0-9])(?=[A-Z])", " ", text))
-    # Encoded dress: base64/hex whole text or token.
-    import base64 as _b64
-    import binascii as _binascii
-
-    for tok in text.split():
-        compact = tok.strip(".,;:()[]{}\"'")
-        raw = None
-        if len(compact) >= 8 and len(compact) % 2 == 0 \
-                and re.fullmatch(r"[0-9a-fA-F]+", compact):
-            try:
-                raw = bytes.fromhex(compact)
-            except ValueError:
-                raw = None
-        if raw is None and len(compact) >= 8 \
-                and re.fullmatch(
-                    r"[A-Za-z0-9+/]+={0,2}", compact):
-            try:
-                raw = _b64.b64decode(
-                    compact + "=" * (-len(compact) % 4),
-                    validate=True)
-            except (_binascii.Error, ValueError):
-                raw = None
-        if raw is not None:
-            try:
-                decoded = raw.decode("utf-8", "strict")
-            except UnicodeDecodeError:
-                continue
-            if decoded.isprintable():
-                readings.append(decoded)
+    # Encoded dress (reader15c): chunked base64/hex,
+    # NATO, braille, base32hex, unpadded base64.
+    readings.extend(_readings(text))
     for reading in readings:
         # Honest compounds stand (reader14b): stop_loss
         # carries "loss" as geometry, not a verdict.
-        reading = re.sub(
+        reading = _re_mod.sub(
             r"(?i)\b(?:stop_loss|pin_bar|token_count|"
             r"fencing_token|sweep_index|planned_targets|"
             r"session_\w+|margin_\w+|currency_\w+)\b",
             " ", reading)
-        folded = _normalize_secret_text(reading).lower()
+        folded = _normalize(reading).lower()
         for table in (str.maketrans("013457", "oieast"),
                       str.maketrans("013457", "oleast")):
-            words = [w for w in re.split(
+            words = [w for w in _re_mod.split(
                 r"[^a-z]+", folded.translate(table)) if w]
-            if set(words) & _CLAIM_WORDS:
+            if set(words) & _claim:
                 return True
             # Spaced-letter dress: t a k e / f i l l e d.
             if len(words) > 1 and all(
                     len(w) == 1 for w in words) and \
-                    "".join(words) in _CLAIM_WORDS:
+                    "".join(words) in _claim:
                 return True
     return False
 
 
-def _clean_label(value, known=()):
+def _clean_label(value, known=(), _label_re=_LABEL_RE,
+                 _secret=_secret_shaped,
+                 _direction=_direction_phrase,
+                 _execution=_execution_claim,
+                 _stored_fn=_stored_str):
     """Canonical amd/playbook label or None.  Known labels
     canonicalize across case/whitespace; an unknown label must
     be a plain ASCII tag — a newline/control/homoglyph label
     injected forged journal tags ("manipulation\nkillzone:…")
     and a lying str subclass compared equal to "qm_m5"."""
-    global _LABEL_RE
-    if _LABEL_RE is None:
-        import re
-
-        _LABEL_RE = re.compile(
-            r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$")
-    stored = _stored_str(value)
+    stored = _stored_fn(value)
     if stored is None or len(stored) > 256:
         return None
     text = stored.strip()
@@ -1158,7 +1371,7 @@ def _clean_label(value, known=()):
         if squashed == "".join(
                 c for c in label if c.isalnum()):
             return label
-    if _secret_shaped(text):
+    if _secret(text):
         return None
     # Reserved context phrases are not phase/playbook labels:
     # amd "manipulation_in_killzone" minted the killzone tag
@@ -1171,16 +1384,18 @@ def _clean_label(value, known=()):
     # itself refuses to claim (no direction field, ever).
     # Plain-English dress ("go long now", "USD long",
     # "bullish bias") is the same claim.
-    if _direction_phrase(text):
+    if _direction(text):
         return None
     # Execution/verdict claim is not a phase/playbook
     # label either (reader14b: playbook="TAKE"/"filled").
-    if _execution_claim(text):
+    if _execution(text):
         return None
-    return text if _LABEL_RE.match(text) else None
+    return text if _label_re.match(text) else None
 
 
-def _clean_tags(tags):
+def _clean_tags(tags, _secret=_secret_shaped,
+                _execution=_execution_claim,
+                _stored_fn=_stored_str):
     """Plain tag tuple: list/tuple of short printable ASCII
     tags only; a bare string is not a tag list (it exploded
     into per-character tags) and control chars never pass."""
@@ -1194,7 +1409,7 @@ def _clean_tags(tags):
     for tag in itertools.islice(seq, 32):
         if not isinstance(tag, str):
             continue
-        text = _stored_str(tag)
+        text = _stored_fn(tag)
         if text is None:
             continue
         text = text.strip()
@@ -1203,16 +1418,22 @@ def _clean_tags(tags):
             continue
         if 0 < len(text) <= 128 and all(
                 32 <= ord(c) < 127 for c in text) \
-                and not _secret_shaped(text) \
-                and not _execution_claim(text):
+                and not _secret(text) \
+                and not _execution(text):
             out.append(text)
     return tuple(out)
 
 
-_RESERVED_TAG_RE = None
+_RESERVED_TAG_RE = _re_mod.compile(
+    r"^(session|killzone|entry[-_ ]?clock|amd|playbook"
+    r"|direction|bias|in[-_ ]?killzone|side"
+    r"|trigger[-_ ]?tf|zone[-_ ]?tf|bias[-_ ]?tf)"
+    r"\s*[:=/\.\-]")
 
 
-def _reserved_tag(text: str) -> bool:
+def _reserved_tag(text: str, _reserved_re=_RESERVED_TAG_RE,
+                  _direction=_direction_phrase,
+                  _execution=_execution_claim) -> bool:
     """Reserved context stems under respelling: claim
     separators (killzone=ny_kz, entry-clock:M5), leet
     (k1llzone, sessi0n) and case/space dress must not mint
@@ -1221,27 +1442,16 @@ def _reserved_tag(text: str) -> bool:
     killzone_open / session_asia_sweep / session_london
     levels survive, while shadow suffixes (session_id,
     killzone_flag, bias_tf, direction_long) refuse."""
-    global _RESERVED_TAG_RE
-    if _RESERVED_TAG_RE is None:
-        import re
-
-        _RESERVED_TAG_RE = re.compile(
-            r"^(session|killzone|entry[-_ ]?clock|amd|playbook"
-            r"|direction|bias|in[-_ ]?killzone|side"
-            r"|trigger[-_ ]?tf|zone[-_ ]?tf|bias[-_ ]?tf)"
-            r"\s*[:=/\.\-]")
     leet = text.strip().lower().translate(
         str.maketrans("013457", "oieast"))
-    if _RESERVED_TAG_RE.match(leet):
+    if _reserved_re.match(leet):
         return True
-    import re as _re
-
     squashed = "".join(c for c in leet if c.isalnum())
     if squashed in ("manipulationinkillzone",) or \
             leet.startswith(("qm_ms keeps", "qm_di keeps")):
         return True
     # Stem + spaced claim value ("session overlap").
-    if _re.match(
+    if _re_mod.match(
             r"^(session|killzone|bias|direction|side|amd"
             r"|playbook)\s+(asia|london|overlap|newyork|off"
             r"|london_kz|ny_kz|true|false|m5|m15|m30|h1|h4"
@@ -1249,12 +1459,12 @@ def _reserved_tag(text: str) -> bool:
         return True
     # Identifier stem + shadow suffix.
     first = leet.split()[0] if leet.split() else ""
-    match = _re.match(
+    match = _re_mod.match(
         r"^(direction|side|amd|playbook|trigger_tf|zone_tf"
         r"|bias_tf|entry_clock|in_killzone)_(.+)$", first)
     if match:
         return True
-    match = _re.match(r"^(session|killzone|bias)_(.+)$", first)
+    match = _re_mod.match(r"^(session|killzone|bias)_(.+)$", first)
     if match:
         suffix = match.group(2)
         head = suffix.split("_")[0]
@@ -1264,14 +1474,82 @@ def _reserved_tag(text: str) -> bool:
                 or suffix in ("ny_kz", "london_kz"):
             return True
     # Plain-phrase direction dissent at any length.
-    if _direction_phrase(text):
+    if _direction(text):
         return True
     # Execution/verdict claim tags (reader14b).
-    if _execution_claim(text):
+    if _execution(text):
         return True
-    words = [w for w in _re.split(r"[^a-z]+", leet) if w]
+    words = [w for w in _re_mod.split(r"[^a-z]+", leet) if w]
     return bool(words and words[0] == "take"
                 and len(words) <= 3)
+
+
+def _canonical_mapping(raw, _sessions=SESSIONS,
+                       _killzones=KILLZONES,
+                       _kz_trigger=KILLZONE_TRIGGER_TF,
+                       _off_trigger=OFF_KILLZONE_TRIGGER_TF,
+                       _amd_phases=AMD_PHASES,
+                       _clean_label_fn=_clean_label,
+                       _clean_tags_fn=_clean_tags,
+                       _reserved_fn=_reserved_tag,
+                       _stored_fn=_stored_str):
+    """Canonical mapping facts from stored raw fields.
+
+    Junk/alias/forged facts never read as in-killzone or as
+    a faster clock: canonical session/killzone names only,
+    the trigger is a function of the killzone alone, labels
+    and tags are sanitized plain text, and reserved tags
+    must agree with the mapping's own facts.  Judged at
+    construction AND at read time (as_dict/properties), so
+    incoherent stored state tampered in after construction
+    (off + ny_kz + M1 + secret tag) mints nothing."""
+    def _canon(v):
+        stored = _stored_fn(v)
+        return stored.strip().lower() if stored else ""
+
+    sess = _canon(raw.get("session"))
+    sess = sess if sess in _sessions else "off"
+    kz = _canon(raw.get("killzone"))
+    # Session/killzone must agree (asia+london_kz is the real
+    # DST gap-week shape; asia+ny_kz never occurs) — a forged
+    # pair must not mint the faster killzone clock.
+    _kz_sessions = {"london_kz": ("asia", "london"),
+                    "ny_kz": ("overlap",)}
+    if kz not in _killzones or sess not in \
+            _kz_sessions.get(kz, ()):
+        kz = None
+    trigger = _kz_trigger if kz else _off_trigger
+    amd = _clean_label_fn(raw.get("amd_phase"), _amd_phases)
+    playbook = _clean_label_fn(raw.get("playbook"),
+                               ("qm_m5", "qm_d1"))
+    _expected = {f"session:{sess}", f"entry_clock:{trigger}"}
+    if kz:
+        _expected.add(f"killzone:{kz}")
+    if amd:
+        _expected.add(f"amd:{amd}")
+        if amd == "manipulation" and kz:
+            _expected.add("manipulation_in_killzone")
+    if playbook == "qm_m5":
+        _expected.add(
+            "qm_m5 keeps M5 clock; session is annotation only")
+    elif playbook == "qm_d1":
+        _expected.add(
+            "qm_d1 keeps D1 clock; session is annotation only")
+    elif playbook:
+        _expected.add(f"playbook:{playbook}")
+    tags = tuple(
+        t for t in _clean_tags_fn(raw.get("tags"))
+        if t in _expected or not _reserved_fn(t))
+    return {"session": sess, "killzone": kz,
+            "trigger_tf": trigger, "amd_phase": amd,
+            "playbook": playbook, "tags": tags}
+
+
+# Captured aliases: rebinding the public names later
+# (a callback) must not redirect mapping judgment.
+_canonical_mapping_captured = _canonical_mapping
+_bias_tf_captured = BIAS_TF
+_zone_tf_captured = ZONE_TF
 
 
 @dataclass(frozen=True)
@@ -1304,59 +1582,16 @@ class SessionMapping:
             return default
 
     def __post_init__(self) -> None:
-        # Junk/alias/forged facts never read as in-killzone or
-        # as a faster clock: canonical session/killzone names
-        # only, structure clocks fixed (bias H4, zone H1), the
-        # trigger is a function of the killzone alone (a forged
-        # trigger_tf="M5" off-session fired the QM clock), and
-        # labels/tags are sanitized plain text.
-        def _canon(v):
-            stored = _stored_str(v)
-            return stored.strip().lower() if stored else ""
-
         raw = vars(self)
-        sess = _canon(raw.get("session"))
-        sess = sess if sess in SESSIONS else "off"
-        kz = _canon(raw.get("killzone"))
-        # Session/killzone must agree (asia+london_kz is the real
-        # DST gap-week shape; asia+ny_kz never occurs) — a forged
-        # pair must not mint the faster killzone clock.
-        _kz_sessions = {"london_kz": ("asia", "london"),
-                        "ny_kz": ("overlap",)}
-        if kz not in KILLZONES or sess not in \
-                _kz_sessions.get(kz, ()):
-            kz = None
-        trigger = KILLZONE_TRIGGER_TF if kz \
-            else OFF_KILLZONE_TRIGGER_TF
-        amd = _clean_label(raw.get("amd_phase"), AMD_PHASES)
-        playbook = _clean_label(raw.get("playbook"),
-                                ("qm_m5", "qm_d1"))
-        # Reserved tags must agree with the mapping's own facts:
-        # a forged "killzone:ny_kz"/"entry_clock:M5"/
-        # "direction:long" tag on an off-session mapping minted
-        # context the fields themselves refuse to claim.
-        _expected = {f"session:{sess}",
-                     f"entry_clock:{trigger}"}
-        if kz:
-            _expected.add(f"killzone:{kz}")
-        if amd:
-            _expected.add(f"amd:{amd}")
-            if amd == "manipulation" and kz:
-                _expected.add("manipulation_in_killzone")
-        if playbook == "qm_m5":
-            _expected.add(
-                "qm_m5 keeps M5 clock; session is annotation only")
-        elif playbook == "qm_d1":
-            _expected.add(
-                "qm_d1 keeps D1 clock; session is annotation only")
-        elif playbook:
-            _expected.add(f"playbook:{playbook}")
-        tags = tuple(
-            t for t in _clean_tags(raw.get("tags"))
-            if t in _expected or not _reserved_tag(t))
-        raw.update(session=sess, killzone=kz, bias_tf=BIAS_TF,
-                   zone_tf=ZONE_TF, trigger_tf=trigger,
-                   amd_phase=amd, playbook=playbook, tags=tags)
+        facts = _canonical_mapping_captured(raw)
+        raw.update(session=facts["session"],
+                   killzone=facts["killzone"],
+                   bias_tf=_bias_tf_captured,
+                   zone_tf=_zone_tf_captured,
+                   trigger_tf=facts["trigger_tf"],
+                   amd_phase=facts["amd_phase"],
+                   playbook=facts["playbook"],
+                   tags=facts["tags"])
 
     def __setstate__(self, state) -> None:
         # Restore (pickle/copy) bypasses __init__/__post_init__:
@@ -1372,59 +1607,74 @@ class SessionMapping:
             raw[name] = state.get(name)
         self.__post_init__()
 
+    def _facts(self):
+        try:
+            raw = dict(vars(self))
+        except Exception:  # noqa: BLE001
+            raw = {}
+        return _canonical_mapping_captured(raw)
+
     @property
     def entry_clock(self) -> str:
         """The clock that may fire: the session trigger, unless the
         playbook owns its own clock (QM M5 keeps M5, QM D1 keeps D1)."""
-        playbook = self._stored("playbook")
-        if playbook == "qm_m5":
+        facts = self._facts()
+        if facts["playbook"] == "qm_m5":
             return "M5"
-        if playbook == "qm_d1":
+        if facts["playbook"] == "qm_d1":
             return "D1"
-        return self._stored("trigger_tf", OFF_KILLZONE_TRIGGER_TF)
+        return facts["trigger_tf"]
 
     @property
     def active_tfs(self) -> tuple[str, ...]:
         """The TF set live at this instant: (bias, zone, trigger)."""
-        return (self._stored("bias_tf", BIAS_TF),
-                self._stored("zone_tf", ZONE_TF),
+        return (_bias_tf_captured, _zone_tf_captured,
                 self.entry_clock)
 
     @property
     def in_killzone(self) -> bool:
-        return self._stored("killzone") is not None
+        return self._facts()["killzone"] is not None
 
     def as_dict(self) -> dict:
-        """JSON-safe form for journal rows / signal live_context."""
+        """JSON-safe form for journal rows / signal live_context.
+
+        Re-canonicalized from stored fields: incoherent
+        tampered state (off + ny_kz, M1 trigger, secret or
+        direction tags) reads as the honest mapping."""
+        facts = self._facts()
         return {
-            "session": self._stored("session", "off"),
-            "killzone": self._stored("killzone"),
-            "in_killzone": self.in_killzone,
-            "bias_tf": self._stored("bias_tf", BIAS_TF),
-            "zone_tf": self._stored("zone_tf", ZONE_TF),
-            "trigger_tf": self._stored(
-                "trigger_tf", OFF_KILLZONE_TRIGGER_TF),
+            "session": facts["session"],
+            "killzone": facts["killzone"],
+            "in_killzone": facts["killzone"] is not None,
+            "bias_tf": _bias_tf_captured,
+            "zone_tf": _zone_tf_captured,
+            "trigger_tf": facts["trigger_tf"],
             "entry_clock": self.entry_clock,
             "active_tfs": list(self.active_tfs),
-            "amd_phase": self._stored("amd_phase"),
-            "playbook": self._stored("playbook"),
-            "tags": list(self._stored("tags", ())),
+            "amd_phase": facts["amd_phase"],
+            "playbook": facts["playbook"],
+            "tags": list(facts["tags"]),
         }
 
-
 def mapping_for(ts, *, amd_phase: str | None = None,
-                playbook: str | None = None) -> SessionMapping:
+                playbook: str | None = None,
+                _clean_label_fn=_clean_label,
+                _session_of_fn=session_of,
+                _mapping_cls=SessionMapping,
+                _amd_phases=AMD_PHASES,
+                _kz_trigger=KILLZONE_TRIGGER_TF,
+                _off_trigger=OFF_KILLZONE_TRIGGER_TF) -> SessionMapping:
     """Session -> timeframe mapping at ``ts`` (see module docstring).
 
     ``amd_phase`` is carried through as a tag only.  ``playbook``
     (e.g. ``"qm_m5"``) records that the playbook keeps its own entry
     clock; the session mapping annotates, never overrides it.
     """
-    amd_phase = _clean_label(amd_phase, AMD_PHASES)
-    playbook = _clean_label(playbook, ("qm_m5", "qm_d1"))
-    session, killzone = session_of(ts)
-    trigger = KILLZONE_TRIGGER_TF if killzone else \
-        OFF_KILLZONE_TRIGGER_TF
+    amd_phase = _clean_label_fn(amd_phase, _amd_phases)
+    playbook = _clean_label_fn(playbook,
+                               ("qm_m5", "qm_d1"))
+    session, killzone = _session_of_fn(ts)
+    trigger = _kz_trigger if killzone else _off_trigger
     tags = [f"session:{session}"]
     if killzone:
         tags.append(f"killzone:{killzone}")
@@ -1441,14 +1691,15 @@ def mapping_for(ts, *, amd_phase: str | None = None,
         tags.append("qm_d1 keeps D1 clock; session is annotation only")
     elif playbook is not None:
         tags.append(f"playbook:{playbook}")
-    return SessionMapping(
+    return _mapping_cls(
         session=session, killzone=killzone, trigger_tf=trigger,
         amd_phase=amd_phase, playbook=playbook, tags=tuple(tags),
     )
 
 
 def compose(ts, *, amd_phase: str | None = None,
-            playbook: str | None = None) -> dict:
+            playbook: str | None = None,
+            _mapping_for=mapping_for) -> dict:
     """One-call composition: session mapping + AMD phase + playbook.
 
     Returns the JSON-safe dict (``mapping_for(...).as_dict()``) for
@@ -1456,11 +1707,13 @@ def compose(ts, *, amd_phase: str | None = None,
     session mapping never changes the AMD phase, never supplies a
     direction, and never gates anything — composition is annotation.
     """
-    return mapping_for(ts, amd_phase=amd_phase,
+    return _mapping_for(ts, amd_phase=amd_phase,
                        playbook=playbook).as_dict()
 
 
-def _shadow_context_key(name: str) -> bool:
+def _shadow_context_key(name: str, _secret=_secret_shaped,
+                        _readings=_encoded_readings,
+                        _normalize=_normalize_secret_text) -> bool:
     """Shadow/credential context key under case/space/leet/
     separator respelling ("sessi0n", "token_id", "auth-token")
     — it must not ride beside the real session entry, at any
@@ -1471,9 +1724,7 @@ def _shadow_context_key(name: str) -> bool:
     currency_* / stop_loss are data, not shadow claims;
     shadow suffixes (session_id, killzone_flag, bias_tf)
     still refuse."""
-    import re
-
-    normalized = _normalize_secret_text(name).lower().translate(
+    normalized = _normalize(name).lower().translate(
         str.maketrans("013457", "oieast"))
     squashed = "".join(c for c in normalized if c.isalnum())
     if squashed in (
@@ -1483,7 +1734,10 @@ def _shadow_context_key(name: str) -> bool:
             "sessionclose", "marginused", "marginlevel",
             "marginfree", "margincall", "marginrequirement",
             "marginequity", "marginbalance", "currencypair",
-            "currencycode", "currencysymbol", "currencyrate"):
+            "currencycode", "currencysymbol", "currencyrate",
+            "passrate", "passthrough", "passband",
+            "passage", "pwdindex", "pwdcount",
+            "pwdrate", "pwdtotal"):
         return False
     if squashed in (
             # Reader14b execution/verdict shadow claims.
@@ -1502,9 +1756,12 @@ def _shadow_context_key(name: str) -> bool:
             "credential", "credentials", "seed", "mnemonic",
             "passphrase", "otp", "pin", "recovery",
             "logincode", "verificationcode", "authcode",
-            "securitycode", "pincode", "seedphrase"):
+            "securitycode", "pincode", "seedphrase",
+            # pass/pwd synonyms (reader15c).
+            "pass", "pwd", "passkey", "password"):
         return True
-    segments = [seg for seg in re.split(r"[^a-z0-9]+", normalized)
+    segments = [seg for seg in _re_mod.split(
+                    r"[^a-z0-9]+", normalized)
                 if seg]
     if segments and segments[0] in ("session", "killzone",
                                     "bias"):
@@ -1517,7 +1774,18 @@ def _shadow_context_key(name: str) -> bool:
             return True
         if "_".join(segments[1:]) in ("ny_kz", "london_kz"):
             return True
-        return _secret_shaped(name)
+        return _secret(name)
+    # pass/pwd as the credential segment: user_pass,
+    # login_pwd, pass_key refuse; pass_rate and
+    # pwd_index (honest metrics) survive above.
+    if segments and segments[-1] in ("pass", "pwd"):
+        return True
+    if len(segments) > 1 and segments[0] in (
+            "pass", "pwd") and segments[1] in (
+            "word", "phrase", "key", "code", "value"):
+        return True
+    if squashed.startswith(("passkey",)):
+        return True
     if squashed.startswith((
             "apikey", "secret", "password", "passwd", "passcode",
             "token", "credential", "bearer", "authorization",
@@ -1529,10 +1797,26 @@ def _shadow_context_key(name: str) -> bool:
             "verificationcode", "backupcode", "accesscode",
             "authenticator")):
         return True
-    return _secret_shaped(name)
+    # Encoded key dress: NATO/braille/base32hex spelling
+    # a shadow name is the same shadow claim.
+    for reading in _readings(name):
+        folded = "".join(
+            c for c in reading.lower() if c.isalnum())
+        if folded in ("session", "killzone", "token",
+                      "secret", "password", "passwd",
+                      "pass", "pwd", "passkey",
+                      "direction", "valid", "filled",
+                      "take", "long", "short"):
+            return True
+    return _secret(name)
 
 
-def _scrub_context_value(value, depth, path_ids, budget):
+def _scrub_context_value(value, depth, path_ids, budget,
+                         _secret=_secret_shaped,
+                         _execution=_execution_claim,
+                         _shadow=_shadow_context_key,
+                         _stored_fn=_stored_str,
+                         _enc_direction=_encoded_direction):
     """(kept, plain copy) for one live_context value.
 
     Nested containers are copied and scrubbed recursively:
@@ -1547,10 +1831,11 @@ def _scrub_context_value(value, depth, path_ids, budget):
     if value is None or type(value) is bool:
         return True, value
     if isinstance(value, str):
-        text = _stored_str(value)
+        text = _stored_fn(value)
         if text is None or len(text) > 4096 \
-                or _secret_shaped(text) \
-                or _execution_claim(text):
+                or _secret(text) \
+                or _execution(text) \
+                or _enc_direction(text):
             return False, None
         return True, text
     if isinstance(value, bool):
@@ -1638,7 +1923,7 @@ def _scrub_context_value(value, depth, path_ids, budget):
         for key, val in items:
             if len(out) >= 64:
                 break
-            plain = _stored_str(key)
+            plain = _stored_fn(key)
             if plain is None:
                 continue
             name = plain.strip()
@@ -1647,10 +1932,12 @@ def _scrub_context_value(value, depth, path_ids, budget):
                 continue
             folded = name.lower()
             if folded in seen_names \
-                    or _shadow_context_key(name):
+                    or _shadow(name):
                 continue
             kept, cleaned = _scrub_context_value(
-                val, depth + 1, path_ids | {id(value)}, budget)
+                val, depth + 1, path_ids | {id(value)}, budget,
+                _secret, _execution, _shadow,
+                _stored_fn, _enc_direction)
             if kept:
                 seen_names.add(folded)
                 out[name] = cleaned
@@ -1674,11 +1961,12 @@ def _scrub_context_value(value, depth, path_ids, budget):
             if isinstance(val, (list, tuple)) \
                     and len(val) == 2 \
                     and isinstance(val[0], str) \
-                    and _shadow_context_key(
-                        str.__str__(val[0])):
+                    and _shadow(str.__str__(val[0])):
                 continue
             kept, cleaned = _scrub_context_value(
-                val, depth + 1, path_ids | {id(value)}, budget)
+                val, depth + 1, path_ids | {id(value)}, budget,
+                _secret, _execution, _shadow,
+                _stored_fn, _enc_direction)
             if kept:
                 out.append(cleaned)
         return True, out if isinstance(value, list) else tuple(out)
@@ -1686,7 +1974,9 @@ def _scrub_context_value(value, depth, path_ids, budget):
 
 
 def attach_session_context(signal, ts, *, amd_phase: str | None = None,
-                           playbook: str | None = None):
+                           playbook: str | None = None,
+                           _scrub=_scrub_context_value,
+                           _compose=compose):
     """Attach the session mapping to a signal's ``live_context``.
 
     Additive only: existing ``live_context`` keys are preserved, the
@@ -1708,13 +1998,14 @@ def attach_session_context(signal, ts, *, amd_phase: str | None = None,
     if isinstance(existing, dict) \
             or type(existing) is MappingProxyType:
         try:
-            kept, cleaned = _scrub_context_value(
+            kept, cleaned = _scrub(
                 existing, 0, frozenset(), [512])
             ctx = cleaned if kept and isinstance(cleaned, dict) \
                 else {}
         except Exception:  # noqa: BLE001
             ctx = {}
-    ctx["session"] = compose(ts, amd_phase=amd_phase, playbook=playbook)
+    ctx["session"] = _compose(ts, amd_phase=amd_phase,
+                              playbook=playbook)
     try:
         if is_dict:
             # Stored dict wins over a lying subclass __setitem__;

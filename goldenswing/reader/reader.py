@@ -221,7 +221,280 @@ _CONFUSABLES = indicators._CONFUSABLES
 _LEET = indicators._LEET
 _OHLC = indicators._OHLC
 _fold_variants = indicators._fold_variants
-_header_positions = indicators._header_positions
+_base_header_positions = indicators._header_positions
+_plain_index = indicators._plain_index
+
+# Encoded dissent past the shared fold (reader-15a): a twin
+# spelled in chunked base64/hex (space/newline/hyphen
+# chunks), NATO phonetic, braille cells or base32hex, or
+# claiming forged authority (official/verified close), is
+# the same second voice beside the honest column.  Only a
+# decoding that lands exactly on an OHLC stem (or its plain
+# synonym) dissents, so honest fields and the 139 registry
+# names never decode into a twin they are not.  Secret
+# dress (pass/pwd/password labels) is NOT dissent: it is
+# an honest extra whose value simply never reaches a state.
+# Vocab is immutable and captured by reference below: a
+# container/value callback rebinding it mid-read must not
+# widen the judge (reader-14a shape).
+_DISSENT_STEMS = frozenset(
+    (*_OHLC, "opening", "closing", "highest", "lowest",
+     "opens", "closes", "highs", "lows"))
+_NATO_WORDS = _MappingProxy({
+    "alpha": "a", "bravo": "b", "charlie": "c", "delta": "d",
+    "echo": "e", "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j", "kilo": "k",
+    "lima": "l", "mike": "m", "november": "n", "oscar": "o",
+    "papa": "p", "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z"})
+_BRAILLE_CELLS = _MappingProxy(dict(zip(
+    "abcdefghijklmnopqrstuvwxyz",
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵")))
+_BRAILLE_LETTERS = _MappingProxy(
+    {cell: letter for letter, cell in _BRAILLE_CELLS.items()})
+_AUTHORITY_WORDS = frozenset(
+    ("official", "authoritative", "verified", "certified",
+     "canonical", "true", "real", "actual", "genuine",
+     "trusted", "definitive", "authentic"))
+_CHUNK_SEPS = " \t\r\n-"
+_ALPHA_RE = _re.compile(r"[a-z]+")
+
+
+def _decoded_stem(s, _stems=_DISSENT_STEMS):
+    """Chunk-joined candidate decoding exactly to a stem."""
+    import base64 as _b64
+
+    if len(s) >= 6 and len(s) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in s):
+        try:
+            raw = bytes.fromhex(s)
+        except ValueError:
+            raw = b""
+        if raw.decode("ascii", "ignore").lower() in _stems \
+                and len(raw) == len(s) // 2:
+            return True
+    body = s.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 and all(
+            c.isalnum() or c in "+/_" for c in body):
+        try:
+            raw = _b64.b64decode(
+                body + "=" * (-len(body) % 4),
+                altchars=b"-_", validate=False)
+        except Exception:  # noqa: BLE001
+            raw = b""
+        if raw and raw.decode("ascii", "ignore").lower() \
+                in _stems and s in (
+                    _b64.b64encode(raw).decode(),
+                    _b64.b64encode(raw).decode().rstrip("="),
+                    _b64.urlsafe_b64encode(raw).decode(),
+                    _b64.urlsafe_b64encode(raw).decode()
+                    .rstrip("=")):
+            return True
+    upper = s.upper()
+    if len(upper) >= 5 and all(
+            c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
+            for c in upper):
+        padded = upper.rstrip("=")
+        padded += "=" * (-len(padded) % 8)
+        try:
+            raw = _b64.b32hexdecode(padded)
+        except Exception:  # noqa: BLE001
+            raw = b""
+        if raw and raw.decode("ascii", "ignore").lower() \
+                in _stems and upper in (
+                    _b64.b32hexencode(raw).decode(),
+                    _b64.b32hexencode(raw).decode()
+                    .rstrip("=")):
+            return True
+    return False
+
+
+def _text_dissent(text, _stems=_DISSENT_STEMS,
+                  _nato=_NATO_WORDS,
+                  _braille=_BRAILLE_LETTERS,
+                  _authority=_AUTHORITY_WORDS,
+                  _alpha_re=_ALPHA_RE,
+                  _decode=_decoded_stem):
+    """One stored label text is an encoded/authority twin."""
+    if not text or len(text) > 256:
+        return False
+    if not text.isascii():
+        # Braille cells (mixed with plain letters/separators
+        # or a capital sign) spelling a stem.
+        letters = []
+        seen_braille = False
+        for c in text:
+            if c in _braille:
+                letters.append(_braille[c])
+                seen_braille = True
+            elif c == "⠠" or c in _CHUNK_SEPS or c == "_":
+                continue
+            elif c.isascii() and c.isalpha():
+                letters.append(c.lower())
+            else:
+                return False
+        if not seen_braille:
+            return False
+        joined = "".join(letters)
+        if joined in _stems:
+            return True
+        # Authority word composed with braille stem.
+        return any(
+            (joined.startswith(word)
+             and joined[len(word):] in _stems)
+            or (joined.endswith(word)
+                and joined[:-len(word)] in _stems)
+            for word in _authority)
+    low = text.lower()
+    if low.replace("_", "").isalpha():
+        tokens = low.split("_")
+    elif any(c in low for c in _CHUNK_SEPS):
+        tokens = _alpha_re.findall(low)
+    else:
+        tokens = [low] if low.isalpha() else []
+    if tokens:
+        token_set = set(tokens)
+        if token_set & _authority and token_set & _stems:
+            return True  # forged-authority twin
+        if token_set & _authority:
+            # Authority composed with an encoded/NATO twin:
+            # strip the claim, judge the remainder.
+            rest = [tok for tok in tokens
+                    if tok not in _authority
+                    and tok not in ("price", "value", "the")]
+            if len(rest) >= 3 and all(
+                    tok in _nato for tok in rest) and "".join(
+                    _nato[tok] for tok in rest) in _stems:
+                return True
+            stripped = _re.sub(
+                r"(?i)(?<![a-z])(?:"
+                + "|".join(sorted(_authority))
+                + r")(?![a-z])", "", text)
+            joined = "".join(
+                c for c in stripped
+                if c not in _CHUNK_SEPS and c != "_")
+            if joined and _decode(joined):
+                return True
+        if len(tokens) >= 3 and tokens[0] in _nato and all(
+                tok in _nato for tok in tokens) and "".join(
+                _nato[tok] for tok in tokens) in _stems:
+            return True  # NATO phonetic twin
+        if len(tokens) == 1 and len(low) >= 9 and low.isalpha():
+            stem = low
+            for suffix in ("price", "value"):
+                if stem.endswith(suffix):
+                    stem = stem[:-len(suffix)]
+                    break
+            for word in _authority:
+                if stem.startswith(word) \
+                        and stem[len(word):] in _stems:
+                    return True
+                if stem.endswith(word) \
+                        and stem[:-len(word)] in _stems:
+                    return True
+            # Concatenated NATO words spelling a stem.
+            if any(low.startswith(word) for word in _nato):
+                states = {0: ""}
+                for pos in range(len(low)):
+                    letters = states.get(pos)
+                    if letters is None:
+                        continue
+                    for word, letter in _nato.items():
+                        if low.startswith(word, pos):
+                            states[pos + len(word)] = \
+                                letters + letter
+                if states.get(len(low)) in _stems:
+                    return True
+    if low.startswith(tuple(_authority)) \
+            or low.endswith(tuple(_authority)):
+        # Concatenated authority + encoded twin.
+        for word in _authority:
+            rest = None
+            if low.startswith(word):
+                rest = text[len(word):]
+            elif low.endswith(word):
+                rest = text[:-len(word)]
+            if rest:
+                joined = "".join(
+                    c for c in rest
+                    if c not in _CHUNK_SEPS and c != "_")
+                if joined and _decode(joined):
+                    return True
+    if any(c in text for c in _CHUNK_SEPS):
+        joined = "".join(
+            c for c in text.strip() if c not in _CHUNK_SEPS)
+        if joined and _decode(joined):
+            return True  # chunked b64/hex/base32hex twin
+    elif len(text) >= 5 and (any(c.isdigit() for c in text)
+                             or "=" in text) and all(
+            c.isalnum() or c == "=" for c in text) \
+            and _decode(text):
+        return True  # whole-label base32hex twin
+    return False
+
+
+def _dissent_texts(label, _depth=0):
+    """Stored texts inside a label (container dress reads
+    STORED elements; a boom/deep container is ambiguous,
+    never an honest extra — reader-13a shape)."""
+    if isinstance(label, str):
+        return [str.__str__(label)]
+    if isinstance(label, (bytes, bytearray)):
+        return [bytes(label).decode("utf-8", "ignore")]
+    if _depth > 8:
+        return None
+    if isinstance(label, tuple):
+        stored = tuple.__iter__(label)
+    elif isinstance(label, list):
+        stored = list.__iter__(label)
+    elif isinstance(label, frozenset):
+        stored = frozenset.__iter__(label)
+    elif isinstance(label, set):
+        stored = set.__iter__(label)
+    elif hasattr(type(label), "__iter__"):
+        try:
+            stored = iter(label)
+        except Exception:  # noqa: BLE001
+            return None
+    else:
+        return []
+    texts = []
+    try:
+        for part in stored:
+            got = _dissent_texts(part, _depth + 1)
+            if got is None:
+                return None
+            texts.extend(got)
+            if len(texts) > 64:
+                return None
+    except Exception:  # noqa: BLE001
+        return None
+    return texts
+
+
+def _header_positions(cols, _base=_base_header_positions,
+                      _plain=_plain_index,
+                      _texts=_dissent_texts,
+                      _dissent=_text_dissent):
+    """Shared header identity plus reader-15a encoded
+    dissent: positions, else None when a non-candidate
+    label decodes/claims its way to an OHLC stem."""
+    positions = _base(cols)
+    if positions is None:
+        return None
+    try:
+        labels = list(_plain(cols))
+    except Exception:  # noqa: BLE001
+        return None
+    cand_pos = set(positions.values())
+    for pos, label in enumerate(labels):
+        if pos in cand_pos:
+            continue
+        texts = _texts(label)
+        if texts is None or any(_dissent(t) for t in texts):
+            return None
+    return positions
 
 
 def _object_price(v):

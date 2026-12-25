@@ -258,13 +258,23 @@ def _restore(obj, cls, state):
     from dataclasses import MISSING, fields
 
     names = [f.name for f in fields(cls)]
-    if isinstance(state, (list, tuple)) and state and \
-            not isinstance(state[0], (dict, type(None))):
-        values = dict(zip(names, state))
-    elif isinstance(state, tuple):
-        values = dict(state[1] or {})
-    elif isinstance(state, dict):
-        values = dict(state)
+    # Stored-container snapshot (reader15b): a lying
+    # dict/list/tuple subclass __iter__/__getitem__/keys
+    # callback must not run (it rebound the judge globals
+    # mid-restore); stored items/elements win, exactly as
+    # _copy_list.  Inner (None, dict) state likewise.
+    if isinstance(state, dict):
+        values = dict(dict.items(state))
+    elif isinstance(state, (list, tuple)):
+        seq = list(list.__iter__(state)) \
+            if isinstance(state, list) \
+            else list(tuple.__iter__(state))
+        if seq and not isinstance(seq[0], (dict, type(None))):
+            values = dict(zip(names, seq))
+        elif len(seq) > 1 and isinstance(seq[1], dict):
+            values = dict(dict.items(seq[1]))
+        else:
+            values = {}
     else:
         values = {}
     for f in fields(cls):
@@ -865,7 +875,9 @@ _MARKET_STATE_FIELDS = (
     "session_high", "session_low")
 
 #: perf20b: built once, not per snapshot list (7 per state).
-_EVIDENCE_SPEC = {
+#: Frozen (reader15b): a callback clearing the vocab must
+#: not crash or widen the evidence gate.
+_EVIDENCE_SPEC = _MappingProxyType({
     "swing_high": (SwingPoint, "high"),
     "swing_low": (SwingPoint, "low"),
     "pool": (LiquidityPool, None),
@@ -874,7 +886,7 @@ _EVIDENCE_SPEC = {
     "fvg": (FairValueGap, None),
     "ob": (OrderBlock, None),
     "flip": (FlipLevel, None),
-}
+})
 
 
 def _exact_evidence_verdict(item, kind, want_kind, index,
@@ -1008,6 +1020,17 @@ def _evidence_list(items, kind, index, close=None, seen=None):
     if seen is None:
         seen = {}
 
+    def _geom(item):
+        # (float geometry..., stamp) for the sub-tick twin
+        # check; swings key on bar index already.
+        if kind.startswith("pool"):
+            return (item.price, item.created_at)
+        if kind in ("fvg", "ob"):
+            return (item.top, item.bottom, item.created_at)
+        if kind == "flip":
+            return (item.price, item.broken_at)
+        return None
+
     def _admit(key, signature, item, ok, dissent=True):
         # Duplicate dissent cancels BOTH voices for pools
         # and OBs: first-wins hid the contradiction (one
@@ -1016,7 +1039,25 @@ def _evidence_list(items, kind, index, close=None, seen=None):
         # one-voice first-wins (reader11b).  An exact
         # duplicate is one voice; a dissenting pool/OB twin
         # poisons the key even when its filing is incoherent.
+        # Sub-tick epsilon twin (reader15b): geometry within
+        # 1e-4 at the same stamp escaped the round-6 key
+        # (3710.000002 vs 3710.0) and both dissenting
+        # voices minted; it is the same structure, judged
+        # exactly as the exact-key twin.
+        geom = _geom(item)
+        prior_key = key
         prior = seen.get(key)
+        if prior is None and geom is not None \
+                and (ok or dissent):
+            for seen_key, entry in seen.items():
+                other = entry[3]
+                if other is not None \
+                        and len(other) == len(geom) \
+                        and other[-1] == geom[-1] \
+                        and all(abs(a - b) <= 1e-4
+                                for a, b in zip(other, geom)):
+                    prior_key, prior = seen_key, entry
+                    break
         if prior is not None:
             if dissent and prior[0] != signature \
                     and (kind.startswith("pool")
@@ -1024,10 +1065,11 @@ def _evidence_list(items, kind, index, close=None, seen=None):
                 if prior[2] is not None:
                     prior[1][:] = [x for x in prior[1]
                                    if x is not prior[2]]
-                seen[key] = (signature, out, None)
+                seen[prior_key] = (signature, out, None,
+                                   prior[3])
             return
         if ok:
-            seen[key] = (signature, out, item)
+            seen[key] = (signature, out, item, geom)
             out.append(item)
     # _near_close's band, once: an absent/non-exact close
     # judges no scale (band None = always near).
@@ -1156,11 +1198,17 @@ def _clean_timestamp(value):
         return None
     from datetime import date, datetime
 
-    if type(value).__name__ == "Timestamp" and \
-            (type(value).__module__ == "pandas"
-             or type(value).__module__.startswith("pandas.")) \
-            and isinstance(value, datetime):
-        tz = getattr(value, "tzinfo", None)
+    # Exact pandas Timestamp identity (reader15b): a
+    # name/module spoof datetime subclass carried secret
+    # dress and a tzinfo-property callback that rebound
+    # the judge.  A genuine Timestamp cannot exist unless
+    # pandas is loaded, so identity against the loaded
+    # module is the authority; no attribute of the claim
+    # is consulted.  Stored tzinfo wins.
+    _pd = _sys.modules.get("pandas")
+    if _pd is not None and type(value) is getattr(
+            _pd, "Timestamp", None):
+        tz = datetime.tzinfo.__get__(value)
         return value if _trusted_tz_state(tz) else None
     if isinstance(value, datetime):
         g = lambda name: getattr(
@@ -1268,19 +1316,46 @@ def _exact_session_clock(year, month, day, hour):
         year, month, day, hour, 30, tzinfo=timezone.utc))
 
 
+_FEATURE_FAMILY_TYPES = None
+
+
 def _clean_features(value):
     """FeatureSet or None: a junk/secret object filed as
     features must not ride into judgment surfaces.  The
     engine attaches a real FeatureSet post-read; a
-    constructor claim must be that exact type shape."""
+    constructor claim must be that exact type.  Identity
+    against the loaded module (reader15b): a name/module
+    spoof (or metaclass __name__ claim) carried encoded
+    secret dress into judgment; a genuine FeatureSet
+    cannot exist unless its module is loaded.  Mutated
+    family/index slots (secret dress inside the honest
+    container) are absent too."""
+    global _FEATURE_FAMILY_TYPES
     if value is None:
         return None
-    cls = type(value)
-    if cls.__name__ == "FeatureSet" and (
-            cls.__module__ == "goldenswing.features"
-            or cls.__module__.startswith("goldenswing.features.")):
-        return value
-    return None
+    module = _sys.modules.get("goldenswing.features.state")
+    real = getattr(module, "FeatureSet", None) \
+        if module is not None else None
+    if real is None or type(value) is not real:
+        return None
+    try:
+        if type(value.index) is not int \
+                or not 0 <= value.index <= 10**12:
+            return None
+        if _FEATURE_FAMILY_TYPES is None:
+            from dataclasses import fields
+
+            _FEATURE_FAMILY_TYPES = tuple(
+                (f.name, f.default_factory)
+                for f in fields(real)
+                if f.name != "index"
+                and isinstance(f.default_factory, type))
+        for name, family in _FEATURE_FAMILY_TYPES:
+            if type(getattr(value, name)) is not family:
+                return None
+    except Exception:  # noqa: BLE001
+        return None
+    return value
 
 
 # UTC-hour INTERSECTION of the DST session buckets (fast

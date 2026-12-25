@@ -131,14 +131,14 @@ def _stem_variants(s, _sym=_SYMBOL_LEET, _leet=_LEET):
 
 
 def _canon_folded(folded, _syn=_SYNONYMS, _affixes=_AFFIXES,
-                  _ohlc=_OHLC):
+                  _ohlc=_OHLC, _re_mod=_re):
     if len(folded) > 64:
         return None  # no real twin phrase is longer; no recursion
     if folded in _ohlc:
         return folded
     if folded in _syn:
         return _syn[folded]
-    m = _re.fullmatch(
+    m = _re_mod.fullmatch(
         r"(open|high|low|close|opening|closing|highest|lowest)"
         r"\d+", folded)
     if m:  # pandas dedup dress: close.1 / close_1 / close2
@@ -175,13 +175,30 @@ _BS_ENC = _re.compile(
 
 
 _QP_ENC = _re.compile(r"=([0-9a-fA-F]{2})")
+# NATO / braille dress (reader15c): "charlie lima oscar
+# sierra echo" and braille cells spell the same second
+# voice for a price as a respelled duplicate header.
+_NATO_WORDS = _MappingProxy(dict(zip(
+    ("alfa", "alpha", "bravo", "charlie", "delta", "echo",
+     "foxtrot", "golf", "hotel", "india", "juliett", "juliet",
+     "kilo", "lima", "mike", "november", "oscar", "papa",
+     "quebec", "romeo", "sierra", "tango", "uniform",
+     "victor", "whiskey", "xray", "yankee", "zulu"),
+    "aabcdefghijjklmnopqrstuvwxyz")))
+_BRAILLE_CELLS = _MappingProxy(dict(zip(
+    (chr(0x2800 + v) for v in (
+        1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13, 29,
+        21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61, 53)),
+    "abcdefghijklmnopqrstuvwxyz")))
 _HEX_ENC = _re.compile(r"[0-9a-fA-F]{6,}")
 _B64_ENC = _re.compile(r"[A-Za-z0-9+/=_-]{4,}")
 
 
 def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
                   _bs_re=_BS_ENC, _qp_re=_QP_ENC,
-                  _hex_re=_HEX_ENC, _b64_re=_B64_ENC) -> str:
+                  _hex_re=_HEX_ENC, _b64_re=_B64_ENC,
+                  _nato=_NATO_WORDS,
+                  _braille=_BRAILLE_CELLS) -> str:
     """Percent/entity/backslash encoded spellings decode
     (repeatedly, for double encoding) before folding.
     Entities go through html.unescape (named, uppercase-X
@@ -190,9 +207,12 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
     cover \\U00000063, \\u{63}, \\x{63} and octal \\143.
     Quoted-printable (=63lose), whole-label hex
     (636c6f7365) and whole-label base64 (Y2xvc2U=) decode
-    too (reader-14a) — hex/base64 only when the result is
-    plain ASCII letters and re-encodes canonically, so an
-    honest label is never mangled into a twin it is not.
+    too (reader-14a), as do chunked base64/hex (space,
+    dash or dot joins), base32/base32hex, NATO words and
+    braille cells (reader15c) — encoded forms only when
+    the result is plain ASCII letters and re-encodes
+    canonically, so an honest label is never mangled into
+    a twin it is not.
     Judge regexes are captured: a value callback rebinding
     the module vocab must not widen the next judgment."""
     import base64 as _b64
@@ -225,7 +245,20 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
         if "=" in out:
             out = _qp_re.sub(
                 lambda m: chr(int(m.group(1), 16)), out)
+        if any(c in _braille for c in out):
+            out = "".join(_braille.get(c, c) for c in out)
+        _words = _re.findall(
+            r"[a-z]+", out.lower().replace("x-ray", "xray")
+            .replace("x ray", "xray"))
+        if len(_words) >= 3 and all(w in _nato for w in _words):
+            out = "".join(_nato[w] for w in _words)
         stripped = out.strip()
+        # Chunked dress: separators between encoding chunks
+        # do not launder the twin ("Y2 xv c2 U=", hex dots).
+        _compact = _re.sub(r"[\s\-._]+", "", stripped)
+        if _compact != stripped and _re.fullmatch(
+                r"[A-Za-z0-9+/=]+", _compact):
+            stripped = _compact
         if _hex_re.fullmatch(stripped) \
                 and len(stripped) % 2 == 0:
             try:
@@ -253,6 +286,33 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
                         _b64.urlsafe_b64encode(raw).decode()
                         .rstrip("=")):
                     out = raw.decode("ascii")
+        if out.strip() == stripped and _re.fullmatch(
+                r"[A-Za-z0-9]+={0,6}", stripped) \
+                and len(stripped.rstrip("=")) % 8 in (
+                    0, 2, 4, 5, 7):
+            _body = stripped.rstrip("=")
+            for _decode, _encode, _alphabet in (
+                    (_b64.b32hexdecode, _b64.b32hexencode,
+                     "0123456789ABCDEFGHIJKLMNOPQRSTUV"),
+                    (_b64.b32decode, _b64.b32encode,
+                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")):
+                if not all(c in _alphabet
+                           for c in _body.upper()):
+                    continue
+                try:
+                    raw = _decode(
+                        _body.upper()
+                        + "=" * (-len(_body) % 8))
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                if raw and all(65 <= b <= 90 or 97 <= b <= 122
+                               for b in raw):
+                    _enc = _encode(raw).decode()
+                    if stripped in (_enc, _enc.rstrip("="),
+                                    _enc.lower(),
+                                    _enc.lower().rstrip("=")):
+                        out = raw.decode("ascii")
+                        break
         if out == s:
             break
         s = out
@@ -260,11 +320,13 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
 
 
 def _fold_variants(name: str, _conf=_CONFUSABLES,
-                   _sym=_SYMBOL_LEET):
-    folded = _unicodedata.normalize("NFKD", _decode_label(name))
+                   _sym=_SYMBOL_LEET, _ud=_unicodedata,
+                   _decode=_decode_label, _canon=_canon_folded,
+                   _stem=_stem_variants):
+    folded = _ud.normalize("NFKD", _decode(name))
     folded = "".join(
         c for c in folded
-        if _unicodedata.category(c) not in ("Cf", "Cs", "Mn", "Me"))
+        if _ud.category(c) not in ("Cf", "Cs", "Mn", "Me"))
     folded = folded.strip().casefold().translate(_conf)
     folded = folded.replace("()", "o")  # cl()se dress
     folded = "".join(c for c in folded
@@ -276,10 +338,10 @@ def _fold_variants(name: str, _conf=_CONFUSABLES,
         if len(base) not in (3, 4, 5, 6):
             variants = [base]
         else:
-            variants = _stem_variants(base)
+            variants = _stem(base)
         out.extend(variants)
         for v in variants + [base]:
-            canon = _canon_folded(v)
+            canon = _canon(v)
             if canon is not None and canon not in out:
                 out.append(canon)
     return out
@@ -340,7 +402,8 @@ def _plain_index(cols):
         return cols
 
 
-def _header_candidates(labels, _ohlc=_OHLC):
+def _header_candidates(labels, _ohlc=_OHLC,
+                       _texts=_label_texts):
     """({stem: position}, duplicate, candidate positions).
 
     A candidate is an exact OHLC label or its plain ASCII
@@ -353,7 +416,7 @@ def _header_candidates(labels, _ohlc=_OHLC):
     cand_pos = set()
     duplicate = False
     for pos, label in enumerate(labels):
-        texts = _label_texts(label)
+        texts = _texts(label)
         if len(texts) == 1 and isinstance(label, str) \
                 and texts[0].isascii() \
                 and texts[0].lower() in _ohlc:
@@ -366,7 +429,11 @@ def _header_candidates(labels, _ohlc=_OHLC):
     return positions, duplicate, cand_pos
 
 
-def _header_positions(cols, _ohlc=_OHLC):
+def _header_positions(cols, _ohlc=_OHLC,
+                      _plain=_plain_index,
+                      _candidates=_header_candidates,
+                      _texts=_label_texts,
+                      _fold=_fold_variants):
     """{ohlc: position} from STORED label texts, else None.
 
     A complete unique exact-or-case-dress OHLC set is the
@@ -375,23 +442,27 @@ def _header_positions(cols, _ohlc=_OHLC):
     candidate is a respelled duplicate — ambiguous, absent.
     Non-OHLC extras are fine."""
     try:
-        labels = list(_plain_index(cols))
+        labels = list(_plain(cols))
     except Exception:  # noqa: BLE001
         return None
-    positions, duplicate, cand_pos = _header_candidates(
+    positions, duplicate, cand_pos = _candidates(
         labels, _ohlc)
     if duplicate or len(positions) != len(_ohlc):
         return None
     for pos, label in enumerate(labels):
         if pos in cand_pos:
             continue
-        if any(v in _ohlc for text in _label_texts(label)
-               for v in _fold_variants(text)):
+        if any(v in _ohlc for text in _texts(label)
+               for v in _fold(text)):
             return None  # respelled duplicate beside honest
     return positions
 
 
-def _header_ambiguous(cols, _ohlc=_OHLC) -> bool:
+def _header_ambiguous(cols, _ohlc=_OHLC,
+                      _plain=_plain_index,
+                      _candidates=_header_candidates,
+                      _texts=_label_texts,
+                      _fold=_fold_variants) -> bool:
     """A duplicate voice for a present OHLC column (exact or
     case-dress duplicate, or a respelled/encoded/bytes/tuple
     twin beside the honest label) makes the frame's identity
@@ -399,10 +470,10 @@ def _header_ambiguous(cols, _ohlc=_OHLC) -> bool:
     A respelled label with no honest twin is just an extra
     column."""
     try:
-        labels = list(_plain_index(cols))
+        labels = list(_plain(cols))
     except Exception:  # noqa: BLE001
         return True
-    positions, duplicate, cand_pos = _header_candidates(
+    positions, duplicate, cand_pos = _candidates(
         labels, _ohlc)
     if duplicate:
         return True
@@ -410,8 +481,8 @@ def _header_ambiguous(cols, _ohlc=_OHLC) -> bool:
     for pos, label in enumerate(labels):
         if pos in cand_pos:
             continue
-        if any(v in present for text in _label_texts(label)
-               for v in _fold_variants(text)):
+        if any(v in present for text in _texts(label)
+               for v in _fold(text)):
             return True
     return False
 
