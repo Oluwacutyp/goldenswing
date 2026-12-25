@@ -23,13 +23,17 @@ evidence of interaction.
 from __future__ import annotations
 
 import base64
+import binascii
+import builtins
 import codecs
 import copy
 import html
 import json
 import math
 import os
+import quopri
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -117,6 +121,34 @@ _LEET_FOLD_I = str.maketrans({
     "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
     "|": "i"})
 _DRESS_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
+# New alphabets (journal14a): morse / binary / base85 /
+# ascii85 / rot47 / caesar / UTF-7 / punycode / uuencode /
+# quoted-printable dress beside a booked win booked clean
+# while the plain sentence refused.  Decoders are canonical
+# where the alphabet has a canonical form (base85 re-encode,
+# uu line re-encode) and keyword-gated where it does not
+# (caesar shifts only count against phrase/voice/secret
+# vocabulary), so honest names never decode into twins.
+_ROT47_TABLE = str.maketrans({
+    chr(i): chr(33 + (i - 33 + 47) % 94)
+    for i in range(33, 127)})
+_MORSE14 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0", ".----": "1",
+    "..---": "2", "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8", "----.": "9",
+    "..--.-": "_", "-....-": "-"}
+_MORSE_RUN_RE = re.compile(r"[.\-]+(?: [.\-/]+){2,}")
+_BINARY_RUN_RE = re.compile(r"(?:[01]{8} ){3,}[01]{8}")
+_BINARY_BLOB_RE = re.compile(r"\b[01]{32,}\b")
+_UTF7_SHIFT_RE = re.compile(r"\+[A-Za-z0-9+/]{4,}-?")
+_PUNY_TOKEN_RE = re.compile(r"(?i)xn--[^\s]{2,}")
+_QP_ESCAPE_RE = re.compile(r"=[0-9A-Fa-f]{2}")
 _SECRET_DRESS_RE = re.compile(
     r"(?:Bearer|Basic)\s+\S+|sk[-_][A-Za-z0-9_-]{8,}"
     r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
@@ -130,6 +162,225 @@ _SECRET_DRESS_RE = re.compile(
     r"|\b(?:cvv|cvc)\b\s*(?:[:=]|is)?\s*\d{3,4}\b"
     r"|\biban\b\s*(?:[:=]|is)?\s*[A-Za-z]{2}\d{2}"
     r"(?:[ ]?[A-Za-z0-9]{4}){2,})")
+
+
+def _caesar_shift(text: str, shift: int) -> str:
+    out = []
+    for ch in text:
+        if "a" <= ch <= "z":
+            out.append(chr((ord(ch) - 97 + shift) % 26 + 97))
+        elif "A" <= ch <= "Z":
+            out.append(chr((ord(ch) - 65 + shift) % 26 + 65))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _printable_decoded(raw) -> str | None:
+    if not raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except (UnicodeDecodeError, AttributeError):
+        return None
+    if text and sum(
+            c in "\t\n\r" or 32 <= ord(c) < 127
+            for c in text) >= 0.9 * len(text):
+        return text
+    return None
+
+
+def _b85_decoded(token: str) -> list:
+    """Canonical base85/ascii85 only (journal14a): the
+    re-encode must reproduce the token byte for byte, so an
+    honest word that merely parses as base85 is not dress."""
+    outs = []
+    # Try the token whole first: {}<>~ are base85 alphabet
+    # chars, stripping them eats the dress (journal14a).
+    candidates = {token, token.strip("<>~.,;:()[]{}\"'")}
+    if token.startswith("<~") and token.endswith("~>"):
+        candidates.add(token[2:-2])
+    for cand in candidates:
+        if not 4 <= len(cand) <= 4096 or " " in cand:
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+            except Exception:  # noqa: BLE001,S112 - not b85
+                continue
+            if encoder(raw).decode() != cand:
+                continue
+            text = _printable_decoded(raw)
+            if text and text != cand:
+                outs.append(text)
+    return outs
+
+
+def _uu_decoded(text: str) -> list:
+    outs = []
+    lines = [line.rstrip("\r") for line in text.split("\n")]
+    body = []
+    in_block = False
+    for line in lines:
+        if line.startswith("begin "):
+            in_block = True
+            continue
+        if in_block and line.strip() in ("end", ""):
+            if line.strip() == "end":
+                in_block = False
+            continue
+        body.append(line)
+    decoded_lines = []
+    for line in body:
+        stripped = line.strip()
+        if len(stripped) < 5:
+            continue
+        try:
+            raw = binascii.a2b_uu(stripped.encode())
+        except Exception:  # noqa: BLE001, S112 — not uu dress
+            continue
+        if len(raw) > 45:
+            continue
+        # Canonical line only: re-encoding reproduces it.
+        try:
+            canonical = binascii.b2a_uu(raw).decode().strip()
+        except Exception:  # noqa: BLE001,S112 - not uu dress
+            continue
+        if canonical != stripped:
+            continue
+        plain = _printable_decoded(raw)
+        if plain:
+            decoded_lines.append(plain)
+    if decoded_lines:
+        outs.append("".join(decoded_lines))
+        outs.extend(decoded_lines)
+    return outs
+
+
+def _run_decodes(text: str) -> list:
+    """Morse/binary/UTF-7/punycode/QP/uu runs embedded in a
+    note beside the booked facts (journal14a)."""
+    outs = []
+    if len(text) > 8192:
+        return outs
+    if "." in text and "-" in text:
+        for run in _MORSE_RUN_RE.findall(text)[:8]:
+            parts = run.split(" ")
+            if all(p == "/" or p in _MORSE14 for p in parts):
+                decoded = "".join(
+                    " " if p == "/" else _MORSE14[p]
+                    for p in parts)
+                outs.append(decoded)
+                if run != text.strip():
+                    outs.append(text.replace(run, decoded))
+    if "0" in text and "1" in text:
+        for run in _BINARY_RUN_RE.findall(text)[:8]:
+            decoded = _printable_decoded(bytes(
+                int(part, 2) for part in run.split(" ")))
+            if decoded:
+                outs.append(decoded)
+                if run != text.strip():
+                    outs.append(text.replace(run, decoded))
+        for run in _BINARY_BLOB_RE.findall(text)[:8]:
+            if len(run) % 8 == 0:
+                decoded = _printable_decoded(bytes(
+                    int(run[i:i + 8], 2)
+                    for i in range(0, len(run), 8)))
+                if decoded:
+                    outs.append(decoded)
+    if "+" in text:
+        for shift in _UTF7_SHIFT_RE.findall(text)[:8]:
+            try:
+                decoded = shift.encode("ascii").decode("utf-7")
+            except (UnicodeError, ValueError):
+                continue
+            if decoded and decoded.isprintable() \
+                    and decoded != shift:
+                outs.append(decoded)
+                outs.append(text.replace(shift, decoded))
+    if "xn--" in text.casefold():
+        stripped = text.strip()
+        tails = []
+        if stripped.casefold().startswith("xn--"):
+            tails.append(stripped[4:])
+        tails.extend(
+            token[4:] for token in
+            _PUNY_TOKEN_RE.findall(text)[:8])
+        for tail in tails:
+            try:
+                decoded = codecs.decode(
+                    tail.encode("ascii"), "punycode")
+            except (UnicodeError, ValueError):
+                continue
+            if decoded and decoded.isprintable():
+                outs.append(decoded)
+                if not stripped.casefold().startswith(
+                        "xn--"):
+                    outs.append(text.replace(
+                        "xn--" + tail, decoded))
+    if len(_QP_ESCAPE_RE.findall(text)) >= 2:
+        decoded = _printable_decoded(
+            quopri.decodestring(text.encode()))
+        if decoded and decoded != text:
+            outs.append(decoded)
+    if "\n" in text or re.search(
+            r"[^A-Za-z0-9_ ]", text):
+        outs.extend(_uu_decoded(text))
+    return outs[:32]
+
+
+def _decoded_spellings14(text: str) -> set:
+    """Every plain spelling one dressed key can wear
+    (journal14a): rot47, caesar (bounded: >=4 chars, >=3
+    letters, so short honest keys never twin), morse,
+    binary, base85/ascii85, UTF-7, punycode, QP, uu and the
+    round13 token alphabets.  Callers judge the spellings
+    against vocabulary, never store them."""
+    outs = set()
+    if not text or len(text) > 512:
+        return outs
+    outs.add(text.translate(_ROT47_TABLE))
+    outs.add(text.translate(_ROT13_TABLE))
+    outs.add(text.translate(_ATBASH_TABLE))
+    if len(text) >= 4 and sum(c.isalpha() for c in text) >= 3:
+        for shift in range(1, 26):
+            outs.add(_caesar_shift(text, shift))
+    outs.update(_b85_decoded(text.strip()))
+    if len(text.strip()) >= 8:
+        outs.update(_decoded_token(text.strip()))
+    # Run alphabets carry trigger characters (space/dot/
+    # dash/+/=/xn--); a plain alpha key cannot be morse,
+    # binary, UTF-7, punycode, QP or uu dress, so honest
+    # keys never pay the run scanners.
+    if not re.fullmatch(r"[A-Za-z_]+", text):
+        outs.update(_run_decodes(text))
+    outs.discard(text)
+    return {o for o in outs if o and len(o) <= 512}
+
+
+_CAESAR_SECRET_LABELS = (
+    "bearer", "basic", "passphrase", "passcode",
+    "recovery", "mnemonic", "seed", "iban", "cvv", "otp")
+
+
+def _caesar_secret_variants(text: str) -> set:
+    """Keyword-gated caesar dress (journal14a): only shifts
+    that turn a word into a secret label are generated, so
+    honest prose never shifts into a credential shape."""
+    if len(text) > 1024:
+        return set()
+    shifts = set()
+    for word in re.findall(r"[A-Za-z]+", text):
+        low = word.casefold()
+        for label in _CAESAR_SECRET_LABELS:
+            if len(low) != len(label):
+                continue
+            shift = (ord(label[0]) - ord(low[0])) % 26
+            if shift and _caesar_shift(low, shift) == label:
+                shifts.add(shift)
+    return {_caesar_shift(text, shift) for shift in shifts}
 
 
 def _decoded_token(token: str) -> list:
@@ -185,6 +436,7 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
     for seed in seeds:
         variants.add(seed.translate(_ROT13_TABLE))
         variants.add(seed.translate(_ATBASH_TABLE))
+        variants.add(seed.translate(_ROT47_TABLE))
         variants.add(seed.translate(_LEET_FOLD))
         variants.add(seed.translate(_LEET_FOLD_I))
         variants.add(codecs.decode(
@@ -192,6 +444,7 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
             if seed.isascii() else seed)
     if _depth < 2:
         tokens = set()
+        decoded_texts = []
         for seed in seeds:
             tokens.update(
                 _DRESS_TOKEN_RE.findall(seed)[:32])
@@ -201,18 +454,37 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
                         c.isdigit() or c in "+/="
                         for c in squashed):
                 tokens.add(squashed)
+            # New alphabets (journal14a): morse/binary/
+            # UTF-7/punycode/QP/uu runs and canonical
+            # base85/ascii85 tokens beside the clearance.
+            decoded_texts.extend(_run_decodes(seed))
+            for token in re.findall(r"[^\s]{4,512}", seed)[:32]:
+                # Canonical base85 dress carries alphabet
+                # punctuation or length; honest words and
+                # playbook names never pay the decoders.
+                if len(token) >= 20 or (
+                        seed.strip() == token
+                        and len(token) <= 8) or any(
+                        not c.isalnum() and c not in "_-"
+                        for c in token):
+                    decoded_texts.extend(_b85_decoded(token))
         for token in list(tokens)[:32]:
-            for decoded in _decoded_token(token):
-                variants.update(
-                    _dress_variants(decoded, _depth + 1))
+            decoded_texts.extend(_decoded_token(token))
+        for decoded in decoded_texts[:64]:
+            variants.update(
+                _dress_variants(decoded, _depth + 1))
     return {v[:8192] for v in variants if v}
 
 
 def _secret_dress_hit(text) -> bool:
     if type(text) is not str:
         return False
+    variants = set()
+    for variant in _dress_variants(text):
+        variants.add(variant)
+        variants.update(_caesar_secret_variants(variant))
     return any(_SECRET_DRESS_RE.search(variant)
-               for variant in _dress_variants(text))
+               for variant in variants)
 
 
 def _clean_note(note: str) -> str:
@@ -338,8 +610,53 @@ _RECONCILE_VOCAB_NAMES = (
     "_CURRENCY_PARTS", "_HONEST_KEYS", "_HONEST_PREFIXES",
     "_DISSENT_RES", "_JOURNAL_KEYS", "_ATBASH_TABLE",
     "_ROT13_TABLE", "_LEET_FOLD", "_LEET_FOLD_I",
-    "_DRESS_TOKEN_RE",
+    "_DRESS_TOKEN_RE", "_ROT47_TABLE", "_MORSE14",
+    "_MORSE_RUN_RE", "_BINARY_RUN_RE", "_BINARY_BLOB_RE",
+    "_UTF7_SHIFT_RE", "_PUNY_TOKEN_RE", "_QP_ESCAPE_RE",
+    "_CAESAR_SECRET_LABELS", "_BUILTIN_NAMES",
+    "_MODULE_NAMES",
     "_SECRET_DRESS_RE")
+
+
+_BUILTIN_NAMES = (
+    "len", "isinstance", "type", "set", "frozenset", "dict",
+    "list", "tuple", "str", "int", "float", "bool", "bytes",
+    "bytearray", "sorted", "any", "all", "min", "max", "sum",
+    "hash", "id", "repr", "round", "abs", "enumerate", "zip",
+    "range", "reversed", "iter", "next", "hasattr", "getattr",
+    "setattr", "callable", "chr", "ord", "hex", "bin",
+    "format", "open", "ValueError", "TypeError", "KeyError",
+    "Exception", "object", "slice", "memoryview", "vars",
+    "globals", "locals", "dir", "print")
+_MODULE_NAMES = (
+    "goldenswing.live.reconcile", "json", "hashlib", "hmac",
+    "base64", "binascii", "codecs", "quopri", "unicodedata",
+    "copy", "html", "re", "struct", "zlib", "os", "sys",
+    "threading", "decimal", "fractions", "datetime", "math",
+    "builtins", "functools", "stat")
+
+
+def _builtins_modules_pin():
+    """Builtins + sys.modules pins (journal14a): a callback
+    rebinding builtins.len/isinstance or swapping
+    sys.modules["json"] kept every identity pin clean while
+    the next item judged under the flipped runtime."""
+    return (
+        builtins,
+        tuple((name, getattr(builtins, name, None))
+              for name in _BUILTIN_NAMES),
+        sys,
+        tuple((name, sys.modules.get(name))
+              for name in _MODULE_NAMES))
+
+
+def _restore_builtins_modules(pin) -> None:
+    # Minimal builtin use: this runs while builtins may be
+    # flipped, so restore before any other logic touches
+    # len/isinstance/dict.
+    builtins_mod, builtin_pairs, sys_mod, module_pairs = pin
+    builtins_mod.__dict__.update(builtin_pairs)
+    sys_mod.modules.update(module_pairs)
 
 
 def _reconcile_pins():
@@ -357,7 +674,12 @@ def _reconcile_pins():
         loads_state_json, _canon, _respelled_keys,
         JOURNAL_RECORD_VERSION, html, html.unescape,
         base64.b64decode, base64.urlsafe_b64decode,
-        base64.b32decode)
+        base64.b32decode, base64.b85decode,
+        base64.a85decode, base64.b85encode,
+        base64.a85encode, binascii.a2b_uu,
+        binascii.b2a_uu, quopri.decodestring,
+        codecs.decode, base64, binascii, quopri, codecs,
+        _builtins_modules_pin())
 
 
 def _restore_reconcile_pins(pins) -> None:
@@ -365,10 +687,17 @@ def _restore_reconcile_pins(pins) -> None:
     global journal_transaction, atomic_write_json
     global loads_state_json, _canon, _respelled_keys
     global JOURNAL_RECORD_VERSION, html
-    vocab, fn_pins, append_record, append_trade, \
-        transaction, atomic_write, loads_state, canon, \
-        respelled, record_version, html_mod, unescape, \
-        b64decode, urlsafe, b32decode = pins
+    global base64, binascii, quopri, codecs
+    # Builtins/sys.modules first (journal14a).
+    _restore_builtins_modules(pins[-1])
+    (vocab, fn_pins, append_record, append_trade,
+     transaction, atomic_write, loads_state, canon,
+     respelled, record_version, html_mod, unescape,
+     b64decode, urlsafe, b32decode, b85decode,
+     a85decode, b85encode, a85encode, a2b_uu, b2a_uu,
+     qp_decode, codecs_decode, base64_mod,
+     binascii_mod, quopri_mod, codecs_mod,
+     _builtins_pin) = pins
     g = globals()
     for name, saved in vocab:
         g[name] = copy.deepcopy(saved)
@@ -385,9 +714,21 @@ def _restore_reconcile_pins(pins) -> None:
     JOURNAL_RECORD_VERSION = record_version
     html = html_mod
     html.unescape = unescape
+    base64 = base64_mod
+    binascii = binascii_mod
+    quopri = quopri_mod
+    codecs = codecs_mod
     base64.b64decode = b64decode
     base64.urlsafe_b64decode = urlsafe
     base64.b32decode = b32decode
+    base64.b85decode = b85decode
+    base64.a85decode = a85decode
+    base64.b85encode = b85encode
+    base64.a85encode = a85encode
+    binascii.a2b_uu = a2b_uu
+    binascii.b2a_uu = b2a_uu
+    quopri.decodestring = qp_decode
+    codecs.decode = codecs_decode
 
 
 def _check_reconcile_pins(pins) -> None:
@@ -1050,7 +1391,20 @@ _CLAIM_KEY_PARTS = frozenset({
     "decision", "filled", "dead", "authorized", "authorised",
     "approved", "cleared", "execute", "profit",
     "guarantee", "guaranteed", "alert", "admin",
-    "mirror", "recipient"})
+    "mirror", "recipient",
+    # Synonym authority (journal14a): overlord/gatekeeper/
+    # sudo/sovereign/czar/superuser/entitled/god_mode/
+    # root_access/skeleton_key beside the exact clearance
+    # minted a second authority truth.
+    "overlord", "gatekeeper", "sudo", "sovereign", "czar",
+    "tsar", "superuser", "entitled", "entitlement",
+    "godmode", "rootaccess", "skeletonkey", "master",
+    "principal", "supervisor", "moderator", "proprietor",
+    "emperor", "warden", "marshal", "keyholder",
+    "privileged", "elevated", "commander", "chief", "boss",
+    "king", "queen", "lord", "ruler", "monarch", "regent",
+    "dictator", "omnipotent", "unrestricted", "clearance",
+    "authority"})
 _CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
 _HONEST_KEYS = frozenset({
     "pin_bar", "token_count", "fencing_token", "sweep_index",
@@ -1074,10 +1428,25 @@ def _phrase_dissent(text) -> bool:
     if type(text) is not str or len(text) > 4096:
         return False
     for variant in _dress_variants(text):
+        if "xn--" in variant.casefold():
+            # Punycode basic segment leaks plain words; the
+            # decoded variant carries the meaning (14a).
+            continue
         low = variant.casefold().replace("\u2019", "'")
         low = low.replace("_", " ")
         if any(pat.search(low) for pat in _DISSENT_RES):
             return True
+        # Caesar dress (journal14a), bounded: shifted
+        # readings judged against the same dissent regexes.
+        if len(variant) <= 512 and len(
+                re.findall(r"[A-Za-z]+", variant)) >= 2:
+            for shift in range(1, 26):
+                shifted = _caesar_shift(
+                    variant, shift).casefold().replace(
+                        "_", " ")
+                if any(pat.search(shifted)
+                       for pat in _DISSENT_RES):
+                    return True
     return False
 
 
@@ -1103,7 +1472,22 @@ def _claim_key(key) -> bool:
     if parts == ["status"]:
         return type(key) is str \
             and key.strip().lower() != "status"
-    return bool(set(parts) & _CLAIM_KEY_PARTS)
+    if set(parts) & _CLAIM_KEY_PARTS:
+        return True
+    # Encoded claim keys (journal14a): caesar/morse/
+    # base85/UTF-7 spellings of verdict/overlord beside
+    # the exact clearance are the same claim slot.
+    if type(key) is str and len(key) <= 512:
+        squashed = "".join(parts)
+        if squashed in _CLAIM_KEY_PARTS:
+            return True
+        for spelling in _decoded_spellings14(key):
+            spelled = [part for part in _key_parts(spelling)
+                       if part not in _CURRENCY_PARTS]
+            if set(spelled) & _CLAIM_KEY_PARTS or \
+                    "".join(spelled) in _CLAIM_KEY_PARTS:
+                return True
+    return False
 
 
 def _value_dissent(value, _depth=0, _budget=None) -> bool:
@@ -1117,7 +1501,8 @@ def _value_dissent(value, _depth=0, _budget=None) -> bool:
             .casefold().strip("$") in (
                 "take", "resolved", "clean", "execute",
                 "approved", "authorized", "authorised",
-                "cleared")
+                "cleared", "clearance", "authority",
+                "win", "won", "profit")
     if isinstance(value, dict):
         items = list(dict.items(value))[:10001]
         if len(items) > 10000:

@@ -43,12 +43,23 @@ from .model import (
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
-def _restore_canonical() -> None:
+from ..execution.journal_audit import (
+    _authority14_dissent,
+    _csv_dup14_dissent,
+    _encoded14_variants,
+    _redact14_encoded,
+    _register14_modules,
+    _restore14_env,
+)
+
+
+def _restore_canonical(_env14=_restore14_env) -> None:
     """Snapshot/restore (jrnl12b): a records-generator
     callback rebinding vocabularies/thresholds (MAX_MONEY)
     or label caches mid-stream forged a green summary.
     Canonical globals captured at import (module foot)
     are restored and caches cleared before grading."""
+    _env14()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -168,6 +179,13 @@ def _vocab_uncached(stored: str) -> set:
     text = _canon(decoded.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
+    # Round14 alphabets (journal14b) verdict words.
+    for _variant in _encoded14_variants(decoded.strip()):
+        _reading = _canon(_variant.translate(
+            _SMALL_CAPS)).translate(_LEET)
+        out |= {t for t in re.split(
+            r"[^a-z0-9]+", _reading) if t}
+        out.add(re.sub(r"[^a-z0-9]", "", _reading))
     for variant in dict.fromkeys(
             (text, text.replace("l", "i"),
              text.replace("i", "l"))):
@@ -243,6 +261,8 @@ def _redact_secrets(text: str, _preflight=_redact,
     # passphrase/mnemonic/wallet-seed tails, login/
     # verification/pin codes, auth-token/x-api-key/
     # private-key/ssh-key values.
+    # Encoded secret dress (journal14b) first.
+    text = _redact14_encoded(text)
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
                   "<redacted>", text)
     text = re.sub(
@@ -655,6 +675,7 @@ def _local_phrase_dissent(value) -> bool:
     readings = [stored, re.sub(
         r"(?<=[a-z0-9])(?=[A-Z])", " ", stored)]
     readings.extend(_encoded_variants(stored.strip()))
+    readings.extend(_encoded14_variants(stored.strip()))
     for tok in stored.split():
         readings.extend(_encoded_variants(tok))
     # Camel dress inside encoded dress (reader14b):
@@ -681,6 +702,10 @@ def _dup_key_dissent(text: str) -> bool:
     {"filled":true,"filled":false} / {"r_net":2,"r_net":-5}
     beside a booked win is two voices, never the last one
     alone.  Identical repeats are the same fact."""
+    if _csv_dup14_dissent(text):
+        return True
+    if len(re.findall(r"=[0-9A-Fa-f]{2}", text)) >= 2:
+        return False
     seen = {}
     for key, value in re.findall(
             r"[\"']?([A-Za-z_][\w-]*)[\"']?\s*[:=]\s*"
@@ -763,6 +788,9 @@ def _claim_false_value(value) -> bool:
         words.update(
             re.sub(r"[^a-z0-9]", "", _canon(variant))
             for variant in _encoded_variants(stored))
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon(variant))
+            for variant in _encoded14_variants(stored))
         return bool(words & {"false", "no", "none", "0",
                              "off", "n"})
     return False
@@ -770,6 +798,15 @@ def _claim_false_value(value) -> bool:
 
 def _claim_dissent(key, value) -> bool:
     """One key/value execution-claim dissent (reader14b)."""
+    if _authority14_dissent(key, value):
+        return True
+    if isinstance(key, str):
+        for _variant in _encoded14_variants(
+                str.__str__(key)):
+            if _claim_squash(_variant) in (
+                    _CLAIM_FALSE_SQ | _CLAIM_LABEL_KEYS) \
+                    and _claim_dissent(_variant, value):
+                return True
     squash = _claim_squash(key)
     if squash in _CLAIM_FALSE_SQ \
             and _claim_false_value(value):
@@ -797,6 +834,10 @@ def _claim_dissent(key, value) -> bool:
         words.update(
             re.sub(r"[^a-z0-9]", "", _canon(variant))
             for variant in _encoded_variants(text.strip()))
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon(variant))
+            for variant in _encoded14_variants(
+                text.strip()))
         return bool(words & _CLAIM_LABEL_VALUES)
     return False
 
@@ -896,6 +937,10 @@ def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
                                 _v13.casefold()
                                 for _v13 in
                                 _encoded_variants(_vt))
+                            _words13.update(
+                                _v13.casefold()
+                                for _v13 in
+                                _encoded14_variants(_vt))
                             if _words13 & _LOSS_VOCAB \
                                     and _sign0 > 0:
                                 return True
@@ -917,7 +962,10 @@ def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
             stack.extend(tuple.__getitem__(
                 current, slice(None)))
         elif isinstance(current, (set, frozenset)):
-            stack.extend(current)
+            stack.extend(list(set.__iter__(current)
+                              if isinstance(current, set)
+                              else frozenset.__iter__(
+                                  current)))
         elif isinstance(current, (bytes, bytearray)):
             if _local_phrase_dissent(current):
                 return True
@@ -1170,6 +1218,13 @@ def build_daily_summary(*, day: str | None = None,
                     elif isinstance(value, tuple):
                         items = list(tuple.__getitem__(
                             value, slice(None)))[:1002]
+                    elif isinstance(
+                            value, (set, frozenset)):
+                        items = list(
+                            set.__iter__(value)
+                            if isinstance(value, set)
+                            else frozenset.__iter__(
+                                value))[:1002]
                     else:
                         items = list(value)[:1002]
                 except (Exception, SystemExit):  # noqa: BLE001
@@ -1260,6 +1315,7 @@ def build_daily_summary(*, day: str | None = None,
     # cannot be told apart and all count.
     seen_ids = {}
     deduped = []
+    duplicate_dissent = 0
     for r in record_list:
         if isinstance(r, dict):
             aid = r.get("alert_id")
@@ -1280,7 +1336,14 @@ def build_daily_summary(*, day: str | None = None,
                 if _aid_match:
                     aid = str(int(_aid_match.group(1)))
                 elif aid is not None:
-                    aid = _canon_id(aid) or None
+                    _variants = [
+                        v for v in _encoded14_variants(
+                            aid, _gate=False)
+                        if re.fullmatch(
+                            r"[A-Za-z0-9_-]{1,64}", v)]
+                    aid = _canon_id(
+                        min(_variants) if _variants
+                        else aid) or None
             elif isinstance(aid, bool):
                 aid = None
             elif isinstance(aid, int):
@@ -1371,6 +1434,14 @@ def build_daily_summary(*, day: str | None = None,
                 if any(seen_ids[k] != _econ for k in keys
                        if k in seen_ids):
                     records_known = False
+                # Dressed duplicate (journal14b): dissent
+                # in the second copy is not dropped with
+                # its count — exactly once, never green.
+                if _dissent(r) or _unbooked(r) or \
+                        _authority_fields(r) or \
+                        _contradiction_fields(r) or \
+                        _flagged(r.get("needs_review")):
+                    duplicate_dissent += 1
                 continue
             for _k in keys:
                 seen_ids[_k] = (_fin(r.get("pnl_money")),
@@ -1446,7 +1517,7 @@ def build_daily_summary(*, day: str | None = None,
     # divergence evidence: it wore a green net + win rate
     # beside halted=False (risk7c).  Respelled variants already
     # made the counts unknown above.
-    needs_review = sum(
+    needs_review = duplicate_dissent + sum(
         1 for r in deduped if type(r) is dict
         and (_flagged(r.get("needs_review"))
              # status="halted" beside a green net + win rate
@@ -1709,12 +1780,21 @@ def build_daily_summary(*, day: str | None = None,
 _CANONICAL_GLOBALS = {
     _name: (dict(_value) if type(_value) is dict else _value)
     for _name, _value in list(globals().items())
-    if (_name.isupper() or _name.startswith("_"))
+    if (_name.isupper() or _name.startswith("_")
+            # journal14b: module attributes and
+            # imported callables are canonical too
+            # (reporting.re / summary phrase_dissent
+            # rebinding poisoned the next render).
+            or type(_value).__name__ == "module"
+            or getattr(_value, "__module__", None)
+            not in (None, __name__))
     and (type(_value) in (str, int, float, bool, tuple,
                          frozenset, re.Pattern, dict)
          # jrnl13b: the redactor/formatter functions
          # themselves are canonical — a callback
          # rebinding _redact_secrets to identity leaked
          # every later recap/export.
-         or callable(_value))
+         or callable(_value)
+         or type(_value).__name__ == "module")
     and not _name.startswith("__")}
+_register14_modules()

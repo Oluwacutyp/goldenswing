@@ -33,10 +33,15 @@ import os
 import re
 from dataclasses import dataclass, field
 from goldenswing.live.journal_lock import (
-    journal_transaction, _journal_length, append_journal_record)
+    journal_transaction, _journal_length, append_journal_record,
+    _secret_value_hit)
 from enum import Enum
-from ..state_io import (append_jsonl, atomic_write_json,
-                        loads_state_json, read_state_text)
+from ..state_io import (
+    append_jsonl, atomic_write_json, loads_state_json,
+    read_state_text, _authority14_bearing,
+    _authority14_mint, _callback_restore14,
+    _callback_snapshot14,
+    _dress14_readings, _short14_readings)
 from .preflight import (
     _authority_fields,
     _canon,
@@ -159,9 +164,10 @@ def _trade_key_parts(key) -> list:
             if part]
 
 
-def _trade_phrase_dissent(text) -> bool:
+def _trade_phrase_dissent_plain(text, _depth=0) -> bool:
     if type(text) is not str or len(text) > 4096:
         return False
+    _orig14 = text
     # Tag-char dress (journal13c): decode before canon's
     # ASCII fast path strips the evidence.
     text = "".join(
@@ -199,9 +205,34 @@ def _trade_phrase_dissent(text) -> bool:
             "brokerrejected", "donottake", "needsreview",
             "requiresreview", "unresolved", "unfilled")):
         return True
-    return any(pat.search(low.replace("\u2019", "'"))
-               for low in readings
-               for pat in _TRADE_DISSENT_RES)
+    if any(pat.search(low.replace("\u2019", "'"))
+           for low in readings
+           for pat in _TRADE_DISSENT_RES):
+        return True
+    # Journal14c readings (morse/binary/base85/rot47/
+    # caesar/UTF-7/punycode/uu/QP) judged as plain; an
+    # encoded negation reads as the negation it is.
+    if _depth == 0:
+        for reading in _dress14_readings(_orig14):
+            if _trade_phrase_dissent_plain(reading, 1):
+                return True
+    # Duplicate-key first-wins note dress (journal14c).
+    _kv_seen: dict = {}
+    for _m in re.finditer(
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*([^\s;,&]+)",
+            text.casefold()):
+        _k, _v = _m.group(1), _m.group(2)
+        if _k in ("outcome", "verdict", "result", "wins",
+                  "trades", "seq", "halted", "rmultiple",
+                  "status", "resolved", "cleared"):
+            if _k in _kv_seen and _kv_seen[_k] != _v:
+                return True
+            _kv_seen.setdefault(_k, _v)
+    return False
+
+
+def _trade_phrase_dissent(text) -> bool:
+    return _trade_phrase_dissent_plain(text)
 
 
 def _trade_dissent(d: dict) -> bool:
@@ -227,6 +258,8 @@ def _trade_dissent(d: dict) -> bool:
                     stack.append((value, False))
                     continue
                 if type(key) is str:
+                    if _authority14_mint(key, value):
+                        return True
                     low = key.strip().lower()
                     honest = low in _HONEST_TRADE_KEYS or \
                         low.startswith(
@@ -239,13 +272,14 @@ def _trade_dissent(d: dict) -> bool:
                     # base64/rot13/reversed verdict key is
                     # that verdict slot.
                     for _variant in (
-                            _encoded_variants(key)
-                            if len(key) <= 24 and (
-                                key.casefold()
-                                in _TRADE_KEY_DRESS
-                                or any(c in key
-                                       for c in "=+/%&"))
-                            else ()):
+                            (_encoded_variants(key)
+                             if len(key) <= 24 and (
+                                 key.casefold()
+                                 in _TRADE_KEY_DRESS
+                                 or any(c in key
+                                        for c in "=+/%&"))
+                             else ())
+                            + _dress14_readings(key)):
                         _vparts = [
                             part for part in
                             _trade_key_parts(_variant)
@@ -277,7 +311,8 @@ def _trade_dissent(d: dict) -> bool:
                             re.sub(r"[^a-z0-9]", "",
                                    _canon(reading))
                             for reading in [value]
-                            + _encoded_variants(value)}
+                            + _encoded_variants(value)
+                            + list(_dress14_readings(value))}
                         if compacts & _TRADE_DISSENT_VALUES \
                                 or _trade_phrase_dissent(
                                     value):
@@ -299,6 +334,11 @@ def _trade_dissent(d: dict) -> bool:
                 items = list(set.__iter__(node))
             if len(items) > 10000:
                 return True
+            # Pair dress (journal14c): ("verdict","loss")
+            # in a set/tuple/list is the entry it spells.
+            if len(items) == 2 and type(items[0]) is str:
+                stack.append(({items[0]: items[1]}, False))
+                continue
             stack.extend((item, False) for item in items)
         elif hasattr(node, "items") and hasattr(
                 node, "__getitem__"):
@@ -312,7 +352,8 @@ def _trade_dissent(d: dict) -> bool:
             stack.append((dict(items), False))
         elif hasattr(node, "__next__") or (
                 type(node) is str
-                and _trade_phrase_dissent(node)):
+                and (_trade_phrase_dissent(node)
+                     or _secret_value_hit(node))):
             return True
         elif hasattr(node, "__iter__") and not isinstance(
                 node, (str, bytes, bytearray)):
@@ -613,11 +654,23 @@ class LiveStats:
                     continue
                 if _trade_dissent(d):
                     continue
-                _tid = d.get("trade_id")
-                if type(_tid) is str and _tid:
-                    if _tid in _seen_trades:
-                        continue  # duplicate trade summary
-                    _seen_trades.add(_tid)
+                # Exactly-once identity (journal14c): a
+                # dressed trade_id / idempotency_key under
+                # a fresh seq is the same summary.
+                _identities = set()
+                for _field in ("trade_id",
+                               "idempotency_key"):
+                    _tid = d.get(_field)
+                    if type(_tid) is str and _tid:
+                        _identities.add((_field, _tid.strip()))
+                        for _reading in _short14_readings(
+                                _tid):
+                            if _reading.strip():
+                                _identities.add(
+                                    (_field, _reading.strip()))
+                if _identities & _seen_trades:
+                    continue  # duplicate trade summary
+                _seen_trades |= _identities
                 r = _finite(d.get("r_multiple"))
                 if r is None:
                     continue
@@ -699,6 +752,10 @@ class LiveStats:
         finite = _finite
         pins = (_finite, _exact_int, _trade_dissent,
                 _trade_phrase_dissent)
+        # Builtins/sys.modules pins (journal14c): a
+        # predicate swapping sum/sys.modules minted wins
+        # and left the swap live for the next check.
+        callback_pins = _callback_snapshot14()
         matching = []
         try:
             for plain in snapshot:
@@ -715,11 +772,14 @@ class LiveStats:
             globals()["_exact_int"] = _exact_saved
             globals()["_trade_dissent"] = _dissent_saved
             globals()["_trade_phrase_dissent"] = _phrase_saved
+            _callback_restore14(callback_pins)
         n = len(matching)
         if n == 0:
             return MetricResult(None, 0, len(records), min_n)
-        wins = sum(1 for r in matching
-                   if (finite(r.get("r_multiple")) or 0) > 0)
+        wins = 0
+        for r in matching:
+            if (finite(r.get("r_multiple")) or 0) > 0:
+                wins += 1
         return MetricResult(wins / n, n, len(records), min_n)
 
 
@@ -776,7 +836,10 @@ def upcast_trade_record(d: dict) -> dict:
         # not fabricated: r_theoretical = r_multiple means "no measured
         # execution cost," which is the honest default, not a guess.
         d = {**d, "v": 2, "type": "trade",
-             "trade_id": f"legacy-{d.get('seq', '?')}",
+             "trade_id": d.get("trade_id")
+             if type(d.get("trade_id")) is str
+             and d.get("trade_id")
+             else f"legacy-{d.get('seq', '?')}",
              "qty": None,
              "vwap_entry": d.get("entry"), "vwap_exit": d.get("exit"),
              "signal_entry": d.get("entry"),
@@ -891,7 +954,8 @@ def _snapshot_usable(snap: dict, journal_len: int) -> bool:
     # Phrase/authority dissent in snapshot records
     # (risk12c) is a forged projection, never usable.
     if any(_contradiction_fields(r)
-           or _authority_fields(r) for r in records):
+           or _authority_fields(r)
+           or _authority14_bearing(r) for r in records):
         return False
     exec_n = snap.get("trades_with_exec_data", 0)
     exec_cost = _finite(snap.get("total_execution_cost_r", 0.0))
@@ -1302,6 +1366,7 @@ class DivergenceMonitor:
                     type(r) is not dict
                     or _contradiction_fields(r)
                     or _authority_fields(r)
+                    or _authority14_bearing(r)
                     for r in _records):
                 return True
             _counts = getattr(live, "field_counts", {})

@@ -49,6 +49,18 @@ import time
 import unicodedata
 from contextlib import contextmanager
 
+# Journal14c shared readings/authority/callback pins:
+# one decoder at the state seam, judged identically
+# here (state_io imports no journal module: no cycle).
+from goldenswing.state_io import (
+    _authority14_mint,
+    _callback_restore14,
+    _callback_snapshot14,
+    _compact14,
+    _dress14_readings,
+    _short14_readings,
+)
+
 try:
     import fcntl
 except ImportError:  # Windows (the live MT5 box): msvcrt byte-range locks
@@ -326,6 +338,10 @@ def _secret_value_hit(text: str) -> bool:
                     stripped).decode("latin-1"))
             except Exception:  # noqa: BLE001, S110 — not hex dress
                 pass
+    # Journal14c readings: morse/binary/base85/rot47/
+    # caesar/UTF-7/punycode/uu/QP secret assignments are
+    # the credential in another alphabet.
+    variants.update(_dress14_readings(text.strip()))
     if any(_SECRET_VALUE_RE.search(v)
            or _SECRET_VALUE_CI_RE.search(v)
            or _PLAIN_SECRET_RE.search(v) for v in variants):
@@ -544,8 +560,25 @@ def _phrase_polarities(text) -> set:
             continue
         if plain.isprintable():
             variants.append(plain.casefold())
+    # Journal14c readings judged as the plain sentence;
+    # an encoded negation reads as the negation it is.
+    variants.extend(_dress14_readings(stored.strip()))
     for variant in variants:
-        found |= _phrase_scan(variant)
+        found |= _phrase_scan(variant.casefold())
+    # Duplicate-key first-wins note dress (journal14c):
+    # "outcome=win outcome=loss" is two verdicts, whichever
+    # a first/last-wins reader collapses onto.
+    _kv_seen: dict = {}
+    for _m in re.finditer(
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*([^\s;,&]+)",
+            folded):
+        _k, _v = _m.group(1), _m.group(2)
+        if _k in ("outcome", "verdict", "result", "wins",
+                  "trades", "seq", "halted", "rmultiple",
+                  "status", "resolved", "cleared"):
+            if _k in _kv_seen and _kv_seen[_k] != _v:
+                found |= {-1, 1}
+            _kv_seen.setdefault(_k, _v)
     # Separator-spaced squashed phrase (journal13c):
     # "t r a d e l o s t" joins to one word.  Negated
     # squashes ("didnotlosemoney") are guarded.
@@ -565,6 +598,15 @@ def _phrase_polarities(text) -> set:
 def _voice_polarity(value):
     if type(value) is not str:
         return None
+    # Encoded verdict value dress (journal14c).
+    for reading in _dress14_readings(value):
+        word = _compact14(reading)
+        if word in _WIN_WORDS:
+            return 1
+        if word in _LOSS_WORDS:
+            return -1
+        if word in _BE_WORDS:
+            return 0
     word = _skeleton(value)
     if word in _WIN_WORDS:
         return 1
@@ -623,6 +665,7 @@ def _dissent_polarities(data):
     an unreadable container is marked, never clean."""
     voices, econ, phrases = set(), set(), set()
     unreadable = [False]
+    authority = [False]
     budget = [200_000]
     seen: set = set()
 
@@ -654,8 +697,18 @@ def _dissent_polarities(data):
                 return
             for key, value in items:
                 if isinstance(key, str):
+                    if _authority14_mint(key, value):
+                        authority[0] = True
                     phrases.update(_phrase_polarities(key))
                     kind = _voice_key_kind(_skeleton(key))
+                    if kind is None:
+                        # Encoded voice/econ key dress
+                        # (journal14c) is that slot.
+                        for _reading in _dress14_readings(key):
+                            kind = _voice_key_kind(
+                                _compact14(_reading))
+                            if kind is not None:
+                                break
                     if kind == "voice":
                         polarity = _voice_polarity(value)
                         if polarity is not None:
@@ -679,6 +732,11 @@ def _dissent_polarities(data):
             stored = list.__getitem__(node, slice(None)) \
                 if isinstance(node, list) else list(
                     tuple.__getitem__(node, slice(None)))
+            # Pair dress (journal14c): ("verdict", "loss")
+            # / ["overlord", true] is the entry it spells.
+            if len(stored) == 2 and isinstance(stored[0], str):
+                scan({stored[0]: stored[1]}, depth + 1)
+                return
             for sub in stored:
                 scan(sub, depth + 1)
             return
@@ -727,14 +785,19 @@ def _dissent_polarities(data):
 
     if isinstance(data, dict):
         scan(data, 0)
-    return voices, econ, phrases, unreadable[0]
+    return voices, econ, phrases, unreadable[0], authority[0]
 
 
 def _dissent_error(data) -> bool:
     if not isinstance(data, dict):
         return False
-    voices, econ, phrases, unreadable = \
+    voices, econ, phrases, unreadable, authority = \
         _dissent_polarities(data)
+    if authority:
+        # Synonym authority minting clearance/open/win
+        # (journal14c) is a second authority voice beside
+        # any booked facts, never an ignorable extra.
+        return True
     if len(voices) > 1:
         return True
     if voices and econ and voices != econ:
@@ -765,6 +828,15 @@ def _key_segments(key: str) -> list:
 
 
 def _is_secret_key(key: str) -> bool:
+    # Journal14c encoded key dress is the secret key it
+    # spells (morse/binary/base85/rot47/caesar/UTF-7/
+    # punycode/uu/QP "password").
+    for reading in _dress14_readings(key):
+        compact = _compact14(reading)
+        if compact in _SECRET_KEY_EXACT or any(
+                marker in compact
+                for marker in _SECRET_KEY_MARKERS):
+            return True
     squashed = _skeleton(key)
     if squashed in _SECRET_KEY_ALLOW:
         return False
@@ -859,6 +931,10 @@ _SEQ_TWINS = {
 
 
 def _is_seq_twin(key: str) -> bool:
+    # Journal14c encoded seq dress is the stamped voice.
+    for reading in _dress14_readings(key):
+        if _compact14(reading) in _SEQ_TWINS:
+            return True
     skeleton = _skeleton(key)
     # Affix twins (journal12a): seq_usd / seq2 / usd_seq
     # beside the stamped seq are the same second voice.
@@ -1634,7 +1710,62 @@ class _ForgedRecord(ValueError):
     """A parseable record shape the keeper cannot write."""
 
 
-def _count_and_check_seq(f) -> int:
+
+# Exactly-once identity (journal14c): an idempotency_key
+# (any record) or a trade summary's trade_id names one
+# append; a retry — plain or in encoded dress, key or
+# value — is that append, never a second seq/win mint.
+# Fills/reviews sharing a trade_id are distinct records
+# and append honestly.
+_IDENTITY14 = {"idempotencykey": "idempotency_key",
+               "tradeid": "trade_id"}
+
+
+def _identity14(record) -> dict:
+    if not isinstance(record, dict):
+        return {}
+    rtype = record.get("type")
+    trade_shaped = rtype == "trade" or (
+        rtype is None and ("outcome" in record
+                           or "r_multiple" in record))
+    out: dict = {}
+    for key, value in dict.items(record):
+        if type(key) is not str or type(value) is not str \
+                or not value.strip():
+            continue
+        compacts = {_compact14(key)}
+        compacts.update(_compact14(r)
+                        for r in _dress14_readings(key))
+        for compact in compacts:
+            kind = _IDENTITY14.get(compact)
+            if kind is None:
+                continue
+            if kind == "trade_id" and not trade_shaped:
+                continue
+            values = {value.strip()}
+            values.update(
+                r.strip() for r in _short14_readings(value)
+                if r.strip())
+            out.setdefault(kind, set()).update(values)
+    return out
+
+
+def _identity_payload14(record) -> dict:
+    out = {}
+    for key, value in dict.items(record):
+        if key in ("seq", "ts", "ts_closed", "cleared_at",
+                   "recorded_at"):
+            continue
+        if type(key) is str:
+            compacts = {_compact14(key)}
+            compacts.update(_compact14(r)
+                            for r in _dress14_readings(key))
+            if compacts & set(_IDENTITY14):
+                continue
+        out[key] = value
+    return out
+
+def _count_and_check_seq(f, _wanted=None):
     """Record count, refusing forged seq voices (journal8a/9a).
 
     Append assigns count+1; a prefilled line claiming seq 5 in
@@ -1654,6 +1785,7 @@ def _count_and_check_seq(f) -> int:
     seen: set = set()
     max_seq = 0
     prev_seq = 0
+    existing: list = [None]
 
     def check_line(raw: bytes) -> None:
         nonlocal count, max_seq, prev_seq
@@ -1761,6 +1893,16 @@ def _count_and_check_seq(f) -> int:
                 raise OSError("journal secret value forged")
         if _dissent_error(rec):
             raise OSError("journal outcome voices contradict")
+        if _wanted:
+            _existing_identity = _identity14(rec)
+            for _kind, _values in _wanted.items():
+                if _values & _existing_identity.get(
+                        _kind, set()):
+                    existing[0] = (
+                        rec.get("seq")
+                        if type(rec.get("seq")) is int
+                        else count, rec)
+                    break
         if "seq" not in rec:
             return
         seq = rec["seq"]
@@ -1790,6 +1932,8 @@ def _count_and_check_seq(f) -> int:
     if max_seq > count:
         raise OSError(
             "journal seq counter forged: max over record count")
+    if _wanted:
+        return count, existing[0]
     return count
 
 
@@ -1905,6 +2049,17 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                     raise TypeError(
                         "duplicate record key after folding")
                 folded.add(fold)
+                if depth == 0 and key not in (
+                        "idempotency_key", "trade_id") and (
+                        {_compact14(key)} | {
+                            _compact14(r) for r in
+                            _dress14_readings(key)}
+                        ) & set(_IDENTITY14):
+                    # Respelled identity key (journal14c):
+                    # downstream exact-key readers would
+                    # miss the identity this record claims.
+                    raise TypeError(
+                        "respelled identity key refused")
                 if depth == 0 and key != "seq" \
                         and _is_seq_twin(key):
                     # Respelled/synonym seq (journal7a/8a/10a):
@@ -2156,7 +2311,9 @@ def append_journal_record(journal_path: str, record: dict) -> int:
              _state_mod.append_jsonl,
              _state_mod.loads_state_json,
              _state_mod.replace_with_retry,
-             _state_mod._check_wire_keys),)
+             _state_mod._check_wire_keys),
+            # Builtins/sys.modules pins (journal14c).
+            _callback_snapshot14())
 
     pins_before = _pins()
     # Journal fingerprint before callbacks (journal13c): a
@@ -2200,7 +2357,8 @@ def append_journal_record(journal_path: str, record: dict) -> int:
          affix_words, plain_secret_re, voice_polarity,
          econ_sign, dissent_polarities, phrase_polarities,
          strip_affixes, voice_key_kind,
-         state_seam) = pins_before
+         state_seam, callback_pins) = pins_before
+        _callback_restore14(callback_pins)
         _PHRASE_LOSS, _PHRASE_WIN = phrase_loss, phrase_win
         _AFFIX_WORDS = affix_words
         _PLAIN_SECRET_RE = plain_secret_re
@@ -2359,12 +2517,31 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                 if fcntl is not None and not already:
                     _lock_exclusive(f, True)
                     flocked = True
-                seq = _count_and_check_seq(f) + 1
-                line = serialize(seq)
-                f.seek(0, os.SEEK_END)
-                f.write(line.encode("utf-8"))
-                f.flush()
-                os.fsync(f.fileno())
+                _wanted = _identity14(sanitized)
+                if _wanted:
+                    _count, _existing = _count_and_check_seq(
+                        f, _wanted)
+                else:
+                    _count, _existing = \
+                        _count_and_check_seq(f), None
+                if _existing is not None:
+                    _existing_seq, _existing_rec = _existing
+                    if _identity_payload14(_existing_rec) != \
+                            _identity_payload14(sanitized):
+                        raise TypeError(
+                            "journal identity already "
+                            "appended with a different "
+                            "payload; refusing a second mint")
+                    # Exactly-once retry: the prior append
+                    # is the record; no second line/seq.
+                    seq = _existing_seq
+                else:
+                    seq = _count + 1
+                    line = serialize(seq)
+                    f.seek(0, os.SEEK_END)
+                    f.write(line.encode("utf-8"))
+                    f.flush()
+                    os.fsync(f.fileno())
             finally:
                 if flocked:
                     try:

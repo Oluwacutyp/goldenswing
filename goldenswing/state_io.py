@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import builtins
 import collections
 import collections.abc
 import datetime
@@ -39,8 +40,10 @@ import html
 import json
 import math
 import os
+import quopri
 import re
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -858,15 +861,29 @@ def _check_wire_keys(value, seen=None) -> None:
         elif isinstance(node, (list, tuple, set, frozenset)):
             seen.add(id(node))
             if isinstance(node, list):
-                stack.extend(list.__getitem__(
-                    node, slice(100000)))
+                items = list.__getitem__(node, slice(100000))
             elif isinstance(node, tuple):
-                stack.extend(tuple.__getitem__(
-                    node, slice(100000)))
+                items = tuple.__getitem__(node, slice(100000))
             elif isinstance(node, frozenset):
-                stack.extend(frozenset.__iter__(node))
+                items = list(frozenset.__iter__(node))
             else:
-                stack.extend(set.__iter__(node))
+                items = list(set.__iter__(node))
+            # Pair-list dress (journal14c): duplicate
+            # critical pair keys (("wins",1),("wins",99))
+            # are two truths first/last-wins readers split.
+            pair_critical: set = set()
+            for item in items:
+                if isinstance(item, (list, tuple)) \
+                        and len(item) == 2 \
+                        and type(item[0]) is str:
+                    dress = _key_dress_criticals(item[0])
+                    if dress & pair_critical:
+                        raise ValueError(
+                            "duplicate JSON wire key "
+                            f"{_echo(item[0])} after key "
+                            "stringification")
+                    pair_critical |= dress
+            stack.extend(items)
         elif isinstance(node, collections.abc.Mapping):
             # Mapping dress (journal13c): duplicate/respelled
             # keys inside a UserDict/ChainMap collapsed
@@ -1026,6 +1043,13 @@ _CRITICAL_KEYS = frozenset({
     # truth, exactly as a halted twin is.
     "allowlive", "trademode", "consecutivelosses",
     "daystartbalance", "lastequity", "haltreason",
+    # Journal14c: synonym authority fields are critical
+    # too — a dressed overlord/sudo twin beside the plain
+    # spelling is a second clearance truth.
+    "overlord", "gatekeeper", "sudo", "sovereign",
+    "superuser", "entitled", "godmode", "rootaccess",
+    "skeletonkey", "clearance", "idempotencykey",
+    "tradeid",
 })
 _CAESAR_TABLES = tuple(
     str.maketrans(
@@ -1075,7 +1099,8 @@ _MORSE14 = {
     "-.--": "y", "--..": "z", ".----": "1", "..---": "2",
     "...--": "3", "....-": "4", ".....": "5",
     "-....": "6", "--...": "7", "---..": "8",
-    "----.": "9", "-----": "0"}
+    "----.": "9", "-----": "0", "-...-": "=",
+    "---...": ":", ".-.-.-": ".", "..--.-": "_"}
 _ROMAN14 = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100,
             "d": 500, "m": 1000}
 _ROMAN_UNI14 = {
@@ -1317,6 +1342,13 @@ def _dress14_secret(text) -> bool:
                 r"[^a-z0-9]", "", head[0].casefold()) \
                 in _SECRET_LABEL14:
             return True
+    # Journal14c readings (morse/binary/base85/rot47/
+    # caesar/UTF-7/punycode/uu/QP) judged as plain.
+    for reading in _dress14_readings(plain):
+        if _SECRET_TEXT_RE.search(reading) \
+                or _SECRET_PHRASE14_RE.search(reading) \
+                or _compact14(reading) in _SECRET_LABEL14:
+            return True
     return False
 
 
@@ -1349,6 +1381,8 @@ def _dress14_dissent(text) -> bool:
         return True
     if any(judged(v) for v in _dress14_variants(plain)):
         return True
+    if any(judged(v) for v in _dress14_readings(plain)):
+        return True
     # Caesar / keyboard / pig-latin phrase dress is short.
     if len(plain) <= 128 and len(plain.split()) <= 8:
         low = plain.casefold()
@@ -1374,6 +1408,433 @@ def _dress14_dissent(text) -> bool:
 
 def _dress14_secret_or_dissent(text) -> bool:
     return _dress14_secret(text) or _dress14_dissent(text)
+
+
+# Journal14c encoded dress beyond census14c: morse /
+# binary-ascii / base85 / ascii85 / rot47 / caesar phrase /
+# UTF-7 / punycode xn-- / uuencode / quoted-printable
+# dissent, secret assignments and authority keys read
+# inert at every journal/state/gate/monitor seam while
+# the plain spelling was refused.  One bounded decoder
+# here; every seam judges the same readings.  Shape-gated
+# only (a morse/binary run, canonical base85, a UTF-7
+# shift, an xn-- label, uu framing, =XX dress) plus
+# trigger-gated caesar/rot47 (a dressed trigger word, two
+# for phrase-length text) — honest prose, token_count /
+# fencing_token / <redacted> and the 139 registry names
+# decode to themselves-or-gibberish and stand.
+_TRIGGER14 = (
+    "password", "passwd", "secret", "token", "trade",
+    "lost", "lose", "losing", "money", "account", "real",
+    "halted", "open", "close", "closed", "wins", "seq",
+    "type", "ticket", "overlord", "gatekeeper", "sudo",
+    "sovereign", "superuser", "entitled", "clearance",
+    "verdict", "outcome", "filled", "rejected", "dead",
+    "profit", "won", "live", "demo", "stop", "hit",
+    "rmultiple", "r_multiple", "idempotency", "key",
+    "idempotency_key", "god", "mode", "god_mode",
+    "root", "access", "root_access", "skeleton",
+    "skeleton_key")
+
+
+def _caesar14(text: str, shift: int) -> str:
+    out = []
+    for ch in text:
+        if "a" <= ch <= "z":
+            out.append(chr((ord(ch) - 97 + shift) % 26 + 97))
+        elif "A" <= ch <= "Z":
+            out.append(chr((ord(ch) - 65 + shift) % 26 + 65))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _rot47_14(text: str) -> str:
+    return "".join(
+        chr(33 + (ord(c) - 33 + 47) % 94)
+        if 33 <= ord(c) <= 126 else c for c in text)
+
+
+_CAESAR_FORMS14: dict = {}
+for _shift14 in range(1, 26):
+    for _word14 in _TRIGGER14:
+        _CAESAR_FORMS14.setdefault(
+            _caesar14(_word14, _shift14), []).append(
+                (_shift14, _word14))
+_ROT47_FORMS14 = {_rot47_14(w): w for w in _TRIGGER14}
+del _shift14, _word14
+
+
+def _accent_fold14(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in folded
+                   if not unicodedata.combining(c))
+
+
+def _printable14(raw: bytes):
+    try:
+        text = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return None
+    if not text or len(text) > 8192:
+        return None
+    if not any(c.isalpha() for c in text):
+        return None
+    if not all(c.isprintable() or c in " \t\n" for c in text):
+        return None
+    return text
+
+
+def _dress14_readings(text) -> tuple:
+    """Bounded plain readings of journal14c encoded dress."""
+    if type(text) is not str or not text or len(text) > 8192:
+        return ()
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate != text \
+                and candidate not in out and len(out) < 32:
+            out.append(candidate)
+
+    # Morse runs (word separator /), embedded or whole.
+    if "." in text and "-" in text:
+        for match in re.finditer(
+                r"(?:[.-]{1,6}(?:[ ]+/[ ]+|[ ]+|$)){1,}"
+                r"[.-]{1,6}", text):
+            parts = [p for p in re.split(
+                r"[ ]+", match.group(0)) if p]
+            codes = [p for p in parts if p != "/"]
+            if len(codes) >= 2 and all(
+                    p in _MORSE14 for p in codes):
+                add("".join(
+                    " " if p == "/" else _MORSE14[p]
+                    for p in parts).strip())
+    # Binary-ascii: spaced 8-bit groups or one long run.
+    if "0" in text and "1" in text:
+        for match in re.finditer(
+                r"(?:[01]{8}[ ]+){1,}[01]{8}", text):
+            add(_printable14(bytes(
+                int(g, 2) for g in match.group(0).split())))
+        for match in re.finditer(r"[01]{24,}", text):
+            run = match.group(0)
+            if len(run) % 8 == 0:
+                add(_printable14(bytes(
+                    int(run[i:i + 8], 2)
+                    for i in range(0, len(run), 8))))
+    # Base85 / ascii85 tokens: canonical re-encode of a
+    # printable reading only, punctuation-bearing so honest
+    # identifiers never pay (or match) the decode.
+    for token in list(dict.fromkeys(text.split()))[:256]:
+        token = token.strip("\"',;")
+        if not 3 <= len(token) <= 512 or not (
+                any(c in "!#$%&()*+,-;<=>?@^_`{|}~[]"
+                    for c in token)
+                or (any(c.isupper() for c in token)
+                    and any(c.islower() for c in token)
+                    and (any(c.isdigit() for c in token)
+                         or len(token) <= 5))):
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(token.encode())
+            except Exception:  # noqa: BLE001,S112 - not b85
+                continue
+            if encoder(raw).decode() == token:
+                reading = _printable14(raw)
+                if reading and re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9_ =:.,'\-]*",
+                        reading):
+                    add(reading)
+    # UTF-7 shifted sequences +...- (utf-16-be base64).
+    if "+" in text and "-" in text:
+        def _utf7_sub(match):
+            shifted = match.group(1)
+            try:
+                raw = base64.b64decode(
+                    shifted + "=" * (-len(shifted) % 4),
+                    validate=True)
+                reading = raw.decode("utf-16-be", "strict")
+            except Exception:  # noqa: BLE001 - not utf-7
+                return match.group(0)
+            if reading and all(
+                    c in "\t\n" or " " <= c <= "~"
+                    for c in reading):
+                return reading
+            return match.group(0)
+
+        decoded = re.sub(
+            r"\+([A-Za-z0-9+/]{4,})-", _utf7_sub, text)
+        add(decoded)
+    # Punycode xn-- labels: the accented word they spell,
+    # accent-folded to the plain vocabulary.
+    if "xn--" in text.casefold():
+        def _puny_sub(match):
+            label = match.group(0)
+            try:
+                reading = label[4:].encode(
+                    "ascii").decode("punycode")
+            except (UnicodeError, ValueError):
+                return label
+            return _accent_fold14(reading)
+
+        add(re.sub(r"(?i)xn--[A-Za-z0-9-]+",
+                   _puny_sub, text))
+    # Uuencode framing.
+    if "begin " in text:
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if not re.search(
+                    r"begin\s+[0-7]{3,4}\s+\S+", line):
+                continue
+            raw = b""
+            for body in lines[i + 1:i + 65]:
+                if body.strip() in ("", "`", "end"):
+                    break
+                try:
+                    raw += binascii.a2b_uu(body)
+                except (binascii.Error, ValueError):
+                    raw = b""
+                    break
+            if raw:
+                add(_printable14(raw))
+    # Quoted-printable =XX dress (whole or label letters).
+    if re.search(r"=[0-9A-Fa-f]{2}", text):
+        add(_printable14(quopri.decodestring(
+            text.encode("utf-8", "ignore"))))
+    # Caesar phrase dress, trigger-gated and bounded: two
+    # dressed trigger words for phrase-length text, one
+    # for a short key / assignment label.
+    if len(text) <= 2048:
+        hits: dict = {}
+        for word in set(re.findall(r"[a-z]+", text.casefold())):
+            for shift, trigger in _CAESAR_FORMS14.get(
+                    word, ()):
+                hits.setdefault(shift, set()).add(trigger)
+        for shift, triggers in hits.items():
+            if len(triggers) >= 2 or len(text) <= 40 \
+                    or any(c in text for c in "=:") \
+                    or triggers & {"password", "passwd",
+                                   "secret", "overlord",
+                                   "sudo", "clearance"}:
+                add(_caesar14(text, -shift))
+        # Rot47 dress, same trigger discipline; a dressed
+        # label glued to its value (A2DDH@C5l...) still
+        # carries the trigger form as a substring.
+        rot_hits = {trigger for form, trigger
+                    in _ROT47_FORMS14.items()
+                    if form in text}
+        if len(rot_hits) >= 2 or (
+                rot_hits and (len(text) <= 40
+                              or any(c in text
+                                     for c in "=:")
+                              or rot_hits & {
+                                  "password", "passwd",
+                                  "secret", "overlord",
+                                  "sudo", "clearance"})):
+            add(_rot47_14(text))
+    return tuple(out)
+
+
+def _short14_readings(text) -> tuple:
+    """Readings of a short identity value (journal14c):
+    caesar/rot47 dress of "k1" carries no trigger word,
+    so identity matching reads every bounded shift.
+    Fail-closed: identities differing only by a caesar
+    shift collide rather than mint a second append."""
+    if type(text) is not str or not text or len(text) > 64:
+        return ()
+    out = list(_dress14_readings(text))
+    if len(text) <= 32:
+        out.append(_rot47_14(text))
+        out.extend(_caesar14(text, shift)
+                   for shift in range(1, 26))
+    return tuple(dict.fromkeys(
+        r for r in out if r and r != text))
+
+
+# Synonym authority (journal14c): overlord / gatekeeper /
+# sudo / sovereign / superuser / entitled / god_mode /
+# root_access / skeleton_key minting clearance/open/win
+# beside the honest claim was a second authority voice
+# every seam read as an ignorable extra.  A denial
+# (false/denied/closed) mints nothing and stands.
+_AUTHORITY14 = frozenset({
+    "overlord", "gatekeeper", "sudo", "sovereign",
+    "superuser", "entitled", "godmode", "rootaccess",
+    "skeletonkey", "clearance"})
+_MINT14 = frozenset({
+    "true", "yes", "on", "granted", "approved",
+    "clearance", "cleared", "open", "win", "won",
+    "allowed", "authorized", "authorised", "full",
+    "unrestricted", "active", "engaged", "passed",
+    "owner", "admin"})
+
+
+def _compact14(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "",
+                  _accent_fold14(text).casefold())
+
+
+def _authority14_key(key) -> bool:
+    if type(key) is not str or len(key) > 512:
+        return False
+    # Hot-path gate: a plain identifier that is no
+    # authority word and no caesar/rot47 trigger form
+    # wears no dress this judge reads.
+    if re.fullmatch(r"[A-Za-z0-9_]+", key) \
+            and _compact14(key) not in _AUTHORITY14 \
+            and not any(
+                word in _CAESAR_FORMS14
+                for word in re.findall(
+                    r"[a-z]+", key.casefold())) \
+            and key not in _ROT47_FORMS14:
+        return False
+    candidates = [key, *_dress14_readings(key)]
+    for candidate in candidates:
+        compact = _compact14(candidate)
+        for prefix in ("is", "has", "can"):
+            if compact.startswith(prefix) \
+                    and len(compact) > len(prefix):
+                compact = compact[len(prefix):]
+                break
+        if compact in _AUTHORITY14:
+            return True
+    return False
+
+
+def _mint14_value(value) -> bool:
+    if value is True:
+        return True
+    if type(value) is int:
+        return value == 1
+    if type(value) is str:
+        if _compact14(value) in _MINT14:
+            return True
+        return any(_compact14(r) in _MINT14
+                   for r in _dress14_readings(value))
+    return False
+
+
+def _authority14_mint(key, value) -> bool:
+    return _authority14_key(key) and _mint14_value(value)
+
+
+def _authority14_bearing(value) -> bool:
+    """An authority mint anywhere in the record, pair-
+    tuple container dress included (journal14c)."""
+    stack = [value]
+    seen: set = set()
+    nodes = 0
+    while stack:
+        node = stack.pop()
+        nodes += 1
+        if nodes > 100000:
+            return True
+        if isinstance(node, dict):
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            for key, sub in dict.items(node):
+                if type(key) is str and _authority14_mint(
+                        str.__str__(key), sub):
+                    return True
+                stack.append(sub)
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, list):
+                items = list.__getitem__(node, slice(100000))
+            elif isinstance(node, tuple):
+                items = tuple.__getitem__(node, slice(100000))
+            elif isinstance(node, frozenset):
+                items = list(frozenset.__iter__(node))
+            else:
+                items = list(set.__iter__(node))
+            if len(items) == 2 and type(items[0]) is str \
+                    and _authority14_mint(items[0], items[1]):
+                return True
+            stack.extend(items)
+        elif isinstance(node, collections.abc.Mapping):
+            try:
+                items = list(node.items())[:100000]
+            except Exception:  # noqa: BLE001 - fail closed
+                return True
+            for key, sub in items:
+                if type(key) is str and _authority14_mint(
+                        str.__str__(key), sub):
+                    return True
+                stack.append(sub)
+        elif isinstance(node, collections.deque):
+            stack.extend(collections.deque.__iter__(node))
+        elif hasattr(node, "__iter__") and not isinstance(
+                node, (str, bytes, bytearray)):
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            try:
+                items = []
+                for item in node:
+                    items.append(item)
+                    if len(items) > 100000:
+                        return True
+            except Exception:  # noqa: BLE001 - fail closed
+                return True
+            stack.extend(items)
+    return False
+
+
+# Callback pins (journal14c): a serializer/mapping/
+# predicate callback swapping builtins or sys.modules
+# entries (len/sum/isinstance, json, the seam modules)
+# and leaving the swap live minted counts and disarmed
+# the NEXT write/check.  Snapshot before callbacks,
+# restore + refuse on any change; a swap restored inside
+# the callback itself leaves the pins equal and stands.
+_PIN_BUILTINS14 = (
+    "len", "isinstance", "type", "str", "int", "float",
+    "bool", "list", "dict", "set", "frozenset", "tuple",
+    "sorted", "sum", "min", "max", "any", "all", "repr",
+    "hash", "id", "iter", "next", "range", "enumerate",
+    "zip", "abs", "round", "open", "__import__", "getattr",
+    "setattr", "hasattr", "callable", "bytes", "bytearray",
+    "memoryview", "object", "super", "Exception",
+    "ValueError", "TypeError", "OSError", "KeyError")
+_PIN_MODULES14 = (
+    "json", "os", "sys", "re", "base64", "collections",
+    "datetime", "decimal", "hashlib", "unicodedata",
+    "goldenswing.state_io", "goldenswing.finite",
+    "goldenswing.live.journal_lock",
+    "goldenswing.live.monitor",
+    "goldenswing.live.preflight",
+    "goldenswing.execution.startup_gate",
+    "goldenswing.execution.mt5_config")
+_MISSING14 = object()
+
+
+def _callback_snapshot14():
+    return (
+        tuple((name, builtins.__dict__.get(
+            name, _MISSING14)) for name in _PIN_BUILTINS14),
+        tuple((name, sys.modules[name])
+              for name in _PIN_MODULES14
+              if name in sys.modules))
+
+
+def _callback_restore14(snap) -> None:
+    for name, value in snap[0]:
+        if value is _MISSING14:
+            builtins.__dict__.pop(name, None)
+        else:
+            builtins.__dict__[name] = value
+    for name, module in snap[1]:
+        sys.modules[name] = module
+
+
+def _callback_changed14(snap) -> bool:
+    return _callback_snapshot14() != snap
 
 
 def _dress_forms(words) -> dict:
@@ -1424,7 +1885,7 @@ def _key_dress_criticals(key) -> frozenset:
     module constants), and journal schemas repeat the same
     keys for every record — uncached, records() on the real
     86k-record journal spent minutes in this probe."""
-    if type(key) is not str or len(key) > 128:
+    if type(key) is not str or len(key) > 1024:
         return frozenset()
     return _key_dress_criticals_cached(key)
 
@@ -1446,6 +1907,10 @@ def _key_dress_criticals_cached(key: str) -> frozenset:
     _alias = _decode_key_alias(key)
     if _alias is not None:
         candidates.append(_alias)
+    # Journal14c readings: morse/binary/base85/rot47/
+    # caesar/UTF-7/punycode/uu/QP key dress collides
+    # with the critical field it spells.
+    candidates.extend(_dress14_readings(key))
     for candidate in candidates:
         identity = _key_identity(candidate)
         # Digit 1 / pipe / bang dress both l and i
@@ -1700,6 +2165,8 @@ def _secret_text_hit_inner(text: str) -> bool:
                 continue
             if plain.isprintable():
                 variants.append(plain)
+    # Journal14c readings judged as the plain assignment.
+    variants.extend(_dress14_readings(folded))
     return any(_SECRET_TEXT_RE.search(
         _fold_secret_text(variant)) for variant in variants)
 
@@ -1708,7 +2175,10 @@ def _decode_key_alias(text: str) -> str | None:
     """Whole-key encoded alias: percent/entity/unicode-escape/
     quoted-printable/base64/hex spellings of a key are that
     key (journal11c)."""
-    candidates = []
+    # Journal14c readings first: the morse/binary/base85/
+    # rot47/caesar/UTF-7/punycode/uu/QP spelling of a key
+    # is that key.
+    candidates = list(_dress14_readings(text))
     # Repeated decoding (journal13c): double-encoded and
     # tag-char key spellings name the decoded key.
     decoded = _decode_key_dress(text)
@@ -1899,6 +2369,18 @@ def secret_bearing(value) -> bool:
                     if isinstance(node, list) else \
                     list(tuple.__getitem__(
                         node, slice(100000)))
+            # Pair-tuple dress (journal14c): ("password", v)
+            # in a set/list is the assignment it spells.
+            if len(items) == 2 and type(items[0]) is str \
+                    and _secret_key_name(items[0]) \
+                    and not (type(items[1]) is str
+                             and items[1].strip().casefold()
+                             in ("<redacted>", "[redacted]",
+                                 "redacted")) \
+                    and not (items[0] == "fencing_token"
+                             and type(items[1]) is int
+                             and 0 <= items[1] <= 10 ** 12):
+                return True
             stack.extend((item, key_path) for item in items)
         elif hasattr(node, "__next__"):
             # Generator dress (census12c): cannot scan
@@ -2518,6 +3000,8 @@ def _seam_snapshot() -> dict:
     snap["os.unlink"] = os.unlink
     snap["json.dumps"] = json.dumps
     snap["json.loads"] = json.loads
+    # Builtins/sys.modules pins (journal14c).
+    snap["callback14"] = _callback_snapshot14()
     return snap
 
 
@@ -2528,6 +3012,8 @@ def _seam_restore(snap: dict) -> None:
     os.unlink = snap["os.unlink"]
     json.dumps = snap["json.dumps"]
     json.loads = snap["json.loads"]
+    if "callback14" in snap:
+        _callback_restore14(snap["callback14"])
 
 
 def _seam_check(snap: dict) -> None:
@@ -2588,19 +3074,20 @@ def atomic_write_json(path: str | Path, obj, **kw) -> None:
         parent_before = _parent_identity(
             validate_state_path(path))
         _check_wire_keys(obj)
-        if secret_bearing(obj):
+        if secret_bearing(obj) or _authority14_bearing(obj):
             raise ValueError(
-                "state carries secret material; refusing to "
-                "persist it")
+                "state carries secret/authority material; "
+                "refusing to persist it")
         _seam_check(pins)
         flag = [False]
         plain = sanitize_finite(
             _stored_plain(obj, _flag=flag))
         _seam_check(pins)
-        if secret_bearing(plain):
+        if secret_bearing(plain) \
+                or _authority14_bearing(plain):
             raise ValueError(
-                "state carries secret material; refusing to "
-                "persist it")
+                "state carries secret/authority material; "
+                "refusing to persist it")
         text = json.dumps(plain, **kw)
         _seam_check(pins)
         if loads_state_json(text) != plain:
@@ -2754,20 +3241,22 @@ def append_jsonl(path: str | Path, record: dict, *,
         # wrote the record through into the victim.
         fingerprint = _journal_fingerprint(path)
         _check_wire_keys(record)
-        if secret_bearing(record):
+        if secret_bearing(record) \
+                or _authority14_bearing(record):
             raise ValueError(
-                "journal record carries secret material; "
-                "refusing to persist it")
+                "journal record carries secret/authority "
+                "material; refusing to persist it")
         _seam_check(pins)
         _check_parent_unchanged(path, parent_before)
         flag = [False]
         plain = sanitize_finite(
             _stored_plain(record, _flag=flag))
         _seam_check(pins)
-        if secret_bearing(plain):
+        if secret_bearing(plain) \
+                or _authority14_bearing(plain):
             raise ValueError(
-                "journal record carries secret material; "
-                "refusing to persist it")
+                "journal record carries secret/authority "
+                "material; refusing to persist it")
         line = json.dumps(plain, allow_nan=False,
                           ensure_ascii=True,
                           default=default) + "\n"

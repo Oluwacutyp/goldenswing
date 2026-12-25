@@ -30,6 +30,14 @@ import io
 import re
 from urllib.parse import unquote as _unquote
 
+from ..execution.journal_audit import (
+    _authority14_dissent,
+    _csv_dup14_dissent,
+    _encoded14_variants,
+    _redact14_encoded,
+    _register14_modules,
+    _restore14_env,
+)
 from ._mpl import plt as _mpl
 from .tiles import BG as _BG
 from .tiles import DOWN as _DOWN
@@ -44,12 +52,13 @@ from .tiles import tile_label as _label
 from .tiles import unavailable as _unavailable
 
 
-def _restore_canonical() -> None:
+def _restore_canonical(_env14=_restore14_env) -> None:
     """Snapshot/restore (jrnl12b): a callback rebinding
     recap vocabularies/key sets mid-render or in a prior
     render forged a healthy card.  Canonical globals
     captured at import (module foot) are restored and
     label caches cleared before sanitizing."""
+    _env14()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -109,6 +118,7 @@ def _phrase_dissent(value) -> bool:
     stored = str.__str__(value)
     readings = [stored, _CAMEL_RE.sub(" ", stored)]
     readings.extend(_encoded_variants(stored.strip()))
+    readings.extend(_encoded14_variants(stored.strip()))
     for tok in stored.split():
         readings.extend(_encoded_variants(tok))
     # Camel dress inside encoded dress (reader14b):
@@ -185,6 +195,8 @@ def _plain_phrase_secrets(text: str) -> str:
     # passphrase/mnemonic/wallet-seed tails, login/
     # verification/pin codes, auth-token/x-api-key/
     # private-key/ssh-key values.
+    # Encoded secret dress (journal14b) first.
+    text = _redact14_encoded(text)
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
                   "<redacted>", text)
     text = re.sub(
@@ -362,6 +374,12 @@ def _vocab_uncached(stored: str) -> set:
     text = _canon(decoded.translate(
         _SMALL_CAPS)).translate(_LEET)
     out = set()
+    for _variant in _encoded14_variants(decoded.strip()):
+        _reading = _canon(_variant.translate(
+            _SMALL_CAPS)).translate(_LEET)
+        out |= {t for t in _NONALNUM_SPLIT_RE.split(
+            _reading) if t}
+        out.add(_NONALNUM_RE.sub("", _reading))
     for variant in dict.fromkeys(
             (text, text.replace("l", "i"),
              text.replace("i", "l"))):
@@ -466,6 +484,10 @@ def _dup_key_dissent(text: str) -> bool:
     {"filled":true,"filled":false} / {"r_net":2,"r_net":-5}
     beside a booked win is two voices, never the last one
     alone.  Identical repeats are the same fact."""
+    if _csv_dup14_dissent(text):
+        return True
+    if len(re.findall(r"=[0-9A-Fa-f]{2}", text)) >= 2:
+        return False
     seen = {}
     for key, value in re.findall(
             r"[\"']?([A-Za-z_][\w-]*)[\"']?\s*[:=]\s*"
@@ -548,6 +570,9 @@ def _claim_false_value(value) -> bool:
         words.update(
             re.sub(r"[^a-z0-9]", "", _canon14(variant))
             for variant in _encoded14(stored))
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon14(variant))
+            for variant in _encoded14_variants(stored))
         return bool(words & {"false", "no", "none", "0",
                              "off", "n"})
     return False
@@ -555,6 +580,15 @@ def _claim_false_value(value) -> bool:
 
 def _claim_dissent(key, value) -> bool:
     """One key/value execution-claim dissent (reader14b)."""
+    if _authority14_dissent(key, value):
+        return True
+    if isinstance(key, str):
+        for _variant in _encoded14_variants(
+                str.__str__(key)):
+            if _claim_squash(_variant) in (
+                    _CLAIM_FALSE_SQ | _CLAIM_LABEL_KEYS) \
+                    and _claim_dissent(_variant, value):
+                return True
     squash = _claim_squash(key)
     if squash in _CLAIM_FALSE_SQ \
             and _claim_false_value(value):
@@ -582,6 +616,10 @@ def _claim_dissent(key, value) -> bool:
         words.update(
             re.sub(r"[^a-z0-9]", "", _canon14(variant))
             for variant in _encoded14(text.strip()))
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon14(variant))
+            for variant in _encoded14_variants(
+                text.strip()))
         return bool(words & _CLAIM_LABEL_VALUES)
     return False
 
@@ -689,7 +727,9 @@ def _sanitize_recap_stats(stats):
                     from ..live.preflight import _encoded_variants as _ev13
                     _words13 = {_vt.casefold()} | {
                         _x13.casefold()
-                        for _x13 in _ev13(_vt)}
+                        for _x13 in _ev13(_vt)} | {
+                        _x13.casefold() for _x13 in
+                        _encoded14_variants(_vt)}
                     if (_vt in ("\U0001f4c9", "\U0001f534")
                             and _pnl13 > 0) or (
                             _vt in ("\U0001f4c8",
@@ -855,6 +895,11 @@ def _sanitize_recap_stats(stats):
                     elif isinstance(_cur, tuple):
                         _stack.extend(tuple.__getitem__(
                             _cur, slice(None)))
+                    elif isinstance(_cur, (set, frozenset)):
+                        _stack.extend(list(
+                            set.__iter__(_cur)
+                            if isinstance(_cur, set)
+                            else frozenset.__iter__(_cur)))
                     else:
                         _stack.extend(_cur)
             if _bad:
@@ -1441,12 +1486,21 @@ def render_daily_recap(stats: dict) -> bytes:
 _CANONICAL_GLOBALS = {
     _name: (dict(_value) if type(_value) is dict else _value)
     for _name, _value in list(globals().items())
-    if (_name.isupper() or _name.startswith("_"))
+    if (_name.isupper() or _name.startswith("_")
+            # journal14b: module attributes and
+            # imported callables are canonical too
+            # (reporting.re / summary phrase_dissent
+            # rebinding poisoned the next render).
+            or type(_value).__name__ == "module"
+            or getattr(_value, "__module__", None)
+            not in (None, __name__))
     and (type(_value) in (str, int, float, bool, tuple,
                          frozenset, re.Pattern, dict)
          # jrnl13b: the redactor/formatter functions
          # themselves are canonical — a callback
          # rebinding _redact_secrets to identity leaked
          # every later recap/export.
-         or callable(_value))
+         or callable(_value)
+         or type(_value).__name__ == "module")
     and not _name.startswith("__")}
+_register14_modules()

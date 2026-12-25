@@ -186,12 +186,23 @@ def _encoded_secret_token(token: str) -> bool:
     return False
 
 
-def _restore_canonical() -> None:
+from ..execution.journal_audit import (
+    _authority14_dissent,
+    _csv_dup14_dissent,
+    _encoded14_variants,
+    _redact14_encoded,
+    _register14_modules,
+    _restore14_env,
+)
+
+
+def _restore_canonical(_env14=_restore14_env) -> None:
     """Snapshot/restore (jrnl13b): a callback (lying
     trades list) rebinding _redact_secrets to identity
     mid-export leaked the period/rows.  Canonical
     globals captured at import (module foot) are
     restored before grading/rendering resumes."""
+    _env14()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -212,6 +223,8 @@ def _redact_secrets(text: str) -> str:
     # passphrase/mnemonic/wallet-seed tails, login/
     # verification/pin codes, auth-token/x-api-key/
     # private-key/ssh-key values.
+    # Encoded secret dress (journal14b) first.
+    text = _redact14_encoded(text)
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
                   "<redacted>", text)
     text = re.sub(
@@ -598,6 +611,10 @@ def _dup_key_dissent(text: str) -> bool:
     {"filled":true,"filled":false} / {"r_net":2,"r_net":-5}
     beside a booked win is two voices, never the last one
     alone.  Identical repeats are the same fact."""
+    if _csv_dup14_dissent(text):
+        return True
+    if len(re.findall(r"=[0-9A-Fa-f]{2}", text)) >= 2:
+        return False
     seen = {}
     for key, value in re.findall(
             r"[\"']?([A-Za-z_][\w-]*)[\"']?\s*[:=]\s*"
@@ -681,6 +698,9 @@ def _claim_false_value(value) -> bool:
         if _alias:
             words.add(re.sub(
                 r"[^a-z0-9]", "", _canon14(_alias)))
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon14(variant))
+            for variant in _encoded14_variants(stored))
         return bool(words & {"false", "no", "none", "0",
                              "off", "n"})
     return False
@@ -688,6 +708,15 @@ def _claim_false_value(value) -> bool:
 
 def _claim_dissent(key, value) -> bool:
     """One key/value execution-claim dissent (reader14b)."""
+    if _authority14_dissent(key, value):
+        return True
+    if isinstance(key, str):
+        for _variant in _encoded14_variants(
+                str.__str__(key)):
+            if _claim_squash(_variant) in (
+                    _CLAIM_FALSE_SQ | _CLAIM_LABEL_KEYS) \
+                    and _claim_dissent(_variant, value):
+                return True
     squash = _claim_squash(key)
     if squash in _CLAIM_FALSE_SQ \
             and _claim_false_value(value):
@@ -716,6 +745,10 @@ def _claim_dissent(key, value) -> bool:
         if _alias:
             words.add(re.sub(
                 r"[^a-z0-9]", "", _canon14(_alias)))
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon14(variant))
+            for variant in _encoded14_variants(
+                text.strip()))
         return bool(words & _CLAIM_LABEL_VALUES)
     return False
 
@@ -772,6 +805,10 @@ def _check_row_truth(row: dict) -> None:
             _stack13.extend(list.__getitem__(
                 _node13, slice(None)))
             continue
+        if isinstance(_node13, tuple):
+            _stack13.extend(tuple.__getitem__(
+                _node13, slice(None)))
+            continue
         if isinstance(_node13, str):
             # Bare-string container dissent (jrnl13b):
             # detail=["loss"] (lying-list stored items)
@@ -779,6 +816,20 @@ def _check_row_truth(row: dict) -> None:
             _bare13 = re.sub(
                 r"[^a-z0-9]", "",
                 _canon_key(str.__str__(_node13)))
+            _bare_words13 = {_bare13} | {
+                re.sub(r"[^a-z0-9]", "", _v14.casefold())
+                for _v14 in _encoded14_variants(
+                    str.__str__(_node13))}
+            if _sign13 is not None and (
+                    _bare_words13 & {"loss", "lost",
+                                     "lose", "red",
+                                     "failed"}
+                    and _sign13 > 0 or _bare_words13 & {
+                        "win", "won", "green", "passed"}
+                    and _sign13 < 0):
+                raise ValueError(
+                    "trade row container dissent "
+                    "contradicts the exported result")
             if _sign13 is not None and (
                     _bare13 in ("loss", "lost", "lose",
                                 "red", "failed")
@@ -788,6 +839,24 @@ def _check_row_truth(row: dict) -> None:
                 raise ValueError(
                     "trade row container dissent "
                     "contradicts the exported result")
+            # Bare container phrase (journal14b):
+            # detail=[<encoded "order was not filled">]
+            # exported clean; only dict values were
+            # phrase-scanned.
+            _bare_text13 = str.__str__(_node13)
+            for _reading13 in [_bare_text13] + list(
+                    _encoded14_variants(
+                        _bare_text13.strip())):
+                if _dup_key_dissent(_reading13) or \
+                        _phrase13.search(
+                            _fold_secret_text(
+                                _reading13.replace(
+                                    "_", " ").replace(
+                                    "-", " ")).casefold()):
+                    raise ValueError(
+                        "trade row container phrase "
+                        "dissent contradicts the "
+                        "exported win")
             continue
         if not isinstance(_node13, dict):
             continue
@@ -819,6 +888,9 @@ def _check_row_truth(row: dict) -> None:
                     _words13 = {_vt13.casefold()}
                     if _alias13:
                         _words13.add(_alias13.casefold())
+                    _words13.update(
+                        _v14.casefold() for _v14 in
+                        _encoded14_variants(_vt13))
                     if (_words13 & {"l", "loss", "lost",
                                     "lose", "red",
                                     "failed"}
@@ -845,6 +917,8 @@ def _check_row_truth(row: dict) -> None:
                     _stored13.strip())
                 if _alias13:
                     _readings13.append(_alias13)
+                _readings13.extend(
+                    _encoded14_variants(_stored13.strip()))
                 for _tok13 in _stored13.split():
                     _a13 = _decoded_alias(_tok13)
                     if _a13:
@@ -1115,10 +1189,18 @@ def _rows(trades) -> list[dict]:
                     key = str(int(num))
             except ValueError:
                 pass
-            if (kind, key) in seen_ids:
+            # Encoded id dress (journal14b): base85("a1")
+            # beside a1 is one trade twice, never two.
+            _id_keys = {key} | {
+                _canon_key(v) for v in
+                _encoded14_variants(str(aid), _gate=False)
+                if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v)}
+            if any((kind, k) in seen_ids
+                   for k in _id_keys):
                 raise ValueError(
                     f"duplicate trade {kind} {aid!r} in export")
-            seen_ids.add((kind, key))
+            for _k in _id_keys:
+                seen_ids.add((kind, _k))
         rows.append(row)
     return rows
 
@@ -1648,8 +1730,17 @@ def chunk_text(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
 _CANONICAL_GLOBALS = {
     _name: (dict(_value) if type(_value) is dict else _value)
     for _name, _value in list(globals().items())
-    if (_name.isupper() or _name.startswith("_"))
+    if (_name.isupper() or _name.startswith("_")
+            # journal14b: module attributes and
+            # imported callables are canonical too
+            # (reporting.re / summary phrase_dissent
+            # rebinding poisoned the next render).
+            or type(_value).__name__ == "module"
+            or getattr(_value, "__module__", None)
+            not in (None, __name__))
     and (type(_value) in (str, int, float, bool, tuple,
                           frozenset, re.Pattern, dict, set)
-         or callable(_value))
+         or callable(_value)
+         or type(_value).__name__ == "module")
     and not _name.startswith("__")}
+_register14_modules()

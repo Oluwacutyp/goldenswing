@@ -75,6 +75,14 @@ from ..live.reconcile import (
     append_reconnection_complete,
 )
 from ..live.startup import InitReport, initialize_engine
+from ..state_io import (
+    _authority14_bearing,
+    _authority14_mint,
+    _callback_restore14,
+    _callback_snapshot14,
+    _dress14_readings,
+    _secret_text_hit,
+)
 
 log = logging.getLogger(__name__)
 
@@ -121,6 +129,12 @@ def _redact(text: str) -> str:
     encoded labels (passwords:, seed phrase:, drowssap=)
     leaked; honest identifiers (secret_sauce_v2) stand."""
     _restore_pin14()
+    # Journal14c encoded secret dress: a morse/binary/
+    # base85/rot47/caesar/UTF-7/punycode/uu/QP assignment
+    # in a headline redacts whole, never rides verbatim.
+    if any(_secret_text_hit(reading)
+           for reading in _dress14_readings(text)):
+        return "<redacted>"
     # Invisible/confusable label dress (exec13c):
     # pass\u202eword / password<tag>= / passw\u0585rd
     # leaked past the ASCII label regexes.
@@ -253,7 +267,11 @@ class GateVerdict:
         if _phrase_in_value(_raw_headline) or \
                 _phrase_in_value(_raw_lines) or \
                 _phrase_in_value(stored["headline"]) or \
-                _phrase_in_value(stored["lines"]):
+                _phrase_in_value(stored["lines"]) or \
+                _phrase_dissent_text(_raw_headline) or \
+                any(_phrase_dissent_text(x)
+                    for x in (_raw_lines or [])
+                    if isinstance(x, str)):
             stored["ready"] = False
             if not stored["block_reason"]:
                 stored["block_reason"] = \
@@ -282,7 +300,13 @@ class GateVerdict:
                 from .mt5_config import _phrase_in_value
                 return not (
                     _phrase_in_value(stored.get("headline"))
-                    or _phrase_in_value(stored.get("lines")))
+                    or _phrase_in_value(stored.get("lines"))
+                    or _phrase_dissent_text(
+                        stored.get("headline"))
+                    or any(_phrase_dissent_text(x)
+                           for x in (stored.get("lines")
+                                     or [])
+                           if isinstance(x, str)))
             if name == "headline":
                 headline = stored.get("headline")
                 return _redact(headline) \
@@ -414,8 +438,13 @@ def _marker_decode14(text: str) -> str:
 def _variant_norms14(key) -> tuple[str, ...]:
     """Token norms of encoded respellings (exec14c)."""
     from .mt5_config import _variant_strings14
+    variants = list(_variant_strings14(key))
+    # Journal14c readings (morse/binary/base85/rot47/
+    # caesar/UTF-7/punycode/uu/QP) norm as the plain word.
+    if isinstance(key, str):
+        variants.extend(_dress14_readings(str.__str__(key)))
     return tuple(_norm_token(variant)
-                 for variant in _variant_strings14(key))
+                 for variant in variants)
 
 
 def _norm_token(value) -> str:
@@ -518,6 +547,34 @@ def _dress_word_set(words) -> frozenset:
 
 
 _TYPE_TICKET_DRESS = _dress_word_set(("type", "ticket"))
+
+# Journal14c dress prefilter: a fully encoded record
+# (morse/binary/base85/rot47/caesar/UTF-7/punycode/uu/QP
+# type+ticket, synonym authority, secret assignment)
+# carries no plain substring and evaded the scan whole.
+_DRESS14_WORDS = (
+    "type", "ticket", "open", "close", "event", "kind",
+    "action", "overlord", "gatekeeper", "sudo",
+    "sovereign", "superuser", "entitled", "godmode",
+    "password", "secret", "clearance")
+_DRESS14_FORMS = set(_DRESS14_WORDS)
+for _w14 in _DRESS14_WORDS:
+    for _s14 in range(1, 26):
+        _DRESS14_FORMS.add("".join(
+            chr((ord(c) - 97 + _s14) % 26 + 97) for c in _w14))
+_DRESS14_LINE_RE = re.compile(
+    rb"(?:xn--|begin [0-7]{3,4} |"
+    rb"(?:[.-]{1,5}[ ]+){2,}[.-]{1,5}|"
+    rb"(?:[01]{8}[ ]+){2,}[01]{8}|"
+    rb"=[0-9a-f]{2}|\+[a-z0-9+/]{4,}-|"
+    + b"|".join(re.escape(w.encode())
+                for w in sorted(_DRESS14_FORMS))
+    + rb")")
+_ROT47_LINE_RE = re.compile(b"|".join(
+    re.escape("".join(
+        chr(33 + (ord(c) - 33 + 47) % 94) for c in w).encode())
+    for w in _DRESS14_WORDS))
+del _w14, _s14
 _SYN_DRESS_WORDS = _dress_word_set((
     "open", "close", "closed", "exit", "liquidation",
     "liquidated", "settled", "filled", "executed",
@@ -602,17 +659,22 @@ def _scan_journal_tail(path: Path,
             # vanished and a broker-open divergence PASSed.
             # Non-ASCII lines pay a normalized substring check.
             if not any(b > 127 for b in line) \
-                    and b"==" not in line:
+                    and b"==" not in line \
+                    and not _DRESS14_LINE_RE.search(lowered) \
+                    and not _ROT47_LINE_RE.search(line):
                 # Encoded-dress records (journal13c) carry
                 # base64 padding where the plain substrings
                 # were; a padded line pays the parse.
+                # Journal14c dress markers pay it too.
                 continue
             folded = _norm_token(
                 line.decode("utf-8", errors="ignore"))
             if "close" not in folded and "open" not in folded \
                     and "ticket" not in folded \
                     and "event" not in folded \
-                    and "exit" not in folded:
+                    and "exit" not in folded \
+                    and not _DRESS14_LINE_RE.search(lowered) \
+                    and not _ROT47_LINE_RE.search(line):
                 continue
         _dup_keys = []
 
@@ -624,6 +686,22 @@ def _scan_journal_tail(path: Path,
             if len(keys) != len(set(keys)) \
                     or len(canon) != len(set(canon)):
                 _dup_keys.append(True)
+            # Dressed duplicate critical keys (journal14c):
+            # a morse/binary/base85/caesar "type" beside
+            # "type" is a second truth first/last-wins
+            # readers split on.
+            _seen_norms: set = set()
+            for _k in keys:
+                _norms = {_norm_token(_k),
+                          *_variant_norms14(_k)}
+                if (_norms & _seen_norms) & {
+                        "type", "ticket", "open", "close",
+                        "wins", "trades", "seq", "halted",
+                        "overlord", "sudo", "clearance",
+                        "rmultiple", "tradeid",
+                        "idempotencykey"}:
+                    _dup_keys.append(True)
+                _seen_norms |= _norms
             return dict(pairs)
         try:
             rec = json.loads(line, object_pairs_hook=_pairs)
@@ -642,6 +720,34 @@ def _scan_journal_tail(path: Path,
             # Exec6c: duplicate keys — {"type":"close",
             # "type":"note"} parsed last-wins and the close
             # vanished.  Ambiguous record = bad line.
+            scan.bad_lines += 1
+            continue
+        # Synonym authority mint / secret dress in a
+        # journal line (journal14c) is forged truth beside
+        # any open/close it rides with, never a note.
+        if _authority14_bearing(rec):
+            scan.bad_lines += 1
+            continue
+        _secret_stack = [rec]
+        _secret_bad = False
+        _secret_nodes = 0
+        while _secret_stack and not _secret_bad:
+            _node = _secret_stack.pop()
+            _secret_nodes += 1
+            if _secret_nodes > 10000:
+                _secret_bad = True
+            elif isinstance(_node, dict):
+                for _k, _v in dict.items(_node):
+                    if isinstance(_k, str) and \
+                            _secret_text_hit(_k):
+                        _secret_bad = True
+                    _secret_stack.append(_v)
+            elif isinstance(_node, (list, tuple)):
+                _secret_stack.extend(_node)
+            elif isinstance(_node, str) and \
+                    _secret_text_hit(_node):
+                _secret_bad = True
+        if _secret_bad:
             scan.bad_lines += 1
             continue
         # Exec6c respelled keys/type: a near-miss "Ticket"/
@@ -1216,6 +1322,8 @@ def _phrase_variants13(value):
     # Entity/percent/QP/base85/ascii85 dress (exec14c).
     from .mt5_config import _variant_strings14
     variants.extend(_variant_strings14(stored))
+    # Journal14c readings judged as the plain phrase.
+    variants.extend(_dress14_readings(stored))
     if any(c in stored for c in "&#%="):
         variants.append(html.unescape(stored))
         variants.append(urllib.parse.unquote(stored))
@@ -1298,7 +1406,7 @@ def _decoded_note_dissent13(value) -> bool:
             if _dup:
                 return True
             if isinstance(_parsed, dict) and \
-                    _acct_phrase_dissent(_parsed, 1):
+                    _acct_phrase_dissent_inner(_parsed, 1):
                 return True
             continue
         _kv = {}
@@ -1314,12 +1422,12 @@ def _decoded_note_dissent13(value) -> bool:
             if _k in _kv and _kv[_k] != _v:
                 return True
             _kv.setdefault(_k, _v)
-        if _kv and _acct_phrase_dissent(_kv, 1):
+        if _kv and _acct_phrase_dissent_inner(_kv, 1):
             return True
     return False
 
 
-def _acct_phrase_dissent(fields, depth=0) -> bool:
+def _acct_phrase_dissent_inner(fields, depth=0) -> bool:
     """Phrase/nested/generator dissent in stored account
     fields (risk12b).  Bounded; a flood is unreadable."""
     if depth > 4 or not isinstance(fields, dict):
@@ -1327,6 +1435,8 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
     if len(fields) > 10000:
         return True
     for key, value in fields.items():
+        if type(key) is str and _authority14_mint(key, value):
+            return True
         if value is None or key in _PHRASE_EXEMPT:
             continue
         if type(key) is str:
@@ -1387,14 +1497,14 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                             _phrase_dissent_text(item):
                         return True
                     if isinstance(item, dict) and \
-                            _acct_phrase_dissent(
+                            _acct_phrase_dissent_inner(
                                 dict(dict.items(item)),
                                 depth + 1):
                         return True
             except Exception:  # noqa: BLE001 - unreadable
                 return True
         elif _kind == "map":
-            if _acct_phrase_dissent(dict(_items), depth + 1):
+            if _acct_phrase_dissent_inner(dict(_items), depth + 1):
                 return True
         elif _kind == "seq":
             for item in _items:
@@ -1404,7 +1514,7 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                 if isinstance(item, tuple) \
                         and len(item) == 2 \
                         and isinstance(item[0], str) \
-                        and _acct_phrase_dissent(
+                        and _acct_phrase_dissent_inner(
                             {item[0]: item[1]}, depth + 1):
                     return True
                 _ikind, _iitems = _container_items14(
@@ -1413,7 +1523,7 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
                         dict(_iitems), depth + 1):
                     return True
                 if isinstance(item, dict) and \
-                        _acct_phrase_dissent(
+                        _acct_phrase_dissent_inner(
                             dict(dict.items(item)),
                             depth + 1):
                     return True
@@ -1421,7 +1531,7 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
 
 
 
-def _live_dissent(raw, _depth=0) -> bool:
+def _live_dissent_inner(raw, _depth=0) -> bool:
     """Plain-English / nested live identity (exec12c):
     account_kind=live, environment=production, practice=
     False, nested account/details naming live beside
@@ -1431,6 +1541,8 @@ def _live_dissent(raw, _depth=0) -> bool:
         return False
     # Risk12b phrase/nested/generator dissent; the
     # 64-row cap hid dissent buried past it.
+    if _authority14_bearing(raw):
+        return True
     if _acct_phrase_dissent(dict(dict.items(raw))):
         return True
     from .mt5_config import _container_items14
@@ -1441,12 +1553,12 @@ def _live_dissent(raw, _depth=0) -> bool:
         _kind, _items = _container_items14(value, cap=10000)
         if _kind in ("unreadable", "iterator"):
             return True
-        if _kind == "map" and _live_dissent(
+        if _kind == "map" and _live_dissent_inner(
                 dict(_items), _depth + 1):
             return True
         if _kind == "seq":
             for _item in _items:
-                if isinstance(_item, dict) and _live_dissent(
+                if isinstance(_item, dict) and _live_dissent_inner(
                         _item, _depth + 1):
                     return True
                 if isinstance(_item, tuple) \
@@ -1497,6 +1609,34 @@ def _live_dissent(raw, _depth=0) -> bool:
                              and value == 0):
                 return True
     return False
+
+
+
+def _acct_phrase_dissent(fields, depth=0) -> bool:
+    """Callback-pinned entry (journal14c): an iterator/
+    container callback swapping builtins/sys.modules and
+    leaving the swap live is dissent, restored."""
+    if depth > 0:
+        return _acct_phrase_dissent_inner(fields, depth)
+    pins = _callback_snapshot14()
+    try:
+        result = _acct_phrase_dissent_inner(fields, depth)
+    finally:
+        changed = _callback_snapshot14() != pins
+        _callback_restore14(pins)
+    return result or changed
+
+
+def _live_dissent(raw, _depth=0) -> bool:
+    if _depth > 0:
+        return _live_dissent_inner(raw, _depth)
+    pins = _callback_snapshot14()
+    try:
+        result = _live_dissent_inner(raw, _depth)
+    finally:
+        changed = _callback_snapshot14() != pins
+        _callback_restore14(pins)
+    return result or changed
 
 
 def _demo_proof(executor):

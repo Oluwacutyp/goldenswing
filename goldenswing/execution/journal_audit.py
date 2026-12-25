@@ -44,13 +44,19 @@ carry so the renderer can print them truthfully:
 from __future__ import annotations
 
 import base64
+import binascii
+import builtins as _builtins14
 import copy
 import datetime
 import decimal
 import fractions
+import functools
 import html
 import math
+import quopri
 import re
+import sys as _sys14
+import types as _types14
 import unicodedata
 
 #: Bar period in seconds per timeframe (MT5 clock: a bar's
@@ -251,6 +257,10 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
             _EXTRA_FOLD.get(c, c) for c in stripped))
     variants = set(seeds)
     for seed in seeds:
+        # Round14 alphabets (journal14b) join the dress
+        # readings every phrase/voice/secret scan judges.
+        variants.update(_encoded14_variants(seed))
+    for seed in seeds:
         variants.add(seed.translate(_ROT13_TABLE))
         variants.add(seed.translate(_ATBASH_TABLE))
         variants.add(seed.translate(_LEET_FOLD_TABLE))
@@ -272,6 +282,392 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
                 variants.update(
                     _dress_variants(decoded, _depth + 1))
     return {v[:8192] for v in variants if v}
+
+# Round14 alphabets (journal14b): morse / binary-ascii /
+# base85 / ascii85 / rot47 / caesar / forced UTF-7 /
+# punycode xn-- / uuencode / quoted-printable dress beside
+# a booked win read as an ignorable note on every journal
+# surface.  Canonical re-encode where the alphabet has
+# one; caesar/rot47 are keyword-gated and bounded, so an
+# honest encoded note ("hello world" in any alphabet)
+# never decodes into dissent.  One fold home: reporting,
+# summary, recap, export and funnel import these helpers.
+_KEYWORDS14 = (
+    "loss", "lost", "win", "won", "filled", "unfilled",
+    "halt", "false", "secret", "password", "passwd",
+    "token", "recovery", "seed", "mnemonic", "passphrase",
+    "qualified", "eligible", "ordered", "rejected",
+    "failed", "failure", "invalid", "valid", "profit",
+    "green", "red", "dead", "blown", "revoked", "denied",
+    "verdict", "outcome", "bearer", "cookie", "session",
+    "private", "credential", "overlord", "gatekeeper",
+    "sudo", "sovereign", "superuser", "entitled",
+    "godmode", "rootaccess", "skeletonkey", "clearance",
+    "authority", "unbooked", "unknown", "refused",
+    "blocked", "stopped", "cancelled", "canceled")
+_MORSE14 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "/": " "}
+_AUTHORITY14_SQ = frozenset({
+    "overlord", "gatekeeper", "sudo", "sovereign",
+    "superuser", "entitled", "godmode", "rootaccess",
+    "skeletonkey"})
+_SECRET14_RE = re.compile(
+    r"(?i)\b(?:recovery|seed|backup|private|restore)"
+    r"[-_ ](?:phrase|words)\b"
+    r"|\b(?:password|passwd|passphrase|passcode|secret|"
+    r"token|bearer|cookie|session|credential|mnemonic|"
+    r"api[-_ ]?key|private[-_ ]?key)\b\s*(?:[:=]|\bis\b|\s)"
+    r"\s*\S+"
+    r"|\bseed\s+words?\b\s+\S+")
+
+
+def _keyword14(text: str) -> bool:
+    squashed = re.sub(
+        r"[^a-z0-9]", "",
+        unicodedata.normalize("NFKC", text).casefold())
+    return any(word in squashed for word in _KEYWORDS14)
+
+
+def _printable14(raw) -> str | None:
+    try:
+        text = raw.decode("utf-8", "strict")
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if len(text) < 2 or not all(
+            c in "\t\n\r" or c.isprintable() for c in text):
+        return None
+    return text
+
+
+def _encoded14_variants(text, _gate=True) -> set:
+    if isinstance(text, str) and len(text) <= 8192:
+        return set(_encoded14_variants_cached(
+            str.__str__(text), _gate))
+    return set()
+
+
+@functools.lru_cache(maxsize=8192)
+def _encoded14_variants_cached(text, _gate=True):
+    return frozenset(_encoded14_variants_uncached(
+        text, _gate))
+
+
+def _encoded14_variants_uncached(text, _gate=True) -> set:
+    """Decoded readings of round14 encoded dress.
+
+    Only canonical encodings of printable text count;
+    with ``_gate`` (the default) a reading must also
+    carry a dissent/secret/authority keyword, so honest
+    encoded prose stays honest.  Ungated readings serve
+    identity collision checks (an encoded alert id)."""
+    if not isinstance(text, str):
+        return set()
+    stored = str.__str__(text)
+    if not stored or len(stored) > 8192:
+        return set()
+    out = set()
+    stripped = stored.strip()
+    tokens = [stripped]
+    for tok in stripped.split()[:16]:
+        tok = tok.strip(",;:()[]{}\"'")
+        if len(tok) >= 3 and tok != stripped:
+            tokens.append(tok)
+    # Morse: letters space-separated, words by " / ".
+    if re.fullmatch(r"[.\-/ ]+", stripped) \
+            and "." in stripped and "-" in stripped:
+        parts = stripped.split()
+        if len(parts) >= 3 and all(
+                p in _MORSE14 for p in parts):
+            decoded = "".join(_MORSE14[p] for p in parts)
+            _rev = {v: k for k, v in _MORSE14.items()}
+            canon = " / ".join(
+                " ".join(_rev[c] for c in word)
+                for word in decoded.split())
+            if canon == " ".join(parts):
+                out.add(decoded)
+    # Binary ascii: 8-bit groups, spaced or contiguous.
+    parts = stripped.split()
+    if len(parts) >= 2 and all(
+            re.fullmatch(r"[01]{8}", p) for p in parts):
+        decoded = _printable14(bytes(
+            int(p, 2) for p in parts))
+        if decoded:
+            out.add(decoded)
+    elif re.fullmatch(r"[01]{16,}", stripped) \
+            and len(stripped) % 8 == 0:
+        decoded = _printable14(bytes(
+            int(stripped[i:i + 8], 2)
+            for i in range(0, len(stripped), 8)))
+        if decoded:
+            out.add(decoded)
+    # uuencode: length-char lines, canonical re-encode.
+    lines = [ln.strip() for ln in stripped.splitlines()
+             if ln.strip()
+             and not ln.startswith(("begin ", "end"))]
+    if lines and all(32 <= ord(ln[0]) <= 95
+                     for ln in lines):
+        try:
+            raw = b"".join(
+                binascii.a2b_uu(ln.encode())
+                for ln in lines)
+            canon = [binascii.b2a_uu(
+                raw[i:i + 45]).decode().strip()
+                for i in range(0, len(raw), 45)]
+            if canon == lines:
+                decoded = _printable14(raw)
+                if decoded:
+                    out.add(decoded)
+        except (binascii.Error, ValueError):
+            pass
+    for tok in tokens:
+        # Quoted-printable: =XX escapes are the letters.
+        if "=" in tok and len(re.findall(
+                r"=[0-9A-Fa-f]{2}", tok)) >= 2:
+            decoded = _printable14(
+                quopri.decodestring(tok.encode()))
+            if decoded and decoded != tok:
+                out.add(decoded)
+        # Forced UTF-7 shifted segment (+...-).
+        if "+" in tok and tok.isascii() \
+                and re.search(r"\+[A-Za-z0-9+/]+-", tok):
+            try:
+                decoded = tok.encode().decode(
+                    "utf-7", "strict")
+            except (UnicodeDecodeError, ValueError):
+                decoded = None
+            if decoded and decoded != tok and all(
+                    c.isprintable() or c.isspace()
+                    for c in decoded):
+                out.add(decoded)
+        # Punycode xn-- label (fullwidth dress inside).
+        for label in re.findall(
+                r"xn--[A-Za-z0-9_-]+", tok):
+            try:
+                decoded = label[4:].encode().decode(
+                    "punycode", "strict")
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if decoded and decoded != label:
+                out.add(decoded)
+                out.add(unicodedata.normalize(
+                    "NFKC", decoded))
+        # Base85 / ascii85: canonical re-encode only.
+        if 3 <= len(tok) <= 4096 and " " not in tok:
+            for decoder, encoder in (
+                    (base64.b85decode, base64.b85encode),
+                    (base64.a85decode, base64.a85encode)):
+                try:
+                    raw = decoder(tok.encode())
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if encoder(raw).decode() == tok:
+                    decoded = _printable14(raw)
+                    if decoded:
+                        out.add(decoded)
+    # Rot47 / caesar: keyword-gated, bounded.
+    if len(stripped) <= 512:
+        rot47 = "".join(
+            chr(33 + (ord(c) - 33 + 47) % 94)
+            if 33 <= ord(c) <= 126 else c
+            for c in stored)
+        if rot47 != stored and _keyword14(rot47):
+            out.add(rot47)
+        if sum(c.isalpha() for c in stored) >= 3:
+            for shift in range(1, 26):
+                decoded = "".join(
+                    chr((ord(c) - base - shift) % 26 + base)
+                    if c.isascii() and c.isalpha() else c
+                    for c in stored
+                    for base in (97 if c.islower() else 65,))
+                if _keyword14(decoded):
+                    out.add(decoded)
+    out.discard(stored)
+    out.discard(stripped)
+    if _gate:
+        out = {v for v in out if _keyword14(v)}
+    return out
+
+
+def _squash14(text) -> str:
+    if not isinstance(text, str):
+        return ""
+    return re.sub(
+        r"[^a-z0-9]", "",
+        unicodedata.normalize(
+            "NFKC", str.__str__(text)).casefold())
+
+
+def _authority14_dissent(key, value, _depth=0) -> bool:
+    """Synonym authority key (overlord/gatekeeper/sudo/
+    sovereign/superuser/entitled/god_mode/root_access/
+    skeleton_key, encoded dress included) declaring no
+    clearance / a loss beside a booked win is dissent;
+    an agreeing mirror (True/"win") stands."""
+    if _depth > 4:
+        return True
+    keys = {_squash14(key)}
+    if isinstance(key, str):
+        keys |= {_squash14(v) for v in
+                 _encoded14_variants(key)}
+    if not keys & _AUTHORITY14_SQ:
+        return False
+    if value is False:
+        return True
+    if value is True or value is None:
+        return False
+    if isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        return value <= 0
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
+    if isinstance(value, str):
+        words = {_squash14(value)}
+        words |= {_squash14(v) for v in
+                  _encoded14_variants(value)}
+        return bool(words & {
+            "false", "no", "none", "0", "off", "loss",
+            "lost", "lose", "red", "l", "revoked",
+            "denied", "refused", "invalid", "unfilled",
+            "failed", "failure", "blocked", "halted"})
+    if isinstance(value, dict):
+        return any(_authority14_dissent(
+            key, item, _depth + 1)
+            for item in list(dict.values(value))[:64])
+    if isinstance(value, (list, tuple)):
+        items = list.__getitem__(value, slice(None)) \
+            if isinstance(value, list) else list(
+                tuple.__getitem__(value, slice(None)))
+        return any(_authority14_dissent(
+            key, item, _depth + 1) for item in items[:64])
+    if isinstance(value, (set, frozenset)):
+        items = list(set.__iter__(value)
+                     if isinstance(value, set)
+                     else frozenset.__iter__(value))
+        return any(_authority14_dissent(
+            key, item, _depth + 1) for item in items[:64])
+    return False
+
+
+def _csv_dup14_dissent(text) -> bool:
+    """Duplicate-header CSV dress (journal14b):
+    "verdict,verdict\\nwin,loss" is two voices for one
+    slot; a first-wins CSV reader books the win alone.
+    Identical repeats are the same fact."""
+    if not isinstance(text, str):
+        return False
+    lines = [ln for ln in str.__str__(text).splitlines()
+             if ln.strip()]
+    if len(lines) < 2:
+        return False
+    for delim in (",", ";", "\t", "|"):
+        header = [c.strip().strip("\"'")
+                  for c in lines[0].split(delim)]
+        if len(header) < 2:
+            continue
+        squashes = [_squash14(c) for c in header]
+        if not any(squashes.count(s) > 1
+                   for s in set(squashes) if s):
+            continue
+        for line in lines[1:]:
+            cells = [c.strip().strip("\"'")
+                     for c in line.split(delim)]
+            seen = {}
+            for squash, cell in zip(squashes, cells):
+                if not squash:
+                    continue
+                value = _squash14(cell)
+                if squash in seen \
+                        and seen[squash] != value:
+                    return True
+                seen[squash] = value
+    return False
+
+
+def _redact14_encoded(text: str) -> str:
+    """Encoded secret dress never rides a render: a
+    morse/binary/base85/rot47/caesar/UTF-7/punycode/uu/
+    quoted-printable secret assignment or recovery
+    phrase is the credential in another alphabet."""
+    if not isinstance(text, str) or not text:
+        return text
+    stored = str.__str__(text)
+    for variant in _encoded14_variants(stored):
+        if _SECRET14_RE.search(variant):
+            return "<redacted>"
+    # Token/line dress inside prose: redact the span.
+    out = stored
+    for tok in set(re.findall(r"\S{3,}", stored)):
+        clean = tok.strip(",;:()[]{}\"'")
+        if len(clean) < 3 or clean not in out:
+            continue
+        for variant in _encoded14_variants(clean):
+            if _SECRET14_RE.search(variant):
+                out = out.replace(clean, "<redacted>")
+                break
+    return out
+
+
+# Callback environment restore (journal14b): a records/
+# journal callback rebinding builtins (len/sorted), a
+# module attribute (reporting.re), or sys.modules (a
+# dependency swapped for a fake) poisoned the NEXT
+# render while module-global canonical snapshots stayed
+# clean.  Builtins and registered modules snapshot at
+# import/registration; every surface entry restores.
+_BUILTIN14_NAMES = (
+    "len", "sorted", "isinstance", "type", "str", "int",
+    "float", "bool", "dict", "list", "tuple", "set",
+    "frozenset", "sum", "min", "max", "abs", "any",
+    "all", "enumerate", "zip", "range", "repr", "hash",
+    "id", "iter", "next", "map", "filter", "round",
+    "open", "print", "getattr", "setattr", "hasattr",
+    "callable", "object", "bytes", "bytearray")
+_BUILTINS14 = {name: getattr(_builtins14, name)
+               for name in _BUILTIN14_NAMES}
+_MODULES14: dict = {}
+
+
+def _register14_modules() -> None:
+    """Snapshot goldenswing modules loaded so far;
+    first registration wins, later surfaces add theirs."""
+    for name, module in list(_sys14.modules.items()):
+        if name.startswith("goldenswing") \
+                and isinstance(module, _types14.ModuleType) \
+                and name not in _MODULES14:
+            _MODULES14[name] = module
+
+
+_globals14 = globals
+
+
+def _restore14_env() -> None:
+    # Direct dict access: getattr/setattr themselves may
+    # be the poisoned builtins.
+    _bd = _builtins14.__dict__
+    _changed = False
+    for name, value in _BUILTINS14.items():
+        if _bd.get(name) is not value:
+            _bd[name] = value
+            _changed = True
+    for name, module in _MODULES14.items():
+        if _sys14.modules.get(name) is not module:
+            _sys14.modules[name] = module
+            _changed = True
+    if _changed:
+        # Cached decodings computed under poisoned
+        # builtins/modules are not evidence.
+        _cached = _globals14().get(
+            "_encoded14_variants_cached")
+        if _cached is not None:
+            _cached.cache_clear()
+    return _changed
+
 
 def _skeleton(text: str) -> str:
     folded = unicodedata.normalize("NFKC", _decode_encoded(text))
@@ -392,6 +788,8 @@ def _secret_value_hit(text: str) -> bool:
                "recovery", "seed", "backup", "restore",
                "mnemonic", "passphrase", "passcode", "cvv",
                "cvc", "iban", "otp", "one")
+    if any(_SECRET14_RE.search(v) for v in variants):
+        return True
     if any(any(marker in v.casefold() for marker in markers)
            and (_SECRET_VALUE_RE.search(v)
                 or _SECRET_VALUE_CI_RE.search(v)
@@ -742,6 +1140,9 @@ def _dissent_polarities(data):
                 return
             seen.add(id(node))
             for key, value in list(dict.items(node)):
+                if isinstance(key, str) and \
+                        _authority14_dissent(key, value):
+                    voices.add(-1)
                 if isinstance(key, str):
                     phrases.update(_phrase_polarities(key))
                     kind = _voice_key_kind(_skeleton(key))
@@ -1002,6 +1403,7 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
     bar, unknown timeframe) — an unmeasured feed must not
     render as fresh.
     """
+    _restore14_canonical()
     if _FACT_PINS_POISONED or type(timeframe) is not str:
         return None
     pins_before = _fact_pins()
@@ -1285,6 +1687,7 @@ def _restore_fact_pins(pins) -> None:
 
 def _clean_facts(ctx, frame=None) -> dict:
     """Scalar journal facts from a mapping, injection-safe."""
+    _restore14_canonical()
     if _FACT_PINS_POISONED or not isinstance(ctx, dict):
         return {}
     pins_before = _fact_pins()
@@ -1444,6 +1847,7 @@ def detector_facts(signal, frame=None) -> dict:
     journal fact must be readable, not a dump.  Returns {} when
     the signal carries no live_context.
     """
+    _restore14_canonical()
     pins_before = _fact_pins()
     try:
         # No `or {}`: a lying __bool__ hid real facts, and a
@@ -1475,6 +1879,8 @@ def trigger_decision_block(*, route: str, source: str,
     nothing shadowed) — the trigger path routes it, the scan
     itself never orders.
     """
+    _restore14_canonical()
+
     def _text(value):
         if not isinstance(value, str):
             return None
@@ -1530,3 +1936,58 @@ def trigger_decision_block(*, route: str, source: str,
                            if isinstance(detector_facts, dict)
                            else {}),
     }
+
+
+# Canonical snapshot (journal14b): a callback rebinding a
+# journal-audit helper/module/vocabulary BEFORE the next
+# entry captured the poisoned state as the pin baseline.
+# Snapshot at import; public entries restore first.
+def _restore14_canonical() -> None:
+    _restore14_env()
+    canonical = _globals14().get("_CANONICAL14")
+    if not canonical:
+        return
+    _g = _globals14()
+    _items = _g.get("_CANONICAL14_ITEMS")
+    if _items is not None and tuple(
+            map(_g.get, _items[0])) == _items[1]:
+        return
+    _cached = _g.get("_encoded14_variants_cached")
+    if _cached is not None:
+        _cached.cache_clear()
+    for name, value in canonical.items():
+        current = _g.get(name)
+        if type(value) is dict and type(current) is dict:
+            if current != value:
+                current.clear()
+                current.update(value)
+            _g[name] = current
+        elif type(value) in (set, frozenset) and type(
+                current) in (set, frozenset):
+            if current != value:
+                try:
+                    current.clear()
+                    current.update(value)
+                except AttributeError:
+                    _g[name] = value
+            else:
+                _g[name] = current
+        elif current is not value:
+            _g[name] = dict(value) if type(value) is dict \
+                else value
+
+
+_CANONICAL14 = {
+    _name: (dict(_value) if type(_value) is dict
+            else set(_value) if type(_value) is set
+            else _value)
+    for _name, _value in list(globals().items())
+    if not _name.startswith("__")
+    and _name not in ("_MODULES14", "_BUILTINS14")
+    and (type(_value) in (str, int, float, bool, tuple,
+                          frozenset, set, dict, re.Pattern)
+         or callable(_value)
+         or isinstance(_value, _types14.ModuleType))}
+_CANONICAL14_ITEMS = (tuple(_CANONICAL14),
+                      tuple(_CANONICAL14.values()))
+_register14_modules()

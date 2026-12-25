@@ -39,13 +39,24 @@ from .learning import TradeBookFold, TradeJournal, _join_open_close, known_pnl
 REPORTS_DIRNAME = "reports"
 
 
-def _restore_canonical() -> None:
+from .journal_audit import (
+    _authority14_dissent,
+    _csv_dup14_dissent,
+    _encoded14_variants,
+    _redact14_encoded,
+    _register14_modules,
+    _restore14_env,
+)
+
+
+def _restore_canonical(_env14=_restore14_env) -> None:
     """Snapshot/restore (jrnl12b): a callback rebinding
     vocabularies/thresholds/label caches mid-grade or
     mid-render forged a clean grade for the next row.
     Canonical globals are captured at import (module
     foot); any rebind is restored and label caches
     cleared before grading/rendering resumes."""
+    _env14()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -217,6 +228,11 @@ def _vocab_uncached(stored: str) -> set:
         for _variant in _encoded_variants(_tok):
             _readings.append(_canon(_variant.translate(
                 _SMALL_CAPS)).translate(_LEET))
+    # Round14 alphabets (journal14b): morse/binary/b85/
+    # rot47/caesar/UTF-7/punycode/uu/qp verdict words.
+    for _variant in _encoded14_variants(decoded.strip()):
+        _readings.append(_canon(_variant.translate(
+            _SMALL_CAPS)).translate(_LEET))
     for variant in dict.fromkeys(
             tuple(_readings)
             + tuple(r.replace("l", "i") for r in _readings)
@@ -332,6 +348,7 @@ def _phrase_dissent_uncached(stored: str) -> bool:
     readings.append(re.sub(
         r"(?<=[a-z0-9])(?=[A-Z])", " ", stored))
     readings.extend(_encoded_variants(stored.strip()))
+    readings.extend(_encoded14_variants(stored.strip()))
     for tok in stored.split():
         readings.extend(_encoded_variants(tok))
     # Camel dress inside encoded dress (reader14b):
@@ -358,6 +375,12 @@ def _dup_key_dissent(text: str) -> bool:
     {"filled":true,"filled":false} / {"r_net":2,"r_net":-5}
     beside a booked win is two voices, never the last one
     alone.  Identical repeats are the same fact."""
+    if _csv_dup14_dissent(text):
+        return True
+    if len(re.findall(r"=[0-9A-Fa-f]{2}", text)) >= 2:
+        # Quoted-printable dress is one encoded value,
+        # never duplicate kv pairs (journal14b).
+        return False
     seen = {}
     for key, value in re.findall(
             r"[\"']?([A-Za-z_][\w-]*)[\"']?\s*[:=]\s*"
@@ -440,6 +463,9 @@ def _claim_false_value(value) -> bool:
         words.update(
             re.sub(r"[^a-z0-9]", "", _canon(variant))
             for variant in _encoded_variants(stored))
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon(variant))
+            for variant in _encoded14_variants(stored))
         return bool(words & {"false", "no", "none", "0",
                              "off", "n"})
     return False
@@ -447,6 +473,15 @@ def _claim_false_value(value) -> bool:
 
 def _claim_dissent(key, value) -> bool:
     """One key/value execution-claim dissent (reader14b)."""
+    if _authority14_dissent(key, value):
+        return True
+    if isinstance(key, str):
+        for _variant in _encoded14_variants(
+                str.__str__(key)):
+            if _claim_squash(_variant) in (
+                    _CLAIM_FALSE_SQ | _CLAIM_LABEL_KEYS) \
+                    and _claim_dissent(_variant, value):
+                return True
     squash = _claim_squash(key)
     if squash in _CLAIM_FALSE_SQ \
             and _claim_false_value(value):
@@ -474,6 +509,10 @@ def _claim_dissent(key, value) -> bool:
         words.update(
             re.sub(r"[^a-z0-9]", "", _canon(variant))
             for variant in _encoded_variants(text.strip()))
+        words.update(
+            re.sub(r"[^a-z0-9]", "", _canon(variant))
+            for variant in _encoded14_variants(
+                text.strip()))
         return bool(words & _CLAIM_LABEL_VALUES)
     return False
 
@@ -620,6 +659,8 @@ def _redact_secrets(text: str) -> str:
     # PEM header, grouped card, passphrase/mnemonic/
     # wallet-seed tails, login/verification/pin codes and
     # auth-token/x-api-key/private-key/ssh-key values.
+    # Encoded secret dress (journal14b) first.
+    text = _redact14_encoded(text)
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
                   "<redacted>", text)
     text = re.sub(
@@ -1354,7 +1395,10 @@ def _unbooked_row(row: dict) -> bool:
                                 collections.deque.__len__(
                                     _cur), 1000)))
                 elif isinstance(_cur, (set, frozenset)):
-                    _stack.extend(_cur)
+                    _stack.extend(list(
+                        set.__iter__(_cur)
+                        if isinstance(_cur, set)
+                        else frozenset.__iter__(_cur)))
     outcome = row.get("outcome")
     if isinstance(outcome, str):
         canon = _leet_canon(outcome)
@@ -1434,7 +1478,15 @@ def _deep_plain(value, depth=0):
         # never consumed by the first scan and empty for
         # the second.
         try:
-            items = list(value)[:1002]
+            # Stored items (journal14b): a lying set
+            # iterated ["win"] over stored dissent.
+            if isinstance(value, (set, frozenset)):
+                items = list(
+                    set.__iter__(value)
+                    if isinstance(value, set)
+                    else frozenset.__iter__(value))[:1002]
+            else:
+                items = list(value)[:1002]
         except (Exception, SystemExit):  # noqa: BLE001
             return [{"needs_review": True}]
         plain_items = [_deep_plain(v, depth + 1)
@@ -1498,6 +1550,15 @@ def _dict_rows(rows, measured: bool = False) -> list[dict]:
             stored = {}
         if _open_state_row(stored):
             row["status"] = "open"
+        # Identity only (journal14b): a dressed duplicate
+        # stand-in merges with its clean twin in dedupe
+        # instead of counting as a second trade.
+        for _id_key in ("alert_id", "ticket"):
+            _id_val = dict.get(source, _id_key) \
+                if isinstance(source, dict) else None
+            if isinstance(_id_val, (str, int)) \
+                    and not isinstance(_id_val, bool):
+                row[_id_key] = _id_val
         return row
 
     def _snapshot(r):
@@ -1769,7 +1830,8 @@ def _dedupe_trades(trades: list[dict]) -> list[dict]:
     second trade whenever both closes shared a stamp, so
     iter/index graded one trade the scan and PerformanceBook
     graded as two (battery34 id_reuse)."""
-    seen, seen_ids, out = set(), set(), []
+    seen, seen_ids, out = {}, set(), []
+    seen_identity = {}
     for t in trades:
         if id(t) in seen_ids:   # same object listed twice: alias
             continue
@@ -1792,8 +1854,49 @@ def _dedupe_trades(trades: list[dict]) -> list[dict]:
                 key = None
         if key is not None:
             if key in seen:
+                # Dressed duplicate (journal14b): the
+                # second copy's dissent is not dropped
+                # with its count — exactly once, unclean.
+                if _flagged_value(t.get("needs_review")):
+                    _idx = seen[key]
+                    out[_idx] = dict(
+                        out[_idx], needs_review=True)
                 continue
-            seen.add(key)
+            _identity = key[:2]
+            if _identity in seen_identity:
+                _idx = seen_identity[_identity]
+                _kept = out[_idx]
+                _standin = _flagged_value(
+                    t.get("needs_review")) and \
+                    t.get("r_net") is None and \
+                    t.get("pnl_money") is None
+                _kept_standin = _flagged_value(
+                    _kept.get("needs_review")) and \
+                    _kept.get("r_net") is None and \
+                    _kept.get("pnl_money") is None
+                if _standin and not _kept_standin:
+                    out[_idx] = dict(
+                        _kept, needs_review=True)
+                    continue
+                if _kept_standin and not _standin:
+                    out[_idx] = dict(
+                        t, needs_review=True)
+                    seen[key] = _idx
+                    continue
+            _aid_seen = seen_identity.get(key[0])
+            if _aid_seen is not None:
+                _kept_key = _trade_key(out[_aid_seen])
+                if _kept_key is not None and \
+                        _kept_key[2:] == key[2:]:
+                    # Same alert + economics, dressed
+                    # ticket (journal14b): one trade.
+                    out[_aid_seen] = dict(
+                        out[_aid_seen],
+                        needs_review=True)
+                    continue
+            seen[key] = len(out)
+            seen_identity.setdefault(_identity, len(out))
+            seen_identity.setdefault(key[0], len(out))
         out.append(t)
     return out
 
@@ -1896,6 +1999,14 @@ def _trade_key(t: dict):
         # only when the whole aid is ASCII.
         aid_key = str(int(_aid_match.group(1)))
     else:
+        # Encoded id dress (journal14b): base85("a1") is
+        # alert a1, never a minted second sample.
+        _aid_variants = [
+            v for v in _encoded14_variants(
+                str.__str__(aid), _gate=False)
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v)]
+        if _aid_variants:
+            aid = min(_aid_variants)
         # Separator dress (jrnl10b): "a-1"/"a_1" is alert
         # a1 respelled, never a minted second sample.
         aid_key = re.sub(
@@ -3702,14 +3813,22 @@ def build_report_file(journal: TradeJournal, *,
 # clean grade, captured once at import for _restore_canonical.
 _CANONICAL_GLOBALS = {
     _name: _value for _name, _value in list(globals().items())
-    if (_name.isupper() or _name.startswith("_"))
+    if (_name.isupper() or _name.startswith("_")
+            # journal14b: module attributes and
+            # imported callables are canonical too
+            # (reporting.re / summary phrase_dissent
+            # rebinding poisoned the next render).
+            or type(_value).__name__ == "module"
+            or getattr(_value, "__module__", None)
+            not in (None, __name__))
     and (type(_value) in (str, int, float, bool, tuple,
                          frozenset, re.Pattern, dict)
          # jrnl13b: the redactor/formatter functions
          # themselves are canonical — a callback
          # rebinding _redact_secrets to identity leaked
          # every later recap/export.
-         or callable(_value))
+         or callable(_value)
+         or type(_value).__name__ == "module")
     and _name not in ("_KNOWN_SQ_CACHE",)
     and not _name.startswith("__")}
 _CANONICAL_GLOBALS = {
@@ -3720,3 +3839,4 @@ _CANONICAL_GLOBALS = {
 _CANONICAL_ITEMS = (_CANONICAL_GLOBALS,
                     tuple(_CANONICAL_GLOBALS),
                     tuple(_CANONICAL_GLOBALS.values()))
+_register14_modules()

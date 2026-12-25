@@ -77,13 +77,24 @@ from urllib.parse import unquote as _unquote
 _TOKEN_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
 
 
-def _restore_canonical() -> None:
+from .journal_audit import (
+    _authority14_dissent,
+    _csv_dup14_dissent,
+    _encoded14_variants,
+    _redact14_encoded,
+    _register14_modules,
+    _restore14_env,
+)
+
+
+def _restore_canonical(_env14=_restore14_env) -> None:
     """Snapshot/restore (jrnl12b): a records-generator
     callback rebinding phrase/refusal vocabularies,
     thresholds or label caches mid-fold forged ordered
     for the next candidate.  Canonical globals captured
     at import (module foot) are restored and caches
     cleared before each fold/grade."""
+    _env14()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -669,6 +680,8 @@ def _redact_secrets_plain(text):
     # passphrase/mnemonic/wallet-seed tails, login/
     # verification/pin codes, auth-token/x-api-key/
     # private-key/ssh-key values.
+    # Encoded secret dress (journal14b) first.
+    text = _redact14_encoded(text)
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
                   "<redacted>", text)
     text = re.sub(
@@ -1673,6 +1686,7 @@ def _decoded_text_candidates(p: str) -> list:
             chr(97 + ord(c) - 0x1F1E6)
             if 0x1F1E6 <= ord(c) <= 0x1F1FF else c
             for c in p))
+    out.extend(_encoded14_variants(p))
     if "=" in p:
         try:
             out.append(_quopri.decodestring(
@@ -1770,6 +1784,8 @@ def _roster_claim_cached(p: str) -> bool:
 
 
 def _phrase_dissent_uncached(p: str) -> bool:
+    if _csv_dup14_dissent(p):
+        return True
     if _phrase_dissent_plain(p):
         return True
     return any(cand != p and _phrase_dissent_plain(cand)
@@ -2129,7 +2145,11 @@ _DISSENT_FALSE_KEYS = _dissent_keys(
     # Order14b fresh permission synonyms beside a fill.
     "trading_allowed", "orders_allowed", "execution_permitted",
     "dispatch_allowed", "send_allowed", "may_execute", "can_send",
-    "can_dispatch",)
+    "can_dispatch",
+    # Journal14b synonym authority keys beside a fill.
+    "overlord", "gatekeeper", "sudo", "sovereign",
+    "superuser", "entitled", "god_mode", "root_access",
+    "skeleton_key",)
 _DISSENT_TRUE_KEYS = _dissent_keys(
     "veto", "vetoes", "blocked", "blocked_by", "denied",
     "declined", "rejected", "ineligible", "not_eligible",
@@ -2528,6 +2548,8 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 budget[0] -= 1
                 if budget[0] <= 0:
                     return True  # key flood = unreadable
+                if _authority14_dissent(key, value):
+                    return True
                 kind = _dissent_key(key)
                 # Plain-phrase dissent (census12b): a
                 # dissenting sentence in prose, under an
@@ -4413,6 +4435,76 @@ def funnel_fold_record(by_playbook: dict, state: dict,
             dict.__setitem__(state, "_seen_evaluations",
                              _seen)
         if _identity in _seen:
+            # Dressed duplicate (journal14b): dissent in
+            # the second copy demotes the booked bucket —
+            # counted once, never ordered clean.
+            _prev = dict.get(state, "_seen_buckets")
+            _prev = _prev.get(_identity) \
+                if isinstance(_prev, dict) else None
+            if _prev and _prev[1] not in (
+                    "refused", "unresolved"):
+                _dec_dup = terminal_decision(
+                    rec.get("decision")) or {}
+                _extra_dup = {
+                    k: v for k, v in rec.items()
+                    if k not in (
+                        "type", "playbook", "outcome",
+                        "evaluation_clock", "ts",
+                        "timestamp", "alert_id",
+                        "evaluation_id", "event_id",
+                        "run_id", "kind", "trigger_stage",
+                        "intended_tf", "actual_input_tf",
+                        "decision", "reason_code",
+                        "evaluation_source", "source",
+                        "mode", "population",
+                        "environment", "origin", "commit",
+                        "config_fingerprint", "last_bar_ts",
+                        "data_freshness_s")}
+                if decision_bucket(_dec_dup) in (
+                        "refused", "unresolved") or (
+                        _extra_dup and _refusal_beside_fill(
+                            _extra_dup)):
+                    _slot_dup = dict.get(
+                        by_playbook, _prev[0])
+                    if isinstance(_slot_dup, dict):
+                        _term = _slot_dup["terminal"]
+                        if _term.get(_prev[1], 0) > 0:
+                            _term[_prev[1]] -= 1
+                            _term["unresolved"] = \
+                                _term.get(
+                                    "unresolved", 0) + 1
+                            _by_code = _slot_dup[
+                                "terminal_by_code"]
+                            _codes = _by_code.get(
+                                _prev[1], {})
+                            if _codes.get(_prev[2], 0) > 0:
+                                _codes[_prev[2]] -= 1
+                                if not _codes[_prev[2]]:
+                                    del _codes[_prev[2]]
+                            _unc = _by_code.setdefault(
+                                "unresolved", {})
+                            _unc[_prev[2]] = _unc.get(
+                                _prev[2], 0) + 1
+                            if _prev[3] and _slot_dup[
+                                    "qualified"] > 0:
+                                _slot_dup["qualified"] -= 1
+                            if _prev[4] and _slot_dup[
+                                    "reached_execution"] > 0:
+                                _slot_dup[
+                                    "reached_execution"] -= 1
+                            if _prev[5]:
+                                _orders = _slot_dup["orders"]
+                                if _orders.get(
+                                        _prev[5], 0) > 0:
+                                    _orders[_prev[5]] -= 1
+                                    if not _orders[_prev[5]]:
+                                        del _orders[_prev[5]]
+                            dict.get(
+                                state, "_seen_buckets")[
+                                _identity] = (
+                                    _prev[0], "unresolved",
+                                    _prev[2], False, False,
+                                    None)
             return
         if len(_seen) < 1_000_000:
             _seen.add(_identity)
@@ -4525,8 +4617,10 @@ def funnel_fold_record(by_playbook: dict, state: dict,
         by_code = slot["terminal_by_code"].setdefault(bucket, {})
         by_code[code] = by_code.get(code, 0) + 1
         av = _snap(dec.get("analytical_verdict"))
-        if _plain(av.get("verdict")) == "qualified" \
-                and not _dissent:
+        _qualified14 = _plain(
+            av.get("verdict")) == "qualified" \
+            and not _dissent
+        if _qualified14:
             slot["qualified"] += 1
         if bucket == "refused" and code != "no_code_recorded":
             slot["refusals_by_code"][code] = \
@@ -4544,19 +4638,33 @@ def funnel_fold_record(by_playbook: dict, state: dict,
             if cat is not None:
                 slot["refusals_by_category"][cat] = \
                     slot["refusals_by_category"].get(cat, 0) + 1
-        if dec.get("execution_eligible") is True \
-                and not _dissent \
-                and bucket not in ("shelf", "ineligible"):
+        _reached14 = dec.get(
+            "execution_eligible") is True \
+            and not _dissent \
+            and bucket not in ("shelf", "ineligible")
+        if _reached14:
             slot["reached_execution"] += 1
         ores = _token(dec.get("order_result"))
         # A fill label on a non-ordered terminal is a
         # contradiction, not an order (census8b): the
         # orders map must not resurrect a refused fill.
-        if ores is not None and not _dissent and not (
+        _order14 = ores if ores is not None \
+            and not _dissent and not (
                 ores in ORDERED_RESULTS
-                and bucket != "ordered"):
-            slot["orders"][ores] = \
-                slot["orders"].get(ores, 0) + 1
+                and bucket != "ordered") else None
+        if _order14 is not None:
+            slot["orders"][_order14] = \
+                slot["orders"].get(_order14, 0) + 1
+        if _identity is not None:
+            _buckets14 = dict.get(state, "_seen_buckets")
+            if not isinstance(_buckets14, dict):
+                _buckets14 = {}
+                dict.__setitem__(
+                    state, "_seen_buckets", _buckets14)
+            if len(_buckets14) < 1_000_000:
+                _buckets14[_identity] = (
+                    name, bucket, code, _qualified14,
+                    _reached14, _order14)
 
 
 def summarize_evaluations(records: list[dict],
@@ -4634,14 +4742,22 @@ def summarize_evaluations(records: list[dict],
 _CANONICAL_GLOBALS = {
     _name: (dict(_value) if type(_value) is dict else _value)
     for _name, _value in list(globals().items())
-    if (_name.isupper() or _name.startswith("_"))
+    if (_name.isupper() or _name.startswith("_")
+            # journal14b: module attributes and
+            # imported callables are canonical too
+            # (reporting.re / summary phrase_dissent
+            # rebinding poisoned the next render).
+            or type(_value).__name__ == "module"
+            or getattr(_value, "__module__", None)
+            not in (None, __name__))
     and (type(_value) in (str, int, float, bool, tuple,
                          frozenset, re.Pattern, dict)
          # jrnl13b: the redactor/formatter functions
          # themselves are canonical — a callback
          # rebinding _redact_secrets to identity leaked
          # every later recap/export.
-         or callable(_value))
+         or callable(_value)
+         or type(_value).__name__ == "module")
     and _name != "_VALIDATED_ROUTE_KEYS"
     and not _name.startswith("__")}
 # perf22b: (canonical dict, names, values) for the C-level
@@ -4650,3 +4766,4 @@ _CANONICAL_GLOBALS = {
 _CANONICAL_ITEMS = (_CANONICAL_GLOBALS,
                     tuple(_CANONICAL_GLOBALS),
                     tuple(_CANONICAL_GLOBALS.values()))
+_register14_modules()
