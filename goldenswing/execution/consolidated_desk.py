@@ -177,10 +177,48 @@ def _geo_pos(v) -> float | None:
 
 
 def _count(v) -> int | None:
+    # Risk14b: a Decimal count is honest dress (the sizing
+    # path's own number shape), judged at stored value.
+    from decimal import Decimal as _Dec
+    if type(v) is _Dec:
+        if not v.is_finite() or v != v.to_integral_value() \
+                or v < 0 or v > _COUNT_MAX:
+            return None
+        return int(v)
     f = _fin(v)
     if f is None or f < 0 or f > _COUNT_MAX or f != int(f):
         return None
     return int(f)
+
+
+def _count_dressed(v) -> int | None:
+    """A count claim in dress (risk14b twin values): plain,
+    Decimal/Fraction, digit string or number word."""
+    c = _count(v)
+    if c is not None:
+        return c
+    if isinstance(v, str):
+        text = str.__str__(v).strip().lower()
+        words = {"zero": 0, "one": 1, "two": 2, "three": 3,
+                 "four": 4, "five": 5, "six": 6, "seven": 7,
+                 "eight": 8, "nine": 9, "ten": 10}
+        if text in words:
+            return words[text]
+        if text.isdigit() and len(text) <= 7:
+            return int(text) if int(text) <= _COUNT_MAX else None
+    return None
+
+
+def _r_dressed(v) -> float | None:
+    """An R value in dress (risk14b): Decimal loss booked
+    unknown while Fraction booked loss."""
+    from decimal import Decimal as _Dec
+    if type(v) is _Dec:
+        if not v.is_finite() or abs(v.adjusted()) > 400:
+            return None
+        f = float(v)
+        return f if math.isfinite(f) else None
+    return _fin(v)
 
 
 def _agg_consistent(closed, wins, sum_r) -> bool:
@@ -756,6 +794,71 @@ class DeskProposal:
         return ""
 
 
+_LOSS_TWIN_KEYS = frozenset({
+    "lossstreak", "consecutiveloss", "losingstreak",
+    "conseclosses", "lossesinarow", "streaklosses",
+    "consecutivelosses"})
+_POS_TWIN_KEYS = frozenset({
+    "openpositioncount", "positionsopen", "positioncount",
+    "opencount", "positionscount", "openpositions"})
+
+
+def _twin_count_claims(proposal):
+    """(loss_claim, pos_claim, junk) from synonym/nested
+    count twins riding a proposal (risk14b): loss_streak=6
+    or meta={open_positions: 3} beside proven zeros
+    classified LOW.  A present twin binds at its dressed
+    value; an unreadable twin is junk evidence."""
+    loss = pos = None
+    junk = False
+
+    def fold(key):
+        if not isinstance(key, str):
+            return ""
+        text = _canon_label(str.__str__(key)).replace("_", "")
+        return text.translate(str.maketrans(
+            {"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"}))
+
+    def scan(items, depth):
+        nonlocal loss, pos, junk
+        for key, value in items:
+            folded = fold(key)
+            if folded in _LOSS_TWIN_KEYS \
+                    or folded in _POS_TWIN_KEYS:
+                claim = _count_dressed(value)
+                if claim is None:
+                    junk = True
+                elif folded in _LOSS_TWIN_KEYS:
+                    loss = claim if loss is None \
+                        else max(loss, claim)
+                else:
+                    pos = claim if pos is None \
+                        else max(pos, claim)
+            elif depth < 2 and isinstance(value, dict):
+                scan(list(dict.items(value))[:64], depth + 1)
+            elif depth < 2 and hasattr(value, "__dict__") \
+                    and not isinstance(
+                        value, (str, bytes, list, tuple)):
+                try:
+                    nested = object.__getattribute__(
+                        value, "__dict__")
+                except Exception:  # noqa: BLE001
+                    nested = None
+                if isinstance(nested, dict):
+                    scan(list(dict.items(nested))[:64],
+                         depth + 1)
+
+    try:
+        stored = object.__getattribute__(proposal, "__dict__")
+    except Exception:  # noqa: BLE001
+        stored = {}
+    if isinstance(stored, dict):
+        scan([(k, v) for k, v in dict.items(stored)
+              if k not in ("consecutive_losses",
+                           "open_positions")][:128], 0)
+    return loss, pos, junk
+
+
 def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
     """An independent EXACT copy of a proposal.  The desk/ledger
     never hold the caller's object: mutating it after PROPOSE
@@ -777,6 +880,9 @@ def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
         return exact if exact is not None else v
 
     def _int(v):
+        c = _count(v)
+        if c is not None:
+            return c
         f = _fin(v)
         return int(f) if f is not None and f == int(f) \
             and abs(f) <= 10 ** 9 else _num(v)
@@ -842,6 +948,19 @@ def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
         raw = pieces
     if isinstance(raw, list):
         raw = [_text(x) if isinstance(x, str) else x for x in raw]
+    # Risk14b: synonym/nested count twins bind over the
+    # canonical counts (the wider claim governs); junk twin
+    # evidence makes the count unreadable, never zero.
+    _loss_twin, _pos_twin, _twin_junk = \
+        _twin_count_claims(proposal)
+    for _name, _claim in (("consecutive_losses", _loss_twin),
+                          ("open_positions", _pos_twin)):
+        if _claim is not None:
+            _canon = _count_dressed(_f[_name])
+            _f[_name] = _claim if _canon is None \
+                else max(_canon, _claim)
+        elif _twin_junk:
+            _f[_name] = float("nan")
     return DeskProposal(
         playbook=_text(_f["playbook"]),
         direction=_int(_f["direction"]),
@@ -1428,11 +1547,44 @@ class OpportunityLedger:
             playbook = rec.get("playbook")
             risk_class = rec.get("risk_class")
             result = rec.get("result")
+            # Risk14b: dressed result vocabulary ("WIN",
+            # "won", "lost") is the same outcome word.
+            if isinstance(result, str):
+                result = {"win": "win", "won": "win",
+                          "loss": "loss", "lost": "loss",
+                          "breakeven": "breakeven",
+                          "break_even": "breakeven",
+                          "unknown": "unknown"}.get(
+                              str.__str__(result).strip().lower(),
+                              result)
             if not isinstance(playbook, str) or not playbook.strip() \
                     or risk_class not in RISK_CLASSES or result not in (
                     None, "win", "loss", "breakeven", "unknown"):
                 raise ValueError("forged outcome vocabulary")
-            r = _fin(rec.get("r"))
+            r = _r_dressed(rec.get("r"))
+            # Risk14b: a pnl/outcome twin dissenting from
+            # the booked result is two outcomes at once --
+            # a win with pnl=-50 booked as a win.
+            for _twin_key in ("pnl", "profit", "profit_loss"):
+                if _twin_key in rec:
+                    _twin_r = _r_dressed(rec.get(_twin_key))
+                    if _twin_r is None or r is None or (
+                            (_twin_r > 0) != (r > 0)
+                            or (_twin_r < 0) != (r < 0)):
+                        raise ValueError(
+                            "outcome pnl twin dissents")
+            _outcome_twin = rec.get("outcome")
+            if isinstance(_outcome_twin, str) and result \
+                    is not None:
+                _twin_word = {"win": "win", "won": "win",
+                              "loss": "loss", "lost": "loss",
+                              "breakeven": "breakeven"}.get(
+                                  str.__str__(_outcome_twin)
+                                  .strip().lower())
+                if _twin_word is not None \
+                        and _twin_word != result:
+                    raise ValueError(
+                        "outcome word twin dissents")
             if result == "unknown":
                 outcome = TradeOutcome(
                     _label(_identity(playbook)), risk_class, 0.0, "unknown",
@@ -1583,7 +1735,7 @@ class OpportunityLedger:
         # A corrupt/absurd R (junk, bool, NaN/inf, 10**400, 1e308
         # sums fabricating inf expectancy) is UNKNOWN: never a
         # crash on the close path, never a fabricated win.
-        rf = _fin(r)
+        rf = _r_dressed(r)
         if rf is None or abs(rf) > _R_MAX:
             result, r = "unknown", 0.0
         else:

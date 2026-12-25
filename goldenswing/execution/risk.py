@@ -47,6 +47,7 @@ drawdown and cleared its halt inside the same session — the
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import html
 import json
@@ -56,9 +57,11 @@ import re
 import stat as _stat
 import threading
 import unicodedata
+from array import array as _Array
+from collections import deque as _Deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, localcontext
+from decimal import Decimal, getcontext, localcontext, setcontext
 from fractions import Fraction
 from pathlib import Path
 
@@ -80,15 +83,38 @@ class _callback_mark:
     (risk13a): descriptor getters, forged numpy item()
     and spec properties ran outside any mark and reset a
     latched halt through a second instance mid-check.
-    The reentry guard reads this mark on every instance."""
+    The reentry guard reads this mark on every instance.
+
+    Snapshot/restore (risk14a): operator code mutating
+    this module's globals (rebinding _plain_num to claim
+    every equity is the anchor, clearing the base85
+    alphabet), the path-lock registry contents, or the
+    decimal context precision mid-check governed the
+    verdict that followed.  The mark snapshots all three
+    and restores them on exit — a callback's mutations
+    never outlive the segment that ran it."""
 
     def __enter__(self):
         self._depth = getattr(_CALLBACK_TLS, "depth", 0)
         _CALLBACK_TLS.depth = self._depth + 1
+        self._globals = dict(globals())
+        self._locks = dict(_PATH_LOCKS)
+        self._ctx = getcontext().copy()
         return self
 
     def __exit__(self, *exc):
         _CALLBACK_TLS.depth = self._depth
+        current = globals()
+        for key in list(current):
+            if key not in self._globals:
+                del current[key]
+        for key, value in self._globals.items():
+            if current.get(key) is not value:
+                current[key] = value
+        if _PATH_LOCKS != self._locks:
+            _PATH_LOCKS.clear()
+            _PATH_LOCKS.update(self._locks)
+        setcontext(self._ctx)
         return False
 
 
@@ -314,50 +340,174 @@ _CONTAINER_KEYS = frozenset({
     "outcome"})
 
 
+def _same_values(values) -> bool:
+    try:
+        return all(value == values[0] for value in values[1:])
+    except Exception:  # noqa: BLE001 - evil __eq__ = conflict
+        return False
+
+
 def _unwrap_container(v, _depth=0, _keys=_CONTAINER_KEYS):
-    """Single-value container dress unwrapped (risk12a):
-    [2] / (2,) / {2} / {"value": 2} / a one-shot generator
-    yielding 2 all dropped a tighter config limit, a loss
-    and an open count on the floor — the container was
-    unreadable, so the looser default / unknown governed.
-    Exact container types only (no lying subclass
-    iteration); multi-value containers stay unreadable.
-    Generator consumption is operator code: it runs under
-    the shared callback mark, so it cannot reset a halt
-    or reenter a guard mid-parse."""
+    """Single-value container dress unwrapped (risk12a,
+    widened risk14a): [2] / (2,) / {2} / {"value": 2} / a
+    one-shot generator yielding 2 all dropped a tighter
+    config limit, a loss and an open count on the floor —
+    the container was unreadable, so the looser default /
+    unknown governed.  The same dress in deque / array /
+    bytearray / memoryview / OrderedDict / namedtuple /
+    namespace / stored-value and descriptor wrappers /
+    custom iterables / numpy arrays stating a -20% equity
+    never latched either.  Subclass containers read their
+    STORED entries (no lying iteration); wrapper values
+    are honoured only by the fail-closed callers, exactly
+    like every other dress.  Multi-value / conflicting
+    containers stay unreadable.  Consumption and
+    descriptor reads are operator code: they run under
+    the shared callback mark, so they cannot reset a
+    halt or reenter a guard mid-parse."""
     if _depth > 4:
         return v
-    if type(v) in (list, tuple, set, frozenset):
-        if len(v) == 1:
-            return _unwrap_container(
-                next(iter(v)), _depth + 1, _keys)
+    cls = type(v)
+    if cls in (bool, int, float, str, bytes, Decimal,
+               Fraction, type(None)):
         return v
-    if type(v) is dict:
-        if len(v) == 1:
-            return _unwrap_container(
-                next(iter(v.values())), _depth + 1, _keys)
-        known = [v[k] for k in v
-                 if type(k) is str and k in _keys]
-        if len(known) == 1:
-            return _unwrap_container(known[0], _depth + 1, _keys)
-        return v
-    if getattr(type(v), "__next__", None) is not None:
-        items = []
-        depth = getattr(_CALLBACK_TLS, "depth", 0)
-        _CALLBACK_TLS.depth = depth + 1
+    # Dressed subclasses read stored values only.
+    if isinstance(v, str):
+        return "".join(str.__iter__(v))
+    if isinstance(v, bytes):
+        return bytes(bytes.__iter__(v))
+    if isinstance(v, Decimal):
+        return Decimal(Decimal.__str__(v))
+    if isinstance(v, Fraction):
+        return Fraction(Fraction.numerator.__get__(v),
+                        Fraction.denominator.__get__(v))
+    if isinstance(v, (bytearray, memoryview)):
+        return bytes(v)
+    if cls.__module__ == "numpy" and cls.__name__ == "ndarray":
         try:
-            for item in v:
+            with _callback_mark():
+                if v.size != 1:
+                    return v
+                return _unwrap_container(v.item(), _depth + 1,
+                                         _keys)
+        except Exception:  # noqa: BLE001 - unreadable dress
+            return v
+    if cls.__module__ == "numpy" and cls.__name__ in _NUMPY_SCALARS:
+        return v
+    # Namedtuple dress: known field names govern.
+    fields = getattr(cls, "_fields", None)
+    if isinstance(v, tuple) and isinstance(fields, tuple) \
+            and fields and all(type(f) is str for f in fields) \
+            and len(fields) == tuple.__len__(v):
+        known = [tuple.__getitem__(v, i)
+                 for i, f in enumerate(fields) if f in _keys]
+        if len(known) == 1 or (known and _same_values(known)):
+            return _unwrap_container(known[0], _depth + 1, _keys)
+        if known:
+            return v
+    for base in (list, tuple, set, frozenset):
+        if isinstance(v, base):
+            items = []
+            for item in base.__iter__(v):
                 items.append(item)
                 if len(items) > 1:
                     break
+            if len(items) == 1:
+                return _unwrap_container(items[0], _depth + 1,
+                                         _keys)
+            return v
+    if isinstance(v, (_Deque, _Array)):
+        items = []
+        stored_iter = _Deque.__iter__ if isinstance(v, _Deque) \
+            else _Array.__iter__
+        for item in stored_iter(v):
+            items.append(item)
+            if len(items) > 1:
+                break
+        if len(items) == 1:
+            return _unwrap_container(items[0], _depth + 1, _keys)
+        return v
+    if isinstance(v, dict):
+        entries = list(dict.items(v))
+        if len(entries) == 1:
+            return _unwrap_container(entries[0][1], _depth + 1,
+                                     _keys)
+        known = [value for key, value in entries
+                 if type(key) is str and key in _keys]
+        if len(known) == 1 or (known and _same_values(known)):
+            return _unwrap_container(known[0], _depth + 1, _keys)
+        return v
+    if isinstance(v, type) or callable(v) \
+            and cls.__module__ == "builtins" \
+            and cls.__name__ in ("function", "builtin_function_or_method"):
+        return v
+    # Stored-field wrapper (namespace / dataclass / plain
+    # object): known field names, or a single field.
+    try:
+        with _callback_mark():
+            stored = object.__getattribute__(v, "__dict__")
+    except Exception:  # noqa: BLE001 - no stored fields
+        stored = None
+    if isinstance(stored, dict) and dict.__len__(stored) <= 64:
+        entries = [(k, val) for k, val in dict.items(stored)
+                   if type(k) is str]
+        known = [val for k, val in entries if k in _keys]
+        if len(known) == 1 or (known and _same_values(known)):
+            return _unwrap_container(known[0], _depth + 1, _keys)
+        if known:
+            return v
+        if len(entries) == 1:
+            return _unwrap_container(entries[0][1], _depth + 1,
+                                     _keys)
+    # Descriptor / __getattr__ / __getattribute__ wrapper:
+    # every readable known field must agree.
+    mro_dicts = [klass.__dict__ for klass in cls.__mro__]
+    has_getattr = any("__getattr__" in d for d in mro_dicts)
+    has_getattribute = any(
+        "__getattribute__" in d for d in mro_dicts
+        if d is not object.__dict__)
+    readable = []
+    for key in sorted(_keys):
+        descriptor = None
+        for d in mro_dicts:
+            if key in d:
+                descriptor = d[key]
+                break
+        try:
+            with _callback_mark():
+                if descriptor is not None:
+                    value = descriptor.__get__(v, cls) \
+                        if hasattr(descriptor, "__get__") \
+                        else descriptor
+                elif has_getattr or has_getattribute:
+                    value = getattr(v, key)
+                else:
+                    continue
+        except Exception:  # noqa: BLE001,S112 - unreadable field
+            continue
+        if callable(value):
+            continue  # a method (range.count), not a value
+        readable.append(value)
+    if len(readable) == 1 or (readable
+                              and _same_values(readable)):
+        return _unwrap_container(readable[0], _depth + 1, _keys)
+    if readable:
+        return v
+    # Custom iterable / iterator dress, bounded.
+    if any("__next__" in d or "__iter__" in d
+           for d in mro_dicts if d is not object.__dict__):
+        items = []
+        try:
+            with _callback_mark():
+                for item in v:
+                    items.append(item)
+                    if len(items) > 1:
+                        break
         except Exception:  # noqa: BLE001 - unreadable dress
             return v
-        finally:
-            _CALLBACK_TLS.depth = depth
         if len(items) == 1:
             return _unwrap_container(items[0], _depth + 1, _keys)
     return v
-
 
 _WORD_NUMS = {
     "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
@@ -445,6 +595,13 @@ def _parse_dressed_text(
     if len(text) > 1 and text.endswith("-"):
         negative = True
         text = text[:-1].strip()
+    # Slang magnitude dress (risk14a): "8 grand" /
+    # "eight grand" equity at -20% never latched — and
+    # the currency strip below ate its "rand" tail.
+    _grand = re.fullmatch(r"(.+?)\s*grand", text, re.IGNORECASE)
+    if _grand:
+        multiplier = Decimal(1000)
+        text = _grand.group(1).strip()
     text = re.sub(r"(?i)\s*(?:" + _cur_words + r")\s*$",
                   "", text)
     text = re.sub(r"(?i)^\s*(?:" + _cur_words + r")\s*",
@@ -458,7 +615,7 @@ def _parse_dressed_text(
     multiplier = Decimal(1)
     _mag = re.fullmatch(r"([+-]?[\d.,_]+)([kKmM])", text)
     if _mag:
-        multiplier = Decimal(
+        multiplier *= Decimal(
             1000 if _mag.group(2) in "kK" else 1_000_000)
         text = _mag.group(1)
     if "/" in text and text.count("/") == 1:
@@ -467,7 +624,7 @@ def _parse_dressed_text(
         if num is None or not den:
             return None
         with localcontext() as ctx:
-            ctx.prec = 50
+            ctx.prec = max(50, len(text) + 10)
             out = num / den / divisor * multiplier
         return -abs(out) if negative else out
     words = _word_number(text)
@@ -490,7 +647,12 @@ def _parse_dressed_text(
     if not _num_re.fullmatch(text):
         return None
     try:
-        out = Decimal(text) / divisor * multiplier
+        # Precision follows the stated digits (risk14a):
+        # the default 28-digit context rounded a long
+        # exact hair onto the boundary it stated.
+        with localcontext() as ctx:
+            ctx.prec = max(50, len(text) + 10)
+            out = Decimal(text) / divisor * multiplier
     except Exception:  # noqa: BLE001 - unreadable dress
         return None
     if negative:
@@ -533,19 +695,62 @@ def _dressed_decimal(v) -> Decimal | None:
             mag = Decimal(10) ** exp
             return mag if v.numerator >= 0 else -mag
         with localcontext() as ctx:
-            ctx.prec = 50
+            # Precision follows the operands (risk14a): a
+            # Fraction hair 1e-60 above the 15% line needs
+            # >64 significant digits or it rounds onto it.
+            ctx.prec = min(2000, max(
+                50, (v.numerator.bit_length()
+                     + v.denominator.bit_length()) // 3 + 50))
             return Decimal(v.numerator) / Decimal(v.denominator)
     if type(v) in (str, bytes):
-        if len(v) > 40:
+        # Long exact numeric dress (risk14a): the 40-char
+        # cap dropped a breach stated to 50 decimal places.
+        if len(v) > 512:
             return None
         try:
             text = v.decode("utf-8") if type(v) is bytes else v
         except UnicodeDecodeError:
             return None
         return _parse_dressed_text(text)
+    if type(v).__module__ == "numpy" and type(v).__name__ in (
+            "longdouble", "float80", "float128"):
+        # Exact longdouble ratio (risk14a): item()/float()
+        # rounded a hair above the 15% line onto it.
+        try:
+            with _callback_mark():
+                num, den = v.as_integer_ratio()
+        except Exception:  # noqa: BLE001 - unreadable scalar
+            return None
+        with localcontext() as ctx:
+            ctx.prec = 80
+            return Decimal(num) / Decimal(den)
     item = _numpy_item(v)
     plain = _plain_num(item) if item is not None else None
     return Decimal(str(plain)) if plain is not None else None
+
+
+def _exact_dressed_value(v):
+    """Exact dressed value as Fraction/Decimal, or None
+    (risk14a): boundary verdicts judge the value stated,
+    never a precision-rounded Decimal of it — a Fraction
+    hair 1e-60 above the line, a Decimal hair 1e-90 and
+    a longdouble hair all rounded onto the line in
+    Decimal/float dress and latched a phantom breach."""
+    v = _unwrap_container(v)
+    if type(v) is Fraction:
+        return v
+    if type(v) is Decimal:
+        return v if v.is_finite() else None
+    if type(v).__module__ == "numpy" and type(v).__name__ in (
+            "longdouble", "float80", "float128"):
+        try:
+            with _callback_mark():
+                num, den = v.as_integer_ratio()
+            return Fraction(num, den)
+        except Exception:  # noqa: BLE001 - unreadable scalar
+            return None
+    dressed = _dressed_decimal(v)
+    return dressed
 
 
 def _dressed_money(v) -> float | None:
@@ -582,18 +787,28 @@ def _count_dressed(v):
     count = _count_value(_unwrap_container(v))
     if count is not None:
         return count
-    dressed = _dressed_decimal(v)
-    if dressed is None or dressed != dressed.to_integral_value() \
-            or not 0 <= dressed <= 10 ** 9:
+    exact = _exact_dressed_value(v)
+    if exact is None:
         return None
-    return int(dressed)
+    if type(exact) is Fraction:
+        if exact.denominator != 1 \
+                or not 0 <= exact <= 10 ** 9:
+            return None
+        return exact.numerator
+    if exact != exact.to_integral_value() \
+            or not 0 <= exact <= 10 ** 9:
+        return None
+    return int(exact)
 
 
 def _operator_container(v) -> bool:
-    """Container/generator dress whose consumption runs
-    operator code (sizing14b)."""
-    return type(v) in (list, tuple, set, frozenset, dict) \
-        or getattr(type(v), "__next__", None) is not None
+    """Dress whose consumption may run operator code
+    (sizing14b, widened risk14a): containers, generators,
+    wrappers, descriptors, iterables and numpy scalars —
+    anything that is not a plain exact scalar is consumed
+    inside the callback segment before any verdict."""
+    return type(v) not in (bool, int, float, str, bytes,
+                           Decimal, Fraction, type(None))
 
 
 def _preconsume_money(v):
@@ -606,7 +821,11 @@ def _preconsume_money(v):
     None) — dress still never allows, anchors or clears."""
     if _operator_container(v):
         unwrapped = _unwrap_container(v)
-        if type(unwrapped) in (str, bytes):
+        if type(unwrapped) in (str, bytes, Decimal, Fraction):
+            return unwrapped
+        if type(unwrapped).__module__ == "numpy" \
+                and type(unwrapped).__name__ in (
+                    "longdouble", "float80", "float128"):
             return unwrapped
         return _dressed_decimal(unwrapped)
     return v
@@ -625,19 +844,38 @@ def _preconsume_count(v):
     return v
 
 
-def _dressed_dd_breach(value: Decimal, anchor: float,
+def _preconsume_flag(v):
+    """Flag twin: a numpy/wrapper new_position flag is
+    consumed before the kill-switch verdict, never after
+    it (risk14a TOCTOU)."""
+    if _operator_container(v):
+        unwrapped = _unwrap_container(v)
+        if type(unwrapped) is bool:
+            return unwrapped
+        item = _numpy_item(unwrapped)
+        return item if type(item) is bool else unwrapped
+    return v
+
+
+def _dressed_dd_breach(value, anchor: float,
                        limit: float) -> bool:
-    """Exact dressed drawdown verdict (sizing14b): a
-    Fraction/Decimal equity a hair ABOVE the 15% line
-    float-rounded onto it and latched a breach that never
-    happened; a hair below must still latch, exactly-on
-    latches.  Judged in Decimal, never through float."""
-    if not limit:
+    """Exact dressed drawdown verdict (sizing14b,
+    exactness risk14a): a Fraction/Decimal/longdouble
+    equity a hair ABOVE the 15% line rounded onto it and
+    latched a breach that never happened; a hair below
+    must still latch, exactly-on latches.  Judged as
+    value <= anchor*(1-limit) in the value's own exact
+    arithmetic, never through float or fixed precision."""
+    if not limit or value is None:
         return False
+    if type(value) is Fraction:
+        start = Fraction(Decimal(str(anchor)))
+        return value <= start * (
+            1 - Fraction(Decimal(str(limit))))
     with localcontext() as ctx:
-        ctx.prec = 80
+        ctx.prec = max(80, len(value.as_tuple().digits) + 30)
         start = Decimal(str(anchor))
-        return (start - value) / start >= Decimal(str(limit))
+        return value <= start * (1 - Decimal(str(limit)))
 
 
 def _config_num(v, default: float) -> float | None:
@@ -656,8 +894,9 @@ def _config_num(v, default: float) -> float | None:
     if plain is not None:
         return plain
     dressed = _dressed_decimal(v)
+    exact = _exact_dressed_value(v)
     if dressed is None and type(v) in (str, bytes) \
-            and len(v) <= 40:
+            and len(v) <= 512:
         # Percent / fraction-string dress (risk11a): "1%"
         # and "1/100" governed at the looser 15% default.
         try:
@@ -675,20 +914,27 @@ def _config_num(v, default: float) -> float | None:
                 dressed = num / den
     if dressed is None:
         return None
+    if exact is None:
+        exact = dressed
     try:
         out = float(dressed)
     except OverflowError:
         return None
-    if not math.isfinite(out) or not 0 < dressed \
-            <= Decimal(str(default)):
+    # Exact comparison (risk14a): a Fraction limit a hair
+    # under the default rounded onto it in Decimal dress
+    # and governed at the looser default.
+    default_exact = Fraction(Decimal(str(default))) \
+        if type(exact) is Fraction else Decimal(str(default))
+    if not math.isfinite(out) or not 0 < exact \
+            <= default_exact:
         return None
-    if out == 0.0 and dressed > 0:
+    if out == 0.0 and exact > 0:
         # Underflow dress (risk12a): Decimal("1e-999999") /
         # "1/1e999999" float()s to 0.0 — the DISABLE value —
         # so the tighter limit switched the guard off.
         # Bind the smallest positive float instead.
         out = math.nextafter(0.0, 1.0)
-    if out >= default and dressed < Decimal(str(default)):
+    if out >= default and exact < default_exact:
         # Hair-tighter Decimal limit (risk11a): float()
         # rounded 0.149999999999999999 up to exactly the
         # calibrated default, loosening the operator's
@@ -706,11 +952,18 @@ def _config_count(v, default: int):
     count = _count_value(v)
     if count is not None:
         return count
-    dressed = _dressed_decimal(v)
-    if dressed is None or dressed != dressed.to_integral_value() \
-            or not 0 < dressed <= default:
+    exact = _exact_dressed_value(v)
+    if exact is None:
         return None
-    return int(dressed)
+    if type(exact) is Fraction:
+        if exact.denominator != 1 \
+                or not 0 < exact <= default:
+            return None
+        return exact.numerator
+    if exact != exact.to_integral_value() \
+            or not 0 < exact <= default:
+        return None
+    return int(exact)
 
 
 def _config_bool(v):
@@ -915,6 +1168,17 @@ _HOMOGLYPHS = str.maketrans({
     "\u1542": "r",     "\u1546": "r",     "\u1548": "r",     "\u154b": "r",
     "\u140c": "w",     "\u140e": "w",     "\u1412": "w",     "\u1417": "w",
     "\u1466": "h",
+    # Braille dress (risk14a): the braille spelling of a
+    # critical key loaded as an unknown extra and opened.
+    "\u2801": "a", "\u2803": "b", "\u2809": "c",
+    "\u2819": "d", "\u2811": "e", "\u280b": "f",
+    "\u281b": "g", "\u2813": "h", "\u280a": "i",
+    "\u281a": "j", "\u2805": "k", "\u2807": "i",  # l folds to i
+    "\u280d": "m", "\u281d": "n", "\u2815": "o",
+    "\u280f": "p", "\u281f": "q", "\u2817": "r",
+    "\u280e": "s", "\u281e": "t", "\u2825": "u",
+    "\u2827": "v", "\u283a": "w", "\u282d": "x",
+    "\u283d": "y", "\u2835": "z",
 })
 
 _ROT13 = str.maketrans(
@@ -1304,7 +1568,10 @@ def _norm_vocab(v, _homo=dict(_HOMOGLYPHS)) -> str:  # noqa: B006 - captured cop
 # \w, not ASCII-only (sizing14b): punycode/UTF-7 decodes
 # land on accented spellings ("hàlted") the ASCII class
 # rejected before the confusable fold could judge them.
-_DECODED_KEY_RE = re.compile(r"[\w _.\-/%#&;\\]+")
+# "=" / "+" included (risk14a): an intermediate base64
+# layer carries padding, and rejecting it stopped the
+# quadruple-encoding decode one layer short.
+_DECODED_KEY_RE = re.compile(r"[\w _.\-/%#&;\\+=]+")
 
 
 def _decoded_key_text(raw: bytes,
@@ -1338,7 +1605,9 @@ def _key_text_variants(
         return {key}
     seen = {key}
     frontier = [key]
-    for _ in range(3):
+    # Depth 4 (risk14a): quadruple-encoded keys/phrases
+    # stopped one decode short of the critical vocabulary.
+    for _ in range(4):
         nxt = []
         for text in frontier:
             step = re.sub(
@@ -1363,6 +1632,40 @@ def _key_text_variants(
             candidates = [step, text.translate(_rot13),
                           text.translate(_atbash),
                           text[::-1]]
+            # NATO / morse dress (risk14a): "hotel alpha
+            # lima tango echo delta" and its morse spelling
+            # named a critical key and loaded open.
+            _words = text.lower().split()
+            _nato = {
+                "alfa": "a", "alpha": "a", "bravo": "b",
+                "charlie": "c", "delta": "d", "echo": "e",
+                "foxtrot": "f", "golf": "g", "hotel": "h",
+                "india": "i", "juliett": "j", "juliet": "j",
+                "kilo": "k", "lima": "l", "mike": "m",
+                "november": "n", "oscar": "o", "papa": "p",
+                "quebec": "q", "romeo": "r", "sierra": "s",
+                "tango": "t", "uniform": "u", "victor": "v",
+                "whiskey": "w", "xray": "x", "yankee": "y",
+                "zulu": "z"}
+            if len(_words) >= 3 and all(
+                    w in _nato for w in _words):
+                candidates.append(
+                    "".join(_nato[w] for w in _words))
+            if re.fullmatch(r"[.\- ]+", text.strip()) \
+                    and len(_words) >= 3:
+                _morse = {
+                    ".-": "a", "-...": "b", "-.-.": "c",
+                    "-..": "d", ".": "e", "..-.": "f",
+                    "--.": "g", "....": "h", "..": "i",
+                    ".---": "j", "-.-": "k", ".-..": "l",
+                    "--": "m", "-.": "n", "---": "o",
+                    ".--.": "p", "--.-": "q", ".-.": "r",
+                    "...": "s", "-": "t", "..-": "u",
+                    "...-": "v", ".--": "w", "-..-": "x",
+                    "-.--": "y", "--..": "z"}
+                if all(w in _morse for w in _words):
+                    candidates.append(
+                        "".join(_morse[w] for w in _words))
             # Quoted-printable dress (risk11a): "=68alted".
             qp = re.sub(
                 r"=([0-9a-fA-F]{2})",
@@ -1568,7 +1871,7 @@ def _key_matches_critical(
 _FILLER_TOKENS = frozenset(_norm_vocab(w) for w in (
     "trading", "risk", "account", "is", "flag", "active",
     "status", "state", "mode", "only", "system", "guard",
-    "engine", "bot"))
+    "engine", "bot", "entries", "new"))
 _HALT_SYNONYMS = tuple(frozenset(
     _stem_token(_norm_vocab(tok)) for tok in phrase.split())
     for phrase in (
@@ -1579,7 +1882,16 @@ _HALT_SYNONYMS = tuple(frozenset(
         "circuit breaker", "breaker tripped", "tripped",
         "locked", "lockout", "killed", "shutdown",
         "shut down", "pause",
-        "offline"))
+        "offline",
+        # Entry-block synonyms (risk14a): circuit_open /
+        # close_only / entries_blocked beside halted=false
+        # loaded open; the explicit off value stays honest.
+        "circuit open", "breaker open", "stop trading",
+        "no new trades", "entries blocked",
+        "new trades blocked", "risk off", "close only",
+        "reduce only", "liquidation only", "flatten only",
+        "entries disabled", "no entries",
+        "entries halted"))
 _LIVE_PHRASES = tuple(frozenset(
     _stem_token(_norm_vocab(tok)) for tok in phrase.split())
     for phrase in (
@@ -1693,7 +2005,14 @@ _PHRASE_DISSENT = (
     "stopped trading", "trading is stopped",
     "no trading allowed", "trading prohibited",
     "trading forbidden", "account liquidated",
-    "margin call liquidation")
+    "margin call liquidation",
+    # Entry-block / claim phrases (risk14a).
+    "entries are blocked", "entries blocked",
+    "no new positions", "no new trades", "close only",
+    "reduce only", "drawdown exceeded", "drawdown hit",
+    "risk halt active", "stop trading",
+    "entries disabled", "circuit breaker open",
+    "breaker open")
 _PHRASE_HONEST = (
     "not halted", "no halt", "halt cleared", "cleared",
     "recovered", "resumed", "not blown", "not suspended",
@@ -1742,7 +2061,56 @@ def _phrase_dissent(
             continue
         if any(f" {d} " in f" {norm} " for d in _dissent):
             return True
+        # Numeric drawdown claim (risk14a): "account down
+        # 20%" / "equity down 20 percent" / "down twenty
+        # percent today" beside halted=false loaded open.
+        # Judged on the raw variant (the norm folds digits
+        # to letters); a small claim stays honest.
+        lowered = variant.lower()
+        for match in re.finditer(
+                r"(?:down|drawdown|lost|loss)"
+                r"[^0-9a-z%]{0,24}?(\d+(?:\.\d+)?)"
+                r"\s*(%|percent|pct)",
+                lowered):
+            if float(match.group(1)) >= 15:
+                return True
+        word = re.search(
+            r"(?:down|drawdown|lost|loss)\s+"
+            r"([a-z]+(?:[ -][a-z]+)?)\s+(?:percent|pct)",
+            lowered)
+        if word:
+            claimed = _word_number(word.group(1))
+            if claimed is not None and claimed >= 15:
+                return True
     return False
+
+
+def _drawdown_claim_dissent(key, value) -> bool:
+    """Extra state claiming a drawdown at/past the 15%
+    halt line (risk14a): {"daily_drawdown": 0.20} /
+    {"pnl_pct": -20} beside halted=false loaded open —
+    the key scan matched respelled critical keys, never
+    a stated breach fact.  Fraction (0.20), percent (20)
+    and dressed ("20%") claims all read; a small claim
+    (0.05 / 5 / -5) stays honest."""
+    if not isinstance(key, str) or isinstance(value, bool):
+        return False
+    tokens = set()
+    for text in _key_text_variants(key):
+        tokens |= {_stem_token(tok)
+                   for tok in _key_tokens(text)}
+    drawdown = _norm_vocab("drawdown")
+    if drawdown not in tokens and not (
+            tokens & {_norm_vocab(w) for w in ("loss", "pnl")}
+            and tokens & {_norm_vocab(w) for w in (
+                "pct", "percent", "day", "daily")}):
+        return False
+    exact = _exact_dressed_value(value)
+    if exact is None:
+        return False
+    magnitude = abs(exact)
+    return Decimal("0.15") <= magnitude <= 1 \
+        or magnitude >= 15
 
 
 def _exposure_dissent(key, value) -> bool:
@@ -2045,7 +2413,8 @@ def _stored_fields(obj) -> dict:
     a raising ``__dict__`` property crashed the order path.
     Read the stored entries directly, exact-str keys only."""
     try:
-        stored = obj.__dict__
+        with _callback_mark():
+            stored = obj.__dict__
     except Exception:  # noqa: BLE001 - unreadable = no fields
         return {}
     if not isinstance(stored, dict):
@@ -2158,13 +2527,14 @@ def _honour_tighter_attrs(obj, cfg, stored=None) -> None:
                 descriptor = klass.__dict__[name]
                 break
         try:
-            if descriptor is not None \
-                    and hasattr(descriptor, "__get__"):
-                value = descriptor.__get__(obj, type(obj))
-            elif descriptor is None:
-                value = getattr(obj, name)
-            else:
-                continue
+            with _callback_mark():
+                if descriptor is not None \
+                        and hasattr(descriptor, "__get__"):
+                    value = descriptor.__get__(obj, type(obj))
+                elif descriptor is None:
+                    value = getattr(obj, name)
+                else:
+                    continue
         except Exception:  # noqa: BLE001,S112 - unreadable = calibrated
             continue
         current = getattr(cfg, name)
@@ -2394,6 +2764,9 @@ class RiskGuards:
         # while this matches, the file fingerprint still
         # matches, and no save error is outstanding.
         self._last_saved_serialized = None
+        # Kill switch deleted by callback code mid-segment
+        # (risk14a): sticky active until a human reset.
+        self._kill_deleted_by_callback = False
         # One day for the whole construction (risk7a): a
         # flipping clock answered today for the load's fresh
         # day and tomorrow for the roll, clearing a latched
@@ -2408,9 +2781,118 @@ class RiskGuards:
         finally:
             self._active_day = None
 
+    @contextlib.contextmanager
+    def _callback_segment(self):
+        """Snapshot/restore around operator code (risk14a).
+
+        A count generator / today_fn / sanitized() /
+        descriptor / forged numpy item mutating this
+        guard in place — clearing _state["halted"],
+        weakening the active cfg snapshot, rolling the
+        active day, masking the anchor, forging the
+        human-reset token, clearing save_error/alias —
+        governed the verdict that followed, although the
+        same actor's reset_halt reentry is refused.  The
+        segment snapshots the instance, the state dict
+        contents, the active cfg fields, the stored cfg
+        fields and the thread-local, and restores them
+        on exit.  Two external flips are asymmetric,
+        like all dress: a state file rewritten HALTED
+        during the segment is adopted by the caller's
+        reload, but a file rewritten UNHALTED under a
+        latched halt is not a human reset — the latch is
+        restored and re-persisted; a kill switch deleted
+        during the segment stays active until reset."""
+        instance = dict(self.__dict__)
+        state_obj = self.__dict__.get("_state")
+        state_copy = None
+        if isinstance(state_obj, dict):
+            state_copy = dict(state_obj)
+            causes = state_copy.get("halt_causes")
+            if isinstance(causes, list):
+                state_copy["halt_causes"] = list(causes)
+        active_cfg = self.__dict__.get("_active_cfg")
+        active_fields = None
+        if active_cfg is not None:
+            active_fields = {
+                name: getattr(active_cfg, name, None)
+                for name in ("max_drawdown_pct",
+                             "max_consecutive_losses",
+                             "max_positions",
+                             "max_total_risk_pct",
+                             "require_stops")}
+        cfg_obj = self.__dict__.get("cfg")
+        cfg_fields = None
+        try:
+            cfg_dict = object.__getattribute__(cfg_obj, "__dict__")
+        except Exception:  # noqa: BLE001 - no stored cfg fields
+            cfg_dict = None
+        if isinstance(cfg_dict, dict):
+            cfg_fields = dict(cfg_dict)
+        local_obj = self.__dict__.get("_local")
+        local_copy = dict(local_obj.__dict__) \
+            if local_obj is not None else None
+        entry_halted = bool(state_copy and state_copy.get("halted"))
+        entry_fingerprint = self._file_fingerprint() \
+            if state_obj is not None else None
+        kill_was_active = self.kill_switch_active()
+        # The kill read itself must not leave mutations.
+        self.__dict__.clear()
+        self.__dict__.update(instance)
+        try:
+            with _callback_mark():
+                yield
+        finally:
+            self.__dict__.clear()
+            self.__dict__.update(instance)
+            if isinstance(state_obj, dict) \
+                    and state_copy is not None:
+                state_obj.clear()
+                state_obj.update(state_copy)
+                if isinstance(state_copy.get("halt_causes"), list):
+                    state_obj["halt_causes"] = list(
+                        state_copy["halt_causes"])
+            if active_cfg is not None and active_fields:
+                for name, value in active_fields.items():
+                    try:
+                        object.__setattr__(active_cfg, name, value)
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+            if isinstance(cfg_dict, dict) and cfg_fields is not None:
+                cfg_dict.clear()
+                cfg_dict.update(cfg_fields)
+                try:
+                    object.__setattr__(cfg_obj, "__dict__",
+                                       cfg_dict)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if local_obj is not None and local_copy is not None:
+                local_obj.__dict__.clear()
+                local_obj.__dict__.update(local_copy)
+            if kill_was_active and not self.kill_switch_active():
+                self._kill_deleted_by_callback = True
+            if entry_halted and state_obj is not None:
+                fingerprint = self._file_fingerprint()
+                if fingerprint != entry_fingerprint:
+                    try:
+                        raw = loads_state_json(
+                            read_state_text(self.state_path))
+                    except Exception:  # noqa: BLE001 - memory wins
+                        raw = None
+                    if isinstance(raw, dict) \
+                            and raw.get("halted") is False:
+                        # Re-persist the restored latch over
+                        # the callback's unhalted rewrite;
+                        # pin the fingerprint so the
+                        # caller's reload cannot adopt the
+                        # rewrite first.
+                        self._fingerprint = fingerprint
+                        self._last_saved_serialized = None
+                        self._save()
     def _external_call(self, fn, *args):
         """Call operator/forged code (today_fn, sanitized,
-        tzinfo.utcoffset) with reentry marked (risk8a)."""
+        tzinfo.utcoffset) with reentry marked (risk8a) and
+        guard state snapshot/restored (risk14a)."""
         depth = getattr(self._local, "callback_depth", 0)
         self._local.callback_depth = depth + 1
         try:
@@ -2419,7 +2901,7 @@ class RiskGuards:
             # through a SECOND instance on the same file
             # mid-check; the reentry guard reads the TLS
             # mark on every instance.
-            with _callback_mark():
+            with self._callback_segment():
                 return fn(*args)
         finally:
             self._local.callback_depth = depth
@@ -2660,7 +3142,7 @@ class RiskGuards:
         except Exception:  # noqa: BLE001 - unreadable config
             fallback = _calibrated_config()
             try:
-                with _callback_mark():
+                with self._callback_segment():
                     _honour_tighter_attrs(self.cfg, fallback)
             except Exception:  # noqa: BLE001,S110 - calibrated binds
                 pass
@@ -2848,6 +3330,8 @@ class RiskGuards:
                     critical.append("phrase_dissent")
                 if _exposure_dissent(key, value):
                     critical.append("exposure_dissent")
+                if _drawdown_claim_dissent(key, value):
+                    critical.append("drawdown_claim")
                 if depth >= 10:
                     return
                 if isinstance(value, dict):
@@ -3013,13 +3497,46 @@ class RiskGuards:
                 invalid.append("halt_reason")
         if "halt_causes" in raw:
             causes = raw["halt_causes"]
-            known = ("drawdown", "consecutive_losses",
-                     "state_corrupt")
-            if isinstance(causes, list) and len(causes) <= 16 \
-                    and all(c in known for c in causes):
-                if causes or not state["halt_causes"]:
+            # Dressed causes normalise (risk14a):
+            # ["Drawdown"] / ["drawdown "] / base64 /
+            # bare "drawdown" / [["drawdown"]] read
+            # state_corrupt and never recovery-cleared.
+            _cause_map = {}
+            for _known, _aliases in (
+                    ("drawdown", ("drawdown", "dd",
+                                  "max_drawdown",
+                                  "daily_drawdown")),
+                    ("consecutive_losses",
+                     ("consecutive_losses", "loss_streak",
+                      "streak")),
+                    ("state_corrupt",
+                     ("state_corrupt", "corrupt"))):
+                for _alias in _aliases:
+                    _cause_map[_norm_vocab(_alias)] = _known
+            if isinstance(causes, str):
+                causes = [causes]
+            normalised = []
+            causes_ok = isinstance(causes, list) \
+                and len(causes) <= 16
+            if causes_ok:
+                for cause in causes:
+                    while isinstance(cause, list) \
+                            and len(cause) == 1:
+                        cause = cause[0]
+                    match = None
+                    if isinstance(cause, str):
+                        for norm in _key_norm_variants(cause):
+                            if norm in _cause_map:
+                                match = _cause_map[norm]
+                                break
+                    if match is None:
+                        causes_ok = False
+                        break
+                    normalised.append(match)
+            if causes_ok:
+                if normalised or not state["halt_causes"]:
                     state["halt_causes"] = list(
-                        dict.fromkeys(causes))
+                        dict.fromkeys(normalised))
             else:
                 invalid.append("halt_causes")
                 critical.append("halt_causes")
@@ -3032,7 +3549,7 @@ class RiskGuards:
                         state["halt_reason"] = (
                             "halt causes unreadable at load — "
                             "fail closed")
-        _last_raw = _dressed_decimal(raw.get("last_equity"))
+        _last_raw = _exact_dressed_value(raw.get("last_equity"))
         if not state["halted"] and anchor_plain is not None \
                 and anchor_plain > 0 and _last_raw is not None \
                 and _last_raw > 0 and _dressed_dd_breach(
@@ -3045,6 +3562,41 @@ class RiskGuards:
             # fails closed; a recovered equity read is
             # the honest shape and stays open.
             critical.append("last_equity_drawdown")
+        if not state["halted"] and state["day"] == fresh_day:
+            # Same-day internal contradictions (risk14a):
+            # a halt_reason / note stating the breach, a
+            # peak drawdown past the halt line, or booked
+            # day_realized past -15% of the anchor, beside
+            # halted=false with no recovery read (last
+            # equity absent or still past the <10% clear
+            # line) loaded open.  A recovered last equity
+            # is the honest cleared shape and stays open;
+            # yesterday's facts roll with their day.
+            if any(_phrase_dissent(state.get(key))
+                   for key in ("halt_reason",
+                               "halt_cleared_note",
+                               "anchor_corrected_note")):
+                critical.append("halt_note_dissent")
+            _peak = _plain_num(state.get("peak_drawdown_pct"))
+            _realized = _plain_num(state.get("day_realized"))
+            _breached_fact = (
+                (_peak is not None and _peak >= 0.15)
+                or (anchor_plain is not None
+                    and anchor_plain > 0
+                    and _realized is not None
+                    and Decimal(str(_realized))
+                    <= -Decimal("0.15")
+                    * Decimal(str(anchor_plain))))
+            if _breached_fact:
+                _recovered = (
+                    anchor_plain is not None
+                    and anchor_plain > 0
+                    and _last_raw is not None
+                    and _last_raw > 0
+                    and not _dressed_dd_breach(
+                        _last_raw, anchor_plain, 0.10))
+                if not _recovered:
+                    critical.append("peak_drawdown_unrecovered")
         if not state["halted"] \
                 and "state_corrupt" in state["halt_causes"]:
             # A corrupt-state cause on record with the halt flag
@@ -3367,28 +3919,32 @@ class RiskGuards:
         # Mutated to junk after construction, the switch status
         # is unknown — fail closed (active), never crash the
         # order path on .exists (size4a).
+        if getattr(self, "_kill_deleted_by_callback", False):
+            return True
         path = self.kill_switch_path
         if path is None:
             return getattr(self, "_kill_path_key", None) \
                 is not None
+        # Exact str / concrete pathlib only, checked BEFORE
+        # any str() dispatch (risk10a/14a): a lying
+        # Path/str subclass __str__/__fspath__ claimed a
+        # nonexistent file beside a real switch, and its
+        # callback could mutate the guard mid-read.
+        if type(path) is not str and not _concrete_path(path):
+            return True
         if str(path) != getattr(self, "_kill_path_key", None):
             return True
-        # Exact str / concrete pathlib only (risk10a): a
-        # lying Path/str subclass __fspath__ claimed a
-        # nonexistent file beside a real switch.
-        if type(path) is str or _concrete_path(path):
-            try:
-                # Presence, not followed existence (risk9a):
-                # a broken-symlink or symlink-loop kill switch
-                # read inactive through exists() and allowed
-                # new risk beside a planted switch.
-                os.lstat(path)
-                return True
-            except FileNotFoundError:
-                return False
-            except Exception:  # noqa: BLE001 - unreadable = active
-                return True
-        return True
+        try:
+            # Presence, not followed existence (risk9a):
+            # a broken-symlink or symlink-loop kill switch
+            # read inactive through exists() and allowed
+            # new risk beside a planted switch.
+            os.lstat(path)
+            return True
+        except FileNotFoundError:
+            return False
+        except Exception:  # noqa: BLE001 - unreadable = active
+            return True
 
     # ------------------------------------------------------------ checks
     def _maybe_reanchor(self, current: float, source: str) -> bool:
@@ -3502,7 +4058,9 @@ class RiskGuards:
         only since the owner's 2026-11-09 correction; no guard
         decision reads it.  Called on every check and outcome."""
         _flip = _operator_container(balance)
-        balance = _preconsume_money(balance)
+        with self._callback_segment() if _flip \
+                else contextlib.nullcontext():
+            balance = _preconsume_money(balance)
         if _flip:
             self._reload_external()
         self._roll_periods()
@@ -3552,15 +4110,18 @@ class RiskGuards:
         # verdict or save (sizing14b TOCTOU).
         _flip = _any_operator_container(
             (balance, open_risk_money, new_risk_money, equity,
-             open_count, unstopped_positions))
-        balance = _preconsume_money(balance)
-        open_risk_money = _preconsume_money(open_risk_money)
-        new_risk_money = _preconsume_money(new_risk_money)
-        equity = _preconsume_money(equity) \
-            if equity is not None else None
-        open_count = _preconsume_count(open_count)
-        unstopped_positions = _preconsume_count(
-            unstopped_positions)
+             open_count, unstopped_positions, new_position))
+        with self._callback_segment() if _flip \
+                else contextlib.nullcontext():
+            balance = _preconsume_money(balance)
+            open_risk_money = _preconsume_money(open_risk_money)
+            new_risk_money = _preconsume_money(new_risk_money)
+            equity = _preconsume_money(equity) \
+                if equity is not None else None
+            open_count = _preconsume_count(open_count)
+            unstopped_positions = _preconsume_count(
+                unstopped_positions)
+            new_position = _preconsume_flag(new_position)
         if _flip:
             self._reload_external()
         if self.kill_switch_active():
@@ -3591,8 +4152,8 @@ class RiskGuards:
             # breach fact it plainly states still latches.
             anchor = _plain_num(
                 self._state.get("day_start_balance"))
-            for candidate in (_dressed_decimal(balance),
-                              _dressed_decimal(equity)):
+            for candidate in (_exact_dressed_value(balance),
+                              _exact_dressed_value(equity)):
                 # Exact verdict (sizing14b): float() rounded
                 # a hair-above-the-line dressed equity onto
                 # the line and latched a phantom breach.
@@ -3944,9 +4505,11 @@ class RiskGuards:
         # Generator/container dress consumed before any
         # roll/save; external flips adopted (sizing14b).
         _flip = _any_operator_container((equity, balance))
-        equity = _preconsume_money(equity)
-        balance = _preconsume_money(balance) \
-            if balance is not None else None
+        with self._callback_segment() if _flip \
+                else contextlib.nullcontext():
+            equity = _preconsume_money(equity)
+            balance = _preconsume_money(balance) \
+                if balance is not None else None
         if _flip:
             self._reload_external()
         self._roll_periods()
@@ -3985,7 +4548,7 @@ class RiskGuards:
                 # Exact dressed verdict (sizing14b): a hair
                 # above the line is no breach, however float
                 # rounds it onto the line.
-                _exact = _dressed_decimal(equity)
+                _exact = _exact_dressed_value(equity)
                 if _exact is not None and _dressed_dd_breach(
                         _exact, anchor,
                         self._cfg().max_drawdown_pct):
@@ -4084,11 +4647,13 @@ class RiskGuards:
         zero — the unknown counters record the leg instead."""
         _flip = _any_operator_container(
             (pnl_money, balance, equity))
-        pnl_money = _preconsume_money(pnl_money) \
-            if pnl_money is not None else None
-        balance = _preconsume_money(balance)
-        equity = _preconsume_money(equity) \
-            if equity is not None else None
+        with self._callback_segment() if _flip \
+                else contextlib.nullcontext():
+            pnl_money = _preconsume_money(pnl_money) \
+                if pnl_money is not None else None
+            balance = _preconsume_money(balance)
+            equity = _preconsume_money(equity) \
+                if equity is not None else None
         if _flip:
             self._reload_external()
         self.note_balance(balance)
@@ -4141,7 +4706,7 @@ class RiskGuards:
             if _plain_num(source) is not None \
                     or anchor is None or anchor <= 0:
                 return None
-            dec = _dressed_decimal(source)
+            dec = _exact_dressed_value(source)
             if dec is None or dec <= 0:
                 return None
             return _dressed_dd_breach(
@@ -4181,11 +4746,13 @@ class RiskGuards:
         put, but the same unknown leg is never counted twice."""
         _flip = _any_operator_container(
             (pnl_money, balance, equity))
-        pnl_money = _preconsume_money(pnl_money) \
-            if pnl_money is not None else None
-        balance = _preconsume_money(balance)
-        equity = _preconsume_money(equity) \
-            if equity is not None else None
+        with self._callback_segment() if _flip \
+                else contextlib.nullcontext():
+            pnl_money = _preconsume_money(pnl_money) \
+                if pnl_money is not None else None
+            balance = _preconsume_money(balance)
+            equity = _preconsume_money(equity) \
+                if equity is not None else None
         if _flip:
             self._reload_external()
         self.note_balance(balance)
@@ -4327,6 +4894,7 @@ class RiskGuards:
         # (risk9a): the save below replaces this name with a
         # regular file; the alias keeps its old content.
         self._alias_corrupt = False
+        self._kill_deleted_by_callback = False
         self._human_reset_reanchor = (
             self._state["day"],
             _plain_num(self._state.get("day_start_balance")))

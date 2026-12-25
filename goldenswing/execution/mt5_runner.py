@@ -70,6 +70,7 @@ import subprocess
 from typing import ClassVar
 import threading
 import unicodedata
+import weakref as _weakref14
 import time
 import uuid
 from collections import Counter, deque
@@ -7587,6 +7588,28 @@ def _score_explanation(*, breakdown: dict | None,
     }
 
 
+# Risk14c runner allow-live pin registry: the pin lived in a
+# plain attribute, so deleting it after a disarm re-derived
+# the pin from current cfg and re-armed live.  Pins now live
+# in a weak-key registry no attribute deletion can reach;
+# the attribute mirrors for readers.
+_RUNNER_LIVE_PINS: _weakref14.WeakKeyDictionary = \
+    _weakref14.WeakKeyDictionary()
+_RUNNER_LIVE_PINS_GUARD = threading.Lock()
+
+
+def _runner_live_pin(runner, *, create_from=None):
+    try:
+        with _RUNNER_LIVE_PINS_GUARD:
+            entry = _RUNNER_LIVE_PINS.get(runner)
+            if entry is None and create_from is not None:
+                entry = {"pin": create_from is True}
+                _RUNNER_LIVE_PINS[runner] = entry
+            return entry
+    except Exception:  # noqa: BLE001 - unhashable legacy shape
+        return None
+
+
 class MT5Runner:
     """Tick-driven live loop on MT5 feed + MT5 executor."""
 
@@ -7671,6 +7694,8 @@ class MT5Runner:
         # disarming after construction still binds.
         self._allow_live_pin13 = \
             self.cfg.allow_live is True
+        _runner_live_pin(
+            self, create_from=self._allow_live_pin13)
         self.feed = feed
         self.executor = executor
         self.senders = _checked_senders(senders)
@@ -31903,19 +31928,34 @@ class MT5Runner:
         binds; an observed disarm ratchets the pin off so
         re-arming cannot revive live.  Demo-only default
         stays absolute."""
-        pin = getattr(self, "_allow_live_pin13", None)
         current = getattr(
             self.cfg, "allow_live", None) is True
-        if pin is None:
-            # Bare construction (no __init__): the first
-            # gate observation pins, before any callback
-            # inside place_order can arm the next send.
-            pin = current
-            self._allow_live_pin13 = pin
+        entry = _runner_live_pin(self)
+        if entry is None:
+            # Bare construction (no __init__): adopt the
+            # construction pin attribute if present, else
+            # pin current at first gate observation, before
+            # any callback can arm the next send.  Once
+            # registered, deleting the attribute or swapping
+            # cfg can never re-derive/re-arm the pin.
+            pin_attr = getattr(
+                self, "_allow_live_pin13", None)
+            entry = _runner_live_pin(
+                self,
+                create_from=pin_attr if pin_attr is not None
+                else current)
+            if entry is None:  # unhashable legacy shape
+                pin = pin_attr if pin_attr is not None \
+                    else current
+                if not current:
+                    self._allow_live_pin13 = False
+                    return False
+                return pin is True
         if not current:
+            entry["pin"] = False
             self._allow_live_pin13 = False
             return False
-        return pin is True
+        return entry["pin"] is True
 
     def _max_positions(self) -> int:
         """Sanitized max_positions (order4c): junk config
@@ -31937,6 +31977,30 @@ class MT5Runner:
             _sanitized = 3
         else:
             _sanitized = max(1, min(3, int(raw)))
+        # Risk14b: a tighter synonym cap twin beside
+        # max_positions (max_position=1 / position_cap=2)
+        # binds -- the wider canonical claim never loosens
+        # a stated tighter cap.  An unreadable twin is
+        # junk evidence and tightens to 1.
+        _cfg_obj = getattr(
+            getattr(self, "guards", None), "cfg", None)
+        for _twin in ("max_position", "position_cap",
+                      "max_open_positions",
+                      "open_position_cap", "positions_max",
+                      "max_positions_allowed"):
+            try:
+                _twin_raw = getattr(_cfg_obj, _twin, None)
+            except Exception:  # noqa: BLE001
+                _twin_raw = None
+            if _twin_raw is None:
+                continue
+            _twin_num = _layer_num(_twin_raw)
+            if _twin_num is None or _twin_num != int(_twin_num):
+                _sanitized = 1
+            else:
+                _sanitized = min(
+                    _sanitized,
+                    max(1, min(3, int(_twin_num))))
         # Risk13b cap min-pin: a tightened cap binds for
         # the life of the guards object — loosening
         # max_positions after a refusal (callback or
@@ -33997,13 +34061,46 @@ class MT5Runner:
                 1 for t, is_layer in _layer_snapshot.items()
                 if t not in _held and not is_layer)
             _foreign_tickets = set()
+            _foreign_seen = {}
             _foreign_slots = 0
             for _row in foreign:
                 _ft = getattr(_row, "ticket", None)
                 if type(_ft) is int and _ft > 0:
-                    if _ft in _held or _ft in _foreign_tickets:
+                    if _ft in _held:
                         continue
-                    _foreign_tickets.add(_ft)
+                    # Risk14b: duplicate foreign tickets
+                    # dedupe ONLY when rows agree -- three
+                    # differing rows under one ticket
+                    # counted one slot and dispatched over
+                    # the cap.  Fingerprint read twice: a
+                    # flipping row is unreadable (999).
+                    def _fp14(row=_row):
+                        _sym = getattr(row, "symbol", None)
+                        return (
+                            str.__str__(_sym)
+                            if isinstance(_sym, str) else None,
+                            _layer_num(getattr(
+                                row, "direction", None)),
+                            _layer_num(getattr(
+                                row, "volume", None)),
+                            _layer_num(getattr(
+                                row, "entry_price", None))
+                            if getattr(row, "entry_price",
+                                       None) is not None
+                            else _layer_num(getattr(
+                                row, "price", None)),
+                            _layer_num(getattr(row, "sl", None)),
+                            _layer_num(getattr(
+                                row, "magic", None)))
+                    _fp = _fp14()
+                    if _fp14() != _fp:
+                        return 999
+                    if _ft in _foreign_seen:
+                        if _foreign_seen[_ft] == _fp:
+                            continue
+                    else:
+                        _foreign_seen[_ft] = _fp
+                        _foreign_tickets.add(_ft)
                 _foreign_slots += 1
         except Exception:  # noqa: BLE001 - dying pending row
             return 999

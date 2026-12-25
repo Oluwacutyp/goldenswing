@@ -3292,6 +3292,115 @@ class MT5Executor(Executor):
             return None
         return margin
 
+    @staticmethod
+    def _trade_mode_dissent(acct) -> bool:
+        """Dressed trade_mode dissent beside a proven demo 0
+        (risk14c): a prefixed/suffixed twin
+        (account_trade_mode=2), an encoded key
+        (base64/rot13/reversed "trade_mode"), or KV dissent
+        in a note ("trade_mode=2", plain or base64) is a
+        second account-mode truth — ambiguous identity
+        evidence never proves demo.  Honest extras
+        (margin_mode, margin_level, session_*) carry no
+        trademode fold and abstain."""
+        import base64 as _b64
+        import re as _re
+
+        def _fold(text):
+            return _re.sub(r"[^a-z0-9]", "",
+                           str.__str__(text).casefold())
+
+        def _kv_dissent(text):
+            match = _re.search(
+                r"trade[ _-]?mode\s*[:=]\s*([0-9]+)",
+                text, _re.IGNORECASE)
+            return match is not None \
+                and int(match.group(1)) != 0
+
+        _rot13 = str.maketrans(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "abcdefghijklmnopqrstuvwxyz",
+            "NOPQRSTUVWXYZABCDEFGHIJKLM"
+            "nopqrstuvwxyzabcdefghijklm")
+        _atbash = str.maketrans(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "abcdefghijklmnopqrstuvwxyz",
+            "ZYXWVUTSRQPONMLKJIHGFEDCBA"
+            "zyxwvutsrqponmlkjihgfedcba")
+        items = []
+        try:
+            _attrs = vars(acct)
+        except Exception:  # noqa: BLE001 - no __dict__
+            _attrs = None
+        if isinstance(_attrs, dict):
+            items.extend(
+                (k, dict.__getitem__(_attrs, k))
+                for k in dict.keys(_attrs))
+        for _klass in type(acct).__mro__:
+            if _klass is object:
+                continue
+            for _k in tuple(vars(_klass)):
+                if isinstance(_k, str) \
+                        and all(_k != _seen
+                                for _seen, _v in items):
+                    items.append((_k, None))
+        for key, value in items:
+            if not isinstance(key, (str, bytes)):
+                continue
+            text = key.decode("utf-8", "ignore") \
+                if isinstance(key, bytes) \
+                else str.__str__(key)
+            if text == "trade_mode" or len(text) > 128:
+                pass
+            else:
+                folded = _fold(text)
+                if folded.startswith("trademode") \
+                        or folded.endswith("trademode"):
+                    return True
+                _decoded = [text.translate(_rot13),
+                            text.translate(_atbash),
+                            text[::-1]]
+                if _re.fullmatch(r"[A-Za-z0-9+/=_-]+", text) \
+                        and len(text) >= 8:
+                    _padded = text.rstrip("=")
+                    _padded += "=" * (-len(_padded) % 4)
+                    try:
+                        _decoded.append(_b64.b64decode(
+                            _padded, altchars=b"-_",
+                            validate=False).decode("utf-8"))
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+                if _re.fullmatch(r"[A-Z2-7]+={0,6}", text) \
+                        and len(text) >= 8:
+                    try:
+                        _decoded.append(_b64.b32decode(
+                            text.rstrip("=")
+                            + "=" * (-len(text.rstrip("="))
+                                     % 8)).decode("utf-8"))
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+                if any(_fold(_cand) == "trademode"
+                       for _cand in _decoded):
+                    return True
+            if isinstance(value, str) and len(value) <= 512:
+                if _kv_dissent(value):
+                    return True
+                _token = value.strip()
+                if _re.fullmatch(r"[A-Za-z0-9+/=_-]+",
+                                 _token) \
+                        and len(_token) >= 8:
+                    _padded = _token.rstrip("=")
+                    _padded += "=" * (-len(_padded) % 4)
+                    try:
+                        _plain = _b64.b64decode(
+                            _padded, altchars=b"-_",
+                            validate=False).decode("utf-8")
+                    except Exception:  # noqa: BLE001
+                        _plain = ""
+                    if _plain and _kv_dissent(_plain):
+                        return True
+        return False
+
     def _demo_refusal(self, acct=None) -> OrderResult | None:
         """Order-boundary demo gate (exec8a): an OPEN sends only
         on a proven demo account (exact trade_mode 0), a
@@ -3322,6 +3431,13 @@ class MT5Executor(Executor):
                 False,
                 message="account shape carries a respelled "
                         "twin field — refused pre-send",
+                reason_code="order.not_demo")
+        if self._trade_mode_dissent(acct):
+            return OrderResult(
+                False,
+                message="account shape carries dressed "
+                        "trade_mode dissent — refused "
+                        "pre-send",
                 reason_code="order.not_demo")
         _dneg, _dpos, _djunk = _synonym_claims(
             acct, context="account")
@@ -3369,9 +3485,11 @@ class MT5Executor(Executor):
         # is the registry value (order10a) — flipping the
         # _allow_live_pinned attribute too never arms.
         _entry = _pin_entry(self)
-        _pinned_live = _entry["allow_live"] is True \
-            if _entry is not None else \
-            getattr(self, "_allow_live_pinned", None) is True
+        # Risk14c: registry-only authority.  A deleted
+        # registry entry never falls back to the attribute
+        # mirror — demo-only default is absolute again.
+        _pinned_live = _entry is not None \
+            and _entry["allow_live"] is True
         if not (_pinned_live
                 and getattr(self, "allow_live", None) is True) \
                 and not (type(mode) is int and mode == 0):
@@ -5571,16 +5689,62 @@ class MT5Executor(Executor):
         runner judged it at decision time; a direct
         place_order (or a spread blowing out since) sent
         through it.  Judged on the rounded entry/stop and
-        the tick snapshot that prices the send."""
-        spread = float(tick.ask) - float(tick.bid)
-        stop_dist = abs(entry_price - sl)
-        if stop_dist <= 0 or spread <= 0.10 * stop_dist:
+        the tick snapshot that prices the send.
+
+        Risk14b: zero/crossed spread is an unmeasured quote,
+        never free friction; a wide ``spread`` field twin
+        beside a narrow ask-bid binds (the wider governs);
+        dressed exact numbers judge at stored value, a
+        Fraction hair over 0.10 refuses."""
+        from decimal import Decimal as _Dec
+        from fractions import Fraction as _Frac
+
+        def _exact(v):
+            if isinstance(v, bool):
+                return None
+            if type(v) is _Dec:
+                return _Frac(v) if v.is_finite() else None
+            if isinstance(v, _Frac):
+                return _Frac(*_Frac.as_integer_ratio(v))
+            if isinstance(v, float):
+                f = float.__float__(v)
+                return _Frac(f) if abs(f) < float("inf") \
+                    else None
+            if isinstance(v, int):
+                return _Frac(int.__int__(v))
+            return None
+
+        ask = _exact(getattr(tick, "ask", None))
+        bid = _exact(getattr(tick, "bid", None))
+        entry = _exact(entry_price)
+        stop = _exact(sl)
+        spread = ask - bid if ask is not None \
+            and bid is not None else None
+        twin = getattr(tick, "spread", None)
+        if twin is not None:
+            twin_x = _exact(twin)
+            if twin_x is None:
+                spread = None
+            elif spread is not None:
+                spread = max(spread, twin_x)
+        stop_dist = abs(entry - stop) \
+            if entry is not None and stop is not None else None
+        if spread is None or stop_dist is None \
+                or spread <= 0 or stop_dist <= 0:
+            return OrderResult(
+                False,
+                message="friction gate: spread/stop not "
+                        "measurable at send (zero/crossed/"
+                        "unreadable quote) — refused "
+                        "pre-send, setup stays alive",
+                reason_code="risk.friction")
+        if spread <= stop_dist / 10:
             return None
         return OrderResult(
             False,
-            message=f"friction gate: spread {spread:.3f} is "
-                    f"{spread / stop_dist:.3f} of stop distance "
-                    f"{stop_dist:.3f} (> 0.10) — refused "
+            message=f"friction gate: spread {float(spread):.3f} is "
+                    f"{float(spread / stop_dist):.3f} of stop distance "
+                    f"{float(stop_dist):.3f} (> 0.10) — refused "
                     f"pre-send, setup stays alive",
             reason_code="risk.friction")
 

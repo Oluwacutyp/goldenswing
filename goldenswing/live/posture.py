@@ -160,22 +160,137 @@ class LadderState:
                 "style_blocked": sorted(self.style_blocked)}
 
 
+_WORD_COUNTS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12}
+_LOSS_KEYS = ("consecutive_losses", "loss_streak",
+              "consec_losses", "consecutive_loss", "streak",
+              "losses", "count", "value")
+
+
+def _record_is_loss(item):
+    """True/False for a loss/win record, None unreadable
+    (risk14b): dict/object/str/number dress all name the
+    same outcome."""
+    if isinstance(item, bool):
+        return None
+    if isinstance(item, (int, float)) or type(item).__name__ \
+            in ("Decimal", "Fraction"):
+        v = finite_or(item, None)
+        return None if v is None or v == 0 else v < 0
+    if isinstance(item, str):
+        word = str.__str__(item).strip().lower()
+        if word in ("loss", "lost", "lose", "l", "-1"):
+            return True
+        if word in ("win", "won", "w", "+1", "breakeven",
+                    "break_even", "be"):
+            return False
+        return None
+    fields = {}
+    if isinstance(item, dict):
+        fields = {str(k).lower(): v
+                  for k, v in dict.items(item)}
+    elif hasattr(item, "__dict__"):
+        try:
+            stored = object.__getattribute__(item, "__dict__")
+        except Exception:  # noqa: BLE001
+            stored = {}
+        if isinstance(stored, dict):
+            fields = {str(k).lower(): v
+                      for k, v in dict.items(stored)}
+    for key in ("result", "outcome", "status"):
+        if key in fields:
+            return _record_is_loss(fields[key])
+    for key in ("pnl", "profit", "profit_loss", "r",
+                "net_r", "amount"):
+        if key in fields:
+            return _record_is_loss(fields[key])
+    return None
+
+
+def _streak_count(value) -> int:
+    """Consecutive losses from any honest dress (risk14b):
+    a plain/dressed count, a word, a synonym-keyed record,
+    or a container/generator of loss/win records (trailing
+    losses only -- a win ends the streak).  Unreadable
+    scalar junk keeps the standing zero (regime lane);
+    an unreadable record inside a container breaks the
+    trailing run rather than minting losses."""
+    if isinstance(value, str):
+        word = str.__str__(value).strip().lower()
+        if word in _WORD_COUNTS:
+            return _WORD_COUNTS[word]
+    if isinstance(value, dict):
+        fields = {str(k).lower(): v
+                  for k, v in dict.items(value)}
+        for key in _LOSS_KEYS:
+            if key in fields:
+                return _streak_count(fields[key])
+        for nested in fields.values():
+            if isinstance(nested, dict):
+                got = _streak_count(nested)
+                if got:
+                    return got
+        # A single loss/win record is a streak of 1/0.
+        is_loss = _record_is_loss(value)
+        return 1 if is_loss else 0
+    if isinstance(value, (list, tuple, set, frozenset)) \
+            or hasattr(value, "__next__") \
+            or hasattr(value, "__iter__") and not isinstance(
+                value, (str, bytes)):
+        try:
+            items = list(value)[:10000]
+        except Exception:  # noqa: BLE001 - unreadable book
+            return 6
+        if isinstance(value, (set, frozenset)):
+            # No order in a set: every loss record counts.
+            return sum(1 for item in items
+                       if _record_is_loss(item) is True)
+        streak = 0
+        for item in reversed(items):
+            is_loss = _record_is_loss(item)
+            if is_loss is True:
+                streak += 1
+            else:
+                break
+        return streak
+    return max(0, int(finite_or(value, 0)))
+
+
 def loss_ladder(consecutive_losses: int, *,
                 style_counts: dict | None = None,
                 style_ceiling: int = 0) -> LadderState:
-    blocked = frozenset()
+    blocked = set()
     ceiling = finite_or(style_ceiling, 0)
-    if ceiling > 0 and isinstance(style_counts, dict):
-        blocked = frozenset(
-            s for s, n in style_counts.items()
-            if finite_or(n, 0) >= ceiling)
-    cl = max(0, int(finite_or(consecutive_losses, 0)))
+    if ceiling > 0 and style_counts is not None:
+        # Risk14b: mapping, pairs iterable or generator;
+        # a plural style key blocks its canonical family.
+        if isinstance(style_counts, dict):
+            pairs = list(dict.items(style_counts))
+        else:
+            try:
+                pairs = list(style_counts)[:1000]
+            except Exception:  # noqa: BLE001
+                pairs = []
+        for pair in pairs:
+            try:
+                style, n = pair
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if finite_or(n, 0) >= ceiling:
+                name = str.__str__(style) \
+                    if isinstance(style, str) else str(style)
+                blocked.add(name)
+                if name.endswith("s") and len(name) > 1:
+                    blocked.add(name[:-1])
+    cl = _streak_count(consecutive_losses)
     return LadderState(
         consecutive_losses=cl,
         layer_cap_delta=-1 if cl >= 2 else 0,
         traffic_cap="YELLOW" if cl >= 2 else None,
         cooldown=cl >= 3,
-        style_blocked=blocked)
+        style_blocked=frozenset(blocked))
 
 
 # ---------------------------------------------------------------- posture

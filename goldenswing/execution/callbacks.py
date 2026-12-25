@@ -1774,6 +1774,53 @@ class ExecutionCallbackHandler:
                            and _twin_fold_match(k, canon)
                            for k in keys):
                         return 0.0, 1
+                    # Risk14b: synonym row twins (lots=5,
+                    # stop_loss=0 beside volume/sl) and a
+                    # nested meta twin dissenting from the
+                    # row are ambiguous exposure, exactly
+                    # like a respelled twin.
+                    _synonyms = {_fold_name(_w) for _w in (
+                        "lots", "lot", "qty", "quantity",
+                        "stoploss", "stop_loss", "stop",
+                        "takeprofit", "take_profit",
+                        "openpositions", "open_positions",
+                        "positioncount", "position_count",
+                        "positions", "lossstreak",
+                        "loss_streak", "consecutivelosses",
+                        "consecutive_losses", "size")}
+                    if any(_fold_name(k) in _synonyms
+                           for k in keys
+                           if isinstance(k, (str, bytes))):
+                        return 0.0, 1
+                    if type(stored) is dict:
+                        for _nk, _nv in dict.items(stored):
+                            if _fold_name(_nk) not in (
+                                    "meta", "detail", "details",
+                                    "row", "order", "position",
+                                    "data", "info") \
+                                    or not isinstance(_nv, dict):
+                                continue
+                            for _ik, _iv in dict.items(_nv):
+                                _folded = _fold_name(_ik)
+                                if _folded in _synonyms:
+                                    return 0.0, 1
+                                if _folded in canon:
+                                    _canon_name = next(
+                                        f for f in fields
+                                        if _fold_name(f)
+                                        == _folded)
+                                    _row_val = getattr(
+                                        row, _canon_name, None)
+                                    _a = _sizing_float(_row_val)
+                                    _b = _sizing_float(_iv)
+                                    if _a is not None \
+                                            or _b is not None:
+                                        if _a is None \
+                                                or _b is None \
+                                                or _a != _b:
+                                            return 0.0, 1
+                                    elif str(_row_val) != str(_iv):
+                                        return 0.0, 1
                     symbol = getattr(row, "symbol", None)
                     symbol = str.__str__(symbol) \
                         if isinstance(symbol, str) else None
@@ -1831,11 +1878,42 @@ class ExecutionCallbackHandler:
                         return 0.0, 1
                     return money, 0
 
+                def _fingerprint(row):
+                    _sym = getattr(row, "symbol", None)
+                    _price = _sizing_float(getattr(
+                        row, "entry_price", None))
+                    if _price is None:
+                        _price = _sizing_float(
+                            getattr(row, "price", None))
+                    return (
+                        str.__str__(_sym)
+                        if isinstance(_sym, str) else None,
+                        _exact_int(getattr(
+                            row, "direction", None)),
+                        _sizing_float(getattr(
+                            row, "volume", None)),
+                        _price,
+                        _sizing_float(getattr(row, "sl", None)),
+                        _exact_int(getattr(row, "magic", None)))
+
+                _seen_rows = {}
                 for row in pos_rows:
                     ticket = getattr(row, "ticket", None)
                     if type(ticket) is int and ticket > 0:
-                        if ticket in tickets:
+                        # Risk14b: one ticket, one slot ONLY
+                        # when the rows agree -- duplicate
+                        # tickets disagreeing on symbol/
+                        # volume/stop are distinct (or
+                        # corrupt) exposure and count in
+                        # full, unstopped.
+                        _fp = _fingerprint(row)
+                        if ticket in _seen_rows:
+                            if _seen_rows[ticket] == _fp:
+                                continue
+                            slots += 1
+                            pos_unstopped += 1
                             continue
+                        _seen_rows[ticket] = _fp
                         tickets.add(ticket)
                     slots += 1
                     _risk, _unstopped = _row_risk(
@@ -1862,8 +1940,14 @@ class ExecutionCallbackHandler:
                 for row in pend_rows:
                     ticket = getattr(row, "ticket", None)
                     if type(ticket) is int and ticket > 0:
-                        if ticket in tickets:
+                        _fp = _fingerprint(row)
+                        if ticket in _seen_rows:
+                            if _seen_rows[ticket] == _fp:
+                                continue
+                            slots += 1
+                            pend_unstopped += 1
                             continue
+                        _seen_rows[ticket] = _fp
                         tickets.add(ticket)
                     slots += 1
                     _risk, _unstopped = _row_risk(

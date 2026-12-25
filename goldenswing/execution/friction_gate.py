@@ -294,7 +294,16 @@ _SECRET_RE = re.compile(
     r"credentials?|mnemonic|passphrase|seed|"
     r"authorization|auth|password|passwd|secret|token)"
     r"(?:\s*[:=]\s*[^.;\n]*|\s+(?:is|are)\s+[^.;\n]*|"
-    r"\s+(?=\S*\d)[^.;\n]*|\s+\S{6,}[^.;\n]*)|"
+    r"\s+(?=\S*\d)[^.;\n]*|\s+\S{6,}[^.;\n]*|"
+    # Risk14b: a label plus a three-plus short-word tail is
+    # a passphrase tail ("password blue river stone
+    # falcon" leaked whole); honest label prose whose next
+    # word names the mechanism (policy/count/name/bar...)
+    # stands.
+    r"\s+(?!(?:policy|reset|manager|field|required|"
+    r"expired|count|name|bar|flow|check|gate|limit|"
+    r"is|are|was|the|a|an)\b)"
+    r"(?:[A-Za-z]{2,}\s+){2}[A-Za-z]{2,}[^.;\n]*)|"
     r"\b\d{3}-\d{2}-\d{4}\b|"
     r"\b(?:\d[ -]?){14,18}\d\b|"
     r"\b[A-Fa-f0-9]{32,}\b|"
@@ -494,6 +503,49 @@ def _text_variants(text, _re=re, _html=html,
                     32 <= ord(c) < 127 or c in "\n\t"
                     for c in text_out):
                 variants.append(_fold_text(text_out))
+    # Risk14b: ascii85/base85 dress (punctuation alphabet the
+    # token scan above splits) and morse dress are the same
+    # dissent/secret in another alphabet.
+    for cand in [plain.strip(), joined,
+                 *plain.split()[:16]]:
+        if len(cand) < 8 or not cand.isascii():
+            continue
+        for _dec in (_base64.a85decode, _base64.b85decode):
+            try:
+                raw = _dec(cand)
+            except Exception:  # noqa: BLE001, S112 - not encoded
+                continue
+            try:
+                text_out = raw.decode("utf-8")
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if text_out and all(
+                    32 <= ord(c) < 127 or c in "\n\t"
+                    for c in text_out):
+                variants.append(_fold_text(text_out))
+    _morse_toks = plain.split()
+    _morse_head = []
+    for _tok in _morse_toks:
+        if _tok and all(c in ".-/" for c in _tok):
+            _morse_head.append(_tok)
+        else:
+            break
+    if len(_morse_head) >= 3 and any(
+            "-" in t for t in _morse_head):
+        _morse = {
+            ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+            ".": "e", "..-.": "f", "--.": "g", "....": "h",
+            "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+            "--": "m", "-.": "n", "---": "o", ".--.": "p",
+            "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+            "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+            "-.--": "y", "--..": "z", "/": " "}
+        decoded_m = "".join(
+            _morse.get(tok, "") for tok in _morse_head)
+        _rest = " ".join(_morse_toks[len(_morse_head):])
+        if decoded_m:
+            variants.append(
+                decoded_m + (" " + _rest if _rest else ""))
     return variants
 
 
@@ -555,6 +607,25 @@ _SECRET_TRIGGER_RE = re.compile(
     + r"|[a-z0-9_+/=-]{40,}")
 
 
+def _caesar_variants(text: str) -> list:
+    """Every Caesar shift of the text (risk14b): rot13 was
+    judged, a shift-by-one "qbttxpse" / "wfsejdu: sfgvtfe"
+    was the same secret/dissent unread.  Bounded: short
+    journal text only."""
+    if len(text) > 512 or sum(c.isalpha() for c in text) < 4:
+        return []
+    out = []
+    for shift in range(1, 26):
+        if shift == 13:
+            continue
+        out.append("".join(
+            chr((ord(c) - 97 + shift) % 26 + 97)
+            if "a" <= c <= "z" else
+            chr((ord(c) - 65 + shift) % 26 + 65)
+            if "A" <= c <= "Z" else c for c in text))
+    return out
+
+
 def _scrub_text(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
                 _free=None,
@@ -573,6 +644,16 @@ def _scrub_text(text: str, _re=_SECRET_RE,
         if _trigger.search(variant.lower()) \
                 and _re.search(variant):
             return "[redacted]"
+    # Risk14b: a Caesar-shifted secret label redacts whole.
+    for variant in _caesar_variants(variants[0]):
+        if _trigger.search(variant.lower()) \
+                and _re.search(variant):
+            return "[redacted]"
+    # Morse label beside a plain tail: the label is the
+    # credential claim, the tail is the credential.
+    if any(v != variants[0] and _re.search(v)
+           for v in variants[1:]):
+        return "[redacted]"
     return scrubbed
 
 
@@ -580,9 +661,13 @@ def _has_secret(text: str, _re=_SECRET_RE,
                 _fold=_SECRET_FOLD,
                 _free=None,
                 _trigger=_SECRET_TRIGGER_RE) -> bool:
+    variants = _text_variants(text)
     return any(_trigger.search(variant.lower())
                and _re.search(variant)
-               for variant in _text_variants(text))
+               for variant in variants) or any(
+        _trigger.search(variant.lower())
+        and _re.search(variant)
+        for variant in _caesar_variants(variants[0]))
 
 
 _DISSENT_RE = re.compile(
@@ -612,7 +697,16 @@ _DISSENT_RE = re.compile(
     r"too\s+close\s+to\s+(?:the\s+)?target|"
     r"(?:target|stop)\s+(?:is\s+)?(?:inside|within)\s+"
     r"(?:the )?noise)\b|"
-    r"\bthesis\s+(?:dead|broken|invalid)\b)")
+    r"\bthesis\s+(?:dead|broken|invalid)\b|"
+    # Risk14b plain synonym dissent: entry/cost verdicts in
+    # ordinary words beside a pass are a second verdict.
+    r"\b(?:do not enter|don'?t enter|no entry|"
+    r"avoid this(?: trade| setup)?|"
+    r"(?:friction|spread|transaction cost|cost)\s+"
+    r"(?:is\s+)?(?:too\s+(?:high|wide|large)|excessive|"
+    r"blown out)|spread blowout|"
+    r"cost exceeds(?: the)? (?:limit|bound)|"
+    r"exceeds the (?:friction )?(?:limit|bound))\b)")
 
 
 #: perf21c sufficient dissent-free condition for
@@ -643,7 +737,11 @@ _DISSENT_TRIGGERS = (
     "stand aside", "stay out", "not worth",
     "no room", "noise",
     "geometry i", "geometry b", "geometry p",
-    "geometry w", "geometry d", "reward t", "reward d")
+    "geometry w", "geometry d", "reward t", "reward d",
+    # Risk14b synonym dissent triggers.
+    "do not enter", "dont enter", "no entry", "avoid this",
+    "friction", "blowout", "excessive", "exceeds",
+    "cost too", "blown out")
 
 
 # Phrase triggers allow any whitespace run: the dissent
@@ -689,6 +787,12 @@ def _dissent_text(text, _re=_DISSENT_RE,
             compact = _compact_re.sub("", plain.lower())
             if any(p in compact for p in _COMPACT_DISSENT):
                 return True
+    # Risk14b: Caesar-shifted dissent is the same verdict.
+    for variant in _caesar_variants(stored):
+        plain = variant.translate(_sep_table)
+        if _trigger.search(plain.lower()) \
+                and _re.search(plain):
+            return True
     return False
 
 def _exact_typed(value, _Fraction=Fraction,
@@ -1035,7 +1139,8 @@ def _machinery_snapshot():
         "_pin_machinery", "_machinery_restore",
         "_CONFUSABLES", "_CONFUSE_PAIRS", "_ROT13",
         "_ATBASH", "_COMPACT_DISSENT",
-        "_assess_entry_friction_inner", "base64",
+        "_assess_entry_friction_inner", "_caesar_variants",
+        "base64",
         "html", "json", "unicodedata")
     module_globals = globals()
     snapshot = _pin_machinery(names, module_globals)
@@ -1156,18 +1261,24 @@ def _assess_entry_friction_inner(*, entry, stop,
                    "no order")
     # Supplied-but-unreadable is NOT absent (exec3): a NaN/inf/str
     # spread_price previously fell through to the points fallback
-    # and passed on a stale points column.  The points path is
-    # used only when no price spread was supplied at all (None).
+    # and passed on a stale points column.
+    # Risk14b: BOTH supplied legs bind — a wide points twin
+    # beside a narrow price spread (or junk points beside a
+    # price spread) passed on the narrow leg alone.  The
+    # wider measured leg governs; a supplied-but-unreadable
+    # leg refuses.  A bare ``point`` with no points is unit
+    # context, not a leg (the runner always passes it).
+    _legs = []
     if spread_price is not None:
-        spread = _finite(spread_price)
-        spread_src = "price"
-        if spread is None:
+        _price_leg = _finite(spread_price)
+        if _price_leg is None:
             return _Fric(
                 refused=True, stop_distance=stop_distance,
                 detail="friction gate: supplied spread_price not "
                        f"measurable ({_safe_repr(spread_price)}) — fail "
                        "closed, no order, no points fallback")
-    else:
+        _legs.append((_price_leg, "price"))
+    if spread_points is not None:
         pts = _finite(spread_points)
         pt = _finite(point)
         # Unit sanity (size4c): point=1e-12 turned a 240-point
@@ -1178,17 +1289,15 @@ def _assess_entry_friction_inner(*, entry, stop,
         if pts is not None and pt is not None \
                 and 0 <= pts <= 1e7 and 1e-8 <= pt <= 1.0 \
                 and pt <= max(entry_f * 0.001, 1e-4):
-            spread = pts * pt
-            spread_src = f"points {pts:g} x point {pt:g}"
-            if not math.isfinite(spread):
-                # points x point overflowed (1e308 x 1e308): the
-                # assessment fields are journaled — finite or
-                # absent, never inf (exec3).
+            _points_leg = pts * pt
+            if not math.isfinite(_points_leg):
                 return _Fric(
                     refused=True, stop_distance=stop_distance,
                     detail="friction gate: spread overflow "
                            f"(points {pts:g} x point {pt:g}) — "
                            "fail closed, no order")
+            _legs.append(
+                (_points_leg, f"points {pts:g} x point {pt:g}"))
         else:
             return _Fric(
                 refused=True, stop_distance=stop_distance,
@@ -1197,6 +1306,15 @@ def _assess_entry_friction_inner(*, entry, stop,
                        f"spread_points={_safe_repr(spread_points)}, "
                        f"point={_safe_repr(point)}) — fail closed, "
                        "no order")
+    if not _legs:
+        return _Fric(
+            refused=True, stop_distance=stop_distance,
+            detail="friction gate: spread not measurable "
+                   f"(spread_price={_safe_repr(spread_price)}, "
+                   f"spread_points={_safe_repr(spread_points)}, "
+                   f"point={_safe_repr(point)}) — fail closed, "
+                   "no order")
+    spread, spread_src = max(_legs, key=lambda leg: leg[0])
     if spread <= 0:
         # Zero spread is not a measured cost — it is a stale or
         # locked quote (or a points column that never filled);
@@ -1229,14 +1347,19 @@ def _assess_entry_friction_inner(*, entry, stop,
                 point)):
         entry_x = _exact(entry, allow_decimal=True)
         stop_x = _exact(stop, allow_decimal=True)
+        _legs_x = []
         if spread_price is not None:
-            spread_x = _exact(spread_price, allow_decimal=True)
-        else:
+            _legs_x.append(
+                _exact(spread_price, allow_decimal=True))
+        if spread_points is not None:
             pts_x = _exact(spread_points, allow_decimal=True)
             pt_x = _exact(point, allow_decimal=True)
-            spread_x = pts_x * pt_x \
-                if pts_x is not None and pt_x is not None \
-                else None
+            _legs_x.append(pts_x * pt_x
+                           if pts_x is not None
+                           and pt_x is not None else None)
+        spread_x = max(_legs_x) \
+            if _legs_x and all(
+                leg is not None for leg in _legs_x) else None
         if entry_x is None or stop_x is None \
                 or spread_x is None:
             return _Fric(

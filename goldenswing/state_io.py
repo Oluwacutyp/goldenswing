@@ -1020,6 +1020,12 @@ _CRITICAL_KEYS = frozenset({
     "event", "kind", "action", "open", "close", "closed",
     "recipient", "mirror", "admin", "journalSeq".casefold(),
     "schemav", "recentrs", "fieldcounts",
+    # Risk14c: authority/demo/halt-counter fields are
+    # critical too — an encoded allow_live/trade_mode twin
+    # beside the honest spelling is a second governance
+    # truth, exactly as a halted twin is.
+    "allowlive", "trademode", "consecutivelosses",
+    "daystartbalance", "lastequity", "haltreason",
 })
 _CAESAR_TABLES = tuple(
     str.maketrans(
@@ -1089,6 +1095,16 @@ def _key_dress_criticals_cached(key: str) -> frozenset:
     if any(c in key for c in "%&\\") or any(
             0xE0020 <= ord(c) <= 0xE007E for c in key):
         candidates.append(_decode_key_dress(key))
+    # Risk14c: base64/hex/base32/quoted-printable whole-key
+    # dress ("aGFsdGVk" = halted) beside the honest spelling
+    # loaded as a second, unread field — every downstream
+    # decoder collapses it onto the critical field, so it
+    # collides here exactly as rot13/atbash dress does.
+    # Cached per distinct key; honest keys decode to
+    # non-critical spellings and stand.
+    _alias = _decode_key_alias(key)
+    if _alias is not None:
+        candidates.append(_alias)
     for candidate in candidates:
         identity = _key_identity(candidate)
         # Digit 1 / pipe / bang dress both l and i
@@ -1300,6 +1316,15 @@ def _secret_text_hit_inner(text: str) -> bool:
         # per-char python scan of a multi-KB token (battery90).
         if not re.search(r"[0-9]", token):
             continue
+        # Risk14c: the secret SHAPE itself in reversed /
+        # rot13 / atbash dress ("...-evil-ks") persisted and
+        # exported verbatim — the label variants above only
+        # fired on encoded LABELS, never a dressed value.
+        for _dressed in (token[::-1],
+                         token.translate(_ROT13_TABLE),
+                         token.translate(_ATBASH_TABLE)):
+            if _SECRET_TEXT_RE.search(_dressed):
+                return True
         cands = []
         if re.fullmatch(r"[0-9A-Fa-f]+", token) \
                 and len(token) % 2 == 0:

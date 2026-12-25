@@ -3607,6 +3607,16 @@ def _encoded_secret_token(token: str, depth: int = 0) -> bool:
             "abcdefghijklmnopqrstuvwxyz",
             "NOPQRSTUVWXYZABCDEFGHIJKLM"
             "nopqrstuvwxyzabcdefghijklm")).encode())
+    # Risk14c: the secret shape in reversed/atbash dress
+    # ("...-evil-ks") is that secret — only its base64 was
+    # judged reversed before, never the plain shape.
+    candidates.append(token[::-1].encode())
+    candidates.append(
+        token.translate(str.maketrans(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "abcdefghijklmnopqrstuvwxyz",
+            "ZYXWVUTSRQPONMLKJIHGFEDCBA"
+            "zyxwvutsrqponmlkjihgfedcba")).encode())
     for raw in candidates:
         try:
             decoded = raw.decode("utf-8")
@@ -4245,6 +4255,46 @@ def _strict_key_canons(key: str) -> frozenset:
     eviction only costs a recompute — results are identical."""
     alias = _decode_alias(key)
     forms = set()
+    # Risk14c: rot13/atbash/reversed/base32 dress of a
+    # critical field ("unygrq" beside "halted") passed the
+    # export strict parse while state_io refused it — one
+    # twin judgement at both seams.  Only a dress form
+    # naming a critical field joins the canon set, so
+    # honest keys (bar/one rot13 pair) stand.
+    _critical = {
+        "halted", "allowlive", "trademode",
+        "consecutivelosses", "liveallowed", "authorized",
+        "authorised", "approved", "status", "verdict",
+        "outcome", "result", "drawdown", "balance",
+        "equity", "losses", "wins", "trades"}
+    _dressed = [
+        key.translate(str.maketrans(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "abcdefghijklmnopqrstuvwxyz",
+            "NOPQRSTUVWXYZABCDEFGHIJKLM"
+            "nopqrstuvwxyzabcdefghijklm")),
+        key.translate(str.maketrans(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "abcdefghijklmnopqrstuvwxyz",
+            "ZYXWVUTSRQPONMLKJIHGFEDCBA"
+            "zyxwvutsrqponmlkjihgfedcba")),
+        key[::-1]]
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", key) \
+            and len(key) >= 8:
+        try:
+            _dressed.append(base64.b32decode(
+                key.rstrip("=")
+                + "=" * (-len(key.rstrip("=")) % 8),
+            ).decode("utf-8"))
+        except (binascii.Error, ValueError,
+                UnicodeDecodeError):
+            pass
+    for _form in _dressed:
+        _compact = re.sub(
+            r"[^a-z0-9]", "",
+            _fold_text(_form).casefold())
+        if _compact in _critical:
+            forms.add(_compact)
     for form in (key, alias):
         if not form:
             continue
@@ -4578,6 +4628,12 @@ def _harvest_candidates(ctx: CommandContext) -> tuple[Path, list[Path]]:
         "trade_journal.jsonl",
         "confluence_journal.jsonl",
         "risk_state.json",
+        # Risk14c: the LIVE engine's halt state — harvest
+        # packed only the legacy risk_state.json, so a
+        # state harvest could show "not halted" from a
+        # stale file while mt5_risk_state.json latched
+        # the halt (the risk_reset default bug shape).
+        "mt5_risk_state.json",
         "measured_oos.json",
         "modes_results.json",
         "validation_results.json",
@@ -4606,7 +4662,9 @@ def _harvest_filter(paths: list[Path], scope: str) -> list[Path]:
         return [p for p in paths if "journal" in p.name]
     if scope == "state":
         return [p for p in paths
-                if p.name in ("paper.json", "meta.json", "risk_state.json")
+                if p.name in ("paper.json", "meta.json",
+                              "risk_state.json",
+                              "mt5_risk_state.json")
                 or "playbooks" in p.parts]
     if scope == "results":
         return [p for p in paths
