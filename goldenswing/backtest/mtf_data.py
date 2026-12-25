@@ -30,6 +30,7 @@ from .data import (
     _write_cache,
     clean_bars,
 )
+from .mt5_native_data import _norm_name
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
@@ -64,7 +65,16 @@ _HOLE = pd.Timedelta(days=14)
 #: gold-scale EUR_USD is a foreign instrument served under
 #: this identity (data10a).  Unknown families unjudged.
 _SCALE_BANDS = (("XAU", (50.0, 1_000_000.0)),
+                ("GOLD", (50.0, 1_000_000.0)),
                 ("XAG", (2.0, 500.0)),
+                ("SILVER", (2.0, 500.0)),
+                # Foreign index identities (data14b):
+                # gold bars under UK100/EU50/AU200/HK33
+                # served as that index.
+                ("UK100", (5000.0, 15000.0)),
+                ("EU50", (3000.0, 10000.0)),
+                ("AU200", (5000.0, 15000.0)),
+                ("HK33", (10000.0, 40000.0)),
                 ("EURUSD", (0.1, 10.0)),
                 ("GBPUSD", (0.1, 10.0)),
                 ("AUDUSD", (0.1, 10.0)),
@@ -95,23 +105,37 @@ _SCALE_BANDS = (("XAU", (50.0, 1_000_000.0)),
 
 def _scale_ok(df: pd.DataFrame, instrument: str) -> bool:
     compact = instrument.replace("_", "")
-    if compact.endswith("JPY") and not compact.startswith("USDJPY"):
+    # Every OHLC print, not only the close (data14b):
+    # silver open/low under a gold close is foreign
+    # tape with a gold close print.  Open/close strict
+    # in band; high/low extremes get a wick tolerance
+    # (0.7x/1.5x) for honest bars dipping just past a
+    # band edge.  Every print, not the median: a
+    # bimodal foreign splice has a gold median and is
+    # still foreign (data11a).
+    if compact.endswith("JPY") \
+            and not compact.startswith("USDJPY"):
         # JPY crosses (GBP_JPY, EUR_JPY) at gold scale are
         # foreign tape (data12a).
-        if not len(df) or "close" not in df.columns:
+        band = (20.0, 500.0)
+    else:
+        band = next((b for prefix, b in _SCALE_BANDS
+                     if compact.startswith(prefix)), None)
+    if band is None:
+        return True
+    if not len(df) or "close" not in df.columns:
+        return False
+    lo, hi = band
+    for col, clo, chi in (("open", lo, hi),
+                          ("close", lo, hi),
+                          ("low", 0.7 * lo, hi),
+                          ("high", lo, 1.5 * hi)):
+        if col not in df.columns:
+            continue
+        values = df[col].to_numpy(dtype=float)
+        if not bool(((values >= clo)
+                     & (values <= chi)).all()):
             return False
-        values = df["close"].to_numpy(dtype=float)
-        return bool(((values >= 20.0) & (values <= 500.0)).all())
-    for prefix, band in _SCALE_BANDS:
-        if compact.startswith(prefix):
-            if not len(df) or "close" not in df.columns:
-                return False
-            # Every close, not the median: a bimodal foreign
-            # splice has a gold median and is still foreign
-            # tape under this identity (data11a).
-            values = df["close"].to_numpy(dtype=float)
-            return bool(((values >= band[0])
-                         & (values <= band[1])).all())
     return True
 
 
@@ -249,14 +273,47 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
         if cursor:
             params["from"] = cursor
         payload = _get(f"/v3/instruments/{instrument}/candles", params)
+        # Payload identity judged at the REQUESTED
+        # identity (data14b): a payload naming EUR_USD /
+        # H4 beside gold-scale candles served as the
+        # requested XAU_USD H1 tape — normalize judges
+        # candles against the payload's own claim, never
+        # against what was asked for.  Exact-dict reads
+        # only; a subclass payload's callbacks never run.
+        if type(payload) is dict:
+            claimed = dict.get(payload, "instrument")
+            if claimed is not None and (
+                    type(claimed) is not str
+                    or str.__str__(claimed) != instrument):
+                raise ValueError(
+                    "OANDA payload instrument dissent — "
+                    "foreign tape refused")
+            claimed_g = dict.get(payload, "granularity")
+            if claimed_g is not None and (
+                    type(claimed_g) is not str
+                    or str.__str__(claimed_g) not in (
+                        granularity,
+                        to_oanda_granularity(granularity))):
+                raise ValueError(
+                    "OANDA payload granularity dissent — "
+                    "mismatched tape refused")
         df = normalize_oanda_candles(payload)
         # Page shape proven before its len/index drive the
         # cursor: an evil subclass claiming 5000 rows over 60
         # stored, or an unsorted page whose last stamp is not
         # its max, paginates a partial tape as complete
-        # (data8a).  An empty exact frame ends the walk.
+        # (data8a).  Extra claim/secret/dissent columns
+        # (invisible-dressed symbol, api-key, Close beside
+        # close) are an unproven page, never dropped
+        # unread (data14b).  An empty exact frame ends
+        # the walk.
         if type(df) is not pd.DataFrame \
                 or type(df.columns) is not pd.Index \
+                or len(set(df.columns)) != len(df.columns) \
+                or not set(df.columns) <= {
+                    "open", "high", "low", "close", "volume"} \
+                or (len(df) and set(df.columns) != {
+                    "open", "high", "low", "close", "volume"}) \
                 or len(df) > MAX_PER_REQUEST \
                 or (len(df) and (
                     type(df.index) is not pd.DatetimeIndex
@@ -373,6 +430,21 @@ def load_oanda(granularity: str, start: str, end: str,
     if cp.is_file() and not cp.is_symlink() and not refresh:
         try:
             raw = _read_cache_csv(cp)
+            # Respelled claim names (data14b): the exact-
+            # name claim check never saw an invisible-dressed symbol=
+            # EURUSD, and clean_bars dropped it unread —
+            # a foreign-identity cache served as gold.
+            _claims = {"symbol", "instrument", "ticker",
+                       "currency", "units", "unit",
+                       "timezone", "tz"}
+            _claim_norms = {_norm_name(c) for c in _claims}
+            if any(isinstance(c, str)
+                   and _norm_name(c) in _claim_norms
+                   and str.__str__(c).strip().lower()
+                   not in _claims
+                   for c in raw.columns):
+                raise ValueError(
+                    "respelled identity claim column")
             if not _claim_columns_ok(raw, INSTRUMENT):
                 raise ValueError("foreign identity claim column")
             df = clean_bars(raw)
@@ -388,12 +460,22 @@ def load_oanda(granularity: str, start: str, end: str,
         # holding the still-forming bar (window end in the
         # future) served intrabar lookahead the fetch path
         # already refused (data10a).
-        df = df[(df.index >= start_ts) & (
-            df.index + pd.Timedelta(
-                minutes=_GRAN_MINUTES[granularity]) <= end_ts) & (
-            df.index + pd.Timedelta(
-                minutes=_GRAN_MINUTES[granularity])
-            <= pd.Timestamp.now(tz="UTC"))]
+        if type(df.index) is pd.DatetimeIndex and len(df):
+            df = df[(df.index >= start_ts) & (
+                df.index + pd.Timedelta(
+                    minutes=_GRAN_MINUTES[granularity])
+                <= end_ts) & (
+                df.index + pd.Timedelta(
+                    minutes=_GRAN_MINUTES[granularity])
+                <= pd.Timestamp.now(tz="UTC"))]
+        else:
+            # Refused/corrupt cache (data14b): the empty
+            # frame's RangeIndex clock crashed the window
+            # filter instead of refetching.
+            df = pd.DataFrame(
+                columns=["open", "high", "low", "close",
+                         "volume"],
+                index=pd.DatetimeIndex([], tz="UTC"))
         tol = pd.Timedelta(days=4)
         # Endpoints alone are a coverage lie: a cache clustered
         # at both ends with a multi-year interior hole, or

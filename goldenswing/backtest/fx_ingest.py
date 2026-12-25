@@ -25,6 +25,8 @@ Each loader states its conversion; nothing guesses.
 """
 from __future__ import annotations
 
+import base64 as _b64
+import codecs as _codecs
 import datetime as _dt
 import html
 import math
@@ -36,6 +38,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from ..intelligence.data import redact_secrets, symbol_scale_ok
 
 #: The seven majors the pairs method needs first, then the crosses
 #: that come free/cheap on the same routes.
@@ -51,6 +55,63 @@ _RESAMPLE_RULE = {"M5": "5min", "M15": "15min", "H1": "1h",
 
 CANONICAL_COLUMNS = ["open", "high", "low", "close", "volume",
                      "spread_price"]
+
+
+def _pin_machinery():
+    """Snapshot module vocab/code/defaults before an external
+    callback (frame copy probe, stream read, __fspath__): a
+    callback rebinding CANONICAL_COLUMNS / _clean_numeric /
+    load_mt5_export_csv.__defaults__ mid-ingest must not
+    change the gates the bars are judged by, or the next
+    call (data14a).  Entry state is pinned, so a caller's
+    own monkeypatch before the call still stands."""
+    pinned = {}
+    for name, value in list(globals().items()):
+        if name.startswith("__"):
+            continue
+        if type(value) is dict:
+            value = dict(value)
+        elif type(value) is list:
+            value = list(value)
+        elif type(value) is set:
+            value = set(value)
+        pinned[name] = value
+    fns = {}
+    for value in pinned.values():
+        if callable(value) \
+                and getattr(value, "__module__", None) == __name__ \
+                and hasattr(value, "__code__"):
+            fns[id(value)] = (value, value.__code__,
+                              value.__defaults__,
+                              value.__kwdefaults__)
+    return pinned, fns
+
+
+def _restore_machinery(pin) -> None:
+    pinned, fns = pin
+    g = globals()
+    for name in list(g):
+        if name not in pinned and not name.startswith("__"):
+            del g[name]
+    for name, value in pinned.items():
+        if type(value) is dict:
+            value = dict(value)
+        elif type(value) is list:
+            value = list(value)
+        elif type(value) is set:
+            value = set(value)
+        g[name] = value
+    for fn, code, defaults, kwdefaults in fns.values():
+        fn.__code__ = code
+        fn.__defaults__ = defaults
+        fn.__kwdefaults__ = kwdefaults
+
+
+def _label(path) -> str:
+    """Path for an error line, credential-shaped segments
+    redacted: a bundle named "token=....zip" must not ride
+    its own refusal into the record (data14a)."""
+    return redact_secrets(str(path))
 
 #: Bars stamped before this are epoch fabrications (an integer
 #: index / epoch-seconds value coerced to a timestamp), never FX
@@ -77,7 +138,16 @@ _HOMOGLYPHS = str.maketrans({
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
     "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
     "\u0131": "i", "\u017f": "s", "\u2113": "l", "\u0585": "o",
-    "\u03b9": "i", "\u03c5": "u",
+    "\u03b9": "i", "\u03c5": "u", "\u00f8": "o",
+    "\u0142": "l", "\u0251": "a", "\u0261": "g",
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
 })
 
 
@@ -88,17 +158,10 @@ _LEET = str.maketrans({
 })
 
 
-def _norm_name(name) -> str:
-    """Respelled-name key (data9b: leet/encoded vocabulary
-    too): fullwidth/homoglyph/zero-width/combining/separator/
-    case variants, leet spellings (``0pen``, ``b1d``,
-    ``t0ken``) and encoded spellings (``%6fpen``,
-    ``op&#101;n``, ``op\\u0065n``) of one name collide —
-    a second claim about one field, never an ignorable
-    extra beside the honest name."""
+def _fold_name(name) -> str:
     plain = str.__str__(name) if isinstance(name, str) else str(name)
     s = plain
-    for _ in range(3):
+    for _ in range(8):
         decoded = html.unescape(urllib.parse.unquote(s))
         decoded = re.sub(
             r"\\u([0-9a-fA-F]{4})",
@@ -106,16 +169,89 @@ def _norm_name(name) -> str:
         decoded = re.sub(
             r"\\x([0-9a-fA-F]{2})",
             lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\U([0-9a-fA-F]{8})",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) < 0x110000 else m.group(0),
+            decoded)
+        decoded = re.sub(
+            r"%u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
         if decoded == s:
             break
         s = decoded
     s = unicodedata.normalize("NFKC", s)
     s = "".join(c for c in s
-                if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+                if unicodedata.category(c)
+                not in ("Cf", "Cc", "Cs", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
     s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
-    return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
+    # Separator/quote/bracket dressing ("point:", "[point]",
+    # "point;") is one identity with the plain name (data14a:
+    # duplicate JSON keys in that dress were served).
+    return re.sub(r"[\s_\-./:;|\"'()\[\]{}=<>+]+", "",
+                  s).replace("rn", "m")
+
+
+#: Vocabulary whose encoded spellings (base64/hex/rot13/
+#: reversed) are the same name: bar/claim/manifest/secret
+#: words.  "cG9pbnQ=" beside "point" in a manifest, or
+#: "dG9rZW4=" carrying a credential, is that field wearing
+#: an encoding — never an ignorable extra (data14a).
+_KNOWN_WORDS = (
+    "open", "high", "low", "close", "volume", "spread",
+    "bid", "ask", "time", "symbol", "instrument", "ticker",
+    "pair", "asset", "underlying", "contract", "currency",
+    "base_currency", "quote_currency", "units", "unit",
+    "timezone", "tz", "utc_offset", "symbols",
+    "broker_symbol", "point", "digits", "bars", "count",
+    "file", "first", "last", "kind", "manifest", "author",
+    "token", "secret", "password", "passwd", "apikey",
+    "credential", "login", "auth", "bearer", "session",
+    "cookie", "private", "accesskey", "spread_price",
+    "spread_points", "source_bars", "real_volume",
+)
+_KNOWN_FOLDED = frozenset(_fold_name(w) for w in _KNOWN_WORDS)
+
+
+def _norm_name(name) -> str:
+    """Respelled-name key (data9b/14a): fullwidth/homoglyph/
+    zero-width/combining/separator/case variants, leet
+    spellings (``0pen``, ``t0ken``), escape/percent/entity
+    spellings (``%6fpen``, ``op&#101;n``) and encoded
+    spellings of known vocabulary (base64/hex/rot13/
+    reversed ``point``/``token``/``symbol``) of one name
+    collide — a second claim about one field, never an
+    ignorable extra beside the honest name."""
+    folded = _fold_name(name)
+    if folded in _KNOWN_FOLDED:
+        return folded
+    plain = str.__str__(name) if isinstance(name, str) \
+        else str(name)
+    raw = plain.strip()
+    cands = [raw[::-1]]
+    if raw.isalpha():
+        cands.append(_codecs.decode(raw, "rot_13"))
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) \
+            and len(raw) % 2 == 0:
+        try:
+            cands.append(bytes.fromhex(raw).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw) \
+            and len(raw) >= 4:
+        try:
+            cands.append(_b64.b64decode(
+                raw + "=" * (-len(raw) % 4),
+                validate=False).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for cand in cands:
+        cand_folded = _fold_name(cand)
+        if cand_folded in _KNOWN_FOLDED:
+            return cand_folded
+    return folded
 
 
 def _respelled_dup(columns) -> bool:
@@ -188,10 +324,13 @@ def _snapshot_frame(df):
         # that MUTATES the caller's stored frame (data9b)
         # is likewise absent, and the caller is restored
         # byte-identical from the snapshot.
+        pin = _pin_machinery()
         try:
             df.copy(deep=True)
         except Exception:  # noqa: BLE001
             return None
+        finally:
+            _restore_machinery(pin)
         try:
             recheck = pd.DataFrame(
                 vars(df)["_mgr"].copy(deep=True))
@@ -223,7 +362,11 @@ def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _plain_path(path) -> Path:
-    return Path(os.fsdecode(os.fspath(path)))
+    pin = _pin_machinery()
+    try:
+        return Path(os.fsdecode(os.fspath(path)))
+    finally:
+        _restore_machinery(pin)
 
 
 def _symlink_ancestor(path: Path) -> bool:
@@ -339,6 +482,61 @@ def normalize_symbol(raw: str) -> tuple[str, str]:
     raise ValueError("not an FX pair symbol")
 
 
+#: Identity-claim columns by kind (data14a): exact names
+#: (any capitalization) may carry a claim; a respelled/
+#: encoded/invisible twin beside the exact claim, or two
+#: claim kinds naming different instruments/terms, is
+#: dissent the canonical gate must not drop unread.
+_CLAIM_KINDS = {
+    "symbol": "symbol", "instrument": "symbol",
+    "ticker": "symbol", "pair": "symbol",
+    "asset": "symbol", "underlying": "symbol",
+    "contract": "symbol", "currency": "currency",
+    "base_currency": "base_currency",
+    "quote_currency": "quote_currency",
+    "units": "units", "unit": "units",
+    "timezone": "timezone", "tz": "timezone",
+    "utc_offset": "timezone",
+}
+_CLAIM_FOLDED = {_norm_name(w): (w, kind)
+                 for w, kind in _CLAIM_KINDS.items()}
+
+
+def _claim_dissent(df: pd.DataFrame) -> bool:
+    seen: dict[str, set] = {}
+    for col in df.columns:
+        if not isinstance(col, str):
+            continue
+        hit = _CLAIM_FOLDED.get(_norm_name(col))
+        if hit is None:
+            continue
+        word, kind = hit
+        if str.__str__(col).lower() != word:
+            return True  # dressed claim name
+        series = df[col]
+        if type(series) is not pd.Series:
+            return True
+        values = seen.setdefault(kind, set())
+        for v in series.tolist():
+            if isinstance(v, str) and v.strip():
+                values.add(re.sub(r"[^A-Z0-9]", "",
+                                  str.__str__(v).upper()))
+        if len(values) > 1:
+            return True
+    return False
+
+
+def _capitalized_rename(df: pd.DataFrame, names) -> pd.DataFrame:
+    """Honest capitalized columns (Open/High/Bid/Ask, the
+    vendor shape) renamed to canonical; respelled
+    duplicates are refused by the caller before this, so
+    Open beside open never reaches the rename (data14a)."""
+    rename = {c: c.lower() for c in df.columns
+              if isinstance(c, str) and c != c.lower()
+              and c.lower() in names}
+    return df.rename(columns=rename) if rename else df
+
+
 def _canonical(df: pd.DataFrame) -> pd.DataFrame:
     """The canonical gate: corrupt bar = absent.
 
@@ -359,6 +557,13 @@ def _canonical(df: pd.DataFrame) -> pd.DataFrame:
         out.index = pd.DatetimeIndex([], tz="UTC")
         return out
     df = _dedupe_columns(df)
+    if _claim_dissent(df):
+        out = pd.DataFrame(columns=CANONICAL_COLUMNS)
+        out.index = pd.DatetimeIndex([], tz="UTC")
+        return out
+    df = _capitalized_rename(
+        df, set(CANONICAL_COLUMNS)
+        | {"spread_points", "source_bars"})
     # Extra columns never ride along (data8b): an object column
     # of lists aliased the source into the booked frame, and a
     # claimed source_bars dressed junk as composition proof.
@@ -433,7 +638,7 @@ def _regular_path(path, what: str) -> Path:
     p = _plain_path(path)
     if p.is_symlink() or _symlink_ancestor(p) \
             or not p.is_file() or _hardlinked(p):
-        raise ValueError(f"{what} {p}: not a regular file")
+        raise ValueError(f"{what} {_label(p)}: not a regular file")
     return p
 
 
@@ -445,8 +650,17 @@ def _read_csv_bytes(source, what: str) -> bytes:
     stream whose readline lied).  The bytes judged are the
     bytes parsed.  NUL bytes are corrupt tape (pandas parsed
     ``4000\\x00x`` as 4000); size is bounded before parsing."""
-    if hasattr(source, "read"):
-        raw = source.read(_MAX_CSV_BYTES + 1)
+    pin = _pin_machinery()
+    try:
+        is_stream = hasattr(source, "read")
+    finally:
+        _restore_machinery(pin)
+    if is_stream:
+        pin = _pin_machinery()
+        try:
+            raw = source.read(_MAX_CSV_BYTES + 1)
+        finally:
+            _restore_machinery(pin)
         if isinstance(raw, str):
             raw = raw.encode("utf-8", "surrogatepass")
         elif isinstance(raw, (bytearray, memoryview)):
@@ -457,7 +671,7 @@ def _read_csv_bytes(source, what: str) -> bytes:
         path = _regular_path(source, what)
         if path.stat().st_size > _MAX_CSV_BYTES:
             raise ValueError(
-                f"{what} {path}: size exceeds "
+                f"{what} {_label(path)}: size exceeds "
                 f"{_MAX_CSV_BYTES} byte bound")
         with path.open("rb") as fh:
             raw = fh.read(_MAX_CSV_BYTES + 1)
@@ -485,7 +699,8 @@ def _refuse_duplicate_header(raw: bytes, what: str) -> None:
 
 
 def load_mt5_export_csv(path, *,
-                        point: float | None = None) -> pd.DataFrame:
+                        point: float | None = None,
+                        symbol: str | None = None) -> pd.DataFrame:
     """One /export_all CSV (time,open,high,low,close,volume,
     real_volume,spread; UTC; spread in points).
 
@@ -506,6 +721,14 @@ def load_mt5_export_csv(path, *,
     raw_bytes = _read_csv_bytes(path, "MT5 export CSV")
     _refuse_duplicate_header(raw_bytes, "MT5 export CSV")
     raw = pd.read_csv(_io.BytesIO(raw_bytes))
+    # Honest capitalized headers survive; respelled
+    # duplicates were refused above (data14a).
+    raw = _capitalized_rename(
+        raw, {"time", "open", "high", "low", "close",
+              "volume", "real_volume", "spread"}
+        | set(_CLAIM_KINDS))
+    if _claim_dissent(raw):
+        raise ValueError("MT5 export CSV: identity claim dissent")
     need = ("time", "open", "high", "low", "close", "volume")
     missing = [c for c in need if c not in raw.columns]
     if missing:
@@ -523,7 +746,43 @@ def load_mt5_export_csv(path, *,
         # 0 points is the feed's "not reported" convention.
         out["spread_price"] = (pts.where(pts > 0) * point
                                if point is not None else np.nan)
-    return _canonical(out)
+    bars = _canonical(out)
+    if symbol is not None:
+        # The member identity is judged, not assumed: a
+        # symbol column naming another pair, or gold/BTC/
+        # silver-scale bars in an EURUSD member, served as
+        # that pair because only geometry was checked
+        # (data14a).
+        if type(symbol) is not str or not symbol:
+            raise ValueError("MT5 export CSV: bad symbol")
+        canonical, broker = normalize_symbol(symbol)
+        allowed = {re.sub(r"[^A-Z0-9]", "", v.upper())
+                   for v in (canonical, broker, symbol)}
+        for col in raw.columns:
+            hit = _CLAIM_FOLDED.get(_norm_name(col)) \
+                if isinstance(col, str) else None
+            if hit is None or hit[1] != "symbol":
+                continue
+            for v in raw[col].tolist():
+                if isinstance(v, str) and v.strip() and \
+                        re.sub(r"[^A-Z0-9]", "",
+                               str.__str__(v).upper()) \
+                        not in allowed:
+                    raise ValueError(
+                        "MT5 export CSV: symbol claim dissent")
+        if len(bars) and not (
+                all(symbol_scale_ok(canonical, float(v))
+                    for v in bars[["open", "close"]].to_numpy(
+                        dtype=float).ravel())
+                and bool((bars["high"].to_numpy(dtype=float)
+                          <= bars["close"].to_numpy(
+                              dtype=float) * 20.0).all())
+                and bool((bars["low"].to_numpy(dtype=float)
+                          >= bars["close"].to_numpy(
+                              dtype=float) / 20.0).all())):
+            raise ValueError(
+                "MT5 export CSV: foreign-scale bars for symbol")
+    return bars
 
 
 def load_histdata_m1(path: str | Path) -> pd.DataFrame:
@@ -542,7 +801,8 @@ def load_histdata_m1(path: str | Path) -> pd.DataFrame:
             dtype={"ts": str})
     except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         raise ValueError(
-            f"HistData M1 shape error in {path}: {exc}") from exc
+            f"HistData M1 shape error in {_label(path)}: "
+            f"{redact_secrets(str(exc))}") from exc
     ts = pd.to_datetime(raw["ts"], format="%Y%m%d %H%M%S",
                         errors="coerce")
     idx = (ts + pd.Timedelta(hours=5)).dt.tz_localize("UTC")
@@ -556,7 +816,8 @@ def load_histdata_m1(path: str | Path) -> pd.DataFrame:
         # Shape drift (extra field, comma decimals) must not
         # silently zero the whole file.
         raise ValueError(
-            f"HistData M1 shape error in {path}: {len(raw)} rows "
+            f"HistData M1 shape error in {_label(path)}: "
+            f"{len(raw)} rows "
             f"present but none parse as "
             f"YYYYMMDD HHMMSS;O;H;L;C;V")
     if len(bars) >= 2:
@@ -571,7 +832,7 @@ def load_histdata_m1(path: str | Path) -> pd.DataFrame:
                     if len(bars) >= 10
                     else diffs.min() > 66):
             raise ValueError(
-                f"HistData M1 spacing error in {path}: bar "
+                f"HistData M1 spacing error in {_label(path)}: bar "
                 f"spacing does not prove M1 granularity")
     return bars
 
@@ -592,6 +853,9 @@ def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
     # Judge the STORED frame (data9b): column/index claims on
     # the caller's subclass never decide identity or clock.
     t = _dedupe_columns(_plain_columns(ticks))
+    if _respelled_dup(t.columns):
+        raise ValueError("ticks: duplicate/respelled columns")
+    t = _capitalized_rename(t, {"bid", "ask"})
     if not isinstance(t.index, pd.DatetimeIndex) \
             or "bid" not in t.columns or "ask" not in t.columns:
         raise ValueError("ticks need a DatetimeIndex and bid/ask columns")
@@ -660,7 +924,8 @@ def load_histdata_ticks(path: str | Path, tf: str = "M5") -> pd.DataFrame:
                           dtype={"ts": str})
     except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         raise ValueError(
-            f"HistData tick shape error in {path}: {exc}") from exc
+            f"HistData tick shape error in {_label(path)}: "
+            f"{redact_secrets(str(exc))}") from exc
     ts = pd.to_datetime(raw["ts"], format="%Y%m%d %H%M%S%f",
                         errors="coerce")
     idx = (ts + pd.Timedelta(hours=5)).dt.tz_localize("UTC")
@@ -670,7 +935,8 @@ def load_histdata_ticks(path: str | Path, tf: str = "M5") -> pd.DataFrame:
     bars = bars_from_ticks(ticks, tf)
     if len(raw) and not len(bars):
         raise ValueError(
-            f"HistData tick shape error in {path}: {len(raw)} rows "
+            f"HistData tick shape error in {_label(path)}: "
+            f"{len(raw)} rows "
             f"present but none parse as "
             f"YYYYMMDD HHMMSSmmm,Bid,Ask,Volume")
     return bars
@@ -825,6 +1091,9 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
     if df.columns.duplicated().any():
         reasons.append("duplicate columns")
         df = _dedupe_columns(df)
+    df = _capitalized_rename(
+        df, set(CANONICAL_COLUMNS)
+        | {"spread_points", "source_bars"})
     idx = df.index
     if not isinstance(idx, pd.DatetimeIndex) or idx.isna().any() \
             or any(c not in df.columns
@@ -1014,6 +1283,17 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
 
 
 def digits_from_price_strings(prices: list[str]) -> int:
+    # Iterating a caller container is a callback surface:
+    # rebinding vocab/code mid-iteration must not change
+    # the measurement or the next call (data14a).
+    pin = _pin_machinery()
+    try:
+        return _digits_from_price_strings(prices)
+    finally:
+        _restore_machinery(pin)
+
+
+def _digits_from_price_strings(prices: list[str]) -> int:
     """Measured quote digits from raw price strings as the source
     printed them (EURUSD '1.08505' -> 5, USDJPY '151.234' -> 3,
     gold '3721.496' -> 3).  Point = 10^-digits.  Measured from the
@@ -1065,7 +1345,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
     path = _plain_path(path)
     if _symlink_ancestor(path):
         raise ValueError(
-            f"export_fx {path}: symlinked ancestor refused")
+            f"export_fx {_label(path)}: symlinked ancestor refused")
     zf = None
 
     def _no_dup_keys(pairs):
@@ -1077,7 +1357,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
             norm = _norm_name(key)
             if key in obj or norm in seen:
                 raise ValueError(
-                    f"export_fx {path}: duplicate manifest key")
+                    f"export_fx {_label(path)}: duplicate manifest key")
             seen.add(norm)
             obj[key] = value
         return obj
@@ -1095,11 +1375,11 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
             if mpath.is_symlink() or not mpath.is_file() \
                     or _hardlinked(mpath):
                 raise ValueError(
-                    f"export_fx {path}: manifest.json is a symlink "
+                    f"export_fx {_label(path)}: manifest.json is a symlink "
                     f"or not a regular file")
             if mpath.stat().st_size > _MANIFEST_CAP:
                 raise ValueError(
-                    f"export_fx {path}: manifest size exceeds "
+                    f"export_fx {_label(path)}: manifest size exceeds "
                     f"{_MANIFEST_CAP} bytes")
             manifest = json.loads(
                 mpath.read_text(encoding="utf-8-sig"),
@@ -1111,17 +1391,17 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
             if path.is_symlink() or not path.is_file() \
                     or _hardlinked(path):
                 raise ValueError(
-                    f"export_fx {path}: not a regular file")
+                    f"export_fx {_label(path)}: not a regular file")
             zf = zipfile.ZipFile(path)
             names = zf.namelist()
             dup = sorted({n for n in names if names.count(n) > 1})
             if dup:
                 raise ValueError(
-                    f"export_fx {path}: duplicate zip members")
+                    f"export_fx {_label(path)}: duplicate zip members")
             if zf.getinfo("manifest.json").file_size \
                     > _MANIFEST_CAP:
                 raise ValueError(
-                    f"export_fx {path}: manifest size exceeds "
+                    f"export_fx {_label(path)}: manifest size exceeds "
                     f"{_MANIFEST_CAP} bytes")
             manifest = json.loads(
                 zf.read("manifest.json"),
@@ -1130,10 +1410,11 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
         raise
     except Exception as exc:  # missing/bad manifest, bad zip
         raise ValueError(
-            f"export_fx {path}: cannot read manifest: {exc}") from exc
+            f"export_fx {_label(path)}: cannot read manifest: "
+            f"{redact_secrets(str(exc))}") from exc
 
     def _bad(msg):
-        return ValueError(f"export_fx {path}: {msg}")
+        return ValueError(f"export_fx {_label(path)}: {msg}")
 
     if not isinstance(manifest, dict) \
             or not isinstance(manifest.get("symbols"), dict) \
@@ -1163,24 +1444,43 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
         elif isinstance(obj, list):
             return any(_secret_keys(v) for v in obj)
         elif isinstance(obj, str):
-            return bool(re.search(
-                r"(password|passwd|token|secret|api[_-]?key|bearer)"
-                r"\s*[:=]", obj, re.IGNORECASE)
-                # Shaped secrets under innocent keys (data9b):
-                # a bearer credential, a JWT, an AWS-style key
-                # id, a private-key block, URL credentials.
-                or re.search(r"bearer\s+[A-Za-z0-9._\-]{8,}",
-                             obj, re.IGNORECASE)
-                or re.search(
-                    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
-                    r"\.[A-Za-z0-9_\-]{4,}", obj)
-                or re.search(r"AKIA[0-9A-Z]{16}", obj)
-                or "PRIVATE KEY-----" in obj
-                or re.search(r"://[^/\s:@]+:[^/\s:@]+@", obj)
-                or re.search(
-                    r"(^|[\s\"'])(/home/|/Users/|[A-Za-z]:\\Users\\)",
-                    obj))
+            # Encoded assignment dress (data14a): percent /
+            # entity / invisible / homoglyph spellings of
+            # "token=..." under an innocent key are the same
+            # credential riding into the record.
+            variants = {obj}
+            decoded = obj
+            for _ in range(3):
+                decoded = html.unescape(
+                    urllib.parse.unquote(decoded))
+                variants.add(decoded)
+            variants |= {
+                "".join(c for c in v
+                        if unicodedata.category(c)
+                        not in ("Cf", "Cc", "Cs", "Mn", "Me")
+                        ).translate(_HOMOGLYPHS)
+                for v in list(variants)}
+            return any(_secret_text(v) for v in variants)
         return False
+
+    def _secret_text(obj):
+        return bool(re.search(
+            r"(password|passwd|token|secret|api[_-]?key|bearer)"
+            r"\s*[:=]", obj, re.IGNORECASE)
+            # Shaped secrets under innocent keys (data9b):
+            # a bearer credential, a JWT, an AWS-style key
+            # id, a private-key block, URL credentials.
+            or re.search(r"bearer\s+[A-Za-z0-9._\-]{8,}",
+                         obj, re.IGNORECASE)
+            or re.search(
+                r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
+                r"\.[A-Za-z0-9_\-]{4,}", obj)
+            or re.search(r"AKIA[0-9A-Z]{16}", obj)
+            or "PRIVATE KEY-----" in obj
+            or re.search(r"://[^/\s:@]+:[^/\s:@]+@", obj)
+            or re.search(
+                r"(^|[\s\"'])(/home/|/Users/|[A-Za-z]:\\Users\\)",
+                obj))
 
     if _secret_keys(manifest):
         # A manifest is evidence that flows into reports: a
@@ -1297,10 +1597,12 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                 raw = (path / name).read_bytes() if zf is None \
                     else zf.read(name)
                 per_tf[tf] = load_mt5_export_csv(
-                    io.BytesIO(raw), point=point)
+                    io.BytesIO(raw), point=point,
+                    symbol=broker)
             except Exception as exc:
                 raise _bad(
-                    f"symbol {tf} member: {exc}") from exc
+                    f"symbol {tf} member: "
+                    f"{redact_secrets(str(exc))}") from exc
             # Manifest depth is evidence: count is the rows the
             # export wrote. A member whose raw row count disagrees
             # (truncated, swapped, inflated depth claim) or that

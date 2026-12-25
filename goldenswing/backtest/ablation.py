@@ -28,6 +28,13 @@ import numpy as np
 import pandas as pd
 
 from ..features import FAMILIES, FeatureEngine
+from ..frame_identity import (
+    BAR_IDENTITY,
+    CLAIM_IDENTITY,
+    SECRET_IDENTITY,
+    canonical_identity_name,
+    plain_object_elements,
+)
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.reader import MarketReader
 from .data import (
@@ -68,10 +75,32 @@ def window_key(df) -> tuple:
     and verdicts compared across instruments.  Verdicts compare
     only results carrying the same key."""
     if isinstance(df, pd.DataFrame):
+        # Evil object elements must not callback-mutate the
+        # frame during the snapshot copy (data14c).
+        try:
+            evil = any(
+                dtype.kind == "O" and not plain_object_elements(
+                    df.iloc[:, pos].tolist())
+                for pos, dtype in enumerate(df.dtypes))
+        except Exception:  # noqa: BLE001 - unreadable frame
+            evil = True
+        if evil:
+            raise ValueError(
+                "window_key needs an OHLC frame on a clock")
         # Stored-record snapshot (bt8c): an index subclass whose
         # asi8 lies must not forge the window identity digest.
         from .fx_ingest import _plain_columns
         df = _plain_columns(df)
+        # Honest capitalized OHLC is the same tape (data14c):
+        # case variants normalize to the lowercase identity,
+        # so a capitalized frame keys exactly as its twin.
+        # Respelled duplicates still refuse below.
+        rename = {c: c.lower() for c in df.columns
+                  if type(c) is str and c != c.lower()
+                  and c.lower() in ("open", "high", "low",
+                                    "close", "volume")}
+        if rename and not _respelled_dup(df.columns):
+            df = df.rename(columns=rename)
     if not isinstance(df, pd.DataFrame) or not len(df) \
             or not isinstance(df.index, pd.DatetimeIndex) \
             or df.index.isna().any() \
@@ -137,33 +166,153 @@ def window_ok(window) -> bool:
 
 PEER_NAMES = ("silver", "dollar")
 
+#: Plausible close scale per peer identity, mirroring the
+#: loader bands (SI=F / DX-Y.NYB): gold-scale tape under a peer
+#: label is a foreign instrument however clean its clock is.
+PEER_BAND = {"silver": (5.0, 1000.0), "dollar": (20.0, 1000.0)}
 
-def _same_tape(a, b) -> bool:
-    """The same frame (object, or identical clock+closes) supplied
-    as both peers."""
+_PEER_CLAIMS = {
+    "silver": {"SIF", "SI", "XAGUSD", "XAG", "SILVER"},
+    "dollar": {"DXYNYB", "DXY", "USDX", "DOLLAR"},
+}
+_CLAIM_VALUES = {
+    "currency": {"USD"},
+    "units": {"", "USD", "OZ", "OUNCE", "OUNCES", "USDOZ"},
+    "unit": {"", "USD", "OZ", "OUNCE", "OUNCES", "USDOZ"},
+    "timezone": {"UTC", "GMT", "Z", "0000"},
+    "tz": {"UTC", "GMT", "Z", "0000"},
+}
+
+
+def _close_tape(frame):
+    """(DatetimeIndex, positive finite closes) or None.  The
+    close column may wear honest capitalization; a respelled
+    twin beside it is ambiguous and reads as no tape."""
+    try:
+        if not isinstance(frame, pd.DataFrame) or not len(frame) \
+                or not isinstance(frame.index, pd.DatetimeIndex):
+            return None
+        cols = [c for c in frame.columns if type(c) is str
+                and c.lower() == "close"]
+        if len(cols) != 1:
+            return None
+        vals = pd.to_numeric(frame[cols[0]], errors="coerce") \
+            .to_numpy(dtype=float)
+        if not (np.isfinite(vals).all() and (vals > 0).all()):
+            return None
+        return frame.index, vals
+    except Exception:  # noqa: BLE001 - unreadable tape
+        return None
+
+
+def _same_tape(a, b, *, flat_b_exempt=False) -> bool:
+    """One tape wearing two labels (data14c): identical,
+    rescaled (RS ratio ROC is scale-invariant), subset /
+    superset, epsilon-noised, or time-shifted closes are the
+    same measurement — two legs agreeing is forged.  Judged
+    on the closes the RS leg actually reads: a constant
+    close ratio over >=50 common bars, or the shorter tape's
+    return sequence contained in the longer's."""
     if a is None or b is None:
         return False
     if a is b:
         return True
+    tape_a, tape_b = _close_tape(a), _close_tape(b)
+    if tape_a is None or tape_b is None:
+        return False
+    (idx_a, vals_a), (idx_b, vals_b) = tape_a, tape_b
+    if flat_b_exempt and float(vals_b.max()) == float(vals_b.min()):
+        # Degenerate flat measured tape: no RS signal exists
+        # for a peer to forge agreement with (bt6c/bt7c flat
+        # fixtures).  Peer-vs-peer twins stay strict.
+        return False
     try:
-        return bool(isinstance(a, pd.DataFrame)
-                    and isinstance(b, pd.DataFrame)
-                    and len(a) == len(b) and len(a) > 0
-                    and a.index.equals(b.index)
-                    and "close" in a.columns and "close" in b.columns
-                    and np.array_equal(
-                        pd.to_numeric(a["close"], errors="coerce")
-                        .to_numpy(dtype=float),
-                        pd.to_numeric(b["close"], errors="coerce")
-                        .to_numpy(dtype=float),
-                        equal_nan=True))
+        common = idx_a.intersection(idx_b)
+        if len(common) >= 50 and not idx_a.has_duplicates \
+                and not idx_b.has_duplicates:
+            ratio = vals_a[idx_a.get_indexer(common)] \
+                / vals_b[idx_b.get_indexer(common)]
+            mean = float(ratio.mean())
+            if mean > 0 and float(ratio.max() - ratio.min()) \
+                    <= 2e-6 * mean:
+                return True
+        rets = [np.diff(np.log(vals_a)), np.diff(np.log(vals_b))]
+        short, long = sorted(rets, key=len)
+        if len(short) >= 50:
+            for offset in (0.0, 0.5):
+                def encode(r, offset=offset):
+                    return np.round(r / 1e-7 + offset) \
+                        .astype(np.int64).tobytes()
+                hay, needle = encode(long), encode(short)
+                cut = max(50, int(len(short) * 0.9)) * 8
+                if needle in hay or needle[:cut] in hay \
+                        or needle[-cut:] in hay:
+                    return True
     except Exception:  # noqa: BLE001 - unreadable tape: not same
         return False
+    return False
 
 
-def _peer_frame_ok(frame) -> bool:
-    """A peer frame the RS leg can honestly read: sorted, deduped,
-    NaT-free clock and sound close (OHLC geometry when present)."""
+def _canonical_peer(frame, name):
+    """Plain snapshot of a peer frame with honest capitalized
+    OHLC normalized to lowercase, or None when unsound:
+    respelled-duplicate bar columns, secret columns, or
+    identity-claim columns dissenting from the peer label
+    (symbol=XAUUSD on silver, currency=EUR, encoded /
+    confusable / invisible spellings included) are dress,
+    never metadata.  The snapshot is a deep copy taken once:
+    later mutation/rebinding of the caller's frame cannot
+    change what was checked (data14c)."""
+    if not isinstance(frame, pd.DataFrame):
+        return None
+    try:
+        # Evil object elements callback-mutate during a copy.
+        if any(dtype.kind == "O" and not plain_object_elements(
+                frame.iloc[:, pos].tolist())
+               for pos, dtype in enumerate(frame.dtypes)):
+            return None
+        from .data import _plain_columns
+        out = _plain_columns(frame)
+    except Exception:  # noqa: BLE001 - unreadable peer frame
+        return None
+    if any(type(c) is not str for c in out.columns):
+        return None
+    bar_seen = set()
+    rename = {}
+    for col in out.columns:
+        if canonical_identity_name(col, SECRET_IDENTITY):
+            return None
+        bar = canonical_identity_name(col, BAR_IDENTITY)
+        if bar is not None:
+            if bar in bar_seen:
+                return None
+            bar_seen.add(bar)
+            if col.lower() == bar and col != bar:
+                rename[col] = bar
+        claim = canonical_identity_name(col, CLAIM_IDENTITY)
+        if claim is not None:
+            allowed = _PEER_CLAIMS.get(name, set()) \
+                if claim in ("symbol", "instrument", "ticker") \
+                else _CLAIM_VALUES.get(claim, set())
+            for value in out[col].tolist():
+                if value is None or value is pd.NA \
+                        or value is pd.NaT:
+                    continue
+                if not isinstance(value, str):
+                    return None
+                compact = re.sub(r"[^A-Z0-9]", "",
+                                 str.__str__(value).upper())
+                if compact not in allowed:
+                    return None
+    if rename:
+        out = out.rename(columns=rename)
+    return out
+
+
+def _peer_sound(frame, name=None) -> bool:
+    """A canonical peer frame the RS leg can honestly read:
+    sorted, deduped, NaT-free clock, sound close (OHLC
+    geometry when present) inside the peer's scale band."""
     if not isinstance(frame, pd.DataFrame):
         return False
     if not len(frame):
@@ -176,12 +325,17 @@ def _peer_frame_ok(frame) -> bool:
             or frame.columns.duplicated().any() \
             or _respelled_dup(frame.columns):
         return False
-    if len(frame):
-        _now = pd.Timestamp.now(tz="UTC")
-        _ceil = _now if frame.index.tz is not None \
-            else _now.tz_localize(None)
-        if frame.index.max() > _ceil:
-            return False    # future peer bars are lookahead
+    _now = pd.Timestamp.now(tz="UTC")
+    _ceil = _now if frame.index.tz is not None \
+        else _now.tz_localize(None)
+    if frame.index.max() > _ceil:
+        return False    # future peer bars are lookahead
+    band = PEER_BAND.get(name)
+    if band is not None:
+        tape = _close_tape(frame)
+        if tape is None or float(tape[1].min()) < band[0] \
+                or float(tape[1].max()) > band[1]:
+            return False    # foreign-scale tape under this label
     from .harness import _frame_arrays
     if all(c in frame.columns
            for c in ("open", "high", "low", "close")):
@@ -194,13 +348,20 @@ def _peer_frame_ok(frame) -> bool:
     return bool(np.isfinite(vals).all() and (vals > 0).all())
 
 
-def _peer_usable(frame, df) -> bool:
+def _peer_frame_ok(frame, name=None) -> bool:
+    canonical = _canonical_peer(frame, name) \
+        if isinstance(frame, pd.DataFrame) else None
+    return canonical is not None and _peer_sound(canonical, name)
+
+
+def _peer_usable(frame, df, name=None) -> bool:
     """>100 sound bars that actually overlap the measured frame
     on a comparable clock: a peer tape from 2030, a 30-day-spaced
     tape dressed as the H1 peer, or a tz-naive tape against a
     tz-aware frame carries no RS information for this window —
     available was a lie that made RS rows read as measured."""
-    if frame is None or not _peer_frame_ok(frame) or len(frame) <= 100:
+    if frame is None or not _peer_sound(frame, name) \
+            or len(frame) <= 100:
         return False
     diffs = frame.index.to_series().diff().dropna()
     if len(diffs) and (diffs.median() > pd.Timedelta(days=2)
@@ -216,19 +377,52 @@ def _peer_usable(frame, df) -> bool:
     return len(overlap) > 100
 
 
+def _peer_snapshot(peers):
+    """(canonical {name: frame|None}, dissent, unsound names)
+    read once from stored dict entries: duplicate plain keys,
+    lying/extra/confusable keys beside the honest peers are
+    dissent in a second voice (data14c), never ignored."""
+    canonical, unsound = {}, set()
+    if peers is None:
+        return canonical, False, unsound
+    if not isinstance(peers, dict):
+        return canonical, True, unsound
+    dissent = False
+    seen = set()
+    for key in dict.__iter__(peers):
+        value = dict.__getitem__(peers, key)
+        if type(key) is not str or key in seen \
+                or key not in PEER_NAMES:
+            dissent = True
+            continue
+        seen.add(key)
+        if value is None:
+            canonical[key] = None
+            continue
+        frame = _canonical_peer(value, key)
+        if frame is None or not _peer_sound(frame, key):
+            unsound.add(key)
+            canonical[key] = None
+        else:
+            canonical[key] = frame
+    return canonical, dissent, unsound
+
+
 def peers_available(peers, df=None) -> dict:
     """{silver, dollar} -> usable peer frame present (>100 sound
     bars overlapping ``df`` when given).  Always both keys: an
     absent peer reads UNAVAILABLE in reports, never silently
-    omitted.  The mapping is snapshotted plain first: a lying
-    dict subclass whose get() invents frames crashed / forged
-    availability."""
-    peers = dict(peers) if isinstance(peers, dict) else {}
-    if _same_tape(peers.get("silver"), peers.get("dollar")):
+    omitted.  Same-tape twins, gold served as a peer, and
+    dissenting extra keys read unavailable, never measured."""
+    canonical, dissent, _unsound = _peer_snapshot(peers)
+    if dissent or _same_tape(canonical.get("silver"),
+                             canonical.get("dollar")):
         # One tape wearing both peer labels fakes two independent
         # RS legs agreeing — neither leg is measured.
         return {name: False for name in PEER_NAMES}
-    return {name: bool(_peer_usable(peers.get(name), df))
+    return {name: bool(_peer_usable(canonical.get(name), df, name)
+                       and not _same_tape(canonical.get(name), df,
+                                  flat_b_exempt=True))
             for name in PEER_NAMES}
 
 
@@ -238,10 +432,16 @@ def check_peers_available(peers_avail) -> dict:
     if not isinstance(peers_avail, dict):
         raise ValueError("peers_available must map silver/dollar "  # noqa: TRY004
                          "to bools")
-    # Plain underlying snapshot (bt8c): a flipping get() read
-    # junk as "available" for both peers.
-    plain = {k: v for k, v in dict.items(peers_avail)}
-    if any(k not in PEER_NAMES or not isinstance(v, bool)
+    # Stored-entry snapshot (bt8c): a flipping get()/items()
+    # read junk as "available" for both peers; duplicate plain
+    # keys are two voices for one peer (data14c).
+    plain = {}
+    for k in dict.__iter__(peers_avail):
+        if type(k) is not str or k in plain:
+            raise ValueError("peers_available must map "
+                             "silver/dollar to bools")
+        plain[k] = dict.__getitem__(peers_avail, k)
+    if any(k not in PEER_NAMES or type(v) is not bool
            for k, v in plain.items()):
         raise ValueError("peers_available must map silver/dollar "
                          "to bools")
@@ -273,27 +473,36 @@ def check_families(families, *, allow_none: bool = True):
     fams = list(families)
     if not fams or len(set(fams)) != len(fams) or any(
             type(f) is not str or f not in FAMILIES for f in fams):
-        raise ValueError(f"unknown/duplicate feature families: {fams!r}")
+        # Never echo the names: a secret-shaped family name
+        # rode its own refusal into the record (data14c).
+        raise ValueError("unknown/duplicate feature families "
+                         f"({len(fams)} named)")
     return frozenset(fams)
 
 
-def check_peers(peers) -> None:
+def check_peers(peers) -> dict:
     """Peers are {silver, dollar} -> sound frame | None.  A junk
-    value (a 200-char string used to read "available" by len())
-    or an unknown peer name is a named refusal."""
+    value (a 200-char string used to read "available" by len()),
+    an unknown/confusable/duplicate peer name, a same-tape
+    twin, or a dissenting claim/secret column is a named
+    refusal.  Returns the canonical snapshot (plain copies,
+    capitalized OHLC normalized) the caller must measure
+    with — the checked frames, never a re-read of the
+    caller's mapping (data14c)."""
     if peers is None:
-        return
+        return {}
     if not isinstance(peers, dict):
         raise ValueError("peers must map silver/dollar to frames")  # noqa: TRY004
-    peers = dict(peers)     # plain snapshot: lying get/keys cannot
-                            # change the mapping mid-check
-    if any(k not in PEER_NAMES for k in peers):
+    canonical, dissent, unsound = _peer_snapshot(peers)
+    if dissent:
         raise ValueError("peers must map silver/dollar to frames")
-    if _same_tape(peers.get("silver"), peers.get("dollar")):
+    if _same_tape(canonical.get("silver"),
+                  canonical.get("dollar")):
         raise ValueError("silver and dollar peers are the same tape")
-    for name, frame in peers.items():
-        if frame is not None and not _peer_frame_ok(frame):
+    for name in PEER_NAMES:
+        if name in unsound:
             raise ValueError(f"peer {name!r} is not a sound frame")
+    return canonical
 
 
 def check_states(df, states, families=None) -> None:
@@ -339,15 +548,28 @@ def check_states(df, states, families=None) -> None:
                     "feature families scored on unfeatured states")
 
 
+def _dup_plain_keys(mapping) -> bool:
+    """Two stored entries under one plain key (a lying-eq str
+    subclass holds both): collapsing them last-wins lets the
+    second voice silently replace the first (data14c)."""
+    seen = set()
+    for k in dict.__iter__(mapping):
+        plain = str.__str__(k) if isinstance(k, str) else None
+        if plain is None or plain in seen:
+            return True
+        seen.add(plain)
+    return False
+
+
 def count_measured(book, key: str) -> bool:
     """True when a count field is present, an exact int, and at or
     above the verdict floor.  Absent counts are unmeasured — the
     legacy pass let a 1-signal result with no trades/n/window
     verdict ADDS against a measured book."""
-    if not isinstance(book, dict):
+    if not isinstance(book, dict) or _dup_plain_keys(book):
         return False
-    book = dict(book)       # plain snapshot, no flipping get()
-    if key not in book:
+    book = _plain_dict(book)    # stored snapshot, no flip
+    if book is None or key not in book:
         return False
     n = _int_ok(book.get(key))
     return n is not None and n >= MIN_VERDICT_TRADES
@@ -363,6 +585,8 @@ def book_consistent(book, count_key: str = "trades") -> bool:
     claiming +5% is unmeasured.  (Counts/window/n_signals are
     checked by the caller — absent counts never reach here as
     measured.)"""
+    if isinstance(book, dict) and _dup_plain_keys(book):
+        return False
     book = _plain_dict(book)
     if book is None:
         return False
@@ -491,7 +715,9 @@ def result_counts_ok(res) -> bool:
                       (getattr(res, "shadow", None), "n"),
                       (getattr(res, "shadow60", None), "n")):
         if isinstance(book, dict):
-            book = dict(book)
+            if _dup_plain_keys(book):
+                return False
+            book = _plain_dict(book)
         if isinstance(book, dict) and key in book:
             c = _int_ok(book.get(key))
             if c is None or c < 0 or c > n:
@@ -568,10 +794,18 @@ def run_ablation(df: pd.DataFrame, peers: dict | None = None,
     years, _primary, _thresholds = _check_run_frame(df, 60.0)
     if len(df) < 60:
         raise ValueError("ablation frame too short to measure")
-    check_peers(peers)
-    peers = dict(peers) if isinstance(peers, dict) else peers
-    check_families(families, allow_none=False)
-    families = tuple(families)
+    # One checked snapshot each (data14c): re-reading the
+    # caller's peers/families after the check let a flipping
+    # iterable or a mutated frame rebind the run to unchecked
+    # data.  Gold served as a peer refuses before measuring.
+    peers = check_peers(peers) if peers is not None else None
+    if peers:
+        for name in PEER_NAMES:
+            if _same_tape(peers.get(name), df, flat_b_exempt=True):
+                raise ValueError(
+                    f"peer {name!r} is the gold tape itself")
+    checked = check_families(families, allow_none=False)
+    families = tuple(f for f in FAMILIES if f in checked)
 
     plain_states = MarketReader().read(df)
     base = _run_config(df, plain_states, years, None, "Phase 2 baseline")
@@ -689,6 +923,8 @@ def _plain_config(res):
     for attr in ("book60", "book50", "shadow", "shadow60"):
         value = getattr(res, attr, None)
         ids[attr] = id(value)
+        if isinstance(value, dict) and _dup_plain_keys(value):
+            value = {}
         plain = _plain_dict(value)
         raw[attr] = plain if plain is not None else value
     window = getattr(res, "window", None)

@@ -191,6 +191,62 @@ def _respelled_dup(columns) -> bool:
     return False
 
 
+#: Canonical column names by respelled-name key: an honest
+#: capitalized/respelled frame (``Time``/``Open``/``Bid``)
+#: is the same tape, while a dissent beside the exact name
+#: already refused as a respelled duplicate above (data14b).
+_CANONICAL_COLS = {_norm_name(k): v for k, v in {
+    "time": "time", "ts": "time", "timestamp": "time",
+    "datetime": "time", "open": "open", "high": "high",
+    "low": "low", "close": "close", "volume": "volume",
+    "real_volume": "real_volume",
+    "tick_volume": "tick_volume",
+    "volume_real": "volume_real", "spread": "spread",
+    "bid": "bid", "ask": "ask", "last": "last",
+    "flags": "flags", "mid": "mid",
+    "currency": "currency", "units": "units",
+    "unit": "unit", "timezone": "timezone", "tz": "tz",
+}.items()}
+
+#: Identity-claim column names by respelled key.
+_CLAIM_NORMS = {_norm_name(c): c for c in (
+    "symbol", "instrument", "ticker", "currency",
+    "units", "unit", "timezone", "tz")}
+
+_SECRET_LABEL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(api[_-]?key|access[_-]?token|auth[_-]?token|token|"
+    r"secret|password|passwd|credentials?|private[_-]?key)"
+    r"(?![A-Za-z0-9])\s*[:=]\s*[^\s,;]+")
+
+
+def _redact_label(text: str) -> str:
+    """redact_secrets plus filename-shaped secrets
+    (data14b): ``..._native_api_key=<value>.csv`` rode
+    into coverage provenance unredacted — the shared
+    redactor's key boundary misses underscore-joined
+    filename segments."""
+    return _SECRET_LABEL_RE.sub(
+        r"\1=[redacted]", redact_secrets(text))
+
+
+def _canonical_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Rename respelled/capitalized known columns to their
+    canonical name.  Callers refuse respelled duplicates
+    first, so a rename never merges two claims; identity
+    claim columns (symbol/instrument/ticker) keep their
+    names and are judged by respelled key in
+    :func:`_symbol_claim_ok`."""
+    rename = {}
+    for c in df.columns:
+        if isinstance(c, str):
+            canon = _CANONICAL_COLS.get(_norm_name(c))
+            if canon is not None and str.__str__(c) != canon \
+                    and canon not in df.columns:
+                rename[c] = canon
+    return df.rename(columns=rename) if rename else df
+
+
 def _stored_labels(columns) -> list:
     """Column labels from stored storage, never a subclass
     ``__iter__``/``columns`` claim (data8b)."""
@@ -282,11 +338,34 @@ def _read_csv_bytes(path: Path, what: str, cap: int) -> bytes:
     hardlink swapped in after the caller's glob check is
     never read through or hung on, and the error label is
     redacted (data13a)."""
-    label = redact_secrets(str(what))
+    label = _redact_label(str(what))
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW
-                     | os.O_NONBLOCK)
-    except OSError as exc:
+        # Walk the parent components with dir_fd +
+        # O_NOFOLLOW (data14b): a symlinked ancestor
+        # swapped in after the caller's glob/ancestor
+        # check is never read through — O_NOFOLLOW on
+        # the final component alone follows ancestors.
+        parent = path.parent
+        dir_fd = os.open("/" if parent.is_absolute() else ".",
+                         os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in parent.parts:
+                if part in ("/", "."):
+                    continue
+                nxt = os.open(
+                    part,
+                    os.O_RDONLY | os.O_NOFOLLOW
+                    | os.O_DIRECTORY,
+                    dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = nxt
+            fd = os.open(path.name,
+                         os.O_RDONLY | os.O_NOFOLLOW
+                         | os.O_NONBLOCK,
+                         dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    except (OSError, ValueError) as exc:
         raise ValueError(
             f"{label}: not a regular csv file") from exc
     try:
@@ -483,8 +562,30 @@ def _parse_times(values) -> pd.Series:
                 index=values.index)
         return values.dt.tz_convert("UTC").dt.as_unit("ns")
     seq = list(values)
+    # Mixed clock claims (data14b): offset-aware stamps
+    # beside naive ones — the naive rows' zone is
+    # unknowable beside an aware claim, so they are
+    # absent; a uniform naive column (broker stamps)
+    # or uniform aware column keeps its meaning.
+    def _aware(v) -> bool:
+        if type(v) in (pd.Timestamp, _dt.datetime):
+            return getattr(v, "tzinfo", None) is not None
+        return type(v) is str and bool(re.search(
+            r"(?:Z|[+-][0-9]{2}:?[0-9]{2})$", v.strip()))
+
+    def _naive_stamp(v) -> bool:
+        if type(v) in (pd.Timestamp, _dt.datetime, _dt.date):
+            return getattr(v, "tzinfo", None) is None
+        return type(v) is str and _stamp_text_ok(v) \
+            and not _aware(v)
+
+    _mixed = any(_aware(v) for v in seq) \
+        and any(_naive_stamp(v) for v in seq)
     masked = []
     for v in seq:
+        if _mixed and _naive_stamp(v):
+            masked.append(None)
+            continue
         # An exact ISO calendar date is a D1 open (midnight is
         # its definition, and spacing must still prove the TF
         # downstream); a PARTIAL date ("2024-01") or control
@@ -554,6 +655,17 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
     df = _dedupe_columns(_plain_columns(ticks_df))
     if _respelled_dup(df.columns):
         raise ValueError("ticks: duplicate/respelled columns")
+    df = _canonical_columns(df)
+    # Volume-alias dissent beside the exact column
+    # (data14b, load_native_ticks parity): divergent
+    # volume/tick_volume claims are absent (0), never
+    # the exact column served over its dissent.
+    for canon, alias in (("volume", "tick_volume"),
+                         ("real_volume", "volume_real")):
+        if canon in df.columns and alias in df.columns:
+            _a = _clean_numeric(df[canon])
+            _b = _clean_numeric(df[alias])
+            df[canon] = _a.where(_a == _b, 0.0)
     # Extra columns never ride along (data9b): an object
     # column aliased the source into the booked tick frame
     # and a secret-named column rode into the fetch cache.
@@ -643,6 +755,7 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     df = _dedupe_columns(_plain_columns(ticks_df))
     if _respelled_dup(df.columns):
         raise ValueError("ticks: duplicate/respelled columns")
+    df = _canonical_columns(df)
     if "time" not in df.columns:
         raise ValueError("build_bars_from_ticks needs a time column")
     df["time"] = _parse_times(df["time"])
@@ -658,6 +771,16 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         df["bid"] = df["mid"]
     if "ask" not in df.columns:
         df["ask"] = df["bid"]
+    # Volume-alias dissent (data14b): divergent claims
+    # are absent (0); an alias alone is the volume.
+    for canon, alias in (("volume", "tick_volume"),
+                         ("real_volume", "volume_real")):
+        if canon in df.columns and alias in df.columns:
+            _a = _clean_numeric(df[canon])
+            _b = _clean_numeric(df[alias])
+            df[canon] = _a.where(_a == _b, 0.0)
+        elif alias in df.columns:
+            df[canon] = df[alias]
     if "volume" not in df.columns:
         df["volume"] = 0.0   # absent volume, never fabricated 1.0
     for c in ("bid", "ask", "volume"):
@@ -828,49 +951,143 @@ _SCALE_BANDS = (
     (("GER40", "DE40", "DAX"), (5000.0, 60000.0)),
     (("DXY", "USDX"), (50.0, 200.0)),
     (("VIX",), (5.0, 200.0)),
+    # Foreign families (data14b): gold under US100/UK100/
+    # JP225/crypto identities served as that instrument.
+    (("US100",), (5000.0, 60000.0)),
+    (("UK100",), (5000.0, 15000.0)),
+    (("JP225",), (10000.0, 120000.0)),
+    (("SOL",), (1.0, 2000.0)),
+    (("XRP",), (0.01, 50.0)),
 )
+
+_FX_CURRENCIES = {
+    "EUR", "GBP", "AUD", "NZD", "USD", "CAD", "CHF",
+    "JPY", "SEK", "NOK", "DKK", "PLN", "HUF", "CZK",
+    "TRY", "ZAR", "MXN", "SGD", "HKD", "CNH", "CNY",
+    "INR", "BRL", "THB", "PHP", "ILS", "AED", "SAR",
+}
 
 
 def _compact_symbol(v) -> str:
     return re.sub(r"[^A-Z0-9]", "", str(v).upper())
 
 
-def _scale_ok_symbol(values, symbol: str) -> bool:
+def _scale_band(symbol: str):
     up = _compact_symbol(symbol)
-    for prefixes, band in _SCALE_BANDS:
+    for prefixes, candidate in _SCALE_BANDS:
         if up.startswith(prefixes):
-            vals = np.asarray(values, dtype=float)
-            return bool(len(vals) and np.isfinite(vals).all()
-                        and (vals >= band[0]).all()
-                        and (vals <= band[1]).all())
+            return candidate
+    if len(up) >= 6 and up[:3] in _FX_CURRENCIES \
+            and up[3:6] in _FX_CURRENCIES:
+        # FX crosses beyond the named majors (AUDJPY,
+        # EURCHF): gold-scale prints are foreign tape
+        # (data14b).  JPY crosses price in tens/hundreds;
+        # other crosses stay far below gold.
+        return (20.0, 500.0) if "JPY" in (up[:3], up[3:6]) \
+            else (0.02, 1000.0)
+    return None
+
+
+def _scale_ok_symbol(values, symbol: str) -> bool:
+    band = _scale_band(symbol)
+    if band is None:
+        return True
+    vals = np.asarray(values, dtype=float)
+    return bool(len(vals) and np.isfinite(vals).all()
+                and (vals >= band[0]).all()
+                and (vals <= band[1]).all())
+
+
+def _scale_ok_frame(frame: pd.DataFrame,
+                    symbol: str) -> bool:
+    """OHLC scale (data14b): open/close strictly in
+    band — silver open under a gold close is foreign
+    tape — while high/low extremes get a wick
+    tolerance (0.7x/1.5x) so an honest FX bar whose
+    low dips just under the band edge still serves;
+    a silver low (29 under gold) is far outside it."""
+    band = _scale_band(symbol)
+    if band is None:
+        return True
+    if not len(frame):
+        return False
+    lo, hi = band
+    for col, clo, chi in (("open", lo, hi),
+                          ("close", lo, hi),
+                          ("low", 0.7 * lo, hi),
+                          ("high", lo, 1.5 * hi)):
+        if col not in frame.columns:
+            return False
+        vals = frame[col].to_numpy(dtype=float)
+        if not (np.isfinite(vals).all()
+                and (vals >= clo).all()
+                and (vals <= chi).all()):
+            return False
     return True
 
 
 def _symbol_claim_ok(df: pd.DataFrame, symbol: str) -> bool:
-    """A symbol/instrument/ticker column is an identity
-    claim: EURUSD rows in the XAUUSDm file are foreign tape
-    however gold their prices are (data13a).  Broker-suffix
-    spellings (XAUUSD beside XAUUSDm) are the one symbol."""
+    """Identity claim columns judged by respelled name
+    (data14b): EURUSD rows in the XAUUSDm file are
+    foreign tape however gold their prices are, and an
+    invisible/encoded claim name (an invisible-dressed symbol,
+    ``%73ymbol``) is the same claim, never an ignorable
+    extra.  Currency/units/timezone claims are judged
+    too (cache-claim parity): currency=EUR, units=cents
+    or timezone=EST beside gold bars is not USD gold
+    tape on a UTC clock.  Broker-suffix spellings
+    (XAUUSD beside XAUUSDm) are the one symbol; a
+    doubled suffix (XAUUSDmm) is a different symbol."""
     want = _compact_symbol(symbol)
-    aliases = {want, want + "M"}
+    aliases = {want}
     if want.endswith("M"):
         aliases.add(want[:-1])
+    else:
+        aliases.add(want + "M")
     if want.startswith(("XAU", "GOLD")):
-        aliases |= {"XAU", "XAUUSD", "XAUUSDM", "GOLD"}
+        aliases |= {"XAU", "XAUUSD", "XAUUSDM", "GOLD",
+                    "GOLDM"}
     if want.startswith(("XAG", "SILVER")):
-        aliases |= {"XAG", "XAGUSD", "SILVER"}
+        aliases |= {"XAG", "XAGUSD", "XAGUSDM", "SILVER",
+                    "SILVERM"}
+    if want.startswith(("XAU", "GOLD", "XAG", "SILVER")):
+        currencies = {"USD"}
+    elif len(want) >= 6 and want[:3] in _FX_CURRENCIES \
+            and want[3:6] in _FX_CURRENCIES:
+        currencies = {want[:3], want[3:6]}
+    else:
+        currencies = None  # unjudged family
+    claim_ok = {
+        "currency": currencies,
+        "units": _FX_CURRENCIES | {"", "OZ", "OUNCE",
+                                   "OUNCES", "USDOZ"},
+        "unit": _FX_CURRENCIES | {"", "OZ", "OUNCE",
+                                  "OUNCES", "USDOZ"},
+        "timezone": {"", "UTC", "GMT", "Z", "0000"},
+        "tz": {"", "UTC", "GMT", "Z", "0000"},
+    }
     for col in df.columns:
-        if not isinstance(col, str) or str.__str__(
-                col).strip().lower() not in (
-                "symbol", "instrument", "ticker"):
+        if not isinstance(col, str):
             continue
-        for v in df[col].tolist():
+        name = _CLAIM_NORMS.get(_norm_name(col))
+        if name in ("symbol", "instrument", "ticker"):
+            allowed = aliases
+        elif name in claim_ok:
+            allowed = claim_ok[name]
+            if allowed is None:
+                continue
+        else:
+            continue
+        series = df[col]
+        if type(series) is not pd.Series:
+            return False  # duplicate claim columns
+        for v in series.tolist():
             if v is None or (not isinstance(v, str)
                              and pd.isna(v)):
                 continue
             if not isinstance(v, str) \
                     or _compact_symbol(str.__str__(v)) \
-                    not in aliases:
+                    not in allowed:
                 return False
     return True
 
@@ -890,23 +1107,47 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     # Conflicting clock claims: ts beside time (30 days
     # apart) silently served the ts clock, and time beside
     # timestamp crashed IndexError out of coverage (data13a).
-    time_cols = [c for c in ("ts", "time", "Datetime",
-                             "timestamp") if c in df.columns]
+    # Judged by respelled name (data14b): Time beside ts is
+    # the same dissent; one capitalized Time is honest.
+    _time_norms = {_norm_name(c) for c in
+                   ("ts", "time", "timestamp", "datetime")}
+    time_cols = [c for c in df.columns
+                 if isinstance(c, str)
+                 and _norm_name(c) in _time_norms]
     if len(time_cols) > 1:
         raise ValueError(
             "native bars: conflicting timestamp columns")
+    # Symbol claims judged collectively (data14b):
+    # symbol=XAUUSDm beside instrument=EURUSD is a
+    # dissent beside the exact claim, never two
+    # independent extras.
+    def _claim_key(v: str) -> str:
+        # Broker-suffix / metal-name spellings of one
+        # symbol are one claim (XAUUSDm beside XAUUSD);
+        # a doubled suffix stays a different claim.
+        compact = _compact_symbol(v)
+        if compact in ("XAU", "XAUUSD", "XAUUSDM",
+                       "GOLD", "GOLDM"):
+            return "GOLD"
+        if compact in ("XAG", "XAGUSD", "XAGUSDM",
+                       "SILVER", "SILVERM"):
+            return "SILVER"
+        return compact[:-1] if compact.endswith("M") \
+            and len(compact) > 1 else compact
+
+    claims = set()
     for col in df.columns:
-        if isinstance(col, str) and str.__str__(
-                col).strip().lower() in (
+        if isinstance(col, str) and _CLAIM_NORMS.get(
+                _norm_name(col)) in (
                 "symbol", "instrument", "ticker"):
-            claims = {_compact_symbol(str.__str__(v))
-                      for v in df[col].tolist()
-                      if isinstance(v, str) and v.strip()}
-            if len(claims) > 1:
-                raise ValueError(
-                    "native bars: conflicting symbol claims")
-    ts_col = "ts" if "ts" in df.columns else (
-        "time" if "time" in df.columns else "Datetime")
+            claims |= {_claim_key(str.__str__(v))
+                       for v in df[col].tolist()
+                       if isinstance(v, str) and v.strip()}
+    if len(claims) > 1:
+        raise ValueError(
+            "native bars: conflicting symbol claims")
+    df = _canonical_columns(df)
+    ts_col = "time"
     if ts_col not in df.columns:
         raise ValueError("native bars: no timestamp column")
     out = df.rename(columns={ts_col: "timestamp"}).copy()
@@ -978,6 +1219,19 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     # never a fabricated 0.20; missing/invalid volume likewise
     # NaN, never a fabricated 0. A measured 0 volume/real_volume
     # is kept; a 0 spread is the feed's "not reported" -> NaN.
+    # Volume-alias dissent (data14b): tick_volume beside
+    # a divergent volume is a second count claim —
+    # absent (NaN), never the exact column served.
+    # An alias alone is the count (MT5 copy_rates bars
+    # carry tick_volume, not volume).
+    for canon, alias in (("volume", "tick_volume"),
+                         ("real_volume", "volume_real")):
+        if canon in out.columns and alias in out.columns:
+            _a = _clean_numeric(out[canon])
+            _b = _clean_numeric(out[alias])
+            out[canon] = _a.where(_a == _b)
+        elif alias in out.columns:
+            out[canon] = out[alias]
     for col in ("volume", "real_volume", "spread"):
         if col not in out.columns:
             out[col] = np.nan
@@ -1151,11 +1405,12 @@ def coverage_report(data_dir: Path | None = None,
                     frames.append(_normalize_bars(
                         raw_frame, p.name))
             except (ValueError, OSError, KeyError, TypeError) as exc:
-                cov.error = f"{pattern}: {exc}"
+                cov.error = _redact_label(f"{pattern}: {exc}")
                 continue
             frames = [f for f in frames if len(f)]
             if not frames:
-                cov.error = f"{pattern}: no sound bars"
+                cov.error = _redact_label(
+                    f"{pattern}: no sound bars")
                 continue
             frame = pd.concat(frames)
             divergent_ts = None
@@ -1184,8 +1439,10 @@ def coverage_report(data_dir: Path | None = None,
                              f"bars at {divergent_ts}")
                 continue
             frame = frame[~frame.index.duplicated(keep="first")].sort_index()
-            if not _scale_ok_symbol(
-                    frame["close"].to_numpy(dtype=float), symbol):
+            # Every OHLC print judged (data14b): silver
+            # open/low under a gold close is foreign tape
+            # with a gold median print, not gold bars.
+            if not _scale_ok_frame(frame, symbol):
                 cov.error = (f"{pattern}: foreign-scale bars "
                              f"for {symbol}")
                 continue
@@ -1207,7 +1464,11 @@ def coverage_report(data_dir: Path | None = None,
                     frame.index, tf):
                 cov.error = (f"{pattern}: no closed {tf} bars")
                 continue
-            cov.source = ", ".join(p.name for p in matches)
+            # Filename is provenance in the report JSON:
+            # a secret-shaped name segment is redacted
+            # (data14b), never carried into the record.
+            cov.source = ", ".join(
+                _redact_label(p.name) for p in matches)
             cov.built_from_ticks = "_from_ticks" in pattern
             cov.rows = len(frame)
             cov.start = str(frame.index[0])
@@ -1551,13 +1812,18 @@ def load_native_ticks(data_dir: Path | None = None,
             dup = sorted({c for c in header if header.count(c) > 1})
             if dup or _respelled_dup(header):
                 raise ValueError("native ticks: duplicate columns")
+            # Capitalized/respelled headers are the same
+            # tape (data14b): Time/Bid/Ask survives.
+            header_norms = {_norm_name(c) for c in header
+                            if isinstance(c, str)}
             missing = [c for c in ("time", "bid", "ask")
-                       if c not in header]
+                       if _norm_name(c) not in header_norms]
             if missing:
                 raise ValueError(
                     f"native ticks: tick file missing columns "
                     f"{missing}")
-            frames.append(pd.read_csv(_io.BytesIO(raw)))
+            frames.append(_canonical_columns(
+                pd.read_csv(_io.BytesIO(raw))))
         df = pd.concat(frames, ignore_index=True)
         if not _symbol_claim_ok(df, symbol):
             raise ValueError(

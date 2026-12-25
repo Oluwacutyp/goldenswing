@@ -180,7 +180,7 @@ def run_suite(df: pd.DataFrame, peers: dict | None, label: str,
         # and attached forged frames (bt8a).
         peers = {k: dict.__getitem__(peers, k)
                  for k in dict.__iter__(peers)}
-    check_peers(peers)
+    peers = check_peers(peers)  # canonical snapshot RS reads (data14c)
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
     FeatureEngine().attach(df, featured_states, peers)

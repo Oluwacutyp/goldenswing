@@ -41,9 +41,68 @@ from ..intelligence.data import (
     plain_tz,
     redact_secrets,
     sound_bars,
+    symbol_scale_ok,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _pin_machinery():
+    """Snapshot module vocab/code/defaults before an external
+    callback (vendor download, __fspath__, log handler): a
+    callback rebinding _SYMBOL_BAND / _scale_ok.__code__ /
+    load_gold_h1.__defaults__ mid-load must not change the
+    gates the returned tape is judged by, or the next call
+    (data14a).  Entry state is pinned, so a caller's own
+    monkeypatch before the call still stands."""
+    pinned = {}
+    for name, value in list(globals().items()):
+        if name.startswith("__"):
+            continue
+        if type(value) is dict:
+            value = dict(value)
+        elif type(value) is list:
+            value = list(value)
+        elif type(value) is set:
+            value = set(value)
+        pinned[name] = value
+    fns = {}
+    for value in pinned.values():
+        if callable(value) \
+                and getattr(value, "__module__", None) == __name__ \
+                and hasattr(value, "__code__"):
+            fns[id(value)] = (value, value.__code__,
+                              value.__defaults__,
+                              value.__kwdefaults__)
+    return pinned, fns
+
+
+def _restore_machinery(pin) -> None:
+    pinned, fns = pin
+    g = globals()
+    for name in list(g):
+        if name not in pinned and not name.startswith("__"):
+            del g[name]
+    for name, value in pinned.items():
+        if type(value) is dict:
+            value = dict(value)
+        elif type(value) is list:
+            value = list(value)
+        elif type(value) is set:
+            value = set(value)
+        g[name] = value
+    for fn, code, defaults, kwdefaults in fns.values():
+        fn.__code__ = code
+        fn.__defaults__ = defaults
+        fn.__kwdefaults__ = kwdefaults
+
+
+def _warn(message, *args) -> None:
+    pin = _pin_machinery()
+    try:
+        logger.warning(message, *args)
+    finally:
+        _restore_machinery(pin)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CACHE = REPO_ROOT / "data" / "GCF_H1_2y.csv"
@@ -198,7 +257,14 @@ def _norm_name(name) -> str:
             return identities[0]
     # Encoded twins (data12a; modes refused since feed11b):
     # reversed/rot13/base64/hex spellings of a bar name.
-    known = _CANONICAL_FOLDED | set(_BAR_SYNONYMS)
+    known = _CANONICAL_FOLDED | set(_BAR_SYNONYMS) | {
+        # Identity-claim names in folded form (data14a):
+        # base64/hex/rot13/reversed "symbol" beside the
+        # exact claim column is the same dissent.
+        "symbol", "lnstrument", "tlcker", "currency",
+        "unlts", "unlt", "tlmezone", "tz", "palr", "asset",
+        "underlylng", "contract", "basecurrency",
+        "quotecurrency", "utcoffset"}
     cands = [s[::-1]]
     if s.isalpha():
         cands.append(_codecs.decode(s, "rot_13"))
@@ -289,12 +355,15 @@ def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _plain_path(path) -> Path:
+    pin = _pin_machinery()
     try:
         return Path(os.fsdecode(os.fspath(path)))
     except (TypeError, ValueError) as exc:
         # cache_path=123 crashed unnamed before any fallback;
         # a junk path is a named refusal (data13a).
         raise ValueError("path must be a path") from exc
+    finally:
+        _restore_machinery(pin)
 
 
 #: Accepted identity-claim spellings per fetch/cache symbol.
@@ -306,14 +375,76 @@ _CLAIM_SYMBOLS = {
 }
 
 
+#: Identity-claim column names in folded (_norm_name) form,
+#: mapped to the exact spellings allowed to carry the claim.
+#: A respelled/encoded/invisible twin ("symbol\u200b",
+#: Cyrillic/leet/percent/base64 dress) beside the exact
+#: claim was silently dropped unread, so EURUSD dissent
+#: rode gold tape however exact the honest claim was
+#: (data14a).  Capitalization alone is honest dress.
+_CLAIM_FOLDED = {
+    "symbol": "symbol", "lnstrument": "instrument",
+    "tlcker": "ticker", "currency": "currency",
+    "unlts": "units", "unlt": "unit",
+    "tlmezone": "timezone", "tz": "tz",
+}
+#: Synonym claim columns judged on string values only
+#: (numeric extras like currency_pair=1.0 stay honest):
+#: pair/asset/underlying/contract name the instrument,
+#: base/quote currency and utc_offset name its terms.
+_CLAIM_SYNONYMS = {
+    "palr": "symbol", "asset": "symbol",
+    "underlylng": "symbol", "contract": "symbol",
+    "basecurrency": "currency", "quotecurrency": "currency",
+    "utcoffset": "timezone",
+}
+
+
 def _claim_columns_ok(df, symbol) -> bool:
     """Cache/fetch identity claim columns judged at the
     identity that will serve the bars (data13a): a GC=F
     cache carrying symbol=EURUSD/currency=EUR/units=cents/
     timezone=EST columns is not gold tape however clean its
-    prices are.  Honest extras are not claims."""
+    prices are.  Respelled/encoded claim twins and synonym
+    claim columns dissenting beside the exact claim are
+    refused too (data14a).  Honest extras are not claims."""
+    if type(df) is not pd.DataFrame \
+            or type(df.columns) is not pd.Index:
+        return False
+    accepted = {re.sub(r"[^A-Z0-9]", "", str(v).upper())
+                for v in _CLAIM_SYMBOLS.get(
+                    str(symbol).upper(), (symbol,))}
+    for col in df.columns:
+        if not isinstance(col, (str, bytes, tuple)):
+            continue
+        plain = str.__str__(col) if isinstance(col, str) \
+            else None
+        folded = _norm_name(col)
+        if folded in _CLAIM_FOLDED:
+            # Only the exact name (any capitalization) may
+            # carry a claim; dress is dissent, not a claim
+            # to judge leniently.
+            if plain is None or plain.lower() != \
+                    _CLAIM_FOLDED[folded]:
+                return False
+        elif folded in _CLAIM_SYNONYMS:
+            kind = _CLAIM_SYNONYMS[folded]
+            allowed = accepted if kind == "symbol" else (
+                {"USD"} if kind == "currency"
+                else {"UTC", "GMT", "Z", "0000", "0"})
+            series = df[col]
+            if type(series) is not pd.Series:
+                return False
+            for v in series.tolist():
+                if not isinstance(v, str):
+                    continue  # numeric extra, not a claim
+                compact = re.sub(
+                    r"[^A-Z0-9]", "",
+                    str.__str__(v).upper())
+                if compact not in allowed:
+                    return False
     return claim_columns_ok(
-        df, _CLAIM_SYMBOLS.get(symbol, (symbol,)))
+        df, _CLAIM_SYMBOLS.get(str(symbol).upper(), (symbol,)))
 
 
 def _label(path) -> str:
@@ -327,7 +458,7 @@ def _label(path) -> str:
 #: bands): EURUSD/silver-scale bars under GC=F, or gold-scale
 #: bars under SI=F, are a foreign instrument served under
 #: this identity however clean their clock is (data10a).
-_SYMBOL_BAND = {"GC=F": (50.0, 1_000_000.0),
+_SYMBOL_BAND = {"GC=F": (50.0, 30_000.0),
                 "SI=F": (5.0, 1_000.0),
                 "DX-Y.NYB": (20.0, 1_000.0),
                 # Foreign families (data12a): gold bars under
@@ -363,18 +494,41 @@ _MAX_HOLE = pd.Timedelta(days=14)
 
 
 def _scale_ok(df: pd.DataFrame, symbol: str) -> bool:
-    band = _SYMBOL_BAND.get(symbol)
-    if band is None:
-        return True
+    # Respelled/alias identities are judged as the
+    # instrument they name: "gc=f"/"XAUUSD" skipped the
+    # band entirely and served EUR/BTC-scale tape as gold,
+    # and the old GC=F ceiling (1e6) admitted BTC (~97k)
+    # outright (data14a).  The 50.0 floor is the pinned
+    # band edge (data10a); silver above it is judged by
+    # identity claim/ticker, not scale alone.
+    band = _SYMBOL_BAND.get(str(symbol).upper())
     if not len(df) or "close" not in df.columns:
+        return band is None and not len(df)
+    closes = df["close"].to_numpy(dtype=float)
+    opens = df["open"].to_numpy(dtype=float) \
+        if "open" in df.columns else closes
+    if band is not None:
+        ok = bool(((closes >= band[0]) & (closes <= band[1])
+                   & (opens >= band[0])
+                   & (opens <= band[1])).all())
+    else:
+        # Known families without a local band (BTCUSD,
+        # EURUSD, SILVER...) are judged by the intelligence
+        # scale judge; unknown symbols are not judged here.
+        ok = all(symbol_scale_ok(symbol, float(v))
+                 for v in list(closes) + list(opens))
+    if not ok:
         return False
-    # Every close, not the median: a bimodal splice (half
-    # EUR-scale, half gold) has a gold median and is still a
-    # foreign instrument spliced into this identity (data11a;
-    # modes already judged every bar).
-    values = df["close"].to_numpy(dtype=float)
-    return bool(((values >= band[0])
-                 & (values <= band[1])).all())
+    # A foreign extreme in high/low beside in-band closes
+    # (BTC high / silver low on a gold bar) is two
+    # instruments spliced into one tape; honest ranges
+    # never span 20x the close (data14a).
+    if "high" in df.columns and "low" in df.columns:
+        highs = df["high"].to_numpy(dtype=float)
+        lows = df["low"].to_numpy(dtype=float)
+        return bool((highs <= closes * 20.0).all()
+                    and (lows >= closes / 20.0).all())
+    return True
 
 
 def _hole_ok(df: pd.DataFrame) -> bool:
@@ -580,7 +734,7 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
     try:
         cache_path = _plain_path(cache_path)
     except ValueError:
-        logger.warning("refusing to cache at unproven path")
+        _warn("refusing to cache at unproven path")
         return
     if type(df) is not pd.DataFrame \
             or type(df.columns) is not pd.Index \
@@ -589,8 +743,8 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
             or len(df.columns) > MAX_FRAME_COLUMNS \
             or not all(plain_numeric_dtype(df.iloc[:, i].dtype)
                        for i in range(len(df.columns))):
-        logger.warning("refusing to cache unproven frame %s",
-                       _label(cache_path))
+        _warn("refusing to cache unproven frame %s",
+              _label(cache_path))
         return
     # Only the cleaned OHLCV snapshot lands on disk: a frame
     # carrying a secret-shaped extra column, duplicate labels,
@@ -599,21 +753,21 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
     # reader then refuses (data9a).  Uncleanable = no write.
     df = clean_bars(df)
     if not len(df):
-        logger.warning("refusing to cache unproven frame %s",
-                       _label(cache_path))
+        _warn("refusing to cache unproven frame %s",
+              _label(cache_path))
         return
     if cache_path.is_symlink() or _symlink_ancestor(cache_path) \
             or (cache_path.exists()
                 and not cache_path.is_file()):
-        logger.warning("refusing to write cache through symlink %s",
-                       _label(cache_path))
+        _warn("refusing to write cache through symlink %s",
+              _label(cache_path))
         return
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         if cache_path.is_symlink() or _symlink_ancestor(cache_path) \
                 or (cache_path.exists()
                     and not cache_path.is_file()):
-            logger.warning(
+            _warn(
                 "refusing to write cache through symlink %s",
                 _label(cache_path))
             return
@@ -621,7 +775,8 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
                                    prefix=cache_path.name + ".",
                                    suffix=".tmp")
     except OSError as exc:
-        logger.warning("cache write degraded (%s)", exc)
+        _warn("cache write degraded (%s)",
+                    redact_secrets(str(exc)))
         return
     try:
         # Write through the mkstemp fd itself, never by reopening
@@ -647,7 +802,8 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
             return
         os.replace(tmp, cache_path)
     except OSError as exc:
-        logger.warning("cache write degraded (%s)", exc)
+        _warn("cache write degraded (%s)",
+                    redact_secrets(str(exc)))
         try:
             os.unlink(tmp)
         except OSError:
@@ -811,10 +967,17 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
     if dup_cols:
         raise ValueError("frame lacks usable OHLC columns")
     df = _plain_columns(df)
-    if _respelled_dup(df.columns) \
-            or any(c not in df.columns for c in cols):
+    if _respelled_dup(df.columns):
         raise ValueError("frame lacks usable OHLC columns")
-    out = df.copy()
+    # Capitalized honest frames (Open/High/Low/Close/
+    # Volume, the yfinance shape) survive like clean_bars;
+    # respelled duplicates above stay ambiguous (data14a).
+    lowered = {str(c).lower(): c for c in df.columns}
+    if any(c not in lowered for c in cols):
+        raise ValueError("frame lacks usable OHLC columns")
+    out = pd.DataFrame({c: df[lowered[c]] for c in cols})
+    if "volume" in lowered:
+        out["volume"] = df[lowered["volume"]]
     out.index = _strict_times(out.index)
     out = out[out.index.notna()
               & (out.index >= _EPOCH_FLOOR)
@@ -905,10 +1068,14 @@ def _clean_fetch(raw, symbol=None) -> pd.DataFrame:
 def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
     import yfinance as yf
 
-    raw = yf.download(
-        "GC=F", period="2y", interval="1h",
-        auto_adjust=False, progress=False, threads=False,
-    )
+    pin = _pin_machinery()
+    try:
+        raw = yf.download(
+            "GC=F", period="2y", interval="1h",
+            auto_adjust=False, progress=False, threads=False,
+        )
+    finally:
+        _restore_machinery(pin)
     # Evil subclass getters are claimed bars, absent — checked
     # before touching columns/index (data8a); non-str/lying
     # labels are a named refusal, never a rename crash (bt8a).
@@ -956,8 +1123,8 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
                 raise ValueError("foreign identity claim column")
             df = _h1_bars(clean_bars(raw))
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            logger.warning("GC=F cache unusable (%s); refetching",
-                           redact_secrets(str(exc)))
+            _warn("GC=F cache unusable (%s); refetching",
+                  redact_secrets(str(exc)))
             df = pd.DataFrame(columns=OHLCV)
         if len(df) > 1000 and _h1_spacing(df) \
                 and _scale_ok(df, "GC=F") and _hole_ok(df):
@@ -968,7 +1135,7 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
     except Exception as exc:  # yfinance missing, or the fetch failed
         # A vendor exception carrying a credential must not
         # ride the warning log into the record (data10a).
-        logger.warning(
+        _warn(
             "GC=F fetch failed (%s); falling back to the vendored "
             "OANDA H1 feed", redact_secrets(str(exc)))
         if not VENDORED_OANDA_H1.exists():
@@ -998,8 +1165,13 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
     try:
         import yfinance as yf
 
-        raw = yf.download(symbol, period="2y", interval="1h",
-                          auto_adjust=False, progress=False, threads=False)
+        pin = _pin_machinery()
+        try:
+            raw = yf.download(symbol, period="2y", interval="1h",
+                              auto_adjust=False, progress=False,
+                              threads=False)
+        finally:
+            _restore_machinery(pin)
         df = _clean_fetch(raw, symbol)
         # Truncated peer fetch likewise: the peer cache gate
         # demands >100 bars (data11a).

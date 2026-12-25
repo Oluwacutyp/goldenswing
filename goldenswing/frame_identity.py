@@ -25,10 +25,139 @@ path; never id() alone.
 """
 from __future__ import annotations
 
+import base64
+import codecs
 import hashlib
+import re
+import unicodedata
 
 import numpy as np
 import pandas as pd
+
+# Identity-name folding (data14c): a column/key spelled with
+# Cyrillic/Greek confusables, invisible format chars, or an
+# encoded (hex/base64/rot13/reversed) spelling of a bar, claim
+# or secret name is that name wearing dress — beside the honest
+# spelling it is a second dissenting voice, never metadata.
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u03c9": "w", "\u00e0": "a", "\u00e1": "a",
+    "\u00e8": "e", "\u00e9": "e", "\u00ec": "i", "\u00ed": "i",
+    "\u00f2": "o", "\u00f3": "o", "\u00f9": "u", "\u00fa": "u",
+}
+
+#: Bar-column identity vocabulary: synonyms fold to the bar
+#: they claim, so "adjclose"/"last" beside "close" is one
+#: identity spoken twice.
+BAR_IDENTITY = {
+    "open": "open", "o": "open", "opens": "open",
+    "openprice": "open", "firstprice": "open",
+    "high": "high", "h": "high", "highprice": "high",
+    "low": "low", "l": "low", "lowprice": "low",
+    "close": "close", "c": "close", "closes": "close",
+    "closeprice": "close", "adjclose": "close",
+    "adjustedclose": "close", "last": "close",
+    "lastprice": "close", "price": "close",
+    "volume": "volume", "v": "volume", "vol": "volume",
+}
+
+#: Secret-bearing column names (exact folded identity only:
+#: honest token_count / fencing_token / session_name are not
+#: secrets and survive).
+SECRET_IDENTITY = frozenset({
+    "token", "secret", "apikey", "apisecret", "password",
+    "passwd", "privatekey", "credential", "credentials",
+    "auth", "authorization", "cookie", "sessiontoken",
+    "accesstoken", "refreshtoken", "seedphrase", "mnemonic",
+    "bearertoken", "clientsecret",
+})
+
+#: Identity-claim column names judged wherever they appear.
+CLAIM_IDENTITY = frozenset({
+    "symbol", "instrument", "ticker", "currency", "units",
+    "unit", "timezone", "tz",
+})
+
+
+def fold_identity_name(name) -> str:
+    """Confusable/invisible/separator-folded plain name."""
+    if type(name) is not str:
+        return ""
+    text = unicodedata.normalize("NFKC", name)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) != "Cf")
+    text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text
+                   if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]", "", text.casefold())
+
+
+def _decoded_folded(name: str) -> list:
+    out = []
+    raw = name.strip()
+    cands = [raw[::-1]]
+    if raw.isalpha():
+        cands.append(codecs.decode(raw, "rot_13"))
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) \
+            and len(raw) % 2 == 0:
+        try:
+            cands.append(bytes.fromhex(raw).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw) \
+            and len(raw) >= 4:
+        try:
+            cands.append(base64.b64decode(
+                raw + "=" * (-len(raw) % 4),
+                validate=False).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for cand in cands:
+        folded = fold_identity_name(cand)
+        if folded:
+            out.append(folded)
+    return out
+
+
+def canonical_identity_name(name, vocab):
+    """The vocab identity ``name`` claims — plain, confusable,
+    invisible or encoded spelling — or None.  ``vocab`` maps
+    folded spellings to canonical names (or is a set)."""
+    if type(name) is not str:
+        return None
+    mapping = vocab if isinstance(vocab, dict) else {
+        v: v for v in vocab}
+    folded = fold_identity_name(name)
+    if folded in mapping:
+        return mapping[folded]
+    for cand in _decoded_folded(name):
+        if cand in mapping:
+            return mapping[cand]
+    return None
+
+
+_PLAIN_ELEMENT_TYPES = (str, int, float, bool, type(None),
+                        type(pd.NA), type(pd.NaT))
+
+
+def plain_object_elements(values) -> bool:
+    """Object-dtype elements are exact plain scalars: an evil
+    element whose __hash__/__eq__ callback mutates the frame
+    mid-hash (or mid-copy) must never be hashed or copied —
+    the key would describe content the frame never held at
+    entry and poison a cache (data14c)."""
+    try:
+        return all(type(v) in _PLAIN_ELEMENT_TYPES
+                   for v in values)
+    except Exception:  # noqa: BLE001 - unreadable: not plain
+        return False
 
 
 def _update(h, label: str, data) -> None:
@@ -134,6 +263,41 @@ def frame_content_key(frame, columns=None) -> str | None:
         if any(type(c) not in (str, int)
                for c in frame.columns):
             return None
+        # Respelled-duplicate / secret columns (data14c):
+        # "close" beside "Close", a confusable or encoded
+        # twin, is one identity
+        # spoken twice with possibly two values — ambiguous
+        # tape mints no cache key.  A secret-bearing column is
+        # never cached under a content key either.  Honest
+        # capitalized-only frames mint normally.
+        labels = list(frame.columns)
+        bar_seen = {}
+        for col in labels:
+            if canonical_identity_name(col, SECRET_IDENTITY):
+                return None
+            bar = canonical_identity_name(col, BAR_IDENTITY)
+            if bar is not None:
+                # Exact duplicate labels hash positionally
+                # (perf17b digest pin); a respelled twin is a
+                # second voice under a different name.
+                if bar in bar_seen and bar_seen[bar] != col:
+                    return None
+                bar_seen[bar] = col
+        # Evil object elements mutate mid-hash (data14c).
+        index = frame.index
+        if isinstance(index, pd.MultiIndex):
+            levels = [index.get_level_values(i)
+                      for i in range(index.nlevels)]
+        else:
+            levels = [index]
+        for level in levels:
+            if level.dtype.kind == "O" and not \
+                    plain_object_elements(level.tolist()):
+                return None
+        for pos, dtype in enumerate(frame.dtypes):
+            if dtype.kind == "O" and not plain_object_elements(
+                    frame.iloc[:, pos].tolist()):
+                return None
         if frame.index.name is not None \
                 and type(frame.index.name) not in (str, int):
             return None
@@ -194,6 +358,21 @@ def frames_content_key(frames: dict) -> str | None:
         # dict/lying-key dress is claimed identity, no key.
         if type(frames) is not dict \
                 or any(type(tf) is not str for tf in frames):
+            return None
+        # Respelled timeframe twins (data14c): "H1" beside
+        # "h1"/"60m"/an invisible twin is one timeframe spoken
+        # twice — the consumer reads one voice, the key would
+        # bless both.  No key.
+        tf_alias = {"60m": "h1", "60min": "h1", "1h": "h1",
+                    "hourly": "h1", "15m": "m15", "240m": "h4",
+                    "4h": "h4", "1440m": "d1", "1d": "d1",
+                    "daily": "d1", "1m": "m1", "5m": "m5",
+                    "30m": "m30", "1w": "w1", "weekly": "w1"}
+        folded_tfs = []
+        for tf in frames:
+            folded = fold_identity_name(tf)
+            folded_tfs.append(tf_alias.get(folded, folded))
+        if len(set(folded_tfs)) != len(folded_tfs):
             return None
         h = hashlib.blake2b(digest_size=16)
         for tf in sorted(frames):
