@@ -878,10 +878,10 @@ def _variant_strings14(key) -> tuple[str, ...]:
     text = str.__str__(key).strip()
     if not text or len(text) > 64:
         return ()
+    if text in ("M1", "M5", "M15", "M30", "H1", "H2", "H4",
+                "D1", "W1", "MN1"):
+        return ()
     if _HONEST_ID14_RE.fullmatch(text):
-        # Caesar/rot47 label dress is honest-id shaped
-        # (sdvvzrug = password); trigger-gated readings
-        # are matched against strong labels only.
         return _readings14a(text)
     return _encoded_variants(text)
 

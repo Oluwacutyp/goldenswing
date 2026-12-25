@@ -2038,6 +2038,12 @@ def append_unique_setup(out: list, setup: dict) -> bool:
         if not isinstance(existing, dict):
             continue
         try:
+            # battery91: _plain_copy reads stored items, so a
+            # dict subclass whose get() raises (unreadable to
+            # every downstream consumer) looked like an empty
+            # record and the duplicate check waved it past.
+            existing.get("direction")
+            existing.get("entry")
             # Snapshot the kept record too (round14): an
             # evil dict's get() answered a different trade
             # on the dedupe read than downstream reads.

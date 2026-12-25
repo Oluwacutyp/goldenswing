@@ -1499,6 +1499,10 @@ def _safe_detail(exc) -> str:
             break
         detail = decoded
     detail = _fold_secret_text(detail)
+    # Cookie header whole BEFORE the generic scrubs (b91c):
+    # session=<v> eaten first left "; other=<v>" standing as
+    # a bare pair no later pattern owned.
+    detail = _COOKIE_RE.sub(r"\1\2<redacted>", detail)
     # Encoded-label tail / whole encoded assignment /
     # secret tail (feed13a audit): judged BEFORE the
     # plain patterns eat "(rot13)" as the value.

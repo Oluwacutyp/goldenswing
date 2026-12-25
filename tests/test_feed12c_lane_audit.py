@@ -162,12 +162,12 @@ def test_demo_only_dotenv_both_orders(tmp_path, monkeypatch):
             ("GS_DEMO_ONLY=1\nGS_MT5_ALLOW_LIVE=1\n", "0"),
             ("GS_MT5_ALLOW_LIVE=1\nGS_REAL_ACCOUNT=0\n", "0"),
             ("GS_REAL_ACCOUNT=0\nGS_MT5_ALLOW_LIVE=1\n", "0"),
-            # Agreeing alias BEFORE the grant never blocks it;
-            # any alias duplicate AFTER a loaded grant is the
-            # established dotenv duplicate doctrine (safest),
-            # exactly like GS_ALLOW_LIVE=1 after the grant.
+            # Agreeing alias never blocks the grant in either
+            # order (config13c negation doctrine: GS_DEMO_ONLY
+            # =false/0 after the grant agrees with it; only a
+            # countermand poisons to safest).
             ("GS_DEMO_ONLY=0\nGS_MT5_ALLOW_LIVE=1\n", "1"),
-            ("GS_MT5_ALLOW_LIVE=1\nGS_DEMO_ONLY=0\n", "0")):
+            ("GS_MT5_ALLOW_LIVE=1\nGS_DEMO_ONLY=0\n", "1")):
         env_file.write_text(body, encoding="utf-8")
         monkeypatch.delenv("GS_MT5_ALLOW_LIVE", raising=False)
         monkeypatch.delenv("GS_DEMO_ONLY", raising=False)

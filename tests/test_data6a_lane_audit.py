@@ -375,9 +375,12 @@ def _export_zip(tmp_path, manifest_text, members):
     return zp
 
 
+# Honest EURUSD scale (data14a symbol-scale gate): 100-scale
+# bars in an EURUSD member are foreign-scale, refused whole.
 _ROWS = ("time,open,high,low,close,volume,real_volume,spread\n"
          + "".join(f"2025-01-06 {h:02d}:00:00+00:00,"
-                   "100,101,99,100,1,0,10\n" for h in range(5)))
+                   "1.08,1.09,1.07,1.085,1,0,10\n"
+                   for h in range(5)))
 _MANIFEST = {"symbols": {"EURUSD": {
     "broker_symbol": "EURUSDm", "point": 1e-5, "digits": 5,
     "bars": {"H1": {"count": 5}}}}}
@@ -474,11 +477,14 @@ def test_composed_live_shape_rehearsal(tmp_path, monkeypatch):
                      ("M15", "15min"), ("M30", "30min"),
                      ("H1", "1h"), ("H4", "4h"), ("D1", "1D"),
                      ("W1", "7D")):
+        # Gold-scale native tape (data14b scale gate).
         _frame(pd.date_range("2025-01-06", periods=60, freq=freq,
-                             tz="UTC")).rename_axis("time").to_csv(
+                             tz="UTC"), 2650.0) \
+            .rename_axis("time").to_csv(
             tmp_path / f"MT5_XAUUSDm_{tf}_native.csv")
     _frame(pd.date_range("2020-01-01", periods=60, freq="MS",
-                         tz="UTC")).rename_axis("time").to_csv(
+                         tz="UTC"), 2650.0) \
+        .rename_axis("time").to_csv(
         tmp_path / "MT5_XAUUSDm_MN1_native.csv")
     cov = nd.coverage_report(tmp_path, "XAUUSDm")
     assert all(not c.missing for c in cov.values()), {

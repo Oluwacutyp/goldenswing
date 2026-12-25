@@ -131,6 +131,54 @@ def _expectancy(value):
 _LABEL_CACHE: dict = {}
 
 
+def _plain_ident_label_ok(label) -> bool:
+    """battery91 fast path: a plain lowercase underscore
+    identifier whose parts carry no claim/secret/forged
+    word (plain, leet, rot13, atbash or reversed), no
+    claim/dissent pair, no hex/base64-shaped part and no
+    opaque-secret shape is a split name — the full dress
+    machinery re-derived that per label on a 5000-label
+    flood, and again per cache hit (a long part is no
+    honest-ident token, so hits paid _plain_secret
+    whole).  Any doubt falls through whole."""
+    if not label or not re.fullmatch(
+            r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", label):
+        return False
+    _parts = label.split("_")
+    _joined = "".join(_parts)
+    return not (
+            any(_p in _FORGED_WORDS
+                or _p in _SECRET_PARTS
+                or _p in _LABEL_VOCAB
+                or _p.translate(_LEET_TABLE) in _FORGED_WORDS
+                or _p.translate(_ROT13) in _FORGED_WORDS
+                or _p.translate(_ATBASH) in _FORGED_WORDS
+                or _p[::-1] in _FORGED_WORDS
+                or re.fullmatch(r"[0-9a-f]{6,}", _p)
+                or (len(_p) >= 8
+                    and any(c.isdigit() for c in _p)
+                    and any(c.isalpha() for c in _p))
+                for _p in _parts)
+            or _joined in _LABEL_VOCAB
+            or _joined in _FORGED_WORDS
+            or any((_parts[_i], _parts[_i + 1])
+                   in _CLAIM_PAIRS
+                   for _i in range(len(_parts) - 1))
+            # Phrase windows via the by-first index
+            # (battery91): scanning every dissent phrase
+            # per label made the fast path itself the
+            # flood cost.
+            or any(tuple(
+                    _parts[_i:_i + len(_ph)]) == _ph
+                   for _i in range(len(_parts))
+                   for _ph in _DISSENT_BY_FIRST13.get(
+                       _parts[_i], ()))
+            or (len(_joined) >= 32
+                and len(_parts) >= 3
+                and min(len(_p) for _p in _parts) >= 4
+                and any(c.isdigit() for c in _joined)))
+
+
 def _label(value, _restore=None):
     # Exact-str memo (web10b): one render re-validated every
     # split label per section (table + payload loops), so a
@@ -143,14 +191,23 @@ def _label(value, _restore=None):
         _cached = _LABEL_CACHE[value]
         # A poisoned cache entry (web12b) never mints a
         # claim/secret label: validate the hit cheaply.
-        if _cached is None or (
+        # battery91: the honest-token leg ran LAST, after
+        # _plain_secret/_phrase_dissent re-validated every
+        # cache hit whole — the memo saved nothing on a
+        # 5000-label flood.  Honest ident first (it already
+        # short-circuited the verdict), full checks only
+        # for non-ident cached labels.
+        if _cached is None or _honest_ident_token(
+                _cached or "") or (
                 _cached == " ".join(value.split())[:128]
+                and _plain_ident_label_ok(_cached)):
+            return _cached
+        if (_cached == " ".join(value.split())[:128]
                 and not _plain_secret(_cached)
                 and not _phrase_dissent(_cached)
                 and not (set(_words_of(_cached)) & {
                     "take", "live", "executed", "guaranteed",
-                    "execute", "signal", "verdict", "hold"})
-                or _honest_ident_token(_cached or "")):
+                    "execute", "signal", "verdict", "hold"})):
             return _cached
     result = _label_uncached(value)
     if type(value) is str:
@@ -170,11 +227,12 @@ def _label_uncached(value):
     # Cap before scanning: a megabyte label was split whole
     # before its 128-char cap applied.
     label = " ".join(str.__str__(value)[:4096].split())[:128]
-    if label and _honest_ident_token(label) and \
-            not _plain_secret(label):
+    if _plain_ident_label_ok(label):
         return label
-    if label and (_plain_secret(label)
-                  or _phrase_dissent(label)):
+    _plain = _plain_secret(label) if label else False
+    if label and _honest_ident_token(label) and not _plain:
+        return label
+    if label and (_plain or _phrase_dissent(label)):
         return None
     if not label or any(c in label for c in "/\\=:") \
             or not all(c.isprintable() for c in label):
@@ -325,6 +383,7 @@ _HOMOGLYPHS = str.maketrans({
 
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s", "!": "i", "|": "l"}
+_LEET_TABLE = str.maketrans(_LEET)
 _SMALL_CAPS = str.maketrans({
     "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
     "\u1d05": "d", "\u1d07": "e", "\u0493": "f",
@@ -616,6 +675,13 @@ def _fold13(text, _alt=False):
     (web13b): Armenian/Cherokee/Canadian lookalikes,
     VS/tag/bidi/ZWSP format marks, combining accents
     and fullwidth spell the word they dress."""
+    # ASCII fast path (battery91): no tag/confusable/
+    # homoglyph keys are ASCII, NFKC/NFKD fix ASCII, and
+    # no ASCII char is Cf/Mn/Me — the fold is lower().
+    # The per-char fold of every label/line was a flood
+    # cost on the desk/signal render paths.
+    if type(text) is str and text.isascii():
+        return text.lower()
     # Tag characters spell ASCII (web13b): U+E0069 is
     # a tag i inside f<tag-i>lled, not a mark to strip.
     text = "".join(
@@ -1299,7 +1365,17 @@ def _dissent14(text, exclude=(), depth=0, words=None):
         joined = word
         for j in range(i + 1, min(len(words), i + 5)):
             joined += words[j]
-            if joined in _CAESAR14:
+            # battery91: rot47-decoding honest prose yields
+            # single-letter fragments whose join is a caesar
+            # refusal by chance (f+g+c+f = dead+2) and voided
+            # an honest TAKE.  A joined caesar phrase is at
+            # least 6 letters (shortest multiword squash) or
+            # split into >=2-letter fragments; whole-word
+            # caesar above is unchanged.
+            if joined in _CAESAR14 and (
+                    len(joined) >= 6 or all(
+                        len(w) >= 2
+                        for w in words[i:j + 1])):
                 return True
             if len(joined) > 28:
                 break
@@ -1452,19 +1528,49 @@ _SECRET_COMPOUND_PREFIXES = frozenset(
     for i in range(1, len(compound)))
 
 
+_PHRASE_CACHE: dict = {}
+
+
 def _phrase_dissent(text, _restore=None):
     """Plain-English dissent (web12b/13b): fresh phrases,
     confusable/invisible/leet/concatenated/spaced and
     encoded separator dress beside the desk claim.
     Negations stand."""
+    # battery91: the same 5000 split keys are judged by
+    # the stats scan, the split table and the payload —
+    # exact-str memo per render (cleared by the vocab
+    # restore at render entry, like _LABEL_CACHE).  A hit
+    # was judged under the restored vocab; re-restoring
+    # per hit was the flood cost itself.
+    if type(text) is str and text in _PHRASE_CACHE:
+        return _PHRASE_CACHE[text]
     _restore = _restore or globals().get("_restore_vocab")
     if _restore is not None:
         _restore(clear_cache=False)
     if not isinstance(text, str):
         return False
-    return _dissent_text13(text)
+    result = _dissent_text13(text)
+    if type(text) is str:
+        if len(_PHRASE_CACHE) > 8192:
+            _PHRASE_CACHE.clear()
+        _PHRASE_CACHE[text] = result
+    return result
+
+_PLAIN_CACHE: dict = {}
+
 
 def _plain_secret(text):
+    if type(text) is str and text in _PLAIN_CACHE:
+        return _PLAIN_CACHE[text]
+    result = _plain_secret_uncached(text)
+    if type(text) is str:
+        if len(_PLAIN_CACHE) > 8192:
+            _PLAIN_CACHE.clear()
+        _PLAIN_CACHE[text] = result
+    return result
+
+
+def _plain_secret_uncached(text):
     """Plain-phrase secrets (web12b): iban/cvv and spaced or
     split labels ("i b a n", "re covery phrase") leak the
     same as the exact spelling."""
@@ -2543,7 +2649,8 @@ def _make_vocab_restore():
         "_phrase13", "_assignment13", "_encoded13",
         "_dissent_text13", "_secret13", "_num13",
         "_authority_soft13", "_record_fingerprint",
-        "_CSS", "_HOMOGLYPHS", "_LEET", "_SMALL_CAPS",
+        "_CSS", "_HOMOGLYPHS", "_LEET", "_LEET_TABLE",
+        "_SMALL_CAPS",
         "_FORGED_WORDS", "_ROT13", "_ATBASH", "_MORSE",
         "_LABEL_VOCAB", "_LABEL_LEET_TABLES",
         "_LABEL_VARIANT_TABLES", "_GREEK_FOLD",
@@ -2553,7 +2660,7 @@ def _make_vocab_restore():
         "_DISSENT_PHRASES", "_NEGATORS", "_SECRET_PLAIN",
         "_SECRET_COMPOUNDS", "_CLAIM_PAIRS", "_SECRET_PARTS",
         "_PINNED_IDENTS", "_AFFIX_TOKENS", "_TWIN_CANON",
-        "_REFUSAL_WORDS", "_label", "_label_uncached",
+        "_REFUSAL_WORDS", "_label", "_plain_ident_label_ok", "_label_uncached",
         "_encoded_word", "_threaded_secret", "_opaque_token",
         "_num", "_count_or_none", "_count", "_rate",
         "_expectancy", "_split_table", "_payload",
@@ -2565,7 +2672,9 @@ def _make_vocab_restore():
         "islice", "pairwise", "_FORGED_RE", "_WORDS_RE",
         "_DISSENT_BY_FIRST", "_DISSENT_FIRST_WORDS",
         "_SECRET_COMPOUND_PREFIXES", "_LABEL_VOCAB_MAXLEN",
-        "_ALIAS_RE", "_alias_key", "_words_of")
+        "_ALIAS_RE", "_alias_key", "_words_of",
+        "_PHRASE_CACHE", "_PLAIN_CACHE",
+        "_plain_secret_uncached")
     _frozen = {}
     for _name in _names:
         _value = globals()[_name]
@@ -2588,34 +2697,65 @@ def _make_vocab_restore():
             _classes13[_name] = (
                 _cls, dict(vars(_cls)))
     _orig13 = tuple(globals().get(_n) for _n in _names)
+    # One sentinel per vocab dict (battery91): three
+    # sampled entries x 13 dicts per label/phrase call was
+    # seconds on a flood; the full dict equality at render
+    # entry (_full) is the exact gate, the per-call
+    # sentinel is the mid-render tripwire.
     _dicts13 = tuple(
         (_n, _frozen[_n],
-         tuple(list(_frozen[_n].items())[::max(
-             1, len(_frozen[_n]) // 3)][:3]))
+         tuple(list(_frozen[_n].items())[:1]))
         for _n in _names
-        if isinstance(_frozen[_n], dict))
+        if isinstance(_frozen[_n], dict)
+        and _n not in ("_PHRASE_CACHE",
+                       "_PLAIN_CACHE"))
     _func_objs13 = tuple(
         _v[0] for _v in _funcs13.values())
     _func_codes13 = tuple(
         _v[1] for _v in _funcs13.values())
 
     from operator import attrgetter as _ag
+    from operator import is_ as _is13
+    _code13 = _ag("__code__")
+    _defs_ag13 = _ag("__defaults__")
+    _kws_ag13 = _ag("__kwdefaults__")
+
     def _fast13(_g, _full=True):
+        # battery91: identity, not equality — tuple == ran
+        # full dict equality on every vocab dict per label
+        # (40k calls on a flood), and genexpr identity loops
+        # still cost seconds.  C-level map/is_ throughout;
+        # a rebound-but-equal binding falls through to the
+        # full restore — same verdict, slow path.
+        if not all(map(_is13, map(_g.get, _names),
+                       _orig13)):
+            return False
+        if _full:
+            if not all(_g.get(_n) == _v
+                       for _n, _v, _s in _dicts13):
+                return False
+        else:
+            for _n, _v, _sent in _dicts13:
+                _d = _g.get(_n)
+                if not isinstance(_d, dict) \
+                        or len(_d) != len(_v) or not all(
+                            _d.get(_k) == _val
+                            for _k, _val in _sent):
+                    return False
+        if not all(map(_is13, map(_code13, _func_objs13),
+                       _func_codes13)):
+            return False
+        if not _full:
+            return True
+        # defaults/kwdefaults compare by equality (full
+        # gate at render entry): the module foot restamps
+        # them with an equal tuple holding the same
+        # restore callable.
         return (
-            tuple(map(_g.get, _names)) == _orig13
-            and all(
-                _g.get(_n) == _v if _full else (
-                    isinstance(_g.get(_n), dict)
-                    and len(_g[_n]) == len(_v)
-                    and all(_g[_n].get(_k) == _val
-                            for _k, _val in _sent))
-                for _n, _v, _sent in _dicts13)
-            and tuple(map(_ag("__code__"),
-                          _func_objs13)) == _func_codes13
-            and tuple(map(_ag("__defaults__"),
-                          _func_objs13)) == _func_defs13
-            and tuple(map(_ag("__kwdefaults__"),
-                          _func_objs13)) == _func_kws13)
+            tuple(map(_defs_ag13, _func_objs13))
+            == _func_defs13
+            and tuple(map(_kws_ag13, _func_objs13))
+            == _func_kws13)
     def _restore(clear_cache=True):
         nonlocal _orig13
         _g = globals()
@@ -2623,6 +2763,8 @@ def _make_vocab_restore():
                 and _fast13(_g, clear_cache):
             if clear_cache:
                 _g["_LABEL_CACHE"] = {}
+                _g["_PHRASE_CACHE"] = {}
+                _g["_PLAIN_CACHE"] = {}
             return
         # Callback rebinding (web13b): defaults/code/
         # class methods and the restore binding itself
@@ -2665,6 +2807,8 @@ def _make_vocab_restore():
                 _g[_name] = _value
         if clear_cache:
             _g["_LABEL_CACHE"] = {}
+            _g["_PHRASE_CACHE"] = {}
+            _g["_PLAIN_CACHE"] = {}
         _orig13 = tuple(map(_g.get, _names))
 
     _defaults13 = {"_label": (_restore,), "_phrase_dissent": (_restore,), "_stats_dissent": (_restore,)}

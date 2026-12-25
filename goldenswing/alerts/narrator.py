@@ -134,6 +134,14 @@ _MENTION_FOLD = str.maketrans({
     "1": "l", "0": "o", "3": "e", "@": "a"})
 
 
+# battery91: _fold_phrase rebuilt this dict per call —
+# every status-details line paid it.
+_PHRASE_CONFUSABLES = {
+    code: repl for code, repl in _MENTION_FOLD.items()
+    if code not in (ord("1"), ord("0"), ord("3"),
+                    ord("@"))}
+
+
 def _fold_mention(text: str) -> str:
     return "".join(
         ch for ch in text.casefold().translate(_MENTION_FOLD)
@@ -561,6 +569,17 @@ _PHRASE_DISSENT_PHRASES = _PHRASE_DISSENT_PHRASES | frozenset(
 _PHRASE_BY_FIRST: dict = {}
 for _phrase in _PHRASE_DISSENT_PHRASES:
     _PHRASE_BY_FIRST.setdefault(_phrase[0], []).append(_phrase)
+# battery91: phrase_dissent rebuilt this set per call.
+_PHRASE_CONCAT = frozenset({
+    "".join(phrase)
+    for phrases in _PHRASE_BY_FIRST.values()
+    for phrase in phrases
+    if len("".join(phrase)) >= 7} | {
+    "donotexecute", "donotsend", "donotmirror",
+    "donottrade", "donotshare", "donotforward",
+    "owneronly", "mirroronly", "notauthorized",
+    "notauthorised", "notapproved", "neverfilled",
+    "notexecuted", "nottaken", "noentry", "notrade"})
 #: Filler a negation may step over to reach its verb
 #: ("never got filled", "not in this trade"); any other
 #: intervening word breaks the denial, so "no sweep, filled
@@ -593,6 +612,16 @@ def _fold_phrase(text: str) -> str:
         decoded = nxt
     decoded = re.sub(
         r"(?<=[A-Za-z0-9])\+(?=[A-Za-z0-9])", " ", decoded)
+    if decoded.isascii():
+        # ASCII fast path (battery91): NFKD fixes ASCII,
+        # no ASCII mark/format confusables; controls are
+        # word boundaries, exactly as the fold below.
+        folded = "".join(
+            " " if ord(ch) < 32 or ord(ch) == 127 else ch
+            for ch in decoded)
+        return folded.casefold() \
+            .replace("n't", " not") \
+            .replace("cannot", "can not")
     folded = unicodedata.normalize("NFKD", decoded)
     # Marks/format chars vanish inside a word; other
     # controls are word boundaries, never glue.
@@ -601,11 +630,8 @@ def _fold_phrase(text: str) -> str:
                                            "Cf")
         else " " if unicodedata.category(ch).startswith("C")
         else ch for ch in folded)
-    confusables = {
-        code: repl for code, repl in _MENTION_FOLD.items()
-        if code not in (ord("1"), ord("0"), ord("3"),
-                        ord("@"))}
-    return folded.casefold().translate(confusables) \
+    return folded.casefold().translate(
+        _PHRASE_CONFUSABLES) \
         .replace("\u2019", "'").replace("n't", " not") \
         .replace("cannot", "can not")
 
@@ -1413,17 +1439,20 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
             " ".join(collapsed), _verbs, _actions, _subjects,
             _refusals, _unfilled, _phrases, _depth + 1):
         return True
-    _concat = {
-        "".join(phrase) for phrases in _phrases.values()
-        for phrase in phrases if len("".join(phrase)) >= 7}
     # tg14a spaceless encoders (Bacon/NATO/Braille without a
     # space sign) glue the core dissent into one token.
-    _concat |= {
-        "donotexecute", "donotsend", "donotmirror",
-        "donottrade", "donotshare", "donotforward",
-        "owneronly", "mirroronly", "notauthorized",
-        "notauthorised", "notapproved", "neverfilled",
-        "notexecuted", "nottaken", "noentry", "notrade"}
+    _concat = _PHRASE_CONCAT if _phrases is _PHRASE_BY_FIRST \
+        else {
+            "".join(phrase)
+            for phrases in _phrases.values()
+            for phrase in phrases
+            if len("".join(phrase)) >= 7} | {
+            "donotexecute", "donotsend", "donotmirror",
+            "donottrade", "donotshare", "donotforward",
+            "owneronly", "mirroronly", "notauthorized",
+            "notauthorised", "notapproved", "neverfilled",
+            "notexecuted", "nottaken", "noentry",
+            "notrade"}
     if any(word in _concat or any(
             word.startswith(c) or word.endswith(c)
             for c in _concat) for word in words

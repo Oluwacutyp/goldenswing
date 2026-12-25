@@ -449,7 +449,24 @@ def _dress_sub(match):
     return f"{match.group(1)}{match.group(2)}<redacted>"
 
 
+_COOKIE_COUNT_RE = re.compile(
+    r"(?i)\bcookies?\s*=\s*\d{1,6}(?![0-9A-Za-z])")
+
+
 def _redact_raw(text: str) -> str:
+    # battery91: "cookies=3" is a count, not a credential —
+    # the phrase grammar's cookie[a-z]? ate the plural
+    # count.  A short numeric value stands; a cookie with
+    # a real value still redacts whole.  Split/join (no
+    # sentinel a forged text could pre-plant).
+    _parts = _COOKIE_COUNT_RE.split(text)
+    if len(_parts) > 1:
+        _kept = _COOKIE_COUNT_RE.findall(text)
+        out = [_redact_raw(_parts[0])]
+        for _k, _rest in zip(_kept, _parts[1:]):
+            out.append(_k)
+            out.append(_redact_raw(_rest))
+        return "".join(out)
     # config13b Digest auth dress: response=<hash> beside
     # a Digest scheme is the credential field.
     if "digest" in text.casefold():

@@ -137,28 +137,31 @@ def test_registry_mutation_rescans(monkeypatch):
     pb._registry_setups(fr)
     assert _FakeBase.scans == 3  # aux column (full hash)
 
+    # perf23b read set: _FakeBase has no set_frames, so the
+    # uncached scan never reads H4 — mutating it must NOT
+    # rescan (the old pin predates the read-set narrowing).
     fr["H4"].df.loc[fr["H4"].df.index[-1], "close"] += 0.5
     pb._registry_setups(fr)
-    assert _FakeBase.scans == 4  # threaded frame
+    assert _FakeBase.scans == 3  # unread frame: cache stands
 
     fr["M5"].c = fr["M5"].c.copy()
     fr["M5"].c[350] += 5.0
     out = pb._registry_setups(fr)
-    assert _FakeBase.scans == 5  # forged c array
+    assert _FakeBase.scans == 4  # forged c array
     assert out[0][3] == fr["M5"].c[350]
 
     fr["M5"].end = fr["M5"].end.copy()
     fr["M5"].end[350] += pd.Timedelta(minutes=5)
     out = pb._registry_setups(fr)
-    assert _FakeBase.scans == 6  # forged end array
+    assert _FakeBase.scans == 5  # forged end array
     assert out[0][0] == fr["M5"].end[350]
 
     _RegA(spread=0.5)._registry_setups(fr)
-    assert _FakeBase.scans == 7  # spread (friction input)
+    assert _FakeBase.scans == 6  # spread (friction input)
 
     monkeypatch.setattr(_FakeBase, "live_threshold", 0.5)
     pb._registry_setups(fr)
-    assert _FakeBase.scans == 8  # base threshold
+    assert _FakeBase.scans == 7  # base threshold
 
 
 def test_registry_unhashable_computes_fresh():

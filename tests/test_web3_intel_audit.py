@@ -354,7 +354,9 @@ def test_chart_read_validation_sanitizes():
     assert read.bias == 0 and read.poc is None
     assert read.swings_high == [(1, 3999.0), (2, 4000.0)]
     assert read.trendline_high is None
-    assert read.fib_levels == [(0.5, 4000.0)]
+    # reader14c: conflicting duplicate frac (0.5 at 4000 and
+    # 4001) poisons the level — neither twin is the fib.
+    assert read.fib_levels == []
     assert read.zones == []
     assert read.last_bar_time == "2026-12-01T00:00:00"
     assert read.bars_count == 10 and read.displacement == "absent"
@@ -546,7 +548,7 @@ global.LightweightCharts = {
   createSeriesMarkers(s, m) { captured.markers = m; },
 };
 require(process.argv[2]);
-const t = 1764547200;
+const t = Math.floor(Date.now() / 3600000) * 3600 - 240;
 const bar = (time, close) => ({time, open: close - 1, high: close + 2,
   low: close - 2, close, volume: 10});
 const many = [];
@@ -581,7 +583,7 @@ const first = JSON.parse(JSON.stringify(captured));
 captured.data = []; captured.lines = []; captured.prims = [];
 buildReaderChart({}, {...model, bars: many, fib: [], levels: [],
   trendlines: [], rsi: [], markers: []});
-console.log(JSON.stringify({first, capped: captured.data[0].length}));
+console.log(JSON.stringify({first, capped: captured.data[0].length, t}));
 """)
     out = subprocess.run([node, str(harness), str(js_path)],
                          check=False, capture_output=True, text=True, timeout=30)
@@ -593,7 +595,9 @@ console.log(JSON.stringify({first, capped: captured.data[0].length}));
     # contradictory twin): neither read is the bar, so only
     # t+120 and t+240 survive the NaN/huge bars too.
     assert times == sorted(set(times)) and len(times) == 2
-    assert 1764547200 not in times
+    # (fixture clock is relative: a fixed 2025 epoch went
+    # stale under the 13c overlay-withdrawal rule)
+    assert got["t"] not in times
     assert all(math.isfinite(b["close"]) and b["close"] <= 1e7
                for b in first["data"][0])
     fib_lines = [ln for ln in first["lines"]

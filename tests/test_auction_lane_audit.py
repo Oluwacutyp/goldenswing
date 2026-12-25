@@ -98,8 +98,8 @@ def test_value_anchor_finite_ordered():
 
 def test_momentum_guards():
     pb = AuctionValueAcceptancePlaybook()
-    assert pb._momentum_at("x", 1)["direction"] == 0
-    assert pb._momentum_at(1, NAN)["direction"] == 0
+    assert pb._momentum_at("x", 1)["probe_direction"] == 0
+    assert pb._momentum_at(1, NAN)["probe_direction"] == 0
 
 
 def test_candidates_and_live_guards():

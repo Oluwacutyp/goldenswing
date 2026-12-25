@@ -436,6 +436,13 @@ def _fold13(text, _alt=False):
     (web13b): Armenian/Cherokee/Canadian lookalikes,
     VS/tag/bidi/ZWSP format marks, combining accents
     and fullwidth spell the word they dress."""
+    # ASCII fast path (battery91): no tag/confusable/
+    # homoglyph keys are ASCII, NFKC/NFKD fix ASCII, and
+    # no ASCII char is Cf/Mn/Me — the fold is lower().
+    # The per-char fold of every label/line was a flood
+    # cost on the desk/signal render paths.
+    if type(text) is str and text.isascii():
+        return text.lower()
     # Tag characters spell ASCII (web13b): U+E0069 is
     # a tag i inside f<tag-i>lled, not a mark to strip.
     text = "".join(
@@ -1118,7 +1125,17 @@ def _dissent14(text, exclude=(), depth=0, words=None):
         joined = word
         for j in range(i + 1, min(len(words), i + 5)):
             joined += words[j]
-            if joined in _CAESAR14:
+            # battery91: rot47-decoding honest prose yields
+            # single-letter fragments whose join is a caesar
+            # refusal by chance (f+g+c+f = dead+2) and voided
+            # an honest TAKE.  A joined caesar phrase is at
+            # least 6 letters (shortest multiword squash) or
+            # split into >=2-letter fragments; whole-word
+            # caesar above is unchanged.
+            if joined in _CAESAR14 and (
+                    len(joined) >= 6 or all(
+                        len(w) >= 2
+                        for w in words[i:j + 1])):
                 return True
             if len(joined) > 28:
                 break

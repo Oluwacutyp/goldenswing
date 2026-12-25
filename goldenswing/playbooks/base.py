@@ -287,6 +287,7 @@ def _vocab_snapshot():
                      "_exact_bar_index", "sound_ohlc_frame",
                      "without_junk_aux", "evaluate_all_playbooks",
                      "_text_dissent", "_facts_dissent_ok",
+                     "_FACT_WRAPPER_KEYS", "_FACT_SPELLINGS",
                      "clean_text", "duplicate_json_keys",
                      "facts_keys_ok", "format_text_ok",
                      "frame_scale_ok", "geometry_fact_twins_ok",
@@ -613,15 +614,35 @@ def _stamp_value(value):
     return None
 
 
+#: Trade-describing containers (signal_sanity's wrapper
+#: vocabulary, pinned at import): a canon fact inside one
+#: describes the trade it rides beside, however lone.
+_FACT_WRAPPER_KEYS = _ss._WRAPPER_KEYS
+
+
 def _facts_dissent_ok(facts, snap, max_index=None) -> bool:
-    """Every canon fact anywhere in the declared facts —
-    top level included, where the twin scan never judged
-    exact score/index and ignored respelled twins beside
-    exact geometry (round14) — describes THIS signal:
+    """Canon facts that describe THIS trade agree with it:
     direction/entry/invalidation/target bound to the
     snapshot, score on the 0-100 contract, atr on entry
     scale, index causal, timestamp not from the future,
-    and no encoded second declaration in any text."""
+    and no encoded second declaration in any text.
+
+    Which facts describe the trade is the twin scan's
+    settled semantics (battery78, geometry_fact_twins_ok),
+    not "every canon key anywhere": the top level and
+    trade-describing wrappers (meta/payload/...) are
+    judged whole, and a nested dict carrying two or more
+    canon facts is a second trade description judged
+    whole — but a LONE nested canon fact is evidence,
+    not a declaration.  Round14 judged every nested key
+    and dead-lived honest emission (battery91): the
+    reversion divergence read (direction 0 / against the
+    fade), the auction contradicting-momentum read
+    (probe direction beside a fade), the narrative
+    zone's side="support" are evidence the families record
+    precisely because it can disagree.  Respelled canon
+    keys and encoded/assignment geometry text refuse
+    anywhere: no honest evidence is spelled that way."""
     direction = _exact_direction(snap.get("direction"))
     entry = _positive_price(snap.get("entry_ref"))
     invalidation = _positive_price(snap.get("invalidation"))
@@ -639,10 +660,19 @@ def _facts_dissent_ok(facts, snap, max_index=None) -> bool:
             and abs(got - want) <= 1e-6 * max(1.0, abs(want))
 
     def _value_ok(canon, value):
+        if value is None:
+            # An absent leg claims no geometry (battery78:
+            # ladder tp1 / planned target not planned).
+            return True
         if canon == "direction":
             if type(value) is str:
+                text = value.strip().casefold()
+                if text in ("support", "resistance"):
+                    # A zone's side (narrative HTF zone),
+                    # not a trade direction claim.
+                    return True
                 want = {"long": 1, "buy": 1, "short": -1,
-                        "sell": -1}.get(value.strip().casefold())
+                        "sell": -1}.get(text)
                 return want is not None and want == direction
             return _exact_direction(value) == direction \
                 and direction != 0
@@ -659,7 +689,7 @@ def _facts_dissent_ok(facts, snap, max_index=None) -> bool:
             return got is not None and (
                 entry is None or not direction
                 or (0.5 * entry <= got <= 2.0 * entry
-                    and entry * 5e-5
+                    and entry * 1e-5
                     < (entry - got) * direction <= entry))
         if canon == "invalidation":
             got = _positive_price(value)
@@ -669,7 +699,7 @@ def _facts_dissent_ok(facts, snap, max_index=None) -> bool:
                 return _close(got, invalidation)
             return entry is None or not direction or (
                 0.5 * entry <= got <= 2.0 * entry
-                and entry * 5e-5 < (entry - got) * direction
+                and entry * 1e-5 < (entry - got) * direction
                 <= entry)
         if canon == "target":
             if type(value) is str and value.strip().casefold() \
@@ -683,7 +713,7 @@ def _facts_dissent_ok(facts, snap, max_index=None) -> bool:
                 return _close(got, target_list[0])
             return entry is None or not direction or (
                 0.5 * entry <= got <= 2.0 * entry
-                and entry * 5e-5 < (got - entry) * direction
+                and entry * 1e-5 < (got - entry) * direction
                 <= entry)
         if canon == "targets":
             if type(value) not in (list, tuple) \
@@ -730,28 +760,40 @@ def _facts_dissent_ok(facts, snap, max_index=None) -> bool:
                 or got <= snap_stamp + 7 * 86400)
         return True
 
-    def _scan(value, depth):
+    def _scan(value, depth, validate):
         budget[0] -= 1
         if budget[0] < 0 or depth > 8:
             return False
         if type(value) is str:
             return not _text_dissent(value)
         if type(value) is dict:
+            canon_keys = [key for key in value
+                          if _fact_canon(key) is not None]
+            # Judged whole: the top level / a wrapper
+            # container (validate), or a nested dict
+            # carrying >= 2 canon facts — a second trade
+            # description.  A lone nested canon fact is
+            # evidence and stands (see docstring).
+            validate_here = validate or len(canon_keys) >= 2
             for key, item in value.items():
                 canon = _fact_canon(key)
                 if canon is not None:
                     if key not in _FACT_SPELLINGS[canon]:
                         return False
-                    if not _value_ok(canon, item):
+                    if validate_here and not _value_ok(
+                            canon, item):
                         return False
-                if not _scan(item, depth + 1):
+                wrapper = type(key) is str and \
+                    normalize_key(key) in _FACT_WRAPPER_KEYS
+                if not _scan(item, depth + 1, wrapper):
                     return False
             return True
         if type(value) in (list, tuple, set, frozenset):
-            return all(_scan(v, depth + 1) for v in value)
+            return all(_scan(v, depth + 1, validate)
+                       for v in value)
         return True
 
-    return _scan(facts, 0)
+    return _scan(facts, 0, True)
 
 
 def _descriptor_backed(obj, attrs) -> bool:
@@ -2199,7 +2241,7 @@ def _facts_match_signal(facts, snap, max_index=None) -> bool:
         ref = _positive_price(facts.get("entry")) or entry
         direction = _exact_direction(snap.get("direction"))
         if got is None or (ref is not None and direction
-                           and not ref * 5e-5
+                           and not ref * 1e-5
                            < (ref - got) * direction <= ref):
             return False
     targets = snap.get("targets")
@@ -2282,7 +2324,17 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
         # Epsilon/overflow risk is degenerate geometry: sizing
         # divides by it (signal_sanity's floor, at emission).
         # Risk beyond the entry price is off-scale geometry.
-        if not math.isfinite(risk) or risk <= entry_f * 5e-5 \
+        # The hair floor is entry*1e-5 — the producer/geometry
+        # floor every family already declares (auction,
+        # narrative, turtle, geometry_floor) — not 5e-5: at
+        # gold 2000-4200 that invented floor (0.10-0.21)
+        # dead-lived honest emission whose first target /
+        # invalidation legitimately sits inside it (auction
+        # acceptance target 0.067 ahead; turtle FVG
+        # invalidation 0.205 at entry 4210, battery91).
+        # Sub-floor economics still refuse downstream at the
+        # R-floor/friction gates; emission is measurement.
+        if not math.isfinite(risk) or risk <= entry_f * 1e-5 \
                 or risk > entry_f:
             return False
     broker_stop = snap["broker_stop"]
@@ -2292,7 +2344,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
         broker_f = _positive_price(broker_stop)
         if broker_f is None or entry_f is None \
                 or (entry_f - broker_f) * direction \
-                <= entry_f * 5e-5 \
+                <= entry_f * 1e-5 \
                 or (entry_f - broker_f) * direction > entry_f:
             return False
     atr = snap["atr"]
@@ -2318,7 +2370,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
             for price in prices:
                 dist = (price - prev) * direction
                 if not math.isfinite(dist) \
-                        or dist <= entry_f * 5e-5 \
+                        or dist <= entry_f * 1e-5 \
                         or (price - entry_f) * direction \
                         > entry_f:
                     return False
@@ -2456,7 +2508,7 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
                 continue
             price = _positive_price(value)
             if price is None or prev is None \
-                    or not entry_f * 5e-5 \
+                    or not entry_f * 1e-5 \
                     < (price - prev) * direction \
                     or (price - entry_f) * direction \
                     > entry_f:
@@ -2479,7 +2531,7 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
                     <= 2.0 * entry_f:
                 return False
             if field_name == "tp3_price" and not \
-                    entry_f * 5e-5 < (price - prev) \
+                    entry_f * 1e-5 < (price - prev) \
                     * direction:
                 return False
             if field_name == "entry_price" and abs(
@@ -3949,17 +4001,17 @@ class Playbook(abc.ABC):
             # Epsilon/off-scale geometry is degenerate, the
             # same floor signal_sanity applies (round7).
             if invalidation is not None and not (
-                    entry_f * 5e-5
+                    entry_f * 1e-5
                     < (entry_f - invalidation) * direction
                     <= entry_f):
                 geometry_ok = False
             if stop is not None and not (
-                    entry_f * 5e-5
+                    entry_f * 1e-5
                     < (entry_f - _positive_price(stop)) * direction
                     <= entry_f):
                 geometry_ok = False
             if target is not None and not (
-                    entry_f * 5e-5
+                    entry_f * 1e-5
                     < (_positive_price(target) - entry_f)
                     * direction <= entry_f):
                 geometry_ok = False
@@ -4220,7 +4272,7 @@ def _sanitize_trigger_facts(out: dict) -> dict:
             dist = (entry - price) * direction \
                 if key != "target" else (price - entry) \
                 * direction
-            if not entry * 5e-5 < dist <= entry:
+            if not entry * 1e-5 < dist <= entry:
                 continue
         clean[key] = price
     if "zone" in out:
@@ -4454,15 +4506,15 @@ def _sound_verdict(verdict, name, trigger_direction: int) -> bool:
         if value is not None and _positive_price(value) is None:
             return False
     if entry is not None:
-        if not entry * 5e-5 < (entry - invalidation) \
+        if not entry * 1e-5 < (entry - invalidation) \
                 * trigger_direction <= entry:
             return False
         stop = _positive_price(verdict.stop)
-        if stop is not None and not entry * 5e-5 < (
+        if stop is not None and not entry * 1e-5 < (
                 entry - stop) * trigger_direction <= entry:
             return False
         target = _positive_price(verdict.target)
-        if target is not None and not entry * 5e-5 < (
+        if target is not None and not entry * 1e-5 < (
                 target - entry) * trigger_direction <= entry:
             return False
     return True

@@ -410,8 +410,12 @@ def test_acceptance_signal_names_the_ladder():
     poc = float(ctx["acceptance"]["poc_at_acceptance"])
     height = abs(edge - poc)
     projections = [edge + k * height for k in (1.0, 2.0, 3.0)]
+    # battery91: the 2x projection sits 0.07 past entry —
+    # sub-epsilon geometry the emission band drops whole;
+    # the producer now drops that rung, keeping 3x.
     projections = [t for t in projections
-                   if t > float(sig.entry_ref)]
+                   if t - float(sig.entry_ref)
+                   > float(sig.entry_ref) * 5e-5]
     assert sig.targets == pytest.approx(projections)
     assert ctx["r_floor"]["decision"] == "refuse"
     assert ctx["r_floor"]["first_net_r"] < 1.50
@@ -619,7 +623,7 @@ def test_rejection_signal_carries_contradicting_evidence():
     contra = ctx["contradicting"]
     mom = contra["momentum"]
     assert mom["state"] in ("sustained", "decaying", "absorbed")
-    assert mom["direction"] == 1  # the probe's direction
+    assert mom["probe_direction"] == 1  # the probe's direction
     assert isinstance(contra["probe_extreme_retested_intrabar"],
                       bool)
 

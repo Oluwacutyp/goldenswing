@@ -235,6 +235,12 @@ _DUPKEY13_RE = _re13.compile(
 
 
 def _fold13(text):
+    # ASCII fast path (battery91): with no entity/escape
+    # dress present the fold is the identity on ASCII
+    # (no ASCII confusable keys, NFKD fixes ASCII).
+    if type(text) is str and text.isascii() and not any(
+            c in text for c in "&%\\"):
+        return text
     import html as _html13
     import unicodedata as _ud13
     text = "".join(
@@ -727,6 +733,20 @@ def _decoded14(token):
             if v.isprintable() and any(c.isalpha() for c in v)]
 
 
+_CAESAR14_TABLES = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "".join(chr((ord(c) - 97 + _s) % 26 + 97)
+                for c in "abcdefghijklmnopqrstuvwxyz")
+        + "".join(chr((ord(c) - 65 + _s) % 26 + 65)
+                  for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+    for _s in range(26))
+_ROT47_14_TABLE = str.maketrans({
+    chr(_c): chr(33 + (_c - 33 + 47) % 94)
+    for _c in range(33, 127)})
+
+
 def _variants14(text):
     folded = _fold14(text)
     variants = set(_variants13(folded))
@@ -788,16 +808,13 @@ def _variants14(text):
             _words14 & _shifted14
             or any(c.isdigit() or c in ":@?~"
                    for c in folded)):
-        # Rot47 + every caesar shift of the whole phrase.
-        variants.add("".join(
-            chr(33 + (ord(c) - 33 + 47) % 94)
-            if 33 <= ord(c) <= 126 else c for c in folded))
+        # Rot47 + every caesar shift of the whole phrase
+        # (translate tables, battery91: per-char joins of
+        # 26 variants per roster note were the cold cost).
+        variants.add(folded.translate(_ROT47_14_TABLE))
         for shift in range(1, 26):
-            variants.add("".join(
-                chr((ord(c) - 97 + shift) % 26 + 97)
-                if "a" <= c <= "z"
-                else chr((ord(c) - 65 + shift) % 26 + 65)
-                if "A" <= c <= "Z" else c for c in folded))
+            variants.add(
+                folded.translate(_CAESAR14_TABLES[shift]))
     for token in [folded] + folded.split()[:40]:
         for decoded in _decoded14(token):
             variants.add(_fold14(decoded))
@@ -839,6 +856,9 @@ def _dup14(text):
     return False
 
 
+_DRESSED14_CACHE: dict = {}
+
+
 def _dressed14(value) -> bool:
     """Dissent / authority minting in round14 dress."""
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -846,6 +866,23 @@ def _dressed14(value) -> bool:
     if not isinstance(value, str):
         return False
     plain = str.__str__(value)[:8192]
+    # Exact-str memo (battery91): the roster's 139
+    # authority/notes strings are re-judged on every
+    # evidence-model build (every signal-web model), and
+    # the variant machinery per string made that build
+    # seconds.  Lying subclasses never enter the cache;
+    # the verdict is pure in the plain text.
+    if type(value) is str and plain in _DRESSED14_CACHE:
+        return _DRESSED14_CACHE[plain]
+    result = _dressed14_uncached(plain)
+    if type(value) is str:
+        if len(_DRESSED14_CACHE) > 4096:
+            _DRESSED14_CACHE.clear()
+        _DRESSED14_CACHE[plain] = result
+    return result
+
+
+def _dressed14_uncached(plain: str) -> bool:
     if _dup14(plain):
         return True
     for variant in _variants14(plain):
@@ -1215,6 +1252,9 @@ def _build12():
 _build12()
 
 
+_PHRASE12_CACHE: dict = {}
+
+
 def _phrase12(value) -> bool:
     _integrity14()
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -1222,11 +1262,26 @@ def _phrase12(value) -> bool:
     if not isinstance(value, str):
         return _container14(value)
     plain = " ".join(str.__str__(value).split())[:512]
+    # battery91: empty notes (the flood shape) ran the
+    # whole dressed-variant machinery per row; and exact
+    # repeats re-judged whole.  Empty is not dissent;
+    # exact-str memo, bounded, lying subclasses excluded.
+    if not plain:
+        return False
+    if type(value) is str and value in _PHRASE12_CACHE:
+        return _PHRASE12_CACHE[value]
+    # Dress14 halt phrases (census14c), plain and dressed —
+    # same decoder as state_io/census/assessment.
     from ..state_io import _dress14_dissent
-    return bool(_PHRASE12.search(plain)) \
+    result = bool(_PHRASE12.search(plain)) \
         or _dressed_dissent13(value) \
         or _dress14_dissent(value) \
         or _dressed14(value)
+    if type(value) is str:
+        if len(_PHRASE12_CACHE) > 4096:
+            _PHRASE12_CACHE.clear()
+        _PHRASE12_CACHE[value] = result
+    return result
 
 
 def _protect12(clean):
@@ -1668,6 +1723,11 @@ def evidence_surface_model() -> dict:
     """The evidence section's model, built from the real map."""
     _integrity14()
     m = evidence_map()
+    # Judge each row once (battery91): _state_of ran per
+    # state code (6x per row), re-judging the same
+    # authority/notes dress on every evidence build.
+    _states = {name: _state_of(row)
+               for name, row in m["playbooks"].items()}
     groups = []
     for code, (title, meaning) in STATES.items():
         members = [
@@ -1676,7 +1736,7 @@ def evidence_surface_model() -> dict:
              "authority": row["authority"],
              "notes": row["notes"]}
             for name, row in m["playbooks"].items()
-            if _state_of(row) == code]
+            if _states[name] == code]
         if not members:
             continue
         groups.append({"code": code, "title": title,
@@ -2367,7 +2427,8 @@ _freeze12((
     "_PHONE13_RE", "_DIGEST13_RE", "_HEADERS13_RE",
     "_NEG13_RE", "_DUPKEY13_RE", "_DISSENT13_WHOLE",
     "_DISSENT13_SQUASH", "_NEG13_SQUASH",
-    "_dressed14", "_scrub14", "_container14",
+    "_dressed14", "_dressed14_uncached", "_scrub14",
+    "_container14",
         "_extras14", "_tz14_bad", "_fold14", "_variants14",
         "_dup14", "_norm14_key", "_SYN14_RE", "_AUTH14_RE",
         "_NEG14_RE", "_SECRET14_RE",

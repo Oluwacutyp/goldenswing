@@ -544,7 +544,33 @@ def test_except_return_census():
     # reads None as dissent, fail-closed) net of the two
     # inline guards they replaced, plus closure-cell
     # continue; reasoned in place, asserted below.
-    assert len(ending) == 283
+    # 289 on battery91 slice D: +6 net ending handlers
+    # since 283 = single 134 -> 137 + multi 124 -> 127
+    # (order14-accounted sub-pins below); raise-ending
+    # (24), bare-raise (10) and break (1) unchanged;
+    # 137 + 127 + 24 + 1 = 289.  Handler-by-handler diff
+    # vs order14: new singles are tg14b _tg14b_shadow
+    # unweakrefable -> None (visible store still judges;
+    # owner stop propagates — BaseException narrowed to
+    # Exception this lane), census14c got() unreadable ->
+    # missing and loosened() unreadable disabled set ->
+    # True (both fail-closed in the authority re-judge),
+    # risk14c _runner_live_pin unhashable -> None (caller
+    # falls back to the pin attribute, disarm still
+    # binds) and wave82 _journal_placement failure ->
+    # False (caller fail-closes pre-send / keeps the
+    # placement blocking post-send), net of the removed
+    # _names bytes continue and halt-install single.
+    # New multis are the _names UTF-16-BOM bytes resolve
+    # (kill-names resolved or skipped, never widening
+    # the execute roster), the wave82 placement-hook
+    # install refusal (journaled refused + named
+    # path.journal) and the halt-install refusal gaining
+    # its journaled refused record (single -> multi);
+    # NativeCallKilled / send-unknown multis gained the
+    # ledger + terminal journaling, surfacing as before.
+    # Reason/surface assertions below verify every handler.
+    assert len(ending) == 289
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -661,7 +687,10 @@ def test_except_return_census():
     # 134 on order14: the NativeCallKilled handler gained
     # the exactly-once ledger add before its named return
     # (single -> multi below), reasoned in place.
-    assert len(single) == 134
+    # 137 on battery91 slice D: +3 net singles enumerated
+    # in the census note above, each fail-closed/absent
+    # and reasoned in place (asserted below).
+    assert len(single) == 137
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -723,7 +752,9 @@ def test_except_return_census():
     # _JUNK_CLAIM dissent), token-asserted below.
     # 124 on order14: NativeCallKilled handler single ->
     # multi (exactly-once ledger add, token below).
-    assert len(multi) == 124
+    # 127 on battery91 slice D: +3 net multis enumerated
+    # in the census note above, token-asserted below.
+    assert len(multi) == 127
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books
@@ -752,7 +783,16 @@ def test_except_return_census():
               # order14: NativeCallKilled books the send in
               # the exactly-once ledger before its named
               # native.killed return — surfaced, never retry.
-              "_ledger14")
+              "_ledger14",
+              # battery91: placement hook/halt install
+              # refusals journal the refused placement
+              # before their named return — surfaced.
+              "_journal_placement",
+              # battery91: _names undecodable bytes resolve
+              # through kill-names or skip — the resolved
+              # names are the surfaced record, and the
+              # execute roster never widens.
+              "_kill_names")
     for node in multi:
         body = ast.unparse(node)
         assert any(t in body for t in tokens), (

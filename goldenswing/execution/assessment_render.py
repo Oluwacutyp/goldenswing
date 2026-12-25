@@ -898,8 +898,30 @@ def _freshness_contradiction(rec, evaluated_raw, bar_raw):
     if bar_epoch is None or eval_epoch is None:
         return False
     gap = eval_epoch - bar_epoch
-    return gap < 0 or abs(gap - fresh) > max(
-        300.0, 0.5 * max(gap, fresh))
+    if gap < 0:
+        return True
+    # Producer basis (b91c): freshness is seconds since the
+    # bar CLOSED (now - (bar_ts + bar duration)), so an
+    # honest claim sits in [gap - duration, gap] — the old
+    # |gap - fresh| read flagged every honest H1 record
+    # fresher than 1h after close as contradicting.  The
+    # duration comes from the record's own clock/tf; the
+    # H1 roster is the default basis.
+    _tf_seconds = {"M1": 60, "M5": 300, "M15": 900,
+                   "M30": 1800, "H1": 3600, "H4": 14400,
+                   "D1": 86400, "W1": 604800}
+    duration = 3600.0
+    for _key in ("actual_input_tf", "intended_tf",
+                 "evaluation_clock"):
+        _raw = _get(rec, _key)
+        if type(_raw) is str:
+            _tf = _raw.strip().upper().split("_")[0]
+            if _tf in _tf_seconds:
+                duration = float(_tf_seconds[_tf])
+                break
+    tol = max(300.0, 0.1 * gap)
+    return fresh > gap + tol or fresh < max(
+        0.0, gap - duration) - tol
 
 
 #: Verdict words the renderer will ever print (the owner's

@@ -1304,10 +1304,8 @@ def _dress14_secret(text) -> bool:
     # Hot-path gate (census14c): dress needs a separator /
     # space run / braille-roman chars, or is a short label
     # alone; honest journal prose pays one scan only.
-    if len(plain) > 40 and not any(
-            c in plain for c in " \t:=,") and not any(
-            "\u2800" <= c <= "\u28ff" or c in _ROMAN_UNI14
-            for c in plain):
+    if len(plain) > 40 and not re.search(
+            r"[ \t:=,\u2800-\u28ff\u2160-\u217f]", plain):
         return False
     if len(plain) <= 40 and " " not in plain:
         label = re.sub(r"[^a-z0-9]", "", plain.casefold())
@@ -1327,7 +1325,7 @@ def _dress14_secret(text) -> bool:
     if _dress14_label_secret(plain):
         return True
     for variant in _dress14_variants(plain):
-        if _SECRET_TEXT_RE.search(variant) \
+        if _secret_re_search(variant) \
                 or _SECRET_PHRASE14_RE.search(variant):
             return True
         # A dressed label alone (NATO/morse/code key) is
@@ -1345,7 +1343,7 @@ def _dress14_secret(text) -> bool:
     # Journal14c readings (morse/binary/base85/rot47/
     # caesar/UTF-7/punycode/uu/QP) judged as plain.
     for reading in _dress14_readings(plain):
-        if _SECRET_TEXT_RE.search(reading) \
+        if _secret_re_search(reading) \
                 or _SECRET_PHRASE14_RE.search(reading) \
                 or _compact14(reading) in _SECRET_LABEL14:
             return True
@@ -1934,8 +1932,22 @@ def _key_dress_criticals_cached(key: str) -> frozenset:
 # (order11c).  The placeholder exempts only itself: a
 # credential-shaped token standing after it (the scheme-
 # consumed decoy dress) still refuses.
+# battery91: the variant passes below judge reversed /
+# caesar / atbash transforms of the whole text, turning
+# "<redacted>" into "<detcader>" and refusing the purge
+# save all over again.  A transformed placeholder is
+# still just the placeholder word, never secret material.
+_PLACEHOLDER_WORDS = "|".join(sorted(
+    {"redacted", "detcader", "ivwzxgvw"} | {
+        "redacted".translate(_t) for _t in _CAESAR_TABLES}))
 _SECRET_PLACEHOLDER = (
-    r"[\"']?(?:<redacted>|\[redacted\]|redacted|\*{3,})"
+    r"[\"']?(?:<(?:"
+    + _PLACEHOLDER_WORDS
+    + r")>|\[(?:"
+    + _PLACEHOLDER_WORDS
+    + r")\]|(?:"
+    + _PLACEHOLDER_WORDS
+    + r")|\*{3,})"
     r"[\"']?(?![A-Za-z0-9])")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])[\"']?(?:passphrase|passcode|password|"
@@ -1976,6 +1988,20 @@ _SECRET_TEXT_RE = re.compile(
     # Spaced IBAN shape, labelled or bare (journal12c).
     r"|\b[A-Z]{2}\d{2}(?:[ ]\d{4}){3,}(?:[ ]\d{1,3})?\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def _secret_re_search(text: str):
+    """_SECRET_TEXT_RE with an exact shape gate (battery91):
+    a pure alphanumeric token can match only the AKIA
+    prefix shape — every other alternative needs a
+    separator, space, dash, dot or colon the token does
+    not carry.  The regex backtracked ~0.5ms per 800-char
+    hex journal value, per variant, per record on the
+    /db slice path."""
+    if "AKIA" not in text and text.isalnum() \
+            and text.isascii():
+        return None
+    return _SECRET_TEXT_RE.search(text)
 
 
 _ROT13_TABLE = str.maketrans(
@@ -2042,7 +2068,7 @@ def _secret_text_hit_inner(text: str) -> bool:
     (rot13/atbash/reversed/spaced/dotted/url/entity/qp/
     base64/base32/hex) judged by the same label regex."""
     folded = _fold_secret_text(text)
-    if _SECRET_TEXT_RE.search(folded):
+    if _secret_re_search(folded):
         return True
     # Dress14 secret labels/phrases (census14c) agree with
     # every render surface judging the same variants.
@@ -2133,7 +2159,7 @@ def _secret_text_hit_inner(text: str) -> bool:
         for _dressed in (token[::-1],
                          token.translate(_ROT13_TABLE),
                          token.translate(_ATBASH_TABLE)):
-            if _SECRET_TEXT_RE.search(_dressed):
+            if _secret_re_search(_dressed):
                 return True
         cands = []
         if re.fullmatch(r"[0-9A-Fa-f]+", token) \
@@ -2167,7 +2193,7 @@ def _secret_text_hit_inner(text: str) -> bool:
                 variants.append(plain)
     # Journal14c readings judged as the plain assignment.
     variants.extend(_dress14_readings(folded))
-    return any(_SECRET_TEXT_RE.search(
+    return any(_secret_re_search(
         _fold_secret_text(variant)) for variant in variants)
 
 

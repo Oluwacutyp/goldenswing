@@ -617,7 +617,9 @@ def _tg14b_shadow(store, runner):
                 shadow = {}
                 store[runner] = shadow
             return shadow
-    except BaseException:  # noqa: BLE001 — unweakrefable
+    except Exception:  # noqa: BLE001 — unweakrefable runner:
+        # no shadow; the visible store still judges, and an
+        # owner stop (KeyboardInterrupt) propagates.
         return None
 
 
@@ -5853,7 +5855,9 @@ class MT5RunnerConfig:
             want["paused"] = True
             try:
                 self.__dict__["_pin13_allow"] = False
-            except Exception:  # noqa: BLE001,S110
+            except Exception:  # noqa: BLE001,S110 — frozen
+                # holder: the loop re-judges loosened() and
+                # raises named if authority stays loosened.
                 pass
             for name in ("allow_live", "paused",
                          "disabled_playbooks", "risk_pct",
@@ -5863,11 +5867,17 @@ class MT5RunnerConfig:
                     try:
                         object.__setattr__(
                             self, name, want[name])
-                    except Exception:  # noqa: BLE001,S110
+                    except Exception:  # noqa: BLE001,S110 —
+                        # frozen/descriptor write refused;
+                        # the dict write below and the final
+                        # loosened() re-judge decide, raising
+                        # named rather than arming loosened.
                         pass
                     try:
                         self.__dict__[name] = want[name]
-                    except Exception:  # noqa: BLE001,S110
+                    except Exception:  # noqa: BLE001,S110 —
+                        # no writable dict; same final
+                        # loosened() re-judge raises named.
                         pass
         if loosened():
             raise ValueError(
@@ -35387,15 +35397,26 @@ class MT5Runner:
                         self, "_placements_seeded82", False) \
                     and journal.index_ready():
                 journal.refresh_index()
-                self._placements_seeded82 = True
                 for key, rec in \
                         journal.index_placements().items():
                     if key not in registry:
                         seeded = Placement.from_record(rec)
                         if seeded is not None:
                             registry[key] = seeded
-        except Exception:  # noqa: BLE001 - memory + book gate
-            pass
+                # Seeded only after the whole fold lands
+                # (battery91): a mid-seed failure retries
+                # on the next call instead of wedging the
+                # restart registry half-seeded forever.
+                self._placements_seeded82 = True
+        except Exception as exc:  # noqa: BLE001 — surfaced:
+            # in-memory registry + fresh-book gate still
+            # judge this send; the seeding failure itself
+            # is named, never silent (except-pass audit).
+            self._swallow_note(
+                "placement_registry_seed",
+                "placement registry journal seeding "
+                "(restart duplicate memory incomplete)",
+                exc)
         return registry
 
     def _journal_placement(self, placement, state, *,
@@ -36760,7 +36781,10 @@ class MT5Runner:
                 is not True:
             try:
                 _snap.is_layer = True
-            except Exception:  # noqa: BLE001 - snapshot is ours
+            except Exception:  # noqa: BLE001 — frozen
+                # snapshot: the local is_layer already rides
+                # the send key, and the placement key is
+                # alert/geometry — no gate reads it back.
                 pass
         _placement = Placement.from_request(
             _snap,
@@ -36858,7 +36882,9 @@ class MT5Runner:
                         "placement stays blocking for "
                         "adoption resolution",
                         OSError("journal append failed"))
-                except Exception:  # noqa: BLE001,S110
+                except Exception:  # noqa: BLE001,S110 —
+                    # failure OF the surfacing itself; the
+                    # placement stays blocking either way.
                     pass
 
         # Risk9b: halt re-judged between filling-mode retries

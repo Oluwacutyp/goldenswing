@@ -48,7 +48,7 @@ def test_format_summary_honest_summary_still_renders():
     s = summarize([GOOD, {"r_net": -1.0, "pnl": None}],
                   period="2026-01", d1_bars=100)
     out = format_summary(s)
-    assert "trades: 2" in out and "win%: 50.0%" in out
+    assert "trades: 2" in out and "win%: 50.00%" in out  # 2dp format
 
 
 def test_write_report_refuses_symlinked_parent_ancestor(tmp_path):

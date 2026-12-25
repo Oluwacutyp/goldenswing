@@ -12,6 +12,7 @@ pool, and flipping properties standing in for stored state.
 The live gate stays honestly blocked; honest controls pass.
 """
 import json
+import math
 from decimal import Decimal
 from fractions import Fraction
 
@@ -120,8 +121,14 @@ def test_array_elements_read_stored_not_claimed():
     assert G._numeric_array(
         [[EvilFloat(1.0, 100.0)]]).tolist() == [[1.0]]
     # Honest dress still reads: Decimal/Fraction/numpy/Series.
+    # Round13 exact-float: Decimal/Fraction read on their
+    # exact side of float64 (9/10 sits a hair under the
+    # float 0.9), one ulp toward the exact value — never
+    # rounded up across a threshold.
     assert G.prob_array(
-        [Decimal("0.9"), Fraction(1, 10)]).tolist() == [0.9, 0.1]
+        [Decimal("0.9"), Fraction(1, 10)]).tolist() == [
+            math.nextafter(0.9, -math.inf),
+            math.nextafter(0.1, -math.inf)]
     assert G.prob_array(pd.Series([0.9, 0.1])).tolist() \
         == [0.9, 0.1]
     assert G.prob_array(np.array([0.9, 0.1])).tolist() \

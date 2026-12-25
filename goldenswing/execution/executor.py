@@ -4076,6 +4076,11 @@ class OrderResult:
         if (self.ok and _neg_msg) or (
                 not self.ok and _pos_msg
                 and self.reason_code not in (
+                    # battery91: our own twin/unreadable
+                    # narration ("outcome unknown") read as
+                    # positive dissent and rewrote the named
+                    # unreadable code to unknown_broker.
+                    "order.result_unreadable",
                     "order.unknown_broker",
                     "order.duplicate_candidate",
                     "order.duplicate_trigger",

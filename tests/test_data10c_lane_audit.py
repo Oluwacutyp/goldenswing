@@ -143,8 +143,13 @@ def test_summary_duplicate_respelled_key_refused():
 
 def test_oversized_report_refused_not_truncated(tmp_path,
                                                 monkeypatch):
-    monkeypatch.setattr(be, "_MAX_REPORT_CHARS", 10000,
-                        raising=False)
+    # jrnl13b canonical snapshot restores rebound globals
+    # mid-export (anti-tamper), so the cap is pinned in the
+    # snapshot too; the shipped cap value itself is pinned.
+    assert be._MAX_REPORT_CHARS == 16_000_000
+    monkeypatch.setattr(be, "_MAX_REPORT_CHARS", 10000)
+    monkeypatch.setitem(
+        be._CANONICAL_GLOBALS, "_MAX_REPORT_CHARS", 10000)
     rows = [_row(note="x" * 9000, playbook=f"p{i}")
             for i in range(4)]
     with pytest.raises(ValueError):

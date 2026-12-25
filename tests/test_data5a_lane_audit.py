@@ -205,8 +205,13 @@ def test_export_fx_manifest_lies_refused(tmp_path):
     gold = {"symbols": {"XAUUSD": {
         "broker_symbol": "XAUUSDm", "point": 0.001, "digits": 3,
         "bars": {"H1": {"count": 2}}}}}
+    # Gold-scale rows (data14a): EURUSD-scale bars in the
+    # XAUUSD member are foreign-scale, refused whole.
+    gold_rows = ("time,open,high,low,close,volume,spread\n"
+                 "2026-01-05T00:00:00Z,2650,2655,2645,2652,1,12\n"
+                 "2026-01-05T01:00:00Z,2652,2657,2647,2654,1,12\n")
     frames, _ = fx.load_export_fx(_export_zip(
-        tmp_path, gold, {"mt5-XAUUSDm-H1-x.csv": _ROWS}))
+        tmp_path, gold, {"mt5-XAUUSDm-H1-x.csv": gold_rows}))
     assert len(frames["XAUUSD"]["H1"]) == 2
     # Another pair's bars keyed as EURUSD.
     bad = _manifest(broker_symbol="GBPUSDm")

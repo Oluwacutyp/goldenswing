@@ -396,17 +396,24 @@ class _AuctionValueBase(Playbook):
         sibling reversion family already imports this read).
         Recorded as evidence, never a gate: no threshold is
         invented here, and the family's shadow book measures
-        it before any gate is set from it."""
+        it before any gate is set from it.
+
+        battery91: the read's direction rides as
+        ``probe_direction``, never ``direction`` — on the
+        rejection fade it is opposite the signal's own
+        direction, and the emission facts-match read the
+        nested ``direction`` as dissent and dropped every
+        rejection signal as junk."""
         if direction not in (1, -1) \
                 or isinstance(direction, bool) \
                 or not isinstance(bar, (int, np.integer)) \
                 or isinstance(bar, bool):
             return {"state": "decaying", "net_atr": None,
-                    "efficiency": None, "direction": 0}
+                    "efficiency": None, "probe_direction": 0}
         if self._formation_frame is None:
             return {"state": "decaying", "net_atr": None,
                     "efficiency": None,
-                    "direction": int(direction)}
+                    "probe_direction": int(direction)}
         if self._trend_prep is None:
             self._trend_prep = _tm.PreparedFrame(
                 self._formation_frame)
@@ -415,7 +422,7 @@ class _AuctionValueBase(Playbook):
         return {"state": mom.get("state", "decaying"),
                 "net_atr": mom.get("net_atr"),
                 "efficiency": mom.get("efficiency"),
-                "direction": int(direction)}
+                "probe_direction": int(direction)}
 
     def _value_anchor(self, state) -> dict | None:
         """The value area band (VAH/VAL) as the setup's
@@ -896,8 +903,14 @@ class AuctionValueAcceptancePlaybook(_AuctionValueBase):
         # all bank the same levels.
         projections = [edge + d * k * height
                        for k in (1.0, 2.0, 3.0)]
+        # battery91: a projection a hair past the entry
+        # (0.07 on a 2003 entry) is degenerate geometry —
+        # the emission band's epsilon floor (entry*5e-5)
+        # dropped the WHOLE signal as junk instead of the
+        # one untradeable rung.  Drop sub-epsilon rungs at
+        # the producer, keep every real level.
         projections = [t for t in projections
-                       if (t - entry) * d > 0]
+                       if (t - entry) * d > entry * 5e-5]
         if zone is not None:
             targets = [zone] + projections
             target_source = "situation_zone"

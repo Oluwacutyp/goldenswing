@@ -208,7 +208,12 @@ def test_backtest_ancestor_swap_mid_write_refused(tmp_path,
     parent.mkdir()
     evil = tmp_path / "evil"
     evil.mkdir()
-    real = BE._one_line
+    # battery91: jrnl13b canonical restore inside summarize
+    # removes a _one_line monkeypatch before it can fire, so
+    # the swap never happened and the write landed honestly.
+    # format_summary is called after summarize, mid-write:
+    # swapping the ancestor there is the same TOCTOU shape.
+    real = BE.format_summary
     fired = []
 
     def swap(value):
@@ -218,7 +223,7 @@ def test_backtest_ancestor_swap_mid_write_refused(tmp_path,
             parent.symlink_to(evil, target_is_directory=True)
         return real(value)
 
-    monkeypatch.setattr(BE, "_one_line", swap)
+    monkeypatch.setattr(BE, "format_summary", swap)
     with pytest.raises(ValueError):
         BE.write_report([_row()], parent / "r.md")
     assert list(evil.iterdir()) == []

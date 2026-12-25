@@ -212,10 +212,10 @@ def simulate_exit(direction: int, entry: float, stop: float,
     if min(entry, stop, invalidation, target) <= 0 \
             or max(entry, stop, invalidation, target) > 10 ** 7 \
             or spread < 0 or spread > 100 \
-            or (target - entry) * direction <= entry * 5e-5 \
+            or (target - entry) * direction <= entry * 1e-5 \
             or (target - entry) * direction > entry \
             or (entry - invalidation) * direction \
-            <= entry * 5e-5 \
+            <= entry * 1e-5 \
             or (entry - invalidation) * direction > entry:
         # An absurd spread overflows cost R to -inf; epsilon /
         # off-scale geometry books R no trade produced.
@@ -234,7 +234,7 @@ def simulate_exit(direction: int, entry: float, stop: float,
             or not _scale_ok(entry, c):
         return None
     risk = (entry - stop) * direction
-    if not np.isfinite(risk) or risk <= entry * 5e-5 \
+    if not np.isfinite(risk) or risk <= entry * 1e-5 \
             or risk > entry \
             or (target - entry) * direction / risk > 50.0 \
             or (entry - invalidation) * direction / risk \

@@ -331,7 +331,22 @@ def test_except_pass_census_is_the_benign_set_only():
     # after a callback; a frozen cell/container refusing
     # drops only that repair, never a judged fact.
     # Reason-carrying, asserted below.
-    assert len(sites) == 70
+    # 75 on battery91 slice D (census red on merged tree):
+    # +5 net since 70, handler-by-handler diff vs order14
+    # (+6/-1 gross): census14c _final_authority_verify14
+    # frozen-write guards x3 (pin holder, object.__setattr__
+    # and dict write-back — the loop re-judges loosened()
+    # and raises named if authority stays loosened, never
+    # arms it), wave82 frozen _snap.is_layer write (the
+    # local is_layer already rides the send key; no gate
+    # reads the snapshot back) and _placement_terminal
+    # surfacing-failure guard (failure OF _swallow_note;
+    # the placement stays blocking either way).  The sixth
+    # new site, wave82 _placement_registry seeding, was a
+    # real swallow — converted this lane to _swallow_note
+    # with seeding retried, so it leaves the pass census.
+    # Every remaining site reason-carrying, asserted below.
+    assert len(sites) == 75
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
