@@ -221,6 +221,28 @@ def _secret_shaped(text: str,
             r"|phpsessid|jsessionid|connect\.sid)\s*[:=])",
             text):
         return True
+    # Order14a fresh bare shapes (Stripe/SendGrid/GitLab/
+    # npm/PyPI/Slack-app/Databricks/HF, Azure keys, webhook
+    # URLs, sshpass, 0x64-hex, SSN, card groups) rode
+    # readable into the comment.
+    if re.search(
+            r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b"
+            r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
+            r"|\bglpat-[A-Za-z0-9_-]{16,}\b"
+            r"|\bnpm_[A-Za-z0-9]{30,}\b"
+            r"|\bpypi-[A-Za-z0-9_-]{16,}\b"
+            r"|\bxapp-[A-Za-z0-9-]{10,}\b"
+            r"|\bdapi[0-9a-fA-F]{32}\b"
+            r"|\bhf_[A-Za-z0-9]{30,}\b"
+            r"|\b0x[0-9a-fA-F]{64}\b"
+            r"|\b\d{3}-\d{2}-\d{4}\b"
+            r"|(?:\d[ -]?){12,18}\d"
+            r"|hooks\.slack\.com/services/"
+            r"|discord(?:app)?\.com/api/webhooks/"
+            r"|(?i:\b(?:accountkey|sharedaccesskey|sshpass)"
+            r"\b)",
+            text):
+        return True
     # Plain-phrase dress (order12a): pin_1234 / seed_<value> /
     # passphrase_<value> / recovery_<value> rode readable in
     # the broker comment; pin_bar and session_* stand (a

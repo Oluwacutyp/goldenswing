@@ -36,6 +36,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from functools import lru_cache
 from urllib.parse import unquote
 
 
@@ -51,14 +52,16 @@ def _exact_int(value) -> int | None:
 
 
 _SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|passcode|pass[-_ ]?phrase|"
-    r"seed[-_ ]?phrase|mnemonic|api[_-]?key|"
-    r"access[_-]?token|auth[_-]?token|bot[_-]?token|"
-    r"private[_-]?key|signing[-_ ]?key|master[-_ ]?key|"
-    r"authorization|credentials?|secret|token|bearer|cookie|"
+    r"(?i)\b(p@ssw[o0]rd|pass[-_ ]?word|password|passwd|"
+    r"passcode|pass[-_ ]?phrase|seed[-_ ]?phrase|mnemonic|"
+    r"api[-_ ]?key|access[-_ ]?key|secret[-_ ]?key|"
+    r"encryption[-_ ]?key|access[_-]?token|auth[_-]?token|"
+    r"bot[_-]?token|private[-_ ]?key|signing[-_ ]?key|"
+    r"master[-_ ]?key|authorization|credentials?|secret|"
+    r"token|t0ken|bearer|b3arer|cookie|"
     r"pin|otp|totp|mfa|jwt|csrf|"
     r"session(?:[_-]?id)?|chat[_-]?id|owner[_-]?id|"
-    r"account[_-]?id)\b\s*(?:[:=]|\s+is\s+|\s+)\s*"
+    r"account[_-]?id)\b(?:\s*[:=]\s*|\s+-\s+|\s+is\s+|\s+)"
     r"(?!(?:<redacted>|\[redacted\]))\S+")
 
 _NUMBER_WORDS = {
@@ -234,38 +237,173 @@ def _plain_number_canon(text: str) -> str:
     return "".join(out)
 
 
-def _encoded_identity(text: str) -> str | None:
-    """Base64/hex identity dress decoded (order13c:
-    "aHMtb25l" / "68732d6f6e65" armed beside "hs-one").
-    Only readings that decode to a plain identity shape
-    count; a hash-shaped id decoding to junk stands."""
+def _identity_shape(decoded) -> bool:
+    return decoded is not None and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded) \
+        and any(c.isalpha() for c in decoded) \
+        and (any(c in decoded for c in "-_ ")
+             or any(c.isdigit() for c in decoded))
+
+
+@lru_cache(maxsize=4096)
+def _encoded_identity(text: str, _depth: int = 0) -> str | None:
+    """Encoded identity dress decoded (order13c base64/hex;
+    order14c base32/base85/ascii85, hex-spaced,
+    quoted-printable and double-encoded spellings armed
+    beside the plain identity).  Only readings that decode
+    to a plain identity shape count; a hash-shaped id
+    decoding to junk stands."""
     token = text.strip()
-    decoded = None
-    if len(token) >= 6 and len(token) % 2 == 0 \
-            and re.fullmatch(r"[0-9a-fA-F]+", token) \
-            and any(c.isdigit() for c in token) \
-            and any(c in "abcdefABCDEF" for c in token):
+    candidates = []
+    squashed = re.sub(r"[ :]", "", token)
+    if len(squashed) >= 6 and len(squashed) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", squashed) \
+            and any(c.isdigit() for c in squashed) \
+            and any(c in "abcdefABCDEF" for c in squashed) \
+            and (squashed == token or re.fullmatch(
+                r"(?:[0-9a-fA-F]{2}[ :])+[0-9a-fA-F]{2}",
+                token)):
         try:
-            decoded = bytes.fromhex(token).decode("ascii")
+            candidates.append(
+                bytes.fromhex(squashed).decode("ascii"))
         except (ValueError, UnicodeDecodeError):
-            decoded = None
-    elif len(token) >= 8 and len(token) % 4 == 0 \
-            and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+            pass
+    if re.search(r"=[0-9a-fA-F]{2}", token):
+        candidates.append(re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), token))
+    if len(token) >= 8 and len(token) % 4 != 1 \
+            and re.fullmatch(r"[A-Za-z0-9+/\-_]+={0,2}", token):
         try:
-            raw = base64.b64decode(token, validate=True)
-            decoded = raw.decode("ascii")
-            if base64.b64encode(raw).decode("ascii") \
-                    .rstrip("=") != token.rstrip("="):
-                decoded = None
+            raw = base64.b64decode(
+                token + "=" * (-len(token) % 4),
+                altchars=b"-_", validate=False)
+            if base64.b64encode(raw).decode("ascii").rstrip("=") \
+                    == token.rstrip("=") or base64.urlsafe_b64encode(
+                        raw).decode("ascii").rstrip("=") \
+                    == token.rstrip("="):
+                candidates.append(raw.decode("ascii"))
         except (ValueError, UnicodeDecodeError):
-            decoded = None
-    if decoded is None or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded) \
-            or not any(c.isalpha() for c in decoded) \
-            or not (any(c in decoded for c in "-_ ")
-                    or any(c.isdigit() for c in decoded)):
-        return None
-    return decoded.casefold()
+            pass
+    core32 = token.rstrip("=")
+    if len(core32) >= 8 and re.fullmatch(r"[A-Z2-7]+", core32) \
+            and len(core32) % 8 != 1:
+        try:
+            raw = base64.b32decode(
+                core32 + "=" * (-len(core32) % 8))
+            if base64.b32encode(raw).decode("ascii").rstrip("=") \
+                    == core32:
+                candidates.append(raw.decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if len(token) >= 5:
+        for decode, encode in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decode(token)
+                if encode(raw).decode("ascii") == token:
+                    candidates.append(raw.decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+    for decoded in candidates:
+        if not _identity_shape(decoded):
+            continue
+        if _depth < 2:
+            nested = _encoded_identity(decoded, _depth + 1)
+            if nested is not None:
+                return nested
+        return decoded.casefold()
+    return None
+
+
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "nopqrstuvwxyzabcdefghijklm")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+
+
+def _number_word_fold(text: str) -> str:
+    """Number words folded to digits, digit dress kept
+    verbatim ("hs-one" -> "hs1", "hs-100" -> "hs100"):
+    zero-stripping here would collapse hs-10 into hs-1
+    through the reversal twin (order14c)."""
+    chunks = re.findall(r"[a-z0-9]+", text)
+    tokens: list[str] = []
+    for chunk in chunks:
+        if chunk.isdigit() or chunk.isalpha():
+            tokens.append(chunk)
+            continue
+        leet = chunk.translate(_LEET_WORD)
+        if leet.isalpha() and (leet in _NUMBER_WORDS
+                               or leet in _ORDINAL_WORDS):
+            tokens.append(leet)
+        else:
+            tokens.extend(re.findall(r"[a-z]+|[0-9]+", chunk))
+    out, i = [], 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token.isdigit():
+            out.append(token)
+            i += 1
+            continue
+        parsed = _number_at(tokens, i)
+        if parsed is not None:
+            out.append(str(parsed[0]))
+            i += parsed[1]
+            continue
+        # Glued number word ("fillone" is "fill-one"
+        # reversed-then-folded): fold the suffix/prefix.
+        glued = None
+        for word in _NUMBER_VOCAB:
+            if len(word) >= 3 and token.endswith(word) \
+                    and len(token) - len(word) >= 3:
+                glued = token[:-len(word)] + str(
+                    _number_at([word], 0)[0])
+                break
+            if len(word) >= 3 and token.startswith(word) \
+                    and len(token) - len(word) >= 3:
+                glued = str(_number_at([word], 0)[0]) \
+                    + token[len(word):]
+                break
+        if glued is not None:
+            out.append(glued)
+            i += 1
+            continue
+        if len(token) > 2:
+            token = token.replace("rn", "m") \
+                .replace("vv", "w").replace("cl", "d")
+        out.append(token)
+        i += 1
+    return "".join(out)
+
+
+@lru_cache(maxsize=4096)
+def _identity_variants(folded: str) -> frozenset:
+    """Involution-dress readings of one identity (order14c:
+    rot13/reversed/atbash twins — the order13c named
+    residual — armed/adopted twice).  Pairwise set
+    intersection, never a single canon: reversal plus
+    zero-stripping as one canon collapses hs-10 into
+    hs-1.  Purely numeric identities have no variants (a
+    reversed broker number is a different fill)."""
+    if not any(c.isalpha() for c in folded):
+        return frozenset()
+    seen = {folded}
+    frontier = [folded]
+    while frontier and len(seen) < 64:
+        current = frontier.pop()
+        for variant in (current.translate(_ROT13),
+                        current[::-1],
+                        current.translate(_ATBASH),
+                        _number_word_fold(current)):
+            if variant and variant not in seen:
+                seen.add(variant)
+                frontier.append(variant)
+    return frozenset(_number_word_fold(v) for v in seen)
+
 
 
 _CONFUSABLES = str.maketrans({
@@ -349,9 +487,11 @@ def _is_secret_key(key: str) -> bool:
     homoglyph/fullwidth/leet key spellings persisted
     verbatim while token_count/fencing_token/session_*/
     pin_bar must survive)."""
-    folded = _fold_text(key)
+    folded = _fold_text(key).translate(
+        str.maketrans({"@": "a", "$": "s"}))
     canon = re.sub(r"[^a-z0-9]", "", folded)
-    if canon in _HONEST_KEYS:
+    if canon in _HONEST_KEYS or canon.translate(
+            _LEET_WORD) in _HONEST_KEYS:
         return False
     if canon in ("key", "seed"):
         return True
@@ -366,12 +506,19 @@ def _is_secret_key(key: str) -> bool:
     if any(part in canon or part in leet_canon
            for part in _STRONG_SECRET_PARTS):
         return True
-    if canon in _WEAK_SECRET_SEGMENTS:
+    if canon in _WEAK_SECRET_SEGMENTS \
+            or leet_canon in _WEAK_SECRET_SEGMENTS:
         return True
-    if set(segments) & _WEAK_SECRET_SEGMENTS:
+    if set(segments) & _WEAK_SECRET_SEGMENTS or {
+            s.translate(_LEET_WORD) for s in segments} \
+            & _WEAK_SECRET_SEGMENTS:
         return True
-    return canon.startswith(("pwd", "bearer")) or canon.endswith(
-        ("token", "secret", "password", "passwd", "cookie"))
+    return canon.startswith(("pwd", "bearer")) \
+        or leet_canon.startswith(("pwd", "bearer")) \
+        or canon.endswith(
+            ("token", "secret", "password", "passwd", "cookie")) \
+        or leet_canon.endswith(
+            ("token", "secret", "password", "passwd", "cookie"))
 
 
 _HONEST_PHRASES = re.compile(
@@ -383,7 +530,10 @@ _SECRET_SHAPE_RE = re.compile(
     r"|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{16}"
     r"|xox[baprs]-[A-Za-z0-9-]{8,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
-    r"\.[A-Za-z0-9_-]{8,})")
+    r"\.[A-Za-z0-9_-]{8,}"
+    r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{8,}"
+    r"|AIza[A-Za-z0-9_-]{8,}"
+    r"|-----BEGIN[^-]*PRIVATE KEY-----\s*\S+)")
 _BEARER_GLUED_RE = re.compile(
     r"(?i)\bBearer(?=[A-Za-z0-9_-]{8,}(?:\s|$|[^A-Za-z0-9_-]))"
     r"[A-Za-z0-9_-]+")
@@ -488,6 +638,19 @@ def _id_canon(value) -> str | None:
     return canon or None
 
 
+def _identity_twin(a, b) -> bool:
+    if type(a) is not str or type(b) is not str:
+        return False
+    canon_a, canon_b = _id_canon(a), _id_canon(b)
+    if canon_a is not None and canon_a == canon_b:
+        return True
+    def variants(value):
+        encoded = _encoded_identity(value)
+        return _identity_variants(_fold_text(
+            encoded if encoded is not None else value))
+    return bool(variants(a) & variants(b))
+
+
 def _clean_id(value) -> str | None:
     """A broker/command identity or None: empty and junk ids
     must never alias a real fill/order.  Returns the canonical
@@ -552,11 +715,10 @@ class Reconciler:
         entry = self.outbox.get(key)
         if entry is not None:
             return entry
-        canon = _id_canon(key)
-        if canon is None:
+        if _id_canon(key) is None:
             return None
         matches = [e for k, e in self.outbox.items()
-                   if _id_canon(k) == canon]
+                   if _identity_twin(k, key)]
         return matches[0] if len(matches) == 1 else None
 
     # ---------------------------------------------------------- outbox
@@ -638,12 +800,18 @@ class Reconciler:
             entry.broker_order_id = order_id
             self._generation += 1
             return {"action": "adopt_working", "key": key}
-        if broker_result == "filled":
+        if broker_result in ("filled", "partially_filled",
+                             "partial_fill"):
+            # Order14c: a partial fill held UNKNOWN forever
+            # (fence blocked, fill never adopted); it adopts
+            # exactly once under its fill identity, and a
+            # second verdict on the same fill is the
+            # duplicate, never a second adoption.
             fill_id = _clean_id(detail.get("broker_fill_id"))
             if fill_id is None:
                 return self._hold(entry, key,
                                   "filled without fill id")
-            if any(_id_canon(seen) == fill_id
+            if any(_identity_twin(seen, fill_id)
                    for seen in self.seen_fill_ids):
                 entry.status = "RESOLVED"
                 self._generation += 1
@@ -692,7 +860,20 @@ class Reconciler:
                 tuple((id(e), e.idempotency_key, e.priority,
                        copy.deepcopy(e.data), e.enqueued_at)
                       for e in self.holding),
-                tuple(sorted(self.processed_override_ids)))
+                tuple(sorted(self.processed_override_ids)),
+            # Order14c: a callback monkeypatching a method
+            # onto the instance (or mutating class caps)
+            # adopted on the forged verdict — instance
+            # extras and class caps are book state too.
+            tuple(sorted(
+                (k, id(v)) for k, v in self.__dict__.items()
+                if k not in ("outbox", "seen_fill_ids",
+                             "holding", "holding_capacity",
+                             "processed_override_ids", "phase",
+                             "reconciliation_complete",
+                             "started_at", "_generation"))),
+            type(self).MAX_RETRIES,
+            type(self).RECONCILE_DEADLINE_S)
         except Exception:  # noqa: BLE001 — unjudgeable book
             return None
 
@@ -771,7 +952,7 @@ class Reconciler:
             return {"action": "rejected",
                     "reason": "command_id is not an identity",
                     "key": key}
-        if any(_id_canon(done) == _clean_id(command_id)
+        if any(_identity_twin(done, command_id)
                for done in self.processed_override_ids):
             return {"action": "duplicate_override",
                     "command_id": command_id}
@@ -797,7 +978,7 @@ class Reconciler:
                         "reason": "adopt requires full broker "
                                   "details",
                         "key": key}
-            if any(_id_canon(seen) == fill_id
+            if any(_identity_twin(seen, fill_id)
                    for seen in self.seen_fill_ids):
                 return {"action": "rejected",
                         "reason": "fill already adopted",
@@ -855,7 +1036,7 @@ class Reconciler:
         except ValueError:
             return {"action": "shed", "key": key,
                     "reason": "holding entry is corrupt"}
-        if any(_id_canon(e.idempotency_key) == _clean_id(key)
+        if any(_identity_twin(e.idempotency_key, key)
                for e in self.holding):
             return {"action": "held", "key": key,
                     "reason": "already_held"}
@@ -923,9 +1104,8 @@ class Reconciler:
                     # book — the next drain drained it twice.
                     extras = [e for e in self.holding
                               if all(e is not o
-                                     and _id_canon(
-                                         e.idempotency_key)
-                                     != _id_canon(
+                                     and not _identity_twin(
+                                         e.idempotency_key,
                                          o.idempotency_key)
                                      for o in ordered)]
                     self.holding = (kept + batch[index:] + rest

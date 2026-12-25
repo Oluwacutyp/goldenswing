@@ -706,6 +706,7 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
     # (between words).
     import html as _html
     from urllib.parse import unquote as _unquote
+    _pre_decode = msg
     for _ in range(3):
         _decoded = _unquote(_html.unescape(msg))
         _decoded = _re.sub(
@@ -714,6 +715,25 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
         _decoded = _re.sub(
             r"\\x([0-9a-fA-F]{2})",
             lambda m: chr(int(m.group(1), 16)), _decoded)
+        # Order14a: \u{72} / \N{...} / octal-escape dress
+        # (\\162\\145...) booked clean the same way.
+        _decoded = _re.sub(
+            r"\\u\{([0-9a-fA-F]{1,6})\}",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) < 0x110000 else m.group(0),
+            _decoded)
+        _decoded = _re.sub(
+            r"\\N\{([^}]{1,64})\}",
+            lambda m: __import__("unicodedata").lookup(
+                m.group(1))
+            if m.group(1).replace(" ", "").isalpha()
+            else m.group(0), _decoded)
+        _decoded = _re.sub(
+            r"(?:\\[0-7]{3}){3,}",
+            lambda m: "".join(
+                chr(int(_o, 8)) for _o in _re.findall(
+                    r"\\([0-7]{3})", m.group(0))),
+            _decoded)
         _decoded = _re.sub(r"=\r?\n", "", _decoded)
         _decoded = _re.sub(
             r"=([0-9a-fA-F]{2})(?=[A-Za-z=]|$)",
@@ -757,7 +777,13 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                     for c in m.group(0))
             else m.group(0), text)
         text = _re.sub(r"[_/\\-]+", " ", text)
-        return _re.sub(r"\s+", " ", text)
+        text = _re.sub(r"\s+", " ", text)
+        # Order14a: single-letter dress (r e j e c t e d /
+        # r.e.j.e.c.t.e.d) split the dissent word past every
+        # phrase leg in a result message.
+        return _re.sub(
+            r"\b(?:[a-z][ .]){3,}[a-z]\b",
+            lambda m: _re.sub(r"[ .]", "", m.group(0)), text)
 
     _variants = {_pipeline(_orig), _pipeline(_spaced)}
     msg = _pipeline(_orig)
@@ -825,6 +851,27 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
         r"order (?:submitted|queued)|now (?:resting|working)|"
         r"position live)\b",
         _variant) is not None for _variant in _variants)
+    # Order14a partial/unknown-state dress: "partially
+    # filled" beside a full DONE (and beside a clean refusal)
+    # booked clean either way — a partial or unknown outcome
+    # is ambiguous evidence against BOTH claims, so it
+    # carries both.  Ordinary wording ("partial close",
+    # "unknown symbol") makes no fill claim and abstains.
+    if any(_re.search(
+            r"\b(?:partial(?:ly)? (?:fill(?:ed)?|execut\w*|"
+            r"done|execution)|part filled|fill partial|"
+            r"done partial|"
+            r"(?:state|status|outcome|execution|result|fill) "
+            r"(?:is )?unknown|unknown (?:state|status|"
+            r"outcome|execution|result)|ambiguous|"
+            r"indeterminate|pending confirmation|"
+            r"awaiting confirmation|confirmation pending|"
+            r"in progress|no response|"
+            r"(?:maybe|possibly|might have|may have|"
+            r"could have) (?:filled|executed|placed|opened))\b",
+            _variant) is not None for _variant in _variants):
+        negative = True
+        positive = True
     # Exec13a duplicate-key JSON dress: {"retcode":10006,
     # "retcode":10009} / {"ok":false,"ok":true} booked clean —
     # a JSON reader keeps the last key, the dissent key is
@@ -936,6 +983,115 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                 ).decode("utf-8"))
             except Exception:  # noqa: BLE001,S110 - not hex
                 pass
+        # Order14a encoded dress beyond rot13/atbash/b85:
+        # Morse, uuencode, ROT47, Caesar (non-13 shifts),
+        # NATO-phonetic, binary/decimal-code, Braille, Bacon
+        # and base58 dissent booked clean beside DONE.
+        def _rot47(_text):
+            return "".join(
+                chr(33 + ((ord(c) - 33 + 47) % 94))
+                if 33 <= ord(c) <= 126 else c for c in _text)
+
+        # Judge the pre-decode text too: the quoted-
+        # printable leg mangles ROT47 dress ("7:==65").
+        for _src in {_orig, _dress_normalize(_pre_decode)}:
+            _whole.append(_rot47(_src))
+            for _shift in range(1, 26):
+                if _shift == 13:
+                    continue
+                _whole.append("".join(
+                    chr((ord(c) - 97 + _shift) % 26 + 97)
+                    if "a" <= c <= "z"
+                    else chr((ord(c) - 65 + _shift) % 26 + 65)
+                    if "A" <= c <= "Z" else c for c in _src))
+        _morse_map = {
+            ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+            ".": "e", "..-.": "f", "--.": "g", "....": "h",
+            "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+            "--": "m", "-.": "n", "---": "o", ".--.": "p",
+            "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+            "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+            "-.--": "y", "--..": "z", "-----": "0",
+            ".----": "1", "..---": "2", "...--": "3",
+            "....-": "4", ".....": "5", "-....": "6",
+            "--...": "7", "---..": "8", "----.": "9"}
+        for _run in _re.findall(
+                r"(?:[.-]{1,5}(?:\s+|$)){3,}", _orig):
+            _toks = _run.split()
+            if all(_tok in _morse_map for _tok in _toks):
+                _whole.append("".join(
+                    _morse_map[_tok] for _tok in _toks))
+        _nato_map = {
+            "alfa": "a", "alpha": "a", "bravo": "b",
+            "charlie": "c", "delta": "d", "echo": "e",
+            "foxtrot": "f", "golf": "g", "hotel": "h",
+            "india": "i", "juliett": "j", "juliet": "j",
+            "kilo": "k", "lima": "l", "mike": "m",
+            "november": "n", "oscar": "o", "papa": "p",
+            "quebec": "q", "romeo": "r", "sierra": "s",
+            "tango": "t", "uniform": "u", "victor": "v",
+            "whiskey": "w", "xray": "x", "yankee": "y",
+            "zulu": "z"}
+        _words = _re.findall(r"[a-z]+", _orig.lower())
+        _run = []
+        for _w in _words + [""]:
+            if _w in _nato_map:
+                _run.append(_nato_map[_w])
+            else:
+                if len(_run) >= 3:
+                    _whole.append("".join(_run))
+                _run = []
+        if any("\u2800" <= c <= "\u28ff" for c in _orig):
+            _braille_map = {
+                "\u2801": "a", "\u2803": "b", "\u2809": "c",
+                "\u2819": "d", "\u2811": "e", "\u280b": "f",
+                "\u281b": "g", "\u2813": "h", "\u280a": "i",
+                "\u281a": "j", "\u2805": "k", "\u2807": "l",
+                "\u280d": "m", "\u281d": "n", "\u2815": "o",
+                "\u280f": "p", "\u281f": "q", "\u2817": "r",
+                "\u280e": "s", "\u281e": "t", "\u2825": "u",
+                "\u2827": "v", "\u283a": "w", "\u282d": "x",
+                "\u283d": "y", "\u2835": "z"}
+            _whole.append("".join(
+                _braille_map.get(c, " ") for c in _orig))
+        for _run in _re.findall(r"(?:[AB]{5}\s+){2,}[AB]{5}",
+                                _orig):
+            _whole.append("".join(
+                chr(97 + int(
+                    _tok.replace("A", "0").replace("B", "1"), 2))
+                for _tok in _run.split()))
+        for _run in _re.findall(
+                r"(?:[01]{8}\s+){2,}[01]{8}", _orig):
+            _whole.append("".join(
+                chr(int(_tok, 2)) for _tok in _run.split()))
+        for _run in _re.findall(
+                r"(?:\d{2,3}\s+){3,}\d{2,3}", _orig):
+            _codes = [int(_tok) for _tok in _run.split()]
+            if all(32 <= _c < 127 for _c in _codes):
+                _whole.append("".join(chr(_c) for _c in _codes))
+        if "begin " in _orig:
+            _uu_toks = _orig.split()
+            _uu_out = bytearray()
+            for _line in _uu_toks[3:]:
+                if not _line or _line == "end":
+                    continue
+                _count = (ord(_line[0]) - 32) & 63
+                _body = _line[1:]
+                _body = _body.ljust(
+                    ((len(_body) + 3) // 4) * 4, " ")
+                _line_out = bytearray()
+                for _i in range(0, len(_body), 4):
+                    _vals = [(ord(c) - 32) & 63
+                             for c in _body[_i:_i + 4]]
+                    _line_out.extend((
+                        (_vals[0] << 2) | (_vals[1] >> 4),
+                        ((_vals[1] & 15) << 4) | (_vals[2] >> 2),
+                        ((_vals[2] & 3) << 6) | _vals[3]))
+                _uu_out.extend(_line_out[:_count])
+            try:
+                _whole.append(bytes(_uu_out).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110 - not uu
+                pass
         _stems = ("reject", "cancel", "fail", "expir", "deni",
                   "refus", "unfill", "void", "requote",
                   "filled", "execut", "done", "placed",
@@ -971,6 +1127,21 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                 try:
                     _decoded.append(
                         _tok.encode("ascii").decode("utf-7"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if len(_tok) >= 6 and _re.fullmatch(
+                    r"[1-9A-HJ-NP-Za-km-z]+", _tok):
+                try:
+                    _b58_alpha = (
+                        "123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+                        "abcdefghijkmnopqrstuvwxyz")
+                    _b58_num = 0
+                    for _ch in _tok:
+                        _b58_num = _b58_num * 58 \
+                            + _b58_alpha.index(_ch)
+                    _decoded.append(_b58_num.to_bytes(
+                        (_b58_num.bit_length() + 7) // 8,
+                        "big").decode("utf-8"))
                 except Exception:  # noqa: BLE001,S110
                     pass
             if _tok.lower().startswith("xn--"):
@@ -1028,6 +1199,15 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0):
                     negative = negative or _n2
                     positive = positive or _p2
         for _text in _whole:
+            _bare = _re.sub(r"[^a-z]", "", _text.lower()) \
+                if _text else ""
+            if _bare in ("rejected", "cancelled", "canceled",
+                         "failed", "expired", "denied",
+                         "refused", "unfilled"):
+                negative = True
+            elif _bare in ("filled", "executed", "done",
+                           "placed", "success", "opened"):
+                positive = True
             if _text and all(c.isprintable() for c in _text) \
                     and any(_stem in _text.lower()
                             for _stem in _stems):
@@ -1077,7 +1257,22 @@ _CODE_FIELDS = {
 _FILLED_FACT_FIELDS = {
     "filledvolume", "executedvolume", "filledqty",
     "filledquantity", "executedqty", "executedquantity",
-    "fillvolume", "positionticket", "orderid", "ticketid"}
+    "fillvolume", "dealvolume", "positionticket", "orderid",
+    "ticketid"}
+# Order14a partial-fill dress: partial/is_partial=True,
+# complete=False, a remaining/unfilled volume, or a filled
+# volume that is zero / mismatched beside the canonical
+# volume booked a clean full DONE.
+_PARTIAL_BOOL_FIELDS = {
+    "partial", "ispartial", "partialfill", "partialfilled",
+    "partiallyfilled", "ispartiallyfilled"}
+_COMPLETE_BOOL_FIELDS = {
+    "complete", "iscomplete", "fullyfilled", "fullfill",
+    "isfullfilled"}
+_REMAINING_FIELDS = {
+    "remainingvolume", "volumeremaining", "unfilledvolume",
+    "volumeunfilled", "remainingqty", "unfilledqty",
+    "remainingquantity", "unfilledquantity"}
 _ENV_FIELDS = {"environment", "env", "accountenv",
                "brokerenv"}
 _CANONICAL_SKIP = {
@@ -1336,14 +1531,59 @@ def _synonym_claims(obj, context="result",
                 negative = True
             elif value is not False:
                 junk = True
-        elif name in _FILLED_FACT_FIELDS:
-            # A filled-volume / identity fact beside a
-            # refusal is a possible live fill; zero abstains
-            # (a resting pending honestly fills nothing yet).
+        elif name in _PARTIAL_BOOL_FIELDS:
+            if value is True:
+                negative = True
+                positive = True
+            elif value is not False:
+                junk = True
+        elif name in _COMPLETE_BOOL_FIELDS:
+            if value is False:
+                negative = True
+                positive = True
+            elif value is True:
+                positive = True
+            else:
+                junk = True
+        elif name in _REMAINING_FIELDS:
             _fact = _num(value)
             if value is None or _fact == 0:
                 return
             if _fact is not None and _fact > 0:
+                negative = True
+                positive = True
+            else:
+                junk = True
+        elif name in _FILLED_FACT_FIELDS:
+            # A filled-volume / identity fact beside a
+            # refusal is a possible live fill; zero abstains
+            # (a resting pending honestly fills nothing yet).
+            # Order14a: in result context a zero filled
+            # volume, or one mismatching the canonical
+            # volume, is a partial/no fill beside DONE.
+            _fact = _num(value)
+            if value is None:
+                return
+            if _fact == 0:
+                if context == "result" and name in (
+                        "filledvolume", "executedvolume",
+                        "fillvolume", "dealvolume",
+                        "filledqty", "filledquantity",
+                        "executedqty", "executedquantity"):
+                    negative = True
+                return
+            if _fact is not None and _fact > 0:
+                if name in ("filledvolume", "executedvolume",
+                            "fillvolume", "dealvolume"):
+                    _canon_vol = None
+                    for _k, _v in items:
+                        if isinstance(_k, (str, bytes)) and \
+                                _fold_field_name(_k) == "volume":
+                            _canon_vol = _num(_v)
+                    if _canon_vol and _fact != _canon_vol:
+                        negative = True
+                        positive = True
+                        return
                 # An identity fact naming a different
                 # ticket than the judged one is ambiguous
                 # evidence, never a clean take.
@@ -1462,6 +1702,9 @@ def _synonym_claims(obj, context="result",
             word = fold_fn(value)
             if word in neg_words:
                 negative = True
+            elif word in ("partial", "partiallyfilled"):
+                negative = True
+                positive = True
             elif word in pos_words:
                 # A filled/executed claim on a RESTING row
                 # is dissent, not a positive (exec12a).
@@ -1549,6 +1792,8 @@ def _synonym_claims(obj, context="result",
         | flag_fields | _ELIG_FALSE_FIELDS \
         | _ELIG_TRUE_NEG_FIELDS | _ERROR_TEXT_FIELDS \
         | _CODE_FIELDS | _FILLED_FACT_FIELDS \
+        | _PARTIAL_BOOL_FIELDS | _COMPLETE_BOOL_FIELDS \
+        | _REMAINING_FIELDS \
         | _ENV_FIELDS | {"stale", "reason", "tradestatus",
                           "symbolstatus", "marketstatus",
                           "feedstatus", "connectionstatus",
@@ -1627,6 +1872,10 @@ def _synonym_claims(obj, context="result",
                         _word = fold_fn(v)
                         if _word in neg_words:
                             negative = True
+                        elif _word in ("partial",
+                                       "partiallyfilled"):
+                            negative = True
+                            positive = True
                         elif _word in pos_words:
                             positive = True
                         else:
@@ -1650,6 +1899,10 @@ def _synonym_claims(obj, context="result",
                     word = fold_fn(v)
                     if word in neg_words:
                         negative = True
+                    elif word in ("partial",
+                                  "partiallyfilled"):
+                        negative = True
+                        positive = True
                     elif word in pos_words:
                         positive = True
                     else:
@@ -1672,6 +1925,10 @@ def _synonym_claims(obj, context="result",
                     word = fold_fn(v)
                     if word in neg_words:
                         negative = True
+                    elif word in ("partial",
+                                  "partiallyfilled"):
+                        negative = True
+                        positive = True
                     elif word in pos_words:
                         positive = True
                     else:
@@ -1825,6 +2082,9 @@ def _synonym_claims(obj, context="result",
                 _word = fold_fn(value)
                 if _word in neg_words:
                     negative = True
+                elif _word in ("partial", "partiallyfilled"):
+                    negative = True
+                    positive = True
                 elif _word in pos_words:
                     positive = True
                 else:
@@ -1933,6 +2193,24 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
                     # 20-char run — the fast path returned
                     # them verbatim.
                     r"|[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){2,}"
+                    # Order14a: Luhn card / SSN / Morse /
+                    # NATO / Braille / binary secret dress
+                    # carries no trigger keyword either.
+                    r"|(?:\d[ -]?){12,18}\d"
+                    r"|\d{3}-\d{2}-\d{4}"
+                    r"|(?:[.-]{1,5}\s+){3,}[.-]{1,5}"
+                    r"|(?:[01]{8}\s+){2,}[01]{8}"
+                    r"|[\u2800-\u28ff]"
+                    r"|(?i:\b(?:alfa|bravo|charlie|delta|"
+                    r"echo|foxtrot|golf|hotel|india|juliett|"
+                    r"kilo|lima|mike|november|oscar|papa|"
+                    r"quebec|romeo|sierra|tango|uniform|"
+                    r"victor|whiskey|xray|yankee|zulu)\b"
+                    r"(?:\s+\b(?:alfa|bravo|charlie|delta|"
+                    r"echo|foxtrot|golf|hotel|india|juliett|"
+                    r"kilo|lima|mike|november|oscar|papa|"
+                    r"quebec|romeo|sierra|tango|uniform|"
+                    r"victor|whiskey|xray|yankee|zulu)\b){2,})"
                     r"|\S*[!#$*;<=>?@^`{|}~]\S*"
                     r"[!#$*;<=>?@^`{|}~]\S*", text):
             return text
@@ -2068,7 +2346,7 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
             r"|(?P<jwt>\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
             r"\.[A-Za-z0-9_-]+\b)"
             r"|(?P<url>(?:[a-z][a-z0-9+.-]*://)"
-            r"[^/\s:@]+:)(?P<urlvalue>[^/\s@]+)(?P<urlat>@)"
+            r"[^/\s:@]*:)(?P<urlvalue>[^/\s@]+)(?P<urlat>@)"
             r"|(?P<login>\b(?:login|account))(?P<loginnum>"
             r"\d{6,})\b")
 
@@ -2172,6 +2450,56 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
     # boundary legs missed: aws_secret_access_key (the
     # underscores kill \bsecret\b), PHPSESSID / JSESSIONID /
     # connect.sid session cookies.
+    # Order14a fresh bare credential shapes: Stripe/SendGrid/
+    # GitLab/npm/PyPI/Slack-app/Databricks/HF tokens, Azure
+    # AccountKey/SharedAccessKey, webhook URLs, sshpass,
+    # 0x64-hex keys, SSN shape and Luhn-valid cards (a
+    # non-Luhn digit label stands) rode verbatim.
+    text = _re.sub(
+        r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b"
+        r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
+        r"|\bglpat-[A-Za-z0-9_-]{16,}\b"
+        r"|\bnpm_[A-Za-z0-9]{30,}\b"
+        r"|\bpypi-[A-Za-z0-9_-]{16,}\b"
+        r"|\bxapp-[A-Za-z0-9-]{10,}\b"
+        r"|\bdapi[0-9a-fA-F]{32}\b"
+        r"|\bhf_[A-Za-z0-9]{30,}\b"
+        r"|\b0x[0-9a-fA-F]{64}\b"
+        r"|\b\d{3}-\d{2}-\d{4}\b"
+        r"|https://hooks\.slack\.com/services/\S+"
+        r"|https://discord(?:app)?\.com/api/webhooks/\S+",
+        "<redacted>", text)
+    text = _re.sub(
+        r"(?i)(?P<prefix>\b(?:accountkey|sharedaccesskey|"
+        r"sharedaccesssignature)\s*[:=]\s*)"
+        r"(?P<value>[^\s,;]+)",
+        lambda m: m.group("prefix") + "<redacted>", text)
+    text = _re.sub(
+        r"(?i)(?P<prefix>\bsshpass\s+-p\s*)"
+        r"(?P<value>[^\s,;]+)",
+        lambda m: m.group("prefix") + "<redacted>", text)
+
+    def _card_sub(m):
+        _digits = _re.sub(r"[ -]", "", m.group(0))
+        if not 13 <= len(_digits) <= 19:
+            return m.group(0)
+        _total = 0
+        for _i, _ch in enumerate(reversed(_digits)):
+            _d = int(_ch)
+            if _i % 2:
+                _d = _d * 2 - 9 if _d * 2 > 9 else _d * 2
+            _total += _d
+        return "<redacted>" if _total % 10 == 0 else m.group(0)
+
+    text = _re.sub(r"\b(?:\d[ -]?){12,18}\d\b",
+                   _card_sub, text)
+    # Seed/mnemonic phrase tail: the assignment leg ate the
+    # first word and left the rest of the phrase standing.
+    text = _re.sub(
+        r"(?i)(?P<prefix>\b(?:seed phrase|recovery phrase|"
+        r"mnemonic(?: words)?)\b\s*(?:is|:|=)?\s*)"
+        r"(?:[a-z]{3,}\s+){5,}[a-z]{3,}",
+        lambda m: m.group("prefix") + "<redacted>", text)
     text = _re.sub(
         r"(?i)(?P<prefix>\b(?:aws[_-]?secret[_-]?access[_-]?key"
         r"|secret[_-]?access[_-]?key|phpsessid|jsessionid"
@@ -2349,6 +2677,16 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
                     token.encode("ascii").decode("utf-7"))
             except Exception:  # noqa: BLE001,S110
                 pass
+        # Order14a ROT47 / Caesar secret dress.
+        _candidates.append("".join(
+            chr(33 + ((ord(c) - 33 + 47) % 94))
+            if 33 <= ord(c) <= 126 else c for c in token))
+        for _shift in range(1, 26):
+            _candidates.append("".join(
+                chr((ord(c) - 97 + _shift) % 26 + 97)
+                if "a" <= c <= "z"
+                else chr((ord(c) - 65 + _shift) % 26 + 65)
+                if "A" <= c <= "Z" else c for c in token))
         return any(
             _cand and _cand != token
             and all(c.isprintable() for c in _cand)
@@ -2369,6 +2707,78 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
     text = _re.sub(
         r"(?:[0-9a-fA-F]{2}[\s:\-]){7,}[0-9a-fA-F]{2}",
         _spaced_hex_secret, text)
+    # Order14a whole-text encoded secret dress: a Morse /
+    # NATO / Braille / binary password assignment is one
+    # multi-token claim no token leg can see.
+    _whole_decoded = []
+    _morse_map = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z", "-----": "0", ".----": "1",
+        "..---": "2", "...--": "3", "....-": "4",
+        ".....": "5", "-....": "6", "--...": "7",
+        "---..": "8", "----.": "9"}
+    _mtoks = [tok for tok in text.split() if tok != "/"]
+    if len(_mtoks) >= 3 and all(
+            tok in _morse_map for tok in _mtoks):
+        _whole_decoded.append("".join(
+            _morse_map[tok] for tok in _mtoks))
+    _nato_map = {
+        "alfa": "a", "alpha": "a", "bravo": "b",
+        "charlie": "c", "delta": "d", "echo": "e",
+        "foxtrot": "f", "golf": "g", "hotel": "h",
+        "india": "i", "juliett": "j", "juliet": "j",
+        "kilo": "k", "lima": "l", "mike": "m",
+        "november": "n", "oscar": "o", "papa": "p",
+        "quebec": "q", "romeo": "r", "sierra": "s",
+        "tango": "t", "uniform": "u", "victor": "v",
+        "whiskey": "w", "xray": "x", "yankee": "y",
+        "zulu": "z"}
+    _nwords = _re.findall(r"[a-z]+", text.lower())
+    _nrun = []
+    for _w in _nwords + [""]:
+        if _w in _nato_map:
+            _nrun.append(_nato_map[_w])
+        else:
+            if len(_nrun) >= 3:
+                _whole_decoded.append("".join(_nrun))
+            _nrun = []
+    if any("\u2800" <= c <= "\u28ff" for c in text):
+        _braille_map = {
+            "\u2801": "a", "\u2803": "b", "\u2809": "c",
+            "\u2819": "d", "\u2811": "e", "\u280b": "f",
+            "\u281b": "g", "\u2813": "h", "\u280a": "i",
+            "\u281a": "j", "\u2805": "k", "\u2807": "l",
+            "\u280d": "m", "\u281d": "n", "\u2815": "o",
+            "\u280f": "p", "\u281f": "q", "\u2817": "r",
+            "\u280e": "s", "\u281e": "t", "\u2825": "u",
+            "\u2827": "v", "\u283a": "w", "\u282d": "x",
+            "\u283d": "y", "\u2835": "z"}
+        _whole_decoded.append("".join(
+            _braille_map.get(c, c) for c in text))
+    for _run in _re.findall(r"(?:[01]{8}\s+){2,}[01]{8}",
+                            text):
+        _whole_decoded.append("".join(
+            chr(int(_tok, 2)) for _tok in _run.split()))
+    if any(_secret_assign.search(_cand)
+           or _re.search(
+               r"(?i)(password|passwd|pwd|token|secret|"
+               r"api[_-]?key|auth|credential)", _cand)
+           and _re.search(r"[A-Za-z0-9]{6,}", _cand)
+           for _cand in _whole_decoded):
+        # The encoded claim plus any plain tail is one
+        # secret; identity survives as the redaction only.
+        if _held:
+            text = _re.sub(
+                r"\x00(\d+)\x00",
+                lambda m: _held[int(m.group(1))]
+                if int(m.group(1)) < len(_held)
+                else m.group(0), text)
+        return "<redacted>"
     # Whole tokens and split-token windows (space/newline
     # joined base64/base32/rot13/atbash dress).
     _token_matches = list(_re.finditer(
@@ -3354,9 +3764,18 @@ class OrderResult:
             r"conservative deviation 20)",
             " ", self.message, flags=_re2.IGNORECASE)
         _neg_msg, _pos_msg = _phrase_fn(_msg)
+        # Order14 merge: a duplicate refusal is pre-send by
+        # construction — its narration ("already sent", "no
+        # second order placed") carries both claims honestly
+        # and must keep its named code, never flip unknown
+        # (fill-fact legs above still flip a forged one).
         if (self.ok and _neg_msg) or (
-                not self.ok and _pos_msg and not _neg_msg
-                and self.reason_code != "order.unknown_broker"):
+                not self.ok and _pos_msg
+                and self.reason_code not in (
+                    "order.unknown_broker",
+                    "order.duplicate_candidate",
+                    "order.duplicate_trigger",
+                    "order.duplicate_inflight")):
             self.ok = False
             self.message = (
                 "contradictory result: message dissents from "

@@ -355,7 +355,23 @@ _CLOSE_REASON_SYNONYMS = {
     "closed_manually": "manual",
     "equity_stop_out": "stop_out_blowup",
     "account_blowup": "stop_out_blowup",
+    # Order14c: tp/stop-hit closes left the book open and
+    # unmanaged (the broker position was already gone).
+    "tp_hit": "manual",
+    "target_hit": "manual",
+    "take_profit": "manual",
+    "take_profit_hit": "manual",
+    "stop_hit": "stop",
+    "stop_loss_hit": "stop",
+    "sl_hit": "stop",
 }
+
+# Partial-close reasons (order14c): a "close" event naming
+# a partial close reduces the book by its volume; applying
+# it as a full close overstated the exit.
+_PARTIAL_CLOSE_REASONS = frozenset({
+    "partially_closed", "partial_close", "half_closed",
+    "partially_close"})
 
 
 def _close_reason(value) -> str | None:
@@ -560,7 +576,12 @@ class ExitStepper:
         _leg_dissent = False
         for _name in ("stop_price", "protective_stop",
                       "sl_price", "stop_loss_price",
-                      "stop_value", "sl_value"):
+                      "stop_value", "sl_value",
+                      # Order14c synonym legs.
+                      "protective_sl", "owner_stop",
+                      "guard_stop", "hard_stop",
+                      "initial_stop", "stop", "sl",
+                      "exit_stop", "invalidation_price"):
             _syn = _pos_fin(getattr(request, _name, None))
             if _syn is not None and (
                     stop_loss is None or _syn != stop_loss):
@@ -568,13 +589,30 @@ class ExitStepper:
         _tp_exact = _pos_fin(getattr(request, "take_profit", None))
         for _name in ("target_price", "tp_price",
                       "take_profit_price", "profit_target",
-                      "target_level", "tp_value", "target_value"):
+                      "target_level", "tp_value", "target_value",
+                      "take_profit_level", "tp", "target",
+                      "profit_level"):
             _syn = _pos_fin(getattr(request, _name, None))
             if _syn is not None and _syn != _tp_exact and all(
                     _syn != _t for _t in _clean_targets(
                         _raw_targets)):
                 _leg_dissent = True
-        if _targets_dissent or _leg_dissent or _gold_foreign \
+        # Order14c partial-fill volume dissent: a filled /
+        # remaining / executed volume beside the exact
+        # volume booked the full requested size while the
+        # broker held only the partial.
+        _vol_dissent = False
+        for _name in ("filled_volume", "remaining_volume",
+                      "executed_volume", "fill_volume",
+                      "volume_filled"):
+            _syn = _pos_fin(getattr(request, _name, None))
+            if _syn is not None and _syn != volume:
+                _vol_dissent = True
+        _closed_vol = _fin(getattr(request, "closed_volume", None))
+        if _closed_vol is not None and _closed_vol != 0:
+            _vol_dissent = True
+        if _targets_dissent or _leg_dissent or _vol_dissent \
+                or _gold_foreign \
                 or tkt is None or tkt <= 0 \
                 or tkt >= 2 ** 63 or d is None or fill is None \
                 or not 1e-4 <= fill <= 1e7 or stop_loss is None \
@@ -800,7 +838,8 @@ class ExitStepper:
         # "false" (truthy) blocked the bank forever, the same
         # shape closed="false" had.  A stored best_r beyond
         # what a <=50%-of-entry excursion can earn is corrupt.
-        pos.partial_done = getattr(pos, "partial_done", False) is True
+        pos.partial_done = getattr(pos, "partial_done", False) is True \
+            or getattr(pos, "_partial_applied", False) is True
         pos.no_partial = getattr(pos, "no_partial", False) is True
         pos.wicked_inv = getattr(pos, "wicked_inv", False) is True
         max_r = entry * 0.5 / risk
@@ -1003,6 +1042,25 @@ class ExitStepper:
             pos.partial_done = True
             pos._partial_applied = True
             pos.volume = max(0.0, current - min(vol, current))
+        elif kind == "close" and isinstance(
+                getattr(event, "reason", None), str) and "_".join(
+                str.__str__(event.reason).strip().casefold()
+                .replace("-", " ").replace("_", " ").split()) \
+                in _PARTIAL_CLOSE_REASONS:
+            if getattr(pos, "closed", False) is True:
+                return
+            vol = _pos_fin(getattr(event, "volume", None))
+            current = _pos_fin(getattr(pos, "volume", None))
+            orig = _pos_fin(getattr(pos, "orig_volume", None))
+            if vol is None or current is None:
+                return
+            if orig is not None:
+                current = min(current, orig)
+            if vol >= current:
+                pos.volume = 0.0
+                pos.closed = True
+            else:
+                pos.volume = current - vol
         elif kind == "close":
             # Exec6c: a forged close with a junk reason closed
             # the book; the stepper's reasons are a closed set.

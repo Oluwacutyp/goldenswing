@@ -1317,7 +1317,10 @@ _REFUSAL_TOKENS = frozenset(
         # Exec14b authority-revocation labels.
         "revoked", "withdrawn", "rescinded",
         "forbidden", "prohibited", "cancelled",
-        "canceled"))
+        "canceled",
+        # Order14b fresh refusal labels.
+        "embargoed", "duplicate", "annulled", "barred",
+        "lockdown", "halted", "suspended"))
 
 
 def _is_refusal_label(v) -> bool:
@@ -1449,7 +1452,12 @@ _PHRASE_DISSENT = (
     ("mandate", "revoked"), ("not", "authorized"),
     ("not", "authorised"), ("do", "not", "place"),
     ("owner", "said", "no"),
-)
+    # Order14b fresh dissent phrases beside a fill.
+    ("already", "sent"), ("already", "dispatched"),
+    ("already", "placed"), ("breaker", "tripped"),
+    ("order", "ban"), ("trade", "ban"),
+    ("execution", "disabled"), ("dispatch", "blocked"),
+    ("access", "denied"), ("locked", "out"))
 
 
 def _bare_refusal_label(value) -> bool:
@@ -2014,7 +2022,11 @@ _DISSENT_FALSE_KEYS = _dissent_keys(
     # Exec14b forged-authority synonyms beside a fill.
     "permission", "consent", "owner_approved",
     "go_ahead", "green_light", "sign_off", "signoff",
-    "ratified", "endorsed", "blessing")
+    "ratified", "endorsed", "blessing",
+    # Order14b fresh permission synonyms beside a fill.
+    "trading_allowed", "orders_allowed", "execution_permitted",
+    "dispatch_allowed", "send_allowed", "may_execute", "can_send",
+    "can_dispatch",)
 _DISSENT_TRUE_KEYS = _dissent_keys(
     "veto", "vetoes", "blocked", "blocked_by", "denied",
     "declined", "rejected", "ineligible", "not_eligible",
@@ -2034,7 +2046,18 @@ _DISSENT_TRUE_KEYS = _dissent_keys(
     "quarantined", "kill_switch", "emergency_stop",
     "circuit_breaker", "risk_halt", "disqualified",
     "unqualified", "stand_down", "frozen",
-    "rate_limited")
+    "rate_limited",
+    # Order14b fresh veto/duplicate synonyms beside a fill.
+    "embargoed", "revoked", "rescinded", "withdrawn", "annulled", "barred",
+    "excluded", "prohibited", "forbidden", "disallowed", "trade_ban",
+    "order_ban", "execution_ban", "permission_denied", "access_denied",
+    "locked_out", "lockout", "breaker_tripped", "trading_halted",
+    "trading_suspended", "trading_disabled", "orders_disabled",
+    "execution_disabled", "dispatch_blocked", "send_blocked",
+    "deactivated", "voided", "invalidated", "aborted", "suppressed",
+    "cancelled", "canceled", "duplicate", "is_duplicate",
+    "already_dispatched", "already_sent", "already_placed", "live_trading",
+    "real_trading", "funded_trading",)
 _DISSENT_LABEL_KEYS = _dissent_keys(
     "verdict", "verdicts", "outcome", "outcomes",
     "status", "statuses", "decision", "decisions",
@@ -2436,8 +2459,9 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 if isinstance(key, str) and str.__str__(
                         key).strip().casefold() in (
                         "environment", "account_type",
-                        "env", "provenance",
-                        "broker_env") and isinstance(value, str) \
+                        "env", "provenance", "broker_env",
+                        "account_mode", "trading_mode",
+                        "mode") and isinstance(value, str) \
                         and str.__str__(
                             value).strip().casefold() in (
                             "live", "real", "production",
@@ -2449,6 +2473,21 @@ def _refusal_beside_fill(dec: dict) -> bool:
                         "filled_volume",
                         "executed_volume", "fill_volume",
                         "volume_filled") and (
+                        # Order14b generator/container volume
+                        # lie: filled_volume=(0 for ...) /
+                        # [0] minted ordered unread.
+                        (hasattr(value, "__next__")
+                         or isinstance(value, (list, tuple,
+                                               set, frozenset)))
+                        and any(
+                            (type(_v) in (int, float)
+                             and _v < 0.01)
+                            or (type(_v).__name__ in (
+                                    "Decimal", "Fraction")
+                                and _v < Fraction(1, 100))
+                            for _v in _iterable_rows14(value)
+                            or [0])
+                        or
                         # Census13b hair volume: below the
                         # 0.01 min lot is forged scale, the
                         # epsilon twin of zero filled volume.
@@ -2466,7 +2505,10 @@ def _refusal_beside_fill(dec: dict) -> bool:
                         key).strip().casefold() in (
                         "veto_reason", "block_reason",
                         "halt_reason", "refusal_reason",
-                        "ineligible_reason") and isinstance(
+                        "ineligible_reason",
+                        "denial_reason", "rejection_reason", "skip_reason",
+                        "blocker", "blocking_reason", "veto_reason_text",
+                        "reason_for_veto",) and isinstance(
                         value, str) and str.__str__(
                         value).strip():
                     return True
@@ -2677,7 +2719,13 @@ _DISSENT_LABEL_CANON = frozenset(
                   "invalid", "unfilled", "nofill",
                   "notvalid", "executionfailed",
                   "fillfailed", "orderfailed", "expired",
-                  "void", "none", "failed"))
+                  "void", "none", "failed",
+                  # Order14b fresh dissent labels.
+                  "embargoed", "revoked", "duplicate",
+                  "annulled", "barred", "prohibited",
+                  "forbidden", "lockdown",
+                  "alreadydispatched", "alreadysent",
+                  "alreadyplaced", "halted", "suspended"))
 
 def decision_bucket(decision: dict | None) -> str:
     """The ONE terminal bucket a candidate's decision falls in.

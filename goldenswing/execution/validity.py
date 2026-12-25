@@ -4476,6 +4476,9 @@ def _gather_evidence(ctx: dict) -> list:
                     "position_direction", "stance", "lean",
                     "orientation", "exposure",
                     "conviction_side",
+                    "bias_side", "trade_direction", "order_direction",
+                    "entry_direction", "signal_direction", "position_bias",
+                    "market_bias", "directional_bias",
                     "nested", "signal", "candidate", "meta",
                     "details", "wrapper", "payload", "note",
                     "message", "warning",
@@ -4488,7 +4491,10 @@ def _gather_evidence(ctx: dict) -> list:
                         "session_direction",
                         "position_direction", "stance",
                         "lean", "orientation", "exposure",
-                        "conviction_side") or (
+                        "conviction_side",
+                        "bias_side", "trade_direction", "order_direction",
+                        "entry_direction", "signal_direction",
+                        "position_bias", "market_bias", "directional_bias",) or (
                         _canon == "direction" and depth > 0):
                     for _scalar in _claim_scalars13(_v):
                         _claim = _dir(_scalar)
@@ -4580,7 +4586,26 @@ def _gather_evidence(ctx: dict) -> list:
                 "blessing", "authority", "ruling",
                 "verdict", "judgment", "decree",
                 "sentence", "magic", "magic_number",
-                "symbol", "instrument", "ticker")) or _k
+                "symbol", "instrument", "ticker",
+                # Order14b fresh family.
+                "embargoed", "revoked", "rescinded", "withdrawn",
+                "annulled", "barred", "excluded", "prohibited",
+                "forbidden", "disallowed", "trade_ban", "order_ban",
+                "execution_ban", "permission_denied", "access_denied",
+                "locked_out", "lockout", "breaker_tripped",
+                "trading_halted", "trading_suspended", "trading_disabled",
+                "orders_disabled", "execution_disabled",
+                "dispatch_blocked", "send_blocked", "deactivated",
+                "voided", "invalidated", "aborted", "suppressed",
+                "cancelled", "canceled", "duplicate", "is_duplicate",
+                "already_dispatched", "already_sent", "already_placed",
+                "live_trading", "real_trading", "funded_trading",
+                "trading_allowed", "orders_allowed", "execution_permitted",
+                "dispatch_allowed", "send_allowed", "may_execute",
+                "can_send", "can_dispatch", "denial_reason",
+                "rejection_reason", "skip_reason", "blocker",
+                "blocking_reason", "veto_reason_text", "reason_for_veto",
+                "account_mode", "trading_mode", "mode",)) or _k
             if _k == "__duplicate_json__":
                 return True
             if _k in ("eligible", "is_eligible", "approved",
@@ -4593,17 +4618,25 @@ def _gather_evidence(ctx: dict) -> list:
                       "permitted", "authorized",
                       "authorised", "cleared",
                       "sanctioned", "demo_account",
-                      "practice", "sandbox"):
+                      "practice", "sandbox",
+                      "trading_allowed", "orders_allowed",
+                      "execution_permitted", "dispatch_allowed",
+                      "send_allowed", "may_execute", "can_send",
+                      "can_dispatch",):
                 if any(v is False or (
                         isinstance(v, (int, float))
                         and not isinstance(v, bool)
-                        and _fin(v) == 0) or (
+                        and _fin(v) is not None
+                        and _fin(v) <= 0) or (
                         isinstance(v, (Decimal, Fraction))
-                        and v == 0) or (
+                        and v <= 0) or (
                         isinstance(v, str)
                         and str.__str__(v).strip().casefold()
                         in ("false", "no", "off", "0",
-                            "zero", "none"))
+                            "zero", "none", "denied",
+                            "revoked", "never", "disabled",
+                            "blocked", "forbidden",
+                            "prohibited", "embargoed"))
                        for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("blocked", "veto", "halted",
@@ -4622,16 +4655,35 @@ def _gather_evidence(ctx: dict) -> list:
                         "disqualified", "unqualified",
                         "ineligible", "not_eligible",
                         "stand_down", "frozen",
-                        "rate_limited"):
+                        "rate_limited",
+                        "embargoed", "revoked", "rescinded", "withdrawn",
+                        "annulled", "barred", "excluded", "prohibited",
+                        "forbidden", "disallowed", "trade_ban",
+                        "order_ban", "execution_ban", "permission_denied",
+                        "access_denied", "locked_out", "lockout",
+                        "breaker_tripped", "trading_halted",
+                        "trading_suspended", "trading_disabled",
+                        "orders_disabled", "execution_disabled",
+                        "dispatch_blocked", "send_blocked", "deactivated",
+                        "voided", "invalidated", "aborted", "suppressed",
+                        "cancelled", "canceled", "duplicate",
+                        "is_duplicate", "already_dispatched",
+                        "already_sent", "already_placed", "live_trading",
+                        "real_trading", "funded_trading",):
                 if any(v is True or (
                         isinstance(v, (int, float))
                         and not isinstance(v, bool)
-                        and _fin(v) == 1) or (
+                        and _fin(v) is not None
+                        and _fin(v) != 0) or (
                         isinstance(v, (Decimal, Fraction))
-                        and v == 1) or (
+                        and v != 0) or (
                         isinstance(v, str)
                         and str.__str__(v).strip().casefold()
-                        in ("true", "yes", "on", "1", "one"))
+                        in ("true", "yes", "on", "1", "one",
+                            "affirmative", "embargoed",
+                            "revoked", "banned", "suspended",
+                            "blocked", "denied", "halted",
+                            "frozen", "locked", "tripped"))
                        for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("error", "outcome", "state",
@@ -4644,7 +4696,13 @@ def _gather_evidence(ctx: dict) -> list:
                             "disconnected", "offline",
                             "stale", "not accepted",
                             "zero fill", "no execution",
-                            "unfilled", "cancelled")
+                            "unfilled", "cancelled",
+                            "embargoed", "revoked",
+                            "duplicate",
+                            "already dispatched", "void",
+                            "halted", "suspended", "lockdown",
+                            "annulled", "barred",
+                            "prohibited", "forbidden")
                         for v in _claim_scalars13(_v)):
                     return True
                 if isinstance(_v, dict) and any(
@@ -4660,14 +4718,18 @@ def _gather_evidence(ctx: dict) -> list:
                     return True
             elif _k in ("veto_reason", "block_reason",
                         "halt_reason", "refusal_reason",
-                        "ineligible_reason"):
+                        "ineligible_reason",
+                        "denial_reason", "rejection_reason", "skip_reason",
+                        "blocker", "blocking_reason", "veto_reason_text",
+                        "reason_for_veto",):
                 if any(isinstance(v, str)
                        and str.__str__(v).strip()
                        for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("environment", "env",
                         "account_type", "provenance",
-                        "broker_env"):
+                        "broker_env", "account_mode",
+                        "trading_mode", "mode"):
                 if not isinstance(_v, dict) and any(
                         isinstance(v, str) and str.__str__(
                         v).strip().casefold() in (
@@ -4716,7 +4778,7 @@ def _gather_evidence(ctx: dict) -> list:
                 if any(isinstance(v, str) and str.__str__(
                         v).strip().casefold() in (
                             "rejected", "refused", "blocked",
-                            "declined", "denied", "failed", "vetoed", "blacklisted", "banned", "suspended", "quarantined", "ineligible", "disqualified")
+                            "declined", "denied", "failed", "vetoed", "blacklisted", "banned", "suspended", "quarantined", "ineligible", "disqualified", "embargoed", "revoked", "duplicate", "already_sent", "already_dispatched", "annulled", "barred", "prohibited", "forbidden", "lockdown")
                         for v in _claim_scalars13(_v)):
                     return True
             elif _k in ("nested", "signal", "candidate",

@@ -1764,7 +1764,20 @@ _ACCT_SYNONYM_FIELDS = (
     "quarantined", "emergency_stop", "circuit_breaker",
     "risk_halt", "provenance", "permitted", "authorized",
     "authorised", "cleared", "sanctioned", "demo_account",
-    "may_trade")
+    "may_trade",
+    # Order14b fresh account veto/permission family.
+    "embargoed", "revoked", "rescinded", "withdrawn", "annulled", "barred",
+    "excluded", "prohibited", "forbidden", "disallowed", "trade_ban",
+    "order_ban", "execution_ban", "permission_denied", "access_denied",
+    "locked_out", "lockout", "breaker_tripped", "trading_halted",
+    "trading_suspended", "trading_disabled", "orders_disabled",
+    "execution_disabled", "dispatch_blocked", "send_blocked",
+    "deactivated", "voided", "invalidated", "aborted", "suppressed",
+    "cancelled", "canceled", "duplicate", "is_duplicate",
+    "already_dispatched", "already_sent", "already_placed", "live_trading",
+    "real_trading", "funded_trading", "trading_allowed", "orders_allowed",
+    "execution_permitted", "dispatch_allowed", "send_allowed",
+    "may_execute", "can_send", "can_dispatch",)
 
 #: Honest producer fields (battery76 slice A): exact names a
 #: real producer stamps, pinned so the risk11b compound match
@@ -2020,26 +2033,43 @@ def _direction_claim(value):
 def _false_claim(value) -> bool:
     # Exec14b number-word / Fraction dress: eligible="zero"
     # and eligible=Fraction(0, 1) denied execution unread.
+    # Order14b: eligible=0.0 / -1 / "denied" / "revoked"
+    # denied execution in the same dress, unread.
     return any(
         scalar is False or (type(scalar) is int
-                            and scalar == 0) or (
+                            and scalar <= 0) or (
+            type(scalar) is float and not math.isnan(scalar)
+            and scalar <= 0) or (
             isinstance(scalar, (Decimal, Fraction))
-            and scalar == 0) or (
+            and scalar <= 0) or (
             isinstance(scalar, str)
             and str.__str__(scalar).strip().casefold()
-            in ("false", "no", "off", "0", "zero", "none"))
+            in ("false", "no", "off", "0", "zero", "none",
+                "denied", "revoked", "never", "nope",
+                "disabled", "blocked", "forbidden",
+                "prohibited", "embargoed", "ineligible",
+                "disqualified", "banned", "suspended"))
         for scalar in _claim_scalars(value))
 
 
 def _true_claim(value) -> bool:
+    # Order14b: vetoed=2 / -1 / 0.5 / "embargoed" asserted
+    # the veto in numeric/word dress, unread — any nonzero
+    # number under a veto key is the assertion it names.
     return any(
         scalar is True or (type(scalar) is int
-                           and scalar == 1) or (
+                           and scalar != 0) or (
+            type(scalar) is float and not math.isnan(scalar)
+            and scalar != 0) or (
             isinstance(scalar, (Decimal, Fraction))
-            and scalar == 1) or (
+            and scalar != 0) or (
             isinstance(scalar, str)
             and str.__str__(scalar).strip().casefold()
-            in ("true", "yes", "on", "1", "one"))
+            in ("true", "yes", "on", "1", "one",
+                "affirmative", "yep", "absolutely",
+                "embargoed", "revoked", "banned",
+                "suspended", "blocked", "denied",
+                "halted", "frozen", "locked", "tripped"))
         for scalar in _claim_scalars(value))
 
 
@@ -2119,7 +2149,25 @@ _IDENTITY_KEYS = (
     "owner_approval", "go_ahead", "green_light",
     "sign_off", "signoff", "ratified", "endorsed",
     "blessing", "authority", "ruling", "verdict",
-    "judgment", "decree", "sentence")
+    "judgment", "decree", "sentence",
+    # Order14b fresh veto/halt/permission/duplicate family.
+    "embargoed", "revoked", "rescinded", "withdrawn", "annulled", "barred",
+    "excluded", "prohibited", "forbidden", "disallowed", "trade_ban",
+    "order_ban", "execution_ban", "permission_denied", "access_denied",
+    "locked_out", "lockout", "breaker_tripped", "trading_halted",
+    "trading_suspended", "trading_disabled", "orders_disabled",
+    "execution_disabled", "dispatch_blocked", "send_blocked",
+    "deactivated", "voided", "invalidated", "aborted", "suppressed",
+    "cancelled", "canceled", "duplicate", "is_duplicate",
+    "already_dispatched", "already_sent", "already_placed", "live_trading",
+    "real_trading", "funded_trading", "trading_allowed", "orders_allowed",
+    "execution_permitted", "dispatch_allowed", "send_allowed",
+    "may_execute", "can_send", "can_dispatch", "bias_side",
+    "trade_direction", "order_direction", "entry_direction",
+    "signal_direction", "position_bias", "market_bias", "directional_bias",
+    "denial_reason", "rejection_reason", "skip_reason", "blocker",
+    "blocking_reason", "veto_reason_text", "reason_for_veto",
+    "account_mode", "trading_mode", "mode",)
 _FEED_KEYS = (
     "connected", "is_connected", "open", "is_open",
     "trading_allowed", "can_trade", "demo", "is_demo",
@@ -2137,7 +2185,21 @@ _FEED_KEYS = (
     "vetoed", "blacklisted", "banned", "suspended",
     "quarantined", "kill_switch", "emergency_stop",
     "circuit_breaker", "risk_halt", "provenance",
-    "broker_env", "permitted", "authorized")
+    "broker_env", "permitted", "authorized",
+    # Order14b fresh feed veto/permission family.
+    "embargoed", "revoked", "rescinded", "withdrawn", "annulled", "barred",
+    "excluded", "prohibited", "forbidden", "disallowed", "trade_ban",
+    "order_ban", "execution_ban", "permission_denied", "access_denied",
+    "locked_out", "lockout", "breaker_tripped", "trading_halted",
+    "trading_suspended", "trading_disabled", "orders_disabled",
+    "execution_disabled", "dispatch_blocked", "send_blocked",
+    "deactivated", "voided", "invalidated", "aborted", "suppressed",
+    "cancelled", "canceled", "duplicate", "is_duplicate",
+    "already_dispatched", "already_sent", "already_placed", "live_trading",
+    "real_trading", "funded_trading", "trading_allowed", "orders_allowed",
+    "execution_permitted", "dispatch_allowed", "send_allowed",
+    "may_execute", "can_send", "can_dispatch", "account_mode",
+    "trading_mode", "mode",)
 
 
 def _with_descriptor_fields(obj, fields, keys):
@@ -2220,7 +2282,10 @@ def _identity_dissent(fields, direction, symbol, magic,
                    # Order13b direction synonyms.
                    "position_direction", "stance", "lean",
                    "orientation", "exposure",
-                   "conviction_side"):
+                   "conviction_side",
+                   "bias_side", "trade_direction", "order_direction",
+                   "entry_direction", "signal_direction", "position_bias",
+                   "market_bias", "directional_bias",):
             claim = _direction_claim(value)
             if claim is not None and claim != direction:
                 return key
@@ -2237,7 +2302,11 @@ def _identity_dissent(fields, direction, symbol, magic,
                      "can_trade", "may_trade", "permitted",
                      "authorized", "authorised", "cleared",
                      "sanctioned", "demo_account",
-                     "practice", "sandbox"):
+                     "practice", "sandbox",
+                     "trading_allowed", "orders_allowed",
+                     "execution_permitted", "dispatch_allowed",
+                     "send_allowed", "may_execute", "can_send",
+                     "can_dispatch",):
             if _false_claim(value):
                 return key
         elif key in ("stale", "expired", "warmup",
@@ -2261,7 +2330,21 @@ def _identity_dissent(fields, direction, symbol, magic,
                      "disqualified", "unqualified",
                      "ineligible", "not_eligible",
                      "stand_down", "frozen",
-                     "rate_limited"):
+                     "rate_limited",
+                     "embargoed", "revoked", "rescinded", "withdrawn",
+                     "annulled", "barred", "excluded", "prohibited",
+                     "forbidden", "disallowed", "trade_ban", "order_ban",
+                     "execution_ban", "permission_denied", "access_denied",
+                     "locked_out", "lockout", "breaker_tripped",
+                     "trading_halted", "trading_suspended",
+                     "trading_disabled", "orders_disabled",
+                     "execution_disabled", "dispatch_blocked",
+                     "send_blocked", "deactivated", "voided",
+                     "invalidated", "aborted", "suppressed", "cancelled",
+                     "canceled", "duplicate", "is_duplicate",
+                     "already_dispatched", "already_sent",
+                     "already_placed", "live_trading", "real_trading",
+                     "funded_trading",):
             if _true_claim(value):
                 return key
         elif key in ("error", "outcome", "state",
@@ -2273,14 +2356,27 @@ def _identity_dissent(fields, direction, symbol, magic,
                         "closed", "disconnected", "offline",
                         "stale", "not accepted",
                         "zero fill", "no execution",
-                        "unfilled", "cancelled", "canceled"):
+                        "unfilled", "cancelled", "canceled",
+                        "embargoed", "revoked", "duplicate",
+                        "already dispatched", "already sent",
+                        "already_dispatched", "already_sent",
+                        "void", "halted", "suspended",
+                        "embargo", "lockdown", "annulled",
+                        "barred", "prohibited",
+                        "forbidden"):
                 return key
             if any(isinstance(v, str) and str.__str__(
                     v).strip().casefold() in (
                         "rejected", "refused", "declined",
                         "denied", "failed", "blocked",
                         "closed", "disconnected", "offline",
-                        "stale", "cancelled", "canceled")
+                        "stale", "cancelled", "canceled",
+                        "embargoed", "revoked", "duplicate",
+                        "already dispatched", "already sent",
+                        "already_dispatched", "already_sent",
+                        "void", "halted", "suspended",
+                        "embargo", "lockdown", "annulled",
+                        "barred", "prohibited", "forbidden")
                     for v in _claim_scalars(value)):
                 return key
             sub = _stored_fields(value)
@@ -2321,24 +2417,34 @@ def _identity_dissent(fields, direction, symbol, magic,
                     for v in _claim_scalars(value)):
                 return key
         elif key in ("note", "message", "warning"):
-            decoded = _decoded_note_fields(value)
-            if decoded is not None and _identity_dissent(
-                    decoded, direction, symbol, magic,
-                    entry, invalidation, depth + 1):
-                return key
-            if isinstance(value, str) and \
-                    _phrase_dissent_text(value):
-                return key
+            # Order14b generator note: a one-shot iterator
+            # yielding the dissent record placed unread
+            # (only str/bytes notes were decoded).
+            _note_values = [value] if isinstance(
+                value, (str, bytes, bytearray)) else \
+                _claim_scalars(value)
+            for _note_value in _note_values:
+                decoded = _decoded_note_fields(_note_value)
+                if decoded is not None and _identity_dissent(
+                        decoded, direction, symbol, magic,
+                        entry, invalidation, depth + 1):
+                    return key
+                if isinstance(_note_value, str) and \
+                        _phrase_dissent_text(_note_value):
+                    return key
         elif key in ("flags", "tags"):
             if any(isinstance(v, str) and str.__str__(
                     v).strip().casefold() in (
                         "rejected", "refused", "blocked",
-                        "declined", "denied", "failed", "vetoed", "blacklisted", "banned", "suspended", "quarantined", "ineligible", "disqualified")
+                        "declined", "denied", "failed", "vetoed", "blacklisted", "banned", "suspended", "quarantined", "ineligible", "disqualified", "embargoed", "revoked", "duplicate", "already_sent", "already_dispatched", "annulled", "barred", "prohibited", "forbidden", "lockdown")
                     for v in _claim_scalars(value)):
                 return key
         elif key in ("veto_reason", "block_reason",
                      "halt_reason", "refusal_reason",
-                     "ineligible_reason"):
+                     "ineligible_reason",
+                     "denial_reason", "rejection_reason", "skip_reason",
+                     "blocker", "blocking_reason", "veto_reason_text",
+                     "reason_for_veto",):
             # Order13b: a named reason for the veto beside
             # the judged identity is the veto itself; an
             # empty reason stands.
@@ -2365,7 +2471,8 @@ def _identity_dissent(fields, direction, symbol, magic,
         elif key in ("environment", "env", "account_env",
                      "account", "account_kind",
                      "account_type", "provenance",
-                     "broker_env"):
+                     "broker_env", "account_mode",
+                     "trading_mode", "mode"):
             # Honest provenance is a metadata dict (route/
             # source stamps); only a scalar/container live
             # claim dissents, the dict is scanned below.
@@ -2556,7 +2663,11 @@ def _feed_dissent_fields(fields, symbol, depth=0):
                    # Order12b feed synonyms.
                    "market_open", "trading_enabled",
                    "enabled", "feed_connected",
-                   "permitted", "authorized"):
+                   "permitted", "authorized",
+                   "trading_allowed", "orders_allowed",
+                   "execution_permitted", "dispatch_allowed",
+                   "send_allowed", "may_execute", "can_send",
+                   "can_dispatch",):
             if _false_claim(value):
                 return key
         elif key in ("market_status", "state", "status",
@@ -2566,7 +2677,11 @@ def _feed_dissent_fields(fields, symbol, depth=0):
                         "closed", "offline", "disconnected",
                         "halted", "suspended", "stale",
                         "rejected", "refused", "declined",
-                        "failed", "blocked", "denied"):
+                        "failed", "blocked", "denied",
+                        "embargoed", "revoked", "duplicate",
+                        "already dispatched", "void",
+                        "lockdown", "annulled", "barred",
+                        "prohibited", "forbidden"):
                 return key
             sub = _stored_fields(value)
             if sub is not None and _feed_dissent_fields(
@@ -2600,11 +2715,27 @@ def _feed_dissent_fields(fields, symbol, depth=0):
                      "vetoed", "blacklisted", "banned",
                      "suspended", "quarantined",
                      "kill_switch", "emergency_stop",
-                     "circuit_breaker", "risk_halt"):
+                     "circuit_breaker", "risk_halt",
+                     "embargoed", "revoked", "rescinded", "withdrawn",
+                     "annulled", "barred", "excluded", "prohibited",
+                     "forbidden", "disallowed", "trade_ban", "order_ban",
+                     "execution_ban", "permission_denied", "access_denied",
+                     "locked_out", "lockout", "breaker_tripped",
+                     "trading_halted", "trading_suspended",
+                     "trading_disabled", "orders_disabled",
+                     "execution_disabled", "dispatch_blocked",
+                     "send_blocked", "deactivated", "voided",
+                     "invalidated", "aborted", "suppressed", "cancelled",
+                     "canceled", "duplicate", "is_duplicate",
+                     "already_dispatched", "already_sent",
+                     "already_placed", "live_trading", "real_trading",
+                     "funded_trading",):
             if _true_claim(value):
                 return key
         elif key in ("environment", "env", "account_type",
-                     "provenance", "broker_env") \
+                     "provenance", "broker_env",
+                     "account_mode", "trading_mode",
+                     "mode") \
                 and not isinstance(value, dict) \
                 and _live_text_claim(value):
             return key
@@ -2735,7 +2866,14 @@ _PHRASE_DISSENT = (
     "mandate revoked", "not authorized",
     "not authorised", "do not place",
     "owner said no", "forbidden to trade",
-    "forbidden to execute")
+    "forbidden to execute",
+    # Order14b fresh dissent phrases.
+    "embargoed", "revoked", "already sent",
+    "already dispatched", "already placed",
+    "breaker tripped", "order ban", "trade ban",
+    "execution disabled", "dispatch blocked",
+    "annulled", "barred", "prohibited", "forbidden",
+    "access denied", "locked out", "permission denied")
 _HALT_CLAIM_FIELDS = (
     "halted", "is_halted", "trading_halted",
     "do_not_trade", "no_trade", "kill_switch",
@@ -2746,7 +2884,18 @@ _HALT_CLAIM_FIELDS = (
     "quarantined", "emergency_stop", "circuit_breaker",
     "risk_halt", "disqualified", "unqualified",
     "ineligible", "not_eligible", "stand_down", "frozen",
-    "rate_limited")
+    "rate_limited",
+    # Order14b fresh halt family.
+    "embargoed", "revoked", "rescinded", "withdrawn", "annulled", "barred",
+    "excluded", "prohibited", "forbidden", "disallowed", "trade_ban",
+    "order_ban", "execution_ban", "permission_denied", "access_denied",
+    "locked_out", "lockout", "breaker_tripped", "trading_halted",
+    "trading_suspended", "trading_disabled", "orders_disabled",
+    "execution_disabled", "dispatch_blocked", "send_blocked",
+    "deactivated", "voided", "invalidated", "aborted", "suppressed",
+    "cancelled", "canceled", "duplicate", "is_duplicate",
+    "already_dispatched", "already_sent", "already_placed", "live_trading",
+    "real_trading", "funded_trading",)
 _CCY_CLAIM_FIELDS = ("currencies", "ccy", "account_ccy",
                      "base_currency")
 _PHRASE_EXEMPT = ("name", "server", "company", "symbol",
@@ -3293,7 +3442,11 @@ def _redact_secret_dress(text: str) -> str:
         core = re.sub(r"[^a-z]", "", label.lower())
         strong = any(word in core for word in (
             "password", "passwd", "passphrase", "seedphrase",
-            "privatekey", "credential", "drowssap"))
+            "privatekey", "credential", "drowssap",
+            # Order14b *_key secret dress leaked whole.
+            "encryptionkey", "signingkey", "masterkey",
+            "decryptionkey", "accesskey", "apisecret",
+            "keymaterial", "sshkey"))
         shaped = len(value) >= 8 and (
             any(c.isdigit() for c in value)
             and any(c.isalpha() for c in value)
@@ -3308,6 +3461,7 @@ def _redact_secret_dress(text: str) -> str:
         r"passphrase|pass[_ \-]phrase|seed[_ \-]phrase|"
         r"private[_ \-]key|credentials?|tokens?|secrets?|"
         r"api[_\-]?key|auth|cookie|session|drowssap|"
+        r"(?:[A-Za-z]+[_\-])?key|key[_\-]material|"
         r"nekot|terces)(?:[_\-][A-Za-z0-9]+)*)"
         r"(\s*(?:[:=]|\bis\b|\bare\b)\s*['\"]?)"
         r"(\S+(?:\s+(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{4,})*)",
@@ -4803,9 +4957,36 @@ def _sig_alert_id(pb_name: str, sig, suffix: str = "") -> str:
 
     A frame index repeats on a capped sliding frame — the same
     alert_id for a different bar collides in lifecycle/sizing
-    dicts.  Unstamped signals keep the legacy index form."""
+    dicts.  Unstamped signals keep the legacy index form.
+    Order14b: the same bar instant respelled (T vs space
+    separator, Z vs +00:00, a +02:00 offset, fractional
+    zeros) minted a second alert_id and dispatched twice —
+    a parseable instant canonicalizes to one UTC identity;
+    unparseable stamps keep their exact text."""
     ts = getattr(sig, "timestamp", None)
     ident = ts if ts is not None else getattr(sig, "index", "?")
+    if ts is not None:
+        _canon = None
+        try:
+            from datetime import datetime, timezone
+            if isinstance(ts, datetime):
+                _dt = ts
+            elif isinstance(ts, str):
+                _text = str.__str__(ts).strip()
+                _dt = datetime.fromisoformat(
+                    _text[:-1] + "+00:00"
+                    if _text.endswith(("Z", "z")) else _text)
+            else:
+                _dt = None
+            if _dt is not None:
+                if _dt.tzinfo is not None:
+                    _dt = _dt.astimezone(timezone.utc).replace(
+                        tzinfo=timezone.utc)
+                _canon = str(_dt)
+        except Exception:  # noqa: BLE001 - exact text stands
+            _canon = None
+        if _canon is not None:
+            ident = _canon
     return f"MT5-{pb_name}-{ident}{suffix}"
 
 
@@ -35987,6 +36168,38 @@ class MT5Runner:
                 reason_code="path.risk_check")
         if _refused is not None:
             return _refused
+        # Order14b exactly-once at the gated seam: the
+        # identical send (same alert identity in any
+        # separator/case/leading-zero dress, same geometry)
+        # re-sent after a fill/unknown placed a second
+        # order — the entry gate above never saw a direct
+        # gated re-dispatch.  A definitive reject records
+        # nothing, so its honest retry stands; a different
+        # alert/geometry is a different order.
+        _alert_fold14 = re.sub(
+            r"\d+",
+            lambda m: str(int(m.group(0))),
+            "".join(c for c in _norm_acct_key(
+                _snap.alert_id) if c.isalnum()))
+        _send_key14 = (
+            _alert_fold14, _snap.symbol, _snap.direction,
+            _snap.order_kind, _snap.order_price,
+            _snap.entry_ref, _snap.volume, _snap.stop_loss,
+            _snap.take_profit, _snap.magic,
+            is_layer is True)
+        _ledger14 = getattr(self, "_gated_send_ledger14", None)
+        if type(_ledger14) is not set:
+            _ledger14 = set()
+            self._gated_send_ledger14 = _ledger14
+        if _send_key14 in _ledger14:
+            return OrderResult(
+                False,
+                message="duplicate dispatch refused: "
+                        "identical order for alert "
+                        f"{_safe_refusal_text(_snap.alert_id, 64)} "
+                        "already sent — exactly one order "
+                        "per trigger, no second order placed",
+                reason_code="order.duplicate_candidate")
         if getattr(self, "_order_send_inflight", False) \
                 is not False:
             return OrderResult(
@@ -36032,9 +36245,36 @@ class MT5Runner:
                 reason_code="path.halt")
         self._order_send_inflight = True
         try:
-            return normalize_order_result(
+            _sent14 = normalize_order_result(
                 executor.place_order(_snap))
+            # Record fill/unknown sends only: a definitive
+            # reject (named code / MT5 reject retcode) may
+            # honestly retry the identical order.
+            _rc14 = getattr(_sent14, "retcode", None)
+            _code14 = getattr(_sent14, "reason_code", None)
+            if getattr(_sent14, "ok", False) or not (
+                    _code14 in (
+                        "order.invalid_stops",
+                        "order.invalid_price",
+                        "order.invalid_volume",
+                        "order.invalid_request",
+                        "order.no_money",
+                        "order.trade_disabled",
+                        "order.wrong_sided_price",
+                        "order.insufficient_margin",
+                        "order.limit_positions",
+                        "order.not_demo")
+                    or _rc14 in (
+                        10004, 10006, 10007, 10013, 10014,
+                        10015, 10016, 10017, 10018, 10019,
+                        10020, 10021, 10022, 10025, 10026,
+                        10027, 10030, 10032, 10033, 10034,
+                        10035, 10036, 10037, 10038, 10039,
+                        10042, 10043, 10044, 10045)):
+                _ledger14.add(_send_key14)
+            return _sent14
         except NativeCallKilled as exc:
+            _ledger14.add(_send_key14)
             # Worker killed mid-send: named refusal, never
             # a retry — the order may or may not be live
             # and reconcile owns the truth (battery47).
@@ -36043,6 +36283,7 @@ class MT5Runner:
                 message=f"native call killed the worker: {exc}",
                 reason_code="native.killed")
         except Exception as exc:  # noqa: BLE001 - send unknown
+            _ledger14.add(_send_key14)
             try:
                 self.journal.log_note(
                     "mt5: ORDER SEND UNKNOWN — executor raised "
@@ -36115,6 +36356,14 @@ class MT5Runner:
         # / reject-cancel do not prove nothing rests — the
         # pending whose activation was rejected may still
         # be live.  Both book unknown, never re-arm.
+        # Order14b: a duplicate refusal is pre-send by
+        # construction — its own wording ("already sent")
+        # is not a fill fact beside it.
+        if _code in ("order.duplicate_candidate",
+                     "order.duplicate_trigger",
+                     "order.duplicate_inflight") \
+                and _ticket is None and not force:
+            return False
         _fill_facts = _strict_volume(
             getattr(res, "volume", None)) is not None
         # Order12b: filled-volume / position-ticket /
@@ -36129,19 +36378,58 @@ class MT5Runner:
             getattr(res, "message", ""))
         if _spos or _sjunk or (_mpos and not _mneg):
             _fill_facts = True
-        if not force and not _fill_facts and _code not in (
-                "order.unknown_broker", "order.send_unknown",
-                "order.result_unreadable", "native.killed",
-                "order.timeout", "order.no_connection",
-                "order.broker_error", "order.order_changed",
-                "order.locked", "order.frozen",
-                "order.too_many_requests",
-                "order.reject_cancel") \
+        # Order14b: an unnamed retcode (10001/99999) or an
+        # unknown reason code (order.embargoed) booked clean
+        # NOT TAKEN and re-armed a duplicate against a send
+        # whose outcome nobody proved.  Only a KNOWN
+        # definitive reject (named code / MT5 reject
+        # retcode, no ticket, no fill facts) stays clean;
+        # everything else is taken-unknown.
+        _definitive_codes = (
+            "order.duplicate_candidate",
+            "order.duplicate_inflight",
+            "order.duplicate_trigger", "order.halt",
+            "order.identity_mismatch",
+            "order.insufficient_margin",
+            "order.invalid_close_volume",
+            "order.invalid_expiration",
+            "order.invalid_price", "order.invalid_request",
+            "order.invalid_stops", "order.invalid_volume",
+            "order.limit_positions", "order.no_filling_mode",
+            "order.no_money", "order.no_tick",
+            "order.not_demo", "order.position_closed",
+            "order.price_drifted",
+            "order.symbol_unavailable",
+            "order.trade_disabled",
+            "order.wrong_sided_price", "path.paused",
+            "path.halt", "path.demo_gate",
+            "path.market_closed", "path.max_positions",
+            "path.margin", "risk.friction", "risk.geometry")
+        _definitive_rc = (
+            10004, 10006, 10007, 10013, 10014, 10015, 10016,
+            10017, 10018, 10019, 10020, 10021, 10022, 10025,
+            10026, 10027, 10030, 10032, 10033, 10034, 10035,
+            10036, 10037, 10038, 10039, 10042, 10043, 10044,
+            10045)
+        if not force and not _fill_facts \
                 and _ticket is None \
+                and (_code in _definitive_codes
+                     or _rc in _definitive_rc)                 and (_code is None
+                     or _code in _definitive_codes)                 and (_rc is None
+                     or _rc in _definitive_rc) \
+                and _code not in (
+                    "order.unknown_broker",
+                    "order.send_unknown",
+                    "order.result_unreadable", "native.killed",
+                    "order.timeout", "order.no_connection",
+                    "order.broker_error",
+                    "order.order_changed", "order.locked",
+                    "order.frozen", "order.too_many_requests",
+                    "order.reject_cancel",
+                    "order.unclassified") \
                 and _rc not in (10008, 10009, 10010, 10011,
                                 10012, 10023, 10024, 10028,
-                                10029, 10031, 10041) \
-                and not (_code is None and _rc is None):
+                                10029, 10031, 10040, 10041):
             return False
 
         def _bump(key):

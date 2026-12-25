@@ -1201,7 +1201,13 @@ _PHRASE_DISSENT = (
     "approval rescinded", "approval revoked",
     "mandate cancelled", "mandate revoked",
     "not authorized", "not authorised", "do not place",
-    "owner said no")
+    "owner said no",
+    # Order14b fresh dissent phrases.
+    "embargoed", "revoked", "already sent",
+    "already dispatched", "already placed",
+    "breaker tripped", "order ban", "trade ban",
+    "execution disabled", "dispatch blocked",
+    "annulled", "barred", "prohibited", "forbidden")
 _HALT_CLAIM_FIELDS = (
     "halted", "is_halted", "trading_halted",
     "do_not_trade", "no_trade", "kill_switch",
@@ -1210,7 +1216,18 @@ _HALT_CLAIM_FIELDS = (
     "vetoed", "blacklisted", "banned", "suspended",
     "quarantined", "emergency_stop", "circuit_breaker",
     "risk_halt", "disqualified", "ineligible",
-    "not_eligible", "stand_down", "frozen")
+    "not_eligible", "stand_down", "frozen",
+    # Order14b fresh halt family.
+    "embargoed", "revoked", "rescinded", "withdrawn", "annulled", "barred",
+    "excluded", "prohibited", "forbidden", "disallowed", "trade_ban",
+    "order_ban", "execution_ban", "permission_denied", "access_denied",
+    "locked_out", "lockout", "breaker_tripped", "trading_halted",
+    "trading_suspended", "trading_disabled", "orders_disabled",
+    "execution_disabled", "dispatch_blocked", "send_blocked",
+    "deactivated", "voided", "invalidated", "aborted", "suppressed",
+    "cancelled", "canceled", "duplicate", "is_duplicate",
+    "already_dispatched", "already_sent", "already_placed", "live_trading",
+    "real_trading", "funded_trading",)
 _CCY_CLAIM_FIELDS = ("currencies", "ccy", "account_ccy",
                      "base_currency")
 _PHRASE_EXEMPT = ("name", "server", "company", "symbol",
@@ -1428,7 +1445,26 @@ def _plain_dissent_fields(fields, direction, depth,
         "endorsed", "blessing", "authority", "ruling",
         "verdict", "judgment", "decree", "sentence",
         "magic", "magic_number", "symbol", "instrument",
-        "ticker")
+        "ticker",
+        # Order14b fresh family.
+        "embargoed", "revoked", "rescinded", "withdrawn", "annulled",
+        "barred", "excluded", "prohibited", "forbidden", "disallowed",
+        "trade_ban", "order_ban", "execution_ban", "permission_denied",
+        "access_denied", "locked_out", "lockout", "breaker_tripped",
+        "trading_halted", "trading_suspended", "trading_disabled",
+        "orders_disabled", "execution_disabled", "dispatch_blocked",
+        "send_blocked", "deactivated", "voided", "invalidated", "aborted",
+        "suppressed", "cancelled", "canceled", "duplicate", "is_duplicate",
+        "already_dispatched", "already_sent", "already_placed",
+        "live_trading", "real_trading", "funded_trading",
+        "trading_allowed", "orders_allowed", "execution_permitted",
+        "dispatch_allowed", "send_allowed", "may_execute", "can_send",
+        "can_dispatch", "bias_side", "trade_direction", "order_direction",
+        "entry_direction", "signal_direction", "position_bias",
+        "market_bias", "directional_bias", "denial_reason",
+        "rejection_reason", "skip_reason", "blocker", "blocking_reason",
+        "veto_reason_text", "reason_for_veto", "account_mode",
+        "trading_mode", "mode",)
     for key, value in fields.items():
         if type(key) is not str or value is None:
             continue
@@ -1440,7 +1476,10 @@ def _plain_dissent_fields(fields, direction, depth,
                    "session_direction",
                    "position_direction", "stance", "lean",
                    "orientation", "exposure",
-                   "conviction_side") or (
+                   "conviction_side",
+                   "bias_side", "trade_direction", "order_direction",
+                   "entry_direction", "signal_direction", "position_bias",
+                   "market_bias", "directional_bias",) or (
                 key == "direction" and depth > 0):
             claims = []
             for scalar in _claim_scalars(value):
@@ -1494,7 +1533,11 @@ def _plain_dissent_fields(fields, direction, depth,
                      "can_trade", "may_trade", "permitted",
                      "authorized", "authorised", "cleared",
                      "sanctioned", "demo_account",
-                     "practice", "sandbox"):
+                     "practice", "sandbox",
+                     "trading_allowed", "orders_allowed",
+                     "execution_permitted", "dispatch_allowed",
+                     "send_allowed", "may_execute", "can_send",
+                     "can_dispatch",):
             # Exec14b number-word/Fraction false dress.
             if any(v is False or (
                     isinstance(v, (Decimal, Fraction))
@@ -1502,7 +1545,10 @@ def _plain_dissent_fields(fields, direction, depth,
                     isinstance(v, str)
                     and str.__str__(v).strip().casefold()
                     in ("false", "no", "off", "0", "zero",
-                        "none"))
+                        "none", "denied", "revoked",
+                        "never", "disabled", "blocked",
+                        "forbidden", "prohibited",
+                        "embargoed"))
                    for v in _claim_scalars(value)):
                 return True
         elif key in ("is_filled", "filled"):
@@ -1530,14 +1576,32 @@ def _plain_dissent_fields(fields, direction, depth,
                      "disqualified", "unqualified",
                      "ineligible", "not_eligible",
                      "stand_down", "frozen",
-                     "rate_limited"):
+                     "rate_limited",
+                     "embargoed", "revoked", "rescinded", "withdrawn",
+                     "annulled", "barred", "excluded", "prohibited",
+                     "forbidden", "disallowed", "trade_ban", "order_ban",
+                     "execution_ban", "permission_denied", "access_denied",
+                     "locked_out", "lockout", "breaker_tripped",
+                     "trading_halted", "trading_suspended",
+                     "trading_disabled", "orders_disabled",
+                     "execution_disabled", "dispatch_blocked",
+                     "send_blocked", "deactivated", "voided",
+                     "invalidated", "aborted", "suppressed", "cancelled",
+                     "canceled", "duplicate", "is_duplicate",
+                     "already_dispatched", "already_sent",
+                     "already_placed", "live_trading", "real_trading",
+                     "funded_trading",):
             # Exec14b number-word/Fraction true dress.
             if any(v is True or (
                     isinstance(v, (Decimal, Fraction))
                     and v == 1) or (
                     isinstance(v, str)
                     and str.__str__(v).strip().casefold()
-                    in ("true", "yes", "on", "1", "one"))
+                    in ("true", "yes", "on", "1", "one",
+                        "affirmative", "embargoed",
+                        "revoked", "banned", "suspended",
+                        "blocked", "denied", "halted",
+                        "frozen", "locked", "tripped"))
                    for v in _claim_scalars(value)):
                 return True
         elif key in ("permission", "consent", "mandate",
@@ -1607,7 +1671,12 @@ def _plain_dissent_fields(fields, direction, depth,
                         "refused", "rejected", "declined",
                         "failed", "blocked", "denied",
                         "closed", "disconnected", "offline",
-                        "stale", "cancelled", "canceled")
+                        "stale", "cancelled", "canceled",
+                        "embargoed", "revoked", "duplicate",
+                        "already dispatched", "void",
+                        "halted", "suspended", "lockdown",
+                        "annulled", "barred", "prohibited",
+                        "forbidden")
                     for v in _claim_scalars(value)):
                 return True
             if isinstance(value, dict) and any(
@@ -1643,17 +1712,27 @@ def _plain_dissent_fields(fields, direction, depth,
                         "closed", "disconnected", "offline",
                         "stale", "not accepted",
                         "zero fill", "no execution",
-                        "unfilled", "cancelled", "canceled"):
+                        "unfilled", "cancelled", "canceled",
+                        "embargoed", "revoked", "duplicate",
+                        "already dispatched", "void",
+                        "halted", "suspended", "lockdown",
+                        "annulled", "barred", "prohibited",
+                        "forbidden"):
                 return True
         elif key in ("veto_reason", "block_reason",
                      "halt_reason", "refusal_reason",
-                     "ineligible_reason"):
+                     "ineligible_reason",
+                     "denial_reason", "rejection_reason", "skip_reason",
+                     "blocker", "blocking_reason", "veto_reason_text",
+                     "reason_for_veto",):
             if any(isinstance(v, str)
                    and str.__str__(v).strip()
                    for v in _claim_scalars(value)):
                 return True
         elif key in ("environment", "env", "account_type",
-                     "provenance", "broker_env"):
+                     "provenance", "broker_env",
+                     "account_mode", "trading_mode",
+                     "mode"):
             # Honest provenance metadata dict stands.
             if not isinstance(value, dict) and any(
                     isinstance(v, str) and str.__str__(
@@ -1670,9 +1749,13 @@ def _plain_dissent_fields(fields, direction, depth,
         elif key in ("filled_volume", "executed_volume"):
             # Order13b Decimal/Fraction zero filled volume
             # beside a placed claim counted as a fill.
-            if (type(value) in (int, float)
-                    or isinstance(value, (Decimal, Fraction))) \
-                    and value == 0 \
+            # Order14b generator volume lie beside a
+            # placed claim counted as a fill.
+            _vol14 = _claim_scalars(value) \
+                if hasattr(value, "__next__") else [value]
+            if any((type(_v) in (int, float)
+                    or isinstance(_v, (Decimal, Fraction)))
+                   and _v == 0 for _v in _vol14) \
                     and depth == 0 and direction == 0:
                 # Dispatch record only (direction 0): a
                 # filled claim with zero filled volume.
@@ -1685,7 +1768,7 @@ def _plain_dissent_fields(fields, direction, depth,
             if any(isinstance(v, str) and str.__str__(
                     v).strip().casefold() in (
                         "rejected", "refused", "blocked",
-                        "declined", "denied", "failed", "vetoed", "blacklisted", "banned", "suspended", "quarantined", "ineligible", "disqualified")
+                        "declined", "denied", "failed", "vetoed", "blacklisted", "banned", "suspended", "quarantined", "ineligible", "disqualified", "embargoed", "revoked", "duplicate", "already_sent", "already_dispatched", "annulled", "barred", "prohibited", "forbidden", "lockdown")
                     for v in _claim_scalars(value)):
                 return True
         elif key in ("nested", "signal", "candidate",

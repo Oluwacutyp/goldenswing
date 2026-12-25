@@ -26,6 +26,7 @@ import sqlite3
 import stat
 import unicodedata
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -220,38 +221,173 @@ def _plain_number_canon(text: str) -> str:
     return "".join(out)
 
 
-def _encoded_identity(text: str) -> str | None:
-    """Base64/hex identity dress decoded (order13c:
-    "aHMtb25l" / "68732d6f6e65" armed beside "hs-one").
-    Only readings that decode to a plain identity shape
-    count; a hash-shaped id decoding to junk stands."""
+def _identity_shape(decoded) -> bool:
+    return decoded is not None and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded) \
+        and any(c.isalpha() for c in decoded) \
+        and (any(c in decoded for c in "-_ ")
+             or any(c.isdigit() for c in decoded))
+
+
+@lru_cache(maxsize=4096)
+def _encoded_identity(text: str, _depth: int = 0) -> str | None:
+    """Encoded identity dress decoded (order13c base64/hex;
+    order14c base32/base85/ascii85, hex-spaced,
+    quoted-printable and double-encoded spellings armed
+    beside the plain identity).  Only readings that decode
+    to a plain identity shape count; a hash-shaped id
+    decoding to junk stands."""
     token = text.strip()
-    decoded = None
-    if len(token) >= 6 and len(token) % 2 == 0 \
-            and re.fullmatch(r"[0-9a-fA-F]+", token) \
-            and any(c.isdigit() for c in token) \
-            and any(c in "abcdefABCDEF" for c in token):
+    candidates = []
+    squashed = re.sub(r"[ :]", "", token)
+    if len(squashed) >= 6 and len(squashed) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", squashed) \
+            and any(c.isdigit() for c in squashed) \
+            and any(c in "abcdefABCDEF" for c in squashed) \
+            and (squashed == token or re.fullmatch(
+                r"(?:[0-9a-fA-F]{2}[ :])+[0-9a-fA-F]{2}",
+                token)):
         try:
-            decoded = bytes.fromhex(token).decode("ascii")
+            candidates.append(
+                bytes.fromhex(squashed).decode("ascii"))
         except (ValueError, UnicodeDecodeError):
-            decoded = None
-    elif len(token) >= 8 and len(token) % 4 == 0 \
-            and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+            pass
+    if re.search(r"=[0-9a-fA-F]{2}", token):
+        candidates.append(re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), token))
+    if len(token) >= 8 and len(token) % 4 != 1 \
+            and re.fullmatch(r"[A-Za-z0-9+/\-_]+={0,2}", token):
         try:
-            raw = base64.b64decode(token, validate=True)
-            decoded = raw.decode("ascii")
-            if base64.b64encode(raw).decode("ascii") \
-                    .rstrip("=") != token.rstrip("="):
-                decoded = None
+            raw = base64.b64decode(
+                token + "=" * (-len(token) % 4),
+                altchars=b"-_", validate=False)
+            if base64.b64encode(raw).decode("ascii").rstrip("=") \
+                    == token.rstrip("=") or base64.urlsafe_b64encode(
+                        raw).decode("ascii").rstrip("=") \
+                    == token.rstrip("="):
+                candidates.append(raw.decode("ascii"))
         except (ValueError, UnicodeDecodeError):
-            decoded = None
-    if decoded is None or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded) \
-            or not any(c.isalpha() for c in decoded) \
-            or not (any(c in decoded for c in "-_ ")
-                    or any(c.isdigit() for c in decoded)):
-        return None
-    return decoded.casefold()
+            pass
+    core32 = token.rstrip("=")
+    if len(core32) >= 8 and re.fullmatch(r"[A-Z2-7]+", core32) \
+            and len(core32) % 8 != 1:
+        try:
+            raw = base64.b32decode(
+                core32 + "=" * (-len(core32) % 8))
+            if base64.b32encode(raw).decode("ascii").rstrip("=") \
+                    == core32:
+                candidates.append(raw.decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if len(token) >= 5:
+        for decode, encode in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decode(token)
+                if encode(raw).decode("ascii") == token:
+                    candidates.append(raw.decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+    for decoded in candidates:
+        if not _identity_shape(decoded):
+            continue
+        if _depth < 2:
+            nested = _encoded_identity(decoded, _depth + 1)
+            if nested is not None:
+                return nested
+        return decoded.casefold()
+    return None
+
+
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "nopqrstuvwxyzabcdefghijklm")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+
+
+def _number_word_fold(text: str) -> str:
+    """Number words folded to digits, digit dress kept
+    verbatim ("hs-one" -> "hs1", "hs-100" -> "hs100"):
+    zero-stripping here would collapse hs-10 into hs-1
+    through the reversal twin (order14c)."""
+    chunks = re.findall(r"[a-z0-9]+", text)
+    tokens: list[str] = []
+    for chunk in chunks:
+        if chunk.isdigit() or chunk.isalpha():
+            tokens.append(chunk)
+            continue
+        leet = chunk.translate(_LEET_WORD)
+        if leet.isalpha() and (leet in _NUMBER_WORDS
+                               or leet in _ORDINAL_WORDS):
+            tokens.append(leet)
+        else:
+            tokens.extend(re.findall(r"[a-z]+|[0-9]+", chunk))
+    out, i = [], 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token.isdigit():
+            out.append(token)
+            i += 1
+            continue
+        parsed = _number_at(tokens, i)
+        if parsed is not None:
+            out.append(str(parsed[0]))
+            i += parsed[1]
+            continue
+        # Glued number word ("fillone" is "fill-one"
+        # reversed-then-folded): fold the suffix/prefix.
+        glued = None
+        for word in _NUMBER_VOCAB:
+            if len(word) >= 3 and token.endswith(word) \
+                    and len(token) - len(word) >= 3:
+                glued = token[:-len(word)] + str(
+                    _number_at([word], 0)[0])
+                break
+            if len(word) >= 3 and token.startswith(word) \
+                    and len(token) - len(word) >= 3:
+                glued = str(_number_at([word], 0)[0]) \
+                    + token[len(word):]
+                break
+        if glued is not None:
+            out.append(glued)
+            i += 1
+            continue
+        if len(token) > 2:
+            token = token.replace("rn", "m") \
+                .replace("vv", "w").replace("cl", "d")
+        out.append(token)
+        i += 1
+    return "".join(out)
+
+
+@lru_cache(maxsize=4096)
+def _identity_variants(folded: str) -> frozenset:
+    """Involution-dress readings of one identity (order14c:
+    rot13/reversed/atbash twins — the order13c named
+    residual — armed/adopted twice).  Pairwise set
+    intersection, never a single canon: reversal plus
+    zero-stripping as one canon collapses hs-10 into
+    hs-1.  Purely numeric identities have no variants (a
+    reversed broker number is a different fill)."""
+    if not any(c.isalpha() for c in folded):
+        return frozenset()
+    seen = {folded}
+    frontier = [folded]
+    while frontier and len(seen) < 64:
+        current = frontier.pop()
+        for variant in (current.translate(_ROT13),
+                        current[::-1],
+                        current.translate(_ATBASH),
+                        _number_word_fold(current)):
+            if variant and variant not in seen:
+                seen.add(variant)
+                frontier.append(variant)
+    return frozenset(_number_word_fold(v) for v in seen)
+
 
 
 _CONFUSABLES = str.maketrans({
@@ -335,9 +471,11 @@ def _is_secret_key(key: str) -> bool:
     homoglyph/fullwidth/leet key spellings persisted
     verbatim while token_count/fencing_token/session_*/
     pin_bar must survive)."""
-    folded = _fold_text(key)
+    folded = _fold_text(key).translate(
+        str.maketrans({"@": "a", "$": "s"}))
     canon = re.sub(r"[^a-z0-9]", "", folded)
-    if canon in _HONEST_KEYS:
+    if canon in _HONEST_KEYS or canon.translate(
+            _LEET_WORD) in _HONEST_KEYS:
         return False
     if canon in ("key", "seed"):
         return True
@@ -352,12 +490,19 @@ def _is_secret_key(key: str) -> bool:
     if any(part in canon or part in leet_canon
            for part in _STRONG_SECRET_PARTS):
         return True
-    if canon in _WEAK_SECRET_SEGMENTS:
+    if canon in _WEAK_SECRET_SEGMENTS \
+            or leet_canon in _WEAK_SECRET_SEGMENTS:
         return True
-    if set(segments) & _WEAK_SECRET_SEGMENTS:
+    if set(segments) & _WEAK_SECRET_SEGMENTS or {
+            s.translate(_LEET_WORD) for s in segments} \
+            & _WEAK_SECRET_SEGMENTS:
         return True
-    return canon.startswith(("pwd", "bearer")) or canon.endswith(
-        ("token", "secret", "password", "passwd", "cookie"))
+    return canon.startswith(("pwd", "bearer")) \
+        or leet_canon.startswith(("pwd", "bearer")) \
+        or canon.endswith(
+            ("token", "secret", "password", "passwd", "cookie")) \
+        or leet_canon.endswith(
+            ("token", "secret", "password", "passwd", "cookie"))
 
 
 _HONEST_PHRASES = re.compile(
@@ -369,7 +514,10 @@ _SECRET_SHAPE_RE = re.compile(
     r"|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{16}"
     r"|xox[baprs]-[A-Za-z0-9-]{8,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
-    r"\.[A-Za-z0-9_-]{8,})")
+    r"\.[A-Za-z0-9_-]{8,}"
+    r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{8,}"
+    r"|AIza[A-Za-z0-9_-]{8,}"
+    r"|-----BEGIN[^-]*PRIVATE KEY-----\s*\S+)")
 _BEARER_GLUED_RE = re.compile(
     r"(?i)\bBearer(?=[A-Za-z0-9_-]{8,}(?:\s|$|[^A-Za-z0-9_-]))"
     r"[A-Za-z0-9_-]+")
@@ -401,9 +549,16 @@ def _protect_honest(text, redact):
 
 
 _EXTRA_SECRET_RE = re.compile(
-    r"(?i)\b(pin|otp|totp|mfa|jwt|csrf|mnemonic|"
-    r"signing[-_ ]?key|master[-_ ]?key)\b\s*"
-    r"(?:[:=]|\s+is\s+|\s+)\s*"
+    r"(?i)\b(p@ssw[o0]rd|pass[-_ ]?word|password|passwd|"
+    r"passcode|pass[-_ ]?phrase|seed[-_ ]?phrase|mnemonic|"
+    r"api[-_ ]?key|access[-_ ]?key|secret[-_ ]?key|"
+    r"encryption[-_ ]?key|access[_-]?token|auth[_-]?token|"
+    r"bot[_-]?token|private[-_ ]?key|signing[-_ ]?key|"
+    r"master[-_ ]?key|authorization|credentials?|secret|"
+    r"token|t0ken|bearer|b3arer|cookie|"
+    r"pin|otp|totp|mfa|jwt|csrf|"
+    r"session(?:[_-]?id)?|chat[_-]?id|owner[_-]?id|"
+    r"account[_-]?id)\b(?:\s*[:=]\s*|\s+-\s+|\s+is\s+|\s+)"
     r"(?!(?:<redacted>|\[redacted\]))\S+")
 
 
@@ -415,10 +570,24 @@ def _identity_canon(value: str) -> str:
         _canon(value).translate(_CONFUSABLES))
 
 
+def _identity_twin(a, b) -> bool:
+    if type(a) is not str or type(b) is not str:
+        return False
+    if _identity_canon(a) == _identity_canon(b):
+        return True
+    def variants(value):
+        encoded = _encoded_identity(value)
+        if encoded is not None:
+            return _identity_variants(_fold_text(encoded))
+        return _identity_variants(
+            _canon(value).translate(_CONFUSABLES))
+    return bool(variants(a) & variants(b))
+
+
 def _redact_honest(value: str) -> str:
     return _protect_honest(
-        value, lambda t: _redact_shapes(
-            _EXTRA_SECRET_RE.sub(r"\1=<redacted>", _redact(t))))
+        value, lambda t: _redact_shapes(_redact(
+            _EXTRA_SECRET_RE.sub(r"\1=<redacted>", t))))
 
 
 def _clean_identity(value, what="setup_id") -> str:
@@ -533,27 +702,69 @@ _TERMINAL_WORDS = frozenset({
     "rejected", "expired", "cancelled", "canceled", "closed",
     "claimed", "touched", "executed", "done", "complete",
     "completed", "terminated", "dead", "killed", "settled",
-    "orderfilled", "stoppedout", "tphit", "slhit"})
+    "orderfilled", "stoppedout", "tphit", "slhit",
+    # Order14c partial/working/liquidated dress.
+    "partiallyfilled", "partialfill", "partiallyclosed",
+    "partialclose", "halfclosed", "working", "submitted",
+    "pending", "pendingfill", "liquidated", "liquidation",
+    "stophit", "targethit", "takeprofithit", "forceclosed",
+    "marginclosed"})
 _STATUS_KEYS = frozenset({
     "status", "stage", "state", "phase", "disposition",
-    "lifecycle", "outcome"})
+    "lifecycle", "outcome", "result", "verdict"})
+
+
+def _status_key_canon(key) -> bool:
+    if type(key) is not str:
+        return False
+    canon = _dup_key_canon(key)
+    return canon in _STATUS_KEYS or canon.endswith(
+        ("status", "state", "stage", "phase", "outcome",
+         "disposition", "lifecycle"))
 _SYNONYM_LEG_KEYS = frozenset({
     "stopprice", "protectivestop", "slprice", "stoploss",
     "stoplossprice", "sl", "takeprofit", "takeprofitprice",
     "targetprice", "tpprice", "tp", "profittarget",
     "targetlevel", "stopvalue", "targetvalue", "slvalue",
-    "tpvalue"})
+    "tpvalue",
+    # Order14c: protective_sl/owner_stop/target beside the
+    # exact stop/level, and legs nested under meta/legs.
+    "protectivesl", "ownerstop", "guardstop", "hardstop",
+    "initialstop", "exitstop", "invalidationprice",
+    "takeprofitlevel", "target", "profitlevel"})
 
 
 def _terminal_value(value) -> bool:
-    if type(value) is str:
-        canon = re.sub(r"[^a-z0-9]", "", _fold_text(value))
-        return canon in _TERMINAL_WORDS
     if type(value) in (list, tuple):
         return any(_terminal_value(v) for v in value)
     if type(value) is dict:
         return any(_terminal_value(v) for v in value.values())
-    return False
+    if type(value) is not str:
+        return False
+    canon = re.sub(r"[^a-z0-9]", "", _fold_text(value))
+    leet = canon.translate(str.maketrans(
+        {"1": "i", "3": "e", "0": "o", "4": "a", "5": "s",
+         "7": "t"}))
+    variants = {canon, leet, canon.translate(_ROT13),
+                canon[::-1], canon.translate(_ATBASH)}
+    encoded = _encoded_identity(value)
+    if encoded is not None:
+        variants.add(re.sub(r"[^a-z0-9]", "", encoded))
+    else:
+        # A bare terminal word has no separator/digit, so
+        # the identity-shape gate refuses its base64 dress;
+        # decode it here against the closed word set only.
+        try:
+            raw = base64.b64decode(
+                value.strip() + "=" * (-len(value.strip()) % 4),
+                altchars=b"-_", validate=False)
+            if base64.b64encode(raw).decode(
+                    "ascii").rstrip("=") == value.strip().rstrip("="):
+                variants.add(re.sub(
+                    r"[^a-z0-9]", "", raw.decode("ascii").casefold()))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return bool(variants & _TERMINAL_WORDS)
 
 
 def _nested_status_refusal(setup: dict, _depth=0) -> None:
@@ -571,7 +782,7 @@ def _nested_status_refusal(setup: dict, _depth=0) -> None:
         if type(key) is not str:
             continue
         canon = _dup_key_canon(key)
-        if canon in _STATUS_KEYS and value is not None:
+        if _status_key_canon(key) and value is not None:
             if _depth == 0 and canon in (
                     "status", "stage", "state") and not (
                     type(value) is str
@@ -589,16 +800,29 @@ def _nested_status_refusal(setup: dict, _depth=0) -> None:
                     _nested_status_refusal(item, _depth + 1)
 
 
-def _synonym_leg_refusal(setup: dict) -> None:
+def _synonym_leg_refusal(setup: dict, _depth: int = 0) -> None:
     """A synonym SL/TP leg beside the exact stop/level is
     ambiguous truth (order13c: stop_price/protective_stop/
     target_price in the arm payload were persisted and
-    ignored while the computed geometry governed)."""
-    for key in setup:
+    ignored while the computed geometry governed;
+    order14c: protective_sl/owner_stop/target and legs
+    nested under meta/legs hid the same way).  The honest
+    zone/target_hierarchy objects are geometry, not legs."""
+    if _depth > 12:
+        raise ValueError("setup payload is too deep")
+    for key, value in setup.items():
         if type(key) is str and _dup_key_canon(key) \
                 in _SYNONYM_LEG_KEYS:
             raise ValueError(
                 f"setup carries a synonym leg field: {key!r}")
+        if _depth == 0 and key in ("zone", "target_hierarchy"):
+            continue
+        if type(value) is dict:
+            _synonym_leg_refusal(value, _depth + 1)
+        elif type(value) in (list, tuple):
+            for item in value:
+                if type(item) is dict:
+                    _synonym_leg_refusal(item, _depth + 1)
 
 def _validate_geometry(setup: dict, direction: int) -> None:
     level = stop = None
@@ -809,11 +1033,10 @@ class SetupStore:
                 rows = con.execute(
                     "SELECT setup_id FROM hot_scalp_setups"
                 ).fetchall()
-                canon = _identity_canon(setup_id)
                 for row in rows:
                     other = row["setup_id"]
                     if other != setup_id and type(other) is str \
-                            and _identity_canon(other) == canon:
+                            and _identity_twin(other, setup_id):
                         raise SetupStoreError(
                             "setup_id is an encoded duplicate of "
                             "an existing setup")
@@ -889,14 +1112,14 @@ class SetupStore:
                            'invalidated','blocked','order_reconciled')
                     ORDER BY formed_at, setup_id""").fetchall()
             out = []
-            seen = set()
+            seen = []
             for row in rows:
                 item = self._validate_row(dict(row))
-                canon = _identity_canon(item["setup_id"])
-                if canon in seen:
+                if any(_identity_twin(item["setup_id"], other)
+                       for other in seen):
                     raise SetupStoreError(
                         "active setups carry encoded duplicate ids")
-                seen.add(canon)
+                seen.append(item["setup_id"])
                 if item["status"] in ("armed", "touched"):
                     out.append(item)
             return out
@@ -1040,8 +1263,7 @@ class SetupStore:
                 ).fetchall():
                     other = row["setup_id"]
                     if other != setup_id and type(other) is str \
-                            and _identity_canon(other) \
-                            == _identity_canon(setup_id):
+                            and _identity_twin(other, setup_id):
                         raise SetupStoreError(
                             "event setup_id is an encoded twin "
                             "of an existing setup")
@@ -1052,8 +1274,8 @@ class SetupStore:
                 ).fetchall():
                     if type(row["event_id"]) is str and (
                             row["event_id"] == event_id
-                            or _identity_canon(row["event_id"])
-                            == _identity_canon(event_id)):
+                            or _identity_twin(
+                                row["event_id"], event_id)):
                         existing = row
                         break
                 if existing is not None:

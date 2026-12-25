@@ -658,7 +658,10 @@ def test_except_return_census():
     # 135 on exec14 ship: +2 exec14 singles enumerated
     # in the census note above, fail-closed and reasoned
     # in place (asserted below).
-    assert len(single) == 135
+    # 134 on order14: the NativeCallKilled handler gained
+    # the exactly-once ledger add before its named return
+    # (single -> multi below), reasoned in place.
+    assert len(single) == 134
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -718,7 +721,9 @@ def test_except_return_census():
     # _with_descriptor_fields multi enumerated above
     # (declared descriptor AttributeError books
     # _JUNK_CLAIM dissent), token-asserted below.
-    assert len(multi) == 123
+    # 124 on order14: NativeCallKilled handler single ->
+    # multi (exactly-once ledger add, token below).
+    assert len(multi) == 124
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books
@@ -743,7 +748,11 @@ def test_except_return_census():
               # books an unreadable descriptor as a junk
               # dissent claim — a surfaced fail-closed
               # value, same class as "unstopped"/veto.
-              "_JUNK_CLAIM")
+              "_JUNK_CLAIM",
+              # order14: NativeCallKilled books the send in
+              # the exactly-once ledger before its named
+              # native.killed return — surfaced, never retry.
+              "_ledger14")
     for node in multi:
         body = ast.unparse(node)
         assert any(t in body for t in tokens), (
