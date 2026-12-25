@@ -376,13 +376,16 @@ _SECRET_PHRASE_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])"
     r"(?:((?:recovery|seed|secret|private|pass|backup|wallet)"
     r"[\s_-]phrase"
+    # tg13c: wallet-seed / seed-words tails and 2fa/mfa code
+    # labels rode out whole beside the redacted first word.
+    r"|wallet[\s_-]seed|seed[\s_-]words"
     r"|passphrase|password|passcode|pass[\s_-]code"
     r"|one[\s_-]time[\s_-](?:code|passcode|password)"
     r"|(?:verification|security|auth|login|backup|recovery"
-    r"|reset|access)[\s_-]code"
+    r"|reset|access|2fa|mfa|totp)[\s_-]code"
     r"|api[\s_-]key|private[\s_-]key|secret[\s_-]key"
     r"|access[\s_-]token|session[\s_-](?:token|id|key)"
-    r"|mnemonic|otp|totp|cvv|ssn|iban)"
+    r"|authorization|mnemonic|otp|totp|cvv|ssn|iban)"
     # config12b affix labels: passcode_usd= / iban_2= /
     # cvv_2 X are the same phrase secret with a twin suffix.
     r"(?:[_-](?:usd|eur|gbp|2|old|new|backup))?"
@@ -1152,13 +1155,27 @@ class CallbackRegistry:
             "undetermined", "notknown", "neverheard",
             "noanswer", "noresponse", "brokerdidnotanswer",
             "checkaccount", "beforeretry", "verifyaccount",
-            "whetheritfilled", "whetheritlanded"))
+            "whetheritfilled", "whetheritlanded",
+            # tg13c plain-English ambiguity: acceptance /
+            # acknowledgement / confirmation / connection /
+            # reply synonyms released the claim and Execute
+            # replayed ("acceptance unknown", "submitted
+            # but unacknowledged", "reply lost in transit").
+            "unacknowledged", "unverifiable", "neverarrived",
+            "noconfirmation", "connectiondropped",
+            "droppedafter", "brokersilence", "replylost",
+            "lostintransit", "timedoutwaiting",
+            "timeoutwaiting", "acknowledgementnever",
+            "acknowledgmentnever", "noreplyfrom",
+            "replynever", "silenceafter"))
         _subject = any(word in folded for word in (
             "outcome", "result", "fill", "execution",
             "executed", "status", "state", "confirm",
             "placed", "opened", "live", "sent", "submitted",
             "order", "position", "trade", "broker", "account",
-            "landed", "retry", "filled"))
+            "landed", "retry", "filled", "acceptance",
+            "acknowledgement", "acknowledgment",
+            "connection", "reply", "submit", "sending"))
         _maybe = any(word in folded for word in (
             "mayhave", "mighthave", "couldhave", "maybe",
             "possibly", "perhaps", "mayexist", "mightexist",

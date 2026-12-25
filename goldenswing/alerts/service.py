@@ -18,8 +18,10 @@ others and never propagates.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 import threading
+import weakref
 from types import SimpleNamespace
 
 from .. import charts
@@ -302,6 +304,13 @@ def _signal_dissent(signal, forecast_line,
             text = exact_str(current) or ""
             if _phrase(text):
                 return text
+        elif isinstance(current, (bytes, bytearray)):
+            # tg13c: bytes dress dissent named nobody.
+            raw = bytes(current[:4096]) \
+                if len(current) <= 4096 else b""
+            text = raw.decode("utf-8", "ignore")
+            if _phrase(text):
+                return text
         elif isinstance(current, dict):
             stack.extend(dict.values(current))
         elif isinstance(current, (list, tuple, set,
@@ -314,7 +323,63 @@ def _signal_dissent(signal, forecast_line,
                     current, slice(None, 1024))))
             else:
                 stack.extend(list(current)[:1024])
+        else:
+            # tg13c: nested-object / generator dress -- a
+            # note object or a generator yielding the
+            # dissent dispatched as a clean signal.
+            try:
+                nested = exact_dict(vars(current))
+            except TypeError:
+                nested = None
+            if nested:
+                stack.extend(nested.values())
+                continue
+            try:
+                iterator = iter(current)
+            except BaseException:  # noqa: BLE001,S112
+                continue
+            if iterator is current or hasattr(
+                    current, "__next__"):
+                try:
+                    items = list(itertools.islice(
+                        iterator, 65))
+                except BaseException:  # noqa: BLE001
+                    return "unreadable dissent shape"
+                if len(items) > 64:
+                    return "unreadable dissent shape"
+                stack.extend(items)
     return None
+
+
+#: Shadow claims (tg13c): a sender/renderer clearing or
+#: rebinding the service's own claim stores mid-dispatch
+#: and re-entering process() duplicated the mirror send --
+#: the visible stores were the only authority.  The shadow
+#: lives outside the service object, keyed weakly by it;
+#: a claim consults and restores from both.
+_CLAIM_SHADOW: weakref.WeakKeyDictionary = \
+    weakref.WeakKeyDictionary()
+_CLAIM_SHADOW_LOCK = threading.RLock()
+
+
+def _shadow_for(service):
+    try:
+        with _CLAIM_SHADOW_LOCK:
+            shadow = _CLAIM_SHADOW.get(service)
+            if shadow is None:
+                shadow = {"seen": {}, "last": {}, "owner": {}}
+                _CLAIM_SHADOW[service] = shadow
+            return shadow
+    except BaseException:  # noqa: BLE001 -- unhashable service
+        try:
+            shadow = service.__dict__.get("_claim_shadow")
+            if type(shadow) is not dict:
+                shadow = {"seen": {}, "last": {}, "owner": {}}
+                object.__setattr__(
+                    service, "_claim_shadow", shadow)
+            return shadow
+        except BaseException:  # noqa: BLE001
+            return None
 
 
 class AlertService:
@@ -409,10 +474,49 @@ class AlertService:
             return None
         return (name, index, side)
 
-    def _is_duplicate_locked(self, identity) -> bool:
-        if identity in self._seen:
+    def _sync_shadow_locked(self):
+        """Merge visible stores into the shadow and rebuild
+        the visible stores from it (tg13c): cleared/rebound/
+        junk visible state never re-arms a claimed identity.
+        Caller holds _CLAIM_SHADOW_LOCK."""
+        shadow = _shadow_for(self)
+        if shadow is None:
+            return None
+        seen = _safe_attr(self, "_seen")
+        if type(seen) is dict:
+            for key, value in list(seen.items())[:8192]:
+                shadow["seen"].setdefault(key, value)
+        last = _safe_attr(self, "_last_alert_bar")
+        if type(last) is dict:
+            for key, value in list(last.items())[:8192]:
+                if type(value) is int and (
+                        key not in shadow["last"]
+                        or value > shadow["last"][key]):
+                    shadow["last"][key] = value
+        owner = _safe_attr(self, "_id_owner")
+        if type(owner) is dict:
+            for key, value in list(owner.items())[:8192]:
+                shadow["owner"].setdefault(key, value)
+        try:
+            object.__setattr__(
+                self, "_seen", dict(shadow["seen"]))
+            object.__setattr__(
+                self, "_last_alert_bar", dict(shadow["last"]))
+            object.__setattr__(
+                self, "_id_owner", dict(shadow["owner"]))
+            object.__setattr__(
+                self, "_seen_ids", set(shadow["seen"].values()))
+        except BaseException:  # noqa: BLE001,S110 -- shadow holds
+            pass
+        return shadow
+
+    def _is_duplicate_locked(self, identity, shadow=None) -> bool:
+        seen = shadow["seen"] if shadow else self._seen
+        if identity in seen:
             return True
-        last = self._last_alert_bar.get((identity[0], identity[2]))
+        last_map = shadow["last"] if shadow \
+            else self._last_alert_bar
+        last = last_map.get((identity[0], identity[2]))
         # Absolute distance (tg7c): replaying bars just BEFORE
         # the last alert (499, 498, ... after 500) each alerted
         # again — the signed diff read as outside cooldown.
@@ -424,8 +528,9 @@ class AlertService:
         identity = self._identity(instrument, direction, bar_index)
         if identity is None:
             return True     # unidentifiable: suppress, never spam
-        with self._lock:
-            return self._is_duplicate_locked(identity)
+        with _CLAIM_SHADOW_LOCK:
+            shadow = self._sync_shadow_locked()
+            return self._is_duplicate_locked(identity, shadow)
 
     def _claim(self, identity, base_alert_id):
         """Atomically claim ``identity`` before rendering.
@@ -435,8 +540,9 @@ class AlertService:
         prefix id already belongs to a DIFFERENT identity
         (XAUUSD vs XAUJPY on the same bar both mint XAU500L —
         callbacks/outbox files keyed by that id would collide)."""
-        with self._lock:
-            if self._is_duplicate_locked(identity):
+        with _CLAIM_SHADOW_LOCK:
+            shadow = self._sync_shadow_locked()
+            if self._is_duplicate_locked(identity, shadow):
                 return None
             alert_id = base_alert_id
             owner = self._id_owner.get(alert_id)
@@ -462,10 +568,14 @@ class AlertService:
             # Out-of-order bars never rewind the cooldown clock.
             self._last_alert_bar[key] = identity[1] \
                 if prev_last is None else max(prev_last, identity[1])
-            self._prune_locked(keep=identity)
+            if shadow is not None:
+                shadow["seen"][identity] = alert_id
+                shadow["owner"][alert_id] = identity
+                shadow["last"][key] = self._last_alert_bar[key]
+            self._prune_locked(keep=identity, shadow=shadow)
             return alert_id, prev_last
 
-    def _prune_locked(self, keep) -> None:
+    def _prune_locked(self, keep, shadow=None) -> None:
         cap = self._MAX_SEEN
         if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
             cap = 4096
@@ -476,34 +586,49 @@ class AlertService:
                 items = list(self._seen.items())
                 oldest = items[1][0]
             old_id = self._seen.pop(oldest)
+            if shadow is not None:
+                shadow["seen"].pop(oldest, None)
             if self._id_owner.get(old_id) == oldest:
                 del self._id_owner[old_id]
                 self._seen_ids.discard(old_id)
+                if shadow is not None:
+                    shadow["owner"].pop(old_id, None)
         while len(self._last_alert_bar) > cap:
             oldest_key = next(iter(self._last_alert_bar))
             if oldest_key == (keep[0], keep[2]) \
                     and len(self._last_alert_bar) > 1:
                 oldest_key = list(self._last_alert_bar)[1]
             del self._last_alert_bar[oldest_key]
+            if shadow is not None:
+                shadow["last"].pop(oldest_key, None)
 
     def _rollback(self, identity, alert_id, prev_last) -> None:
         """Undo a claim whose render/build failed, so the same
         signal can alert on retry.  The cooldown clock is restored
         only if no later claim advanced it meanwhile."""
-        with self._lock:
+        with _CLAIM_SHADOW_LOCK:
+            shadow = self._sync_shadow_locked()
             if self._seen.get(identity) == alert_id:
                 del self._seen[identity]
+                if shadow is not None:
+                    shadow["seen"].pop(identity, None)
             if self._id_owner.get(alert_id) == identity:
                 del self._id_owner[alert_id]
                 self._seen_ids.discard(alert_id)
+                if shadow is not None:
+                    shadow["owner"].pop(alert_id, None)
             key = (identity[0], identity[2])
             claimed_last = identity[1] if prev_last is None \
                 else max(prev_last, identity[1])
             if self._last_alert_bar.get(key) == claimed_last:
                 if prev_last is None:
                     self._last_alert_bar.pop(key, None)
+                    if shadow is not None:
+                        shadow["last"].pop(key, None)
                 else:
                     self._last_alert_bar[key] = prev_last
+                    if shadow is not None:
+                        shadow["last"][key] = prev_last
 
     def process(self, df, state, signal, *, instrument: str = "XAUUSD",
                 mode: str = "swing", features=None,
@@ -569,6 +694,21 @@ class AlertService:
             raise
         alert.alert_id = alert_id
         dissent = _dissent(signal, forecast_line)
+        if dissent is None:
+            # tg13c: dissent beside the signal in mode /
+            # instrument / features / forecast attributes
+            # dispatched to every sender (mirror included)
+            # as a clean signal.
+            for _value in (mode, instrument):
+                if phrase_dissent(_value):
+                    dissent = _value
+                    break
+        if dissent is None and features is not None:
+            dissent = _dissent(
+                SimpleNamespace(features=features), None)
+        if dissent is None and forecast is not None:
+            dissent = _dissent(
+                SimpleNamespace(forecast=forecast), None)
         if dissent is not None:
             # Refused/mirror-only signal (tg12c): renders
             # NOT TAKEN named for the owner, mirrors nothing

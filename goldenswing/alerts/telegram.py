@@ -1314,7 +1314,35 @@ _DISSENT_PHRASES = frozenset({
     ("trade", "canceled"), ("entry", "cancelled"),
     ("entry", "canceled"), ("not", "a", "trade"),
     ("do", "not", "take"), ("stand", "down"),
-    ("signal", "withdrawn"), ("setup", "withdrawn")})
+    ("signal", "withdrawn"), ("setup", "withdrawn"),
+    # tg13b fresh dissent: fill that never arrived, routing
+    # withheld, stale/closed setup, zero fill, owner eyes.
+    ("never", "got", "filled"), ("fill", "never", "arrived"),
+    ("did", "not", "fill"), ("broker", "turned", "it", "down"),
+    ("turned", "down"), ("execution", "was", "refused"),
+    ("we", "are", "not", "in", "this", "trade"),
+    ("not", "in", "this", "trade"),
+    ("no", "position", "exists"), ("trade", "never", "went"),
+    ("keep", "this", "off", "the", "mirror"),
+    ("off", "the", "mirror"), ("withhold", "from", "mirror"),
+    ("withhold", "from", "the", "mirror"),
+    ("do", "not", "share"), ("not", "for", "distribution"),
+    ("signal", "is", "stale"), ("signal", "stale"),
+    ("setup", "no", "longer", "exists"),
+    ("setup", "no", "longer"), ("no", "longer", "exists"),
+    ("entry", "window", "closed"), ("window", "closed"),
+    ("order", "never", "reached"),
+    ("never", "reached", "broker"),
+    ("nothing", "was", "placed"), ("nothing", "placed"),
+    ("zero", "fill"), ("fill", "count", "zero"),
+    ("position", "size", "zero"), ("owner", "eyes", "only"),
+    ("eyes", "only")})
+#: First-word index so variant phrase matching stays
+#: linear in caption tokens, not tokens x phrases.
+_DISSENT_PHRASES_BY_FIRST: dict = {}
+for _phrase in _DISSENT_PHRASES:
+    _DISSENT_PHRASES_BY_FIRST.setdefault(
+        _phrase[0], []).append(_phrase)
 _CONTRACTIONS = {
     "don": ("do", "not"), "doesn": ("does", "not"),
     "didn": ("did", "not"), "isn": ("is", "not"),
@@ -1352,7 +1380,28 @@ _AUTHORITY_FIELDS = frozenset({
     "recipient", "chat", "chat_id", "owner", "owner_id",
     "authority", "audience", "routing", "route", "target",
     "user", "user_id", "actor", "principal", "account",
-    "account_id", "telegram_id", "sender", "author"})
+    "account_id", "telegram_id", "sender", "author",
+    # tg13b authority twins: destination=mirror named the
+    # recipient leg without naming a recipient field.
+    "destination", "dest", "recipient_id", "mirror_id"})
+#: Boolean dress beyond yes/no (tg13b): taken=off /
+#: mirror=disabled / dead=on are the same flags.
+_BOOL_FALSE_VALUES = frozenset({
+    "no", "false", "0", "none", "not", "off", "disabled",
+    "disable", "never"})
+_BOOL_TRUE_VALUES = frozenset({
+    "yes", "true", "1", "on", "enabled", "enable"})
+#: Quantity fields whose zero value denies the fill claim
+#: (tg13b: volume 0.00 / lots=0 / qty=0 beside TAKE).
+_ZERO_QTY_FIELDS = frozenset({
+    "volume", "lot", "lots", "qty", "quantity", "size",
+    "position_size", "fill_count"})
+_ZERO_QTY_RE = re.compile(
+    r"(?<![a-z0-9_])(?:volume|lots?|qty|quantity|"
+    r"position[\s_]+size|fill[\s_]+count)"
+    r"\s*[:=]?\s*0(?:\.0+)?(?![0-9.])"
+    r"|(?<![a-z0-9_])(?:volume|lots?|qty|quantity)"
+    r"\s*[:=]\s*zero(?![a-z0-9_])")
 
 
 def _field_core(name: str) -> str:
@@ -1374,12 +1423,49 @@ def _field_core(name: str) -> str:
         if stripped != core and stripped:
             core = stripped
             changed = True
+        # tg13b: mirror_id / recipient_id judge as their
+        # authority core, like chat_id already did by name.
+        if core.endswith("_id") and len(core) > 3:
+            core = core[:-3]
+            changed = True
     return core
+
+
+def _fold_dissent(text: str) -> str:
+    """Dissent text as the reader decodes it (tg13b).
+
+    Unlike ``_fold_headline`` this fold never runs the
+    markup secret redactor: that redactor erased
+    ``mirror_id=8858363750`` to ``<redacted>`` before the
+    dissent judge read it, so the recipient naming itself
+    mirrored.  Percent/plus/entity dress, fullwidth,
+    zero-width and homoglyphs fold to the plain claim;
+    ``@`` stays a separator (``outcome@rejected``), it is
+    not leet-a here."""
+    decoded = text
+    for _ in range(3):
+        if "%" not in decoded and "&" not in decoded:
+            break
+        nxt = _html.unescape(urllib.parse.unquote(decoded))
+        if nxt == decoded:
+            break
+        decoded = nxt
+    decoded = re.sub(
+        r"(?<=[A-Za-z0-9])\+(?=[A-Za-z0-9])", " ", decoded)
+    folded = unicodedata.normalize("NFKD", decoded)
+    folded = "".join(
+        "" if unicodedata.category(ch) in ("Mn", "Mc", "Me",
+                                           "Cf")
+        else " " if unicodedata.category(ch).startswith("C")
+        else ch for ch in folded)
+    return folded.casefold().translate(_CONFUSABLES) \
+        .translate(_REGIONAL).replace("\ufe0f", "") \
+        .replace("\u2019", "'")
 
 
 def _dissent_tokens(text: str) -> list:
     tokens = re.findall(
-        r"[a-z0-9]+", _fold_headline(_strip_honest_vocab(text)))
+        r"[a-z0-9]+", _fold_dissent(_strip_honest_vocab(text)))
     out = []
     index = 0
     while index < len(tokens):
@@ -1397,9 +1483,45 @@ def _dissent_tokens(text: str) -> list:
 #: Bounded field=value scan: an unbounded name pattern
 #: backtracks quadratically over a megabyte-long token in
 #: attachment bytes (tg12a oversized-photo stall).
+#: tg13b separator dress: quotes/brackets around name or
+#: value (duplicate-key JSON included), arrows, and the
+#: punctuation separators a field can hide behind
+#: (``outcome|rejected``, ``filled/no``, ``filled - no``).
+#: Percent/entity separators fold in ``_fold_dissent``
+#: before this scan.  Weak separators (comma/dot/hyphen…)
+#: only count beside a known dissent value, so prose like
+#: ``state-of-the-art`` beside a TAKE still mirrors; strong
+#: separators (``:=`` arrows brackets) carry the claim-
+#: outcome unknown-value rule too.
 _FIELD_VALUE_RE = re.compile(
-    r"(?<![a-z0-9_])([a-z][a-z0-9_]{0,40})\s*[:=]\s*"
+    r"(?<![a-z0-9_])[\"']?([a-z][a-z0-9_]{0,40})[\"']?\s*"
+    r"(->|=>|[:=]|\s*[\(\[\{]|[|/\\;,.~#@\u2014\u2013-])"
+    r"\s*[\"'\(\[\{]*\s*"
     r"([a-z0-9][a-z0-9_+\-.]{0,60})")
+_STRONG_SEPS = frozenset({":", "=", "->", "=>", "(", "[", "{"})
+#: Negation verbs/filler for the stepped denial
+#: (``never got filled``, ``not in this trade``); any other
+#: intervening word breaks it (``no sweep, filled``).
+_DISSENT_VERBS = frozenset({
+    "filled", "taken", "executed", "opened", "placed",
+    "sent", "mirrored", "traded", "fill", "trade",
+    "arrived", "reached", "went", "exists", "share"})
+_DISSENT_FILLER = frozenset({
+    "got", "was", "been", "is", "are", "in", "this",
+    "that", "the", "a", "an", "longer", "ever",
+    "position", "actually", "really", "yet", "still"})
+
+
+def _field_pairs(folded: str):
+    """(core variants, value variants, strong-sep) per
+    field=value shape in folded text, leet dress included
+    (``0utcome=fai1ed`` judges as outcome=failed)."""
+    for name, sep, value in _FIELD_VALUE_RE.findall(folded):
+        value = value.rstrip(".-")
+        cores = {_field_core(variant)
+                 for variant in _leet_variants(name)}
+        values = set(_leet_variants(value))
+        yield cores, values, sep.strip() in _STRONG_SEPS
 
 
 def _dissent_blocked(text) -> bool:
@@ -1407,30 +1529,62 @@ def _dissent_blocked(text) -> bool:
     exact = _exact_str(text)
     if exact is None or not exact.strip():
         return False
+    # Recipient named in the raw text, before any fold or
+    # redactor can erase it (tg13b mirror_id dress).
+    if "8858363750" in exact:
+        return True
     tokens = _dissent_tokens(exact)
     if any("8858363750" in token for token in tokens):
         return True     # recipient named, affix twins included
-    for size in (2, 3, 4):
-        if any(tuple(tokens[i:i + size]) in _DISSENT_PHRASES
-               for i in range(len(tokens) - size + 1)):
+    variants = [set(_leet_variants(token)) for token in tokens]
+    for i, token_vars in enumerate(variants):
+        for first in token_vars:
+            for phrase in _DISSENT_PHRASES_BY_FIRST.get(
+                    first, ()):
+                if i + len(phrase) <= len(tokens) and all(
+                        phrase[k] in variants[i + k]
+                        for k in range(len(phrase))):
+                    return True
+    for i, token_vars in enumerate(variants):
+        if token_vars & {"un", "non"} and i + 1 < len(tokens) \
+                and variants[i + 1] & _DISSENT_VERBS:
+            return True     # un-filled, prefix split by dress
+        if token_vars & {"not", "never", "no", "nothing"} \
+                and not (i + 1 < len(tokens)
+                         and "only" in variants[i + 1]):
+            for j in range(i + 1, min(len(tokens), i + 5)):
+                if variants[j] & _DISSENT_VERBS:
+                    return True
+                if not variants[j] & _DISSENT_FILLER:
+                    break
+    folded = _fold_dissent(_strip_honest_vocab(exact))
+    if _ZERO_QTY_RE.search(folded):
+        return True     # volume 0.00 / lots=0 beside a claim
+    for cores, values, _strong in _field_pairs(folded):
+        if cores & _OUTCOME_FIELDS \
+                and values & _OUTCOME_DISSENT:
             return True
-    folded = _fold_headline(_strip_honest_vocab(exact))
-    for name, value in _FIELD_VALUE_RE.findall(folded):
-        core = _field_core(name)
-        if core in _OUTCOME_FIELDS \
-                and value in _OUTCOME_DISSENT:
+        if cores & _BOOL_FALSE_FIELDS \
+                and values & _BOOL_FALSE_VALUES:
             return True
-        if core in _BOOL_FALSE_FIELDS and value in (
-                "no", "false", "0", "none", "not"):
+        if cores & _BOOL_TRUE_FIELDS \
+                and values & _BOOL_TRUE_VALUES:
             return True
-        if core in _BOOL_TRUE_FIELDS and value in (
-                "yes", "true", "1"):
+        if cores & _AUTHORITY_FIELDS and (
+                "mirror" in values
+                or any(v.isdigit() for v in values)):
             return True
-        if core in _AUTHORITY_FIELDS and (
-                value == "mirror" or value.isdigit()):
+        # mirror=<long id> names the recipient leg; a bare
+        # mirror=1 assertion is the boolean field above.
+        if "mirror" in cores and any(
+                v.isdigit() and len(v) >= 5 for v in values):
             return True
-        if core in ("mirror", "owner", "audience", "routing",
-                    "route") and value == "only":
+        if cores & {"mirror", "owner", "audience", "routing",
+                    "route", "destination"} \
+                and "only" in values:
+            return True
+        if cores & _ZERO_QTY_FIELDS and values & {
+                "0", "0.0", "0.00", "zero"}:
             return True
     return False
 
@@ -1444,10 +1598,10 @@ def _claim_outcome_blocked(text) -> bool:
     first = exact.strip().splitlines()[0] if exact.strip() else ""
     if not first.startswith(("✅ TAKE", "MT5 FILL")):
         return False
-    folded = _fold_headline(_strip_honest_vocab(exact))
-    for name, value in _FIELD_VALUE_RE.findall(folded):
-        if _field_core(name) in _OUTCOME_FIELDS \
-                and value not in _CLAIM_OUTCOME_OK:
+    folded = _fold_dissent(_strip_honest_vocab(exact))
+    for cores, values, strong in _field_pairs(folded):
+        if strong and cores & _OUTCOME_FIELDS \
+                and not values & _CLAIM_OUTCOME_OK:
             return True
     return False
 
@@ -1461,35 +1615,81 @@ _PLAIN_SECRET_RE = re.compile(
     r"seed[\s_]+words|mnemonic[\s_]+phrase|"
     r"recovery[\s_]+words|pass[\s_]*phrase|"
     r"passcode|one[\s\-_]time[\s_]+(?:code|passcode)|otp|cvv|"
-    r"iban)(?![A-Za-z])[\s_]*(?:is\s+|[:=]\s*)?([^\s,;]+)?"
+    r"iban|ssh[\s_]+key|authenticator[\s_]+(?:seed|code)|"
+    r"backup[\s_]+codes?|session|account|login|phone|"
+    r"email)(?![A-Za-z])[\s_]*(?:is\s+|[:=]\s*)?([^\s,;]+)?"
     r"((?:[\s_]+[A-Za-z0-9]{2,})*)")
 _PLAIN_SECRET_STOP = frozenset({
     "count", "hint", "format", "example", "field", "blank",
     "sent", "expired", "reset", "required", "missing",
     "none", "redacted", "words", "phrase", "is", "the",
-    "a", "an", "for", "to"})
+    "a", "an", "for", "to",
+    # tg13b descriptive values beside the new identity
+    # labels: session open / account overview / login
+    # required are prose, not credentials.
+    "open", "closed", "close", "london", "overview",
+    "number", "address", "state", "name", "label",
+    "check", "valid", "entry", "screen", "manager",
+    "policy", "length", "strength", "prompt", "changed",
+    "invalid", "empty", "not", "never", "code", "seed",
+    "key"})
+#: tg13b identity labels redact/block only beside a
+#: secret-shaped value; the tg12a labels keep their
+#: stronger detail-redaction shape.
+_PLAIN_SECRET_SHAPED = (
+    "session", "account", "login", "phone", "email",
+    "ssh", "authenticator", "backup")
+_EMAIL_SHAPE_RE = re.compile(
+    r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+_PHONE_SHAPE_RE = re.compile(r"\+\d(?:[\s\-]?\d){6,14}\b")
+
+
+def _plain_secret_value_ok(label, value, tail) -> bool:
+    if not value or value.lower() in _PLAIN_SECRET_STOP:
+        return False
+    # Honest session compounds (session_open=09:00): the
+    # value head names the market session, not a credential.
+    if label == "session" and re.split(
+            r"[=_:\-]", value.lower())[0] in (
+            "open", "close", "closed", "opening", "closing",
+            "state", "range", "high", "low", "london",
+            "asia", "asian", "tokyo", "index", "count",
+            "number", "name", "label", "start", "end",
+            "bar", "bars", "volume", "score"):
+        return False
+    if label.startswith("backup"):
+        return bool(re.search(r"\d", value)) or bool(tail)
+    if label.startswith(_PLAIN_SECRET_SHAPED):
+        return (len(value) >= 8 and any(
+                    ch.isdigit() for ch in value)) \
+            or len(value) >= 12 \
+            or bool(_EMAIL_SHAPE_RE.fullmatch(value)) \
+            or bool(_PHONE_SHAPE_RE.fullmatch(value))
+    if "phrase" in label or "words" in label:
+        return len(value) >= 8 or bool(tail)
+    if label == "iban":
+        return bool(re.match(r"[A-Za-z]{2}\d{2}", value))
+    return (value.isdigit() and 3 <= len(value) <= 8) \
+        or (len(value) >= 6 and any(
+            ch.isdigit() for ch in value))
 
 
 def _plain_secret_blocked(text) -> bool:
     exact = _exact_str(text)
     if exact is None or not exact.strip():
         return False
+    # Bare identity shapes (tg13b): an email address or an
+    # international phone number is owner identity however
+    # it is labelled, or unlabelled.
+    if _EMAIL_SHAPE_RE.search(exact[:65536]) \
+            or _PHONE_SHAPE_RE.search(exact[:65536]):
+        return True
     for match in _PLAIN_SECRET_RE.finditer(exact[:65536]):
-        label = match.group(1).lower()
+        label = re.sub(r"[\s_]+", " ", match.group(1).lower())
         value = (match.group(2) or "").strip("<>[]()\"'")
         tail = [w for w in (match.group(3) or "").split()
                 if w.lower() not in _PLAIN_SECRET_STOP]
-        if not value or value.lower() in _PLAIN_SECRET_STOP:
-            continue
-        if "phrase" in label or "words" in label:
-            if len(value) >= 8 or tail:
-                return True
-        elif label == "iban":
-            if re.match(r"[A-Za-z]{2}\d{2}", value):
-                return True
-        elif (value.isdigit() and 3 <= len(value) <= 8) \
-                or (len(value) >= 6 and any(
-                    ch.isdigit() for ch in value)):
+        if _plain_secret_value_ok(label, value, tail):
             return True
     return False
 
@@ -1498,17 +1698,24 @@ def _redact_plain_secrets(text: str) -> str:
     """Detail/log redaction: the whole tail goes, not the
     first word of a recovery phrase or IBAN group."""
     def _sub(match):
-        label = match.group(1).lower()
-        value = (match.group(2) or "")
-        if value.lower().strip("<>[]()\"'") in (
+        label = re.sub(r"[\s_]+", " ", match.group(1).lower())
+        value = (match.group(2) or "").strip("<>[]()\"'")
+        if value.lower() in (
                 "count", "hint", "format", "example"):
             return match.group(0)
-        if "phrase" in label or "words" in label \
-                or label == "iban":
-            return "<redacted>"
+        # tg13b identity labels: descriptive mentions
+        # (session open, account overview) survive detail
+        # redaction; a secret-shaped value loses its tail.
+        if label.startswith(_PLAIN_SECRET_SHAPED) \
+                and not _plain_secret_value_ok(
+                    label, value,
+                    (match.group(3) or "").split()):
+            return match.group(0)
         return "<redacted>"
 
-    return _PLAIN_SECRET_RE.sub(_sub, text)
+    out = _EMAIL_SHAPE_RE.sub("<redacted>", text)
+    out = _PHONE_SHAPE_RE.sub("<redacted>", out)
+    return _PLAIN_SECRET_RE.sub(_sub, out)
 
 
 #: Alert fields a producer actually emits; anything else on
@@ -1633,22 +1840,30 @@ def _alert_dissent_blocked(alert, text) -> bool:
         if core in _AUTHORITY_FIELDS:
             return True
         if core in ("mirror", "owner", "audience", "routing",
-                    "route") and (_exact_text(value) or "") \
-                .strip().lower() == "only":
+                    "route", "destination") and (
+                (_exact_text(value) or "")
+                .strip().lower() == "only"
+                or name.lower().endswith("_id")):
+            return True     # mirror_id second read (tg13b)
+        if core in _ZERO_QTY_FIELDS and (
+                (_exact_number(value) == 0
+                 and type(value) is not bool)
+                or (_exact_text(value) or "").strip().lower()
+                in ("0", "0.0", "0.00", "zero")):
             return True
         if core in _BOOL_FALSE_FIELDS and (
                 value is False
                 or (_exact_number(value) == 0
                     and type(value) is not bool)
                 or (_exact_text(value) or "").strip().lower()
-                in ("no", "false", "0", "none", "not")):
+                in _BOOL_FALSE_VALUES):
             return True
         if core in _BOOL_TRUE_FIELDS and (
                 value is True
                 or (_exact_number(value) == 1
                     and type(value) is not bool)
                 or (_exact_text(value) or "").strip().lower()
-                in ("yes", "true", "1")):
+                in _BOOL_TRUE_VALUES):
             return True
         if core in _OUTCOME_FIELDS:
             word = (_exact_text(value) or "").strip().lower() \

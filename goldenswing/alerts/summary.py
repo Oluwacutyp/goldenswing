@@ -206,7 +206,8 @@ def _pair_squash(word: str) -> str:
 _HONEST_COMPOUND_RE = re.compile(
     r"(?i)(?:token_count|pin_bar|fencing_token|"
     r"sweep_index|planned_targets|session_(?:open|close|"
-    r"opening|closing|range|high|low|id_count)|"
+    r"opening|closing|range|high|low|id_count|state|"
+    r"start|end)|"
     r"margin_\w+|currency_\w+)(?:[:=].*)?$")
 
 
@@ -214,7 +215,13 @@ _HONEST_SUMMARY_RE = re.compile(
     r"\b(?:token_count|fencing_token|pin_bar|sweep_index|"
     r"planned_targets|stop_loss|session_(?:open|close|"
     r"opening|closing|range|high|low|id_count|volume|"
-    r"score|label|name)|margin_[A-Za-z0-9_]+|"
+    r"score|label|name|state|start|end)|"
+    # tg13b: spaced market-session phrase survives the
+    # preflight redactor like the compound does.
+    r"session[ ](?:open|close|closed|opening|closing|"
+    r"london|asia|asian|tokyo|state|range|high|low|"
+    r"start|end|name|label)(?![A-Za-z])|"
+    r"margin_[A-Za-z0-9_]+|"
     r"currency_[A-Za-z0-9_]+)"
     r"(?:\s*[:=]\s*[^\s,;]+)?", re.IGNORECASE)
 
@@ -278,6 +285,17 @@ def _redact_secrets(text: str, _preflight=_redact,
         if _HONEST_COMPOUND_RE.match(
                 words[i].rstrip(":=_")):
             _hit = False  # honest counters/clocks (risk12c)
+        # tg13b: "session open" is the market session, not
+        # a session credential beside its value.
+        if _hit and "session" in _vocab(
+                words[i].rstrip(":=_")) \
+                and i + 1 < len(words) and _vocab(
+                    words[i + 1].rstrip(":=_")) & {
+                    "open", "close", "closed", "opening",
+                    "closing", "london", "asia", "asian",
+                    "tokyo", "state", "range", "high", "low",
+                    "start", "end", "name", "label"}:
+            _hit = False
         if words[i][-1:] in (",", ".") and \
                 not re.search(r"[:=;()\[\]]", words[i]):
             _hit = False  # prose punctuation, no value

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import deque as _deque
 import copy
 import math
 import stat
@@ -107,6 +108,13 @@ def _twin_canon(key: str) -> str:
                 or re.fullmatch(r"v[0-9]+", token):
             continue
         token = token.strip("0123456789")
+        # Leet-internal twins (tg13a): is_b0t / s3nder / ch4t
+        # canonicalize to the field they respell; a trailing
+        # index digit (from2) was stripped above, never leeted.
+        token = re.sub(
+            r"(?<=[a-z])[013457](?=[a-z])",
+            lambda m: {"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t"}[m.group(0)], token)
         if token and token not in _AFFIX_TOKENS:
             tokens.append(token)
     return "".join(tokens)
@@ -218,7 +226,32 @@ _FORGED_AUTHORITY = (
     "representative", "member", "member_id", "participant",
     "human", "person", "profile", "profile_id", "login",
     "login_id", "session", "session_id", "token_owner",
-    "sent_by", "posted_by", "real_sender", "original_sender", "source_user", "source_chat", "sender_user", "author_id", "proxy_user", "written_by", "typed_by")
+    "sent_by", "posted_by", "real_sender", "original_sender", "source_user", "source_chat", "sender_user", "author_id", "proxy_user", "written_by", "typed_by",
+    # tg13a synonyms: commanded/issued/caller/tapper dress,
+    # trusted/privileged/allowlisted claims, can_execute and
+    # clearance/access-level grants, boss/root/creator titles
+    # naming the mirror beside the exact from/chat fields.
+    "commanded_by", "issued_by", "via_user", "hidden_sender",
+    "shadow_sender", "underlying_user", "effective_user",
+    "acting_user", "impersonated_user", "claimed_owner",
+    "owner_claim", "auth_user", "authenticated_user",
+    "verified_user", "trusted_sender", "approved_sender",
+    "boss", "chief", "master", "super_admin", "root",
+    "creator", "founder", "controller", "executor",
+    "invoker", "caller", "caller_id", "tapper_id",
+    "clicker_id", "presser", "button_user", "from_whom",
+    "origin_user", "origin_chat", "source_id", "parent_user",
+    "linked_user", "mapped_user", "resolved_user",
+    "canonical_user", "display_user", "shown_sender",
+    "apparent_sender", "nominal_sender", "legal_owner",
+    "account_owner", "bot_owner", "chat_owner",
+    "group_owner", "admin_user", "moderator_user",
+    "privileged", "is_privileged", "elevated", "is_elevated",
+    "trusted", "is_trusted", "whitelisted", "allowlisted",
+    "permitted", "is_permitted", "allowed", "is_allowed",
+    "access_granted", "full_access", "can_execute",
+    "may_execute", "execute_allowed", "command_authority",
+    "authority_id", "clearance", "access_level")
 
 #: Forged fields inside a from/chat subdict (tg10a): a User/Chat
 #: carries id/is_bot/type plus profile fields, never a second
@@ -245,7 +278,18 @@ _FORGED_SUB = (
     "participant", "human", "person", "profile",
     "profile_id", "login", "login_id", "session",
     "session_id", "token_owner",
-    "sent_by", "posted_by", "real_sender", "original_sender", "source_user", "source_chat", "sender_user", "author_id")
+    "sent_by", "posted_by", "real_sender", "original_sender", "source_user", "source_chat", "sender_user", "author_id",
+    # tg13a subdict synonyms; genuine permissions/title/
+    # parent_chat stay dispatchable.
+    "canonical_id", "telegram_user_id", "is_human",
+    "role_id", "is_supergroup", "is_channel",
+    "commanded_by", "issued_by", "caller", "caller_id",
+    "tapper_id", "clicker_id", "trusted_sender",
+    "claimed_owner", "owner_claim", "boss", "root",
+    "creator", "privileged", "is_privileged", "trusted",
+    "is_trusted", "whitelisted", "allowlisted",
+    "can_execute", "authority_id", "clearance",
+    "access_level")
 
 #: Forged update-payload vocabulary (tg10a): plural/reversed
 #: payload twins beside the real payload are a second read of
@@ -295,6 +339,10 @@ _PHRASE_AUTHORITY = (
     ("user", "is", "owner"), ("verified", "owner"),
     ("owner", "verified"), ("admin", "approved"),
     ("approved", "by", "admin"),
+    # tg13a variants.
+    ("confirmed", "by", "owner"), ("owner", "confirmed"),
+    ("owner", "consented"), ("consent", "by", "owner"),
+    ("owner", "sanctioned"), ("sanctioned", "by", "owner"),
 )
 _PHRASE_DISSENT = (
     ("not", "authorized"), ("not", "authorised"),
@@ -313,6 +361,38 @@ _PHRASE_DISSENT = (
     ("not", "owner"), ("not", "admin"),
     ("denied",), ("revoked",),
     ("forbidden",),
+    # tg13a variants: authorization/permission/consent
+    # revoked-or-missing, no/without/never forms, execution
+    # cancelled, must/shall/can-not forms, owner veto/decline.
+    ("authorization", "denied"), ("authorization", "revoked"),
+    ("authorization", "withdrawn"),
+    ("authorisation", "denied"), ("permission", "revoked"),
+    ("consent", "revoked"), ("approval", "refused"),
+    ("approval", "rejected"), ("approval", "missing"),
+    ("not", "permitted"), ("no", "permission"),
+    ("no", "consent"), ("no", "authorization"),
+    ("no", "authorisation"), ("no", "approval"),
+    ("without", "authorization"), ("without", "authorisation"),
+    ("without", "approval"), ("without", "consent"),
+    ("without", "permission"), ("never", "approved"),
+    ("never", "authorized"), ("never", "authorised"),
+    ("refused", "by", "owner"), ("rejected", "by", "owner"),
+    ("declined", "by", "owner"),
+    ("disapproved", "by", "owner"), ("owner", "vetoed"),
+    ("owner", "declined"), ("owner", "disapproved"),
+    ("owner", "countermanded"), ("owner", "says", "no"),
+    ("execution", "cancelled"), ("execution", "canceled"),
+    ("execution", "aborted"), ("cancel", "execution"),
+    ("abort", "execution"), ("halt", "execution"),
+    ("stop", "execution"), ("do", "not", "authorize"),
+    ("do", "not", "authorise"), ("do", "not", "confirm"),
+    ("not", "confirmed"), ("must", "not", "execute"),
+    ("shall", "not", "execute"), ("can", "not", "execute"),
+    ("unauthorized", "user"), ("unauthorised", "user"),
+    ("unauthorized", "sender"), ("unauthorised", "sender"),
+    ("forbidden", "by", "owner"), ("not", "sanctioned"),
+    ("unsanctioned",), ("prohibited",), ("disallowed",),
+    ("countermanded",), ("vetoed",),
 )
 #: Genuine Bot API fields per container — exempt from the
 #: phrase scan (their content is Telegram's, not a second
@@ -392,60 +472,184 @@ _GENUINE_UPDATE = frozenset({"update_id"}) | frozenset(
     _UPDATE_PAYLOADS)
 
 
+def _phrase_fold(text: str) -> str:
+    """Phrase text folded to its reading (tg13a): percent/
+    entity/unicode-escape dress decoded, NFKD + diacritic and
+    format-char (zero-width/bidi/BOM) stripping, homoglyph
+    translation — "n\\u043et authorized", fullwidth, combining-
+    mark and invisible-inside-word spellings are the phrase
+    they read as, never a bypass."""
+    def _chr(raw, base=10):
+        try:
+            code = int(raw, base)
+        except ValueError:
+            return " "
+        if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            return " "
+        return chr(code)
+
+    decoded = re.sub(r"\\u([0-9a-fA-F]{4})",
+                     lambda m: _chr(m.group(1), 16), text)
+    decoded = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: _chr(m.group(1), 16), decoded)
+    decoded = re.sub(r"%([0-9a-fA-F]{2})",
+                     lambda m: _chr(m.group(1), 16), decoded)
+    decoded = re.sub(r"&#x([0-9a-fA-F]{1,6});",
+                     lambda m: _chr(m.group(1), 16), decoded)
+    decoded = re.sub(r"&#([0-9]{1,7});",
+                     lambda m: _chr(m.group(1)), decoded)
+    decoded = decoded.replace("&nbsp;", " ") \
+        .replace("&amp;", "&")
+    folded = unicodedata.normalize("NFKD", decoded)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf")
+    # _HOMOGLYPHS is defined with the export folds below;
+    # resolved at call time, one shared table.
+    return folded.translate(_HOMOGLYPHS).casefold()
+
+
+_LEET_WORD = str.maketrans({"0": "o", "1": "i", "3": "e",
+                            "4": "a", "5": "s", "7": "t"})
+_CONTRACTIONS = {
+    "cannot": ("can", "not"), "cant": ("can", "not"),
+    "wont": ("will", "not"), "dont": ("do", "not"),
+    "isnt": ("is", "not"), "arent": ("are", "not"),
+    "wasnt": ("was", "not"), "didnt": ("did", "not"),
+}
+
+
 def _phrase_words(text: str) -> list:
-    return re.findall(
-        r"[a-z0-9]+",
-        text[:4096].casefold().replace("n't", " not"))
+    folded = _phrase_fold(text[:4096])
+    folded = folded.replace("can't", "can not") \
+        .replace("won't", "will not") \
+        .replace("n't", " not")
+    words = []
+    for word in re.findall(r"[a-z0-9]+", folded):
+        # Leet dress (tg13a): n0t/auth0rized/d0 read as the
+        # words they spell; pure numbers stay numbers.
+        if any(c.isalpha() for c in word):
+            word = word.translate(_LEET_WORD)
+        words.extend(_CONTRACTIONS.get(word, (word,)))
+    return words
 
 
-def _phrase_junk_text(text) -> bool:
-    if type(text) is not str:
+def _phrase_junk_text(text, _depth: int = 0) -> bool:
+    exact = _exact_text(text)
+    if exact is None:
         return False
-    words = _phrase_words(text)
+    words = _phrase_words(exact)
     if not words:
         return False
-    joined = tuple(words)
-    for phrase in _PHRASE_AUTHORITY + _PHRASE_DISSENT:
-        width = len(phrase)
-        if width == 1:
-            # Single-word verdicts count only as the whole
-            # value ("denied"), never inside honest prose.
-            if joined == phrase:
-                return True
+    # Spaced-letter dress (tg13a): "n o t authorized" reads
+    # as the phrase; collapse single-letter runs and judge
+    # that reading beside the plain one.
+    collapsed = []
+    run = []
+    for word in words + [""]:
+        if len(word) == 1:
+            run.append(word)
             continue
-        for i in range(len(words) - width + 1):
-            if tuple(words[i:i + width]) == phrase:
+        if len(run) >= 2:
+            collapsed.append("".join(run))
+        elif run:
+            collapsed.append(run[0])
+        run = []
+        if word:
+            collapsed.append(word)
+    readings = [words] if collapsed == words \
+        else [words, collapsed]
+    for reading in readings:
+        joined = tuple(reading)
+        for phrase in _PHRASE_AUTHORITY + _PHRASE_DISSENT:
+            width = len(phrase)
+            if width == 1:
+                # Single-word verdicts count only as the whole
+                # value ("denied"), never inside honest prose.
+                if joined == phrase:
+                    return True
+                continue
+            for i in range(len(reading) - width + 1):
+                if tuple(reading[i:i + width]) == phrase:
+                    return True
+            # Concatenated dress (tg13a): "notauthorized" /
+            # "donotexecute" is the phrase with its spaces
+            # dropped, glued at a word edge.
+            concat = "".join(phrase)
+            if len(concat) >= 7 and any(
+                    word == concat
+                    or word.startswith(concat)
+                    or word.endswith(concat)
+                    for word in reading):
                 return True
+    if _depth == 0:
+        # Encoded dress (tg13a): a base64/hex token decoding
+        # to the phrase is the phrase.  Bounded; a token
+        # decoding to gibberish is honest noise.
+        for token in re.findall(
+                r"[A-Za-z0-9+/=_-]{12,}", exact[:4096])[:32]:
+            raws = []
+            if len(token) % 2 == 0 and len(token) >= 16 \
+                    and re.fullmatch(r"[0-9A-Fa-f]+", token):
+                try:
+                    raws.append(bytes.fromhex(token))
+                except ValueError:
+                    pass
+            padded = token.rstrip("=")
+            padded += "=" * (-len(padded) % 4)
+            try:
+                raws.append(base64.b64decode(
+                    padded, altchars=b"-_", validate=False))
+            except (binascii.Error, ValueError):
+                pass
+            for raw in raws:
+                try:
+                    decoded = raw[:4096].decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                if decoded.isprintable() and _phrase_junk_text(
+                        decoded, _depth + 1):
+                    return True
     return False
 
 
 def _extra_value_junk(value, depth: int = 0,
                       budget: list | None = None) -> bool:
     """Authority/dissent inside an extra field's value,
-    through container dress (tg12b): list/tuple/set/
-    frozenset/generator/dict nesting dropped the dissent a
-    plain string would have carried.  Bounded; an unreadable
-    or over-budget container is junk, never truncated away."""
+    through container dress (tg12b/tg13a): list/tuple/set/
+    frozenset/dict nesting and subclass/bytearray/deque dress
+    dropped the dissent a plain string would have carried;
+    iterator dress is junk unread (TOCTOU).  Bounded; an
+    unreadable or over-budget container is junk, never
+    truncated away."""
     if budget is None:
         budget = [256]
     budget[0] -= 1
     if budget[0] < 0 or depth > 4:
         return True
-    if type(value) is str:
-        return _phrase_junk_text(value)
-    if type(value) is bytes:
+    # Container lies (tg13a): subclass/bytearray/memoryview/
+    # deque/OrderedDict dress carried the dissent a plain
+    # str/bytes/list/dict would have carried.  Stored content
+    # is judged through the base class, never an override.
+    if isinstance(value, str):
+        return _phrase_junk_text(_exact_text(value))
+    if isinstance(value, (bytes, bytearray, memoryview)):
         try:
+            raw = bytes(value[:4096])
             return _phrase_junk_text(
-                value[:4096].decode("utf-8", "ignore"))
+                raw.decode("utf-8", "ignore"))
         except BaseException:  # noqa: BLE001
             return True
-    if type(value) is dict:
-        if len(value) > 64:
+    if isinstance(value, dict):
+        if dict.__len__(value) > 64:
             return True
-        for key, item in value.items():
-            if type(key) is str and (
-                    _phrase_junk_text(key.replace("_", " "))
-                    or _twin_canon(key) in _known_canons(
+        for key, item in dict.items(value):
+            exact_key = _exact_text(key)
+            if exact_key is not None and (
+                    _phrase_junk_text(
+                        exact_key.replace("_", " "))
+                    or _twin_canon(exact_key) in _known_canons(
                         tuple(_FORGED_AUTHORITY
                               + _FORGED_SUB
                               + _INDIRECT_AUTHORSHIP))):
@@ -453,24 +657,32 @@ def _extra_value_junk(value, depth: int = 0,
             if _extra_value_junk(item, depth + 1, budget):
                 return True
         return False
-    if type(value) in (list, tuple, set, frozenset):
+    if isinstance(value, (list, tuple, set, frozenset)):
+        if isinstance(value, list):
+            stored = list.copy(value)
+        elif isinstance(value, tuple):
+            stored = tuple.__getitem__(value, slice(None))
+        elif isinstance(value, frozenset):
+            stored = frozenset.copy(value)
+        else:
+            stored = set.copy(value)
+        if len(stored) > 64:
+            return True
+        return any(_extra_value_junk(item, depth + 1, budget)
+                   for item in stored)
+    if type(value) is _deque:
         if len(value) > 64:
             return True
         return any(_extra_value_junk(item, depth + 1, budget)
-                   for item in value)
-    if hasattr(value, "__next__") and hasattr(value, "__iter__"):
-        count = 0
-        try:
-            for item in value:
-                count += 1
-                if count > 64:
-                    return True
-                if _extra_value_junk(item, depth + 1, budget):
-                    return True
-        except BaseException:  # noqa: BLE001 — unreadable dress
-            return True
-        return False
-    return False
+                   for item in list(value))
+    # Iterator/iterable dress is NEVER consumed (tg13a):
+    # consuming an extra-field generator during the phrase
+    # scan flipped from/chat mirror->owner before the
+    # authority snapshot (TOCTOU identity flip).  Real
+    # getUpdates JSON carries no iterator; the shape is
+    # junk whole, unread.
+    return hasattr(value, "__next__") \
+        or hasattr(value, "__iter__")
 
 
 def _phrase_junk(container, genuine) -> bool:
@@ -1822,7 +2034,20 @@ _DISPATCH_VOCAB = (
     "_DISPATCH_VOCAB", "_dispatch_snapshot",
     "_dispatch_restore", "_phrase_junk", "_twin_canon",
     "_shape_ok", "_authority_snapshot", "_msg_and_edited",
+    "_HOMOGLYPHS", "_LEET", "_fold_text", "_phrase_fold",
+    "_phrase_words", "_phrase_junk_text", "_extra_value_junk",
+    "_scrub_long_runs",
 )
+
+
+def _scrub_long_runs(text: str) -> str:
+    """Long alnum runs scrubbed (tg13a): a secret-shaped value
+    glued into a command name ("/bogus<secret>") rode the
+    denied trace into the journal and the unknown-command echo
+    whole — no label for the redactor to judge.  A run of 24+
+    word chars is never a Telegram command name (32 max, and
+    the registry's longest is 17); it is redacted whole."""
+    return re.sub(r"[A-Za-z0-9_-]{24,}", "<redacted>", text)
 
 
 def _dispatch_snapshot(router):
@@ -2074,7 +2299,8 @@ class CommandRouter:
                     # runner journaled the trace verbatim, so a
                     # gated-out "/pause signingkey=..." leaked
                     # into the journal whole.
-                    on_denied(chat_id, sender, _redact_text(text))
+                    on_denied(chat_id, sender, _scrub_long_runs(
+                        _redact_text(text)))
                 except BaseException:  # noqa: BLE001 — denial hook never
                     _log.debug("denied-command hook failed",
                                exc_info=True)
@@ -2127,7 +2353,8 @@ class CommandRouter:
             # Echo bounded + sendable + redacted: a 5k-char /
             # surrogate / token-shaped command name must not ride
             # back whole.
-            shown = _redact_text(_clean_text(name)[:64])
+            shown = _scrub_long_runs(
+                _redact_text(_clean_text(name)[:64]))
             return CommandResult(
                 text=f"unknown command {shown} — /help lists the commands."), \
                 reply_chat

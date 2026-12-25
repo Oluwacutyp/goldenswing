@@ -147,6 +147,29 @@ _SECRET_BOUNDARY_RE = re.compile(
     r"[A-Za-z0-9_-]{4,}\b"
     r"|://[^\s/@:]+:[^\s/@]+@")
 
+#: Phrase secrets at the final boundary (tg13c): the
+#: boundary regex redacted ONE token, so "password is
+#: correct horse battery" / "wallet seed: alpha bravo"
+#: rendered their tails, and 2fa/mfa/auth/one-time code
+#: labels and Authorization Digest rode whole.  A phrase
+#: label plus assignment redacts the whole clause; status
+#: prose (reset/count/expired/...) survives.
+_PHRASE_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"((?:recovery|seed|secret|private|backup|wallet|pass)"
+    r"[\s_-]phrase|wallet[\s_-]seed|seed[\s_-]words"
+    r"|passphrase|password|passcode|pass[\s_-]code"
+    r"|mnemonic"
+    r"|(?:2fa|mfa|auth|one[\s_-]time|verification|security"
+    r"|login|backup|recovery|reset|access|totp)[\s_-]code"
+    r"|authorization)"
+    r"(\s+(?:is|was)\s+|\s*[:=]\s*|\s+-\s+)"
+    r"(?!(?:count|hint|reset|expired|changed|required"
+    r"|incorrect|invalid|missing|empty|not|never|policy"
+    r"|length|strength|manager|field|prompt|entry|screen"
+    r"|format|valid|check)\b)"
+    r"(?:(?:basic|bearer|digest)\s+)?[^\n;|]+")
+
 _CLAIM_HEADS = frozenset({
     "take", "takes", "taken", "filled", "fills", "execute",
     "executed", "executing", "entered", "closed", "closes",
@@ -278,6 +301,38 @@ def _is_claim_line(text: str, _phrase=phrase_dissent,
             or tokens[0] in _compounds):
         return True
     if tokens[:2] == _not_taken:
+        return True
+    # Plain-English position claims (tg13c): "we are long",
+    # "holding long", "trade is on", "in a trade",
+    # "position is live", "long gold", "gold long",
+    # "entry done" wore header bold and collapsed into
+    # detail.  Honest titles survive: long/short TERM,
+    # live SETUP, trade PLAN, position SIZING name no
+    # held position.
+    # Tokens are leet-folded (l -> i): "long" reads "iong".
+    _side = ("iong", "short")
+    if len(tokens) >= 3 and tokens[0] == "we" \
+            and tokens[1] in ("are", "re") \
+            and tokens[2] in _side:
+        return True
+    if len(tokens) >= 2 and tokens[0] in (
+            "hoiding", "active", "running", "now") \
+            and tokens[1] in _side:
+        return True
+    if tokens[:3] in (["trade", "is", "on"],
+                      ["position", "is", "iive"],
+                      ["position", "is", "open"],
+                      ["in", "a", "trade"],
+                      ["now", "in", "iong"],
+                      ["now", "in", "short"]):
+        return True
+    if len(tokens) >= 2 and (
+            (tokens[0] in _side and tokens[1] in (
+                "goid", "xauusd", "xau", "now"))
+            or (tokens[0] in ("goid", "xauusd", "xau")
+                and tokens[1] in _side)
+            or (tokens[0] in ("entry", "order")
+                and tokens[1] == "done")):
         return True
     if tokens[0] not in heads:
         return False
@@ -425,6 +480,13 @@ def _clean_text_uncached(text, _boundary=_SECRET_BOUNDARY_RE,
         text = _UNCLEAN_JOINER_RE.sub(" ", text)
         text = _UNCLEAN_RE.sub("", text)
     _lowered = text.lower()
+    if any(word in _lowered for word in (
+            "password", "passphrase", "passcode", "seed",
+            "phrase", "mnemonic", "code", "authorization",
+            "wallet")):
+        text = _PHRASE_SECRET_RE.sub(
+            r"\1\2<redacted>", text)
+        _lowered = text.lower()
     if ("\u017f" in text or "\u0131" in text
             or "\u0130" in text
             or any(trigger in _lowered

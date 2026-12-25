@@ -107,14 +107,47 @@ _SECRET_LABEL_RE = re.compile(
     r"|-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}")
 
 
+#: Phrase secrets (tg13c): one-token redaction left the
+#: tail of "password is correct horse battery" /
+#: "wallet seed: alpha bravo" in a label, and 2fa/mfa/
+#: auth/one-time code labels rode whole.
+_PHRASE_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"((?:recovery|seed|secret|private|backup|wallet|pass)"
+    r"[\s_-]phrase|wallet[\s_-]seed|seed[\s_-]words"
+    r"|passphrase|password|passcode|pass[\s_-]code"
+    r"|mnemonic"
+    r"|(?:2fa|mfa|auth|one[\s_-]time|verification|security"
+    r"|login|backup|recovery|reset|access|totp)[\s_-]code"
+    r"|authorization)"
+    r"(\s+(?:is|was)\s+|\s*[:=]\s*|\s+-\s+)"
+    r"(?!(?:count|hint|reset|expired|changed|required"
+    r"|incorrect|invalid|missing|empty|not|never|policy"
+    r"|length|strength|manager|field|prompt|entry|screen"
+    r"|format|valid|check)\b)"
+    r"(?:(?:basic|bearer|digest)\s+)?[^\n;|]+")
+
+
 def _redact_label(text: str, _regex=_SECRET_LABEL_RE,
-                  _redact=redact_alert_secrets) -> str:
+                  _redact=redact_alert_secrets,
+                  _phrase=_PHRASE_SECRET_RE) -> str:
     """Credential-shaped fragments in a data label are
     redacted, never rendered to the lifecycle surface
     (tg8c: a close reason carried its token verbatim)."""
     # tg10c dress: pwd/session labels, encoded separators,
     # fullwidth/small-caps label spellings.
+    text = _phrase.sub(r"\1\2<redacted>", text)
     return _redact(_regex.sub("<redacted>", text))
+
+
+def _label_dissent(*values, _phrase=phrase_dissent) -> bool:
+    """Phrase dissent in a lifecycle label (tg13c): an
+    instrument/alert reading "order was not filled" /
+    "mirror only" / "broker rejected it" beside a FILLED
+    or CLOSED head is a second truth -- the event is
+    unproven, never a proven claim over its own dissent."""
+    return any(_phrase(exact_str(value) or "")
+               for value in values)
 
 
 _LEET_FOLD = str.maketrans({
@@ -211,6 +244,21 @@ def _count(value) -> str:
         else "unknown"
 
 
+def _r_text(r: float) -> str:
+    """Signed R that never rounds across an integer
+    (tg13c: 0.996R wore +1.00R on a close, the trail
+    shape of tg11c in the close formatter)."""
+    if abs(r) < 0.005:
+        return "0.00R"
+    shown = f"{r:+.2f}"
+    for prec in (3, 4, 5, 6):
+        if int(float(shown)) == int(r) and (
+                abs(float(shown)) >= 1.0) == (abs(r) >= 1.0):
+            break
+        shown = f"{r:+.{prec}f}"
+    return shown + "R"
+
+
 class PositionNotifier:
     """Formats position events and sends them via a TelegramSender.
 
@@ -282,7 +330,8 @@ class PositionNotifier:
         # all unproven is not a fill claim (tg9c).
         proven = side is not None and fill is not None \
             and _ticket(ticket) != "unknown" \
-            and _lots(volume) != "unknown"
+            and _lots(volume) != "unknown" \
+            and not _label_dissent(instrument, alert_id)
         head = "🎯 FILLED" if proven else "⚠️ UNPROVEN FILL"
         text = (
             f"{head} {arrow} {_label(instrument)}\n"
@@ -300,7 +349,8 @@ class PositionNotifier:
         proven = direction_value(direction) is not None \
             and _ticket(ticket) != "unknown" \
             and price_number(fill_price) is not None \
-            and _lots(volume_closed) != "unknown"
+            and _lots(volume_closed) != "unknown" \
+            and not _label_dissent(instrument)
         head = "🔔 PARTIAL" if proven else "⚠️ UNPROVEN BANK"
         text = (
             f"{head} {arrow} {_label(instrument)} "
@@ -313,7 +363,8 @@ class PositionNotifier:
                      instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲", "▼")
         proven = direction_value(direction) is not None \
-            and _ticket(ticket) != "unknown"
+            and _ticket(ticket) != "unknown" \
+            and not _label_dissent(instrument)
         if proven:
             text = (f"🛡️ BREAKEVEN {arrow} {_label(instrument)} "
                     f"(ticket {_ticket(ticket)})\n"
@@ -334,7 +385,8 @@ class PositionNotifier:
             _lr = None          # negative "locked" R is unknown
         proven = direction_value(direction) is not None \
             and _ticket(ticket) != "unknown" \
-            and price_number(new_stop) is not None
+            and price_number(new_stop) is not None \
+            and not _label_dissent(instrument)
         head = "🔒 TRAIL" if proven else "⚠️ UNPROVEN STOP MOVE"
         # Never round across 1R (tg11c: 0.996R wore 1.00R).
         _lr_txt = "unknown R"
@@ -413,7 +465,8 @@ class PositionNotifier:
         proven = direction_value(direction) is not None \
             and _ticket(ticket) != "unknown" \
             and price_number(exit_price) is not None \
-            and not _refused
+            and not _refused \
+            and not _label_dissent(instrument)
         if not proven:
             icon = "⚠️"
         head = "CLOSED" if proven else "UNPROVEN EXIT"
@@ -421,7 +474,7 @@ class PositionNotifier:
             f"{icon} {head} {arrow} {_label(instrument)} "
             f"(ticket {_ticket(ticket)})\n"
             f"{reason_txt} @ {_fmt(exit_price)} · {pnl_s}"
-            + (f" · {'0.00R' if abs(_r) < 0.005 else f'{_r:+.2f}R'}"
+            + (f" · {_r_text(_r)}"
                if _r is not None else " · R unknown")
             + f" · held {_count(hold_bars)} bars")
         # closes buzz — the outcome is what the human waits for
@@ -431,6 +484,7 @@ class PositionNotifier:
                         instrument: str = "XAUUSD") -> str:
         head = ("⚠️ POSITION GONE"
                 if _ticket(ticket) != "unknown"
+                and not _label_dissent(instrument, alert_id)
                 else "⚠️ UNPROVEN POSITION REPORT")
         text = (
             f"{head} {_label(instrument)} "

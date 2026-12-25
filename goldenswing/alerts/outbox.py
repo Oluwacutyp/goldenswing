@@ -993,8 +993,14 @@ _AFFIX_SECRET_RE = re.compile(
 #: affix labels (passcode_usd=, iban_2=, cvv_2 X) — the
 #: shape regex redacted one token and left the tail.
 _PHRASE_SECRET_RE = re.compile(
-    r"\b((?:recovery|seed|secret|private|backup)[\s_-]phrase"
-    r"|passphrase|mnemonic)"
+    # tg13c: password/wallet-seed phrase tails and
+    # 2fa/mfa/auth/one-time code labels persisted whole.
+    r"\b((?:recovery|seed|secret|private|backup|wallet|pass)"
+    r"[\s_-]phrase|wallet[\s_-]seed|seed[\s_-]words"
+    r"|passphrase|password|passcode|pass[\s_-]code|mnemonic"
+    r"|(?:2fa|mfa|auth|one[\s_-]time|verification|security"
+    r"|login|backup|recovery|reset|access|totp)[\s_-]code"
+    r"|authorization)"
     r"(?:\s+(?:is|was)\s+|\s*[:=]\s*|\s+)"
     r"(?!(?:count|hint|reset|expired|changed|required|"
     r"invalid|missing|empty|not|never|policy|length|"
@@ -1212,9 +1218,20 @@ def _build_payloads(alert, safe_id: str, safe_channel: str,
         "score": _score,
         # Phrase dissent in the persisted text (tg12c) is
         # not a golden signal, whatever the flag claims.
+        # tg13c: dissent in ANY persisted meta field
+        # (factors/forecast/instrument/mode/kind) beside
+        # is_golden=true is the same second truth.
         "is_golden": _safe(alert, "is_golden", None) is True
         and _score is not None and _score >= 60.0
-        and not _phrase(text),
+        and not _phrase(text)
+        and not any(_phrase(exact_str(value) or "")
+                    for value in (
+                        _safe(alert, "instrument", None),
+                        _safe(alert, "mode", None),
+                        _safe(alert, "kind", None),
+                        _safe(alert, "forecast_note", None)))
+        and not any(_phrase(exact_str(f) or "")
+                    for f in factors),
         "entry_ref": price_number(
             _safe(alert, "entry_ref", None)),
         "entry_zone": _numeric_list(

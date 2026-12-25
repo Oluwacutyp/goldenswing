@@ -13,9 +13,12 @@ Rules:
 """
 from __future__ import annotations
 
+import html as _html
 import math
 import numbers
 import re
+import unicodedata
+import urllib.parse
 from fractions import Fraction
 
 # ---------------------------------------------------------------------------
@@ -93,6 +96,14 @@ _MENTION_FOLD = str.maketrans({
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
     "\u0442": "t", "\u043a": "k", "\u03b1": "a",
     "\u03b5": "e", "\u03bf": "o", "\u03c4": "t",
+    # tg13b: wider Cyrillic/Greek homoglyph dress.
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+    "\u0432": "b", "\u0433": "r", "\u043d": "h",
+    "\u03bd": "v", "\u03c1": "p", "\u03c5": "u",
+    "\u03c7": "x", "\u03b2": "b", "\u03b7": "n",
+    "\u03bc": "u", "\u03c0": "n", "\u03ba": "k",
+    "\u03b9": "i",
     "1": "l", "0": "o", "3": "e", "@": "a"})
 
 
@@ -371,26 +382,119 @@ _PHRASE_VERBS = frozenset({
     "filled", "taken", "executed", "opened", "placed",
     "sent", "mirrored", "traded", "happened", "occurred",
     "completed", "booked", "fill", "trade", "happen",
-    "occur"})
+    "occur",
+    # tg13b: arrival/existence/share verbs a negation can
+    # deny ("never arrived", "no position exists",
+    # "don't share this").
+    "arrived", "reached", "went", "exists", "exist",
+    "share", "shared", "forward", "distribute"})
 _PHRASE_ACTIONS = frozenset({
     "send", "mirror", "trade", "execute", "place", "fill",
-    "take", "open", "book", "route"})
+    "take", "open", "book", "route", "share", "forward",
+    "distribute", "publish"})
 _PHRASE_SUBJECTS = frozenset({
     "broker", "order", "entry", "trade", "execution",
-    "fill", "position"})
+    "fill", "position", "signal", "setup"})
 _PHRASE_REFUSALS = frozenset({
     "rejected", "refused", "cancelled", "canceled",
     "failed", "skipped", "blocked"})
 _PHRASE_UNFILLED = frozenset({
     "unfilled", "notfilled", "untaken", "nontaken",
     "unexecuted", "unbooked"})
+#: tg13b fresh dissent phrases: routing withheld, stale /
+#: closed setup, zero fill, owner-only eyes.  Descriptive
+#: negations ("stop was not hit", "setup not dead") carry
+#: none of these.
+_PHRASE_DISSENT_PHRASES = frozenset({
+    ("never", "got", "filled"), ("fill", "never", "arrived"),
+    ("broker", "turned", "it", "down"), ("turned", "down"),
+    ("execution", "was", "refused"),
+    ("we", "are", "not", "in", "this", "trade"),
+    ("not", "in", "this", "trade"),
+    ("no", "position", "exists"), ("trade", "never", "went"),
+    ("keep", "this", "off", "the", "mirror"),
+    ("off", "the", "mirror"), ("withhold", "from", "mirror"),
+    ("withhold", "from", "the", "mirror"),
+    ("not", "for", "distribution"),
+    ("signal", "is", "stale"), ("signal", "stale"),
+    ("setup", "no", "longer", "exists"),
+    ("setup", "no", "longer"), ("no", "longer", "exists"),
+    ("entry", "window", "closed"), ("window", "closed"),
+    ("order", "never", "reached"),
+    ("never", "reached", "broker"),
+    ("nothing", "was", "placed"), ("nothing", "placed"),
+    ("zero", "fill"), ("fill", "count", "zero"),
+    ("position", "size", "zero"), ("owner", "eyes", "only"),
+    ("eyes", "only"), ("do", "not", "share")})
+_PHRASE_BY_FIRST: dict = {}
+for _phrase in _PHRASE_DISSENT_PHRASES:
+    _PHRASE_BY_FIRST.setdefault(_phrase[0], []).append(_phrase)
+#: Filler a negation may step over to reach its verb
+#: ("never got filled", "not in this trade"); any other
+#: intervening word breaks the denial, so "no sweep, filled
+#: at open" stays descriptive.
+_PHRASE_FILLER = frozenset({
+    "got", "was", "been", "is", "are", "in", "this",
+    "that", "the", "a", "an", "longer", "ever",
+    "position", "actually", "really", "yet", "still"})
+_PHRASE_LEET = str.maketrans({
+    "0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
+    "8": "b", "@": "a", "$": "s"})
+_ZERO_QTY_RE = re.compile(
+    r"\b(?:volume|lots?|qty|quantity|position\s+size|"
+    r"fill\s+count)\s*[:=]?\s*0(?:\.0+)?(?![0-9.])"
+    r"|\b(?:volume|lots?|qty|quantity)\s*[:=]\s*zero\b")
+
+
+def _fold_phrase(text: str) -> str:
+    """Dissent text as the reader decodes it (tg13b):
+    percent/plus/entity dress, fullwidth, zero-width,
+    Cyrillic/Greek homoglyphs — ``nоt%20f1lled`` is the
+    same denial as ``not filled``."""
+    decoded = text
+    for _ in range(3):
+        if "%" not in decoded and "&" not in decoded:
+            break
+        nxt = _html.unescape(urllib.parse.unquote(decoded))
+        if nxt == decoded:
+            break
+        decoded = nxt
+    decoded = re.sub(
+        r"(?<=[A-Za-z0-9])\+(?=[A-Za-z0-9])", " ", decoded)
+    folded = unicodedata.normalize("NFKD", decoded)
+    # Marks/format chars vanish inside a word; other
+    # controls are word boundaries, never glue.
+    folded = "".join(
+        "" if unicodedata.category(ch) in ("Mn", "Mc", "Me",
+                                           "Cf")
+        else " " if unicodedata.category(ch).startswith("C")
+        else ch for ch in folded)
+    confusables = {
+        code: repl for code, repl in _MENTION_FOLD.items()
+        if code not in (ord("1"), ord("0"), ord("3"),
+                        ord("@"))}
+    return folded.casefold().translate(confusables) \
+        .replace("\u2019", "'").replace("n't", " not") \
+        .replace("cannot", "can not")
+
+
+def _phrase_variants(word: str) -> frozenset:
+    """Leet folds of one token (``f1lled``/``fi11ed``/
+    ``n0t``); ``1`` reads as i or l, both are kept."""
+    if word.isalpha() or word.isdigit():
+        return frozenset({word})
+    folded = word.translate(_PHRASE_LEET)
+    return frozenset({
+        word, folded.replace("1", "i"),
+        folded.replace("1", "l")})
 
 
 def phrase_dissent(text, _verbs=_PHRASE_VERBS,
                    _actions=_PHRASE_ACTIONS,
                    _subjects=_PHRASE_SUBJECTS,
                    _refusals=_PHRASE_REFUSALS,
-                   _unfilled=_PHRASE_UNFILLED) -> bool:
+                   _unfilled=_PHRASE_UNFILLED,
+                   _phrases=_PHRASE_BY_FIRST) -> bool:
     """Plain-English refusal/authority dissent in one text.
 
     Vocabularies are captured defaults (tg12c): a callback
@@ -399,41 +503,60 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
     text = _exact_str(text)
     if text is None:
         return False
-    words = re.findall(
-        r"[a-z0-9]+",
-        text.casefold().replace("n't", " not")
-        .replace("cannot", "can not"))
-    for i, word in enumerate(words):
-        before = words[max(0, i - 3):i]
+    folded = _fold_phrase(text)
+    if _ZERO_QTY_RE.search(folded):
+        return True     # lots=0 / volume 0.00 beside a claim
+    words = re.findall(r"[a-z0-9]+", folded)
+    variants = [_phrase_variants(w) for w in words]
+
+    def _is(index, vocab):
+        return 0 <= index < len(words) \
+            and bool(variants[index] & vocab)
+
+    def _seq(start, phrase):
+        return start + len(phrase) <= len(words) and all(
+            phrase[k] in variants[start + k]
+            for k in range(len(phrase)))
+
+    for i in range(len(words)):
+        for first in variants[i]:
+            for phrase in _phrases.get(first, ()):
+                if _seq(i, phrase):
+                    return True
+        before = range(max(0, i - 3), i)
         negated_before = any(
-            w in ("not", "never", "no") for w in before[-2:])
-        if word in _unfilled and not negated_before:
+            _is(j, {"not", "never", "no"})
+            for j in list(before)[-2:])
+        if _is(i, _unfilled) and not negated_before:
             return True
-        if word in ("skipped", "blocked") \
+        # un-filled / un taken: prefix split by dress.
+        if _is(i, {"un", "non"}) and _is(i + 1, _verbs):
+            return True
+        if _is(i, {"skipped", "blocked"}) \
                 and not negated_before:
             return True
-        if word in ("mirror", "owner", "signal") \
-                and words[i + 1:i + 2] == ["only"] \
+        if _is(i, {"mirror", "owner", "signal"}) \
+                and _is(i + 1, {"only"}) \
                 and not negated_before:
             return True
-        if word == "do" and words[i + 1:i + 2] == ["not"] \
-                and any(w in _actions
-                        for w in words[i + 2:i + 4]):
+        if _is(i, {"do"}) and _is(i + 1, {"not"}) and any(
+                _is(j, _actions) for j in range(i + 2, i + 4)):
             return True
-        if word in ("not", "never", "no") \
-                and words[i + 1:i + 2] != ["only"] \
-                and any(w in _verbs
-                        for w in words[i + 1:i + 4]):
+        if _is(i, {"not", "never", "no", "nothing"}) \
+                and not _is(i + 1, {"only"}):
+            for j in range(i + 1, min(len(words), i + 5)):
+                if _is(j, _verbs):
+                    return True
+                if not _is(j, _PHRASE_FILLER):
+                    break
+        if _is(i, _refusals) and not negated_before and (
+                any(_is(j, _subjects) for j in before)
+                or any(_is(j, {"was", "been", "is", "were"})
+                       for j in list(before)[-2:])
+                or _seq(i + 1, ("by", "broker"))):
             return True
-        if word in _refusals and not negated_before and (
-                any(w in _subjects for w in before)
-                or any(w in ("was", "been", "is", "were")
-                       for w in before[-2:])
-                or words[i + 1:i + 3] == ["by", "broker"]):
-            return True
-        if word == "failed" and words[i + 1:i + 2] == ["to"] \
-                and any(w in _actions
-                        for w in words[i + 2:i + 4]):
+        if _is(i, {"failed"}) and _is(i + 1, {"to"}) and any(
+                _is(j, _actions) for j in range(i + 2, i + 4)):
             return True
     return False
 

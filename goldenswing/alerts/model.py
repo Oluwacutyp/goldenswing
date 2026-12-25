@@ -312,7 +312,10 @@ _SECRET_LABELS = frozenset({
     # tg12c plain-phrase secrets beside exact fields.
     "passcode", "iban", "cvv", "cvv2", "cardnumber",
     "accountnumber", "sortcode", "routingnumber",
-    "authenticatorcode", "passcodevalue"})
+    "authenticatorcode", "passcodevalue",
+    # tg13b identity labels: phone/email/account/login
+    # beside a secret-shaped value rode out verbatim.
+    "phone", "email", "account", "login"})
 _SECRET_PROVIDER_RE = re.compile(
     r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
     r"|\b(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|"
@@ -326,6 +329,13 @@ _SECRET_PROVIDER_RE = re.compile(
     r"[A-Za-z0-9_-]{4,}\b"
     r"|://[^\s/@:]+:[^\s/@]+@"
     r"|-{2,}BEGIN [A-Z ]*PRIVATE KEY-{2,}(?:\s+\S+)?")
+#: Bare identity shapes (tg13b): an email address or an
+#: international phone number is owner identity labelled
+#: or not; a short email (a@b.com) is not secret-shaped
+#: enough for the label word loop alone.
+_IDENTITY_SHAPE_RE = re.compile(
+    r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"
+    r"|\+\d(?:[\s\-]?\d){6,14}\b")
 
 
 #: ASCII subset of the confusable fold merged with leet:
@@ -417,7 +427,10 @@ _HONEST_COMPOUNDS = frozenset({
     "sessionclose", "sessionopening", "sessionclosing",
     "sessionrange", "sessionhigh", "sessionlow",
     "sessionidcount", "sessionvolume", "sessionscore",
-    "sessionlabel", "sessionname"})
+    "sessionlabel", "sessionname",
+    # tg13b overreach: session_state=open is a market
+    # fact, redacted whole by the session label affix.
+    "sessionstate", "sessionstart", "sessionend"})
 _HONEST_PREFIXES = ("margin", "currency")
 #: Strong plain-phrase labels: the next token is the secret
 #: however short (a labelled half must never ride out to be
@@ -456,6 +469,8 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
            for trigger in _triggers) \
             or _DIGIT_COLON_RE.search(text):
         text = _provider.sub("<redacted>", text)
+    if "@" in text or "+" in text:
+        text = _IDENTITY_SHAPE_RE.sub("<redacted>", text)
     # perf20c label-compact prefilter: the word loop below can
     # only redact beside a word (or labelled/encoded prefix)
     # whose skeleton IS a secret label.  When every non-ASCII
@@ -593,8 +608,8 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                 "authenticator") \
                 and i + 2 < len(words) and _skeleton_word(
                     words[i + 1].group(0)) in (
-                        "phrase", "code", "words", "seed",
-                        "number"):
+                        "phrase", "code", "codes", "words",
+                        "seed", "number"):
             # config12b: "recovery phrase is X alpha" —
             # the filler is not the value, and a phrase
             # secret is the whole clause tail.
@@ -614,6 +629,20 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                         words[i + 1].group(0)) in (
                         "phrase", "words"):
                     for _k in range(_j, len(words)):
+                        redact.add(_k)
+                        if any(c in words[_k].group(0)
+                               for c in ";|"):
+                            break
+                elif _skel == "backup":
+                    # tg13b: backup codes are a list — every
+                    # following code-shaped token goes, not
+                    # only the first.
+                    for _k in range(_j, len(words)):
+                        _tok = words[_k].group(0) \
+                            .strip(".,;)\"'")
+                        if not (len(_tok) >= 4 and any(
+                                ch.isdigit() for ch in _tok)):
+                            break
                         redact.add(_k)
                         if any(c in words[_k].group(0)
                                for c in ";|"):
