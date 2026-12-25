@@ -93,10 +93,13 @@ from .qm_m5 import QMM5Playbook
 from .signal_sanity import (
     clean_text,
     facts_keys_ok,
+    frame_meta_ok,
     frame_scale_ok,
     safe_echo,
     safe_error_text,
+    scale_coherent,
     secret_free_facts,
+    snapshot_signal,
 )
 from .strategy_breadth import ichimoku_trades
 from .sweep_reversal import SweepReversalPlaybook
@@ -1745,15 +1748,36 @@ class _HierarchyBase(Playbook):
         ctx = EngineContext(df=df, states=states, years=1.0,
                             instrument="XAUUSD")
         out = []
-        for cand in pb.candidates(ctx):
-            sig = cand.outcome.signal
-            if _exact_dir(sig.direction) == 0 \
-                    or _finite_pos(sig.invalidation) is None \
-                    or not isinstance(cand.entry_index, int) \
-                    or isinstance(cand.entry_index, bool) \
+        try:
+            inner = list(pb.candidates(ctx) or [])[:100000]
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk producer
+            return []
+        for cand in inner:
+            # One snapshot (round14): a flipping inner
+            # direction answered long to the geometry
+            # reads and short to the setup row.
+            snap = snapshot_signal(
+                getattr(getattr(cand, "outcome", None),
+                        "signal", None))
+            if snap is None:
+                continue
+            direction = _exact_dir(snap["direction"])
+            invalidation = _finite_pos(snap["invalidation"])
+            try:
+                base_score = float(cand.base_score) \
+                    if type(cand.base_score) in _EXACT_NUMBERS \
+                    else None
+            except (OverflowError, ValueError):
+                base_score = None
+            if direction == 0 \
+                    or invalidation is None \
+                    or type(cand.entry_index) is not int \
                     or not 0 <= cand.entry_index < len(f.c) \
-                    or not np.isfinite(cand.base_score) \
-                    or cand.base_score < pb.live_threshold:
+                    or base_score is None \
+                    or not math.isfinite(base_score) \
+                    or base_score < pb.live_threshold:
                 continue
             if self.base_route == "h1_roster":
                 try:
@@ -1764,23 +1788,24 @@ class _HierarchyBase(Playbook):
                     ok = False
                 if not ok:
                     continue
-            entry = sig.entry_ref or (
-                sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
-            stop = _finite_pos(sig.broker_stop) \
-                or _finite_pos(sig.invalidation)
+            entry = snap["entry_ref"] or (
+                sum(snap["entry_zone"]) / 2
+                if snap["entry_zone"] else 0)
+            stop = _finite_pos(snap["broker_stop"]) \
+                or invalidation
             if _finite_pos(entry) is None or stop is None \
-                    or (entry - stop) * sig.direction <= 0:
+                    or (entry - stop) * direction <= 0:
                 continue
             geo = assess_geometry(
-                entry=entry, invalidation=sig.invalidation,
-                targets=sig.targets, direction=sig.direction,
-                atr=sig.atr)
+                entry=entry, invalidation=invalidation,
+                targets=snap["targets"], direction=direction,
+                atr=snap["atr"])
             fric = assess_entry_friction(
                 entry=entry, stop=stop, spread_price=self.spread)
             if geo.refused or getattr(fric, "refused", False):
                 continue
             i = cand.entry_index
-            out.append((f.end[i], int(sig.direction), stop,
+            out.append((f.end[i], direction, stop,
                         float(f.c[i])))
         return out
 
@@ -1976,6 +2001,28 @@ class _HierarchyBase(Playbook):
             return []
         if need["H4"] is None or need["D1"] is None:
             return []
+        # Frame-meta dissent + foreign-scale threaded
+        # frames (round14): a silver HTF/trigger frame
+        # voted bias/BOS beside a gold scan, and attrs
+        # naming EURUSD/another clock rode through.
+        anchor = float(scandf["close"].iloc[-1])
+        scan_end = pd.DatetimeIndex(scandf["time"])[-1]
+        for tf, df in need.items():
+            if df is None:
+                continue
+            # As-of the scan end (a threaded frame may
+            # run past a historical scan segment; its
+            # later closes are not this scan's scale).
+            times = pd.DatetimeIndex(df["time"])
+            at = int(times.searchsorted(scan_end,
+                                         side="right")) - 1
+            if at < 0 or not frame_meta_ok(df, tf) \
+                    or not scale_coherent(
+                        anchor,
+                        [float(df["close"].iloc[at])]):
+                self.last_error = (
+                    f"foreign-scale/meta frame: {tf}")
+                return []
         # Mixed naive/aware clocks cannot be ordered against
         # each other honestly: refuse, never guess an offset.
         aware = {getattr(df["time"].dtype, "tz", None) is not None
@@ -2255,11 +2302,25 @@ class _HierarchyBase(Playbook):
             return idx, float(m5.c[idx]), None
 
         try:
-            raw_setups = self._setups(fr)
+            # Materialize (round14): a generator collector
+            # flipped instrument/identity between yields,
+            # after every entry gate had passed.
+            raw_setups = list(self._setups(fr) or [])[:100000]
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException as exc:  # noqa: BLE001 — fail closed
             self.last_error = safe_error_text(exc)
+            return []
+        instrument = getattr(ctx, "instrument", None) \
+            if ctx is not None else None
+        if not self._identity_ok() \
+                or type(self.trigger_kind) is not str \
+                or self.trigger_kind not in _TRIGGER_KINDS \
+                or type(self.bias_kind) is not str \
+                or self.bias_kind not in _BIAS_KINDS \
+                or type(instrument) is not str \
+                or instrument not in ("XAUUSD", "GC=F"):
+            self.last_error = "collector rebound scan identity"
             return []
         # Every threaded frame must actually be its labelled
         # TF (checked after setup collection so a collector
@@ -2521,13 +2582,8 @@ class _HierarchyBase(Playbook):
                 f"validated universe is gold, "
                 f"got {safe_echo(instrument)}")
         c = context or getattr(signal, "live_context", None) or {}
-        if isinstance(c, dict) and not secret_free_facts(c):
-            return False, "setup facts carry a credential"
         if not isinstance(c, dict) \
-                or type(self.name) is not str \
-                or not facts_keys_ok(
-                    c, ("entry", "stop", "target", "direction",
-                        self.name)):
+                or type(self.name) is not str:
             return False, "setup facts are not a mapping"
         try:
             c = _plain_copy(c)
@@ -2535,6 +2591,12 @@ class _HierarchyBase(Playbook):
             raise
         except BaseException:  # noqa: BLE001
             return False, "setup facts unreadable"
+        if not secret_free_facts(c):
+            return False, "setup facts carry a credential"
+        if not facts_keys_ok(
+                c, ("entry", "stop", "target", "direction",
+                    self.name)):
+            return False, "setup facts are not a mapping"
         need = ("entry", "stop", "target", "direction", self.name)
         missing = [k for k in need if k not in c]
         if missing:

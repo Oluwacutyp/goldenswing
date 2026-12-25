@@ -95,6 +95,7 @@ from .signal_sanity import (
     facts_keys_ok,
     fin,
     fin_pos,
+    frame_meta_ok,
     instrument_ok,
     signal_sane,
     snapshot_signal,
@@ -1207,6 +1208,14 @@ class QMPlaybookBase(Playbook):
     def _frame_ok(self, df) -> bool:
         if not self._identity_ok() or not sound_ohlc_frame(df):
             return False
+        # Frame-meta dissent (round14): attrs/columns
+        # naming a foreign symbol or another clock mint
+        # nothing, however sound the bars.
+        tf_label = {"qm_m5": "M5", "qm_m15": "M15",
+                    "qm_m15_daily": "M15", "levels_qm": "M15",
+                    "qm_d1": "D1"}.get(self.name)
+        if not frame_meta_ok(df, tf_label):
+            return False
         tf_min = {"qm_m5": 5, "qm_m15": 15, "qm_m15_daily": 15,
                   "levels_qm": 15, "qm_d1": 1440}.get(self.name)
         if tf_min is None:
@@ -1238,9 +1247,21 @@ class QMPlaybookBase(Playbook):
 
     # ------------------------------------------------------- batch path
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
-        if not self._frame_ok(ctx.df):
+        # Generation binds the validated universe too
+        # (round14): QM minted gold candidates on an
+        # EURUSD context; only the live gate refused.
+        # The frame is read once: a flipping ctx.df
+        # answered gold to the gate and foreign bars to
+        # the scan.
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD")
+        if not ok:
+            self.last_error = reason
             return []
-        o, h, l, c = _arrays(ctx.df)
+        df = getattr(ctx, "df", None)
+        if not self._frame_ok(df):
+            return []
+        o, h, l, c = _arrays(df)
         engine = _QMEngine(self.params)
         out: list[Candidate] = []
         _n = len(o)
@@ -1259,10 +1280,10 @@ class QMPlaybookBase(Playbook):
                     continue
                 entry, stop, target, r, exit_idx, reason = sim
                 sig = _to_signal(
-                    touch, ctx.df.index[touch.touch_index], self.params,
+                    touch, df.index[touch.touch_index], self.params,
                     checklist=checklist_evidence(
                         touch, o, h, l, c,
-                        timestamp=ctx.df.index[touch.touch_index]))
+                        timestamp=df.index[touch.touch_index]))
                 outcome = Outcome(
                     signal=sig, entry_index=touch.touch_index,
                     exit_index=exit_idx, exit_reason=reason, r_net=r,

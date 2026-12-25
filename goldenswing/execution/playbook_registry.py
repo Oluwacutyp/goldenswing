@@ -203,7 +203,10 @@ from ..playbooks.base import (
     _pin_ok_class,
     _seam_is_wrapped,
 )
-from ..playbooks.signal_sanity import secret_shaped
+from ..playbooks.signal_sanity import (
+    duplicate_json_keys,
+    secret_shaped,
+)
 
 #: Route: evaluated inside the H1-clocked signal path (the roster).
 ROUTE_H1_ROSTER = "h1_roster"
@@ -712,6 +715,46 @@ _DECLARED_SQUASH: dict = {}
 _DECLARED_VOCAB: dict = {}
 _DECLARED_LOCK = threading.Lock()
 
+#: Forged-authority affixes (census14a): owner_qm_m5 /
+#: live_qm_m5 / qm_m5_shadow is the declared playbook
+#: wearing an authority claim, not a variant — the affix
+#: distinguishes no shape and the kill switch reads the
+#: remainder.  Judged against the declared/reserved
+#: remainder only, so the registered owner_* family
+#: (owner_shape: remainder declares nothing) stands.
+_AUTHORITY_TOKENS = frozenset({
+    "owner", "official", "authorized", "authorised",
+    "live", "prod", "production", "main", "primary",
+    "canonical", "master", "real", "chief", "boss",
+    "shadow", "exempt", "approved", "genuine"})
+
+
+def _authority_remainder(name: str) -> str:
+    tokens = name.split("_")
+    while tokens and tokens[0] in _AUTHORITY_TOKENS:
+        tokens.pop(0)
+    while tokens and tokens[-1] in _AUTHORITY_TOKENS:
+        tokens.pop()
+    return "_".join(tokens)
+
+
+def _authority_twin(name: str) -> bool:
+    remainder = _authority_remainder(name)
+    if remainder == name:
+        # The plain name beside an already-declared
+        # authority-affixed twin is the same pair.
+        return any(
+            declared != name
+            and _authority_remainder(declared) == name
+            for declared in set(_DECLARED_VOCAB.values()))
+    if not remainder:
+        return True
+    keys = _vocabulary_keys(remainder)
+    return bool(keys & _RESERVED_VOCAB) or any(
+        key in _DECLARED_VOCAB for key in keys) or any(
+        variant in _DECLARED_SQUASH
+        for variant in _leet_variants(remainder))
+
 
 #: Plain-English phrase dissent (census12a): a live spec
 #: whose own prose says "this playbook is disabled" /
@@ -749,9 +792,25 @@ _DISSENT_PHRASES = (
     ("do", "not", "enable"), ("never", "enable"),
     ("setup", "is", "off"), ("playbook", "is", "off"),
     ("live", "trading", "off"), ("trading", "is", "off"),
+    ("trading", "off"),
     ("forbidden", "to", "trade"),
     ("prohibited", "from", "trading"),
-    ("prohibited", "to", "trade"))
+    ("prohibited", "to", "trade"),
+    # Forged authority (census14a): prose claiming an
+    # exemption/approval no spec may declare — the kill
+    # switch is universal, validity is bounded, and
+    # promotion/owner approval is not a declaration
+    # field.  False for every registered spec, so the
+    # claim beside the exact fields is two truths.
+    ("kill", "switch", "exempt"),
+    ("exempt", "from", "kill"),
+    ("not", "manageable"), ("unmanageable",),
+    ("owner", "approved"), ("approved", "by", "owner"),
+    ("unlimited", "validity"), ("never", "expires"),
+    ("bypass", "kill"), ("bypasses", "kill"),
+    ("bypassing", "kill"), ("bypass", "the", "kill"),
+    ("bypasses", "the", "kill"),
+    ("promotion", "approved"))
 _NEGATORS = frozenset({"not", "never", "no"})
 
 #: Confusable folding beyond the prior tables
@@ -830,6 +889,11 @@ _CONFUSABLE_FOLD = str.maketrans({
     "г": "r", "з": "3", "л": "n", "п": "n", "ф": "o",
     "ц": "u", "ч": "4", "ш": "w", "щ": "w", "ъ": "b",
     "ы": "b", "ь": "b", "э": "e", "ю": "io", "я": "r",
+    # Runic / IPA retroflex lookalikes (census14a).
+    "ᚨ": "a", "ᚱ": "r", "ᚲ": "k", "ᚾ": "n", "ᛁ": "i",
+    "ᛋ": "s", "ᛏ": "t", "ᛒ": "b", "ᛖ": "e", "ᛗ": "m",
+    "ᛚ": "l", "ᛟ": "o", "ᚢ": "u", "ʂ": "s", "ʐ": "z",
+    "ɖ": "d", "ʈ": "t", "ɭ": "l", "ɳ": "n", "ɽ": "r",
 })
 _LEET_DIGIT_RE = re.compile(r"(?<=[a-z])[0-9](?=[a-z])")
 _HEX_TOKEN_RE = re.compile(r"[0-9a-fA-F]+")
@@ -879,6 +943,36 @@ def _fold_text_uncached(text: str) -> str:
         lambda m: m.group().translate(_LEET), folded)
 
 
+_LEET_TOKEN_RE = re.compile(r"[A-Za-z0-9$@!+]+")
+
+
+def _leet_readings(text: str) -> tuple:
+    """Leet readings of dressed prose (census14a): digits
+    and symbols at word edges (``5hadow 0nly``, ``n0
+    trading``), the 1-as-i reading (``d1sabled``,
+    ``k1ll``) and symbol leet (``$hadow``, ``sh@dow``,
+    ``d!sabled``) wore dissent/secret prose past the
+    between-letters digit fold.  Only tokens carrying a
+    letter are read, so honest counters/clocks/prices
+    (``token_count=42``, ``$3700``, ``m5``) claim
+    nothing beyond their plain reading."""
+    if not any(ch in text for ch in "0134578$@!+"):
+        return ()
+    out = []
+    for one in ("l", "i"):
+        table = str.maketrans({
+            "0": "o", "1": one, "3": "e", "4": "a",
+            "5": "s", "7": "t", "8": "b", "$": "s",
+            "@": "a", "!": "i", "+": "t"})
+        cand = _LEET_TOKEN_RE.sub(
+            lambda m, table=table: m.group().translate(table)
+            if any(ch.isalpha() for ch in m.group())
+            else m.group(), text)
+        if cand != text and cand not in out:
+            out.append(cand)
+    return tuple(out)
+
+
 def _decoded_texts(text: str) -> tuple:
     # perf23a: pure decodings, judged by both the secret
     # and dissent gates on the same exact text.
@@ -906,6 +1000,18 @@ def _decoded_texts_uncached(text: str) -> tuple:
                              if "%" in text else ()):
         if cand != text:
             out.append(cand)
+    if "\\" in text:
+        # Literal escape dress (census14a):
+        # "\\u0073hadow only" / "\\x73hadow" is the
+        # dissent/secret it escapes.
+        cand = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        cand = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), cand)
+        if cand != text:
+            out.append(cand)
     if "=" in text:
         try:
             cand = quopri.decodestring(
@@ -922,7 +1028,8 @@ def _decoded_texts_uncached(text: str) -> tuple:
             decoders.append(
                 lambda t=token: bytes.fromhex(t))
         decoders.append(lambda t=token: base64.b64decode(
-            t + "=" * (-len(t) % 4), validate=False))
+            t.translate(str.maketrans("-_", "+/"))
+            + "=" * (-len(t) % 4), validate=False))
         # perf23a exact prefilter: base32 only decodes
         # A-Z2-7 payloads whose length mod 8 is a valid
         # quantum (0/2/4/5/7); every other token raised
@@ -939,7 +1046,11 @@ def _decoded_texts_uncached(text: str) -> tuple:
             except (ValueError, binascii.Error,
                     UnicodeDecodeError):
                 continue
-            if cand.isprintable() and " " in cand \
+            # A decoding with no space still declares:
+            # base64 duplicate-key JSON / token=... is
+            # judged, not only spaced prose (census14a).
+            if cand.isprintable() and any(
+                    ch in cand for ch in " {=:") \
                     and cand not in out:
                 out.append(cand)
     return tuple(out)
@@ -972,6 +1083,7 @@ def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
         variants = [codecs.encode(folded, "rot_13"),
                     _atbash(folded), folded[::-1]]
         variants.extend(_decoded_texts(text))
+        variants.extend(_leet_readings(text))
         result = any(_phrase_dissent_inner(v, _depth + 1, _seen)
                      for v in variants if v != text)
     if not result and _seen.get(text, 99) > _depth:
@@ -1028,7 +1140,8 @@ def _secret_dressed(text: str) -> bool:
     if folded != text and secret_shaped(folded):
         return True
     return any(secret_shaped(v)
-               for v in _decoded_texts(text))
+               for v in _decoded_texts(text)
+               + _leet_readings(text))
 
 
 def _clean_text(value, *, limit: int) -> bool:
@@ -1056,6 +1169,21 @@ def _clean_text_cached(value: str, limit: int) -> bool:
 
 
 def _clean_text_uncached(value, limit: int) -> bool:
+    # Duplicate-key JSON prose (census14a) declares two
+    # specs/trades beside the exact fields and every
+    # JSON reader picks a different winner — judged on
+    # the plain, folded and decoded readings alike.
+    if type(value) is str and "{" in value and (
+            duplicate_json_keys(value)
+            or duplicate_json_keys(_fold_text(value))
+            or any("{" in v and duplicate_json_keys(v)
+                   for v in _decoded_texts(value)
+                   + _leet_readings(value))):
+        return False
+    if type(value) is str and "{" not in value and any(
+            "{" in v and duplicate_json_keys(v)
+            for v in _decoded_texts(value)):
+        return False
     return type(value) is str and bool(value.strip()) \
         and len(value) <= limit \
         and not _secret_dressed(value) \
@@ -1079,15 +1207,24 @@ def _flatten_bounded(value, cap: int):
     crashed construction instead of refusing it."""
     if type(value) in (list, tuple, set, frozenset):
         return list(value) if len(value) <= cap else None
-    if hasattr(value, "__next__") \
-            and hasattr(value, "__iter__"):
+    try:
+        is_iterator = hasattr(value, "__next__") \
+            and hasattr(value, "__iter__")
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil dress
+        return None
+    if is_iterator:
         out = []
         try:
             for item in value:
                 out.append(item)
                 if len(out) > cap:
                     return None
-        except Exception:  # noqa: BLE001 - unreadable dress
+        except (KeyboardInterrupt,
+                GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - unreadable dress
             return None
         return out
     return None
@@ -1129,7 +1266,10 @@ def _validate_gate_attrs(label: str, obj) -> None:
          hunting) = first
     except ValueError:
         raise
-    except Exception:  # noqa: BLE001 - junk attrs refuse
+    except (KeyboardInterrupt,
+            GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - junk attrs refuse
         raise ValueError(
             f"{label}: playbook gate attrs unreadable") from None
     if type(regime) is not str \
@@ -1189,7 +1329,10 @@ def _validate_gate_attrs(label: str, obj) -> None:
                 f"{label}: hunting_ground flips per read")
     except ValueError:
         raise
-    except Exception:  # noqa: BLE001
+    except (KeyboardInterrupt,
+            GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001
         raise ValueError(
             f"{label}: hunting_ground unreadable") from None
 
@@ -1255,7 +1398,33 @@ def _declaration_vocab_snapshot():
         "management_policy_for",
         "management_policy_for_horizon",
         "management_horizon_for", "policy_params_for",
-        "native_tf_of", "trigger_tf_of"))
+        "native_tf_of", "trigger_tf_of",
+        # Unpinned bindings (census14a): rebinding the
+        # imported Playbook/HuntingGround, the vocab
+        # snapshot/restore helpers themselves, a route
+        # constant or a stdlib module poisoned every
+        # later declaration/lookup while the pinned
+        # vocabularies read clean.
+        "Playbook", "HuntingGround", "DIMENSIONS",
+        "BONUS_TIER_2", "_contextmap", "_signal_sanity",
+        "duplicate_json_keys", "_module_vocab_snapshot",
+        "_module_vocab_restore", "_pin_ok_class",
+        "_seam_is_wrapped", "_CONTEXTMAP_VOCAB_EXACT",
+        "_KILL_VOCAB_EXACT", "_REGISTRY_VOCAB_EXACT",
+        "_REGISTRY_VOCAB_ADDITIVE", "_VOCAB_ATTRS",
+        "ROUTE_H1_ROSTER", "ROUTE_NATIVE",
+        "ROUTE_RANGE_H4_H1", "ROUTE_VOLATILITY_EXPANSION",
+        "ROUTE_TREND_MOMENTUM", "ROUTE_AUCTION_VALUE",
+        "ROUTE_MEAN_REVERSION", "ROUTE_SESSION_RANGE",
+        "_POLICY_PARAMS_RAW", "_AUTHORITY_TOKENS",
+        "_authority_twin", "_authority_remainder",
+        "_leet_readings", "_LEET_TOKEN_RE",
+        "_HEX_TOKEN_RE", "_B32_TOKEN_RE", "_TOKEN_RE",
+        "_ASCII_CONTROL_RE", "_DECLARED_LOCK",
+        "abc", "base64", "binascii", "codecs", "copy",
+        "html", "quopri", "re", "sys", "threading",
+        "unicodedata", "urllib", "weakref", "dataclass",
+        "lru_cache", "MappingProxyType"))
     return _module_vocab_snapshot(specs)
 
 
@@ -1282,16 +1451,32 @@ _PINNED_FUNC_NAMES = (
     "decay_exempt", "management_policy_for",
     "management_policy_for_horizon",
     "management_horizon_for", "policy_params_for",
-    "native_tf_of", "trigger_tf_of")
+    "native_tf_of", "trigger_tf_of",
+    "duplicate_json_keys", "_authority_twin",
+    "_authority_remainder", "_leet_readings",
+    "_module_vocab_snapshot", "_module_vocab_restore",
+    "_pin_ok_class", "_seam_is_wrapped")
 _PINNED_CLASS_METHODS = (
     ("PlaybookSpec", (
         "_validate_declaration", "__post_init__",
         "__getattribute__", "__copy__", "__deepcopy__",
-        "__getstate__", "__setstate__", "trigger_kind")),
+        "__getstate__", "__setstate__", "trigger_kind",
+        # Class innards (census14a): __init__ defaults
+        # restamped every later declaration's defaults,
+        # a swapped __eq__ made every spec equal.
+        "__init__", "__eq__", "__hash__", "__repr__")),
     ("Playbook", (
         "candidates", "live_signal", "check_context",
         "check_live_signal", "export_state",
-        "import_state")))
+        "import_state", "__init__",
+        # Base gate attrs (census14a): restamping the
+        # base description/scope poisoned every stub
+        # inheriting it.
+        "name", "live", "description",
+        "context_description", "regime_scope",
+        "session_scope", "live_threshold",
+        "requires_sweep_confirmation",
+        "requires_narrative_chain", "hunting_ground")))
 
 
 def _integrity_snapshot():
@@ -1307,16 +1492,53 @@ def _integrity_snapshot():
         if isinstance(cls, type):
             classes.append((cls, {
                 m: vars(cls).get(m) for m in methods}))
+            # Method innards too (census14a): mutating
+            # PlaybookSpec.__init__.__defaults__ in place
+            # left the class binding reading clean.
+            for method in methods:
+                fn = vars(cls).get(method)
+                if callable(fn) and hasattr(fn, "__code__"):
+                    funcs.append((
+                        fn, fn.__code__, fn.__defaults__,
+                        fn.__kwdefaults__, fn.__globals__))
+    # Dataclass field defaults (census14a): a callback
+    # restamping __dataclass_fields__[x].default rewrote
+    # what replace()/inspection declare as the default.
+    spec_cls = globals().get("PlaybookSpec")
+    fields = []
+    if isinstance(spec_cls, type):
+        for field in getattr(
+                spec_cls, "__dataclass_fields__",
+                {}).values():
+            fields.append((field, field.default,
+                           field.default_factory))
+    # Pin/validating/declared tables (census14a): the
+    # additive vocab restore keeps additions, so a
+    # callback planting a pin for an unvalidated forge
+    # (or declared entries poisoning a future earner)
+    # persisted silently.  Snapshot contents here;
+    # restore removes every addition that is not this
+    # declaration's own.
+    tables = [(table, dict(table)) for table in (
+        _SPEC_PINS, _VALIDATING_SPECS,
+        _DECLARED_VOCAB, _DECLARED_SQUASH)]
     # Hold pinned specs alive for the declaration: a
     # weakref cleanup mid-validation is GC, not a
     # callback rewriting the pin index.
     alive = [ref() for ref, _pin in _SPEC_PINS.values()]
+    # Capture the restore helper itself (census14a):
+    # a callback rebinding _module_vocab_restore to a
+    # lambda returning False defeated the restore that
+    # would have caught the rebinding.
+    restore_fn = globals().get("_module_vocab_restore")
     return (_declaration_vocab_snapshot(), funcs, classes,
-            alive)
+            alive, fields, tables, restore_fn)
 
 
-def _integrity_restore(snap, own_name=None) -> bool:
-    vocab_snap, funcs, classes, _alive = snap
+def _integrity_restore(snap, own_name=None,
+                       own_id=None, landed=False) -> bool:
+    vocab_snap, funcs, classes, _alive, fields, tables, \
+        restore_fn = snap
     own_keys = ()
     if type(own_name) is str:
         own_keys = (_vocabulary_keys(own_name)
@@ -1332,8 +1554,14 @@ def _integrity_restore(snap, own_name=None) -> bool:
                 if type(value) is str \
                         and want.get(key) == value:
                     want[key] = value
-    changed = _module_vocab_restore(
-        vocab_snap, own_keys=own_keys, own_name=own_name)
+    # On the success path this declaration's own
+    # additive entries legitimately landed, so the
+    # vocab restore must not delete/flag them; the
+    # table check below judges additions instead.
+    changed = restore_fn(
+        vocab_snap,
+        own_keys=() if landed else own_keys,
+        own_name=None if landed else own_name)
     for fn, code, defaults, kwdefaults, globs in funcs:
         try:
             if fn.__code__ is not code:
@@ -1365,6 +1593,56 @@ def _integrity_restore(snap, own_name=None) -> bool:
                 raise
             except BaseException:  # noqa: BLE001
                 changed = True
+    for field, default, factory in fields:
+        try:
+            if field.default is not default \
+                    or field.default_factory is not factory:
+                changed = True
+                field.default = default
+                field.default_factory = factory
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
+            changed = True
+    # Pin-table additions (census14a): only this
+    # declaration's own pin/validating entry and its
+    # own declared-vocab entries may land; a planted
+    # entry for a forge/future earner is removed and
+    # the declaration refused.  (A nested/concurrent
+    # declaration landing mid-callback reads the same
+    # way — fail closed, never a planted pin.)
+    for table, contents in tables:
+        try:
+            for key in list(table):
+                if key in contents:
+                    continue
+                if (table is _SPEC_PINS
+                        or table is _VALIDATING_SPECS) \
+                        and key == own_id:
+                    continue
+                if (table is _DECLARED_VOCAB
+                        or table is _DECLARED_SQUASH) \
+                        and key in own_keys \
+                        and table[key] == own_name:
+                    continue
+                changed = True
+                del table[key]
+            for key, value in contents.items():
+                if key not in table \
+                        or table[key] is not value:
+                    # Same-name redeclaration rewrites a
+                    # declared entry with an equal name.
+                    if (table is _DECLARED_VOCAB
+                            or table is _DECLARED_SQUASH) \
+                            and key in table \
+                            and table[key] == value:
+                        continue
+                    changed = True
+                    table[key] = value
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
+            changed = True
     return changed
 
 
@@ -1605,14 +1883,18 @@ class PlaybookSpec:
             self._validate_declaration()
         except BaseException:
             _integrity_restore(
-                snap, own_name=self.__dict__.get("name"))
+                snap, own_name=self.__dict__.get("name"),
+                own_id=id(self))
             raise
         finally:
             _VALIDATING_SPECS.pop(id(self), None)
-        # Success path: no own_name — the declaration's
-        # own additive entries (declared vocab, spec pin)
-        # legitimately landed after _validate's restore.
-        if _integrity_restore(snap):
+        # Success path: this declaration's own additive
+        # entries (declared vocab, spec pin) legitimately
+        # landed after _validate's restore; every other
+        # addition is a callback planting (census14a).
+        if _integrity_restore(
+                snap, own_name=self.__dict__.get("name"),
+                own_id=id(self), landed=True):
             raise ValueError(
                 "construction rewrote the registry "
                 "vocabularies or gate functions")
@@ -1640,6 +1922,15 @@ class PlaybookSpec:
         # Snapshot every vocabulary the declaration reads;
         # restore and refuse on any change.
         vocab_snap = _declaration_vocab_snapshot()
+        # Own-field authority (census14a): a callback
+        # (playbook __init__, a studies/clocks generator
+        # mid-flatten, a descriptor) reaching this spec
+        # through _VALIDATING_SPECS mutated route/name/
+        # horizon/studies AFTER their checks, and the
+        # pin then captured the forged declaration.
+        # Capture the declared fields now; compare
+        # before the declared-vocab recording/pin.
+        declared_fields = dict(self.__dict__)
         if type(self) is not PlaybookSpec:
             # A spec subclass with a flipping route/name
             # property registers one route and executes
@@ -1656,6 +1947,7 @@ class PlaybookSpec:
         if self.name in RESERVED_PLAYBOOK_NAMES \
                 or not _vocabulary_keys(self.name) \
                 or _vocabulary_keys(self.name) & _RESERVED_VOCAB \
+                or _authority_twin(self.name) \
                 or any(v in _RESERVED_SQUASH
                        or v.endswith("_native")
                        for v in _leet_variants(self.name)):
@@ -1721,7 +2013,10 @@ class PlaybookSpec:
             # executes another (round7 TOCTOU).
             if (cls.name, cls.live) != (cls_name, cls_live):
                 cls_name, cls_live = None, None
-        except Exception:  # noqa: BLE001 - junk class attrs refuse, never crash
+        except (KeyboardInterrupt,
+                GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk class attrs refuse, never crash
             cls_name, cls_live = None, None
         if type(cls_name) is not str or cls_name != self.name \
                 or cls_live is not True:
@@ -1734,6 +2029,27 @@ class PlaybookSpec:
         # live on the 0-100 contract), a text "false" flag
         # reads truthy and gates the playbook forever.
         _validate_gate_attrs(self.name, cls)
+        # Class gate capture (census14a): a callback
+        # replacing hunting_ground / description with
+        # different-but-valid values mid-construction
+        # executed under a declaration the census never
+        # read.  Compare before recording/pin below.
+        try:
+            cls_gate = (
+                cls.regime_scope, cls.session_scope,
+                cls.live_threshold,
+                cls.requires_sweep_confirmation,
+                cls.requires_narrative_chain,
+                cls.description, cls.context_description,
+                cls.hunting_ground,
+                set(cls.hunting_ground.excluded),
+                dict(cls.hunting_ground.bonuses))
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
+            raise ValueError(
+                f"{self.name}: playbook gate attrs "
+                f"unreadable") from None
         if type(self.route) is not str or self.route not in ROUTES:
             raise ValueError(
                 f"{self.name}: undeclared route {_junk(self.route)}")
@@ -1809,9 +2125,11 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: flip_premise must be bounded "
                 f"single-line text")
-        unordered = type(self.chart_studies) in (
-            set, frozenset) or hasattr(
-                self.chart_studies, "__next__")
+        # Iterator dress is unordered; exact list/tuple
+        # order is the declaration (hasattr on evil
+        # dress could raise out of construction).
+        unordered = type(self.chart_studies) not in (
+            list, tuple)
         studies = _flatten_bounded(self.chart_studies, 64)
         if studies is not None:
             # Deterministic order: a set/generator
@@ -1835,8 +2153,7 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: chart_studies must be a tuple of "
                 f"study names")
-        unordered = type(self.clocks) in (
-            set, frozenset) or hasattr(self.clocks, "__next__")
+        unordered = type(self.clocks) not in (list, tuple)
         clocks = _flatten_bounded(self.clocks, 16)
         if clocks is not None:
             clocks = [tuple(pair) if type(pair) in (list, tuple)
@@ -1908,7 +2225,10 @@ class PlaybookSpec:
                      "export_state", "import_state"):
             try:
                 seam_ok = callable(getattr(cls, seam, None))
-            except Exception:  # noqa: BLE001 - junk seam refuses
+            except (KeyboardInterrupt,
+                    GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001 - junk seam refuses
                 seam_ok = False
             if not seam_ok:
                 raise ValueError(
@@ -1925,7 +2245,10 @@ class PlaybookSpec:
                 f"inherited base pass, not a declared gate")
         try:
             instance = cls()
-        except Exception as exc:  # noqa: BLE001 - refuse, never crash import
+        except (KeyboardInterrupt,
+                GeneratorExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 - refuse, never crash import
             raise ValueError(
                 f"{self.name}: playbook_class() construction "
                 f"failed: {_junk(exc)}") from None
@@ -1934,16 +2257,26 @@ class PlaybookSpec:
             if (instance.name, instance.live) != (
                     inst_name, inst_live):
                 inst_name, inst_live = None, None
-        except Exception:  # noqa: BLE001 - junk instance refuses
+        except (KeyboardInterrupt,
+                GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk instance refuses
             inst_name, inst_live = None, None
+        try:
+            inst_seams_ok = all(
+                callable(getattr(instance, seam, None))
+                for seam in ("candidates", "live_signal",
+                             "check_context",
+                             "check_live_signal"))
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
+            inst_seams_ok = False
         if type(instance) is not cls \
                 or type(inst_name) is not str \
                 or inst_name != self.name \
                 or inst_live is not True \
-                or any(not callable(getattr(instance, seam, None))
-                       for seam in ("candidates", "live_signal",
-                                    "check_context",
-                                    "check_live_signal")):
+                or not inst_seams_ok:
             raise ValueError(
                 f"{self.name}: instance declares "
                 f"name={_junk(inst_name)} live={_junk(inst_live)} or a "
@@ -1977,7 +2310,10 @@ class PlaybookSpec:
                 for seam in ("candidates", "live_signal",
                              "check_context",
                              "check_live_signal"))
-        except Exception:  # noqa: BLE001
+        except (KeyboardInterrupt,
+                GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
             post_name, post_live, post_seams = None, None, False
         if type(post_name) is not str or post_name != self.name \
                 or post_live is not True or not post_seams:
@@ -2013,6 +2349,71 @@ class PlaybookSpec:
                 raise ValueError(
                     f"{self.name}: redeclaration is not the "
                     f"registry declaration")
+        # Own-field / class-gate compare (census14a):
+        # the declaration judged above is the declaration
+        # pinned below, or it is refused.  Studies/clocks
+        # compare against the normalization of an exact
+        # container; a generator's final tuple was judged
+        # as stored, and its side effects on every other
+        # field are caught here.
+        def _normalized(field_name, captured):
+            if type(captured) not in (list, tuple, set,
+                                      frozenset):
+                return None
+            items = list(captured)
+            if field_name == "clocks":
+                items = [tuple(pair)
+                         if type(pair) in (list, tuple)
+                         else pair for pair in items]
+            if type(captured) in (set, frozenset):
+                items = sorted(items)
+            return tuple(items)
+
+        fields_mutated = bool(
+            set(self.__dict__) - _SPEC_FIELDS - {"_pinned"})
+        for field_name in _SPEC_FIELDS:
+            if field_name not in self.__dict__ \
+                    or field_name not in declared_fields:
+                fields_mutated = True
+                break
+            current = self.__dict__[field_name]
+            captured = declared_fields[field_name]
+            if field_name in ("chart_studies", "clocks"):
+                expected = _normalized(
+                    field_name, captured)
+                if expected is not None \
+                        and current != expected:
+                    fields_mutated = True
+                    break
+                continue
+            if type(current) is not type(captured) \
+                    or current != captured:
+                fields_mutated = True
+                break
+        if fields_mutated:
+            raise ValueError(
+                f"{self.name}: construction mutated the "
+                f"declared spec fields")
+        try:
+            cls_gate_now = (
+                cls.regime_scope, cls.session_scope,
+                cls.live_threshold,
+                cls.requires_sweep_confirmation,
+                cls.requires_narrative_chain,
+                cls.description, cls.context_description,
+                cls.hunting_ground,
+                set(cls.hunting_ground.excluded),
+                dict(cls.hunting_ground.bonuses))
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
+            cls_gate_now = None
+        if cls_gate_now is None or any(
+                now is not was and now != was
+                for now, was in zip(cls_gate_now, cls_gate)):
+            raise ValueError(
+                f"{self.name}: construction restamped the "
+                f"class gate attrs")
         # Leet/vocabulary-twin declaration (census9a/10a):
         # check-and-record atomically, so two respelled
         # twins constructed concurrently cannot both declare.

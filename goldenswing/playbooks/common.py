@@ -212,10 +212,10 @@ def simulate_exit(direction: int, entry: float, stop: float,
     if min(entry, stop, invalidation, target) <= 0 \
             or max(entry, stop, invalidation, target) > 10 ** 7 \
             or spread < 0 or spread > 100 \
-            or (target - entry) * direction <= entry * 1e-9 \
+            or (target - entry) * direction <= entry * 5e-5 \
             or (target - entry) * direction > entry \
             or (entry - invalidation) * direction \
-            <= entry * 1e-9 \
+            <= entry * 5e-5 \
             or (entry - invalidation) * direction > entry:
         # An absurd spread overflows cost R to -inf; epsilon /
         # off-scale geometry books R no trade produced.
@@ -234,8 +234,14 @@ def simulate_exit(direction: int, entry: float, stop: float,
             or not _scale_ok(entry, c):
         return None
     risk = (entry - stop) * direction
-    if not np.isfinite(risk) or risk <= entry * 1e-9 \
-            or risk > entry:
+    if not np.isfinite(risk) or risk <= entry * 5e-5 \
+            or risk > entry \
+            or (target - entry) * direction / risk > 50.0 \
+            or (entry - invalidation) * direction / risk \
+            > 50.0:
+        # Hair risk (round14): a 0.01 stop under a 10 target
+        # booked ~1000R; the fixed 1.5R discipline never
+        # declares geometry past 50R, however it is dressed.
         return None
     cost_r = spread / risk
     if not np.isfinite(cost_r) or cost_r > 1e6:
@@ -243,9 +249,12 @@ def simulate_exit(direction: int, entry: float, stop: float,
 
     def _out(r_value, k, why):
         return (float(r_value), k, why) \
-            if np.isfinite(r_value) and abs(r_value) <= 1e6 \
+            if np.isfinite(r_value) and abs(r_value) <= 50.0 \
             else None
     n = len(c)
+    prev_close = float(c[start_idx]) \
+        if start_idx < n and np.isfinite(c[start_idx]) \
+        and c[start_idx] > 0 else entry
     for k in range(start_idx + 1, min(start_idx + max_hold + 1, n)):
         # A corrupt bar in the walk voids the outcome: an inf
         # high mints a target fill, a NaN bar silently skips an
@@ -260,18 +269,36 @@ def simulate_exit(direction: int, entry: float, stop: float,
                    for v in (o[k], h[k], l[k], c[k])) \
                 or h[k] < l[k] \
                 or not all(0.5 * entry <= v <= 2.0 * entry
-                           for v in (o[k], h[k], l[k], c[k])):
+                           for v in (o[k], h[k], l[k], c[k])) \
+                or not all(0.75 * prev_close <= v
+                           <= 1.25 * prev_close
+                           for v in (o[k], h[k], l[k], c[k])) \
+                or not l[k] - 1e-6 * h[k] <= c[k] \
+                <= h[k] + 1e-6 * h[k]:
             # Whole-bar scale (round13): a foreign gap open
             # booked -396R/+3600R, and a foreign low/high/
             # close beside a gold open minted the stop/
             # target/invalidation fill the bar never traded.
+            # Continuity (round14): inside that band a
+            # one-bar splice to 1.5x/0.55x entry still
+            # booked hundreds of R — gold does not jump
+            # 25% bar-to-bar; a close outside the traded
+            # range is not a close that traded (the open
+            # alone may sit outside on prev-close stamps).
             return None
+        prev_close = float(c[k])
         if direction == 1:
             if l[k] <= stop:
                 fill = min(float(o[k]), stop)
+                if not l[k] - 1e-6 * h[k] <= fill \
+                        <= h[k] + 1e-6 * h[k]:
+                    return None
                 return _out((fill - entry) / risk - cost_r, k, "stop")
             if h[k] >= target:
                 fill = max(float(o[k]), target)
+                if not l[k] - 1e-6 * h[k] <= fill \
+                        <= h[k] + 1e-6 * h[k]:
+                    return None
                 return _out((fill - entry) / risk - cost_r, k, "target")
             if c[k] < invalidation:
                 return _out((c[k] - entry) / risk - cost_r, k,
@@ -279,9 +306,15 @@ def simulate_exit(direction: int, entry: float, stop: float,
         else:
             if h[k] >= stop:
                 fill = max(float(o[k]), stop)
+                if not l[k] - 1e-6 * h[k] <= fill \
+                        <= h[k] + 1e-6 * h[k]:
+                    return None
                 return _out((entry - fill) / risk - cost_r, k, "stop")
             if l[k] <= target:
                 fill = min(float(o[k]), target)
+                if not l[k] - 1e-6 * h[k] <= fill \
+                        <= h[k] + 1e-6 * h[k]:
+                    return None
                 return _out((entry - fill) / risk - cost_r, k, "target")
             if c[k] > invalidation:
                 return _out((entry - c[k]) / risk - cost_r, k,
@@ -605,7 +638,14 @@ def floor_aware_invalidation(high, low, entry: float,
     direction_f = _plain_num(direction)
     d = int(direction_f) if direction_f in (1.0, -1.0) else 0
     if entry_f is None or atr_f is None or d == 0 \
-            or atr_f > entry_f or atr_f <= entry_f * 1e-9:
+            or atr_f > entry_f or atr_f <= entry_f * 1e-6:
+        # Hair ATR (round14): 0.001 ATR under gold made a
+        # 0.0005 invalidation "structural" at the floor.
+        return None
+    if type(extra_levels) not in (list, tuple):
+        # A generator/dict/set of declared levels is
+        # exhausted or unordered dress; silently ignoring
+        # it selected a swing the producer never declared.
         return None
     bar_f = _plain_num(entry_bar)
     if bar_f is None or int(bar_f) != bar_f or bar_f < 0:
@@ -625,8 +665,7 @@ def floor_aware_invalidation(high, low, entry: float,
         pool = [p for _i, p in lows if p < entry]
     else:
         pool = [p for _i, p in highs if p > entry]
-    extra = extra_levels if type(extra_levels) in (list, tuple) \
-        else []
+    extra = extra_levels
     pool += [p for p in (_price(v) for v in extra[:1000])
              if p is not None
              and 0.5 * entry <= p <= 2.0 * entry

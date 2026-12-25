@@ -89,10 +89,12 @@ from .sequence_composition import conviction_sequence_triggers, mm2_triggers
 from .signal_sanity import (
     clean_text,
     facts_keys_ok,
+    frame_meta_ok,
     frame_scale_ok,
     geometry_fact_twins_ok,
     safe_echo,
     safe_error_text,
+    scale_coherent,
     secret_free_facts,
     snapshot_signal,
 )
@@ -178,23 +180,21 @@ def _setup_facts(context, signal, name):
         signal, "live_context", None)
     if not isinstance(c, dict) or type(name) is not str:
         return None, "setup facts absent or unreadable"
-    if not secret_free_facts(c):
-        return None, "setup facts carry a credential"
-    # Plain facts: a dict/str subclass lies per read (kind
-    # __eq__/__ne__ answering for this earner), and caller
-    # mutation after the gate must not rewrite the setup.
-    # Duplicate/respelled known keys are contradictory facts:
-    # an EvilStr("direction") twin collapsing last-wins chose
-    # the trade side by insertion order (round7).
-    if not facts_keys_ok(
-            c, ("entry", "stop", "target", "direction", name)):
-        return None, "setup facts carry respelled keys"
+    # Plain facts first (round14 evil-dict TOCTOU): a
+    # dict/str subclass lies per read, and caller
+    # mutation after the gate must not rewrite the
+    # setup.  Judge one plain copy only.
     try:
         c = _plain_copy(c)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return None, "setup facts unreadable"
+    if not secret_free_facts(c):
+        return None, "setup facts carry a credential"
+    if not facts_keys_ok(
+            c, ("entry", "stop", "target", "direction", name)):
+        return None, "setup facts carry respelled keys"
     if not geometry_fact_twins_ok(
             c, direction=_exact_direction(c.get("direction")),
             entry=_finite_number(c.get("entry")),
@@ -521,6 +521,41 @@ class _EarnerBase(Playbook):
             and type(timeout) is int \
             and 1 <= timeout <= 100000
 
+    def _threaded_ok(self, frame) -> bool:
+        """Frame-meta + scale coherence (round14): a
+        foreign-scale threaded frame or meta naming a
+        foreign symbol/clock must not vote beside the
+        gold scan.  As-of the scan end, so a threaded
+        frame running past a historical segment is
+        judged at the segment's era."""
+        try:
+            anchor = float(frame["close"].iloc[-1])
+            scan_end = pd.DatetimeIndex(frame["time"])[-1]
+            if not frame_meta_ok(
+                    frame,
+                    self._scan_tf if type(self._scan_tf) is str
+                    and self._scan_tf else None):
+                return False
+            threaded = {"M1": self._m1, "M5": self._m5,
+                        "M15": self._m15, "H1": self._h1,
+                        "H4": self._h4, "D1": self._d1}
+            for tf, f in threaded.items():
+                if f is None:
+                    continue
+                times = pd.DatetimeIndex(f["time"])
+                at = int(times.searchsorted(
+                    scan_end, side="right")) - 1
+                if at < 0 or not frame_meta_ok(f, tf) \
+                        or not scale_coherent(
+                            anchor,
+                            [float(f["close"].iloc[at])]):
+                    return False
+            return True
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - unreadable
+            return False
+
     @property
     def frames_threaded(self) -> bool:
         try:
@@ -565,6 +600,9 @@ class _EarnerBase(Playbook):
             return []
         if not self.frames_threaded:
             return []
+        if not self._threaded_ok(frame):
+            self.last_error = "foreign-scale/meta threaded frame"
+            return []
         offset = max(0, len(frame) - SCAN_BARS)
         scan = frame.iloc[offset:].reset_index(drop=True)
         if "time" not in scan.columns:
@@ -578,6 +616,13 @@ class _EarnerBase(Playbook):
             # Never silent: a swallowed defect reads as a dead
             # earner live (liveaudit 2026-12-12). Runner journals.
             self.last_error = safe_error_text(exc)
+            return []
+        # Callback rebinding (round14): the collector
+        # flipped instrument/identity/threaded frames
+        # mid-scan, after every entry gate passed.
+        if not self._identity_ok() or not _gold_ctx_ok(ctx) \
+                or not self._threaded_ok(frame):
+            self.last_error = "collector rebound scan identity"
             return []
         # Every threaded frame present, and the scan frame,
         # must be its labelled TF (checked after trigger
@@ -638,26 +683,37 @@ class _EarnerBase(Playbook):
                     or (prices[2] - prices[0]) * d > prices[0] \
                     or not 0.5 * scan_median <= prices[0] \
                     <= 2.0 * scan_median \
-                    or not isinstance(evidence, dict) \
-                    or not secret_free_facts(evidence):
-                # Foreign-scale / credential-bearing trigger
-                # facts mint nothing (round10).
+                    or not isinstance(evidence, dict):
                 continue
-            # Plain facts only downstream: the raw trigger's
-            # lying float/str fields never reach the candidate.
-            # Duplicate-key evidence skips this trigger, never
-            # kills the earner's whole scan (round7).
+            # Plain facts only downstream, snapshot first
+            # (round14): evidence answering clean on the
+            # secret read and dissent/secret on the copy
+            # read minted the dirty facts; a dissenting
+            # geometry twin inside evidence is a second
+            # trade; a credential-shaped trigger kind
+            # leaked into factors.
             try:
-                clean.append((idx, d, prices,
-                              _plain_copy(evidence),
-                              _plain_copy(
-                                  getattr(trig, "kind", "")),
-                              _plain_copy(
-                                  getattr(trig, "zone", None))))
+                evidence_plain = _plain_copy(evidence)
+                kind_plain = _plain_copy(
+                    getattr(trig, "kind", ""))
+                zone_plain = _plain_copy(
+                    getattr(trig, "zone", None))
             except (KeyboardInterrupt, GeneratorExit):
                 raise
             except BaseException:  # noqa: BLE001,S112
                 continue
+            if not secret_free_facts(evidence_plain) \
+                    or not geometry_fact_twins_ok(
+                        evidence_plain, direction=d,
+                        entry=prices[0],
+                        invalidation=prices[1],
+                        target=prices[2]) \
+                    or (type(kind_plain) is str
+                        and kind_plain
+                        and not clean_text(kind_plain)):
+                continue
+            clean.append((idx, d, prices, evidence_plain,
+                          kind_plain, zone_plain))
         seen_trig = set()
         for idx, d, prices, evidence, kind, zone in sorted(
                 clean, key=lambda p: p[0]):
@@ -737,7 +793,10 @@ class _EarnerBase(Playbook):
                 index=i, timestamp=times[i], direction=d,
                 score=SLEEVE_BASE_SCORE, kind=self.name,
                 factors=[self.name,
-                         str(ev.get("trigger", full.kind))],
+                         ev.get("trigger", full.kind)
+                         if clean_text(
+                             ev.get("trigger", full.kind))
+                         else self.name],
                 entry_zone=(full.entry, full.entry),
                 entry_ref=full.entry, invalidation=full.stop,
                 targets=[full.target], atr=atr_i)
@@ -1542,6 +1601,9 @@ class _RosterHierBase(_EarnerBase):
             return []
         if self._d1 is None or self._h4 is None:
             return []
+        if not self._threaded_ok(frame):
+            self.last_error = "foreign-scale/meta threaded frame"
+            return []
         try:
             roster_cls = self.roster_cls
             key = _roster_cache_key(
@@ -1560,6 +1622,13 @@ class _RosterHierBase(_EarnerBase):
             raise
         except BaseException as exc:  # noqa: BLE001 - journaled via last_error
             self.last_error = safe_error_text(exc)
+            return []
+        # Callback rebinding (round14): the inner
+        # producer flipped instrument/identity/threaded
+        # bias frames mid-scan.
+        if not self._identity_ok() or not _gold_ctx_ok(ctx) \
+                or not self._threaded_ok(frame):
+            self.last_error = "inner producer rebound identity"
             return []
         times = _times(frame)
         out: list[Candidate] = []
@@ -1613,11 +1682,22 @@ class _RosterHierBase(_EarnerBase):
                     and self._bias(self._h4, when, d, tf="H4",
                                    _prep=bias_h4)):
                 continue
+            # One snapshot (round14): a flipping inner
+            # direction/index answered long/in-range to
+            # the bias reads and opposite downstream;
+            # the copied signal also kept its raw
+            # direction/index unchecked.
+            snap = snapshot_signal(
+                getattr(getattr(cand, "outcome", None),
+                        "signal", None))
+            if snap is None or _exact_direction(
+                    snap["direction"]) != d \
+                    or _exact_bar_index(snap["index"]) != i:
+                continue
             sig = cand.outcome.signal
-            entry = _finite_number(getattr(sig, "entry_ref", None))
-            stop = _finite_number(
-                getattr(sig, "invalidation", None))
-            raw_targets = getattr(sig, "targets", None)
+            entry = _finite_number(snap["entry_ref"])
+            stop = _finite_number(snap["invalidation"])
+            raw_targets = snap["targets"]
             targets = ([_finite_number(t) for t in raw_targets]
                        if type(raw_targets) in (list, tuple)
                        else [])
@@ -1660,11 +1740,22 @@ class _RosterHierBase(_EarnerBase):
                 "score": SLEEVE_BASE_SCORE,
                 "score_kind": "sleeve_placeholder",
             })
+            # Inner facts judged whole (round14): secret
+            # or dissenting twin facts rode under the
+            # overwritten exact keys into the journal.
+            if not secret_free_facts(context) \
+                    or not geometry_fact_twins_ok(
+                        context, direction=d, entry=entry,
+                        invalidation=stop,
+                        target=targets[0]):
+                continue
             # Copy, never mutate the inner roster candidate:
             # its signal/outcome may be ranked under the
             # roster name in the same scan.
             sig = copy.copy(sig)
             sig.kind = self.name
+            sig.direction = d
+            sig.index = i
             # Unalias from the inner roster signal (ranked
             # under its own name in the same scan): plain
             # normalized geometry, own targets/factors lists.
@@ -1676,21 +1767,19 @@ class _RosterHierBase(_EarnerBase):
             # under this earner's name, and the copied outcome
             # its entry/hold — normalize to the composed
             # candidate's own facts or drop it at emission.
-            broker = _finite_number(
-                getattr(sig, "broker_stop", None))
+            broker = _finite_number(snap["broker_stop"])
             sig.broker_stop = broker if broker is not None \
                 and 0 < broker <= 10 ** 7 \
                 and entry * 1e-9 < (entry - broker) * d <= entry \
                 else stop
-            atr_v = _finite_number(getattr(sig, "atr", None))
+            atr_v = _finite_number(snap["atr"])
             sig.atr = atr_v if atr_v is not None \
                 and 0 <= atr_v <= entry else 0.0
             sig.score = SLEEVE_BASE_SCORE
             sig.timestamp = times[i]
             sig.entry_zone = (entry, entry)
             sig.sweep_index = None
-            factors = _plain_copy(
-                getattr(sig, "factors", []) or [])
+            factors = _plain_copy(snap["factors"] or [])
             sig.factors = factors if type(factors) is list \
                 and len(factors) <= 32 and all(
                     clean_text(f) for f in factors) \

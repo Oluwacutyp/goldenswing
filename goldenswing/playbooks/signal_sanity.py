@@ -93,7 +93,21 @@ _CONFUSABLES = {
     "\u0192": "f", "\u00f0": "d", "\u00fe": "p",
     "\u00f8": "o", "\u0111": "d", "\u0142": "l",
     "\u0127": "h", "\u0167": "t", "\u00e6": "a",
+    # Next scripts (round14): Lisu/Cherokee/Georgian/
+    # Coptic/Cyrillic-barred/IPA lookalikes respell the
+    # same key past the round13 map.
+    "\ua4c4": "t", "\u13d6": "t", "\u10a0": "a",
+    "\u2d00": "a", "\u2c9f": "o", "\u04e9": "o",
+    "\u0454": "e", "\u0275": "o", "\u01ab": "t",
 }
+
+#: Enclosed alphanumeric supplement (round14): squared /
+#: negative-circled / negative-squared letters are the
+#: letter they dress as; NFKC does not fold them.
+_ENCLOSED = str.maketrans({
+    chr(base + i): chr(ord("a") + i)
+    for base in (0x1F130, 0x1F150, 0x1F170)
+    for i in range(26)})
 
 
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
@@ -146,6 +160,13 @@ def _decoded_text(plain: str) -> str:
                      lambda m: chr(int(m.group(1), 16)), nxt)
         nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
                      lambda m: chr(int(m.group(1), 16)), nxt)
+        # CSS escape dress (round14): r"\74 oken" is
+        # "token" (1-6 hex digits, one space eaten).
+        nxt = re.sub(
+            r"\\([0-9a-fA-F]{1,6}) ?",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) < 0x110000 else "",
+            nxt)
         # Quoted-printable dress (round13):
         # "=74=6f=6b=65=6e=" is "token=".  Only a RUN of
         # escapes decodes: a lone =XX is an assignment
@@ -203,7 +224,7 @@ def _normalize_key_plain_uncached(plain: str) -> str:
     # Combining marks and format chars (soft hyphen) are
     # respelling too, never a distinct fact identity.
     text = unicodedata.normalize("NFKC", text).casefold()
-    text = text.translate(_SMALL_CAPS)
+    text = text.translate(_SMALL_CAPS).translate(_ENCLOSED)
     text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text
@@ -311,6 +332,26 @@ _GEOMETRY_SYNONYMS = {
     "stoppx": "stop", "tpprice": "target",
     "targetpx": "target",
     "invalidationpx": "invalidation",
+    # Compound price names (round14): stop_loss_price /
+    # entry_point / execution_price beside exact facts is
+    # a second trade description, not evidence.
+    "stoplossprice": "stop", "stoplosslevel": "stop",
+    "takeprofitprice": "target", "takeprofitlevel": "target",
+    "targetlevel": "target", "entrypoint": "entry",
+    "filllevel": "entry", "executionprice": "entry",
+    "positiondirection": "direction",
+    "directionsign": "direction", "sign": "direction",
+    "polarity": "direction", "buyorsell": "direction",
+    "slvalue": "stop", "tpvalue": "target",
+    "invalidationpoint": "invalidation",
+    "invalidationvalue": "invalidation",
+    # Soft direction names: only a buy/sell/long/short
+    # value is a direction claim ("action: close" and
+    # "order_type: limit" stay honest producer facts).
+    "action": "direction_soft",
+    "ordertype": "direction_soft",
+    "orderkind": "direction_soft",
+    "tradeaction": "direction_soft",
 }
 # Reversed dress is the same twin (noitcerid / yrtne / pots).
 _GEOMETRY_SYNONYMS.update({
@@ -327,7 +368,16 @@ _GEOMETRY_CANON = frozenset({
     "targets", "score", "index", "zone"})
 _WRAPPER_KEYS = frozenset({
     "meta", "geometry", "execution", "setup", "signal",
-    "trade", "order", "facts", "details"})
+    "trade", "order", "facts", "details",
+    # Trade-describing containers (round14): a lone
+    # direction inside payload/data/context is the trade
+    # it describes, not a lone HTF leg (which stays
+    # honest under leg/bias names).
+    "payload", "data", "context", "orderpayload",
+    "tradepayload", "signalpayload", "dispatch",
+    "brokerorder", "mt5order", "routing", "params",
+    "attributes", "properties", "record", "body",
+    "content", "info"})
 
 
 def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
@@ -350,6 +400,15 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
     plan a ladder the signal did not stamp), pin_bar and
     session_* names (not geometry vocabulary at all)."""
     if not isinstance(facts, dict):
+        return False
+    # Snapshot first (round14): an evil dict answered
+    # clean on the secret/keys reads and dissent on the
+    # plain-copy read; judge one plain copy only.
+    try:
+        facts = _plain_copy(facts)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable facts
         return False
     d = direction_of(direction) if direction else 0
     entry_f = fin_pos(entry) if entry is not None else None
@@ -390,6 +449,13 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
             # dead-lived honest auction/session/reversion
             # emission (battery78).
             return True
+        if canon == "direction_soft":
+            if type(value) is not str:
+                return True
+            want = {"long": 1, "buy": 1, "short": -1,
+                    "sell": -1}.get(
+                        value.strip().casefold())
+            return want is None or d == 0 or want == d
         if canon == "direction":
             if type(value) is str:
                 text = value.strip().casefold()
@@ -616,6 +682,9 @@ _SECRET_KEYS = frozenset({
     # key suffix match).
     "masterkey", "walletseed", "encryptionkey", "sshkey",
     "sessionkey", "consumerkey", "bearervalue", "authvalue",
+    # Round14: 2fa/mfa/access-phrase family.
+    "2fa", "mfa", "twofactor", "accessphrase",
+    "authphrase", "loginphrase", "walletphrase",
 })
 _SECRET_RE = re.compile(
     # JSON/quoted/arrow/spaced-compound dress (play11a):
@@ -639,6 +708,8 @@ _SECRET_RE = re.compile(
     r"hmac|card[_ -]?number|account[_ -]?number|"
     r"(?:login|verification|security|access|auth|"
     r"one[_ -]?time)[_ -]?code|"
+    r"(?:2fa|mfa)(?:[_ -]?code)?|"
+    r"(?:access|auth|login|wallet)[_ -]?phrase|"
     r"webhook[_ -]?secret)"
     r"(?:[_ -]?(?:value|key|token))?[\"\']?"
     r"\s*(?:=>|->|[:=;|>]|\s+(?:is|was)\s+)\s*[\"\']?"
@@ -702,7 +773,7 @@ def _folded_for_secret(text: str) -> str:
         return text.casefold().translate(_LEET)
     folded = unicodedata.normalize(
         "NFKC", _untag(_decoded_text(text))).casefold()
-    folded = folded.translate(_SMALL_CAPS)
+    folded = folded.translate(_SMALL_CAPS).translate(_ENCLOSED)
     # Homoglyph / zero-width / combining dress (play11a):
     # "t\u043eken=", "tok\u200ben=" and "to\u0301ken=" are
     # token= wearing respelling the key fold already knew.
@@ -716,54 +787,89 @@ def _folded_for_secret(text: str) -> str:
     return folded.translate(_LEET)
 
 
+def _blob_texts(raw: bytes):
+    """Printable ASCII / UTF-16LE readings of decoded
+    bytes (round14: a UTF-16 blob is the credential it
+    encodes, in base64 or hex dress)."""
+    out = []
+    try:
+        text = raw.decode("ascii", "strict")
+        if text.isprintable():
+            out.append(text)
+    except UnicodeDecodeError:
+        pass
+    if len(raw) >= 4 and len(raw) % 2 == 0 \
+            and raw[1::2].count(0) >= len(raw) // 4:
+        try:
+            text = raw.decode("utf-16le", "strict")
+            if text.isprintable() and text not in out:
+                out.append(text)
+        except UnicodeDecodeError:
+            pass
+    return out
+
+
 def _decoded_blobs(text: str):
-    """Base64/hex blobs in text, decoded (census10a): an
-    encoded ``token=...`` is the credential it encodes.
+    """Encoded blobs in text, decoded: an encoded
+    credential assignment is the credential it encodes.
     Canonical re-encode only, so an honest long word
-    decoding to gibberish invents nothing."""
-    for blob in _BLOB_RE.findall(text)[:32]:
+    decoding to gibberish invents nothing.  Round14:
+    base85/ascii85, UTF-16 readings, reversed base64,
+    and a decoy-blob flood no longer hides the real
+    blob past the old 32-blob cap."""
+    # Base85/ascii85 alphabets carry punctuation the
+    # blob regex splits: judge whitespace tokens whole.
+    for token in text.split()[:256]:
+        token = token.strip("\"'`,;()[]{}<>")
+        if len(token) < 12:
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(token)
+            except (binascii.Error, ValueError):
+                continue
+            if encoder(raw).decode() != token:
+                continue
+            yield from _blob_texts(raw)
+    for blob in _BLOB_RE.findall(text)[:256]:
         # Base32 dress (round13): canonical re-encode only.
         if re.fullmatch(r"[A-Z2-7]+={0,6}", blob) \
                 and len(blob) % 8 == 0:
             try:
                 raw32 = base64.b32decode(blob)
-                decoded32 = raw32.decode("ascii", "strict")
-            except (binascii.Error, UnicodeDecodeError,
-                    ValueError):
-                decoded32 = None
-            if decoded32 is not None and base64.b32encode(
-                    raw32).decode() == blob \
-                    and decoded32.isprintable():
-                yield decoded32
-        core = blob.rstrip("=")
-        if len(core) % 4 == 1:
-            continue
-        padded = core + "=" * (-len(core) % 4)
-        for decoder, encoder in (
-                (base64.b64decode, base64.b64encode),
-                (base64.urlsafe_b64decode,
-                 base64.urlsafe_b64encode)):
-            try:
-                raw = decoder(padded, validate=False) \
-                    if decoder is base64.b64decode \
-                    else decoder(padded)
-                decoded = raw.decode("ascii", "strict")
-            except (binascii.Error, UnicodeDecodeError,
-                    ValueError):
+            except (binascii.Error, ValueError):
+                raw32 = None
+            if raw32 is not None and base64.b32encode(
+                    raw32).decode() == blob:
+                yield from _blob_texts(raw32)
+        # Plain and reversed base64 (round14).
+        for candidate in (blob, blob[::-1]):
+            core = candidate.rstrip("=")
+            if len(core) % 4 == 1:
                 continue
-            if encoder(raw).decode().rstrip("=") == core \
-                    and decoded.isprintable():
-                yield decoded
-                break
+            padded = core + "=" * (-len(core) % 4)
+            for decoder, encoder in (
+                    (base64.b64decode, base64.b64encode),
+                    (base64.urlsafe_b64decode,
+                     base64.urlsafe_b64encode)):
+                try:
+                    raw = decoder(padded, validate=False) \
+                        if decoder is base64.b64decode \
+                        else decoder(padded)
+                except (binascii.Error, ValueError):
+                    continue
+                if encoder(raw).decode().rstrip("=") == core:
+                    yield from _blob_texts(raw)
+                    break
         if len(blob) % 2 == 0 and re.fullmatch(
                 r"[0-9a-fA-F]+", blob):
             try:
-                decoded = bytes.fromhex(blob).decode(
-                    "ascii", "strict")
-            except (UnicodeDecodeError, ValueError):
+                raw = bytes.fromhex(blob)
+            except ValueError:
                 continue
-            if decoded.isprintable():
-                yield decoded
+            yield from _blob_texts(raw)
 
 
 def secret_shaped(value, _depth=0) -> bool:
@@ -801,7 +907,11 @@ _PLAIN_SECRET_RE = re.compile(
     r"[a-z0-9]{4,}"
     r"|(?<![a-z0-9])(?:cvv|cvc)\s*[:=]?\s*[0-9]{3,4}\b"
     r"|(?<![a-z0-9])(?:otp|passcode|pin(?:[_ -]code)?)"
-    r"\s*[:=]?\s*[0-9]{4,8}\b")
+    r"\s*[:=]?\s*[0-9]{4,8}\b"
+    r"|(?<![a-z0-9])(?:2fa|mfa)(?:[_ -]code)?\s+"
+    r"(?=[^\s]*\d)[a-z0-9._~+/=-]{4,}"
+    r"|(?<![a-z0-9])(?:access|auth|login)[_ -]phrase\s+"
+    r"(?=[^\s]*\d)[a-z0-9._~+/=-]{6,}")
 
 
 #: A redaction placeholder is the ABSENCE of a credential
@@ -830,11 +940,23 @@ def _secret_shaped_uncached(value, _depth=0,
                 or _SECRET_RE.search(
                     _folded_for_secret(rotated)):
             return True
+        # Octal escape dress (round14): r"\164oken=" is
+        # "token="; CSS hex reads it differently, so the
+        # octal reading is judged beside it.
+        if "\\" in value:
+            octal = re.sub(
+                r"\\([0-7]{3})",
+                lambda m: chr(int(m.group(1), 8)), value)
+            if octal != value and (
+                    _PLAIN_SECRET_RE.search(octal.casefold())
+                    or _SECRET_RE.search(
+                        _folded_for_secret(octal))):
+                return True
     # Triple/quadruple base64 (round12): depth 4 is the
     # plain text under four encodings.  A shared node
     # budget bounds the decode tree: a flood of nested
     # blobs is refused, never an exponential scan.
-    if _depth >= 4 or len(value) > 10000:
+    if _depth >= 4:
         return False
     if _budget is None:
         _budget = [128]
@@ -890,7 +1012,8 @@ def _secret_fact_key_uncached(key) -> bool:
                                 "recoveryphrase",
                                 "backupphrase",
                                 "verificationcode",
-                                "logincode"))):
+                                "logincode", "2fa", "mfa",
+                                "accessphrase"))):
         return True
     # Reversed / rot13 / encoded key dress.
     plain = str.__str__(key) if isinstance(key, str) else ""
@@ -1006,35 +1129,73 @@ def format_text_ok(value) -> bool:
         not in ("Cc", "Cf", "Zl", "Zp") for ch in value)
 
 
+_DUP_YAML_KEYS = frozenset({
+    "direction", "entry", "stop", "target", "targets",
+    "invalidation", "score", "index", "symbol",
+    "instrument", "timeframe", "token", "secret",
+    "password", "side", "entryprice", "stoploss",
+    "takeprofit", "kind", "session"})
+
+
 def duplicate_json_keys(text) -> bool:
-    """JSON text carrying the same key twice (round13):
-    '{"direction":1,"direction":-1}' describes two trades
-    and every JSON reader picks a different winner.
-    Respelled duplicates (unicode-escape/homoglyph) count:
-    keys are judged by normalized identity."""
-    if type(text) is not str or "{" not in text \
-            or len(text) > 10000:
+    """Object text carrying the same key twice: a payload
+    describing two trades, every reader picking a
+    different winner.  Respelled duplicates count (keys
+    judged by normalized identity).  Round14 dress:
+    embedded/leading-brace objects, JS bare keys,
+    single quotes, trailing commas, comments, YAML
+    identity keys, and long text past the old cap."""
+    if type(text) is not str or len(text) > 1_000_000:
         return False
-    candidates = [text]
-    start, end = text.find("{"), text.rfind("}")
-    if 0 <= start < end:
-        candidates.append(text[start:end + 1])
+    # YAML identity-key duplicates (line dress).
+    seen_yaml = set()
+    for line in text.splitlines()[:512]:
+        match = re.match(
+            r"""\s*["']?([A-Za-z_][\w -]*)["']?\s*:\s+\S""",
+            line)
+        if match:
+            norm = normalize_key(match.group(1))
+            if norm in _DUP_YAML_KEYS:
+                if norm in seen_yaml:
+                    return True
+                seen_yaml.add(norm)
+    if "{" not in text:
+        return False
+
     def _pairs(pairs):
         norms = [normalize_key(k) for k, _v in pairs]
         if len(set(norms)) != len(norms):
             raise ValueError("duplicate json key")
         return dict(pairs)
 
-    for candidate in candidates:
-        try:
-            json.loads(candidate, object_pairs_hook=_pairs)
-        except ValueError as exc:
-            if "duplicate json key" in str(exc):
-                return True
-        except (KeyboardInterrupt, GeneratorExit):
-            raise
-        except BaseException:  # noqa: BLE001,S110 - not JSON
-            pass
+    decoder = json.JSONDecoder(object_pairs_hook=_pairs)
+    starts = [i for i, ch in enumerate(text)
+              if ch == "{"][:64]
+    for start in starts:
+        chunk = text[start:]
+        candidates = [chunk]
+        # Tolerant dress: comments, single quotes, bare
+        # keys, trailing commas -> JSON shape, then the
+        # same duplicate judgement.
+        tolerant = re.sub(r"/\*.*?\*/", "", chunk,
+                          flags=re.DOTALL)
+        tolerant = tolerant.replace("'", '"')
+        tolerant = re.sub(
+            r'(?<![\w"])((?:[A-Za-z_][\w-]*))\s*:',
+            r'"\1":', tolerant)
+        tolerant = re.sub(r",\s*([}\]])", r"\1", tolerant)
+        if tolerant != chunk:
+            candidates.append(tolerant)
+        for candidate in candidates:
+            try:
+                decoder.raw_decode(candidate)
+            except ValueError as exc:
+                if "duplicate json key" in str(exc):
+                    return True
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
+                pass
     return False
 
 
@@ -1331,6 +1492,19 @@ def snapshot_signal(signal) -> dict | None:
         raise
     except BaseException:  # noqa: BLE001 - no vars, no twins
         stored = []
+    # Class/slot/descriptor twins (round14): a class-level
+    # side=-1, a __slots__ side, or a side property is a
+    # second trade identity vars() never shows, while
+    # downstream getattr(signal, "side") reads it whole.
+    for klass in type(signal).__mro__:
+        if klass in (object, SimpleNamespace):
+            continue
+        stored.extend(klass.__dict__)
+        slots = klass.__dict__.get("__slots__", ())
+        if type(slots) is str:
+            stored.append(slots)
+        elif type(slots) in (list, tuple):
+            stored.extend(slots)
     for attr in stored:
         if type(attr) is not str or attr in _SIGNAL_ATTRS:
             continue
@@ -1701,36 +1875,33 @@ def facts_match_signal(signal, context: dict,
     if not isinstance(context, dict) \
             or type(direction_key) is not str:
         return False, "setup facts unreadable"
-    if not secret_free_facts(context):
-        return False, "setup facts carry a credential"
-    if not facts_keys_ok(context, (direction_key,)):
-        return False, "setup facts carry a respelled direction"
-    try:
-        _sig_d = direction_of(getattr(signal, "direction", None))
-        _sig_entry = fin_pos(getattr(signal, "entry_ref", None))
-    except (KeyboardInterrupt, GeneratorExit):
-        raise
-    except BaseException:  # noqa: BLE001 - evil signal
-        return False, "setup facts direction != signal direction"
-    if not geometry_fact_twins_ok(
-            context, direction=_sig_d, entry=_sig_entry):
-        return False, "setup facts carry twin geometry"
+    # Snapshot first (round14 evil-dict TOCTOU): judge
+    # one plain copy, never a dict that answers clean
+    # on the secret read and dissent on the copy read.
     try:
         context = _plain_copy(context)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return False, "setup facts unreadable"
+    if not secret_free_facts(context):
+        return False, "setup facts carry a credential"
+    if not facts_keys_ok(context, (direction_key,)):
+        return False, "setup facts carry a respelled direction"
+    snap = snapshot_signal(signal) if signal is not None \
+        else None
+    if signal is not None and snap is None:
+        return False, "setup facts direction != signal direction"
+    _sig_d = direction_of(snap.get("direction")) \
+        if snap else 0
+    _sig_entry = fin_pos(snap.get("entry_ref")) if snap \
+        else None
+    if not geometry_fact_twins_ok(
+            context, direction=_sig_d, entry=_sig_entry):
+        return False, "setup facts carry twin geometry"
     if direction_key in context:
         d = direction_of(context.get(direction_key))
-        try:
-            signal_d = direction_of(
-                getattr(signal, "direction", None))
-        except (KeyboardInterrupt, GeneratorExit):
-            raise
-        except BaseException:  # noqa: BLE001 - evil signal
-            return False, "setup facts direction != signal direction"
-        if d == 0 or d != signal_d:
+        if d == 0 or d != _sig_d:
             return False, "setup facts direction != signal direction"
     return True, ""
 
@@ -1743,18 +1914,18 @@ def geometry_facts_ok(context: dict, direction: int
     clean its indices look."""
     if not isinstance(context, dict):
         return False, "setup facts unreadable"
-    if not secret_free_facts(context):
-        return False, "setup facts carry a credential"
-    if not facts_keys_ok(
-            context, ("entry", "stop", "invalidation",
-                      "target", "targets", "direction")):
-        return False, "setup facts carry respelled geometry"
     try:
         context = _plain_copy(context)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return False, "setup facts unreadable"
+    if not secret_free_facts(context):
+        return False, "setup facts carry a credential"
+    if not facts_keys_ok(
+            context, ("entry", "stop", "invalidation",
+                      "target", "targets", "direction")):
+        return False, "setup facts carry respelled geometry"
     d = direction_of(direction)
     if d == 0:
         return False, "setup facts direction degenerate"
@@ -1826,17 +1997,17 @@ def append_unique_setup(out: list, setup: dict) -> bool:
     stacks duplicate live signals.  First record wins."""
     if type(out) is not list or not isinstance(setup, dict):
         return False
-    if not secret_free_facts(setup):
-        return False
-    if not facts_keys_ok(
-            setup, ("direction", "entry", "stop",
-                    "invalidation", "target", "targets")):
-        return False
     try:
         setup = _plain_copy(setup)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - duplicate keys refuse
+        return False
+    if not secret_free_facts(setup):
+        return False
+    if not facts_keys_ok(
+            setup, ("direction", "entry", "stop",
+                    "invalidation", "target", "targets")):
         return False
     if not geometry_fact_twins_ok(
             setup,
@@ -1867,7 +2038,13 @@ def append_unique_setup(out: list, setup: dict) -> bool:
         if not isinstance(existing, dict):
             continue
         try:
-            existing_key = _setup_key(existing)
+            # Snapshot the kept record too (round14): an
+            # evil dict's get() answered a different trade
+            # on the dedupe read than downstream reads.
+            existing_plain = _plain_copy(existing)
+            if not secret_free_facts(existing_plain):
+                return False
+            existing_key = _setup_key(existing_plain)
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001 - evil record refuses
@@ -1875,4 +2052,112 @@ def append_unique_setup(out: list, setup: dict) -> bool:
         if existing_key == key:
             return False
     out.append(setup)
+    return True
+
+
+#: Frame-meta identity (round14): producer frames carry
+#: df.attrs symbol/timeframe (mt5_export) and sometimes
+#: symbol/timeframe columns.  A meta claim naming a
+#: foreign instrument or a different clock beside a gold
+#: ctx is dissent the scan must not mint through, in
+#: dressed key/value spelling alike.  Honest feed/stamp
+#: attrs and gold symbol spellings stand.
+_SYMBOL_KEYS = frozenset({
+    "symbol", "instrument", "ticker", "asset", "pair"})
+_TF_KEYS = frozenset({
+    "timeframe", "tf", "interval", "period"})
+_TF_VOCAB = frozenset({
+    "M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1",
+    "MN1"})
+
+
+def _tf_norm(value):
+    """Timeframe claim identity: digits are identity
+    here (the leet fold would read M5 as "ms"), dressed
+    spelling still folds."""
+    if type(value) is not str:
+        return None
+    text = unicodedata.normalize(
+        "NFKC", _untag(_decoded_text(value))).casefold()
+    text = text.translate(_SMALL_CAPS).translate(_ENCLOSED)
+    text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
+    return "".join(ch for ch in text if ch.isalnum()).upper()
+_TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30,
+               "H1": 60, "H4": 240, "D1": 1440}
+
+
+def _gold_symbol(value) -> bool:
+    if type(value) is not str:
+        return False
+    norm = normalize_key(value)
+    return bool(norm) and (
+        norm.startswith(("xauusd", "gold"))
+        or norm in ("xau", "gcf", "gc"))
+
+
+def _tf_claim_ok(value, tf) -> bool:
+    if tf is None:
+        return True
+    want = _tf_norm(tf)
+    if type(value) is str:
+        norm = _tf_norm(value)
+        return norm not in _TF_VOCAB or norm == want
+    if type(value) is int and type(tf) is str:
+        return _TF_MINUTES.get(tf) in (None, value)
+    return False
+
+
+def frame_meta_ok(df, tf=None) -> bool:
+    """No foreign symbol / wrong-clock claim in frame
+    attrs or symbol/timeframe columns."""
+    try:
+        attrs = getattr(df, "attrs", None)
+        if isinstance(attrs, dict):
+            for key, value in list(attrs.items())[:64]:
+                norm = normalize_key(key) \
+                    if type(key) is str else None
+                if norm in _SYMBOL_KEYS \
+                        and not _gold_symbol(value):
+                    return False
+                if norm in _TF_KEYS \
+                        and not _tf_claim_ok(value, tf):
+                    return False
+                if type(value) is str and len(value) <= 512 \
+                        and secret_shaped(value):
+                    return False
+        columns = list(getattr(df, "columns", []))
+        for col in columns:
+            norm = normalize_key(col) \
+                if type(col) is str else None
+            if norm not in _SYMBOL_KEYS | _TF_KEYS:
+                continue
+            values = df[col].tolist()
+            for value in values[:100000]:
+                if value is None:
+                    continue
+                if norm in _SYMBOL_KEYS \
+                        and not _gold_symbol(value):
+                    return False
+                if norm in _TF_KEYS \
+                        and not _tf_claim_ok(value, tf):
+                    return False
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable meta
+        return False
+    return True
+
+
+def scale_coherent(anchor, values) -> bool:
+    """Every value on the anchor's price scale (half to
+    twice): a foreign-scale threaded frame beside a gold
+    scan is a different instrument voting (round14)."""
+    anchor_f = fin_pos(anchor)
+    if anchor_f is None:
+        return False
+    for value in values:
+        got = fin_pos(value)
+        if got is None or not 0.5 * anchor_f <= got \
+                <= 2.0 * anchor_f:
+            return False
     return True

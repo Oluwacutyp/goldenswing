@@ -106,6 +106,13 @@ _VOCAB_ATTRS = ("_SECRET_KEYS", "_SECRET_RE", "_CONFUSABLES",
                 "STRUCTURAL_INVALIDATION_CAP_ATR",
                 "promotion_verdict", "summarize",
                 "simulate_exit", "floor_aware_invalidation",
+                # Round14: common's own gate helpers — a
+                # callback rebinding _plain_num/_float_array/
+                # _scale_ok minted foreign fills in every
+                # later simulate_exit while simulate_exit
+                # itself read clean.
+                "_plain_num", "_float_array", "_scale_ok",
+                "atr", "avg_body", "confirmed_swings",
                 "TF_MIN", "_TF_MIN", "SCAN_BARS", "_TIMEOUT")
 
 
@@ -254,12 +261,39 @@ def _vocab_snapshot():
     specs.extend(
         (sys.modules[__name__], attr, "exact")
         for attr in ("_EXACT_NUMBERS", "_EXACT_INTS",
-                     "_TRIGGER_KNOWN_KEYS",
+                     "_TRIGGER_KNOWN_KEYS", "_TRIGGER_TEXT_KEYS",
                      "_PINNED_IDENTITY", "_VOCAB_ATTRS",
+                     "_CONTROL_RE", "_BARS_UNREADABLE",
                      "_sound_candidate", "_sound_signal",
                      "_bounded_facts", "_facts_match_signal",
                      "snapshot_trigger_context",
-                     "canonical_instrument", "sound_spread")
+                     "canonical_instrument", "sound_spread",
+                     # Round14: base's own gate helpers,
+                     # classes and from-imported gate names.
+                     # Rebinding Candidate/_filter_emitted/
+                     # _sound_verdict/clean_text in a callback
+                     # persisted past the seam and minted or
+                     # bricked every later emission.
+                     "Candidate", "EngineContext", "Playbook",
+                     "PlaybookVerdict", "Outcome",
+                     "_filter_emitted", "_snapshot_candidate",
+                     "_candidate_identity", "_signal_identity",
+                     "_identity_repr", "_sound_verdict",
+                     "_plain_copy", "_safe_deepcopy",
+                     "_bounded_plain", "_copy_bars",
+                     "_trigger_zone", "_sanitize_trigger_facts",
+                     "_state_facts_ok", "_exact_direction",
+                     "_finite_number", "_positive_price",
+                     "_exact_bar_index", "sound_ohlc_frame",
+                     "without_junk_aux", "evaluate_all_playbooks",
+                     "_text_dissent", "_facts_dissent_ok",
+                     "clean_text", "duplicate_json_keys",
+                     "facts_keys_ok", "format_text_ok",
+                     "frame_scale_ok", "geometry_fact_twins_ok",
+                     "lying_dunders", "normalize_key",
+                     "safe_error_text", "secret_fact_key",
+                     "secret_free_facts", "secret_shaped",
+                     "stamp_in_frame", "_ss", "np", "pd")
         if attr in globals())
     # Only modules already loaded: importing the registry
     # or kill switch from a playbook seam would cycle,
@@ -405,6 +439,302 @@ def _finite_number(value) -> float | None:
     except (OverflowError, ValueError):
         return None
     return out if math.isfinite(out) else None
+
+
+#: Encoded/respelled dissent (round14): a fact string that
+#: decodes to a second trade declaration or a credential
+#: phrase is that declaration, however it is dressed —
+#: percent/plus/html/unicode-escape separators, base64 or
+#: hex blobs, joined/spaced secret phrases, JSON geometry
+#: objects and direction=/entry= assignments beside the
+#: exact geometry facts.  Honest prose ("seed of the move",
+#: "pin bar rejection") decodes to none of these.
+_TEXT_GEOMETRY_RE = re.compile(
+    r"\{[^{}]*\"(?:direction|entry|stop|target|targets|sl|tp|"
+    r"side|invalidation)\"\s*:")
+_TEXT_ASSIGN_RE = re.compile(
+    r"\b(?:direction|entry|stop|target|sl|tp|side)\s*=\s*-?\d")
+_SECRET_SQUASH = ("seedphrase", "recoveryphrase", "backupcode",
+                  "verificationcode", "privatekey", "apikey",
+                  "seedwords", "mnemonicphrase")
+
+
+def _decoded_text_variants(text):
+    variants = [text]
+    try:
+        if "%" in text:
+            variants.append(re.sub(
+                r"%([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), text))
+        if "+" in text:
+            variants.append(text.replace("+", " "))
+        if "&#" in text:
+            variants.append(re.sub(
+                r"&#(\d+);",
+                lambda m: chr(int(m.group(1))), text))
+        if "\\u" in text or "\\x" in text:
+            variants.append(
+                text.encode("utf-8", "ignore")
+                .decode("unicode_escape", "ignore"))
+        for token in re.findall(
+                r"[A-Za-z0-9+/=_-]{12,}", text):
+            try:
+                import base64
+                padded = token + "=" * (-len(token) % 4)
+                raw = base64.b64decode(
+                    padded, altchars=b"-_", validate=False)
+                decoded = raw.decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if decoded.isprintable():
+                variants.append(decoded)
+        for token in re.findall(r"\b[0-9a-fA-F]{16,}\b", text):
+            if len(token) % 2:
+                continue
+            try:
+                decoded = bytes.fromhex(token).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if decoded.isprintable():
+                variants.append(decoded)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001,S110 - undecodable
+        pass
+    return variants
+
+
+def _text_dissent(text) -> bool:
+    if type(text) is not str:
+        return False
+    for variant in _decoded_text_variants(text):
+        squash = re.sub(r"[^a-z0-9]", "", variant.casefold())
+        if any(word in squash for word in _SECRET_SQUASH):
+            return True
+        if _TEXT_GEOMETRY_RE.search(variant) \
+                or _TEXT_ASSIGN_RE.search(variant.casefold()):
+            return True
+    return False
+
+
+#: Exact spellings a producer may declare each canon fact
+#: under; any other key folding to the canon (confusable,
+#: zero-width, fullwidth, reversed dress the twin scan's
+#: top level never judged) is a second, contradictory fact.
+_FACT_SPELLINGS = {
+    "direction": {"direction", "side", "dir", "direction2",
+                  "signal_direction", "order_direction",
+                  "position_side", "trade_direction",
+                  "account_direction", "direction_label"},
+    "entry": {"entry", "entry_price", "entry_ref",
+              "entry_level", "entry_value", "entry_px",
+              "fill_price", "fill_px"},
+    "entry_scale": {"trigger_price", "open_price"},
+    "stop": {"stop", "sl", "stop_loss", "stop_price",
+             "stop_level", "sl_price", "sl_level",
+             "broker_stop", "stop_value"},
+    "invalidation": {"invalidation", "invalidation_price",
+                     "invalidation_level", "invalidation_px"},
+    # tp1 is a ladder rung, not the declared target
+    # (judas/turtle ladder journal beside target).
+    "target": {"target", "tp", "target_price",
+               "tp_price", "first_target",
+               "take_profit", "target_value"},
+    "targets": {"targets", "planned_targets", "take_profits"},
+    "score": {"score", "score_value"},
+    "atr": {"atr"},
+    "index": {"index", "bar_index"},
+    "signal_index": {"signal_index"},
+    "timestamp": {"timestamp"},
+    "zone": {"zone", "entry_zone"},
+}
+_FACT_NORM_CANON = {}
+for _canon, _spellings in _FACT_SPELLINGS.items():
+    for _spelling in _spellings:
+        _FACT_NORM_CANON[re.sub(
+            r"[^a-z0-9]", "", _spelling)] = _canon
+_FACT_CONFUSABLES = {
+    "\u0501": "d", "\u13a0": "o", "\u0438": "e",
+    "\u03f2": "c", "\u2c9f": "o", "\u043f": "n",
+    "\u04bb": "h", "\u043e": "o", "\u0435": "e",
+    "\u0442": "t", "\u043a": "k", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y",
+    "\u0430": "a", "\u0455": "s", "\u0456": "i",
+    "\u0458": "j",
+}
+
+
+def _fact_canon(key):
+    if type(key) is not str:
+        return None
+    norm = normalize_key(key)
+    if norm in _FACT_NORM_CANON:
+        return _FACT_NORM_CANON[norm]
+    folded = "".join(
+        _FACT_CONFUSABLES.get(ch, ch) for ch in key.casefold())
+    folded = re.sub(r"[^a-z0-9]", "", folded)
+    return _FACT_NORM_CANON.get(folded)
+
+
+def _stamp_value(value):
+    """Epoch seconds for a plain stamp / ISO text, else None."""
+    if type(value) in (datetime.datetime, pd.Timestamp):
+        plain = _ss.plain_stamp(value)
+        if plain is None:
+            return None
+        try:
+            return pd.Timestamp(plain).timestamp()
+        except (ValueError, OverflowError):
+            return None
+    if type(value) is str and len(value) <= 64:
+        try:
+            stamp = pd.to_datetime(value, utc=True,
+                                   errors="raise")
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return stamp.timestamp()
+    return None
+
+
+def _facts_dissent_ok(facts, snap, max_index=None) -> bool:
+    """Every canon fact anywhere in the declared facts —
+    top level included, where the twin scan never judged
+    exact score/index and ignored respelled twins beside
+    exact geometry (round14) — describes THIS signal:
+    direction/entry/invalidation/target bound to the
+    snapshot, score on the 0-100 contract, atr on entry
+    scale, index causal, timestamp not from the future,
+    and no encoded second declaration in any text."""
+    direction = _exact_direction(snap.get("direction"))
+    entry = _positive_price(snap.get("entry_ref"))
+    invalidation = _positive_price(snap.get("invalidation"))
+    targets = snap.get("targets")
+    target_list = ([_positive_price(t) for t in targets]
+                   if type(targets) in (list, tuple) else [])
+    snap_index = _exact_bar_index(snap.get("index"))
+    index_cap = max_index if max_index is not None \
+        else snap_index
+    snap_stamp = _stamp_value(snap.get("timestamp"))
+    budget = [2000]
+
+    def _close(got, want):
+        return got is not None and want is not None \
+            and abs(got - want) <= 1e-6 * max(1.0, abs(want))
+
+    def _value_ok(canon, value):
+        if canon == "direction":
+            if type(value) is str:
+                want = {"long": 1, "buy": 1, "short": -1,
+                        "sell": -1}.get(value.strip().casefold())
+                return want is not None and want == direction
+            return _exact_direction(value) == direction \
+                and direction != 0
+        if canon == "entry":
+            got = _positive_price(value)
+            return got is not None and (
+                entry is None or _close(got, entry))
+        if canon == "entry_scale":
+            got = _positive_price(value)
+            return got is not None and (
+                entry is None or 0.5 * entry <= got <= 2.0 * entry)
+        if canon == "stop":
+            got = _positive_price(value)
+            return got is not None and (
+                entry is None or not direction
+                or (0.5 * entry <= got <= 2.0 * entry
+                    and entry * 5e-5
+                    < (entry - got) * direction <= entry))
+        if canon == "invalidation":
+            got = _positive_price(value)
+            if got is None:
+                return False
+            if invalidation is not None:
+                return _close(got, invalidation)
+            return entry is None or not direction or (
+                0.5 * entry <= got <= 2.0 * entry
+                and entry * 5e-5 < (entry - got) * direction
+                <= entry)
+        if canon == "target":
+            if type(value) is str and value.strip().casefold() \
+                    in ("poc", "vah", "val", "opposite_edge",
+                        "asia_mid", "ib_mid", "mid", "midpoint"):
+                return True
+            got = _positive_price(value)
+            if got is None:
+                return False
+            if target_list and target_list[0] is not None:
+                return _close(got, target_list[0])
+            return entry is None or not direction or (
+                0.5 * entry <= got <= 2.0 * entry
+                and entry * 5e-5 < (got - entry) * direction
+                <= entry)
+        if canon == "targets":
+            if type(value) not in (list, tuple) \
+                    or len(value) > 32:
+                return False
+            got_list = [_positive_price(v) for v in value]
+            if any(v is None for v in got_list):
+                return False
+            return not target_list or (
+                len(got_list) == len(target_list)
+                and all(_close(g, w) for g, w in
+                        zip(got_list, target_list)))
+        if canon == "score":
+            if value is None:
+                return True
+            got = _finite_number(value)
+            return got is not None and 0 <= got <= 100
+        if canon == "atr":
+            if value is None:
+                return True
+            got = _finite_number(value)
+            snap_atr = _finite_number(snap.get("atr"))
+            cap = entry
+            if entry is not None:
+                cap = max(20.0 * snap_atr, entry * 0.05) \
+                    if snap_atr else entry * 0.1
+            return got is not None and got >= 0 and (
+                got == 0 or entry is None
+                or entry * 1e-6 < got <= cap)
+        if canon == "index":
+            got = _exact_bar_index(value)
+            return got is not None and (
+                index_cap is None or got <= index_cap)
+        if canon == "signal_index":
+            got = _exact_bar_index(value)
+            return got is not None and (
+                snap_index is None or got == snap_index)
+        if canon == "timestamp":
+            if value is None:
+                return True
+            got = _stamp_value(value)
+            return got is not None and (
+                snap_stamp is None
+                or got <= snap_stamp + 7 * 86400)
+        return True
+
+    def _scan(value, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > 8:
+            return False
+        if type(value) is str:
+            return not _text_dissent(value)
+        if type(value) is dict:
+            for key, item in value.items():
+                canon = _fact_canon(key)
+                if canon is not None:
+                    if key not in _FACT_SPELLINGS[canon]:
+                        return False
+                    if not _value_ok(canon, item):
+                        return False
+                if not _scan(item, depth + 1):
+                    return False
+            return True
+        if type(value) in (list, tuple, set, frozenset):
+            return all(_scan(v, depth + 1) for v in value)
+        return True
+
+    return _scan(facts, 0)
 
 
 def _descriptor_backed(obj, attrs) -> bool:
@@ -1595,8 +1925,15 @@ class Candidate:
         self.thesis = str.__str__(self.thesis) \
             if isinstance(self.thesis, str) else ""
         try:
+            # Iterator context (round14) is declared facts
+            # exhausted by its first reader — vanished
+            # whole, the round13 unreadable-dict shape:
+            # poison.  Other junk context stays the pinned
+            # absent-facts contract (empty).
             self.context = _plain_copy(self.context) \
-                if isinstance(self.context, dict) else {}
+                if isinstance(self.context, dict) \
+                else {"direction": 0} \
+                if hasattr(self.context, "__next__") else {}
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001 - unreadable facts
@@ -1699,6 +2036,7 @@ def _bounded_facts(value, _depth=0, _budget=None) -> bool:
         # owner_shape candidate at emission (battery59).
         return len(value) <= 10000 \
             and not secret_shaped(value) \
+            and not _text_dissent(value) \
             and format_text_ok(value) \
             and not duplicate_json_keys(value) \
             and not _CONTROL_RE.search(value)
@@ -1746,6 +2084,7 @@ def _state_facts_ok(value, _depth=0, _budget=None) -> bool:
     if type(value) is str:
         return len(value) <= 10000 \
             and not secret_shaped(value) \
+            and not _text_dissent(value) \
             and format_text_ok(value) \
             and not duplicate_json_keys(value)
     if type(value) in _EXACT_NUMBERS:
@@ -1784,7 +2123,7 @@ def _state_facts_ok(value, _depth=0, _budget=None) -> bool:
     return False
 
 
-def _facts_match_signal(facts, snap) -> bool:
+def _facts_match_signal(facts, snap, max_index=None) -> bool:
     """Declared geometry facts describe THIS signal (round9):
     context/live_context entry/stop/target stapled from a
     different trade passed emission while check_live_signal
@@ -1793,6 +2132,8 @@ def _facts_match_signal(facts, snap) -> bool:
     invalidation or the buffered broker stop (order_block);
     unset signal geometry stays the pinned older contract."""
     if not isinstance(facts, dict):
+        return False
+    if not _facts_dissent_ok(facts, snap, max_index):
         return False
     if not facts_keys_ok(
             facts, ("direction", "entry", "stop",
@@ -1841,7 +2182,7 @@ def _facts_match_signal(facts, snap) -> bool:
         ref = _positive_price(facts.get("entry")) or entry
         direction = _exact_direction(snap.get("direction"))
         if got is None or (ref is not None and direction
-                           and not ref * 1e-9
+                           and not ref * 5e-5
                            < (ref - got) * direction <= ref):
             return False
     targets = snap.get("targets")
@@ -1891,7 +2232,14 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
     if direction == 0 or idx is None or idx > max_index:
         return False
     kind = snap["kind"]
-    if kind is not None and not clean_text(kind):
+    if kind is not None and (not clean_text(kind)
+                             or _text_dissent(kind)):
+        return False
+    stamp = snap.get("timestamp")
+    if stamp is not None and _ss.plain_stamp(stamp) is None:
+        # Evil-tz stamp (round14): utcoffset flipping per
+        # read moved the signal bar between gates while
+        # every geometry fact read clean.
         return False
     score = snap["score"]
     if score is not None:
@@ -1917,7 +2265,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
         # Epsilon/overflow risk is degenerate geometry: sizing
         # divides by it (signal_sanity's floor, at emission).
         # Risk beyond the entry price is off-scale geometry.
-        if not math.isfinite(risk) or risk <= entry_f * 1e-9 \
+        if not math.isfinite(risk) or risk <= entry_f * 5e-5 \
                 or risk > entry_f:
             return False
     broker_stop = snap["broker_stop"]
@@ -1927,7 +2275,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
         broker_f = _positive_price(broker_stop)
         if broker_f is None or entry_f is None \
                 or (entry_f - broker_f) * direction \
-                <= entry_f * 1e-9 \
+                <= entry_f * 5e-5 \
                 or (entry_f - broker_f) * direction > entry_f:
             return False
     atr = snap["atr"]
@@ -1936,7 +2284,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
         if atr_f is None or atr_f < 0 \
                 or (entry_f is not None and atr_f > entry_f) \
                 or (entry_f is not None
-                    and 0 < atr_f <= entry_f * 1e-9):
+                    and 0 < atr_f <= entry_f * 1e-6):
             return False
     targets = snap["targets"]
     if targets is not None:
@@ -1953,7 +2301,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
             for price in prices:
                 dist = (price - prev) * direction
                 if not math.isfinite(dist) \
-                        or dist <= entry_f * 1e-9 \
+                        or dist <= entry_f * 5e-5 \
                         or (price - entry_f) * direction \
                         > entry_f:
                     return False
@@ -1986,7 +2334,9 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
     if factors is not None and (
             type(factors) not in (list, tuple)
             or len(factors) > 32
-            or not all(clean_text(f) for f in factors)):
+            or not all(clean_text(f)
+                       and not _text_dissent(f)
+                       for f in factors)):
         return False
     sweep = snap.get("sweep_index")
     if sweep is not None:
@@ -1996,7 +2346,7 @@ def _sound_signal(sig, max_index: int, snap=None) -> bool:
     live = snap.get("live_context")
     return live is None or (
         isinstance(live, dict) and _bounded_facts(live)
-        and _facts_match_signal(live, snap))
+        and _facts_match_signal(live, snap, max_index))
 
 
 def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
@@ -2041,7 +2391,9 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
             or exit_i > n_bars - 1:
         return False
     r_net = _finite_number(getattr(outcome, "r_net", None))
-    if r_net is None or abs(r_net) > 1e6:
+    if r_net is None or abs(r_net) > 50.0:
+        # Booked-R cap (round14, matching simulate_exit):
+        # 9999R rode ranking/sizing as a measured outcome.
         return False
     base_score = _finite_number(cand.base_score)
     if base_score is None or not 0 <= base_score <= 100:
@@ -2087,7 +2439,7 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
                 continue
             price = _positive_price(value)
             if price is None or prev is None \
-                    or not entry_f * 1e-9 \
+                    or not entry_f * 5e-5 \
                     < (price - prev) * direction \
                     or (price - entry_f) * direction \
                     > entry_f:
@@ -2110,7 +2462,7 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
                     <= 2.0 * entry_f:
                 return False
             if field_name == "tp3_price" and not \
-                    entry_f * 1e-9 < (price - prev) \
+                    entry_f * 5e-5 < (price - prev) \
                     * direction:
                 return False
             if field_name == "entry_price" and abs(
@@ -2120,6 +2472,20 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
         if hasattr(outcome, "direction") and \
                 _exact_direction(outcome.direction) \
                 != direction:
+            return False
+        # Outcome dissent twins (round14): side/sl/tp/entry/
+        # score/atr/index/timestamp beside the validated
+        # signal described a second trade downstream
+        # management reads; each must describe THIS signal.
+        _twin_facts = {}
+        for field_name in ("side", "dir", "direction2", "sl",
+                           "tp", "entry", "stop", "target",
+                           "score", "atr", "index", "timestamp"):
+            if hasattr(outcome, field_name):
+                _twin_facts[field_name] = getattr(
+                    outcome, field_name)
+        if _twin_facts and not _facts_dissent_ok(
+                _twin_facts, snap, n_bars - 1):
             return False
         for field_name in ("meta", "geometry", "execution"):
             if hasattr(outcome, field_name):
@@ -2142,7 +2508,7 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
     context = cand.context
     return isinstance(context, dict) \
         and _bounded_facts(context) \
-        and _facts_match_signal(context, snap)
+        and _facts_match_signal(context, snap, n_bars - 1)
 
 
 def _snapshot_candidate(cand):
@@ -3566,17 +3932,17 @@ class Playbook(abc.ABC):
             # Epsilon/off-scale geometry is degenerate, the
             # same floor signal_sanity applies (round7).
             if invalidation is not None and not (
-                    entry_f * 1e-9
+                    entry_f * 5e-5
                     < (entry_f - invalidation) * direction
                     <= entry_f):
                 geometry_ok = False
             if stop is not None and not (
-                    entry_f * 1e-9
+                    entry_f * 5e-5
                     < (entry_f - _positive_price(stop)) * direction
                     <= entry_f):
                 geometry_ok = False
             if target is not None and not (
-                    entry_f * 1e-9
+                    entry_f * 5e-5
                     < (_positive_price(target) - entry_f)
                     * direction <= entry_f):
                 geometry_ok = False
@@ -3692,6 +4058,7 @@ def _bounded_plain(value, _budget=None, _depth=0):
         plain = str.__str__(value)
         return (len(plain) <= 1000
                 and not secret_shaped(plain)
+                and not _text_dissent(plain)
                 and format_text_ok(plain)
                 and not duplicate_json_keys(plain)
                 and not _CONTROL_RE.search(plain)), plain
@@ -3836,7 +4203,7 @@ def _sanitize_trigger_facts(out: dict) -> dict:
             dist = (entry - price) * direction \
                 if key != "target" else (price - entry) \
                 * direction
-            if not entry * 1e-9 < dist <= entry:
+            if not entry * 5e-5 < dist <= entry:
                 continue
         clean[key] = price
     if "zone" in out:
@@ -4070,15 +4437,15 @@ def _sound_verdict(verdict, name, trigger_direction: int) -> bool:
         if value is not None and _positive_price(value) is None:
             return False
     if entry is not None:
-        if not entry * 1e-9 < (entry - invalidation) \
+        if not entry * 5e-5 < (entry - invalidation) \
                 * trigger_direction <= entry:
             return False
         stop = _positive_price(verdict.stop)
-        if stop is not None and not entry * 1e-9 < (
+        if stop is not None and not entry * 5e-5 < (
                 entry - stop) * trigger_direction <= entry:
             return False
         target = _positive_price(verdict.target)
-        if target is not None and not entry * 1e-9 < (
+        if target is not None and not entry * 5e-5 < (
                 target - entry) * trigger_direction <= entry:
             return False
     return True

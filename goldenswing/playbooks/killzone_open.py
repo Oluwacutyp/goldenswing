@@ -115,8 +115,8 @@ from .common import (FLOOR_MIN_INVALIDATION_ATR, MAX_HOLD_BARS,
 from ..live.atr import FrameAtr
 from .signal_sanity import (
     bar_index, context_of, facts_keys_ok, facts_match_signal, fin,
-    fin_pos, geometry_facts_ok, instrument_ok, signal_sane,
-    snapshot_signal)
+    fin_pos, frame_meta_ok, geometry_facts_ok, instrument_ok,
+    safe_echo, signal_sane, snapshot_signal)
 from .live_band import frame_spacing_ok
 from .sweep_reversal import (
     facts_bound_r12, facts_clean_r12, strict_band_ok)
@@ -1049,15 +1049,25 @@ class KillzoneOpenPlaybook(Playbook):
         set is identical in both arms — only the exit differs."""
         mode = DEFAULT_EXIT_MODE if exit_mode is None else exit_mode
         if type(mode) is not str or mode not in ("control", "ladder"):
+            # Caller text is never echoed raw (round14):
+            # a credential-shaped mode leaked whole.
             raise ValueError(
                 f"killzone_open: exit_mode must be 'control' or "
-                f"'ladder', got {mode!r}")
+                f"'ladder', got {safe_echo(mode)}")
+        # Generation binds the validated universe and
+        # frame meta (round14), frame read once.
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            self.last_error = reason
+            return []
         df = getattr(ctx, "df", None)
-        if not _clock_ok(df) or (len(df) >= 2
-                and not frame_spacing_ok(df, 60)):
+        if not _clock_ok(df) or not frame_meta_ok(df, "H1") \
+                or (len(df) >= 2
+                    and not frame_spacing_ok(df, 60)):
             return []
         o, h, l, c = _arrays(df)
-        v = _volumes(ctx.df)
+        v = _volumes(df)
         eng = _Engine()
         out: list[Candidate] = []
         for t in range(len(o)):
@@ -1147,7 +1157,7 @@ class KillzoneOpenPlaybook(Playbook):
         if c["session"] not in OPEN_SESSIONS:
             return False, (
                 f"killzone_open fires on london/overlap opens only, "
-                f"got {c['session']!r}")
+                f"got {safe_echo(c['session'])}")
         ok, reason = facts_match_signal(signal, c)
         if not ok:
             return False, reason
@@ -1248,7 +1258,9 @@ class KillzoneOpenPlaybook(Playbook):
     def live_signal(self, states: list, t: int, df=None) -> list:
         if df is None or isinstance(t, bool) \
                 or not isinstance(t, (int, np.integer)) or t < 0 \
-                or not _clock_ok(df) or (len(df) >= 2
+                or not _clock_ok(df) \
+                or not frame_meta_ok(df, "H1") \
+                or (len(df) >= 2
                     and not frame_spacing_ok(df, 60)):
             return []
         o, h, l, c = _arrays(df)
